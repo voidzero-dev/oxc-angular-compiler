@@ -12,6 +12,7 @@ use std::cell::OnceCell;
 use std::rc::Rc;
 
 use oxc_allocator::Allocator;
+use oxc_angular_binder::changes::Change;
 use oxc_angular_binder::dom_element_schema::SchemaMetadata;
 use oxc_angular_compiler::component::metadata_reader::{
     ClassAnalysis, ClassError as ReaderError, FileReader, OtherFiles, ReaderOptions,
@@ -708,9 +709,10 @@ impl<'a> DecoratedClass<'_, '_, '_, 'a> {
         directive.styles = Local(styles.into_boxed_slice());
         let symbols = content.as_ref().and_then(|c| c.local_referenced_symbols.clone());
         let has_animations = content.as_ref().is_some_and(|content| content.has_animations);
+        let has_conflict = self.reader.options.changes.has(Change::RejectsMixedAnimations);
         directive.is_poisoned |= self.template_conflicts(
             is_standalone,
-            has_animations && animations.is_some(),
+            has_conflict && has_animations && animations.is_some(),
             symbols.is_some(),
         );
         directive.ng_content_selectors = Some(match (&template, content) {

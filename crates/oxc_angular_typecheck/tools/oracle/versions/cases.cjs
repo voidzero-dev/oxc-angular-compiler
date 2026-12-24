@@ -143,6 +143,50 @@ module.exports = [
     },
   },
   {
+    name: 'deferredImports whose import is needed',
+    changes: [],
+    files: {
+      'later.ts': LATER,
+      'main.ts': `import { Component } from '@angular/core';
+import { Later } from './later';
+@Component({
+  selector: 'app-list',
+  // @ts-ignore
+  deferredImports: [Later],
+  template: '@defer { <app-later /> }',
+})
+export class List { readonly later = Later; }
+@Component({
+  selector: 'app-blocks',
+  // @ts-ignore
+  deferredImports: { a: [Later] },
+  template: '@defer (name a) { <app-later /> }',
+})
+export class Blocks {}
+`,
+    },
+  },
+  {
+    name: 'deferredImports whose import is extended',
+    changes: [],
+    files: {
+      'later.ts': LATER,
+      ...main('@defer { <app-later /> }', {
+        before: "import { Later } from './later'; class Sub extends Later {}",
+        metadata: ' // @ts-ignore\n  deferredImports: [Later],',
+      }),
+      'blocks.ts': component('@defer (name a) { <app-later /> }', {
+        before: "import { Later } from './later'; class Sub extends Later {}",
+        metadata: ' // @ts-ignore\n  deferredImports: { a: [Later] },',
+      }),
+    },
+  },
+  {
+    name: 'animations and animate.enter',
+    changes: ['RejectsMixedAnimations'],
+    files: main('<b animate.enter="a">{{ missing }}</b>', { metadata: ' // @ts-ignore\n  animations: [],' }),
+  },
+  {
     name: 'control flow and content projection',
     changes: ['ContentProjectionByAttribute'],
     files: main('<app-box>@if (true) { <b title="a"></b><i></i> }</app-box>', {
@@ -705,6 +749,14 @@ function make() {
       'tools.ts':
         'export function make() {}\nexport interface Type {}\nexport class Later {}\nexport const x = 1;',
     },
+  },
+  {
+    name: 'names of host bindings that are not of events',
+    changes: [],
+    files: main('', {
+      metadata:
+        " host: { '[style!:onclick]': '1', '[class!:onclick]': '1', '[class.a:onclick]': '1' },",
+    }),
   },
   {
     name: 'pipes in host bindings',

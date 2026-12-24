@@ -230,6 +230,9 @@ changes! {
     LinesOfInlineBlocks: next(22, 1, 0);
     /// The errors of `@HostBinding('name') member` are at the name, not at the member (7fa274510).
     NamesOfHostBindingDecorators: next(22, 0, 8);
+    /// `@Component.animations` cannot be used with `animate.enter` and `animate.leave`
+    /// (e039c6be0).
+    RejectsMixedAnimations: next(21, 0, 9);
     /// The events of `@HostListener('animate.enter')` are those of animations (e5f96c2d8).
     AnimationsOfHostListeners: next(22, 0, 8);
     /// Templates and host bindings can read private members (48a0fd6e8).

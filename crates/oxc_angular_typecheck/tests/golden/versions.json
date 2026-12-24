@@ -360,6 +360,84 @@
    ]
  },
  {
+  "name": "deferredImports whose import is needed",
+  "changes": [],
+  "tsconfig": "{\"compilerOptions\":{\"target\":\"es2022\",\"module\":\"es2022\",\"moduleResolution\":\"bundler\",\"strict\":true,\"noLib\":true,\"experimentalDecorators\":true,\"types\":[]},\"angularCompilerOptions\":{\"strictTemplates\":true},\"files\":[\"lib.d.ts\",\"later.ts\",\"main.ts\"]}",
+  "files": [
+   ["later.ts","import { Component, Pipe } from '@angular/core';\n@Component({ selector: 'app-later', template: '' })\nexport class Later {}\n@Pipe({ name: 'later' })\nexport class LaterPipe { transform(value: number) { return value; } }\n"],
+   ["main.ts","import { Component } from '@angular/core';\nimport { Later } from './later';\n@Component({\n  selector: 'app-list',\n  // @ts-ignore\n  deferredImports: [Later],\n  template: '@defer { <app-later /> }',\n})\nexport class List { readonly later = Later; }\n@Component({\n  selector: 'app-blocks',\n  // @ts-ignore\n  deferredImports: { a: [Later] },\n  template: '@defer (name a) { <app-later /> }',\n})\nexport class Blocks {}\n"]
+  ],
+  "reports": [
+    {
+     "from": "19.0.7",
+     "to": "22.0.8",
+     "diagnostics": [
+      {"code":"NG8014","category":"Error","file":"/main.ts","span":[43,32],"message":"This import contains symbols that are used both inside and outside of the `@Component.deferredImports` fields in the file. This renders all these defer imports useless as this import remains and its module is eagerly loaded. To fix this, make sure that all symbols from the import are *only* used within `@Component.deferredImports` arrays and there are no other references to those symbols present in this file."},
+      {"code":"NG1010","category":"Error","file":"/main.ts","span":[320,14],"message":"'deferredImports' must be an array of components, directives, or pipes.\n  Value is of type '{ a: Array }'."}
+     ]
+    },
+    {
+     "from": "22.2.7",
+     "to": "22.3.4",
+     "diagnostics": [
+      {"code":"NG1010","category":"Error","file":"/main.ts","span":[148,7],"message":"'deferredImports' must be an object mapping block names to dependency arrays.\n  Value is of type '[Later]'."},
+      {"code":"NG8014","category":"Error","file":"/main.ts","span":[43,32],"message":"This import contains symbols that are used both inside and outside of the `@Component.deferredImports` fields in the file. This renders all these defer imports useless as this import remains and its module is eagerly loaded. To fix this, make sure that all symbols from the import are *only* used within `@Component.deferredImports` arrays and there are no other references to those symbols present in this file."}
+     ]
+    }
+   ]
+ },
+ {
+  "name": "deferredImports whose import is extended",
+  "changes": [],
+  "tsconfig": "{\"compilerOptions\":{\"target\":\"es2022\",\"module\":\"es2022\",\"moduleResolution\":\"bundler\",\"strict\":true,\"noLib\":true,\"experimentalDecorators\":true,\"types\":[]},\"angularCompilerOptions\":{\"strictTemplates\":true},\"files\":[\"lib.d.ts\",\"later.ts\",\"main.ts\",\"blocks.ts\"]}",
+  "files": [
+   ["later.ts","import { Component, Pipe } from '@angular/core';\n@Component({ selector: 'app-later', template: '' })\nexport class Later {}\n@Pipe({ name: 'later' })\nexport class LaterPipe { transform(value: number) { return value; } }\n"],
+   ["main.ts","import {\n  AnimationCallbackEvent, Component, CUSTOM_ELEMENTS_SCHEMA, Directive, EventEmitter, HostListener,\n  Input, Output, Pipe, TemplateRef, input, signal,\n} from '@angular/core';\nimport { NgForOf, NgIf } from '@angular/common';\nimport { Later } from './later'; class Sub extends Later {}\n@Component({\n  selector: 'app-main', // @ts-ignore\n  deferredImports: [Later],\n  imports: [],\n  template: `@defer { <app-later /> }`,\n})\nexport class Main {\n  \n}\n"],
+   ["blocks.ts","import {\n  AnimationCallbackEvent, Component, CUSTOM_ELEMENTS_SCHEMA, Directive, EventEmitter, HostListener,\n  Input, Output, Pipe, TemplateRef, input, signal,\n} from '@angular/core';\nimport { NgForOf, NgIf } from '@angular/common';\nimport { Later } from './later'; class Sub extends Later {}\n@Component({\n  selector: 'app-main', // @ts-ignore\n  deferredImports: { a: [Later] },\n  imports: [],\n  template: `@defer (name a) { <app-later /> }`,\n})\nexport class Main {\n  \n}\n"]
+  ],
+  "reports": [
+    {
+     "from": "19.0.7",
+     "to": "22.0.8",
+     "diagnostics": [
+      {"code":"NG1010","category":"Error","file":"/blocks.ts","span":[363,14],"message":"'deferredImports' must be an array of components, directives, or pipes.\n  Value is of type '{ a: Array }'."}
+     ]
+    },
+    {
+     "from": "22.2.7",
+     "to": "22.3.4",
+     "diagnostics": [
+      {"code":"NG1010","category":"Error","file":"/main.ts","span":[363,7],"message":"'deferredImports' must be an object mapping block names to dependency arrays.\n  Value is of type '[Later]'."},
+      {"code":"NG8014","category":"Error","file":"/blocks.ts","span":[233,32],"message":"This import contains symbols that are used both inside and outside of the `@Component.deferredImports` fields in the file. This renders all these defer imports useless as this import remains and its module is eagerly loaded. To fix this, make sure that all symbols from the import are *only* used within `@Component.deferredImports` arrays and there are no other references to those symbols present in this file."}
+     ]
+    }
+   ]
+ },
+ {
+  "name": "animations and animate.enter",
+  "changes": ["RejectsMixedAnimations"],
+  "tsconfig": "{\"compilerOptions\":{\"target\":\"es2022\",\"module\":\"es2022\",\"moduleResolution\":\"bundler\",\"strict\":true,\"noLib\":true,\"experimentalDecorators\":true,\"types\":[]},\"angularCompilerOptions\":{\"strictTemplates\":true},\"files\":[\"lib.d.ts\",\"main.ts\"]}",
+  "files": [
+   ["main.ts","import {\n  AnimationCallbackEvent, Component, CUSTOM_ELEMENTS_SCHEMA, Directive, EventEmitter, HostListener,\n  Input, Output, Pipe, TemplateRef, input, signal,\n} from '@angular/core';\nimport { NgForOf, NgIf } from '@angular/common';\n\n@Component({\n  selector: 'app-main', // @ts-ignore\n  animations: [],\n  imports: [],\n  template: `<b animate.enter=\"a\">{{ missing }}</b>`,\n})\nexport class Main {\n  \n}\n"]
+  ],
+  "reports": [
+    {
+     "from": "19.0.7",
+     "to": "20.3.36",
+     "diagnostics": [
+      {"code":2339,"category":"Error","file":"/main.ts","span":[355,7],"message":"Property 'missing' does not exist on type 'Main'."}
+     ]
+    },
+    {
+     "from": "21.0.0",
+     "to": "22.3.4",
+     "diagnostics": [
+      {"code":"NG2027","category":"Error","file":"/main.ts","span":[299,2],"message":"A component cannot have both the '@Component.animations' property (legacy animations) and use 'animate.enter' or 'animate.leave' in the template."}
+     ]
+    }
+   ]
+ },
+ {
   "name": "control flow and content projection",
   "changes": ["ContentProjectionByAttribute"],
   "tsconfig": "{\"compilerOptions\":{\"target\":\"es2022\",\"module\":\"es2022\",\"moduleResolution\":\"bundler\",\"strict\":true,\"noLib\":true,\"experimentalDecorators\":true,\"types\":[]},\"angularCompilerOptions\":{\"strictTemplates\":true},\"files\":[\"lib.d.ts\",\"main.ts\"]}",
@@ -2991,6 +3069,44 @@
       {"code":2339,"category":"Error","file":"/main.ts","span":[568,5],"message":"Property 'tools' does not exist on type 'Main'. 'tools' is imported in this file, but template expressions can only read members of the class. To use it in the template, add it to the class, e.g. 'protected readonly tools = tools;'."},
       {"code":2339,"category":"Error","file":"/main.ts","span":[582,5],"message":"Property 'Later' does not exist on type 'Main'."},
       {"code":2339,"category":"Error","file":"/main.ts","span":[594,7],"message":"Property 'missing' does not exist on type 'Main'."}
+     ]
+    }
+   ]
+ },
+ {
+  "name": "names of host bindings that are not of events",
+  "changes": [],
+  "tsconfig": "{\"compilerOptions\":{\"target\":\"es2022\",\"module\":\"es2022\",\"moduleResolution\":\"bundler\",\"strict\":true,\"noLib\":true,\"experimentalDecorators\":true,\"types\":[]},\"angularCompilerOptions\":{\"strictTemplates\":true},\"files\":[\"lib.d.ts\",\"main.ts\"]}",
+  "files": [
+   ["main.ts","import {\n  AnimationCallbackEvent, Component, CUSTOM_ELEMENTS_SCHEMA, Directive, EventEmitter, HostListener,\n  Input, Output, Pipe, TemplateRef, input, signal,\n} from '@angular/core';\nimport { NgForOf, NgIf } from '@angular/common';\n\n@Component({\n  selector: 'app-main', host: { '[style!:onclick]': '1', '[class!:onclick]': '1', '[class.a:onclick]': '1' },\n  imports: [],\n  template: ``,\n})\nexport class Main {\n  \n}\n"]
+  ],
+  "reports": [
+    {
+     "from": "19.0.7",
+     "to": "20.3.36",
+     "diagnostics": []
+    },
+    {
+     "from": "21.0.0",
+     "to": "22.0.8",
+     "diagnostics": [
+      {"code":"NG8002","category":"Error","file":"/main.ts","span":[280,16],"message":"Can't bind to 'style!:onclick' since it isn't a known property of 'app-main'."},
+      {"code":"NG8002","category":"Error","file":"/main.ts","span":[305,16],"message":"Can't bind to 'class!:onclick' since it isn't a known property of 'app-main'."}
+     ]
+    },
+    {
+     "from": "22.2.7",
+     "to": "22.2.7",
+     "diagnostics": [
+      {"code":"NG8002","category":"Error","file":"/main.ts","span":[280,16],"message":"Can't bind to 'style!:onclick' since it isn't a known property of 'app-main'. Find more at https://next.angular.dev/errors/NG8002"},
+      {"code":"NG8002","category":"Error","file":"/main.ts","span":[305,16],"message":"Can't bind to 'class!:onclick' since it isn't a known property of 'app-main'. Find more at https://next.angular.dev/errors/NG8002"}
+     ]
+    },
+    {
+     "from": "22.3.4",
+     "to": "22.3.4",
+     "diagnostics": [
+      {"code":"NG5001","category":"Error","file":"/main.ts","span":[277,78],"message":"Binding to event property 'style!:onclick' is disallowed for security reasons, please use (click)=...\nIf 'style!:onclick' is a directive input, make sure the directive is imported by the current module.\nBinding to event property 'class!:onclick' is disallowed for security reasons, please use (click)=...\nIf 'class!:onclick' is a directive input, make sure the directive is imported by the current module."}
      ]
     }
    ]
