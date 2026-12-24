@@ -154,8 +154,21 @@ impl ClassAnalysis {
         });
         let mut labels = labels.collect::<Vec<_>>().into_iter();
         let (span, _) = labels.next().unwrap_or_default();
-        let message = error.message.to_string();
+        let message = chained(&error.message);
         self.errors.push(ClassError { code, span, message, related: labels.collect() });
+    }
+}
+
+/// A message with its chain on lines of their own, as TypeScript prints one. The compiler has what
+/// the wrong value is in the same line.
+fn chained(message: &str) -> String {
+    const DYNAMIC: &str = " Value could not be determined statically.";
+    const PRIVATE_MEMBER: &str = "\nUpdate the class field to be either: ";
+    let wrong = message.rfind(" Value is of type '").filter(|_| message.ends_with("'."));
+    let dynamic = message.ends_with(DYNAMIC).then(|| message.len() - DYNAMIC.len());
+    match wrong.or(dynamic).or_else(|| message.find(PRIVATE_MEMBER)) {
+        Some(at) => format!("{}\n  {}", &message[..at], &message[at + 1..]),
+        None => message.to_owned(),
     }
 }
 
@@ -477,6 +490,10 @@ mod tests {
         assert!(old.has_metadata && old.is_poisoned);
         assert_eq!(old.errors[0].related.len(), 1);
         assert_eq!(codes(enum_export), [Some(1010)]);
+        assert_eq!(
+            enum_export.errors[0].message,
+            "exportAs must be a string\n  Value is of type 'Names'."
+        );
         assert!(!enum_export.has_metadata);
         assert_eq!(codes(plain), [Some(2007)]);
     }
