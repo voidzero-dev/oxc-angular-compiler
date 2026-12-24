@@ -469,9 +469,17 @@ describe('SSR Manifest Generation (Issue #60)', () => {
       expect(plugin.name).toBe('@oxc-angular/vite-ssr-manifest')
     })
 
-    it('should only apply to build mode', () => {
-      const plugin = ssrManifestPlugin({})
-      expect(plugin.apply).toBe('build')
+    it('should apply to builds and the dev server, but not to Vitest', () => {
+      // `ng serve` renders with src/server.ts too, which needs the manifests.
+      const apply = (command: 'build' | 'serve', ...names: string[]) =>
+        (ssrManifestPlugin({}).apply as Function)(
+          { plugins: names.map((name) => ({ name })) },
+          { command, mode: 'test' },
+        )
+      expect(apply('build')).toBe(true)
+      expect(apply('build', 'vitest')).toBe(true)
+      expect(apply('serve')).toBe(true)
+      expect(apply('serve', 'vitest')).toBe(false)
     })
 
     it('should inject the manifests only in server environments', () => {

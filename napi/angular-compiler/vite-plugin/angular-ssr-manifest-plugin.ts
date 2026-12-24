@@ -13,6 +13,7 @@
  * 4. Gives @angular/ssr the client's CSS for critical CSS inlining (see critical-css.ts)
  * 5. Adds the event dispatch contract to the server's page, for event replay (see contractCode)
  * 6. Prerenders the `RenderMode.Prerender` routes of a build (see angular-ssr-prerender.ts)
+ * 7. Renders the pages of the dev server (see angular-ssr-dev.ts)
  *
  * @see https://github.com/voidzero-dev/oxc-angular-compiler/issues/60
  */
@@ -23,9 +24,11 @@ import { readFile, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { basename, dirname, join, relative, resolve } from 'node:path'
 
-import type { Plugin, ResolvedConfig, Rolldown, ViteBuilder } from 'vite'
-import { normalizePath } from 'vite'
+import type { Plugin, ResolvedConfig, Rolldown, ViteBuilder, ViteDevServer } from 'vite'
+import { isRunnableDevEnvironment, normalizePath } from 'vite'
 
+import { hasVitestPlugin } from './angular-server-plugin.js'
+import { devAllowedHosts, devManifestCode, ssrMiddleware } from './angular-ssr-dev.js'
 import {
   addPrerendered,
   isPrerenderedPage,
@@ -388,8 +391,12 @@ __oxc_setAppManifest(__oxc_appManifest);
  *
  * This sets up the engine-level manifest with entry points and locale support.
  */
-export function generateAppEngineManifestCode(options: { basePath: string }): string {
-  let { basePath } = options
+export function generateAppEngineManifestCode(options: {
+  basePath: string
+  /** Hosts that the engine answers besides those of its own options (default: none). */
+  allowedHosts?: string[]
+}): string {
+  let { basePath, allowedHosts = [] } = options
 
   // Remove trailing slash but retain leading slash (matching Angular behavior)
   if (basePath.length > 1 && basePath.at(-1) === '/') {
@@ -410,7 +417,7 @@ import {
 
 __oxc_setEngineManifest({
   basePath: ${quoted(basePath)},
-  allowedHosts: [],
+  allowedHosts: ${JSON.stringify(allowedHosts)},
   supportedLocales: { '': '' },
   entryPoints: ${mapAndObject(`{
     '': () => Promise.resolve({
@@ -720,6 +727,11 @@ export function ssrManifestPlugin(options: SsrManifestPluginOptions): Plugin {
 
   let resolvedConfig: ResolvedConfig
   let ssrEntryPath: string
+  let devServer: ViteDevServer | undefined
+  // The global variable with the dev server, for the module of the manifests.
+  // That runs in the module runner of a server environment, in this process.
+  const DEV_SERVER = `__oxc_angular_dev_server_${nonce}`
+  const globals = globalThis as Record<string, unknown>
   let indexHtmlContent: string | undefined
   // The client CSS for critical CSS, from the same build as indexHtmlContent.
   let indexCss: CssFile[] = []
@@ -814,7 +826,9 @@ export function ssrManifestPlugin(options: SsrManifestPluginOptions): Plugin {
 
   return {
     name: '@oxc-angular/vite-ssr-manifest',
-    apply: 'build',
+    // Vitest runs the tests in server environments: a test of the server sets
+    // up its own manifests.
+    apply: ({ plugins }, { command }) => command === 'build' || !hasVitestPlugin(plugins),
     // One instance for all environments (`vite build --app`), so the server
     // build sees the client's index.html.
     sharedDuringBuild: true,
@@ -828,6 +842,19 @@ export function ssrManifestPlugin(options: SsrManifestPluginOptions): Plugin {
       ssrEntryPath = options.ssrEntry
         ? resolve(workspaceRoot, options.ssrEntry)
         : resolve(workspaceRoot, 'src/main.server.ts')
+    },
+
+    configureServer: {
+      // After the servers of other plugins, which answer first.
+      order: 'post',
+      handler(server) {
+        devServer = server
+        globals[DEV_SERVER] = server
+        // A server in middleware mode does the rendering itself.
+        if (server.config.server.middlewareMode) return
+        const middleware = ssrMiddleware(server)
+        if (middleware) return () => void server.middlewares.use(middleware)
+      },
     },
 
     buildApp: {
@@ -902,6 +929,14 @@ export function ssrManifestPlugin(options: SsrManifestPluginOptions): Plugin {
     },
 
     buildEnd(error) {
+      if (resolvedConfig?.command === 'serve') {
+        // The dev server closes. One that a restart made has replaced it already.
+        const server = globals[DEV_SERVER] as ViteDevServer | undefined
+        if (Object.values(server?.environments ?? {}).some((env) => env === this.environment)) {
+          delete globals[DEV_SERVER]
+        }
+        return
+      }
       if (!error || !this.environment) return
       if (isAppClient(this.environment)) endClientRound(true)
       // A failed server build takes no page, so a client change must rebuild it.
@@ -929,8 +964,9 @@ export function ssrManifestPlugin(options: SsrManifestPluginOptions): Plugin {
       // 'pre': open the client round before slower buildStart hooks run.
       order: 'pre',
       async handler() {
-        // `environment` is only set by Vite, not by plain rolldown / tsdown.
-        if (!this.environment) return
+        // `environment` is only set by Vite, not by plain rolldown / tsdown. In
+        // dev, load reads the page.
+        if (!this.environment || resolvedConfig?.command === 'serve') return
         const config = this.environment.config
         if (config.consumer === 'client') {
           if (isAppClient(this.environment) && !clientRound) clientRound = newClientRound()
@@ -1072,6 +1108,38 @@ export function ssrManifestPlugin(options: SsrManifestPluginOptions): Plugin {
           ssrEntryImport = './' + ssrEntryImport
         }
 
+        const warn = (message: string) => this.warn(message)
+        if (devServer) {
+          const file = resolve(resolvedConfig.root, 'index.html')
+          this.addWatchFile(normalizePath(file))
+          let page = MINIMAL_PAGE
+          try {
+            page = await readFile(file, 'utf-8')
+          } catch {
+            warn(
+              `no index.html found at ${file}; rendering into a minimal page with no app scripts.`,
+            )
+          }
+          // Another process or thread runs the server, so the hook of
+          // devManifestCode does not reach Vite.
+          if (!isRunnableDevEnvironment(devServer.environments[this.environment.name])) {
+            page = await devServer.transformIndexHtml('/index.html', page)
+          }
+          return (
+            generateAppManifestCode({
+              ssrEntryImport,
+              baseHref,
+              indexHtmlContent: page,
+              eventDispatchContract: await eventDispatchContract(entry, warn),
+            }) +
+            generateAppEngineManifestCode({
+              basePath: baseHref,
+              allowedHosts: devAllowedHosts(devServer),
+            }) +
+            devManifestCode(DEV_SERVER, devServer)
+          )
+        }
+
         // In `vite build --app --watch`, renderChunk fills in the page and its CSS.
         let appManifest: string
         if (isAppWatchServer(this.environment, this.meta)) {
@@ -1087,7 +1155,6 @@ export function ssrManifestPlugin(options: SsrManifestPluginOptions): Plugin {
           const serverBuild = serverBuilds.get(this.environment.name)
           if (serverBuild) serverBuild.manifest = { entry, id }
           const page = indexHtmlContent || ''
-          const warn = (message: string) => this.warn(message)
           appManifest = generateAppManifestCode({
             ssrEntryImport,
             baseHref,

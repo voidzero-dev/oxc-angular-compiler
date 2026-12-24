@@ -5,122 +5,17 @@
  * (@angular/build src/utils/server-rendering/prerender.ts).
  */
 import { execFileSync } from 'node:child_process'
-import {
-  existsSync,
-  mkdirSync,
-  mkdtempSync,
-  readdirSync,
-  readFileSync,
-  realpathSync,
-  rmSync,
-  writeFileSync,
-} from 'node:fs'
-import { tmpdir } from 'node:os'
-import { dirname, join } from 'node:path'
+import { existsSync, readdirSync, readFileSync, writeFileSync } from 'node:fs'
+import { join } from 'node:path'
 
 import { createBuilder, createLogger } from 'vite'
-import { describe, expect, it, onTestFinished } from 'vitest'
+import { describe, expect, it } from 'vitest'
 
 import {
   ssrManifestPlugin,
   type SsrManifestPluginOptions,
 } from '../vite-plugin/angular-ssr-manifest-plugin.js'
-
-/**
- * `@angular/ssr`, as far as prerendering uses it. The app is the default export
- * of main.server.ts: `routes`, or `extract(options)` for all that the
- * extraction gives, and `render(path, request)`.
- */
-const SSR = `
-  let manifest, engine, serverApp
-  export function ɵsetAngularAppManifest(value) { manifest = value }
-  export function ɵsetAngularAppEngineManifest(value) { engine = value }
-  export const RenderMode = { Server: 0, Client: 1, Prerender: 2 }
-
-  export async function ɵextractRoutesAndCreateRouteTree(options) {
-    const app = await options.manifest.bootstrap()
-    const extracted = await (app.extract?.(options) ?? { routes: app.routes })
-    return { errors: [], ...extracted, routeTree: { toObject: () => extracted.routes ?? [] } }
-  }
-
-  class AngularServerApp {
-    constructor(options) { this.allowStaticRouteRender = options?.allowStaticRouteRender ?? false }
-    async handle(request) {
-      const app = await manifest.bootstrap()
-      const path = decodeURIComponent(new URL(request.url).pathname)
-      const routes = manifest.routes ?? app.routes
-      const route = routes.find((r) => r.route === path) ?? routes.find((r) => r.route === '/**')
-      if (!route) return null
-      if (route.redirectTo) return new Response(null, { status: 302, headers: { Location: route.redirectTo } })
-      if (route.renderMode === 2) {
-        let name = path.replace(/\\/$/, '') + '/index.html'
-        if (manifest.baseHref.length > 1 && name.startsWith(manifest.baseHref)) name = name.slice(manifest.baseHref.length)
-        const asset = manifest.assets[name.replace(/^\\//, '')]
-        if (asset) return new Response(await asset.text(), { headers: { 'x-size': asset.size, 'x-hash': asset.hash } })
-        if (!this.allowStaticRouteRender) return null
-      }
-      return new Response(await app.render(path, request))
-    }
-  }
-  export function ɵgetOrCreateAngularServerApp(options) { return (serverApp ??= new AngularServerApp(options)) }
-  export function ɵdestroyAngularServerApp() { serverApp = undefined }
-  export class AngularAppEngine {
-    async handle(request) {
-      const { ɵgetOrCreateAngularServerApp } = await engine.entryPoints['']()
-      return ɵgetOrCreateAngularServerApp({ allowStaticRouteRender: false }).handle(request)
-    }
-  }
-`
-
-const PAGE =
-  '<html><head><base href="/"></head><body class="b"><app-root></app-root><script type="module" src="/main.js"></script></body></html>'
-
-const SERVER = `
-  import { AngularAppEngine } from '@angular/ssr'
-  const engine = new AngularAppEngine()
-  export const handle = (request) => engine.handle(request)
-`
-
-/** main.server.ts with these routes, whose pages show their path. */
-const app = (routes: string, more = '') => `
-  import { RenderMode } from '@angular/ssr'
-  export default {
-    routes: [${routes}],
-    render: (path) => \`<app-root ng-server-context="ssg">page \${path}</app-root>\`,
-    ${more}
-  }
-`
-const rendered = (path: string) => `<app-root ng-server-context="ssg">page ${path}</app-root>`
-
-const PRERENDER_ALL = app(`
-  { route: '/', renderMode: RenderMode.Prerender },
-  { route: '/item/3', renderMode: RenderMode.Prerender, headers: { a: 'b' } },
-  { route: '/item/*', renderMode: RenderMode.Server },
-  { route: '/old', renderMode: RenderMode.Prerender, redirectTo: '/item/3' },
-  { route: '/**', renderMode: RenderMode.Prerender },
-`)
-
-function project(files: Record<string, string>): string {
-  const root = realpathSync.native(mkdtempSync(join(tmpdir(), 'oxc-angular-ssg-')))
-  onTestFinished(() => rmSync(root, { recursive: true, force: true, maxRetries: 5 }))
-  const all: Record<string, string> = {
-    'package.json': '{ "type": "module" }',
-    'index.html': PAGE,
-    'main.js': 'document.title = "client"',
-    'node_modules/@angular/ssr/package.json':
-      '{ "name": "@angular/ssr", "type": "module", "exports": "./index.mjs" }',
-    'node_modules/@angular/ssr/index.mjs': SSR,
-    'node_modules/@angular/core/package.json': '{ "name": "@angular/core" }',
-    'node_modules/@angular/core/event-dispatch-contract.min.js': 'contract()',
-    'src/server.ts': SERVER,
-    ...files,
-  }
-  for (const [file, content] of Object.entries(all)) {
-    mkdirSync(dirname(join(root, file)), { recursive: true })
-    writeFileSync(join(root, file), content)
-  }
-  return root
-}
+import { app, PAGE, PRERENDER_ALL, project, rendered, SERVER } from './fixtures/angular-ssr.js'
 
 interface BuildOptions extends SsrManifestPluginOptions {
   /** The environments to build, in this order. */

@@ -417,6 +417,35 @@ would lack the linker, `ngServerMode` and the other defines. Other dependencies
 stay external, unless you set `ssr.noExternal`. An entry of `ssr.external` wins.
 In Vitest, the plugin sets neither: use `test.server.deps.inline` there.
 
+### `src/server.ts` in the dev server
+
+Like `ng serve`, `vite` renders the pages of the app with its server: the
+`reqHandler` that `src/server.ts` exports (see `createNodeRequestHandler` and
+`createRequestHandler` of `@angular/ssr`) answers each request that Vite does not
+answer itself, API routes included. The pages have Vite's client and hot
+updates, and an edit of the server, the app or `index.html` is in the next page.
+Routes with `RenderMode.Prerender` are rendered on request.
+
+```typescript
+// vite.config.ts
+export default defineConfig({
+  plugins: [angular()],
+  environments: {
+    ssr: { build: { rolldownOptions: { input: { server: 'src/server.ts' } } } },
+  },
+})
+```
+
+- The server entry is the `rolldownOptions.input` (or `build.ssr`) of a server
+  environment. An entry that does not name `reqHandler` is not loaded, and the
+  client renders the pages. To keep it so with a `reqHandler`, set the input for
+  builds only (`command === 'build'` in the config).
+- `@angular/ssr` answers the hosts of `server.allowedHosts` and of the dev server.
+- A server in middleware mode, or a plugin that answers the page requests itself,
+  works as without this. It can load `src/server.ts` too, for example with
+  `server.ssrLoadModule('/src/server.ts')`, and call its `reqHandler`.
+- Not in Vitest: a test of `src/server.ts` has to set the manifests itself.
+
 ### Prerendering
 
 Like `ng build` with an `outputMode`, a build of the server prerenders the
