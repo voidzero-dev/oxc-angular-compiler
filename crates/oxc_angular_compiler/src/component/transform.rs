@@ -39,7 +39,7 @@ use super::decorator::{
     find_component_decorator, resource_not_found_errors,
 };
 use super::decorator_errors::{
-    ReadForeign, directive_argument_error, find_service_decorator, injectable_error,
+    ListEntry, ReadForeign, directive_argument_error, find_service_decorator, injectable_error,
     ng_module_errors, pipe_error, primary_decorator, service_error, strict_standalone_error,
     undecorated_class_error,
 };
@@ -6208,7 +6208,7 @@ fn transform_angular_file_aot(
     let mut module_scopes: Option<ModuleScopes<'_>> = None;
     // ngtsc reads the classes of an NgModule's lists wherever they are declared.
     #[cfg(feature = "cross_file_elision")]
-    let read_foreign = |entry: &crate::directive::Value<'_>, list: &'static str| {
+    let read_foreign = |entry: ListEntry<'_, '_>, list: &'static str| {
         let analyzer = cross_file_analyzer.as_ref()?;
         analyzer.module_entry(
             std::path::Path::new(path),

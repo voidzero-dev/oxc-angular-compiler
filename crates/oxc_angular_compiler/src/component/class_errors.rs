@@ -20,6 +20,7 @@ use crate::directive::{
     config_property, evaluate_boolean, find_angular_class_decorator, forward_ref_target,
     returns_only,
 };
+use crate::ng_module::module_with_providers::OutsideCall;
 use crate::util::DeclaredClass;
 
 /// A class of this file that `imports` or another list names, and where.
@@ -90,7 +91,13 @@ impl<'a> ImportsCheck<'_, 'a> {
             value if is_certain(&value, Some(expr), self.consts) => {
                 self.wrong_type(&value, expr.span());
             }
-            _ => {}
+            value => {
+                if let Some((call, result)) = outside_call(&value, expr, true, self.consts)
+                    && let Some(error) = result.not_an_array(call, self.message, expr.span())
+                {
+                    self.errors.push(error.into());
+                }
+            }
         }
     }
 
@@ -150,18 +157,37 @@ impl<'a> ImportsCheck<'_, 'a> {
         written: Option<&'a Expression<'a>>,
         source: Option<&'a Expression<'a>>,
     ) {
+        let before =
+            |release| self.consts.angular_version().is_some_and(|v| (v.major, v.minor) < release);
+        // ngtsc reported all but calls at the outermost list until v20, and what is in a list of
+        // it as in it until v21.1.
+        let (is_v19, is_flat) = (before((20, 0)), before((21, 1)));
         // The elements as written, when there's one for each value.
         let elements = match container.expr {
-            Some(Expression::ArrayExpression(array)) if array.elements.len() == values.len() => {
+            Some(Expression::ArrayExpression(array))
+                if array.elements.len() == values.len()
+                    && !is_v19
+                    && !(is_flat && values.iter().any(Value::is_array)) =>
+            {
                 Some(&array.elements)
             }
             _ => None,
+        };
+        let whole = |values: &[Value<'a>]| {
+            let known = |value: &Value<'a>| {
+                if value.is_computed_import() { Value::Dynamic } else { value.clone() }
+            };
+            Value::Array(values.iter().map(known).collect())
         };
         let written = written
             .map(|written| written_elements(written, &self.evaluator))
             .filter(|written| written.len() == values.len());
         let sources = source
-            .filter(|_| values.iter().any(|value| value.is_dynamic() || value.is_array()))
+            .filter(|_| {
+                values.iter().any(|value| {
+                    value.is_dynamic() || value.is_array() || value.is_computed_import()
+                })
+            })
             .map(|source| source_elements(source, &self.evaluator, self.consts))
             .filter(|sources| sources.len() == values.len());
         for (index, value) in values.iter().enumerate() {
@@ -180,9 +206,28 @@ impl<'a> ImportsCheck<'_, 'a> {
             };
             match value {
                 Value::Array(values) => {
-                    self.check_array(values, element.unwrap_or(container), written, source);
+                    let list = element.filter(|_| !is_flat).unwrap_or(container);
+                    self.check_array(values, list, written, source);
                 }
                 Value::Reference { kind: RefKind::Ambient, .. } => {}
+                value
+                    if let Some(source) = source
+                        && let Some((call, result)) =
+                            outside_call(value, source, true, self.consts) =>
+                {
+                    let span = element.map_or(container.span, |element| element.span);
+                    if is_v19 && matches!(result, OutsideCall::External) {
+                        self.wrong_type(&whole(values), span);
+                    } else if let Some(error) = result.error(call, self.message, span) {
+                        self.errors.push(error.into());
+                    } else {
+                        // ngtsc knows the call when the type of the function tells.
+                        let is_known = matches!(result, OutsideCall::Module { is_typed: true });
+                        let is_here = container.span.contains_inclusive(call.span);
+                        let span = if is_known && is_here { call.span } else { container.span };
+                        self.errors.push(module_with_providers_error(span));
+                    }
+                }
                 Value::Reference { kind, .. } => {
                     let origin = written.and_then(|written| reference_origin(written, self.consts));
                     if let Some(named) = &mut self.named
@@ -199,27 +244,74 @@ impl<'a> ImportsCheck<'_, 'a> {
                         _ => self.wrong_type(value, origin.unwrap_or(container.span)),
                     }
                 }
-                value if value.prop("ngModule").is_some() => self.errors.push(
-                    ng_error(
-                        ErrorCode::ComponentUnknownImport,
-                        "Component imports contains a ModuleWithProviders value, likely the \
-                         result of a 'Module.forRoot()'-style call. These calls are not used to \
-                         configure components and are not valid in standalone component imports - \
-                         consider importing them in the application bootstrap instead.",
-                    )
-                    .with_label(container.span),
-                ),
+                value if value.prop("ngModule").is_some() => {
+                    self.errors.push(module_with_providers_error(container.span));
+                }
                 value if !is_certain(value, source, self.consts) => {}
                 // ngtsc knows where a dynamic value is written.
-                value => match (element, written.filter(|_| value.is_dynamic())) {
+                value => match (element, written.filter(|_| value.is_dynamic() && !is_v19)) {
                     (_, Some(written)) => self.wrong_type(value, written.span()),
                     (Some(element), None) => self.wrong_type(value, element.span),
                     (None, None) => {
-                        self.wrong_type(&Value::Array(values.to_vec()), container.span);
+                        self.wrong_type(&whole(values), container.span);
                     }
                 },
             }
         }
+    }
+}
+
+fn module_with_providers_error(span: Span) -> OxcDiagnostic {
+    ng_error(
+        ErrorCode::ComponentUnknownImport,
+        "Component imports contains a ModuleWithProviders value, likely the result of a \
+         'Module.forRoot()'-style call. These calls are not used to configure components and are \
+         not valid in standalone component imports - consider importing them in the application \
+         bootstrap instead.",
+    )
+    .with_label(span)
+}
+
+/// The call `source` of a function whose `value` this file doesn't show, and
+/// what ngtsc takes it to give. `modules`: where a `ModuleWithProviders` can be.
+pub(super) fn outside_call<'a>(
+    value: &Value<'a>,
+    source: &'a Expression<'a>,
+    modules: bool,
+    consts: &StringConsts<'a>,
+) -> Option<(&'a CallExpression<'a>, OutsideCall)> {
+    if !value.is_dynamic() && !value.is_computed_import() {
+        return None;
+    }
+    let Expression::CallExpression(call) = self::source(source, consts) else { return None };
+    let names = member_names(&call.callee)?;
+    let (first, path) = names.split_first()?;
+    if let Some(import) = consts.scope().import(first) {
+        let path = match import.imported {
+            Some(imported) => std::iter::once(imported).chain(path.iter().copied()).collect(),
+            None => path.to_vec(),
+        };
+        return Some((call, consts.resolver()?.module_call(import.module, &path, modules)?));
+    }
+    let callee = Evaluator::this_file(consts).evaluate(&call.callee);
+    let Value::Reference { name, kind: RefKind::Function(function, _) } = &callee else {
+        return None;
+    };
+    let function = consts.scope().first_declaration(name, function);
+    let class = (!path.is_empty()).then_some(*first);
+    Some((call, OutsideCall::of(function, class, names.last()?, modules, consts)?))
+}
+
+/// The names of `a.b.c`.
+fn member_names<'a>(expr: &'a Expression<'a>) -> Option<std::vec::Vec<&'a str>> {
+    match unwrapped(expr) {
+        Expression::Identifier(id) => Some(vec![id.name.as_str()]),
+        Expression::StaticMemberExpression(member) => {
+            let mut names = member_names(&member.object)?;
+            names.push(member.property.name.as_str());
+            Some(names)
+        }
+        _ => None,
     }
 }
 

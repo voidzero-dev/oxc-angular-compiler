@@ -6,7 +6,7 @@ use oxc_ast::ast::PropertyDefinition;
 use super::*;
 use crate::component::cross_file_elision::is_declaration_file;
 use crate::component::decorator_errors::{
-    ForeignEntry, ForeignFault, ForeignFaultKind, ForeignFile,
+    ForeignEntry, ForeignFault, ForeignFaultKind, ForeignFile, ListEntry,
 };
 
 /// A class that an entry of `imports` or `deferredImports` names.
@@ -60,20 +60,23 @@ impl CrossFileAnalyzer {
         classes
     }
 
-    /// What the imported `entry` of the list `list` of an NgModule of `file` is there, whose text
+    /// What the `entry` of another file of the list `list` of an NgModule of `file` is there, whose text
     /// is `source`. The classes that Angular compiles are only counted, unless `list` is
     /// `declarations`, where a declaration file can't have them.
     pub(crate) fn module_entry(
         &self,
         file: &Path,
         source: &str,
-        entry: &Value<'_>,
+        entry: ListEntry<'_, '_>,
         list: &'static str,
         implicit_standalone: bool,
     ) -> Option<ForeignEntry> {
         let file = self.inner.set_compiled_source(file, source);
         let mut refs = Vec::new();
-        value_refs(entry, &file, &mut refs, false, false)?;
+        match entry {
+            ListEntry::Value(value) => value_refs(value, &file, &mut refs, false, false)?,
+            ListEntry::Call(call) => refs.push(call_ref(call, &file)?),
+        }
         let mut entry = ForeignEntry { count: 0, is_list: false, faults: Vec::new() };
         let list = ModuleField { name: list, implicit_standalone };
         self.inner.collect_faults(&refs, None, list, true, &mut entry, 0)?;
@@ -87,6 +90,81 @@ impl CrossFileAnalyzer {
 }
 
 impl Inner {
+    /// See [`ImportValueResolver::module_call`].
+    pub(in crate::component::cross_file_elision) fn module_call(
+        &self,
+        from_file: &Path,
+        module: &str,
+        path: &[&str],
+        modules: bool,
+    ) -> Option<OutsideCall> {
+        let (export, method) = match path {
+            [export] => (export, None),
+            [export, method] => (export, Some(*method)),
+            _ => return None,
+        };
+        let from_file = self.modules.real_path(&from_file.to_string_lossy());
+        let decl = self.find_export(&self.resolve_types(&from_file, module)?, export)?;
+        match self.outside_call(&decl, method, modules, 0)? {
+            OutsideCall::MissingGeneric { function, .. } => {
+                Some(OutsideCall::MissingGeneric { function, r#type: None })
+            }
+            call => Some(call),
+        }
+    }
+
+    fn outside_call(
+        &self,
+        decl: &Decl,
+        method: Option<&str>,
+        modules: bool,
+        depth: u16,
+    ) -> Option<OutsideCall> {
+        if depth > MAX_EXPORT_CHAIN {
+            return None;
+        }
+        let returned = self.parsed_file(&decl.file)?.with(|_, program, consts| {
+            let name = decl.name.as_str();
+            let (function, class) = match method {
+                Some(method) => (static_method(find_class(program, name)?, method)?, Some(name)),
+                None => (top_level_function(program, name)?, None),
+            };
+            Some(
+                OutsideCall::of(function, class, method.unwrap_or(name), modules, consts)
+                    .ok_or_else(|| {
+                        // `return A.forRoot()`: the value is not of this call then.
+                        let Some(MwpModule::Call { namespace, class, method, .. }) = (match method {
+                            Some(method) => {
+                                static_method_ng_module(find_class(program, name)?, method)
+                            }
+                            None => function_ng_module(function),
+                        }) else {
+                            return None;
+                        };
+                        let holder = RawRef {
+                            file: decl.file.clone(),
+                            namespace: namespace.map(Into::into),
+                            name: class.into(),
+                            ..RawRef::default()
+                        };
+                        Some((holder, method.to_string()))
+                    }),
+            )
+        })?;
+        match returned {
+            Ok(call) => Some(call),
+            Err(next) => {
+                let (holder, method) = next?;
+                let holder = self.resolve_ref(&holder, None, 0)?;
+                match self.outside_call(&holder.decl, Some(&method), modules, depth + 1)? {
+                    OutsideCall::Module { .. } => Some(OutsideCall::Module { is_typed: false }),
+                    call @ OutsideCall::MissingGeneric { .. } => Some(call),
+                    OutsideCall::External => None,
+                }
+            }
+        }
+    }
+
     /// Adds what `refs` are to `entry`. `None` when that can't be told.
     fn collect_faults(
         &self,
@@ -135,6 +213,8 @@ impl Inner {
             };
             entry.count += 1;
             if let Some(kind) = kind {
+                // ngtsc finds no identifier for the NgModule of `A.forRoot()`.
+                let is_direct = is_direct && raw.method.is_none();
                 entry.faults.push(ForeignFault { name: class.decl.name, kind, is_direct });
             }
         }
@@ -380,6 +460,14 @@ fn is_opaque_value(program: &Program<'_>, name: &str) -> bool {
                     })
             })
     })
+}
+
+/// The class whose NgModule the `call` gives: `A` of `A.forRoot()`, and its method.
+fn call_ref(call: &Expression<'_>, file: &str) -> Option<RawRef> {
+    let Expression::CallExpression(call) = evaluated(call) else { return None };
+    let Expression::StaticMemberExpression(member) = evaluated(&call.callee) else { return None };
+    let class = value_ref(evaluated(&member.object), file)?;
+    Some(RawRef { method: Some(member.property.name.to_string()), ..class })
 }
 
 /// The static field `name` of a declaration file's `class`.

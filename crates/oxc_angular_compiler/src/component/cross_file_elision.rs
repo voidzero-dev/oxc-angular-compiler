@@ -35,6 +35,7 @@ use crate::directive::{
     Budget, Evaluator, ForeignRef, ImportValueResolver, RefKind, StaticValue, StringConsts,
     TransformFunction, Value,
 };
+use crate::ng_module::module_with_providers::OutsideCall;
 pub use modules::ModuleCache;
 use modules::{FileFacts, FileSet, Modules};
 
@@ -231,6 +232,10 @@ struct ParsedFileResolver {
 }
 
 impl ImportValueResolver for ParsedFileResolver {
+    fn module_call(&self, module: &str, path: &[&str], modules: bool) -> Option<OutsideCall> {
+        self.inner.upgrade()?.module_call(&self.from_file, module, path, modules)
+    }
+
     fn resolve(&self, module: &str, name: &str) -> Option<StaticValue> {
         let value = self.inner.upgrade()?.resolve_export_value(module, name, &self.from_file)?;
         Some(reached_through(value, Some(module)))
@@ -290,6 +295,10 @@ pub(crate) struct CrossFileResolver {
 }
 
 impl ImportValueResolver for CrossFileResolver {
+    fn module_call(&self, module: &str, path: &[&str], modules: bool) -> Option<OutsideCall> {
+        self.inner.module_call(&self.from_file, module, path, modules)
+    }
+
     fn resolve(&self, module: &str, name: &str) -> Option<StaticValue> {
         let value = self.inner.resolve_export_value(module, name, &self.from_file)?;
         Some(reached_through(value, Some(module)))

@@ -6,13 +6,15 @@
 //! `@Component` and `@Directive` have their own checks.
 
 use oxc_ast::ast::{
-    Argument, Class, ClassElement, Decorator, Expression, MethodDefinitionKind, ObjectExpression,
+    Argument, CallExpression, Class, ClassElement, Decorator, Expression, MethodDefinitionKind,
+    ObjectExpression,
 };
 use oxc_diagnostics::OxcDiagnostic;
 use oxc_span::{GetSpan, Span};
 
 use super::class_errors::{
-    LocalImport, is_certain, reference_origin, schemas_error, source_elements, written_elements,
+    LocalImport, is_certain, outside_call, reference_origin, schemas_error, source_elements,
+    written_elements,
 };
 use crate::diagnostics::{ErrorCode, FatalError, ng_error, ng_warning};
 use crate::directive::{
@@ -21,6 +23,7 @@ use crate::directive::{
     decorator_written_name, evaluate_boolean, member_name, unwrap_expression, value_error,
     value_node_span,
 };
+use crate::ng_module::module_with_providers::OutsideCall;
 use crate::pipe::pipe_has_no_metadata;
 
 /// The decorator that decides what ngtsc compiles `class` to, with its name:
@@ -423,8 +426,17 @@ pub(crate) enum ForeignFile {
     Dependency(Option<String>),
 }
 
+/// An entry of an NgModule's list that another file has.
+#[derive(Clone, Copy)]
+pub(crate) enum ListEntry<'v, 'a> {
+    Value(&'v Value<'a>),
+    /// `X.forRoot()`.
+    Call(&'a Expression<'a>),
+}
+
 /// Reads an entry of the list `name` of an NgModule that is imported. `None` when it can't.
-pub(super) type ReadForeign<'s, 'a> = &'s dyn Fn(&Value<'a>, &'static str) -> Option<ForeignEntry>;
+pub(super) type ReadForeign<'s, 'a> =
+    &'s dyn Fn(ListEntry<'_, 'a>, &'static str) -> Option<ForeignEntry>;
 
 /// The lists of an `@NgModule`, for the checks of its scope.
 #[derive(Default)]
@@ -459,7 +471,11 @@ impl<'a> ReadList<'_, 'a> {
             .map(|written| written_elements(written, self.evaluator))
             .filter(|written| written.len() == values.len());
         let sources = source
-            .filter(|_| values.iter().any(|value| value.is_dynamic() || value.is_array()))
+            .filter(|_| {
+                values.iter().any(|value| {
+                    value.is_dynamic() || value.is_array() || value.is_computed_import()
+                })
+            })
             .map(|source| source_elements(source, self.evaluator, self.consts))
             .filter(|sources| sources.len() == values.len());
         for (index, value) in values.iter().enumerate() {
@@ -487,6 +503,22 @@ impl<'a> ReadList<'_, 'a> {
                     let origin = origin.unwrap_or_else(|| self.expr.span());
                     self.list.entries.push(ModuleEntry::Class(LocalImport { class, origin }));
                 }
+                value
+                    if let Some(source) = source
+                        && let Some((call, result)) = self.outside_call(value, source) =>
+                {
+                    let message = self.message("a reference");
+                    if let Some(error) = result.error(call, &message, self.expr.span()) {
+                        return Err(error);
+                    }
+                    self.list.has_others = true;
+                    if let Some(read) = self.foreign
+                        && let Some(entry) = read(ListEntry::Call(source), self.name)
+                    {
+                        self.read_foreign(entry, None)?;
+                        continue;
+                    }
+                }
                 value if !is_certain(value, source, self.consts) => {
                     self.list.has_others |= !is_from_angular(value, self.consts);
                     if let Some(entry) = self.foreign_entry(value) {
@@ -505,8 +537,17 @@ impl<'a> ReadList<'_, 'a> {
         Ok(())
     }
 
+    /// See [`outside_call`].
+    fn outside_call(
+        &self,
+        value: &Value<'a>,
+        source: &'a Expression<'a>,
+    ) -> Option<(&'a CallExpression<'a>, OutsideCall)> {
+        outside_call(value, source, matches!(self.name, "imports" | "exports"), self.consts)
+    }
+
     fn foreign_entry(&self, value: &Value<'a>) -> Option<ForeignEntry> {
-        if value.is_import() { self.foreign?(value, self.name) } else { None }
+        if value.is_import() { self.foreign?(ListEntry::Value(value), self.name) } else { None }
     }
 
     /// Adds `entry`, which is `written` here.
@@ -609,15 +650,20 @@ pub(super) fn ng_module_errors<'a>(
             index: 0,
             list,
         };
+        let no_array =
+            || format!("Expected array when reading the NgModule.{name} of {class_name}");
         match evaluator.evaluate(expr) {
             Value::Array(values) => read.read(&values, Some(expr), Some(expr))?,
             value if is_certain(&value, Some(expr), consts) => {
-                let message =
-                    format!("Expected array when reading the NgModule.{name} of {class_name}");
-                return Err(value.wrong_type_error(&message, expr.span(), consts.scope()));
+                return Err(value.wrong_type_error(&no_array(), expr.span(), consts.scope()));
             }
             value => {
                 read.list.has_others = true;
+                if let Some((call, result)) = read.outside_call(&value, expr)
+                    && let Some(error) = result.not_an_array(call, &no_array(), expr.span())
+                {
+                    return Err(error);
+                }
                 if let Some(entry) = read.foreign_entry(&value).filter(|entry| entry.is_list) {
                     read.read_foreign(entry, None)?;
                 }

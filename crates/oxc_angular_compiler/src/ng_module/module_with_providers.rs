@@ -36,9 +36,10 @@ use oxc_ast::ast::{
     TSTypeParameterDeclaration,
 };
 use oxc_ast_visit::Visit;
-use oxc_span::Span;
+use oxc_span::{GetSpan, Span};
 use oxc_syntax::operator::LogicalOperator;
 
+use crate::diagnostics::{ErrorCode, FatalError};
 use crate::directive::{
     Evaluator, ForeignRef, RefKind, StringConsts, Value, config_property, decorator_args,
     try_unwrap_forward_ref,
@@ -111,7 +112,12 @@ pub fn static_method_ng_module<'b, 'a>(
     class: &'b Class<'a>,
     method: &str,
 ) -> Option<MwpModule<'b, 'a>> {
-    let function = &class
+    returned_ng_module(static_method(class, method)?, class.type_parameters.as_deref())
+}
+
+/// The first declaration of the static method `method` of `class`.
+pub fn static_method<'b, 'a>(class: &'b Class<'a>, method: &str) -> Option<&'b Function<'a>> {
+    let method = class
         .body
         .body
         .iter()
@@ -125,9 +131,8 @@ pub fn static_method_ng_module<'b, 'a>(
             }
             _ => None,
         })
-        .filter(|m| m.kind == MethodDefinitionKind::Method)?
-        .value;
-    returned_ng_module(function, class.type_parameters.as_deref())
+        .filter(|m| m.kind == MethodDefinitionKind::Method)?;
+    Some(&method.value)
 }
 
 /// The NgModule a call of `function` gives a `ModuleWithProviders` of, read
@@ -217,6 +222,134 @@ fn return_type_module<'b, 'a>(
         }
     }
     Some(MwpType::Module(&module.type_name))
+}
+
+/// What a call gives whose function ngtsc can't run, or whose value is in
+/// another file.
+pub enum OutsideCall {
+    /// A `ModuleWithProviders`. `is_typed` when ngtsc has it from the return
+    /// type of the function.
+    Module { is_typed: bool },
+    /// The function returns a `ModuleWithProviders` without a type argument.
+    MissingGeneric {
+        function: String,
+        /// The type, when it is in this file.
+        r#type: Option<Span>,
+    },
+    /// The function has no body, and returns something else.
+    External,
+}
+
+impl OutsideCall {
+    /// What a call of `function` gives, `name` or the static method `name` of
+    /// `class`, when that is one of these. `modules`: where ngtsc has the
+    /// NgModule from the return type.
+    pub(crate) fn of(
+        function: &Function<'_>,
+        class: Option<&str>,
+        name: &str,
+        modules: bool,
+        consts: &StringConsts<'_>,
+    ) -> Option<Self> {
+        let body = function.body.as_ref();
+        // ngtsc evaluates one `return`.
+        if let Some(body) = body
+            && let [Statement::ReturnStatement(ret)] = body.statements.as_slice()
+        {
+            return match evaluated(ret.argument.as_ref()?) {
+                Expression::ObjectExpression(object) => match object_ng_module(object)? {
+                    ObjectModule::Value(_) => Some(Self::Module { is_typed: false }),
+                    ObjectModule::Dynamic => None,
+                },
+                _ => None,
+            };
+        }
+        if modules
+            && let Some(return_type) = &function.return_type
+            && let TSType::TSTypeReference(reference) = &return_type.type_annotation
+            && is_module_with_providers(&reference.type_name, consts)
+        {
+            return Some(
+                if reference.type_arguments.as_ref().is_some_and(|a| a.params.len() == 1) {
+                    Self::Module { is_typed: true }
+                } else {
+                    let class = class.map_or_else(String::new, |class| format!("{class}."));
+                    Self::MissingGeneric {
+                        function: format!("{class}{name}"),
+                        r#type: Some(reference.span),
+                    }
+                },
+            );
+        }
+        // One of `{ngModule: typeof M}`.
+        let is_intersection = matches!(&function.return_type, Some(ty)
+            if matches!(&ty.type_annotation, TSType::TSIntersectionType(_)));
+        (body.is_none() && !is_intersection).then(|| Self::External)
+    }
+
+    /// The error of the call where `at` must be an array, for which `message`
+    /// says so.
+    #[cold]
+    pub(crate) fn not_an_array(
+        &self,
+        call: &CallExpression<'_>,
+        message: &str,
+        at: Span,
+    ) -> Option<FatalError> {
+        if let Self::Module { is_typed: true } = self {
+            // ngtsc has no name for the value it makes up.
+            let message = format!("{message} Value is of type 'unknown'.");
+            return Some(FatalError::new(ErrorCode::ValueHasWrongType, message, at));
+        }
+        self.error(call, message, at)
+    }
+
+    /// The error of the call where `at` can't have what it gives, for which
+    /// `message` says so.
+    #[cold]
+    pub(crate) fn error(
+        &self,
+        call: &CallExpression<'_>,
+        message: &str,
+        at: Span,
+    ) -> Option<FatalError> {
+        match self {
+            Self::Module { .. } => None,
+            Self::MissingGeneric { function, r#type } => Some(FatalError::new(
+                ErrorCode::NgmoduleModuleWithProvidersMissingGeneric,
+                format!(
+                    "{function} returns a ModuleWithProviders type without a generic type \
+                     argument. Please add a generic type argument to the ModuleWithProviders type. \
+                     If this occurrence is in library code you don't control, please contact the \
+                     library authors."
+                ),
+                r#type.unwrap_or(call.span),
+            )),
+            Self::External => {
+                let message = format!("{message} Value could not be determined statically.");
+                Some(FatalError::new(ErrorCode::ValueHasWrongType, message, at))
+            }
+        }
+    }
+}
+
+/// Whether `name` is Angular's `ModuleWithProviders`, imported by the file of `consts`.
+fn is_module_with_providers(name: &TSTypeName<'_>, consts: &StringConsts<'_>) -> bool {
+    let (local, member) = match name {
+        TSTypeName::IdentifierReference(id) => (id.name.as_str(), None),
+        TSTypeName::QualifiedName(name) => match &name.left {
+            TSTypeName::IdentifierReference(namespace) => {
+                (namespace.name.as_str(), Some(name.right.name.as_str()))
+            }
+            _ => return false,
+        },
+        TSTypeName::ThisExpression(_) => return false,
+    };
+    consts.scope().import(local).is_some_and(|import| {
+        import.module == crate::r3::CORE
+            && import.imported.or(member) == Some("ModuleWithProviders")
+            && import.imported.is_some() != member.is_some()
+    })
 }
 
 /// `expr` without what ngtsc's evaluator looks through: parentheses, `as`

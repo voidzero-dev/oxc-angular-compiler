@@ -43,6 +43,7 @@ use super::enclosing::{
 };
 use crate::class_metadata::LocalDecls;
 use crate::diagnostics::{ErrorCode, FatalError};
+use crate::ng_module::module_with_providers::OutsideCall;
 use crate::output::emitter::format_number_like_js;
 use crate::r3::CORE;
 use crate::util::lone_surrogate::{encode_utf16, js_str_to_str};
@@ -1182,7 +1183,11 @@ impl<'a> Declarations<'a> {
     /// The first declaration of the function or static method `name` whose
     /// implementation is `function`: its first overload, if any. That's
     /// TypeScript's value declaration, the one ngtsc checks as a transform.
-    fn first_declaration(&self, name: &str, function: &'a Function<'a>) -> &'a Function<'a> {
+    pub(crate) fn first_declaration(
+        &self,
+        name: &str,
+        function: &'a Function<'a>,
+    ) -> &'a Function<'a> {
         // In the namespace it's declared in, if any.
         let scope = self.scope_of(function);
         if scope.is_top_level_function(name, function) {
@@ -1841,6 +1846,15 @@ pub(crate) trait ImportValueResolver {
         None
     }
 
+    /// What a call of `path[0]`, an export of `module`, gives, or one of its
+    /// static method `path[1]`: when that is a `ModuleWithProviders` (if
+    /// `modules`), or what ngtsc has an error for. `None` for any other, and
+    /// one that can't be read.
+    fn module_call(&self, module: &str, path: &[&str], modules: bool) -> Option<OutsideCall> {
+        let _ = (module, path, modules);
+        None
+    }
+
     /// Every value `module` exports, like `ResolvedModule.getExports()`: the
     /// only way `{ ...ns }` (`import * as ns`) can be evaluated, since
     /// [`Self::resolve`] answers per-name lookups. `None` for an export whose
@@ -1912,6 +1926,17 @@ impl<'a> Value<'a> {
     /// Whether this is a value from another file that no resolver found.
     pub(crate) fn is_unread_import(&self) -> bool {
         matches!(self, Value::Reference { kind: RefKind::Import { target: None, .. }, .. })
+    }
+
+    /// Whether this is computed from a value of another file, such as `x()`.
+    pub(crate) fn is_computed_import(&self) -> bool {
+        matches!(
+            self,
+            Value::Reference {
+                kind: RefKind::Import { local: None, namespace: None, target: None, .. },
+                ..
+            }
+        )
     }
 
     /// A value computed from this one, when it's an import: it stands for

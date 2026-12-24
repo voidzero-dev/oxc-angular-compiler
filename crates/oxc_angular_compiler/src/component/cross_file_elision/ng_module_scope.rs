@@ -37,9 +37,9 @@ use crate::directive::{
     try_unwrap_forward_ref,
 };
 use crate::ng_module::module_with_providers::{
-    Answer, MwpInit, MwpModule, MwpRead, MwpType, NamedClass, Question, Use, evaluated,
-    function_ng_module, module_with_providers_init, static_method_ng_module, top_level_const_init,
-    top_level_function,
+    Answer, MwpInit, MwpModule, MwpRead, MwpType, NamedClass, OutsideCall, Question, Use,
+    evaluated, function_ng_module, module_with_providers_init, static_method,
+    static_method_ng_module, top_level_const_init, top_level_function,
 };
 use crate::ng_module::{
     EntryPlan, InjectorEntry, InjectorPlans, ResolvedRef, exports_plan, imports_plan,
