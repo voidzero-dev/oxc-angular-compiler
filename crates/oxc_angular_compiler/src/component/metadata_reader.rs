@@ -16,7 +16,7 @@ use oxc_ast::ast::{
     TSInterfaceHeritage, TSType, TSTypeAnnotation, TSTypeParameterInstantiation,
 };
 use oxc_ast_visit::Visit;
-use oxc_ast_visit::walk::walk_export_specifier;
+use oxc_ast_visit::walk::{walk_class, walk_export_specifier};
 use oxc_diagnostics::{LabeledSpan, OxcDiagnostic, Severity};
 use oxc_semantic::{Scoping, SemanticBuilder};
 use oxc_span::{GetSpan, Span};
@@ -530,7 +530,7 @@ impl<'a> FileReader<'a> {
         for name in own {
             let Some(name) = DeferredName::new(name, self.program, scoping) else { continue };
             let Some(import) = import_declaration(self.program, name.import) else { continue };
-            if has_other_uses(import, all, self.program, scoping) {
+            if has_other_uses(import, all, self.program, scoping, self.options.angular_version) {
                 kept.push(import.span);
             }
         }
@@ -631,7 +631,11 @@ fn deferred_names<'a>(
         }));
     };
     let blocks = match config {
-        Some(Expression::ObjectExpression(blocks)) => blocks,
+        Some(Expression::ObjectExpression(blocks))
+            if angular_version.is_none_or(|it| it.supports_named_deferred_imports()) =>
+        {
+            blocks
+        }
         Some(Expression::ArrayExpression(classes))
             if angular_version.is_some_and(|it| !it.requires_named_deferred_imports()) =>
         {
@@ -691,12 +695,14 @@ fn has_other_uses(
     deferred: &[DeferredName],
     program: &Program<'_>,
     scoping: &Scoping,
+    angular_version: Option<AngularVersion>,
 ) -> bool {
+    let in_extends = angular_version.is_none_or(|it| it.counts_extended_classes_as_used());
     imported_values(import).any(|(symbol, _)| {
         if !deferred.iter().any(|name| name.symbol == symbol) {
             return true;
         }
-        let mut uses = ValueUses { scoping, symbol, deferred, has_other: false };
+        let mut uses = ValueUses { scoping, symbol, deferred, in_extends, has_other: false };
         uses.visit_program(program);
         uses.has_other
     })
@@ -708,10 +714,21 @@ struct ValueUses<'s> {
     scoping: &'s Scoping,
     symbol: SymbolId,
     deferred: &'s [DeferredName],
+    /// Whether what a class extends is a use.
+    in_extends: bool,
     has_other: bool,
 }
 
 impl<'a> Visit<'a> for ValueUses<'_> {
+    fn visit_class(&mut self, class: &Class<'a>) {
+        if self.in_extends {
+            walk_class(self, class);
+        } else {
+            self.visit_decorators(&class.decorators);
+            self.visit_class_body(&class.body);
+        }
+    }
+
     fn visit_identifier_reference(&mut self, name: &IdentifierReference<'a>) {
         let reference = name.reference_id.get().map(|id| self.scoping.get_reference(id));
         let is_use = reference.is_some_and(|it| it.symbol_id() == Some(self.symbol));

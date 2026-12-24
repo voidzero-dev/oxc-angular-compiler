@@ -1097,6 +1097,23 @@ impl AngularVersion {
         self.cmp_release(&Self::new(22, 3, 0).with_prerelease(Prerelease::Rc(0))).is_ge()
     }
 
+    /// Check if the verification of host bindings takes `[class!:onclick]` and
+    /// `[style!:onclick]` for bindings to a property, like any other name with
+    /// a `!` (v22.3.2+, `angular/angular@1cb211e62c`). Before, it skips them.
+    pub fn verifies_important_host_bindings(&self) -> bool {
+        self.cmp_release(&Self::new(22, 3, 2)).is_ge()
+    }
+
+    /// Check if a class that another one extends is a use of its import, so that
+    /// `@Component.deferredImports` can't defer it (v22.1.2+ / v22.2.0-next.2+,
+    /// `angular/angular@8d6c925399`). Before, `extends` is taken for a type.
+    pub fn counts_extended_classes_as_used(&self) -> bool {
+        self.fixed_since(&[
+            Self::new(22, 1, 2),
+            Self::new(22, 2, 0).with_prerelease(Prerelease::Next(2)),
+        ])
+    }
+
     /// Check if the linker verifies a partial declaration's host bindings: its
     /// `toR3DirectiveMeta` runs `verifyHostBindings` and throws a
     /// `FatalLinkerError` (22.3.0-rc.0+; not in 22.3.0-next.5, 22.2.7 or 21.2.26).

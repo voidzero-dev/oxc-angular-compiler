@@ -1995,7 +1995,9 @@ pub(crate) fn host_member_error<'a>(
             Ok(name) => name,
             Err(error) => return Some(error),
         };
-        if verify && let Some(error) = super::decorator::host_binding_decorator_error(name.as_str())
+        if verify
+            && let Some(error) =
+                super::decorator::host_binding_decorator_error(name.as_str(), angular_version)
         {
             return Some(FatalError::new(ErrorCode::HostBindingParseError, error, decorator.span));
         }
