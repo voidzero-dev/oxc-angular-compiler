@@ -212,6 +212,12 @@ changes! {
     HostListenersOfOwnOutputs: release(20, 1, 5), next(20, 2, 4);
     /// The target of an event of a void element is that element (527bd778a).
     TargetsOfVoidElements: release(20, 1, 1), next(20, 2, 1);
+    /// The check for signals that are not called skips `a!.name`, and what else has something other
+    /// than a property before the name (13c8df67d).
+    NamesOfOtherReceivers: release(21, 2, 8), next(22, 0, 7);
+    /// The check for control flow directives that are not imported only looks at the directives of
+    /// the template, not at those of the element that has the `*` (b9f7c1fe8).
+    DirectivesOfTemplates: release(22, 2, 2), next(22, 3, 1);
     /// The block of a class that has to be in its source file starts in a line of its own
     /// (4f9c824dd). Without that ngtsc does not find the comment with the identifier of the block if
     /// something follows the class in its line, and does not report what is in the block.

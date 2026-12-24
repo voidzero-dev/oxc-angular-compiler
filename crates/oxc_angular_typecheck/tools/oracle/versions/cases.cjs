@@ -251,6 +251,20 @@ export class Box {}`,
 @let l = s; <b [title]="l"></b> {{ l }} @if (s; as v) { {{ v }} }`, { body: "s = signal('a'); a = true;" }),
   },
   {
+    name: 'names of functions at signals that are not called',
+    changes: ['NamesOfOtherReceivers'],
+    options: EXTENDED,
+    files: main('{{ s.name }} {{ s!.name }} {{ l[0].set }} {{ o?.s!.length }} {{ s().name }}', {
+      body: "s = signal('a'); l = [signal(1)]; o?: { s: import('@angular/core').WritableSignal<number> };",
+    }),
+  },
+  {
+    name: 'nullish checks after parentheses',
+    changes: ['ParenthesizedExpressions'],
+    options: EXTENDED,
+    files: main("{{ (a)?.b }} {{ (a) ?? 1 }} {{ (a.b)?.toFixed() }}", { body: 'a = { b: 1 };' }),
+  },
+  {
     name: 'signals and inputs of the same name',
     changes: ['SignalsOfInputsWithSameName'],
     options: EXTENDED,
@@ -608,6 +622,15 @@ import * as two from './two';
 @NgModule({ imports: [Main], exports: [Main] }) export class Again {}
 `,
     },
+  },
+  {
+    name: 'control flow directives next to other directives',
+    changes: ['DirectivesOfTemplates'],
+    options: EXTENDED,
+    files: main('<b *ngIf="1" [value]="1"></b> <b *ngIf="1" value></b> <b *ngFor="1" title="a"></b> <b *ngIf="1"></b>', {
+      imports: 'Value',
+      before: TWO_WAY,
+    }),
   },
   {
     name: 'classes that are not at the top level',

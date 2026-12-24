@@ -2,7 +2,7 @@
 
 use oxc_angular_binder::changes::{Change, Changes};
 use oxc_angular_binder::t2_api::{DirectiveId, DirectiveOwner};
-use oxc_angular_compiler::ast::expression::{AngularExpression, BindingType, PropertyRead};
+use oxc_angular_compiler::ast::expression::{AbsoluteSourceSpan, AngularExpression, BindingType};
 use oxc_angular_compiler::ast::r3::R3TemplateAttr;
 
 use crate::extended::api::{
@@ -145,18 +145,33 @@ fn build_diagnostic_for_signal<'a>(
     // it was invoked and skip the warning.
     let of_receiver =
         matches!(name, "name" | "length" | "prototype" | "set" | "update" | "asReadonly")
-            .then(|| as_property_read(&read.receiver))
-            .flatten()
+            .then(|| ctx.parsed(&read.receiver))
             .and_then(|receiver| {
-                let name = receiver.name.as_str();
+                let (name, span, question) = match receiver {
+                    AngularExpression::PropertyRead(read) => {
+                        (read.name.as_str(), read.name_span, Question::IsSignal)
+                    }
+                    _ if ctx.changes.has(Change::NamesOfOtherReceivers) => return None,
+                    AngularExpression::SafePropertyRead(read) => {
+                        (read.name.as_str(), read.name_span, Question::IsSignalExpression)
+                    }
+                    // What JavaScript says for the name of an expression that has none.
+                    _ => ("undefined", receiver.source_span(), Question::IsSignalExpression),
+                };
                 let message = format!("{name} is a function and should be invoked: {name}()");
-                candidate(ctx, &read.receiver, receiver, &message, None)
+                candidate(ctx, (receiver, question), span, &message, None)
             });
 
     // The brace too much is upstream's.
     let end = if ctx.changes.has(Change::ExtendedDiagnosticLinks) { "}" } else { "" };
     let message = format!("{name} is a function and should be invoked: {name}(){end}");
-    let found = match candidate(ctx, node, read, &message, of_receiver.clone()) {
+    let found = match candidate(
+        ctx,
+        (node, Question::IsSignal),
+        read.name_span,
+        &message,
+        of_receiver.clone(),
+    ) {
         Some(candidate) => Some(candidate),
         None => of_receiver,
     };
@@ -166,13 +181,13 @@ fn build_diagnostic_for_signal<'a>(
 /// A diagnostic if `node` is a signal.
 fn candidate<'a>(
     ctx: &TemplateContext<'_, '_, 'a>,
-    node: &AngularExpression<'a>,
-    read: &PropertyRead<'a>,
+    (node, question): (&AngularExpression<'a>, Question),
+    name_span: AbsoluteSourceSpan,
     message: &str,
     otherwise: Option<Candidate>,
 ) -> Option<Candidate> {
     let template = ctx.template;
-    let span = template.offsets.absolute_span(read.name_span);
+    let span = template.offsets.absolute_span(name_span);
     let (symbol, place) = if let Some(target) = template.bound.get_expression_target(node) {
         if !ctx.changes.has(Change::SignalAliases) {
             return None;
@@ -182,5 +197,5 @@ fn candidate<'a>(
         let symbol = template.expression_symbol(node)?;
         (symbol, Some(symbol))
     };
-    Some(ctx.candidate((symbol, Question::IsSignal), (span, place), message, otherwise))
+    Some(ctx.candidate((symbol, question), (span, place), message, otherwise))
 }

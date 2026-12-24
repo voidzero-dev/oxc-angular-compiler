@@ -63,6 +63,9 @@ pub enum Question {
     Exists,
     /// The symbol is a signal (`isSignalReference`).
     IsSignal,
+    /// Whether the type of the whole expression is that of a signal, not that of the token where
+    /// its symbol is.
+    IsSignalExpression,
     /// The symbol exists and is not a signal.
     IsNotSignal,
     /// The type can be neither `null` nor `undefined`, and is not `any` or `unknown`.
@@ -316,8 +319,14 @@ impl Block {
         let Some(symbol) = self.symbol(query) else { return false };
         match question {
             Question::Exists => true,
-            Question::IsSignal => self.is_signal_reference(checker, symbol),
-            Question::IsNotSignal => !self.is_signal_reference(checker, symbol),
+            Question::IsSignal => {
+                let node = tsrs_astnav::get_token_at_position(self.file, symbol.position);
+                is_signal_type(checker.get_type_at_location(node))
+            }
+            Question::IsSignalExpression => {
+                is_signal_type(checker.get_type_at_location(self.type_node(symbol)))
+            }
+            Question::IsNotSignal => !self.answer(checker, query, Question::IsSignal),
             Question::IsNeverNullish => {
                 let ty = checker.get_type_at_location(self.type_node(symbol));
                 // We should not make assumptions about the any and unknown types; using a nullish
@@ -347,16 +356,6 @@ impl Block {
         }
     }
 
-    /// `isSignalReference`.
-    fn is_signal_reference(&self, checker: &mut Checker, symbol: SymbolLocation) -> bool {
-        let node = tsrs_astnav::get_token_at_position(self.file, symbol.position);
-        let ty: P<Type> = checker.get_type_at_location(node);
-        [ty.symbol(), ty.alias().and_then(|alias| alias.symbol())]
-            .into_iter()
-            .flatten()
-            .any(is_signal_symbol)
-    }
-
     /// Decides on a candidate.
     fn decide(&self, checker: &mut Checker, candidate: &Candidate) -> Option<TemplateFinding> {
         let Candidate { finding, probe } = candidate;
@@ -381,6 +380,14 @@ fn is_method(node: P<Node>) -> bool {
 /// Names of known signal functions.
 const SIGNAL_FNS: [&str; 5] =
     ["WritableSignal", "Signal", "InputSignal", "InputSignalWithTransform", "ModelSignal"];
+
+/// `isSignalReference`.
+fn is_signal_type(ty: P<Type>) -> bool {
+    [ty.symbol(), ty.alias().and_then(|alias| alias.symbol())]
+        .into_iter()
+        .flatten()
+        .any(is_signal_symbol)
+}
 
 /// `isSignalSymbol`: whether a symbol points to a signal.
 fn is_signal_symbol(symbol: P<Symbol>) -> bool {

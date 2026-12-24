@@ -1186,6 +1186,94 @@
    ]
  },
  {
+  "name": "names of functions at signals that are not called",
+  "changes": ["NamesOfOtherReceivers"],
+  "tsconfig": "{\"compilerOptions\":{\"target\":\"es2022\",\"module\":\"es2022\",\"moduleResolution\":\"bundler\",\"strict\":true,\"noLib\":true,\"experimentalDecorators\":true,\"types\":[]},\"angularCompilerOptions\":{\"strictTemplates\":true,\"extendedDiagnostics\":{\"defaultCategory\":\"warning\"}},\"files\":[\"lib.d.ts\",\"main.ts\"]}",
+  "files": [
+   ["main.ts","import {\n  AnimationCallbackEvent, Component, CUSTOM_ELEMENTS_SCHEMA, Directive, EventEmitter, HostListener,\n  Input, Output, Pipe, TemplateRef, input, signal,\n} from '@angular/core';\nimport { NgForOf, NgIf } from '@angular/common';\n\n@Component({\n  selector: 'app-main',\n  imports: [],\n  template: `{{ s.name }} {{ s!.name }} {{ l[0].set }} {{ o?.s!.length }} {{ s().name }}`,\n})\nexport class Main {\n  s = signal('a'); l = [signal(1)]; o?: { s: import('@angular/core').WritableSignal<number> };\n}\n"]
+  ],
+  "reports": [
+    {
+     "from": "19.0.7",
+     "to": "20.0.7",
+     "diagnostics": [
+      {"code":2339,"category":"Error","file":"/main.ts","span":[350,6],"message":"Property 'length' does not exist on type 'WritableSignal<number>'."},
+      {"code":2339,"category":"Error","file":"/main.ts","span":[367,4],"message":"Property 'name' does not exist on type 'string'."},
+      {"code":"NG8109","category":"Warning","file":"/main.ts","span":[302,1],"message":"s is a function and should be invoked: s()"},
+      {"code":"NG8109","category":"Warning","file":"/main.ts","span":[315,2],"message":"undefined is a function and should be invoked: undefined()"},
+      {"code":"NG8109","category":"Warning","file":"/main.ts","span":[331,1],"message":"undefined is a function and should be invoked: undefined()"},
+      {"code":"NG8109","category":"Warning","file":"/main.ts","span":[344,5],"message":"undefined is a function and should be invoked: undefined()"}
+     ]
+    },
+    {
+     "from": "20.3.36",
+     "to": "21.0.9",
+     "diagnostics": [
+      {"code":2339,"category":"Error","file":"/main.ts","span":[350,6],"message":"Property 'length' does not exist on type 'WritableSignal<number>'."},
+      {"code":2339,"category":"Error","file":"/main.ts","span":[367,4],"message":"Property 'name' does not exist on type 'string'."},
+      {"code":"NG8109","category":"Warning","file":"/main.ts","span":[302,1],"message":"s is a function and should be invoked: s()"},
+      {"code":"NG8109","category":"Warning","file":"/main.ts","span":[315,2],"message":"undefined is a function and should be invoked: undefined()"},
+      {"code":"NG8109","category":"Warning","file":"/main.ts","span":[331,1],"message":"undefined is a function and should be invoked: undefined()"},
+      {"code":"NG8109","category":"Warning","file":"/main.ts","span":[344,5],"message":"undefined is a function and should be invoked: undefined()"},
+      {"code":"NG8117","category":"Warning","file":"/main.ts","span":[334,3],"message":"Function in text interpolation should be invoked: set()"}
+     ]
+    },
+    {
+     "from": "21.2.28",
+     "to": "21.2.28",
+     "diagnostics": [
+      {"code":2339,"category":"Error","file":"/main.ts","span":[350,6],"message":"Property 'length' does not exist on type 'WritableSignal<number>'."},
+      {"code":2339,"category":"Error","file":"/main.ts","span":[367,4],"message":"Property 'name' does not exist on type 'string'."},
+      {"code":"NG8109","category":"Warning","file":"/main.ts","span":[302,1],"message":"NG8109: s is a function and should be invoked: s(). Find more at https://v21.angular.dev/extended-diagnostics/NG8109"},
+      {"code":"NG8117","category":"Warning","file":"/main.ts","span":[334,3],"message":"NG8117: Function in text interpolation should be invoked: set(). Find more at https://v21.angular.dev/extended-diagnostics/NG8117"}
+     ]
+    },
+    {
+     "from": "22.0.8",
+     "to": "22.2.7",
+     "diagnostics": [
+      {"code":2339,"category":"Error","file":"/main.ts","span":[350,6],"message":"Property 'length' does not exist on type 'WritableSignal<number>'."},
+      {"code":2339,"category":"Error","file":"/main.ts","span":[367,4],"message":"Property 'name' does not exist on type 'string'."},
+      {"code":"NG8109","category":"Warning","file":"/main.ts","span":[302,1],"message":"NG8109: s is a function and should be invoked: s(). Find more at https://v22.angular.dev/extended-diagnostics/NG8109"},
+      {"code":"NG8117","category":"Warning","file":"/main.ts","span":[334,3],"message":"NG8117: Function in text interpolation should be invoked: set(). Find more at https://v22.angular.dev/extended-diagnostics/NG8117"}
+     ]
+    },
+    {
+     "from": "22.3.4",
+     "to": "22.3.4",
+     "diagnostics": [
+      {"code":2339,"category":"Error","file":"/main.ts","span":[350,6],"message":"Property 'length' does not exist on type 'WritableSignal<number>'."},
+      {"code":2339,"category":"Error","file":"/main.ts","span":[367,4],"message":"Property 'name' does not exist on type 'string'."},
+      {"code":"NG8109","category":"Warning","file":"/main.ts","span":[302,1],"message":"s is a function and should be invoked: s(). Find more at https://v22.angular.dev/extended-diagnostics/NG8109"}
+     ]
+    }
+   ]
+ },
+ {
+  "name": "nullish checks after parentheses",
+  "changes": ["ParenthesizedExpressions"],
+  "tsconfig": "{\"compilerOptions\":{\"target\":\"es2022\",\"module\":\"es2022\",\"moduleResolution\":\"bundler\",\"strict\":true,\"noLib\":true,\"experimentalDecorators\":true,\"types\":[]},\"angularCompilerOptions\":{\"strictTemplates\":true,\"extendedDiagnostics\":{\"defaultCategory\":\"warning\"}},\"files\":[\"lib.d.ts\",\"main.ts\"]}",
+  "files": [
+   ["main.ts","import {\n  AnimationCallbackEvent, Component, CUSTOM_ELEMENTS_SCHEMA, Directive, EventEmitter, HostListener,\n  Input, Output, Pipe, TemplateRef, input, signal,\n} from '@angular/core';\nimport { NgForOf, NgIf } from '@angular/common';\n\n@Component({\n  selector: 'app-main',\n  imports: [],\n  template: `{{ (a)?.b }} {{ (a) ?? 1 }} {{ (a.b)?.toFixed() }}`,\n})\nexport class Main {\n  a = { b: 1 };\n}\n"]
+  ],
+  "reports": [
+    {
+     "from": "19.0.7",
+     "to": "19.2.25",
+     "diagnostics": [
+      {"code":"NG8102","category":"Warning","file":"/main.ts","span":[315,8],"message":"The left side of this nullish coalescing operation does not include 'null' or 'undefined' in its type, therefore the '??' operator can be safely removed."},
+      {"code":"NG8107","category":"Warning","file":"/main.ts","span":[307,1],"message":"The left side of this optional chain operation does not include 'null' or 'undefined' in its type, therefore the '?.' operator can be replaced with the '.' operator."},
+      {"code":"NG8107","category":"Warning","file":"/main.ts","span":[337,7],"message":"The left side of this optional chain operation does not include 'null' or 'undefined' in its type, therefore the '?.' operator can be replaced with the '.' operator."}
+     ]
+    },
+    {
+     "from": "20.0.7",
+     "to": "22.3.4",
+     "diagnostics": []
+    }
+   ]
+ },
+ {
   "name": "signals and inputs of the same name",
   "changes": ["SignalsOfInputsWithSameName"],
   "tsconfig": "{\"compilerOptions\":{\"target\":\"es2022\",\"module\":\"es2022\",\"moduleResolution\":\"bundler\",\"strict\":true,\"noLib\":true,\"experimentalDecorators\":true,\"types\":[]},\"angularCompilerOptions\":{\"strictTemplates\":true,\"extendedDiagnostics\":{\"defaultCategory\":\"warning\"}},\"files\":[\"lib.d.ts\",\"main.ts\"]}",
@@ -2624,6 +2712,70 @@
       {"code":"NG6006","category":"Error","file":"/main.ts","span":[269,4],"message":"There was a name collision between two classes named 'Dir', which are both part of the exports of 'Main'.\n\n    Angular generates re-exports of an NgModule's exported directives/pipes from the module's source file in certain cases, using the declared name of the class. If two classes of the same name are exported, this automatic naming does not work.\n\n    To fix this problem please re-export one or both classes directly from this file.","related":[{"code":0,"category":"Message","file":"/one.ts","span":[109,3],"message":"This directive/pipe is part of the exports of 'Main' and shares the same name as another exported directive/pipe."},{"code":0,"category":"Message","file":"/two.ts","span":[162,3],"message":"This directive/pipe is part of the exports of 'Main' and shares the same name as another exported directive/pipe."}]},
       {"code":"NG6006","category":"Error","file":"/main.ts","span":[338,5],"message":"There was a name collision between two classes named 'Dir', which are both part of the exports of 'Again'.\n\n    Angular generates re-exports of an NgModule's exported directives/pipes from the module's source file in certain cases, using the declared name of the class. If two classes of the same name are exported, this automatic naming does not work.\n\n    To fix this problem please re-export one or both classes directly from this file.","related":[{"code":0,"category":"Message","file":"/one.ts","span":[109,3],"message":"This directive/pipe is part of the exports of 'Again' and shares the same name as another exported directive/pipe."},{"code":0,"category":"Message","file":"/two.ts","span":[162,3],"message":"This directive/pipe is part of the exports of 'Again' and shares the same name as another exported directive/pipe."}]},
       {"code":2339,"category":"Error","file":"/a.ts","span":[214,7],"message":"Property 'missing' does not exist on type 'C'."}
+     ]
+    }
+   ]
+ },
+ {
+  "name": "control flow directives next to other directives",
+  "changes": ["DirectivesOfTemplates"],
+  "tsconfig": "{\"compilerOptions\":{\"target\":\"es2022\",\"module\":\"es2022\",\"moduleResolution\":\"bundler\",\"strict\":true,\"noLib\":true,\"experimentalDecorators\":true,\"types\":[]},\"angularCompilerOptions\":{\"strictTemplates\":true,\"extendedDiagnostics\":{\"defaultCategory\":\"warning\"}},\"files\":[\"lib.d.ts\",\"main.ts\"]}",
+  "files": [
+   ["main.ts","import {\n  AnimationCallbackEvent, Component, CUSTOM_ELEMENTS_SCHEMA, Directive, EventEmitter, HostListener,\n  Input, Output, Pipe, TemplateRef, input, signal,\n} from '@angular/core';\nimport { NgForOf, NgIf } from '@angular/common';\n\n@Directive({ selector: '[value]' })\nexport class Value { @Input() value = 0; }\n@Component({ selector: 'app-listener', template: '' })\nexport class Listener { @Output() valueChange = new EventEmitter<number>(); }\n\n@Component({\n  selector: 'app-main',\n  imports: [Value],\n  template: `<b *ngIf=\"1\" [value]=\"1\"></b> <b *ngIf=\"1\" value></b> <b *ngFor=\"1\" title=\"a\"></b> <b *ngIf=\"1\"></b>`,\n})\nexport class Main {\n  \n}\n"]
+  ],
+  "reports": [
+    {
+     "from": "19.0.7",
+     "to": "21.0.9",
+     "diagnostics": [
+      {"code":2322,"category":"Error","file":"/main.ts","span":[560,5],"message":"Type 'string' is not assignable to type 'number'."},
+      {"code":"NG8103","category":"Warning","file":"/main.ts","span":[575,5],"message":"The `*ngFor` directive was used in the template, but neither the `NgFor` directive nor the `CommonModule` was imported. Use Angular's built-in control flow @for or make sure that either the `NgFor` directive or the `CommonModule` is included in the `@Component.imports` array of this component."},
+      {"code":"NG8103","category":"Warning","file":"/main.ts","span":[604,4],"message":"The `*ngIf` directive was used in the template, but neither the `NgIf` directive nor the `CommonModule` was imported. Use Angular's built-in control flow @if or make sure that either the `NgIf` directive or the `CommonModule` is included in the `@Component.imports` array of this component."},
+      {"code":"NG8105","category":"Warning","file":"/main.ts","span":[575,8],"message":"Your ngFor is missing a value. Did you forget to add the `let` keyword?"}
+     ]
+    },
+    {
+     "from": "21.2.28",
+     "to": "21.2.28",
+     "diagnostics": [
+      {"code":2322,"category":"Error","file":"/main.ts","span":[560,5],"message":"Type 'string' is not assignable to type 'number'."},
+      {"code":"NG8103","category":"Warning","file":"/main.ts","span":[575,5],"message":"NG8103: The `*ngFor` directive was used in the template, but neither the `NgFor` directive nor the `CommonModule` was imported. Use Angular's built-in control flow @for or make sure that either the `NgFor` directive or the `CommonModule` is included in the `@Component.imports` array of this component. Find more at https://v21.angular.dev/extended-diagnostics/NG8103"},
+      {"code":"NG8103","category":"Warning","file":"/main.ts","span":[604,4],"message":"NG8103: The `*ngIf` directive was used in the template, but neither the `NgIf` directive nor the `CommonModule` was imported. Use Angular's built-in control flow @if or make sure that either the `NgIf` directive or the `CommonModule` is included in the `@Component.imports` array of this component. Find more at https://v21.angular.dev/extended-diagnostics/NG8103"},
+      {"code":"NG8105","category":"Warning","file":"/main.ts","span":[575,8],"message":"NG8105: Your ngFor is missing a value. Did you forget to add the `let` keyword? Find more at https://v21.angular.dev/extended-diagnostics/NG8105"}
+     ]
+    },
+    {
+     "from": "22.0.8",
+     "to": "22.0.8",
+     "diagnostics": [
+      {"code":2322,"category":"Error","file":"/main.ts","span":[560,5],"message":"Type 'string' is not assignable to type 'number'."},
+      {"code":"NG8103","category":"Warning","file":"/main.ts","span":[575,5],"message":"NG8103: The `*ngFor` directive was used in the template, but neither the `NgFor` directive nor the `CommonModule` was imported. Use Angular's built-in control flow @for or make sure that either the `NgFor` directive or the `CommonModule` is included in the `@Component.imports` array of this component. Find more at https://v22.angular.dev/extended-diagnostics/NG8103"},
+      {"code":"NG8103","category":"Warning","file":"/main.ts","span":[604,4],"message":"NG8103: The `*ngIf` directive was used in the template, but neither the `NgIf` directive nor the `CommonModule` was imported. Use Angular's built-in control flow @if or make sure that either the `NgIf` directive or the `CommonModule` is included in the `@Component.imports` array of this component. Find more at https://v22.angular.dev/extended-diagnostics/NG8103"},
+      {"code":"NG8105","category":"Warning","file":"/main.ts","span":[575,8],"message":"NG8105: Your ngFor is missing a value. Did you forget to add the `let` keyword? Find more at https://v22.angular.dev/extended-diagnostics/NG8105"}
+     ]
+    },
+    {
+     "from": "22.2.7",
+     "to": "22.2.7",
+     "diagnostics": [
+      {"code":2322,"category":"Error","file":"/main.ts","span":[560,5],"message":"Type 'string' is not assignable to type 'number'."},
+      {"code":"NG8103","category":"Warning","file":"/main.ts","span":[521,4],"message":"NG8103: The `*ngIf` directive was used in the template, but neither the `NgIf` directive nor the `CommonModule` was imported. Use Angular's built-in control flow @if or make sure that either the `NgIf` directive or the `CommonModule` is included in the `@Component.imports` array of this component. Find more at https://v22.angular.dev/extended-diagnostics/NG8103"},
+      {"code":"NG8103","category":"Warning","file":"/main.ts","span":[551,4],"message":"NG8103: The `*ngIf` directive was used in the template, but neither the `NgIf` directive nor the `CommonModule` was imported. Use Angular's built-in control flow @if or make sure that either the `NgIf` directive or the `CommonModule` is included in the `@Component.imports` array of this component. Find more at https://v22.angular.dev/extended-diagnostics/NG8103"},
+      {"code":"NG8103","category":"Warning","file":"/main.ts","span":[575,5],"message":"NG8103: The `*ngFor` directive was used in the template, but neither the `NgFor` directive nor the `CommonModule` was imported. Use Angular's built-in control flow @for or make sure that either the `NgFor` directive or the `CommonModule` is included in the `@Component.imports` array of this component. Find more at https://v22.angular.dev/extended-diagnostics/NG8103"},
+      {"code":"NG8103","category":"Warning","file":"/main.ts","span":[604,4],"message":"NG8103: The `*ngIf` directive was used in the template, but neither the `NgIf` directive nor the `CommonModule` was imported. Use Angular's built-in control flow @if or make sure that either the `NgIf` directive or the `CommonModule` is included in the `@Component.imports` array of this component. Find more at https://v22.angular.dev/extended-diagnostics/NG8103"},
+      {"code":"NG8105","category":"Warning","file":"/main.ts","span":[575,8],"message":"NG8105: Your ngFor is missing a value. Did you forget to add the `let` keyword? Find more at https://v22.angular.dev/extended-diagnostics/NG8105"}
+     ]
+    },
+    {
+     "from": "22.3.4",
+     "to": "22.3.4",
+     "diagnostics": [
+      {"code":2322,"category":"Error","file":"/main.ts","span":[560,5],"message":"Type 'string' is not assignable to type 'number'."},
+      {"code":"NG8103","category":"Warning","file":"/main.ts","span":[521,4],"message":"The `*ngIf` directive was used in the template, but neither the `NgIf` directive nor the `CommonModule` was imported. Use Angular's built-in control flow @if or make sure that either the `NgIf` directive or the `CommonModule` is included in the `@Component.imports` array of this component. Find more at https://v22.angular.dev/extended-diagnostics/NG8103"},
+      {"code":"NG8103","category":"Warning","file":"/main.ts","span":[551,4],"message":"The `*ngIf` directive was used in the template, but neither the `NgIf` directive nor the `CommonModule` was imported. Use Angular's built-in control flow @if or make sure that either the `NgIf` directive or the `CommonModule` is included in the `@Component.imports` array of this component. Find more at https://v22.angular.dev/extended-diagnostics/NG8103"},
+      {"code":"NG8103","category":"Warning","file":"/main.ts","span":[575,5],"message":"The `*ngFor` directive was used in the template, but neither the `NgFor` directive nor the `CommonModule` was imported. Use Angular's built-in control flow @for or make sure that either the `NgFor` directive or the `CommonModule` is included in the `@Component.imports` array of this component. Find more at https://v22.angular.dev/extended-diagnostics/NG8103"},
+      {"code":"NG8103","category":"Warning","file":"/main.ts","span":[604,4],"message":"The `*ngIf` directive was used in the template, but neither the `NgIf` directive nor the `CommonModule` was imported. Use Angular's built-in control flow @if or make sure that either the `NgIf` directive or the `CommonModule` is included in the `@Component.imports` array of this component. Find more at https://v22.angular.dev/extended-diagnostics/NG8103"},
+      {"code":"NG8105","category":"Warning","file":"/main.ts","span":[575,8],"message":"Your ngFor is missing a value. Did you forget to add the `let` keyword? Find more at https://v22.angular.dev/extended-diagnostics/NG8105"}
      ]
     }
    ]

@@ -41,6 +41,7 @@ pub(super) fn check(
     left: &AngularExpression<'_>,
     message: &str,
 ) {
+    let left = ctx.parsed(left);
     // When `noUncheckedIndexedAccess` is disabled, an indexed access is not checked
     // and may result in `undefined`.
     let symbols = (ctx.template.expression_symbol(left), ctx.template.expression_symbol(node));
