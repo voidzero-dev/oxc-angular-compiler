@@ -1,0 +1,22 @@
+//! The options of a project that decide what its metadata is.
+
+use oxc_angular_compiler::AngularVersion;
+
+/// Options of the `angularCompilerOptions` and `compilerOptions` that the metadata and the way to
+/// refer to a class depend on.
+///
+/// The caller reads the tsconfig. Options that only the check files depend on are
+/// `TypeCheckingConfig` of `oxc_angular_tcb`.
+#[derive(Clone, Debug, Default)]
+pub struct Options {
+    /// The version of `@angular/core`; `None` for the newest. Before 19, a class without
+    /// `standalone` is not standalone.
+    pub angular_version: Option<AngularVersion>,
+    /// The default of `@Component.preserveWhitespaces`.
+    pub preserve_whitespaces: bool,
+    /// `_enableSelectorless`.
+    pub enable_selectorless: bool,
+    /// The absolute `rootDirs` of the tsconfig. If it has them, ngtsc writes the import of a file
+    /// in one of them relative to these (`LogicalProjectStrategy`).
+    pub root_dirs: Vec<String>,
+}

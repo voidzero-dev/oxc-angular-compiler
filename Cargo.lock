@@ -1194,6 +1194,21 @@ dependencies = [
 ]
 
 [[package]]
+name = "oxc_angular_project"
+version = "0.0.0"
+dependencies = [
+ "oxc_allocator",
+ "oxc_angular_binder",
+ "oxc_angular_compiler",
+ "oxc_ast",
+ "oxc_parser",
+ "oxc_span",
+ "oxc_str",
+ "rayon",
+ "rustc-hash",
+]
+
+[[package]]
 name = "oxc_angular_tcb"
 version = "0.0.0"
 dependencies = [
