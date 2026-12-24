@@ -106,12 +106,11 @@ fn follows_changes() {
     assert_eq!(host.resolve_module("./model", "/src/user.ts"), None, "there is no program");
 }
 
-/// The resident memory of the process, in MB.
-#[cfg(target_os = "linux")]
-fn resident_memory() -> usize {
-    let status = std::fs::read_to_string("/proc/self/statm").unwrap();
-    let pages: usize = status.split(' ').nth(1).unwrap().parse().unwrap();
-    pages * 4 / 1024
+/// The resident memory of the process in MB, where Linux tells it.
+pub fn resident_memory() -> usize {
+    let status = std::fs::read_to_string("/proc/self/statm").unwrap_or_default();
+    let pages = status.split(' ').nth(1).and_then(|pages| pages.parse().ok());
+    pages.map_or(0, |pages: usize| pages * 4 / 1024)
 }
 
 /// Alone in its process, or the other tests are measured too.

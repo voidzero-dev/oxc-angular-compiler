@@ -348,7 +348,8 @@ fn edit(text: &str, random: &mut Random) -> String {
 }
 
 /// `RANDOM_EDITS=<count>[,<first>] cargo test … -- --ignored random_edits` changes the files of
-/// each case a number of times.
+/// each case a number of times. With `OWN_CHECK_FILES=1`, the type-check files are made from what
+/// the files are then.
 #[test]
 #[ignore = "takes long"]
 #[expect(clippy::print_stdout, reason = "the number of runs is for who runs it")]
@@ -356,6 +357,7 @@ fn random_edits() {
     let settings = std::env::var("RANDOM_EDITS").unwrap_or_default();
     let (count, first) = settings.split_once(',').unwrap_or((&settings, "0"));
     let (count, first): (u64, u64) = (count.parse().unwrap_or(5), first.parse().unwrap());
+    let is_own = std::env::var_os("OWN_CHECK_FILES").is_some();
     let mut panics = Vec::new();
     let mut programs = cases::Programs::new();
     let (mut runs, mut found) = (0, 0);
@@ -366,13 +368,16 @@ fn random_edits() {
                 let mut random = Random(seed.wrapping_mul(1_000_003) + index as u64);
                 let result = catch_unwind(AssertUnwindSafe(|| {
                     let config = case.config(&file, &mut programs);
+                    let project = cases::ProjectConfig::new(&config);
                     let mut compilation = Compilation::new(&config);
-                    compilation.check_files = case.check_files(&file);
                     let extended = ExtendedTemplateChecker::new(
                         &config.angular,
                         config.compiler_options().into(),
                     );
-                    case.check_templates(&file, &mut compilation.check_files, &extended);
+                    if !is_own {
+                        compilation.check_files = case.check_files(&file);
+                        case.check_templates(&file, &mut compilation.check_files, &extended);
+                    }
                     let angular = config.angular.clone();
                     // The files change, and what is known of the templates is from before.
                     let mut names: Vec<&String> = case.files.iter().map(|(name, _)| name).collect();
@@ -391,6 +396,16 @@ fn random_edits() {
                         *text = edit(text, &mut random);
                     }
                     let session = programs.open(config);
+                    if is_own {
+                        let host = session.host();
+                        cases::make_check_files(
+                            session,
+                            host,
+                            &project,
+                            &extended,
+                            &mut compilation,
+                        );
+                    }
                     session.set_check_files(&compilation.check_files);
                     let stages = Stages::new(session, &angular, &[], &compilation);
                     let mut diagnostics = stages.options();

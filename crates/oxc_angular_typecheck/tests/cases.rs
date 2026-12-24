@@ -6,6 +6,7 @@ use std::sync::{Arc, OnceLock};
 
 use oxc_allocator::Allocator;
 use oxc_angular_binder::offsets::{OffsetMap, SourceRange};
+use oxc_angular_project::host::Host;
 use oxc_angular_project::options::Options;
 use oxc_angular_project::project::Project;
 use oxc_angular_project::registry::Registry;
@@ -477,12 +478,13 @@ pub fn lines(diagnostic: &Diagnostic) -> String {
 /// Makes the type-check files from the files of the program, and not from a recording.
 pub fn make_check_files(
     session: &Session,
+    host: impl Host + 'static,
     config: &ProjectConfig,
     extended: &ExtendedTemplateChecker,
     compilation: &mut Compilation,
 ) {
     let sources: Vec<String> = session.source_files().map(str::to_string).collect();
-    let project = Project::open(Box::new(session.host()), config.options.clone(), &sources);
+    let project = Project::open(Box::new(host), config.options.clone(), &sources);
     let registry = Registry::new(&project);
     let scopes = TypeCheckScopes::new(&registry);
     let options = CheckOptions {

@@ -111,7 +111,7 @@ fn own_compilations() {
             let angular = config.angular.clone();
             let removed_options = config.removed_options.clone();
             let session = programs.open(config);
-            cases::make_check_files(session, &project, &extended, &mut compilation);
+            cases::make_check_files(session, session.host(), &project, &extended, &mut compilation);
             session.set_check_files(&compilation.check_files);
             let validation: Vec<_> = session
                 .source_files()

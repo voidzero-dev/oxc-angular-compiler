@@ -6,22 +6,27 @@
 //!   cargo test --release -p oxc_angular_typecheck --test main -- --ignored --nocapture projects
 //! ```
 //!
+//! With `UPDATES=<count>`, some files are changed one after another, for the times and the memory.
 //! With `OWN_CHECK_FILES=1`, the type-check files are made from the project, and are not those of
 //! ngtsc.
 
 #![expect(clippy::print_stdout, reason = "the counts and times are for who runs it")]
 
+use std::borrow::Cow;
 use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::time::Instant;
 
+use oxc_angular_project::host::Host;
 use oxc_angular_typecheck::compile::{Compilation, Stages};
 use oxc_angular_typecheck::extended::ExtendedTemplateChecker;
-use oxc_angular_typecheck::{Config, Diagnostic, Overlay, Session};
+use oxc_angular_typecheck::host::ProgramHost;
+use oxc_angular_typecheck::{Changes, Config, Diagnostic, Overlay, Session};
 use rustc_hash::FxHashMap;
 use serde_json::Value;
 
 use crate::cases::{self, Case, Expected, File};
+use crate::sessions::resident_memory;
 
 /// The recording of a project, with the texts of its files.
 fn read(recording: &str, root: &str) -> File {
@@ -126,6 +131,20 @@ fn regex_lib(text: &str) -> String {
         .join(" ")
 }
 
+/// The oracle does not look at styles either: a project can have a build that makes them.
+struct WithStyles(ProgramHost);
+
+impl Host for WithStyles {
+    fn read(&self, path: &str) -> Option<Cow<'_, str>> {
+        let is_style = [".css", ".scss"].iter().any(|extension| path.ends_with(extension));
+        if is_style { Some(Cow::Borrowed("")) } else { self.0.read(path) }
+    }
+
+    fn resolve_module(&self, specifier: &str, from: &str) -> Option<String> {
+        self.0.resolve_module(specifier, from)
+    }
+}
+
 #[test]
 #[ignore = "needs projects outside of the repository"]
 fn projects() {
@@ -168,7 +187,8 @@ fn projects() {
         let mut session = Session::open(config, Arc::clone(&overlay), None);
         time("open the program");
         if is_own {
-            cases::make_check_files(&session, &project_config, &extended, &mut compilation);
+            let host = WithStyles(session.host());
+            cases::make_check_files(&session, host, &project_config, &extended, &mut compilation);
             time("make the check files");
         }
         let has_inlines = !is_own && case.sources.iter().any(is_inline);
@@ -194,6 +214,24 @@ fn projects() {
             ("angular", templates),
         ] {
             differences += compare(stage, &root, &expected(stage), &actual);
+        }
+        let updates = std::env::var("UPDATES").map_or(0, |count| count.parse().unwrap());
+        for index in 0..updates {
+            // A source and its type-check file change, as they do when someone writes in an editor.
+            let file = &compilation.check_files[index * 7 % compilation.check_files.len()];
+            let source = format!("{}\n// {index}\n", overlay.read(&file.source.name).unwrap());
+            overlay.set(&file.source.name, source);
+            let text = format!("{}\n// {index}\n", file.text);
+            let stats = session.update(Changes {
+                changed: &[&file.source.name],
+                check_files: &[(&file.path, &text)],
+                ..Changes::default()
+            });
+            time(&format!("update {index} {stats:?}"));
+            let stages = Stages::new(&session, &angular, &removed_options, &compilation);
+            let found = stages.semantic().len() + stages.angular().len();
+            println!("{found} diagnostics, {} MB", resident_memory());
+            time("check everything again");
         }
         drop(session);
         time("give the memory back");
