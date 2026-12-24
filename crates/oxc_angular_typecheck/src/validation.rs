@@ -28,6 +28,7 @@ use oxc_parser::Parser;
 use oxc_semantic::SemanticBuilder;
 use oxc_span::{GetSpan, SourceType, Span};
 use rustc_hash::FxHashSet;
+use tsrs_scanner::is_valid_identifier;
 
 use crate::diagnostic::{Category, Diagnostic, Location, ng_error_code};
 use crate::errors::code;
@@ -263,15 +264,14 @@ struct List<'c> {
 impl List<'_> {
     /// `Reference.getIdentityInExpression`.
     fn identity_in_expression(&self, reference: &Reference<'_>) -> Option<SourceRange> {
-        // The place is that of a constant if this has the class in a list.
+        // The place is that of a constant if this has the class in a list. Without an identifier in
+        // the list it is all of the list, or a property access.
         let (file, place) = reference.place?;
         let is_in_list = file == self.class.file
             && self.range.start <= place.start
             && place.end <= self.range.end;
-        let name = self.file.slice(place.start, place.end);
-        let mut identifiers = reference.identifiers.iter();
-        let is_identifier = identifiers.any(|&(file, it)| file == self.class.file && it == name);
-        (is_in_list && is_identifier).then_some(place)
+        let is_identifier = || is_valid_identifier(self.file.slice(place.start, place.end));
+        (is_in_list && is_identifier()).then_some(place)
     }
 
     /// `Reference.getIdentityIn` of the file.

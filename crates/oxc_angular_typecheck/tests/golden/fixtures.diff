@@ -129,30 +129,3 @@
  [7m117[0m @Component({ selector: 'app-old', standalone: false, imports: [Host], schemas: [], template: '' })
  [7m   [0m [91m                                                                               ~~[0m
  [96msrc/main.ts[0m:[93m119[0m:[93m48[0m - [91merror[0m[90m NG1010: [0mComponent.schemas must be an array of schemas
-
-### standalone (angular)
-@@ -1,4 +1,3 @@
- Error NG8014 at /crates/oxc_angular_project/tests/fixtures/standalone/src/main.ts:364+66: This import contains symbols that are used both inside and outside of the `@Component.deferredImports` fields in the file. This renders all these defer imports useless as this import remains and its module is eagerly loaded. To fix this, make sure that all symbols from the import are *only* used within `@Component.deferredImports` arrays and there are no other references to those symbols present in this file.
- Error NG8014 at /crates/oxc_angular_project/tests/fixtures/standalone/src/main.ts:364+66: This import contains symbols that are used both inside and outside of the `@Component.deferredImports` fields in the file. This renders all these defer imports useless as this import remains and its module is eagerly loaded. To fix this, make sure that all symbols from the import are *only* used within `@Component.deferredImports` arrays and there are no other references to those symbols present in this file.
- Error NG8008 at /crates/oxc_angular_project/tests/fixtures/standalone/src/main.ts:2016+9: Required input 'tooltip' from directive Tooltip must be specified.
--Warning NG8113 at /crates/oxc_angular_project/tests/fixtures/standalone/src/main.ts:1871+4: Chip is not used within the template of Computed
-
-### standalone (output)
-@@ -1,17 +1,13 @@
- [96msrc/main.ts[0m:[93m8[0m:[93m1[0m - [91merror[0m[90m NG8014: [0mThis import contains symbols that are used both inside and outside of the `@Component.deferredImports` fields in the file. This renders all these defer imports useless as this import remains and its module is eagerly loaded. To fix this, make sure that all symbols from the import are *only* used within `@Component.deferredImports` arrays and there are no other references to those symbols present in this file.
- 
- [7m8[0m import { Button, CARD_PARTS, Chip, Panel, text } from './widgets';
- [7m [0m [91m~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~[0m
- [96msrc/main.ts[0m:[93m8[0m:[93m1[0m - [91merror[0m[90m NG8014: [0mThis import contains symbols that are used both inside and outside of the `@Component.deferredImports` fields in the file. This renders all these defer imports useless as this import remains and its module is eagerly loaded. To fix this, make sure that all symbols from the import are *only* used within `@Component.deferredImports` arrays and there are no other references to those symbols present in this file.
- 
- [7m8[0m import { Button, CARD_PARTS, Chip, Panel, text } from './widgets';
- [7m [0m [91m~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~[0m
- [96msrc/main.ts[0m:[93m62[0m:[93m52[0m - [91merror[0m[90m NG8008: [0mRequired input 'tooltip' from directive Tooltip must be specified.
- 
- [7m62[0m   template: `<app-later /><my-element [any]="1" /><lib-badge [count]="1" />
- [7m  [0m [91m                                                   ~~~~~~~~~[0m
- 
--[96msrc/main.ts[0m:[93m57[0m:[93m11[0m - [93mwarning[0m[90m NG8113: [0mChip is not used within the template of Computed
--
--[7m57[0m     group(Chip),
--[7m  [0m [93m          ~~~~[0m

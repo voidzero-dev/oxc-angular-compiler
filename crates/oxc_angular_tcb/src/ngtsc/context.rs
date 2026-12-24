@@ -2,6 +2,7 @@
 //!
 //! The errors of the template's parser, which upstream keeps with the block, stay with who parses.
 
+use oxc_angular_binder::changes::Change;
 use oxc_angular_project::ids::{ClassId, FileId};
 use oxc_angular_project::registry::EmitInto;
 use rustc_hash::{FxHashMap, FxHashSet};
@@ -343,7 +344,14 @@ impl<'t, 'a, 'r: 't> TypeCheckContext<'t, 'a, 'r> {
                 let end = services.emitter.class(class).place.0.class.end;
                 let (pos, text) = match op {
                     Op::Tcb { class, block } => {
-                        (end, self.execute_tcb(class, *block, context_file, import_manager))
+                        let mut text =
+                            self.execute_tcb(class, *block, context_file, import_manager);
+                        let is_found = services.config.changes.has(Change::LinesOfInlineBlocks)
+                            || source.text()[source.byte(end)..].starts_with(['\n', '\r']);
+                        if !is_found {
+                            text.clear();
+                        }
+                        (end, text)
                     }
                     Op::TypeCtor { inputs, coerced_input_fields, .. } => {
                         let mut env = ReferenceEmitEnvironment {

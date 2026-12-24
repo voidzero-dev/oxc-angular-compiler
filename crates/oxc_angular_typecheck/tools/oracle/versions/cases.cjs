@@ -553,6 +553,80 @@ const LIST = [A, 'b'];
     },
   },
   {
+    name: 'unused imports that a function or constant passes on',
+    changes: [],
+    files: {
+      'chip.ts': `import { Component } from '@angular/core';
+@Component({ selector: 'app-chip', template: '' }) export class Chip {}
+@Component({ selector: 'app-other', template: '' }) export class Other {}
+export function group(a: any) { return [a]; }
+export const SHARED = [Chip];
+`,
+      'main.ts': `import { Component } from '@angular/core';
+import * as chips from './chip';
+import { Chip, Other, group, SHARED } from './chip';
+const ONE = Chip; const LOCAL = [Chip]; export const EXPORTED = [Chip];
+${[
+  '[group(Chip)]', '[group(Chip), Other]', '[group(ONE), Other]', '[ONE, Other]', '[LOCAL, Other]', '[EXPORTED, Other]',
+  '[SHARED, Other]', '[chips.Chip, Other]', '[[Chip].concat(Other)]', '[true ? Chip : Chip, Other]',
+]
+  .map((imports, index) => `@Component({ template: '<app-other/>', imports: ${imports} }) export class Main${index} {}\n`)
+  .join('')}`,
+    },
+  },
+  {
+    name: 'cycles and collisions of the imports and exports of a library',
+    changes: [],
+    options: { angularCompilerOptions: { compilationMode: 'partial', generateDeepReexports: true } },
+    files: {
+      'a.ts': `import { Component } from '@angular/core';
+@Component({ selector: 'app-a', template: '<app-b/>{{ missing }}', standalone: false }) export class A {}
+@Component({ selector: 'app-c', template: '@defer { <app-b/> }{{ missing }}', standalone: false }) export class C {}
+@Component({ selector: 'app-d', template: '<b two></b>{{ 1 | two }}', standalone: false }) export class D {}
+`,
+      'b.ts': `import { Component } from '@angular/core';
+import { A } from './a';
+@Component({ selector: 'app-b', template: '<app-a/>', standalone: false }) export class B { a = A; }
+`,
+      'one.ts': `import { Directive } from '@angular/core';
+@Directive({ selector: '[one]', standalone: false }) export class Dir {}
+`,
+      'two.ts': `import { Directive, Pipe } from '@angular/core';
+import type { A } from './a';
+import './side';
+@Directive({ selector: '[two]', standalone: false }) export class Dir { a!: A; }
+@Pipe({ name: 'two', standalone: false }) export class Two { transform(value: number) { return value; } }
+`,
+      'side.ts': `export * from './b';
+`,
+      'main.ts': `import { NgModule } from '@angular/core';
+import { A, C, D } from './a';
+import { B } from './b';
+import * as one from './one';
+import * as two from './two';
+@NgModule({ declarations: [A, B, C, D, one.Dir, two.Dir, two.Two], exports: [one.Dir, two.Dir] }) export class Main {}
+@NgModule({ imports: [Main], exports: [Main] }) export class Again {}
+`,
+    },
+  },
+  {
+    name: 'classes that are not at the top level',
+    changes: ['LinesOfInlineBlocks'],
+    files: {
+      'main.ts': `import { Component } from '@angular/core';
+namespace N { @Component({ template: '{{ missing }}' }) export class One {} }
+function make() {
+  @Component({ template: '{{ missing }}' })
+  class Two {}
+  @Component({ template: '{{ missing }}' })
+  class Three {} // Not in a line of its own.
+  return [Two, Three];
+}
+@Component({ template: '{{ missing }}' }) class Four {} export { Four };
+`,
+    },
+  },
+  {
     name: 'the member of a host binding is private',
     changes: ['NamesOfHostBindingDecorators'],
     options: { angularCompilerOptions: { typeCheckHostBindings: true } },

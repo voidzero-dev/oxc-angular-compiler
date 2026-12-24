@@ -2574,6 +2574,89 @@
    ]
  },
  {
+  "name": "unused imports that a function or constant passes on",
+  "changes": [],
+  "tsconfig": "{\"compilerOptions\":{\"target\":\"es2022\",\"module\":\"es2022\",\"moduleResolution\":\"bundler\",\"strict\":true,\"noLib\":true,\"experimentalDecorators\":true,\"types\":[]},\"angularCompilerOptions\":{\"strictTemplates\":true},\"files\":[\"lib.d.ts\",\"chip.ts\",\"main.ts\"]}",
+  "files": [
+   ["chip.ts","import { Component } from '@angular/core';\n@Component({ selector: 'app-chip', template: '' }) export class Chip {}\n@Component({ selector: 'app-other', template: '' }) export class Other {}\nexport function group(a: any) { return [a]; }\nexport const SHARED = [Chip];\n"],
+   ["main.ts","import { Component } from '@angular/core';\nimport * as chips from './chip';\nimport { Chip, Other, group, SHARED } from './chip';\nconst ONE = Chip; const LOCAL = [Chip]; export const EXPORTED = [Chip];\n@Component({ template: '<app-other/>', imports: [group(Chip)] }) export class Main0 {}\n@Component({ template: '<app-other/>', imports: [group(Chip), Other] }) export class Main1 {}\n@Component({ template: '<app-other/>', imports: [group(ONE), Other] }) export class Main2 {}\n@Component({ template: '<app-other/>', imports: [ONE, Other] }) export class Main3 {}\n@Component({ template: '<app-other/>', imports: [LOCAL, Other] }) export class Main4 {}\n@Component({ template: '<app-other/>', imports: [EXPORTED, Other] }) export class Main5 {}\n@Component({ template: '<app-other/>', imports: [SHARED, Other] }) export class Main6 {}\n@Component({ template: '<app-other/>', imports: [chips.Chip, Other] }) export class Main7 {}\n@Component({ template: '<app-other/>', imports: [[Chip].concat(Other)] }) export class Main8 {}\n@Component({ template: '<app-other/>', imports: [true ? Chip : Chip, Other] }) export class Main9 {}\n"]
+  ],
+  "reports": [
+    {
+     "from": "19.0.7",
+     "to": "22.3.4",
+     "diagnostics": [
+      {"code":2339,"category":"Error","file":"/main.ts","span":[978,6],"message":"Property 'concat' does not exist on type '(typeof Chip)[]'."}
+     ]
+    }
+   ]
+ },
+ {
+  "name": "cycles and collisions of the imports and exports of a library",
+  "changes": [],
+  "tsconfig": "{\"compilerOptions\":{\"target\":\"es2022\",\"module\":\"es2022\",\"moduleResolution\":\"bundler\",\"strict\":true,\"noLib\":true,\"experimentalDecorators\":true,\"types\":[]},\"angularCompilerOptions\":{\"strictTemplates\":true,\"compilationMode\":\"partial\",\"generateDeepReexports\":true},\"files\":[\"lib.d.ts\",\"a.ts\",\"b.ts\",\"one.ts\",\"two.ts\",\"side.ts\",\"main.ts\"]}",
+  "files": [
+   ["a.ts","import { Component } from '@angular/core';\n@Component({ selector: 'app-a', template: '<app-b/>{{ missing }}', standalone: false }) export class A {}\n@Component({ selector: 'app-c', template: '@defer { <app-b/> }{{ missing }}', standalone: false }) export class C {}\n@Component({ selector: 'app-d', template: '<b two></b>{{ 1 | two }}', standalone: false }) export class D {}\n"],
+   ["b.ts","import { Component } from '@angular/core';\nimport { A } from './a';\n@Component({ selector: 'app-b', template: '<app-a/>', standalone: false }) export class B { a = A; }\n"],
+   ["one.ts","import { Directive } from '@angular/core';\n@Directive({ selector: '[one]', standalone: false }) export class Dir {}\n"],
+   ["two.ts","import { Directive, Pipe } from '@angular/core';\nimport type { A } from './a';\nimport './side';\n@Directive({ selector: '[two]', standalone: false }) export class Dir { a!: A; }\n@Pipe({ name: 'two', standalone: false }) export class Two { transform(value: number) { return value; } }\n"],
+   ["side.ts","export * from './b';\n"],
+   ["main.ts","import { NgModule } from '@angular/core';\nimport { A, C, D } from './a';\nimport { B } from './b';\nimport * as one from './one';\nimport * as two from './two';\n@NgModule({ declarations: [A, B, C, D, one.Dir, two.Dir, two.Two], exports: [one.Dir, two.Dir] }) export class Main {}\n@NgModule({ imports: [Main], exports: [Main] }) export class Again {}\n"]
+  ],
+  "reports": [
+    {
+     "from": "19.0.7",
+     "to": "22.0.8",
+     "diagnostics": [
+      {"code":"NG3003","category":"Error","file":"/a.ts","span":[43,105],"message":"One or more import cycles would need to be created to compile this component, which is not supported by the current compiler configuration.","related":[{"code":0,"category":"Message","file":"/b.ts","span":[68,100],"message":"The component 'B' is used in the template but importing it would create a cycle: /a.ts -> /b.ts -> /a.ts"}]},
+      {"code":"NG3003","category":"Error","file":"/a.ts","span":[266,108],"message":"One or more import cycles would need to be created to compile this component, which is not supported by the current compiler configuration.","related":[{"code":0,"category":"Message","file":"/two.ts","span":[96,80],"message":"The directive 'Dir' is used in the template but importing it would create a cycle: /a.ts -> /two.ts -> /side.ts -> /b.ts -> /a.ts"},{"code":0,"category":"Message","file":"/two.ts","span":[177,105],"message":"The pipe 'Two' is used in the template but importing it would create a cycle: /a.ts -> /two.ts -> /side.ts -> /b.ts -> /a.ts"}]},
+      {"code":"NG6006","category":"Error","file":"/main.ts","span":[269,4],"message":"There was a name collision between two classes named 'Dir', which are both part of the exports of 'Main'.\n\n    Angular generates re-exports of an NgModule's exported directives/pipes from the module's source file in certain cases, using the declared name of the class. If two classes of the same name are exported, this automatic naming does not work.\n\n    To fix this problem please re-export one or both classes directly from this file.","related":[{"code":0,"category":"Message","file":"/one.ts","span":[109,3],"message":"This directive/pipe is part of the exports of 'Main' and shares the same name as another exported directive/pipe."},{"code":0,"category":"Message","file":"/two.ts","span":[162,3],"message":"This directive/pipe is part of the exports of 'Main' and shares the same name as another exported directive/pipe."}]},
+      {"code":"NG6006","category":"Error","file":"/main.ts","span":[338,5],"message":"There was a name collision between two classes named 'Dir', which are both part of the exports of 'Again'.\n\n    Angular generates re-exports of an NgModule's exported directives/pipes from the module's source file in certain cases, using the declared name of the class. If two classes of the same name are exported, this automatic naming does not work.\n\n    To fix this problem please re-export one or both classes directly from this file.","related":[{"code":0,"category":"Message","file":"/one.ts","span":[109,3],"message":"This directive/pipe is part of the exports of 'Again' and shares the same name as another exported directive/pipe."},{"code":0,"category":"Message","file":"/two.ts","span":[162,3],"message":"This directive/pipe is part of the exports of 'Again' and shares the same name as another exported directive/pipe."}]},
+      {"code":2339,"category":"Error","file":"/a.ts","span":[214,7],"message":"Property 'missing' does not exist on type 'C'."}
+     ]
+    },
+    {
+     "from": "22.2.7",
+     "to": "22.3.4",
+     "diagnostics": [
+      {"code":"NG3003","category":"Error","file":"/a.ts","span":[43,105],"message":"One or more import cycles would need to be created to compile this component, which is not supported by the current compiler configuration. Find more at https://next.angular.dev/errors/NG3003","related":[{"code":0,"category":"Message","file":"/b.ts","span":[68,100],"message":"The component 'B' is used in the template but importing it would create a cycle: /a.ts -> /b.ts -> /a.ts"}]},
+      {"code":"NG3003","category":"Error","file":"/a.ts","span":[266,108],"message":"One or more import cycles would need to be created to compile this component, which is not supported by the current compiler configuration. Find more at https://next.angular.dev/errors/NG3003","related":[{"code":0,"category":"Message","file":"/two.ts","span":[96,80],"message":"The directive 'Dir' is used in the template but importing it would create a cycle: /a.ts -> /two.ts -> /side.ts -> /b.ts -> /a.ts"},{"code":0,"category":"Message","file":"/two.ts","span":[177,105],"message":"The pipe 'Two' is used in the template but importing it would create a cycle: /a.ts -> /two.ts -> /side.ts -> /b.ts -> /a.ts"}]},
+      {"code":"NG6006","category":"Error","file":"/main.ts","span":[269,4],"message":"There was a name collision between two classes named 'Dir', which are both part of the exports of 'Main'.\n\n    Angular generates re-exports of an NgModule's exported directives/pipes from the module's source file in certain cases, using the declared name of the class. If two classes of the same name are exported, this automatic naming does not work.\n\n    To fix this problem please re-export one or both classes directly from this file.","related":[{"code":0,"category":"Message","file":"/one.ts","span":[109,3],"message":"This directive/pipe is part of the exports of 'Main' and shares the same name as another exported directive/pipe."},{"code":0,"category":"Message","file":"/two.ts","span":[162,3],"message":"This directive/pipe is part of the exports of 'Main' and shares the same name as another exported directive/pipe."}]},
+      {"code":"NG6006","category":"Error","file":"/main.ts","span":[338,5],"message":"There was a name collision between two classes named 'Dir', which are both part of the exports of 'Again'.\n\n    Angular generates re-exports of an NgModule's exported directives/pipes from the module's source file in certain cases, using the declared name of the class. If two classes of the same name are exported, this automatic naming does not work.\n\n    To fix this problem please re-export one or both classes directly from this file.","related":[{"code":0,"category":"Message","file":"/one.ts","span":[109,3],"message":"This directive/pipe is part of the exports of 'Again' and shares the same name as another exported directive/pipe."},{"code":0,"category":"Message","file":"/two.ts","span":[162,3],"message":"This directive/pipe is part of the exports of 'Again' and shares the same name as another exported directive/pipe."}]},
+      {"code":2339,"category":"Error","file":"/a.ts","span":[214,7],"message":"Property 'missing' does not exist on type 'C'."}
+     ]
+    }
+   ]
+ },
+ {
+  "name": "classes that are not at the top level",
+  "changes": ["LinesOfInlineBlocks"],
+  "tsconfig": "{\"compilerOptions\":{\"target\":\"es2022\",\"module\":\"es2022\",\"moduleResolution\":\"bundler\",\"strict\":true,\"noLib\":true,\"experimentalDecorators\":true,\"types\":[]},\"angularCompilerOptions\":{\"strictTemplates\":true},\"files\":[\"lib.d.ts\",\"main.ts\"]}",
+  "files": [
+   ["main.ts","import { Component } from '@angular/core';\nnamespace N { @Component({ template: '{{ missing }}' }) export class One {} }\nfunction make() {\n  @Component({ template: '{{ missing }}' })\n  class Two {}\n  @Component({ template: '{{ missing }}' })\n  class Three {} // Not in a line of its own.\n  return [Two, Three];\n}\n@Component({ template: '{{ missing }}' }) class Four {} export { Four };\n"]
+  ],
+  "reports": [
+    {
+     "from": "19.0.7",
+     "to": "22.0.8",
+     "diagnostics": [
+      {"code":2339,"category":"Error","file":"/main.ts","span":[168,7],"message":"Property 'missing' does not exist on type 'Two'."},
+      {"code":2339,"category":"Error","file":"/main.ts","span":[340,7],"message":"Property 'missing' does not exist on type 'Four'."}
+     ]
+    },
+    {
+     "from": "22.2.7",
+     "to": "22.3.4",
+     "diagnostics": [
+      {"code":2339,"category":"Error","file":"/main.ts","span":[84,7],"message":"Property 'missing' does not exist on type 'One'."},
+      {"code":2339,"category":"Error","file":"/main.ts","span":[168,7],"message":"Property 'missing' does not exist on type 'Two'."},
+      {"code":2339,"category":"Error","file":"/main.ts","span":[227,7],"message":"Property 'missing' does not exist on type 'Three'."},
+      {"code":2339,"category":"Error","file":"/main.ts","span":[340,7],"message":"Property 'missing' does not exist on type 'Four'."}
+     ]
+    }
+   ]
+ },
+ {
   "name": "the member of a host binding is private",
   "changes": ["NamesOfHostBindingDecorators"],
   "tsconfig": "{\"compilerOptions\":{\"target\":\"es2022\",\"module\":\"es2022\",\"moduleResolution\":\"bundler\",\"strict\":true,\"noLib\":true,\"experimentalDecorators\":true,\"types\":[]},\"angularCompilerOptions\":{\"strictTemplates\":true,\"typeCheckHostBindings\":true},\"files\":[\"lib.d.ts\",\"main.ts\"]}",

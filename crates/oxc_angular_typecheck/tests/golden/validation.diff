@@ -1,0 +1,4 @@
+### template_typecheck: ngtsc type checking unused standalone imports should report unused imports coming from an array used as the `imports` initializer
+@@ -1 +1 @@
+-Warning NG8113 at /test.ts:177+9: UnusedDir is not used within the template of MyComp
++Warning NG8113 at /test.ts:385+7: UnusedDir is not used within the template of MyComp

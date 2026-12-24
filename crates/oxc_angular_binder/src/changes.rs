@@ -212,6 +212,10 @@ changes! {
     HostListenersOfOwnOutputs: release(20, 1, 5), next(20, 2, 4);
     /// The target of an event of a void element is that element (527bd778a).
     TargetsOfVoidElements: release(20, 1, 1), next(20, 2, 1);
+    /// The block of a class that has to be in its source file starts in a line of its own
+    /// (4f9c824dd). Without that ngtsc does not find the comment with the identifier of the block if
+    /// something follows the class in its line, and does not report what is in the block.
+    LinesOfInlineBlocks: next(22, 1, 0);
     /// The errors of `@HostBinding('name') member` are at the name, not at the member (7fa274510).
     NamesOfHostBindingDecorators: next(22, 0, 8);
     /// The events of `@HostListener('animate.enter')` are those of animations (e5f96c2d8).
