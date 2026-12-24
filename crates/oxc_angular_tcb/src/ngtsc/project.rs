@@ -504,7 +504,7 @@ impl<'t> Source<'t> {
             let errors = &mut template.errors;
             match &mapping {
                 TemplateMapping::Direct => {
-                    end_messages(errors, project.path(class.file), self.text)
+                    end_messages(errors, project.path(class.file), self.text);
                 }
                 // It can be of parts of many files, and is mapped to none.
                 TemplateMapping::Indirect { text, .. } => end_messages(errors, "", text),
