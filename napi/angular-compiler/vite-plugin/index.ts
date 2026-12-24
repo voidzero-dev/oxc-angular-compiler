@@ -78,6 +78,7 @@ import {
 } from './utils/dts.js'
 import { identitySourceMap, prependJitCompilerImport } from './utils/jit-compiler-import.js'
 import { readModifiedFile } from './utils/read-file.js'
+import { readsSourcemap } from './utils/sourcemap.js'
 import { styleError } from './utils/style-error.js'
 import { renewStyleImports } from './utils/style-imports.js'
 import { dataUrl, devUrl, rebaseImportedUrls, StyleAssets } from './utils/style-urls.js'
@@ -1358,10 +1359,10 @@ export function angular(options: PluginOptions = {}): Plugin[] {
   function transformOptionsFor(
     id: string,
     isSSR: boolean,
-    context?: Parameters<typeof minifyOptionsFor>[0],
+    context?: Parameters<typeof minifyOptionsFor>[0] & Parameters<typeof readsSourcemap>[0],
   ): TransformOptions {
     return {
-      sourcemap: pluginOptions.sourceMap,
+      sourcemap: pluginOptions.sourceMap && readsSourcemap(context ?? {}),
       jit: pluginOptions.jit,
       // Disable HMR for SSR transforms. SSR bundles must not contain HMR
       // initialization code that dynamically imports @ng/component virtual

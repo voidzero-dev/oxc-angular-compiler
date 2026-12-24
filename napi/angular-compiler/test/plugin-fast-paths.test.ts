@@ -30,6 +30,7 @@
  *   readers, and the watcher event invalidates the readers. What the compiler
  *   found out about them is shared by the files compiled together, until one
  *   changes or nothing is compiled any more.
+ * - No transform makes a source map in a build that writes none.
  * - The hooks that run for each import or module have a filter, which the
  *   bundler tests without a call into JavaScript.
  */
@@ -38,7 +39,7 @@ import { mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from 'nod
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 
-import type { HmrContext, ModuleNode, Plugin, ServerOptions } from 'vite'
+import type { HmrContext, InlineConfig, ModuleNode, Plugin, ServerOptions } from 'vite'
 import { createServer, normalizePath, resolveConfig } from 'vite'
 import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest'
 
@@ -967,6 +968,74 @@ describe('the hooks that run for each import or module', () => {
     } finally {
       await server.close()
     }
+  })
+})
+
+describe('source maps', () => {
+  // A file for each plugin with a transform that makes a map.
+  const files: Record<string, string> = {
+    '@oxc-angular/vite': `
+      import { Component } from '@angular/core';
+      @Component({ selector: 'app-map', template: '' })
+      export class MapComponent {}
+    `,
+    '@oxc-angular/vite-linker': `
+      import * as i0 from '@angular/core';
+      export class Lib {}
+      Lib.ɵprov = i0.ɵɵngDeclareInjectable({
+        minVersion: '12.0.0', version: '19.0.0', ngImport: i0, type: Lib,
+      });
+    `,
+    '@oxc-angular/vite-optimizer': `export class A {}\nA.x = 1;\n`,
+    '@oxc-angular/vite-downlevel-async': 'export const f = async () => await 1;\n',
+  }
+
+  async function plugins(command: 'serve' | 'build', build: InlineConfig['build'] = {}) {
+    const resolved = await resolveConfig(
+      {
+        configFile: false,
+        root: tempDir,
+        // The optimizer only runs in production builds.
+        mode: 'production',
+        logLevel: 'silent',
+        plugins: [angular({ workspaceRoot: tempDir, zoneless: false })],
+        build,
+      },
+      command,
+    )
+    const environment = { mode: command === 'serve' ? 'dev' : 'build', config: resolved }
+    return Object.entries(files).flatMap(([name, code]) => {
+      const plugin = resolved.plugins.find((plugin) => plugin.name === name)
+      if (!plugin) return []
+      const { handler } = plugin.transform as { handler: Function }
+      const id = normalizePath(join(tempDir, name.endsWith('vite') ? 'map.ts' : 'map.js'))
+      return [Promise.resolve(handler.call({ environment, addWatchFile() {} }, code, id))]
+    })
+  }
+
+  /** The plugins' results: whether each changed the code, and whether it gave a map. */
+  async function maps(...options: Parameters<typeof plugins>) {
+    const results = await Promise.all(await plugins(...options))
+    expect(results.every((result) => typeof result?.code === 'string')).toBe(true)
+    return results.map((result) => !!result.map)
+  }
+
+  it('are not made in a build that writes none', async () => {
+    expect(await maps('build')).toEqual([false, false, false, false])
+    expect(await maps('build', { sourcemap: false })).toEqual([false, false, false, false])
+  })
+
+  it.each([
+    ['build.sourcemap', { sourcemap: true }],
+    ['a hidden map', { sourcemap: 'hidden' }],
+    ['an output of its own', { rolldownOptions: { output: { sourcemap: true } } }],
+    ['one of its outputs', { rolldownOptions: { output: [{}, { sourcemap: 'inline' }] } }],
+  ] as const)('are made in a build with %s', async (_, build) => {
+    expect(await maps('build', build as InlineConfig['build'])).toEqual([true, true, true, true])
+  })
+
+  it('are made by the dev server, whatever a build would write', async () => {
+    expect(await maps('serve')).toEqual([true, true, true])
   })
 })
 

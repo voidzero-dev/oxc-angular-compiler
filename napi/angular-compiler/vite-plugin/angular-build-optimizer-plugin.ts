@@ -4,6 +4,8 @@ import { dirname, join } from 'node:path'
 import { optimizeAngularPackage } from '#binding'
 import { createFilter, type Plugin } from 'vite'
 
+import { readsSourcemap } from './utils/sourcemap.js'
+
 type SideEffectsFilter = (id: string) => boolean
 
 /**
@@ -178,7 +180,10 @@ export function buildOptimizerPlugin({
             // Like the Angular CLI (and the linker before it): maps for code outside
             // node_modules (the application, a workspace library), node_modules only with
             // `thirdPartySourcemaps`. A `null` map would drop the linker's.
-            sourcemap: sourcemap && (thirdPartySourcemaps || !/[\\/]node_modules[\\/]/.test(id)),
+            sourcemap:
+              sourcemap &&
+              (thirdPartySourcemaps || !/[\\/]node_modules[\\/]/.test(id)) &&
+              readsSourcemap(this),
             elideMetadata: true,
             wrapStaticMembers: true,
             wrapDecorators: sideEffectFree,
