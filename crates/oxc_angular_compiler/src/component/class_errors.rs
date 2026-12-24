@@ -682,10 +682,7 @@ pub(super) fn not_standalone_error<'a>(
     consts_of: ConstsOf<'_, 'a>,
 ) -> Option<OxcDiagnostic> {
     let name = import.class.id.as_ref()?.name;
-    let mut message = format!(
-        "The {kind} '{name}' appears in 'imports', but is not standalone and cannot be imported \
-         directly."
-    );
+    let mut message = not_standalone_message(kind, &name);
     let module = declaring_module(import.class, classes, consts_of);
     let hint = module.and_then(|(module, is_exported)| {
         let module = module.id.as_ref()?;
@@ -704,6 +701,13 @@ pub(super) fn not_standalone_error<'a>(
     }
     let error = ng_error(ErrorCode::ComponentImportNotStandalone, message);
     Some(error.with_label(import.origin).and_labels(hint))
+}
+
+pub(super) fn not_standalone_message(kind: &str, name: &str) -> String {
+    format!(
+        "The {kind} '{name}' appears in 'imports', but is not standalone and cannot be imported \
+         directly."
+    )
 }
 
 /// ngtsc's `validateStandaloneImports`: the errors for the classes of this

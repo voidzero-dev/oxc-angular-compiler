@@ -98,11 +98,13 @@ enum Declared {
     Directive {
         selector: Option<String>,
         is_component: bool,
+        standalone: Standalone,
         /// What a component brings into an injector through its imports.
         imports: CmpImports,
     },
     Pipe {
         name: Option<String>,
+        standalone: Standalone,
     },
     NgModule {
         declarations: Vec<RawRef>,
@@ -116,6 +118,26 @@ enum Declared {
     List(Vec<RawRef>),
     /// A `declare const X: readonly [typeof A, typeof B]` list, by its type.
     TypeList(Vec<RawRef>),
+}
+
+/// Whether a component, directive or pipe is standalone.
+#[derive(Debug, Clone, Copy)]
+enum Standalone {
+    Is(bool),
+    /// It has no `standalone`: the version of Angular tells.
+    Default,
+    /// It has one that can't be read, or is a `jit: true` class.
+    Unknown,
+}
+
+impl Standalone {
+    fn known(self, implicit_standalone: bool) -> Option<bool> {
+        match self {
+            Self::Is(standalone) => Some(standalone),
+            Self::Default => Some(implicit_standalone),
+            Self::Unknown => None,
+        }
+    }
 }
 
 /// A declaration as [`Inner::read_declaration`] reads it.
@@ -586,7 +608,7 @@ fn scope_kind(declared: &Declared) -> Option<ScopeKind> {
         Declared::Directive { selector, is_component, .. } => {
             Some(ScopeKind::Directive { selector: selector.clone(), is_component: *is_component })
         }
-        Declared::Pipe { name } => Some(ScopeKind::Pipe { name: name.clone() }),
+        Declared::Pipe { name, .. } => Some(ScopeKind::Pipe { name: name.clone() }),
         Declared::NgModule { .. } | Declared::List(_) | Declared::TypeList(_) => None,
     }
 }
@@ -1615,20 +1637,27 @@ fn read_declaration_type(class: &Class<'_>, file: &str) -> Option<Declared> {
             },
             _ => None,
         };
+        // Not standalone without one, as for ngtsc's `DtsMetadataReader`.
+        let standalone_at = |index: usize| {
+            Standalone::Is(matches!(arguments.get(index), Some(TSType::TSLiteralType(literal))
+                if matches!(&literal.literal, TSLiteral::BooleanLiteral(value) if value.value)))
+        };
         match key.name.as_str() {
             // ngtsc takes a component of a declaration file to bring in
             // providers.
             "ɵcmp" => Some(Declared::Directive {
                 selector: string_at(1),
                 is_component: true,
+                standalone: standalone_at(7),
                 imports: CmpImports::Providers,
             }),
             "ɵdir" => Some(Declared::Directive {
                 selector: string_at(1),
                 is_component: false,
+                standalone: standalone_at(7),
                 imports: CmpImports::Unknown,
             }),
-            "ɵpipe" => Some(Declared::Pipe { name: string_at(1) }),
+            "ɵpipe" => Some(Declared::Pipe { name: string_at(1), standalone: standalone_at(2) }),
             "ɵmod" => {
                 let list = |index: usize| type_list(arguments.get(index)?, file);
                 Some(Declared::NgModule {
@@ -1765,16 +1794,18 @@ fn read_decorator<'a>(
     let string = |key: &str| {
         field(key).and_then(|value| Evaluator::new(consts).evaluate(value).as_str().map(Into::into))
     };
+    let standalone = || match field("standalone").map(|v| Evaluator::new(consts).evaluate(v)) {
+        _ if field("jit").is_some() => Standalone::Unknown,
+        None => Standalone::Default,
+        Some(Value::Bool(standalone)) => Standalone::Is(standalone),
+        Some(_) => Standalone::Unknown,
+    };
     match kind {
         "Component" => {
             // A component that is not standalone is an error in `imports`:
             // it is kept.
-            let standalone = match field("standalone").map(|v| Evaluator::new(consts).evaluate(v)) {
-                None => Some(true),
-                Some(Value::Bool(standalone)) => Some(standalone),
-                Some(_) => None,
-            };
-            let imports = match standalone {
+            let standalone = standalone();
+            let imports = match standalone.known(true) {
                 Some(true) => match field("imports") {
                     Some(value) => {
                         list_refs(value, consts, file).map_or(CmpImports::Unknown, CmpImports::Read)
@@ -1784,14 +1815,20 @@ fn read_decorator<'a>(
                 Some(false) => CmpImports::Providers,
                 None => CmpImports::Unknown,
             };
-            Some(Declared::Directive { selector: string("selector"), is_component: true, imports })
+            Some(Declared::Directive {
+                selector: string("selector"),
+                is_component: true,
+                standalone,
+                imports,
+            })
         }
         "Directive" => Some(Declared::Directive {
             selector: string("selector"),
             is_component: false,
+            standalone: standalone(),
             imports: CmpImports::Unknown,
         }),
-        "Pipe" => Some(Declared::Pipe { name: string("name") }),
+        "Pipe" => Some(Declared::Pipe { name: string("name"), standalone: standalone() }),
         _ => {
             let list = |key: &str| -> Option<Vec<RawRef>> {
                 field(key).map_or(Some(Vec::new()), |value| list_refs(value, consts, file))

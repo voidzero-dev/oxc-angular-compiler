@@ -3,9 +3,10 @@
 //! every class is analyzed.
 //!
 //! ngtsc reads the classes an NgModule names through the whole program. Here
-//! only the classes of the file itself are known. One of another file is taken
-//! to be right, and so is what depends on it: whether an NgModule may export a
-//! class that one of its imports could have brought in.
+//! only the classes of the file itself are known, and what a class of another
+//! file is on its own. Its NgModule, or the scope of an NgModule, are not: what
+//! depends on them is taken to be right, such as whether an NgModule may export
+//! a class that one of its imports could have brought in.
 
 use oxc_ast::ast::{Class, Expression};
 use oxc_diagnostics::OxcDiagnostic;
@@ -13,10 +14,13 @@ use oxc_span::{GetSpan, Span};
 use rustc_hash::{FxHashMap, FxHashSet};
 
 use super::class_errors::{
-    ConstsOf, LocalImport, LocalKind, local_kind, not_standalone_error, reference_origin,
-    written_elements,
+    ConstsOf, LocalImport, LocalKind, local_kind, not_standalone_error, not_standalone_message,
+    reference_origin, written_elements,
 };
-use super::decorator_errors::{ModuleLists, class_node_span, ng_module_errors, primary_decorator};
+use super::decorator_errors::{
+    ForeignFault, ForeignFaultKind, ForeignFile, ModuleEntry, ModuleLists, ReadForeign,
+    class_node_span, ng_module_errors, primary_decorator,
+};
 use crate::diagnostics::{ErrorCode, ng_error};
 use crate::directive::{
     Evaluator, RefKind, StringConsts, Value, class_decorator_config, config_property,
@@ -68,7 +72,11 @@ enum Entry {
 }
 
 impl<'a> ModuleScopes<'a> {
-    pub(super) fn new(classes: &[DeclaredClass<'a, 'a>], consts_of: ConstsOf<'_, 'a>) -> Self {
+    pub(super) fn new(
+        classes: &[DeclaredClass<'a, 'a>],
+        consts_of: ConstsOf<'_, 'a>,
+        foreign: Option<ReadForeign<'_, 'a>>,
+    ) -> Self {
         let mut scopes = Self {
             modules: std::vec::Vec::new(),
             indices: FxHashMap::default(),
@@ -88,12 +96,13 @@ impl<'a> ModuleScopes<'a> {
             if config.is_some_and(|config| config_property(config, "jit").is_some()) {
                 continue;
             }
-            let Ok((_, lists)) = ng_module_errors(class, decorator, consts, |_| false) else {
+            let Ok((_, lists)) = ng_module_errors(class, decorator, consts, |_| false, foreign)
+            else {
                 continue;
             };
             let index = scopes.modules.len();
             let declarations = config.and_then(|config| config_property(config, "declarations"));
-            for declared in &lists.declarations.classes {
+            for declared in lists.declarations.classes() {
                 let modules = scopes.declared_in.entry(declared.class.span).or_default();
                 if modules.iter().all(|(other, _)| *other != index) {
                     // For a class that comes from a list declared elsewhere, the
@@ -162,7 +171,7 @@ impl<'a> ModuleScopes<'a> {
         let module = &self.modules[index];
         let Some(scope) = &module.scope else { return Ok(std::vec::Vec::new()) };
         if !scope.is_poisoned {
-            for declared in &module.lists.declarations.classes {
+            for declared in module.lists.declarations.classes() {
                 let class = declared.class;
                 let consts = consts_of(class);
                 let decorator =
@@ -224,11 +233,17 @@ impl<'a> ModuleScopes<'a> {
         let mut compilation = FxHashSet::default();
         scope.is_poisoned = lists
             .declarations
-            .classes
-            .iter()
+            .classes()
             .any(|declared| self.declared_in[&declared.class.span].len() > 1);
 
-        for import in &lists.imports.classes {
+        for import in &lists.imports.entries {
+            let import = match import {
+                ModuleEntry::Class(import) => import,
+                ModuleEntry::Fault(fault, origin) => {
+                    scope.add_fault(fault, *origin, "import", module_class);
+                    continue;
+                }
+            };
             match self.entry(import.class, consts_of, implicit_standalone) {
                 Entry::Module(imported) => {
                     let module = (imported, import);
@@ -251,35 +266,26 @@ impl<'a> ModuleScopes<'a> {
             }
         }
 
-        for declared in &lists.declarations.classes {
+        for declared in &lists.declarations.entries {
+            let declared = match declared {
+                ModuleEntry::Class(declared) => declared,
+                ModuleEntry::Fault(fault, origin) => {
+                    scope.add_fault(fault, *origin, "declaration", module_class);
+                    continue;
+                }
+            };
             let name = declared.class.id.as_ref().map_or("", |id| id.name.as_str());
             match self.entry(declared.class, consts_of, implicit_standalone) {
                 Entry::Declarable { kind, standalone: true } => {
-                    let message = format!(
-                        "{} {name} is standalone, and cannot be declared in an NgModule. Did you \
-                         mean to import it instead?",
-                        capitalized(kind)
-                    );
-                    scope.add_error(
-                        ng_error(ErrorCode::NgmoduleDeclarationIsStandalone, message)
-                            .with_label(declared.origin),
-                    );
+                    scope.add_error(standalone_declaration(kind, name, declared.origin));
                 }
                 Entry::Declarable { .. } => {
                     compilation.insert(declared.class.span);
                 }
                 Entry::Plain | Entry::Module(_) => {
-                    let module = module_class.id.as_ref().map_or("", |id| id.name.as_str());
-                    let message = format!(
-                        "The class '{name}' is listed in the declarations of the NgModule \
-                         '{module}', but is not a directive, a component, or a pipe. Either remove \
-                         it from the NgModule's declarations, or add an appropriate Angular \
-                         decorator."
-                    );
                     let id = declared.class.id.as_ref().map_or(declared.class.span, |id| id.span);
                     scope.add_error(
-                        ng_error(ErrorCode::NgmoduleInvalidDeclaration, message)
-                            .with_label(declared.origin)
+                        invalid_declaration(name, module_class, declared.origin)
                             .and_label(id.label(format!("'{name}' is declared here."))),
                     );
                 }
@@ -287,7 +293,14 @@ impl<'a> ModuleScopes<'a> {
             }
         }
 
-        for export in &lists.exports.classes {
+        for export in &lists.exports.entries {
+            let export = match export {
+                ModuleEntry::Class(export) => export,
+                ModuleEntry::Fault(fault, origin) => {
+                    scope.add_fault(fault, *origin, "export", module_class);
+                    continue;
+                }
+            };
             match self.entry(export.class, consts_of, implicit_standalone) {
                 Entry::Module(exported) => {
                     if self.compute(exported, classes, consts_of, implicit_standalone) {
@@ -337,11 +350,7 @@ impl<'a> ModuleScopes<'a> {
     ) {
         let Some(module) = &self.modules[index].scope else { return };
         if module.is_poisoned {
-            let message = format!(
-                "This {list} contains errors, which may affect components that depend on this \
-                 NgModule."
-            );
-            scope.add_error(ng_error(list_code(list), message).with_label(reference.origin));
+            scope.add_error(poisoned_error(list, reference.origin));
         }
         scope.is_open |= module.is_open;
         dependencies.extend(&module.exported);
@@ -353,6 +362,61 @@ impl Scope {
         self.errors.push(error);
         self.is_poisoned = true;
     }
+
+    /// The error for a class of another file that `list` of `module` can't have.
+    fn add_fault(
+        &mut self,
+        ForeignFault { name, kind, .. }: &ForeignFault,
+        origin: Span,
+        list: &str,
+        module: &Class<'_>,
+    ) {
+        let error = match kind {
+            // These left the NgModule without metadata.
+            ForeignFaultKind::NoClass | ForeignFaultKind::Compiled => return,
+            ForeignFaultKind::Standalone(kind) => standalone_declaration(kind, name, origin),
+            ForeignFaultKind::NotStandalone(kind) => {
+                // ngtsc knows the NgModule that declares it only in the same program.
+                let message =
+                    not_standalone_message(kind, name) + " It must be imported via an NgModule.";
+                ng_error(ErrorCode::ComponentImportNotStandalone, message).with_label(origin)
+            }
+            ForeignFaultKind::NgModule | ForeignFaultKind::Undecorated(_)
+                if list == "declaration" =>
+            {
+                invalid_declaration(name, module, origin)
+            }
+            ForeignFaultKind::NgModule => return,
+            ForeignFaultKind::Poisoned => poisoned_error(list, origin),
+            // The advice is related information at the class for ngtsc.
+            ForeignFaultKind::Undecorated(file) => {
+                not_a_module_error(name, list, origin).with_help(compile_advice(file, name, list))
+            }
+        };
+        self.add_error(error);
+    }
+}
+
+/// What ngtsc advises about the class `name` of `file`, which has no Angular decorator.
+fn compile_advice(file: &ForeignFile, name: &str, list: &str) -> String {
+    let named = |package: &Option<String>| {
+        package.as_ref().map_or_else(String::new, |package| format!(" ({package})"))
+    };
+    match file {
+        ForeignFile::Source => missing_annotation(list),
+        ForeignFile::Library(package) => format!(
+            "This likely means that the library{} which declares {name} is not compatible with \
+             Angular Ivy. Check if a newer version of the library is available, and update if so. \
+             Also consider checking with the library's authors to see if the library is expected \
+             to be compatible with Ivy.",
+            named(package)
+        ),
+        ForeignFile::Dependency(package) => format!(
+            "This likely means that the dependency{} which declares {name} is not compatible with \
+             Angular Ivy.",
+            named(package)
+        ),
+    }
 }
 
 fn list_code(list: &str) -> ErrorCode {
@@ -361,6 +425,14 @@ fn list_code(list: &str) -> ErrorCode {
     } else {
         ErrorCode::NgmoduleInvalidExport
     }
+}
+
+/// The error for an NgModule in `list` whose own scope has errors.
+fn poisoned_error(list: &str, origin: Span) -> OxcDiagnostic {
+    let message = format!(
+        "This {list} contains errors, which may affect components that depend on this NgModule."
+    );
+    ng_error(list_code(list), message).with_label(origin)
 }
 
 fn cycle_error(module: &Class<'_>, list: &str) -> OxcDiagnostic {
@@ -372,14 +444,40 @@ fn cycle_error(module: &Class<'_>, list: &str) -> OxcDiagnostic {
 fn invalid_reference(reference: &LocalImport<'_>, list: &str) -> OxcDiagnostic {
     let class = reference.class;
     let (name, span) = class.id.as_ref().map_or(("", class.span), |id| (id.name.as_str(), id.span));
-    let (target, annotation) = if list == "import" {
-        ("NgModule", "@NgModule")
-    } else {
-        ("NgModule, Component, Directive, or Pipe", "Angular")
-    };
+    not_a_module_error(name, list, reference.origin).and_label(span.label(missing_annotation(list)))
+}
+
+fn not_a_module_error(name: &str, list: &str, origin: Span) -> OxcDiagnostic {
+    let target =
+        if list == "import" { "NgModule" } else { "NgModule, Component, Directive, or Pipe" };
     ng_error(list_code(list), format!("'{name}' does not appear to be an {target} class."))
-        .with_label(reference.origin)
-        .and_label(span.label(format!("Is it missing an {annotation} annotation?")))
+        .with_label(origin)
+}
+
+fn missing_annotation(list: &str) -> String {
+    let annotation = if list == "import" { "@NgModule" } else { "Angular" };
+    format!("Is it missing an {annotation} annotation?")
+}
+
+/// NG6001 for the class `name` in the `declarations` of `module`.
+fn invalid_declaration(name: &str, module: &Class<'_>, origin: Span) -> OxcDiagnostic {
+    let module = module.id.as_ref().map_or("", |id| id.name.as_str());
+    let message = format!(
+        "The class '{name}' is listed in the declarations of the NgModule '{module}', but is not a \
+         directive, a component, or a pipe. Either remove it from the NgModule's declarations, or \
+         add an appropriate Angular decorator."
+    );
+    ng_error(ErrorCode::NgmoduleInvalidDeclaration, message).with_label(origin)
+}
+
+/// NG6008 for the class `name`, a standalone `kind`, in `declarations`.
+fn standalone_declaration(kind: &str, name: &str, origin: Span) -> OxcDiagnostic {
+    let message = format!(
+        "{} {name} is standalone, and cannot be declared in an NgModule. Did you mean to import it \
+         instead?",
+        capitalized(kind)
+    );
+    ng_error(ErrorCode::NgmoduleDeclarationIsStandalone, message).with_label(origin)
 }
 
 /// `Component` for `component`.

@@ -1,8 +1,13 @@
 //! What the entries of a component's `imports` and `deferredImports` are, wherever they are
 //! declared, as ngtsc's metadata readers tell it.
 
+use oxc_ast::ast::PropertyDefinition;
+
 use super::*;
 use crate::component::cross_file_elision::is_declaration_file;
+use crate::component::decorator_errors::{
+    ForeignEntry, ForeignFault, ForeignFaultKind, ForeignFile,
+};
 
 /// A class that an entry of `imports` or `deferredImports` names.
 #[derive(Debug, Clone)]
@@ -55,6 +60,26 @@ impl CrossFileAnalyzer {
         classes
     }
 
+    /// What the imported `entry` of the list `list` of an NgModule of `file` is there, whose text
+    /// is `source`. The classes that Angular compiles are only counted, unless `list` is
+    /// `declarations`, where a declaration file can't have them.
+    pub(crate) fn module_entry(
+        &self,
+        file: &Path,
+        source: &str,
+        entry: &Value<'_>,
+        list: &'static str,
+        implicit_standalone: bool,
+    ) -> Option<ForeignEntry> {
+        let file = self.inner.set_compiled_source(file, source);
+        let mut refs = Vec::new();
+        value_refs(entry, &file, &mut refs, false, false)?;
+        let mut entry = ForeignEntry { count: 0, is_list: false, faults: Vec::new() };
+        let list = ModuleField { name: list, implicit_standalone };
+        self.inner.collect_faults(&refs, None, list, true, &mut entry, 0)?;
+        Some(entry)
+    }
+
     /// The key [`ImportedClass::file`] has for `file`.
     pub(crate) fn file_key(&self, file: &Path) -> String {
         self.inner.modules.real_path(&file.to_string_lossy())
@@ -62,6 +87,169 @@ impl CrossFileAnalyzer {
 }
 
 impl Inner {
+    /// Adds what `refs` are to `entry`. `None` when that can't be told.
+    fn collect_faults(
+        &self,
+        refs: &[RawRef],
+        owner: Option<&str>,
+        list: ModuleField,
+        is_direct: bool,
+        entry: &mut ForeignEntry,
+        depth: u16,
+    ) -> Option<()> {
+        if depth > MAX_EXPORT_CHAIN {
+            return None;
+        }
+        for raw in refs {
+            let class = self.resolve_ref(raw, owner, 0)?;
+            let declared = self.declared(&class.decl);
+            if let Some(Declared::List(items) | Declared::TypeList(items)) = declared.as_deref() {
+                // `const X = A.forRoot()` is such a list too, as is `const X = A`.
+                let owner = class.owner.as_deref();
+                entry.is_list |= is_direct && self.is_const_array(&class);
+                self.collect_faults(items, owner, list, false, entry, depth + 1)?;
+                continue;
+            }
+            let is_declaration = is_declaration_file(Path::new(&class.decl.file));
+            let kind = match declared.as_deref() {
+                Some(declared) => fault_of(declared, list, is_declaration),
+                None => Some(match self.undeclared(&class)? {
+                    Undeclared::NoClass => ForeignFaultKind::NoClass,
+                    Undeclared::Undecorated | Undeclared::Compiled
+                        if list.name == "declarations" && is_declaration =>
+                    {
+                        ForeignFaultKind::Compiled
+                    }
+                    Undeclared::Undecorated => ForeignFaultKind::Undecorated(if !is_declaration {
+                        ForeignFile::Source
+                    } else if class.decl.file.contains("node_modules") {
+                        ForeignFile::Library(class.owner)
+                    } else {
+                        ForeignFile::Dependency(class.owner)
+                    }),
+                    Undeclared::Compiled => {
+                        self.exports_no_module(&class).filter(|is_poisoned| *is_poisoned)?;
+                        ForeignFaultKind::Poisoned
+                    }
+                }),
+            };
+            entry.count += 1;
+            if let Some(kind) = kind {
+                entry.faults.push(ForeignFault { name: class.decl.name, kind, is_direct });
+            }
+        }
+        Some(())
+    }
+
+    /// Whether `exports` of the NgModule `class` of a declaration file has a
+    /// `ReturnType<typeof X.method>`, as Angular writes `X.method()` there for isolated
+    /// declarations, that is no `ModuleWithProviders`. `None` when that can't be told.
+    fn exports_no_module(&self, class: &ClassRef) -> Option<bool> {
+        enum Callee {
+            Method(RawRef, String),
+            Name(RawRef),
+        }
+        let file = &class.decl.file;
+        let callees = self.parsed_file(file)?.with(|_, program, consts| {
+            let field = static_field(find_class(program, &class.decl.name)?, "ɵmod")?;
+            let TSType::TSTypeReference(ty) = &field.type_annotation.as_ref()?.type_annotation
+            else {
+                return None;
+            };
+            let [_, _, _, TSType::TSTupleType(exports)] =
+                ty.type_arguments.as_ref()?.params.as_slice()
+            else {
+                return None;
+            };
+            let mut callees = Vec::new();
+            for export in &exports.element_types {
+                let export = match export {
+                    TSTupleElement::TSTypeQuery(_) => continue,
+                    TSTupleElement::TSTypeReference(reference) => reference,
+                    _ => return None,
+                };
+                let [TSType::TSTypeQuery(callee)] =
+                    export.type_arguments.as_ref()?.params.as_slice()
+                else {
+                    return None;
+                };
+                if !matches!(&export.type_name, TSTypeName::IdentifierReference(name)
+                    if name.name == "ReturnType")
+                {
+                    return None;
+                }
+                callees.push(match callee.expr_name.as_ts_type_name()? {
+                    TSTypeName::QualifiedName(name)
+                        if !matches!(&name.left, TSTypeName::IdentifierReference(left)
+                            if consts.scope().import(&left.name)
+                                .is_some_and(|import| import.imported.is_none())) =>
+                    {
+                        Callee::Method(
+                            type_name_ref(file, &name.left)?,
+                            name.right.name.to_string(),
+                        )
+                    }
+                    name => Callee::Name(type_name_ref(file, name)?),
+                });
+            }
+            Some(callees)
+        })?;
+        let owner = class.owner.as_deref();
+        for callee in &callees {
+            let read = match callee {
+                Callee::Method(class, method) => {
+                    self.mwp_read(&self.resolve_ref(class, owner, 0)?, Some(method), 0)
+                }
+                Callee::Name(name) => {
+                    let callee = self.resolve_ref(name, owner, 0)?;
+                    let is_value = self.parsed_file(&callee.decl.file)?.with(|_, program, _| {
+                        is_opaque_value(program, &callee.decl.name)
+                            || find_class(program, &callee.decl.name).is_some()
+                    });
+                    if is_value { MwpRead::Dynamic } else { self.mwp_read(&callee, None, 0) }
+                }
+            };
+            match read {
+                MwpRead::Known(_) => {}
+                MwpRead::Dynamic => return Some(true),
+                MwpRead::Unknown => return None,
+            }
+        }
+        Some(false)
+    }
+
+    /// What `class` is, for which [`Self::declared`] has nothing. `None` when that can't be told.
+    fn undeclared(&self, class: &ClassRef) -> Option<Undeclared> {
+        let decl = &class.decl;
+        let path = Path::new(&decl.file);
+        // JavaScript has the static fields of a compiled class in many forms.
+        let is_typescript = path
+            .extension()
+            .is_some_and(|extension| ["ts", "tsx", "mts", "cts"].iter().any(|ts| extension == *ts));
+        if !is_typescript || decl.name == "default" {
+            return None;
+        }
+        self.parsed_file(&decl.file)?.with(|_, program, consts| {
+            let Some(class) = find_class(program, &decl.name) else {
+                return is_opaque_value(program, &decl.name).then_some(Undeclared::NoClass);
+            };
+            if is_declaration_file(path) {
+                let is_compiled = ["ɵcmp", "ɵdir", "ɵpipe", "ɵmod"]
+                    .iter()
+                    .any(|field| static_field(class, field).is_some());
+                return Some(if is_compiled {
+                    Undeclared::Compiled
+                } else {
+                    Undeclared::Undecorated
+                });
+            }
+            let is_decorated = ["Component", "Directive", "Pipe", "NgModule"].iter().any(|kind| {
+                find_angular_class_decorator(&class.decorators, kind, consts).is_some()
+            });
+            (!is_decorated).then_some(Undeclared::Undecorated)
+        })
+    }
+
     fn collect_imported(
         &self,
         refs: &[RawRef],
@@ -85,20 +273,18 @@ impl Inner {
                 self.collect_imported(items, owner, implicit_standalone, classes, depth + 1);
                 continue;
             }
-            let Some(standalone) = self.standalone_of(&class.decl, implicit_standalone) else {
-                continue;
-            };
             let kind = match declared.as_deref() {
-                Some(Declared::Directive { is_component, selector, .. }) => {
+                Some(Declared::Directive { is_component, selector, standalone, .. }) => {
                     ImportedKind::Directive {
                         is_component: *is_component,
                         selector: selector.clone(),
-                        standalone: standalone.value,
+                        standalone: standalone.known(implicit_standalone),
                     }
                 }
-                Some(Declared::Pipe { name }) => {
-                    ImportedKind::Pipe { name: name.clone(), standalone: standalone.value }
-                }
+                Some(Declared::Pipe { name, standalone }) => ImportedKind::Pipe {
+                    name: name.clone(),
+                    standalone: standalone.known(implicit_standalone),
+                },
                 Some(Declared::NgModule { exports, .. }) => {
                     let exports = self.exported_scope(&class, exports);
                     let exports = exports.iter().flat_map(|exports| exports.iter());
@@ -110,74 +296,101 @@ impl Inner {
                             .collect(),
                     }
                 }
-                None if !standalone.is_decorated => ImportedKind::Undecorated,
-                _ => continue,
+                Some(Declared::List(_) | Declared::TypeList(_)) => continue,
+                None => match self.undeclared(&class) {
+                    Some(Undeclared::Undecorated) => ImportedKind::Undecorated,
+                    _ => continue,
+                },
             };
             let Decl { file, name } = class.decl;
             classes.push(ImportedClass { file, name, kind });
         }
     }
+}
 
-    /// The `standalone` of the class `decl`. `None` when it is no class that can be read.
-    fn standalone_of(&self, decl: &Decl, implicit_standalone: bool) -> Option<Standalone> {
-        let is_declaration = is_declaration_file(Path::new(&decl.file));
-        self.parsed_file(&decl.file)?.with(|_, program, consts| {
-            let class = find_class(program, &decl.name)?;
-            if is_declaration {
-                return Some(declared_standalone(class));
-            }
-            let mut decorated = ["Component", "Directive", "Pipe", "NgModule"]
-                .iter()
-                .filter_map(|kind| find_angular_class_decorator(&class.decorators, kind, consts));
-            let Some(decorator) = decorated.next() else {
-                return Some(Standalone { value: None, is_decorated: false });
-            };
-            let value = match crate::directive::class_decorator_config(decorator) {
-                Some(config) => match crate::directive::config_property(config, "standalone") {
-                    Some(expr) => match Evaluator::new(consts).evaluate(expr) {
-                        Value::Bool(standalone) => Some(standalone),
-                        _ => None,
-                    },
-                    None => Some(implicit_standalone),
-                },
-                None => Some(implicit_standalone),
-            };
-            Some(Standalone { value, is_decorated: true })
-        })
+/// A declaration that has no scope to read.
+enum Undeclared {
+    /// A variable with neither a value nor a type that tells one.
+    NoClass,
+    /// A class without an Angular decorator, or a field of a compiled one.
+    Undecorated,
+    /// A class of a declaration file with such a field, in a form that isn't read.
+    Compiled,
+}
+
+/// A list of an NgModule.
+#[derive(Clone, Copy)]
+struct ModuleField {
+    name: &'static str,
+    implicit_standalone: bool,
+}
+
+/// What ngtsc has against a class that Angular compiles in `list`, as far as the class alone tells.
+/// Where one that isn't standalone comes from this program, the NgModule that declares it is part
+/// of the error.
+fn fault_of(
+    declared: &Declared,
+    list: ModuleField,
+    is_declaration: bool,
+) -> Option<ForeignFaultKind> {
+    if list.name == "declarations" && is_declaration {
+        return Some(ForeignFaultKind::Compiled);
+    }
+    let (kind, standalone) = match declared {
+        Declared::Directive { is_component: true, standalone, .. } => ("component", standalone),
+        Declared::Directive { standalone, .. } => ("directive", standalone),
+        Declared::Pipe { standalone, .. } => ("pipe", standalone),
+        Declared::NgModule { .. } => {
+            return (list.name == "declarations").then_some(ForeignFaultKind::NgModule);
+        }
+        Declared::List(_) | Declared::TypeList(_) => return None,
+    };
+    match (list.name, standalone.known(list.implicit_standalone)?) {
+        ("declarations", true) => Some(ForeignFaultKind::Standalone(kind)),
+        ("imports", false) if is_declaration => Some(ForeignFaultKind::NotStandalone(kind)),
+        _ => None,
     }
 }
 
-struct Standalone {
-    value: Option<bool>,
-    /// Whether the class has an Angular decorator, or a compiled one's static field.
-    is_decorated: bool,
-}
-
-/// The `IsStandalone` of the type a declaration file gives `ɵcmp`, `ɵdir` or `ɵpipe`: `false`
-/// without one, as for ngtsc's `DtsMetadataReader`.
-fn declared_standalone(class: &Class<'_>) -> Standalone {
-    let mut is_decorated = false;
-    for element in &class.body.body {
-        let ClassElement::PropertyDefinition(property) = element else { continue };
-        let PropertyKey::StaticIdentifier(key) = &property.key else { continue };
-        let index = match key.name.as_str() {
-            "ɵcmp" | "ɵdir" => 7,
-            "ɵpipe" => 2,
-            "ɵmod" => {
-                is_decorated = true;
-                continue;
-            }
-            _ => continue,
+/// Whether `name` is a variable or function of `program` that ngtsc's evaluator only refers to: one
+/// that is declared without a value, whose type tells none either (`visitType`).
+fn is_opaque_value(program: &Program<'_>, name: &str) -> bool {
+    program.body.iter().any(|statement| {
+        let declaration = match statement {
+            Statement::ExportDeclaration(export) => &export.declaration,
+            statement => match statement.as_declaration() {
+                Some(declaration) => declaration,
+                None => return false,
+            },
         };
-        let argument = property.type_annotation.as_ref().and_then(|ty| match &ty.type_annotation {
-            TSType::TSTypeReference(reference) => {
-                reference.type_arguments.as_ref()?.params.get(index)
-            }
-            _ => None,
-        });
-        let value = matches!(argument, Some(TSType::TSLiteralType(literal))
-            if matches!(&literal.literal, TSLiteral::BooleanLiteral(value) if value.value));
-        return Standalone { value: Some(value), is_decorated: true };
-    }
-    Standalone { value: None, is_decorated }
+        let Declaration::VariableDeclaration(variables) = declaration else { return false };
+        variables.declare
+            && variables.declarations.iter().any(|variable| {
+                variable.init.is_none()
+                    && variable.id.get_binding_identifier().is_some_and(|id| id.name == name)
+                    && variable.type_annotation.as_ref().is_none_or(|ty| {
+                        !matches!(
+                            ty.type_annotation,
+                            TSType::TSLiteralType(_)
+                                | TSType::TSTupleType(_)
+                                | TSType::TSNamedTupleMember(_)
+                                | TSType::TSTypeOperatorType(_)
+                                | TSType::TSTypeQuery(_)
+                        )
+                    })
+            })
+    })
+}
+
+/// The static field `name` of a declaration file's `class`.
+fn static_field<'p, 'a>(class: &'p Class<'a>, name: &str) -> Option<&'p PropertyDefinition<'a>> {
+    class.body.body.iter().find_map(|element| match element {
+        ClassElement::PropertyDefinition(property)
+            if property.r#static
+                && matches!(&property.key, PropertyKey::StaticIdentifier(key) if key.name == name) =>
+        {
+            Some(&**property)
+        }
+        _ => None,
+    })
 }

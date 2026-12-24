@@ -114,6 +114,12 @@ const CHAINED_TEXT: Record<string, RegExp> = {
   NG1053: /\n/,
 }
 
+/**
+ * The errors whose advice ngtsc has as related information, at a class. Oxc gives it as advice for
+ * a class of another file, as its labels are places in the compiled one.
+ */
+const RELATED_IN_OTHER_FILE = new Set(['NG6002', 'NG6003'])
+
 interface OxcCompilation {
   source: ts.SourceFile
   result: TransformResult
@@ -325,12 +331,13 @@ class OxcProgram {
         : position === null
           ? error.helpMessage
           : null
+    const isElsewhere = RELATED_IN_OTHER_FILE.has(name) && advice != null
     return {
       source: 'ngtsc',
       category,
       code,
       messageText:
-        advice == null
+        advice == null || isElsewhere
           ? messageText
           : {
               messageText,
@@ -341,6 +348,18 @@ class OxcProgram {
       file,
       start,
       length,
+      ...(isElsewhere && {
+        relatedInformation: [
+          {
+            category: ts.DiagnosticCategory.Message,
+            code: 0,
+            file: undefined,
+            start: undefined,
+            length: undefined,
+            messageText: advice,
+          },
+        ],
+      }),
       ...(related.length > 0 && {
         relatedInformation: related.map((span) => ({
           category: ts.DiagnosticCategory.Message,

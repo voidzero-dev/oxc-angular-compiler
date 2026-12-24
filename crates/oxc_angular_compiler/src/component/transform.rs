@@ -39,8 +39,9 @@ use super::decorator::{
     find_component_decorator, resource_not_found_errors,
 };
 use super::decorator_errors::{
-    directive_argument_error, find_service_decorator, injectable_error, ng_module_errors,
-    pipe_error, primary_decorator, service_error, strict_standalone_error, undecorated_class_error,
+    ReadForeign, directive_argument_error, find_service_decorator, injectable_error,
+    ng_module_errors, pipe_error, primary_decorator, service_error, strict_standalone_error,
+    undecorated_class_error,
 };
 #[cfg(feature = "cross_file_elision")]
 use super::decorator_metadata::DecoratorMetadata;
@@ -6205,6 +6206,23 @@ fn transform_angular_file_aot(
         }
     }
     let mut module_scopes: Option<ModuleScopes<'_>> = None;
+    // ngtsc reads the classes of an NgModule's lists wherever they are declared.
+    #[cfg(feature = "cross_file_elision")]
+    let read_foreign = |entry: &crate::directive::Value<'_>, list: &'static str| {
+        let analyzer = cross_file_analyzer.as_ref()?;
+        analyzer.module_entry(
+            std::path::Path::new(path),
+            source,
+            entry,
+            list,
+            options.implicit_standalone(),
+        )
+    };
+    #[cfg(feature = "cross_file_elision")]
+    let read_foreign =
+        Some(&read_foreign as ReadForeign<'_, '_>).filter(|_| options.resolve_imported_values);
+    #[cfg(not(feature = "cross_file_elision"))]
+    let read_foreign: Option<ReadForeign<'_, '_>> = None;
     let mut found_failed = FailedClasses::default();
     let is_update = update.is_some();
     if let Some(update) = &mut update {
@@ -6525,21 +6543,31 @@ fn transform_angular_file_aot(
             // decorator, and of the `@Injectable`.
             let mut primary_failed = primary.is_some();
             let errors_before = result.diagnostics.len();
-            let argument_error = match primary {
-                Some(("Component" | "Directive", decorator)) => directive_argument_error(decorator),
-                Some(("Pipe", decorator)) => pipe_error(decorator, string_consts),
+            let argument_errors: std::vec::Vec<_> = match primary {
+                Some(("Component" | "Directive", decorator)) => {
+                    directive_argument_error(decorator).into_iter().collect()
+                }
+                Some(("Pipe", decorator)) => {
+                    pipe_error(decorator, string_consts).into_iter().collect()
+                }
                 Some((_, decorator)) => {
                     let is_standalone =
                         |class| is_standalone_component(class, string_consts, implicit_standalone);
-                    match ng_module_errors(class, decorator, string_consts, is_standalone) {
+                    match ng_module_errors(
+                        class,
+                        decorator,
+                        string_consts,
+                        is_standalone,
+                        read_foreign,
+                    ) {
                         Ok((errors, _)) => {
                             module_errors = errors;
-                            None
+                            std::vec::Vec::new()
                         }
-                        Err(error) => Some(error),
+                        Err(errors) => errors,
                     }
                 }
-                None => None,
+                None => std::vec::Vec::new(),
             };
             // The `@Injectable` handler reads the class on its own.
             let injectable_decorator =
@@ -6547,9 +6575,9 @@ fn transform_angular_file_aot(
             let injectable_error =
                 injectable_decorator.and_then(|decorator| injectable_error(class, decorator));
             let argument_failed =
-                argument_error.is_some() || (primary.is_none() && injectable_error.is_some());
+                !argument_errors.is_empty() || (primary.is_none() && injectable_error.is_some());
             let mut injectable_failed = injectable_error.is_some();
-            let argument_errors = argument_error.into_iter().chain(injectable_error);
+            let argument_errors = argument_errors.into_iter().chain(injectable_error);
             result.diagnostics.extend(argument_errors.map(OxcDiagnostic::from));
             if !argument_failed {
                 // `inputs:`/`outputs:` forms ngtsc rejects, rather than dropping them silently.
@@ -6713,8 +6741,9 @@ fn transform_angular_file_aot(
                     &consts_of,
                     implicit_standalone,
                 ));
-                let scopes = module_scopes
-                    .get_or_insert_with(|| ModuleScopes::new(&declared_classes, &consts_of));
+                let scopes = module_scopes.get_or_insert_with(|| {
+                    ModuleScopes::new(&declared_classes, &consts_of, read_foreign)
+                });
                 let mut only_error = None;
                 match primary {
                     Some(("NgModule", _)) => match scopes.module_errors(
