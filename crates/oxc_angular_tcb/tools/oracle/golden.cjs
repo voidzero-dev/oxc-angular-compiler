@@ -173,6 +173,24 @@ function writeBlocks(file, header, records, { sample }) {
   )
 }
 
+/** Writes the golden file of whole check files. */
+function writeContexts(file, header, records, { sample }) {
+  const text = ({ updates, genesis }) => {
+    const messages = genesis.flatMap(([, found]) => found.map(({ message }) => message))
+    return [...updates.map(([, updated]) => updated), ...messages].join('\n')
+  }
+  const size = records.reduce((sum, record) => sum + json(record).length, 0)
+  const isSampled = sample > 0 && size > sample * 1024
+  const kept = isSampled ? sampled(records, sample, text, (record) => [json(record)]) : records
+  const cases = distinct(kept.map(compact))
+  write(
+    file,
+    header,
+    {},
+    cases.map((value) => JSON.stringify(value)),
+  )
+}
+
 /** Writes the golden file of `createHostElement`. */
 function writeHosts(file, records) {
   write(
@@ -183,4 +201,4 @@ function writeHosts(file, records) {
   )
 }
 
-module.exports = { writeBindings, writeBlocks, writeHosts }
+module.exports = { writeBindings, writeBlocks, writeContexts, writeHosts }

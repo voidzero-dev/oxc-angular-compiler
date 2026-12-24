@@ -79,6 +79,8 @@ class Recorder {
     this.hostElements = new WeakMap()
     /** What was recorded for each bound target. */
     this.boundTargets = new WeakMap()
+    /** What made each bound target. */
+    this.binders = new WeakMap()
     this.current = null
     globalThis.oracle = this
     this.hook()
@@ -109,6 +111,7 @@ class Recorder {
     const binder = this.load('compiler/src/render3/view/t2_binder.ts')
     wrap(binder.R3TargetBinder.prototype, 'bind', function (bind, target) {
       const bound = bind.call(this, target)
+      recorder.binders.set(bound, this)
       recorder.bound(this, bound)
       return bound
     })

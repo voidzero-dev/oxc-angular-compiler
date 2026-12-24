@@ -6,18 +6,24 @@
  *     node crates/oxc_angular_tcb/tools/oracle/main.cjs specs
  *     node crates/oxc_angular_tcb/tools/oracle/main.cjs hosts
  *     node crates/oxc_angular_tcb/tools/oracle/main.cjs project <tsconfig> [options]
+ *     node crates/oxc_angular_tcb/tools/oracle/main.cjs contexts specs
+ *     node crates/oxc_angular_tcb/tools/oracle/main.cjs contexts project <tsconfig> [options]
  *
  * `specs` records Angular's specs of the binder and of template type checking. `hosts` records the
  * nodes that host bindings are made to. `project` compiles a project as `ngc --noEmit` does and
- * records its components. Options:
+ * records its components. With `contexts` before them, `specs` and `project` record whole check
+ * files in place of single blocks, for `tests/contexts`. Options:
  *
  *     --out <dir>    write `<dir>/binder/<name>.json` and `<dir>/tcb/<name>.json`, not the golden
  *                    files of the two crates. Set `ORACLE_GOLDEN=<dir>` to run the Rust tests on
  *                    them
  *     --name <name>  the name of the project's files; by default that of its directory
+ *     --root <dir>   what the names of files are relative to, if not the directory of the tsconfig
  *     --sample <KiB> keep cases of about this size in each file, with as many different statements
  *                    as possible
  *     --lenient      read stylesheets as empty, for projects whose Sass is not compiled
+ *     --copy         with `contexts`: copy a source into its check file where ngtsc would edit it
+ *                    (`InliningMode.CopySourceToTcb`), and write the cases that do so
  *     --shims <file> compare the generated shims with those of another ngtsc: a JSON object of
  *                    file names and texts
  *
@@ -34,6 +40,16 @@
  *     node crates/oxc_angular_tcb/tools/oracle/main.cjs project \
  *       crates/oxc_angular_tcb/tests/golden/project/tsconfig.cases.json --out <dir> --name cases
  *
+ * The golden files of whole check files are made with
+ *
+ *     node crates/oxc_angular_tcb/tools/oracle/main.cjs contexts specs --sample 100
+ *     node crates/oxc_angular_tcb/tools/oracle/main.cjs contexts specs --sample 40 --copy
+ *     node crates/oxc_angular_tcb/tools/oracle/main.cjs contexts project \
+ *       crates/oxc_angular_project/tests/fixtures/<project>/tsconfig.json \
+ *       --root crates/oxc_angular_project/tests/fixtures --name project_<project>
+ *
+ * and the last one again with `--copy`, for each project in `fixtures`.
+ *
  * Needs `pnpm install` and the submodule. A file name in a recording is relative to the project, and
  * for a package it starts at the last `node_modules`.
  */
@@ -42,7 +58,8 @@ const os = require('node:os')
 const path = require('node:path')
 const { parseArgs } = require('node:util')
 
-const { writeBindings, writeBlocks, writeHosts } = require('./golden.cjs')
+const { recordContexts } = require('./contexts.cjs')
+const { writeBindings, writeBlocks, writeContexts, writeHosts } = require('./golden.cjs')
 const { recordHosts } = require('./hosts.cjs')
 const { runSpecs } = require('./jasmine.cjs')
 const { Recorder } = require('./record.cjs')
@@ -74,6 +91,20 @@ const SPECS = {
     `${NGTSC}/selectorless_spec.ts`,
     `${NGTSC}/template_typecheck_spec.ts`,
   ],
+}
+
+/** The specs whose check files are recorded. */
+const CONTEXTS = {
+  type_check_block: [`${TYPECHECK}/type_check_block_spec.ts`],
+  type_constructor: [
+    `${TYPECHECK}/type_constructor_spec.ts`,
+    `${TYPECHECK}/type_parameter_emitter_spec.ts`,
+    `${TYPECHECK}/program_spec.ts`,
+    `${TYPECHECK}/type_checker_spec.ts`,
+  ],
+  signals: SPECS.signals,
+  host_bindings: SPECS.host_bindings,
+  diagnostics: SPECS.diagnostics,
 }
 
 /** Links the typings of the installed packages where the specs look for Bazel's runfiles. */
@@ -124,6 +155,14 @@ function prepareRunfiles() {
 }
 
 function writeGolden(recorder, name, header, out, options) {
+  if (recorder.contexts?.length === 0) return
+  if (recorder.contexts !== undefined) {
+    const file =
+      out === undefined
+        ? path.join(REPO, `crates/oxc_angular_tcb/tests/golden/contexts/${name}.json`)
+        : path.resolve(out, 'contexts', `${name}.json`)
+    return writeContexts(file, header, recorder.contexts, options)
+  }
   const file = (crate) =>
     out === undefined
       ? path.join(REPO, `crates/oxc_angular_${crate}/tests/golden/${name}.json`)
@@ -132,12 +171,19 @@ function writeGolden(recorder, name, header, out, options) {
   if (recorder.blocks.length > 0) writeBlocks(file('tcb'), header, recorder.blocks, options)
 }
 
-async function recordSpecs(out) {
-  prepareRunfiles()
+function newRecorder({ contexts, copy }) {
   const recorder = new Recorder(path.join(CACHE, 'sources'))
-  for (const [name, files] of Object.entries(SPECS)) {
+  if (contexts) recordContexts(recorder, { copy })
+  return recorder
+}
+
+async function recordSpecs({ contexts, out, sample, copy }) {
+  prepareRunfiles()
+  const recorder = newRecorder({ contexts, copy })
+  for (const [name, files] of Object.entries(contexts ? CONTEXTS : SPECS)) {
     recorder.bindings = []
     recorder.blocks = []
+    if (contexts) recorder.contexts = []
     let passed = 0
     for (const file of files) {
       const spec = path.basename(file).replace(/[._]spec\.ts$/, '')
@@ -147,23 +193,29 @@ async function recordSpecs(out) {
       )
       passed += results.passed
       for (const { title, error } of results.failed) {
+        // The specs expect the texts of the mode that they have chosen.
+        if (copy) continue
         process.exitCode = 1
-        console.error(`FAILED ${spec}: ${title}\n${error.stack}`)
+        console.error(`FAILED ${spec}: ${String(title)}\n${String(error.stack)}`)
       }
     }
     console.log(`${name}: ${passed} specs pass`)
-    writeGolden(recorder, name, { source: files }, out, { tree: true })
+    const options = { tree: true, sample: Number(sample ?? 0) }
+    writeGolden(recorder, copy ? `${name}--copy` : name, { source: files }, out, options)
   }
 }
 
-function recordProject(tsconfig, { name, out, sample, lenient, shims }) {
+function recordProject(tsconfig, { name, root, out, sample, lenient, shims, contexts, copy }) {
   tsconfig = path.resolve(tsconfig)
-  const root = path.dirname(tsconfig)
-  name ??= path.basename(root)
-  const recorder = new Recorder(path.join(CACHE, 'sources'))
+  name ??= path.basename(path.dirname(tsconfig))
+  if (copy) name += '--copy'
+  root = path.resolve(root ?? path.dirname(tsconfig))
+  const recorder = newRecorder({ contexts, copy })
   const ng = recorder.load('compiler-cli/index.ts')
   recorder.relative = (text) =>
     text.replace(/^.*\/node_modules\//, 'node_modules/').replace(`${root}/`, '')
+  recorder.relativeText = (text) =>
+    text.replaceAll(/\S*\/node_modules\//g, 'node_modules/').replaceAll(`${root}/`, '')
 
   const { options, rootNames, errors } = ng.readConfiguration(tsconfig)
   if (errors.length > 0) throw new Error(ts.formatDiagnostics(errors, ts.createCompilerHost({})))
@@ -179,6 +231,13 @@ function recordProject(tsconfig, { name, out, sample, lenient, shims }) {
     return addDirective.call(this, ref, ...rest)
   }
   const program = new ng.NgtscProgram(rootNames, options, host)
+  const sources = program
+    .getTsProgram()
+    .getSourceFiles()
+    .filter(
+      ({ isDeclarationFile, fileName }) => !isDeclarationFile && !/\.ng\w+\.ts$/.test(fileName),
+    )
+    .map(({ fileName }) => recorder.relative(fileName))
   const diagnostics = [
     ...program.getNgOptionDiagnostics(),
     ...program.getNgStructuralDiagnostics(),
@@ -205,7 +264,8 @@ function recordProject(tsconfig, { name, out, sample, lenient, shims }) {
     }
     if (different.length > 0) process.exitCode = 1
   }
-  writeGolden(recorder, name, { source: [name] }, out, {
+  const header = { source: [name], ...(contexts && { sources }) }
+  writeGolden(recorder, name, header, out, {
     sample: Number(sample ?? 0),
     tree: out !== undefined,
   })
@@ -216,17 +276,23 @@ const { positionals, values } = parseArgs({
   options: {
     out: { type: 'string' },
     name: { type: 'string' },
+    root: { type: 'string' },
     sample: { type: 'string' },
     lenient: { type: 'boolean', default: false },
+    copy: { type: 'boolean', default: false },
     shims: { type: 'string' },
   },
 })
 globalThis.ngDevMode = false
-if (positionals[0] === 'specs') void recordSpecs(values.out)
+const contexts = positionals[0] === 'contexts'
+if (contexts) positionals.shift()
+if (positionals[0] === 'specs') void recordSpecs({ ...values, contexts })
 else if (positionals[0] === 'hosts') {
   writeHosts(
     path.join(REPO, 'crates/oxc_angular_tcb/tests/golden/upstream/hosts.json'),
     recordHosts(new Recorder(path.join(CACHE, 'sources'))),
   )
-} else if (positionals[0] === 'project' && positionals[1]) recordProject(positionals[1], values)
-else throw new Error('Expected `specs`, `hosts` or `project <tsconfig>`; see the head of main.cjs')
+} else if (positionals[0] === 'project' && positionals[1]) {
+  recordProject(positionals[1], { ...values, contexts })
+} else
+  throw new Error('Expected `specs`, `hosts` or `project <tsconfig>`; see the head of main.cjs')
