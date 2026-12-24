@@ -21,6 +21,7 @@ mod hmr_fingerprint;
 mod hoist;
 mod host_directive_errors;
 mod import_elision;
+mod inherited_constructor;
 pub(crate) mod lib_type_names;
 mod merged_namespaces;
 mod metadata;

@@ -447,7 +447,9 @@ pub struct TransformOptions {
     /// the constructor, after the parameter properties are assigned, and a
     /// field without one is dropped, as `tsc` does. Else fields stay class
     /// fields, whose initializers can't read a parameter property. AOT output
-    /// is TypeScript: the transform that strips the types lowers its fields.
+    /// is TypeScript: the transform that strips the types lowers its fields. For
+    /// it, a derived class with fields gets the constructor `tsc` writes, by
+    /// which Angular knows that the dependencies are those of the base class.
     ///
     /// Default: `None`, the value in the tsconfig (`tsconfig_path`) where
     /// `cross_file_elision` or `resolve_imported_values` reads other files
@@ -3678,6 +3680,13 @@ fn strip_typescript(
         }
     }
     oxc_ast_visit::VisitMut::visit_program(&mut KeepConstEnumObjects { ambient: 0 }, &mut program);
+
+    if !use_define {
+        super::inherited_constructor::add_inherited_constructors(
+            &mut program,
+            oxc_ast::builder::AstBuilder::new(allocator),
+        );
+    }
 
     // The transformer's enum lowering reads the member values that
     // `with_enum_eval` computes; without them it panics on any `enum`.
@@ -8012,7 +8021,14 @@ fn transform_angular_file_aot(
         ));
     }
 
-    // 5f. The signal `debugName` edits of the text the file keeps.
+    // 5f. The constructors that Angular's runtime compiler reads as inherited
+    // ones, where the transform that strips the types lowers class fields.
+    if source.contains("extends") && !uses_define_for_class_fields(options, path) {
+        edits
+            .extend(super::inherited_constructor::inherited_constructor_edits(&parser_ret.program));
+    }
+
+    // 5g. The signal `debugName` edits of the text the file keeps.
     let debug_name_edits = debug_names_scope.finish().into_file_edits(&edits);
     edits.extend(debug_name_edits);
 
