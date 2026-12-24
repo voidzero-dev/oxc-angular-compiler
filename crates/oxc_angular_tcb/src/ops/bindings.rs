@@ -17,6 +17,7 @@ use super::expression::push_tcb_expression;
 use super::scope::Scope;
 use super::signal_forms::SyntheticFieldValue;
 use crate::api::TcbDirectiveMetadata;
+use crate::expression::Operand;
 use crate::oob::TwoWayBindingConsumer;
 
 /// The value of an attribute.
@@ -219,6 +220,7 @@ pub(crate) fn push_widened_value<'t, 'a>(
     tcb: &mut Context<'_, 't, 'a>,
     scope: Scope,
 ) -> Comments {
+    let changes = tcb.config.changes;
     let (start, end) = if !tcb.config.check_type_of_input_bindings {
         // If checking the type of bindings is disabled, cast the resulting expression to 'any'
         // before the assignment.
@@ -226,7 +228,17 @@ pub(crate) fn push_widened_value<'t, 'a>(
     } else if !tcb.config.strict_null_input_bindings {
         // If strict null checks are disabled, erase `null` and `undefined` from the type by
         // wrapping the expression in a non-null assertion.
-        ("(", ")!")
+        let needs_parentheses = match value {
+            TcbBoundValue::Expression(value) => {
+                Operand::of(value, changes) != Operand::LeftHandSide
+            }
+            TcbBoundValue::Text(_) | TcbBoundValue::Field(_) => false,
+        };
+        if changes.has(Change::OperandsAsText) || needs_parentheses {
+            ("(", ")!")
+        } else {
+            ("", "!")
+        }
     } else {
         // No widening is requested, use the expression as is.
         return push_value(value, out, tcb, scope);

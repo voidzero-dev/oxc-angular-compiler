@@ -162,6 +162,8 @@ changes! {
 
     // Expressions.
 
+    /// The spans of `typeof a` and `void a` are not those of `a` (3a56c1367).
+    SpansOfTypeofAndVoid: release(21, 0, 7), rc(21, 1, 0);
     /// The parser keeps parentheses (d4cfeb0a8).
     ParenthesizedExpressions: next(20, 0, 2);
     /// What follows an escape in a host binding is at the text of the string, not at the whole
@@ -240,6 +242,9 @@ changes! {
 
     // Blocks of templates.
 
+    /// A pipe in the `track` expression of a loop is an error of the template, and not only of its
+    /// instructions (62cda789a).
+    RejectsPipesInTrack: release(20, 3, 5), next(21, 0, 8);
     /// The bindings of an element are not those of the directive in its `*` attribute, but only
     /// what that says itself (89cf62f90).
     OnlyMicrosyntaxInputs: release(20, 3, 1), next(21, 0, 4);
@@ -264,6 +269,9 @@ changes! {
     /// The span of an object literal is in its parentheses, which it always has. An error at all of
     /// it is one of what is around it (2c87f21ab).
     ParenthesizedLiteralMaps: release(21, 2, 2);
+    /// A block is put together as text. Before, TypeScript printed it and put an operand in
+    /// parentheses if it needs them, and only then (3828ef191).
+    OperandsAsText: release(21, 2, 2);
     /// The keys of object literals have spans (473dd3e1c).
     LiteralMapKeySpans: next(21, 2, 0);
     /// `a?.b` is written as `a?.b`, not as `0 as any ? a!.b : undefined` (47fcbc470).

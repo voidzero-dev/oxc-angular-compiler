@@ -4,7 +4,7 @@
 //! the text of a node once per level. Here all nodes append to one buffer. A node returns its own
 //! comments and does not write them, because its parent can put them in parentheses first.
 
-use oxc_angular_binder::changes::Change;
+use oxc_angular_binder::changes::{Change, Changes};
 use oxc_angular_binder::offsets::OffsetMap;
 use oxc_angular_compiler::AngularExpression;
 use oxc_angular_compiler::ast::expression::{
@@ -59,6 +59,56 @@ pub(crate) fn wrap_literal_map(out: &mut String, start: usize) {
     }
 }
 
+/// `ast` without the parentheses that are not there before [`Change::ParenthesizedExpressions`].
+fn without_dropped_parentheses<'t, 'a>(
+    mut ast: &'t AngularExpression<'a>,
+    changes: Changes,
+) -> &'t AngularExpression<'a> {
+    if !changes.has(Change::ParenthesizedExpressions) {
+        while let AngularExpression::ParenthesizedExpression(parenthesized) = ast {
+            ast = &parenthesized.expression;
+        }
+    }
+    ast
+}
+
+/// How the text of an expression binds as an operand.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Operand {
+    /// It is a binary expression.
+    Binary,
+    /// It starts with an operator.
+    Unary,
+    /// `!`, `.` and `()` can follow it.
+    LeftHandSide,
+}
+
+impl Operand {
+    pub(crate) fn of(ast: &AngularExpression<'_>, changes: Changes) -> Self {
+        match without_dropped_parentheses(ast, changes) {
+            // These are written in parentheses.
+            AngularExpression::Binary(ast)
+                if ast.operation.is_assignment() && !changes.has(Change::AssignmentsAsBinary) =>
+            {
+                Self::LeftHandSide
+            }
+            AngularExpression::Binary(_)
+            | AngularExpression::Interpolation(_)
+            | AngularExpression::ArrowFunction(_) => Self::Binary,
+            AngularExpression::PrefixNot(_)
+            | AngularExpression::TypeofExpression(_)
+            | AngularExpression::VoidExpression(_) => Self::Unary,
+            _ => Self::LeftHandSide,
+        }
+    }
+}
+
+/// Whether an expression is in parentheses as an operand of `&&` or `===`: only TypeScript puts
+/// them there, see [`Change::OperandsAsText`].
+pub(crate) fn is_wrapped_operand(ast: &AngularExpression<'_>, changes: Changes) -> bool {
+    !changes.has(Change::OperandsAsText) && Operand::of(ast, changes) == Operand::Binary
+}
+
 struct TcbExprTranslator<'r, 't, 'a> {
     resolver: &'r mut dyn ExpressionResolver<'t, 'a>,
     config: &'r TypeCheckingConfig,
@@ -67,6 +117,7 @@ struct TcbExprTranslator<'r, 't, 'a> {
 
 impl<'t, 'a> TcbExprTranslator<'_, 't, 'a> {
     fn translate(&mut self, ast: &'t AngularExpression<'a>, out: &mut String) -> Comments {
+        let ast = without_dropped_parentheses(ast, self.config.changes);
         // First attempt to let any custom resolution logic provide a translation for the given
         // node.
         match self.resolver.resolve(ast, out) {
@@ -89,6 +140,20 @@ impl<'t, 'a> TcbExprTranslator<'_, 't, 'a> {
         self.resolver.wrapped(comments);
     }
 
+    /// Translates a node and prints it, in parentheses if `is_wrapped`.
+    fn print_operand(
+        &mut self,
+        ast: &'t AngularExpression<'a>,
+        is_wrapped: bool,
+        out: &mut String,
+    ) {
+        if is_wrapped {
+            self.print_wrapped(ast, out);
+        } else {
+            self.print(ast, out);
+        }
+    }
+
     /// Prints nodes with commas between them.
     fn print_all(&mut self, asts: &'t [AngularExpression<'a>], out: &mut String) {
         for (index, ast) in asts.iter().enumerate() {
@@ -103,6 +168,16 @@ impl<'t, 'a> TcbExprTranslator<'_, 't, 'a> {
         Comments::of_span(self.offsets.absolute_span(span))
     }
 
+    /// The span of `typeof` or `void` with its operand.
+    fn prefixed_span(&self, span: AbsoluteSourceSpan, operand: &AngularExpression<'_>) -> Comments {
+        let start = if self.config.changes.has(Change::SpansOfTypeofAndVoid) {
+            span.start
+        } else {
+            operand.source_span().start
+        };
+        self.span(AbsoluteSourceSpan::new(start, span.end))
+    }
+
     fn visit(&mut self, ast: &'t AngularExpression<'a>, out: &mut String) -> Comments {
         match ast {
             AngularExpression::Unary(ast) => {
@@ -112,7 +187,9 @@ impl<'t, 'a> TcbExprTranslator<'_, 't, 'a> {
                 if ast.is_prefix {
                     out.push_str(ast.operator.as_str());
                 }
-                self.print(&ast.expr, out);
+                // There are parentheses in the expression, unless they were dropped.
+                let operand = Operand::of(&ast.expr, self.config.changes);
+                self.print_operand(&ast.expr, operand == Operand::Binary, out);
                 if !ast.is_prefix {
                     out.push_str(ast.operator.as_str());
                 }
@@ -233,12 +310,12 @@ impl<'t, 'a> TcbExprTranslator<'_, 't, 'a> {
             AngularExpression::TypeofExpression(ast) => {
                 out.push_str("typeof ");
                 self.print_wrapped(&ast.expression, out);
-                self.span(ast.source_span)
+                self.prefixed_span(ast.source_span, &ast.expression)
             }
             AngularExpression::VoidExpression(ast) => {
                 out.push_str("void ");
                 self.print_wrapped(&ast.expression, out);
-                self.span(ast.source_span)
+                self.prefixed_span(ast.source_span, &ast.expression)
             }
             AngularExpression::PropertyRead(ast) => {
                 let is_wrapped = !self.config.changes.has(Change::DeepSafeNavigationChains)
@@ -422,22 +499,25 @@ impl<'t, 'a> TcbExprTranslator<'_, 't, 'a> {
 
     fn visit_call(&mut self, ast: &'t Call<'a>, out: &mut String) -> Comments {
         let args = self.print_apart(&ast.args, out);
+        let callee = without_dropped_parentheses(&ast.receiver, self.config.changes);
 
         // `ve_will_infer_any_for` is true for each `Call`.
         let is_safe = matches!(
-            ast.receiver,
+            callee,
             AngularExpression::SafePropertyRead(_) | AngularExpression::SafeKeyedRead(_)
         );
         let kind = if is_safe { self.safe_call_kind(|| true) } else { CallKind::Regular };
         out.push_str(kind.start());
-        match &ast.receiver {
-            AngularExpression::PropertyRead(receiver) => {
-                match self.resolver.resolve(&ast.receiver, out) {
-                    Some(comments) => comments.push_to(out),
-                    None => self.print_property_access(receiver, out),
-                }
+        match callee {
+            AngularExpression::PropertyRead(receiver) => match self.resolver.resolve(callee, out) {
+                Some(comments) => comments.push_to(out),
+                None => self.print_property_access(receiver, out),
+            },
+            // As above, only what is left of dropped parentheses can need others.
+            callee => {
+                let operand = Operand::of(callee, self.config.changes);
+                self.print_operand(callee, operand != Operand::LeftHandSide, out);
             }
-            receiver => self.print(receiver, out),
         }
         kind.push_end(&args, out);
         self.span(ast.source_span)

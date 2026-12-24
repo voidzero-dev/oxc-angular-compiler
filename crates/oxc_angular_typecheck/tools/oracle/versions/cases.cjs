@@ -780,6 +780,42 @@ const GROUPS = [group(Later)];
     ),
   },
   {
+    name: 'operands with operators',
+    changes: ['OperandsAsText'],
+    files: main(
+      `@for (v of a < s; track v) {} @for (v of 2 - a; track v) {}
+<b *ngIf="n || s as v">{{ v.missing }}</b> <b *ngIf="a == s"></b>
+@switch (none || x) { @case ('a') { <b (click)="x.missing"></b> } }`,
+      { imports: 'NgIf', body: "a = 1; s = 's'; n: { b: 1 } | null = null; none = null; x: 'a' | 'b' = 'a';" },
+    ),
+  },
+  {
+    name: 'spans of typeof',
+    changes: ['SpansOfTypeofAndVoid'],
+    files: main('{{ go(typeof a) }} {{ go(typeof (a)) }} {{ go(typeof typeof a) }}', { body: 'a = 1; go() {}' }),
+  },
+  {
+    name: 'spans of void',
+    changes: ['SpansOfTypeofAndVoid'],
+    files: main('{{ go(void a) }}', { body: 'a = 1; go() {}' }),
+  },
+  {
+    name: 'parentheses',
+    changes: ['ParenthesizedExpressions'],
+    files: main(
+      '{{ go((a)) }} {{ go(((a + 1))) }} {{ -(a + missing) }} {{ (a || go)(1) }} {{ (go)(2) }} {{ (a ? 1 : 2).x }}',
+      { body: 'a = 1; go() {}' },
+    ),
+  },
+  {
+    name: 'pipes in track expressions',
+    changes: ['RejectsPipesInTrack'],
+    files: main('@for (a of [1]; track a | p) { {{ a.missing }} }', {
+      imports: 'P',
+      before: "@Pipe({ name: 'p' }) export class P { transform(a: number) { return a; } }",
+    }),
+  },
+  {
     name: 'object literals that are not strict',
     changes: ['ParenthesizedLiteralMaps'],
     options: { angularCompilerOptions: { strictLiteralTypes: false } },

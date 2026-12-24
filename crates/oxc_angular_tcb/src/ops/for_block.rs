@@ -9,7 +9,7 @@ use super::codegen::{TcbExpr, TcbIdentifier, push_span, push_statements_block};
 use super::context::Context;
 use super::expression::{ExpressionPlace, TcbExpressionTranslator, push_tcb_expression};
 use super::scope::Scope;
-use crate::expression::wrap_literal_map;
+use crate::expression::{Operand, wrap_literal_map};
 
 /// Appends the expression that a loop goes over.
 fn push_collection<'t, 'a>(
@@ -19,7 +19,10 @@ fn push_collection<'t, 'a>(
     scope: Scope,
 ) {
     let changes = tcb.config.changes;
-    let is_wrapped = changes.has(Change::WrappedLoopExpressions);
+    let has_span = changes.has(Change::WrappedLoopExpressions);
+    let is_wrapped = has_span
+        || !changes.has(Change::OperandsAsText)
+            && Operand::of(&expression.ast, changes) != Operand::LeftHandSide;
 
     if is_wrapped {
         source.push('(');
@@ -27,7 +30,7 @@ fn push_collection<'t, 'a>(
     let comments = push_tcb_expression(&expression.ast, source, tcb, scope);
     comments.push_to(source);
     source.push_str(if is_wrapped { ")!" } else { "!" });
-    if is_wrapped {
+    if has_span {
         tcb.wrapped(comments);
         push_span(source, tcb.offsets.absolute_span(expression.source_span));
     }

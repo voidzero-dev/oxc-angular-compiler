@@ -1,5 +1,7 @@
 //! Ported from `@angular/compiler`, `src/typecheck/ops/switch_block.ts`.
 
+use std::borrow::Cow;
+
 use oxc_angular_compiler::ast::r3::{R3SwitchBlock, R3SwitchBlockCaseGroup};
 
 use super::base::TcbOp;
@@ -7,6 +9,7 @@ use super::codegen::{TcbExpr, TcbIdentifier, push_statements_block};
 use super::context::Context;
 use super::expression::push_tcb_expression;
 use super::scope::Scope;
+use crate::expression::is_wrapped_operand;
 
 /// A `TcbOp` which renders a `switch` block as a TypeScript `switch` statement.
 ///
@@ -33,7 +36,14 @@ impl<'t, 'a> TcbOp<'t, 'a> for TcbSwitchOp<'t, 'a> {
 
         for group in &self.block.groups {
             let (children, guard) = if tcb.config.check_control_flow_bodies {
-                let guard = self.generate_guard(tcb, scope, group, &switch_expression);
+                // TypeScript adds the parentheses before `Change::OperandsAsText`.
+                let is_wrapped = is_wrapped_operand(&self.block.expression, tcb.config.changes);
+                let switch_value = if is_wrapped {
+                    Cow::Owned(format!("({switch_expression})"))
+                } else {
+                    Cow::Borrowed(&*switch_expression)
+                };
+                let guard = self.generate_guard(tcb, scope, group, &switch_value);
                 (group.children.as_slice(), guard)
             } else {
                 (&[][..], None)
@@ -111,10 +121,17 @@ impl<'t, 'a> TcbSwitchOp<'t, 'a> {
             }
             guard.push_str(switch_value);
             guard.push_str(operator);
+            let is_wrapped = is_wrapped_operand(expression, tcb.config.changes);
+            if is_wrapped {
+                guard.push('(');
+            }
             // The expression needs to be ignored for diagnostics since it has been checked already.
             let mut comments = push_tcb_expression(expression, &mut guard, tcb, scope);
             comments.ignores_diagnostics = true;
             comments.push_to(&mut guard);
+            if is_wrapped {
+                guard.push(')');
+            }
             if index > 0 {
                 guard.push(')');
             }

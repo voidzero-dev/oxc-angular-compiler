@@ -13,6 +13,7 @@ use super::context::Context;
 use super::expression::push_tcb_expression;
 use super::scope::Scope;
 use crate::api::TemplateGuardType;
+use crate::expression::is_wrapped_operand;
 
 /// A `TcbOp` which generates a variable for a `Template`'s context.
 ///
@@ -154,11 +155,21 @@ fn add_directive_guards<'t, 'a>(
                 source.push_str(", ");
             }
 
+            // The expression can become an operand of `&&`.
+            let is_wrapped = guard.guard_type == TemplateGuardType::Binding
+                && is_wrapped_operand(&bound_input.value, tcb.config.changes);
+            if is_wrapped {
+                source.push('(');
+            }
+
             // The expression has already been checked in the type constructor invocation, so
             // it should be ignored when used within a template guard.
             let mut comments = push_tcb_expression(&bound_input.value, &mut source, tcb, scope);
             comments.ignores_diagnostics = true;
             comments.push_to(&mut source);
+            if is_wrapped {
+                source.push(')');
+            }
 
             if guard.guard_type == TemplateGuardType::Invocation {
                 source.push(')');

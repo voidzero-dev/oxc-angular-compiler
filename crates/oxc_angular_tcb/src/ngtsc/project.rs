@@ -10,7 +10,7 @@ use std::rc::Rc;
 use std::sync::Arc;
 
 use oxc_allocator::Allocator;
-use oxc_angular_binder::changes::Changes;
+use oxc_angular_binder::changes::{Change, Changes};
 use oxc_angular_binder::offsets::{OffsetMap, SourceRange};
 use oxc_angular_binder::t2_api::{DirectiveId, HostTarget, MatchSource, Target};
 use oxc_angular_binder::t2_binder::{BindError, R3BoundTarget, R3TargetBinder};
@@ -629,6 +629,9 @@ fn end_messages(errors: &mut [TemplateParseError], url: &str, text: &str) {
     }
 }
 
+/// The error of [`Change::RejectsPipesInTrack`].
+const PIPES_IN_TRACK: &str = "Cannot use pipes in track expressions";
+
 /// Parses a template for type checking (`parseExtractedTemplate` of
 /// `annotations/component/src/resources.ts`). `preserve_whitespaces` is that of the component.
 pub fn parse_template<'t>(
@@ -704,6 +707,9 @@ pub fn parse_template<'t>(
             ..parse_options
         };
         (_, _, errors) = parse(&first);
+    }
+    if !options.changes.has(Change::RejectsPipesInTrack) {
+        errors.retain(|error| error.msg != PIPES_IN_TRACK);
     }
     let errors = errors.into_iter().map(|error| TemplateParseError {
         span: offsets.span(Span::new(error.span.start.offset, error.span.end.offset)),

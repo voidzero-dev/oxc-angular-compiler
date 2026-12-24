@@ -3152,6 +3152,166 @@
    ]
  },
  {
+  "name": "operands with operators",
+  "changes": ["OperandsAsText"],
+  "tsconfig": "{\"compilerOptions\":{\"target\":\"es2022\",\"module\":\"es2022\",\"moduleResolution\":\"bundler\",\"strict\":true,\"noLib\":true,\"experimentalDecorators\":true,\"types\":[]},\"angularCompilerOptions\":{\"strictTemplates\":true},\"files\":[\"lib.d.ts\",\"main.ts\"]}",
+  "files": [
+   ["main.ts","import {\n  AnimationCallbackEvent, Component, CUSTOM_ELEMENTS_SCHEMA, Directive, EventEmitter, HostListener,\n  Input, Output, Pipe, TemplateRef, input, signal,\n} from '@angular/core';\nimport { NgForOf, NgIf } from '@angular/common';\n\n@Component({\n  selector: 'app-main',\n  imports: [NgIf],\n  template: `@for (v of a < s; track v) {} @for (v of 2 - a; track v) {}\n<b *ngIf=\"n || s as v\">{{ v.missing }}</b> <b *ngIf=\"a == s\"></b>\n@switch (none || x) { @case ('a') { <b (click)=\"x.missing\"></b> } }`,\n})\nexport class Main {\n  a = 1; s = 's'; n: { b: 1 } | null = null; none = null; x: 'a' | 'b' = 'a';\n}\n"]
+  ],
+  "reports": [
+    {
+     "from": "19.0.7",
+     "to": "21.0.9",
+     "diagnostics": [
+      {"code":2365,"category":"Error","file":"/main.ts","span":[314,5],"message":"Operator '<' cannot be applied to types 'number' and 'string'."},
+      {"code":2571,"category":"Error","file":"/main.ts","span":[391,7],"message":"Object is of type 'unknown'."},
+      {"code":2367,"category":"Error","file":"/main.ts","span":[416,6],"message":"This comparison appears to be unintentional because the types 'number' and 'string' have no overlap."},
+      {"code":2339,"category":"Error","file":"/main.ts","span":[479,7],"message":"Property 'missing' does not exist on type '\"a\" | \"b\"'.\n  Property 'missing' does not exist on type '\"a\"'."}
+     ]
+    },
+    {
+     "from": "21.2.28",
+     "to": "22.2.7",
+     "diagnostics": [
+      {"code":2367,"category":"Error","file":"/main.ts","span":[416,6],"message":"This comparison appears to be unintentional because the types 'number' and 'string' have no overlap."},
+      {"code":2339,"category":"Error","file":"/main.ts","span":[479,7],"message":"Property 'missing' does not exist on type '\"a\" | \"b\"'.\n  Property 'missing' does not exist on type '\"a\"'."}
+     ]
+    },
+    {
+     "from": "22.3.4",
+     "to": "22.3.4",
+     "diagnostics": [
+      {"code":2488,"category":"Error","file":"/main.ts","span":[314,5],"message":"Type 'boolean' must have a '[Symbol.iterator]()' method that returns an iterator."},
+      {"code":2365,"category":"Error","file":"/main.ts","span":[314,5],"message":"Operator '<' cannot be applied to types 'number' and 'string'."},
+      {"code":2488,"category":"Error","file":"/main.ts","span":[344,5],"message":"Type 'number' must have a '[Symbol.iterator]()' method that returns an iterator."},
+      {"code":2367,"category":"Error","file":"/main.ts","span":[416,6],"message":"This comparison appears to be unintentional because the types 'number' and 'string' have no overlap."},
+      {"code":2339,"category":"Error","file":"/main.ts","span":[479,7],"message":"Property 'missing' does not exist on type '\"a\" | \"b\"'.\n  Property 'missing' does not exist on type '\"a\"'."}
+     ]
+    }
+   ]
+ },
+ {
+  "name": "spans of typeof",
+  "changes": ["SpansOfTypeofAndVoid"],
+  "tsconfig": "{\"compilerOptions\":{\"target\":\"es2022\",\"module\":\"es2022\",\"moduleResolution\":\"bundler\",\"strict\":true,\"noLib\":true,\"experimentalDecorators\":true,\"types\":[]},\"angularCompilerOptions\":{\"strictTemplates\":true},\"files\":[\"lib.d.ts\",\"main.ts\"]}",
+  "files": [
+   ["main.ts","import {\n  AnimationCallbackEvent, Component, CUSTOM_ELEMENTS_SCHEMA, Directive, EventEmitter, HostListener,\n  Input, Output, Pipe, TemplateRef, input, signal,\n} from '@angular/core';\nimport { NgForOf, NgIf } from '@angular/common';\n\n@Component({\n  selector: 'app-main',\n  imports: [],\n  template: `{{ go(typeof a) }} {{ go(typeof (a)) }} {{ go(typeof typeof a) }}`,\n})\nexport class Main {\n  a = 1; go() {}\n}\n"]
+  ],
+  "reports": [
+    {
+     "from": "19.0.7",
+     "to": "21.0.0",
+     "diagnostics": [
+      {"code":2554,"category":"Error","file":"/main.ts","span":[312,1],"message":"Expected 0 arguments, but got 1."},
+      {"code":2554,"category":"Error","file":"/main.ts","span":[331,3],"message":"Expected 0 arguments, but got 1."},
+      {"code":2554,"category":"Error","file":"/main.ts","span":[352,8],"message":"Expected 0 arguments, but got 1."}
+     ]
+    },
+    {
+     "from": "21.0.9",
+     "to": "22.3.4",
+     "diagnostics": [
+      {"code":2554,"category":"Error","file":"/main.ts","span":[305,8],"message":"Expected 0 arguments, but got 1."},
+      {"code":2554,"category":"Error","file":"/main.ts","span":[324,10],"message":"Expected 0 arguments, but got 1."},
+      {"code":2554,"category":"Error","file":"/main.ts","span":[345,15],"message":"Expected 0 arguments, but got 1."}
+     ]
+    }
+   ]
+ },
+ {
+  "name": "spans of void",
+  "changes": ["SpansOfTypeofAndVoid"],
+  "tsconfig": "{\"compilerOptions\":{\"target\":\"es2022\",\"module\":\"es2022\",\"moduleResolution\":\"bundler\",\"strict\":true,\"noLib\":true,\"experimentalDecorators\":true,\"types\":[]},\"angularCompilerOptions\":{\"strictTemplates\":true},\"files\":[\"lib.d.ts\",\"main.ts\"]}",
+  "files": [
+   ["main.ts","import {\n  AnimationCallbackEvent, Component, CUSTOM_ELEMENTS_SCHEMA, Directive, EventEmitter, HostListener,\n  Input, Output, Pipe, TemplateRef, input, signal,\n} from '@angular/core';\nimport { NgForOf, NgIf } from '@angular/common';\n\n@Component({\n  selector: 'app-main',\n  imports: [],\n  template: `{{ go(void a) }}`,\n})\nexport class Main {\n  a = 1; go() {}\n}\n"]
+  ],
+  "reports": [
+    {
+     "from": "19.0.7",
+     "to": "19.2.25",
+     "diagnostics": [
+      {"code":2554,"category":"Error","file":"/main.ts","span":[305,4],"message":"Expected 0 arguments, but got 1."},
+      {"code":2339,"category":"Error","file":"/main.ts","span":[305,4],"message":"Property 'void' does not exist on type 'Main'."},
+      {"code":"NG5002","category":"Error","file":"/main.ts","span":[299,16],"message":"Parser Error: Missing expected ) at column 10 in [{{ go(void a) }}] in /main.ts@9:13"},
+      {"code":"NG5002","category":"Error","file":"/main.ts","span":[299,16],"message":"Parser Error: Unexpected token ')' at column 11 in [{{ go(void a) }}] in /main.ts@9:13"}
+     ]
+    },
+    {
+     "from": "20.0.7",
+     "to": "21.0.0",
+     "diagnostics": [
+      {"code":2554,"category":"Error","file":"/main.ts","span":[310,1],"message":"Expected 0 arguments, but got 1."}
+     ]
+    },
+    {
+     "from": "21.0.9",
+     "to": "22.3.4",
+     "diagnostics": [
+      {"code":2554,"category":"Error","file":"/main.ts","span":[305,6],"message":"Expected 0 arguments, but got 1."}
+     ]
+    }
+   ]
+ },
+ {
+  "name": "parentheses",
+  "changes": ["ParenthesizedExpressions"],
+  "tsconfig": "{\"compilerOptions\":{\"target\":\"es2022\",\"module\":\"es2022\",\"moduleResolution\":\"bundler\",\"strict\":true,\"noLib\":true,\"experimentalDecorators\":true,\"types\":[]},\"angularCompilerOptions\":{\"strictTemplates\":true},\"files\":[\"lib.d.ts\",\"main.ts\"]}",
+  "files": [
+   ["main.ts","import {\n  AnimationCallbackEvent, Component, CUSTOM_ELEMENTS_SCHEMA, Directive, EventEmitter, HostListener,\n  Input, Output, Pipe, TemplateRef, input, signal,\n} from '@angular/core';\nimport { NgForOf, NgIf } from '@angular/common';\n\n@Component({\n  selector: 'app-main',\n  imports: [],\n  template: `{{ go((a)) }} {{ go(((a + 1))) }} {{ -(a + missing) }} {{ (a || go)(1) }} {{ (go)(2) }} {{ (a ? 1 : 2).x }}`,\n})\nexport class Main {\n  a = 1; go() {}\n}\n"]
+  ],
+  "reports": [
+    {
+     "from": "19.0.7",
+     "to": "19.2.25",
+     "diagnostics": [
+      {"code":2554,"category":"Error","file":"/main.ts","span":[306,1],"message":"Expected 0 arguments, but got 1."},
+      {"code":2554,"category":"Error","file":"/main.ts","span":[321,5],"message":"Expected 0 arguments, but got 1."},
+      {"code":2339,"category":"Error","file":"/main.ts","span":[342,7],"message":"Property 'missing' does not exist on type 'Main'."},
+      {"code":2349,"category":"Error","file":"/main.ts","span":[357,12],"message":"This expression is not callable.\n  Not all constituents of type 'number | (() => void)' are callable.\n    Type 'number' has no call signatures."},
+      {"code":2554,"category":"Error","file":"/main.ts","span":[381,1],"message":"Expected 0 arguments, but got 1."},
+      {"code":2339,"category":"Error","file":"/main.ts","span":[402,1],"message":"Property 'x' does not exist on type '1 | 2'.\n  Property 'x' does not exist on type '1'."}
+     ]
+    },
+    {
+     "from": "20.0.7",
+     "to": "22.3.4",
+     "diagnostics": [
+      {"code":2554,"category":"Error","file":"/main.ts","span":[302,7],"message":"Expected 0 arguments, but got 1."},
+      {"code":2554,"category":"Error","file":"/main.ts","span":[316,13],"message":"Expected 0 arguments, but got 1."},
+      {"code":2339,"category":"Error","file":"/main.ts","span":[342,7],"message":"Property 'missing' does not exist on type 'Main'."},
+      {"code":2349,"category":"Error","file":"/main.ts","span":[357,12],"message":"This expression is not callable.\n  Not all constituents of type 'number | (() => void)' are callable.\n    Type 'number' has no call signatures."},
+      {"code":2554,"category":"Error","file":"/main.ts","span":[381,1],"message":"Expected 0 arguments, but got 1."},
+      {"code":2339,"category":"Error","file":"/main.ts","span":[402,1],"message":"Property 'x' does not exist on type '1 | 2'.\n  Property 'x' does not exist on type '1'."}
+     ]
+    }
+   ]
+ },
+ {
+  "name": "pipes in track expressions",
+  "changes": ["RejectsPipesInTrack"],
+  "tsconfig": "{\"compilerOptions\":{\"target\":\"es2022\",\"module\":\"es2022\",\"moduleResolution\":\"bundler\",\"strict\":true,\"noLib\":true,\"experimentalDecorators\":true,\"types\":[]},\"angularCompilerOptions\":{\"strictTemplates\":true},\"files\":[\"lib.d.ts\",\"main.ts\"]}",
+  "files": [
+   ["main.ts","import {\n  AnimationCallbackEvent, Component, CUSTOM_ELEMENTS_SCHEMA, Directive, EventEmitter, HostListener,\n  Input, Output, Pipe, TemplateRef, input, signal,\n} from '@angular/core';\nimport { NgForOf, NgIf } from '@angular/common';\n@Pipe({ name: 'p' }) export class P { transform(a: number) { return a; } }\n@Component({\n  selector: 'app-main',\n  imports: [P],\n  template: `@for (a of [1]; track a | p) { {{ a.missing }} }`,\n})\nexport class Main {\n  \n}\n"]
+  ],
+  "reports": [
+    {
+     "from": "19.0.7",
+     "to": "20.0.7",
+     "diagnostics": [
+      {"code":2339,"category":"Error","file":"/main.ts","span":[410,7],"message":"Property 'missing' does not exist on type 'number'."}
+     ]
+    },
+    {
+     "from": "20.3.36",
+     "to": "22.3.4",
+     "diagnostics": [
+      {"code":2339,"category":"Error","file":"/main.ts","span":[410,7],"message":"Property 'missing' does not exist on type 'number'."},
+      {"code":"NG5002","category":"Error","file":"/main.ts","span":[390,5],"message":"Cannot use pipes in track expressions"}
+     ]
+    }
+   ]
+ },
+ {
   "name": "object literals that are not strict",
   "changes": ["ParenthesizedLiteralMaps"],
   "tsconfig": "{\"compilerOptions\":{\"target\":\"es2022\",\"module\":\"es2022\",\"moduleResolution\":\"bundler\",\"strict\":true,\"noLib\":true,\"experimentalDecorators\":true,\"types\":[]},\"angularCompilerOptions\":{\"strictTemplates\":true,\"strictLiteralTypes\":false},\"files\":[\"lib.d.ts\",\"main.ts\"]}",
