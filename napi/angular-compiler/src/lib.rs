@@ -42,7 +42,7 @@ use oxc_angular_compiler::{
 use oxc_diagnostics::{
     GraphicalReportHandler, GraphicalTheme, LabeledSpan, NamedSource, OxcDiagnostic,
 };
-use oxc_napi::OxcError;
+use oxc_napi::{OxcError, Severity};
 use oxc_span::Span;
 
 use one_of::OneOf;
@@ -537,9 +537,11 @@ pub struct TransformOptions {
     /// program-wide checker does.
     ///
     /// When true, exported `const` initializers resolve through re-exports and
-    /// `export *` chains. Unresolvable values keep the
-    /// "cannot evaluate values from other files" diagnostic, and read files
-    /// appear in `TransformResult.dependencies`.
+    /// `export *` chains, and so does what a declaration file (`.d.ts`, of a
+    /// package too) declares: `declare const X = 'a'`, `declare const X: 'a'`,
+    /// enums. A value that can't be read gives ngtsc's error (`NG1010`). Without
+    /// this option, metadata that needs a value of another file is an error. Read
+    /// files outside `node_modules` appear in `TransformResult.dependencies`.
     ///
     /// Uses `baseDir`/`tsconfigPath` for module resolution.
     pub resolve_imported_values: Option<bool>,
@@ -2433,11 +2435,11 @@ impl Task for TransformAngularFileTask {
             result
         });
 
-        // Convert diagnostics to errors (for simplicity, all diagnostics become
-        // errors — a warning-severity diagnostic would be promoted, and
-        // `warnings` stays empty, so the vite plugin's `result.warnings` arm is
-        // unreachable today)
-        let errors = js_errors(&self.filename, Source::File(&source), result.diagnostics);
+        // A warning does not fail a build, as with ngtsc.
+        let (errors, warnings) =
+            js_errors(&self.filename, Source::File(&source), result.diagnostics)
+                .into_iter()
+                .partition(|error| matches!(error.severity, Severity::Error));
 
         Ok(TransformResult {
             code: result.code,
@@ -2449,7 +2451,7 @@ impl Task for TransformAngularFileTask {
             hmr_fingerprint: result.hmr_fingerprint,
             has_component_without_hmr: result.has_component_without_hmr,
             errors,
-            warnings: vec![],
+            warnings,
             missing_link_urls: result.missing_link_urls,
             unprocessed_styles: js_inline_styles(result.unprocessed_styles),
             dts_declarations: result

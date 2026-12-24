@@ -28,6 +28,7 @@ use oxc_span::SourceType;
 use rustc_hash::FxHashMap;
 
 use crate::util::file_stamp::FileStamp;
+use crate::util::read_text::read_text;
 
 /// The libs in which `Iterator` has a value (TypeScript 6.0.3's `libMap`
 /// maps `esnext.iterator` to `lib.es2025.iterator.d.ts`).
@@ -212,7 +213,7 @@ fn read_options(path: &Path) -> (LibOptions, bool, Option<StampedPaths>) {
         }
         // Stamped before reading: an edit made while reading is seen next time.
         let read_at = FileStamp::of(&file);
-        let text = std::fs::read_to_string(&file);
+        let text = read_text(&file);
         if let Some(files) = &mut files {
             files.push((file.clone(), read_at));
         }
@@ -396,6 +397,11 @@ mod tests {
             "{ \"extends\": \"./missing\", \"compilerOptions\": { \"lib\": [\"esnext\"] } }",
         );
         assert_eq!(iterator_has_value(&broken, true), guess(true));
+        // Saved as Windows-1252, as TypeScript reads it too.
+        let windows_1252 = dir.path().join("windows-1252.json");
+        let text = b"{ // gr\xf6\xdfe\n\"compilerOptions\": { \"lib\": [\"esnext\"] } }";
+        std::fs::write(&windows_1252, text).unwrap();
+        assert_eq!(iterator_has_value(&windows_1252, true), known(true));
     }
 
     /// Checked with `Iterator` as a value under TypeScript 5.6.3, 5.8.3, 5.9.3

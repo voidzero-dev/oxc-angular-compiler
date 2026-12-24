@@ -22,8 +22,9 @@ use std::cell::OnceCell;
 use std::path::Path;
 
 use oxc_ast::ast::{
-    Declaration, ExportDefaultDeclarationKind, ImportDeclarationSpecifier, Program, Statement,
-    TSEnumDeclaration, TSImportEqualsDeclaration, TSModuleReference, TSNamespaceDeclarationBody,
+    BindingIdentifier, Declaration, ExportDefaultDeclarationKind, ImportDeclarationSpecifier,
+    Program, Statement, TSEnumDeclaration, TSImportEqualsDeclaration, TSModuleReference,
+    TSNamespaceDeclarationBody, TSSignature,
 };
 use oxc_semantic::{Scoping, SemanticBuilder};
 use oxc_span::SourceType;
@@ -54,6 +55,9 @@ struct Binding {
     /// A value declares the name: a class, function, variable, plain enum,
     /// `import X = require(...)` or a namespace holding more than types.
     value_decl: bool,
+    /// A plain enum, a type alias or an interface that can be called declares
+    /// the name (see [`ExportedType::declared`]).
+    described: bool,
     /// `import X = A.B`: the name it aliases, until [`resolve_aliases`]
     /// copies what that name is bound to.
     alias: Option<Vec<String>>,
@@ -92,6 +96,45 @@ pub(crate) enum PathEnd {
     NoValue,
 }
 
+/// What a type name of an import is to `emitDecoratorMetadata` (see
+/// [`CrossFileAnalyzer::exported_type`]).
+#[derive(Debug, Default)]
+pub(crate) struct ExportedType {
+    pub(crate) end: PathEnd,
+    /// Whether an import or export on the way is written with `type`: the
+    /// module then has no value to import under that name, even when the name
+    /// ends at a class.
+    pub(crate) type_only: bool,
+    /// The member values of a `const enum`.
+    pub(crate) const_enum: Option<EnumMembers>,
+    /// Where a plain enum, a type alias or an interface that can be called is
+    /// declared: the declaration says what such a type is at runtime.
+    pub(crate) declared: Option<TypeDeclaration>,
+}
+
+/// A type that a file declares.
+#[derive(Debug)]
+pub(crate) struct TypeDeclaration {
+    pub(super) file: FileId,
+    /// The top-level name and the names read off it: `["NS", "Alias"]`.
+    pub(super) path: Vec<String>,
+}
+
+impl TypeDeclaration {
+    pub(crate) fn path(&self) -> &[String] {
+        &self.path
+    }
+}
+
+/// Where [`Inner::export_path`] ends.
+struct End<'e> {
+    binding: &'e Binding,
+    file: FileId,
+    /// The top-level name in `file`, and the names read off it.
+    local: &'e str,
+    rest: &'e [&'e str],
+}
+
 #[derive(Debug, Clone)]
 enum Import {
     /// `import { name as local }`, or `import local` for `"default"`.
@@ -110,7 +153,7 @@ enum Export {
     From { spec: String, name: String },
     /// `export * as Y from 'spec'`.
     Namespace { spec: String },
-    /// Anything else (`export default class`, `export import X =
+    /// Anything else (`export default <expr>`, `export import X =
     /// require(...)`).
     Other,
 }
@@ -173,9 +216,39 @@ impl CrossFileAnalyzer {
         let mut walked = Walked::default();
         let end = self
             .inner
-            .export_path(file, path, 0, &mut walked, &Binding::path_end)
+            .export_path(file, path, 0, &mut walked, &|end: &End<'_>| end.binding.path_end())
             .unwrap_or_default();
         (end, walked.type_only)
+    }
+
+    /// What `path` (as in [`Self::type_path_end`]) ends at, for
+    /// `emitDecoratorMetadata`.
+    pub(crate) fn exported_type(
+        &self,
+        import_source: &str,
+        path: &[&str],
+        from_file: &Path,
+    ) -> ExportedType {
+        let Some(file) = self.inner.types_of(from_file, import_source) else {
+            return ExportedType::default();
+        };
+        let mut walked = Walked::default();
+        let at_end = |end: &End<'_>| {
+            let binding = end.binding;
+            let path = || std::iter::once(&end.local).chain(end.rest);
+            ExportedType {
+                end: binding.path_end(),
+                type_only: false,
+                const_enum: (binding.const_enum && binding.members.is_none())
+                    .then(|| binding.enum_members.clone()),
+                declared: binding.described.then(|| TypeDeclaration {
+                    file: end.file,
+                    path: path().map(ToString::to_string).collect(),
+                }),
+            }
+        };
+        let end = self.inner.export_path(file, path, 0, &mut walked, &at_end).unwrap_or_default();
+        ExportedType { type_only: walked.type_only, ..end }
     }
 
     /// The member values of the `const enum` that `path` (as in
@@ -193,7 +266,8 @@ impl CrossFileAnalyzer {
     ) -> Option<EnumMembers> {
         let file = self.inner.types_of(from_file, import_source)?;
         self.inner
-            .export_path(file, path, 0, &mut Walked::default(), &|binding: &Binding| {
+            .export_path(file, path, 0, &mut Walked::default(), &|end: &End<'_>| {
+                let binding = end.binding;
                 (binding.const_enum
                     && !(ambient_only && binding.concrete_enum)
                     && binding.members.is_none())
@@ -218,7 +292,7 @@ impl Inner {
         }
     }
 
-    /// `at_end` of the binding `path` ends at, when the module `file`
+    /// `at_end` of where `path` ends, when the module `file`
     /// exports `path[0]`: `Some(T::default())` when unsure, `None` when it
     /// doesn't export that name, or `walked` was there already.
     fn export_path<T: Default>(
@@ -227,7 +301,7 @@ impl Inner {
         path: &[&str],
         depth: u16,
         walked: &mut Walked,
-        at_end: &impl Fn(&Binding) -> T,
+        at_end: &impl Fn(&End<'_>) -> T,
     ) -> Option<T> {
         let (name, rest) = path.split_first()?;
         if !walked.seen.insert(file, path) {
@@ -280,7 +354,7 @@ impl Inner {
         path: &[&str],
         depth: u16,
         walked: &mut Walked,
-        at_end: &impl Fn(&Binding) -> T,
+        at_end: &impl Fn(&End<'_>) -> T,
     ) -> T {
         self.resolve_types_from(file, spec)
             .and_then(|target| self.export_path(target, path, depth + 1, walked, at_end))
@@ -298,7 +372,7 @@ impl Inner {
         rest: &[&str],
         depth: u16,
         walked: &mut Walked,
-        at_end: &impl Fn(&Binding) -> T,
+        at_end: &impl Fn(&End<'_>) -> T,
     ) -> T {
         let Some(binding) = shape.locals.get(local) else { return T::default() };
         walked.type_only |= shape.type_only_imports.contains(local);
@@ -312,9 +386,17 @@ impl Inner {
                 self.module_path(file, spec, rest, depth, walked, at_end)
             }
             Some(Import::Namespace { .. }) => T::default(),
-            None => binding.walk(rest).map(at_end).unwrap_or_default(),
+            None => binding
+                .walk(rest)
+                .map(|binding| at_end(&End { binding, file, local, rest }))
+                .unwrap_or_default(),
         }
     }
+}
+
+/// Whether a type with these `members` has a call signature.
+pub(crate) fn can_be_called(members: &[TSSignature<'_>]) -> bool {
+    members.iter().any(|member| matches!(member, TSSignature::TSCallSignatureDeclaration(_)))
 }
 
 /// The [`EnumShape`] of `program`, a file of `source_type`.
@@ -400,6 +482,7 @@ impl Binding {
         self.enum_members.extend(other.enum_members);
         self.type_decl |= other.type_decl;
         self.value_decl |= other.value_decl;
+        self.described |= other.described;
         self.value_from_aliases |= other.value_from_aliases;
         self.local_only &= other.local_only;
         self.block = match (self.block, other.block) {
@@ -498,10 +581,19 @@ fn collect_enum_shape(program: &Program<'_>, declaration_file: bool) -> EnumShap
                     ExportDefaultDeclarationKind::Identifier(id) => {
                         Export::Local(id.name.into_string())
                     }
+                    ExportDefaultDeclarationKind::ClassDeclaration(class) => {
+                        default_value(&mut shape, class.id.as_ref());
+                        continue;
+                    }
+                    ExportDefaultDeclarationKind::FunctionDeclaration(function) => {
+                        default_value(&mut shape, function.id.as_ref());
+                        continue;
+                    }
                     // `export default interface I {}` binds `I` too.
                     ExportDefaultDeclarationKind::TSInterfaceDeclaration(iface) => {
-                        shape.locals.entry(iface.id.name.into_string()).or_default().type_decl =
-                            true;
+                        let binding = shape.locals.entry(iface.id.name.into_string()).or_default();
+                        binding.type_decl = true;
+                        binding.described |= can_be_called(&iface.body.body);
                         Export::Local(iface.id.name.into_string())
                     }
                     _ => Export::Other,
@@ -519,6 +611,17 @@ fn collect_enum_shape(program: &Program<'_>, declaration_file: bool) -> EnumShap
     resolve_aliases(&mut shape.locals);
     settle_namespace_values(&mut shape.locals);
     shape
+}
+
+/// The local name of an `export default class` without one: no source names it.
+const UNNAMED_DEFAULT: &str = "*default*";
+
+/// Export the class or function `id` as `default`, also where an
+/// `export default interface` came first: TypeScript merges them.
+fn default_value(shape: &mut EnumShape, id: Option<&BindingIdentifier<'_>>) {
+    let name = id.map_or(UNNAMED_DEFAULT, |id| id.name.as_str());
+    shape.locals.entry(name.to_string()).or_default().value_decl = true;
+    shape.exports.insert("default".to_string(), Export::Local(name.to_string()));
 }
 
 fn add_export(shape: &mut EnumShape, name: &str, how: Export) {
@@ -573,6 +676,7 @@ fn declare_in(
                 add_const_enum(binding, e, ambient, walk.values.scoping());
             } else {
                 binding.value_decl = true;
+                binding.described = true;
             }
         }
         Declaration::TSNamespaceDeclaration(ns) => {
@@ -598,8 +702,16 @@ fn declare_in(
                 }
             }
         }
-        Declaration::TSInterfaceDeclaration(d) => bind(scope, names, &d.id.name).type_decl = true,
-        Declaration::TSTypeAliasDeclaration(d) => bind(scope, names, &d.id.name).type_decl = true,
+        Declaration::TSInterfaceDeclaration(d) => {
+            let binding = bind(scope, names, &d.id.name);
+            binding.type_decl = true;
+            binding.described |= can_be_called(&d.body.body);
+        }
+        Declaration::TSTypeAliasDeclaration(d) => {
+            let binding = bind(scope, names, &d.id.name);
+            binding.type_decl = true;
+            binding.described = true;
+        }
         Declaration::TSImportEqualsDeclaration(d) => {
             let binding = bind(scope, names, &d.id.name);
             if d.import_kind.is_type() {

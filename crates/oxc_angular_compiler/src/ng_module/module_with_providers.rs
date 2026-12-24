@@ -978,8 +978,8 @@ impl<'a, B: Fn(&str) -> Binding> Walker<'a, '_, '_, B> {
     /// Whether `expr`, in a list of a nested class, names a binding that is not
     /// the file's: one of the function, block or namespace around the class, one
     /// that another body of the namespace exports, or one oxc finds no
-    /// declaration for. A name declared after the NgModule wraps the lists (see
-    /// [`Self::local_class`]).
+    /// declaration for. A name declared after the NgModule, also in a later body
+    /// of the namespace, wraps the lists (see [`Self::local_class`]).
     fn names_enclosing(&mut self, expr: &Expression<'a>) -> bool {
         struct Names<'s, 'c> {
             scoping: &'s oxc_semantic::Scoping,
@@ -995,16 +995,16 @@ impl<'a, B: Fn(&str) -> Binding> Walker<'a, '_, '_, B> {
                     .reference_id
                     .get()
                     .and_then(|reference| scoping.get_reference(reference).symbol_id());
-                let Some(symbol) = symbol else {
-                    self.found = true;
-                    return;
-                };
-                if scoping.symbol_scope_id(symbol) != scoping.root_scope_id() {
+                if let Some(symbol) = symbol
+                    && scoping.symbol_scope_id(symbol) != scoping.root_scope_id()
+                {
                     self.found = true;
                     self.late |= scoping.symbol_span(symbol).start > self.module.start;
-                } else {
-                    self.found |= self.file.is_exported_around(self.module, &it.name);
+                    return;
                 }
+                let declaration = self.file.declaration_around(self.module, &it.name);
+                self.found |= symbol.is_none() || declaration.is_some();
+                self.late |= declaration.is_some_and(|span| span.start > self.module.start);
             }
         }
         let Some(NestedNames { scoping, .. }) = self.nested else { return false };

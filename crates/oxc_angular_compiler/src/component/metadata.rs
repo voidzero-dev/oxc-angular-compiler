@@ -401,6 +401,34 @@ impl AngularVersion {
         self.cmp_release(&Self::new(22, 3, 2)).is_ge()
     }
 
+    /// Check if an enum member without an initializer has its index for a
+    /// value in decorator metadata, not `undefined` (v19.1.5+).
+    pub(crate) fn numbers_enum_members(&self) -> bool {
+        self.cmp_release(&Self::new(19, 1, 5)).is_ge()
+    }
+
+    /// Check if the type of a `declare const X: typeof ns.Y` is read
+    /// (v21.0.7+ and v21.1.0-rc.0+).
+    pub(crate) fn reads_qualified_type_queries(&self) -> bool {
+        self.fixed_since(&[
+            Self::new(21, 0, 7),
+            Self::new(21, 1, 0).with_prerelease(Prerelease::Rc(0)),
+        ])
+    }
+
+    /// Check if the type of a `declare const X: K` is read when it names a
+    /// class, also in another module (`import('./k').K`): then `X` is a
+    /// reference to `K` (v22.0.0-rc.2+).
+    pub(crate) fn reads_type_references(&self) -> bool {
+        self.cmp_release(&Self::new(22, 0, 0).with_prerelease(Prerelease::Rc(2))).is_ge()
+    }
+
+    /// Check if the type of a `declare const X: 'a' & Brand` is read
+    /// (v22.3.0-next.0+), and one in parentheses.
+    pub(crate) fn reads_intersection_types(&self) -> bool {
+        self.cmp_release(&Self::new(22, 3, 0).with_prerelease(Prerelease::Next(0))).is_ge()
+    }
+
     /// Check if `@Component.animations` can't be used with `animate.enter` and
     /// `animate.leave` (v21.0.0-next.9+).
     pub fn rejects_mixed_animations(&self) -> bool {
@@ -1923,17 +1951,28 @@ impl<'a> ComponentMetadata<'a> {
     }
 }
 
-// NgModule scopes read across files for partial compilation (#655), by
-// `CrossFileAnalyzer::ng_module_component_scopes` and
-// `standalone_import_scopes`.
+// Component scopes read across files for partial compilation (#655), by
+// `CrossFileAnalyzer::component_scope` and `ng_module_component_scopes`.
 
-/// A directive or pipe in a scope.
+/// The selector of a component or directive, as far as it can be read.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DirectiveSelector {
+    Is(String),
+    /// It has none: no template uses it.
+    Missing,
+    /// Its decorator writes it in a way that can't be read.
+    Unknown,
+}
+
+/// What a class of a scope is.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ScopeKind {
-    /// A component or directive, with its selector when it's a string.
-    Directive { selector: Option<String>, is_component: bool },
+    /// A component or directive.
+    Directive { selector: DirectiveSelector, is_component: bool },
     /// A pipe, with its name when it's a string.
     Pipe { name: Option<String> },
+    /// An NgModule a standalone component imports.
+    NgModule,
 }
 
 /// How the compiled file names a class.
@@ -1945,21 +1984,95 @@ pub enum ImportedName {
     Module { specifier: String, name: String },
 }
 
+/// The identifier, or `ns.name` of an `import * as ns`, by which the compiled file writes a class.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WrittenName {
+    pub namespace: Option<String>,
+    pub name: String,
+    pub pos: u32,
+}
+
 /// A directive or pipe of a scope, named for the compiled file.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ScopeEntry {
     pub kind: ScopeKind,
     pub name: ImportedName,
-    /// Declared later in the file of the component it's listed for, so read
-    /// through `forwardRef`.
-    pub is_forward_reference: bool,
 }
 
-/// The compilation scope of a component an NgModule declares.
+/// The compilation scope of a component of another file that an NgModule declares.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ComponentScope {
+pub struct ModuleComponentScope {
     pub component: ImportedName,
     pub entries: std::vec::Vec<ScopeEntry>,
+}
+
+/// A class of the scope of a component: what ngtsc matches its template with.
+#[derive(Debug, Clone, Default)]
+pub struct ScopeClass {
+    /// `None` when it can't be read what `imports` names here.
+    pub kind: Option<ScopeKind>,
+    /// The file that declares it, and its name there. Empty when they are not known.
+    pub declaration: (String, String),
+    /// The package it was reached through.
+    pub owner: Option<String>,
+    /// How the file writes it, when it does.
+    pub written: Option<WrittenName>,
+    /// The import of the class that `imports` names it by, which `@defer` may load instead.
+    pub import: Option<String>,
+}
+
+/// The scope of a component: every class once, in ngtsc's order, without the component itself.
+#[derive(Debug, Clone, Default)]
+pub struct ComponentScope {
+    pub classes: std::vec::Vec<ScopeClass>,
+    /// Whether an entry of `imports` is a `forwardRef`.
+    pub has_forward_ref: bool,
+    /// The entries of `imports`, as it writes them, that may be lists or NgModules but can't be
+    /// read.
+    pub unread: std::vec::Vec<String>,
+}
+
+/// What a partial declaration says of a class that a template uses.
+#[derive(Debug, Default)]
+pub struct ScopeClassUse {
+    /// `None` when the file can't import it.
+    pub name: Option<ImportedName>,
+    /// Why not, when ngtsc can't either.
+    pub unnamed: Option<String>,
+    /// Whether the file declares it after the component.
+    pub is_declared_later: bool,
+    /// Whether it may not exist yet when the file runs: its file loads this one.
+    pub loads_back: bool,
+    pub bindings: std::sync::Arc<DirectiveBindings>,
+}
+
+/// The names templates know the inputs and outputs of a directive by, and its `exportAs`.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct DirectiveBindings {
+    pub inputs: std::vec::Vec<String>,
+    pub outputs: std::vec::Vec<String>,
+    pub export_as: std::vec::Vec<String>,
+}
+
+/// A component whose scope is asked for.
+#[derive(Debug, Clone, Copy)]
+pub struct ScopedComponent<'m, 'a> {
+    pub name: &'m str,
+    /// Where its class ends: two functions may each declare one of the name.
+    pub end: u32,
+    pub standalone: bool,
+    /// See [`ComponentMetadata::import_refs`].
+    pub imports: &'m [ImportRef<'a>],
+}
+
+/// Reads the scopes of the components of a file for their partial declarations.
+pub trait ComponentScopes {
+    /// The scope of `component`. `None` when it is not standalone and no NgModule of its file
+    /// declares it, or the scope of that one can't be read.
+    fn scope(&self, component: ScopedComponent<'_, '_>) -> Option<ComponentScope>;
+
+    /// What the declaration of a component whose class ends at `end` says of `class`.
+    fn class_use(&self, class: &ScopeClass, end: u32) -> ScopeClassUse;
 }
 
 #[cfg(test)]

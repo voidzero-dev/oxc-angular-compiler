@@ -371,7 +371,7 @@ export class Dir {{}}
         let result = transform(&source);
         let message = format!(
             "@Directive.{field} depends on '{name}', which is imported from another module. \
-             OXC compiles one file at a time and cannot evaluate values from other files."
+             OXC reads the values of other files only with `resolveImportedValues`."
         );
         assert_eq!(errors(&result, &source), vec![(message, span.to_string())], "{meta}");
     }
@@ -427,7 +427,7 @@ export class Dir {{
             );
             let message = format!(
                 "{subject} depends on '{name}', which is imported from another module. \
-                 OXC compiles one file at a time and cannot evaluate values from other files."
+                 OXC reads the values of other files only with `resolveImportedValues`."
             );
             assert_eq!(errors(&transform(&source), &source), vec![(message, span)], "{source}");
         }
@@ -483,7 +483,7 @@ export class Dir {{
         );
         let message = format!(
             "@Input depends on '{name}', which is imported from another module. \
-             OXC compiles one file at a time and cannot evaluate values from other files."
+             OXC reads the values of other files only with `resolveImportedValues`."
         );
         assert_eq!(
             errors(&transform(&source), &source),
@@ -532,7 +532,7 @@ export class Dir {{
         );
         let message = format!(
             "@Output depends on '{name}', which is imported from another module. \
-             OXC compiles one file at a time and cannot evaluate values from other files."
+             OXC reads the values of other files only with `resolveImportedValues`."
         );
         assert_eq!(
             errors(&transform(&source), &source),
@@ -1304,7 +1304,7 @@ export class Cmp {{
         );
         let message = format!(
             "{subject} depends on '{name}', which is imported from another module. \
-             OXC compiles one file at a time and cannot evaluate values from other files."
+             OXC reads the values of other files only with `resolveImportedValues`."
         );
         assert_eq!(
             errors(&transform(&source), &source),
@@ -1344,7 +1344,7 @@ export class Cmp {{
         let name = if subject.ends_with("predicate") { "SEL" } else { "FLAG" };
         let message = format!(
             "{subject} depends on '{name}', which is imported from another module. \
-             OXC compiles one file at a time and cannot evaluate values from other files."
+             OXC reads the values of other files only with `resolveImportedValues`."
         );
         assert_eq!(
             errors(&transform(&source), &source),

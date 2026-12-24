@@ -139,14 +139,240 @@ fn null_and_undefined_count_with_strict_null_checks() {
     assert_eq!(design_types(&types, LOOSE), ["String", "Svc", "String", "void 0"]);
 }
 
-/// TypeScript writes `Number`, `String` and `HTMLElement`: here the first two
-/// are not known, and the last does not exist on a server.
+/// TypeScript writes `HTMLElement`, which does not exist on a server.
 #[test]
 fn a_type_that_is_not_known_is_described_by_its_name() {
     assert_eq!(
-        design_types(&["Num", "dep.Alias", "HTMLElement"], STRICT),
-        ["Num", "Object", "typeof HTMLElement === \"undefined\" ? Object : HTMLElement"]
+        design_types(&["HTMLElement"], STRICT),
+        ["typeof HTMLElement === \"undefined\" ? Object : HTMLElement"]
     );
+}
+
+/// Types to describe, the declarations of which [`design_types_of`] writes to
+/// `types.ts` or the compiled file.
+const TYPES: &str = "import { Text as Far } from './far';
+import type { Strings as FarStrings } from './far';
+export class Svc {}
+export type Alias = string;
+export type Literal = 'a' | 'b';
+export type MixedLiteral = 'a' | 1;
+export type Callback = () => void;
+export type Callable = { (): void };
+export type Create = new () => Svc;
+export type SvcAlias = Svc;
+export type List = readonly Alias[];
+export type Tuple = [string, number];
+export type Maybe<T> = T | null;
+export type Loop = Loop[];
+export type Circle = Circle2; type Circle2 = Circle3; type Circle3 = Circle;
+export type Deep = Far;
+export type ToEnum = FarStrings;
+export type Union = Alias | Far;
+export type Optional = string | undefined;
+export type Nullish = null | undefined;
+export type Branded = string & { readonly brand: 'Id' };
+export type BrandedEnum = Num & { b: 1 };
+export type Impossible = string & number;
+export type Shapes = { a: 1 } & { b: 1 };
+export type Callbacks = (() => void) | (() => string);
+export type Lists = string[] | number[];
+export type Never = never;
+type Hidden = number;
+export type { Hidden as Shown };
+export interface Shape { a: 1 }
+export interface Fn { (): void }
+export enum Num { A, B = 'x'.length }
+export enum Str { A = 'a', B = A }
+export enum Mixed { A, B = 'b' }
+export namespace NS {
+  export type Alias = number;
+  export type Outer = Shown2;
+  type Shown2 = Alias;
+  export enum E { A = 's' }
+  export class Inner {}
+  export namespace In { export type Alias = boolean }
+}
+export namespace P.Q { export type R = string }
+export type Mixin = InstanceType<typeof Mixin>;
+export const Mixin = class {};
+export type Both = string;
+export const Both = 1;
+export { Num as default };
+";
+
+/// What TypeScript 5.8 and 6.0 write for them, except `Circle`: they report an
+/// error for that one.
+const DESCRIBED: [(&str, &str); 45] = [
+    ("Alias", "String"),
+    ("Literal", "String"),
+    ("MixedLiteral", "Object"),
+    ("Callback", "Function"),
+    ("Callable", "Function"),
+    ("Create", "Object"),
+    ("SvcAlias", "Object"),
+    ("List", "Array"),
+    ("Tuple", "Array"),
+    ("Maybe<string>", "Object"),
+    ("Loop", "Array"),
+    ("Circle", "Object"),
+    ("Deep", "String"),
+    ("ToEnum", "String"),
+    ("Union", "String"),
+    ("Optional", "Object"),
+    ("Nullish", "Object"),
+    ("Branded", "String"),
+    ("BrandedEnum", "Number"),
+    ("Impossible", "void 0"),
+    ("Shapes", "Object"),
+    ("Callbacks", "Object"),
+    ("Lists", "Object"),
+    ("Never", "void 0"),
+    ("Shape", "Object"),
+    ("Fn", "Function"),
+    ("Num", "Number"),
+    ("Num.A", "Number"),
+    ("Num | undefined", "Object"),
+    ("Str", "String"),
+    ("Str.B", "String"),
+    ("Mixed", "Object"),
+    ("NS.Alias", "Number"),
+    ("NS.Outer", "Number"),
+    ("NS.E", "String"),
+    ("NS.Inner", "NS.Inner"),
+    ("NS.In.Alias", "Boolean"),
+    ("P.Q.R", "String"),
+    ("Mixin", "Mixin"),
+    ("Both", "String"),
+    ("Alias | 'x'", "String"),
+    ("Alias & { a: 1 }", "Object"),
+    ("Local", "String"),
+    ("LocalUnion", "Number"),
+    ("LocalBrand", "String"),
+];
+
+/// The type written for a field of each type, in a file with `head`.
+fn design_types_of(head: &str, types: &[&str], compiler_options: &str) -> Vec<String> {
+    let dir = tempfile::TempDir::new().unwrap();
+    let write = |name: &str, text: &str| {
+        let path = dir.path().join(name);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, text).unwrap();
+    };
+    write("tsconfig.json", &format!("{{ \"compilerOptions\": {compiler_options} }}"));
+    write("types.ts", TYPES);
+    write("far.ts", "export type Text = string; export enum Strings { A = 'a' }");
+    write("barrel.ts", "export * from './types'; export * as types from './types';");
+    let package = "node_modules/pkg";
+    write(&format!("{package}/package.json"), "{ \"name\": \"pkg\", \"types\": \"./index.d.ts\" }");
+    write(&format!("{package}/index.d.ts"), "export * from './types';");
+    write(
+        &format!("{package}/types.d.ts"),
+        "export type Text = string; export declare enum Kind { A = 0 } export declare class Svc {}",
+    );
+    let fields: String =
+        types.iter().enumerate().map(|(i, ty)| format!("  @dec() f{i}: {ty};\n")).collect();
+    let source = format!(
+        "import {{ Component }} from '@angular/core';\n{head}\ndeclare const dec: any;\n\
+         @Component({{ selector: 'a-a', template: '' }})\nclass A {{\n{fields}}}\n"
+    );
+    let options = TransformOptions {
+        jit: true,
+        import_helpers: Some(true),
+        resolve_imported_values: true,
+        tsconfig_path: Some(dir.path().join("tsconfig.json")),
+        ..Default::default()
+    };
+    let path = dir.path().join("a.ts").to_string_lossy().into_owned();
+    let allocator = Allocator::default();
+    let result = transform_angular_file(&allocator, &path, &source, Some(&options), None);
+    assert!(result.diagnostics.is_empty(), "{:?}", result.diagnostics);
+    let written = result.code.lines().filter_map(|line| {
+        let (_, rest) = line.split_once("__metadata(\"design:type\", ")?;
+        rest.split(")], A.prototype").next().map(ToString::to_string)
+    });
+    written.collect()
+}
+
+const LOCAL_TYPES: &str = "type Local = Alias;
+type LocalUnion = NS.Alias | Num;
+type LocalBrand = Branded & { b: 1 };";
+
+fn assert_described(head: &str, prefix: &str) {
+    let named = |ty: &str| {
+        let is_local = ty.starts_with("Local");
+        let head = ty.split(['.', '<', ' ']).next().unwrap();
+        let is_name = head.chars().next().is_some_and(|c| c.is_ascii_uppercase());
+        if is_local || !is_name { ty.to_string() } else { format!("{prefix}{ty}") }
+    };
+    let types: Vec<String> = DESCRIBED.iter().map(|(ty, _)| named(ty)).collect();
+    let types: Vec<&str> = types.iter().map(String::as_str).collect();
+    let written = design_types_of(head, &types, STRICT);
+    // How a value that is no class is written, which is the same here.
+    let written = written.iter().map(|ty| match ty.split_once(" ? Object : ") {
+        Some((test, value)) if test == format!("typeof {value} === \"undefined\"") => value,
+        _ => ty,
+    });
+    let written: Vec<&str> = written.collect();
+    let expected: Vec<String> = DESCRIBED
+        .iter()
+        .map(
+            |(ty, expected)| {
+                if ty.starts_with(expected) { named(expected) } else { (*expected).to_string() }
+            },
+        )
+        .collect();
+    for ((ty, written), expected) in types.iter().zip(&written).zip(&expected) {
+        assert_eq!(written, expected, "{ty}");
+    }
+    assert_eq!(written.len(), types.len());
+}
+
+#[test]
+fn types_of_this_file_are_described_by_their_declarations() {
+    let types = TYPES.replace("export { Num as default };\n", "");
+    assert_described(&format!("{types}{LOCAL_TYPES}"), "");
+}
+
+#[test]
+fn types_of_another_file_are_described_by_their_declarations() {
+    let names = "Alias, Literal, MixedLiteral, Callback, Callable, Create, SvcAlias, List, Tuple, \
+                 Maybe, Loop, Circle, Deep, ToEnum, Union, Optional, Nullish, Branded, BrandedEnum, \
+                 Impossible, Shapes, Callbacks, Lists, Never, Shape, Fn, Num, Str, Mixed, NS, P, \
+                 Mixin, Both";
+    for module in ["types", "barrel"] {
+        let head = format!("import {{ {names} }} from './{module}';\n{LOCAL_TYPES}");
+        assert_described(&head, "");
+        let imports = "import { Alias, Branded, NS, Num } from './types';";
+        let head = format!("import * as t from './{module}';\n{imports}\n{LOCAL_TYPES}");
+        assert_described(&head, "t.");
+    }
+    let imports = "import { types } from './barrel';
+import { Alias, Branded, NS, Num } from './types';";
+    assert_described(&format!("{imports}\n{LOCAL_TYPES}"), "types.");
+}
+
+#[test]
+fn types_of_other_files_are_described_for_each_kind_of_import() {
+    let head = "import type { Num, Alias, Svc } from './types';
+import { type Str, Shown } from './types';
+import DefaultNum from './types';
+import { Kind, Text, Svc as PackageSvc } from 'pkg';";
+    let cases = [
+        ("Num", "Number"),
+        ("Alias", "String"),
+        ("Svc", "Function"),
+        ("Str", "String"),
+        ("Shown", "Number"),
+        ("DefaultNum", "Number"),
+        ("Kind", "Number"),
+        ("Text", "String"),
+        ("PackageSvc", "PackageSvc"),
+    ];
+    let types = cases.map(|(ty, _)| ty);
+    assert_eq!(design_types_of(head, &types, STRICT), cases.map(|(_, expected)| expected));
+    let head = "import { Nullish, Optional, Num } from './types';";
+    let types = ["Nullish", "Optional", "Num | undefined"];
+    assert_eq!(design_types_of(head, &types, LOOSE), ["void 0", "String", "Number"]);
 }
 
 /// TypeScript writes the names of `Later` and `Inner`, and the file then throws

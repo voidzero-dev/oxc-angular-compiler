@@ -54,7 +54,7 @@ impl CrossFileAnalyzer {
         let file = self.inner.set_compiled_source(file, source);
         let mut refs = Vec::new();
         let mut classes = Vec::new();
-        if value_refs(entry, &file, &mut refs, false, false).is_some() {
+        if value_refs(entry, &file, 0, &mut refs, false, false).is_some() {
             self.inner.collect_imported(&refs, None, implicit_standalone, &mut classes, 0);
         }
         classes
@@ -74,7 +74,7 @@ impl CrossFileAnalyzer {
         let file = self.inner.set_compiled_source(file, source);
         let mut refs = Vec::new();
         match entry {
-            ListEntry::Value(value) => value_refs(value, &file, &mut refs, false, false)?,
+            ListEntry::Value(value) => value_refs(value, &file, 0, &mut refs, false, false)?,
             ListEntry::Call(call) => refs.push(call_ref(call, &file)?),
         }
         let mut entry = ForeignEntry { count: 0, is_list: false, faults: Vec::new() };
@@ -193,10 +193,13 @@ impl Inner {
         for raw in refs {
             let class = self.resolve_ref(raw, owner, 0)?;
             let declared = self.declared(&class.decl);
-            if let Some(Declared::List(items) | Declared::TypeList(items)) = declared.as_deref() {
+            if let Some(Declared::List { refs: items, .. } | Declared::TypeList(items)) =
+                declared.as_deref()
+            {
                 // `const X = A.forRoot()` is such a list too, as is `const X = A`.
                 let owner = class.owner.as_deref();
-                entry.is_list |= is_direct && self.is_const_array(&class);
+                entry.is_list |= is_direct
+                    && matches!(declared.as_deref(), Some(Declared::List { is_array: true, .. }));
                 self.collect_faults(items, owner, list, false, entry, depth + 1)?;
                 continue;
             }
@@ -445,7 +448,9 @@ impl Inner {
                 continue;
             };
             let declared = self.declared(&class.decl);
-            if let Some(Declared::List(items) | Declared::TypeList(items)) = declared.as_deref() {
+            if let Some(Declared::List { refs: items, .. } | Declared::TypeList(items)) =
+                declared.as_deref()
+            {
                 let owner = class.owner.as_deref();
                 self.collect_imported(items, owner, implicit_standalone, classes, depth + 1);
                 continue;
@@ -454,7 +459,10 @@ impl Inner {
                 Some(Declared::Directive { is_component, selector, standalone, .. }) => {
                     ImportedKind::Directive {
                         is_component: *is_component,
-                        selector: selector.clone(),
+                        selector: match selector {
+                            DirectiveSelector::Is(selector) => Some(selector.clone()),
+                            DirectiveSelector::Missing | DirectiveSelector::Unknown => None,
+                        },
                         standalone: standalone.known(implicit_standalone),
                     }
                 }
@@ -473,7 +481,7 @@ impl Inner {
                             .collect(),
                     }
                 }
-                Some(Declared::List(_) | Declared::TypeList(_)) => continue,
+                Some(Declared::List { .. } | Declared::TypeList(_)) => continue,
                 None => match self.undeclared(&class) {
                     Some(Undeclared::Undecorated) => ImportedKind::Undecorated,
                     _ => continue,
@@ -522,7 +530,7 @@ fn fault_of(
         Declared::NgModule { .. } => {
             return (list.name == "declarations").then_some(ForeignFaultKind::NgModule);
         }
-        Declared::List(_) | Declared::TypeList(_) => return None,
+        Declared::List { .. } | Declared::TypeList(_) => return None,
     };
     match (list.name, standalone.known(list.implicit_standalone)?) {
         ("declarations", true) => Some(ForeignFaultKind::Standalone(kind)),

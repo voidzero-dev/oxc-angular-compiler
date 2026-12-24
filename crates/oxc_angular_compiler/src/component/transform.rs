@@ -14,7 +14,7 @@ use oxc_ast::ast::{
     Declaration, ExportDefaultDeclarationKind, Expression, ImportDeclarationSpecifier,
     ImportOrExportKind, ModuleExportName, ObjectPropertyKind, Program, PropertyKey, Statement,
 };
-use oxc_diagnostics::{LabeledSpan, OxcDiagnostic};
+use oxc_diagnostics::{LabeledSpan, OxcDiagnostic, Severity};
 use oxc_parser::Parser;
 use oxc_span::{GetSpan, SourceType, Span};
 use oxc_str::Ident;
@@ -53,9 +53,15 @@ use super::hoist::{collect_hoist_edits, program_has_angular_decorated_class};
 use super::host_directive_errors::{FileInfo, host_directive_errors};
 use super::import_elision::{ImportElisionAnalyzer, import_elision_edits};
 use super::metadata::{
-    AngularVersion, ComponentMetadata, HostMetadata, ImportRef, TemplateDependency,
+    AngularVersion, ComponentMetadata, ComponentScopes, HostMetadata, ImportRef, TemplateDependency,
+};
+#[cfg(feature = "cross_file_elision")]
+use super::metadata::{
+    ComponentScope, ImportedName, ModuleComponentScope, ScopeClass, ScopeClassUse, ScopeKind,
+    ScopedComponent,
 };
 use super::namespace_registry::{FileNames, NamespaceRegistry};
+use super::partial_scope::{Namer, PartialScope};
 use super::scope_errors::{ModuleScopes, provider_errors};
 use super::signal_debug_name;
 use crate::ast::r3::{
@@ -205,9 +211,10 @@ pub struct TransformOptions {
     ///
     /// When true, imported bindings in evaluated positions resolve to their
     /// exporting file's value — following re-exports, `export *` chains and
-    /// `const` chains across files. Values that can't be resolved or read
-    /// statically (packages, `.d.ts` declarations, non-literals) stay opaque
-    /// and keep the "cannot evaluate values from other files" diagnostic.
+    /// `const` chains across files, and what a declaration file (of a package
+    /// too) declares. A value that can't be resolved or read statically is
+    /// ngtsc's `NG1010` error. When false, metadata that needs the value of an
+    /// import is an error of its own.
     ///
     /// Files read this way are reported in `TransformResult::dependencies`.
     /// Uses `base_dir`/`tsconfig_path` for module resolution, like
@@ -6135,31 +6142,15 @@ fn transform_angular_file_aot(
                 Some(ImportedClass { class_use, is_imported, declaration })
             }
         });
-    // The directives and pipes an NgModule in a component's `imports`
-    // exports, for its partial declaration's `dependencies` (#655).
+    // The scopes the partial declarations of the components list (#655).
     #[cfg(feature = "cross_file_elision")]
-    let ng_module_exports = cross_file_analyzer
+    let component_scopes = cross_file_analyzer
         .as_ref()
         .filter(|_| {
             options.resolve_imported_values
                 && matches!(options.compilation_mode, crate::CompilationMode::Partial)
         })
-        .map(|analyzer| {
-            move |component: &str, imports: &[ImportRef<'_>]| {
-                let imports: std::vec::Vec<_> = imports
-                    .iter()
-                    .map(|import| {
-                        (import.namespace.as_ref().map(Ident::as_str), import.name.as_str())
-                    })
-                    .collect();
-                analyzer.standalone_import_scopes(
-                    std::path::Path::new(path),
-                    source,
-                    component,
-                    &imports,
-                )
-            }
-        });
+        .map(|analyzer| FileScopes { analyzer, path: std::path::Path::new(path), source });
     // Without cross-file analysis, only the classes declared in this file
     // have a selector to read: they need no other file, and are never
     // lazy-loaded.
@@ -7015,10 +7006,10 @@ fn transform_angular_file_aot(
                         (&local_selector as ImportSelector<'_>, &can_defer as CanDefer<'_>);
                     let (import_selector, can_defer) = (Some(import_selector), Some(can_defer));
                     #[cfg(feature = "cross_file_elision")]
-                    let ng_module_exports =
-                        ng_module_exports.as_ref().map(|f| f as NgModuleExports<'_>);
+                    let component_scopes =
+                        component_scopes.as_ref().map(|f| f as &dyn ComponentScopes);
                     #[cfg(not(feature = "cross_file_elision"))]
-                    let ng_module_exports: Option<NgModuleExports<'_>> = None;
+                    let component_scopes: Option<&dyn ComponentScopes> = None;
 
                     // A component that `ɵɵreplaceMetadata` of the version can't update has no
                     // HMR code, nor has a member of a `namespace` or `case` clause, which has
@@ -7075,7 +7066,7 @@ fn transform_angular_file_aot(
                         resolved_resources,
                         import_selector,
                         can_defer,
-                        ng_module_exports,
+                        component_scopes,
                         Some(file),
                         update.as_ref().map(|update| update.same_source),
                         &mut map_files,
@@ -7092,6 +7083,8 @@ fn transform_angular_file_aot(
                                 &mut class_definitions,
                                 &mut compilation_result.declarations_js,
                             );
+
+                            result.diagnostics.append(&mut compilation_result.warnings);
 
                             // `@defer` loads these with a dynamic `import()` now.
                             for name in &compilation_result.implicitly_deferred_imports {
@@ -7909,12 +7902,12 @@ fn transform_angular_file_aot(
                             external_decls.push_line(&emitter.statement(stmt));
                         }
 
-                        // A partial declaration of a component this module
-                        // declares has no `dependencies`, which ngtsc fills
-                        // with the module's scope from the whole program
-                        // (#655). This file names the components, so it sets
-                        // their scope at runtime, when cross-file analysis
-                        // reads all of it.
+                        // The partial declaration of a component of another
+                        // file that this module declares has no
+                        // `dependencies`, which ngtsc fills with the module's
+                        // scope from the whole program (#655). This file names
+                        // the component, so it sets its scope at runtime, when
+                        // cross-file analysis reads all of it.
                         #[cfg(feature = "cross_file_elision")]
                         if matches!(options.compilation_mode, crate::CompilationMode::Partial)
                             && options.resolve_imported_values
@@ -8462,6 +8455,9 @@ fn transform_angular_file_aot(
 
 /// Result of full component compilation including ɵcmp/ɵfac.
 struct FullCompilationResult<'a> {
+    /// The diagnostics that stop nothing.
+    warnings: Vec<OxcDiagnostic>,
+
     /// Compiled template function as JavaScript, for HMR template updates.
     /// `None` when HMR is off (nothing reads it then), for an HMR update
     /// compile (see `hmr_update`) and in partial mode.
@@ -8554,49 +8550,6 @@ struct HmrUpdateParts {
     styles: Vec<String>,
     /// Whether the template adds `ɵɵAnimationsFeature()` to the ɵcmp.
     animations_feature: bool,
-}
-
-/// The `dependencies` entries of the directives and pipes of `entries`,
-/// with the modules they come from imported as namespaces. `None` when a
-/// pipe's name isn't known: the linker requires it.
-fn scope_dependencies<'a>(
-    allocator: &'a Allocator,
-    entries: &[super::metadata::ScopeEntry],
-    registry: &mut NamespaceRegistry<'a>,
-) -> Option<OxcVec<'a, TemplateDependency<'a>>> {
-    use super::metadata::{ImportedName, ScopeKind};
-    let mut dependencies = OxcVec::with_capacity_in(entries.len(), &allocator);
-    for entry in entries {
-        let ident = |s: &str| Ident::from(allocator.alloc_str(s));
-        let (namespace, name) = match &entry.name {
-            ImportedName::Local(name) => (None, ident(name)),
-            ImportedName::Module { specifier, name } => {
-                (Some(registry.get_or_assign(&ident(specifier))), ident(name))
-            }
-        };
-        let dependency = match &entry.kind {
-            // The linker only requires a selector to be a string.
-            ScopeKind::Directive { selector, is_component } => TemplateDependency::directive(
-                allocator,
-                name,
-                ident(selector.as_deref().unwrap_or("*")),
-                *is_component,
-            ),
-            ScopeKind::Pipe { name: pipe_name } => {
-                TemplateDependency::pipe(allocator, name, ident(pipe_name.as_deref()?))
-            }
-        };
-        let dependency = match namespace {
-            Some(namespace) => dependency.with_type_namespace(namespace),
-            None => dependency,
-        };
-        dependencies.push(if entry.is_forward_reference {
-            dependency.with_forward_reference()
-        } else {
-            dependency
-        });
-    }
-    Some(dependencies)
 }
 
 /// Read the `declarations`, `imports` and `exports` of the NgModule
@@ -8699,10 +8652,9 @@ fn resolve_ng_module_lists<'a>(
 #[cfg(feature = "cross_file_elision")]
 fn set_component_scope_statement<'a>(
     allocator: &'a Allocator,
-    scope: &super::metadata::ComponentScope,
+    scope: &ModuleComponentScope,
     registry: &mut NamespaceRegistry<'a>,
 ) -> String {
-    use super::metadata::{ImportedName, ScopeKind};
     let mut name_of = |name: &ImportedName| match name {
         ImportedName::Local(name) => name.clone(),
         ImportedName::Module { specifier, name } => {
@@ -8715,8 +8667,8 @@ fn set_component_scope_statement<'a>(
     let mut pipes = Vec::new();
     for entry in &scope.entries {
         let list = match entry.kind {
-            ScopeKind::Directive { .. } => &mut directives,
             ScopeKind::Pipe { .. } => &mut pipes,
+            _ => &mut directives,
         };
         list.push(name_of(&entry.name));
     }
@@ -8957,16 +8909,13 @@ fn project_file(path: &str, options: &TransformOptions) -> Option<std::path::Pat
 fn new_cross_file_analyzer(path: &str, options: &TransformOptions) -> Option<CrossFileAnalyzer> {
     // The file picks its project among the tsconfig's references.
     project_file(path, options).map(|file| {
-        let tsconfig_path = options.tsconfig_path.as_deref();
-        if let Some(cache) = &options.module_cache {
-            let replacements = options.file_replacements.as_ref();
-            return CrossFileAnalyzer::with_module_cache(&file, tsconfig_path, replacements, cache);
-        }
-        let analyzer = CrossFileAnalyzer::for_file(&file, tsconfig_path);
-        match &options.file_replacements {
-            Some(replacements) => analyzer.with_file_replacements(replacements),
-            None => analyzer,
-        }
+        CrossFileAnalyzer::for_compilation(
+            &file,
+            options.tsconfig_path.as_deref(),
+            options.file_replacements.as_ref(),
+            options.angular_version,
+            options.module_cache.as_ref(),
+        )
     })
 }
 
@@ -9485,8 +9434,7 @@ fn compile_component_partial<'a>(
     view_queries: &[R3QueryMetadata<'a>],
     content_queries: &[R3QueryMetadata<'a>],
     defer_block_dependencies: &[Option<OutputExpression<'a>>],
-    import_scopes: &[(Ident<'a>, OxcVec<'a, TemplateDependency<'a>>)],
-    local_imports: &[crate::partial::component::LocalImport<'a>],
+    dependencies: &[TemplateDependency<'a>],
     angular_version: Option<AngularVersion>,
     pool_starting_index: u32,
     namespace_registry: &mut NamespaceRegistry<'a>,
@@ -9523,8 +9471,7 @@ fn compile_component_partial<'a>(
         content_queries,
         view_queries,
         defer_block_dependencies,
-        import_scopes,
-        local_imports,
+        dependencies,
         host_directive_refs: &host_directive_refs,
     };
     let cmp_expr = crate::partial::compile_declare_component_from_metadata(
@@ -9553,6 +9500,7 @@ fn compile_component_partial<'a>(
         code.resolve_positions(|offset| template_positions.get(offset));
     }
     FullCompilationResult {
+        warnings: Vec::new(),
         template_js: None,
         cmp_js,
         fac_js,
@@ -9881,30 +9829,41 @@ fn end_parser_error(
 /// refers to (see [`ImportedClass`]).
 type ImportSelector<'f> = &'f dyn Fn(&ImportRef<'_>) -> Option<ImportedClass>;
 
-/// For each `imports` entry, the directives and pipes the NgModule it refers
-/// to adds, when cross-file analysis reads them.
-type NgModuleExports<'f> =
-    &'f dyn Fn(
-        &str,
-        &[ImportRef<'_>],
-    ) -> std::vec::Vec<Option<std::vec::Vec<super::metadata::ScopeEntry>>>;
+/// [`ComponentScopes`] of the file `source` at `path`.
+#[cfg(feature = "cross_file_elision")]
+struct FileScopes<'f> {
+    analyzer: &'f CrossFileAnalyzer,
+    path: &'f std::path::Path,
+    source: &'f str,
+}
+
+#[cfg(feature = "cross_file_elision")]
+impl ComponentScopes for FileScopes<'_> {
+    fn scope(&self, component: ScopedComponent<'_, '_>) -> Option<ComponentScope> {
+        self.analyzer.component_scope(self.path, self.source, component)
+    }
+
+    fn class_use(&self, class: &ScopeClass, position: u32) -> ScopeClassUse {
+        self.analyzer.scope_class_use(self.path, self.source, class, position)
+    }
+}
 
 /// What `@defer` reads of the standalone component or directive an `imports`
 /// entry refers to.
-struct ImportedClass {
-    class_use: super::defer_resolver::ClassUse,
+pub(super) struct ImportedClass {
+    pub(super) class_use: super::defer_resolver::ClassUse,
     /// Whether a named import brings it in, which `@defer` may then replace
     /// with a dynamic `import()`.
-    is_imported: bool,
+    pub(super) is_imported: bool,
     /// The file that declares the class (empty for this file) and its name
     /// there: two references to one class are listed once.
-    declaration: (String, String),
+    pub(super) declaration: (String, String),
 }
 
 /// The module and the name of the export an imported `imports` entry reads:
 /// `Cmp` of `import { Cmp }` and `ns.Cmp` of `import * as ns` read the same
 /// one from the same module.
-fn imported_export<'a>(
+pub(super) fn imported_export<'a>(
     import_map: &ImportMap<'a>,
     import: &ImportRef<'a>,
 ) -> Option<(Ident<'a>, Ident<'a>)> {
@@ -10051,7 +10010,7 @@ fn own_dependency<'a>(
 /// an entry of the component's `dependencies`, with its span. `None` for a
 /// class of another file, and for one the compiler leaves to the JIT compiler
 /// or doesn't compile.
-fn local_dependency<'a>(
+pub(super) fn local_dependency<'a>(
     name: Ident<'a>,
     import_map: &ImportMap<'a>,
     file: FileInfo<'_, 'a>,
@@ -10100,63 +10059,6 @@ fn local_dependency<'a>(
         return None;
     };
     Some((dependency, class.span))
-}
-
-/// The classes of this file in the scope of a component, for its partial
-/// declaration, and whether its `dependencies` are written as functions
-/// (`handleDependencyCycles` in ngtsc's component `handler.ts`): because one of
-/// `import_refs`, the entries of `imports`, is, or a class the template uses is
-/// declared after the component.
-fn local_imports<'a>(
-    metadata: &ComponentMetadata<'a>,
-    nodes: &[crate::ast::r3::R3Node<'a>],
-    import_refs: &[ImportRef<'a>],
-    import_scopes: &[(Ident<'a>, OxcVec<'a, TemplateDependency<'a>>)],
-    import_map: &ImportMap<'a>,
-    file: Option<FileInfo<'_, 'a>>,
-) -> (std::vec::Vec<crate::partial::component::LocalImport<'a>>, bool) {
-    use super::defer_resolver::{CandidateUse, template_uses};
-    use super::metadata::TemplateDependencyKind;
-    use crate::partial::component::LocalImport;
-    use crate::pipeline::selector::CssSelector;
-    let names = metadata.import_refs.iter().filter(|import| import.namespace.is_none());
-    let exported = import_scopes.iter().flat_map(|(_, scope)| scope);
-    let exported = exported.filter(|exported| exported.type_namespace.is_none());
-    let names = names.map(|import| import.name).chain(exported.map(|exported| exported.type_name));
-    let mut imports: std::vec::Vec<LocalImport<'a>> = std::vec::Vec::new();
-    let mut classes = std::vec::Vec::new();
-    let mut candidates = std::vec::Vec::new();
-    for name in names {
-        if imports.iter().any(|import| import.name == name) {
-            continue;
-        }
-        let found = file.and_then(|file| local_dependency(name, import_map, file));
-        let Some((dependency, class)) = found else { continue };
-        let class_use = match (&dependency.kind, &dependency.selector, &dependency.pipe_name) {
-            (TemplateDependencyKind::Pipe, _, Some(name)) => CandidateUse::Pipe(name.to_string()),
-            (_, selector, _) => CandidateUse::Selectors(
-                selector.map_or_else(std::vec::Vec::new, |selector| CssSelector::parse(&selector)),
-            ),
-        };
-        candidates.push((name, class_use));
-        classes.push(class);
-        imports.push(LocalImport { name, dependency, is_used: true });
-    }
-    // What only `@defer` blocks use and is still in `imports` here is in none of
-    // their functions.
-    for (import, uses) in imports.iter_mut().zip(template_uses(nodes, &candidates)) {
-        import.is_used = matches!(import.dependency.kind, TemplateDependencyKind::NgModule)
-            || uses.eager
-            || uses.deferred
-            || uses.selectorless;
-    }
-    let end = metadata.class_span.end;
-    let is_forward = import_refs.iter().any(|import| import.is_forward_reference)
-        || imports.iter().zip(&classes).any(|(import, class)| import.is_used && class.start >= end)
-        || metadata.import_refs.iter().any(|import| {
-            import.span.start >= end && !imports.iter().any(|local| local.name == import.key)
-        });
-    (imports, is_forward)
 }
 
 /// The class names two or more classes of the file declare (in different
@@ -10602,7 +10504,7 @@ fn compile_component_full<'a>(
     resolved_resources: Option<&ResolvedResources>,
     import_selector: Option<ImportSelector<'_>>,
     can_defer: Option<CanDefer<'_>>,
-    ng_module_exports: Option<NgModuleExports<'_>>,
+    component_scopes: Option<&dyn ComponentScopes>,
     file: Option<FileInfo<'_, 'a>>,
     // For an HMR update: whether the running component comes from this source, but for its
     // template and styles.
@@ -10862,12 +10764,15 @@ fn compile_component_full<'a>(
     // blocks are resolved as in a full compilation, and the declaration
     // carries their dependency functions (`deferBlockDependencies`).
     if matches!(options.compilation_mode, crate::CompilationMode::Partial) {
-        // Read before `resolve_implicit_defer` leaves out what `@defer` provides.
-        let import_refs: std::vec::Vec<_> = metadata.import_refs.iter().copied().collect();
-        // What a block's dependency function can read eagerly: an `imports`
-        // entry, or an `ns.X` that `deferredImports` names.
-        let block_refs: std::vec::Vec<_> =
-            import_refs.iter().chain(&metadata.deferred_import_refs).copied().collect();
+        let scope = PartialScope::read(
+            allocator,
+            metadata,
+            component_scopes,
+            import_map,
+            file,
+            options.angular_version,
+        );
+        metadata.import_refs = scope.refs(allocator);
         let (defer_block_dependencies, implicitly_deferred_imports) = match named_defer_blocks {
             Some(blocks) => (blocks, std::vec::Vec::new()),
             None => resolve_implicit_defer(
@@ -10875,7 +10780,7 @@ fn compile_component_full<'a>(
                 &r3_result.nodes,
                 own,
                 options,
-                import_selector,
+                Some(&|import| scope.imported_class(import)),
                 can_defer,
             ),
         };
@@ -10892,35 +10797,33 @@ fn compile_component_full<'a>(
                     .collect()
             })
         });
-        // `dependencies` lists each class once, like ngc's scope, which
-        // `[Cmp, ns.Cmp]` would otherwise give twice, and leaves out a class
-        // `@defer` lazy-loads however else `imports` names it. Two names are
-        // one class when they read one export of one module, or when
-        // cross-file analysis finds one declaration.
-        if let Some(import_selector) = import_selector
-            && metadata.import_refs.iter().any(|import| import.namespace.is_some())
+        let mut namer = Namer {
+            scopes: component_scopes,
+            registry: namespace_registry,
+            version: options.angular_version,
+            class_end: metadata.class_span.end,
+            unnamed: Vec::new(),
+            span: metadata.class_name_span,
+        };
+        let mut dependencies =
+            scope.dependencies(allocator, metadata, &r3_result.nodes, &mut namer);
+        dependencies.splice(
+            0..0,
+            std::mem::replace(&mut metadata.declarations, OxcVec::new_in(&allocator)),
+        );
+        // What a block's dependency function can read eagerly: a class of the
+        // scope, or an `ns.X` that `deferredImports` names.
+        let listed = defer_block_dependencies.iter().flatten().flat_map(|(_, listed)| listed);
+        let listed = listed.copied().filter(|name| !metadata.deferred_imports.contains(name));
+        let mut block_refs = scope.block_refs(allocator, listed, &mut namer);
+        block_refs.extend(&metadata.deferred_import_refs);
+        // ngtsc stops at the first one that it can't import.
+        let mut warnings = namer.unnamed;
+        if let Some(error) = warnings.iter().position(|unnamed| unnamed.severity == Severity::Error)
         {
-            let class_of = |import: &ImportRef<'a>| {
-                (
-                    import_selector(import).map(|class| class.declaration),
-                    imported_export(import_map, import),
-                )
-            };
-            let mut seen: std::vec::Vec<_> = import_refs
-                .iter()
-                .filter(|import| !metadata.import_refs.iter().any(|kept| kept.key == import.key))
-                .map(class_of)
-                .collect();
-            metadata.import_refs.retain(|import| {
-                let (declaration, export) = class_of(import);
-                let is_seen = seen.iter().any(|(seen_declaration, seen_export)| {
-                    (declaration.is_some() && *seen_declaration == declaration)
-                        || (export.is_some() && *seen_export == export)
-                });
-                seen.push((declaration, export));
-                !is_seen
-            });
+            return Err(vec![warnings.swap_remove(error)]);
         }
+        warnings.extend(scope.warnings(metadata));
         let defer_block_dependencies: std::vec::Vec<_> = defer_block_dependencies
             .unwrap_or_default()
             .into_iter()
@@ -10934,28 +10837,6 @@ fn compile_component_full<'a>(
                 )
             })
             .collect();
-        let import_scopes: std::vec::Vec<_> = ng_module_exports
-            .map(|exports| exports(metadata.class_name.as_str(), &metadata.import_refs))
-            .unwrap_or_default()
-            .into_iter()
-            .zip(&metadata.import_refs)
-            .filter_map(|(entries, import)| {
-                let entries = entries?;
-                let dependencies = scope_dependencies(allocator, &entries, namespace_registry)?;
-                Some((import.key, dependencies))
-            })
-            .collect();
-        let (local_imports, is_forward) = local_imports(
-            metadata,
-            &r3_result.nodes,
-            &import_refs,
-            &import_scopes,
-            import_map,
-            file,
-        );
-        if is_forward {
-            metadata.declaration_list_emit_mode = super::metadata::DeclarationListEmitMode::Closure;
-        }
         // ngtsc emits an inline string or template literal as the source node
         // (`inlineTemplateLiteralExpression`), so a template with text outside
         // ASCII keeps its source text rather than being escaped.
@@ -10990,8 +10871,7 @@ fn compile_component_full<'a>(
             &view_queries,
             &content_queries,
             &defer_block_dependencies,
-            &import_scopes,
-            &local_imports,
+            &dependencies,
             options.angular_version,
             pool_starting_index,
             namespace_registry,
@@ -11001,6 +10881,7 @@ fn compile_component_full<'a>(
                 .with_class_names(map_files.class_names.as_ref()),
             template_positions,
         );
+        result.warnings = warnings;
         result.implicitly_deferred_imports = implicitly_deferred_imports;
         result.explicitly_deferred_imports = explicitly_deferred_imports;
         result.template_style_urls = template_style_urls;
@@ -11487,15 +11368,11 @@ fn compile_component_full<'a>(
 
     // Collect any diagnostics from the compilation job
     // (Done after using job to avoid borrow issues).
-    // Non-error job diagnostics are collected here but discarded:
-    // `FullCompilationResult` has no diagnostics field, and downstream napi
-    // maps every `TransformResult.diagnostics` entry into `errors` while
-    // hardcoding `warnings: vec![]` — so a warning-severity diagnostic would
-    // surface as an error and the Vite plugin's `result.warnings` arm stays
-    // unreachable. Splitting warnings through is beyond this PR's scope.
+    // Those of the job that are no errors are not reported.
     diagnostics.extend(job.diagnostics);
 
     Ok(FullCompilationResult {
+        warnings: Vec::new(),
         template_js,
         cmp_js,
         fac_js,

@@ -3,27 +3,31 @@
 //! `"design:returntype"`, which `Reflect.getMetadata` reads.
 //!
 //! See `ts.ts` (`getTypeMetadata`) and `typeSerializer.ts` in TypeScript's
-//! `compiler/transformers`. TypeScript asks its checker what a name is, and
-//! writes `Number` or `String` for an enum and what a type alias stands for.
-//! Here that is known for those of this file, and the `const enum`s of others:
-//! another enum of another file is the enum itself, and a type alias is
-//! `Object`. A name that can't be resolved is written as the oxc transformer
-//! writes it in other classes: `typeof X === "undefined" ? Object : X`.
+//! `compiler/transformers`. TypeScript asks its checker what a name is
+//! (`getTypeReferenceSerializationKind`), and writes `Number` or `String` for
+//! an enum and what a type alias stands for. Here the declaration says it, in
+//! this file or another one. What only a checker knows (`keyof X`, `typeof x`)
+//! is `Object`, and a name that can't be resolved is written as the oxc
+//! transformer writes it in other classes: `typeof X === "undefined" ? Object :
+//! X`.
 
 use std::path::Path;
 
 use oxc_ast::ast::{
     Class, ClassElement, Expression, FormalParameters, ImportDeclarationSpecifier,
-    MethodDefinition, MethodDefinitionKind, Statement, TSEnumDeclaration, TSLiteral, TSType,
-    TSTypeAliasDeclaration, TSTypeAnnotation, TSTypeName, TSTypeOperatorOperator,
+    MethodDefinition, MethodDefinitionKind, Statement, TSEnumDeclaration, TSInterfaceDeclaration,
+    TSLiteral, TSNamespaceDeclaration, TSType, TSTypeAliasDeclaration, TSTypeAnnotation,
+    TSTypeName, TSTypeOperatorOperator,
 };
 use oxc_ast_visit::Visit;
+use oxc_ast_visit::walk::walk_ts_namespace_declaration;
 use oxc_semantic::{ScopeId, Scoping, SymbolId};
 use oxc_span::Span;
+use oxc_str::Ident;
 use oxc_syntax::constant_value::ConstantValue;
 
 use super::ambient_enum_reads::{EnumMembers, enum_members};
-use super::cross_file_elision::{CrossFileAnalyzer, PathEnd};
+use super::cross_file_elision::{CrossFileAnalyzer, ExportedType, PathEnd, can_be_called};
 use super::lib_type_names::is_unshadowed_lib_type;
 use super::transform::{MetadataCall, TypeMetadata};
 use crate::directive::{StringConsts, is_es_global};
@@ -141,6 +145,9 @@ impl<'s, 'a> DecoratorMetadata<'s, 'a> {
             TSType::TSTypeReference(reference) => {
                 return self.of_name(&reference.type_name, at);
             }
+            TSType::TSTypeLiteral(literal) if at.aliases > 0 && can_be_called(&literal.members) => {
+                "Function"
+            }
             TSType::TSUnionType(union) => {
                 return self.of_types(union.types.iter(), false, at);
             }
@@ -162,13 +169,17 @@ impl<'s, 'a> DecoratorMetadata<'s, 'a> {
     }
 
     /// `serializeUnionOrIntersectionConstituents`: what all `types` have in
-    /// common, or `Object`.
+    /// common, or `Object`. For those of a type alias, see
+    /// [`Self::of_checked_types`].
     fn of_types<'t, 'b: 't>(
         &self,
         types: impl Iterator<Item = &'t TSType<'b>>,
         is_intersection: bool,
         at: Place,
     ) -> String {
+        if at.aliases > 0 {
+            return self.of_checked_types(types, is_intersection, at);
+        }
         let mut common: Option<String> = None;
         for ty in types {
             match ty.without_parenthesized() {
@@ -189,6 +200,57 @@ impl<'s, 'a> DecoratorMetadata<'s, 'a> {
             common = Some(ty);
         }
         common.unwrap_or_else(|| UNDEFINED.into())
+    }
+
+    /// What `getTypeReferenceSerializationKind` says of the union or
+    /// intersection of `types`: only a primitive type is found in one.
+    fn of_checked_types<'t, 'b: 't>(
+        &self,
+        types: impl Iterator<Item = &'t TSType<'b>>,
+        is_intersection: bool,
+        at: Place,
+    ) -> String {
+        const PRIMITIVES: [&str; 6] =
+            [UNDEFINED, "Boolean", "Number", "BigInt", "String", "Symbol"];
+        let mut found: std::vec::Vec<String> = std::vec::Vec::new();
+        let mut has_null = false;
+        for ty in types {
+            match ty.without_parenthesized() {
+                TSType::TSNeverKeyword(_) if is_intersection => return UNDEFINED.into(),
+                TSType::TSAnyKeyword(_) => return OBJECT.into(),
+                TSType::TSUnknownKeyword(_) if is_intersection => {}
+                TSType::TSNeverKeyword(_) => {}
+                // The checker drops them from a union.
+                TSType::TSNullKeyword(_) | TSType::TSUndefinedKeyword(_)
+                    if !self.strict_null_checks && !is_intersection => {}
+                ty => {
+                    has_null |= matches!(ty, TSType::TSNullKeyword(_));
+                    let ty = self.of_type(ty, at);
+                    if ty == OBJECT && !is_intersection {
+                        return ty;
+                    }
+                    found.push(ty);
+                }
+            }
+        }
+        if let [ty] = found.as_slice() {
+            return ty.clone();
+        }
+        // `string & { brand: 'Id' }` is a string.
+        if is_intersection {
+            found.retain(|ty| PRIMITIVES.contains(&ty.as_str()));
+        }
+        found.dedup();
+        match found.as_slice() {
+            [] if is_intersection => OBJECT.into(),
+            [] => UNDEFINED.into(),
+            // `null` is not `undefined`, nor the other way around.
+            [ty] if ty == UNDEFINED && has_null && !is_intersection => OBJECT.into(),
+            [ty] if PRIMITIVES.contains(&ty.as_str()) => ty.clone(),
+            // `string & number` is `never`.
+            [_, _, ..] if is_intersection => UNDEFINED.into(),
+            _ => OBJECT.into(),
+        }
     }
 
     /// `serializeTypeReferenceNode`.
@@ -220,18 +282,39 @@ impl<'s, 'a> DecoratorMetadata<'s, 'a> {
                 _ => guarded(&path),
             };
         };
-        if path.len() == 1
-            && let Some(ty) = self.of_declaration(symbol, at)
-        {
+        if let Some(ty) = self.of_declaration(symbol, &path[1..], at) {
             return ty;
+        }
+        let imported = self.imported(symbol, &path);
+        if let Some(ty) = imported.as_ref().and_then(|imported| self.of_exported(imported, at)) {
+            return ty;
+        }
+        // `E.A`, a member of an enum: what the enum is.
+        if let [of_enum @ .., _] = path.as_slice()
+            && !of_enum.is_empty()
+            && imported.as_ref().is_none_or(|imported| imported.end == PathEnd::Unknown)
+        {
+            let imported = || self.of_exported(&self.imported(symbol, of_enum)?, at);
+            if let Some(ty) = self.of_declaration(symbol, &of_enum[1..], at).or_else(imported) {
+                return ty;
+            }
         }
         let flags = self.scoping.symbol_flags(symbol);
         if at.aliases > 0 || self.runs_later(symbol, root.span, at) {
             OBJECT.into()
-        } else if let Some(imported) = self.imported(symbol, &path) {
-            imported
-        } else if flags.is_class() && path.len() == 1 {
-            path[0].into()
+        } else if let Some(imported) = imported {
+            match (imported.end, imported.type_only) {
+                // The class is there, but not its value.
+                (PathEnd::Value, true) => "Function".into(),
+                (PathEnd::Value, false) => path.join("."),
+                (PathEnd::NoValue, _) | (_, true) => OBJECT.into(),
+                (_, false) => guarded(&path),
+            }
+        } else if self
+            .member(symbol, &path[1..])
+            .is_some_and(|member| self.scoping.symbol_flags(member).is_class())
+        {
+            path.join(".")
         } else if flags.can_be_referenced_by_value() {
             guarded(&path)
         } else {
@@ -239,15 +322,74 @@ impl<'s, 'a> DecoratorMetadata<'s, 'a> {
         }
     }
 
-    /// The type the enum or type alias `symbol` of this file stands for.
-    fn of_declaration(&self, symbol: SymbolId, at: Place) -> Option<String> {
-        let flags = self.scoping.symbol_flags(symbol);
-        if !flags.is_enum() && !flags.is_type_alias() || at.aliases == ALIAS_LIMIT {
+    /// What the enum, type alias or interface that `path`, read off the
+    /// `symbol` of this file, names is at runtime. `None` for anything else, and
+    /// when a value of that name says more.
+    fn of_declaration<S: AsRef<str>>(
+        &self,
+        symbol: SymbolId,
+        path: &[S],
+        at: Place,
+    ) -> Option<String> {
+        if at.aliases == ALIAS_LIMIT {
             return None;
         }
+        let symbol = self.member(symbol, path)?;
+        let flags = self.scoping.symbol_flags(symbol);
+        if flags.is_class() || !(flags.is_enum() || flags.is_type_alias() || flags.is_interface()) {
+            return None;
+        }
+        let program = self.consts.program()?;
         let mut declaration = Declaration { types: self, symbol, at, found: None };
-        declaration.visit_program(self.consts.program()?);
-        declaration.found
+        if self.scoping.symbol_scope_id(symbol) == self.scoping.root_scope_id() {
+            for statement in &program.body {
+                declaration.look_at(statement);
+            }
+        } else {
+            declaration.visit_program(program);
+        }
+        // Of `type X = InstanceType<typeof X>` and `const X = mixin()` only the
+        // value is known.
+        let is_known = |ty: &String| {
+            ty != OBJECT || !flags.is_type_alias() || !flags.can_be_referenced_by_value()
+        };
+        declaration.found.filter(is_known)
+    }
+
+    /// The symbol `path`, read off the namespace `symbol` of this file, names.
+    fn member<S: AsRef<str>>(&self, symbol: SymbolId, path: &[S]) -> Option<SymbolId> {
+        let Some((name, rest)) = path.split_first() else { return Some(symbol) };
+        let flags = self.scoping.symbol_flags(symbol);
+        if !flags.is_value_module() && !flags.is_namespace_module() {
+            return None;
+        }
+        let mut bodies = Bodies { symbol, scopes: std::vec::Vec::new() };
+        bodies.visit_program(self.consts.program()?);
+        let name = Ident::from(name.as_ref());
+        bodies
+            .scopes
+            .into_iter()
+            .filter_map(|scope| self.scoping.get_binding(scope, name))
+            .find_map(|member| self.member(member, rest))
+    }
+
+    /// What an enum, type alias or interface of another file is at runtime.
+    /// `None` for anything else.
+    fn of_exported(&self, exported: &ExportedType, at: Place) -> Option<String> {
+        if let Some(members) = &exported.const_enum {
+            return Some(of_enum(members, members.len()).into());
+        }
+        let declared = exported.declared.as_ref()?;
+        if at.aliases == ALIAS_LIMIT {
+            return None;
+        }
+        self.analyzer.described_type(declared, |scoping, consts, file| {
+            let (analyzer, strict_null_checks) = (self.analyzer, self.strict_null_checks);
+            let types = DecoratorMetadata { scoping, consts, analyzer, file, strict_null_checks };
+            let (name, path) = declared.path().split_first()?;
+            let symbol = scoping.get_root_binding(Ident::from(name.as_str()))?;
+            types.of_declaration(symbol, path, Place { class: None, ..at })
+        })
     }
 
     /// Whether the class or namespace `symbol`, named by the type `reference`,
@@ -274,8 +416,8 @@ impl<'s, 'a> DecoratorMetadata<'s, 'a> {
         })
     }
 
-    /// The type `path` names, if its first name is the import `symbol`.
-    fn imported(&self, symbol: SymbolId, path: &[&str]) -> Option<String> {
+    /// What `path` names, if its first name is the import `symbol`.
+    fn imported(&self, symbol: SymbolId, path: &[&str]) -> Option<ExportedType> {
         let mut imports = self.consts.program()?.body.iter().filter_map(|stmt| match stmt {
             Statement::ImportDeclaration(import) => Some(import),
             _ => None,
@@ -299,20 +441,11 @@ impl<'s, 'a> DecoratorMetadata<'s, 'a> {
             name.as_deref().into_iter().chain(path[1..].iter().copied()).collect();
         let module = import.source.value.as_str()?;
         if exported.is_empty() {
-            return Some(OBJECT.into());
+            return Some(ExportedType { end: PathEnd::NoValue, ..ExportedType::default() });
         }
-        if let Some(members) = self.analyzer.const_enum_members(module, &exported, self.file, false)
-        {
-            return Some(of_enum(&members, members.len()).into());
-        }
-        let (end, exported_as_type) = self.analyzer.export_end(module, &exported, self.file);
-        Some(match (end, type_only || exported_as_type) {
-            // The class is there, but not its value.
-            (PathEnd::Value, true) => "Function".into(),
-            (PathEnd::Value, false) => path.join("."),
-            (PathEnd::NoValue, _) | (_, true) => OBJECT.into(),
-            (_, false) => guarded(path),
-        })
+        let mut found = self.analyzer.exported_type(module, &exported, self.file);
+        found.type_only |= type_only;
+        Some(found)
     }
 }
 
@@ -384,10 +517,48 @@ struct Declaration<'t, 's, 'a> {
     found: Option<String>,
 }
 
+impl<'a> Declaration<'_, '_, 'a> {
+    /// Look at the declaration `statement` is, if it is of a type.
+    fn look_at(&mut self, statement: &Statement<'a>) {
+        use oxc_ast::ast::{Declaration, ExportDefaultDeclarationKind};
+        let declaration = match statement {
+            Statement::ExportDeclaration(export) => Some(&export.declaration),
+            Statement::ExportDefaultDeclaration(export) => {
+                if let ExportDefaultDeclarationKind::TSInterfaceDeclaration(interface) =
+                    &export.declaration
+                {
+                    self.visit_ts_interface_declaration(interface);
+                }
+                None
+            }
+            _ => statement.as_declaration(),
+        };
+        match declaration {
+            Some(Declaration::TSTypeAliasDeclaration(alias)) => {
+                self.visit_ts_type_alias_declaration(alias);
+            }
+            Some(Declaration::TSEnumDeclaration(declaration)) => {
+                self.visit_ts_enum_declaration(declaration);
+            }
+            Some(Declaration::TSInterfaceDeclaration(interface)) => {
+                self.visit_ts_interface_declaration(interface);
+            }
+            _ => {}
+        }
+    }
+}
+
 impl<'a> Visit<'a> for Declaration<'_, '_, 'a> {
     fn visit_ts_type_alias_declaration(&mut self, alias: &TSTypeAliasDeclaration<'a>) {
         if alias.id.symbol_id.get() == Some(self.symbol) {
             self.found = Some(self.types.of_type(&alias.type_annotation, self.at.in_alias()));
+        }
+    }
+
+    fn visit_ts_interface_declaration(&mut self, interface: &TSInterfaceDeclaration<'a>) {
+        if interface.id.symbol_id.get() == Some(self.symbol) && can_be_called(&interface.body.body)
+        {
+            self.found = Some("Function".into());
         }
     }
 
@@ -400,6 +571,22 @@ impl<'a> Visit<'a> for Declaration<'_, '_, 'a> {
         let ty = of_enum(&members, declaration.body.members.len());
         let is_mixed = self.found.as_ref().is_some_and(|found| found != ty);
         self.found = Some(if is_mixed { OBJECT } else { ty }.into());
+    }
+}
+
+/// The scopes of the namespaces that declare `symbol`.
+struct Bodies {
+    symbol: SymbolId,
+    scopes: std::vec::Vec<ScopeId>,
+}
+
+impl<'a> Visit<'a> for Bodies {
+    fn visit_ts_namespace_declaration(&mut self, namespace: &TSNamespaceDeclaration<'a>) {
+        if namespace.id.symbol_id.get() == Some(self.symbol) {
+            self.scopes.extend(namespace.scope_id.get());
+        } else {
+            walk_ts_namespace_declaration(self, namespace);
+        }
     }
 }
 

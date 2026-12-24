@@ -326,6 +326,24 @@ export namespace N {
     );
 }
 
+#[test]
+fn a_module_in_a_function_leaves_out_a_directive() {
+    // As ngtsc 22.3.4 does.
+    let got = compile_injectors(
+        "app.ts",
+        r"
+import { Directive, NgModule } from '@angular/core';
+@Directive({ selector: '[d]' }) export class D {}
+export function make() {
+  @NgModule({ imports: [D] }) class Inner {}
+  return Inner;
+}
+",
+        &options(CompilationMode::Full),
+    );
+    assert_eq!(got, vec!["/*@__PURE__*/i0.ɵɵdefineInjector({})".to_string()]);
+}
+
 /// The ngtsc case of standalone components with and without providers, in
 /// one file.
 const PROVIDER_CASES: &str = r"
@@ -1257,9 +1275,9 @@ import { UCmp, Dir } from './dep';
 ",
             &[("M", Some("UCmp"))],
         );
+        let partial: String = partial.chars().filter(|c| !c.is_whitespace()).collect();
         assert!(
-            partial
-                .contains("i0.ɵɵsetComponentScope(ACmp, () => [i1.UCmp, i1.Dir, ACmp], () => []);"),
+            partial.contains(r#"dependencies:[{kind:"component",type:i1.UCmp,selector:"u"}]"#),
             "{partial}"
         );
     }

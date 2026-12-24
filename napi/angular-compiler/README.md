@@ -282,7 +282,8 @@ interface TransformOptions {
 
   // Cross-file elision
   crossFileElision?: boolean
-  // Evaluate decorator metadata imported from other files (as ngtsc does)
+  // Evaluate decorator metadata imported from other files (as ngtsc does), also
+  // the constants and enums of a package's .d.ts files
   resolveImportedValues?: boolean
   baseDir?: string
   // Used where other files are read: `paths`, `baseUrl`, `customConditions`,
@@ -506,6 +507,19 @@ export default defineConfig({
   build: { lib: { entry: 'src/public-api.ts', formats: ['es'] } },
 })
 ```
+
+The partial declaration of a component lists the directives and pipes that its
+template uses, as ngtsc writes them, when the component is standalone or its
+NgModule is in the same file. Oxc compiles one file at a time, so it does not
+know the NgModule of a component that is declared in **another** file. The file
+of the NgModule then gives the component its directives and pipes when it runs
+(`ɵɵsetComponentScope`). Such a component works, but a library bundled to one
+file is not tree-shakable there: an application keeps the component, and what
+its NgModule imports, also when it uses neither. Standalone components, or an
+NgModule in the file of its components, avoid that.
+
+What `imports` names has to be readable from its source or declaration file.
+Oxc warns about an entry that it can't read, and lists it as one directive.
 
 The plugin does **not** generate the base `.d.ts` itself — a declaration
 generator must write them. Like ngtsc, the plugin then adds to each

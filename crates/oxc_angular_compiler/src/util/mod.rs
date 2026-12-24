@@ -8,6 +8,8 @@ pub(crate) mod legacy_animation;
 mod line_index;
 pub(crate) mod lone_surrogate;
 mod parse_util;
+#[cfg(feature = "cross_file_elision")]
+pub(crate) mod read_text;
 mod type_extract;
 
 pub use deferred_time::*;

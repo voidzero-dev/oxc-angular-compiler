@@ -42,7 +42,7 @@ use crate::ast::r3::{
 use crate::component::R3DependencyMetadata as ComponentDep;
 use crate::component::{
     ChangeDetectionStrategy, ComponentMetadata, DeclarationListEmitMode, HostDirectiveMetadata,
-    ImportRef, NamespaceRegistry, TemplateDependency, TemplateDependencyKind, ViewEncapsulation,
+    NamespaceRegistry, TemplateDependency, TemplateDependencyKind, ViewEncapsulation,
 };
 use crate::directive::{R3InputMetadata, R3QueryMetadata, create_host_directive_mappings_array};
 use crate::factory::{
@@ -90,28 +90,12 @@ pub struct PartialComponentInputs<'a, 'm> {
     /// dependencies, in the order Angular's binder lists the blocks. Empty
     /// when the blocks weren't resolved.
     pub defer_block_dependencies: &'m [Option<OutputExpression<'a>>],
-    /// For an `imports` entry (by [`ImportRef::key`]) that is an NgModule,
-    /// the directives and pipes it exports, when cross-file analysis read
-    /// them (#655).
-    pub import_scopes: &'m [(Ident<'a>, Vec<'a, TemplateDependency<'a>>)],
-    /// The classes of this file that the component's `imports` give it.
-    pub local_imports: &'m [LocalImport<'a>],
+    /// What the template uses of the scope of the component.
+    pub dependencies: &'m [TemplateDependency<'a>],
     /// Each host directive's reference (`i1.H`, by the module's export
     /// name), in `meta.host_directives` order. A host directive without
     /// one is written by its name in this file.
     pub host_directive_refs: &'m [OutputExpression<'a>],
-}
-
-/// A class of this file in the scope of a component, by its own name or
-/// through an NgModule.
-pub struct LocalImport<'a> {
-    /// The name `imports` or the NgModule knows it by.
-    pub name: Ident<'a>,
-    /// Its kind, and what matches it in a template.
-    pub dependency: TemplateDependency<'a>,
-    /// Whether the declaration lists it: the template uses it, and no `@defer`
-    /// block loads it.
-    pub is_used: bool,
 }
 
 /// Emits the `ɵɵngDeclareComponent` call for a component's `ɵcmp` static.
@@ -307,41 +291,13 @@ pub fn compile_declare_component_from_metadata<'a>(
         ));
     }
 
-    // Standalone components with imports: OXC's analyzer sets
-    // `declaration_list_emit_mode = RuntimeResolved` when
-    // `metadata.raw_imports.is_some()` (decorator.rs:281) and does NOT
-    // populate `meta.declarations` — full mode emits
-    // `ɵɵgetComponentDepsFactory(MyComponent, [imports])` at runtime
-    // instead. Partial mode can't do that (the linker re-emits a static
-    // `dependencies: [...]` array), so we lower each import to a synthetic
-    // directive-shape dependency on the fly. Mirrors the lowering at
-    // `decorator.rs::populate_declarations_from_imports` that only runs
-    // in Direct mode. The linker reads only the `type` expression from
-    // each entry (see `linker/mod.rs:1844`), so the placeholder kind/
-    // selector is harmless — the emitted full ɵcmp ends up with
-    // `dependencies: [Import1, Import2, …]` regardless. An NgModule whose
-    // exports were read is an `ngmodule` entry followed by those, like
-    // ngtsc's: the runtime can't read them from the module, which the
-    // Angular CLI's linker emits without its scope.
-    // `meta.declarations` holds at most the component itself then, the first
-    // entry of its scope.
-    let mut imported = lower_imports_to_declarations(
-        allocator,
-        &meta.import_refs,
-        inputs.import_scopes,
-        inputs.local_imports,
-    );
-    imported.retain(|import| {
-        import.type_namespace.is_some()
-            || !meta.declarations.iter().any(|itself| itself.type_name == import.type_name)
-    });
-    if !meta.declarations.is_empty() || !imported.is_empty() {
+    if !inputs.dependencies.is_empty() {
         entries.push(LiteralMapEntry::new(
             Ident::from("dependencies"),
             create_dependencies_array(
                 &allocator,
                 core_namespace,
-                meta.declarations.iter().chain(&imported),
+                inputs.dependencies.iter(),
                 meta.declaration_list_emit_mode,
             ),
             false,
@@ -694,103 +650,6 @@ fn create_host_directives_array<'a>(
 }
 
 // ---- dependencies --------------------------------------------------------
-
-/// Constructs a synthetic `TemplateDependency` per class `imports` names
-/// (see `ComponentMetadata::import_refs`) for partial-mode lowering when the
-/// analyzer left `metadata.declarations` empty (`RuntimeResolved` mode —
-/// see callsite for the why). ngtsc flattens and resolves `imports` the
-/// same way, with the type information to also leave out what the template
-/// doesn't use; a reference listed twice is listed once. That's known of the
-/// classes of this file (`local_imports`). Each other entry gets
-/// `kind: directive` + placeholder `selector: "*"` matching what
-/// `component/decorator.rs::populate_declarations_from_imports` produces
-/// for Direct mode. The linker reads only the `type` from each entry, so
-/// the placeholder fields are harmless and the linked output is
-/// `dependencies: [Import1, Import2, …]`.
-fn lower_imports_to_declarations<'a>(
-    allocator: &'a Allocator,
-    imports: &[ImportRef<'a>],
-    import_scopes: &[(Ident<'a>, Vec<'a, TemplateDependency<'a>>)],
-    local_imports: &[LocalImport<'a>],
-) -> Vec<'a, TemplateDependency<'a>> {
-    let mut out: Vec<'a, TemplateDependency<'a>> = Vec::with_capacity_in(imports.len(), &allocator);
-    let mut list = |dependency: &TemplateDependency<'a>, is_forward_reference: bool| {
-        let is_listed = out.iter().any(|listed| {
-            listed.type_namespace == dependency.type_namespace
-                && listed.type_name == dependency.type_name
-        });
-        if !is_listed {
-            let copy =
-                |names: &Vec<'a, Ident<'a>>| Vec::from_iter_in(names.iter().copied(), &allocator);
-            out.push(TemplateDependency {
-                inputs: copy(&dependency.inputs),
-                outputs: copy(&dependency.outputs),
-                export_as: copy(&dependency.export_as),
-                is_forward_reference,
-                ..*dependency
-            });
-        }
-    };
-    let local = |name: Ident<'a>| local_imports.iter().find(|local| local.name == name);
-    // Whether the list has the kind of every class.
-    let mut is_known = true;
-    for (index, import) in imports.iter().enumerate() {
-        if imports[..index].iter().any(|seen| seen.key == import.key) {
-            continue;
-        }
-        let scope = import_scopes.iter().find(|(key, _)| *key == import.key);
-        if let Some(local) = local(import.name).filter(|_| import.namespace.is_none()) {
-            is_known &=
-                local.dependency.kind != TemplateDependencyKind::NgModule || scope.is_some();
-            if local.is_used {
-                list(&local.dependency, import.is_forward_reference);
-            }
-        } else {
-            is_known &= scope.is_some();
-            let mut dependency =
-                TemplateDependency::directive(allocator, import.name, Ident::from("*"), false);
-            if scope.is_some() {
-                dependency.kind = TemplateDependencyKind::NgModule;
-                dependency.selector = None;
-            }
-            dependency.type_namespace = import.namespace;
-            list(&dependency, import.is_forward_reference);
-        }
-        for exported in scope.iter().flat_map(|(_, exported)| exported) {
-            match local(exported.type_name).filter(|_| exported.type_namespace.is_none()) {
-                Some(local) if local.is_used => {
-                    list(&local.dependency, exported.is_forward_reference);
-                }
-                Some(_) => {}
-                None => list(exported, exported.is_forward_reference),
-            }
-        }
-    }
-    // ngtsc lists the pipes after the rest, by name: the last one of a name is
-    // the one a template gets. The runtime takes the last one too, so an entry
-    // that may be a pipe keeps its place.
-    if is_known {
-        let is_pipe = |dependency: &TemplateDependency<'a>| {
-            matches!(dependency.kind, TemplateDependencyKind::Pipe)
-        };
-        let mut pipes: Vec<'a, TemplateDependency<'a>> = Vec::new_in(&allocator);
-        let mut others = Vec::with_capacity_in(out.len(), &allocator);
-        for dependency in out {
-            if !is_pipe(&dependency) {
-                others.push(dependency);
-            } else if let Some(replaced) =
-                pipes.iter_mut().find(|pipe| pipe.pipe_name == dependency.pipe_name)
-            {
-                *replaced = dependency;
-            } else {
-                pipes.push(dependency);
-            }
-        }
-        others.extend(pipes);
-        return others;
-    }
-    out
-}
 
 fn create_dependencies_array<'a: 'd, 'd>(
     allocator: &'a Allocator,

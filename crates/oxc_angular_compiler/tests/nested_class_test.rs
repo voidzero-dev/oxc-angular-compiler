@@ -923,7 +923,8 @@ export namespace NS {
 }
 
 /// ngtsc 22.3.4 reads `M` and `S` as `NS.M` and `NS.S`, not as the classes of
-/// the file, and finds no error.
+/// the file, and finds no error. `NS.M` is declared after `Mod`, so the list is
+/// in a function, as ngtsc has it (`() => [M]`, which has no `M` to read).
 #[test]
 fn what_another_body_of_a_namespace_exports_hides_the_files_binding() {
     let source = r"
@@ -945,12 +946,58 @@ export namespace NS {
         &code,
         &[
             "(__ngFactoryType__||C)(i0.ɵɵdirectiveInject(NS.S))",
-            "i0.ɵɵsetNgModuleScope(Mod,{imports:[NS.M]})",
+            "i0.ɵɵsetNgModuleScope(Mod,{imports:()=>[NS.M]})",
         ],
     );
     let partial =
         TransformOptions { compilation_mode: CompilationMode::Partial, ..Default::default() };
-    assert_contains_all(&transform_with(source, &partial).code, &["deps:[{token:NS.S}]"]);
+    assert_contains_all(
+        &transform_with(source, &partial).code,
+        &["deps:[{token:NS.S}]", "type:Mod,imports:()=>[NS.M]})"],
+    );
+}
+
+/// ngtsc 22.3.4 leaves the directives, pipes and declared components out of
+/// `ɵinj`, wherever they are declared: written there, `Late` and `D` would be
+/// read before they exist.
+#[test]
+fn the_injector_of_a_nested_ng_module_has_no_directives() {
+    let source = r"
+import { Component, Directive, NgModule, Pipe, forwardRef } from '@angular/core';
+@NgModule({ providers: [] }) export class Top {}
+export namespace NS {
+  @NgModule({}) export class Same {}
+  @NgModule({ declarations: [D, C], imports: [Top, Late, Same], exports: [D, C, Same] })
+  export class M {}
+  @Directive({ selector: '[s]' }) export class Late {}
+}
+export namespace NS {
+  @Directive({ selector: '[d]', standalone: false }) export class D {}
+  @Component({ selector: 'c-c', template: '', standalone: false }) export class C {}
+}
+export function f() {
+  const LIST = [forwardRef(() => P), forwardRef(() => S)];
+  @NgModule({ imports: [LIST, Top], exports: LIST }) class Mod {}
+  @Pipe({ name: 'p' }) class P {}
+  @Component({ selector: 's-s', template: '' }) class S {}
+  return Mod;
+}
+";
+    let partial =
+        TransformOptions { compilation_mode: CompilationMode::Partial, ..Default::default() };
+    for (options, call) in [
+        (TransformOptions::default(), "i0.ɵɵdefineInjector({"),
+        (partial, "i0.ɵɵngDeclareInjector({"),
+    ] {
+        let code = squash(&transform_with(source, &options).code);
+        let imports: Vec<&str> = code
+            .split(call)
+            .skip(1)
+            .map(|rest| rest.split("})").next().unwrap())
+            .map(|injector| injector.split_once("imports:").map_or("", |(_, imports)| imports))
+            .collect();
+        assert_eq!(imports, ["", "", "[Top,Same,Same]", "[Top]"], "{code}");
+    }
 }
 
 /// ngtsc 22.3.0, partial: `ɵmod` lists `nsA.ModA`, and the `.d.ts` has

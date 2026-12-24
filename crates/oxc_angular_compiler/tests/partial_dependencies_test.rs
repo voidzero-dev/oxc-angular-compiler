@@ -1,22 +1,29 @@
 //! The `dependencies` of a partial declaration (`ɵɵngDeclareComponent`): what the
-//! template uses of the component's scope. Of a class of the same file, its
-//! decorator and members give the kind, the selector and the inputs and outputs.
-//! Every expected list is what ngtsc 22.3.3 writes.
+//! template uses of the component's scope. The decorator and members of a class
+//! give its kind, selector, inputs and outputs, and so does a declaration file.
+//! Every expected list is what ngtsc writes, 22.3.4 without a version.
 
 use oxc_allocator::Allocator;
+#[cfg(feature = "cross_file_elision")]
+use oxc_angular_compiler::{AngularVersion, TransformResult};
 use oxc_angular_compiler::{
     CompilationMode, TransformOptions, linker::link, transform_angular_file,
 };
+#[cfg(feature = "cross_file_elision")]
+use tempfile::TempDir;
 
-fn compile(file: &str, source: &str) -> String {
-    let allocator = Allocator::default();
-    let options = TransformOptions {
+fn partial() -> TransformOptions {
+    TransformOptions {
         compilation_mode: CompilationMode::Partial,
         #[cfg(feature = "cross_file_elision")]
         resolve_imported_values: true,
         ..Default::default()
-    };
-    let result = transform_angular_file(&allocator, file, source, Some(&options), None);
+    }
+}
+
+fn compile(file: &str, source: &str) -> String {
+    let allocator = Allocator::default();
+    let result = transform_angular_file(&allocator, file, source, Some(&partial()), None);
     assert!(!result.has_errors(), "{:?}", result.diagnostics);
     result.code
 }
@@ -262,4 +269,392 @@ fn the_linker_reads_the_list() {
     let linked: String = linked.code.chars().filter(|c| !c.is_whitespace()).collect();
     assert!(linked.contains("dependencies:[D,P]"), "{linked}");
     assert!(linked.contains("dependencies:()=>[C]"), "{linked}");
+}
+
+#[cfg(feature = "cross_file_elision")]
+/// `src/lib.ts`, `src/barrel.ts` and the package `ui`, with lists of classes.
+fn library() -> TempDir {
+    let dir = TempDir::new().unwrap();
+    let files = [
+        (
+            "src/lib.ts",
+            r#"
+import { Component, Directive, EventEmitter, Input, NgModule, Output, Pipe, forwardRef, input, model } from '@angular/core';
+@Directive({ selector: '[base]' }) export class Base { @Input() base: any; }
+const SELECTOR = '[hint]';
+@Directive({ selector: SELECTOR, exportAs: 'hint, h', inputs: ['a: aa', { name: 'b', alias: 'bb' }], outputs: ['o: oo'] })
+export class Hint extends Base { a: any; b: any; @Input('cc') c: any; d = input(1); e = model(2); o = new EventEmitter(); @Output() p = new EventEmitter(); }
+@Directive({ selector: '[other]' }) export class Other {}
+@Directive({}) export class NoSelector {}
+@Component({ selector: 'l-c', template: '' }) export class LibCmp {}
+@Pipe({ name: 'lp' }) export class LibPipe { transform(v: any) { return v; } }
+@Pipe({ name: 'lp' }) export class LibPipe2 { transform(v: any) { return v; } }
+@Directive({ selector: '[inner]', standalone: false }) export class Inner {}
+@Pipe({ name: 'ip', standalone: false }) export class InnerPipe { transform(v: any) { return v; } }
+@NgModule({ declarations: [Inner, InnerPipe], imports: [Hint], exports: [InnerPipe, Inner, Hint] }) export class LibModule {}
+export const LIST = [Hint, Other] as const;
+export const PIPES = [LibPipe, LibPipe2, Hint];
+export const NESTED = [[LibCmp, [LibPipe]], ...LIST, NoSelector];
+export const MODULES = [LibModule, Other];
+export const LATER = [forwardRef(() => Hint)];
+export const ALIAS = Hint;
+export const OBJECT = { list: [Hint, LibCmp] };
+"#,
+        ),
+        (
+            "src/barrel.ts",
+            r#"export * from './lib';
+export { LIST as RENAMED } from './lib';
+"#,
+        ),
+        (
+            "node_modules/ui/package.json",
+            r#"{ "name": "ui", "exports": { ".": { "types": "./index.d.ts", "default": "./index.mjs" } } }"#,
+        ),
+        (
+            "node_modules/ui/index.d.ts",
+            r#"
+import * as i0 from '@angular/core';
+export declare class D1 { static ɵdir: i0.ɵɵDirectiveDeclaration<D1, "[d1]", ["d1", "dd"], { "a": "aa"; "b": { "alias": "bb"; "required": true; "isSignal": true; }; "c": { "required": false; "alias": "cc"; }; }, { "o": "oo"; "p": "p"; }, never, never, true, never>; }
+export declare class D2 { static ɵdir: i0.ɵɵDirectiveDeclaration<D2, never, never, {}, {}, never, never, true, never>; }
+export declare class DP { static ɵpipe: i0.ɵɵPipeDeclaration<DP, "dp", true>; }
+export declare class DM { static ɵmod: i0.ɵɵNgModuleDeclaration<DM, never, [typeof D1, typeof DP], [typeof DP, typeof D1]>; static ɵinj: i0.ɵɵInjectorDeclaration<DM>; }
+export declare const UI: readonly [typeof D1, typeof D2, typeof DP];
+export declare const UI_MODULES: readonly [typeof DM];
+export declare const UI_ALIAS: typeof D1;
+"#,
+        ),
+        ("node_modules/ui/index.mjs", r#""#),
+    ];
+    for (name, text) in files {
+        let path = dir.path().join(name);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, text).unwrap();
+    }
+    dir
+}
+
+/// `source` as `src/app.ts` in `dir`.
+#[cfg(feature = "cross_file_elision")]
+fn transform_in(dir: &TempDir, source: &str, version: Option<AngularVersion>) -> TransformResult {
+    let path = dir.path().join("src/app.ts");
+    std::fs::write(&path, source).unwrap();
+    let options = TransformOptions { angular_version: version, ..partial() };
+    let allocator = Allocator::default();
+    transform_angular_file(&allocator, path.to_str().unwrap(), source, Some(&options), None)
+}
+
+/// The code of `source`, with `<./lib>.X` for the export `X` of a module it imports as `i1`.
+#[cfg(feature = "cross_file_elision")]
+fn compile_in(dir: &TempDir, source: &str, version: Option<AngularVersion>) -> String {
+    let result = transform_in(dir, source, version);
+    assert!(result.diagnostics.is_empty(), "{:?}", result.diagnostics);
+    let mut code = result.code;
+    for number in 1..10 {
+        let Some((_, module)) = code.split_once(&format!("import * as i{number} from '")) else {
+            break;
+        };
+        let module = module.split('\'').next().unwrap();
+        code = code.replace(&format!("i{number}."), &format!("<{module}>."));
+    }
+    code
+}
+
+#[cfg(feature = "cross_file_elision")]
+#[test]
+fn lists_what_the_lists_of_other_files_hold() {
+    // ngtsc flattens `imports` (`resolveImportedValues`): the constant is no class.
+    let dir = library();
+    let code = compile_in(
+        &dir,
+        r#"
+import { Component, Directive } from '@angular/core';
+import { ALIAS, Hint, LATER, LIST, MODULES, NESTED, OBJECT, PIPES } from './lib';
+import * as lib from './lib';
+import { LIST as BARREL, RENAMED } from './barrel';
+import { UI, UI_ALIAS, UI_MODULES } from 'ui';
+@Directive({ selector: '[own]' }) export class Own {}
+const LOCAL = [Own, LIST];
+@Component({ selector: 'c-a1', template: '<i base hint other inner d1></i><l-c/>{{ 1 | lp }}{{ 1 | ip }}{{ 1 | dp }}', imports: [LIST] }) export class A1 {}
+@Component({ selector: 'c-a2', template: '<i other></i>', imports: [LIST] }) export class A2 {}
+@Component({ selector: 'c-a3', template: '<i base hint other inner d1></i><l-c/>{{ 1 | lp }}{{ 1 | ip }}{{ 1 | dp }}', imports: LIST }) export class A3 {}
+@Component({ selector: 'c-a4', template: '<i base hint other inner d1></i><l-c/>{{ 1 | lp }}{{ 1 | ip }}{{ 1 | dp }}', imports: [...LIST] }) export class A4 {}
+@Component({ selector: 'c-a5', template: '<i base hint other inner d1></i><l-c/>{{ 1 | lp }}{{ 1 | ip }}{{ 1 | dp }}', imports: [lib.LIST] }) export class A5 {}
+@Component({ selector: 'c-a6', template: '<i base hint other inner d1></i><l-c/>{{ 1 | lp }}{{ 1 | ip }}{{ 1 | dp }}', imports: [BARREL] }) export class A6 {}
+@Component({ selector: 'c-a7', template: '<i base hint other inner d1></i><l-c/>{{ 1 | lp }}{{ 1 | ip }}{{ 1 | dp }}', imports: [RENAMED] }) export class A7 {}
+@Component({ selector: 'c-a8', template: '<i own hint></i>', imports: [LOCAL] }) export class A8 {}
+@Component({ selector: 'c-b1', template: '<i base hint other inner d1></i><l-c/>{{ 1 | lp }}{{ 1 | ip }}{{ 1 | dp }}', imports: [NESTED] }) export class B1 {}
+@Component({ selector: 'c-b2', template: '<i base hint other inner d1></i><l-c/>{{ 1 | lp }}{{ 1 | ip }}{{ 1 | dp }}', imports: [PIPES, LIST] }) export class B2 {}
+@Component({ selector: 'c-b3', template: '<i base hint other inner d1></i><l-c/>{{ 1 | lp }}{{ 1 | ip }}{{ 1 | dp }}', imports: [MODULES] }) export class B3 {}
+@Component({ selector: 'c-b4', template: '<i base hint other inner d1></i><l-c/>{{ 1 | lp }}{{ 1 | ip }}{{ 1 | dp }}', imports: [LATER, LIST] }) export class B4 {}
+@Component({ selector: 'c-b5', template: '<i base hint other inner d1></i><l-c/>{{ 1 | lp }}{{ 1 | ip }}{{ 1 | dp }}', imports: [ALIAS] }) export class B5 {}
+@Component({ selector: 'c-b6', template: '<i base hint other inner d1></i><l-c/>{{ 1 | lp }}{{ 1 | ip }}{{ 1 | dp }}', imports: [OBJECT.list] }) export class B6 {}
+@Component({ selector: 'c-b7', template: '<i own hint></i>', imports: [LIST.concat([Own as any])] }) export class B7 {}
+@Component({ selector: 'c-b8', template: '<i base hint other inner d1></i><l-c/>{{ 1 | lp }}{{ 1 | ip }}{{ 1 | dp }}', imports: [LIST, Hint] }) export class B8 {}
+@Component({ selector: 'c-b9', template: '<i base hint other inner d1></i><l-c/>{{ 1 | lp }}{{ 1 | ip }}{{ 1 | dp }}', imports: [Hint, LIST] }) export class B9 {}
+@Component({ selector: 'c-c1', template: '<i base hint other inner d1></i><l-c/>{{ 1 | lp }}{{ 1 | ip }}{{ 1 | dp }}', imports: [UI] }) export class C1 {}
+@Component({ selector: 'c-c2', template: '<i base hint other inner d1></i><l-c/>{{ 1 | lp }}{{ 1 | ip }}{{ 1 | dp }}', imports: [...UI] }) export class C2 {}
+@Component({ selector: 'c-c3', template: '<i base hint other inner d1></i><l-c/>{{ 1 | lp }}{{ 1 | ip }}{{ 1 | dp }}', imports: [UI_MODULES] }) export class C3 {}
+@Component({ selector: 'c-c4', template: '<i base hint other inner d1></i><l-c/>{{ 1 | lp }}{{ 1 | ip }}{{ 1 | dp }}', imports: [UI_ALIAS] }) export class C4 {}
+@Component({ selector: 'c-c5', template: '@defer { <i hint></i><l-c/> } <i hint></i>', imports: [LIST, NESTED] }) export class C5 {}
+@Component({ selector: 'c-c6', template: '<i base hint other inner d1></i><l-c/>{{ 1 | lp }}{{ 1 | ip }}{{ 1 | dp }}', imports: AFTER }) export class C6 {}
+const AFTER = [Hint, LIST];
+"#,
+        None,
+    );
+    let expected = [
+        (
+            "A1",
+            r#"[{kind:"directive",type:<./lib>.Hint,selector:"[hint]",inputs:["aa","bb","cc","d","e"],outputs:["oo","eChange","p"],exportAs:["hint","h"]},{kind:"directive",type:<./lib>.Other,selector:"[other]"}]"#,
+            r#""#,
+        ),
+        ("A2", r#"[{kind:"directive",type:<./lib>.Other,selector:"[other]"}]"#, r#""#),
+        (
+            "A3",
+            r#"[{kind:"directive",type:<./lib>.Hint,selector:"[hint]",inputs:["aa","bb","cc","d","e"],outputs:["oo","eChange","p"],exportAs:["hint","h"]},{kind:"directive",type:<./lib>.Other,selector:"[other]"}]"#,
+            r#""#,
+        ),
+        (
+            "A4",
+            r#"[{kind:"directive",type:<./lib>.Hint,selector:"[hint]",inputs:["aa","bb","cc","d","e"],outputs:["oo","eChange","p"],exportAs:["hint","h"]},{kind:"directive",type:<./lib>.Other,selector:"[other]"}]"#,
+            r#""#,
+        ),
+        (
+            "A5",
+            r#"[{kind:"directive",type:<./lib>.Hint,selector:"[hint]",inputs:["aa","bb","cc","d","e"],outputs:["oo","eChange","p"],exportAs:["hint","h"]},{kind:"directive",type:<./lib>.Other,selector:"[other]"}]"#,
+            r#""#,
+        ),
+        (
+            "A6",
+            r#"[{kind:"directive",type:<./lib>.Hint,selector:"[hint]",inputs:["aa","bb","cc","d","e"],outputs:["oo","eChange","p"],exportAs:["hint","h"]},{kind:"directive",type:<./lib>.Other,selector:"[other]"}]"#,
+            r#""#,
+        ),
+        (
+            "A7",
+            r#"[{kind:"directive",type:<./lib>.Hint,selector:"[hint]",inputs:["aa","bb","cc","d","e"],outputs:["oo","eChange","p"],exportAs:["hint","h"]},{kind:"directive",type:<./lib>.Other,selector:"[other]"}]"#,
+            r#""#,
+        ),
+        (
+            "A8",
+            r#"[{kind:"directive",type:Own,selector:"[own]"},{kind:"directive",type:<./lib>.Hint,selector:"[hint]",inputs:["aa","bb","cc","d","e"],outputs:["oo","eChange","p"],exportAs:["hint","h"]}]"#,
+            r#""#,
+        ),
+        (
+            "B1",
+            r#"[{kind:"component",type:<./lib>.LibCmp,selector:"l-c"},{kind:"directive",type:<./lib>.Hint,selector:"[hint]",inputs:["aa","bb","cc","d","e"],outputs:["oo","eChange","p"],exportAs:["hint","h"]},{kind:"directive",type:<./lib>.Other,selector:"[other]"},{kind:"pipe",type:<./lib>.LibPipe,name:"lp"}]"#,
+            r#""#,
+        ),
+        (
+            "B2",
+            r#"[{kind:"directive",type:<./lib>.Hint,selector:"[hint]",inputs:["aa","bb","cc","d","e"],outputs:["oo","eChange","p"],exportAs:["hint","h"]},{kind:"directive",type:<./lib>.Other,selector:"[other]"},{kind:"pipe",type:<./lib>.LibPipe2,name:"lp"}]"#,
+            r#""#,
+        ),
+        (
+            "B3",
+            r#"[{kind:"ngmodule",type:<./lib>.LibModule},{kind:"directive",type:<./lib>.Inner,selector:"[inner]"},{kind:"directive",type:<./lib>.Hint,selector:"[hint]",inputs:["aa","bb","cc","d","e"],outputs:["oo","eChange","p"],exportAs:["hint","h"]},{kind:"directive",type:<./lib>.Other,selector:"[other]"},{kind:"pipe",type:<./lib>.InnerPipe,name:"ip"}]"#,
+            r#""#,
+        ),
+        (
+            "B4",
+            r#"[{kind:"directive",type:i0.forwardRef(()=><./lib>.Hint),selector:"[hint]",inputs:["aa","bb","cc","d","e"],outputs:["oo","eChange","p"],exportAs:["hint","h"]},{kind:"directive",type:i0.forwardRef(()=><./lib>.Other),selector:"[other]"}]"#,
+            r#""#,
+        ),
+        (
+            "B5",
+            r#"[{kind:"directive",type:ALIAS,selector:"[hint]",inputs:["aa","bb","cc","d","e"],outputs:["oo","eChange","p"],exportAs:["hint","h"]}]"#,
+            r#""#,
+        ),
+        (
+            "B6",
+            r#"[{kind:"directive",type:<./lib>.Hint,selector:"[hint]",inputs:["aa","bb","cc","d","e"],outputs:["oo","eChange","p"],exportAs:["hint","h"]},{kind:"component",type:<./lib>.LibCmp,selector:"l-c"}]"#,
+            r#""#,
+        ),
+        (
+            "B7",
+            r#"[{kind:"directive",type:<./lib>.Hint,selector:"[hint]",inputs:["aa","bb","cc","d","e"],outputs:["oo","eChange","p"],exportAs:["hint","h"]},{kind:"directive",type:Own,selector:"[own]"}]"#,
+            r#""#,
+        ),
+        (
+            "B8",
+            r#"[{kind:"directive",type:<./lib>.Hint,selector:"[hint]",inputs:["aa","bb","cc","d","e"],outputs:["oo","eChange","p"],exportAs:["hint","h"]},{kind:"directive",type:<./lib>.Other,selector:"[other]"}]"#,
+            r#""#,
+        ),
+        (
+            "B9",
+            r#"[{kind:"directive",type:Hint,selector:"[hint]",inputs:["aa","bb","cc","d","e"],outputs:["oo","eChange","p"],exportAs:["hint","h"]},{kind:"directive",type:<./lib>.Other,selector:"[other]"}]"#,
+            r#""#,
+        ),
+        (
+            "C1",
+            r#"[{kind:"directive",type:<ui>.D1,selector:"[d1]",inputs:["aa","bb","cc"],outputs:["oo","p"],exportAs:["d1","dd"]},{kind:"pipe",type:<ui>.DP,name:"dp"}]"#,
+            r#""#,
+        ),
+        (
+            "C2",
+            r#"[{kind:"directive",type:<ui>.D1,selector:"[d1]",inputs:["aa","bb","cc"],outputs:["oo","p"],exportAs:["d1","dd"]},{kind:"pipe",type:<ui>.DP,name:"dp"}]"#,
+            r#""#,
+        ),
+        (
+            "C3",
+            r#"[{kind:"ngmodule",type:<ui>.DM},{kind:"directive",type:<ui>.D1,selector:"[d1]",inputs:["aa","bb","cc"],outputs:["oo","p"],exportAs:["d1","dd"]},{kind:"pipe",type:<ui>.DP,name:"dp"}]"#,
+            r#""#,
+        ),
+        (
+            "C4",
+            r#"[{kind:"directive",type:UI_ALIAS,selector:"[d1]",inputs:["aa","bb","cc"],outputs:["oo","p"],exportAs:["d1","dd"]}]"#,
+            r#""#,
+        ),
+        (
+            "C5",
+            r#"[{kind:"directive",type:<./lib>.Hint,selector:"[hint]",inputs:["aa","bb","cc","d","e"],outputs:["oo","eChange","p"],exportAs:["hint","h"]}]"#,
+            r#"[()=>[<./lib>.Hint,<./lib>.LibCmp]]"#,
+        ),
+        (
+            "C6",
+            r#"[{kind:"directive",type:i0.forwardRef(()=>Hint),selector:"[hint]",inputs:["aa","bb","cc","d","e"],outputs:["oo","eChange","p"],exportAs:["hint","h"]},{kind:"directive",type:i0.forwardRef(()=><./lib>.Other),selector:"[other]"}]"#,
+            r#""#,
+        ),
+    ];
+    check(&code, &expected);
+}
+
+#[cfg(feature = "cross_file_elision")]
+#[test]
+fn lists_the_scope_of_the_module_of_the_file() {
+    // The scope of the NgModule that declares the component (`LocalModuleScopeRegistry`).
+    let dir = library();
+    let code = compile_in(
+        &dir,
+        r#"
+import { Component, Directive, NgModule, Pipe, forwardRef } from '@angular/core';
+import { Hint, LibCmp, LibModule, MODULES, Other as Renamed } from './lib';
+import { D1, DM } from 'ui';
+@Directive({ selector: '[e]', standalone: false }) export class Early {}
+@Component({ selector: 'a-1', template: '<i e hint inner></i><a-2/>{{ 1 | ip }}{{ 1 | own }}', standalone: false }) export class A1 {}
+@Component({ selector: 'a-2', template: '<i e></i><a-2/>', standalone: false }) export class A2 {}
+@Component({ selector: 'a-3', template: 'text', standalone: false }) export class A3 {}
+@Component({ selector: 'a-4', template: '@defer { <i e inner></i><a-4/> } <i inner></i>', standalone: false }) export class A4 {}
+@Pipe({ name: 'own', standalone: false }) export class OwnPipe { transform(v: any) { return v; } }
+const CMPS = [A1, [A2, forwardRef(() => A3)]];
+@NgModule({ declarations: [...CMPS, A4, OwnPipe, Early], imports: [LibModule], exports: [A1, Early] }) export class AModule {}
+@Component({ selector: 'b-1', template: '<i e hint other></i><a-1/><l-c/>', standalone: false }) export class B1 {}
+@NgModule({ declarations: [B1], imports: [AModule, MODULES, LibCmp, Renamed] }) export class BModule {}
+@Component({ selector: 'c-1', template: '<i d1></i>{{ 1 | dp }}', standalone: false }) export class C1 {}
+@NgModule({ declarations: [C1], imports: [DM] }) export class CModule {}
+@Component({ selector: 'd-1', template: '<i d1></i>', standalone: false }) export class D1Cmp {}
+@NgModule({ declarations: [D1Cmp], imports: [D1] }) export class DModule {}
+@Component({ selector: 's-1', template: '<i e hint></i>', imports: [EModule] }) export class S1 {}
+@NgModule({ imports: [AModule, Hint], exports: [AModule, Hint] }) export class EModule {}
+@Component({ selector: 'n-1', template: '<i e></i>', standalone: false }) export class NoModule {}
+"#,
+        None,
+    );
+    let expected = [
+        (
+            "A1",
+            r#"[{kind:"directive",type:i0.forwardRef(()=><./lib>.Inner),selector:"[inner]"},{kind:"directive",type:i0.forwardRef(()=><./lib>.Hint),selector:"[hint]",inputs:["aa","bb","cc","d","e"],outputs:["oo","eChange","p"],exportAs:["hint","h"]},{kind:"component",type:i0.forwardRef(()=>A2),selector:"a-2"},{kind:"directive",type:i0.forwardRef(()=>Early),selector:"[e]"},{kind:"pipe",type:i0.forwardRef(()=><./lib>.InnerPipe),name:"ip"},{kind:"pipe",type:i0.forwardRef(()=>OwnPipe),name:"own"}]"#,
+            r#""#,
+        ),
+        (
+            "A2",
+            r#"[{kind:"component",type:A2,selector:"a-2"},{kind:"directive",type:Early,selector:"[e]"}]"#,
+            r#""#,
+        ),
+        ("A3", r#""#, r#""#),
+        (
+            "A4",
+            r#"[{kind:"directive",type:<./lib>.Inner,selector:"[inner]"}]"#,
+            r#"[()=>[<./lib>.Inner,A4,Early]]"#,
+        ),
+        (
+            "B1",
+            r#"[{kind:"component",type:A1,selector:"a-1"},{kind:"directive",type:Early,selector:"[e]"},{kind:"directive",type:<./lib>.Hint,selector:"[hint]",inputs:["aa","bb","cc","d","e"],outputs:["oo","eChange","p"],exportAs:["hint","h"]},{kind:"directive",type:<./lib>.Other,selector:"[other]"},{kind:"component",type:<./lib>.LibCmp,selector:"l-c"}]"#,
+            r#""#,
+        ),
+        (
+            "C1",
+            r#"[{kind:"directive",type:<ui>.D1,selector:"[d1]",inputs:["aa","bb","cc"],outputs:["oo","p"],exportAs:["d1","dd"]},{kind:"pipe",type:<ui>.DP,name:"dp"}]"#,
+            r#""#,
+        ),
+        (
+            "D1Cmp",
+            r#"[{kind:"directive",type:i0.forwardRef(()=>D1),selector:"[d1]",inputs:["aa","bb","cc"],outputs:["oo","p"],exportAs:["d1","dd"]}]"#,
+            r#""#,
+        ),
+        (
+            "S1",
+            r#"[{kind:"ngmodule",type:i0.forwardRef(()=>EModule)},{kind:"directive",type:i0.forwardRef(()=>Early),selector:"[e]"},{kind:"directive",type:i0.forwardRef(()=><./lib>.Hint),selector:"[hint]",inputs:["aa","bb","cc","d","e"],outputs:["oo","eChange","p"],exportAs:["hint","h"]}]"#,
+            r#""#,
+        ),
+        ("NoModule", r#""#, r#""#),
+    ];
+    check(&code, &expected);
+}
+
+#[cfg(feature = "cross_file_elision")]
+#[test]
+fn the_pipes_come_after_the_directives_since_20_1() {
+    let dir = library();
+    let source = r"
+import { Component } from '@angular/core';
+import { LIST, PIPES } from './lib';
+@Component({ selector: 'c-c', template: '<i other></i>{{ 1 | lp }}', imports: [PIPES, LIST] }) export class C {}
+";
+    let other = r#"{kind:"directive",type:<./lib>.Other,selector:"[other]"}"#;
+    let pipe = r#"{kind:"pipe",type:<./lib>.LibPipe2,name:"lp"}"#;
+    for (version, list) in [
+        (AngularVersion::new(19, 2, 17), format!("[{pipe},{other}]")),
+        (AngularVersion::new(20, 0, 7), format!("[{pipe},{other}]")),
+        (AngularVersion::new(20, 3, 0), format!("[{other},{pipe}]")),
+    ] {
+        check(&compile_in(&dir, source, Some(version)), &[("C", &list, "")]);
+    }
+}
+
+#[cfg(feature = "cross_file_elision")]
+#[test]
+fn a_class_no_module_exports_is_an_error() {
+    let dir = library();
+    std::fs::write(
+        dir.path().join("src/private.ts"),
+        "import { Directive, NgModule } from '@angular/core';
+@Directive({ selector: '[p]', standalone: false }) class Private {}
+@NgModule({ declarations: [Private], exports: [Private] }) export class PrivateModule {}
+",
+    )
+    .unwrap();
+    let source = |template: &str| {
+        format!(
+            "import {{ Component }} from '@angular/core';
+import {{ PrivateModule }} from './private';
+@Component({{ selector: 'c-c', template: '{template}', imports: [PrivateModule] }}) export class C {{}}
+"
+        )
+    };
+    let result = transform_in(&dir, &source("<i p></i>"), None);
+    let messages: Vec<_> = result.diagnostics.iter().map(ToString::to_string).collect();
+    assert_eq!(messages.len(), 1, "{messages:?}");
+    let (text, file) = messages[0].split_once(" from ").unwrap();
+    assert_eq!(text, "Unable to import directive Private.\n  The symbol is not exported");
+    assert!(file.ends_with("private.ts."), "{file}");
+    // Only what the template uses is imported.
+    let code = compile_in(&dir, &source("<i q></i>"), None);
+    check(&code, &[("C", r#"[{kind:"ngmodule",type:PrivateModule}]"#, "")]);
+}
+
+#[cfg(feature = "cross_file_elision")]
+#[test]
+fn what_cannot_be_read_is_listed_as_one_directive_with_a_warning() {
+    let dir = library();
+    let source = "import { Component } from '@angular/core';
+import { LIST } from './lib';
+import { MISSING } from './missing';
+@Component({ selector: 'c-c', template: '<i other></i>', imports: [LIST, MISSING] }) export class C {}
+";
+    let result = transform_in(&dir, source, None);
+    assert!(!result.has_errors(), "{:?}", result.diagnostics);
+    let messages: Vec<_> = result.diagnostics.iter().map(ToString::to_string).collect();
+    assert_eq!(messages, ["Could not read what 'MISSING' in '@Component.imports' of 'C' is."]);
+    let list = r#"[{kind:"directive",type:i1.Other,selector:"[other]"},{kind:"directive",type:MISSING,selector:"*"}]"#;
+    check(&result.code, &[("C", list, "")]);
 }

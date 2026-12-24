@@ -29,10 +29,13 @@ use rustc_hash::FxHashMap;
 
 use super::const_enums::{EnumShape, enum_shape_of};
 use super::ng_module_scope::{
-    ExportNames, FileExports, ReadDeclaration, collect_file_exports, in_node_modules,
+    ExportNames, FileExports, ReadBindings, ReadDeclaration, collect_file_exports, in_node_modules,
 };
 use super::{CrossFileAnalyzer, ExportInfo, dts_lookup, exports_of, path_text, real_path};
+use crate::component::AngularVersion;
+use crate::directive::{StaticValue, TransformFunction};
 use crate::util::file_stamp::FileStamp;
+use crate::util::read_text::read_text;
 
 /// The facts of the files (package and project files alike) any analyzer
 /// has read, by the path the resolver gives (a real path), with the
@@ -79,7 +82,7 @@ impl FileFacts {
             known.cleared
         };
         // Read without the lock: another thread may read the same file too.
-        let Ok(source) = std::fs::read_to_string(file) else {
+        let Ok(source) = read_text(file) else {
             lock().files.remove(file);
             return None;
         };
@@ -123,6 +126,16 @@ struct File {
     export_names: OnceLock<Arc<ExportNames>>,
     /// Its classes and `const` lists that were looked at.
     declarations: Found<Arc<ReadDeclaration>>,
+    /// The inputs and outputs of its directives that were looked at.
+    bindings_of: Found<Arc<ReadBindings>>,
+    /// The values it declares that were read, `None` for unknown ones, by
+    /// their names: `X`, or `K.x` for a static member.
+    values: Found<Option<StaticValue>>,
+    /// Its functions that an input's `transform` names, by the same names.
+    functions: Found<Option<TransformFunction>>,
+    /// What its types are at runtime (see
+    /// `CrossFileAnalyzer::described_type`), by their names: `NS.Alias`.
+    runtime_types: Found<Option<String>>,
 }
 
 /// A map read far more often than it is written to.
@@ -158,8 +171,12 @@ pub(super) struct Source {
     pub(super) unreplaced: PathBuf,
 }
 
-/// Where modules lead under one tsconfig and set of `fileReplacements`.
+/// Where modules lead under one tsconfig and set of `fileReplacements`, for one
+/// Angular version.
 pub(super) struct Modules {
+    /// The Angular version the values of the files are evaluated for, `None`
+    /// for the newest one.
+    angular_version: Option<AngularVersion>,
     /// The tsconfig of the compiled file, loaded once per process (see
     /// [`super::project_tsconfig`]); `None` without one, or when it can't be
     /// read.
@@ -186,6 +203,7 @@ impl Modules {
     pub(super) fn new(
         tsconfig: Option<Arc<TsConfig>>,
         replacements: FxHashMap<PathBuf, PathBuf>,
+        angular_version: Option<AngularVersion>,
     ) -> Self {
         // The tsconfig's `customConditions`, which TypeScript adds to the
         // conditions of a package's `exports`.
@@ -201,7 +219,17 @@ impl Modules {
             condition_names: custom_conditions.clone(),
             ..Default::default()
         };
-        let resolver = Resolver::new(options.clone());
+        // `./x.js` names `x.ts` where that exists (TypeScript's
+        // `tryAddingExtensions`). `resolve_dts` does it by itself.
+        let extension_alias = [
+            (".js", [".ts", ".tsx", ".js", ".jsx"].as_slice()),
+            (".jsx", &[".tsx", ".ts", ".jsx", ".js"]),
+            (".mjs", &[".mts", ".mjs"]),
+            (".cjs", &[".cts", ".cjs"]),
+        ]
+        .map(|(from, to)| (from.into(), to.iter().map(ToString::to_string).collect()))
+        .into();
+        let resolver = Resolver::new(ResolveOptions { extension_alias, ..options.clone() });
         // `resolve_dts` adds `types` to these, as `moduleResolution:
         // "bundler"` does for an `import`. No tsconfig either, so it shares
         // `resolver`'s cache.
@@ -210,6 +238,7 @@ impl Modules {
         let dts_resolver =
             resolver.clone_with_options(ResolveOptions { condition_names, ..options });
         Self {
+            angular_version,
             tsconfig,
             replacements,
             resolver,
@@ -221,13 +250,17 @@ impl Modules {
         }
     }
 
+    pub(super) fn angular_version(&self) -> Option<AngularVersion> {
+        self.angular_version
+    }
+
     pub(super) fn tsconfig(&self) -> Option<&Arc<TsConfig>> {
         self.tsconfig.as_ref()
     }
 
     /// The same, with nothing resolved or read yet.
     pub(super) fn emptied(&self) -> Self {
-        Self::new(self.tsconfig.clone(), self.replacements.clone())
+        Self::new(self.tsconfig.clone(), self.replacements.clone(), self.angular_version)
     }
 
     /// `path`, or the file that replaces it (see
@@ -364,6 +397,10 @@ impl Modules {
             loads: OnceLock::new(),
             export_names: OnceLock::new(),
             declarations: Found::default(),
+            bindings_of: Found::default(),
+            values: Found::default(),
+            functions: Found::default(),
+            runtime_types: Found::default(),
         });
         let mut ids = self.ids.write().unwrap_or_else(PoisonError::into_inner);
         // Another thread may have added it.
@@ -466,6 +503,20 @@ impl Modules {
         known.get(name).cloned()
     }
 
+    /// The bindings of the directive `name` of `file`, once [`Self::add_bindings`] was given them.
+    pub(super) fn bindings_of(&self, file: FileId, name: &str) -> Option<Arc<ReadBindings>> {
+        let file = self.file(file);
+        let known = file.bindings_of.read().unwrap_or_else(PoisonError::into_inner);
+        known.get(name).cloned()
+    }
+
+    /// Keep `bindings`, of the directive `name` of `file` as it is on disk.
+    pub(super) fn add_bindings(&self, file: FileId, name: &str, bindings: &Arc<ReadBindings>) {
+        let file = self.file(file);
+        let mut known = file.bindings_of.write().unwrap_or_else(PoisonError::into_inner);
+        known.insert(name.into(), Arc::clone(bindings));
+    }
+
     /// Keep `declaration`, `name` of `file` as it is on disk.
     pub(super) fn add_declaration(
         &self,
@@ -476,6 +527,42 @@ impl Modules {
         let file = self.file(file);
         let mut known = file.declarations.write().unwrap_or_else(PoisonError::into_inner);
         known.insert(name.into(), Arc::clone(declaration));
+    }
+
+    /// The value `name` has in `file`, once [`Self::add_value`] was given it.
+    pub(super) fn value_of(&self, file: FileId, name: &str) -> Option<Option<StaticValue>> {
+        let file = self.file(file);
+        let known = file.values.read().unwrap_or_else(PoisonError::into_inner);
+        known.get(name).cloned()
+    }
+
+    /// Keep `value`, of `name` in `file` as it is on disk.
+    pub(super) fn add_value(&self, file: FileId, name: &str, value: Option<&StaticValue>) {
+        let file = self.file(file);
+        let mut known = file.values.write().unwrap_or_else(PoisonError::into_inner);
+        known.insert(name.into(), value.cloned());
+    }
+
+    /// What the function `path` of `file` is to an input's `transform`, from
+    /// `read()` the first time.
+    pub(super) fn function_of(
+        &self,
+        file: FileId,
+        path: &[String],
+        read: impl FnOnce() -> Option<TransformFunction>,
+    ) -> Option<TransformFunction> {
+        find_once(&self.file(file).functions, &path.join("."), read)
+    }
+
+    /// What the type `path` of `file` is at runtime, from `read()` the first
+    /// time.
+    pub(super) fn runtime_type_of(
+        &self,
+        file: FileId,
+        path: &[String],
+        read: impl FnOnce() -> Option<String>,
+    ) -> Option<String> {
+        find_once(&self.file(file).runtime_types, &path.join("."), read)
     }
 
     /// [`real_path`] of `path`.
@@ -536,12 +623,14 @@ impl ModuleCache {
         known.cleared += 1;
     }
 
-    /// The modules under `tsconfig` and `replacements`, from `new()` the
-    /// first time. A build has one of these for each of its projects.
+    /// The modules under `tsconfig` and `replacements` for `angular_version`,
+    /// from `new()` the first time. A build has one of these for each of its
+    /// projects.
     pub(super) fn modules(
         &self,
         tsconfig: Option<&Arc<TsConfig>>,
         replacements: Option<&HashMap<PathBuf, PathBuf>>,
+        angular_version: Option<AngularVersion>,
         new: impl FnOnce() -> Modules,
     ) -> Arc<Modules> {
         let mut all = self.0.lock().unwrap_or_else(PoisonError::into_inner);
@@ -552,7 +641,9 @@ impl ModuleCache {
                 (None, None) => true,
                 _ => false,
             };
-            same_tsconfig && cached.replacements.as_ref() == replacements
+            same_tsconfig
+                && cached.replacements.as_ref() == replacements
+                && cached.modules.angular_version == angular_version
         });
         if let Some(known) = known {
             return Arc::clone(&known.modules);

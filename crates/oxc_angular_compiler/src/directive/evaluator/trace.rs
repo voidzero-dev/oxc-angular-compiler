@@ -238,7 +238,7 @@ impl<'a> Tracer<'_, '_, 'a> {
             Expression::CallExpression(call) => self.why_call(call, place, depth),
             Expression::ConditionalExpression(c) => match self.eval(&c.test, 0, &place.frame) {
                 test if is_dynamic(&test) => within(&c.test),
-                test if test.is_import() => None,
+                test if test.is_unread_import() => None,
                 test if test.truthy() => within(&c.consequent),
                 _ => within(&c.alternate),
             },
@@ -296,7 +296,7 @@ impl<'a> Tracer<'_, '_, 'a> {
             | Value::String(_) => None,
             Value::Enum { value, .. } if !is_dynamic(&value) => None,
             Value::Enum { .. } => Some(None),
-            value if value.is_import() || value.is_dynamic() => Some(None),
+            value if value.is_unread_import() || value.is_dynamic() => Some(None),
             _ => Some(Some(other(expr.span()))),
         }
     }
@@ -305,11 +305,12 @@ impl<'a> Tracer<'_, '_, 'a> {
         let Part { expr, place, spread } = part;
         let Some(spread) = *spread else { return self.why(expr, place, depth) };
         match self.eval(expr, 0, &place.frame) {
-            value if is_dynamic(&value) => Some(self.why(expr, place, depth)?.within(spread)),
-            value if value.is_import() => match self.outside_module(expr) {
-                Some(_) => Some(Why::invalid(spread)),
-                None => Some(self.why(expr, place, depth)?.within(spread)),
-            },
+            value if is_dynamic(&value) || value.is_unread_import() => {
+                match self.outside_module(expr) {
+                    Some(_) => Some(Why::invalid(spread)),
+                    None => Some(self.why(expr, place, depth)?.within(spread)),
+                }
+            }
             value if value.is_dynamic() => None,
             _ => Some(Why::invalid(spread)),
         }
@@ -336,12 +337,10 @@ impl<'a> Tracer<'_, '_, 'a> {
                 ObjectPropertyKind::MethodProperty(_) => return Some(Why::unknown(object.span)),
                 ObjectPropertyKind::ObjectProperty(p) => {
                     let is_computed = p.key.is_computed();
-                    if self.property_key(&p.key, is_computed, 0, &place.frame).is_some() {
-                        continue;
-                    }
-                    let key = self.eval(p.key.as_expression()?, 0, &place.frame);
-                    if key.is_import() {
-                        return None;
+                    match self.property_key(&p.key, is_computed, 0, &place.frame) {
+                        Ok(_) => continue,
+                        Err(value) if value.is_unread_import() => return None,
+                        Err(_) => {}
                     }
                     let source = self.consts.program()?.source_text;
                     let end = p.key.span().end;
@@ -356,7 +355,8 @@ impl<'a> Tracer<'_, '_, 'a> {
                             let why = self.why(&spread.argument, place, depth)?;
                             return Some(why.within(object.span));
                         }
-                        value if value.is_import() || value.is_dynamic() => return None,
+                        value if value.is_unread_import() || value.is_dynamic() => return None,
+                        value if value.is_foreign_module() => return None,
                         Value::Module { .. } => return None,
                         _ => return Some(Why::invalid(spread.span).within(object.span)),
                     }
@@ -435,7 +435,7 @@ impl<'a> Tracer<'_, '_, 'a> {
                 self.why_member(object, &key, span, place, depth)
             }
             value if is_dynamic(&value) => Some(self.why(key, place, depth)?.within(span)),
-            value if value.is_import() || value.is_dynamic() => None,
+            value if value.is_unread_import() || value.is_dynamic() => None,
             _ => Some(Why::invalid(span)),
         }
     }
@@ -528,7 +528,8 @@ impl<'a> Tracer<'_, '_, 'a> {
                 for property in object.properties.iter().rev() {
                     // A later spread can have it too.
                     let ObjectPropertyKind::ObjectProperty(p) = property else { return None };
-                    let name = self.property_key(&p.key, p.key.is_computed(), 0, &place.frame)?;
+                    let name =
+                        self.property_key(&p.key, p.key.is_computed(), 0, &place.frame).ok()?;
                     if name != key {
                         continue;
                     }
