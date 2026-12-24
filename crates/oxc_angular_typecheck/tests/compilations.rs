@@ -92,12 +92,11 @@ fn compare_compilations(name: &str) {
 }
 
 /// Everything is made from the files of the case, and nothing comes from the recording. The rules of
-/// `ngtsc/validation` have to find the same. Of the rest, what is different is only printed:
-/// `oxc_angular_project` and `oxc_angular_tcb` have tests of their own.
+/// `ngtsc/validation` have to find the same. The differences of the rest are not all from TypeScript
+/// 7: some are left in `oxc_angular_project`.
 #[test]
-#[expect(clippy::print_stdout, reason = "the differences are for who runs it")]
 fn own_compilations() {
-    let (mut same, mut different) = (0, 0);
+    let mut report = Report::default();
     let mut rules = Report::default();
     for name in ["template_typecheck", "authoring"] {
         let file = cases::read(&format!("{name}.json"));
@@ -121,17 +120,11 @@ fn own_compilations() {
                 .collect();
             rules.compare(&case.name, &case.validation, validation);
             let actual = Stages::new(session, &angular, &removed_options, &compilation).gather();
-            let mut report = Report::default();
-            if report.compare(&case.name, &case.all, actual) {
-                same += 1;
-            } else {
-                different += 1;
-                println!("{}", report.differences());
-            }
+            report.compare(&case.name, &case.all, actual);
         }
     }
-    println!("{same} compilations are the same, {different} are not");
     rules.finish("validation");
+    report.finish("own_compilations");
 }
 
 #[test]

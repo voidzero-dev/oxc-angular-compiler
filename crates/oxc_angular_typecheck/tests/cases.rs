@@ -590,11 +590,6 @@ impl Report {
         expected == actual
     }
 
-    /// What differs.
-    pub fn differences(&self) -> String {
-        self.failures.join("\n")
-    }
-
     /// Fails if there are other differences than those of `tests/golden/<name>.diff`:
     /// what TypeScript 7 does in another way, and what this crate does on purpose. With `UPDATE_DIFFERENCES=1` in the environment, writes that file.
     pub fn finish(self, name: &str) {

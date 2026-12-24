@@ -19,6 +19,7 @@ pub mod config;
 pub mod diagnostic;
 pub mod errors;
 pub mod extended;
+pub mod foreign_component;
 pub mod format;
 pub mod host;
 pub mod overlay;

@@ -18,7 +18,7 @@ use oxc_angular_tcb::ngtsc::check_file as tcb;
 use oxc_angular_tcb::ngtsc::diagnostics as tcb_diagnostics;
 use oxc_angular_tcb::ngtsc::project::{BoundClass, CheckFiles, CheckOptions, CheckedFile};
 use rayon::prelude::*;
-use rustc_hash::FxHashMap;
+use rustc_hash::{FxHashMap, FxHashSet};
 
 use crate::check_file::{
     CheckFile, CheckedClass, FindingPlace, ParseError, RelatedMessage, TemplateFinding,
@@ -28,9 +28,11 @@ use crate::compile::{Compilation, unknown_error};
 use crate::config::Config;
 use crate::diagnostic::{Category, Diagnostic, Location, RelatedInformation, ng_error_code};
 use crate::extended::{CheckedTemplate, ExtendedTemplateChecker};
+use crate::foreign_component::analyze_foreign_component_features;
 use crate::probe::Candidate;
 use crate::session::on_workers;
 use crate::source_text::SourceText;
+use crate::template_diagnostic::make_template_diagnostic;
 use crate::template_semantics;
 use crate::validation::{self, UnusedImports};
 
@@ -72,6 +74,7 @@ impl<'p> Texts<'p> {
 /// What the checks of templates find in a class.
 #[derive(Default)]
 struct Checked {
+    foreign: Vec<TemplateFinding>,
     unused_imports: Option<UnusedImports>,
     semantics: Vec<Candidate>,
     extended: Vec<Candidate>,
@@ -101,15 +104,18 @@ pub fn check_sources<'r>(
             DiagnosticSeverity::Warning => Some(Category::Warning),
             DiagnosticSeverity::Suppress => None,
         };
-        let mut made = CheckFiles::new(registry, scopes, options).all(files, |class| Checked {
-            unused_imports: validation::check_unused_imports(
-                registry,
-                class.class,
-                class.bound,
-                &texts.get(class.class.file),
-                unused_imports.filter(|_| class.nodes.is_some()),
-            ),
-            ..check_templates(class, &texts, project, extended)
+        let mut made = CheckFiles::new(registry, scopes, options).all(files, |class| {
+            let mut checked = check_templates(class, &texts, registry, extended);
+            if class.nodes.is_some() && checked.foreign.is_empty() {
+                checked.unused_imports = validation::check_unused_imports(
+                    registry,
+                    class.class,
+                    class.bound,
+                    &texts.get(class.class.file),
+                    unused_imports,
+                );
+            }
+            checked
         });
         let angular_version = project.options().angular_version;
         compilation.validation.par_extend(made.par_iter_mut().filter_map(|made| {
@@ -122,33 +128,41 @@ pub fn check_sources<'r>(
         for made in made {
             let CheckedFile { source, check_file, sources, found, import_errors, bind_errors } =
                 made;
-            add_class_diagnostics(registry, source, import_errors, &texts, compilation);
-            if let Some((_, error)) = bind_errors.first() {
-                set_fatal_error(compilation, || unknown_error(format!("Error: {error}")));
-            }
-            let Some(file) = check_file else { continue };
-            let source = texts.get(source);
-            if let Some((_, error)) = &file.error {
-                set_fatal_error(compilation, || {
-                    let location = Location::new(&source, first_token(&source), source.utf16_len());
-                    Diagnostic {
+            let mut errors = ClassErrors::default();
+            errors.imports.extend(import_errors);
+            if let Some(file) = check_file {
+                let text = texts.get(source);
+                if let Some((_, error)) = &file.error {
+                    let location = Location::new(&text, first_token(&text), text.utf16_len());
+                    errors.fatal = Some(Diagnostic {
                         location: Some(location),
                         ..Diagnostic::global(
                             ng_error_code(error.code as u32),
                             Category::Error,
                             error.message.as_str(),
                         )
-                    }
-                });
+                    });
+                }
+                let file = convert(file, sources, found, text, &texts, registry, &mut errors);
+                compilation.check_files.push(file);
             }
-            compilation.check_files.push(convert(file, sources, found, source, &texts, registry));
+            if let Some((_, error)) = bind_errors.first() {
+                errors.fatal = Some(unknown_error(format!("Error: {error}")));
+            }
+            add_class_diagnostics(registry, source, errors, &texts, compilation);
         }
     });
 }
 
-/// ngtsc stops at the first one.
-fn set_fatal_error(compilation: &mut Compilation, error: impl FnOnce() -> Diagnostic) {
-    compilation.fatal_error.get_or_insert_with(error);
+/// What is wrong in the classes of a file besides what the registry knows.
+#[derive(Default)]
+struct ClassErrors {
+    /// Classes that cannot be imported where they are used.
+    imports: FxHashMap<ClassId, ProjectDiagnostic>,
+    /// What [`crate::foreign_component`] finds.
+    foreign: FxHashMap<ClassId, Vec<Diagnostic>>,
+    /// The error that ends the compilation.
+    fatal: Option<Diagnostic>,
 }
 
 /// `getStart()` of a source file, in UTF-16 units.
@@ -160,17 +174,19 @@ fn first_token(source: &SourceText) -> u32 {
 fn add_class_diagnostics(
     registry: &Registry<'_>,
     file: FileId,
-    import_errors: Vec<(ClassId, ProjectDiagnostic)>,
+    mut errors: ClassErrors,
     texts: &Texts<'_>,
     compilation: &mut Compilation,
 ) {
-    let mut import_errors: FxHashMap<_, _> = import_errors.into_iter().collect();
     for class in registry.project().classes(file) {
-        let import_error = import_errors.remove(&class);
-        let diagnostics = registry.class_diagnostics(class, import_error);
-        compilation
-            .non_template_diagnostics
-            .extend(diagnostics.into_iter().map(|error| class_diagnostic(error, texts)));
+        let diagnostics = registry.class_diagnostics(class, errors.imports.remove(&class));
+        let all = &mut compilation.non_template_diagnostics;
+        all.extend(diagnostics.into_iter().map(|error| class_diagnostic(error, texts)));
+        all.extend(errors.foreign.remove(&class).into_iter().flatten());
+    }
+    // ngtsc stops at the first one.
+    if compilation.fatal_error.is_none() {
+        compilation.fatal_error = errors.fatal;
     }
 }
 
@@ -196,7 +212,7 @@ fn class_diagnostic(error: ProjectDiagnostic, texts: &Texts<'_>) -> Diagnostic {
 fn check_templates(
     class: BoundClass<'_, '_>,
     texts: &Texts<'_>,
-    project: &Project,
+    registry: &Registry<'_>,
     extended: &ExtendedTemplateChecker,
 ) -> Checked {
     let (Some(nodes), Some(mapping)) = (class.nodes, &class.source.template) else {
@@ -208,7 +224,7 @@ fn check_templates(
         // Only the text is asked for here.
         tcb::TemplateMapping::Indirect { text, .. } => Some(SourceText::new("", Arc::clone(text))),
         tcb::TemplateMapping::External { file, text, .. } => {
-            Some(SourceText::new(project.path(*file), Arc::clone(text)))
+            Some(SourceText::new(texts.project.path(*file), Arc::clone(text)))
         }
     };
     let template = CheckedTemplate {
@@ -220,13 +236,24 @@ fn check_templates(
         offsets: class.offsets,
         file: template_text.as_ref().unwrap_or(&source),
     };
+    let component = registry.own_directive(class.class).and_then(|it| it.component.as_ref());
+    let foreign = analyze_foreign_component_features(
+        &template,
+        component.is_some_and(|component| component.preserve_whitespaces),
+    );
+    if !foreign.is_empty() {
+        return Checked { foreign, ..Checked::default() };
+    }
     Checked {
+        foreign,
         unused_imports: None,
         semantics: template_semantics::get_diagnostics_for_component(&template, &source),
         extended: extended.get_diagnostics_for_component(&template),
     }
 }
 
+/// The type-check file without the classes that ngtsc makes no block for. The errors of these go to
+/// `errors`.
 fn convert(
     file: tcb::CheckFile,
     sources: Vec<tcb::BlockSource>,
@@ -234,8 +261,9 @@ fn convert(
     source: Arc<SourceText>,
     texts: &Texts<'_>,
     registry: &Registry<'_>,
+    errors: &mut ClassErrors,
 ) -> CheckFile {
-    let classes: Vec<CheckedClass> = file
+    let mut classes: Vec<CheckedClass> = file
         .blocks
         .iter()
         .zip(sources)
@@ -262,15 +290,37 @@ fn convert(
         })
         .collect();
     let genesis = file.genesis.into_iter().filter_map(|finding| {
-        let class = classes.get(finding.block as usize)?;
-        Some(template_finding(finding, class, &source, texts))
+        let block = finding.block as usize;
+        let class = classes.get(block)?;
+        let is_reported = found.get(block).is_none_or(|checked| checked.foreign.is_empty());
+        is_reported.then(|| template_finding(finding, class, &source, texts))
     });
     let genesis = genesis.collect();
     let (mut semantics, mut extended) = (Vec::new(), Vec::new());
-    for checked in found {
+    let mut failed = FxHashSet::default();
+    for ((checked, block), class) in found.into_iter().zip(&file.blocks).zip(&classes) {
+        if let (false, Some(mapping)) = (checked.foreign.is_empty(), &class.template) {
+            let foreign = checked.foreign.into_iter().map(|finding| Diagnostic {
+                type_check_id: Some(finding.id),
+                ..make_template_diagnostic(
+                    &source,
+                    class,
+                    mapping,
+                    finding.span,
+                    finding.category,
+                    ng_error_code(finding.code),
+                    finding.message.into(),
+                    &finding.related,
+                    Vec::new(),
+                )
+            });
+            errors.foreign.insert(block.class, foreign.collect());
+            failed.insert(class.id.clone());
+        }
         semantics.extend(checked.semantics);
         extended.extend(checked.extended);
     }
+    classes.retain(|class| !failed.contains(&class.id));
     CheckFile {
         source,
         path: file.path,
