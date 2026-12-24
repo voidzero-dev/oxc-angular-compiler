@@ -15,7 +15,7 @@ use oxc_angular_compiler::component::metadata_reader::{ForeignRef, OtherFiles, S
 
 use super::decorators::{MetadataReader, Others};
 use super::names::{Names, ScopeId};
-use super::values::{Interpreter, OtherValues, is_open, is_pending};
+use super::values::{Interpreter, OtherValues, is_dynamic, is_open, is_pending};
 use crate::ids::{ClassId, FileId};
 use crate::parsed::ParsedFile;
 use crate::project::{Project, SymbolKind};
@@ -80,9 +80,9 @@ impl OtherValues for ProjectValues<'_> {
         self.value_in(self.file, symbol)
     }
 
-    fn call(&self, symbol: &SymbolRef) -> Option<Value> {
+    fn call(&self, symbol: &SymbolRef, arguments: &[Value]) -> Option<Value> {
         self.steps.set(0);
-        self.call_in(self.file, symbol)
+        self.call_in(self.file, symbol, arguments)
     }
 }
 
@@ -179,20 +179,26 @@ impl<'p> ProjectValues<'p> {
         if !is_pending(value) {
             return self.translate(file, value);
         }
-        let project = self.project;
-        let value = project.host().read(project.path(file)).and_then(|text| {
-            let allocator = Allocator::default();
-            let file = ParsedFile::parse(project.path(file), &text, &allocator)?;
-            let is_declaration_file = file.path.ends_with(".d.ts");
-            let names = Names::new(&file, is_declaration_file);
-            let others = Nested { values: self, file: project.file(file.path) };
-            let interpreter = Interpreter::new(&names, Some(&others));
-            match class {
-                Some(class) => interpreter.static_value(class, name),
-                None => Some(interpreter.evaluate_name(allocator.alloc_str(name), ScopeId::FILE)),
-            }
+        let value = self.read(file, |interpreter, allocator| match class {
+            Some(class) => interpreter.static_value(class, name),
+            None => Some(interpreter.evaluate_name(allocator.alloc_str(name), ScopeId::FILE)),
         });
         value.map_or_else(dynamic, |value| self.translate(file, &value))
+    }
+
+    /// Reads a file again, to evaluate something in it with the values of the project.
+    fn read(
+        &self,
+        file: FileId,
+        evaluate: impl for<'a> FnOnce(&Interpreter<'_, '_, 'a>, &'a Allocator) -> Option<Value>,
+    ) -> Option<Value> {
+        let path = self.project.path(file);
+        let text = self.project.host().read(path)?;
+        let allocator = Allocator::default();
+        let parsed = ParsedFile::parse(path, &text, &allocator)?;
+        let names = Names::new(&parsed, path.ends_with(".d.ts"));
+        let others = Nested { values: self, file };
+        evaluate(&Interpreter::new(&names, Some(&others)), &allocator)
     }
 
     /// Follows the names in a value of a file, so that it has none of them.
@@ -234,7 +240,7 @@ impl<'p> ProjectValues<'p> {
                     value => value,
                 }
             }
-            Value::Call(called) => self.call_in(file, &called.symbol).unwrap_or_else(dynamic),
+            Value::Call(called) => self.call_in(file, &called.symbol, &[]).unwrap_or_else(dynamic),
             Value::ModuleWithProviders(ng_module) => match self.value_in(file, &ng_module.symbol) {
                 Some(Value::Reference(ng_module)) => Value::ModuleWithProviders(ng_module),
                 _ => dynamic(),
@@ -248,21 +254,39 @@ impl<'p> ProjectValues<'p> {
         }
     }
 
-    fn call_in(&self, file: FileId, symbol: &SymbolRef) -> Option<Value> {
+    /// What a function returns that a file calls. The arguments are values of that file.
+    fn call_in(&self, file: FileId, symbol: &SymbolRef, arguments: &[Value]) -> Option<Value> {
         self.deeper(|| {
             let (found, rest) = self.project.resolve_with(file, symbol, &mut |_| {})?;
             if !rest.is_empty() {
                 return None;
             }
-            let returned = match found.kind {
+            let (returned, function) = match found.kind {
                 SymbolKind::Declaration(declaration) => match &declaration.kind {
-                    DeclarationKind::Function(function) => &function.returns,
+                    DeclarationKind::Function(function) => {
+                        let symbol = SymbolRef::new(Root::Declaration(declaration.name.clone()));
+                        (&function.returns, symbol)
+                    }
                     _ => return None,
                 },
-                SymbolKind::Member(_, StaticMember::Method(returned)) => returned,
+                SymbolKind::Member(class, StaticMember::Method(returned)) => {
+                    let path = [symbol.path.last()?.clone()].into();
+                    (returned, SymbolRef { root: Root::Class(class.index), path })
+                }
                 _ => return None,
             };
             let mut value = self.translate(found.file, returned);
+            // The record has what it returns for any argument.
+            if is_dynamic(returned) && !arguments.is_empty() {
+                let arguments = arguments.iter().map(|argument| self.translate(file, argument));
+                let arguments = arguments.collect::<Vec<_>>();
+                let applied = self.read(found.file, |interpreter, _| {
+                    interpreter.returns_for(&function, &arguments)
+                });
+                if let Some(applied) = applied {
+                    value = self.translate(found.file, &applied);
+                }
+            }
             if let Value::ModuleWithProviders(ng_module) = &mut value
                 && let Owner::Module { specifier, .. } = found.owner
                 && let Root::Foreign { specifier: known, .. } = &mut ng_module.symbol.root
@@ -286,8 +310,8 @@ impl OtherValues for Nested<'_, '_> {
         self.values.value_in(self.file, symbol)
     }
 
-    fn call(&self, symbol: &SymbolRef) -> Option<Value> {
-        self.values.call_in(self.file, symbol)
+    fn call(&self, symbol: &SymbolRef, arguments: &[Value]) -> Option<Value> {
+        self.values.call_in(self.file, symbol, arguments)
     }
 }
 
@@ -326,7 +350,7 @@ impl OtherFiles for ProjectValues<'_> {
     }
 
     fn call(&self, function: &ForeignRef) -> Option<StaticValue> {
-        let value = OtherValues::call(self, &self.symbol(function)?)?;
+        let value = OtherValues::call(self, &self.symbol(function)?, &[])?;
         Some(self.to_static(value))
     }
 }

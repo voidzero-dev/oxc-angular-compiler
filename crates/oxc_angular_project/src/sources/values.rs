@@ -42,7 +42,7 @@ pub trait OtherValues {
     fn value(&self, symbol: &SymbolRef) -> Option<Value>;
 
     /// What a function of another file returns.
-    fn call(&self, symbol: &SymbolRef) -> Option<Value>;
+    fn call(&self, symbol: &SymbolRef, arguments: &[Value]) -> Option<Value>;
 }
 
 /// Evaluates expressions of a file (`StaticInterpreter`).
@@ -154,6 +154,15 @@ impl<'n, 'f, 'a> Interpreter<'n, 'f, 'a> {
         let container = self.names.file.range(function.span);
         let context = Context { scope, parameters: None, container, depth: 0 };
         self.apply(function, None, container, scope, context)
+    }
+
+    /// What a function at the top level, or a static method of a class, returns for arguments.
+    pub fn returns_for(&self, function: &SymbolRef, arguments: &[Value]) -> Option<Value> {
+        self.steps.set(0);
+        let (function, scope) = self.function(function, ScopeId::FILE)?;
+        let container = self.names.file.range(function.span);
+        let context = Context { scope, parameters: None, container, depth: 0 };
+        Some(self.apply(function, Some(arguments), container, scope, context))
     }
 
     fn place(&self, span: Span) -> Place {
@@ -710,8 +719,15 @@ impl<'n, 'f, 'a> Interpreter<'n, 'f, 'a> {
                     let name = name.map(|name| (Name::from("name"), self.visit(name, context)));
                     return name.map_or(UNKNOWN, |name| Value::Object([name].into()));
                 }
-                if let Some(value) = self.others.and_then(|others| others.call(&callee.symbol)) {
-                    return value;
+                if let Some(others) = self.others {
+                    let arguments = self.arguments(call, context);
+                    if let Some(value) = others.call(&callee.symbol, &arguments) {
+                        return value;
+                    }
+                } else if !call.arguments.is_empty() && self.is_function(&callee.symbol) {
+                    // Only its file tells whether the arguments matter. A static method is nearly
+                    // always a `forRoot`, for which they do not.
+                    return Value::Pending;
                 }
                 Value::Call(Box::new(Referenced { place: Local(place), ..*callee }))
             }
@@ -828,6 +844,13 @@ impl<'n, 'f, 'a> Interpreter<'n, 'f, 'a> {
             }
             _ => false,
         }
+    }
+
+    /// Whether something of another file is no member of a class, if it is a function.
+    fn is_function(&self, symbol: &SymbolRef) -> bool {
+        let Root::Import(import) = symbol.root else { return false };
+        let is_namespace = self.names.imported(import).1.is_none();
+        symbol.path.len() == usize::from(is_namespace)
     }
 
     /// The first declaration of a function of the file, and its scope.
@@ -1123,7 +1146,7 @@ impl<'n, 'f, 'a> Interpreter<'n, 'f, 'a> {
         let Some(others) = self.others else { return value };
         let known = match &value {
             Value::Reference(referenced) if is_open(&value) => others.value(&referenced.symbol),
-            Value::Call(called) => others.call(&called.symbol),
+            Value::Call(called) => others.call(&called.symbol, &[]),
             Value::Pending => None,
             _ => return value,
         };
@@ -1251,6 +1274,17 @@ pub fn is_pending(value: &Value) -> bool {
         Value::Spread(value) => is_pending(value),
         Value::Object(entries) => entries.iter().any(|(_, value)| is_pending(value)),
         Value::EnumMember { value, .. } => is_pending(value),
+        _ => false,
+    }
+}
+
+/// Whether a value has something in it that cannot be evaluated.
+pub fn is_dynamic(value: &Value) -> bool {
+    match value {
+        Value::Dynamic(_) => true,
+        Value::Array(values) => values.iter().any(is_dynamic),
+        Value::Spread(value) => is_dynamic(value),
+        Value::Object(entries) => entries.iter().any(|(_, value)| is_dynamic(value)),
         _ => false,
     }
 }

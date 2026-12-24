@@ -125,6 +125,8 @@ impl<'a> Exports<'a> {
                 }
                 Statement::ExportDefaultDeclaration(export) => {
                     self.is_module = true;
+                    // `export default expression`, and not `export default class`.
+                    is_explicit |= export.declaration.as_expression().is_some();
                     self.read_default(&export.declaration);
                 }
                 Statement::ExportNamedDeclaration(export) => {
