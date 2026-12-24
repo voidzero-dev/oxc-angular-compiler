@@ -1046,42 +1046,133 @@ fn jit_sibling_ctor_parameter_keeps_import_eager_when_declared_last() {
     assert_eager(code, "./lazy");
 }
 
+/// A component can inject a class that it defers. Since 22.3.2 the type of the parameter is written
+/// through the file's own import, which then stays, but only with the names that types need: the
+/// other classes of the declaration load with `import()` alone. Compared with ngtsc 22.3.0, 22.3.2
+/// and 22.3.4.
 #[test]
-fn default_import_in_sibling_ctor_metadata_stays_eager() {
+fn deferred_component_that_is_injected_is_lazy_loaded() {
     let dir = TempDir::new().unwrap();
     create_test_file(
         dir.path(),
         "app/lazy.ts",
-        r#"
-import { Component } from '@angular/core';
-
-@Component({ selector: 'app-lazy', template: 'lazy' })
-export default class LazyCmp {}
-"#,
+        "import { Component, Injectable } from '@angular/core';
+@Component({ selector: 'app-lazy', template: '' }) export class LazyCmp {}
+@Component({ selector: 'app-b', template: '' }) export class LazyB {}
+@Component({ selector: 'app-c', template: '' }) export default class LazyC {}
+@Injectable() export class Svc {}
+",
     );
-    let result = transform(
-        &dir,
-        r#"
-import { Component, Injectable } from '@angular/core';
-import LazyCmp from './lazy';
+    let plain = |code: &str| {
+        compact(code).replace("/*@ts-ignore*/", "").replace("(m)=>", "m=>").replace('"', "'")
+    };
+    let compile = |version: Option<&str>, imports: &str, component: &str| {
+        let options = TransformOptions {
+            angular_version: version.map(|version| AngularVersion::parse(version).unwrap()),
+            ..options()
+        };
+        let source = format!(
+            "import {{ Component, Injectable, Optional }} from '@angular/core';\n{imports}\n{component}"
+        );
+        plain(&transform_with(&dir, &source, &options).code)
+    };
+    let has = |code: &str, expected: &[&str]| {
+        for expected in expected {
+            assert!(code.contains(&plain(expected)), "expected {expected} in\n{code}");
+        }
+    };
 
-@Injectable()
-export class Svc {
-    constructor(lazy: LazyCmp) {}
+    let one =
+        "@Component({ selector: 'a', imports: [LazyCmp], template: '@defer { <app-lazy/> }' })
+export class A { constructor(s: LazyCmp) {} }";
+    let both = "@Component({ selector: 'a', imports: [LazyCmp, LazyB], template: '@defer { <app-lazy/><app-b/> }' })
+export class A { constructor(@Optional() s: LazyCmp | null) {} }";
+    let load = "() => [import('./lazy').then((m) => m.LazyCmp)]";
+    let load_both =
+        "() => [import('./lazy').then((m) => m.LazyCmp), import('./lazy').then((m) => m.LazyB)]";
+    for version in ["22.3.2", "22.3.4"] {
+        let code = compile(Some(version), "import { LazyCmp } from './lazy';", one);
+        has(
+            &code,
+            &[
+                "import { LazyCmp } from './lazy';",
+                &format!("const A_Defer_1_DepsFn = {load};"),
+                &format!("i0.ɵsetClassMetadataAsync(A, {load}, (LazyCmp) =>"),
+                "i0.ɵɵdirectiveInject(LazyCmp)",
+            ],
+        );
+        // The class a service of the file injects.
+        let service = format!(
+            "@Injectable() export class S {{ constructor(s: LazyCmp) {{}} }}\n{}",
+            both.replace("@Optional() s: LazyCmp | null", "")
+        );
+        for component in [both, &service] {
+            let code =
+                compile(Some(version), "import { LazyCmp, LazyB } from './lazy';", component);
+            has(
+                &code,
+                &[
+                    "import { LazyCmp } from './lazy';",
+                    &format!("const A_Defer_1_DepsFn = {load_both};"),
+                    &format!("i0.ɵsetClassMetadataAsync(A, {load_both}, (LazyCmp, LazyB) =>"),
+                ],
+            );
+        }
+    }
+    let code = compile(Some("22.3.0"), "import { LazyCmp } from './lazy';", one);
+    has(
+        &code,
+        &[
+            "import * as i1 from './lazy';",
+            &format!("const A_Defer_1_DepsFn = {load};"),
+            "i0.ɵɵdirectiveInject(i1.LazyCmp)",
+        ],
+    );
+    assert!(!code.contains("import{LazyCmp}"), "{code}");
+
+    // An import that a type names and `@defer` does not load keeps its declaration eager.
+    for version in ["22.3.0", "22.3.4"] {
+        let code = compile(
+            Some(version),
+            "import { Svc, LazyB } from './lazy';",
+            "@Component({ selector: 'a', imports: [LazyB], template: '@defer { <app-b/> }' })
+export class A { constructor(s: Svc) {} }",
+        );
+        has(&code, &["const A_Defer_1_DepsFn = () => [LazyB];"]);
+    }
 }
 
-@Component({
-    selector: 'app-parent',
-    imports: [LazyCmp],
-    template: '@defer { <app-lazy/> }',
-})
-export class Parent {}
-"#,
+/// A default import has always been written by its own name. Before 22.3.2 ngtsc defers it and
+/// removes the import, which the factory reads: it stays eager here.
+#[test]
+fn deferred_default_import_that_is_injected() {
+    let dir = TempDir::new().unwrap();
+    create_test_file(
+        dir.path(),
+        "app/lazy.ts",
+        "import { Component } from '@angular/core';
+@Component({ selector: 'app-lazy', template: '' }) export default class LazyCmp {}
+",
     );
-    let code = &result.code;
-    assert!(compact(code).contains("{type:LazyCmp}"), "{code}");
-    assert!(code.contains("import LazyCmp from"), "{code}");
-    assert_eager(code, "./lazy");
+    let source = "import { Component, Injectable } from '@angular/core';
+import LazyCmp from './lazy';
+@Injectable() export class Svc { constructor(lazy: LazyCmp) {} }
+@Component({ selector: 'app-parent', imports: [LazyCmp], template: '@defer { <app-lazy/> }' })
+export class Parent {}
+";
+    let compile = |version: Option<AngularVersion>| {
+        let options = TransformOptions { angular_version: version, ..options() };
+        transform_with(&dir, source, &options).code
+    };
+    for version in [None, Some(AngularVersion::new(22, 3, 2))] {
+        let code = compile(version);
+        assert!(code.contains("import LazyCmp from './lazy'"), "{code}");
+        assert!(compact(&code).contains("ɵɵinject(LazyCmp)"), "{code}");
+        assert_lazy(&code, "./lazy", "default");
+    }
+    let code = compile(Some(AngularVersion::new(22, 3, 0)));
+    assert!(code.contains("import LazyCmp from './lazy'"), "{code}");
+    assert_eager(&code, "./lazy");
 }
 
 #[test]

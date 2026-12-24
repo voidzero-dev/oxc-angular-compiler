@@ -6770,6 +6770,16 @@ fn transform_angular_file_aot(
                     // entries the file's components mark as deferrable
                     // candidates. An explicit `deferredImports` entry is such a
                     // reference: OXC keeps its static import.
+                    //
+                    // The type of a constructor parameter is none. Since 22.3.2
+                    // the output writes it with the file's import, which then
+                    // stays next to the `import()`. A default import was already
+                    // written so before, but ngtsc removed it all the same, and
+                    // the factory failed: it isn't deferred here.
+                    #[cfg(feature = "cross_file_elision")]
+                    let keeps_ctor_types = options
+                        .angular_version
+                        .is_none_or(|version| version.reuses_constructor_type_imports());
                     #[cfg(feature = "cross_file_elision")]
                     let can_defer = |name: &str, marked: &[Ident<'_>]| -> bool {
                         let import_elision = &import_elision_mut;
@@ -6778,7 +6788,9 @@ fn transform_angular_file_aot(
                             else {
                                 return false;
                             };
-                            if import_elision.is_kept_by_output(specifier) {
+                            if import_elision.is_kept_by_output(specifier)
+                                || (!keeps_ctor_types && import_elision.is_ctor_type(specifier))
+                            {
                                 return false;
                             }
                             let marks_of = |marked: &[Ident<'_>]| {
