@@ -25,19 +25,23 @@ const COMPILER_OPTIONS = {
   types: [],
 }
 
+/** Where the tsconfig of a case is, if it does not say it. */
+const PROJECT = 'tsconfig.json'
+
 /** The tsconfig of a case. An option that is `undefined` is not set. */
-function tsconfig({ files, options = {} }) {
+function tsconfig({ files, options = {}, project = PROJECT }) {
   const { compilerOptions, angularCompilerOptions } = options
+  const sources = ['lib.d.ts', ...Object.keys(files).filter((name) => name.endsWith('.ts'))]
   return JSON.stringify({
     compilerOptions: { ...COMPILER_OPTIONS, ...compilerOptions },
     angularCompilerOptions: { strictTemplates: true, ...angularCompilerOptions },
-    files: ['lib.d.ts', ...Object.keys(files).filter((name) => name.endsWith('.ts'))],
+    files: sources.map((name) => path.posix.relative(path.posix.dirname(project), name)),
   })
 }
 
 /** Writes a case to a directory. */
 function writeCase(test, directory) {
-  const all = { ...FILES, ...test.files, 'tsconfig.json': tsconfig(test) }
+  const all = { ...FILES, ...test.files, [test.project ?? PROJECT]: tsconfig(test) }
   for (const [name, text] of Object.entries(all)) {
     const file = path.join(directory, name)
     fs.mkdirSync(path.dirname(file), { recursive: true })
@@ -60,7 +64,8 @@ async function printReports() {
     describer.prefix = '/'
     try {
       writeCase(test, directory)
-      const config = ng.readConfiguration(path.join(directory, 'tsconfig.json'), { noEmit: true })
+      const project = path.join(directory, test.project ?? PROJECT)
+      const config = ng.readConfiguration(project, { noEmit: true })
       const { diagnostics } = config.errors.length > 0 ? config : ng.performCompilation(config)
       const all = config.errors.length > 0 ? config.errors : diagnostics
       if (all.some(({ code }) => code === ng.UNKNOWN_ERROR_CODE)) return null
@@ -89,11 +94,12 @@ function print(golden) {
       Object.entries(files).map((file) => JSON.stringify(file)),
       indent,
     )
-  const cases = golden.cases.map(({ name, changes, tsconfig, files, reports }) =>
+  const cases = golden.cases.map(({ name, changes, project, tsconfig, files, reports }) =>
     table(
       {
         name: JSON.stringify(name),
         changes: JSON.stringify(changes),
+        ...(project && { project: JSON.stringify(project) }),
         tsconfig: JSON.stringify(tsconfig),
         files: texts(files, '   '),
         reports: list(
@@ -151,8 +157,8 @@ function recordVersions(directories, file) {
       if (last !== undefined && JSON.stringify(last.diagnostics) === text) last.to = angular
       else reports.push({ from: angular, to: angular, diagnostics: all[index] })
     }
-    const { name, changes, files } = test
-    return { name, changes, tsconfig: tsconfig(test), files, reports }
+    const { name, changes, project, files } = test
+    return { name, changes, project, tsconfig: tsconfig(test), files, reports }
   })
   const versions = found.map(({ angular, typescript }) => [angular, typescript])
   fs.writeFileSync(file, print({ versions, library: FILES, cases }))

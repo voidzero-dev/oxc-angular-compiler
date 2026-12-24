@@ -95,6 +95,26 @@ module.exports = [
     }),
   },
   {
+    name: 'sources outside of the directory of the tsconfig',
+    changes: ['TypeScript6'],
+    project: 'app/tsconfig.json',
+    options: { compilerOptions: { outDir: 'out' } },
+    files: {
+      'app/main.ts': `import { a } from '../shared/a';\nexport const b: string = a;\n`,
+      'shared/a.ts': 'export const a = 1;\n',
+    },
+  },
+  {
+    name: 'the same with composite',
+    changes: [],
+    project: 'app/tsconfig.json',
+    options: { compilerOptions: { outDir: 'out', composite: true } },
+    files: {
+      'app/main.ts': `import { a } from '../shared/a';\nexport const b: string = a;\n`,
+      'shared/a.ts': 'export const a = 1;\n',
+    },
+  },
+  {
     name: 'emitDeclarationOnly',
     changes: ['RejectsEmitDeclarationOnly'],
     options: { compilerOptions: { declaration: true, emitDeclarationOnly: true } },

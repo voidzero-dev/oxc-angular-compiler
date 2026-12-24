@@ -2,8 +2,8 @@
 
 use oxc_angular_binder::changes::{Change, Changes};
 use oxc_angular_compiler::AngularVersion;
-use oxc_angular_typecheck::driver::{DriverOptions, NgProgram};
-use oxc_angular_typecheck::{Config, Overlay};
+use oxc_angular_typecheck::Overlay;
+use oxc_angular_typecheck::driver::{DriverOptions, NgProgram, read_configuration};
 use serde::Deserialize;
 
 use crate::cases::{self, Expected, Report};
@@ -23,9 +23,16 @@ struct File {
 struct Case {
     name: String,
     changes: Vec<String>,
+    /// Where the tsconfig is.
+    #[serde(default = "project")]
+    project: String,
     tsconfig: String,
     files: Vec<(String, String)>,
     reports: Vec<Reported>,
+}
+
+fn project() -> String {
+    "tsconfig.json".to_string()
 }
 
 /// What the versions between two of them report.
@@ -42,11 +49,11 @@ impl File {
     /// without one that it has.
     fn report(&self, case: &Case, version: &str, toggled: Option<Change>) -> String {
         let overlay = Overlay::in_memory();
-        let tsconfig = ("tsconfig.json".to_string(), case.tsconfig.clone());
+        let tsconfig = (case.project.clone(), case.tsconfig.clone());
         for (name, text) in self.library.iter().chain(&case.files).chain([&tsconfig]) {
             overlay.set(&format!("/{name}"), text.as_str());
         }
-        let mut config = Config::read("/tsconfig.json", "/", None, &overlay);
+        let mut config = read_configuration(&case.project, "/", &overlay);
         if let Some(change) = toggled {
             config.toggle_change(change);
         }

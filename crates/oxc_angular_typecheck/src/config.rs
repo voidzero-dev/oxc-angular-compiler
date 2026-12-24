@@ -218,6 +218,11 @@ impl Config {
         &self.options
     }
 
+    /// The `rootDir` that the tsconfig sets, or nothing.
+    pub(crate) fn root_dir(&self) -> &str {
+        &self.parsed.0.root_dir
+    }
+
     /// The root files.
     pub fn file_names(&self) -> &[String] {
         self.command_line.file_names()
@@ -245,9 +250,12 @@ impl Config {
     /// it. In TypeScript 7 they are errors, and TypeScript 5 says nothing.
     ///
     /// Not the same as there (nothing in 7 can do it): the checks for `esModuleInterop: false` and
-    /// `allowSyntheticDefaultImports: false` that a default import can fail, those for
-    /// `alwaysStrict: false`, and for iteration with `target: ES5`; and the module resolution
-    /// `classic`, which does not find packages.
+    /// `allowSyntheticDefaultImports: false` that a default import can fail; with the former also
+    /// the type of a call of an `import * as f`, which is `any` here, so that parameters of its
+    /// callbacks can have no type (TS7006); the checks for `alwaysStrict: false`, and for iteration
+    /// with `target: ES5`; the module resolution `classic`, which does not find packages; and how
+    /// TypeScript 5 guesses the source of a package that imports its own output by name, with
+    /// `outDir` but no `rootDir` (it also reports TS2209).
     fn follow_typescript(&mut self) {
         let is_6 = self.is_typescript_6();
         let mut deprecations = Deprecations::default();
@@ -264,7 +272,7 @@ impl Config {
             }
         }
         if !is_6 {
-            use_defaults_of_typescript_5(options);
+            use_defaults_of_typescript_5(options, &self.project);
         }
         self.calls_namespace_imports = options.es_module_interop.is_false();
 
@@ -415,7 +423,7 @@ fn installed_typescript(directory: &str, fs: &dyn FS) -> Option<TypeScriptVersio
 
 /// Sets the options that are not set to what they are by default in TypeScript 5, if that is
 /// something else than in TypeScript 7.
-fn use_defaults_of_typescript_5(options: &mut CompilerOptions) {
+fn use_defaults_of_typescript_5(options: &mut CompilerOptions, tsconfig: &str) {
     let set_default = |option: &mut Tristate, value: bool| {
         if option.is_unknown() {
             *option = if value { Tristate::True } else { Tristate::False };
@@ -450,6 +458,11 @@ fn use_defaults_of_typescript_5(options: &mut CompilerOptions) {
     set_default(&mut options.no_unchecked_side_effect_imports, false);
     set_default(&mut options.lib_replacement, true);
     options.types.get_or_insert_with(|| vec!["*".to_string()]);
+    // `getCommonSourceDirectory`: the directory that all files have in common, so that none is
+    // outside (TS6059).
+    if options.root_dir.is_empty() && !options.composite.is_true() {
+        options.root_dir = tsconfig[..tspath::get_root_length(tsconfig)].to_string();
+    }
 }
 
 /// Options that TypeScript 6 still knows, to say that they are gone; TypeScript 7 does not know

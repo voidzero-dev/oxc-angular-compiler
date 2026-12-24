@@ -47,8 +47,9 @@ impl Config {
         let root_dirs = options.root_dirs.clone();
         // `getRootDirs`
         let resource_dirs = root_dirs.clone().unwrap_or_else(|| {
-            let is_set = !options.root_dir.is_empty();
-            vec![if is_set { &options.root_dir } else { &self.current_directory }.clone()]
+            let root_dir = self.root_dir();
+            let is_set = !root_dir.is_empty();
+            vec![if is_set { root_dir } else { &self.current_directory }.to_string()]
         });
         Options {
             angular_version,
