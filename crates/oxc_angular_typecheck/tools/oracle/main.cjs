@@ -5,14 +5,24 @@
  *     node crates/oxc_angular_typecheck/tools/oracle/main.cjs specs [<name> ...]
  *     node crates/oxc_angular_typecheck/tools/oracle/main.cjs configs
  *     node crates/oxc_angular_typecheck/tools/oracle/main.cjs fixtures
- *     node crates/oxc_angular_typecheck/tools/oracle/main.cjs installed
+ *     node crates/oxc_angular_typecheck/tools/oracle/main.cjs installed [--out <directory>]
+ *     node crates/oxc_angular_typecheck/tools/oracle/main.cjs reports [<name> ...] --out <directory>
+ *     node crates/oxc_angular_typecheck/tools/oracle/main.cjs versions <directory> ...
  *     node crates/oxc_angular_typecheck/tools/oracle/main.cjs project <tsconfig> --out <file> [options]
  *
  * `specs` records Angular's specs as `tests/golden/<name>.json`, `configs` the tsconfigs of
  * `configs.cjs`, and `fixtures` what is reported for the projects in the tests of this crate, of
  * `oxc_angular_project` and `oxc_angular_tcb`. `installed` records those of these
  * projects for which the installed `@angular/compiler-cli` finds something else than the sources of
- * the submodule. `project` records any project, as `ngc --noEmit` sees it. Options:
+ * the submodule. `project` records any project, as `ngc --noEmit` sees it.
+ *
+ * Three of them run any version of Angular, from a directory that has it installed with its
+ * TypeScript (`npm install @angular/core@19 @angular/compiler-cli@19 typescript@5.8 ...`).
+ * `versions` records what each of the versions in the directories reports for the projects of
+ * `versions/cases.cjs`, as `tests/golden/versions.json`. For the others the directory is in the
+ * variable `ANGULAR_PACKAGES`: `installed` then records all projects of the tests, and `reports`
+ * what Angular's own specs report, for which `ANGULAR_SOURCES` is a checkout of the version.
+ * `tests/reports.rs` compares what they write. Options:
  *
  *     --out <path>  the file, for the others the directory
  *     --lenient     read stylesheets as empty, for projects whose Sass is not compiled
@@ -246,7 +256,7 @@ else if (command === 'configs') {
     path.join(directory, 'fixtures.json'),
   )
 } else if (command === 'installed') {
-  const sources = path.join(directory, 'fixtures.json')
+  const sources = process.env.ANGULAR_PACKAGES ? undefined : path.join(directory, 'fixtures.json')
   void recordInstalled(sources, path.join(directory, 'installed.json'))
 } else if (command === 'versions') {
   if (names.length === 0) void printReports()
@@ -255,5 +265,5 @@ else if (command === 'configs') {
   recordProject(new CaseRecorder(path.join(CACHE, 'sources')), names[0], values)
 } else
   throw new Error(
-    'Expected `specs`, `configs`, `fixtures`, `installed` or `project <tsconfig> --out <file>`; see main.cjs',
+    'Expected `specs`, `configs`, `fixtures`, `installed`, `reports --out <directory>`, `versions <directory> ...` or `project <tsconfig> --out <file>`; see main.cjs',
   )

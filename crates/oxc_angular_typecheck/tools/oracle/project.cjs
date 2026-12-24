@@ -120,7 +120,8 @@ const NEXT_ERRORS = 'https://next.angular.dev/errors'
 
 /**
  * Records what the installed `@angular/compiler-cli` finds in the projects of the tests, where that
- * is not what the sources of the submodule do, whose record is `sources`.
+ * is not what the sources of the submodule do, whose record is `sources`. Without `sources` it
+ * records all of them.
  */
 async function recordInstalled(sources, file) {
   const manifest = fromCompare.resolve('@angular/compiler-cli/package.json')
@@ -129,7 +130,7 @@ async function recordInstalled(sources, file) {
   const describer = new Describer()
   const compiler = require(fromCompare.resolve('@angular/compiler/package.json')).version
   const known = new Map()
-  for (const record of JSON.parse(fs.readFileSync(sources, 'utf8')).cases) {
+  for (const record of sources ? JSON.parse(fs.readFileSync(sources, 'utf8')).cases : []) {
     known.set(record.directory, JSON.stringify(record.stages ?? {}))
   }
   const cases = fixtures().map((directory) => {

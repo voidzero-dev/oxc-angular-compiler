@@ -13,7 +13,7 @@ use oxc_angular_typecheck::format::{
     FormatHost, exit_code, format_diagnostics_with_color_and_context,
 };
 
-use crate::cases::{self, Case, Expected, Report};
+use crate::cases::{self, Case, Expected, File, Report};
 
 /// The root of the repository, which the recording has no name for.
 fn repository() -> String {
@@ -76,11 +76,16 @@ fn fixtures() {
 /// The published version finds something else than the submodule in some of the fixtures.
 #[test]
 fn fixtures_of_the_published_version() {
-    let file = cases::read("installed.json");
+    let mut report = Report::default();
+    compare_installed(&cases::read("installed.json"), &mut report);
+    report.finish("installed");
+}
+
+/// Compares what a published version finds in the fixtures.
+pub fn compare_installed(file: &File, report: &mut Report) {
     let version = AngularVersion::parse(file.angular.as_deref().unwrap());
     let repository = repository();
     let overlay = Overlay::on_disk();
-    let mut report = Report::default();
     let mut last = None;
     for case in &file.cases {
         let config = read_configuration(&format!("{repository}/{}", case.directory), "/", &overlay);
@@ -99,7 +104,6 @@ fn fixtures_of_the_published_version() {
         }
         last = Some(program);
     }
-    report.finish("installed");
 }
 
 /// The path of a project can be that of its directory, and it can be relative.

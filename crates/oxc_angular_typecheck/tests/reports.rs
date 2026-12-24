@@ -3,6 +3,7 @@
 //!
 //! ```text
 //! ANGULAR_SOURCES=<checkout> ANGULAR_PACKAGES=<directory> node tools/oracle/main.cjs reports --out <directory>
+//! ANGULAR_PACKAGES=<directory> node tools/oracle/main.cjs installed --out <directory>
 //! ORACLE_REPORTS=<directory> cargo test -p oxc_angular_typecheck -- --ignored reports
 //! ```
 
@@ -13,6 +14,7 @@ use oxc_angular_typecheck::compile::Stage;
 use oxc_angular_typecheck::driver::DriverOptions;
 
 use crate::cases::{self, Expected, File, Programs, Report};
+use crate::driver::compare_installed;
 use crate::support::golden;
 
 #[test]
@@ -21,6 +23,24 @@ fn reports() {
     let directories = std::env::var("ORACLE_REPORTS").expect("the directories of recordings");
     for directory in directories.split(':') {
         compare(Path::new(directory));
+    }
+}
+
+/// The projects of the tests, of which a version reports something else in some. Writes the
+/// differences to `installed.diff` in the directory of the recording.
+#[test]
+#[ignore = "needs a recording"]
+fn installed() {
+    let directories = std::env::var("ORACLE_REPORTS").expect("the directories of recordings");
+    for directory in directories.split(':').map(Path::new) {
+        let file: File = golden::read(&directory.join("installed.json"));
+        let mut report = Report::default();
+        compare_installed(&file, &mut report);
+        let (cases, differences) = report.differences();
+        let version = file.angular.as_deref().unwrap_or_default();
+        println!("{version}: {} stages of {cases} differ", differences.len());
+        let differences: String = differences.iter().map(String::as_str).collect();
+        std::fs::write(directory.join("installed.diff"), differences).unwrap();
     }
 }
 
