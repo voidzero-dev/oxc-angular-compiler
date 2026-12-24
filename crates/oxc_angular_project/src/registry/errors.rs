@@ -172,7 +172,8 @@ impl<'p> Registry<'p> {
     }
 
     /// The errors in the decorators of the classes of a source file, as far as no template is needed
-    /// to find them.
+    /// to find them. ngtsc shows each in the file that it is in, which is another one if an NgModule
+    /// finds that it is in a cycle with one of that file.
     pub fn diagnostics(&self, file: FileId) -> Vec<Diagnostic> {
         let classes = self.project().classes(file);
         classes.flat_map(|class| self.class_diagnostics(class, None)).collect()
@@ -197,6 +198,19 @@ impl<'p> Registry<'p> {
             None => self.add_resolve_diagnostics(class, &mut diagnostics),
         }
         diagnostics
+    }
+
+    /// Whether ngtsc checks the template and the host bindings of a class if its scope has no
+    /// error: it is a component or directive, and nothing that was found so far is wrong with it.
+    /// A component with an [`Self::import_error`] is not checked either.
+    pub fn is_checked(&self, class: ClassId) -> bool {
+        if self.own_directive(class).is_none() || self.is_poisoned(class) {
+            return false;
+        }
+        // `TraitCompiler.typeCheck` needs the resolution, which there is none of with an error.
+        let mut diagnostics = Vec::new();
+        self.add_resolve_diagnostics(class, &mut diagnostics);
+        diagnostics.is_empty()
     }
 
     /// The error if the compiled file of a component cannot import a directive or pipe that its
@@ -287,6 +301,10 @@ impl<'p> Registry<'p> {
     /// Those that `resolve` of the handlers finds. A class without metadata has none.
     fn add_resolve_diagnostics(&self, class: ClassId, diagnostics: &mut Vec<Diagnostic>) {
         if let Some(directive) = self.own_directive(class) {
+            // Only the handler of components stops at an error of the analysis.
+            if directive.component.is_some() && self.is_poisoned(class) {
+                return;
+            }
             let lists = self.directive_lists(class);
             if let Some(component) = directive.component.as_deref() {
                 if let (Some(list), Some(imports)) = (&lists.imports, &component.imports) {

@@ -168,9 +168,9 @@ impl<'p> Registry<'p> {
         publish(&self.slot(class).directive, || flatten(self, class).map(Box::new)).as_deref()
     }
 
-    /// The files that decide what a check file has of a directive: those of its base classes, of the
-    /// types in the bounds of its type parameters and in the transforms of its inputs, and that of
-    /// its template, for the `<ng-content>`s. Sorted.
+    /// The files that decide what a check file has of a directive: those of its base classes and the
+    /// host directives of all, of the types in the bounds of its type parameters and in the
+    /// transforms of its inputs, and that of its template, for the `<ng-content>`s. Sorted.
     pub fn directive_files(&self, class: ClassId) -> &[FileId] {
         publish(&self.slot(class).directive_files, || {
             let mut files = vec![class.file];
@@ -280,8 +280,9 @@ impl<'p> Registry<'p> {
     }
 
     /// The scope of the template of a component (`ComponentScopeReader.getScopeForComponent`), or of
-    /// the host of a directive that an NgModule declares. `None` for another directive, if the
-    /// class is not of a source file, and if it is not standalone and in no NgModule or in two.
+    /// the host of a directive that an NgModule declares, or the one that a pipe is in. `None` for
+    /// another directive or pipe, if the class is not of a source file, and if it is not standalone
+    /// and in no NgModule or in two.
     pub fn component_scope(&self, class: ClassId) -> Option<&ComponentScope<'p>> {
         publish(&self.slot(class).component_scope, || {
             component_scope::resolve(self, class).map(Box::new)

@@ -93,12 +93,13 @@ pub enum Deferral<'p> {
     Blocks(Vec<&'p str>),
 }
 
-/// Finds the scope of a component or directive.
+/// Finds the scope of a component or directive, or that of the NgModule of a pipe, for an error.
 pub(super) fn resolve<'p>(registry: &Registry<'p>, class: ClassId) -> Option<ComponentScope<'p>> {
-    let directive = registry.own_directive(class)?;
+    registry.is_standalone(class)?;
     if let Some(ng_module) = registry.declaring_ng_module(class) {
         return Some(ComponentScope::NgModule(ng_module));
     }
+    let directive = registry.own_directive(class)?;
     let component = directive.component.as_deref()?;
     if !directive.is_standalone || registry.is_in_declaration_file(class) {
         return None;

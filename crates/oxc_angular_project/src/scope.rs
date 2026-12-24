@@ -70,9 +70,10 @@ pub struct TypeCheckScope<'r> {
     /// directive.
     ///
     /// Upstream keeps one scope for all classes that an NgModule declares, so for these it is that of
-    /// the class that is asked for first: the first component in the order of the sources, or
-    /// the first component or directive if host bindings are checked, without those that are
-    /// poisoned.
+    /// the class that is asked for first: the first component or directive in the order of the
+    /// sources that [is checked](Registry::is_checked). Here it is also that one if
+    /// `typeCheckHostBindings` is off, when nothing uses it, and if it is a component that cannot
+    /// import what its template uses.
     pub directives_on_host: Option<Vec<DirectiveId>>,
     /// The files whose records this was made from, sorted. With the templates of the class these
     /// are the [`Dependencies`](crate::project::Dependencies) of the check file.
@@ -151,7 +152,7 @@ impl<'r> TypeCheckScopes<'r> {
         match registry.component_scope(class) {
             None => scope.add_host(class),
             Some(&ComponentScope::NgModule(ng_module)) => {
-                scope.add_host(self.first_declared(ng_module).unwrap_or(class));
+                scope.add_first_host(ng_module, class);
                 scope.add_ng_module(ng_module);
             }
             Some(ComponentScope::Standalone(standalone)) => {
@@ -172,18 +173,6 @@ impl<'r> TypeCheckScopes<'r> {
         }
         scope.finish()
     }
-
-    /// The directive or component of an NgModule that upstream asks for first.
-    fn first_declared(&self, ng_module: ClassId) -> Option<ClassId> {
-        let registry = self.registry;
-        let declarations = &registry.ng_module_lists(ng_module).declarations.references;
-        let classes = declarations.iter().map(|reference| reference.class);
-        let classes = classes.filter(|&class| {
-            registry.own_directive(class).is_some()
-                && registry.declaring_ng_module(class) == Some(ng_module)
-        });
-        classes.min_by_key(|class| (registry.project().source_place(class.file), class.index))
-    }
 }
 
 /// A scope while it is made (`TypeCheckScopeRegistry.getTypeCheckScope`).
@@ -203,6 +192,34 @@ impl<'r> ScopeBuilder<'r> {
     fn add_host(&mut self, class: ClassId) {
         self.scope.directives_on_host = self.add_directive(Reference::to(class), &Deferral::None);
         self.scope.files.push(class.file);
+    }
+
+    /// Adds the component or directive of an NgModule that upstream asks for first. `class` is one
+    /// that the NgModule declares.
+    fn add_first_host(&mut self, ng_module: ClassId, class: ClassId) {
+        let registry = self.registry;
+        let declarations = &registry.ng_module_lists(ng_module).declarations.references;
+        let classes = declarations.iter().map(|reference| reference.class);
+        let mut classes: Vec<_> = classes
+            .filter(|&class| {
+                registry.own_directive(class).is_some()
+                    && registry.declaring_ng_module(class) == Some(ng_module)
+            })
+            .collect();
+        classes.sort_unstable_by_key(|class| {
+            (registry.project().source_place(class.file), class.index)
+        });
+        let mut first = None;
+        for &class in &classes {
+            // These also decide whether the class has an error.
+            self.scope.files.extend_from_slice(registry.directive_files(class));
+            self.scope.files.extend_from_slice(registry.base_class_files(class));
+            if registry.is_checked(class) {
+                first = Some(class);
+                break;
+            }
+        }
+        self.add_host(first.or_else(|| classes.first().copied()).unwrap_or(class));
     }
 
     /// What an NgModule declares and imports.
