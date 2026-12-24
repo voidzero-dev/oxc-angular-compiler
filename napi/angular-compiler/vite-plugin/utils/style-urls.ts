@@ -65,7 +65,9 @@ export class StyleAssets {
   /** `code` of the module with the URLs it needs imported. */
   apply(code: string): string {
     if (this.#files.length === 0) return code
-    const name = (index: string | number) => `__ngStyleAsset${index}`
+    let prefix = '__ngStyleAsset'
+    while (code.includes(prefix)) prefix = `_${prefix}`
+    const name = (index: string | number) => `${prefix}${index}`
     const used = new Set<number>()
     const applied = code.replaceAll(
       TOKEN_URL_REGEX,

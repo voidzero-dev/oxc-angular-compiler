@@ -569,6 +569,21 @@ describe('component styles: url()', () => {
     expect(code).not.toContain('__OXC')
   })
 
+  // A second binding of a name is no error for the bundler, which would take the module's.
+  it('does not take a name of the module for the import', async () => {
+    const { code, assets } = await buildUrls({
+      'main.ts': `${component("styleUrl: './a.css'")}
+const __ngStyleAsset0 = 'taken';
+export const _ngStyleAsset = __ngStyleAsset0;
+`,
+      'a.css': '.a { background: url(./a.png) }',
+      'a.png': LARGE,
+    })
+    expect(assets).toHaveLength(1)
+    expect(code).toContain(`/${assets[0]}`)
+    expect(code).not.toContain('url(\\"taken')
+  })
+
   it('inlines small files', async () => {
     const { code, assets } = await buildUrls({
       'main.ts': component("styleUrl: './a.css'"),
