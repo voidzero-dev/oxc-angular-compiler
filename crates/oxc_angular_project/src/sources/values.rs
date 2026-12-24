@@ -740,7 +740,8 @@ impl<'n, 'f, 'a> Interpreter<'n, 'f, 'a> {
                 }
                 if let Some(others) = self.others {
                     let arguments = self.arguments(call, context);
-                    if let Some(value) = others.call(&callee.symbol, &arguments) {
+                    if let Some(mut value) = others.call(&callee.symbol, &arguments) {
+                        self.place_arguments(&mut value, &arguments);
                         return value;
                     }
                 } else if !call.arguments.is_empty() && self.is_function(&callee.symbol) {
@@ -757,6 +758,29 @@ impl<'n, 'f, 'a> Interpreter<'n, 'f, 'a> {
                 }
                 None => UNKNOWN,
             },
+        }
+    }
+
+    /// What a function of another file returns is in no place of this one, except for the classes
+    /// that it was given.
+    fn place_arguments(&self, value: &mut Value, arguments: &[Value]) {
+        match value {
+            Value::Reference(referenced) => {
+                let mut places = arguments.iter().filter_map(|argument| {
+                    let Value::Reference(given) = argument else { return None };
+                    let known = self.closed(argument.clone());
+                    let is_same =
+                        matches!(&known, Value::Reference(known) if known.symbol == referenced.symbol);
+                    is_same.then_some(given.place)
+                });
+                if let Some(place) = places.next() {
+                    referenced.place = place;
+                }
+            }
+            Value::Array(values) => {
+                values.iter_mut().for_each(|value| self.place_arguments(value, arguments));
+            }
+            _ => {}
         }
     }
 
@@ -782,12 +806,14 @@ impl<'n, 'f, 'a> Interpreter<'n, 'f, 'a> {
             (Value::Array(values), _) => {
                 let mut values = values.into_vec();
                 for argument in self.arguments(call, context) {
-                    match argument {
+                    match self.closed(argument.clone()) {
+                        Value::Reference(_) if self.others.is_some() => values.push(argument),
                         Value::Array(more) => {
                             self.steps.set(self.steps.get().saturating_add(length(&more)));
                             values.extend(more);
                         }
-                        value if is_open(&value) => values.push(self.spread(value, call.span)),
+                        // Only an array is spread, and nobody knows yet whether it is one.
+                        value if is_open(&value) => return Some(Value::Pending),
                         value => values.push(value),
                     }
                 }
