@@ -135,6 +135,23 @@ impl<'p> Registry<'p> {
         name: &'p SymbolRef,
         into: EmitInto,
     ) -> Result<Emitted<'p>, String> {
+        self.emit_type_from(file, name, Owner::None, into, ImportFlags::TYPE)
+    }
+
+    /// Like [`Self::emit_type`], for a type that belongs to something with an owner, as that of the
+    /// parameter of an imported function does (`viaModule` of `TypeTranslatorVisitor`). It is the
+    /// owner of the names that the file of the type does not import from another module.
+    ///
+    /// # Errors
+    /// Like [`Self::emit_type`].
+    pub fn emit_type_from(
+        &self,
+        file: FileId,
+        name: &'p SymbolRef,
+        owner: Owner<'p>,
+        into: EmitInto,
+        flags: ImportFlags,
+    ) -> Result<Emitted<'p>, String> {
         if let Root::TypeParameter(name) = &name.root {
             return Ok(Emitted::Local(name));
         }
@@ -155,8 +172,8 @@ impl<'p> Registry<'p> {
         {
             return Ok(Emitted::Local(name));
         }
-        let target = Target { file: symbol.file, name, owner: symbol.owner, is_top_level };
-        self.emit(&target, into, ImportFlags::TYPE)
+        let owner = if symbol.owner == Owner::None { owner } else { symbol.owner };
+        self.emit(&Target { file: symbol.file, name, owner, is_top_level }, into, flags)
     }
 
     fn emit(
