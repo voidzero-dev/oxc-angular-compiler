@@ -8,6 +8,7 @@ A high-performance, Rust-based Angular compiler for Node.js. Provides both a sta
 - **Vite integration** - Full-featured Vite plugin with HMR support
 - **Template compilation** - Angular template to JavaScript transformation
 - **Style encapsulation** - ViewEncapsulation.Emulated support
+- **Type checking** - `oxc-ngc`, which reports what `ngc --noEmit` reports
 - **Cross-file elision** - Type-only import and export detection and removal
 - **Drop-in replacement** - Compatible API with @angular/compiler-cli
 
@@ -57,11 +58,12 @@ const template = await compileTemplate('<div>{{ title }}</div>', 'AppComponent',
 
 ### Package Exports
 
-| Export                  | Description                                                                                |
-| ----------------------- | ------------------------------------------------------------------------------------------ |
-| `@oxc-angular/vite`     | Vite plugin                                                                                |
-| `@oxc-angular/vite/api` | Low level API                                                                              |
-| `@oxc-angular/vite/dts` | `augmentDeclarations`, for `.d.ts` from a `tsc` run ([more](#declarations-from-a-tsc-run)) |
+| Export                         | Description                                                                                |
+| ------------------------------ | ------------------------------------------------------------------------------------------ |
+| `@oxc-angular/vite`            | Vite plugin                                                                                |
+| `@oxc-angular/vite/api`        | Low level API                                                                              |
+| `@oxc-angular/vite/dts`        | `augmentDeclarations`, for `.d.ts` from a `tsc` run ([more](#declarations-from-a-tsc-run)) |
+| `@oxc-angular/vite/type-check` | `TypeCheckProcess`, which type checks a project ([more](#type-checking))                   |
 
 ### Core Functions
 
@@ -600,6 +602,63 @@ partial mode). Templates are read as they are, without the plugin's
 `templateTransform`. Like the Vite build, a component's `ngContentSelectors`
 is `never`, where ngc lists the selectors.
 
+## Type Checking
+
+The Vite plugin does not check types. `oxc-ngc` does, for the TypeScript of a
+project and its templates, as `ngc --noEmit` of Angular 22 does it:
+
+```bash
+npx oxc-ngc -p tsconfig.app.json
+npx oxc-ngc -p tsconfig.app.json --watch
+```
+
+It takes the arguments of `ngc` and those of TypeScript (`--strict false`),
+prints the same text and ends with the same exit code: 0 without errors, 1 with
+errors. The path can be that of a directory. A tsconfig with `"files": []` and
+`references`, as `ng new` makes it, checks nothing: name the one with the files.
+
+What is reported:
+
+- the errors of TypeScript in all files of the tsconfig and what they import
+- type errors in templates and host bindings, as strict as `strictTemplates` and
+  the other options in the `angularCompilerOptions` say
+- the errors and warnings of Angular itself, with the extended diagnostics
+
+It checks like the `@angular/core` that is installed for the project does, from
+Angular 19 to 22. Files are never written, with or without `--noEmit`.
+
+TypeScript 7 decides about types (the port [tsrs](https://crates.io/crates/tsrs_core),
+which is in the binding), not the `typescript` that is installed. Some messages
+have other words than those of TypeScript 6. Options that TypeScript 7 no longer
+has, such as `baseUrl`, `outFile`, `downlevelIteration`, `target: ES5`,
+`module: AMD` and `moduleResolution: node10`, are the errors that they are in
+TypeScript 6, unless the tsconfig has `"ignoreDeprecations": "6.0"`. With that they
+work as before, but `target: ES5` is checked as `ES2015`, and `alwaysStrict`,
+`esModuleInterop` and `allowSyntheticDefaultImports` as if they were `true`.
+
+### From JavaScript
+
+```typescript
+import { TypeCheckProcess } from '@oxc-angular/vite/type-check'
+
+const checker = new TypeCheckProcess({ tsconfig: 'tsconfig.app.json' })
+const { diagnostics, exitCode } = await checker.check()
+
+// Later, with the absolute paths of what changed
+checker.update({ changed: ['/app/src/main.ts'] })
+const next = await checker.check()
+checker.close()
+```
+
+The type checker runs in a process of its own, which starts with the first
+`check()` and ends with this one. If it crashes or runs out of memory, `check()`
+rejects with a `TypeCheckCrash`, and the first check after the next change starts
+another one. A diagnostic has a code, category, message and location, with offsets
+in UTF-16 units; the location of an error in a template file is in that file.
+
+`TypeChecker` of `@oxc-angular/vite/api` is the same without the process. Use it in
+a process that does nothing else: a crash of the type checker cannot be caught.
+
 ## Vite Plugin Architecture
 
 The Vite plugin consists of these sub-plugins (all named `@oxc-angular/...`):
@@ -720,12 +779,15 @@ pnpm run build-dev --features allocator,cross_file_elision --release
 ```
 napi/angular-compiler/
 ├── src/
-│   └── lib.rs              # NAPI bindings (Rust)
+│   ├── lib.rs              # NAPI bindings (Rust)
+│   └── typecheck.rs        # `TypeChecker`
+├── bin/oxc-ngc.js
 ├── index.js, index.d.ts    # Generated bindings (`@oxc-angular/vite/api`)
 ├── vite-plugin/
 │   ├── index.ts            # Main plugin (`@oxc-angular/vite`)
 │   ├── dts-augment.ts      # `@oxc-angular/vite/dts`
 │   ├── angular-*-plugin.ts # Sub-plugins
+│   ├── type-check/         # `oxc-ngc`, and the process of `@oxc-angular/vite/type-check`
 │   └── utils/
 ├── test/                   # Vitest tests
 ├── e2e/
