@@ -415,6 +415,8 @@ pub(crate) enum ForeignFaultKind {
     NgModule,
     /// It is a standalone component, directive or pipe, in `declarations`.
     Standalone(&'static str),
+    /// It is a standalone component or directive, in `bootstrap`.
+    StandaloneBootstrap,
     /// It is one of a declaration file that isn't standalone, in `imports`.
     NotStandalone(&'static str),
     /// It is an NgModule of a declaration file that exports what is no class.
@@ -752,23 +754,28 @@ pub(super) fn ng_module_errors<'a>(
             return Err(vec![error]);
         }
     }
-    for bootstrap in lists.bootstrap.classes() {
-        if let Some(id) = &bootstrap.class.id
-            && is_standalone(bootstrap.class)
-        {
-            let message = format!(
-                "The `{}` class is a standalone component, which can not be used in the \
-                 `@NgModule.bootstrap` array. Use the `bootstrapApplication` function for \
-                 bootstrap instead.",
-                id.name
-            );
-            let hint = "The 'bootstrap' array is present on this NgModule.";
-            errors.push(
-                ng_error(ErrorCode::NgmoduleBootstrapIsStandalone, message)
-                    .with_label(bootstrap.origin)
-                    .and_label(class_node_span(class, consts).label(hint)),
-            );
-        }
+    for bootstrap in &lists.bootstrap.entries {
+        let (name, origin) = match bootstrap {
+            ModuleEntry::Class(local) => match &local.class.id {
+                Some(id) if is_standalone(local.class) => (id.name.as_str(), local.origin),
+                _ => continue,
+            },
+            ModuleEntry::Fault(fault, origin) => match fault.kind {
+                ForeignFaultKind::StandaloneBootstrap => (fault.name.as_str(), *origin),
+                _ => continue,
+            },
+        };
+        let message = format!(
+            "The `{name}` class is a standalone component, which can not be used in the \
+             `@NgModule.bootstrap` array. Use the `bootstrapApplication` function for bootstrap \
+             instead."
+        );
+        let hint = "The 'bootstrap' array is present on this NgModule.";
+        errors.push(
+            ng_error(ErrorCode::NgmoduleBootstrapIsStandalone, message)
+                .with_label(origin)
+                .and_label(class_node_span(class, consts).label(hint)),
+        );
     }
     if let Some(schemas) = config_property(config, "schemas") {
         errors.extend(schemas_error(schemas, "NgModule", consts).map(OxcDiagnostic::from));

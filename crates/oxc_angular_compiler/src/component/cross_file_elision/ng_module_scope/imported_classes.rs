@@ -223,6 +223,12 @@ impl Inner {
                     }
                 }),
             };
+            // ngtsc knows only the classes of the files it analyzed before this one: with a cycle,
+            // the rest of the program tells whether it did.
+            let kind = kind.filter(|kind| {
+                !matches!(kind, ForeignFaultKind::StandaloneBootstrap)
+                    || !self.refers_to_file(&class.decl.file, list.file)
+            });
             entry.count += 1;
             // ngtsc finds no identifier for the NgModule of `A.forRoot()`.
             let is_direct = is_direct && raw.method.is_none();
@@ -278,6 +284,24 @@ impl Inner {
         }
         let entry = self.modules.real_path(&entry).replace('\\', "/");
         Some(format!("The symbol is not exported from {entry} (module '{module}')."))
+    }
+
+    /// Whether `from` imports `target`, also for types only, directly or through other files.
+    fn refers_to_file(&self, from: &str, target: &str) -> bool {
+        let mut seen = FxHashSet::default();
+        let mut pending = vec![from.to_string()];
+        while let Some(file) = pending.pop() {
+            if self.modules.real_path(&file) == target {
+                return true;
+            }
+            if is_declaration_file(Path::new(&file)) || !seen.insert(file.clone()) {
+                continue;
+            }
+            let Some(exports) = self.file_exports(&file) else { continue };
+            let specs = exports.import_specs.iter().chain(&exports.loads);
+            pending.extend(specs.filter_map(|spec| self.resolve_types(&file, spec)));
+        }
+        false
     }
 
     /// Whether every name `file` exports could be followed to its declaration.
@@ -502,6 +526,7 @@ fn fault_of(
     };
     match (list.name, standalone.known(list.implicit_standalone)?) {
         ("declarations", true) => Some(ForeignFaultKind::Standalone(kind)),
+        ("bootstrap", true) if kind != "pipe" => Some(ForeignFaultKind::StandaloneBootstrap),
         ("imports", false) if is_declaration => Some(ForeignFaultKind::NotStandalone(kind)),
         _ => None,
     }

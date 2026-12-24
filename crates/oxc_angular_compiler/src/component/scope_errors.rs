@@ -372,9 +372,10 @@ impl Scope {
         module: &Class<'_>,
     ) {
         let error = match kind {
-            // These left the NgModule without metadata.
+            // These left the NgModule without metadata, or are in no list of its scope.
             ForeignFaultKind::NoClass
             | ForeignFaultKind::Compiled
+            | ForeignFaultKind::StandaloneBootstrap
             | ForeignFaultKind::Unimportable(_) => return,
             ForeignFaultKind::NgModule if list != "declaration" => return,
             ForeignFaultKind::Standalone(kind) => standalone_declaration(kind, name, origin),

@@ -1,8 +1,8 @@
 //! The errors ngtsc has for the classes of other files in the lists of an NgModule, as far as the
 //! class alone tells: one without an Angular decorator (NG6001, NG6002, NG6003), one of a
-//! declaration file or a standalone one in `declarations` (NG6001, NG6008), one that isn't
-//! standalone in `imports` (NG2011) and a value that is no class (NG1010). Expected errors are
-//! ngtsc's, of 19.0.0 to 22.3.4.
+//! declaration file or a standalone one in `declarations` (NG6001, NG6008), a standalone one in
+//! `bootstrap` (NG6009), one that isn't standalone in `imports` (NG2011) and a value that is no
+//! class (NG1010). Expected errors are ngtsc's, of 19.0.0 to 22.3.4.
 #![cfg(feature = "cross_file_elision")]
 
 use oxc_allocator::Allocator;
@@ -62,6 +62,11 @@ fn compile(source: &str, version: Option<&str>) -> Vec<Error> {
         ("isolated.d.ts", ISOLATED),
         ("ambient.d.ts", "declare class X {}\n"),
         ("explicit.d.ts", "declare class X {}\nexport {};\n"),
+        (
+            "cycle.ts",
+            "import {Component} from '@angular/core';\nimport type {App} from './app';\n\
+             @Component({selector: 'y', template: ''}) export class Cycle {app?: App}\n",
+        ),
         ("broken.ts", "export {X} from './missing';\n"),
         ("script.js", "export class X {}\n"),
         ("node_modules/lib/package.json", r#"{"name": "lib", "types": "./index.d.ts"}"#),
@@ -124,6 +129,14 @@ fn compiled_declaration(marked: &str, name: &str) -> String {
     format!(
         "NG6001 {marked}: Cannot declare '{name}' in an NgModule as it's not a part of the current \
          compilation."
+    )
+}
+
+fn standalone_bootstrap(marked: &str, name: &str) -> String {
+    format!(
+        "NG6009 {marked}: The `{name}` class is a standalone component, which can not be used in \
+         the `@NgModule.bootstrap` array. Use the `bootstrapApplication` function for bootstrap \
+         instead."
     )
 }
 
@@ -257,6 +270,33 @@ fn standalone_class_cannot_be_declared() {
     let texts: Vec<_> =
         compile(source, Some("18.2.0")).into_iter().map(|error| error.text).collect();
     assert_eq!(texts, all[1..2]);
+}
+
+#[test]
+fn standalone_component_cannot_be_bootstrapped() {
+    let source = "import {C, D, P, Old, M, X} from './a';\nimport * as a from './a';\n\
+                  import {NgIf, Old as Lib} from 'lib';\nconst LIST = [C, Old];\n\
+                  @NgModule({bootstrap: [C, D, P, Old, M, X, a.C, NgIf, Lib, LIST]})\n\
+                  export class App {}\n";
+    let list = "[C, D, P, Old, M, X, a.C, NgIf, Lib, LIST]";
+    let all = [("C", "C"), ("D", "D"), (list, "C"), ("NgIf", "NgIf"), (list, "C")];
+    let expected = all.map(|(marked, name)| standalone_bootstrap(marked, name));
+    assert_eq!(errors(source), expected);
+    let declared = "import {C} from './a';\n\
+                    @NgModule({declarations: [C], bootstrap: [C]}) export class App {}\n";
+    assert_eq!(
+        errors(declared),
+        [standalone_bootstrap("C", "C"), standalone("C", "Component", "C")]
+    );
+}
+
+/// ngtsc knows only what it analyzed before the NgModule. Which file of a cycle comes first is up
+/// to the program.
+#[test]
+fn bootstrapped_component_of_a_file_that_imports_the_module_has_no_error() {
+    let source = "import {Cycle} from './cycle';\n\
+                  @NgModule({bootstrap: [Cycle]}) export class App {}\n";
+    assert_eq!(errors(source), [""; 0]);
 }
 
 #[test]
