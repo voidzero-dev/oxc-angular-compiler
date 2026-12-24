@@ -901,6 +901,25 @@ export function angular(options: PluginOptions = {}): Plugin[] {
     )
   }
 
+  // The files with a component that were compiled for a server.
+  const serverComponents = new Set<string>()
+
+  // Have `servers` evaluate all components again. `ssrLoadModule` only
+  // evaluates a changed module and the ones that import it. The first render of
+  // a component keeps the components of its template, and one of an NgModule
+  // does not import them: it would render the old ones. The code of the
+  // components stays (a soft invalidation), and other modules of the app keep
+  // their state.
+  function renewComponents(servers: DevEnvironment[]): void {
+    for (const { moduleGraph } of servers) {
+      const seen = new Set<EnvironmentModuleNode>()
+      for (const id of serverComponents) {
+        const mod = moduleGraph.getModuleById(id)
+        if (mod) moduleGraph.invalidateModule(mod, seen, undefined, false, true)
+      }
+    }
+  }
+
   // Have the module runner of a server load the app again for a change of
   // `files`. It takes no component updates, and Vite tells it nothing:
   // `handleHotUpdate` drops the module of a changed script, and no server module
@@ -2449,6 +2468,10 @@ export function angular(options: PluginOptions = {}): Plugin[] {
             code.includes('@Service') ||
             (code.includes('@angular/core') &&
               /\b(?:Component|Directive|NgModule|Injectable|Pipe|Service)\b/.test(code))
+          if (viteServer && options?.ssr) {
+            if (hasAngularDecorator && /\bComponent\b/.test(code)) serverComponents.add(id)
+            else serverComponents.delete(id)
+          }
           // ngtsc names the signals of every file it emits (its implicit signal
           // debugName transform), so a file without a decorator is still
           // compiled when it calls a signal API from `@angular/core` (or
@@ -2860,7 +2883,11 @@ export function angular(options: PluginOptions = {}): Plugin[] {
         // hook before it invalidates the file's modules, which keeps a reader
         // hard-invalidated.
         const isHandled = change?.event === 'update' && resolvedConfig?.server?.hmr !== false
-        if (viteServer && !isHandled) invalidateModules(readersOf(id), viteServer)
+        if (viteServer && !isHandled) {
+          const readers = [...readersOf(id)]
+          invalidateModules(readers, viteServer)
+          renewComponents(serversWith([normalizePath(id), ...readers], viteServer))
+        }
       },
       // In a Vitest `test.projects` entry, the project's server does not
       // watch: only Vitest's root server does, and it does not hold this
@@ -2887,6 +2914,7 @@ export function angular(options: PluginOptions = {}): Plugin[] {
         const file = normalizePath(ctx.file)
         const readers = [...readersOf(file)]
         invalidateModules(readers, ctx.server)
+        renewComponents(serversWith([file, ...readers], ctx.server))
         const servers = serversWith(readers, ctx.server)
         for (const server of servers) reloadServer(server, [file, ...readers])
 

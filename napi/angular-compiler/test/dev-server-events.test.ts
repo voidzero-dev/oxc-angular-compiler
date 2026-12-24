@@ -243,6 +243,68 @@ const { template, styles, hostAttrs } = (A as any).ɵcmp;
     }
   })
 
+  // `Parent` does not import `Child`, and keeps the one that it was rendered with.
+  it.each([{ hmr: undefined }, { hmr: false }])(
+    'is loaded again with the other components by `ssrLoadModule`: %j',
+    async (options) => {
+      const compiled: string[] = []
+      const { server, path } = await start(
+        {
+          'child.ts': component(
+            "selector: 'app-child', standalone: false, templateUrl: './child.html'",
+          ),
+          'child.html': 'text-1',
+          'parent.ts': component("standalone: false, template: '<app-child />'"),
+          'state.ts': 'export const state = {};',
+          'main.ts': `import { NgModule } from '@angular/core';
+import { A as Child } from './child';
+import { A as Parent } from './parent';
+@NgModule({ declarations: [Parent, Child] })
+export class Module {}
+export { Child, Parent };
+export { state } from './state';
+`,
+        },
+        {},
+        {
+          server: options,
+          plugins: [
+            { name: 'compiled', transform: (_, id) => void compiled.push(id.split('/').at(-1)!) },
+          ],
+        },
+      )
+      const before = await server.ssrLoadModule('/main.ts')
+      const childOf = ({ Parent }: Record<string, any>) =>
+        Parent.ɵcmp.directiveDefs().find((def: any) => def.selectors[0][0] === 'app-child').type
+      expect(childOf(before)).toBe(before.Child)
+
+      for (const [file, content, text] of [
+        ['child.html', 'text-2', 'text-2'],
+        [
+          'child.ts',
+          component("selector: 'app-child', standalone: false, template: 'text-3'"),
+          'text-3',
+        ],
+      ] as const) {
+        const last = await server.ssrLoadModule('/main.ts')
+        compiled.length = 0
+        writeFileSync(path(file), content)
+        server.watcher.emit('change', normalizePath(path(file)))
+        const next = await vi.waitFor(async () => {
+          const next = await server.ssrLoadModule('/main.ts')
+          expect(String(next.Child.ɵcmp.template), file).toContain(text)
+          return next
+        }, 10_000)
+        expect(next.Parent, file).not.toBe(last.Parent)
+        expect(childOf(next), file).toBe(next.Child)
+        // The code of the other component is still good, and other modules keep their state.
+        expect(compiled, file).toContain('child.ts')
+        expect(compiled, file).not.toContain('parent.ts')
+        expect(next.state, file).toBe(last.state)
+      }
+    },
+  )
+
   it('reloads a page that only has it from the server', async () => {
     const { code, edit } = await start(files)
     await code('/a.ts', 'ssr')
