@@ -253,14 +253,17 @@ impl<'a> ImportElisionAnalyzer<'a> {
     /// dropped.
     pub fn analyze(program: &'a Program<'a>, emit_metadata: bool) -> Self {
         let semantic_ret = SemanticBuilder::new().build(program);
-        Self::analyze_with_semantic(program, &semantic_ret.semantic, emit_metadata)
+        let classes = crate::util::declared_classes(program);
+        Self::analyze_with_semantic(program, &semantic_ret.semantic, &classes, emit_metadata)
     }
 
-    /// [`Self::analyze`] with a semantic model the caller already built for
-    /// `program`, so one build can serve several passes.
+    /// [`Self::analyze`] with a semantic model and the
+    /// [`declared_classes`](crate::util::declared_classes) the caller already
+    /// has of `program`, so they can serve several passes.
     pub fn analyze_with_semantic(
         program: &'a Program<'a>,
         semantic: &Semantic<'a>,
+        classes: &[crate::util::DeclaredClass<'a, 'a>],
         emit_metadata: bool,
     ) -> Self {
         let mut type_only_specifiers = FxHashSet::default();
@@ -275,7 +278,7 @@ impl<'a> ImportElisionAnalyzer<'a> {
         let removed_references = if emit_metadata {
             FxHashSet::default()
         } else {
-            Self::removed_decorator_references(program, &consts)
+            Self::removed_decorator_references(classes, &consts)
         };
 
         // Analyze each import declaration
@@ -873,7 +876,7 @@ impl<'a> ImportElisionAnalyzer<'a> {
     /// references. `transform` also keeps the imports of decorators it didn't strip after all (a component whose
     /// template is missing).
     fn removed_decorator_references(
-        program: &'a Program<'a>,
+        classes: &[crate::util::DeclaredClass<'a, 'a>],
         consts: &crate::directive::StringConsts<'a>,
     ) -> FxHashSet<ReferenceId> {
         #[derive(Default)]
@@ -896,7 +899,7 @@ impl<'a> ImportElisionAnalyzer<'a> {
         }
         let mut references = References::default();
         // Classes nested in a function body or block compile too.
-        for declared in crate::util::declared_classes(program) {
+        for declared in classes {
             let class = declared.class;
             if !class.decorators.iter().any(|decorator| {
                 crate::directive::angular_class_decorator(decorator, consts).is_some()

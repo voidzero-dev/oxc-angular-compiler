@@ -5052,9 +5052,14 @@ fn transform_angular_file_jit(
     let cross_file_analyzer: Option<CrossFileAnalyzer> =
         if options.resolve_imported_values { new_cross_file_analyzer(path, options) } else { None };
     #[cfg(feature = "cross_file_elision")]
+    let declared_classes = match &cross_file_analyzer {
+        Some(_) => crate::util::declared_classes(&parser_ret.program),
+        None => std::vec::Vec::new(),
+    };
+    #[cfg(feature = "cross_file_elision")]
     let string_consts = match &cross_file_analyzer {
         Some(analyzer) => {
-            imported_type_ends(&parser_ret.program, &mut import_map, analyzer, path, None)
+            imported_type_ends(&declared_classes, &mut import_map, analyzer, path, None)
                 .record(string_consts)
         }
         None => string_consts,
@@ -5080,6 +5085,7 @@ fn transform_angular_file_jit(
     let imported_enum_reads = cross_file_analyzer.as_ref().map(|analyzer| {
         super::ambient_enum_reads::collect_imported_reads(
             &parser_ret.program,
+            &declared_classes,
             semantic.scoping(),
             analyzer,
             path,
@@ -5214,7 +5220,8 @@ fn transform_angular_file_jit(
     #[cfg(feature = "cross_file_elision")]
     if let Some(analyzer) = &cross_file_analyzer {
         result.dependencies.extend(analyzer.take_value_dependencies());
-        result.dependencies.sort_unstable();
+        // Most of them are in order already.
+        result.dependencies.sort();
     }
 
     if !has_angular_class {
@@ -5459,13 +5466,21 @@ fn transform_angular_file_aot(
     // `transform_angular_file_jit`) follows the same convention.
     // Enum evaluation gives the members of the file's ambient `const enum`s,
     // whose reads are inlined below (`ambient_enum_reads`).
+    //
+    // An HMR update reports none of the file's errors: its transform does.
+    let validates_initializers = update.is_none();
     let semantic = oxc_semantic::SemanticBuilder::new()
-        .with_build_nodes(crate::validation::initializer_api_usage_needs_semantic(
-            &parser_ret.program,
-        ))
+        .with_build_nodes(
+            validates_initializers
+                && crate::validation::initializer_api_usage_needs_semantic(&parser_ret.program),
+        )
         .with_enum_eval(source.contains("enum"))
         .build(&parser_ret.program)
         .semantic;
+
+    // The classes declared in a function body or block too: ngtsc compiles
+    // them.
+    let declared_classes = crate::util::declared_classes(&parser_ret.program);
 
     // Run import elision analysis on the original program.
     // This identifies type-only imports that can be removed.
@@ -5477,6 +5492,7 @@ fn transform_angular_file_aot(
     let import_elision = ImportElisionAnalyzer::analyze_with_semantic(
         &parser_ret.program,
         &semantic,
+        &declared_classes,
         options.emit_class_metadata && !options.advanced_optimizations,
     );
 
@@ -5672,12 +5688,14 @@ fn transform_angular_file_aot(
     // ngtsc's source-file rules (validation/): initializer APIs used outside a
     // class member initializer (UNSUPPORTED_INITIALIZER_API_USAGE), and required
     // ones read too early (FORBIDDEN_REQUIRED_INITIALIZER_INVOCATION).
-    result.diagnostics.extend(crate::validation::initializer_api_usage_errors_with_semantic(
-        &parser_ret.program,
-        &string_consts,
-        &semantic,
-        options.angular_version,
-    ));
+    if validates_initializers {
+        result.diagnostics.extend(crate::validation::initializer_api_usage_errors_with_semantic(
+            &parser_ret.program,
+            &string_consts,
+            &semantic,
+            options.angular_version,
+        ));
+    }
 
     #[cfg(feature = "cross_file_elision")]
     let mut import_map =
@@ -5708,7 +5726,7 @@ fn transform_angular_file_aot(
     let string_consts = match &cross_file_analyzer {
         Some(analyzer) if options.resolve_imported_values => {
             let ends = imported_type_ends(
-                &parser_ret.program,
+                &declared_classes,
                 &mut import_map,
                 analyzer,
                 path,
@@ -5804,6 +5822,7 @@ fn transform_angular_file_aot(
         Some(analyzer) if options.resolve_imported_values => {
             let mut reads = super::ambient_enum_reads::collect_imported_reads(
                 &parser_ret.program,
+                &declared_classes,
                 semantic.scoping(),
                 analyzer,
                 path,
@@ -5820,7 +5839,6 @@ fn transform_angular_file_aot(
     // ngtsc also compiles a class declared in a function body or block: its
     // definitions stay on the class, and the constants and child template
     // functions its compile declares go to the file top level.
-    let declared_classes = crate::util::declared_classes(&parser_ret.program);
     super::merged_namespaces::add_namespaced_reads(
         &parser_ret.program,
         &declared_classes,
@@ -5965,7 +5983,7 @@ fn transform_angular_file_aot(
     };
     // HMR finds a component by `{path}@{name}`, so a name two classes of the
     // file declare (in two functions) names neither: they compile without it.
-    let hmr_options = options.hmr.then(|| TransformOptions { hmr: false, ..options.clone() });
+    let no_hmr_options = std::cell::OnceCell::new();
     let ambiguous_names = ambiguous_class_names(&declared_classes);
     // A class whose metadata names a binding of the functions, blocks and
     // namespaces it's nested in resolves its names from there.
@@ -6010,8 +6028,8 @@ fn transform_angular_file_aot(
     if let Some(update) = &mut update {
         // Those of the file are not the update's.
         result.diagnostics.clear();
-        let fingerprint = super::hmr_fingerprint::hmr_fingerprint_of_program(
-            &parser_ret.program,
+        let fingerprint = super::hmr_fingerprint::hmr_fingerprint_of_classes(
+            &declared_classes,
             source,
             &string_consts,
             |name| update.compiled_class_names.contains(&name),
@@ -6023,7 +6041,7 @@ fn transform_angular_file_aot(
     }
     for site in &declared_classes {
         let class = site.class;
-        // The file has no HMR code for the others either (see `hmr_options`).
+        // The file has no HMR code for the others either (see `no_hmr_options`).
         if let Some(update) = &update
             && (class.id.as_ref().is_none_or(|id| id.name != update.class_name)
                 || site.namespace.is_some()
@@ -6690,15 +6708,15 @@ fn transform_angular_file_aot(
 
                     // A member of a `namespace` or `case` clause has nowhere to put its
                     // HMR code.
-                    let options = match &hmr_options {
-                        Some(no_hmr)
-                            if !site.takes_statements()
-                                || nested_scope.is_some()
-                                || ambiguous_names.contains(class_name.as_str()) =>
-                        {
-                            no_hmr
-                        }
-                        _ => options,
+                    let options = if options.hmr
+                        && (!site.takes_statements()
+                            || nested_scope.is_some()
+                            || ambiguous_names.contains(class_name.as_str()))
+                    {
+                        no_hmr_options
+                            .get_or_init(|| TransformOptions { hmr: false, ..options.clone() })
+                    } else {
+                        options
                     };
 
                     let file = FileInfo {
@@ -7733,8 +7751,13 @@ fn transform_angular_file_aot(
         }
     }
 
+    // The update is written: nothing reads the code of the file.
+    if is_update {
+        return result;
+    }
+
     // What uses a class whose decorator failed can come before it in the file.
-    if !is_update && failed.is_empty() && !found_failed.is_empty() && declared_classes.len() > 1 {
+    if failed.is_empty() && !found_failed.is_empty() && declared_classes.len() > 1 {
         let failed = std::rc::Rc::new(found_failed);
         let resources = resolved_resources;
         return transform_angular_file_aot(
@@ -8057,7 +8080,8 @@ fn transform_angular_file_aot(
         && let Some(analyzer) = &cross_file_analyzer
     {
         result.dependencies.extend(analyzer.take_value_dependencies());
-        result.dependencies.sort_unstable();
+        // Most of them are in order already.
+        result.dependencies.sort();
     }
 
     // Taken from this parse, for exactly the classes compiled above, so it
@@ -8065,8 +8089,8 @@ fn transform_angular_file_aot(
     // these class names.
     if options.hmr {
         let fingerprint = if parsed_cleanly {
-            super::hmr_fingerprint::hmr_fingerprint_of_program(
-                &parser_ret.program,
+            super::hmr_fingerprint::hmr_fingerprint_of_classes(
+                &declared_classes,
                 source,
                 &string_consts,
                 |name| hmr_compiled_classes.iter().any(|compiled| compiled == name),
@@ -8374,7 +8398,7 @@ impl<'a> ImportedTypeEnds<'a> {
     }
 }
 
-/// The constructor parameter types of `program` (`kc: KeyCodes`,
+/// The constructor parameter types of `classes` (`kc: KeyCodes`,
 /// `k.KeyCodes`, `NS.Inner`, after `T | null` narrowing) that start at an
 /// import and that `analyzer` follows to a `const enum`, to a name with no
 /// value or, with `reuse_in` (the file's scoping), to a value the file's own
@@ -8387,7 +8411,7 @@ impl<'a> ImportedTypeEnds<'a> {
 /// ngtsc's `typeToValue` does.
 #[cfg(feature = "cross_file_elision")]
 pub(crate) fn imported_type_ends<'a>(
-    program: &Program<'a>,
+    classes: &[crate::util::DeclaredClass<'_, 'a>],
     import_map: &mut ImportMap<'a>,
     analyzer: &CrossFileAnalyzer,
     path: &str,
@@ -8396,7 +8420,7 @@ pub(crate) fn imported_type_ends<'a>(
     use super::cross_file_elision::PathEnd;
     let mut checked: rustc_hash::FxHashSet<Vec<Ident<'a>>> = rustc_hash::FxHashSet::default();
     let mut ends = ImportedTypeEnds::default();
-    for site in crate::util::declared_classes(program) {
+    for site in classes {
         let Some(ctor) = crate::util::find_constructor(site.class) else { continue };
         // With no decorator on the class or a parameter, nothing reads the
         // parameter types (ngtsc emits nothing for such a class), so don't

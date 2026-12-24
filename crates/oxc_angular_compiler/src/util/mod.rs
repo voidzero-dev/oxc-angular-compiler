@@ -17,15 +17,23 @@ pub use type_extract::*;
 
 /// How many bytes at the start of `text` are ASCII characters that end no line.
 pub fn plain_run(text: &[u8]) -> usize {
-    let is_plain = |byte: u8| byte < 0x80 && byte != b'\n' && byte != b'\r';
-    // Whole chunks without a branch per byte, which compiles to vector code
-    let (chunks, _) = text.as_chunks::<32>();
-    let plain_chunks = chunks
-        .iter()
-        .take_while(|chunk| chunk.iter().fold(true, |plain, &byte| plain & is_plain(byte)))
-        .count();
-    let start = plain_chunks * 32;
-    start + text[start..].iter().take_while(|byte| is_plain(**byte)).count()
+    const ONES: u64 = u64::MAX / 0xFF;
+    const HIGH_BITS: u64 = ONES * 0x80;
+    // The high bit of the first byte that is 0 (and maybe of ones after it), in little endian order
+    let first_zero = |word: u64| word.wrapping_sub(ONES) & !word & HIGH_BITS;
+    // Lines are too short for vector code
+    let (words, rest) = text.as_chunks::<8>();
+    for (index, bytes) in words.iter().enumerate() {
+        let word = u64::from_le_bytes(*bytes);
+        let ends = word & HIGH_BITS
+            | first_zero(word ^ (ONES * b'\n' as u64))
+            | first_zero(word ^ (ONES * b'\r' as u64));
+        if ends != 0 {
+            return index * 8 + ends.trailing_zeros() as usize / 8;
+        }
+    }
+    let is_plain = |byte: &&u8| byte.is_ascii() && !matches!(byte, b'\n' | b'\r');
+    words.len() * 8 + rest.iter().take_while(is_plain).count()
 }
 
 /// Whether `ch`, followed by `next`, ends a line. Lines end where a JS engine ends

@@ -120,6 +120,7 @@ fn process_arrow_functions_in_view(
     // Per Angular, embedded views always need restore view, and root views
     // need it if accessing local refs or context let references.
     let mut needs_restore_indices: Vec<usize> = Vec::new();
+    let always_restores = !is_root || declares_references(&job.root);
 
     for idx in 0..function_count {
         let needs_restore = {
@@ -137,9 +138,7 @@ fn process_arrow_functions_in_view(
                     // Per Angular (save_restore_view.ts lines 56-75):
                     // - Embedded views always need restore view
                     // - Root views need restore if accessing local refs or context lets
-                    !is_root
-                        || declares_references(view)
-                        || func.ops.iter().any(arrow_fn_op_needs_restore_view)
+                    always_restores || func.ops.iter().any(arrow_fn_op_needs_restore_view)
                 } else {
                     false
                 }

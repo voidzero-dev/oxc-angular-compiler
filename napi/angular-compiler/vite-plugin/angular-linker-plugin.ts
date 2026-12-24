@@ -7,6 +7,7 @@ import { linkAngularPackage, type AngularVersion, type LinkResult } from '#bindi
 import type { DevEnvironment, EnvironmentModuleNode, Plugin, ViteDevServer } from 'vite'
 
 import { describeDiagnostic } from './utils/diagnostic.js'
+import { readsSourcemap } from './utils/sourcemap.js'
 
 /**
  * Angular Linker plugin for Vite.
@@ -625,7 +626,13 @@ export function angularLinkerPlugin({
           return
         }
 
-        const result = await linkCode(code, id, angularVersion, wantsMap(id), jit)
+        const result = await linkCode(
+          code,
+          id,
+          angularVersion,
+          wantsMap(id) && readsSourcemap(this),
+          jit,
+        )
 
         const error = linkErrorMessage(result.errors)
         if (error) this.error(error)

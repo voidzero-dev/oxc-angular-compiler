@@ -78,6 +78,7 @@ import {
 } from './utils/dts.js'
 import { identitySourceMap, prependJitCompilerImport } from './utils/jit-compiler-import.js'
 import { readModifiedFile } from './utils/read-file.js'
+import { readsSourcemap } from './utils/sourcemap.js'
 import { styleError } from './utils/style-error.js'
 import { renewStyleImports } from './utils/style-imports.js'
 import { dataUrl, devUrl, rebaseImportedUrls, StyleAssets } from './utils/style-urls.js'
@@ -436,6 +437,7 @@ const DTS_REGEX = /\.d\.[cm]?ts$/
 // A file the compiler can read a value from: TypeScript or JavaScript, `.d.ts` included.
 const SCRIPT_REGEX = /\.[cm]?[jt]sx?$/
 const ANGULAR_COMPONENT_PREFIX = '@ng/component'
+const COMPONENT_MODULE_REGEX = /@ng\/component/
 // How long after the last compiled file the module cache is kept.
 const MODULE_CACHE_IDLE_MS = 250
 
@@ -814,6 +816,19 @@ export function angular(options: PluginOptions = {}): Plugin[] {
   const scriptDepReaders = new Map<string, Set<string>>()
   const readerScriptDeps = new Map<string, Set<string>>()
 
+  // `normalizePath` of the files the compiler read. They are thousands for each
+  // compiled file, mostly the same: each is normalized once, and what is
+  // recorded of the files has one string for it.
+  const normalizedPaths = new Map<string, string>()
+  function normalizeDep(file: string): string {
+    let normalized = normalizedPaths.get(file)
+    if (normalized === undefined) {
+      normalized = normalizePath(file)
+      normalizedPaths.set(file, normalized)
+    }
+    return normalized
+  }
+
   // Replace what `reader` was last recorded to read with `deps` (normalized).
   function recordScriptDeps(reader: string, deps: Iterable<string>): void {
     const fresh = new Set<string>()
@@ -1002,6 +1017,21 @@ export function angular(options: PluginOptions = {}): Plugin[] {
         idleTimer.unref?.()
       }
     }
+  }
+
+  // Have the bundler of a build watch `files`. The compiler can read thousands
+  // of files for each one it compiles, and a call of `addWatchFile` goes to
+  // Rolldown: not worth it when Vite builds once, which looks at none of them.
+  // (Another tool may want them all the same, as the bundle's `watchFiles`.)
+  function addWatchFiles(
+    context: Pick<Rolldown.PluginContext, 'addWatchFile'> & {
+      environment?: object
+      meta?: { watchMode: boolean }
+    },
+    files: Iterable<string>,
+  ): void {
+    if (context.environment && context.meta?.watchMode === false) return
+    for (const file of files) context.addWatchFile(file)
   }
 
   function transformFile(
@@ -1329,10 +1359,10 @@ export function angular(options: PluginOptions = {}): Plugin[] {
   function transformOptionsFor(
     id: string,
     isSSR: boolean,
-    context?: Parameters<typeof minifyOptionsFor>[0],
+    context?: Parameters<typeof minifyOptionsFor>[0] & Parameters<typeof readsSourcemap>[0],
   ): TransformOptions {
     return {
-      sourcemap: pluginOptions.sourceMap,
+      sourcemap: pluginOptions.sourceMap && readsSourcemap(context ?? {}),
       jit: pluginOptions.jit,
       // Disable HMR for SSR transforms. SSR bundles must not contain HMR
       // initialization code that dynamically imports @ng/component virtual
@@ -2050,17 +2080,25 @@ export function angular(options: PluginOptions = {}): Plugin[] {
       // Safety net: resolve @ng/component virtual modules in SSR context.
       // The browser serves these via HTTP middleware, but Vite's module runner
       // (used by Nitro/SSR) resolves through plugin hooks instead.
-      resolveId(source, _importer, options) {
-        if (options?.ssr && source.includes(ANGULAR_COMPONENT_PREFIX)) {
-          // Return as virtual module (with \0 prefix per Vite convention)
-          return `\0${source}`
-        }
+      resolveId: {
+        // The bundler tests the filter itself: it does not call into JavaScript
+        // for each import of the build.
+        filter: { id: COMPONENT_MODULE_REGEX },
+        handler(source, _importer, options) {
+          if (options?.ssr && source.includes(ANGULAR_COMPONENT_PREFIX)) {
+            // Return as virtual module (with \0 prefix per Vite convention)
+            return `\0${source}`
+          }
+        },
       },
-      load(id, options) {
-        if (options?.ssr && id.startsWith('\0') && id.includes(ANGULAR_COMPONENT_PREFIX)) {
-          // Return empty module — SSR doesn't need HMR update modules
-          return 'export default undefined;'
-        }
+      load: {
+        filter: { id: COMPONENT_MODULE_REGEX },
+        handler(id, options) {
+          if (options?.ssr && id.startsWith('\0') && id.includes(ANGULAR_COMPONENT_PREFIX)) {
+            // Return empty module — SSR doesn't need HMR update modules
+            return 'export default undefined;'
+          }
+        },
       },
       configureServer(server) {
         viteServer = server
@@ -2437,10 +2475,10 @@ export function angular(options: PluginOptions = {}): Plugin[] {
               isAbsolute(dep) ? dep : resolve(fileDir, dep),
             )
             if (!watchMode) {
-              for (const dep of readDeps) this.addWatchFile(dep)
+              addWatchFiles(this, readDeps)
             } else if (viteServer) {
-              recordScriptDeps(id, readDeps.map(normalizePath))
-              for (const dep of readDeps) watchFile(dep)
+              recordScriptDeps(id, readDeps.map(normalizeDep))
+              for (const dep of readDeps) watchFile(dep, normalizeDep(dep))
               addScriptDepEdges(id, (file) => this.addWatchFile(file))
             }
             const error = combineErrors(
@@ -2578,7 +2616,7 @@ export function angular(options: PluginOptions = {}): Plugin[] {
             // templates may join it, see below), unless `server.hmr` is
             // false; `handleHotUpdate` invalidates this file when one of
             // them changes.
-            const normalizedDeps = allDeps.map(normalizePath)
+            const normalizedDeps = allDeps.map(normalizeDep)
             recordScriptDeps(id, normalizedDeps)
             addScriptDepEdges(id, (file) => this.addWatchFile(file))
 
@@ -2662,15 +2700,13 @@ export function angular(options: PluginOptions = {}): Plugin[] {
           // A partial of a stylesheet is no dependency of the compiler. Its
           // owners' CSS is dropped by `watchChange`, once it is watched.
           if (!watchMode) {
-            for (const dep of allDeps) this.addWatchFile(dep)
+            addWatchFiles(this, allDeps)
             // `dependencies` has every stylesheet, without the script files the
             // compiler read, which can be thousands.
             for (const dep of dependencies) {
-              for (const partial of styleDepsCache.get(normalizePath(dep)) ?? []) {
-                this.addWatchFile(partial)
-              }
+              addWatchFiles(this, styleDepsCache.get(normalizePath(dep)) ?? [])
             }
-            for (const dep of inlineStyleDeps ?? []) this.addWatchFile(dep)
+            addWatchFiles(this, inlineStyleDeps ?? [])
           }
 
           // Report errors and warnings

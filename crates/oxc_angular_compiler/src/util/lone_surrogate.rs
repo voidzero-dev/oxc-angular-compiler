@@ -19,6 +19,8 @@ use oxc_str::{Ident, JSStr};
 
 /// The first character of a stored lone surrogate.
 const MARK: char = '\u{FDD0}';
+/// The first byte of [`MARK`].
+const MARK_BYTE: u8 = 0xEF;
 /// The second character of a stored lone code unit `0xD800`.
 const BASE: u32 = 0x10_F800;
 /// The length in bytes of a stored lone surrogate: every second character takes four.
@@ -87,9 +89,14 @@ pub fn split_first_piece(s: &str) -> Option<(Piece, &str)> {
     Some((Piece::Char(c), rest))
 }
 
+/// Whether `s` has a [`MARK`]. Hardly any string even has its first byte.
+fn has_mark(s: &str) -> bool {
+    memchr::memchr(MARK_BYTE, s.as_bytes()).is_some() && s.contains(MARK)
+}
+
 /// Whether `s` stores a lone surrogate.
 pub(crate) fn has_lone_surrogate(s: &str) -> bool {
-    s.contains(MARK) && pieces(s).any(|piece| matches!(piece, Piece::Lone(_)))
+    has_mark(s) && pieces(s).any(|piece| matches!(piece, Piece::Lone(_)))
 }
 
 /// The UTF-16 code units of `s`, with each stored lone surrogate as its unit.
@@ -146,7 +153,7 @@ fn joined<'s>(before: &str, after: &'s str) -> Option<(char, &'s str)> {
 /// The length of `s` in UTF-16 code units, a stored lone surrogate counting
 /// as the one unit it stands for (as JavaScript's `length`).
 pub fn utf16_len(s: &str) -> usize {
-    if s.contains(MARK) { encode_utf16(s).count() } else { s.encode_utf16().count() }
+    if has_mark(s) { encode_utf16(s).count() } else { s.encode_utf16().count() }
 }
 
 /// Whether `first` followed by `second` is a stored lone surrogate.

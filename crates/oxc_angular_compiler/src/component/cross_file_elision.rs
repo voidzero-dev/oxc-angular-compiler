@@ -100,7 +100,12 @@ pub struct ExportInfo {
 /// and on Windows without the `\\?\` prefix `canonicalize` adds.
 fn real_path(file: &Path) -> String {
     let path = std::fs::canonicalize(file).unwrap_or_else(|_| file.to_path_buf());
-    without_verbatim_prefix(&path.to_string_lossy()).into_owned()
+    without_verbatim_prefix(&path_text(&path)).into_owned()
+}
+
+/// `path.to_string_lossy()`, which looks at each character even when all are valid.
+fn path_text(path: &Path) -> Cow<'_, str> {
+    path.to_str().map_or_else(|| path.to_string_lossy(), Cow::Borrowed)
 }
 
 /// `path` without the `\\?\` prefix of a Windows verbatim path
@@ -779,8 +784,8 @@ impl CrossFileAnalyzer {
     }
 
     /// The files read to resolve exported values since the last call, for
-    /// `TransformResult::dependencies` / watch wiring.
-    pub(crate) fn take_value_dependencies(&self) -> FxHashSet<String> {
+    /// `TransformResult::dependencies` / watch wiring: each once, sorted.
+    pub(crate) fn take_value_dependencies(&self) -> Vec<String> {
         self.inner.take_value_dependencies()
     }
 
@@ -1364,10 +1369,13 @@ impl Inner {
         self.modules.resolve(parent, spec).map(|r| r.path.to_string_lossy().to_string())
     }
 
-    /// The files [`Self::resolve_export_value`] has read since the last call.
-    pub(crate) fn take_value_dependencies(&self) -> FxHashSet<String> {
-        let mut files = std::mem::take(&mut *self.value_dependencies.borrow_mut());
-        files.extend(self.modules.workspace_paths(&self.resolved_files.take()));
+    /// The files [`Self::resolve_export_value`] has read since the last call,
+    /// each once, sorted.
+    pub(crate) fn take_value_dependencies(&self) -> Vec<String> {
+        let mut files = self.modules.workspace_paths(&self.resolved_files.take());
+        files.extend(self.value_dependencies.take());
+        files.sort_unstable();
+        files.dedup();
         files
     }
 
@@ -1626,7 +1634,7 @@ impl Inner {
             Statement::ExportNamedDeclaration(decl) => {
                 if decl.export_kind.is_type() {
                     for spec in &decl.specifiers {
-                        let name = spec.exported.name().to_string();
+                        let name = spec.exported.name().into_string();
                         exports.insert(
                             name,
                             ExportInfo {
@@ -1645,9 +1653,9 @@ impl Inner {
                 // (`export { A }` of an imported `A` resolves through the
                 // evaluator's resolver at `eval_export` time).
                 for spec in &decl.specifiers {
-                    let name = spec.exported.name().to_string();
+                    let name = spec.exported.name().into_string();
                     let is_type_only = spec.export_kind.is_type();
-                    let value_local = (!is_type_only).then(|| spec.local.name().to_string());
+                    let value_local = (!is_type_only).then(|| spec.local.name().into_string());
                     exports.insert(
                         name,
                         ExportInfo {
@@ -1666,7 +1674,7 @@ impl Inner {
                 // before looking at source).
                 if decl.export_kind.is_type() {
                     for spec in &decl.specifiers {
-                        let name = spec.exported.name().to_string();
+                        let name = spec.exported.name().into_string();
                         exports.insert(
                             name,
                             ExportInfo {
@@ -1684,8 +1692,8 @@ impl Inner {
                 // resolved: keep the specifier's own info, unchased.
                 let source = decl.source.value.as_str();
                 for spec in &decl.specifiers {
-                    let exported_name = spec.exported.name().to_string();
-                    let local_name = spec.local.name().to_string();
+                    let exported_name = spec.exported.name().into_string();
+                    let local_name = spec.local.name().into_string();
                     exports.insert(
                         exported_name,
                         ExportInfo {
@@ -1727,7 +1735,7 @@ impl Inner {
                 if let Some(exported) = &decl.exported {
                     // export * as X from './other'
                     exports.insert(
-                        exported.name().to_string(),
+                        exported.name().into_string(),
                         ExportInfo {
                             is_type_only: false, // Namespace re-export - assume value
                             re_export_source: Some((source_module, "*".to_string())),
@@ -1810,36 +1818,36 @@ impl Inner {
             |name: &str| ExportInfo { never_static: top_level, ..value_info(name, false) };
         match decl {
             Declaration::TSInterfaceDeclaration(d) => {
-                exports.insert(d.id.name.to_string(), value_info(&d.id.name, true));
+                exports.insert(d.id.name.into_string(), value_info(&d.id.name, true));
             }
             Declaration::TSTypeAliasDeclaration(d) => {
-                exports.insert(d.id.name.to_string(), value_info(&d.id.name, true));
+                exports.insert(d.id.name.into_string(), value_info(&d.id.name, true));
             }
             Declaration::ClassDeclaration(d) => {
                 if let Some(id) = &d.id {
-                    exports.insert(id.name.to_string(), reference_info(&id.name));
+                    exports.insert(id.name.into_string(), reference_info(&id.name));
                 }
             }
             Declaration::FunctionDeclaration(d) => {
                 if let Some(id) = &d.id {
-                    exports.insert(id.name.to_string(), reference_info(&id.name));
+                    exports.insert(id.name.into_string(), reference_info(&id.name));
                 }
             }
             Declaration::VariableDeclaration(d) => {
                 // Extract names from variable declarations
                 for declarator in &d.declarations {
                     for id in declarator.id.get_binding_identifiers() {
-                        exports.insert(id.name.to_string(), value_info(&id.name, false));
+                        exports.insert(id.name.into_string(), value_info(&id.name, false));
                     }
                 }
             }
             Declaration::TSEnumDeclaration(d) => {
                 // Enums have runtime value (unless const enum with isolatedModules)
-                exports.insert(d.id.name.to_string(), value_info(&d.id.name, false));
+                exports.insert(d.id.name.into_string(), value_info(&d.id.name, false));
             }
             Declaration::TSNamespaceDeclaration(d) => {
                 // Namespaces can have runtime value; `id` is a BindingIdentifier
-                exports.insert(d.id.name.to_string(), value_info(&d.id.name, false));
+                exports.insert(d.id.name.into_string(), value_info(&d.id.name, false));
             }
             Declaration::TSExternalModuleDeclaration(_)
             | Declaration::TSImportEqualsDeclaration(_)

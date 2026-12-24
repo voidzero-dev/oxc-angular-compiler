@@ -938,6 +938,7 @@ struct Found {
 #[cfg(feature = "cross_file_elision")]
 pub(crate) fn collect_imported_reads(
     program: &Program<'_>,
+    classes: &[crate::util::DeclaredClass<'_, '_>],
     scoping: &Scoping,
     analyzer: &super::CrossFileAnalyzer,
     path: &str,
@@ -1053,7 +1054,7 @@ pub(crate) fn collect_imported_reads(
     // output could still name it). A constructor parameter type that names
     // it and has a value keeps it: `ctorParameters` (JIT, a `jit: true`
     // class) and the class metadata write `type: P2.T`.
-    let param_paths = ctor_param_type_paths(program);
+    let param_paths = ctor_param_type_paths(classes);
     for (local, imported) in &imports {
         let Some(symbol) = scoping.get_root_binding((*local).into()) else { continue };
         let value_uses_left = scoping.get_resolved_reference_ids(symbol).iter().any(|id| {
@@ -1176,12 +1177,14 @@ enum ParamTypes {
     Value,
 }
 
-/// The constructor parameter types of the file's classes, as names
+/// The constructor parameter types of the file's `classes`, as names
 /// (`["t", "I1"]` for `a: t.I1`, after `T | null` narrowing).
 #[cfg(feature = "cross_file_elision")]
-fn ctor_param_type_paths<'a>(program: &Program<'a>) -> Vec<Vec<oxc_str::Ident<'a>>> {
+fn ctor_param_type_paths<'a>(
+    classes: &[crate::util::DeclaredClass<'_, 'a>],
+) -> Vec<Vec<oxc_str::Ident<'a>>> {
     let mut paths = Vec::new();
-    for site in crate::util::declared_classes(program) {
+    for site in classes {
         let Some(ctor) = crate::util::find_constructor(site.class) else { continue };
         for param in &ctor.value.params.items {
             paths.extend(
