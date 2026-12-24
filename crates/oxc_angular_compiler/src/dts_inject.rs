@@ -153,88 +153,67 @@ fn collect_identifiers<'a>(program: &Program<'a>) -> FxHashSet<Cow<'a, str>> {
     collector.names
 }
 
-/// The `ClassBody` of the class named `class_name`, searching through
-/// export wrappers and ambient module blocks (the latter covers
-/// `declare module` declarations a bundler may wrap library classes in).
-/// A dotted name (`NS.App`) is the class `App` of namespace `NS`. A class
-/// declared in `statements` comes before one of the same name in a block.
-fn find_class_body<'a, 'b>(
+/// Adds the `ClassBody` of each class in `statements` to `bodies`, by name,
+/// searching through export wrappers and ambient module blocks (the latter
+/// covers `declare module` declarations a bundler may wrap library classes
+/// in). The first class of a name stays, and one declared in `statements`
+/// comes before one in a block.
+fn collect_class_bodies<'a, 'b>(
     statements: &'b [Statement<'a>],
-    class_name: &str,
-) -> Option<&'b ClassBody<'a>> {
-    if class_name.contains('.') {
-        let path: std::vec::Vec<&str> = class_name.split('.').collect();
-        return find_qualified_class_body(statements, &path);
-    }
-
+    bodies: &mut FxHashMap<&'b str, &'b ClassBody<'a>>,
+) {
     fn from_namespace<'a, 'b>(
         ns: &'b oxc_ast::ast::TSNamespaceDeclaration<'a>,
-        class_name: &str,
-    ) -> Option<&'b ClassBody<'a>> {
+        bodies: &mut FxHashMap<&'b str, &'b ClassBody<'a>>,
+    ) {
         match &ns.body {
             TSNamespaceDeclarationBody::TSModuleBlock(block) => {
-                find_class_body(&block.body, class_name)
+                collect_class_bodies(&block.body, bodies);
             }
             TSNamespaceDeclarationBody::TSNamespaceDeclaration(inner) => {
-                from_namespace(inner, class_name)
+                from_namespace(inner, bodies);
             }
         }
     }
 
-    fn from_declaration<'a, 'b>(
-        decl: &'b Declaration<'a>,
-        class_name: &str,
-        in_block: bool,
-    ) -> Option<&'b ClassBody<'a>> {
+    let declaration = |stmt: &'b Statement<'a>| match stmt {
+        // `export declare class` — oxc splits export-with-declaration
+        // into `ExportDeclaration`, while `export { a }` is
+        // `ExportNamedDeclaration` (which never wraps a declaration).
+        Statement::ExportDeclaration(export) => Some(&export.declaration),
+        other => other.as_declaration(),
+    };
+
+    for stmt in statements {
+        let class = match stmt {
+            Statement::ExportDefaultDeclaration(export) => match &export.declaration {
+                oxc_ast::ast::ExportDefaultDeclarationKind::ClassDeclaration(class) => class,
+                _ => continue,
+            },
+            _ => match declaration(stmt) {
+                Some(Declaration::ClassDeclaration(class)) => class,
+                _ => continue,
+            },
+        };
+        if let Some(id) = &class.id {
+            bodies.entry(id.name.as_str()).or_insert(&class.body);
+        }
+    }
+    for decl in statements.iter().filter_map(declaration) {
         match decl {
-            Declaration::ClassDeclaration(class) => {
-                if !in_block && class.id.as_ref().map(|id| id.name.as_str()) == Some(class_name) {
-                    Some(&*class.body)
-                } else {
-                    None
-                }
-            }
-            _ if !in_block => None,
             // `declare module "pkg" { export class … }`
             Declaration::TSExternalModuleDeclaration(module) => {
-                module.body.as_deref().and_then(|block| find_class_body(&block.body, class_name))
-            }
-            Declaration::TSNamespaceDeclaration(ns) => from_namespace(ns, class_name),
-            Declaration::TSGlobalDeclaration(global) => {
-                find_class_body(&global.body.body, class_name)
-            }
-            _ => None,
-        }
-    }
-
-    for in_block in [false, true] {
-        for stmt in statements {
-            let found = match stmt {
-                // `export declare class` — oxc splits export-with-declaration
-                // into `ExportDeclaration`, while `export { a }` is
-                // `ExportNamedDeclaration` (which never wraps a declaration).
-                Statement::ExportDeclaration(export) => {
-                    from_declaration(&export.declaration, class_name, in_block)
+                if let Some(block) = &module.body {
+                    collect_class_bodies(&block.body, bodies);
                 }
-                Statement::ExportDefaultDeclaration(export) => match &export.declaration {
-                    oxc_ast::ast::ExportDefaultDeclarationKind::ClassDeclaration(class)
-                        if !in_block
-                            && class.id.as_ref().map(|id| id.name.as_str()) == Some(class_name) =>
-                    {
-                        Some(&*class.body)
-                    }
-                    _ => None,
-                },
-                other => other
-                    .as_declaration()
-                    .and_then(|decl| from_declaration(decl, class_name, in_block)),
-            };
-            if found.is_some() {
-                return found;
             }
+            Declaration::TSNamespaceDeclaration(ns) => from_namespace(ns, bodies),
+            Declaration::TSGlobalDeclaration(global) => {
+                collect_class_bodies(&global.body.body, bodies);
+            }
+            _ => {}
         }
     }
-    None
 }
 
 /// The class at `path` (`["A", "B", "C"]` for `A.B.C`): every segment but the
@@ -637,6 +616,8 @@ fn plan_splices(source: &str, declarations: &[DtsInjectDeclaration]) -> Vec<(usi
 
     let mut file_names = collect_identifiers(program);
     let existing_imports = namespace_imports_of(program);
+    let mut class_bodies = FxHashMap::default();
+    collect_class_bodies(&program.body, &mut class_bodies);
 
     // Identity resolution is relative to each declaration's source module —
     // the same "./dep" in two directories is two modules. Emitted
@@ -695,7 +676,15 @@ fn plan_splices(source: &str, declarations: &[DtsInjectDeclaration]) -> Vec<(usi
             continue;
         }
 
-        let Some(body) = find_class_body(&program.body, &declaration.class_name) else {
+        // A dotted name (`NS.App`) is the class `App` of namespace `NS`.
+        let class_name = declaration.class_name.as_str();
+        let body = if class_name.contains('.') {
+            let path: std::vec::Vec<&str> = class_name.split('.').collect();
+            find_qualified_class_body(&program.body, &path)
+        } else {
+            class_bodies.get(class_name).copied()
+        };
+        let Some(body) = body else {
             continue;
         };
         let existing = existing_member_names(body);
@@ -1108,6 +1097,42 @@ mod tests {
             apply_splices(source, &merge_splices(splices.clone())),
             old_apply(source, &splices)
         );
+    }
+
+    #[test]
+    fn a_class_of_the_file_comes_before_one_of_its_name_in_a_block() {
+        let declaration = |class_name: &str| DtsInjectDeclaration {
+            class_name: class_name.into(),
+            members: "static ɵfac: 1;".into(),
+            namespace_imports: FxHashMap::default(),
+            source_file: None,
+        };
+        let source = "declare module \"m\" {
+    namespace N { class A {} class B {} }
+    class B {}
+    class C {}
+}
+declare namespace O.P { class A {} class C {} class D {} }
+declare global { class D {} class E {} }
+export default class A {}
+declare class F {}
+export declare class F {}
+";
+        let injected = |class: &str| {
+            source.replacen(class, &class.replace("{}", "{\n    static ɵfac: 1;\n}"), 1)
+        };
+        for (name, expected) in [
+            ("A", injected("default class A {}")),
+            ("B", injected("}\n    class B {}")),
+            ("C", injected("class C {}")),
+            ("D", injected("class D {}")),
+            ("E", injected("class E {}")),
+            ("F", injected("declare class F {}")),
+            ("G", source.to_string()),
+        ] {
+            let output = inject_dts_declarations(source, &[declaration(name)]);
+            assert_eq!(output, expected, "{name}");
+        }
     }
 
     #[test]
