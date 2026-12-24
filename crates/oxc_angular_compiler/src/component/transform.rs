@@ -75,7 +75,7 @@ use crate::directive::{
     param_decorator_errors, param_token_error, parse_host_property_name, selector_syntax_error,
 };
 use crate::dts;
-use crate::hmr::{HmrFunctionParameters, HmrReads, top_level_names};
+use crate::hmr::{HmrForm, HmrFunctionParameters, HmrReads, top_level_names};
 use crate::injectable::{
     extract_injectable_metadata_in, find_injectable_decorator,
     generate_injectable_definition_from_decorator,
@@ -666,7 +666,8 @@ pub struct TransformResult {
     /// enough. `None` unless `hmr` is on.
     pub hmr_fingerprint: Option<String>,
 
-    /// For HMR: whether a component of the file has no HMR code, because its
+    /// For HMR: whether a component of the file has no HMR code, because the
+    /// Angular version can't update it (see [`HmrForm::of_component`]) or its
     /// place in the file has no room for it. A new template or stylesheet of
     /// the file may be for this component, which takes a reload of the page.
     pub has_component_without_hmr: bool,
@@ -5700,7 +5701,10 @@ fn transform_angular_file_aot(
     // `import * as i0` would redeclare a user binding of the same name.
     let file_used_names = file_identifiers(&parser_ret.program, options.angular_version);
     let mut file_namespace_registry = if update.is_some() {
-        NamespaceRegistry::for_hmr_update(allocator)
+        NamespaceRegistry::for_hmr_update(
+            allocator,
+            HmrForm::of(options.angular_version).unwrap_or_default(),
+        )
     } else {
         NamespaceRegistry::with_file_scope(allocator, None, Some(file_used_names.clone()))
     };
@@ -6855,10 +6859,14 @@ fn transform_angular_file_aot(
                     #[cfg(not(feature = "cross_file_elision"))]
                     let ng_module_exports: Option<NgModuleExports<'_>> = None;
 
-                    // A member of a `namespace` or `case` clause has nowhere to put its
-                    // HMR code.
+                    // A component that `ɵɵreplaceMetadata` of the version can't update has no
+                    // HMR code, nor has a member of a `namespace` or `case` clause, which has
+                    // nowhere to put it.
+                    let hmr_form =
+                        HmrForm::of_component(options.angular_version, metadata.encapsulation);
                     let options = if options.hmr
-                        && (!site.takes_statements()
+                        && (hmr_form.is_none()
+                            || !site.takes_statements()
                             || nested_scopes.has_local_values(class)
                             || ambiguous_names.contains(class_name.as_str()))
                     {
@@ -7061,6 +7069,7 @@ fn transform_angular_file_aot(
                                         .zip(class_metadata_js.as_ref().map(|js| js.code.as_str())),
                                     &file_namespace_registry,
                                     &top_level_names(&parser_ret.program),
+                                    hmr_form.unwrap_or_default(),
                                 );
                                 continue;
                             }
@@ -7092,6 +7101,7 @@ fn transform_angular_file_aot(
                                     &metadata,
                                     &component_id,
                                     parameters,
+                                    hmr_form.unwrap_or_default(),
                                 );
                                 decls_after_class.push_line(&emitter.expression(&initializer));
                                 decls_after_class.push_str(";");
@@ -8890,8 +8900,9 @@ pub struct ComponentHmrUpdateInput<'s> {
 pub struct ComponentHmrUpdate {
     /// The update module (see [`crate::generate_hmr_update_module`]). `None`
     /// when there is nothing to send: the class is not a compiled
-    /// `@Component`, its `templateUrl` is empty or missing from the resources, or
-    /// compiling it failed (see `diagnostics`).
+    /// `@Component`, its `templateUrl` is empty or missing from the resources,
+    /// compiling it failed (see `diagnostics`), or the Angular version can't
+    /// update it (see [`crate::HmrForm::of_component`]).
     pub module: Option<String>,
 
     /// The component ID (`path@ClassName`).
@@ -9032,6 +9043,7 @@ impl HmrUpdateCompile<'_> {
         class_metadata: Option<(&OutputExpression<'a>, &str)>,
         namespaces: &NamespaceRegistry<'a>,
         top_level_names: &rustc_hash::FxHashSet<&str>,
+        form: HmrForm,
     ) {
         let update = &mut *self.result;
         update.template_style_urls = compiled.template_style_urls;
@@ -9066,6 +9078,7 @@ impl HmrUpdateCompile<'_> {
             class_name: self.class_name,
             namespaces: parameters.namespaces.iter().map(|n| n.assigned_name.as_str()).collect(),
             locals: parameters.locals.iter().map(oxc_str::Ident::as_str).collect(),
+            form,
         };
         update.module = Some(if complete && metadata.styles_resolved {
             function.with_definitions(
@@ -9142,6 +9155,7 @@ fn hmr_initializer<'a>(
     metadata: &ComponentMetadata<'a>,
     component_id: &str,
     parameters: HmrFunctionParameters<'a>,
+    form: HmrForm,
 ) -> OutputExpression<'a> {
     let read = |name| {
         OutputExpression::ReadVar(oxc_allocator::Box::new_in(
@@ -9153,6 +9167,7 @@ fn hmr_initializer<'a>(
     let file = component_id.rsplit_once('@').map_or(component_id, |(file, _)| file);
     let mut meta =
         crate::hmr::HmrMetadata::new(read(class_name), class_name, Ident::from_in(file, allocator));
+    meta.form = form;
     meta.namespace_dependencies = parameters.namespaces;
     for name in parameters.locals {
         meta.add_local_dependency(name, read(name));

@@ -28,7 +28,7 @@ use oxc_angular_compiler::parser::{
 };
 use oxc_angular_compiler::{
     AngularVersion as RustAngularVersion, ChangeDetectionStrategy as RustChangeDetectionStrategy,
-    CompilationMode, HmrTemplateFields, HmrUpdateModuleOptions,
+    CompilationMode, HmrForm, HmrTemplateFields, HmrUpdateModuleOptions,
     HostMetadataInput as RustHostMetadataInput, LineIndex, Prerelease as RustPrerelease,
     TransformOptions as RustTransformOptions, ViewEncapsulation as RustViewEncapsulation,
     build_ctor_params_metadata_in as core_build_ctor_params_metadata,
@@ -300,7 +300,9 @@ pub struct TransformOptions {
     /// Enable JIT (Just-In-Time) compilation mode.
     pub jit: Option<bool>,
 
-    /// Enable HMR (Hot Module Replacement) support.
+    /// Enable HMR (Hot Module Replacement) support. The code is in the form of
+    /// `angularVersion`. A component that this version can't update gets none
+    /// (19.0.0, and before 19.1.2 a component with a shadow root).
     pub hmr: Option<bool>,
 
     /// Enable advanced optimizations.
@@ -1053,9 +1055,9 @@ pub struct TransformResult {
     pub hmr_fingerprint: Option<String>,
 
     /// For HMR (`hmr: true`): whether a component of the file has no HMR code,
-    /// because its place in the file has no room for it. A new template or
-    /// stylesheet of the file may be for this component, which takes a reload
-    /// of the page.
+    /// because the Angular version can't update it or its place in the file
+    /// has no room for it. A new template or stylesheet of the file may be for
+    /// this component, which takes a reload of the page.
     pub has_component_without_hmr: bool,
 
     /// Compilation errors.
@@ -1315,6 +1317,8 @@ pub fn compile_template(
 /// * `consts_js` - The new template's consts array as JavaScript. When
 ///   `template_js` is given, `None` emits `consts: null`, clearing the old
 ///   template's consts.
+/// * `angular_version` - The version of `@angular/core` that calls the module
+///   (default: the latest)
 ///
 /// # Returns
 ///
@@ -1326,6 +1330,7 @@ pub fn generate_hmr_module(
     styles: Option<Vec<String>>,
     declarations_js: Option<String>,
     consts_js: Option<String>,
+    angular_version: Option<AngularVersion>,
 ) -> String {
     generate_hmr_update_module_from_js(
         &component_id,
@@ -1333,6 +1338,7 @@ pub fn generate_hmr_module(
         styles.as_deref(),
         declarations_js.as_deref(),
         consts_js.as_deref(),
+        HmrForm::of(angular_version.map(Into::into)).unwrap_or_default(),
     )
 }
 
@@ -1460,20 +1466,25 @@ pub fn compile_for_hmr_sync(
                 };
 
             // Generate the HMR module from everything the new template decided
-            let hmr_module = generate_hmr_update_module(&HmrUpdateModuleOptions {
-                component_id: &component_id,
-                class_name: &component_name,
-                template: Some(HmrTemplateFields {
-                    template_js: &template_js,
-                    decls: output.decls,
-                    vars: output.vars,
-                    consts_js: output.consts_js.as_deref(),
-                    ng_content_selectors_js: output.ng_content_selectors_js.as_deref(),
-                    animations_feature: output.animations_feature,
-                }),
-                styles: encapsulated_styles.as_deref(),
-                emulated_encapsulation: emulate,
-                declarations_js,
+            let encapsulation = opts.encapsulation.unwrap_or_default();
+            let form = HmrForm::of_component(opts.angular_version, encapsulation);
+            let hmr_module = form.map_or_else(String::new, |form| {
+                generate_hmr_update_module(&HmrUpdateModuleOptions {
+                    component_id: &component_id,
+                    class_name: &component_name,
+                    template: Some(HmrTemplateFields {
+                        template_js: &template_js,
+                        decls: output.decls,
+                        vars: output.vars,
+                        consts_js: output.consts_js.as_deref(),
+                        ng_content_selectors_js: output.ng_content_selectors_js.as_deref(),
+                        animations_feature: output.animations_feature,
+                    }),
+                    styles: encapsulated_styles.as_deref(),
+                    emulated_encapsulation: emulate,
+                    declarations_js,
+                    form,
+                })
             });
 
             HmrCompileResult {
@@ -1501,7 +1512,8 @@ pub fn compile_for_hmr_sync(
 #[derive(Default)]
 #[napi(object)]
 pub struct HmrCompileResult {
-    /// The complete HMR update module code.
+    /// The complete HMR update module code. Empty when compiling failed (see
+    /// `errors`) and when the Angular version can't update the component.
     pub hmr_module: String,
 
     /// The component ID (path@ClassName).
@@ -1595,7 +1607,8 @@ pub struct ComponentHmrUpdateResult {
     /// The update module, or an empty string when there is nothing to send:
     /// the class is not a compiled `@Component`, its `templateUrl` is empty or
     /// missing from the resources (see `missingTemplateUrl`),
-    /// or compiling failed (see `errors`).
+    /// compiling failed (see `errors`), or the Angular version can't update
+    /// it (19.0.0, and before 19.1.2 a component with a shadow root).
     pub hmr_module: String,
 
     /// The component ID (path@ClassName).

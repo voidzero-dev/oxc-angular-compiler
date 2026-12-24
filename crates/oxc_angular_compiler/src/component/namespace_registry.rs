@@ -75,8 +75,12 @@ impl<'a> NamespaceRegistry<'a> {
 
     /// Creates the registry of an HMR update function, which declares the modules it is passed
     /// as `ɵhmr0`, `ɵhmr1`, ..., like ngtsc's (`extractHmrDependencies`).
-    pub fn for_hmr_update(allocator: &'a Allocator) -> Self {
-        Self::with_prefix(allocator, "ɵhmr", None, None)
+    pub fn for_hmr_update(allocator: &'a Allocator, form: crate::hmr::HmrForm) -> Self {
+        let mut registry = Self::with_prefix(allocator, "ɵhmr", None, None);
+        if let Some(core) = form.core_name() {
+            registry.modules.insert(Ident::from(crate::r3::identifiers::CORE), Ident::from(core));
+        }
+        registry
     }
 
     /// Creates a namespace registry that is aware of the file's existing names.

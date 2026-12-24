@@ -8,6 +8,7 @@ use oxc_str::Ident;
 
 use super::dependency::R3DependencyMetadata;
 use crate::directive::{NameInFile, R3InputMetadata};
+use crate::hmr::HmrForm;
 use crate::output::ast::OutputExpression;
 use crate::parser::InterpolationMarkers;
 
@@ -361,6 +362,28 @@ impl AngularVersion {
     /// `createHostDirectivesFeatureArg` in compiler).
     pub fn names_namespace_members(&self) -> bool {
         self.cmp_release(&Self::new(22, 3, 2)).is_ge()
+    }
+
+    /// The form of the HMR code of this version (see [`HmrForm`]), read in the published
+    /// `@angular/compiler`, `@angular/core` and `@angular/build`.
+    pub(crate) fn hmr_form(&self) -> Option<HmrForm> {
+        let next = |minor, n| Self::new(19, minor, 0).with_prerelease(Prerelease::Next(n));
+        let rc_20 = Self::new(20, 0, 0).with_prerelease(Prerelease::Rc(2));
+        Some(if self.fixed_since(&[Self::new(19, 2, 12), rc_20]) {
+            HmrForm::UrlFunction
+        } else if self.fixed_since(&[Self::new(19, 1, 6), next(2, 3)]) {
+            HmrForm::Invalidate
+        } else if self.cmp_release(&Self::new(19, 1, 2)).is_ge() {
+            HmrForm::RelativeUrl
+        } else if self.cmp_release(&Self::new(19, 1, 0)).is_ge() {
+            HmrForm::ResolvedUrl
+        } else if self.fixed_since(&[Self::new(19, 0, 2), next(1, 1)]) {
+            HmrForm::Modules
+        } else if self.cmp_release(&Self::new(19, 0, 1)).is_ge() {
+            HmrForm::Core
+        } else {
+            return None;
+        })
     }
 
     /// Check if a generated namespace alias can have the name of a property, a

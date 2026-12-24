@@ -8,6 +8,8 @@
 
 use std::fmt::Write;
 
+use super::form::HmrForm;
+
 /// The fields of a component definition that its template decides, from a compile of
 /// the new template.
 #[derive(Debug, Clone, Copy)]
@@ -62,6 +64,9 @@ pub struct HmrUpdateModuleOptions<'a> {
     /// Constant declarations (child view functions, pooled constants) as JavaScript code.
     /// These are emitted before the component definition update.
     pub declarations_js: Option<&'a str>,
+
+    /// The form of the module.
+    pub form: HmrForm,
 }
 
 /// Generate an HMR update module for a component.
@@ -111,12 +116,13 @@ pub struct HmrUpdateModuleOptions<'a> {
 ///
 /// JavaScript code for the HMR update module.
 pub fn generate_hmr_update_module(options: &HmrUpdateModuleOptions<'_>) -> String {
-    HmrUpdateFunction::of_template(options.component_id, options.class_name).with_live_definition(
-        options.declarations_js,
-        options.template,
-        options.styles,
-        options.emulated_encapsulation,
-    )
+    HmrUpdateFunction::of_template(options.component_id, options.class_name, options.form)
+        .with_live_definition(
+            options.declarations_js,
+            options.template,
+            options.styles,
+            options.emulated_encapsulation,
+        )
 }
 
 /// The update function of a component: what it is called with.
@@ -133,12 +139,15 @@ pub struct HmrUpdateFunction<'a> {
 
     /// The names of the component's file it is passed.
     pub locals: Vec<&'a str>,
+
+    /// How it is passed them.
+    pub form: HmrForm,
 }
 
 impl<'a> HmrUpdateFunction<'a> {
     /// The function of a component of which only the template is known.
-    fn of_template(component_id: &'a str, class_name: &'a str) -> Self {
-        Self { component_id, class_name, namespaces: vec!["i0"], locals: Vec::new() }
+    fn of_template(component_id: &'a str, class_name: &'a str, form: HmrForm) -> Self {
+        Self { component_id, class_name, namespaces: vec!["i0"], locals: Vec::new(), form }
     }
 
     /// The module of the function that defines the component again, as ngtsc writes it
@@ -270,17 +279,27 @@ impl<'a> HmrUpdateFunction<'a> {
         // Export a function that Angular's ɵɵreplaceMetadata will call
         // The function signature matches what compileHmrUpdateCallback generates:
         // function ClassName_UpdateMetadata(ClassName, ɵɵnamespaces, ...locals)
-        output.push_str(&format!(
-            "export default function {class_name}_UpdateMetadata({class_name}, ɵɵnamespaces"
-        ));
-        for local in &self.locals {
+        // or, in the first form, function ClassName_UpdateMetadata(ClassName, core, ...locals)
+        let (core, modules) = match self.form {
+            HmrForm::Core => {
+                self.namespaces.split_first().map_or(("i0", &[][..]), |(c, m)| (*c, m))
+            }
+            _ => ("ɵɵnamespaces", &[][..]),
+        };
+        let _ = write!(
+            output,
+            "export default function {class_name}_UpdateMetadata({class_name}, {core}"
+        );
+        for name in self.locals.iter().chain(modules) {
             output.push_str(", ");
-            output.push_str(local);
+            output.push_str(name);
         }
         output.push_str(") {\n");
 
-        for (index, namespace) in self.namespaces.iter().enumerate() {
-            let _ = writeln!(output, "  const {namespace} = ɵɵnamespaces[{index}];");
+        if self.form != HmrForm::Core {
+            for (index, namespace) in self.namespaces.iter().enumerate() {
+                let _ = writeln!(output, "  const {namespace} = ɵɵnamespaces[{index}];");
+            }
         }
 
         // Add constant declarations (child view functions, pooled constants)
@@ -319,6 +338,7 @@ impl<'a> HmrUpdateFunction<'a> {
 /// * `consts_js` - The new template's consts array as JavaScript. When the
 ///   module emits a template, `None` writes `consts: null`, clearing whatever
 ///   the old template's consts held.
+/// * `form` - The form of the module
 ///
 /// # Returns
 ///
@@ -329,6 +349,7 @@ pub fn generate_hmr_update_module_from_js(
     styles: Option<&[String]>,
     declarations_js: Option<&str>,
     consts_js: Option<&str>,
+    form: HmrForm,
 ) -> String {
     // Extract class name from component_id (format: "path@ClassName"). The path
     // can contain `@` (e.g. `node_modules/@scope/...`) but a class name cannot.
@@ -341,7 +362,7 @@ pub fn generate_hmr_update_module_from_js(
         // `consts_js` clears them rather than keeping the old template's.
         fields.push(("consts", consts_js.unwrap_or("null").to_string()));
     }
-    HmrUpdateFunction::of_template(component_id, class_name).with_fields(
+    HmrUpdateFunction::of_template(component_id, class_name, form).with_fields(
         &fields,
         styles,
         // Not known here: the live definition's stays.
@@ -380,6 +401,7 @@ mod tests {
             styles,
             emulated_encapsulation: true,
             declarations_js,
+            form: HmrForm::default(),
         })
     }
 
@@ -506,6 +528,7 @@ mod tests {
             Some(&["h1 { color: red; }".to_string()]),
             None,
             Some("[\"value1\"]"),
+            HmrForm::default(),
         );
 
         assert!(result.contains("function MyComponent_UpdateMetadata(MyComponent"));
@@ -526,6 +549,7 @@ mod tests {
             None,
             None,
             None,
+            HmrForm::default(),
         );
         assert!(result.contains("consts: null,"), "{result}");
 
@@ -537,6 +561,7 @@ mod tests {
             Some(&["h1 { color: red; }".to_string()]),
             None,
             None,
+            HmrForm::default(),
         );
         assert!(result.contains("function Component_UpdateMetadata(Component"));
         assert!(!result.contains("template:"), "{result}");
