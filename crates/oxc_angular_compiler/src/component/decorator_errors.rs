@@ -405,6 +405,7 @@ pub(crate) struct ForeignFault {
     pub(crate) is_direct: bool,
 }
 
+#[cfg_attr(not(feature = "cross_file_elision"), expect(dead_code))]
 pub(crate) enum ForeignFaultKind {
     /// It is no class.
     NoClass,
@@ -426,6 +427,7 @@ pub(crate) enum ForeignFaultKind {
 
 /// The kind of the file of a class, as ngtsc's advice about it tells them apart. A declaration
 /// file comes with the package it is imported from.
+#[cfg_attr(not(feature = "cross_file_elision"), expect(dead_code))]
 pub(crate) enum ForeignFile {
     Source,
     Library(Option<String>),
@@ -433,6 +435,7 @@ pub(crate) enum ForeignFile {
 }
 
 /// An entry of an NgModule's list that another file has.
+#[cfg_attr(not(feature = "cross_file_elision"), expect(dead_code))]
 #[derive(Clone, Copy)]
 pub(crate) enum ListEntry<'v, 'a> {
     Value(&'v Value<'a>),

@@ -601,7 +601,9 @@ fn read_deferred_imports<'a>(
     match Evaluator::with_forward_refs(consts).evaluate(expr) {
         Value::Array(values) => {
             let mut classes = Vec::new_in(&allocator);
-            values.iter().for_each(|value| reader.read(value, &mut classes));
+            for value in &values {
+                reader.read(value, &mut classes);
+            }
             metadata.deferred_imports_form = Some(DeferredImportsForm::Array);
             metadata.deferred_import_list = classes;
         }
@@ -644,7 +646,9 @@ impl<'a> DeferredReader<'_, 'a> {
         let ident = |name: &str| Ident::from(allocator.alloc_str(name));
         let (key, namespace, name) = match value {
             Value::Array(values) => {
-                values.iter().for_each(|value| self.read(value, classes));
+                for value in values {
+                    self.read(value, classes);
+                }
                 return;
             }
             Value::Forward(value) => return self.read(value, classes),

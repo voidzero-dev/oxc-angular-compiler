@@ -46,6 +46,7 @@ use super::enclosing::{
 };
 use crate::class_metadata::LocalDecls;
 use crate::diagnostics::{ErrorCode, FatalError};
+#[cfg(feature = "cross_file_elision")]
 use crate::ng_module::module_with_providers::OutsideCall;
 use crate::output::emitter::format_number_like_js;
 use crate::r3::CORE;

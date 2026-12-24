@@ -38,8 +38,10 @@ use super::decorator::{
     MissingResource, collect_angular_decorator_spans, component_errors, extract_component_metadata,
     find_component_decorator, resource_not_found_errors,
 };
+#[cfg(feature = "cross_file_elision")]
+use super::decorator_errors::ListEntry;
 use super::decorator_errors::{
-    ListEntry, ReadForeign, directive_argument_error, find_service_decorator, injectable_error,
+    ReadForeign, directive_argument_error, find_service_decorator, injectable_error,
     ng_module_errors, pipe_error, primary_decorator, service_error, strict_standalone_error,
     undecorated_class_error,
 };
