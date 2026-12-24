@@ -35,7 +35,7 @@ use crate::extended::ExtendedTemplateChecker;
 use crate::format::{FormatHost, exit_code};
 use crate::host::ProgramHost;
 use crate::overlay::{Overlay, OverlayFs};
-use crate::project::{CheckFileChanges, Checks};
+use crate::project::{Affected, CheckFileChanges, Checks};
 use crate::session::{ProgramChanges, Session, on_workers};
 
 /// What decides how a project is checked, besides its tsconfig.
@@ -324,11 +324,13 @@ impl NgProgram {
                 effects.has_other_resources = true;
             }
             let is_package = path.ends_with("/package.json");
-            if self.session.seen().is_outdated(path, overlay)
-                || is_package && self.session.seen().has_seen_file(path)
-            {
-                effects.has_other_files = true;
-            }
+            let seen = self.session.seen();
+            effects.has_other_files |= seen.is_outdated(path, overlay)
+                || is_package && seen.has_seen_file(path)
+                || names.is_empty()
+                    && has_extension(path, &SOURCES)
+                    && overlay.text(path).is_none()
+                    && seen.has_link_to(path, overlay);
             // `include` can lead to it, or `extends`.
             effects.has_other_config |= has_extension(path, &[CONFIGURATION])
                 || names.is_empty() && has_extension(path, &SOURCES);
@@ -440,17 +442,20 @@ impl NgProgram {
             sources: sources.as_deref(),
             all_check_files: has_other_resources,
         };
-        let mut affected = on_workers(|| self.project.update_files(changes)).affected;
-        let changed = paths.iter().map(|path| self.project.file(path)).collect();
-        if self.checks.has_places() {
-            let known: FxHashSet<FileId> = affected.iter().copied().collect();
-            let sources = self.project.sources().iter().copied();
-            let points_to = sources.filter(|&source| self.checks.points_to(source, &changed));
-            affected.extend(points_to.filter(|source| !known.contains(source)));
-        }
+        let update = on_workers(|| self.project.update_files(changes));
+        let changed: FxHashSet<FileId> = paths.iter().map(|path| self.project.file(path)).collect();
+        let mut sources = update.affected;
+        let known: FxHashSet<FileId> = sources.iter().copied().collect();
+        let others = self.project.sources().iter().copied();
+        let others = others.filter(|source| !known.contains(source));
+        sources.extend(others.filter(|&source| self.checks.points_to(source, &changed)));
         self.times.index = lap();
 
-        self.make_check_files(&affected);
+        self.make_check_files(Affected {
+            sources: &sources,
+            changed: &changed,
+            all_classes: update.has_other_meaning,
+        });
         self.session.settle();
         self.times.check_program = lap();
     }
@@ -516,14 +521,18 @@ impl NgProgram {
         };
         let started = Instant::now();
         let sources = program.project.sources().to_vec();
-        program.make_check_files(&sources);
+        program.make_check_files(Affected {
+            sources: &sources,
+            changed: &FxHashSet::default(),
+            all_classes: true,
+        });
         program.session.settle();
         program.times.check_program = started.elapsed().saturating_sub(program.times.check_files);
         program
     }
 
     /// Makes the type-check files of some sources, and a program that has them.
-    fn make_check_files(&mut self, affected: &[FileId]) {
+    fn make_check_files(&mut self, affected: Affected<'_>) {
         let started = Instant::now();
         let Self { session, project, checks, compilation, extended, angular, .. } = self;
         let changes = make_check_files(project, angular, extended, checks, affected, compilation);
@@ -588,7 +597,7 @@ fn make_check_files(
     angular: &NgCompilerOptions,
     extended: &ExtendedTemplateChecker,
     checks: &mut Checks,
-    affected: &[FileId],
+    affected: Affected<'_>,
     compilation: &mut Compilation,
 ) -> CheckFileChanges {
     let registry = Registry::new(project);

@@ -10,11 +10,16 @@ use std::borrow::Cow;
 use std::sync::Arc;
 use std::time::SystemTime;
 
+use rayon::prelude::*;
 use tsrs_core::collections::SyncMap;
 use tsrs_core::tspath;
 use tsrs_vfs::{Entries, FS, FileInfo};
 
 use crate::overlay::{Overlay, OverlayFs};
+use crate::session::on_workers;
+
+/// Decides where the imports of a package lead.
+const PACKAGE: &str = "/package.json";
 
 /// The answers of a file system by path, whose case only counts if it does there.
 pub struct Seen {
@@ -108,6 +113,29 @@ impl Seen {
             child = directory;
             is_child_file = false;
         }
+    }
+
+    /// Whether a file can have been asked about by the path of a link to it. `is_outdated` does not
+    /// know that, as a link to nowhere is no file, and nobody says that a link has changed.
+    ///
+    /// This looks at everything that was not there, so it is only for files that nothing else is
+    /// known of.
+    pub fn has_link_to(&self, path: &str, overlay: &Arc<Overlay>) -> bool {
+        let fs = OverlayFs(Arc::clone(overlay));
+        let is_package = path.ends_with(PACKAGE);
+        let real_path = fs.realpath(path);
+        let mut asked = Vec::new();
+        self.files.range(|name, &is_file| {
+            if !is_file || is_package && name.ends_with(PACKAGE) {
+                asked.push((name.clone(), is_file));
+            }
+            true
+        });
+        on_workers(|| {
+            asked.into_par_iter().any(|(name, was_file)| {
+                fs.file_exists(&name) != was_file || was_file && fs.realpath(&name) == real_path
+            })
+        })
     }
 
     /// Whether there was a file at a path when that was asked.

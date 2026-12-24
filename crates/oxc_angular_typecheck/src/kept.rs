@@ -4,8 +4,8 @@
 //! finds in a file is decided by
 //!
 //! 1. the text of the file;
-//! 2. what it can see of other files. It sees those that its imports and references lead to, that
-//!    theirs lead to, and so on ([`FileGraph`]). What is to be seen of one is its
+//! 2. what it can see of other files. It sees those that its imports and references lead to, those
+//!    that these [show](Shown) more of, and so on ([`FileGraph`]). What is to be seen of one is its
 //!    [shape](crate::shape), and where its imports lead ([`Resolutions`]);
 //! 3. what files declare for all files: the globals, and modules that are declared or augmented by
 //!    another file ([`declares_for_others`]);
@@ -13,7 +13,10 @@
 //! 5. the order of the files. Types of a union are in the order of their declarations, and a message
 //!    shows it. So it only matters if there is a message;
 //! 6. for errors of an interface with more than one declaration, how the checkers of the TypeScript
-//!    compiler would share the files, for which [`Kept::is_never_kept`] says no.
+//!    compiler would share the files, for which [`Kept::is_never_kept`] says no;
+//! 7. for errors that say why a file is in the program, all files that lead to it. These errors are
+//!    found without a type checker, for all files at once, and kept as long as files are only
+//!    replaced.
 //!
 //! What a diagnostic says is decided by the same, but it can also point to another file. That is
 //! only right for as long as the text there is the same, so it knows these files.
@@ -23,7 +26,7 @@
 //! the order in which it is asked.
 
 use std::hash::{Hash, Hasher};
-use std::sync::OnceLock;
+use std::sync::{Arc, OnceLock};
 
 use rustc_hash::{FxHashMap, FxHashSet, FxHasher};
 use tsrs_ast::{
@@ -32,12 +35,14 @@ use tsrs_ast::{
 };
 use tsrs_checker::Program as _;
 use tsrs_compiler::Program;
-use tsrs_core::P;
 use tsrs_core::tspath::Path;
+use tsrs_core::{P, TextPos};
 
 use crate::checker::TemplateDiagnostics;
-use crate::diagnostic::Diagnostic;
-use crate::shape::is_same_shape;
+use crate::diagnostic::{Diagnostic, Location};
+use crate::own_errors::are_apart;
+use crate::shape::{Shown, is_same_shape};
+use crate::source_text::SourceText;
 
 /// What was found in a file.
 #[derive(Debug)]
@@ -58,6 +63,30 @@ impl Findings for Vec<Diagnostic> {
     }
 }
 
+/// By the name of a file.
+impl Findings for FxHashMap<String, Vec<Diagnostic>> {
+    fn diagnostics(&self) -> impl Iterator<Item = &Diagnostic> {
+        self.values().flatten()
+    }
+}
+
+/// Those that can stay when a text changes.
+pub trait FindingsMut {
+    fn for_each(&mut self, change: impl FnMut(&mut Diagnostic));
+}
+
+impl FindingsMut for Vec<Diagnostic> {
+    fn for_each(&mut self, change: impl FnMut(&mut Diagnostic)) {
+        self.iter_mut().for_each(change);
+    }
+}
+
+impl FindingsMut for FxHashMap<String, Vec<Diagnostic>> {
+    fn for_each(&mut self, change: impl FnMut(&mut Diagnostic)) {
+        self.values_mut().flatten().for_each(change);
+    }
+}
+
 impl Findings for TemplateDiagnostics {
     fn diagnostics(&self) -> impl Iterator<Item = &Diagnostic> {
         self.type_checks.iter().chain(&self.semantics).chain(&self.extended)
@@ -66,7 +95,7 @@ impl Findings for TemplateDiagnostics {
 
 impl<T: Findings> Found<T> {
     /// `path` gives the path of the file with a name.
-    pub fn new(own: &Path, result: T, path: impl Fn(&str) -> Path) -> Self {
+    pub fn new(own: Option<&Path>, result: T, path: impl Fn(&str) -> Path) -> Self {
         let mut names: Vec<&str> = result
             .diagnostics()
             .flat_map(|it| {
@@ -77,13 +106,64 @@ impl<T: Findings> Found<T> {
             .collect();
         names.sort_unstable();
         names.dedup();
-        let places = names.into_iter().map(path).filter(|path| path != own).collect();
+        let places = names.into_iter().map(path).filter(|path| Some(path) != own).collect();
         Self { result, places }
     }
 }
 
-/// Where the imports and references of each file lead, as one number for each file.
-pub type Resolutions = FxHashMap<Path, u64>;
+impl<T: FindingsMut> Found<T> {
+    /// Gives the places the texts that their files have now.
+    fn renew_texts(&mut self, new_text: impl Fn(&Path) -> Option<Arc<SourceText>>) {
+        let texts: FxHashMap<String, Arc<SourceText>> =
+            self.places.iter().filter_map(new_text).map(|text| (text.name.clone(), text)).collect();
+        if texts.is_empty() {
+            return;
+        }
+        let renew = |location: &mut Location| {
+            if let Some(text) = texts.get(&location.file.name) {
+                location.file = Arc::clone(text);
+            }
+        };
+        self.result.for_each(|diagnostic| {
+            let related = diagnostic.related.iter_mut().filter_map(|it| it.location.as_mut());
+            diagnostic.location.iter_mut().chain(related).for_each(renew);
+        });
+    }
+}
+
+/// Where the imports and references of each file lead, as numbers that say whether two are the same.
+///
+/// It outlives the program that it was made of. The compiler calls its texts `'static`, but they are
+/// freed with the program, so nothing here borrows one.
+pub type Resolutions = FxHashMap<Path, FileResolutions>;
+
+#[derive(PartialEq, Eq)]
+pub struct FileResolutions {
+    /// By the specifier of an import, sorted.
+    modules: Vec<(Box<str>, u64)>,
+    /// All else that decides how the file is read.
+    rest: u64,
+}
+
+impl FileResolutions {
+    /// Whether an import that others can [see something through](Shown) leads elsewhere.
+    fn have_other_shown(&self, old: &Self, new: P<SourceFile>, has_same_text: bool) -> bool {
+        if self.rest != old.rest {
+            return true;
+        }
+        let known: FxHashMap<&str, u64> =
+            old.modules.iter().map(|(name, module)| (&**name, *module)).collect();
+        let mut others = self.modules.iter().filter(|(name, module)| {
+            // The shape of a file says which of the imports that others see are new.
+            known.get(&**name).map_or(has_same_text, |known| known != module)
+        });
+        let is_gone = has_same_text && self.modules.len() != old.modules.len();
+        let Some(first) = others.next() else { return is_gone };
+        let shown = Shown::of(new);
+        let is_shown = |name: &str| shown.as_ref().is_none_or(|shown| shown.has(name));
+        is_gone || is_shown(&first.0) || others.any(|(name, _)| is_shown(name))
+    }
+}
 
 pub fn resolutions_of(program: &Program) -> Resolutions {
     let modules = program.get_resolved_modules();
@@ -97,8 +177,8 @@ pub fn resolutions_of(program: &Program) -> Resolutions {
         };
         // Their order is that of a map.
         let modules = modules.get(path).into_iter().flatten().map(|(key, module)| {
-            hash(&|to| {
-                (key.name(), key.mode).hash(to);
+            let module = hash(&|to| {
+                key.mode.hash(to);
                 (module.resolved_file_name, module.extension()).hash(to);
                 module.is_external_library_import.hash(to);
                 module.resolved_using_ts_extension.hash(to);
@@ -109,8 +189,11 @@ pub fn resolutions_of(program: &Program) -> Resolutions {
                 for diagnostic in module.resolution_diagnostics {
                     (diagnostic.code(), diagnostic.message_args()).hash(to);
                 }
-            })
+            });
+            (Box::from(key.name()), module)
         });
+        let mut modules: Vec<_> = modules.collect();
+        modules.sort_unstable();
         let references = references.get(path).into_iter().flatten().map(|(key, reference)| {
             hash(&|to| {
                 (key.name(), key.mode).hash(to);
@@ -118,16 +201,46 @@ pub fn resolutions_of(program: &Program) -> Resolutions {
             })
         });
         let own = hash(&|to| program.get_source_file_meta_data(path).hash(to));
-        (path.clone(), modules.chain(references).fold(own, u64::wrapping_add))
+        let rest = references.fold(own, u64::wrapping_add);
+        (path.clone(), FileResolutions { modules, rest })
     };
     program.get_source_files().iter().map(of).collect()
 }
 
 /// The files that lead to each file.
 pub struct FileGraph {
+    /// By the place of a file in the program, as all that follows.
     places: FxHashMap<Path, usize>,
-    /// By the place of a file in the program: the places of those that lead to it.
+    /// The places of those that lead to it.
     referrers: Vec<Vec<u32>>,
+    /// Those of the files that others can see through it, sorted. It is found when it is asked for,
+    /// and forgotten when the file changes.
+    shown: Vec<OnceLock<Box<[u32]>>>,
+}
+
+/// Calls something for each file that a file leads to, with the specifier of an import.
+fn for_each_target(
+    program: &Program,
+    file: P<SourceFile>,
+    mut found: impl FnMut(Option<&str>, P<SourceFile>),
+) {
+    let modules = program.get_resolved_modules().get(file.path()).into_iter().flatten();
+    let modules = modules.map(|(key, module)| (Some(key.name()), module.resolved_file_name));
+    let references = program.get_resolved_type_reference_directives().get(file.path());
+    let references =
+        references.into_iter().flatten().map(|(_, reference)| (None, reference.resolved_file_name));
+    for (specifier, name) in modules.chain(references) {
+        if !name.is_empty()
+            && let Some(target) = program.get_source_file_for_resolved_module(name)
+        {
+            found(specifier, target);
+        }
+    }
+    for reference in file.referenced_files() {
+        if let Some(target) = program.get_source_file_from_reference(file, *reference) {
+            found(None, target);
+        }
+    }
 }
 
 impl FileGraph {
@@ -137,47 +250,77 @@ impl FileGraph {
             files.iter().enumerate().map(|(place, file)| (file.path().clone(), place)).collect();
         let mut referrers = vec![Vec::new(); files.len()];
         for (&file, from) in files.iter().zip(0..) {
-            let modules = program.get_resolved_modules().get(file.path()).into_iter().flatten();
-            let references =
-                program.get_resolved_type_reference_directives().get(file.path()).into_iter();
-            let names = modules
-                .map(|(_, module)| module.resolved_file_name)
-                .chain(references.flatten().map(|(_, reference)| reference.resolved_file_name));
-            let named = names
-                .filter(|name| !name.is_empty())
-                .filter_map(|name| program.get_source_file_for_resolved_module(name));
-            let referenced = file
-                .referenced_files()
-                .iter()
-                .filter_map(|reference| program.get_source_file_from_reference(file, *reference));
-            for to in named.chain(referenced) {
+            for_each_target(program, file, |_, to| {
                 if let Some(&place) = places.get(to.path())
                     && referrers[place].last() != Some(&from)
                 {
                     referrers[place].push(from);
                 }
-            }
+            });
         }
-        Self { places, referrers }
+        let shown = files.iter().map(|_| OnceLock::new()).collect();
+        Self { places, referrers, shown }
     }
 
-    /// The files that lead to one of `targets`, with these.
-    pub fn reaching<'p>(
-        &self,
-        targets: impl Iterator<Item = &'p Path>,
-        files: &[P<SourceFile>],
-    ) -> FxHashSet<Path> {
-        let mut is_reached = vec![false; self.referrers.len()];
-        let mut queue: Vec<usize> =
-            targets.filter_map(|path| self.places.get(path)).copied().collect();
-        let mut reached = FxHashSet::default();
-        while let Some(place) = queue.pop() {
-            if !std::mem::replace(&mut is_reached[place], true) {
-                reached.insert(files[place].path().clone());
-                queue.extend(self.referrers[place].iter().map(|&from| from as usize));
+    /// Has to be called with the files that changed since the last call of [`Self::seeing`].
+    fn forget<'p>(&mut self, files: impl Iterator<Item = &'p Path>) {
+        for path in files {
+            if let Some(&place) = self.places.get(path) {
+                self.shown[place] = OnceLock::new();
             }
         }
-        reached
+    }
+
+    /// Whether others see something of a file through one that leads to it.
+    fn is_shown(&self, program: &Program, place: usize, by: usize) -> bool {
+        let shown = self.shown[by].get_or_init(|| {
+            let file = program.get_source_files()[by];
+            let known = Shown::of(file);
+            let mut places = Vec::new();
+            for_each_target(program, file, |specifier, to| {
+                let is_shown = match (&known, specifier) {
+                    (Some(known), Some(specifier)) => known.has(specifier),
+                    _ => true,
+                };
+                if is_shown && let Some(&place) = self.places.get(to.path()) {
+                    places.push(u32::try_from(place).expect("a program has fewer files"));
+                }
+            });
+            places.sort_unstable();
+            places.into()
+        });
+        shown.binary_search_by(|it| (*it as usize).cmp(&place)).is_ok()
+    }
+
+    /// The files that see something of one of `targets`, with these.
+    fn seeing<'p>(
+        &self,
+        targets: impl Iterator<Item = &'p Path>,
+        program: &Program,
+    ) -> FxHashSet<Path> {
+        let files = program.get_source_files();
+        // Whether others can see something of the targets through it.
+        let mut is_way = vec![false; files.len()];
+        let mut queue: Vec<usize> =
+            targets.filter_map(|path| self.places.get(path)).copied().collect();
+        let mut seeing: FxHashSet<Path> =
+            queue.iter().map(|&place| files[place].path().clone()).collect();
+        for &place in &queue {
+            is_way[place] = true;
+        }
+        while let Some(place) = queue.pop() {
+            for from in self.referrers[place].iter().map(|&from| from as usize) {
+                if is_way[from] {
+                    continue;
+                }
+                seeing.insert(files[from].path().clone());
+                if self.is_shown(program, place, from) {
+                    is_way[from] = true;
+                    queue.push(from);
+                }
+            }
+        }
+        seeing
     }
 
     /// The files that are in the program for another reason than those that `is_skipped` says: they
@@ -278,14 +421,40 @@ impl Before {
     }
 }
 
+/// Whether the text up to the last import or reference is the same in two versions of a file that
+/// have the same ones, so that they are at the same places.
+fn has_same_references(old: P<SourceFile>, new: P<SourceFile>) -> bool {
+    let end = |file: P<SourceFile>| {
+        let nodes = file.imports().iter().chain(file.module_augmentations.get());
+        let references = [
+            file.referenced_files.get(),
+            file.type_reference_directives.get(),
+            file.lib_reference_directives.get(),
+        ];
+        nodes
+            .map(|node| node.loc().end())
+            .chain(references.into_iter().flatten().map(|reference| reference.text_range.end()))
+            .filter_map(TextPos::source_offset)
+            .max()
+            .map_or(0, |end| end as usize)
+    };
+    let end_of_both = end(old);
+    end_of_both == end(new) && old.text().get(..end_of_both) == new.text().get(..end_of_both)
+}
+
 /// What is different in a newer program.
 struct Differences<'p> {
-    /// The files with another text, and those that are new or gone.
+    /// The files with another text or an import that leads elsewhere, and those that are new or
+    /// gone.
     changed: FxHashSet<&'p Path>,
     /// Those that can mean something else to others.
     altered: FxHashSet<&'p Path>,
     /// Whether two files have changed places.
     is_reordered: bool,
+    /// The changed files in which an import or a reference can be at another place.
+    moved: FxHashSet<&'p Path>,
+    /// Whether one of these has comments such as `@ts-ignore`.
+    has_directives: bool,
 }
 
 impl<'p> Differences<'p> {
@@ -295,6 +464,8 @@ impl<'p> Differences<'p> {
             changed: FxHashSet::default(),
             altered: FxHashSet::default(),
             is_reordered: false,
+            moved: FxHashSet::default(),
+            has_directives: false,
         };
         let Some(resolutions) = &before.resolutions else {
             before.files.iter().zip(files).for_each(|(&old, &file)| new.compare(old, file));
@@ -318,8 +489,12 @@ impl<'p> Differences<'p> {
             new.compare(old, file);
             new.is_reordered |= place < last;
             last = place;
-            if resolutions.get(path) != new_resolutions.get(path) {
-                new.altered.insert(path);
+            let (old_resolutions, resolutions) = (&resolutions[path], &new_resolutions[path]);
+            if resolutions != old_resolutions {
+                new.changed.insert(path);
+                if resolutions.have_other_shown(old_resolutions, file, old.text() == file.text()) {
+                    new.altered.insert(path);
+                }
             }
         }
         for path in added.into_iter().chain(old.into_keys()) {
@@ -333,6 +508,11 @@ impl<'p> Differences<'p> {
     fn compare(&mut self, old: P<SourceFile>, new: P<SourceFile>) {
         if old != new {
             self.changed.insert(new.get().path());
+            if !has_same_references(old, new) {
+                self.moved.insert(new.get().path());
+                self.has_directives |=
+                    [old, new].iter().any(|it| !it.comment_directives.get().is_empty());
+            }
             if !is_same_shape(old, new) {
                 self.altered.insert(new.get().path());
             }
@@ -343,7 +523,13 @@ impl<'p> Differences<'p> {
 /// What was found in the files of a program.
 #[derive(Default)]
 pub struct Kept {
-    /// `getSemanticDiagnostics` by the path of the file.
+    /// `getOptionsDiagnostics`.
+    pub options: Option<Found<Vec<Diagnostic>>>,
+    /// What [`Session::misplaced_check_files`](crate::Session::misplaced_check_files) finds.
+    pub misplaced: Option<Found<FxHashMap<String, Vec<Diagnostic>>>>,
+    /// By the name of a file, the errors in it that say why another one is in the program.
+    pub inclusion: Option<Found<FxHashMap<String, Vec<Diagnostic>>>>,
+    /// What [`own_errors`](crate::own_errors) finds, by the path of the file.
     pub semantic: FxHashMap<Path, Found<Vec<Diagnostic>>>,
     /// By the path of the type-check file, with that of its source.
     pub templates: FxHashMap<Path, (Path, Found<TemplateDiagnostics>)>,
@@ -352,6 +538,7 @@ pub struct Kept {
 }
 
 impl Kept {
+    /// Whether there is nothing that is expensive to find.
     pub fn is_empty(&self) -> bool {
         self.semantic.is_empty() && self.templates.is_empty()
     }
@@ -362,7 +549,7 @@ impl Kept {
     /// which checks each of its declarations once for each of its four checkers. Which file has which
     /// checker can change with every edit.
     ///
-    /// And why a file is in the program depends on all others.
+    /// And in JavaScript the errors that say why a file is in the program are not apart.
     pub fn is_never_kept(&mut self, program: &'static Program, file: P<SourceFile>) -> bool {
         let names = self
             .augmented_interfaces
@@ -375,7 +562,9 @@ impl Kept {
                 is_shared |= is_global || names.contains(name);
             });
         }
-        is_shared || !program.get_include_processor_diagnostics(file).is_empty()
+        let names = self.inclusion.as_ref().map(|found| &found.result);
+        is_shared
+            || !are_apart(file) && names.is_some_and(|names| names.contains_key(file.file_name()))
     }
 
     /// Forgets what is not known to be true for a newer program. `graph` is that of the newer one,
@@ -384,20 +573,47 @@ impl Kept {
         &mut self,
         before: &Before,
         program: &'static Program,
-        graph: &OnceLock<FileGraph>,
+        graph: &mut OnceLock<FileGraph>,
+        text: impl Fn(P<SourceFile>) -> Arc<SourceText>,
     ) {
         self.augmented_interfaces = None;
         if self.is_empty() {
+            // It does not find out what has changed.
+            *self = Self::default();
+            graph.take();
             return;
         }
-        let Differences { changed, altered, is_reordered } = Differences::of(before, program);
+        let Differences { changed, altered, is_reordered, moved, has_directives } =
+            Differences::of(before, program);
+        let has_changed_places = |places: &[Path]| places.iter().any(|path| changed.contains(path));
+        // They say why files are in the program, which is the same if files were only replaced, and
+        // point to imports and references. A comment can hide one, whose place is not known then.
+        if before.resolutions.is_some() || has_directives {
+            self.options = None;
+            self.misplaced = None;
+            self.inclusion = None;
+        } else {
+            let is_other = |places: &[Path]| places.iter().any(|path| moved.contains(path));
+            self.options.take_if(|found| is_other(&found.places));
+            self.misplaced.take_if(|found| is_other(&found.places));
+            self.inclusion.take_if(|found| is_other(&found.places));
+            let new_text = |path: &Path| {
+                changed.contains(path).then(|| program.get_source_file_by_path(path).map(&text))?
+            };
+            self.options.iter_mut().for_each(|found| found.renew_texts(new_text));
+            self.misplaced.iter_mut().for_each(|found| found.renew_texts(new_text));
+            self.inclusion.iter_mut().for_each(|found| found.renew_texts(new_text));
+        }
+        if let Some(graph) = graph.get_mut() {
+            graph.forget(changed.iter().copied());
+        }
         let files = program.get_source_files();
         let mut reached = FxHashSet::default();
         if !altered.is_empty() || is_reordered {
-            // A way to a changed file that is not there any more begins with a part that is, and
-            // that ends at a file that has changed too. So the ways of the newer program are enough.
+            // A way to an altered file that is not there any more begins with a part that is, and
+            // that ends at a file that is altered too. So the ways of the newer program are enough.
             let graph = graph.get_or_init(|| FileGraph::new(program));
-            reached = graph.reaching(altered.iter().copied(), files);
+            reached = graph.seeing(altered.iter().copied(), program);
             let declaring = |files: &[P<SourceFile>]| -> Vec<Path> {
                 let files = files.iter().filter(|&&file| declares_for_others(file));
                 files.map(|file| file.path().clone()).collect()
@@ -414,7 +630,6 @@ impl Kept {
             return;
         }
         let is_seen = |path: &Path| changed.contains(path) || reached.contains(path);
-        let has_changed_places = |places: &[Path]| places.iter().any(|path| changed.contains(path));
         self.semantic.retain(|path, found| {
             let is_other = is_seen(path)
                 || has_changed_places(&found.places)
@@ -428,13 +643,6 @@ impl Kept {
                 || is_reordered && found.is_any();
             !is_other
         });
-        if before.resolutions.is_some() {
-            let has_reasons = |path: &Path| {
-                let file = program.get_source_file_by_path(path);
-                file.is_none_or(|it| !program.get_include_processor_diagnostics(it).is_empty())
-            };
-            self.semantic.retain(|path, _| !has_reasons(path));
-        }
     }
 }
 

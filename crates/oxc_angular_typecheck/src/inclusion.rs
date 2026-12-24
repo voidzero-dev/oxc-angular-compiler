@@ -44,8 +44,22 @@ impl Session {
         diagnostics.iter().filter(is_kept).map(|it| self.without_check_files(it)).collect()
     }
 
+    /// By the name of a file, the errors in it that say why another one is in the program.
+    pub(crate) fn inclusion_diagnostics(&self) -> FxHashMap<String, Vec<Diagnostic>> {
+        let mut result = FxHashMap::default();
+        for &file in self.program.get_source_files() {
+            let found = self.program.get_include_processor_diagnostics(file);
+            if !found.is_empty() && !self.is_check_file(file) {
+                let found = found.iter().map(|diagnostic| self.without_check_files(diagnostic));
+                result.insert(file.file_name().to_string(), found.collect());
+            }
+        }
+        result
+    }
+
     /// For each source file that should not be in the program, the same about its type-check file.
-    /// TypeScript finds that at the start of the source, where the reference is.
+    /// TypeScript finds that at the start of the source, where the reference is, unless the source
+    /// has no errors at all, such as one with `@ts-nocheck`.
     pub(crate) fn misplaced_check_files(&self) -> FxHashMap<String, Vec<Diagnostic>> {
         let mut result: FxHashMap<String, Vec<Diagnostic>> = FxHashMap::default();
         let program = self.program;
@@ -61,9 +75,7 @@ impl Session {
             if check_file == name || self.has_check_file(name) {
                 continue;
             }
-            // A file with `@ts-nocheck` has no errors.
-            let file = self.file(name).filter(|&file| !program.skip_type_checking(file, false));
-            let Some(file) = file else { continue };
+            let Some(file) = self.file(name) else { continue };
             let mut message = self.misplaced_message(&diagnostic, &check_file);
             let roots = roots.get_or_insert_with(|| self.root_files().iter().collect());
             if roots.contains(&name.to_string()) {

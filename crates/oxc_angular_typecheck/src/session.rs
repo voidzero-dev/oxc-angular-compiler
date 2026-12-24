@@ -25,10 +25,11 @@ use tsrs_tsoptions::ParsedCommandLine;
 use tsrs_vfs::{FS, bundled};
 
 use crate::config::Config;
-use crate::diagnostic::{Diagnostic, SourceTexts, from_tsrs};
+use crate::diagnostic::{Diagnostic, SourceTexts, from_tsrs, sort_and_deduplicate};
 use crate::host::{CurrentProgram, ProgramHost};
 use crate::kept::{Before, FileGraph, Found, Kept};
 use crate::overlay::{Overlay, OverlayFs};
+use crate::own_errors::own_errors;
 use crate::seen::{Seen, SeenFs};
 use crate::source_text::SourceText;
 
@@ -265,35 +266,49 @@ pub struct Session {
     graph: OnceLock<FileGraph>,
     /// The program that `kept` is about, if there is a newer one.
     before: Option<Before>,
+    /// What the current program allocates when it is asked why files are in it.
+    reasons: OnceLock<Scratch>,
     /// It is only valid for the current program.
     lone_checker: Mutex<Option<LoneChecker>>,
+}
+
+/// Memory for what is asked of a program. Without it, tsrs allocates that until the process ends.
+struct Scratch {
+    region: Region,
+    /// tsrs keeps diagnostics apart: they have a longer life than most of the rest.
+    diagnostics: Region,
+}
+
+impl Scratch {
+    fn new(size: usize) -> Self {
+        Self { region: Region::new_scratch(size), diagnostics: Region::new_scratch(64 << 10) }
+    }
+
+    /// Does something for which the memory of this is used.
+    fn run<T>(&self, run: impl FnOnce() -> T) -> T {
+        let _scope = self.region.enter_scratch();
+        let _route = self.diagnostics.route_diagnostics();
+        run()
+    }
 }
 
 /// A type checker for a few files. A program's own checkers are all made as soon as one is needed.
 struct LoneChecker {
     checker: PooledChecker,
-    /// What the checker allocates.
-    region: Region,
-    /// Its diagnostics, which tsrs keeps apart.
-    diagnostics: Region,
+    /// It has to be freed after the checker.
+    scratch: Scratch,
 }
 
 impl LoneChecker {
     fn new(program: &'static Program) -> Self {
-        let region = Region::new_scratch(1 << 20);
-        let diagnostics = Region::new_scratch(64 << 10);
-        let checker = {
-            let _scope = region.enter_scratch();
-            let _route = diagnostics.route_diagnostics();
-            PooledChecker::new(tsrs_checker::new_checker(program))
-        };
-        Self { checker, region, diagnostics }
+        let scratch = Scratch::new(1 << 20);
+        let checker = scratch.run(|| PooledChecker::new(tsrs_checker::new_checker(program)));
+        Self { checker, scratch }
     }
 
     fn run<T>(&mut self, run: impl FnOnce(&mut Checker) -> T) -> T {
-        let _scope = self.region.enter_scratch();
-        let _route = self.diagnostics.route_diagnostics();
-        run(&mut self.checker)
+        let Self { checker, scratch } = self;
+        scratch.run(|| run(checker))
     }
 }
 
@@ -379,6 +394,7 @@ impl Session {
             kept: Mutex::default(),
             graph: OnceLock::new(),
             before: None,
+            reasons: OnceLock::new(),
             lone_checker: Mutex::default(),
         }
     }
@@ -451,9 +467,9 @@ impl Session {
     /// used.
     pub(crate) fn settle(&mut self) {
         let Some(before) = self.before.take() else { return };
-        with_large_stack(|| {
-            lock(&self.kept).update(&before, self.program, &self.graph);
-        });
+        let (kept, graph) = (&self.kept, &mut self.graph);
+        let text = |file| text_of(&self.texts, file);
+        with_large_stack(|| lock(kept).update(&before, self.program, graph, text));
         let files = self.program.files_by_path();
         lock(&self.cache.files).retain(|path, _| files.contains_key(path));
         self.free_dead_files();
@@ -623,6 +639,7 @@ impl Session {
             // the checker is gone. `program` lends it for the time of a borrow, and `&mut self` ends
             // those; no checker or node of it is kept.
             unsafe { tsrs_compiler::free_program(old) };
+            self.reasons.take();
             stats.replaced += 1;
         }
         stats
@@ -660,6 +677,7 @@ impl Session {
             tsrs_compiler::free_program(old);
             old_shared.free();
         }
+        self.reasons.take();
         drop(old_regions);
         drop(old_command_line);
         self.full_build_files = self.program.get_source_files().to_vec();
@@ -680,7 +698,12 @@ impl Session {
     /// What is wrong with the options, such as a missing file (`getOptionsDiagnostics`). Those of
     /// [`Config::removed_options`] are not among them.
     pub fn options_diagnostics(&self) -> Vec<Diagnostic> {
-        with_large_stack(|| self.global_diagnostics())
+        if let Some(known) = &self.kept().options {
+            return known.result.clone();
+        }
+        let found = self.explain(|| self.global_diagnostics());
+        self.kept().options = Some(Found::new(None, found.clone(), |name| self.path(name)));
+        found
     }
 
     /// The errors in the syntax of the files (`getSyntacticDiagnostics`), in the order of the
@@ -757,11 +780,18 @@ impl Session {
             let is_unknown = |file: &&P<SourceFile>| !kept.semantic.contains_key(file.path());
             files.iter().filter(is_unknown).copied().filter(is_asked).collect()
         };
+        if self.kept().misplaced.is_none() {
+            let found = self.explain(|| self.misplaced_check_files());
+            self.kept().misplaced = Some(Found::new(None, found, |name| self.path(name)));
+        }
+        if self.kept().inclusion.is_none() {
+            let found = self.explain(|| self.inclusion_diagnostics());
+            self.kept().inclusion = Some(Found::new(None, found, |name| self.path(name)));
+        }
         let found = self.check(&unknown, |context, checker, file| {
             let own = self.semantic_diagnostics_of(context, checker, file);
             own.iter().map(|diagnostic| self.without_check_files(diagnostic)).collect::<Vec<_>>()
         });
-        let mut misplaced = with_large_stack(|| self.misplaced_check_files());
         let mut kept = self.kept();
         let mut others = FxHashMap::default();
         for (file, found) in unknown.into_iter().zip(found) {
@@ -769,31 +799,46 @@ impl Session {
                 others.insert(file, found);
             } else {
                 let path = file.path();
-                let found = Found::new(path, found, |name| self.path(name));
+                let found = Found::new(Some(path), found, |name| self.path(name));
                 kept.semantic.insert(path.clone(), found);
             }
         }
         let all = files.iter().map(|file| {
-            let mut diagnostics = misplaced.remove(file.file_name()).unwrap_or_default();
-            if let Some(own) = others.remove(file) {
-                diagnostics.extend(own);
-            } else if let Some(own) = kept.semantic.get(file.path()) {
-                diagnostics.extend_from_slice(&own.result);
+            let found = |known: &Option<Found<FxHashMap<String, Vec<Diagnostic>>>>| {
+                let found = known.as_ref().and_then(|it| it.result.get(file.file_name()));
+                found.cloned().unwrap_or_default()
+            };
+            let mut own = others.remove(file).unwrap_or_else(|| {
+                kept.semantic.get(file.path()).map_or_default(|own| own.result.clone())
+            });
+            let inclusion = found(&kept.inclusion);
+            if !inclusion.is_empty() {
+                own.extend(inclusion);
+                sort_and_deduplicate(&mut own);
             }
-            diagnostics
+            let mut misplaced = found(&kept.misplaced);
+            if misplaced.is_empty() || !is_asked(file) {
+                return own;
+            }
+            misplaced.extend(own);
+            misplaced
         });
         all.collect()
     }
 
-    /// `ts.Program.getSemanticDiagnostics` for a file, in the order of the file.
+    /// Asks the program why files are in it. What it makes for that is freed with it.
+    fn explain<T: Send>(&self, ask: impl FnOnce() -> T + Send) -> T {
+        with_large_stack(|| self.reasons.get_or_init(|| Scratch::new(64 << 10)).run(ask))
+    }
+
+    /// See [`own_errors`].
     pub(crate) fn semantic_diagnostics_of(
         &self,
         context: &Context,
         checker: &mut Checker,
         file: P<SourceFile>,
     ) -> Vec<P<tsrs_ast::Diagnostic>> {
-        let mut diagnostics =
-            self.program.get_semantic_diagnostics_with_checker(context, checker, file);
+        let mut diagnostics = own_errors(self.program, context, checker, file);
         if self.config.calls_namespace_imports {
             // Without `esModuleInterop` the import is the function itself.
             let is_call_of_import = |diagnostic: &P<tsrs_ast::Diagnostic>| {
@@ -802,18 +847,25 @@ impl Session {
             };
             diagnostics.retain(|diagnostic| !is_call_of_import(diagnostic));
         }
-        tsrs_compiler::sort_and_deduplicate_diagnostics(&diagnostics)
+        diagnostics
     }
 }
 
 impl SourceTexts for Session {
     fn source_text(&self, file: P<SourceFile>) -> Arc<SourceText> {
-        let mut texts = lock(&self.texts);
-        let text = texts
-            .entry(file.addr())
-            .or_insert_with(|| Arc::new(SourceText::new(file.file_name(), file.text())));
-        Arc::clone(text)
+        text_of(&self.texts, file)
     }
+}
+
+fn text_of(
+    texts: &Mutex<FxHashMap<usize, Arc<SourceText>>>,
+    file: P<SourceFile>,
+) -> Arc<SourceText> {
+    let mut texts = lock(texts);
+    let text = texts
+        .entry(file.addr())
+        .or_insert_with(|| Arc::new(SourceText::new(file.file_name(), file.text())));
+    Arc::clone(text)
 }
 
 impl Drop for Session {

@@ -112,6 +112,15 @@ struct Made {
     fatal: Option<Diagnostic>,
     /// The other files that an error in a template points to.
     places: FxHashSet<FileId>,
+    /// The errors in the decorators of its classes, if they are known.
+    classes: Option<ClassDiagnostics>,
+}
+
+#[derive(Default)]
+struct ClassDiagnostics {
+    all: Vec<Diagnostic>,
+    /// The other files that they point to.
+    places: FxHashSet<FileId>,
 }
 
 /// What is made of a source file.
@@ -126,7 +135,8 @@ struct NewFile {
 ///
 /// They are kept for as long as nothing changes that they are made from, which the project knows
 /// ([`Update::affected`]), or the text of a file that something in them points to. What is wrong in
-/// the classes is found again after each change: it needs no template, and any file can decide it.
+/// the classes is also kept for as long as no file says something else to others, as any file can
+/// decide it.
 ///
 /// [`Update::affected`]: oxc_angular_project::project::Update::affected
 #[derive(Default)]
@@ -140,6 +150,20 @@ pub struct Checks {
     cyclic: FxHashMap<ClassId, ProjectDiagnostic>,
 }
 
+/// What [`Checks::update`] has to make again.
+#[derive(Clone, Copy, Debug)]
+pub struct Affected<'c> {
+    /// Every source file that is new, or whose type-check file can be another one
+    /// ([`Update::affected`]).
+    ///
+    /// [`Update::affected`]: oxc_angular_project::project::Update::affected
+    pub sources: &'c [FileId],
+    /// The files with a new text.
+    pub changed: &'c FxHashSet<FileId>,
+    /// Whether the errors in all classes can be other ones.
+    pub all_classes: bool,
+}
+
 /// What is different in the type-check files after [`Checks::update`].
 #[derive(Clone, Debug, Default)]
 pub struct CheckFileChanges {
@@ -150,11 +174,6 @@ pub struct CheckFileChanges {
 }
 
 impl Checks {
-    /// Whether something in a type-check file points to another source file.
-    pub fn has_places(&self) -> bool {
-        self.made.values().any(|made| !made.places.is_empty())
-    }
-
     /// Whether something in the type-check file of a source file points to one of `files`.
     pub fn points_to(&self, source: FileId, files: &FxHashSet<FileId>) -> bool {
         self.made.get(&source).is_some_and(|made| !made.places.is_disjoint(files))
@@ -164,7 +183,6 @@ impl Checks {
     /// and puts them and all errors on the way into a compilation. That has to be the one of the
     /// call before, if there was one.
     ///
-    /// `affected` has every source file that is new, or whose type-check file can be another one.
     /// The [sources of the project](Project::sources) have to be in the order of the program
     /// ([`Session::source_files`]), as ngtsc reports what is in them in this order. `options` has to
     /// say [`CopySourceToTcb`](oxc_angular_tcb::ngtsc::context::InliningMode::CopySourceToTcb).
@@ -176,7 +194,7 @@ impl Checks {
         scopes: &TypeCheckScopes<'r>,
         options: CheckOptions<'_>,
         extended: &ExtendedTemplateChecker,
-        affected: &[FileId],
+        affected: Affected<'_>,
         compilation: &mut Compilation,
     ) -> CheckFileChanges {
         on_workers(|| {
@@ -186,7 +204,7 @@ impl Checks {
                 self.sources.drain(..).zip(compilation.check_files.drain(..)).collect();
             let mut changes = CheckFileChanges::default();
             let mut changed = FxHashSet::default();
-            let mut made = make(registry, scopes, options, extended, affected, &texts);
+            let mut made = make(registry, scopes, options, extended, affected.sources, &texts);
             if project.options().is_partial {
                 let (files, failed) = self.find_cycles(registry, &made);
                 made.retain(|new| !files.contains(&new.source));
@@ -235,7 +253,11 @@ impl Checks {
             // ngtsc stops at the first one.
             let mut made = project.sources().iter().filter_map(|source| self.made.get(source));
             compilation.fatal_error = made.find_map(|made| made.fatal.clone());
-            compilation.non_template_diagnostics = self.class_diagnostics(registry, &texts);
+            self.find_class_diagnostics(registry, affected, &texts);
+            let made = project.sources().iter().filter_map(|source| self.made.get(source));
+            let found = made.filter_map(|made| made.classes.as_ref());
+            compilation.non_template_diagnostics =
+                found.flat_map(|classes| &classes.all).cloned().collect();
             changes
         })
     }
@@ -273,28 +295,47 @@ impl Checks {
         (files, failed)
     }
 
-    /// The errors in the decorators of all classes.
-    fn class_diagnostics(&self, registry: &Registry<'_>, texts: &Texts<'_>) -> Vec<Diagnostic> {
+    /// Finds the errors in the decorators of the classes of each file for which they are not known.
+    fn find_class_diagnostics(
+        &mut self,
+        registry: &Registry<'_>,
+        affected: Affected<'_>,
+        texts: &Texts<'_>,
+    ) {
         let project = registry.project();
-        let none = Made::default();
-        let of_file = |&file: &FileId| {
-            let made = self.made.get(&file).unwrap_or(&none);
-            let mut all = Vec::new();
+        // Any file can be the one that ends a cycle.
+        let cyclic = &self.cyclic;
+        let has_cyclic: FxHashSet<FileId> = cyclic.keys().map(|class| class.file).collect();
+        let is_known = |file: FileId, made: &Made| {
+            let known = made.classes.as_ref().filter(|_| !affected.all_classes);
+            known.is_some_and(|classes| classes.places.is_disjoint(affected.changed))
+                && !has_cyclic.contains(&file)
+        };
+        let find = |file: FileId, made: &mut Made| {
+            let mut classes = ClassDiagnostics::default();
             for class in project.classes(file) {
                 let mut templates = made.template_errors.iter();
                 let found = templates.find(|(owner, _)| *owner == class);
                 let mut found = found.map_or_default(|(_, found)| found.clone());
-                if let Some(error) = self.cyclic.get(&class) {
+                if let Some(error) = cyclic.get(&class) {
                     found.import = Some(error.clone());
                 }
-                let diagnostics = registry.class_diagnostics(class, found);
-                all.extend(diagnostics.into_iter().map(|error| class_diagnostic(error, texts)));
-                all.extend(made.foreign.get(&class).into_iter().flatten().cloned());
+                for error in registry.class_diagnostics(class, found) {
+                    let related = error.related.iter().map(|related| related.file);
+                    classes.places.extend(related.chain([error.file]).filter(|&it| it != file));
+                    classes.all.push(class_diagnostic(error, texts));
+                }
+                classes.all.extend(made.foreign.get(&class).into_iter().flatten().cloned());
             }
-            all
+            made.classes = Some(classes);
         };
-        let found = project.sources().par_iter().with_min_len(16).map(of_file);
-        found.collect::<Vec<_>>().concat()
+        let mut unknown: Vec<(FileId, &mut Made)> = Vec::new();
+        for (&file, made) in &mut self.made {
+            if !is_known(file, made) {
+                unknown.push((file, made));
+            }
+        }
+        unknown.into_par_iter().with_min_len(16).for_each(|(file, made)| find(file, made));
     }
 }
 
