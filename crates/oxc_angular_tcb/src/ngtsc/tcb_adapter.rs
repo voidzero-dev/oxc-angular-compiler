@@ -6,6 +6,7 @@
 
 use std::cell::OnceCell;
 
+use oxc_angular_binder::changes::Change;
 use oxc_angular_binder::offsets::OffsetMap;
 use oxc_angular_binder::property_mapping::ClassPropertyMapping;
 use oxc_angular_binder::t2_api::DirectiveId;
@@ -18,7 +19,7 @@ use oxc_angular_project::scope::TypeCheckScope;
 use rustc_hash::FxHashMap;
 
 use super::environment::Environment;
-use super::reference_emit_environment::FatalError;
+use super::reference_emit_environment::{FatalError, can_reference_type};
 use super::reference_emitter::{EmitFlags, TransformType};
 use super::tcb_util::{finish_type_parameter, generate_tcb_type_parameters};
 use super::type_constructor::requires_inline_type_ctor;
@@ -301,15 +302,16 @@ impl<'t, 'r: 't> BlockEnvironment<'_, 't, '_, 'r> {
         // records of the original file. If we fall through to standard reference resolution below,
         // the emitter would assume it needs to generate an import. For non-exported symbols, that
         // auto-import would fail.
-        if self.env.copied_source_origin == Some(class.file) {
+        let into = self.env.base.context_file.into;
+        let is_copied = self.env.copied_source_origin == Some(class.file);
+        // Versions that inline fewer blocks have to import the class into this one.
+        let is_imported = self.env.is_type_check_file
+            && !services.config.changes.has(Change::InlinesForUnexportedDirectives);
+        if is_copied && (!is_imported || can_reference_type(services.emitter, reference, into)) {
             return metadata;
         }
 
-        match services.emitter.emit_class(
-            reference,
-            self.env.base.context_file.into,
-            EmitFlags::Value,
-        ) {
+        match services.emitter.emit_class(reference, into, EmitFlags::Value) {
             Ok(Emitted::Local(name)) => TcbReferenceMetadata { name, ..metadata },
             Ok(Emitted::Imported { module, name }) => TcbReferenceMetadata {
                 name,

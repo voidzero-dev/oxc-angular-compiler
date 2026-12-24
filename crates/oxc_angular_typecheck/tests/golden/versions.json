@@ -1570,6 +1570,37 @@
    ]
  },
  {
+  "name": "directives that are not exported",
+  "changes": ["InlinesForUnexportedDirectives","NoPlacesOfUnexportedClasses"],
+  "tsconfig": "{\"compilerOptions\":{\"target\":\"es2022\",\"module\":\"es2022\",\"moduleResolution\":\"bundler\",\"strict\":true,\"noLib\":true,\"experimentalDecorators\":true,\"types\":[]},\"angularCompilerOptions\":{\"strictTemplates\":true},\"files\":[\"lib.d.ts\",\"main.ts\"]}",
+  "files": [
+   ["main.ts","import {\n  AnimationCallbackEvent, Component, CUSTOM_ELEMENTS_SCHEMA, Directive, EventEmitter, HostListener,\n  Input, Output, Pipe, TemplateRef, input, signal,\n} from '@angular/core';\nimport { NgForOf, NgIf } from '@angular/common';\n@Directive({ selector: '[value]' })\nclass Value { @Input() value: any; }\n@Component({\n  selector: 'app-main',\n  imports: [Value],\n  template: `<b value></b> <b [value]=\"missing\"></b>`,\n})\nexport class Main {\n  \n}\n"]
+  ],
+  "reports": [
+    {
+     "from": "19.0.7",
+     "to": "21.0.9",
+     "diagnostics": [
+      {"code":"NG3004","category":"Error","file":"/main.ngtypecheck.ts","span":[0,0],"message":"Unable to import symbol Value.\n  The symbol is not exported from /main.ts.","related":[{"code":0,"category":"Message","file":"/main.ts","span":[233,72],"message":"The symbol is declared here."}]}
+     ]
+    },
+    {
+     "from": "21.2.28",
+     "to": "22.0.8",
+     "diagnostics": [
+      {"code":"NG3004","category":"Error","file":"/main.ngtypecheck.ts","span":[0,0],"message":"Unable to import symbol Value.\n  The symbol is not exported from /main.ts."}
+     ]
+    },
+    {
+     "from": "22.2.7",
+     "to": "22.3.4",
+     "diagnostics": [
+      {"code":2339,"category":"Error","file":"/main.ts","span":[402,7],"message":"Property 'missing' does not exist on type 'Main'."}
+     ]
+    }
+   ]
+ },
+ {
   "name": "host directives that are on an element more than once",
   "changes": ["ConflictingHostDirectiveBindings"],
   "tsconfig": "{\"compilerOptions\":{\"target\":\"es2022\",\"module\":\"es2022\",\"moduleResolution\":\"bundler\",\"strict\":true,\"noLib\":true,\"experimentalDecorators\":true,\"types\":[]},\"angularCompilerOptions\":{\"strictTemplates\":true},\"files\":[\"lib.d.ts\",\"main.ts\"]}",

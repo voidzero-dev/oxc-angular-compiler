@@ -168,10 +168,13 @@ impl<'t, 'a, 'r: 't> TypeCheckContext<'t, 'a, 'r> {
             }
         }
 
+        let changes = self.services.config.changes;
         let references = used_directives.iter().map(|&id| {
             let base = class.bound_target.base_directive(id);
             &class.scope.directives[base.index()].reference
         });
+        let has_inlines = changes.has(Change::InlinesForUnexportedDirectives);
+        let inlined = references.clone().filter(|_| has_inlines);
         let used_pipes = class.bound_target.get_used_pipes().iter();
         let used_pipes = used_pipes.filter(|_| class.bound_target.target.template.is_some());
         let used_pipes = used_pipes.filter_map(|name| {
@@ -182,7 +185,7 @@ impl<'t, 'a, 'r: 't> TypeCheckContext<'t, 'a, 'r> {
             emitter,
             class.reference,
             into,
-            references.chain(used_pipes),
+            inlined.chain(used_pipes),
         );
 
         // If inlining is not supported, but is required for either the TCB or one of its directive
@@ -236,17 +239,21 @@ impl<'t, 'a, 'r: 't> TypeCheckContext<'t, 'a, 'r> {
             _ => TcbGenericContextBehavior::UseEmitter,
         };
         let pending = &mut self.files[pending];
-        let mut dom = RegistryDomSchemaChecker {
-            diagnostics: &mut pending.dom_diagnostics,
-            block,
-            changes: self.services.config.changes,
-        };
+        let mut dom =
+            RegistryDomSchemaChecker { diagnostics: &mut pending.dom_diagnostics, block, changes };
         let url = self.services.doc_page_base_url;
-        let changes = self.services.config.changes;
         let oob = &mut pending.oob_diagnostics;
         let mut oob = OutOfBandDiagnosticRecorderImpl::new(oob, block, class, url, changes);
         let result = pending.file.add_type_check_block(class, &mut dom, &mut oob, behavior);
-        if let Err(error) = result {
+        if let Err(mut error) = result {
+            error.is_in_check_file = true;
+            if !changes.has(Change::NoPlacesOfUnexportedClasses) {
+                let mut classes = references.map(|reference| reference.class);
+                error.declaration = error
+                    .symbol
+                    .as_ref()
+                    .and_then(|key| classes.find(|&it| self.services.class_key(it) == key));
+            }
             pending.fail(block, node, error);
         }
     }

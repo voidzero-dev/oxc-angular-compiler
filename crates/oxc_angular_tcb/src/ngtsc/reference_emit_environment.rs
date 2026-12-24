@@ -46,14 +46,28 @@ pub struct FatalError {
     pub code: ErrorCode,
     /// The message. The messages of a chain are on lines of their own, each two spaces further in.
     pub message: String,
+    /// The [key](TcbReferenceMetadata::key) of the class that cannot be imported.
+    pub symbol: Option<String>,
+    /// That class, if the version of Angular says where it is.
+    pub declaration: Option<ClassId>,
+    /// Whether it is in the check file, not in the source file.
+    pub is_in_check_file: bool,
 }
 
 impl FatalError {
     /// The error of `assertSuccessfulReferenceEmit`. `kind` is what `name` is.
-    fn import_generation_failure(kind: &str, name: &str, reason: &str) -> Self {
+    fn import_generation_failure(
+        kind: &str,
+        name: &str,
+        reason: &str,
+        symbol: Option<&str>,
+    ) -> Self {
         Self {
             code: ErrorCode::ImportGenerationFailure,
             message: format!("Unable to import {kind} {name}.\n  {reason}"),
+            symbol: symbol.map(str::to_owned),
+            declaration: None,
+            is_in_check_file: false,
         }
     }
 }
@@ -86,7 +100,7 @@ impl<'t, 'r: 't> ReferenceEmitEnvironment<'_, 't, 'r> {
     /// Writes a reference to a class as a value.
     pub fn reference_tcb_value(&mut self, reference: &TcbReferenceMetadata<'t>) -> TcbExpr {
         if let Some(reason) = reference.unexported_diagnostic {
-            self.fail("symbol", reference.name, reason);
+            self.fail("symbol", reference.name, reason, Some(reference.key));
         }
         match reference.module_name {
             Some(module) if !reference.is_local && reference.unexported_diagnostic.is_none() => {
@@ -135,7 +149,7 @@ impl<'t, 'r: 't> ReferenceEmitEnvironment<'_, 't, 'r> {
                         Err(reason) => {
                             let kind =
                                 if flags == EmitFlags::Transform { "type" } else { "symbol" };
-                            self.fail(kind, &ty.text[at.start as usize..end], &reason);
+                            self.fail(kind, &ty.text[at.start as usize..end], &reason, None);
                         }
                     }
                 }
@@ -144,8 +158,10 @@ impl<'t, 'r: 't> ReferenceEmitEnvironment<'_, 't, 'r> {
         out.push_str(&ty.text[end..]);
     }
 
-    fn fail(&mut self, kind: &str, name: &str, reason: &str) {
-        self.error.get_or_insert_with(|| FatalError::import_generation_failure(kind, name, reason));
+    fn fail(&mut self, kind: &str, name: &str, reason: &str, symbol: Option<&str>) {
+        self.error.get_or_insert_with(|| {
+            FatalError::import_generation_failure(kind, name, reason, symbol)
+        });
     }
 }
 

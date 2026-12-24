@@ -334,6 +334,14 @@ export class Box {}`,
     }),
   },
   {
+    name: 'directives that are not exported',
+    changes: ['InlinesForUnexportedDirectives', 'NoPlacesOfUnexportedClasses'],
+    files: main('<b value></b> <b [value]="missing"></b>', {
+      imports: 'Value',
+      before: "@Directive({ selector: '[value]' })\nclass Value { @Input() value: any; }",
+    }),
+  },
+  {
     name: 'host directives that are on an element more than once',
     changes: ['ConflictingHostDirectiveBindings'],
     files: main('<b a b [d]="s" [e]="s"></b> <b a [host]="s" [d]="s"></b> <b a c [d]="s" (out)="f($event)"></b>', {
