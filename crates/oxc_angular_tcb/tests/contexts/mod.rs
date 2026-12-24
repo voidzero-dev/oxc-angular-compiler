@@ -11,12 +11,14 @@ use oxc_angular_binder::property_mapping::ClassPropertyMapping;
 use oxc_angular_binder::t2_api::{HostTarget, Target};
 use oxc_angular_binder::t2_binder::R3TargetBinder;
 use oxc_angular_project::ids::{ClassId, FileId};
+use oxc_angular_project::options::Options;
 use oxc_angular_tcb::api::{TcbInputMapping, TypeCheckId, TypeCheckingConfig};
 use oxc_angular_tcb::ngtsc::check_file::CheckFile;
 use oxc_angular_tcb::ngtsc::context::{InliningMode, TypeCheckContext};
 use oxc_angular_tcb::ngtsc::diagnostics::{Category, Diagnostic, RelatedFile, Source};
 use oxc_angular_tcb::ngtsc::dom::RegistryDomSchemaChecker;
 use oxc_angular_tcb::ngtsc::oob::OutOfBandDiagnosticRecorderImpl;
+use oxc_angular_tcb::ngtsc::project::{TemplateText, parse_template};
 use oxc_angular_tcb::ngtsc::reference_emit_environment::Services;
 use oxc_angular_tcb::ngtsc::reference_emitter::ReferenceEmitter;
 use oxc_angular_tcb::ngtsc::tcb_adapter::{CheckedClass, Conversions};
@@ -89,6 +91,42 @@ fn check_files_are_those_of_ngtsc() {
     }
     texts.finish("texts of check files and edited sources");
     genesis.finish("diagnostics of check files");
+}
+
+/// The errors of the templates' parser, which upstream takes from another parse than the nodes.
+#[test]
+fn templates_have_the_errors_of_ngtsc() {
+    let mut comparison = Comparison::default();
+    let mut allocator = Allocator::default();
+    for (file, recorded) in recordings() {
+        for case in recorded.cases.iter().filter(|case| !matches!(case.mode, Mode::File)) {
+            let options = |it: &golden::Template| Options {
+                enable_selectorless: it.options.selectorless,
+                ..Options::default()
+            };
+            for (template, call) in
+                case.calls.iter().filter_map(|call| Some((call.template.as_ref()?, call)))
+            {
+                allocator.reset();
+                let line =
+                    |message: &str, start: u32, end: u32| format!("{start}..{end} {message}\n");
+                let expected = call.parse_errors.iter();
+                let expected = expected.map(|(message, start, end)| line(message, *start, *end));
+                comparison.case(&file, &case.name, &expected.collect::<String>(), || {
+                    let raw = &*template.text;
+                    let text = if template.literal {
+                        TemplateText::Literal { raw, start: template.start }
+                    } else {
+                        TemplateText::Whole(raw)
+                    };
+                    let parsed = parse_template(text, &options(template), &allocator);
+                    let errors = parsed.errors.iter();
+                    errors.map(|it| line(&it.message, it.span.start, it.span.end)).collect()
+                });
+            }
+        }
+    }
+    comparison.finish("errors of templates");
 }
 
 /// Compares each file of a case, and the list of the files.

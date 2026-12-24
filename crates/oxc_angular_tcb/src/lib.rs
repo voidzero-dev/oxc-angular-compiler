@@ -19,6 +19,7 @@
 //!
 //! [`ngtsc`] is what is around it in `@angular/compiler-cli`: the imports and type constructors
 //! that a block needs ([`api::TcbEnvironment`]), and the file that it goes into.
+//! [`ngtsc::project::CheckFiles`] makes these files for a project.
 //!
 //! # Offsets
 //!

@@ -32,6 +32,7 @@ oxc_ast_visit = { workspace = true }
 oxc_parser = { workspace = true }
 oxc_span = { workspace = true }
 oxc_str = { workspace = true }
+rayon = "1.11"
 rustc-hash = { workspace = true }
 
 [dev-dependencies]

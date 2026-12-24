@@ -1,0 +1,719 @@
+//! Makes the check files of a project.
+//!
+//! Ported from `@angular/compiler-cli`: `typeCheck` of the handlers of components and directives in
+//! `src/ngtsc/annotations`, and the way in which `src/ngtsc/typecheck/src/checker.ts` asks for all
+//! files.
+
+use std::borrow::Cow;
+use std::cell::OnceCell;
+use std::rc::Rc;
+use std::sync::Arc;
+
+use oxc_allocator::Allocator;
+use oxc_angular_binder::offsets::{OffsetMap, SourceRange};
+use oxc_angular_binder::t2_api::{HostTarget, MatchSource, Target};
+use oxc_angular_binder::t2_binder::{BindError, R3BoundTarget, R3TargetBinder};
+use oxc_angular_compiler::ast::r3::{R3HostElement, R3Node};
+use oxc_angular_compiler::parser::html::HtmlParser;
+use oxc_angular_compiler::parser::{ParseTemplateOptions, TemplateSyntax};
+use oxc_angular_compiler::transform::HtmlToR3Transform;
+use oxc_angular_compiler::transform::html_to_r3::{RawLiteral, TransformOptions};
+use oxc_angular_project::diagnostics::Diagnostic as ProjectDiagnostic;
+use oxc_angular_project::ids::{ClassId, FileId};
+use oxc_angular_project::inheritance::FlatInput;
+use oxc_angular_project::options::Options;
+use oxc_angular_project::project::{Dependencies, Project, Symbol, SymbolKind};
+use oxc_angular_project::record::{
+    ClassRecord, DeclarationKind, DirectiveRecord, HostBindings, HostNode, HostNodeKind,
+    InputTransform, Root, SymbolRef, TemplateSource, TransformParameter,
+};
+use oxc_angular_project::reference::{Owner, Reference};
+use oxc_angular_project::registry::{EmitInto, Emitted, ImportFlags, Registry};
+use oxc_angular_project::scope::{TypeCheckScope, TypeCheckScopes};
+use oxc_span::Span;
+use rayon::prelude::*;
+use rustc_hash::FxHashSet;
+
+use super::check_file::{BlockSource, CheckFile, TemplateMapping, TemplateParseError};
+use super::context::{InliningMode, Output, TypeCheckContext};
+use super::reference_emit_environment::Services;
+use super::reference_emitter::{EmitFlags, ReferenceEmitter, TransformType};
+use super::tcb_adapter::{CheckedClass, Conversions};
+use crate::api::{TypeCheckId, TypeCheckingConfig};
+use crate::host_bindings::{
+    HostBindingDecorator, HostClassKind, HostListenerDecorator, HostObjectLiteralBinding,
+    SourceNode, StaticSourceKind, StaticSourceNode, create_host_element,
+};
+
+/// What decides how the check files are made, besides the project.
+#[derive(Clone, Copy, Debug)]
+pub struct CheckOptions<'o> {
+    /// The type-checking options.
+    pub config: &'o TypeCheckingConfig,
+    /// What happens to a block that has to be in its source file.
+    pub inlining: InliningMode,
+    /// `typeCheckHostBindings`, which is on unless the tsconfig turns it off.
+    pub type_check_host_bindings: bool,
+    /// See [`Services::doc_page_base_url`].
+    pub doc_page_base_url: &'o str,
+    /// Classes that get no block, because they have an error that is not in the lists of classes
+    /// that the [`Registry`] checks.
+    ///
+    /// ngtsc does not check a class if `resolve` of its handler finds an error, such as 8014 for an
+    /// import that cannot be deferred or 2005 for a provider without a factory, or if its template
+    /// conflicts with its decorator, such as 8019 for two kinds of animations.
+    pub failed: Option<&'o FxHashSet<ClassId>>,
+}
+
+/// Makes the check files of a project. All threads can use it at the same time.
+#[derive(Clone, Copy)]
+pub struct CheckFiles<'o, 'r> {
+    registry: &'r Registry<'r>,
+    scopes: &'o TypeCheckScopes<'r>,
+    options: CheckOptions<'o>,
+}
+
+/// What is made for a source file. `T` is what is wanted of each [`BoundClass`].
+#[derive(Clone, Debug)]
+pub struct CheckedFile<T = ()> {
+    /// The source file.
+    pub source: FileId,
+    /// The check file; `None` if the source has no class to check.
+    pub check_file: Option<CheckFile>,
+    /// Where each block of the check file is from.
+    pub sources: Vec<BlockSource>,
+    /// What was wanted of each block of the check file.
+    pub found: Vec<T>,
+    /// Errors that are found on the way, because they need the bound template: a component uses
+    /// a class that its file cannot import ([`Registry::class_diagnostics`] takes it). Such a
+    /// component has no block.
+    pub import_errors: Vec<(ClassId, ProjectDiagnostic)>,
+    /// The classes without a block because of an error that ngtsc stops with.
+    pub bind_errors: Vec<(ClassId, BindError)>,
+}
+
+/// What [`CheckFiles::inline_all`] makes.
+#[derive(Clone, Debug, Default)]
+pub struct InlineOutput {
+    /// The new texts of source files.
+    pub sources: Vec<(FileId, String)>,
+    /// What is made for each source file.
+    pub files: Vec<CheckedFile>,
+}
+
+/// A class with its template, for who has to look at the nodes. `'a` is the time that these live.
+#[derive(Clone, Copy)]
+pub struct BoundClass<'c, 'a> {
+    /// The class.
+    pub class: ClassId,
+    /// The id of its block.
+    pub id: &'c str,
+    /// Whether it is standalone.
+    pub is_standalone: bool,
+    /// The template. `None` if only the host bindings are checked.
+    pub nodes: Option<&'c [R3Node<'a>]>,
+    /// What the names in it mean.
+    pub bound: &'c R3BoundTarget<'c, 'a>,
+    /// The text that the spans of the nodes count in.
+    pub text: &'c str,
+    /// Where the nodes are in the source file, or in the text of [`BlockSource::template`].
+    pub offsets: &'c OffsetMap,
+    /// Where it is from.
+    pub source: &'c BlockSource,
+}
+
+/// A source file whose classes are checked.
+struct Source<'t> {
+    text: &'t str,
+    offsets: OnceCell<Rc<OffsetMap>>,
+}
+
+/// A class that gets a block, before the context has it.
+struct Pending<'t, 'r> {
+    reference: Reference<'r>,
+    is_standalone: bool,
+    preserve_whitespaces: bool,
+    scope: Arc<TypeCheckScope<'r>>,
+    template: Option<ParsedTemplate<'t>>,
+    source: BlockSource,
+    host: Option<R3HostElement<'t>>,
+    host_offsets: Option<Rc<OffsetMap>>,
+}
+
+impl<'o, 'r> CheckFiles<'o, 'r> {
+    /// The check files for what a registry knows.
+    pub fn new(
+        registry: &'r Registry<'r>,
+        scopes: &'o TypeCheckScopes<'r>,
+        options: CheckOptions<'o>,
+    ) -> Self {
+        Self { registry, scopes, options }
+    }
+
+    /// Makes the check files of some source files in parallel, on the current pool. The result has
+    /// an entry for each source, in their order.
+    ///
+    /// `visit` is called for each class with a block before the next file is made. The nodes are
+    /// gone after it. Not for [`InliningMode::InlineOps`], where a check file depends on all others:
+    /// see [`Self::inline_all`].
+    pub fn all<T: Send>(
+        &self,
+        files: &[FileId],
+        visit: impl Fn(BoundClass<'_, '_>) -> T + Sync,
+    ) -> Vec<CheckedFile<T>> {
+        let files = files.par_iter().map_init(Allocator::default, |allocator, &file| {
+            allocator.reset();
+            self.of(file, allocator, &visit)
+        });
+        files.collect()
+    }
+
+    /// Makes the check file of a source file, and tells the project what it depends on. As with
+    /// [`Self::all`], not for [`InliningMode::InlineOps`].
+    pub fn of<T>(
+        &self,
+        file: FileId,
+        allocator: &Allocator,
+        visit: impl Fn(BoundClass<'_, '_>) -> T,
+    ) -> CheckedFile<T> {
+        let (_, mut files) = self.make(&[file], allocator, visit);
+        files.pop().unwrap_or_else(|| CheckedFile::new(file))
+    }
+
+    /// Makes all check files, and writes the blocks and constructors that need it into the sources,
+    /// as ngtsc does without other options.
+    pub fn inline_all(&self, files: &[FileId]) -> InlineOutput {
+        let (sources, files) = self.make(files, &Allocator::default(), |_| ());
+        InlineOutput { sources, files }
+    }
+
+    /// Makes the check files of some source files with one context.
+    fn make<T>(
+        &self,
+        files: &[FileId],
+        allocator: &Allocator,
+        visit: impl Fn(BoundClass<'_, '_>) -> T,
+    ) -> (Vec<(FileId, String)>, Vec<CheckedFile<T>>) {
+        let mut made: Vec<_> = files.iter().map(|&file| CheckedFile::new(file)).collect();
+        // What a class is checked with has to be there before the context is.
+        let classes: Vec<_> = (0..)
+            .zip(files)
+            .flat_map(|(at, &file)| {
+                self.classes_of(file, allocator).into_iter().map(move |it| (at, it))
+            })
+            .collect();
+        let no_offsets = OffsetMap::default();
+        let mut bound = Vec::with_capacity(classes.len());
+        for (at, class) in &classes {
+            let made: &mut CheckedFile<T> = &mut made[*at];
+            let target = match class.bind() {
+                Ok(target) => target,
+                Err(error) => {
+                    made.bind_errors.push((class.reference.class, error));
+                    continue;
+                }
+            };
+            if let Some(error) = self.import_error(class, &target) {
+                made.import_errors.push((class.reference.class, error));
+                continue;
+            }
+            // Only a class with a block has an identifier.
+            let id: &str = allocator.alloc_str(&format!("tcb{}", made.sources.len() + 1));
+            let template = class.template.as_ref();
+            made.found.push(visit(BoundClass {
+                class: class.reference.class,
+                id,
+                is_standalone: class.is_standalone,
+                nodes: template.map(|template| template.nodes),
+                bound: &target,
+                text: template.map_or("", |template| template.text),
+                offsets: template.map_or(&no_offsets, |template| &template.offsets),
+                source: &class.source,
+            }));
+            made.sources.push(class.source.clone());
+            bound.push((class, id, Conversions::of(&target), target));
+        }
+        let checked: Vec<_> = bound
+            .iter()
+            .map(|(class, id, conversions, bound_target)| {
+                let template = class.template.as_ref();
+                CheckedClass {
+                    reference: &class.reference,
+                    id: TypeCheckId(id),
+                    scope: &class.scope,
+                    bound_target,
+                    conversions,
+                    is_standalone: class.is_standalone,
+                    preserve_whitespaces: class.preserve_whitespaces,
+                    template_text: template.map_or("", |template| template.text),
+                    template_offsets: template.map_or(&no_offsets, |template| &template.offsets),
+                    host_offsets: class.host_offsets.as_deref().unwrap_or(&no_offsets),
+                }
+            })
+            .collect();
+
+        let emitter = &ProjectEmitter(self.registry);
+        let CheckOptions { config, inlining, doc_page_base_url, .. } = self.options;
+        let services = Services { config, emitter, doc_page_base_url, allocator };
+        let mut context = TypeCheckContext::new(services, inlining);
+        for class in &checked {
+            context.add_directive(class);
+        }
+        let Output { sources, files } = context.finalize();
+
+        // They are in the order in which their first class was added.
+        let mut files = files.into_iter().peekable();
+        for made in &mut made {
+            made.check_file = files.next_if(|file| file.source == made.source);
+        }
+        (sources, made)
+    }
+
+    /// The error if the file of a component cannot import a class that its template uses. Upstream
+    /// finds it when it compiles the component.
+    fn import_error(
+        &self,
+        class: &Pending<'_, 'r>,
+        bound: &R3BoundTarget<'_, '_>,
+    ) -> Option<ProjectDiagnostic> {
+        class.template.as_ref()?;
+        let scope = &*class.scope;
+        let directives = bound.get_used_directives().iter().filter_map(|&id| {
+            let directive = &scope.directives[bound.base_directive(id).index()];
+            let is_selected = directive.match_source == MatchSource::Selector;
+            is_selected.then_some(directive.reference.class)
+        });
+        let pipes = bound.get_used_pipes().iter().filter_map(|name| {
+            let place = *scope.pipes_by_name.get(&**name)?;
+            Some(scope.pipes[place as usize].reference.class)
+        });
+        let used: FxHashSet<_> = directives.chain(pipes).collect();
+        self.registry.import_error(class.reference.class, &|class| used.contains(&class))
+    }
+
+    /// Whether `resolve` of the handlers finds an error in what a class lists.
+    fn has_errors(&self, class: ClassId) -> bool {
+        let count = |import_error| self.registry.class_diagnostics(class, import_error).len();
+        // With such an error there are only those that upstream finds before `resolve`.
+        let range = SourceRange { start: 0, end: 0 };
+        let error = ProjectDiagnostic {
+            code: 0,
+            file: class.file,
+            range,
+            message: String::new(),
+            related: Vec::new(),
+        };
+        let all = count(None);
+        all > 0 && all >= count(Some(error))
+    }
+
+    /// The classes of a file that are checked (`typeCheck`). Tells the project what decides it.
+    fn classes_of<'t>(&self, file: FileId, allocator: &'t Allocator) -> Vec<Pending<'t, 'r>> {
+        let project = self.registry.project();
+        let mut pending = Vec::new();
+        let mut source = None;
+        let (mut templates, mut records) = (Vec::new(), vec![file]);
+        for class in project.classes(file) {
+            let record = self.registry.class(class);
+            if record.directive.is_none() {
+                continue;
+            }
+            let lists = self.registry.directive_lists(class);
+            // An error in these leaves no directive to make a scope for.
+            records.extend_from_slice(&lists.host_directive_files);
+            let Some(own) = self.registry.own_directive(class) else { continue };
+            // Currently type checking in directives is only supported for host bindings.
+            if own.component.is_none() && !self.options.type_check_host_bindings {
+                continue;
+            }
+            let scope = self.scopes.of(class);
+            records.extend_from_slice(&scope.files);
+            templates
+                .extend(own.component.is_some().then(|| project.template_file(class)).flatten());
+            // Components that had errors in their scopes are not type-checked, and neither are those
+            // that `resolve` has not returned anything for.
+            if self.registry.is_poisoned(class)
+                || scope.is_poisoned
+                || self.options.failed.is_some_and(|failed| failed.contains(&class))
+                || self.has_errors(class)
+            {
+                continue;
+            }
+            let source = &*source.get_or_insert_with(|| Source::read(project, file, allocator));
+            let host = self.options.type_check_host_bindings && scope.directives_on_host.is_some();
+            let host = host.then(|| source.host_element(record, own, allocator)).flatten();
+            let component = own.component.as_deref();
+            if component.is_none() && host.is_none() {
+                continue;
+            }
+            let template = component.map(|component| {
+                source.template(project, class, component.template.0.as_ref(), allocator)
+            });
+            let (template, mapping) = template.unzip();
+            pending.push(Pending {
+                reference: Reference::to(class),
+                is_standalone: own.is_standalone,
+                preserve_whitespaces: component.is_some_and(|it| it.preserve_whitespaces),
+                scope,
+                source: BlockSource {
+                    template: mapping,
+                    has_host_bindings: host.is_some(),
+                    parse_errors: template.as_ref().map(|it| it.errors.clone()).unwrap_or_default(),
+                },
+                template,
+                host_offsets: host.is_some().then(|| source.offsets()),
+                host,
+            });
+        }
+        for files in [&mut templates, &mut records] {
+            files.sort_unstable();
+            files.dedup();
+        }
+        let dependencies = Dependencies { templates: templates.into(), records: records.into() };
+        project.set_dependencies(file, dependencies);
+        pending
+    }
+}
+
+impl<T> CheckedFile<T> {
+    fn new(source: FileId) -> Self {
+        Self {
+            source,
+            check_file: None,
+            sources: Vec::new(),
+            found: Vec::new(),
+            import_errors: Vec::new(),
+            bind_errors: Vec::new(),
+        }
+    }
+}
+
+impl<'t> Pending<'t, '_> {
+    fn bind(&self) -> Result<R3BoundTarget<'_, 't>, BindError> {
+        let binder = R3TargetBinder {
+            directives: &self.scope.metas,
+            directive_matcher: self.scope.matcher.as_ref(),
+            // Upstream leaves it out for a directive. That has no template with a component.
+            foreign_component_matcher: self.scope.foreign_matcher.as_ref(),
+        };
+        let template = self.template.as_ref().map(|template| template.nodes);
+        let host = self.host.as_ref().map(|node| HostTarget {
+            node,
+            directives: self.scope.directives_on_host.clone().unwrap_or_default(),
+        });
+        binder.bind(Target { template, host })
+    }
+}
+
+impl<'t> Source<'t> {
+    fn read(project: &Project, file: FileId, allocator: &'t Allocator) -> Self {
+        let text = project.host().read(project.path(file)).unwrap_or_default();
+        Self { text: allocator.alloc_str(&text), offsets: OnceCell::new() }
+    }
+
+    fn slice(&self, span: Span) -> &'t str {
+        self.text.get(span.start as usize..span.end as usize).unwrap_or_default()
+    }
+
+    /// The offsets of the whole file, which the spans of host bindings are for.
+    fn offsets(&self) -> Rc<OffsetMap> {
+        Rc::clone(self.offsets.get_or_init(|| Rc::new(OffsetMap::new(self.text, 0))))
+    }
+
+    /// The element for the host bindings of a class. `None` if it has none.
+    fn host_element(
+        &self,
+        class: &ClassRecord,
+        own: &DirectiveRecord,
+        allocator: &'t Allocator,
+    ) -> Option<R3HostElement<'t>> {
+        let HostBindings { literal, bindings, listeners } = own.host.0.as_deref()?;
+        let literals: Vec<_> = literal
+            .iter()
+            .map(|binding| HostObjectLiteralBinding {
+                key: self.node(&binding.key),
+                value: self.node(&binding.value),
+                source_span: binding.span,
+            })
+            .collect();
+        let bindings: Vec<_> = bindings
+            .iter()
+            .map(|binding| HostBindingDecorator {
+                member_name: self.member_name(&binding.member_name),
+                member_span: binding.member_span,
+                arguments: binding.arguments.iter().map(|node| self.node(node)).collect(),
+                decorator_span: binding.decorator_span,
+            })
+            .collect();
+        let listeners: Vec<_> = listeners
+            .iter()
+            .map(|listener| HostListenerDecorator {
+                event_name: listener.event_name.as_ref().map(|name| self.node(name)),
+                member_name: self.member_name(&listener.member_name),
+                member_span: listener.member_span,
+                arguments: listener.arguments.iter().map(|node| self.node(node)).collect(),
+                decorator_span: listener.decorator_span,
+            })
+            .collect();
+        let kind = match own.component {
+            Some(_) => HostClassKind::Component,
+            None => HostClassKind::Directive,
+        };
+        let selector = own.selector.as_deref();
+        let name_span = self.bytes(class.place.0.name);
+        create_host_element(allocator, kind, selector, name_span, &literals, &bindings, &listeners)
+    }
+
+    fn node<'n>(&'n self, node: &'n HostNode) -> SourceNode<'n> {
+        match node.kind {
+            HostNodeKind::Other => SourceNode::Unspecified { source_span: node.span },
+            _ => SourceNode::Static(self.member_name(node)),
+        }
+    }
+
+    fn member_name<'n>(&'n self, node: &'n HostNode) -> StaticSourceNode<'n> {
+        let source = self.slice(node.span);
+        let mut source_span = node.span;
+        let (kind, text) = match &node.kind {
+            HostNodeKind::String(text) => {
+                // Offset by one on both sides to skip over the quotes.
+                source_span = Span::new(node.span.start + 1, node.span.end - 1);
+                (StaticSourceKind::String, text.as_str())
+            }
+            HostNodeKind::Identifier(text) => (StaticSourceKind::Identifier, text.as_str()),
+            HostNodeKind::Other => (StaticSourceKind::Identifier, source),
+        };
+        StaticSourceNode { kind, source, text, source_span }
+    }
+
+    /// The bytes of a range in UTF-16 units.
+    fn bytes(&self, range: SourceRange) -> Span {
+        let SourceRange { start, end } = range;
+        if self.text.is_ascii() {
+            return Span::new(start, end);
+        }
+        let mut units = 0;
+        let mut span = Span::new(u32::MAX, u32::MAX);
+        for (byte, c) in self.text.char_indices() {
+            let byte = u32::try_from(byte).unwrap_or(u32::MAX);
+            if units == start {
+                span.start = byte;
+            }
+            if units == end {
+                span.end = byte;
+            }
+            units += if c.len_utf16() == 1 { 1 } else { 2 };
+        }
+        span
+    }
+
+    /// Reads and parses the template of a component. One that is missing is empty.
+    fn template(
+        &self,
+        project: &Project,
+        class: ClassId,
+        template: Option<&TemplateSource>,
+        allocator: &'t Allocator,
+    ) -> (ParsedTemplate<'t>, TemplateMapping) {
+        let options = project.options();
+        let parse = |text, mapping| (parse_template(text, options, allocator), mapping);
+        match template {
+            Some(&TemplateSource::Inline { text, start }) => parse(
+                TemplateText::Literal { raw: self.slice(text), start },
+                TemplateMapping::Direct,
+            ),
+            Some(TemplateSource::Indirect { text, place }) => {
+                let mapping = TemplateMapping::Indirect { text: (&**text).into(), node: place.0 };
+                parse(TemplateText::Whole(allocator.alloc_str(text)), mapping)
+            }
+            Some(TemplateSource::External { place, .. }) => match project.template_file(class) {
+                Some(file) => {
+                    let text = project.host().read(project.path(file)).unwrap_or_default();
+                    let template = TemplateText::Whole(allocator.alloc_str(&text));
+                    let node = place.0;
+                    parse(template, TemplateMapping::External { file, text: text.into(), node })
+                }
+                None => parse(TemplateText::Whole(""), TemplateMapping::Direct),
+            },
+            None => parse(TemplateText::Whole(""), TemplateMapping::Direct),
+        }
+    }
+}
+
+/// The text of a template before it is parsed.
+#[derive(Clone, Copy, Debug)]
+pub enum TemplateText<'t> {
+    /// Between the quotes of a string of a source file.
+    Literal {
+        /// The text as it is in the file, with its escapes.
+        raw: &'t str,
+        /// Where it starts in the file, in UTF-16 units.
+        start: u32,
+    },
+    /// A file, or the value of an expression.
+    Whole(&'t str),
+}
+
+/// A template, parsed in the way that keeps all positions.
+pub struct ParsedTemplate<'t> {
+    /// The nodes. None if the parser of HTML has found an error.
+    pub nodes: &'t [R3Node<'t>],
+    /// The text that their spans count in.
+    pub text: &'t str,
+    /// Where they are in the file or the value.
+    pub offsets: OffsetMap,
+    /// The errors.
+    pub errors: Vec<TemplateParseError>,
+}
+
+/// Parses a template for type checking (`diagNodes` of `annotations/component/src/resources.ts`).
+pub fn parse_template<'t>(
+    text: TemplateText<'t>,
+    options: &Options,
+    allocator: &'t Allocator,
+) -> ParsedTemplate<'t> {
+    let literal = match text {
+        TemplateText::Literal { raw, start } => OffsetMap::of_literal(raw, start),
+        TemplateText::Whole(_) => None,
+    };
+    let is_literal = literal.is_some();
+    let (raw, (text, mut offsets)) = match (text, literal) {
+        (TemplateText::Literal { raw, .. }, Some((text, offsets))) => {
+            let text: &str = allocator.alloc_str(&text);
+            (raw, (text, offsets))
+        }
+        // One with an escape that is an error of the source file.
+        (TemplateText::Literal { raw, start }, None) => (raw, (raw, OffsetMap::new(raw, start))),
+        (TemplateText::Whole(text), _) => (text, (text, OffsetMap::new(text, 0))),
+    };
+    let supports = |major, minor| {
+        let version = options.angular_version;
+        version.is_none_or(|version| (version.major, version.minor) >= (major, minor))
+    };
+    let parse_options = ParseTemplateOptions {
+        preserve_whitespaces: true,
+        preserve_line_endings: true,
+        preserve_significant_whitespace: true,
+        enable_block_syntax: supports(17, 0),
+        enable_let_syntax: supports(18, 1),
+        enable_selectorless: options.enable_selectorless,
+        tokenize_expansion_forms: true,
+        i18n_normalize_line_endings_in_icus: is_literal,
+        syntax: TemplateSyntax::of(options.angular_version),
+        leading_trivia_chars: None,
+        ..ParseTemplateOptions::default()
+    };
+    let html = HtmlParser::with_options(allocator, text, "", &parse_options).parse();
+    offsets.add_expressions(&html.nodes);
+    let mut errors = html.errors;
+    let mut nodes: &[R3Node<'_>] = &[];
+    if errors.is_empty() {
+        let html = &*allocator.alloc(html.nodes);
+        let literal = RawLiteral { text: raw, is_template_literal: false };
+        let transform_options = TransformOptions {
+            angular_version: options.angular_version,
+            ..TransformOptions::default()
+        };
+        let r3 = HtmlToR3Transform::new(allocator, text, transform_options)
+            .with_untrimmed_nodes(html)
+            .with_raw_literal((is_literal && raw.contains('\\')).then_some(literal))
+            .with_selectorless(options.enable_selectorless)
+            .transform(html);
+        nodes = allocator.alloc(r3.nodes);
+        errors = r3.errors;
+    }
+    // Upstream takes them from the parse of the compilation, whose spans leave out white space at
+    // their start. The transform does so for the errors that have such a span.
+    let errors = errors.into_iter().map(|error| TemplateParseError {
+        span: offsets.span(Span::new(error.span.start.offset, error.span.end.offset)),
+        message: error.msg,
+    });
+    ParsedTemplate { nodes, text, errors: errors.collect(), offsets }
+}
+
+/// Answers with the registry of the project.
+struct ProjectEmitter<'r>(&'r Registry<'r>);
+
+fn import_flags(flags: EmitFlags) -> ImportFlags {
+    match flags {
+        EmitFlags::Value => ImportFlags::VALUE,
+        EmitFlags::Type => ImportFlags::TYPE,
+        EmitFlags::Transform => {
+            ImportFlags { allow_relative_dts_imports: false, ..ImportFlags::TYPE }
+        }
+    }
+}
+
+impl<'r> ReferenceEmitter<'r> for ProjectEmitter<'r> {
+    fn class(&self, class: ClassId) -> &'r ClassRecord {
+        self.0.class(class)
+    }
+
+    fn path(&self, file: FileId) -> &'r str {
+        self.0.project().path(file)
+    }
+
+    fn source_text(&self, file: FileId) -> Option<Cow<'r, str>> {
+        let project = self.0.project();
+        project.host().read(project.path(file))
+    }
+
+    fn is_declaration_file(&self, file: FileId) -> bool {
+        self.0.project().record(file).is_some_and(|record| record.is_declaration_file)
+    }
+
+    fn transform_type(&self, input: &FlatInput<'r>) -> Option<TransformType<'r>> {
+        let function = match input.record.transform.as_deref()? {
+            InputTransform::Unknown => return Some(TransformType::Unknown),
+            InputTransform::Type(text) => {
+                return Some(TransformType::Type { text, file: input.file, owner: Owner::None });
+            }
+            InputTransform::Function(function) => function,
+        };
+        let symbol = self.0.project().resolve(input.file, function)?;
+        let SymbolKind::Declaration(declaration) = symbol.kind else { return None };
+        let DeclarationKind::Function(function) = &declaration.kind else { return None };
+        match &function.transform {
+            TransformParameter::None => Some(TransformType::Unknown),
+            TransformParameter::Typed(text) => {
+                Some(TransformType::Type { text, file: symbol.file, owner: symbol.owner })
+            }
+            // These are errors, and the class has no metadata then.
+            _ => None,
+        }
+    }
+
+    fn emit_class(
+        &self,
+        reference: &Reference<'r>,
+        into: EmitInto,
+        flags: EmitFlags,
+    ) -> Result<Emitted<'r>, String> {
+        self.0.emit_class(reference, into, import_flags(flags))
+    }
+
+    fn emit_type(
+        &self,
+        file: FileId,
+        name: &'r SymbolRef,
+        owner: Owner<'r>,
+        into: EmitInto,
+        flags: EmitFlags,
+    ) -> Result<Emitted<'r>, String> {
+        if flags == EmitFlags::Transform && !matches!(name.root, Root::TypeParameter(_)) {
+            match self.0.project().resolve(file, name) {
+                Some(Symbol { kind: SymbolKind::Global(name), .. }) => {
+                    return Ok(Emitted::Local(name));
+                }
+                Some(Symbol { kind: SymbolKind::Class(class), owner: own, .. }) => {
+                    let owner = if own == Owner::None { owner } else { own };
+                    let reference = Reference { owner, ..Reference::to(class) };
+                    return self.emit_class(&reference, into, flags);
+                }
+                // The registry has no way to say the owner for these.
+                _ => {}
+            }
+        }
+        self.0.emit_type(file, name, into)
+    }
+}

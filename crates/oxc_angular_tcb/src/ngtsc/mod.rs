@@ -20,6 +20,9 @@
 //! [`import_manager`] is a port of `src/ngtsc/translator/src/import_manager`. [`diagnostics`],
 //! [`reference_emitter`] and [`source_file`] stand for what upstream has elsewhere.
 //!
+//! [`project`] makes the check files of a project, in place of the handlers of
+//! `src/ngtsc/annotations`.
+//!
 //! `source.ts`, `line_mappings.ts` and the rest of `tcb_util.ts` are about diagnostics of
 //! TypeScript. They are in `oxc_angular_typecheck`, and so is `getTypeCheckingConfig`, which makes
 //! the [`TypeCheckingConfig`](crate::api::TypeCheckingConfig).
@@ -31,6 +34,7 @@ pub mod dom;
 pub mod environment;
 pub mod import_manager;
 pub mod oob;
+pub mod project;
 pub mod reference_emit_environment;
 pub mod reference_emitter;
 pub mod shim;

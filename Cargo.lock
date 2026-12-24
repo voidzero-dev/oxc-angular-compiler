@@ -1223,6 +1223,7 @@ dependencies = [
  "oxc_parser",
  "oxc_span",
  "oxc_str",
+ "rayon",
  "rustc-hash",
  "serde",
  "serde_json",
