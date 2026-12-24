@@ -502,7 +502,7 @@ fn too_deep_parse_results() {
 }
 
 /// Statements that nest `n` levels deep each.
-fn deep_statements(n: usize) -> [String; 12] {
+fn deep_statements(n: usize) -> [String; 13] {
     [
         format!("x = {};", nested(n, "[", "", "]")),
         format!("x = {};", nested(n, "{ a: ", "1", " }")),
@@ -516,6 +516,7 @@ fn deep_statements(n: usize) -> [String; 12] {
         nested(n, "function f() {", "", "}"),
         nested(n, "namespace N { export ", "const a = 1;", "}"),
         format!("x = {}a;", "a.b + ".repeat(8 * n)),
+        format!("{}a();", "if (a) ".repeat(4 * n)),
     ]
 }
 
@@ -593,5 +594,22 @@ fn sources_within_the_limit_compile() {
         for shallow in deep_statements(1) {
             compile(&(shallow + "\n").repeat(MAX_SOURCE_DEPTH + 10));
         }
+        // Large tables, which `<`s and regular expressions don't make deep
+        for item in [
+            "1 << 1",
+            "a < 0",
+            "a < b",
+            "a<b.c",
+            "a <= 0",
+            "(n) => n < 0",
+            "a ? b < 0 : c",
+            "new Map<string, number>()",
+        ] {
+            compile(&format!("const x = [{}];", format!("{item}, ").repeat(MAX_SOURCE_DEPTH + 10)));
+        }
+        let members: String =
+            (0..MAX_SOURCE_DEPTH + 10).map(|i| format!("E{i} = 1 << 1, ")).collect();
+        compile(&format!("enum E {{ {members} }}"));
+        compile(&"if (a) /\\(\\(/.test(b);\n".repeat(MAX_SOURCE_DEPTH + 10));
     });
 }
