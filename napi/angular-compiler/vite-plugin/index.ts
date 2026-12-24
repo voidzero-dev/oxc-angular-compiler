@@ -18,6 +18,7 @@ import { pathToFileURL } from 'node:url'
 import { createDebug } from 'obug'
 import type {
   Connect,
+  DevEnvironment,
   EnvironmentModuleNode,
   ErrorPayload,
   HmrContext,
@@ -891,19 +892,28 @@ export function angular(options: PluginOptions = {}): Plugin[] {
     }
   }
 
-  // Have the module runners of servers load the app again if they have one of
-  // `files`. A server takes no component updates, and Vite tells its runner
-  // nothing: `handleHotUpdate` drops the module of a changed script, and no
-  // server module is known to use a template or stylesheet.
-  function reloadServers(files: Iterable<string>, server: ViteDevServer): void {
-    for (const { config, moduleGraph, hot } of Object.values(server.environments ?? {})) {
-      if (config.consumer !== 'server') continue
-      const loaded = [...files].filter((file) => moduleGraph.getModulesByFile(file)?.size)
-      if (loaded.length === 0) continue
-      // The runner loads the entry points that import `triggeredBy`, else all.
-      const triggeredBy = loaded.length === 1 ? loaded[0] : undefined
-      hot.send({ type: 'full-reload', path: '*', triggeredBy })
-    }
+  /** The server environments that have a module of one of `files`. */
+  function serversWith(files: string[], server: ViteDevServer): DevEnvironment[] {
+    return Object.values(server.environments ?? {}).filter(
+      ({ config, moduleGraph }) =>
+        config.consumer === 'server' &&
+        files.some((file) => moduleGraph.getModulesByFile(file)?.size),
+    )
+  }
+
+  // Have the module runner of a server load the app again for a change of
+  // `files`. It takes no component updates, and Vite tells it nothing:
+  // `handleHotUpdate` drops the module of a changed script, and no server module
+  // is known to use a template or stylesheet.
+  //
+  // Before the page is told, if possible: one that shows an error loads again at
+  // once, and a request that the runner answers while it drops its modules gets
+  // parts of two copies of `@angular/core` (NG0203).
+  function reloadServer({ moduleGraph, hot }: DevEnvironment, files: string[]): void {
+    const loaded = files.filter((file) => moduleGraph.getModulesByFile(file)?.size)
+    // The runner loads the entry points that import `triggeredBy`, else all.
+    const triggeredBy = loaded.length === 1 ? loaded[0] : undefined
+    hot.send({ type: 'full-reload', path: '*', triggeredBy })
   }
 
   // With `server.hmr: false` (always under Vitest) Vite never calls
@@ -2874,15 +2884,22 @@ export function angular(options: PluginOptions = {}): Plugin[] {
         invalidateCachedFile(ctx.file)
         // Before any branch, and with `liveReload` off too: whatever reload
         // follows must compile the files that read this one again.
-        const readers = readersOf(ctx.file)
+        const file = normalizePath(ctx.file)
+        const readers = [...readersOf(file)]
         invalidateModules(readers, ctx.server)
+        const servers = serversWith(readers, ctx.server)
+        for (const server of servers) reloadServer(server, [file, ...readers])
 
         const modules = pluginOptions.liveReload
           ? await updatePage(ctx)
           : modulesWithoutReload(ctx.file, ctx.modules)
         // Vite does it for the modules that are left.
         const isComplete = modules.length > 0 && modules.length === ctx.modules.length
-        reloadServers(isComplete ? readers : [normalizePath(ctx.file), ...readers], ctx.server)
+        if (!isComplete) {
+          for (const server of serversWith([file], ctx.server)) {
+            if (!servers.includes(server)) reloadServer(server, [file])
+          }
+        }
         return modules
       },
     }
@@ -2921,7 +2938,8 @@ export function angular(options: PluginOptions = {}): Plugin[] {
         // import could not be resolved.
         const failedUpdates = type === 'create' ? [...updateErrors.keys()] : []
         const mayFixPage = type === 'create' && failedFiles.size > 0
-        const readers = readersOf(file)
+        const readers = [...readersOf(file)]
+        for (const ssr of serversWith(readers, server)) reloadServer(ssr, readers)
         if (!pluginOptions.liveReload) {
           modules = modulesWithoutReload(file, modules)
         } else if (scriptDepReaders.has(file) || mayFixPage) {
@@ -2938,7 +2956,6 @@ export function angular(options: PluginOptions = {}): Plugin[] {
             dispatchComponentUpdate(server, id.slice(0, at), id.slice(at + 1))
           }
         }
-        reloadServers(readers, server)
         return modules
       },
     }

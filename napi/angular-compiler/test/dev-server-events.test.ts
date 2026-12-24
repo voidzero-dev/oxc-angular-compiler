@@ -221,6 +221,28 @@ const { template, styles, hostAttrs } = (A as any).ɵcmp;
     }
   })
 
+  // A page with an error loads again at once: its request must not reach a runner that still has
+  // the modules from before the edit.
+  it('is loaded again by the module runner before the page is told', async () => {
+    const { server, code, edit } = await start(files)
+    await code('/a.ts')
+    await code('/a.ts', 'ssr')
+    const toPage = vi.spyOn(server.environments.client.hot, 'send')
+    const toRunner = vi.spyOn(server.environments.ssr.hot, 'send')
+    for (const [file, content] of [
+      ['a.html', 'text-2'],
+      ['_partial.scss', '$left: 2px;'],
+      ['a.scss', '.a { left: 3px }'],
+    ] as const) {
+      toRunner.mockClear()
+      expect(await edit(file, content), file).toContain(UPDATE)
+      expect(toRunner, file).toHaveBeenCalledWith(expect.objectContaining({ type: 'full-reload' }))
+      expect(toRunner.mock.invocationCallOrder[0], file).toBeLessThan(
+        toPage.mock.invocationCallOrder[0]!,
+      )
+    }
+  })
+
   it('reloads a page that only has it from the server', async () => {
     const { code, edit } = await start(files)
     await code('/a.ts', 'ssr')
@@ -467,9 +489,9 @@ describe('an update', () => {
     'a.html': 'text-1',
     'a.scss': '.a { left: 1px }',
   }
-  /** What the page was told last. */
+  /** Of the last update that the page was told. */
   const timestampOf = (messages: HotPayload[]): number =>
-    messages.findLast((message) => message.type === 'custom')!.data.timestamp
+    messages.filter((message) => message.type === 'custom').at(-1)!.data.timestamp
 
   it('is for every page that is open', async () => {
     const { code, edit, messages, update } = await start(files)
