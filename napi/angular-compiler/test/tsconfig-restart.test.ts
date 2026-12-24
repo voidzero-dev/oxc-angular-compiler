@@ -20,6 +20,9 @@ import { describe, expect, it, onTestFinished, vi } from 'vitest'
 
 import { angular, type PluginOptions } from '../vite-plugin/index.js'
 
+// The builds and servers of one test can take seconds on a busy machine.
+vi.setConfig({ testTimeout: 60_000 })
+
 type Json = Record<string, unknown>
 
 const OPTIONS = { target: 'ES2022', module: 'preserve', experimentalDecorators: true }
@@ -313,7 +316,6 @@ describe('a changed tsconfig in `vite build --watch`', () => {
       app.write(file, files('one')[file]!)
       await app.builds('ONE')
     },
-    60_000,
   )
 
   it('warns about options that it cannot use', async () => {
@@ -333,5 +335,5 @@ describe('a changed tsconfig in `vite build --watch`', () => {
       },
       { timeout: 20_000, interval: 50 },
     )
-  }, 60_000)
+  })
 })

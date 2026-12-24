@@ -15,6 +15,9 @@ import { ssrManifestPlugin } from '../vite-plugin/angular-ssr-manifest-plugin.js
 import { angular } from '../vite-plugin/index.js'
 import { app, PAGE, project } from './fixtures/angular-ssr.js'
 
+// The builds and servers of one test can take seconds on a busy machine.
+vi.setConfig({ testTimeout: 60_000 })
+
 /** src/server.ts as `ng new --ssr` writes it, without express. */
 const SERVER = `
   import { AngularNodeAppEngine, createNodeRequestHandler, writeResponseToNodeResponse, createWebRequestFromNodeRequest } from '@angular/ssr/node'

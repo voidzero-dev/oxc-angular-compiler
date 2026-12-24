@@ -9,13 +9,16 @@ import { existsSync, readdirSync, readFileSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 
 import { createBuilder, createLogger } from 'vite'
-import { describe, expect, it } from 'vitest'
+import { describe, expect, it, vi } from 'vitest'
 
 import {
   ssrManifestPlugin,
   type SsrManifestPluginOptions,
 } from '../vite-plugin/angular-ssr-manifest-plugin.js'
 import { app, PAGE, PRERENDER_ALL, project, rendered, SERVER } from './fixtures/angular-ssr.js'
+
+// The builds and servers of one test can take seconds on a busy machine.
+vi.setConfig({ testTimeout: 60_000 })
 
 interface BuildOptions extends SsrManifestPluginOptions {
   /** The environments to build, in this order. */
