@@ -115,6 +115,44 @@ fn class_that_its_package_does_not_export_cannot_be_imported() {
     }
 }
 
+/// The classes of a list that a declaration file has the type of.
+#[test]
+fn host_directive_of_a_list_that_its_package_does_not_export() {
+    let index = "import {Hidden, Renamed} from './hidden';
+import {Gone} from './gone';
+export {Renamed as Other} from './hidden';
+export declare const HIDDEN: readonly [typeof Hidden];
+export declare const FINE: readonly [typeof Renamed];
+export declare const GONE: readonly [typeof Gone];
+";
+    let hidden = "import * as i0 from '@angular/core';
+export declare class Hidden { static ɵdir: i0.ɵɵDirectiveDeclaration<Hidden, 'h', never, {}, {}, never, never, true, never>; }
+export declare class Renamed { static ɵdir: i0.ɵɵDirectiveDeclaration<Renamed, 'r', never, {}, {}, never, never, true, never>; }
+";
+    let files = [
+        ("node_modules/lib/package.json", r#"{"name": "lib", "types": "./index.d.ts"}"#),
+        ("node_modules/lib/index.d.ts", index),
+        ("node_modules/lib/hidden.d.ts", hidden),
+    ];
+    let source = "import {Directive} from '@angular/core';
+import {HIDDEN, FINE, GONE} from 'lib';
+@Directive({hostDirectives: HIDDEN}) export class D1 {}
+@Directive({hostDirectives: [HIDDEN[0]]}) export class D2 {}
+@Directive({hostDirectives: [{directive: HIDDEN[0]}]}) export class D3 {}
+@Directive({hostDirectives: FINE}) export class D4 {}
+@Directive({hostDirectives: GONE}) export class D5 {}
+";
+    let expected = [
+        not_exported("HIDDEN", "Hidden"),
+        not_exported("HIDDEN[0]", "Hidden"),
+        not_exported("HIDDEN[0]", "Hidden"),
+        "NG1010 GONE: Host directive must be a reference Value could not be determined statically. "
+            .to_string(),
+    ];
+    let dir = TempDir::new().unwrap();
+    assert_eq!(errors(dir.path(), source, &files), expected);
+}
+
 const OUTSIDE: &str = "import {Directive, NgModule, ModuleWithProviders} from '@angular/core';
 @Directive({selector: 'd', standalone: false}) export class Dir {}
 @Directive({selector: 's'}) export class Alone {}

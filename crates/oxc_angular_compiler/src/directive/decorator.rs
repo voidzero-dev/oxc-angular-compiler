@@ -3719,7 +3719,7 @@ pub fn host_directives_error<'a>(
     }
 }
 
-/// NG3004 for the class of `entry`. ngtsc has it at the class, in its file.
+/// NG3004 for the class of `entry`.
 #[cfg(feature = "cross_file_elision")]
 fn unimportable_host_directive(
     entry: &HostDirectiveEntry<'_>,
@@ -3727,9 +3727,8 @@ fn unimportable_host_directive(
     consts: &StringConsts<'_>,
 ) -> Option<OxcDiagnostic> {
     let Some(HostDirectiveDeclaration::Imported(target)) = &entry.declaration else { return None };
-    let (class, reason) = consts.resolver()?.import_failure(target)?;
     let span = entry.written.map_or_else(|| expr.span(), GetSpan::span);
-    Some(FatalError::import_failure(&class, reason, span).into())
+    import_failure(target, span, consts).map(Into::into)
 }
 
 #[cfg(not(feature = "cross_file_elision"))]
@@ -3739,6 +3738,18 @@ fn unimportable_host_directive(
     _: &StringConsts<'_>,
 ) -> Option<OxcDiagnostic> {
     None
+}
+
+/// NG3004 for the class `target` when the output can't import it. ngtsc has it
+/// at the class, in its file.
+#[cfg(feature = "cross_file_elision")]
+fn import_failure(
+    target: &super::evaluator::ForeignRef,
+    span: Span,
+    consts: &StringConsts<'_>,
+) -> Option<FatalError> {
+    let (class, reason) = consts.resolver()?.import_failure(target)?;
+    Some(FatalError::import_failure(&class, reason, span))
 }
 
 fn read_host_directives<'a>(
@@ -3807,11 +3818,23 @@ fn read_host_directives<'a>(
             };
             let mut entry =
                 host_directive_class(allocator, class, written, consts).ok_or_else(|| {
-                    let message = if matches!(class, Value::Reference { .. }) {
-                        "Host directive reference must be a class"
-                    } else {
-                        "Host directive must be a reference"
-                    };
+                    // A class in a list of a package that doesn't export the class.
+                    #[cfg(feature = "cross_file_elision")]
+                    if let Value::Reference {
+                        kind: RefKind::Import { target: Some(target), .. },
+                        ..
+                    } = class
+                        && let span = written.map_or_else(|| expr.span(), GetSpan::span)
+                        && let Some(error) = import_failure(target, span, consts)
+                    {
+                        return error;
+                    }
+                    let message =
+                        if matches!(class, Value::Reference { .. }) && !class.is_unread_import() {
+                            "Host directive reference must be a class"
+                        } else {
+                            "Host directive must be a reference"
+                        };
                     let index = index.to_string();
                     match &value {
                         Value::Object(_) => error(message, class, &[&index, "directive"]),
