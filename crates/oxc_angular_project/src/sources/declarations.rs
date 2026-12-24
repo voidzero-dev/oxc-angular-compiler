@@ -8,7 +8,6 @@ use oxc_ast::ast::{
     Class, Declaration as DeclarationNode, ExportDefaultDeclarationKind, Expression, Function,
     Statement, TSModuleReference,
 };
-use oxc_span::GetSpan;
 use rustc_hash::FxHashSet;
 
 use super::injection::constructor;
@@ -382,11 +381,14 @@ impl<'a> Reader<'_, '_, 'a> {
             name: id.map_or(SourceRange { start: 0, end: 0 }, |id| file.range(id.span)),
         };
         let base = class.heritage.as_ref();
-        let base = base.map(|heritage| self.base(&heritage.expression, node.scope));
+        let base =
+            base.map(|heritage| self.values.evaluate(&heritage.expression, node.scope).value);
         ClassRecord {
             name: Name::from(id.map_or("", |id| id.name.as_str())),
             place: Local(place),
             is_top_level: node.scope == ScopeId::FILE,
+            blocks: self.names.blocks(node.scope),
+            needs_others: false,
             is_pending: base.as_ref().is_some_and(is_pending),
             type_parameters: type_parameters(
                 self.names,
@@ -407,18 +409,6 @@ impl<'a> Reader<'_, '_, 'a> {
             is_undecorated: false,
             errors: Local::default(),
         }
-    }
-
-    /// `readBaseClass`, of which there are two. That for a declaration file does not evaluate: a
-    /// constant with the type of a class is no class to it.
-    fn base(&self, expression: &'a Expression<'a>, scope: ScopeId) -> Value {
-        if self.names.is_declaration_file
-            && let Expression::Identifier(id) = expression
-            && let Meaning::Bound(_, Bound::Variable { .. }) = self.names.value(scope, &id.name)
-        {
-            return Value::Dynamic(self.names.file.place(expression.span()));
-        }
-        self.values.evaluate(expression, scope).value
     }
 
     fn statics(&self, node: &ClassNode<'a>) -> Box<[(Name, StaticMember)]> {

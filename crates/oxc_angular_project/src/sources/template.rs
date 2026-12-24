@@ -94,9 +94,9 @@ fn has_ng_content(text: &str) -> bool {
 
 /// Whether a text can have a `<link>`.
 fn has_link(text: &str) -> bool {
-    text.split('<').skip(1).any(|text| {
-        text.as_bytes().get(..4).is_some_and(|name| name.eq_ignore_ascii_case(b"link"))
-    })
+    text.split('<')
+        .skip(1)
+        .any(|text| text.as_bytes().get(..4).is_some_and(|name| name.eq_ignore_ascii_case(b"link")))
 }
 
 /// The components, directives and pipes that a template names by their class

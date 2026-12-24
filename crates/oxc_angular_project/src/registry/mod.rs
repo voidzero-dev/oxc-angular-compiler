@@ -45,6 +45,7 @@ pub mod component_scope;
 pub mod declarations;
 pub mod emitter;
 mod errors;
+mod explained;
 pub mod host_directives;
 pub mod lists;
 pub mod ng_module_scope;
@@ -205,7 +206,9 @@ impl<'p> Registry<'p> {
             match input.record.transform.as_deref() {
                 None | Some(InputTransform::Unknown) => {}
                 Some(InputTransform::Type(text)) => add(input.file, text),
-                Some(InputTransform::Function(function)) => functions.push((input.file, function)),
+                Some(InputTransform::Function(function)) => {
+                    functions.push((input.file, &function.symbol))
+                }
             }
         }
         for (file, function) in functions {

@@ -153,6 +153,7 @@ pub(super) fn missing_token(
         Some(ClassError {
             code: PARAM_MISSING_TOKEN,
             is_warning: false,
+            file: None,
             place: *place,
             message: format!(
                 "No suitable injection token for parameter '{parameter}' of class '{name}'.\n  \

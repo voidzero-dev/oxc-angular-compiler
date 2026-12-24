@@ -19,11 +19,16 @@ pub struct ClassRecord {
     /// Whether it is declared at the top level of the file. Another one has no name outside, and
     /// can have the name of a class that has.
     pub is_top_level: bool,
+    /// The blocks of the file that it is in, as numbers. The innermost comes first.
+    pub blocks: Box<[u32]>,
     /// Whether some of its metadata is [`Value::Pending`] or missing, because it is computed with
     /// a value of another file, such as an imported constant in the `selector`.
     /// [`Project::class`](crate::project::Project::class) then returns a record that
     /// [`complete_class`](crate::sources::complete_class) made.
     pub is_pending: bool,
+    /// Whether its metadata is an error unless other files have what it uses: an enum of
+    /// `@angular/core`, or the type that a transform takes.
+    pub needs_others: bool,
     /// Its type parameters.
     pub type_parameters: Box<[TypeParameter]>,
     /// What it extends.
@@ -95,6 +100,8 @@ pub struct ClassError {
     pub code: u32,
     /// Whether it is only a warning.
     pub is_warning: bool,
+    /// The file, if it is another one than that of the class.
+    pub file: Option<FileId>,
     /// Where it is.
     pub place: Place,
     /// The message. The lines of a chain are each indented by two spaces more than the one before.

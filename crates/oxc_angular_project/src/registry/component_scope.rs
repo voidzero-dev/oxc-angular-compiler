@@ -195,12 +195,19 @@ fn selectorless<'p>(
     let mut files = vec![class.file];
     let mut is_poisoned = registry.is_poisoned(class);
     let mut dependencies = Vec::new();
-    let mut seen = FxHashSet::default();
     let used = component.local_referenced_symbols.as_deref().unwrap_or_default();
-    for (name, root) in names(project.record(class.file)?) {
-        if !used.iter().any(|used| used == name) || !seen.insert(name) {
+    let mut available: Vec<(&str, Root)> = Vec::new();
+    for (name, root) in names(project.record(class.file)?, class.index) {
+        if !used.iter().any(|used| used == name) {
             continue;
         }
+        // Of two things with a name, the outer one has the place of the inner one (`Map.set`).
+        match available.iter_mut().find(|(known, _)| *known == name) {
+            Some((_, known)) => *known = root,
+            None => available.push((name, root)),
+        }
+    }
+    for (name, root) in available {
         let mut visited = Vec::new();
         let symbol = SymbolRef::new(root);
         let found = project.resolve_class(class.file, &symbol, &mut |file| visited.push(file));
@@ -222,9 +229,14 @@ fn selectorless<'p>(
 ///
 /// Upstream takes the statements of the file in the order of the text, and before them those of the
 /// blocks that the class is in. The record does not have where an import is, so here the imports
-/// come before the classes, as they do in a file; and it does not have the block that a class is
-/// in, so a class in a function finds no other one of that function.
-fn names(record: &FileRecord) -> impl Iterator<Item = (&str, Root)> {
+/// come before the classes, as they do in a file.
+fn names(record: &FileRecord, class: u32) -> impl Iterator<Item = (&str, Root)> {
+    let blocks = record.classes.get(class as usize).map_or(&[][..], |class| &class.blocks);
+    let in_blocks = blocks.iter().flat_map(|block| {
+        let classes = (0..).zip(&record.classes);
+        classes.filter(move |(_, class)| class.blocks.first() == Some(block))
+    });
+    let in_blocks = in_blocks.map(|(place, class)| (class.name.as_str(), Root::Class(place)));
     let imports = record.imports.iter().enumerate();
     let (defaults, named): (Vec<_>, Vec<_>) = imports
         .filter(|(_, import)| !import.is_type_only && import.imported.is_some())
@@ -245,5 +257,5 @@ fn names(record: &FileRecord) -> impl Iterator<Item = (&str, Root)> {
     let classes = classes.map(|(place, class)| {
         (class.name.as_str(), Root::Class(u32::try_from(place).expect("fewer than 2^32 classes")))
     });
-    imports.chain(classes)
+    in_blocks.chain(imports).chain(classes)
 }

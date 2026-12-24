@@ -15,9 +15,9 @@ use oxc_ast::ast::{
     BindingPattern, Class, ClassElement, Declaration as DeclarationNode,
     ExportDefaultDeclarationKind, Expression, FormalParameters, Function,
     ImportDeclarationSpecifier, MethodDefinitionKind, ModuleExportName, PropertyKey, Statement,
-    TSEnumDeclaration, TSImportEqualsDeclaration, TSModuleReference, TSNamespaceDeclaration,
-    TSNamespaceDeclarationBody, TSType, TSTypeAnnotation, TSTypeName, TSTypeParameterDeclaration,
-    TSTypeParameterInstantiation, VariableDeclarator,
+    TSEnumDeclaration, TSImportEqualsDeclaration, TSImportType, TSModuleReference,
+    TSNamespaceDeclaration, TSNamespaceDeclarationBody, TSType, TSTypeAnnotation, TSTypeName,
+    TSTypeParameterDeclaration, TSTypeParameterInstantiation, VariableDeclarator,
 };
 use oxc_ast_visit::Visit;
 use oxc_span::{GetSpan, Span};
@@ -123,6 +123,8 @@ pub struct Names<'f, 'a> {
     pub classes: Vec<ClassNode<'a>>,
     module_places: FxHashMap<&'a str, u32>,
     import_places: FxHashMap<&'a str, u32>,
+    /// The imports without a name for `import("module").X` types, by their module.
+    type_import_places: FxHashMap<&'a str, u32>,
     class_places: FxHashMap<u32, u32>,
     /// The first one is that of the file.
     scopes: Vec<Scope<'a>>,
@@ -151,11 +153,26 @@ impl<'f, 'a> Names<'f, 'a> {
             classes,
             module_places: FxHashMap::default(),
             import_places: FxHashMap::default(),
+            type_import_places: FxHashMap::default(),
             scopes,
             namespaces,
         };
         for statement in &file.program.body {
             names.read_import(statement);
+        }
+        // In a source file no list of classes has such a type.
+        let mut type_imports = TypeImports::default();
+        if is_declaration_file && file.text.contains("import(") {
+            type_imports.visit_program(file.program);
+        }
+        for specifier in type_imports.0 {
+            if !names.type_import_places.contains_key(specifier)
+                && let Ok(place) = u32::try_from(names.imports.len())
+            {
+                names.type_import_places.insert(specifier, place);
+                let module = names.add_module(Some(specifier));
+                names.add_import("", module, None, true);
+            }
         }
         names
     }
@@ -244,6 +261,11 @@ impl<'f, 'a> Names<'f, 'a> {
         self.import_places.get(local).copied()
     }
 
+    /// The import of an `import("module").X` type of a declaration file.
+    pub fn type_import(&self, import: &TSImportType<'_>) -> Option<u32> {
+        self.type_import_places.get(import.source.value.as_str()?).copied()
+    }
+
     /// The module and the export of an import. The export is `None` for a namespace.
     pub fn imported(&self, import: u32) -> (&str, Option<&str>) {
         let import = &self.imports[import as usize];
@@ -274,6 +296,13 @@ impl<'f, 'a> Names<'f, 'a> {
             }
             bindings.bindings
         })
+    }
+
+    /// The scopes around something in a scope up to that of the file, which is not one of them.
+    pub fn blocks(&self, scope: ScopeId) -> Box<[u32]> {
+        let parent = |scope: &ScopeId| self.scopes[scope.0 as usize].parent;
+        let scopes = std::iter::successors(Some(scope), parent);
+        scopes.filter(|scope| *scope != ScopeId::FILE).map(|scope| scope.0).collect()
     }
 
     /// The statements of a scope.
@@ -605,6 +634,18 @@ impl<'a> Collector<'a> {
             start: starts.map(|span| span.start).min().unwrap_or(class.span.start),
             scope,
         });
+    }
+}
+
+/// The modules of the `import("module").X` types of a file.
+#[derive(Default)]
+struct TypeImports<'a>(Vec<&'a str>);
+
+impl<'a> Visit<'a> for TypeImports<'a> {
+    fn enter_node(&mut self, kind: AstKind<'a>) {
+        if let AstKind::TSImportType(import) = kind {
+            self.0.extend(import.source.value.as_str());
+        }
     }
 }
 

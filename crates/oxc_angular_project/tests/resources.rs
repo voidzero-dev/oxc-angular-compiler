@@ -49,13 +49,15 @@ fn the_host_template_and_styles_are_where_ngtsc_has_them() {
     }
 }
 
-/// An error of the recording without what this crate does not have.
-///
-/// The nodes that explain why a value is dynamic (`traceDynamicValue`) are not ported.
-fn without_trace(mut error: Value) -> Value {
-    let message = error["message"].as_str().unwrap_or_default();
-    if message.ends_with("Value could not be determined statically.") {
-        error["related"] = json!([]);
+/// The errors of the recording. That a value is a global one, the host of these tests does not know.
+fn expected_error(error: &Value) -> Value {
+    let mut error = error.clone();
+    for related in error["related"].as_array_mut().into_iter().flatten() {
+        let message = related["message"].as_str().unwrap_or_default();
+        if message.starts_with("A value for 'Math' cannot be determined statically") {
+            let file = "resources/src/main.ts";
+            *related = json!({ "file": file, "start": 3535, "length": 4, "message": "Unknown reference." });
+        }
     }
     error
 }
@@ -90,8 +92,7 @@ fn a_class_has_the_errors_of_ngtsc() {
         let (golden, project) = open(name);
         let registry = Registry::new(&project);
         let expected = golden.list("structuralDiagnostics").iter();
-        let expected: Vec<_> =
-            expected.map(|error| without_trace(error.clone()).to_string()).collect();
+        let expected: Vec<_> = expected.map(|error| expected_error(error).to_string()).collect();
         let sources = golden.sources().map(|source| project.file(&golden.path(source)));
         let actual = sources.flat_map(|file| registry.diagnostics(file));
         let actual = actual.map(|found| error(&golden, &project, &found).to_string());

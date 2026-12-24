@@ -6,7 +6,11 @@ const { REPO } = require('../../../oxc_angular_tcb/tools/oracle/upstream.cjs')
 const { writeCases } = require('./golden.cjs')
 
 /** The directories of the projects of the tests, in `crates`. */
-const FIXTURES = ['oxc_angular_project/tests/fixtures', 'oxc_angular_tcb/tests/golden/projects']
+const FIXTURES = [
+  'oxc_angular_project/tests/fixtures',
+  'oxc_angular_tcb/tests/golden/projects',
+  'oxc_angular_typecheck/tests/fixtures',
+]
 
 /**
  * Compiles a project as `ngc --noEmit` does. The record has what `ngc` reports, and also what each

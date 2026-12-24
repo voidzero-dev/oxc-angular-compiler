@@ -12,7 +12,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use oxc_angular_compiler::AngularVersion;
-use oxc_angular_project::host::Host;
+use oxc_angular_project::host::{GlobalValue, Host};
 use oxc_angular_project::options::Options as ProjectOptions;
 use oxc_angular_project::project::Project;
 use oxc_angular_project::registry::Registry;
@@ -78,6 +78,10 @@ impl Host for ProjectHost {
 
     fn resolve_module(&self, specifier: &str, from: &str) -> Option<String> {
         self.program.resolve_module(specifier, from)
+    }
+
+    fn global(&self, name: &str) -> Option<GlobalValue> {
+        self.program.global(name)
     }
 }
 

@@ -25,20 +25,21 @@ use oxc_span::{GetSpan, Span};
 use oxc_str::JSStr;
 use rustc_hash::FxHashMap;
 
+use super::complete::is_unreferenced_transform;
 use super::declarations::{parameter_type, transform_parameter};
 use super::host_bindings::read_host_bindings;
 use super::injection::injected_types;
 use super::members::{Member, MemberKind, add_members, core_decorator, is_structural, unique};
-use super::names::{ClassNode, Names, ScopeId, static_members};
+use super::names::{CORE, ClassNode, Meaning, Names, ScopeId, static_members};
 use super::template;
 use super::values::{Interpreter, OtherValues, is_open, is_pending, unwrap_expression};
 use crate::options::Options;
 use crate::record::{
     AnimationTriggerNames, BaseClass, ClassError, ClassRecord, ComponentRecord, DeferredImports,
     DirectiveRecord, Expression as Evaluated, InjectableRecord, InputRecord, InputTransform, Local,
-    Name,
-    NgContentSelectors, NgModuleRecord, OutputRecord, PipeRecord, Place, RelatedError, Root,
-    StyleSource, TemplateRecord, TemplateSource, TransformParameter, TypeText, Value,
+    Name, NgContentSelectors, NgModuleRecord, OutputRecord, PipeRecord, Place, RelatedError, Root,
+    StyleSource, TemplateRecord, TemplateSource, TransformFunction, TransformParameter, TypeText,
+    Value,
 };
 
 /// What other files know, if they were read already.
@@ -111,6 +112,12 @@ where
                 "NgModule" => record.ng_module = Some(Box::new(class.ng_module())),
                 name => {
                     let directive = class.directive(&analysis, name == "Component");
+                    let component = directive.component.as_ref();
+                    let is_function = |input: &InputRecord| {
+                        matches!(input.transform.as_deref(), Some(InputTransform::Function(..)))
+                    };
+                    record.needs_others = component.is_some_and(|it| it.core_enum.0.is_some())
+                        || directive.members.inputs.iter().any(is_function);
                     record.directive = Some(Box::new(directive));
                 }
             }
@@ -125,6 +132,7 @@ where
         record.is_pending &= self.others.is_none();
         let mut errors = self.errors(analysis.errors);
         errors.append(&mut in_template);
+        record.needs_others |= errors.iter().any(is_unreferenced_transform);
         record.errors = Local(errors.into_boxed_slice());
     }
 
@@ -143,7 +151,9 @@ where
         };
         record.is_injectable = is_registered || is_compiled();
         record.has_invalid_constructor = is_registered && analysis.has_invalid_constructor;
-        if analysis.is_service || analysis.injectable.is_some() || !analysis.shared_errors.is_empty()
+        if analysis.is_service
+            || analysis.injectable.is_some()
+            || !analysis.shared_errors.is_empty()
         {
             record.injectable = Some(Box::new(InjectableRecord {
                 is_service: analysis.is_service,
@@ -222,6 +232,7 @@ where
             Some(ClassError {
                 code,
                 is_warning: error.is_warning,
+                file: None,
                 place: place(error.span),
                 message: message.into(),
                 related: related
@@ -282,6 +293,16 @@ fn properties<'a>(
         };
         Some((name, &property.value))
     })
+}
+
+/// Whether an expression is a member of an enum that is imported from `@angular/core`.
+fn is_core_enum(names: &Names<'_, '_>, scope: ScopeId, expression: &Expression<'_>) -> bool {
+    let mut expression = unwrap_expression(expression);
+    while let Expression::StaticMemberExpression(member) = expression {
+        expression = unwrap_expression(&member.object);
+    }
+    let Expression::Identifier(id) = expression else { return false };
+    matches!(names.value(scope, &id.name), Meaning::Import(import) if names.imported(import).0 == CORE)
 }
 
 /// A class while its metadata is read.
@@ -453,14 +474,14 @@ impl<'a> DecoratedClass<'_, '_, '_, 'a> {
 
     /// The properties that `inputs` of the decorator lists, and the transforms of them
     /// (`parseInputsArray`).
-    fn listed_inputs(&mut self) -> (Box<[Name]>, FxHashMap<Name, Value>) {
+    fn listed_inputs(&mut self) -> (Box<[Name]>, FxHashMap<Name, (u32, Value)>) {
         let mut names = Vec::new();
         let mut transforms = FxHashMap::default();
         let Some(inputs) = self.field("inputs") else { return (Box::default(), transforms) };
         let Value::Array(inputs) = self.value(inputs) else {
             return (Box::default(), transforms);
         };
-        for input in inputs {
+        for (position, input) in (0..).zip(inputs) {
             match self.reader.values.closed(input) {
                 Value::String(mapping) => {
                     let field = mapping.split(':').next().unwrap_or_default();
@@ -484,7 +505,7 @@ impl<'a> DecoratedClass<'_, '_, '_, 'a> {
                     }
                     let Some(name) = name else { continue };
                     match transform {
-                        Some(transform) => transforms.insert(name.clone(), transform),
+                        Some(transform) => transforms.insert(name.clone(), (position, transform)),
                         None => transforms.remove(&name),
                     };
                     names.push(name);
@@ -499,7 +520,7 @@ impl<'a> DecoratedClass<'_, '_, '_, 'a> {
     fn inputs(
         &mut self,
         analysis: &ClassAnalysis,
-        listed: &FxHashMap<Name, Value>,
+        listed: &FxHashMap<Name, (u32, Value)>,
     ) -> Box<[InputRecord]> {
         let members = self.input_options();
         let mut inputs = Vec::with_capacity(analysis.fields.inputs.len());
@@ -508,10 +529,14 @@ impl<'a> DecoratedClass<'_, '_, '_, 'a> {
             let transform = if input.is_signal {
                 None
             } else if let Some(options) = members.get(name) {
-                let value = options.and_then(|options| self.transform_option(options));
-                value.and_then(|value| self.transform(&value))
+                options.and_then(|options| {
+                    let value = self.transform_option(options)?;
+                    self.transform(&value, (options, None))
+                })
             } else {
-                listed.get(name).and_then(|value| self.transform(value))
+                listed.get(name).and_then(|(position, value)| {
+                    self.transform(value, (self.field("inputs")?, Some(*position)))
+                })
             };
             inputs.push(InputRecord {
                 class_property_name: Name::from(name),
@@ -573,8 +598,13 @@ impl<'a> DecoratedClass<'_, '_, '_, 'a> {
         transform
     }
 
-    /// The type that a transform takes (`parseDecoratorInputTransformFunction`).
-    fn transform(&self, value: &Value) -> Option<InputTransform> {
+    /// The type that a transform takes (`parseDecoratorInputTransformFunction`). It is in an
+    /// expression, perhaps in one of the elements of that.
+    fn transform(
+        &self,
+        value: &Value,
+        (container, position): (&Expression<'_>, Option<u32>),
+    ) -> Option<InputTransform> {
         let names = self.reader.names;
         let parameter = match value {
             Value::Dynamic(place) => {
@@ -591,7 +621,12 @@ impl<'a> DecoratedClass<'_, '_, '_, 'a> {
             }
             Value::Reference(function) => match &function.symbol.root {
                 Root::Import(_) | Root::Foreign { .. } => {
-                    return Some(InputTransform::Function(function.symbol.clone()));
+                    return Some(InputTransform::Function(TransformFunction {
+                        symbol: function.symbol.clone(),
+                        place: function.place,
+                        container: self.place(container.span()),
+                        position,
+                    }));
                 }
                 _ => match self.reader.values.function(&function.symbol, self.scope) {
                     // That there are more signatures is an error, which the compiler has found.
@@ -618,6 +653,11 @@ impl<'a> DecoratedClass<'_, '_, '_, 'a> {
         let kept_deferred_imports = analysis.kept_deferred_imports.iter();
         let kept_deferred_imports = kept_deferred_imports.map(|import| self.place(*import));
         let kept_deferred_imports = Local(kept_deferred_imports.collect());
+        let core_enum = ["encapsulation", "changeDetection"].into_iter().find_map(|name| {
+            let field = self.field(name)?;
+            let place = self.place(field.span());
+            is_core_enum(self.reader.names, self.scope, field).then_some((name, place))
+        });
         let foreign_imports = self.foreign_imports().filter(|_| is_standalone);
         let schemas = if !is_standalone {
             None
@@ -680,6 +720,7 @@ impl<'a> DecoratedClass<'_, '_, '_, 'a> {
             imports,
             deferred_imports,
             kept_deferred_imports,
+            core_enum: Local(core_enum),
             foreign_imports,
             view_providers: self.providers("viewProviders"),
             schemas,
@@ -701,6 +742,7 @@ impl<'a> DecoratedClass<'_, '_, '_, 'a> {
         let error = |code, place, message: String| ClassError {
             code,
             is_warning: false,
+            file: None,
             place,
             message: message.into(),
             related: Box::default(),

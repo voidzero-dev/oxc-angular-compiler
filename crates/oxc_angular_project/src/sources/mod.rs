@@ -14,6 +14,7 @@
 //! | [`decorators`]      | the metadata of the decorated classes                              |
 //! | [`members`]         | guards, coerced and restricted fields, public methods              |
 //! | `complete`          | classes that are computed with values of other files               |
+//! | `explain`           | why an expression cannot be evaluated, for an error                |
 //! | [`injection`]       | the types that the constructors inject by                          |
 //! | [`resources`]       | the files of a component that are not there                        |
 //! | `template`          | the `<ng-content>`s of a template, and the names it uses           |
@@ -31,10 +32,12 @@ use decorators::MetadataReader;
 use names::Names;
 
 pub use complete::complete_class;
+pub(crate) use complete::lacks_core;
 
 mod complete;
 pub mod declarations;
 pub mod decorators;
+pub(crate) mod explain;
 pub mod host_bindings;
 pub mod injection;
 pub mod members;

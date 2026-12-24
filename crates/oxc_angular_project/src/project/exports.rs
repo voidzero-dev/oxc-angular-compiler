@@ -366,6 +366,12 @@ impl Project {
         Some((at, path))
     }
 
+    /// An export of a file, by its name.
+    pub(crate) fn export<'p>(&'p self, file: FileId, name: &'p Name) -> Option<Symbol<'p>> {
+        let module = Symbol { file, kind: SymbolKind::Module, owner: Owner::None };
+        self.exported(module, name, &mut |_| {})
+    }
+
     /// An export of a module, by its name.
     fn exported<'p>(
         &'p self,

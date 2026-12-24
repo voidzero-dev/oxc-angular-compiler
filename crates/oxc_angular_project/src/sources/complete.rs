@@ -14,15 +14,20 @@ use oxc_allocator::Allocator;
 use oxc_angular_compiler::component::metadata_reader::{ForeignRef, OtherFiles, StaticValue};
 
 use super::decorators::{MetadataReader, Others};
+use super::explain::{
+    Explained, Node, Resolver, VALUE_HAS_WRONG_TYPE, explain, place_in_parameter, place_of_type,
+};
 use super::injection::missing_token;
-use super::names::{Names, ScopeId};
+use super::names::{CORE, Names, ScopeId};
 use super::values::{Interpreter, OtherValues, is_dynamic, is_open, is_pending};
+use crate::diagnostics::Diagnostic;
 use crate::ids::{ClassId, FileId};
 use crate::parsed::ParsedFile;
 use crate::project::{Project, SymbolKind};
 use crate::record::{
-    ClassRecord, DeclarationKind, Local, Name, Place, Referenced, Root, StaticMember, SymbolRef,
-    TemplateRecord, Value,
+    ClassError, ClassRecord, DeclarationKind, InputTransform, Local, Name, Place, Referenced,
+    RelatedError, Root, StaticMember, SymbolRef, TemplateRecord, TransformParameter, TypeText,
+    Value,
 };
 use crate::reference::Owner;
 
@@ -30,14 +35,29 @@ use crate::reference::Owner;
 const MAX_STEPS: u32 = 1 << 16;
 const MAX_DEPTH: u32 = 32;
 
+// A code of upstream's `ErrorCode`.
+const IMPORT_GENERATION_FAILURE: u32 = 3004;
+
 /// Reads a class again whose metadata is computed with values of other files.
 ///
 /// `None` if that is what its file has.
 pub fn complete_class(project: &Project, class: ClassId) -> Option<ClassRecord> {
     let incomplete = project.incomplete_class(class);
     let record = incomplete.is_pending.then(|| read_again(project, class));
-    let ClassRecord { name, injected, .. } = record.as_ref().unwrap_or(incomplete);
-    let Some(error) = missing_token(project, class, name, injected) else { return record };
+    let known = record.as_ref().unwrap_or(incomplete);
+    // The metadata of a directive comes first, then what it injects, then what only a component has.
+    let transform_error = transform_error(project, class, known);
+    let missing_token = || missing_token(project, class, &known.name, &known.injected);
+    let missing = if transform_error.is_none() { missing_token() } else { None };
+    let Some(error) = missing else {
+        let error = transform_error.or_else(|| missing_core_enum(project, class.file, known));
+        let Some(error) = error else { return record };
+        let mut record = record.unwrap_or_else(|| incomplete.clone());
+        record.is_injectable = record.injectable.as_ref().is_some_and(|it| it.is_registered);
+        record.directive = None;
+        record.errors = Local(Box::new([error]));
+        return Some(record);
+    };
     let mut record = record.unwrap_or_else(|| incomplete.clone());
     // The handler that stops at it forgets what it has found before.
     let stops = record.stops_at_missing_token();
@@ -61,6 +81,204 @@ pub fn complete_class(project: &Project, class: ClassId) -> Option<ClassRecord> 
         record.errors = Local(Box::new([error]));
     }
     Some(record)
+}
+
+/// Whether a file imports `@angular/core`, and that is not there. Then nothing of it has a value.
+pub fn lacks_core(project: &Project, file: FileId) -> bool {
+    let modules = project.record(file).map_or(&[][..], |record| &record.modules);
+    let core = (0..).zip(modules).find(|(_, module)| *module == CORE);
+    core.is_some_and(|(core, _)| project.module(file, core).is_none())
+}
+
+/// The error of a component with an enum of `@angular/core`, if that is not there
+/// (`resolveEnumValue`).
+fn missing_core_enum(project: &Project, file: FileId, record: &ClassRecord) -> Option<ClassError> {
+    let component = record.directive.as_ref()?.component.as_ref()?;
+    let (name, place) = component.core_enum.0?;
+    if !lacks_core(project, file) {
+        return None;
+    }
+    let of = if name == "encapsulation" { "ViewEncapsulation" } else { "ChangeDetectionStrategy" };
+    let message = format!(
+        "{name} must be a member of {of} enum from @angular/core\n  Value could not be determined \
+         statically."
+    );
+    Some(ClassError {
+        code: VALUE_HAS_WRONG_TYPE,
+        is_warning: false,
+        file: None,
+        place,
+        message: message.into(),
+        related: Box::default(),
+    })
+}
+
+const UNREFERENCED_TRANSFORM: &str = "Input transform function could not be referenced";
+
+/// Whether an error is that of a function of another file for which a file has no name. What the
+/// reader of the file cannot know is where that function is.
+pub(super) fn is_unreferenced_transform(error: &ClassError) -> bool {
+    error.code == VALUE_HAS_WRONG_TYPE && error.message.starts_with(UNREFERENCED_TRANSFORM)
+}
+
+/// The value of a transform. Its place can be that of the argument of the `@Input`, or of the
+/// `inputs` of the class.
+fn transform_value(
+    project: &Project,
+    class: ClassId,
+    place: Place,
+    position: Option<u32>,
+) -> Option<Explained> {
+    let mut value = explain(project, class, place, Resolver::None)?.value.ok()?;
+    if let Explained::Array(inputs) = &value {
+        value = inputs.get(position? as usize)?.clone();
+    }
+    if let Explained::Object(entries) = &value {
+        value = entries.iter().find(|(name, _)| name == "transform")?.1.clone();
+    }
+    Some(value)
+}
+
+/// The error of an input with a transform of another file
+/// (`parseDecoratorInputTransformFunction`). For a function of the same file the reader has found it.
+fn transform_error(project: &Project, class: ClassId, record: &ClassRecord) -> Option<ClassError> {
+    let Some(directive) = record.directive.as_deref() else {
+        let mut errors = record.errors.0.iter();
+        let place = errors.find(|error| is_unreferenced_transform(error))?.place;
+        let value = transform_value(project, class, place, None)?;
+        let Explained::Reference(reference) = &value else { return None };
+        let message = if reference.is_function() {
+            UNREFERENCED_TRANSFORM
+        } else {
+            "Input transform must be a function"
+        };
+        return Some(class_error(value.wrong_type(reference.node, message)));
+    };
+    directive.members.inputs.iter().find_map(|input| {
+        let InputTransform::Function(function) = input.transform.as_deref()? else { return None };
+        let mut is_function = false;
+        let mut message = "Input transform must be a function";
+        if let Some(found) = project.resolve(class.file, &function.symbol)
+            && let SymbolKind::Declaration(declaration) = found.kind
+            && let DeclarationKind::Function(declared) = &declaration.kind
+        {
+            let is_named = function.symbol.path.is_empty();
+            is_function = true;
+            message = match &declared.transform {
+                TransformParameter::Generic => "Input transform function cannot be generic",
+                TransformParameter::Overloaded => {
+                    "Input transform function cannot have multiple signatures"
+                }
+                // It is a member of an `import * as namespace`.
+                _ if !is_named => UNREFERENCED_TRANSFORM,
+                TransformParameter::None => return None,
+                TransformParameter::Typed(ty) => {
+                    let function = (found.file, declaration.name.as_str());
+                    return hidden_type(project, class.file, function, ty);
+                }
+                TransformParameter::Untyped => {
+                    "Input transform function first parameter must have a type"
+                }
+                TransformParameter::Rest => {
+                    "Input transform function first parameter cannot be a spread parameter"
+                }
+            };
+        }
+        let value = transform_value(project, class, function.place, function.position)?;
+        let node = match &value {
+            Explained::Dynamic(value) => value.node,
+            Explained::Reference(reference) if is_function || !reference.is_function() => {
+                reference.node
+            }
+            // A constant can be another name for a function.
+            Explained::Reference(reference) => {
+                if reference.is_named_in(class.file) {
+                    return None;
+                }
+                message = UNREFERENCED_TRANSFORM;
+                reference.node
+            }
+            _ => {
+                let node = Node { file: class.file, range: function.container.0 };
+                return Some(class_error(match function.position {
+                    None => value.wrong_type(node, message),
+                    Some(position) => {
+                        let message = format!(
+                            "Transform of value at position {position} of @Directive.inputs array \
+                             must be a function"
+                        );
+                        value.wrong_type(node, &message)
+                    }
+                }));
+            }
+        };
+        Some(class_error(value.wrong_type(node, message)))
+    })
+}
+
+/// The error of a class for something that was evaluated again.
+fn class_error(error: Diagnostic) -> ClassError {
+    let related = error.related.into_iter().map(|related| RelatedError {
+        file: Some(related.file),
+        place: Local(related.range),
+        message: related.message.into(),
+    });
+    ClassError {
+        code: error.code,
+        is_warning: false,
+        file: Some(error.file),
+        place: Local(error.range),
+        message: error.message.into(),
+        related: related.collect(),
+    }
+}
+
+/// The error if a function of another file takes a type which only that file has
+/// (`assertEmittableInputType`).
+fn hidden_type(
+    project: &Project,
+    file: FileId,
+    (function_file, function): (FileId, &str),
+    ty: &TypeText,
+) -> Option<ClassError> {
+    ty.names().find_map(|(name, symbol)| {
+        // Upstream looks at no `ns.X`.
+        if !symbol.path.is_empty() || matches!(symbol.root, Root::TypeParameter(_)) {
+            return None;
+        }
+        let hidden = project.resolve(function_file, symbol)?;
+        let (declared, place) = match hidden.kind {
+            SymbolKind::Class(class) => {
+                let class = project.incomplete_class(class);
+                (&class.name, Some(Local(class.place.0.class)))
+            }
+            SymbolKind::Declaration(declaration) => (&declaration.name, None),
+            _ => return None,
+        };
+        if hidden.file == file
+            || hidden.owner != Owner::None
+            || project.exports(hidden.file).name_of(hidden.file, declared).is_some()
+        {
+            return None;
+        }
+        let place = place.or_else(|| place_of_type(project, hidden.file, declared))?;
+        let message = format!(
+            "Unable to import type {declared}.\n  The symbol is not exported from {}.",
+            project.path(hidden.file)
+        );
+        Some(ClassError {
+            code: IMPORT_GENERATION_FAILURE,
+            is_warning: false,
+            file: Some(function_file),
+            place: place_in_parameter(project, function_file, function, name)?,
+            message: message.into(),
+            related: Box::new([RelatedError {
+                file: Some(hidden.file),
+                place,
+                message: "The type is declared here.".into(),
+            }]),
+        })
+    })
 }
 
 /// Reads a class with the values of the other files.

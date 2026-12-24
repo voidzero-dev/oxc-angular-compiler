@@ -181,7 +181,7 @@ impl Project {
     /// If the id is not that of a class. Ids are only valid until the next update.
     pub fn class(&self, class: ClassId) -> &ClassRecord {
         let record = self.incomplete_class(class);
-        if !record.is_pending && record.injected.is_empty() {
+        if !record.is_pending && !record.needs_others && record.injected.is_empty() {
             return record;
         }
         self.completed_class(class).unwrap_or(record)

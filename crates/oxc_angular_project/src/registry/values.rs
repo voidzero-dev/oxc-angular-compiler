@@ -243,6 +243,10 @@ impl<'p> Evaluator<'p> {
         match self.modules_with_providers {
             ModulesWithProviders::Unknown => Resolved::Dynamic(place),
             ModulesWithProviders::Type => self.reference(file, ng_module, owner),
+            // Only a type of a declaration file can be `import("module").X` (`typeNodeToValueExpr`).
+            ModulesWithProviders::Known if self.is_type_import(file, &ng_module.symbol.root) => {
+                Resolved::Dynamic(place)
+            }
             ModulesWithProviders::Known => {
                 let mut value = self.reference(file, ng_module, owner);
                 if let Resolved::Class(class) = &mut value {
@@ -272,10 +276,15 @@ impl<'p> Evaluator<'p> {
             }
             Root::Declaration(name) => Some(name),
             Root::Import(index) => {
-                Some(&self.project.record(file)?.imports.get(*index as usize)?.local)
+                let import = self.project.record(file)?.imports.get(*index as usize)?;
+                Some(&*import.local).filter(|name| !name.is_empty())
             }
             Root::Global(_) | Root::TypeParameter(_) | Root::Foreign { .. } => None,
         }
+    }
+
+    fn is_type_import(&self, file: FileId, root: &'p Root) -> bool {
+        matches!(root, Root::Import(_)) && self.identifier(file, root).is_none()
     }
 
     fn is_declaration_file(&self, file: FileId) -> bool {

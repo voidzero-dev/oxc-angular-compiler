@@ -332,8 +332,7 @@ impl<'o, 'r> CheckFiles<'o, 'r> {
             // Components that had errors in their scopes are not type-checked, and neither are those
             // that `resolve` has not returned anything for. That binds the template nevertheless.
             let has_failed = self.options.failed.is_some_and(|failed| failed.contains(&class));
-            let is_checked =
-                !has_failed && !scope.is_poisoned && self.registry.is_checked(class);
+            let is_checked = !has_failed && !scope.is_poisoned && self.registry.is_checked(class);
             if !is_checked && (has_failed || !self.registry.is_bound(class)) {
                 continue;
             }
@@ -726,7 +725,7 @@ impl<'r> ReferenceEmitter<'r> for ProjectEmitter<'r> {
             InputTransform::Type(text) => {
                 return Some(TransformType::Type { text, file: input.file, owner: Owner::None });
             }
-            InputTransform::Function(function) => function,
+            InputTransform::Function(function) => &function.symbol,
         };
         let symbol = self.0.project().resolve(input.file, function)?;
         let SymbolKind::Declaration(declaration) = symbol.kind else { return None };

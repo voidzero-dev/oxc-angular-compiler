@@ -92,10 +92,24 @@ pub enum InputTransform {
     Unknown,
     /// A type of this file.
     Type(TypeText),
-    /// That of a function of another file: [`FunctionRecord::transform`] there.
+    /// That of a function of another file.
+    Function(TransformFunction),
+}
+
+/// A function of another file that is the `transform` of an input.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TransformFunction {
+    /// The function. What it takes is the [`FunctionRecord::transform`] there.
     ///
     /// [`FunctionRecord::transform`]: super::FunctionRecord::transform
-    Function(SymbolRef),
+    pub symbol: SymbolRef,
+    /// Where it is named.
+    pub place: Place,
+    /// What an error is at if this has a value that is no function: the argument of the `@Input`,
+    /// or the `inputs` of the class.
+    pub container: Place,
+    /// Which one of the `inputs` of the class it is of, if it is one of them.
+    pub position: Option<u32>,
 }
 
 /// An output.
@@ -138,6 +152,9 @@ pub struct ComponentRecord {
     pub kept_deferred_imports: Local<Box<[Place]>>,
     /// The components of another framework in `imports`.
     pub foreign_imports: Option<Box<[Name]>>,
+    /// `encapsulation` or `changeDetection`, the first that has a value of `@angular/core`. It is an
+    /// error if that is not there.
+    pub core_enum: Local<Option<(&'static str, Place)>>,
     /// `viewProviders`.
     pub view_providers: Option<Expression>,
     /// `schemas`, unless it is a component of a declaration file.

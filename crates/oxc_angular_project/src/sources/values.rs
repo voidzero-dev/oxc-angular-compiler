@@ -18,8 +18,9 @@ use oxc_ast::ast::{
     Argument, ArrayExpression, ArrayExpressionElement, BindingPattern, CallExpression,
     ChainElement, Expression, Function, FunctionBody, LogicalOperator, ObjectExpression,
     ObjectPropertyKind, PropertyKey, ReturnStatement, Statement, TSEnumDeclaration,
-    TSEnumMemberName, TSLiteral, TSModuleReference, TSSignature, TSTupleElement, TSType,
-    TSTypeName, TSTypeOperatorOperator, TSTypeQueryExprName, TemplateLiteral, VariableDeclarator,
+    TSEnumMemberName, TSImportType, TSImportTypeQualifier, TSLiteral, TSModuleReference,
+    TSSignature, TSTupleElement, TSType, TSTypeName, TSTypeOperatorOperator, TSTypeQueryExprName,
+    TemplateLiteral, VariableDeclarator,
 };
 use oxc_span::{GetSpan, Span};
 use oxc_str::JSStr;
@@ -973,10 +974,11 @@ impl<'n, 'f, 'a> Interpreter<'n, 'f, 'a> {
         let returned = &function.return_type.as_ref()?.type_annotation;
         let context = Context { scope, parameters: None, container: place, depth: 0 };
         match self.module_type(returned, scope)? {
-            ModuleType::Type(ty) => {
-                let TSType::TSTypeReference(reference) = ty else { return None };
-                self.entity(&reference.type_name, context)
-            }
+            ModuleType::Type(ty) => match ty {
+                TSType::TSTypeReference(reference) => self.entity(&reference.type_name, context),
+                TSType::TSImportType(import) => self.import_type(import, context),
+                _ => None,
+            },
             ModuleType::Query(name) => self.entity(name, context),
         }
         .and_then(|value| match value {
@@ -1074,7 +1076,9 @@ impl<'n, 'f, 'a> Interpreter<'n, 'f, 'a> {
                 values.next().unwrap_or(dynamic)
             }
             TSType::TSTypeQuery(query) => match &query.expr_name {
-                TSTypeQueryExprName::TSImportType(_) => dynamic,
+                TSTypeQueryExprName::TSImportType(import) => {
+                    self.import_type(import, context).unwrap_or(dynamic)
+                }
                 name => {
                     let name = name.as_ts_type_name();
                     name.and_then(|name| self.entity(name, context)).unwrap_or(dynamic)
@@ -1091,6 +1095,7 @@ impl<'n, 'f, 'a> Interpreter<'n, 'f, 'a> {
                 }
                 self.class_type(&reference.type_name, context).unwrap_or(dynamic)
             }
+            TSType::TSImportType(import) => self.import_type(import, context).unwrap_or(dynamic),
             _ => dynamic,
         }
     }
@@ -1100,6 +1105,29 @@ impl<'n, 'f, 'a> Interpreter<'n, 'f, 'a> {
             || Value::Dynamic(self.place(element.span())),
             |element| self.visit_type(element, context),
         )
+    }
+
+    /// `visitImportType`
+    fn import_type(&self, import: &TSImportType<'a>, context: Context<'_, 'a>) -> Option<Value> {
+        let mut path = Vec::new();
+        let mut qualifier = import.qualifier.as_ref()?;
+        loop {
+            match qualifier {
+                TSImportTypeQualifier::Identifier(id) => {
+                    path.push(Name::from(id.name.as_str()));
+                    break;
+                }
+                TSImportTypeQualifier::QualifiedName(name) => {
+                    path.push(Name::from(name.right.name.as_str()));
+                    qualifier = &name.left;
+                }
+            }
+        }
+        path.reverse();
+        let root = Root::Import(self.names.type_import(import)?);
+        let symbol = SymbolRef { root, path: path.into_boxed_slice() };
+        let place = Local(context.container);
+        Some(Value::Reference(Box::new(Referenced { symbol, place, is_forward: false })))
     }
 
     /// `ReturnType<typeof function>` of a function with the type `ModuleWithProviders<T>`: `T`.
@@ -1304,7 +1332,7 @@ fn binds(pattern: &BindingPattern<'_>, name: &str) -> bool {
 }
 
 /// The `return` of a body, if it has nothing else.
-fn returned<'a>(body: &'a FunctionBody<'a>) -> Option<&'a ReturnStatement<'a>> {
+pub fn returned<'a>(body: &'a FunctionBody<'a>) -> Option<&'a ReturnStatement<'a>> {
     match body.statements.as_slice() {
         [Statement::ReturnStatement(returned)] if body.directives.is_empty() => Some(returned),
         _ => None,
@@ -1312,7 +1340,7 @@ fn returned<'a>(body: &'a FunctionBody<'a>) -> Option<&'a ReturnStatement<'a>> {
 }
 
 /// `X` in `() => X` (`expandForwardRef`)
-fn expand_forward_ref<'a>(argument: &'a Expression<'a>) -> Option<&'a Expression<'a>> {
+pub fn expand_forward_ref<'a>(argument: &'a Expression<'a>) -> Option<&'a Expression<'a>> {
     match unwrap_expression(argument) {
         Expression::ArrowFunctionExpression(function) => match function.get_expression() {
             Some(expression) => Some(expression),

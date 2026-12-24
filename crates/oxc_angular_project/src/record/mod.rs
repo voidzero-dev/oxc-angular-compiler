@@ -31,14 +31,14 @@ use oxc_angular_binder::offsets::SourceRange;
 use oxc_str::CompactStr;
 
 pub use class::{
-    BaseClass, ClassError, ClassPlace, ClassRecord, Constructor, InjectableRecord, InjectedType, NgModuleRecord,
-    PipeRecord, RelatedError, StaticMember,
+    BaseClass, ClassError, ClassPlace, ClassRecord, Constructor, InjectableRecord, InjectedType,
+    NgModuleRecord, PipeRecord, RelatedError, StaticMember,
 };
 pub use directive::{
     AnimationTriggerNames, ComponentRecord, DeferredImports, DirectiveRecord, GuardKind,
     HostBindingMember, HostBindings, HostListenerMember, HostLiteralBinding, HostNode,
     HostNodeKind, InheritedMembers, InputRecord, InputTransform, NgContentSelectors, OutputRecord,
-    StyleSource, TemplateGuard, TemplateSource,
+    StyleSource, TemplateGuard, TemplateSource, TransformFunction,
 };
 pub use types::{FunctionRecord, TransformParameter, TypeHole, TypeParameter, TypeText};
 pub use value::{Expression, Referenced, Root, SymbolRef, Value};
@@ -138,7 +138,8 @@ impl FileRecord {
 /// A name that an import declaration binds.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ImportBinding {
-    /// The name in this file.
+    /// The name in this file. Empty for the module of an `import("module").X` type, which is
+    /// here as well in a declaration file.
     pub local: Name,
     /// The module, as its place in [`FileRecord::modules`].
     pub module: u32,

@@ -5,7 +5,19 @@
 use std::borrow::Cow;
 use std::path::Path;
 
+use oxc_angular_binder::offsets::SourceRange;
 use oxc_angular_compiler::TypesResolver;
+
+/// Where a declaration file declares a value for all files, such as `Math`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct GlobalValue {
+    /// The file.
+    pub path: String,
+    /// The declaration.
+    pub declaration: SourceRange,
+    /// Its name.
+    pub name: SourceRange,
+}
 
 /// Reads files and resolves module specifiers.
 ///
@@ -34,6 +46,12 @@ pub trait Host: Send + Sync {
     /// The file of a `templateUrl` or a style of the file `from`, for a host that maps these
     /// itself, as bundlers can (`resourceNameToFileName`). `None` to look where Angular does.
     fn resolve_resource(&self, _url: &str, _from: &str) -> Option<String> {
+        None
+    }
+
+    /// The first declaration of a global value. Only an error asks for it, to say why the value is
+    /// not known. `None` if there is no such value, or if the host does not know them.
+    fn global(&self, _name: &str) -> Option<GlobalValue> {
         None
     }
 }

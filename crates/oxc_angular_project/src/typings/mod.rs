@@ -120,6 +120,7 @@ impl<'a> Definitions<'_, '_, 'a> {
                     imports: None,
                     deferred_imports: None,
                     kept_deferred_imports: Local::default(),
+                    core_enum: Local::default(),
                     foreign_imports: None,
                     view_providers: None,
                     schemas: None,

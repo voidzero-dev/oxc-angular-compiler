@@ -29,9 +29,8 @@ pub fn resolve_resource(url: &str, from: &str, options: &Options, host: &dyn Hos
         // `tryLoadModuleUsingRootDirs`
         let own = &candidates[0];
         let directories = options.root_dirs.iter().map(|directory| directory.trim_end_matches('/'));
-        let suffix_in = |directory: &str| {
-            own.strip_prefix(directory).filter(|suffix| suffix.starts_with('/'))
-        };
+        let suffix_in =
+            |directory: &str| own.strip_prefix(directory).filter(|suffix| suffix.starts_with('/'));
         let of_own = directories.clone().filter(|directory| suffix_in(directory).is_some());
         if let Some(of_own) = of_own.max_by_key(|directory| directory.len()) {
             let suffix = suffix_in(of_own).unwrap_or_default();

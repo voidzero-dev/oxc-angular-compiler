@@ -66,7 +66,7 @@ const STACK_SIZE: usize = 512 << 20;
 ///
 /// tsrs recurses as deep as code is nested. With one checker, or for one changed file, it does so
 /// on the thread that calls it, and a process ends when a stack does.
-fn with_large_stack<T: Send>(run: impl FnOnce() -> T + Send) -> T {
+pub(crate) fn with_large_stack<T: Send>(run: impl FnOnce() -> T + Send) -> T {
     std::thread::scope(|scope| {
         std::thread::Builder::new()
             .name("typecheck".to_string())

@@ -8,8 +8,9 @@
  *     node crates/oxc_angular_typecheck/tools/oracle/main.cjs project <tsconfig> --out <file> [options]
  *
  * `specs` records Angular's specs as `tests/golden/<name>.json`, `configs` the tsconfigs of
- * `configs.cjs`, and `fixtures` what is reported for the projects in the tests of
- * `oxc_angular_project` and `oxc_angular_tcb`. `project` records any project, as `ngc --noEmit` sees it. Options:
+ * `configs.cjs`, and `fixtures` what is reported for the projects in the tests of this crate, of
+ * `oxc_angular_project` and `oxc_angular_tcb`. `project` records any project, as `ngc --noEmit` sees
+ * it. Options:
  *
  *     --out <path>  the file, for the others the directory
  *     --lenient     read stylesheets as empty, for projects whose Sass is not compiled

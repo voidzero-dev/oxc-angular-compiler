@@ -1,0 +1,5 @@
+{
+  "extends": "../../../../oxc_angular_project/tests/fixtures/tsconfig.base.json",
+  "compilerOptions": { "paths": {} },
+  "files": ["src/main.ts"]
+}

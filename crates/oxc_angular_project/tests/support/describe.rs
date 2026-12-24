@@ -14,7 +14,7 @@ use oxc_angular_project::inheritance::FlatInput;
 use oxc_angular_project::project::{ExportedSymbol, Project, Symbol, SymbolKind};
 use oxc_angular_project::record::{
     ClassRecord, DeclarationKind, DirectiveRecord, Expression, GuardKind, InputRecord,
-    InputTransform, Name, Place, Root, TransformParameter, TypeText,
+    InputTransform, Name, Place, Root, TransformFunction, TransformParameter, TypeText,
 };
 use oxc_angular_project::reference::{Owner, Reference};
 use oxc_angular_project::registry::{
@@ -255,7 +255,7 @@ impl<'r> Describer<'r> {
         let (file, owner, text) = match transform {
             InputTransform::Unknown => return unknown,
             InputTransform::Type(text) => (file, Owner::None, text),
-            InputTransform::Function(symbol) => {
+            InputTransform::Function(TransformFunction { symbol, .. }) => {
                 let Some(symbol) = self.project().resolve(file, symbol) else {
                     return Value::Null;
                 };

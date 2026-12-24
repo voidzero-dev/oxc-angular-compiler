@@ -5,12 +5,17 @@
 use std::borrow::Cow;
 use std::sync::{Arc, PoisonError, RwLock};
 
-use oxc_angular_project::host::Host;
+use oxc_angular_binder::offsets::SourceRange;
+use oxc_angular_project::host::{GlobalValue, Host};
+use tsrs_ast::{Node, get_name_of_declaration};
 use tsrs_compiler::Program;
 use tsrs_core::compileroptions::{RESOLUTION_MODE_COMMON_JS, RESOLUTION_MODE_ESM};
-use tsrs_core::tspath;
+use tsrs_core::{P, tspath};
+use tsrs_scanner::skip_trivia;
 
 use crate::overlay::Overlay;
+use crate::session::with_large_stack;
+use crate::source_text::SourceText;
 
 /// The program of a [`Session`](crate::Session), which has another one after each change.
 #[derive(Default)]
@@ -34,9 +39,20 @@ pub struct ProgramHost {
     pub(crate) current_directory: String,
 }
 
+impl ProgramHost {
+    fn read_file(&self, path: &str) -> Option<String> {
+        if !path.starts_with("bundled:") {
+            return self.overlay.read(path);
+        }
+        // A library of TypeScript, which is on no disk. An error can lead to one.
+        let guard = self.program.0.read().unwrap_or_else(PoisonError::into_inner);
+        Some((*guard)?.get_source_file(path)?.text().to_owned())
+    }
+}
+
 impl Host for ProgramHost {
     fn read(&self, path: &str) -> Option<Cow<'_, str>> {
-        self.overlay.read(path).map(Cow::Owned)
+        self.read_file(path).map(Cow::Owned)
     }
 
     fn exists(&self, path: &str) -> bool {
@@ -56,5 +72,28 @@ impl Host for ProgramHost {
             .find_map(|mode| program.get_resolved_module(file, specifier, mode))
             .filter(|resolved| resolved.is_resolved())
             .map(|resolved| resolved.resolved_file_name.to_string())
+    }
+
+    fn global(&self, name: &str) -> Option<GlobalValue> {
+        let guard = self.program.0.read().unwrap_or_else(PoisonError::into_inner);
+        let program = (*guard)?;
+        with_large_stack(|| {
+            program.bind_source_files();
+            let files = program.get_source_files();
+            let mut scripts =
+                files.iter().filter(|file| file.external_module_indicator().is_none());
+            scripts.find_map(|file| {
+                let declaration = file.locals()?.lookup(name)?.value_declaration()?;
+                let id = get_name_of_declaration(declaration)?;
+                let path = file.file_name().to_owned();
+                let source = SourceText::new(path.as_str(), file.text());
+                let range = |node: P<Node>| {
+                    let start = skip_trivia(&source.text, node.pos().source_offset()?);
+                    let end = source.utf16(node.end().source_offset()?);
+                    Some(SourceRange { start: source.utf16(start), end })
+                };
+                Some(GlobalValue { declaration: range(declaration)?, name: range(id)?, path })
+            })
+        })
     }
 }

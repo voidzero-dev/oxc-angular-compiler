@@ -11,7 +11,10 @@
 
 use oxc_angular_binder::offsets::SourceRange;
 
-use super::errors::{COMPONENT_UNKNOWN_IMPORT, NGMODULE_INVALID_DECLARATION, Origin};
+use super::errors::{
+    COMPONENT_UNKNOWN_IMPORT, NGMODULE_INVALID_DECLARATION, Origin, VALUE_HAS_WRONG_TYPE,
+};
+use super::explained;
 use super::values::{Evaluator, ModulesWithProviders, Resolved};
 use super::{HostDirective, Registry, ResolvedBase};
 use crate::diagnostics::{Diagnostic, RelatedInformation};
@@ -19,6 +22,8 @@ use crate::ids::{ClassId, FileId};
 use crate::project::{Project, SymbolKind};
 use crate::record::{BaseClass, Constructor, DeferredImports, Expression, Root, Value};
 use crate::reference::{Owner, Reference};
+use crate::sources::explain::Resolver;
+use crate::sources::lacks_core;
 
 /// The classes of a list.
 #[derive(Clone, Debug, Default)]
@@ -134,10 +139,23 @@ pub(super) fn directive_lists<'p>(registry: &Registry<'p>, class: ClassId) -> Di
     let project = registry.project();
     let origin =
         |expression: &Expression| Origin { project, file: class.file, place: expression.place };
+    // A list with an error is read again, to say where it is and why. Without `@angular/core` a
+    // `forwardRef` is an error too.
+    let lacks_core = lacks_core(project, class.file);
+    let explained = |mut list: ClassList<'p>, expression: &Expression, message: &str| {
+        if list.has_errors || lacks_core {
+            let errors = explained::component_imports(project, class, expression.place, message);
+            if !errors.is_empty() {
+                list.has_errors = true;
+                list.errors = errors;
+            }
+        }
+        list
+    };
     lists.imports = component.imports.as_ref().map(|expression| {
         let mut list = ComponentImports::new(origin(expression), IMPORTS);
         list.add(&expression.value);
-        list.finish()
+        explained(list.finish(), expression, IMPORTS)
     });
     match &component.deferred_imports {
         None => {}
@@ -145,19 +163,27 @@ pub(super) fn directive_lists<'p>(registry: &Registry<'p>, class: ClassId) -> Di
             let mut list = ComponentImports::new(origin(expression), DEFERRED_IMPORTS);
             // Until 22.3 it was an array, and nothing else since then.
             let version = registry.project().options().angular_version;
-            if version.is_some_and(|version| (version.major, version.minor) < (22, 3)) {
+            let list = if version.is_some_and(|version| (version.major, version.minor) < (22, 3)) {
                 list.add(&expression.value);
+                explained(list.finish(), expression, DEFERRED_IMPORTS)
             } else {
                 list.reject(&expression.value);
-            }
-            lists.deferred_imports = Some(list.finish());
+                let mut list = list.finish();
+                let place = expression.place;
+                if let Some(error) = explained::wrong_type(project, class, place, DEFERRED_IMPORTS)
+                {
+                    list.errors = vec![error];
+                }
+                list
+            };
+            lists.deferred_imports = Some(list);
         }
         Some(DeferredImports::ByBlock { blocks, .. }) => {
             let mut all = ClassList::default();
             let blocks = blocks.iter().map(|(block, expression)| {
                 let mut list = ComponentImports::new(origin(expression), IMPORTS);
                 list.add(&expression.value);
-                let mut list = list.finish();
+                let mut list = explained(list.finish(), expression, IMPORTS);
                 let places = list.references.drain(..).map(|reference| {
                     let known =
                         all.references.iter().position(|known| known.class == reference.class);
@@ -324,11 +350,19 @@ fn host_directives<'p>(
             None => Ok(found),
         }
     });
+    let found = found.and_then(|found| {
+        let lacks_core = lacks_core(project, class.file);
+        let error =
+            lacks_core.then(|| explained::host_directives(project, class, expression.place));
+        error.flatten().map_or(Ok(found), Err)
+    });
     match found {
         Ok(found) => lists.host_directives = Some(found),
         Err(error) => {
             lists.has_host_directive_errors = true;
-            lists.host_directive_error = Some(error);
+            let explained = (error.code == VALUE_HAS_WRONG_TYPE)
+                .then(|| explained::host_directives(project, class, expression.place));
+            lists.host_directive_error = Some(explained.flatten().unwrap_or(error));
         }
     }
 }
@@ -454,7 +488,8 @@ pub(super) fn ng_module_lists<'p>(registry: &Registry<'p>, class: ClassId) -> Ng
         }
         let origin = Origin { project, file: class.file, place: expression.place };
         let mut evaluator = Evaluator::new(project);
-        if matches!(name, "imports" | "exports") {
+        let has_modules = matches!(name, "imports" | "exports");
+        if has_modules {
             evaluator.modules_with_providers = ModulesWithProviders::Known;
         }
         let value = evaluator.evaluate(class.file, &expression.value, Owner::None);
@@ -467,7 +502,13 @@ pub(super) fn ng_module_lists<'p>(registry: &Registry<'p>, class: ClassId) -> Ng
                 Err(Box::new(origin.wrong_type(origin.place.0, &value, &message)))
             }
         };
-        list.errors.extend(result.err().map(|error| *error));
+        if result.is_err() || lacks_core(project, class.file) {
+            let resolver =
+                if has_modules { Resolver::ModuleWithProviders } else { Resolver::ForwardRef };
+            let place = expression.place;
+            let explained = explained::ng_module_list(project, class, place, &of, resolver);
+            list.errors.extend(explained.or_else(|| result.err().map(|error| *error)));
+        }
         if name == "declarations" && list.errors.is_empty() {
             for reference in &list.references {
                 if registry.is_in_declaration_file(reference.class) {

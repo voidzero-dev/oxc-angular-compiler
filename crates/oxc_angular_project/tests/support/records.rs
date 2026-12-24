@@ -313,6 +313,8 @@ impl File<'_, '_> {
                 name: place(&entry["name"]).map_or(class, |place| place.0),
             }),
             is_top_level: true,
+            blocks: Box::default(),
+            needs_others: false,
             is_pending: false,
             type_parameters: self.type_parameters(&entry["typeParameters"]),
             base: match directive.and_then(|directive| directive["baseClass"].as_str()) {
@@ -485,6 +487,7 @@ impl File<'_, '_> {
             imports: self.list(&component["imports"], raw_imports).or(nothing),
             deferred_imports,
             kept_deferred_imports: Local::default(),
+            core_enum: Local::default(),
             foreign_imports: component.get("foreignImports").map(strings),
             view_providers: None,
             schemas: component.get("schemas").map(schemas),

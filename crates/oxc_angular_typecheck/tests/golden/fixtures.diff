@@ -1,70 +1,3 @@
-### errors (angular)
-@@ -12,64 +12,59 @@
- Error NG2011 at /crates/oxc_angular_project/tests/fixtures/errors/src/main.ts:1252+8: The component 'Declared' appears in 'imports', but is not standalone and cannot be imported directly.
-   - Message TS0 at /crates/oxc_angular_project/tests/fixtures/errors/src/main.ts:1040+15: It's declared in the 'DeclaringModule' NgModule, but is not exported. Consider exporting it and importing the NgModule instead.
- Error NG2011 at /crates/oxc_angular_project/tests/fixtures/errors/src/main.ts:1262+8: The pipe 'LatePipe' appears in 'imports', but is not standalone and cannot be imported directly. It must be imported via an NgModule.
- Error NG6002 at /crates/oxc_angular_project/tests/fixtures/errors/src/main.ts:1272+7: 'Service' does not appear to be an NgModule class.
-   - Message TS0 at /crates/oxc_angular_project/tests/fixtures/errors/src/main.ts:815+7: Is it missing an @NgModule annotation?
- Error NG6002 at /crates/oxc_angular_project/tests/fixtures/errors/src/main.ts:1281+7: 'Missing' does not appear to be an NgModule class.
-   - Message TS0 at /crates/oxc_angular_project/tests/fixtures/packages/lib/legacy/index.d.ts:588+7: This likely means that the dependency (lib/legacy) which declares Missing is not compatible with Angular Ivy.
- Error NG6004 at /crates/oxc_angular_project/tests/fixtures/errors/src/main.ts:1301+5: Can't be exported from this NgModule, as it must be imported first
- Error NG6004 at /crates/oxc_angular_project/tests/fixtures/errors/src/main.ts:1308+8: Can't be exported from this NgModule, as it must be either declared by this NgModule, or imported here via its NgModule first
- Error NG6003 at /crates/oxc_angular_project/tests/fixtures/errors/src/main.ts:1318+7: 'Service' does not appear to be an NgModule, Component, Directive, or Pipe class.
-   - Message TS0 at /crates/oxc_angular_project/tests/fixtures/errors/src/main.ts:815+7: Is it missing an Angular annotation?
- Error NG6002 at /crates/oxc_angular_project/tests/fixtures/errors/src/main.ts:1420+15: This import contains errors, which may affect components that depend on this NgModule.
- Error NG2011 at /crates/oxc_angular_project/tests/fixtures/errors/src/main.ts:1765+8: The component 'Declared' appears in 'imports', but is not standalone and cannot be imported directly.
-   - Message TS0 at /crates/oxc_angular_project/tests/fixtures/errors/src/main.ts:1040+15: It's declared in the 'DeclaringModule' NgModule, but is not exported. Consider exporting it and importing the NgModule instead.
- Error NG2011 at /crates/oxc_angular_project/tests/fixtures/errors/src/main.ts:1775+5: The directive 'Twice' appears in 'imports', but is not standalone and cannot be imported directly. It must be imported via an NgModule.
- Error NG2011 at /crates/oxc_angular_project/tests/fixtures/errors/src/main.ts:1782+8: The pipe 'LatePipe' appears in 'imports', but is not standalone and cannot be imported directly. It must be imported via an NgModule.
- Error NG2012 at /crates/oxc_angular_project/tests/fixtures/errors/src/main.ts:1792+7: Component imports must be standalone components, directives, pipes, or must be NgModules.
- Error NG2012 at /crates/oxc_angular_project/tests/fixtures/errors/src/main.ts:1801+5: Component imports must be standalone components, directives, pipes, or must be NgModules.
- Error NG1010 at /crates/oxc_angular_project/tests/fixtures/errors/src/main.ts:1913+7: 'imports' must be an array of components, directives, pipes, or NgModules.
-   Value could not be determined statically.
--  - Message TS0 at /crates/oxc_angular_project/tests/fixtures/errors/src/main.ts:1913+7: Unknown reference.
- Error NG1010 at /crates/oxc_angular_project/tests/fixtures/errors/src/main.ts:1922+15: 'imports' must be an array of components, directives, pipes, or NgModules.
-   Value could not be determined statically.
--  - Message TS0 at /crates/oxc_angular_project/tests/fixtures/errors/src/main.ts:1925+12: Unable to evaluate this expression statically.
--  - Message TS0 at /crates/oxc_angular_project/tests/fixtures/errors/src/main.ts:1925+7: Unknown reference.
- Error NG1010 at /crates/oxc_angular_project/tests/fixtures/errors/src/main.ts:2039+14: 'imports' must be an array of components, directives, pipes, or NgModules.
-   Value is of type 'string'.
- Error NG2010 at /crates/oxc_angular_project/tests/fixtures/errors/src/main.ts:2171+14: 'imports' is only valid on a component that is standalone.
-   - Message TS0 at /crates/oxc_angular_project/tests/fixtures/errors/src/main.ts:2229+14: Did you forget to add 'standalone: true' to this @Component?
- Error NG6002 at /crates/oxc_angular_project/tests/fixtures/errors/src/main.ts:2495+5: This import contains errors, which may affect components that depend on this NgModule.
- Error NG6002 at /crates/oxc_angular_project/tests/fixtures/errors/src/main.ts:2502+6: This import contains errors, which may affect components that depend on this NgModule.
- Error NG1010 at /crates/oxc_angular_project/tests/fixtures/errors/src/main.ts:2686+30: Host directive must be a reference
-   Value could not be determined statically.
--  - Message TS0 at /crates/oxc_angular_project/tests/fixtures/errors/src/main.ts:2708+7: Unknown reference.
- Error NG1010 at /crates/oxc_angular_project/tests/fixtures/errors/src/main.ts:2984+14: exportAs must be a string
-   Value is of type 'Names'.
- Error NG1053 at /crates/oxc_angular_project/tests/fixtures/errors/src/main.ts:3127+9: Cannot use "input" on a class member that is declared as private.
-   Update the class field to be either: public, public readonly, protected
- Error NG2012 at /crates/oxc_angular_project/tests/fixtures/errors/src/main.ts:3186+19: Component imports contains a ModuleWithProviders value, likely the result of a 'Module.forRoot()'-style call. These calls are not used to configure components and are not valid in standalone component imports - consider importing them in the application bootstrap instead.
- Error NG1010 at /crates/oxc_angular_project/tests/fixtures/errors/src/main.ts:3337+7: 'deferredImports' must be an object mapping block names to dependency arrays.
-   Value is of type '[Alone]'.
- Error NG2015 at /crates/oxc_angular_project/tests/fixtures/errors/src/main.ts:3469+5: Host directive Badge cannot be a component
- Error NG2017 at /crates/oxc_angular_project/tests/fixtures/errors/src/main.ts:3469+5: Directive Badge does not have an input with a public name of tooltip.
- Error NG2017 at /crates/oxc_angular_project/tests/fixtures/errors/src/main.ts:3469+5: Directive Badge does not have an input with a public name of none.
- Error NG2019 at /crates/oxc_angular_project/tests/fixtures/errors/src/main.ts:3469+5: Required input 'count' from host directive Badge must be exposed.
- Error NG2012 at /crates/oxc_angular_project/tests/fixtures/errors/src/main.ts:3582+10: Component imports must be standalone components, directives, pipes, or must be NgModules.
- Error NG2012 at /crates/oxc_angular_project/tests/fixtures/errors/src/main.ts:3594+13: Component imports must be standalone components, directives, pipes, or must be NgModules.
- Error NG1010 at /crates/oxc_angular_project/tests/fixtures/errors/src/main.ts:3953+16: Value at position 1 in the NgModule.imports of UnreadableModule is not a reference
-   Value could not be determined statically.
--  - Message TS0 at /crates/oxc_angular_project/tests/fixtures/errors/src/main.ts:3961+7: Unknown reference.
- Error NG6002 at /crates/oxc_angular_project/tests/fixtures/errors/src/main.ts:4028+16: 'UnreadableModule' does not appear to be an NgModule class.
-   - Message TS0 at /crates/oxc_angular_project/tests/fixtures/errors/src/main.ts:3986+16: Is it missing an @NgModule annotation?
- Error NG2012 at /crates/oxc_angular_project/tests/fixtures/errors/src/main.ts:4156+16: Component imports must be standalone components, directives, pipes, or must be NgModules.
- Error NG2012 at /crates/oxc_angular_project/tests/fixtures/errors/src/main.ts:4174+8: Component imports must be standalone components, directives, pipes, or must be NgModules.
- Error NG8001 at /crates/oxc_angular_project/tests/fixtures/errors/src/main.ts:2406+13: 'app-alone' is not a known element:
- 1. If 'app-alone' is an Angular component, then verify that it is part of this module.
- 2. If 'app-alone' is a Web Component then add 'CUSTOM_ELEMENTS_SCHEMA' to the '@NgModule.schemas' of this component to suppress this message. Find more at https://v22.angular.dev/errors/NG8001
- Error NG8001 at /crates/oxc_angular_project/tests/fixtures/errors/src/main.ts:2419+11: 'app-any' is not a known element:
- 1. If 'app-any' is an Angular component, then verify that it is part of this module.
- 2. If 'app-any' is a Web Component then add 'CUSTOM_ELEMENTS_SCHEMA' to the '@NgModule.schemas' of this component to suppress this message. Find more at https://v22.angular.dev/errors/NG8001
- Error NG8001 at /crates/oxc_angular_project/tests/fixtures/errors/src/main.ts:3871+13: 'app-alone' is not a known element:
- 1. If 'app-alone' is an Angular component, then verify that it is part of this module.
- 2. If 'app-alone' is a Web Component then add 'CUSTOM_ELEMENTS_SCHEMA' to the '@NgModule.schemas' of this component to suppress this message. Find more at https://v22.angular.dev/errors/NG8001
- Error NG8004 at /crates/oxc_angular_project/tests/fixtures/errors/src/main.ts:2437+4: No pipe found with name 'late'.
-
 ### inheritance (semantic)
 @@ -1,8 +1,7 @@
  Error TS1238 at /crates/oxc_angular_project/tests/fixtures/inheritance/src/main.ts:736+37: Unable to resolve signature of class decorator when called as an expression.
@@ -102,29 +35,8 @@
  [7m20[0m export class Mixed extends mixin(Base) {
  [7m  [0m [91m                           ~~~~~~~~~~~[0m
 
-### order (angular)
-@@ -1,18 +1,17 @@
- Error NG6002 at /crates/oxc_angular_project/tests/fixtures/order/src/second.ts:105+11: This import contains errors, which may affect components that depend on this NgModule.
- Error NG6003 at /crates/oxc_angular_project/tests/fixtures/order/src/second.ts:134+12: NgModule "export" field contains a cycle
- Error NG1010 at /crates/oxc_angular_project/tests/fixtures/order/src/main.ts:253+6: 'imports' must be an array of components, directives, pipes, or NgModules.
-   Value could not be determined statically.
--  - Message TS0 at /crates/oxc_angular_project/tests/fixtures/order/src/main.ts:253+6: Unknown reference.
- Error NG2017 at /crates/oxc_angular_project/tests/fixtures/order/src/main.ts:731+5: Directive Alone does not have an input with a public name of none.
- Error NG2010 at /crates/oxc_angular_project/tests/fixtures/order/src/main.ts:932+7: 'imports' is only valid on a component that is standalone.
-   - Message TS0 at /crates/oxc_angular_project/tests/fixtures/order/src/main.ts:1049+8: Did you forget to add 'standalone: true' to this @Component?
- Error NG2011 at /crates/oxc_angular_project/tests/fixtures/order/src/main.ts:1854+12: The pipe 'DeclaredPipe' appears in 'imports', but is not standalone and cannot be imported directly.
-   - Message TS0 at /crates/oxc_angular_project/tests/fixtures/order/src/main.ts:1790+10: It's declared in the 'PipeModule' NgModule, but is not exported. Consider exporting it and importing the NgModule instead.
- Error NG2011 at /crates/oxc_angular_project/tests/fixtures/order/src/main.ts:1868+5: The component 'Other' appears in 'imports', but is not standalone and cannot be imported directly.
-   - Message TS0 at /crates/oxc_angular_project/tests/fixtures/order/src/main.ts:1463+11: It's declared in the 'HostsModule' NgModule, but is not exported. Consider exporting it and importing the NgModule instead.
- Error NG6002 at /crates/oxc_angular_project/tests/fixtures/order/src/main.ts:1940+11: This import contains errors, which may affect components that depend on this NgModule.
- Error NG6002 at /crates/oxc_angular_project/tests/fixtures/order/src/main.ts:1953+12: This import contains errors, which may affect components that depend on this NgModule.
- Error NG8002 at /crates/oxc_angular_project/tests/fixtures/order/src/main.ts:1207+11: Can't bind to 'value' since it isn't a known property of 'app-other'.
- 1. If 'app-other' is an Angular component and it has 'value' input, then verify that it is part of this module.
- 2. If 'app-other' is a Web Component then add 'CUSTOM_ELEMENTS_SCHEMA' to the '@NgModule.schemas' of this component to suppress this message.
- 3. To allow any property add 'NO_ERRORS_SCHEMA' to the '@NgModule.schemas' of this component. Find more at https://v22.angular.dev/errors/NG8002
-
 ### resources (angular)
-@@ -1,32 +1,30 @@
+@@ -1,32 +1,32 @@
  Error NG2027 at /crates/oxc_angular_project/tests/fixtures/resources/src/main.ts:2625+2: A component cannot have both the '@Component.animations' property (legacy animations) and use 'animate.enter' or 'animate.leave' in the template.
  Error NG2027 at /crates/oxc_angular_project/tests/fixtures/resources/src/main.ts:2761+3: A component cannot have both the '@Component.animations' property (legacy animations) and use 'animate.enter' or 'animate.leave' in the template.
  Error NG5001 at /crates/oxc_angular_project/tests/fixtures/resources/src/main.ts:2996+5: Parser Error: Unexpected token 'b' at column 3 in [a b] in /crates/oxc_angular_project/tests/fixtures/resources/src/main.ts@97:45
@@ -135,8 +47,9 @@
    Value is of type 'number'.
  Error NG1010 at /crates/oxc_angular_project/tests/fixtures/resources/src/main.ts:3535+20: template must be a string
    Value could not be determined statically.
--  - Message TS0 at /crates/oxc_angular_project/tests/fixtures/resources/src/main.ts:3535+11: Unable to evaluate this expression statically.
+   - Message TS0 at /crates/oxc_angular_project/tests/fixtures/resources/src/main.ts:3535+11: Unable to evaluate this expression statically.
 -  - Message TS0 at lib/lib.es5.d.ts:29661+10: A value for 'Math' cannot be determined statically, as it is an external declaration.
++  - Message TS0 at lib/lib.es5.d.ts:29635+10: A value for 'Math' cannot be determined statically, as it is an external declaration.
  Error NG2021 at /crates/oxc_angular_project/tests/fixtures/resources/src/main.ts:3647+9: @Component cannot define both `styleUrl` and `styleUrls`. Use `styleUrl` if the component has one stylesheet, or `styleUrls` if it has multiple
  Error NG2010 at /crates/oxc_angular_project/tests/fixtures/resources/src/main.ts:3775+6: 'imports' is only valid on a component that is standalone.
    - Message TS0 at /crates/oxc_angular_project/tests/fixtures/resources/src/main.ts:3825+3: Did you forget to add 'standalone: true' to this @Component?
@@ -159,12 +72,7 @@
  Error NG2002 at /crates/oxc_angular_project/tests/fixtures/resources/src/main.ts:4685+2: @Pipe decorator is missing name field
 
 ### resources (output)
-@@ -15,49 +15,40 @@
- [7m101[0m   animations: [],
- [7m   [0m [91m              ~~[0m
- [96msrc/main.ts[0m:[93m105[0m:[93m52[0m - [91merror[0m[90m NG2027: [0mA component cannot have both the '@Component.animations' property (legacy animations) and use 'animate.enter' or 'animate.leave' in the template.
- 
- [7m105[0m @Component({ selector: 'app-animated', animations: [], template: '<p [animate.leave]="x">{{' })
+@@ -20,42 +20,42 @@
  [7m   [0m [91m                                                   ~~[0m
  [96msrc/main.ts[0m:[93m109[0m:[93m1[0m - [91merror[0m[90m NG2001: [0m@Component is missing a template. Add either a `template` or `templateUrl`
  
@@ -180,15 +88,17 @@
  
  [7m113[0m @Component({ selector: 'app-value', template: Math.random() as any })
  [7m   [0m [91m                                              ~~~~~~~~~~~~~~~~~~~~[0m
--
--  [96msrc/main.ts[0m:[93m113[0m:[93m47[0m
--    [7m113[0m @Component({ selector: 'app-value', template: Math.random() as any })
--    [7m   [0m [96m                                              ~~~~~~~~~~~[0m
--    Unable to evaluate this expression statically.
+ 
+   [96msrc/main.ts[0m:[93m113[0m:[93m47[0m
+     [7m113[0m @Component({ selector: 'app-value', template: Math.random() as any })
+     [7m   [0m [96m                                              ~~~~~~~~~~~[0m
+     Unable to evaluate this expression statically.
 -  [96mlib/lib.es5.d.ts[0m:[93m767[0m:[93m13[0m
 -    [7m767[0m declare var Math: Math;
--    [7m   [0m [96m            ~~~~~~~~~~[0m
--    A value for 'Math' cannot be determined statically, as it is an external declaration.
++  [96mlib/lib.es5.d.ts[0m:[93m766[0m:[93m13[0m
++    [7m766[0m declare var Math: Math;
+     [7m   [0m [96m            ~~~~~~~~~~[0m
+     A value for 'Math' cannot be determined statically, as it is an external declaration.
  [96msrc/main.ts[0m:[93m115[0m:[93m59[0m - [91merror[0m[90m NG2021: [0m@Component cannot define both `styleUrl` and `styleUrls`. Use `styleUrl` if the component has one stylesheet, or `styleUrls` if it has multiple
  
  [7m115[0m @Component({ selector: 'app-two', template: '', styleUrl: './a.css', styleUrls: ['./b.css'] })
@@ -207,8 +117,6 @@
  [7m117[0m @Component({ selector: 'app-old', standalone: false, imports: [Host], schemas: [], template: '' })
  [7m   [0m [91m                                                                               ~~[0m
  [96msrc/main.ts[0m:[93m119[0m:[93m48[0m - [91merror[0m[90m NG1010: [0mComponent.schemas must be an array of schemas
-   Value is of type '[string]'.
- 
 
 ### standalone (angular)
 @@ -1,4 +1,3 @@

@@ -12,6 +12,7 @@ use oxc_angular_binder::property_mapping::{ClassPropertyMapping, InputOrOutput};
 
 use rustc_hash::FxHashSet;
 
+use super::explained;
 use super::values::Resolved;
 use super::{
     ComponentScope, Dependency, DependencyKind, EmitInto, HostDirective, ImportFlags,
@@ -26,7 +27,7 @@ use crate::reference::{Owner, Reference};
 use crate::sources::resources::missing_resources;
 
 // The codes of upstream's `ErrorCode`.
-const VALUE_HAS_WRONG_TYPE: u32 = 1010;
+pub(super) const VALUE_HAS_WRONG_TYPE: u32 = 1010;
 const DIRECTIVE_INHERITS_UNDECORATED_CTOR: u32 = 2006;
 const INJECTABLE_INHERITS_INVALID_CONSTRUCTOR: u32 = 2016;
 const SERVICE_CONSTRUCTOR_DI: u32 = 2028;
@@ -89,18 +90,11 @@ impl Origin<'_> {
     }
 
     pub fn error(&self, code: u32, range: SourceRange, message: String) -> Diagnostic {
-        Diagnostic {
-            code,
-            is_warning: false,
-            file: self.file,
-            range,
-            message,
-            related: Vec::new(),
-        }
+        Diagnostic { code, is_warning: false, file: self.file, range, message, related: Vec::new() }
     }
 
     /// `createValueHasWrongTypeError`. Upstream also says why a value is not known, for which the
-    /// record has no reasons.
+    /// record has no reasons; see [`explained`](super::explained).
     pub fn wrong_type(
         &self,
         range: SourceRange,
@@ -399,10 +393,16 @@ impl<'p> Registry<'p> {
     /// Those that the file of a class decides.
     fn add_errors(&self, class: ClassId, errors: &[ClassError], diagnostics: &mut Vec<Diagnostic>) {
         diagnostics.extend(errors.iter().map(|error| {
+            let is_unknown = error.related.is_empty()
+                && error.message.ends_with("\n  Value could not be determined statically.");
+            let mut trace = Vec::new();
+            if is_unknown {
+                trace = explained::trace(self.project(), class, error.place);
+            }
             Diagnostic {
                 code: error.code,
                 is_warning: error.is_warning,
-                file: class.file,
+                file: error.file.unwrap_or(class.file),
                 range: error.place.0,
                 message: error.message.to_string(),
                 related: error
@@ -413,6 +413,7 @@ impl<'p> Registry<'p> {
                         range: related.place.0,
                         message: related.message.to_string(),
                     })
+                    .chain(trace)
                     .collect(),
             }
         }));
@@ -472,6 +473,7 @@ impl<'p> Registry<'p> {
         let lists = self.ng_module_lists(class);
         let list = lists.all().into_iter().find(|list| list.has_errors);
         diagnostics.extend(list.into_iter().flat_map(|list| &list.errors).cloned());
+        diagnostics.extend(lists.reference_error.clone());
         let Some(ng_module) = self.ng_module(class) else { return };
         if let Some(bootstrap) = &ng_module.bootstrap {
             self.validate_bootstrap(class, bootstrap, diagnostics);
@@ -518,8 +520,7 @@ impl<'p> Registry<'p> {
         diagnostics: &mut Vec<Diagnostic>,
     ) {
         let Some(providers) = providers else { return };
-        let origin =
-            Origin { project: self.project(), file: class.file, place: providers.place };
+        let origin = Origin { project: self.project(), file: class.file, place: providers.place };
         for provided in classes {
             if self.is_injectable(provided.class) {
                 continue;
@@ -808,7 +809,8 @@ impl<'p> Registry<'p> {
             let record = self.class(ng_module);
             let declarations = record.ng_module.as_deref()?.declarations.as_ref()?;
             let list = &self.ng_module_lists(ng_module).declarations.references;
-            let reference = list.iter().find(|reference| reference.class == class)?;
+            // Of a class that is there twice, upstream remembers the last one.
+            let reference = list.iter().rfind(|reference| reference.class == class)?;
             let place = declarations.place;
             let origin = Origin { project: self.project(), file: ng_module.file, place };
             let range = match origin.part(reference.place) {
@@ -911,8 +913,7 @@ impl<'p> Registry<'p> {
 }
 
 /// The message for a declaration that imports what `deferredImports` names, and more.
-const KEPT_DEFERRED_IMPORT: &str =
-    "This import contains symbols that are used both inside and outside of the \
+const KEPT_DEFERRED_IMPORT: &str = "This import contains symbols that are used both inside and outside of the \
      `@Component.deferredImports` fields in the file. This renders all these defer imports useless \
      as this import remains and its module is eagerly loaded. To fix this, make sure that all \
      symbols from the import are *only* used within `@Component.deferredImports` arrays and there \

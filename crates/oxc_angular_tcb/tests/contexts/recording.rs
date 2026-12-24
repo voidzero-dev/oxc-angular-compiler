@@ -429,6 +429,8 @@ impl Case {
                     name: range(class.name_span),
                 }),
                 is_top_level: true,
+                blocks: Box::default(),
+                needs_others: false,
                 is_pending: false,
                 type_parameters: parameters.collect(),
                 base: BaseClass::None,
@@ -682,7 +684,7 @@ impl<'r> ReferenceEmitter<'r> for RecordedEmitter<'r> {
             InputTransform::Type(text) => {
                 TransformType::Type { text, file: input.file, owner: Owner::None }
             }
-            InputTransform::Function(_) => panic!("ngtsc has resolved the function"),
+            InputTransform::Function(..) => panic!("ngtsc has resolved the function"),
         })
     }
 
