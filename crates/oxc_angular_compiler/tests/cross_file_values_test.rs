@@ -2,7 +2,7 @@
 //! (#518): decorator metadata that references values exported from other
 //! files (`inputs: INPUTS`, `@Input(OPTS)`) must evaluate like ngtsc's
 //! program-wide checker instead of erroring with "imported from another
-//! module". Unresolvable imports keep that diagnostic.
+//! module". What can't be resolved gives ngtsc's error.
 
 #![cfg(feature = "cross_file_elision")]
 
@@ -40,6 +40,10 @@ fn resolve_options() -> TransformOptions {
 fn error_messages(result: &TransformResult) -> String {
     result.diagnostics.iter().map(|d| d.to_string()).collect::<Vec<_>>().join("\n")
 }
+
+/// ngtsc's error for `inputs` that no declaration is found for.
+const UNKNOWN_INPUTS: &str =
+    "Failed to resolve @Directive.inputs to an array Value could not be determined statically.";
 
 #[test]
 fn imported_inputs_array_evaluates() {
@@ -158,7 +162,7 @@ export class A {}
 }
 
 #[test]
-fn unresolvable_import_keeps_diagnostic() {
+fn an_unresolvable_import_is_not_statically_known() {
     let dir = TempDir::new().unwrap();
     // `./other` doesn't exist, so the import stays opaque.
     create_test_file(
@@ -177,11 +181,11 @@ export class A {}
     );
     assert!(result.has_errors());
     let errors = error_messages(&result);
-    assert!(errors.contains("'INPUTS', which is imported from another module"), "{errors}");
+    assert!(errors.contains(UNKNOWN_INPUTS), "{errors}");
 }
 
 #[test]
-fn missing_export_keeps_diagnostic() {
+fn a_missing_export_is_not_statically_known() {
     let dir = TempDir::new().unwrap();
     create_test_file(dir.path(), "app/meta.ts", "export const OTHER = ['x'];");
     let result = transform(
@@ -194,11 +198,7 @@ export class A {}
         &resolve_options(),
     );
     assert!(result.has_errors());
-    assert!(
-        error_messages(&result).contains("'INPUTS', which is imported from another module"),
-        "{}",
-        error_messages(&result)
-    );
+    assert!(error_messages(&result).contains(UNKNOWN_INPUTS), "{}", error_messages(&result));
 }
 
 #[test]
@@ -223,7 +223,7 @@ export class A {}
 }
 
 #[test]
-fn package_import_is_not_resolved() {
+fn a_missing_package_is_not_statically_known() {
     let dir = TempDir::new().unwrap();
     let result = transform(
         &dir,
@@ -235,11 +235,7 @@ export class A {}
         &resolve_options(),
     );
     assert!(result.has_errors());
-    assert!(
-        error_messages(&result).contains("'INPUTS', which is imported from another module"),
-        "{}",
-        error_messages(&result)
-    );
+    assert!(error_messages(&result).contains(UNKNOWN_INPUTS), "{}", error_messages(&result));
 }
 
 // `styles` in `@Component` resolves through the same imported bindings.

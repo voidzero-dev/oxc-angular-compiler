@@ -424,6 +424,14 @@ impl<'a> StringConsts<'a> {
         self.resolver.as_deref()
     }
 
+    /// Whether the values of other files are read.
+    pub(crate) fn reads_imports(&self) -> bool {
+        #[cfg(feature = "cross_file_elision")]
+        return self.resolver.is_some();
+        #[cfg(not(feature = "cross_file_elision"))]
+        false
+    }
+
     /// Attach an import value resolver (see [`Self::resolver`]).
     #[cfg(feature = "cross_file_elision")]
     pub(crate) fn with_resolver(
@@ -638,6 +646,26 @@ impl<'a> StringConsts<'a> {
     /// See [`AngularVersion::names_namespace_members`].
     pub(crate) fn names_namespace_members(&self) -> bool {
         self.angular_version.is_none_or(|v| v.names_namespace_members())
+    }
+
+    /// See [`AngularVersion::numbers_enum_members`].
+    pub(crate) fn numbers_enum_members(&self) -> bool {
+        self.angular_version.is_none_or(|v| v.numbers_enum_members())
+    }
+
+    /// See [`AngularVersion::reads_qualified_type_queries`].
+    pub(crate) fn reads_qualified_type_queries(&self) -> bool {
+        self.angular_version.is_none_or(|v| v.reads_qualified_type_queries())
+    }
+
+    /// See [`AngularVersion::reads_type_references`].
+    pub(crate) fn reads_type_references(&self) -> bool {
+        self.angular_version.is_none_or(|v| v.reads_type_references())
+    }
+
+    /// See [`AngularVersion::reads_intersection_types`].
+    pub(crate) fn reads_intersection_types(&self) -> bool {
+        self.angular_version.is_none_or(|v| v.reads_intersection_types())
     }
 
     /// Whether the global `Iterator` has a value, as under the `es2025` and
@@ -929,9 +957,10 @@ pub fn config_property<'a>(
 }
 
 /// ngtsc's error at `span` for a `value` of the wrong type (see
-/// [`Value::wrong_type_error`]), or, when the value comes from another module
-/// that no resolver read, why oxc can't tell: ngtsc would read that file, and
-/// `subject` depends on it.
+/// [`Value::wrong_type_error`]). What comes from another module is only known
+/// with a resolver, and `subject` depends on it: without one oxc can't tell
+/// (see [`unread_error`]). What a resolver can't read either is a value that
+/// can't be determined statically.
 pub fn value_error(
     subject: &str,
     message: impl FnOnce() -> String,
@@ -939,16 +968,34 @@ pub fn value_error(
     span: Span,
     consts: &StringConsts<'_>,
 ) -> FatalError {
-    match value {
-        Value::Reference { name, .. } if value.is_unread_import() => FatalError::without_code(
-            format!(
-                "{subject} depends on '{name}', which is imported from another module. \
-                 OXC compiles one file at a time and cannot evaluate values from other files."
-            ),
-            span,
-        ),
-        _ => value.wrong_type_error(&message(), span, consts.scope()),
+    if !value.is_unread_import() {
+        value.wrong_type_error(&message(), span, consts.scope())
+    } else if consts.reads_imports() {
+        Value::Dynamic.wrong_type_error(&message(), span, consts.scope())
+    } else {
+        unread_error(subject, value, span, consts)
     }
+}
+
+/// Why oxc can't compile `subject`, which depends on `value`: another module
+/// has it, and nothing read it from there.
+fn unread_error(
+    subject: &str,
+    value: &Value<'_>,
+    span: Span,
+    consts: &StringConsts<'_>,
+) -> FatalError {
+    let name = match value {
+        Value::Reference { name, .. } => name.as_str(),
+        _ => "",
+    };
+    let reason = if consts.reads_imports() {
+        "whose value could not be read from the module it is imported from."
+    } else {
+        "which is imported from another module. OXC reads the values of other files only with \
+         `resolveImportedValues`."
+    };
+    FatalError::without_code(format!("{subject} depends on '{name}', {reason}"), span)
 }
 
 /// [`value_error`] for `value` in `@Directive.{field}`.
@@ -992,7 +1039,7 @@ fn scoped_transform_error(
 
 /// oxc's error for a transform computed from an import (`!FLAG`, `make()`,
 /// `FLAG && fn`, `Helpers.fn`) that no resolver found: ngtsc evaluates it with
-/// the import's file, oxc can't (see [`value_error`]). An imported function named directly
+/// the import's file, oxc can't (see [`unread_error`]). An imported function named directly
 /// (`transform: fn`) needs no evaluating: it's assumed to be a function.
 fn imported_transform_error(
     subject: &str,
@@ -1007,7 +1054,7 @@ fn imported_transform_error(
             ..
         }
     );
-    computed.then(|| value_error(subject, String::new, &transform.value, span, consts))
+    computed.then(|| unread_error(subject, &transform.value, span, consts))
 }
 
 /// Whether [`transform_expression`] has no expression to emit for a transform
@@ -1181,11 +1228,11 @@ fn parse_input_object<'a>(
             return Some(io_error("inputs", message, value, span, consts));
         }
     };
-    // ngtsc would read an imported alias or `required` flag from its file; oxc
-    // can't, and guessing would compile the wrong binding.
+    // An imported alias or `required` flag that could not be read: guessing
+    // would compile the wrong binding.
     for key in ["alias", "required"] {
         if let Some(value) = item.prop(key).map(|p| &p.value).filter(|v| v.is_unread_import()) {
-            return Some(io_error("inputs", String::new, value, span, consts));
+            return Some(unread_error("@Directive.inputs", value, span, consts));
         }
     }
     let alias = item.prop("alias").and_then(|p| p.value.as_str()).unwrap_or(name);
@@ -2819,21 +2866,20 @@ fn input_decorator_error<'a>(
     let options = super::property_decorators::decorator_argument(decorator)?;
     let span = options.span();
     let options = evaluator.evaluate(options);
-    // ngtsc reads imported options (or an imported alias or `required`) from
-    // their file; oxc can't, and compiling the input without them would be a
-    // different binding.
+    // Imported options (or an imported alias or `required`) that could not be
+    // read: compiling the input without them would be a different binding.
     let imported = std::iter::once(&options)
+        .filter(|_| !consts.reads_imports())
         .chain(["alias", "required"].iter().filter_map(|k| Some(&options.prop(k)?.value)))
         .find(|value| value.is_unread_import());
     if let Some(value) = imported {
-        return Some(value_error(&subject, String::new, value, span, consts));
+        return Some(unread_error(&subject, value, span, consts));
     }
     if !matches!(options, Value::Null | Value::String(_) | Value::Object(_)) {
-        return Some(options.wrong_type_error(
-            &format!("{subject} decorator argument must resolve to a string or an object literal"),
-            decorator.span,
-            consts.scope(),
-        ));
+        let message = || {
+            format!("{subject} decorator argument must resolve to a string or an object literal")
+        };
+        return Some(value_error(&subject, message, &options, decorator.span, consts));
     }
     let transform = options.prop("transform")?;
     if let Some(error) = imported_transform_error(&subject, transform, span, consts) {
@@ -2888,10 +2934,12 @@ fn output_decorator_error<'a>(
     let argument = super::property_decorators::decorator_argument(decorator)?;
     match evaluator.evaluate(argument) {
         Value::String(_) => None,
-        value if value.is_unread_import() => {
-            Some(value_error("@Output", String::new, &value, argument.span(), consts))
+        value if value.is_unread_import() && !consts.reads_imports() => {
+            Some(unread_error("@Output", &value, argument.span(), consts))
         }
-        value => Some(value.wrong_type_error(MESSAGE, decorator.span, consts.scope())),
+        value => {
+            Some(value_error("@Output", || MESSAGE.to_string(), &value, decorator.span, consts))
+        }
     }
 }
 
@@ -3135,11 +3183,14 @@ fn evaluate_host_metadata_uncached<'a>(
         };
         // ngtsc's `DynamicValue`. So is a value computed from an import
         // (`foo.bar()`), which ngtsc can't evaluate either when the other file
-        // has no readable value. An import named itself (`SHARED`, `ns.SHARED`)
-        // is a `Reference` ngtsc rejects ("found unparseable value"), and is
-        // reported as imported below.
+        // has no readable value, and what could not be read from that file. An
+        // import named itself (`SHARED`, `ns.SHARED`) may be a `Reference`
+        // ngtsc rejects ("found unparseable value"), and is reported as
+        // imported below when other files are not read.
+        let is_unread = value.is_unread_import() && !consts.reads_imports();
         let dynamic = value.is_dynamic()
-            || (value.is_import() && !last.origin.is_some_and(|o| consts.scope().names_import(o)))
+            || (value.is_unread_import()
+                && !(is_unread && last.origin.is_some_and(|o| consts.scope().names_import(o))))
             || matches!(value, Value::Function(_));
         match value {
             Value::String(s) => entries.push((alloc(&prop.key), HostValue::String(alloc(s)))),
@@ -3156,7 +3207,7 @@ fn evaluate_host_metadata_uncached<'a>(
             }
             // `parseHostBindings` rejects a dynamic value for everything but a
             // plain attribute, on the host expression.
-            _ if dynamic && !value.is_import() => {
+            _ if dynamic && !is_unread => {
                 if parse_error.is_none() {
                     let error = |message: &str| {
                         FatalError::new(ErrorCode::HostBindingParseError, message, expr.span())
@@ -3527,7 +3578,7 @@ pub enum HostDirectiveDeclaration<'a> {
     Local(&'a Class<'a>),
     /// In another file.
     #[cfg(feature = "cross_file_elision")]
-    Imported(std::rc::Rc<super::evaluator::ForeignRef>),
+    Imported(std::sync::Arc<super::evaluator::ForeignRef>),
 }
 
 impl HostDirectiveEntry<'_> {

@@ -225,12 +225,12 @@ fn entry_that_is_not_a_string() {
     }
 }
 
-/// ngtsc reads another file to evaluate an import. One file at a time, that is an error
+/// ngtsc reads another file to evaluate an import. Without a look at it, that is an error
 /// that says so, wherever the import appears.
 #[test]
 fn styles_that_depend_on_an_import() {
     let message = "@Component.styles depends on 'OTHER', which is imported from another module. \
-                   OXC compiles one file at a time and cannot evaluate values from other files.";
+                   OXC reads the values of other files only with `resolveImportedValues`.";
     for value in ["[OTHER]", "OTHER", "[S, OTHER]", "[OTHER + '.k{}']", "[...OTHER]"] {
         let source = source("", &format!("styles: {value}"));
         let (_, diagnostics) = compile(&source);

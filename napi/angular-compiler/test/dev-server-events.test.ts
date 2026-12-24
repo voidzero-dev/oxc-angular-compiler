@@ -325,7 +325,7 @@ export { state } from './state';
 
 describe('an error that is fixed', () => {
   const files: Record<string, string> = {
-    'a.ts': component("template: 'text-1', host: { id: ID }", "import { ID } from './id.js';"),
+    'a.ts': component("template: 'text-1', exportAs: ID", "import { ID } from './id.js';"),
     'id.js': "export const ID = 'id-1';",
     'service.ts': `import { Injectable } from '@angular/core';
 import { Dependency } from './dependency';
@@ -367,7 +367,7 @@ export class Derived extends Base {}
       'NG2003',
     ],
     ['a base class', 'base.ts', 'derived.ts', 'ElementRef)', 'string)', 'NG2016'],
-    ['a value in a script', 'id.js', 'a.ts', 'ID', 'OTHER', "depends on 'ID'"],
+    ['a value in a script', 'id.js', 'a.ts', 'ID', 'OTHER', 'exportAs must be a string'],
   ])('reloads the page: %s', async (_, file, failing, from, to, message) => {
     const { code, edit } = await start(files, { strictInjectionParameters: true })
     for (const module of ['a.ts', 'service.ts', 'plain.ts', 'base.ts', 'derived.ts']) {
@@ -634,7 +634,7 @@ describe('a file that is created or deleted', () => {
   it('is read again by the components compiled from it', async () => {
     const { code, create, remove, update } = await start({
       'a.ts': component(
-        "templateUrl: './a.html', styleUrl: './a.scss', host: { id: ID }",
+        "templateUrl: './a.html', styleUrl: './a.scss', exportAs: ID",
         "import { ID } from './id';",
       ),
       'a.html': 'text-1',
@@ -645,7 +645,7 @@ describe('a file that is created or deleted', () => {
     expect(await code('/a.ts')).toContain('id-1')
 
     expect(await remove('id.ts')).toEqual(['full-reload'])
-    await expect(code('/a.ts')).rejects.toThrow("depends on 'ID'")
+    await expect(code('/a.ts')).rejects.toThrow('exportAs must be a string')
     expect(await create('id.ts', "export const ID = 'id-2';")).toEqual(['full-reload'])
     expect(await code('/a.ts')).toContain('id-2')
 

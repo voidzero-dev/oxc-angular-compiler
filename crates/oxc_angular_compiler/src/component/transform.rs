@@ -207,9 +207,10 @@ pub struct TransformOptions {
     ///
     /// When true, imported bindings in evaluated positions resolve to their
     /// exporting file's value — following re-exports, `export *` chains and
-    /// `const` chains across files. Values that can't be resolved or read
-    /// statically (packages, `.d.ts` declarations, non-literals) stay opaque
-    /// and keep the "cannot evaluate values from other files" diagnostic.
+    /// `const` chains across files, and what a declaration file (of a package
+    /// too) declares. A value that can't be resolved or read statically is
+    /// ngtsc's `NG1010` error. When false, metadata that needs the value of an
+    /// import is an error of its own.
     ///
     /// Files read this way are reported in `TransformResult::dependencies`.
     /// Uses `base_dir`/`tsconfig_path` for module resolution, like
@@ -8615,16 +8616,13 @@ fn project_file(path: &str, options: &TransformOptions) -> Option<std::path::Pat
 fn new_cross_file_analyzer(path: &str, options: &TransformOptions) -> Option<CrossFileAnalyzer> {
     // The file picks its project among the tsconfig's references.
     project_file(path, options).map(|file| {
-        let tsconfig_path = options.tsconfig_path.as_deref();
-        if let Some(cache) = &options.module_cache {
-            let replacements = options.file_replacements.as_ref();
-            return CrossFileAnalyzer::with_module_cache(&file, tsconfig_path, replacements, cache);
-        }
-        let analyzer = CrossFileAnalyzer::for_file(&file, tsconfig_path);
-        match &options.file_replacements {
-            Some(replacements) => analyzer.with_file_replacements(replacements),
-            None => analyzer,
-        }
+        CrossFileAnalyzer::for_compilation(
+            &file,
+            options.tsconfig_path.as_deref(),
+            options.file_replacements.as_ref(),
+            options.angular_version,
+            options.module_cache.as_ref(),
+        )
     })
 }
 

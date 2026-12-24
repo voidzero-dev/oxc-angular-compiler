@@ -416,7 +416,8 @@
         "HMR code generation should preserve eager standalone imports in HMR even if they are not used in the template"
       ],
       "ngtsc/incremental": [
-        "ngtsc incremental compilation should rebuild a component if one of its deep NgModule dependencies changes"
+        "ngtsc incremental compilation should rebuild a component if one of its deep NgModule dependencies changes",
+        "ngtsc incremental compilation should rebuild only a Component (but with the correct CompilationScope) if its template has changed"
       ],
       "ngtsc/incremental_semantic_changes": [
         "ngtsc incremental compilation (semantic changes) remote scoping should recompile an NgModule and component when an import cycle is introduced",
@@ -1255,20 +1256,6 @@
     "specs": {
       "ngtsc/ngtsc": [
         "ngtsc behavioral tests should filter out directives and pipes from module exports in the injector def"
-      ]
-    }
-  },
-  {
-    "id": "declared-initialisers",
-    "category": "DIVERGENCE",
-    "reason": "The value of a constant declared in a `.d.ts` file (`export const fooSelector = \"foo\"`) is not read: \"OXC compiles one file at a time\".",
-    "specs": {
-      "ngtsc/incremental": [
-        "ngtsc incremental compilation should rebuild components where their NgModule declared dependencies have changed",
-        "ngtsc incremental compilation should rebuild components where their NgModule has changed",
-        "ngtsc incremental compilation should rebuild components whose imported dependencies have changed",
-        "ngtsc incremental compilation should rebuild everything if a typings file changes",
-        "ngtsc incremental compilation should rebuild only a Component (but with the correct CompilationScope) if its template has changed"
       ]
     }
   },
@@ -2462,7 +2449,6 @@
         "ngtsc incremental compilation should rebuild components whose imported dependencies have changed",
         "ngtsc incremental compilation should rebuild components whose partial-evaluation dependencies have changed",
         "ngtsc incremental compilation should rebuild components whose templates have changed",
-        "ngtsc incremental compilation should rebuild everything if a typings file changes",
         "ngtsc incremental compilation should rebuild full NgModule scope when a dependency of a declaration has changed",
         "ngtsc incremental compilation should rebuild only a Component (but with the correct CompilationScope) if its template has changed",
         "ngtsc incremental compilation should skip unchanged services",

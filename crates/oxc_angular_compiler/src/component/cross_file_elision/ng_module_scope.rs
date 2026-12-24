@@ -218,7 +218,7 @@ pub(super) struct FileExports {
     names: Vec<String>,
     named: FxHashMap<String, Export>,
     /// The specifiers of `export * from`.
-    stars: Vec<String>,
+    pub(super) stars: Vec<String>,
     /// `export * as ns from 'spec'`: `ns` -> `spec`.
     namespaces: FxHashMap<String, String>,
     locals: FxHashMap<String, Local>,
@@ -227,6 +227,17 @@ pub(super) struct FileExports {
     /// The specifiers of the imports and re-exports that load a module at
     /// runtime: not those of types only.
     pub(super) loads: Vec<String>,
+}
+
+impl FileExports {
+    /// The specifier and the export that the top-level name `local` is an
+    /// import of: no export for an `import * as local`.
+    pub(super) fn imported(&self, local: &str) -> Option<(String, Option<String>)> {
+        match self.locals.get(local)? {
+            Local::Import { spec, imported } => Some((spec.clone(), imported.clone())),
+            Local::Declared => None,
+        }
+    }
 }
 
 /// The [`FileExports`] of a file.

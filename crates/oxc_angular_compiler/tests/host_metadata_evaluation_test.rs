@@ -452,7 +452,7 @@ fn dynamic_value_of_a_plain_attribute_out_of_scope() {
     );
 }
 
-/// ngtsc reads another file to evaluate an import. One file at a time, that is an error
+/// ngtsc reads another file to evaluate an import. Without a look at it, that is an error
 /// that says so. A plain attribute set to the import itself (`SHARED`, `ns.SHARED`) is one
 /// too: with no readable value in the other file, ngtsc rejects it in full and local
 /// compilation mode alike ("found unparseable value"), unlike a value computed from it
@@ -462,7 +462,7 @@ fn host_that_depends_on_an_import() {
     let imported = |subject: &str| {
         format!(
             "{subject} depends on 'SHARED', which is imported from another module. \
-             OXC compiles one file at a time and cannot evaluate values from other files."
+             OXC reads the values of other files only with `resolveImportedValues`."
         )
     };
     let preamble =

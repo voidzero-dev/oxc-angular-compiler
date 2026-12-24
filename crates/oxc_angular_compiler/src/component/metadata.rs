@@ -349,6 +349,32 @@ impl AngularVersion {
         self.cmp_release(&Self::new(22, 3, 2)).is_ge()
     }
 
+    /// Check if an enum member without an initializer has its index for a
+    /// value in decorator metadata, not `undefined` (v19.1.5+).
+    pub(crate) fn numbers_enum_members(&self) -> bool {
+        self.cmp_release(&Self::new(19, 1, 5)).is_ge()
+    }
+
+    /// Check if the type of a `declare const X: typeof ns.Y` is read
+    /// (v21.0.7+ and v21.1.0-rc.0+).
+    pub(crate) fn reads_qualified_type_queries(&self) -> bool {
+        self.cmp_release(&Self::new(21, 1, 0).with_prerelease(Prerelease::Rc(0))).is_ge()
+            || ((self.major, self.minor) == (21, 0) && self.patch >= 7)
+    }
+
+    /// Check if the type of a `declare const X: K` is read when it names a
+    /// class, also in another module (`import('./k').K`): then `X` is a
+    /// reference to `K` (v22.0.0-rc.2+).
+    pub(crate) fn reads_type_references(&self) -> bool {
+        self.cmp_release(&Self::new(22, 0, 0).with_prerelease(Prerelease::Rc(2))).is_ge()
+    }
+
+    /// Check if the type of a `declare const X: 'a' & Brand` is read
+    /// (v22.3.0-next.0+), and one in parentheses.
+    pub(crate) fn reads_intersection_types(&self) -> bool {
+        self.cmp_release(&Self::new(22, 3, 0).with_prerelease(Prerelease::Next(0))).is_ge()
+    }
+
     /// Check if `@Component.animations` can't be used with `animate.enter` and
     /// `animate.leave` (v21.0.0-next.9+).
     pub fn rejects_mixed_animations(&self) -> bool {

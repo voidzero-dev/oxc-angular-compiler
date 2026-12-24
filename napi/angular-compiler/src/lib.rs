@@ -510,9 +510,11 @@ pub struct TransformOptions {
     /// program-wide checker does.
     ///
     /// When true, exported `const` initializers resolve through re-exports and
-    /// `export *` chains. Unresolvable values keep the
-    /// "cannot evaluate values from other files" diagnostic, and read files
-    /// appear in `TransformResult.dependencies`.
+    /// `export *` chains, and so does what a declaration file (`.d.ts`, of a
+    /// package too) declares: `declare const X = 'a'`, `declare const X: 'a'`,
+    /// enums. A value that can't be read gives ngtsc's error (`NG1010`). Without
+    /// this option, metadata that needs a value of another file is an error. Read
+    /// files outside `node_modules` appear in `TransformResult.dependencies`.
     ///
     /// Uses `baseDir`/`tsconfigPath` for module resolution.
     pub resolve_imported_values: Option<bool>,

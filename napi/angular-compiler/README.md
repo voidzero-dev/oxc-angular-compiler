@@ -269,7 +269,8 @@ interface TransformOptions {
 
   // Cross-file elision
   crossFileElision?: boolean
-  // Evaluate decorator metadata imported from other files (as ngtsc does)
+  // Evaluate decorator metadata imported from other files (as ngtsc does), also
+  // the constants and enums of a package's .d.ts files
   resolveImportedValues?: boolean
   baseDir?: string
   // Used where other files are read: `paths`, `baseUrl`, `customConditions`,
