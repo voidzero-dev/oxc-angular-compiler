@@ -20,6 +20,7 @@ use crate::inheritance::FlatDirective;
 use crate::project::Project;
 use crate::record::{ClassRecord, DeferredImports, Expression, Place};
 use crate::reference::{Owner, Reference};
+use crate::sources::resources::missing_resources;
 
 // The codes of upstream's `ErrorCode`.
 const VALUE_HAS_WRONG_TYPE: u32 = 1010;
@@ -271,6 +272,7 @@ impl<'p> Registry<'p> {
             let all = [&lists.imports, &lists.deferred_imports];
             let errors = all.into_iter().flatten().flat_map(|list| &list.errors);
             diagnostics.extend(errors.cloned());
+            diagnostics.extend(missing_resources(self.project(), class));
         }
         if record.ng_module.is_some() {
             // It stops at the first list with an error, which has all foreign declarations.

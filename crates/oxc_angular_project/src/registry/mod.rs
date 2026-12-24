@@ -39,6 +39,7 @@ use crate::record::{
 };
 use crate::reference::Reference;
 use crate::slots::Slots;
+use crate::sources::resources::is_template_missing;
 
 pub mod component_scope;
 pub mod declarations;
@@ -153,6 +154,7 @@ impl<'p> Registry<'p> {
                 || [&lists.imports, &lists.deferred_imports]
                     .iter()
                     .any(|list| list.as_ref().is_some_and(|list| list.has_errors))
+                || is_template_missing(self.project, class)
         })
     }
 

@@ -296,6 +296,11 @@ impl<'n, 'f, 'a> Interpreter<'n, 'f, 'a> {
         Value::String(Name::from(text))
     }
 
+    /// The elements of an array of another file.
+    fn spread(&self, value: Value, span: Span) -> Value {
+        Value::Spread(Box::new(Evaluated { value, place: self.place(span) }))
+    }
+
     fn array(&self, array: &'a ArrayExpression<'a>, context: Context<'_, 'a>) -> Value {
         let mut values = Vec::with_capacity(array.elements.len());
         for element in &array.elements {
@@ -306,7 +311,9 @@ impl<'n, 'f, 'a> Interpreter<'n, 'f, 'a> {
                             self.steps.set(self.steps.get().saturating_add(length(&spread)));
                             values.extend(spread);
                         }
-                        value if is_open(&value) => values.push(Value::Spread(Box::new(value))),
+                        value if is_open(&value) => {
+                            values.push(self.spread(value, spread.span));
+                        }
                         _ => values.push(Value::Dynamic(self.place(spread.span))),
                     }
                 }
@@ -768,7 +775,7 @@ impl<'n, 'f, 'a> Interpreter<'n, 'f, 'a> {
                             self.steps.set(self.steps.get().saturating_add(length(&more)));
                             values.extend(more);
                         }
-                        value if is_open(&value) => values.push(Value::Spread(Box::new(value))),
+                        value if is_open(&value) => values.push(self.spread(value, call.span)),
                         value => values.push(value),
                     }
                 }
@@ -1271,7 +1278,7 @@ pub fn is_pending(value: &Value) -> bool {
     match value {
         Value::Pending => true,
         Value::Array(values) => values.iter().any(is_pending),
-        Value::Spread(value) => is_pending(value),
+        Value::Spread(spread) => is_pending(&spread.value),
         Value::Object(entries) => entries.iter().any(|(_, value)| is_pending(value)),
         Value::EnumMember { value, .. } => is_pending(value),
         _ => false,
@@ -1283,7 +1290,7 @@ pub fn is_dynamic(value: &Value) -> bool {
     match value {
         Value::Dynamic(_) => true,
         Value::Array(values) => values.iter().any(is_dynamic),
-        Value::Spread(value) => is_dynamic(value),
+        Value::Spread(spread) => is_dynamic(&spread.value),
         Value::Object(entries) => entries.iter().any(|(_, value)| is_dynamic(value)),
         _ => false,
     }

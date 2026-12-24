@@ -1,8 +1,9 @@
 //! What the metadata of a component has from its template.
 //!
 //! Owner: sources. Ported from `@angular/compiler-cli`,
-//! `src/ngtsc/annotations/component/src/{resources,selectorless}.ts`. A template is only parsed if its
-//! text has a `<ng-content>`, or a selectorless one is possible: type checking parses it again.
+//! `src/ngtsc/annotations/component/src/{resources,selectorless,animations}.ts`. A template is only
+//! parsed if its text has a `<ng-content>` or an animation, or a selectorless one is possible: type
+//! checking parses it again.
 
 use oxc_allocator::Allocator;
 use oxc_angular_compiler::AngularExpression;
@@ -31,7 +32,8 @@ pub fn read(
     options: &Options,
     allocator: &Allocator,
 ) -> TemplateRecord {
-    if !options.enable_selectorless && !has_ng_content(text) {
+    let may_have_animations = text.contains(ANIMATE);
+    if !options.enable_selectorless && !may_have_animations && !has_ng_content(text) {
         return TemplateRecord::default();
     }
     let text = &*allocator.alloc_str(text);
@@ -65,12 +67,20 @@ pub fn read(
     let selectors = template.ng_content_selectors.iter();
     let ng_content_selectors = selectors.map(|selector| Name::from(selector.as_str())).collect();
     let mut symbols = Symbols::default();
-    if options.enable_selectorless {
+    if options.enable_selectorless || may_have_animations {
         visit_all(&mut symbols, &template.nodes);
     }
-    let local_referenced_symbols =
-        (!symbols.names.is_empty()).then(|| symbols.names.into_boxed_slice());
-    TemplateRecord { ng_content_selectors, local_referenced_symbols }
+    let Symbols { names, has_animations, .. } = symbols;
+    let is_selectorless = options.enable_selectorless && !names.is_empty();
+    let local_referenced_symbols = is_selectorless.then(|| names.into_boxed_slice());
+    TemplateRecord { ng_content_selectors, local_referenced_symbols, has_animations }
+}
+
+/// The start of `animate.enter` and `animate.leave`.
+const ANIMATE: &str = "animate.";
+
+fn is_animation(name: &str) -> bool {
+    matches!(name.strip_prefix(ANIMATE), Some("enter" | "leave"))
 }
 
 /// Whether a text can have a `<ng-content>`. The name of the element may be in capitals.
@@ -81,11 +91,13 @@ fn has_ng_content(text: &str) -> bool {
 }
 
 /// The components, directives and pipes that a template names by their class
-/// (`SelectorlessDirectivesAnalyzer`), in the order of upstream's visitor.
+/// (`SelectorlessDirectivesAnalyzer`), in the order of upstream's visitor, and whether it has
+/// animations (`AnimationsAnalyzer`).
 #[derive(Default)]
 struct Symbols {
     names: Vec<Name>,
     known: FxHashSet<Name>,
+    has_animations: bool,
 }
 
 impl Symbols {
@@ -178,6 +190,8 @@ impl<'a> R3Visitor<'a> for Symbols {
     }
 
     fn visit_element(&mut self, element: &R3Element<'a>) {
+        self.has_animations |= element.attributes.iter().any(|known| is_animation(&known.name))
+            || element.inputs.iter().any(|input| is_animation(&input.name));
         self.bindings(&element.inputs, &element.outputs);
         self.directives(&element.directives);
         visit_all(self, &element.children);

@@ -106,6 +106,7 @@ function record(tsconfig, { root, lenient, compare }) {
   const structural = compiler.getNonTemplateDiagnostics()
   const state = compiler.ensureAnalyzed()
   const { reflector, metaReader, scopeRegistry, typeCheckScopeRegistry, refEmitter } = state
+  const { traitCompiler } = state
   const { hostDirectivesResolver, scopeReader } = typeCheckScopeRegistry
   const { dependencyScopeReader } = scopeRegistry
   const [local] = metaReader.readers
@@ -186,6 +187,9 @@ function record(tsconfig, { root, lenient, compare }) {
     if (directive !== null) {
       const own = describer.directive(directive)
       entry.directive = compact(own)
+      const traits = traitCompiler.recordFor(ref.node)?.traits ?? []
+      const trait = traits.find(({ analysis }) => analysis?.hostBindingNodes !== undefined)
+      if (trait !== undefined) entry.resources = describer.resources(trait.analysis)
       if (directive.baseClass !== null && directive.baseClass !== 'dynamic') {
         visit([directive.baseClass])
       }
@@ -193,8 +197,8 @@ function record(tsconfig, { root, lenient, compare }) {
       visit(directive.deferredImports ?? [])
       visit((directive.hostDirectives ?? []).map((host) => host.directive))
       if (directive.selectorlessEnabled) {
-        // No list has the names that the template uses.
-        const { dependencies } = scopeReader.getScopeForComponent(ref.node)
+        // No list has the names that the template uses. One that is not standalone has no scope.
+        const dependencies = scopeReader.getScopeForComponent(ref.node)?.dependencies ?? new Map()
         visit([...dependencies.values()].map((dependency) => dependency.ref))
       }
       // Upstream returns the metadata itself for a class without a base class.

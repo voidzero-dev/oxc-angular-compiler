@@ -83,6 +83,7 @@ where
             return;
         }
         let analysis = self.analyze(index);
+        let mut in_template = Vec::new();
         record.is_undecorated =
             analysis.errors.iter().any(|error| error.code == Some(UNDECORATED_CLASS));
         record.is_pending |= analysis.is_pending;
@@ -102,6 +103,7 @@ where
                 fields: fields(decorator),
                 decorator: self.names.file.place(span),
                 is_pending: false,
+                errors: Vec::new(),
             };
             match name {
                 "Pipe" => record.pipe = Some(Box::new(class.pipe())),
@@ -113,10 +115,13 @@ where
             }
             record.is_injectable = true;
             record.is_pending |= class.is_pending;
+            in_template = class.errors;
         }
         // Once the other files are read, there is nothing left to wait for.
         record.is_pending &= self.others.is_none();
-        record.errors = Local(self.errors(analysis));
+        let mut errors = self.errors(analysis);
+        errors.append(&mut in_template);
+        record.errors = Local(errors.into_boxed_slice());
     }
 
     /// Evaluates again what a class extends, if that is computed with values of other files.
@@ -161,14 +166,21 @@ where
         nested.get(&index).cloned().unwrap_or_default()
     }
 
-    fn errors(&self, analysis: ClassAnalysis) -> Box<[ClassError]> {
+    fn errors(&self, analysis: ClassAnalysis) -> Vec<ClassError> {
         let place = |span| self.names.file.place(span);
         let errors = analysis.errors.into_iter().filter_map(|error| {
             let related = error.related.into_iter();
+            let code = error.code?;
+            let message = if code == HOST_BINDING_PARSE_ERROR {
+                // The reader does not know the file: `Parser Error: ... in [a b] in @3:4`.
+                error.message.replace("] in @", &format!("] in {}@", self.names.file.path))
+            } else {
+                error.message
+            };
             Some(ClassError {
-                code: error.code?,
+                code,
                 place: place(error.span),
-                message: error.message.into(),
+                message: message.into(),
                 related: related.map(|(span, message)| (place(span), message.into())).collect(),
             })
         });
@@ -176,8 +188,12 @@ where
     }
 }
 
-/// `UNDECORATED_CLASS_USING_ANGULAR_FEATURES`
+// The codes of upstream's `ErrorCode`.
 const UNDECORATED_CLASS: u32 = 2007;
+const COMPONENT_NOT_STANDALONE: u32 = 2010;
+const UNSUPPORTED_SELECTORLESS_COMPONENT_FIELD: u32 = 2026;
+const COMPONENT_ANIMATIONS_CONFLICT: u32 = 2027;
+const HOST_BINDING_PARSE_ERROR: u32 = 5001;
 
 /// Whether a class can have metadata or an error: it, or a member, has a decorator, or it has
 /// something with the name of a lifecycle hook.
@@ -233,6 +249,8 @@ struct DecoratedClass<'r, 'n, 'f, 'a> {
     decorator: Place,
     /// Whether a value of another file was needed, and is not there.
     is_pending: bool,
+    /// The errors that a template decides together with the decorator.
+    errors: Vec<ClassError>,
 }
 
 impl<'a> DecoratedClass<'_, '_, '_, 'a> {
@@ -579,10 +597,11 @@ impl<'a> DecoratedClass<'_, '_, '_, 'a> {
         let content = match &template {
             None => Some(TemplateRecord::default()),
             Some(TemplateSource::External { url, .. }) => match &self.reader.others {
-                // Only the names in a selectorless template are part of the metadata.
                 Some(others) => (others.template)(url),
                 None => {
-                    self.is_pending |= self.reader.options.enable_selectorless;
+                    // Else nothing of it is part of the metadata.
+                    self.is_pending |=
+                        self.reader.options.enable_selectorless || animations.is_some();
                     None
                 }
             },
@@ -597,6 +616,12 @@ impl<'a> DecoratedClass<'_, '_, '_, 'a> {
         };
         directive.styles = Local(self.styles());
         let symbols = content.as_ref().and_then(|c| c.local_referenced_symbols.clone());
+        let has_animations = content.as_ref().is_some_and(|content| content.has_animations);
+        directive.is_poisoned |= self.template_conflicts(
+            is_standalone,
+            has_animations && animations.is_some(),
+            symbols.is_some(),
+        );
         directive.ng_content_selectors = Some(match (&template, content) {
             (Some(TemplateSource::External { .. }), _) | (_, None) => {
                 NgContentSelectors::InTemplateFile
@@ -615,6 +640,50 @@ impl<'a> DecoratedClass<'_, '_, '_, 'a> {
             is_selectorless: symbols.is_some(),
             local_referenced_symbols: symbols,
         }));
+    }
+
+    /// Finds what the decorator has and its template does not allow. Returns whether there is such.
+    fn template_conflicts(
+        &mut self,
+        is_standalone: bool,
+        has_animations: bool,
+        is_selectorless: bool,
+    ) -> bool {
+        let count = self.errors.len();
+        let error = |code, place, message: String| ClassError {
+            code,
+            place,
+            message: message.into(),
+            related: Box::default(),
+        };
+        if has_animations && let Some(animations) = self.field("animations") {
+            self.errors.push(error(
+                COMPONENT_ANIMATIONS_CONFLICT,
+                self.place(animations.span()),
+                "A component cannot have both the '@Component.animations' property (legacy \
+                 animations) and use 'animate.enter' or 'animate.leave' in the template."
+                    .to_owned(),
+            ));
+        }
+        if is_selectorless && !is_standalone {
+            let name = self.class.id.as_ref().map_or(self.class.span, |id| id.span);
+            let at = self.field("standalone").map_or(name, GetSpan::span);
+            self.errors.push(error(
+                COMPONENT_NOT_STANDALONE,
+                self.place(at),
+                "Cannot use selectorless with a component that is not standalone".to_owned(),
+            ));
+        } else if is_selectorless {
+            let mut lists = ["imports", "deferredImports"].into_iter();
+            if let Some((name, list)) = lists.find_map(|name| Some((name, self.field(name)?))) {
+                self.errors.push(error(
+                    UNSUPPORTED_SELECTORLESS_COMPONENT_FIELD,
+                    self.place(list.span()),
+                    format!("Cannot use the \"{name}\" field in a selectorless component"),
+                ));
+            }
+        }
+        self.errors.len() > count
     }
 
     fn read_template(&self, text: &str, preserves_whitespaces: bool) -> TemplateRecord {
@@ -821,7 +890,7 @@ fn settle(value: &mut Value, place: Place) {
     match value {
         Value::Pending => *value = Value::Dynamic(place),
         Value::Array(values) => values.iter_mut().for_each(|value| settle(value, place)),
-        Value::Spread(value) => settle(value, place),
+        Value::Spread(spread) => settle(&mut spread.value, spread.place),
         Value::Object(entries) => entries.iter_mut().for_each(|(_, value)| settle(value, place)),
         Value::EnumMember { value, .. } => settle(value, place),
         _ => {}

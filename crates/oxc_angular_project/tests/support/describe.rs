@@ -22,6 +22,7 @@ use oxc_angular_project::registry::{
     ResolvedBase, ScopeData,
 };
 use oxc_angular_project::scope::{ScopeDirective, TypeCheckScope, TypeCheckScopes};
+use oxc_angular_project::sources::resources::is_template_missing;
 use rustc_hash::FxHashMap;
 use serde_json::{Map, Value, json};
 
@@ -323,7 +324,8 @@ impl<'r> Describer<'r> {
             "isPoisoned": own.is_poisoned
                 || has_errors(&lists.imports)
                 || has_errors(&lists.deferred_imports)
-                || lists.has_host_directive_errors,
+                || lists.has_host_directive_errors
+                || is_template_missing(self.project(), class),
             "isGeneric": !record.type_parameters.is_empty(),
             "inputFieldNamesFromMetadataArray":
                 (!is_declaration_file).then(|| names(&own.input_fields_from_metadata_array)),

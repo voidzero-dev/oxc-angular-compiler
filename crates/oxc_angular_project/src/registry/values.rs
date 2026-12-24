@@ -94,10 +94,9 @@ impl<'p> Evaluator<'p> {
                         list.push(self.evaluate(file, value, owner));
                         continue;
                     };
-                    match self.evaluate(file, spread, owner) {
+                    match self.evaluate(file, &spread.value, owner) {
                         Resolved::List(values) => list.extend(values),
-                        Resolved::Dynamic(place) => list.push(Resolved::Dynamic(place)),
-                        _ => list.push(Resolved::Dynamic(None)),
+                        _ => list.push(Resolved::Dynamic(Some((file, spread.place.0)))),
                     }
                 }
                 Resolved::List(list)

@@ -210,6 +210,58 @@ class Describer {
     }
   }
 
+  /** A node of a host binding: its kind, its value if it is known, and where it is. */
+  hostNode(node) {
+    if (node === null) return null
+    const span = this.sourceSpan(node.sourceSpan)
+    return node.kind === 'unspecified' ? [node.kind, span] : [node.kind, node.text, span]
+  }
+
+  sourceSpan({ start, end }) {
+    return [start.offset, end.offset]
+  }
+
+  /** What the analysis of a directive has for its host, template and styles. */
+  resources({ hostBindingNodes: host, template, styleUrls, inlineStyles }) {
+    const { hostObjectLiteralBindings, hostBindingDecorators, hostListenerDecorators } = host
+    const { sourceMapping, declaration, content } = template ?? {}
+    const node = declaration?.isInline ? declaration.expression : declaration?.templateUrlExpression
+    const kind = sourceMapping?.type
+    return {
+      literal: hostObjectLiteralBindings.map(({ key, value, sourceSpan }) => ({
+        key: this.hostNode(key),
+        value: this.hostNode(value),
+        span: this.sourceSpan(sourceSpan),
+      })),
+      bindings: hostBindingDecorators.map((binding) => ({
+        member: this.hostNode(binding.memberName),
+        memberSpan: this.sourceSpan(binding.memberSpan),
+        arguments: binding.arguments.map((argument) => this.hostNode(argument)),
+        decorator: this.sourceSpan(binding.decoratorSpan),
+      })),
+      listeners: hostListenerDecorators.map((listener) => ({
+        event: this.hostNode(listener.eventName),
+        member: this.hostNode(listener.memberName),
+        memberSpan: this.sourceSpan(listener.memberSpan),
+        arguments: listener.arguments.map((argument) => this.hostNode(argument)),
+        decorator: this.sourceSpan(listener.decoratorSpan),
+      })),
+      template: node
+        ? compact({
+            kind,
+            span: this.span(node),
+            url: declaration.isInline ? null : declaration.templateUrl,
+            content: kind === 'indirect' ? content : null,
+          })
+        : null,
+      // Not those that the template has, and not the name of the file that they were found in.
+      styleUrls: (styleUrls ?? [])
+        .filter(({ source }) => source === 2)
+        .map(({ url, expression }) => [url, this.span(expression)]),
+      styles: inlineStyles ?? [],
+    }
+  }
+
   pipe(meta) {
     return {
       name: meta.name,

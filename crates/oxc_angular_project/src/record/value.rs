@@ -27,7 +27,7 @@ pub enum Value {
     /// An array, or a tuple type.
     Array(Box<[Value]>),
     /// `...value` in an array, with an array of another file.
-    Spread(Box<Value>),
+    Spread(Box<Expression>),
     /// An object literal, in the order of its keys.
     Object(Box<[(Name, Value)]>),
     /// A member of an enum of this file (`EnumValue`).

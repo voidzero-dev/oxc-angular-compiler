@@ -210,7 +210,7 @@ impl<'p> ProjectValues<'p> {
                     all.push(self.translate(file, value));
                     continue;
                 };
-                match self.translate(file, spread) {
+                match self.translate(file, &spread.value) {
                     Value::Array(values) => all.extend(values),
                     _ => all.push(dynamic()),
                 }

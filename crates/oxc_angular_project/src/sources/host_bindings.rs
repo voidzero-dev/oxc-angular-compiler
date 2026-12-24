@@ -32,7 +32,8 @@ pub fn read_host_bindings(
             .filter_map(|property| match property {
                 ObjectPropertyKind::ObjectProperty(property) if !property.shorthand => {
                     Some(HostLiteralBinding {
-                        key: key(&property.key),
+                        key: computed_name(names.file.text, property.span, &property.key)
+                            .map_or_else(|| key(&property.key), other),
                         value: value(&property.value),
                         span: property.span,
                     })
@@ -134,6 +135,17 @@ fn key(key: &PropertyKey<'_>) -> HostNode {
         PropertyKey::StaticStringLiteral(literal) => string(literal.value.as_str(), literal.span),
         key => other(key.span()),
     }
+}
+
+/// The place of a property name in brackets, with them.
+fn computed_name(text: &str, property: Span, key: &PropertyKey<'_>) -> Option<Span> {
+    let end = key.span().end;
+    if property.start == key.span().start {
+        return None;
+    }
+    let bracket = text[end as usize..].find(']');
+    let bracket = bracket.and_then(|bracket| u32::try_from(bracket).ok());
+    Some(Span::new(property.start, bracket.map_or(end, |bracket| end + bracket + 1)))
 }
 
 /// The node of an expression (`sourceNodeFromTs`).

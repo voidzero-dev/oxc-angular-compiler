@@ -86,6 +86,9 @@ pub struct TemplateRecord {
     /// The names that it uses, if it is selectorless
     /// ([`ComponentRecord::local_referenced_symbols`]).
     pub local_referenced_symbols: Option<Box<[Name]>>,
+    /// Whether an element has `animate.enter` or `animate.leave`. A component with `animations`
+    /// cannot use them.
+    pub has_animations: bool,
 }
 
 /// A source file or a declaration file.

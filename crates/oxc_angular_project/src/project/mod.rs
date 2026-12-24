@@ -246,7 +246,9 @@ impl Project {
         match self.class(class).directive.as_ref()?.ng_content_selectors.as_ref()? {
             NgContentSelectors::Known(selectors) => Some(selectors),
             NgContentSelectors::InTemplateFile => {
-                Some(&self.template(self.template_file(class)?)?.ng_content_selectors)
+                // A component without the file has an empty template.
+                let template = self.template_file(class).and_then(|file| self.template(file));
+                Some(template.map_or(&[], |template| &template.ng_content_selectors))
             }
         }
     }
