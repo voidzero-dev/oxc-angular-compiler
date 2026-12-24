@@ -274,6 +274,10 @@ impl From<FatalError> for OxcDiagnostic {
 /// `@angular/compiler-cli` have the same version: its check for a development
 /// build compares the version with `0.0.0-PLACEHOLDER`, which publishing
 /// replaces with the release's own version. That is not repeated here.
+///
+/// Neither is that ngtsc prints no link before 22.1.3 and 22.2.0-next.3: its
+/// `ngErrorCode` turned the code of a diagnostic, which starts with `-99`
+/// already, into -99, for which it has no guide. The guide helps there, too.
 pub fn add_guide_links(diagnostics: &mut [OxcDiagnostic], version: Option<AngularVersion>) {
     for diagnostic in diagnostics {
         let Some(code) = diagnostic.code.number.as_deref().and_then(ErrorCode::from_str) else {
