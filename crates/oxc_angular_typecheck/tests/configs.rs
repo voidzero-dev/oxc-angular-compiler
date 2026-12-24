@@ -1,9 +1,7 @@
 //! What is reported for tsconfigs, and how it is printed.
 
 use oxc_angular_typecheck::driver::NgProgram;
-use oxc_angular_typecheck::format::{
-    FormatHost, exit_code, format_diagnostics_with_color_and_context,
-};
+use oxc_angular_typecheck::format::{FormatHost, exit_code};
 use oxc_angular_typecheck::{Config, Overlay};
 
 use crate::cases::{self, Report};
@@ -41,7 +39,7 @@ fn configs() {
         } else {
             (config.errors, FormatHost::without_options(&case.directory))
         };
-        let printed = format_diagnostics_with_color_and_context(&actual, &host);
+        let printed = cases::printed(&actual, &host);
         let same = report.compare_text(
             &format!("{} (exit code)", case.name),
             &case.exit_code.unwrap_or_default().to_string(),

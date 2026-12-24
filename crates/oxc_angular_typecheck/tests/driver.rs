@@ -10,9 +10,7 @@ use oxc_angular_typecheck::compile::{Stage, gather_diagnostics};
 use oxc_angular_typecheck::driver::{
     DriverOptions, NgProgram, perform_compilation, read_configuration,
 };
-use oxc_angular_typecheck::format::{
-    FormatHost, exit_code, format_diagnostics_with_color_and_context,
-};
+use oxc_angular_typecheck::format::{FormatHost, exit_code};
 
 use crate::cases::{self, Case, Expected, Report};
 
@@ -66,7 +64,7 @@ fn fixtures() {
             &case.exit_code.unwrap_or_default().to_string(),
             &exit_code(&gathered).to_string(),
         );
-        let printed = normalize(format_diagnostics_with_color_and_context(&gathered, &host));
+        let printed = normalize(cases::printed(&gathered, &host));
         let output = cases::with_documentation(&case.output);
         report.compare_text(&format!("{} (output)", case.name), &output, &printed);
         last = Some(program);

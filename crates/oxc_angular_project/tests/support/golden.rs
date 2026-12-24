@@ -78,7 +78,7 @@ impl Host for GoldenHost {
 
     fn resolve_module(&self, specifier: &str, from: &str) -> Option<String> {
         // The records that are made from a recording import some files by their path.
-        if specifier.starts_with('/') {
+        if Path::new(specifier).is_absolute() {
             return Some(specifier.to_owned());
         }
         let known = self.modules.get(&(from.to_owned(), specifier.to_owned()));

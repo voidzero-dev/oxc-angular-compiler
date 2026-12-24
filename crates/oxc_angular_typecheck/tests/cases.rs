@@ -17,6 +17,7 @@ use oxc_angular_typecheck::diagnostic::{
 use oxc_angular_typecheck::driver::{DriverOptions, NgProgram};
 use oxc_angular_typecheck::errors::DOC_PAGE_BASE_URL;
 use oxc_angular_typecheck::extended::{CheckedTemplate, ExtendedTemplateChecker};
+use oxc_angular_typecheck::format::{FormatHost, format_diagnostics_with_color_and_context};
 use oxc_angular_typecheck::source_text::SourceText;
 use oxc_angular_typecheck::{Config, Overlay, Session, template_semantics};
 use rustc_hash::FxHashMap;
@@ -537,6 +538,12 @@ impl Programs {
 pub fn with_documentation(text: &str) -> String {
     text.replace("https://next.angular.dev", DOC_PAGE_BASE_URL)
         .replace("https://angular.dev", DOC_PAGE_BASE_URL)
+}
+
+/// What is printed, with the line endings of the system that the recordings were made on. No case
+/// asks for others with `newLine`.
+pub fn printed(diagnostics: &[Diagnostic], host: &FormatHost) -> String {
+    format_diagnostics_with_color_and_context(diagnostics, host).replace("\r\n", "\n")
 }
 
 /// Collects the cases that do not match, to show all of them.
