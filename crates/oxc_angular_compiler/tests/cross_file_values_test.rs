@@ -730,15 +730,18 @@ import def, {{plain, inner, generic, listed, other, klass, typeParam, indexed, m
                 let label = &d.labels.as_slice()[0];
                 let start = label.offset() as usize;
                 let text = &source[start..start + label.len() as usize];
-                (code, d.message.to_string(), d.help.as_ref().unwrap().to_string(), text)
+                // Where the temporary directory is a link (macOS), the path starts differently.
+                let help = d.help.as_ref().unwrap();
+                let folder = dir.path().file_name().unwrap().to_str().unwrap();
+                let file = help.split_once(folder).map(|(_, file)| file.to_string());
+                assert!(help.starts_with("The symbol is not exported from "), "{help}");
+                (code, d.message.to_string(), file.unwrap_or_default(), text)
             })
             .collect();
-        let path = dir.path().join("app").join("util.ts");
-        let path = path.to_string_lossy().replace('\\', "/");
         let expected = (
             "NG3004".to_string(),
             format!("Unable to import type {name}."),
-            format!("The symbol is not exported from {path}."),
+            "/app/util.ts.".to_string(),
             transform_text,
         );
         let expected = if name.is_empty() { vec![] } else { vec![expected] };
