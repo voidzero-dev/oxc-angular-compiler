@@ -18,6 +18,10 @@ workspace = true
 [lib]
 doctest = false
 
+[[test]]
+name = "main"
+path = "tests/main.rs"
+
 [dependencies]
 oxc_allocator = { workspace = true }
 oxc_angular_binder = { path = "../oxc_angular_binder" }
@@ -28,3 +32,6 @@ oxc_span = { workspace = true }
 oxc_str = { workspace = true }
 rayon = "1.11"
 rustc-hash = { workspace = true }
+
+[dev-dependencies]
+serde_json = { workspace = true }
