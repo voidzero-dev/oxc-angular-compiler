@@ -91,7 +91,7 @@ import { RolldownStyles } from './utils/rolldown-styles.js'
 import { readsSourcemap } from './utils/sourcemap.js'
 import { styleError } from './utils/style-error.js'
 import { renewStyleImports } from './utils/style-imports.js'
-import { dataUrl, devUrl, rebaseImportedUrls, StyleAssets } from './utils/style-urls.js'
+import { devUrl, INLINED, rebaseImportedUrls, StyleAssets } from './utils/style-urls.js'
 import {
   readAngularCompilerOptions,
   readTsconfigState,
@@ -1148,11 +1148,13 @@ function pluginsOfBuild(options: PluginOptions, shared: SharedState): Plugin[] {
     // normalized ctx.file paths) match on Windows, where path.resolve keeps
     // backslashes.
     for (const dep of fresh) {
-      if (dep === normalizedStylePath) continue
-      let owners = styleDepOwners.get(dep)
-      if (!owners) styleDepOwners.set(dep, (owners = new Set()))
-      owners.add(normalizedStylePath)
+      if (dep !== normalizedStylePath) addOwner(styleDepOwners, dep, normalizedStylePath)
     }
+  }
+
+  function addStyleDep(stylePath: string, dep: string): void {
+    const known = styleDepsCache.get(normalizePath(stylePath)) ?? []
+    if (!known.includes(normalizePath(dep))) registerStyleDeps(stylePath, [...known, dep])
   }
 
   // `preprocessCSS` output for each component stylesheet (normalized path),
@@ -1388,7 +1390,7 @@ function pluginsOfBuild(options: PluginOptions, shared: SharedState): Plugin[] {
               : // The linker reads the styles of a library as string literals. And
                 // outside Vite, there is no module for the URL of a file.
                 isLibrary || !resolvedConfig
-                ? dataUrl
+                ? () => INLINED
                 : undefined,
           warn: watchMode ? undefined : (message) => plugin?.warn(message),
         },
@@ -1397,15 +1399,15 @@ function pluginsOfBuild(options: PluginOptions, shared: SharedState): Plugin[] {
     }
   }
 
-  /** The CSS of `stylePath` for the compiler. */
+  /** The CSS of `stylePath` for the compiler, and the files of its `url()`s, see `StyleAssets`. */
   async function finishStyle(
     css: string,
     stylePath: string,
     { minify, assets }: StyleContext,
-  ): Promise<string> {
+  ): Promise<{ css: string; files: Iterable<string> }> {
     // Before its URLs become data URLs, which the minifier would have to read.
     const minified = minify?.(css) ?? css
-    return assets ? assets.rewrite(minified, stylePath) : minified
+    return assets ? assets.rewrite(minified, stylePath) : { css: minified, files: [] }
   }
 
   /**
@@ -1432,7 +1434,9 @@ function pluginsOfBuild(options: PluginOptions, shared: SharedState): Plugin[] {
       try {
         const compiled = await compileStyle(stylePath, source, context.config)
         for (const dep of compiled.deps ?? []) deps.add(dep)
-        css = await finishStyle(compiled.code, stylePath, context)
+        const finished = await finishStyle(compiled.code, stylePath, context)
+        for (const file of finished.files) deps.add(file)
+        css = finished.css
       } catch (e) {
         const error = styleError(e, stylePath, file)
         if (error.loc) deps.add(error.loc.file)
@@ -1489,14 +1493,14 @@ function pluginsOfBuild(options: PluginOptions, shared: SharedState): Plugin[] {
     if (!content.trim()) return content
     try {
       const processed = await compileStyle(stylePath, content)
-      registerStyleDeps(stylePath, processed.deps)
+      const { css, files } = await finishStyle(processed.code, stylePath, styleContextFor(''))
+      const deps = [...(processed.deps ?? []), ...files]
+      registerStyleDeps(stylePath, deps)
       // A style edited via HMR can pick up new deps (possibly outside the
       // dev-server root); register them with the watcher so their edits reach
       // `handleHotUpdate`.
-      if (watchMode && viteServer && processed.deps) {
-        for (const dep of processed.deps) watchFile(dep)
-      }
-      return await finishStyle(processed.code, stylePath, styleContextFor(''))
+      if (watchMode && viteServer) for (const dep of deps) watchFile(dep)
+      return css
     } catch (e) {
       // Whatever compiles the component next reports the error.
       registerFailedStyle(stylePath, styleError(e, stylePath))
@@ -1915,6 +1919,11 @@ function pluginsOfBuild(options: PluginOptions, shared: SharedState): Plugin[] {
       }
     }
 
+    const { css, files } = await finishStyle(content, stylePath, context)
+    styles[styleUrl] = [css]
+    // The output is another one when one of these changes, as when a partial does.
+    for (const file of files) addStyleDep(stylePath, file)
+
     // Watch each transitive dep (it may resolve outside the dev-server
     // root, e.g. a shared monorepo package), but never register it in
     // `resourceToComponent`: that map is single-owner per resource, and a
@@ -1924,8 +1933,6 @@ function pluginsOfBuild(options: PluginOptions, shared: SharedState): Plugin[] {
       if (dep === normalizedStylePath) continue
       if (watchMode && viteServer) watchFile(dep)
     }
-
-    styles[styleUrl] = [await finishStyle(content, stylePath, context)]
     return true
   }
 
@@ -1999,7 +2006,11 @@ function pluginsOfBuild(options: PluginOptions, shared: SharedState): Plugin[] {
         plugin.error(combineErrors([error], errorModule(''))!)
       }
     }
-    css = (await context.assets?.rewrite(css, stylePath)) ?? css
+    if (context.assets) {
+      const rewritten = await context.assets.rewrite(css, stylePath)
+      for (const file of rewritten.files) plugin.addWatchFile(file)
+      css = rewritten.css
+    }
     const { minifyComponentStyles, componentStyleTargets } = minifyOptionsFor(plugin)
     if (minifyComponentStyles) css = minifyComponentStyle(css, componentStyleTargets)
     const code = `export default ${JSON.stringify(css)};`
@@ -3063,7 +3074,8 @@ function pluginsOfBuild(options: PluginOptions, shared: SharedState): Plugin[] {
                   if (resolvedConfig) {
                     content = (await compileStyle(stylePath, content)).code
                   }
-                  content = await finishStyle(content, stylePath, styleContext)
+                  // `refreshStyleDeps` registers the files of its `url()`s.
+                  content = (await finishStyle(content, stylePath, styleContext)).css
                 } catch (e) {
                   errors.push(styleError(e, stylePath))
                   content = ''
