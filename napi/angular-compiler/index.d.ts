@@ -1441,6 +1441,24 @@ export interface TransformOptions {
    */
   strictStandalone?: boolean
   /**
+   * The `strictTemplates` Angular compiler option
+   * (`angularCompilerOptions.strictTemplates` in `tsconfig.json`).
+   *
+   * The compiler does not type-check templates. The option only tells
+   * whether ngtsc looks into an `<ng-template>` and the blocks of the control
+   * flow for a class of `deferredImports` that the template uses outside of
+   * `@defer` (NG8012, NG8013). Defaults to `true` since Angular 22 and to
+   * `false` before, as in ngtsc.
+   */
+  strictTemplates?: boolean
+  /**
+   * The `fullTemplateTypeCheck` Angular compiler option, which Angular 22
+   * removed (`angularCompilerOptions.fullTemplateTypeCheck` in
+   * `tsconfig.json`). Without `strictTemplates`, it does the same for these
+   * errors. Defaults to `false`.
+   */
+  fullTemplateTypeCheck?: boolean
+  /**
    * The `compileNonExportedClasses` Angular compiler option
    * (`angularCompilerOptions.compileNonExportedClasses` in `tsconfig.json`).
    *

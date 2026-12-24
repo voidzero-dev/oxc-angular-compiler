@@ -44,6 +44,9 @@ use crate::ng_module::{
     EntryPlan, InjectorEntry, InjectorPlans, ResolvedRef, exports_plan, imports_plan,
 };
 
+mod imported_classes;
+pub(crate) use imported_classes::{ImportedClass, ImportedKind};
+
 /// A top-level declaration: the file declaring it and its name there
 /// (`"default"` for an anonymous `export default class`).
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]

@@ -45,6 +45,8 @@ mod modules;
 mod ng_module_scope;
 mod project_tsconfig;
 
+pub(crate) use ng_module_scope::{ImportedClass, ImportedKind};
+
 pub(crate) use const_enums::PathEnd;
 
 /// `replacements` as [`Modules`] looks them up: with the real path of each

@@ -247,6 +247,11 @@ interface TransformOptions {
   strictInjectionParameters?: boolean
   // NG2023 for a component, directive or pipe with `standalone: false`
   strictStandalone?: boolean
+  // Whether NG8012 and NG8013 (a class of `deferredImports` used outside of
+  // `@defer`) look into `<ng-template>` and control flow blocks, as in ngtsc.
+  // Nothing else of a template is type-checked
+  strictTemplates?: boolean // default: true since Angular 22
+  fullTemplateTypeCheck?: boolean // before Angular 22
   // `@defer` loads only the classes of `deferredImports` lazily, none of `imports`
   onlyExplicitDeferDependencyImports?: boolean
   // Name the files of styleUrls and stylesheet `<link>`s in ɵɵExternalStylesFeature
@@ -296,8 +301,9 @@ interface PluginOptions {
   // Project configuration
   // The app's tsconfig (relative to the working directory), also used by
   // Vite to strip TypeScript (its `tsconfig` option, Vite 8.3+), so
-  // `useDefineForClassFields: false` applies. Its angularCompilerOptions are
-  // not applied; see strictInjectionParameters and strictStandalone below.
+  // `useDefineForClassFields: false` applies. Of its angularCompilerOptions,
+  // only strictTemplates and fullTemplateTypeCheck are applied (see above); see
+  // strictInjectionParameters and strictStandalone below.
   // What ngtsc reports for them (NG4002 to NG4005) fails the build.
   // The compiler reads values from other files (decorator metadata, const
   // enum members, base classes) through its `paths`, `baseUrl` and

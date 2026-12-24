@@ -44,6 +44,7 @@ use super::decorator_errors::{
 };
 #[cfg(feature = "cross_file_elision")]
 use super::decorator_metadata::DecoratorMetadata;
+use super::deferred_imports::{DeferredFile, DeferredScope, UseCheck, deferred_scope, eager_uses};
 use super::definition::{const_value_to_expression, generate_component_definitions};
 use super::hoist::{collect_hoist_edits, program_has_angular_decorated_class};
 use super::host_directive_errors::{FileInfo, host_directive_errors};
@@ -427,6 +428,16 @@ pub struct TransformOptions {
     /// Default: `false`, as in ngtsc.
     pub strict_standalone: bool,
 
+    /// Angular's `strictTemplates` compiler option. It only tells whether
+    /// ngtsc looks for a use of a `deferredImports` class outside of `@defer`
+    /// (NG8012, NG8013) in an `<ng-template>` and in the blocks of the control
+    /// flow. `None` is the default of the Angular version: `true` since v22.
+    pub strict_templates: Option<bool>,
+
+    /// Angular's `fullTemplateTypeCheck` compiler option, which v22 removed:
+    /// before, without `strict_templates`, it does the same for these errors.
+    pub full_template_type_check: bool,
+
     /// Angular's `compileNonExportedClasses` compiler option: when `false`, a
     /// class the file doesn't export keeps its decorators and isn't compiled,
     /// unless it is a standalone component, directive or pipe. Not used in JIT
@@ -531,6 +542,8 @@ impl Default for TransformOptions {
             use_case_sensitive_file_names: true,
             strict_injection_parameters: false,
             strict_standalone: false,
+            strict_templates: None,
+            full_template_type_check: false,
             compile_non_exported_classes: true,
             import_helpers: None,
             use_define_for_class_fields: None,
@@ -548,6 +561,17 @@ impl TransformOptions {
     /// See [`AngularVersion::supports_control_feature`].
     fn supports_control_feature(&self) -> bool {
         self.angular_version.is_none_or(|v| v.supports_control_feature())
+    }
+
+    /// Whether ngtsc type-checks the content of templates and of control flow
+    /// blocks (`getTypeCheckingConfig` in compiler-cli's `compiler.ts`).
+    pub(crate) fn checks_template_bodies(&self) -> bool {
+        match self.angular_version {
+            Some(version) if version.major < 22 => {
+                self.strict_templates == Some(true) || self.full_template_type_check
+            }
+            _ => self.strict_templates != Some(false),
+        }
     }
 
     /// Compute the implicit standalone value based on the Angular version.
@@ -6493,6 +6517,7 @@ fn transform_angular_file_aot(
             // error does.
             let mut stops = true;
             let mut local_imports = LocalImports::default();
+            let mut resolved = DeferredScope::default();
             let mut module_errors = std::vec::Vec::new();
             // An NgModule is resolved with those of its errors ngtsc doesn't throw.
             let mut is_analyzed = false;
@@ -6629,12 +6654,65 @@ fn transform_angular_file_aot(
             if !stops || is_analyzed {
                 // The checks ngtsc's `resolve` makes once every class is analyzed.
                 // With an error there it doesn't look at the template either.
-                let mut errors = standalone_import_errors(
+                let deferred = local_imports.named.as_ref().and_then(|named| {
+                    #[cfg(feature = "cross_file_elision")]
+                    let earlier_marks = |name: &str| -> usize {
+                        let Some(import_selector) = &import_selector else { return 0 };
+                        let mut deferrable_marks = deferrable_marks.borrow_mut();
+                        let mut marks = 0;
+                        for other in &declared_classes {
+                            let other = other.class;
+                            if other.span.start >= class.span.start {
+                                continue;
+                            }
+                            let (string_consts, import_map) =
+                                nested_scopes.names(other, file_scope);
+                            let marked = deferrable_marks.entry(other.span).or_insert_with(|| {
+                                component_deferrable_marks(
+                                    allocator,
+                                    other,
+                                    path,
+                                    source,
+                                    options,
+                                    import_map,
+                                    string_consts,
+                                    resolved_resources,
+                                    import_selector,
+                                )
+                            });
+                            marks += marked.iter().filter(|m| m.as_str() == name).count();
+                        }
+                        marks
+                    };
+                    #[cfg(not(feature = "cross_file_elision"))]
+                    let earlier_marks = |_: &str| 0;
+                    let (_, decorator) = primary?;
+                    let config = crate::directive::class_decorator_config(decorator)?;
+                    let file = DeferredFile {
+                        #[cfg(feature = "cross_file_elision")]
+                        path,
+                        program: &parser_ret.program,
+                        scoping: semantic.scoping(),
+                        classes: &declared_classes,
+                        consts_of: &consts_of,
+                        version: options.angular_version,
+                        implicit_standalone,
+                        #[cfg(feature = "cross_file_elision")]
+                        analyzer: cross_file_analyzer
+                            .as_ref()
+                            .filter(|_| options.resolve_imported_values),
+                    };
+                    Some(deferred_scope(&file, class, config, named, &earlier_marks))
+                });
+                let mut deferred = deferred.unwrap_or_default();
+                let mut errors = std::mem::take(&mut deferred.errors);
+                let last = deferred.is_final.then_some(errors.len());
+                errors.extend(standalone_import_errors(
                     &local_imports,
                     &declared_classes,
                     &consts_of,
                     implicit_standalone,
-                );
+                ));
                 let scopes = module_scopes
                     .get_or_insert_with(|| ModuleScopes::new(&declared_classes, &consts_of));
                 let mut only_error = None;
@@ -6677,8 +6755,16 @@ fn transform_angular_file_aot(
                         errors.extend(host_directive_errors(expr, file));
                     }
                 }
-                stops |= !errors.is_empty();
-                result.diagnostics.extend(errors);
+                errors.truncate(last.unwrap_or(errors.len()));
+                if matches!(primary, Some(("Component", _))) {
+                    // ngtsc has read the template by now, and what is wrong with that comes
+                    // first, or along with these.
+                    deferred.errors = errors;
+                    resolved = deferred;
+                } else {
+                    stops |= !errors.is_empty();
+                    result.diagnostics.extend(errors);
+                }
             }
             if stops {
                 // ngtsc compiles no class whose decorator it can't analyze,
@@ -6925,6 +7011,7 @@ fn transform_angular_file_aot(
                         Some(file),
                         update.as_ref().map(|update| update.same_source),
                         &mut map_files,
+                        resolved,
                     ) {
                         Ok(mut compilation_result) => {
                             // Update the shared pool index for the next component
@@ -10373,6 +10460,9 @@ fn compile_component_full<'a>(
     // template and styles.
     hmr_update: Option<bool>,
     map_files: &mut MapFiles,
+    // The errors found in the component so far, which come after those of the analysis, and what
+    // `deferredImports` names.
+    mut resolved: DeferredScope,
 ) -> Result<FullCompilationResult<'a>, Vec<OxcDiagnostic>> {
     use oxc_allocator::FromIn;
 
@@ -10418,6 +10508,9 @@ fn compile_component_full<'a>(
     let html_result = parser.parse();
 
     if !html_result.errors.is_empty() {
+        if !resolved.errors.is_empty() {
+            return Err(resolved.errors);
+        }
         let template_origin =
             TemplateOrigin::of_component(metadata, template, file_path, lines, resolved_resources);
         diagnostics.extend(html_parse_error_diagnostics(&html_result.errors, &template_origin));
@@ -10474,35 +10567,53 @@ fn compile_component_full<'a>(
         );
     }
 
-    if !diagnostics.is_empty() || !r3_result.errors.is_empty() || r3_result.has_content_blocks {
+    if r3_result.has_content_blocks {
         let template_origin =
             TemplateOrigin::of_component(metadata, template, file_path, lines, resolved_resources);
-        if r3_result.has_content_blocks {
-            misplaced_content_block_diagnostics(
-                &r3_result.nodes,
-                template,
-                &template_origin,
-                &mut diagnostics,
-            );
-        }
-        if !diagnostics.is_empty() {
-            return Err(diagnostics);
-        }
-        diagnostics.extend(html_parse_error_diagnostics(&r3_result.errors, &template_origin));
-        if !diagnostics.is_empty() {
-            return Err(diagnostics);
-        }
+        misplaced_content_block_diagnostics(
+            &r3_result.nodes,
+            template,
+            &template_origin,
+            &mut diagnostics,
+        );
+    }
+    if !diagnostics.is_empty() {
+        return Err(diagnostics);
     }
 
     // `@defer` blocks with their `name`, outer blocks first.
     let defer_blocks = super::defer_resolver::defer_block_names(&r3_result.nodes);
-    diagnostics.extend(deferred_imports_diagnostics(
-        metadata,
-        &defer_blocks,
-        options.angular_version,
-    ));
+    diagnostics.append(&mut resolved.errors);
+    if !resolved.is_final {
+        diagnostics.extend(deferred_imports_diagnostics(
+            metadata,
+            &defer_blocks,
+            options.angular_version,
+        ));
+    }
     if !diagnostics.is_empty() {
         return Err(diagnostics);
+    }
+
+    // The parse errors come last, with those of the type check.
+    if !r3_result.errors.is_empty() || !resolved.classes.is_empty() {
+        let template_origin =
+            TemplateOrigin::of_component(metadata, template, file_path, lines, resolved_resources);
+        diagnostics.extend(html_parse_error_diagnostics(&r3_result.errors, &template_origin));
+        let check = UseCheck {
+            is_by_block: metadata.deferred_imports_form
+                == Some(super::metadata::DeferredImportsForm::Object),
+            checks_bodies: options.checks_template_bodies(),
+        };
+        let errors = eager_uses(&r3_result.nodes, &resolved.classes, check);
+        if !errors.is_empty() {
+            let mut locator = TemplateLocator::new(&template_origin);
+            let errors = errors.into_iter();
+            diagnostics.extend(errors.map(|(span, error)| locator.locate(error, template, span)));
+        }
+        if !diagnostics.is_empty() {
+            return Err(diagnostics);
+        }
     }
     // With block names, each block loads its own list, and no `imports`
     // entry is deferred: ngtsc doesn't bind the template to find what only
@@ -10776,32 +10887,6 @@ fn compile_component_full<'a>(
     } else {
         TemplateCompilationMode::Full
     };
-
-    // Reject overlap between `imports: [X]` and `deferredImports: [X]` —
-    // a symbol must be either eager OR deferrable, never both. Mirrors
-    // Angular's `validateNoImportOverlap` (handler.ts:2558+).
-    if !metadata.deferred_imports.is_empty() && !metadata.imports.is_empty() {
-        let eager: rustc_hash::FxHashSet<&str> =
-            metadata.imports.iter().map(|i| i.as_str()).collect();
-        if let Some(deferred) =
-            metadata.deferred_imports.iter().find(|name| eager.contains(name.as_str()))
-        {
-            diagnostics.push(
-                ng_error(
-                    ErrorCode::DeferredDependencyImportedEagerly,
-                    format!(
-                        "`The `{deferred}`` is imported via both `@Component.imports` and \
-                         `@Component.deferredImports`. To fix this, make sure that dependencies \
-                         are imported only once."
-                    ),
-                )
-                .with_label(metadata.deferred_imports_span.unwrap_or(metadata.class_span)),
-            );
-        }
-        if !diagnostics.is_empty() {
-            return Err(diagnostics);
-        }
-    }
 
     // `imports` entries matched only inside `@defer` are lazy-loaded, as in
     // ngc's full compilation (#313).

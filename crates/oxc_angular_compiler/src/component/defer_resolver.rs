@@ -45,8 +45,7 @@ use oxc_ast::ast::{
     Program, Statement, TSLiteral, TSType,
 };
 
-use crate::ast::expression::AngularExpression;
-use crate::ast::expression::BindingType;
+use crate::ast::expression::{AngularExpression, BindingPipe, BindingType};
 use crate::ast::r3::{
     R3BoundAttribute, R3BoundEvent, R3BoundText, R3BoundaryErrorBlock, R3Component,
     R3DeferredBlock, R3Directive, R3Element, R3ForLoopBlock, R3Icu, R3IcuPlaceholder,
@@ -577,9 +576,9 @@ impl<'c, 'a> CandidateMatcher<'c, 'a> {
     /// Records the pipes `expr` uses (`visitPipe` in t2_binder's
     /// `TemplateBinder`).
     fn record_pipes(&mut self, expr: &AngularExpression<'_>) {
-        visit_pipe_names(expr, &mut |name| {
+        visit_pipes(expr, &mut |used| {
             for (index, (_, class_use)) in self.candidates.iter().enumerate() {
-                if matches!(class_use, CandidateUse::Pipe(pipe) if pipe == name) {
+                if matches!(class_use, CandidateUse::Pipe(name) if name == used.name.as_str()) {
                     self.mark(index);
                 }
             }
@@ -595,60 +594,63 @@ impl<'c, 'a> CandidateMatcher<'c, 'a> {
     }
 }
 
-/// Calls `f` with the name of each pipe `expr` uses.
-fn visit_pipe_names(expr: &AngularExpression<'_>, f: &mut dyn FnMut(&str)) {
-    let all = |exprs: &[AngularExpression<'_>], f: &mut dyn FnMut(&str)| {
+/// Calls `f` with each pipe `expr` uses.
+pub(super) fn visit_pipes<'e, 'a>(
+    expr: &'e AngularExpression<'a>,
+    f: &mut dyn FnMut(&'e BindingPipe<'a>),
+) {
+    let all = |exprs: &'e [AngularExpression<'a>], f: &mut dyn FnMut(&'e BindingPipe<'a>)| {
         for expr in exprs {
-            visit_pipe_names(expr, f);
+            visit_pipes(expr, f);
         }
     };
     match expr {
         AngularExpression::BindingPipe(pipe) => {
-            f(&pipe.name);
-            visit_pipe_names(&pipe.exp, f);
+            f(pipe);
+            visit_pipes(&pipe.exp, f);
             all(&pipe.args, f);
         }
         AngularExpression::Binary(b) => {
-            visit_pipe_names(&b.left, f);
-            visit_pipe_names(&b.right, f);
+            visit_pipes(&b.left, f);
+            visit_pipes(&b.right, f);
         }
         AngularExpression::Conditional(c) => {
-            visit_pipe_names(&c.condition, f);
-            visit_pipe_names(&c.true_exp, f);
-            visit_pipe_names(&c.false_exp, f);
+            visit_pipes(&c.condition, f);
+            visit_pipes(&c.true_exp, f);
+            visit_pipes(&c.false_exp, f);
         }
-        AngularExpression::PropertyRead(p) => visit_pipe_names(&p.receiver, f),
-        AngularExpression::SafePropertyRead(p) => visit_pipe_names(&p.receiver, f),
+        AngularExpression::PropertyRead(p) => visit_pipes(&p.receiver, f),
+        AngularExpression::SafePropertyRead(p) => visit_pipes(&p.receiver, f),
         AngularExpression::KeyedRead(k) => {
-            visit_pipe_names(&k.receiver, f);
-            visit_pipe_names(&k.key, f);
+            visit_pipes(&k.receiver, f);
+            visit_pipes(&k.key, f);
         }
         AngularExpression::SafeKeyedRead(k) => {
-            visit_pipe_names(&k.receiver, f);
-            visit_pipe_names(&k.key, f);
+            visit_pipes(&k.receiver, f);
+            visit_pipes(&k.key, f);
         }
         AngularExpression::Call(c) => {
-            visit_pipe_names(&c.receiver, f);
+            visit_pipes(&c.receiver, f);
             all(&c.args, f);
         }
         AngularExpression::SafeCall(c) => {
-            visit_pipe_names(&c.receiver, f);
+            visit_pipes(&c.receiver, f);
             all(&c.args, f);
         }
-        AngularExpression::PrefixNot(p) => visit_pipe_names(&p.expression, f),
-        AngularExpression::Unary(u) => visit_pipe_names(&u.expr, f),
-        AngularExpression::TypeofExpression(t) => visit_pipe_names(&t.expression, f),
-        AngularExpression::VoidExpression(v) => visit_pipe_names(&v.expression, f),
-        AngularExpression::NonNullAssert(n) => visit_pipe_names(&n.expression, f),
-        AngularExpression::ParenthesizedExpression(p) => visit_pipe_names(&p.expression, f),
-        AngularExpression::SpreadElement(s) => visit_pipe_names(&s.expression, f),
-        AngularExpression::ArrowFunction(a) => visit_pipe_names(&a.body, f),
+        AngularExpression::PrefixNot(p) => visit_pipes(&p.expression, f),
+        AngularExpression::Unary(u) => visit_pipes(&u.expr, f),
+        AngularExpression::TypeofExpression(t) => visit_pipes(&t.expression, f),
+        AngularExpression::VoidExpression(v) => visit_pipes(&v.expression, f),
+        AngularExpression::NonNullAssert(n) => visit_pipes(&n.expression, f),
+        AngularExpression::ParenthesizedExpression(p) => visit_pipes(&p.expression, f),
+        AngularExpression::SpreadElement(s) => visit_pipes(&s.expression, f),
+        AngularExpression::ArrowFunction(a) => visit_pipes(&a.body, f),
         AngularExpression::LiteralArray(a) => all(&a.expressions, f),
         AngularExpression::LiteralMap(m) => all(&m.values, f),
         AngularExpression::Chain(c) => all(&c.expressions, f),
         AngularExpression::Interpolation(i) => all(&i.expressions, f),
         AngularExpression::TaggedTemplateLiteral(t) => {
-            visit_pipe_names(&t.tag, f);
+            visit_pipes(&t.tag, f);
             all(&t.template.expressions, f);
         }
         AngularExpression::TemplateLiteral(t) => all(&t.expressions, f),
@@ -832,7 +834,7 @@ pub(super) fn template_uses(
 /// outputs, and its `class` attribute as classes. A binding replaces the value
 /// of a static attribute with the same name, and namespace prefixes
 /// (`:svg:`, `:xlink:`) are dropped.
-fn element_selector(
+pub(super) fn element_selector(
     name: &str,
     attributes: &[R3TextAttribute<'_>],
     inputs: &[R3BoundAttribute<'_>],
@@ -873,7 +875,7 @@ fn element_selector(
 /// like an element, a structural directive's template (`*ngIf`) by the names
 /// of its template attributes. `isNgTemplate` strips the namespace, so
 /// `<svg><ng-template>` counts as an `<ng-template>`.
-fn template_selector(template: &R3Template<'_>) -> CssSelector {
+pub(super) fn template_selector(template: &R3Template<'_>) -> CssSelector {
     match &template.tag_name {
         Some(tag_name) if split_ns_name(tag_name).1 == "ng-template" => element_selector(
             "ng-template",

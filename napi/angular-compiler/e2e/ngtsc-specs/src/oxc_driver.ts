@@ -96,6 +96,8 @@ function toTransformOptions(
     preserveWhitespaces: options.preserveWhitespaces,
     strictInjectionParameters: options.strictInjectionParameters,
     strictStandalone: options.strictStandalone,
+    strictTemplates: options.strictTemplates,
+    fullTemplateTypeCheck: options.fullTemplateTypeCheck,
   }
 }
 

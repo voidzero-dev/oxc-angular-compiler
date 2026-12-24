@@ -1499,6 +1499,7 @@ export function angular(options: PluginOptions = {}): Plugin[] {
       forbidOrphanComponents: pluginOptions.forbidOrphanComponents,
       strictInjectionParameters: pluginOptions.strictInjectionParameters,
       strictStandalone: pluginOptions.strictStandalone,
+      ...templateCheckOptions,
       compileNonExportedClasses: pluginOptions.compileNonExportedClasses,
       legacyOptionalChaining: pluginOptions.legacyOptionalChaining,
       enableTemplateSourceLocations: pluginOptions.enableTemplateSourceLocations,
@@ -1774,6 +1775,11 @@ export function angular(options: PluginOptions = {}): Plugin[] {
     if (tsconfig === undefined) return
     const fromTsconfig = readAngularCompilerOptions(tsconfig)
     if (!fromTsconfig) return
+    const boolean = (value: unknown) => (typeof value === 'boolean' ? value : undefined)
+    templateCheckOptions = {
+      strictTemplates: boolean(fromTsconfig.strictTemplates),
+      fullTemplateTypeCheck: boolean(fromTsconfig.fullTemplateTypeCheck),
+    }
     const name = relative(process.cwd(), tsconfig) || tsconfig
     // Tests hand the hook a partial config.
     const logger = config.logger ?? console
@@ -1827,6 +1833,10 @@ export function angular(options: PluginOptions = {}): Plugin[] {
       )
     }
   }
+
+  // The tsconfig options that tell where ngtsc looks for a use of a class of
+  // `deferredImports` outside of `@defer`. They change no output.
+  let templateCheckOptions: Pick<TransformOptions, 'strictTemplates' | 'fullTemplateTypeCheck'> = {}
 
   // Helper: dispatch an HMR update for a specific component (identified
   // by its componentFile + className). Used by both external resource

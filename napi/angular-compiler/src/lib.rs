@@ -434,6 +434,22 @@ pub struct TransformOptions {
     /// ngtsc.
     pub strict_standalone: Option<bool>,
 
+    /// The `strictTemplates` Angular compiler option
+    /// (`angularCompilerOptions.strictTemplates` in `tsconfig.json`).
+    ///
+    /// The compiler does not type-check templates. The option only tells
+    /// whether ngtsc looks into an `<ng-template>` and the blocks of the control
+    /// flow for a class of `deferredImports` that the template uses outside of
+    /// `@defer` (NG8012, NG8013). Defaults to `true` since Angular 22 and to
+    /// `false` before, as in ngtsc.
+    pub strict_templates: Option<bool>,
+
+    /// The `fullTemplateTypeCheck` Angular compiler option, which Angular 22
+    /// removed (`angularCompilerOptions.fullTemplateTypeCheck` in
+    /// `tsconfig.json`). Without `strictTemplates`, it does the same for these
+    /// errors. Defaults to `false`.
+    pub full_template_type_check: Option<bool>,
+
     /// The `compileNonExportedClasses` Angular compiler option
     /// (`angularCompilerOptions.compileNonExportedClasses` in `tsconfig.json`).
     ///
@@ -625,6 +641,8 @@ impl From<TransformOptions> for RustTransformOptions {
             use_case_sensitive_file_names: options.use_case_sensitive_file_names.unwrap_or(true),
             strict_injection_parameters: options.strict_injection_parameters.unwrap_or(false),
             strict_standalone: options.strict_standalone.unwrap_or(false),
+            strict_templates: options.strict_templates,
+            full_template_type_check: options.full_template_type_check.unwrap_or(false),
             compile_non_exported_classes: options.compile_non_exported_classes.unwrap_or(true),
             import_helpers: options.import_helpers,
             use_define_for_class_fields: options.use_define_for_class_fields,

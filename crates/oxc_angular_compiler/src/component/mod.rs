@@ -15,6 +15,7 @@ mod decorator_errors;
 #[cfg(feature = "cross_file_elision")]
 mod decorator_metadata;
 mod defer_resolver;
+mod deferred_imports;
 mod definition;
 mod dependency;
 mod hmr_fingerprint;

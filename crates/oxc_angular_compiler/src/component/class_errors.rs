@@ -29,6 +29,24 @@ pub struct LocalImport<'a> {
     pub(super) origin: Span,
 }
 
+/// What an entry of `imports` or `deferredImports` names: a class of this file,
+/// or a class or list of another one.
+pub(super) struct NamedImport<'a> {
+    pub value: Value<'a>,
+    /// The identifier in the decorator that names it, if one does.
+    pub origin: Option<Span>,
+    /// The `@defer` block it is for, when `deferredImports` maps blocks.
+    pub block: Option<String>,
+}
+
+/// The entries of the `imports` and `deferredImports` of a component with both,
+/// or with `deferredImports` only.
+#[derive(Default)]
+pub(super) struct NamedImports<'a> {
+    pub imports: std::vec::Vec<NamedImport<'a>>,
+    pub deferred: std::vec::Vec<NamedImport<'a>>,
+}
+
 /// The node an error about a value points at: an expression, or `...x`.
 #[derive(Clone, Copy)]
 struct Node<'a> {
@@ -52,6 +70,11 @@ struct ImportsCheck<'c, 'a> {
     message: &'static str,
     errors: std::vec::Vec<OxcDiagnostic>,
     classes: std::vec::Vec<LocalImport<'a>>,
+    /// Every entry, for a component with `deferredImports`.
+    named: Option<std::vec::Vec<NamedImport<'a>>>,
+    /// The field that is read, where ngtsc's `validateStandaloneImports` reports a class the
+    /// field does not write.
+    field: Span,
 }
 
 impl<'a> ImportsCheck<'_, 'a> {
@@ -61,6 +84,7 @@ impl<'a> ImportsCheck<'_, 'a> {
     }
 
     fn check(&mut self, expr: &'a Expression<'a>) {
+        self.field = expr.span();
         match self.evaluator.evaluate(expr) {
             Value::Array(values) => self.check_array(&values, expr.into(), Some(expr), Some(expr)),
             value if is_certain(&value, Some(expr), self.consts) => {
@@ -79,6 +103,7 @@ impl<'a> ImportsCheck<'_, 'a> {
             "'deferredImports' must be an object mapping block names to dependency arrays.";
         let needs_blocks = version.is_none_or(|v| v.requires_named_deferred_imports());
         self.message = if needs_blocks { OBJECT } else { ARRAY };
+        self.field = expr.span();
         match self.evaluator.evaluate(expr) {
             Value::Object(blocks)
                 if version.is_none_or(|v| v.supports_named_deferred_imports()) =>
@@ -92,7 +117,12 @@ impl<'a> ImportsCheck<'_, 'a> {
                     let written = block_dependencies(expr, &block.key).unwrap_or(expr);
                     match &block.value {
                         Value::Array(values) => {
+                            let first = self.named.as_ref().map_or(0, std::vec::Vec::len);
                             self.check_array(values, written.into(), Some(written), Some(written));
+                            for named in self.named.iter_mut().flat_map(|named| &mut named[first..])
+                            {
+                                named.block = Some(block.key.clone());
+                            }
                         }
                         value if is_certain(value, Some(written), self.consts) => {
                             self.wrong_type(value, written.span());
@@ -152,14 +182,21 @@ impl<'a> ImportsCheck<'_, 'a> {
                 Value::Array(values) => {
                     self.check_array(values, element.unwrap_or(container), written, source);
                 }
-                Value::Reference { kind: RefKind::Import { .. } | RefKind::Ambient, .. } => {}
+                Value::Reference { kind: RefKind::Ambient, .. } => {}
                 Value::Reference { kind, .. } => {
-                    let origin = written
-                        .and_then(|written| reference_origin(written, self.consts))
-                        .unwrap_or(container.span);
+                    let origin = written.and_then(|written| reference_origin(written, self.consts));
+                    if let Some(named) = &mut self.named
+                        && matches!(kind, RefKind::Class(_) | RefKind::Import { .. })
+                    {
+                        named.push(NamedImport { value: value.clone(), origin, block: None });
+                    }
                     match kind {
-                        RefKind::Class(class) => self.classes.push(LocalImport { class, origin }),
-                        _ => self.wrong_type(value, origin),
+                        RefKind::Import { .. } => {}
+                        RefKind::Class(class) => {
+                            let origin = origin.unwrap_or(self.field);
+                            self.classes.push(LocalImport { class, origin });
+                        }
+                        _ => self.wrong_type(value, origin.unwrap_or(container.span)),
                     }
                 }
                 value if value.prop("ngModule").is_some() => self.errors.push(
@@ -431,19 +468,25 @@ pub fn component_import_errors<'a>(
     consts: &StringConsts<'a>,
     angular_version: Option<AngularVersion>,
 ) -> (std::vec::Vec<OxcDiagnostic>, LocalImports<'a>) {
+    let deferred = config_property(config, "deferredImports");
     let mut check = ImportsCheck {
         evaluator: Evaluator::this_file(consts),
         consts,
         message: IMPORTS_MESSAGE,
         errors: std::vec::Vec::new(),
         classes: std::vec::Vec::new(),
+        named: deferred.map(|_| std::vec::Vec::new()),
+        field: config.span,
     };
     if let Some(imports) = config_property(config, "imports") {
         check.check(imports);
     }
     let imports = std::mem::take(&mut check.classes);
-    if let Some(deferred) = config_property(config, "deferredImports") {
+    let mut named = None;
+    if let Some(deferred) = deferred {
+        let imports = check.named.replace(std::vec::Vec::new()).unwrap_or_default();
         check.check_deferred(deferred, angular_version);
+        named = check.named.take().map(|deferred| Box::new(NamedImports { imports, deferred }));
         // A class in the lists of several blocks counts once.
         let mut seen = std::vec::Vec::new();
         check.classes.retain(|import| {
@@ -452,7 +495,7 @@ pub fn component_import_errors<'a>(
             is_new
         });
     }
-    (check.errors, LocalImports { imports, deferred: check.classes })
+    (check.errors, LocalImports { imports, deferred: check.classes, named })
 }
 
 /// The classes of this file that a component's `imports` and `deferredImports`
@@ -461,6 +504,8 @@ pub fn component_import_errors<'a>(
 pub struct LocalImports<'a> {
     imports: std::vec::Vec<LocalImport<'a>>,
     deferred: std::vec::Vec<LocalImport<'a>>,
+    /// Everything they name, for a component with `deferredImports`.
+    pub(super) named: Option<Box<NamedImports<'a>>>,
 }
 
 /// The error of `schemas` (ngtsc's `extractSchemas`). `context` is `Component`

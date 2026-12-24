@@ -941,14 +941,14 @@ export class Parent {}
         "Symbol used in both `imports` and `deferredImports` must yield a diagnostic. Output:\n{}",
         result.code
     );
-    let any_overlap_msg = result.diagnostics.iter().any(|d| {
-        let s = format!("{d}");
-        s.contains("`@Component.imports`") && s.contains("`@Component.deferredImports`")
-    });
+    // One import that both lists use stays, and ngtsc says that first.
+    let messages: Vec<_> = result.diagnostics.iter().map(|d| d.message.as_ref()).collect();
     assert!(
-        any_overlap_msg,
-        "Diagnostic should mention both `@Component.imports` and `@Component.deferredImports`. Got: {:?}",
-        result.diagnostics
+        matches!(messages[..], [message] if message.starts_with(
+            "This import contains symbols that are used both inside and outside of the \
+             `@Component.deferredImports` fields in the file."
+        )),
+        "{messages:?}"
     );
 }
 

@@ -344,6 +344,13 @@ impl AngularVersion {
         ])
     }
 
+    /// Check if `extends A` is a use of an import that `deferredImports` names,
+    /// so the import stays (`DeferredSymbolTracker` in compiler-cli): since
+    /// 22.1.2.
+    pub fn tracks_extends_of_deferred_imports(&self) -> bool {
+        self.cmp_release(&Self::new(22, 1, 2)).is_ge()
+    }
+
     /// Check if a constructor parameter's type is written through the file's own
     /// import (`ɵɵinject(Svc)`), not a generated one (`ɵɵinject(i1.Svc)`): since
     /// 22.3.2 (`reusableImport` in compiler-cli's `typeToValue`; there is no

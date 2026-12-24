@@ -31,12 +31,15 @@ fn before_named_deferred_imports() -> TransformOptions {
 }
 
 fn transform_with(dir: &TempDir, source: &str, options: &TransformOptions) -> TransformResult {
-    let path = create_test_file(dir.path(), "app/parent.component.ts", source);
-    let allocator = Allocator::default();
-    let result =
-        transform_angular_file(&allocator, path.to_str().unwrap(), source, Some(options), None);
+    let result = try_transform(dir, source, options);
     assert!(!result.has_errors(), "Should not have errors: {:?}", result.diagnostics);
     result
+}
+
+fn try_transform(dir: &TempDir, source: &str, options: &TransformOptions) -> TransformResult {
+    let path = create_test_file(dir.path(), "app/parent.component.ts", source);
+    let allocator = Allocator::default();
+    transform_angular_file(&allocator, path.to_str().unwrap(), source, Some(options), None)
 }
 
 fn transform(dir: &TempDir, source: &str) -> TransformResult {
@@ -1310,13 +1313,12 @@ export class Parent {}
 }
 
 #[test]
-fn sibling_specifier_in_deferred_imports_keeps_the_declaration_eager() {
-    // The explicit entry is a reference ngc's `canDefer` counts, so the
-    // declaration stays for `LazyCmp`; only `EagerCmp`, which `@defer` loads,
-    // leaves it.
+fn sibling_specifier_in_deferred_imports_is_an_error() {
+    // `imports` uses `LazyCmp`, so ngtsc can't remove the declaration for
+    // `EagerCmp` (NG8014).
     let dir = TempDir::new().unwrap();
     two_cmps(&dir);
-    let result = transform_with(
+    let result = try_transform(
         &dir,
         r#"
 import { Component } from '@angular/core';
@@ -1332,11 +1334,11 @@ export class Parent {}
 "#,
         &before_named_deferred_imports(),
     );
-    let code = &result.code;
-    assert!(code.contains("import { LazyCmp } from"), "{code}");
-    assert!(code.contains("import(\"./cmps\").then((m) =>m.EagerCmp)"), "{code}");
-    assert!(compact(code).contains("ɵɵgetComponentDepsFactory(Parent,[LazyCmp])"), "{code}");
-    assert!(!code.contains("m.LazyCmp"), "{code}");
+    let messages: Vec<_> = result.diagnostics.iter().map(|error| error.message.as_ref()).collect();
+    assert!(
+        matches!(messages[..], [message] if message.starts_with("This import contains symbols")),
+        "{messages:?}"
+    );
 }
 
 #[test]
