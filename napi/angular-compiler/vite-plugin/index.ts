@@ -433,6 +433,10 @@ const LIFECYCLE_HOOK_REGEX =
   /\bng(?:OnChanges|OnInit|OnDestroy|DoCheck|After(?:View|Content)(?:Init|Checked))\b/
 const MEMBER_DECORATOR_REGEX =
   /\b(?:Input|Output|HostBinding|HostListener|(?:View|Content)Child(?:ren)?)\b/
+// What may export a name of another file: `export { a } from './b'`, or `export { a }` or
+// `export default a` of an import.
+const EXPORT_NAME_REGEX = /\bexport\s*(?:\{|default\s+[\w$]+\s*(?:;|$))/m
+const IMPORT_REGEX = /\b(?:import|from)\b/
 const TEMPLATE_REGEX = /\.html?$/
 const DTS_REGEX = /\.d\.[cm]?ts$/
 // A file the compiler can read a value from: TypeScript or JavaScript, `.d.ts` included.
@@ -2561,11 +2565,23 @@ export function angular(options: PluginOptions = {}): Plugin[] {
             !pluginOptions.jit &&
             (LIFECYCLE_HOOK_REGEX.test(code) ||
               (code.includes('@angular/core') && MEMBER_DECORATOR_REGEX.test(code)))
+          // It leaves out the export of an interface or type of another file
+          // that is not written with `type`. Vite transforms each file on its
+          // own and keeps it: "MISSING_EXPORT", or an error in the browser. In
+          // JIT, only for a file that nothing else above is done to.
+          const mayExportTypes =
+            !hasAngularDecorator &&
+            EXPORT_NAME_REGEX.test(code) &&
+            IMPORT_REGEX.test(code) &&
+            (!pluginOptions.jit ||
+              ![SIGNAL_API_NAME_REGEX, LIFECYCLE_HOOK_REGEX, MEMBER_DECORATOR_REGEX].some((regex) =>
+                regex.test(code),
+              ))
           // JIT: every app module imports the runtime compiler first (see
           // `jit`), compiled or not: `main.ts` or `app.config.ts` may import a
           // partial library before any component.
           const importsJitCompiler = loadsJitCompiler && !id.startsWith('\0') && !isDtsFile(id)
-          if (!hasAngularDecorator && !mayNameSignals && !mayMissDecorator) {
+          if (!hasAngularDecorator && !mayNameSignals && !mayMissDecorator && !mayExportTypes) {
             // Not compiled any more: it reads no other file through us.
             if (readerScriptDeps.has(id)) recordScriptDeps(id, [])
             failedFiles.delete(id)
@@ -2580,7 +2596,8 @@ export function angular(options: PluginOptions = {}): Plugin[] {
             const result = await transformFile(
               code,
               id,
-              transformOptionsFor(id, !!options?.ssr, this as any),
+              // The JIT transform returns a file without a decorator as it is.
+              { ...transformOptionsFor(id, !!options?.ssr, this as any), jit: false },
               emptyResources().resources,
             )
             // Same as for a component below: watch the files the compiler
@@ -2611,10 +2628,12 @@ export function angular(options: PluginOptions = {}): Plugin[] {
             for (const warning of result.warnings) {
               this.warn(combineErrors([reportedDiagnostic(warning, id)], errorModule(id))!)
             }
-            return {
-              code: result.code,
-              map: result.map ?? null,
+            const isChanged = result.code !== code
+            if (importsJitCompiler) {
+              const map = isChanged ? result.map : identitySourceMap(code, id)
+              return prependJitCompilerImport(result.code, map)
             }
+            return isChanged ? { code: result.code, map: result.map ?? null } : undefined
           }
 
           // Resolve external resources. JIT output never reads them: the Rust
