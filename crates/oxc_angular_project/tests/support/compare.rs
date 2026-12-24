@@ -4,6 +4,8 @@
 //! and names it. All start from the entries of the recording; that this crate knows of nothing more
 //! is checked for the classes with metadata.
 
+use std::collections::BTreeMap;
+
 use oxc_angular_project::ids::{ClassId, FileId};
 use oxc_angular_project::project::Project;
 use oxc_angular_project::record::ClassRecord;
@@ -231,12 +233,13 @@ impl Comparer<'_> {
         comparison
     }
 
-    /// The exports of the files.
+    /// The exports of the files, without those that lead nowhere.
     pub fn exports(&self) -> Comparison {
         let mut comparison = Comparison::default();
         for (name, entry) in self.golden.part("files") {
+            let expected = entry.get("exports").cloned().map(compact);
             let actual = self.describer.file(self.file(name));
-            comparison.add(name, entry.get("exports"), actual.get("exports"));
+            comparison.add(name, expected.as_ref(), actual.get("exports"));
         }
         comparison
     }
@@ -328,11 +331,9 @@ impl Comparer<'_> {
             let code = diagnostic["code"].as_i64().unwrap_or_default();
             CODES.iter().any(|codes| codes.contains(&code))
         };
-        let mut comparison = Comparison::default();
+        // A class of a cycle of NgModules has an error that is in the file of another one.
+        let mut by_file: BTreeMap<String, Vec<Value>> = BTreeMap::new();
         for name in self.golden.sources() {
-            let recorded = self.golden.list("structuralDiagnostics").iter();
-            let recorded = recorded.filter(|diagnostic| diagnostic["file"] == name);
-            let expected: Value = recorded.filter(is_compared).cloned().collect();
             let cannot_import = |class: &ClassRecord| {
                 self.golden.list("structuralDiagnostics").iter().any(|diagnostic| {
                     diagnostic["code"] == CANNOT_IMPORT
@@ -341,7 +342,17 @@ impl Comparer<'_> {
                 })
             };
             let actual = self.describer.diagnostics(self.file(name), &cannot_import);
-            let actual: Value = actual.iter().filter(is_compared).cloned().collect();
+            for diagnostic in actual.iter().filter(is_compared) {
+                let file = diagnostic["file"].as_str().unwrap_or_default().to_owned();
+                by_file.entry(file).or_default().push(diagnostic.clone());
+            }
+        }
+        let mut comparison = Comparison::default();
+        for name in self.golden.sources() {
+            let recorded = self.golden.list("structuralDiagnostics").iter();
+            let recorded = recorded.filter(|diagnostic| diagnostic["file"] == name);
+            let expected: Value = recorded.filter(is_compared).cloned().collect();
+            let actual = Value::from(by_file.remove(name).unwrap_or_default());
             comparison.add(name, Some(&expected), Some(&actual));
         }
         comparison

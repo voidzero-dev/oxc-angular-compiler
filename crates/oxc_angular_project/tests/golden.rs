@@ -132,15 +132,22 @@ macro_rules! projects {
     };
 }
 
-projects! { errors inheritance modules references selectorless standalone typings }
+projects! { errors inheritance modules order references selectorless standalone typings }
 
 /// The files that TypeScript finds for the specifiers of the projects.
 #[test]
 fn resolves_modules() {
     let mut differences = String::new();
-    for name in
-        ["errors", "inheritance", "modules", "references", "selectorless", "standalone", "typings"]
-    {
+    for name in [
+        "errors",
+        "inheritance",
+        "modules",
+        "order",
+        "references",
+        "selectorless",
+        "standalone",
+        "typings",
+    ] {
         let golden = fixture(name);
         let sources: Vec<_> = golden.sources().map(|source| golden.path(source)).collect();
         let tsconfig = golden.path(&format!("{name}/tsconfig.json"));

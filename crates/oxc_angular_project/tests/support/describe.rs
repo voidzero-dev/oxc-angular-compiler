@@ -160,7 +160,12 @@ impl<'r> Describer<'r> {
     pub fn class(&self, key: &str) -> Option<ClassId> {
         let (file, name) = key.split_once('#').expect("a key has a name");
         let name = name.split_once('@').map_or(name, |(name, _)| name);
-        let file = self.project().file(&format!("{}{file}", self.root));
+        // The directory of the packages can be a link: then its files have another path.
+        let known = self.classes.iter().find(|class| self.relative(class.file) == file);
+        let file = match known {
+            Some(class) => class.file,
+            None => self.project().file(&format!("{}{file}", self.root)),
+        };
         let mut classes = self.project().classes(file);
         classes.find(|&class| self.registry.class(class).name == name && self.key(class) == key)
     }
@@ -728,14 +733,14 @@ impl<'r> Describer<'r> {
 /// The classes of the source files with metadata: the directives, then the pipes and the NgModules.
 fn known_classes<'r>(registry: &Registry<'r>) -> VecDeque<(ClassId, Owner<'r>)> {
     let project = registry.project();
-    let kinds: [fn(&ClassRecord) -> bool; 3] = [
-        |class| class.directive.is_some(),
-        |class| class.pipe.is_some(),
-        |class| class.ng_module.is_some(),
+    let kinds: [fn(&Registry<'r>, ClassId) -> bool; 3] = [
+        |registry, class| registry.own_directive(class).is_some(),
+        |registry, class| registry.pipe(class).is_some(),
+        |registry, class| registry.ng_module(class).is_some(),
     ];
     let classes = kinds.into_iter().flat_map(|has_kind| {
         let classes = project.sources().iter().flat_map(|&file| project.classes(file));
-        classes.filter(move |&class| has_kind(registry.class(class)))
+        classes.filter(move |&class| has_kind(registry, class))
     });
     classes.map(|class| (class, Owner::None)).collect()
 }
@@ -750,16 +755,22 @@ fn add_listed<'r>(
     let mut add = |reference: &Reference<'r>| {
         queue.push_back((reference.class, reference.known_through(owner).owner));
     };
-    if let ResolvedBase::Class(base) = registry.base_class(class) {
-        add(base);
+    // A class with an error in a list has no metadata.
+    if registry.own_directive(class).is_some() {
+        if let ResolvedBase::Class(base) = registry.base_class(class) {
+            add(base);
+        }
+        let lists = registry.directive_lists(class);
+        for list in lists.imports.iter().chain(&lists.deferred_imports) {
+            list.references.iter().for_each(&mut add);
+        }
+        lists.host_directives.iter().flatten().for_each(|host| add(&host.directive));
+        if let Some(ComponentScope::Selectorless(scope)) = registry.component_scope(class) {
+            scope.dependencies.iter().for_each(|(_, dependency)| add(&dependency.reference));
+        }
     }
-    let lists = registry.directive_lists(class);
-    for list in lists.imports.iter().chain(&lists.deferred_imports) {
-        list.references.iter().for_each(&mut add);
-    }
-    lists.host_directives.iter().flatten().for_each(|host| add(&host.directive));
-    if let Some(ComponentScope::Selectorless(scope)) = registry.component_scope(class) {
-        scope.dependencies.iter().for_each(|(_, dependency)| add(&dependency.reference));
+    if registry.ng_module(class).is_none() {
+        return;
     }
     let lists = registry.ng_module_lists(class);
     for list in [&lists.declarations, &lists.imports, &lists.exports] {

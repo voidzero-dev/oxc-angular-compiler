@@ -154,7 +154,12 @@ impl<'g> Loader<'g> {
         };
         for (exported, target) in entry.and_then(|e| e["exports"].as_object()).into_iter().flatten()
         {
-            let target = target.as_str().unwrap_or_default();
+            let Some(target) = target.as_str() else {
+                // It leads nowhere: to a name that the file does not declare.
+                let name = Name::from(exported.as_str());
+                exports.push(Export { target: ExportTarget::Local(name.clone()), name });
+                continue;
+            };
             let target = match target.split_once('#') {
                 Some((file, declared)) if file == name => {
                     let index = classes.iter().position(|(name, _)| *name == declared);
