@@ -606,11 +606,10 @@ impl<'a> Declarations<'a> {
                     }
                     _ => {}
                 },
-                _ => {
-                    if let Some(decl) = stmt.as_declaration() {
-                        scope.declaration(decl, false, decl.span());
-                    }
-                }
+                _ => match stmt.as_declaration() {
+                    Some(decl) => scope.declaration(decl, false, decl.span()),
+                    None => HoistedVars(&mut scope).visit_statement(stmt),
+                },
             }
         }
         for stmt in &program.body {
@@ -700,7 +699,10 @@ impl<'a> Declarations<'a> {
                 Statement::ExportDeclaration(export) => (&export.declaration, true, export.span),
                 _ => match stmt.as_declaration() {
                     Some(decl) => (decl, false, decl.span()),
-                    None => continue,
+                    None => {
+                        HoistedVars(&mut scope).visit_statement(stmt);
+                        continue;
+                    }
                 },
             };
             scope.declaration(decl, exported, span);
@@ -1067,24 +1069,7 @@ impl<'a> Declarations<'a> {
             }
         };
         match decl {
-            Declaration::VariableDeclaration(vars) => {
-                for var in &vars.declarations {
-                    let mut bindings = std::vec::Vec::new();
-                    collect_bindings(&var.id, &mut std::vec::Vec::new(), &mut bindings);
-                    for (id, path) in bindings {
-                        let variable = match &var.init {
-                            Some(init) => Variable::Init(init, path),
-                            None if vars.declare => Variable::Declared(
-                                var.type_annotation.as_ref().map(|t| &t.type_annotation),
-                            ),
-                            None => Variable::Uninitialized,
-                        };
-                        self.variables.entry(id).or_insert(variable);
-                        self.declaration_spans.entry(id).or_insert(var.span);
-                        name(self, id);
-                    }
-                }
-            }
+            Declaration::VariableDeclaration(vars) => self.declare_variables(vars, exported),
             Declaration::FunctionDeclaration(function) => self.function(function, exported, span),
             Declaration::ClassDeclaration(class) => self.class(class, exported, span),
             Declaration::TSEnumDeclaration(e) => {
@@ -1110,6 +1095,27 @@ impl<'a> Declarations<'a> {
                 self.namespaces.entry(ns.id.name.as_str()).or_default().push(ns);
             }
             _ => {}
+        }
+    }
+
+    fn declare_variables(&mut self, vars: &'a VariableDeclaration<'a>, exported: bool) {
+        for var in &vars.declarations {
+            let mut bindings = std::vec::Vec::new();
+            collect_bindings(&var.id, &mut std::vec::Vec::new(), &mut bindings);
+            for (id, path) in bindings {
+                let variable = match &var.init {
+                    Some(init) => Variable::Init(init, path),
+                    None if vars.declare => {
+                        Variable::Declared(var.type_annotation.as_ref().map(|t| &t.type_annotation))
+                    }
+                    None => Variable::Uninitialized,
+                };
+                self.variables.entry(id).or_insert(variable);
+                self.declaration_spans.entry(id).or_insert(var.span);
+                if exported {
+                    self.exported.insert(id);
+                }
+            }
         }
     }
 
@@ -4260,6 +4266,24 @@ impl<'a> Visit<'a> for VarNames<'_> {
     fn visit_function(&mut self, _: &Function<'a>, _: ScopeFlags) {}
 
     fn visit_arrow_function_expression(&mut self, _: &ArrowFunctionExpression<'a>) {}
+
+    fn visit_class(&mut self, _: &Class<'a>) {}
+}
+
+/// Adds the `var`s in the blocks of a statement to the file or namespace body
+/// it is in, which they belong to.
+struct HoistedVars<'s, 'a>(&'s mut Declarations<'a>);
+
+impl<'a> Visit<'a> for HoistedVars<'_, 'a> {
+    fn visit_variable_declaration(&mut self, declaration: &VariableDeclaration<'a>) {
+        if declaration.kind == VariableDeclarationKind::Var {
+            self.0.declare_variables(self.alloc(declaration), false);
+        }
+    }
+
+    fn visit_expression(&mut self, _: &Expression<'a>) {}
+
+    fn visit_function(&mut self, _: &Function<'a>, _: ScopeFlags) {}
 
     fn visit_class(&mut self, _: &Class<'a>) {}
 }

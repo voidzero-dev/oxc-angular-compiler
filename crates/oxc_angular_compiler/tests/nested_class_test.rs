@@ -802,6 +802,40 @@ fn compiles_a_namespace_member_without_statements_after_it() {
     assert!(squash(&code).contains("ɵɵngDeclareClassMetadata({minVersion"), "{code}");
 }
 
+/// A `var` in a block belongs to the namespace body or file around it, not to
+/// a function between them.
+#[test]
+fn finds_the_vars_in_the_blocks_of_a_namespace_or_file() {
+    let code = transform(
+        r"
+import { Component } from '@angular/core';
+import { sel } from './sel';
+if (globalThis.x) { var top = 'top-block'; } else { var top = 'second'; }
+for (var i = 0, name = 'loop'; i < 1; i++) { let name = 'inner'; }
+@Component({ selector: top, template: '' }) export class A {}
+@Component({ selector: name, template: '' }) export class B {}
+export namespace N {
+  { var sel = 'nested'; }
+  try { for (var { a: [obj] } = { a: ['destructured'] }; ; ) { break; } } catch {}
+  function f() { var top = 'of-the-function'; }
+  @Component({ selector: sel, template: '' }) export class C {}
+  @Component({ selector: obj, template: '' }) export class D {}
+  @Component({ selector: top, template: '' }) export class E {}
+}
+",
+    );
+    assert_contains_all(
+        &code,
+        &[
+            "type:A,selectors:[[\"top-block\"]]",
+            "type:B,selectors:[[\"loop\"]]",
+            "type:C,selectors:[[\"nested\"]]",
+            "type:D,selectors:[[\"destructured\"]]",
+            "type:E,selectors:[[\"top-block\"]]",
+        ],
+    );
+}
+
 /// ngtsc adds no statement in a `namespace` or `case` clause, the scope of an
 /// NgModule included: its components list what they use. Here a component
 /// looks its scope up when it runs, so that statement is needed.
