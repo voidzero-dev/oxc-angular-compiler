@@ -10,6 +10,8 @@
  * it for any project. Options:
  *
  *     --lenient       read stylesheets as empty, for projects whose Sass is not compiled
+ *     --packages      record the files that only packages import too. An application needs it to be
+ *                     compared from its files: the NgModules of a package can be in such a file
  *     --part <name>   write only these parts (repeatable); see the format in `tests/golden.rs`
  *     --shims <file>  compare the generated files with those of another ngtsc: a JSON object of file
  *                     names and texts
@@ -88,7 +90,7 @@ function checkFiles(program) {
   )
 }
 
-function record(tsconfig, { root, lenient, compare }) {
+function record(tsconfig, { root, lenient, packages, compare }) {
   const relative = (file) =>
     /\/typescript\/lib\/lib\./.test(file)
       ? 'lib'
@@ -139,7 +141,7 @@ function record(tsconfig, { root, lenient, compare }) {
     }
     // The packages of a real project are large. Of the files that only a package imports, what is
     // used is recorded below.
-    if (name.startsWith('node_modules/') && !imported.has(file.fileName)) continue
+    if (!packages && name.startsWith('node_modules/') && !imported.has(file.fileName)) continue
     if (!file.isDeclarationFile) sources.push(name)
     const imports = file.imports
       .filter(ts.isStringLiteral)
@@ -384,6 +386,7 @@ const { positionals, values } = parseArgs({
   options: {
     out: { type: 'string' },
     lenient: { type: 'boolean', default: false },
+    packages: { type: 'boolean', default: false },
     part: { type: 'string', multiple: true },
     shims: { type: 'string' },
   },
@@ -402,7 +405,12 @@ if (command === 'fixtures') {
 } else if (command === 'project' && rest.length === 1 && values.out) {
   const tsconfig = path.resolve(rest[0])
   const root = path.dirname(tsconfig)
-  const recording = record(tsconfig, { root, lenient: values.lenient, compare: values.shims })
+  const recording = record(tsconfig, {
+    root,
+    lenient: values.lenient,
+    packages: values.packages,
+    compare: values.shims,
+  })
   summary(path.basename(root), recording)
   const { part } = values
   write(
