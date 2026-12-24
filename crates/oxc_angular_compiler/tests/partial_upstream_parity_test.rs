@@ -303,3 +303,32 @@ fn change_detection_partial_emit_matches_upstream() {
         );
     }
 }
+
+/// ngtsc 22.3.0 writes the same `host`, or none.
+#[test]
+fn an_empty_host_class_or_style_is_left_out() {
+    for (host, expected) in [
+        ("class: '', style: ''", None),
+        (
+            "class: '', style: 'top: 0', role: ''",
+            Some(r#"host:{attributes:{"role":""},styleAttribute:"top:0"}"#),
+        ),
+        ("style: '', '[id]': 'x'", Some(r#"host:{properties:{"id":"x"}}"#)),
+        ("class: 'a', style: ''", Some(r#"host:{classAttribute:"a"}"#)),
+    ] {
+        for decorator in ["Component({ template: '', ", "Directive({ "] {
+            let source = format!(
+                "import {{ Component, Directive }} from '@angular/core';\n\
+                 @{decorator}selector: '[x]', host: {{ {host} }} }}) export class X {{ x = 1; }}\n"
+            );
+            let code = compile_partial(&Allocator::default(), "x.ts", &source);
+            let code: String = code.split_whitespace().collect();
+            // The class metadata after it repeats the decorator.
+            let class = &code[..code.find("ngDeclareClassMetadata").unwrap()];
+            match expected {
+                Some(expected) => assert!(class.contains(expected), "{host}: {class}"),
+                None => assert!(!class.contains("host:"), "{host}: {class}"),
+            }
+        }
+    }
+}
