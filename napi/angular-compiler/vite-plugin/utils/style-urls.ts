@@ -11,7 +11,7 @@ export interface StyleAssetHost {
   /** Resolves a URL that names no file next to the stylesheet (`@/logo.png`) to a file. */
   resolve(url: string, importer: string): Promise<string | undefined>
   /** The text for the URL of `file`. Without it, the module imports the URL, see `apply`. */
-  urlOf?(file: string): string | Promise<string>
+  urlOf?: (file: string) => string | Promise<string>
   /** Called for a URL that names no file. It stays as it is. */
   warn?(message: string): void
 }

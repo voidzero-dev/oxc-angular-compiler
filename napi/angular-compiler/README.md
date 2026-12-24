@@ -396,13 +396,13 @@ interface PluginOptions {
 
 - `true`: always minify component styles
 - `false`: never minify component styles
-- `"auto"` or `undefined`: follow the resolved Vite minification settings
+- `"auto"` or `undefined`: follow the resolved Vite minification settings (without Vite, see [Rolldown and tsdown](#rolldown-and-tsdown-without-vite))
 
 For `"auto"`, the plugin uses `build.cssMinify` when it is set, otherwise it falls back to `build.minify`. In dev, `"auto"` defaults to `false`.
 
 Minified component styles only use syntax the browsers of `build.cssTarget` support, like the CSS that Vite minifies.
 
-Files that component styles refer to with a relative `url()` are emitted or inlined like Vite's other assets. The URL is relative to the file that contains it, which can be one that the stylesheet imports. In `compilationMode: 'partial'` they are always inlined, as ng-packagr does.
+Files that component styles refer to with a relative `url()` are emitted or inlined like Vite's other assets. The URL is relative to the file that contains it, which can be one that the stylesheet imports. In `compilationMode: 'partial'` they are always inlined, as ng-packagr does, and so is a file with a `#` or `?` in its path, which Vite cannot import.
 
 ### Server environments (SSR)
 
@@ -557,6 +557,12 @@ There, the plugin has no Vite config to read:
 - A library declares the version of `@angular/core` it is built with, as ngtsc
   does, since the linker of an app reads defaults from it. The build warns when
   it does not find one.
+- Component styles are compiled as in Vite, with Vite's defaults: Sass, Less and
+  Stylus when they are installed, the PostCSS config found from `workspaceRoot`,
+  and no `css` options. Files of relative `url()`s are inlined.
+- `minifyComponentStyles: 'auto'` minifies the styles of a library, as
+  ng-packagr does. In `'full'` mode it follows Rolldown's `output.minify`. The
+  browsers are those of Vite's default `build.cssTarget`.
 
 What an application needs from Vite is missing: `ngDevMode`, `ngJitMode`,
 `ngI18nClosureMode` and `ngServerMode` are not defined, the build optimizer does

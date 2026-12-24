@@ -2,14 +2,28 @@
  * Library builds with plain Rolldown, as tsdown runs it: no Vite, so none of its hooks
  * (`config`, `configResolved`) and none of its plugins.
  */
-import { mkdirSync, mkdtempSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
+import {
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  realpathSync,
+  rmSync,
+  symlinkSync,
+  writeFileSync,
+} from 'node:fs'
 import { createRequire } from 'node:module'
 import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
 
-import { rolldown, type InputOptions, type OutputOptions } from 'rolldown'
+import {
+  rolldown,
+  watch,
+  type InputOptions,
+  type OutputOptions,
+  type RolldownWatcherEvent,
+} from 'rolldown'
 import { dts } from 'rolldown-plugin-dts'
-import { afterEach, beforeEach, describe, expect, it } from 'vitest'
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 
 import { angular, type PluginOptions } from '../vite-plugin/index.js'
 
@@ -273,10 +287,140 @@ export class A {
 
   it('builds components in JIT mode', async () => {
     const root = createProject({
-      ...library("templateUrl: './a.html'"),
+      ...library("templateUrl: './a.html', styleUrl: './a.scss'"),
       'src/a.html': '<b>template</b>',
+      'src/a.scss': 'a { b { color: red } }',
     })
     const files = await buildLibrary(root, { compilationMode: 'full', jit: true })
     expect(files['index.js']).toContain('"<b>template</b>"')
+    expect(files['index.js']).toContain('"a b{color:red}"')
+  }, 60_000)
+})
+
+describe('component styles outside Vite', () => {
+  /** The processes that this one waits for before it ends: Sass compilers. */
+  const runningProcesses = () =>
+    process.getActiveResourcesInfo().filter((resource) => resource === 'ProcessWrap')
+
+  const styles = {
+    'src/a.scss': `@use './theme/theme';
+$c: red;
+p { color: $c; b { color: theme.$c } background: url("./d.svg") }
+`,
+    'src/theme/_theme.scss': `$c: blue;
+i { background: url(./e.png) }
+`,
+    'src/d.svg': '<svg xmlns="http://www.w3.org/2000/svg"/>',
+    'src/theme/e.png': 'png',
+  }
+
+  /** The `styles` of the only component of `code`. */
+  const stylesOf = (code: string): string[] =>
+    JSON.parse(/\bstyles: (\[(?:"(?:[^"\\]|\\.)*"|[\s,])*\])/.exec(code)?.[1] ?? '[]')
+
+  // ng-packagr 22.3 writes the same rules for the stylesheet:
+  // i{background:url(data:…)}p{color:red}p b{color:#00f}p{background:url(data:…)}
+  it('compiles, minifies and inlines, as ng-packagr does', async () => {
+    const nodeEnv = process.env['NODE_ENV']
+    delete process.env['NODE_ENV']
+    try {
+      const root = createProject({
+        ...library(`template: '<style>u { color: #ff0000 }</style>',
+  styleUrl: './a.scss', styles: ['a { b { color: red } }']`),
+        ...styles,
+      })
+      const code = (await buildLibrary(root, { inlineStylesExtension: 'scss' }))['index.js']!
+      const svg = Buffer.from(styles['src/d.svg']).toString('base64')
+      expect(stylesOf(code)).toEqual([
+        `i{background:url("data:image/png;base64,cG5n")}p{color:red}p b{color:#00f}p{background:url("data:image/svg+xml;base64,${svg}")}`,
+        'a b{color:red}',
+        'u{color:red}',
+      ])
+      expect(runningProcesses()).toEqual([])
+      // Vite sets it for its own builds.
+      expect(process.env['NODE_ENV']).toBeUndefined()
+    } finally {
+      if (nodeEnv !== undefined) process.env['NODE_ENV'] = nodeEnv
+    }
+  }, 60_000)
+
+  it('follows the options of the plugin and, in an app, the bundler', async () => {
+    const root = createProject({
+      ...library("template: '', styleUrl: './a.css'"),
+      'src/a.css': 'a { color: red }',
+    })
+    const css = async (options: PluginOptions, minify?: boolean) =>
+      stylesOf((await buildLibrary(root, options, { output: { minify } }))['index.js']!)
+    expect(await css({})).toEqual(['a{color:red}'])
+    expect(await css({}, false)).toEqual(['a{color:red}'])
+    expect(await css({ minifyComponentStyles: false })).toEqual(['a { color: red }'])
+    const app = { compilationMode: 'full' } as const
+    expect(await css(app, false)).toEqual(['a[_ngcontent-%COMP%] { color: red }'])
+    expect(await css(app)).toEqual(['a[_ngcontent-%COMP%]{color:red}'])
+  }, 60_000)
+
+  it('fails for an error in a style, and stops Sass', async () => {
+    const root = createProject({
+      ...library("template: '', styleUrls: ['./a.scss', './b.scss']"),
+      ...styles,
+      'src/b.scss': 'a { color: $nope }',
+    })
+    await expect(buildLibrary(root)).rejects.toThrow('Undefined variable')
+    expect(runningProcesses()).toEqual([])
+  }, 60_000)
+
+  // The build ends while other modules are still being compiled.
+  it('stops Sass when another module fails', async () => {
+    const root = createProject({
+      'src/public-api.ts': `import { Component } from '@angular/core';
+import './broken';
+@Component({ selector: 'x-a', template: '', styleUrls: ['./a.scss', './b.scss', './c.scss'] })
+export class A {}
+`,
+      ...styles,
+      'src/b.scss': 'a { b { color: red } }',
+      'src/c.scss': 'a { b { color: blue } }',
+      'src/broken.ts': 'export const = 1;',
+    })
+    await expect(buildLibrary(root)).rejects.toThrow()
+    await vi.waitFor(() => expect(runningProcesses()).toEqual([]), 10_000)
+  }, 60_000)
+
+  it('compiles again in watch mode', async () => {
+    const root = createProject({ ...library("template: '', styleUrl: './a.scss'"), ...styles })
+    const watcher = watch({
+      input: join(root, 'src/public-api.ts'),
+      cwd: root,
+      external,
+      logLevel: 'silent',
+      plugins: angular({ compilationMode: 'partial' }),
+      output: { dir: join(root, 'dist') },
+    })
+    const built = () =>
+      new Promise<string>((done, fail) => {
+        const listener = async (event: RolldownWatcherEvent) => {
+          if (event.code !== 'BUNDLE_END' && event.code !== 'ERROR') return
+          watcher.off('event', listener)
+          if (event.code === 'ERROR') fail(event.error)
+          else done(stylesOf(readFileSync(join(root, 'dist/public-api.js'), 'utf-8')).join())
+        }
+        watcher.on('event', listener)
+      })
+    try {
+      expect(await built()).toContain('p b{color:#00f}')
+      let next = built()
+      writeFileSync(join(root, 'src/theme/_theme.scss'), '$c: green;')
+      expect(await next).toContain('p b{color:green}')
+
+      next = built()
+      writeFileSync(join(root, 'src/theme/_theme.scss'), '$c: $nope;')
+      await expect(next).rejects.toThrow('Undefined variable')
+      next = built()
+      writeFileSync(join(root, 'src/theme/_theme.scss'), '$c: red;')
+      expect(await next).toContain('p b{color:red}')
+    } finally {
+      await watcher.close()
+    }
+    expect(runningProcesses()).toEqual([])
   }, 60_000)
 })

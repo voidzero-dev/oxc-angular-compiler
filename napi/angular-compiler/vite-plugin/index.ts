@@ -81,6 +81,7 @@ import {
 } from './utils/dts.js'
 import { identitySourceMap, prependJitCompilerImport } from './utils/jit-compiler-import.js'
 import { readModifiedFile } from './utils/read-file.js'
+import { RolldownStyles } from './utils/rolldown-styles.js'
 import { readsSourcemap } from './utils/sourcemap.js'
 import { styleError } from './utils/style-error.js'
 import { renewStyleImports } from './utils/style-imports.js'
@@ -166,7 +167,9 @@ export interface PluginOptions {
    * - `"auto"`/`undefined`: use `build.cssMinify` when set, otherwise fall back
    *   to `build.minify`
    *
-   * In dev, `"auto"` defaults to `false`.
+   * In dev, `"auto"` defaults to `false`. Without Vite (plain Rolldown, tsdown),
+   * it minifies the styles of a library, as ng-packagr does, and else follows
+   * `output.minify`.
    */
   minifyComponentStyles?: boolean | 'auto'
 
@@ -496,7 +499,9 @@ interface RolldownBuild {
 interface StyleContext {
   /** Styles that failed to compile. */
   errors: ReportedError[]
-  /** Files the styles refer to. Unset without a Vite config (plain Rolldown, tsdown). */
+  /** Minifies the CSS of a library: the compiler does not. Unset if it stays as it is. */
+  minify?: (css: string) => string
+  /** Files the styles refer to. Unset without a config. */
   assets?: StyleAssets
   /** The config to compile them with. Default: the last resolved one. */
   config?: ResolvedConfig
@@ -765,6 +770,8 @@ export function angular(options: PluginOptions = {}): Plugin[] {
   // By their CSS plugin of Vite: each environment of an app build has its own
   // config, and with `builder.sharedPlugins`, they share the plugin.
   const styleConfigs = new WeakMap<object, ResolvedConfig>()
+  // What compiles the styles of `rolldownBuild`.
+  const rolldownStyles = new RolldownStyles()
   // The next `buildStart` is the first of a server, a build, or a build that watches.
   let isFirstBuild = true
   // `vite preview` serves a finished build and compiles nothing.
@@ -1208,12 +1215,17 @@ export function angular(options: PluginOptions = {}): Plugin[] {
     const cycle = styleCycle
     // The component is compiled next. Sass can take a second for one file, and
     // may be all that is left to do.
-    const { code, deps } = await keepModuleCache(() => preprocessCSS(source, stylePath, config))
-    const compiled: CompiledStyle = {
-      source,
-      code: deps ? await rebaseImportedUrls(code, source, stylePath, deps, config) : code,
-      deps: deps ? Array.from(deps) : undefined,
+    const compile = async (): Promise<CompiledStyle> => {
+      const { code, deps } = await keepModuleCache(() => preprocessCSS(source, stylePath, config))
+      return {
+        source,
+        code: deps ? await rebaseImportedUrls(code, source, stylePath, deps, config) : code,
+        deps: deps ? Array.from(deps) : undefined,
+      }
     }
+    const compiled = await (config === rolldownStyles.config
+      ? rolldownStyles.compile(compile)
+      : compile())
     // Builds never start a cycle and `resourceCache` already serves their
     // repeat reads, so only the dev server keeps entries.
     if (watchMode && cycle === styleCycle) compiledStyles.set(key, compiled)
@@ -1231,13 +1243,20 @@ export function angular(options: PluginOptions = {}): Plugin[] {
     imports = false,
   ): StyleContext {
     const errors: ReportedError[] = []
-    if (!resolvedConfig) return { errors }
-    const { server } = resolvedConfig
-    const root = resolvedConfig.root ?? workspaceRoot
-    const base = resolvedConfig.base ?? '/'
+    const config = resolvedConfig ? styleConfigFor(plugin?.environment) : rolldownStyles.config
+    if (!config) return { errors }
+    const { server } = resolvedConfig ?? config
+    const root = (resolvedConfig ?? config).root ?? workspaceRoot
+    const base = (resolvedConfig ?? config).base ?? '/'
+    const isLibrary = pluginOptions.compilationMode === 'partial'
+    const { minifyComponentStyles, componentStyleTargets } = minifyOptionsFor(plugin)
     return {
       errors,
-      config: styleConfigFor(plugin?.environment),
+      config,
+      minify:
+        isLibrary && minifyComponentStyles && !pluginOptions.jit
+          ? (css) => minifyComponentStyle(css, componentStyleTargets)
+          : undefined,
       assets: new StyleAssets(
         {
           async resolve(url, importer) {
@@ -1249,8 +1268,9 @@ export function angular(options: PluginOptions = {}): Plugin[] {
           urlOf:
             watchMode && !imports
               ? (file) => devUrl(file, { root, base, origin: server?.origin })
-              : // The linker reads the styles of a library as string literals.
-                pluginOptions.compilationMode === 'partial'
+              : // The linker reads the styles of a library as string literals. And
+                // outside Vite, there is no module for the URL of a file.
+                isLibrary || !resolvedConfig
                 ? dataUrl
                 : undefined,
           warn: watchMode ? undefined : (message) => plugin?.warn(message),
@@ -1258,6 +1278,17 @@ export function angular(options: PluginOptions = {}): Plugin[] {
         source,
       ),
     }
+  }
+
+  /** The CSS of `stylePath` for the compiler. */
+  async function finishStyle(
+    css: string,
+    stylePath: string,
+    { minify, assets }: StyleContext,
+  ): Promise<string> {
+    // Before its URLs become data URLs, which the minifier would have to read.
+    const minified = minify?.(css) ?? css
+    return assets ? assets.rewrite(minified, stylePath) : minified
   }
 
   /**
@@ -1284,7 +1315,7 @@ export function angular(options: PluginOptions = {}): Plugin[] {
       try {
         const compiled = await compileStyle(stylePath, source, context.config)
         for (const dep of compiled.deps ?? []) deps.add(dep)
-        css = (await context.assets?.rewrite(compiled.code, stylePath)) ?? compiled.code
+        css = await finishStyle(compiled.code, stylePath, context)
       } catch (e) {
         const error = styleError(e, stylePath, file)
         if (error.loc) deps.add(error.loc.file)
@@ -1480,9 +1511,14 @@ export function angular(options: PluginOptions = {}): Plugin[] {
   function minifyOptionsFor(context?: {
     environment?: { config?: { build?: ResolvedConfig['build'] } }
   }): Pick<TransformOptions, 'minifyComponentStyles' | 'componentStyleTargets'> {
-    const build = context?.environment?.config?.build ?? resolvedConfig?.build
+    const build =
+      context?.environment?.config?.build ?? (resolvedConfig ?? rolldownStyles.config)?.build
+    // ng-packagr minifies the styles of a library, but not its code, which is what the option of
+    // Rolldown is about.
+    const isLibrary = rolldownBuild && pluginOptions.compilationMode === 'partial'
+    const { minifyComponentStyles: option = 'auto' } = options
     const minifyComponentStyles = resolveMinifyComponentStyles(
-      options.minifyComponentStyles,
+      option === 'auto' && isLibrary ? true : option,
       !watchMode,
       inlineBuild,
       outputMinify,
@@ -1633,7 +1669,7 @@ export function angular(options: PluginOptions = {}): Plugin[] {
       try {
         content = await readSource(stylePath)
         // Preprocess styles (SCSS, Less, etc.)
-        if (resolvedConfig) {
+        if (context.config) {
           try {
             const processed = await compileStyle(stylePath, content, context.config)
             content = processed.code
@@ -1664,7 +1700,7 @@ export function angular(options: PluginOptions = {}): Plugin[] {
       if (watchMode && viteServer) watchFile(dep)
     }
 
-    styles[styleUrl] = [(await context.assets?.rewrite(content, stylePath)) ?? content]
+    styles[styleUrl] = [await finishStyle(content, stylePath, context)]
     return true
   }
 
@@ -1723,9 +1759,10 @@ export function angular(options: PluginOptions = {}): Plugin[] {
         plugin.error(`Failed to read style: ${stylePath}`)
       })
     }
+    if (rolldownBuild) await rolldownStyles.load(workspaceRoot)
     const context = styleContextFor(source, plugin, true)
     let css = source
-    if (resolvedConfig) {
+    if (context.config) {
       try {
         const compiled = await compileStyle(stylePath, source, context.config)
         for (const dep of compiled.deps ?? []) plugin.addWatchFile(dep)
@@ -1753,7 +1790,8 @@ export function angular(options: PluginOptions = {}): Plugin[] {
       templates: {},
       styles: {},
       // Asks for the inline styles, to compile them.
-      processedStyles: resolvedConfig && !pluginOptions.jit ? [] : undefined,
+      processedStyles:
+        (resolvedConfig ?? rolldownStyles.config) && !pluginOptions.jit ? [] : undefined,
     }
     return { resources: plain as unknown as ResolvedResources, dependencies: [] }
   }
@@ -2358,7 +2396,10 @@ export function angular(options: PluginOptions = {}): Plugin[] {
       // build that `vite build --watch` repeats, `watchChange` drops the ones
       // that did, and the others need not be read and preprocessed again.
       buildStart() {
-        if (rolldownBuild && !tsdownCjsDtsPass) checkRolldownBuild(this)
+        if (rolldownBuild) {
+          rolldownStyles.startBuild()
+          if (!tsdownCjsDtsPass) checkRolldownBuild(this)
+        }
         clearModuleCache()
         renewImports?.()
         if (isFirstBuild || !this.meta?.watchMode) {
@@ -2366,6 +2407,9 @@ export function angular(options: PluginOptions = {}): Plugin[] {
           resourceCache.clear()
         }
         isFirstBuild = false
+      },
+      buildEnd() {
+        return rolldownStyles.endBuild()
       },
       outputOptions(options) {
         outputMinify = options.minify
@@ -2836,6 +2880,10 @@ export function angular(options: PluginOptions = {}): Plugin[] {
           // retry after the transform covers the rare file that does.
           const mayHaveResourceUrls =
             !pluginOptions.jit && (code.includes('templateUrl') || code.includes('styleUrl'))
+
+          if (rolldownBuild && !tsdownCjsDtsPass && code.includes('Component')) {
+            await rolldownStyles.load(workspaceRoot)
+          }
 
           // Transform with Rust compiler. `extractComponentUrls` takes the same
           // options, so it evaluates the URLs exactly as the transform does.
