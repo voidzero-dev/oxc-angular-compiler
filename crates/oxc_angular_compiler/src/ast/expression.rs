@@ -14,7 +14,8 @@ use oxc_allocator::{Allocator, Box, Vec};
 use oxc_span::Span;
 use oxc_str::Ident;
 
-/// A span within the expression source.
+/// A span within the expression source, in bytes of the template: a part that is an HTML entity there
+/// counts as many as [`AbsoluteSourceSpan`] does.
 #[derive(Debug, Clone, Copy)]
 pub struct ParseSpan {
     /// Start offset (relative to expression start).

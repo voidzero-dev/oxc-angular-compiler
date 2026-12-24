@@ -229,6 +229,30 @@ fn structural_directive_with_entities() {
     assert_eq!(bindings, [(first, 5, 18), (second, 5, 29), (first, 5, 53), (second, 5, 67)]);
 }
 
+/// So does a listener, in UTF-16 units: `&nbsp;` is one, which is two bytes in UTF-8.
+#[test]
+fn listeners_with_entities() {
+    let source = component(concat!(
+        "  template: `<b (click)=\"save('&nbsp;'); save('é')\"></b>",
+        "<b (click)=\"on = 1 &lt; 2; save('x')\"></b>",
+        "<b title=\"&copy; {{ '&nbsp;' }}\" (click)=\"&nbsp;save('')\"></b>`,\n",
+    ));
+    let mut names = template_names(&compile(&source, &with_map()));
+    names.retain(|name| name.contains("Listener") || name.starts_with("ctx"));
+    assert_eq!(
+        names,
+        [
+            "i0.ɵɵdomListener page.component.ts:5:17",
+            "ctx.save page.component.ts:5:26",
+            "ctx.save page.component.ts:5:37",
+            "i0.ɵɵdomListener page.component.ts:5:60",
+            "ctx.save page.component.ts:5:81",
+            "i0.ɵɵdomListener page.component.ts:5:132",
+            "ctx.save page.component.ts:5:142",
+        ]
+    );
+}
+
 /// ngtsc parses a host binding as if it were written where the class has its name.
 #[test]
 fn host_bindings() {

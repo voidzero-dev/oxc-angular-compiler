@@ -753,15 +753,16 @@ impl<'a> Parser<'a> {
         let start = self.input_index();
         let ast = self.parse_pipe();
         // A value that fails to parse ends before it starts: Angular's `span` swaps the two.
-        let (span, source_span) = self.spans_from(start);
+        let (_, source_span) = self.spans_from(start);
+        let (from, to) = self.range_from(start);
         // An error can be past the end.
         let index = |offset: u32| offset.min(self.source.len() as u32);
-        let source = &self.source[index(span.start) as usize..index(span.end) as usize];
+        let source = &self.source[index(from) as usize..index(to) as usize];
         // Angular adds the length of the text to the start of the span.
         let end = if self.is_past_end() {
             source_span.end.saturating_sub(1)
         } else {
-            self.absolute(index(span.end)).max(source_span.start)
+            self.absolute(index(to)).max(source_span.start)
         };
         Some(ASTWithSource {
             ast,
@@ -993,25 +994,36 @@ impl<'a> Parser<'a> {
         }
     }
 
-    /// Angular's `span(start)` and `sourceSpan(start)`: from `start` to the end of the last token,
-    /// or the other way round if that is before `start` (an expression that could not be read).
-    fn spans_from(&self, start: u32) -> (ParseSpan, AbsoluteSourceSpan) {
+    /// The bytes of the source from `start` to the end of the last token, or the other way round if
+    /// that is before `start` (an expression that could not be read).
+    fn range_from(&self, start: u32) -> (u32, u32) {
         if self.is_past_end() {
-            let end = self.current_absolute_offset();
-            let (start, absolute_start) =
-                if start == BEFORE_START { (0, end) } else { (start, self.absolute(start)) };
-            return (ParseSpan::new(0, start), AbsoluteSourceSpan::new(end, absolute_start));
+            return (0, if start == BEFORE_START { 0 } else { start });
         }
         let end = self.current_end_index();
-        self.spans(start.min(end), start.max(end))
+        (start.min(end), start.max(end))
     }
 
-    /// The spans of the bytes `start..end` of the source: in the text with the interpolation that
-    /// it may be a part of, and in the template.
+    /// Angular's `span(start)` and `sourceSpan(start)`: those of [`Self::range_from`].
+    fn spans_from(&self, start: u32) -> (ParseSpan, AbsoluteSourceSpan) {
+        let (from, to) = self.range_from(start);
+        let (span, source_span) = self.spans(from, to);
+        if !self.is_past_end() {
+            return (span, source_span);
+        }
+        let end = self.current_absolute_offset();
+        let start = if start == BEFORE_START { end } else { source_span.end };
+        let span = ParseSpan::new(0, span.end - self.interpolation_start);
+        (span, AbsoluteSourceSpan::new(end, start))
+    }
+
+    /// The spans in the template of the bytes `start..end` of the source: from the start of the text
+    /// with the interpolation that it may be a part of, and from the start of the template.
     fn spans(&self, start: u32, end: u32) -> (ParseSpan, AbsoluteSourceSpan) {
-        let offset = self.interpolation_start;
-        let source_span = AbsoluteSourceSpan::new(self.absolute(start), self.absolute(end));
-        (ParseSpan::new(offset + start, offset + end), source_span)
+        let text_start = self.absolute_offset - self.interpolation_start;
+        let (start, end) = (self.absolute(start), self.absolute(end));
+        let span = ParseSpan::new(start - text_start, end - text_start);
+        (span, AbsoluteSourceSpan::new(start, end))
     }
 
     /// The `EmptyExpr` that Angular gives for an expression that could not be read, from `start`
