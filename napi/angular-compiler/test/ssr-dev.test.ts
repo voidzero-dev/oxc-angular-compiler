@@ -7,8 +7,16 @@ import { readFileSync, writeFileSync } from 'node:fs'
 import { createServer as createHttpServer } from 'node:http'
 import type { AddressInfo } from 'node:net'
 import { join } from 'node:path'
+import { fileURLToPath, pathToFileURL } from 'node:url'
 
-import { createLogger, createServer, type InlineConfig, normalizePath, type Plugin } from 'vite'
+import {
+  createLogger,
+  createServer,
+  type HotPayload,
+  type InlineConfig,
+  normalizePath,
+  type Plugin,
+} from 'vite'
 import { describe, expect, it, onTestFinished, vi } from 'vitest'
 
 import { ssrManifestPlugin } from '../vite-plugin/angular-ssr-manifest-plugin.js'
@@ -156,6 +164,81 @@ describe('src/server.ts in the dev server', () => {
       async () => expect((await get(`${url}/api/a`)).text).toBe('new api /api/a'),
       10_000,
     )
+  })
+
+  it('renders a component that the open page is updated of', async () => {
+    const component = (name: string, metadata: string) => `
+      @Component({ selector: 'app-${name.toLowerCase()}', ${metadata} }) export class ${name} {}`
+    const cmp = (b: string) => `import { Component } from '@angular/core'
+      import { TITLE } from './title.js'
+      ${component('A', "templateUrl: './a.html', styleUrl: './a.css', host: { title: TITLE }")}
+      ${component('B', `template: '${b}'`)}`
+    const root = project({
+      'src/server.ts': SERVER,
+      'src/a.html': 'html-1',
+      'src/a.css': 'a { left: 1px }',
+      'src/title.ts': "export const TITLE = 'title-1'",
+      'src/cmp.ts': cmp('b-1'),
+      'src/main.server.ts': app(
+        `{ route: '/', renderMode: RenderMode.Server }`,
+        `async render(path, request, page) {
+          const { A, B } = await import('./cmp')
+          const text = [A, B].map(({ ɵcmp }) => [ɵcmp.template, ɵcmp.styles, ɵcmp.hostAttrs].join())
+          return (await page()).replace('<app-root>', () => '<app-root>' + text)
+        }`,
+      ),
+    })
+    const core = pathToFileURL(fileURLToPath(import.meta.resolve('@angular/core'))).href
+    const { url, vite } = await start(root, {
+      plugins: [
+        {
+          name: 'installed-core',
+          enforce: 'pre',
+          resolveId: (id) => (id === '@angular/core' ? { id: core, external: true } : null),
+        },
+        angular({ zoneless: true, workspaceRoot: root }),
+      ],
+    })
+    const sent = vi.spyOn(vite.environments.client.hot, 'send')
+    /** The components that the open page loads an update of, or that it reloads. */
+    const change = async (file: string, content: string) => {
+      sent.mockClear()
+      writeFileSync(join(root, file), content)
+      vite.watcher.emit('change', normalizePath(join(root, file)))
+      const messages = await vi.waitFor(() => {
+        const messages = sent.mock.calls.map(([message]) => message as unknown as HotPayload)
+        expect(messages.map(({ type }) => type)).toEqual(
+          expect.arrayContaining([expect.stringMatching(/^(?:custom|full-reload)$/)]),
+        )
+        return messages
+      }, 10_000)
+      if (messages.some(({ type }) => type === 'full-reload')) return 'reload'
+      const updated: string[] = []
+      for (const message of messages) {
+        if (message.type !== 'custom') continue
+        const { id, timestamp } = message.data
+        updated.push(decodeURIComponent(id).split('@')[1]!)
+        expect((await get(`${url}/@ng/component?c=${id}&t=${timestamp}`)).text).not.toBe('')
+      }
+      return updated.join()
+    }
+    const expectPage = async (...texts: string[]) => {
+      const { text } = await get(url)
+      for (const expected of texts) expect(text).toContain(expected)
+    }
+
+    await expectPage('html-1', 'left: 1px', 'title-1', 'b-1')
+    // What a browser loads.
+    await vite.environments.client.transformRequest('/src/cmp.ts')
+    expect(await change('src/a.html', 'html-2')).toBe('A')
+    await expectPage('html-2', 'left: 1px', 'title-1', 'b-1')
+    expect(await change('src/a.css', 'a { left: 2px }')).toBe('A')
+    await expectPage('html-2', 'left: 2px', 'title-1', 'b-1')
+    expect(await change('src/cmp.ts', cmp('b-2'))).toBe('B')
+    await expectPage('html-2', 'left: 2px', 'title-1', 'b-2')
+    // A value of another file is no template or style.
+    expect(await change('src/title.ts', "export const TITLE = 'title-2'")).toBe('reload')
+    await expectPage('html-2', 'left: 2px', 'title-2', 'b-2')
   })
 
   it('renders after a restart, and leaves nothing behind when it closes', async () => {

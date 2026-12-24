@@ -983,6 +983,56 @@ import { A } from './a';
   })
 })
 
+// What the compiler knows of other files is kept from one compile to the next.
+describe('an edit of a file that a component has a value of', () => {
+  it('is in the component, and that of a file next to it', async () => {
+    const reads = (name: string) =>
+      component(
+        'template: TEXT, host: { id: Ids.A, title: ' + name + ' }',
+        `import { TEXT } from './text.js';
+import { Ids } from './ids.js';
+import { ${name} } from './typings';`,
+      )
+    const files = {
+      'a.ts': reads('ONE'),
+      'b.ts': reads('TWO'),
+      'text.ts': "export { TEXT } from './barrel.js';",
+      'barrel.ts': "export const TEXT = 'text-1';",
+      'ids.ts': "export enum Ids { A = 'id-1' }",
+      'typings.d.ts': "export declare const ONE: 'one-1';\nexport declare const TWO: 'two-1';",
+      'typings.js': "export const ONE = 'one';\nexport const TWO = 'two';",
+    }
+    const { code, edit } = await start(files)
+    const expectCode = async (...texts: string[]) => {
+      for (const [file, title] of [
+        ['/a.ts', 0],
+        ['/b.ts', 1],
+      ] as const) {
+        const text = await code(file)
+        for (const expected of [...texts.slice(0, 2), texts[2 + title]!]) {
+          expect(text, file).toContain(expected)
+        }
+      }
+    }
+    await expectCode('text-1', 'id-1', 'one-1', 'two-1')
+    const edits: [file: keyof typeof files, from: string, to: string][] = [
+      ['barrel.ts', 'text-1', 'text-2'],
+      ['ids.ts', 'id-1', 'id-2'],
+      ['typings.d.ts', 'one-1', 'one-2'],
+      ['typings.d.ts', 'two-1', 'two-2'],
+      ['barrel.ts', 'text-2', 'text-3'],
+    ]
+    const now = ['text-1', 'id-1', 'one-1', 'two-1']
+    const texts: Record<string, string> = { ...files }
+    for (const [file, from, to] of edits) {
+      texts[file] = texts[file]!.replace(from, to)
+      now[now.indexOf(from)] = to
+      expect(await edit(file, texts[file]!), file).toContain('full-reload')
+      await expectCode(...now)
+    }
+  })
+})
+
 // `ɵɵreplaceMetadata` creates the views of the component again, whether it changed or not, and what
 // is in them loses its state.
 describe('an edit of some of the components of a file', () => {
@@ -1053,6 +1103,21 @@ export class C {}
       for (const className of changed) expect(await update(className)).not.toBe('')
       expect(await edit(file, content), 'saved again').toEqual([])
     }
+  })
+
+  it('updates only those with minified styles', async () => {
+    const css = '.b { top: 1px; background: url(./b.svg) }'
+    const { code, edit, update } = await open(
+      { minifyComponentStyles: true },
+      { ...files, 'b.scss': css, 'b.svg': '<svg xmlns="http://www.w3.org/2000/svg"/>' },
+    )
+    expect(await code('/a.ts')).toContain('top:1px')
+    expect(await edit('b.scss', css)).toEqual([])
+    expect(await edit('b.scss', css.replace('1px', '2px'))).toEqual(['B'])
+    const updated = await update('B')
+    expect(updated).toContain('top:2px')
+    expect(updated).toContain('/b.svg')
+    expect(await edit('b.scss', css.replace('1px', '2px'))).toEqual([])
   })
 
   it('loads the page again with the declarations of a library', async () => {

@@ -246,6 +246,25 @@ describe('the project outside Vite', () => {
     ).rejects.toThrow('NG4003')
   }, 60_000)
 
+  it('looks for the uses of `deferredImports` where the tsconfig has it look', async () => {
+    const files = (strictTemplates: boolean) => ({
+      'src/public-api.ts': `import { Component } from '@angular/core';
+@Component({ selector: 'x-a', template: '' }) export class A {}
+@Component({
+  selector: 'x-b',
+  template: '<ng-template><x-a/></ng-template> @defer (name b) {<x-a/>}',
+  deferredImports: { b: [A] },
+})
+export class B {}
+`,
+      'tsconfig.json': JSON.stringify({ angularCompilerOptions: { strictTemplates } }),
+    })
+    await buildLibrary(createProject(files(false), '22.3.4'), { compilationMode: 'full' })
+    await expect(
+      buildLibrary(createProject(files(true), '22.3.4'), { compilationMode: 'full' }),
+    ).rejects.toThrow("Component 'A' (used as element 'x-a') was imported")
+  }, 60_000)
+
   it('strips TypeScript with the tsconfig of the plugin', async () => {
     const root = createProject({
       ...library(),
@@ -354,6 +373,76 @@ export class A {
     },
     60_000,
   )
+})
+
+// What ngtsc reads of the whole program.
+describe('what the template of a library uses', () => {
+  const files = {
+    'src/public-api.ts': `import { Component } from '@angular/core';
+import { A } from './dir.js';
+import { M } from './module';
+@Component({ selector: 'x-c', template: '<p a [value]="1">{{ 1 | p }}</p>', imports: [A, M] })
+export class C {}
+`,
+    'src/dir.ts': `import { Directive, Input } from '@angular/core';
+import { NAME } from './name.js';
+@Directive({ selector: '[a]' }) export class A { @Input(NAME) one = 1; }
+@Directive({ selector: '[b]' }) export class B {}
+`,
+    'src/name.ts': "export const NAME = 'value';\n",
+    'src/module.ts': `import { NgModule, Pipe } from '@angular/core';
+import { B } from './dir.js';
+@Pipe({ name: 'p' }) export class P { transform(value: number) { return value; } }
+@NgModule({ imports: [B, P], exports: [B, P] }) export class M {}
+`,
+  }
+  /** The `dependencies` of `C` in `code`, on one line. */
+  const dependenciesOf = (code: string) => {
+    const [, ...entries] = code.replace(/\s+/g, ' ').split('{ kind: ')
+    return entries.map((entry) => `{ kind: ${entry.slice(0, entry.indexOf(' }') + 2)}`).join(', ')
+  }
+
+  it('is listed in its declaration, and again after an edit of another file', async () => {
+    const root = createProject(files)
+    const watcher = watch({
+      input: join(root, 'src/public-api.ts'),
+      cwd: root,
+      external,
+      logLevel: 'silent',
+      plugins: angular({ compilationMode: 'partial' }),
+      output: { dir: join(root, 'dist') },
+    })
+    const built = () =>
+      new Promise<string>((done, fail) => {
+        const listener = (event: RolldownWatcherEvent) => {
+          if (event.code !== 'BUNDLE_END' && event.code !== 'ERROR') return
+          watcher.off('event', listener)
+          if (event.code === 'ERROR') fail(event.error)
+          else done(dependenciesOf(readFileSync(join(root, 'dist/public-api.js'), 'utf-8')))
+        }
+        watcher.on('event', listener)
+      })
+    try {
+      // As ngtsc 22.3.0 lists them.
+      const A = '{ kind: "directive", type: A, selector: "[a]", inputs: ["value"] }'
+      const B = '{ kind: "directive", type: B, selector: "p" }'
+      const M = '{ kind: "ngmodule", type: M }'
+      const P = '{ kind: "pipe", type: P, name: "p" }'
+      expect(await built()).toBe([A, M, P].join(', '))
+
+      let next = built()
+      const edited = files['src/dir.ts'].replace("'[b]'", "'p'")
+      writeFileSync(join(root, 'src/dir.ts'), edited)
+      expect(await next).toBe([A, M, B, P].join(', '))
+
+      // An input of a class that a file imports, whose name is in a third.
+      next = built()
+      writeFileSync(join(root, 'src/name.ts'), "export const NAME = 'other';\n")
+      expect(await next).toBe([A.replace('value', 'other'), M, B, P].join(', '))
+    } finally {
+      await watcher.close()
+    }
+  }, 60_000)
 })
 
 describe('component styles outside Vite', () => {
