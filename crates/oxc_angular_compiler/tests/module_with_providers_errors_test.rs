@@ -25,6 +25,8 @@ import {ModuleWithProviders as Other} from './other';
 export declare class Router { static forRoot(r?: any[]): i0.ModuleWithProviders<Router>; static bad(): string; static other(): Other<Router>; static ɵmod: i0.ɵɵNgModuleDeclaration<Router, never, never, never>; }
 export declare function fn(): i0.ModuleWithProviders<Router>;
 export declare function bad(): string;
+export declare function both(): ModuleWithProviders<Router> & {extra: string};
+export declare function literal(): ModuleWithProviders & {ngModule: Router};
 export declare class NoGen { static m(): ModuleWithProviders; static q(): i0.ModuleWithProviders; static ɵmod: i0.ɵɵNgModuleDeclaration<NoGen, never, never, never>; }
 export declare class Un {}
 export declare class Holder { static un(): ModuleWithProviders<Un>; }
@@ -46,7 +48,7 @@ fn errors_of(source: &str, version: Option<&str>) -> Vec<String> {
     }
     let source = format!(
         "import {{Component, NgModule, ModuleWithProviders}} from '@angular/core';\n\
-         import {{Router, fn, bad, NoGen, Holder}} from './lib';\nimport * as lib from './lib';\n\
+         import {{Router, fn, bad, both, literal, NoGen, Holder}} from './lib';\nimport * as lib from './lib';\n\
          import {{M, make}} from './a';\n{source}"
     );
     let path = dir.path().join("app.ts");
@@ -210,6 +212,7 @@ fn module_with_providers_needs_a_type_argument() {
 #[test]
 fn ng_module_cannot_list_the_result_of_an_external_function() {
     assert_eq!(module("imports", "[M, bad()]"), [no_reference("[M, bad()]", 1, "imports")]);
+    assert_eq!(module("imports", "[both()]"), [no_reference("[both()]", 0, "imports")]);
     assert_eq!(module("exports", "[Router.bad()]"), [no_reference("[Router.bad()]", 0, "exports")]);
     // ngtsc looks for a `ModuleWithProviders` in `imports` and `exports` only.
     for list in ["declarations", "bootstrap"] {
@@ -231,7 +234,7 @@ fn module_of_a_call_is_checked_like_a_listed_one() {
 fn calls_ngtsc_takes_have_no_error() {
     let source = "import {fn as broken} from './broken';\nimport {gone} from './gone';\n\
                   declare function mwp(): ModuleWithProviders<M>;\nconst ONE = Router.forRoot();\n\
-                  @NgModule({imports: [Router.forRoot([]), fn(), lib.fn(), M.forRoot(), make(), \
+                  @NgModule({imports: [Router.forRoot([]), fn(), lib.fn(), literal(), M.forRoot(), make(), \
                   mwp(), M.typed(null), M.multi(true), ONE, broken(), gone(), gone.forRoot()], \
                   exports: [Router, M]}) export class App {}\n\
                   @Component({template: '', imports: [broken(), gone(), gone.forRoot()]})\n\

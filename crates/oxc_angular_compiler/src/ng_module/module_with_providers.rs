@@ -32,7 +32,7 @@
 
 use oxc_ast::ast::{
     ArrayExpressionElement, CallExpression, Class, ClassElement, Declaration, Expression, Function,
-    MethodDefinitionKind, ObjectPropertyKind, Program, Statement, TSType, TSTypeName,
+    MethodDefinitionKind, ObjectPropertyKind, Program, Statement, TSSignature, TSType, TSTypeName,
     TSTypeParameterDeclaration,
 };
 use oxc_ast_visit::Visit;
@@ -310,10 +310,19 @@ impl OutsideCall {
                 },
             );
         }
-        // One of `{ngModule: typeof M}`.
-        let is_intersection = matches!(&function.return_type, Some(ty)
-            if matches!(&ty.type_annotation, TSType::TSIntersectionType(_)));
-        (body.is_none() && !is_intersection).then(|| Self::External { name: name.into() })
+        // ngtsc reads the NgModule of `X & {ngModule: M}` as well.
+        let has_module = |ty: &TSType<'_>| {
+            matches!(ty, TSType::TSTypeLiteral(literal) if literal.members.iter().any(|member| {
+                matches!(member, TSSignature::TSPropertySignature(property)
+                    if property.key.is_specific_static_name("ngModule"))
+            }))
+        };
+        let is_module = modules
+            && function.return_type.as_ref().is_some_and(|ty| match &ty.type_annotation {
+                TSType::TSIntersectionType(ty) => ty.types.iter().any(has_module),
+                _ => false,
+            });
+        (body.is_none() && !is_module).then(|| Self::External { name: name.into() })
     }
 
     pub(crate) fn is_external(&self) -> bool {
