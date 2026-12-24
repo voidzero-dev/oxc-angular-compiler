@@ -477,6 +477,12 @@ impl<'a> FileReader<'a> {
             && let Some(error) = strict_standalone_error(name, decorator, consts)
         {
             analysis.add(&error, false);
+            // The error was fatal at first.
+            if self.options.angular_version.is_some_and(|it| !it.keeps_strict_standalone_metadata())
+            {
+                analysis.has_metadata = false;
+                return analysis;
+            }
         }
         if name == "Pipe" {
             return analysis;

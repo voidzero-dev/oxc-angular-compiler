@@ -897,6 +897,18 @@ impl AngularVersion {
         !self.rejects_namespaced_event_attribute_bindings()
     }
 
+    /// Check if this version keeps the metadata of a class with
+    /// `standalone: false` under `strictStandalone`. Before, the error is
+    /// fatal, and an NgModule that lists the class has errors too.
+    ///
+    /// `angular/angular@74b294cd5`, first in 22.1.4 and 22.2.0-next.4.
+    pub fn keeps_strict_standalone_metadata(&self) -> bool {
+        self.fixed_since(&[
+            Self::new(22, 1, 4),
+            Self::new(22, 2, 0).with_prerelease(Prerelease::Next(4)),
+        ])
+    }
+
     /// Check if this version sanitizes two-way property bindings
     /// (`[(innerHTML)]`, `[(href)]`, ...).
     ///
