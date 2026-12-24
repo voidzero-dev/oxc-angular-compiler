@@ -3320,7 +3320,7 @@ export function angular(options: PluginOptions = {}): Plugin[] {
     buildOptimizerPlugin({
       jit: pluginOptions.jit,
       sourcemap: pluginOptions.sourceMap,
-      thirdPartySourcemaps: false,
+      thirdPartySourcemaps: pluginOptions.vendorSourceMap,
     }),
     ssrManifestPlugin({
       ssrEntry: options.ssrEntry,
