@@ -716,7 +716,7 @@ impl<'r> Describer<'r> {
         let diagnostics = self.project().classes(file).flat_map(|class| {
             let error = cannot_import(self.project().class(class))
                 .then(|| self.registry.import_error(class, &|_| true));
-            let found = TemplateErrors { import: error.flatten(), defer_blocks: Vec::new() };
+            let found = TemplateErrors { import: error.flatten(), ..TemplateErrors::default() };
             self.registry.class_diagnostics(class, found)
         });
         let diagnostics = diagnostics.map(|diagnostic| {
