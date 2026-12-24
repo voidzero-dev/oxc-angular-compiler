@@ -16,7 +16,7 @@ use oxc_ast::ast::{
 };
 use oxc_diagnostics::{LabeledSpan, OxcDiagnostic};
 use oxc_parser::Parser;
-use oxc_sourcemap::SourceMap;
+use oxc_sourcemap::{SourceMap, Token};
 use oxc_span::{GetSpan, SourceType, Span};
 use oxc_str::Ident;
 
@@ -4059,12 +4059,58 @@ fn namespace_name_is_shadowed(
         }
 }
 
-/// A name no identifier of `source` uses, for a placeholder in the JIT output.
-fn jit_placeholder_name(source: &str) -> String {
+/// `base`, or `base` with a number, that `source` doesn't contain: for a
+/// placeholder in the JIT output.
+fn jit_placeholder_name(source: &str, base: &str) -> String {
     (0u32..)
-        .map(|n| if n == 0 { "__ngNamespace".to_string() } else { format!("__ngNamespace_{n}") })
+        .map(|n| if n == 0 { base.to_string() } else { format!("{base}_{n}") })
         .find(|name| !source.contains(name.as_str()))
         .expect("a free name")
+}
+
+/// Where the declarations of the JIT helpers go: a short statement that takes
+/// their place until the code is printed. They are the same in every file, so
+/// they are not parsed, transformed and printed with each.
+struct JitHelpersPlaceholder {
+    /// `var __ngHelpers;`, with a name that is nowhere in the source.
+    statement: String,
+    declarations: String,
+}
+
+impl JitHelpersPlaceholder {
+    fn new(source: &str, declarations: String) -> Self {
+        let name = jit_placeholder_name(source, "__ngHelpers");
+        Self { statement: format!("var {name};"), declarations }
+    }
+
+    /// Put the declarations in the place of the statement in `code`, and move
+    /// the lines below it in `map`, the source map of `code`. The declarations
+    /// come from no place in the source.
+    #[expect(clippy::cast_possible_truncation, reason = "a source is under 4 GiB")]
+    fn replace(&self, code: &mut String, map: Option<&mut SourceMap<'_>>) {
+        let Some(start) = code.find(&self.statement) else { return };
+        if let Some(map) = map {
+            let line = crate::util::line_and_column(code, start as u32).0 as u32 - 1;
+            let added = self.declarations.matches('\n').count() as u32;
+            let mut parts = std::mem::take(map).into_parts();
+            for token in &mut parts.tokens {
+                *token = match token.get_dst_line().cmp(&line) {
+                    std::cmp::Ordering::Less => continue,
+                    std::cmp::Ordering::Equal => Token::unmapped(line, token.get_dst_col()),
+                    std::cmp::Ordering::Greater => Token::new(
+                        token.get_dst_line() + added,
+                        token.get_dst_col(),
+                        token.get_src_line(),
+                        token.get_src_col(),
+                        token.get_source_id(),
+                        token.get_name_id(),
+                    ),
+                };
+            }
+            *map = SourceMap::from_parts(parts);
+        }
+        code.replace_range(start..start + self.statement.len(), &self.declarations);
+    }
 }
 
 /// TypeScript's `__decorate`, without `importHelpers`.
@@ -4163,10 +4209,8 @@ impl JitHelperNames {
         }
     }
 
-    /// Declares the helpers where TypeScript does without `importHelpers`: at
-    /// the top of the file, below its directives, or the comments that have an
-    /// empty line below them.
-    fn declarations_edit(&self, uses: JitHelperUses, source: &str, program: &Program<'_>) -> Edit {
+    /// The declarations of the helpers, without `importHelpers`.
+    fn declarations(&self, uses: JitHelperUses) -> String {
         let mut text =
             format!("var {} = (this && this.__decorate){DECORATE_HELPER}", self.decorate);
         if uses.param {
@@ -4176,15 +4220,22 @@ impl JitHelperNames {
             let _ =
                 write!(text, "var {} = (this && this.__metadata){METADATA_HELPER}", self.metadata);
         }
+        text.truncate(text.trim_end().len());
+        text
+    }
+
+    /// Adds `declarations` where TypeScript does: at the top of the file, below
+    /// its directives, or the comments that have an empty line below them.
+    fn declarations_edit(declarations: &str, source: &str, program: &Program<'_>) -> Edit {
         let last_directive = program.directives.last().map(|directive| directive.span.end);
         let above = last_directive
             .or_else(|| detached_comments_end(source, program))
             .or_else(|| Some(program.hashbang.as_ref()?.span.end));
         if let Some(end) = above {
-            Edit::insert(end, format!("\n{}", text.trim_end()))
+            Edit::insert(end, format!("\n{declarations}"))
         } else {
             let bom = if source.starts_with('\u{FEFF}') { '\u{FEFF}'.len_utf8() } else { 0 };
-            Edit::insert(bom as u32, text)
+            Edit::insert(bom as u32, format!("{declarations}\n"))
         }
         .with_priority(20)
     }
@@ -5163,7 +5214,7 @@ fn transform_angular_file_jit(
         let namespace = match site.namespace {
             Some(namespace) if namespace_name_is_shadowed(semantic.scoping(), namespace) => Some(
                 namespace_param_placeholder
-                    .get_or_insert_with(|| jit_placeholder_name(source))
+                    .get_or_insert_with(|| jit_placeholder_name(source, "__ngNamespace"))
                     .clone(),
             ),
             Some(namespace) => Some(namespace.name.to_string()),
@@ -5277,11 +5328,19 @@ fn transform_angular_file_jit(
     // `__param` lowers a parameter decorator that isn't Angular's.
     let helpers = JitHelperNames::new(&parser_ret.program);
     let helper_uses = JitHelperUses::of(&jit_classes);
-    if imports_helpers(options, path) {
+    let helpers_placeholder = if imports_helpers(options, path) {
         additional_imports.push_str(&helpers.tslib_import(helper_uses));
+        None
     } else {
-        edits.push(helpers.declarations_edit(helper_uses, source, &parser_ret.program));
-    }
+        let declarations = helpers.declarations(helper_uses);
+        let placeholder = JitHelpersPlaceholder::new(source, declarations);
+        edits.push(JitHelperNames::declarations_edit(
+            &placeholder.statement,
+            source,
+            &parser_ret.program,
+        ));
+        Some(placeholder)
+    };
     if !core_namespace_imported
         && jit_classes_need_angular_core_namespace(&jit_classes, core_namespace.as_str())
     {
@@ -5380,12 +5439,15 @@ fn transform_angular_file_jit(
     );
     // Both maps count lines in the edited source the same way, as a JS engine
     // does, so their positions line up as they are.
-    let map = match (edited.map.take(), codegen_map) {
+    let mut map = match (edited.map.take(), codegen_map) {
         (Some(edit_map), Some(codegen_map)) => Some(codegen_map.compose(edit_map)),
         (edit_map, _) => edit_map,
     };
-    result.map = map.map(|map| map.to_json_string());
     result.code = code;
+    if let Some(placeholder) = &helpers_placeholder {
+        placeholder.replace(&mut result.code, map.as_mut());
+    }
+    result.map = map.map(|map| map.to_json_string());
     // Vite's transform of AOT output fails the build with these.
     for mut diagnostic in transformer_diagnostics {
         for label in &mut diagnostic.labels {
@@ -7914,7 +7976,11 @@ fn transform_angular_file_aot(
         if imports_helpers(options, path) {
             additional_imports.push_str(&helpers.tslib_import(helper_uses));
         } else {
-            jit_edits.push(helpers.declarations_edit(helper_uses, source, &parser_ret.program));
+            jit_edits.push(JitHelperNames::declarations_edit(
+                &helpers.declarations(helper_uses),
+                source,
+                &parser_ret.program,
+            ));
         }
         let (core_namespace, core_namespace_imported) = jit_core_namespace
             .unwrap_or_else(|| jit_angular_core_namespace(&parser_ret.program, allocator));

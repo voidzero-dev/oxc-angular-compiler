@@ -315,7 +315,7 @@ const __metadata = 1;
     let allocator = Allocator::default();
     let code = transform_angular_file(&allocator, &path, source, Some(&options), None).code;
     assert!(
-        code.contains("var __metadata_1 = this && this.__metadata || function(k, v) {"),
+        code.contains("var __metadata_1 = (this && this.__metadata) || function (k, v) {"),
         "{code}"
     );
     assert!(code.contains("return Reflect.metadata(k, v);"), "{code}");

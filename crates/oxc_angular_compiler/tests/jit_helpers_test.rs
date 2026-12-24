@@ -30,11 +30,6 @@ fn compile(source: &str, options: &TransformOptions) -> String {
     result.code
 }
 
-/// Without whitespace, as JIT mode prints the file anew.
-fn compact(code: &str) -> String {
-    code.chars().filter(|c| !c.is_whitespace()).collect()
-}
-
 #[test]
 fn declares_the_helpers_by_default() {
     let code = compile(SOURCE, &TransformOptions::default());
@@ -63,13 +58,20 @@ fn declares_the_helpers_by_default() {
     }
     let code = compile(&format!("\u{FEFF}{SOURCE}"), &TransformOptions::default());
     assert!(code.starts_with(&format!("\u{FEFF}{DECORATE}{PARAM}import ")), "{code}");
+}
 
-    let jit = TransformOptions { jit: true, ..Default::default() };
-    let code = compile(&SOURCE.replace("jit: true, ", ""), &jit);
-    let helper = compact(DECORATE).replace("(this&&this.__decorate)", "this&&this.__decorate");
-    assert!(compact(&code).contains(&helper[..helper.len() - 2]), "{code}");
-    assert!(code.contains("function(paramIndex, decorator)"), "{code}");
+/// JIT mode prints the file anew, but the helpers stay as they are above.
+#[test]
+fn declares_the_same_helpers_in_jit_mode() {
+    let options = TransformOptions { jit: true, ..Default::default() };
+    let code = compile(SOURCE, &options);
+    assert!(code.starts_with(&format!("{DECORATE}{PARAM}import ")), "{code}");
     assert!(!code.contains("tslib"), "{code}");
+    // Not in a comment that has the text the compiler writes in their place
+    for above in ["#!/usr/bin/env node\n", "\"use strict\";\n", "// a\n", "// var __ngHelpers;\n"] {
+        let code = compile(&format!("{above}\n{SOURCE}"), &options);
+        assert!(code.starts_with(&format!("{above}{DECORATE}{PARAM}import ")), "{code}");
+    }
 }
 
 #[test]
