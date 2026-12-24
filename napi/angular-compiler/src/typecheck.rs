@@ -57,6 +57,9 @@ pub struct TypeCheckChanges {
     pub removed: Option<Vec<String>>,
     /// Texts to use instead of those on the disk.
     pub files: Option<HashMap<String, String>>,
+    /// Whether there are changes that nobody knows of, as when a watcher has lost events. The next
+    /// check looks at all files then. Default: `false`.
+    pub is_incomplete: Option<bool>,
 }
 
 /// What a check returns.
@@ -242,7 +245,13 @@ impl Project {
         output: &TypeCheckOutput,
     ) -> TypeCheckResult {
         let program = match self.program.take() {
-            Some(program) if changes.files.is_empty() && changes.texts.is_empty() => program,
+            Some(program)
+                if changes.files.is_empty()
+                    && changes.texts.is_empty()
+                    && !changes.is_incomplete =>
+            {
+                program
+            }
             Some(program) => program.update(&changes),
             None => {
                 let files = self.files.get_or_insert_with(Overlay::on_disk);
@@ -365,8 +374,9 @@ impl TypeChecker {
     /// Says what changed. The next check sees it; one that is running does not.
     #[napi]
     pub fn update(&self, changes: TypeCheckChanges) {
-        let TypeCheckChanges { changed, added, removed, files } = changes;
+        let TypeCheckChanges { changed, added, removed, files, is_incomplete } = changes;
         let mut changes = lock(&self.0.changes);
+        changes.is_incomplete |= is_incomplete == Some(true);
         for path in [changed, added, removed].into_iter().flatten().flatten() {
             let path = with_slashes(path);
             // What was in memory does not count any longer.

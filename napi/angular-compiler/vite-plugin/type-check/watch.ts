@@ -1,8 +1,8 @@
 import { EOL } from 'node:os'
 
-import type { TypeChecker, TypeCheckChanges, TypeCheckResult } from '#binding'
+import type { TypeChecker, TypeCheckResult } from '#binding'
 
-import { watchFiles } from './watch-files.ts'
+import { watchFiles, type Change } from './watch-files.ts'
 
 /** How long `ngc` waits for more changes, so that files that are saved together are checked once. */
 const DELAY = 250
@@ -17,7 +17,8 @@ const IGNORED = /^\.|\.js$|\.map$|\.metadata\.json|^node_modules$/
  * it watches files.
  */
 export async function watchProject(checker: TypeChecker, directory: string): Promise<number> {
-  let changes = new Map<string, keyof TypeCheckChanges & ('changed' | 'added' | 'removed')>()
+  let changes = new Map<string, Change>()
+  let isIncomplete = false
   let timer: NodeJS.Timeout | undefined
   let isChecking = true
   // Before the first check, so that nothing is missed that changes while it runs.
@@ -29,6 +30,10 @@ export async function watchProject(checker: TypeChecker, directory: string): Pro
       if (before === 'added' && change === 'removed') changes.delete(path)
       else if (before === 'removed' && change === 'added') changes.set(path, 'changed')
       else if (before !== 'added') changes.set(path, change)
+      schedule()
+    },
+    () => {
+      isIncomplete = true
       schedule()
     },
   )
@@ -57,19 +62,16 @@ export async function watchProject(checker: TypeChecker, directory: string): Pro
 
   function schedule() {
     clearTimeout(timer)
-    if (!isChecking && changes.size > 0) timer = setTimeout(recheck, DELAY)
+    if (!isChecking && (changes.size > 0 || isIncomplete)) timer = setTimeout(recheck, DELAY)
   }
 
   async function recheck() {
     say('File change detected. Starting incremental compilation.')
-    const update: Required<Omit<TypeCheckChanges, 'files'>> = {
-      changed: [],
-      added: [],
-      removed: [],
-    }
+    const update = { changed: [], added: [], removed: [] } as Record<Change, string[]>
     for (const [path, change] of changes) update[change].push(path)
+    checker.update({ ...update, isIncomplete })
     changes = new Map()
-    checker.update(update)
+    isIncomplete = false
     isChecking = true
     await check()
     isChecking = false
