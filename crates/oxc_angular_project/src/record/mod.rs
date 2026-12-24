@@ -31,8 +31,8 @@ use oxc_angular_binder::offsets::SourceRange;
 use oxc_str::CompactStr;
 
 pub use class::{
-    BaseClass, ClassError, ClassPlace, ClassRecord, Constructor, InjectedType, NgModuleRecord, PipeRecord,
-    RelatedError, StaticMember,
+    BaseClass, ClassError, ClassPlace, ClassRecord, Constructor, InjectedType, NgModuleRecord,
+    PipeRecord, RelatedError, StaticMember,
 };
 pub use directive::{
     AnimationTriggerNames, ComponentRecord, DeferredImports, DirectiveRecord, GuardKind,
