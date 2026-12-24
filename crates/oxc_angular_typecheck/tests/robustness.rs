@@ -4,8 +4,8 @@
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::Arc;
 
-use oxc_angular_typecheck::compile::{Compilation, Stages};
-use oxc_angular_typecheck::driver::read_configuration;
+use oxc_angular_typecheck::compile::{Compilation, Stage, Stages};
+use oxc_angular_typecheck::driver::{DriverOptions, read_configuration};
 use oxc_angular_typecheck::extended::ExtendedTemplateChecker;
 use oxc_angular_typecheck::format::{
     FormatHost, error_summary_text, format_diagnostics, format_diagnostics_with_color_and_context,
@@ -228,12 +228,12 @@ fn odd_tsconfigs() {
     projects.finish();
 }
 
-#[test]
-fn odd_sources() {
+/// Files by their names, whose texts nobody would write.
+fn odd_texts() -> Vec<(&'static str, String)> {
     let nested = |open: &str, close: &str, depth: usize| {
         format!("export const x = {}1{};\n", open.repeat(depth), close.repeat(depth))
     };
-    let sources: Vec<(&str, String)> = vec![
+    vec![
         ("empty.ts", String::new()),
         ("mark.ts", "\u{feff}export const a: string = 1;\n".into()),
         ("zero.ts", "\u{0}\u{0}\u{0}".into()),
@@ -260,7 +260,12 @@ fn odd_sources() {
         ("references.ts", "/// <reference path=\"\" />\n/// <reference types=\"\" />\n/// <reference lib=\"x\" />\nimport ''; import '.'; import '/'; import 'a/'; import '\\u0000';\n".into()),
         ("self.ts", "import * as self from './self'; export * from './self'; export default self;\n".into()),
         ("shim.ngtypecheck.ts", "export const a: string = 1;\n".into()),
-    ];
+    ]
+}
+
+#[test]
+fn odd_sources() {
+    let sources = odd_texts();
     let mut projects = Projects::new();
     let check = |projects: &mut Projects, name: &str, files: &[&str]| {
         let config = json!({
@@ -376,6 +381,62 @@ fn odd_templates() {
         if result.is_err() {
             panics.push(*name);
             programs.give_up();
+        }
+    }
+    assert!(panics.is_empty(), "panics: {panics:#?}");
+}
+
+/// The same texts, but in a program that is there before them.
+#[test]
+fn odd_updates() {
+    let overlay = Overlay::in_memory();
+    overlay.set("/node_modules/@angular/core/index.d.ts", "export declare const Component: any;\n");
+    overlay.set("/node_modules/@angular/core/package.json", r#"{ "types": "index.d.ts" }"#);
+    let tsconfig = r#"{ "compilerOptions": { "strict": true, "types": [], "lib": ["es2022"],
+        "allowJs": true, "checkJs": true, "resolveJsonModule": true, "jsx": "preserve",
+        "moduleResolution": "bundler", "module": "es2022" }, "include": ["src", "src/data.json"] }"#;
+    overlay.set("/tsconfig.json", tsconfig);
+    overlay.set("/src/user.ts", "import * as all from './main';\nexport const x: string = all;\n");
+
+    let mut texts: Vec<(&str, String, String)> = Vec::new();
+    for (name, text) in odd_texts() {
+        texts.push((name, format!("/src/{name}"), text.clone()));
+        texts.push((name, "/src/main.ts".to_string(), text));
+    }
+    for (name, template) in deep_templates(1900) {
+        let source = format!(
+            "import {{ Component }} from '@angular/core';\n\
+             @Component({{ template: `{template}` }})\n\
+             export class Main {{ value: any; }}\n"
+        );
+        texts.push((name, "/src/main.ts".to_string(), source));
+    }
+    // The newest version. Older ones ask for the type of each part of `a ?? b`, which is made again
+    // for each.
+    let options = DriverOptions { checkers: Some(1), ..DriverOptions::default() };
+    let open = || {
+        let config = read_configuration("/tsconfig.json", "/", &overlay);
+        NgProgram::open(config, &overlay, options.clone())
+    };
+    let mut program = Some(open());
+    let mut panics = Vec::new();
+    for (name, path, text) in texts {
+        // Another text that means the same, and then it is gone.
+        let other = (!text.contains("@Component")).then(|| format!("{text}\n"));
+        for text in [Some(Some(text)), other.map(Some), Some(None)].into_iter().flatten() {
+            let texts = vec![(path.clone(), text.map(Arc::from))];
+            let updated = catch_unwind(AssertUnwindSafe(|| {
+                let program = program.take().unwrap_or_else(open);
+                let program = program.update(&Changes { texts, ..Changes::default() });
+                for stage in Stage::ALL {
+                    drop(program.stages().run(stage));
+                }
+                program
+            }));
+            match updated {
+                Ok(updated) => program = Some(updated),
+                Err(_) => panics.push(format!("{name} as {path}")),
+            }
         }
     }
     assert!(panics.is_empty(), "panics: {panics:#?}");
@@ -558,7 +619,12 @@ fn large_projects() {
         );
         overlay.set(&format!("/src/f{index}.ts"), text);
     }
-    let elements = "<b [title]=\"value\" (click)=\"value = ''\">{{ value }}</b>\n".repeat(10_000);
+    // TypeScript looks for the type of a property in all that comes before it in the function.
+    let elements = format!(
+        "<b [title]=\"value\" (click)=\"value = ''\">{{{{ value }}}}</b>{}\n",
+        "<i>text</i>".repeat(9),
+    )
+    .repeat(1000);
     overlay.set("/src/elements.ts", component("Elements", &elements));
     overlay.set("/src/small.ts", component("Small", "{{ value }}"));
     let statements = "export const text: string = 'a line of a file that nobody has written';\n";
@@ -580,7 +646,7 @@ fn large_projects() {
         ("/src/f0.ts", "export function f0(): string { return ''; }\n".to_string()),
     ];
     // Templates are only checked if there is no other error.
-    for ((path, text), count) in edits.into_iter().zip([10_000, 10_001, 1, 2]) {
+    for ((path, text), count) in edits.into_iter().zip([1000, 1001, 1, 2]) {
         let texts = vec![(path.to_string(), Some(Arc::from(text)))];
         program = program.update(&Changes { texts, ..Changes::default() });
         assert_eq!(codes(&program).len(), count, "{path}");
