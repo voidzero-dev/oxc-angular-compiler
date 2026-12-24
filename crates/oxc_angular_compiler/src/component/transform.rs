@@ -5171,6 +5171,7 @@ fn transform_angular_file_jit(
         super::ambient_enum_reads::collect_imported_reads(
             &parser_ret.program,
             &declared_classes,
+            None,
             semantic.scoping(),
             analyzer,
             path,
@@ -5589,6 +5590,16 @@ fn transform_angular_file_aot(
     // them.
     let declared_classes = crate::util::declared_classes(&parser_ret.program);
 
+    // The class an HMR update is of.
+    #[cfg(feature = "cross_file_elision")]
+    let update_class = update.as_ref().and_then(|update| {
+        let mut found = declared_classes
+            .iter()
+            .map(|site| site.class)
+            .filter(|class| class.id.as_ref().is_some_and(|id| id.name == update.class_name));
+        found.next().filter(|_| found.next().is_none())
+    });
+
     // Run import elision analysis on the original program.
     // This identifies type-only imports that can be removed.
     // Must run BEFORE transformation to capture correct type vs value references.
@@ -5863,6 +5874,8 @@ fn transform_angular_file_aot(
     if verbatim_module_syntax {
         import_elision_mut.keep_type_uses();
     } else if let Some(analyzer) = &cross_file_analyzer
+        // An update has no imports to keep. The next step reads the others.
+        && (update.is_none() || import_elision_mut.keeps_ctor_types())
         && let Some(strict_null_checks) =
             analyzer.emits_decorator_metadata(strict_by_default(options))
     {
@@ -5930,6 +5943,7 @@ fn transform_angular_file_aot(
             let mut reads = super::ambient_enum_reads::collect_imported_reads(
                 &parser_ret.program,
                 &declared_classes,
+                update_class,
                 semantic.scoping(),
                 analyzer,
                 path,

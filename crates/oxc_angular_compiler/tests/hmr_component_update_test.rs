@@ -557,3 +557,56 @@ fn runs_the_animations_feature_for_animate_leave() {
     let module = update(&source, &options, None).module.unwrap();
     assert!(!module.contains("AnimationsFeature"), "{module}");
 }
+
+/// Another file's `const enum` is no value at runtime. An update looks for
+/// reads of one only in what its definitions print of the class.
+#[test]
+#[cfg(feature = "cross_file_elision")]
+fn inlines_the_const_enum_reads_that_the_definitions_print() {
+    let source = "import { Component, Inject, ViewChild, viewChild } from '@angular/core';\n\
+                  import { E } from './e';\n\
+                  import * as all from './e';\n\
+                  const unread = E.B;\n\
+                  class Other { v = E.B; }\n\
+                  @Component({ selector: 'x-cmp', template: '', providers: [\n\
+                    { provide: 'a', useFactory: () => { return E.A; } },\n\
+                    { provide: 'b', useValue: all.E.B },\n\
+                  ] })\n\
+                  export class X {\n\
+                    signal = viewChild('c', { read: E.A as any });\n\
+                    @ViewChild('c', { read: all.E.B }) field = E.B;\n\
+                    constructor(@Inject(E.A) a: any) {}\n\
+                    method() { return E.B; }\n\
+                  }\n";
+    let dir = tempfile::TempDir::new().unwrap();
+    std::fs::write(dir.path().join("e.ts"), "export const enum E { A = 11, B = 22 }\n").unwrap();
+    let path = dir.path().join("x.component.ts");
+    let path = path.to_str().unwrap();
+    let options = hmr(TransformOptions {
+        resolve_imported_values: true,
+        emit_class_metadata: true,
+        ..Default::default()
+    });
+    let allocator = Allocator::default();
+    let transformed = transform_angular_file(&allocator, path, source, Some(&options), None);
+    let code = squash(&transformed.code);
+    let input = ComponentHmrUpdateInput { class_name: "X", ..Default::default() };
+    let update =
+        compile_component_hmr_update(&allocator, path, source, &input, Some(&options), None);
+    let module = squash(&update.module.unwrap()).replace("ɵhmr0.", "i0.");
+
+    let part = |start: &str, end: &str| {
+        let (_, rest) = module.split_once(start).unwrap_or_else(|| panic!("{start}: {module}"));
+        rest.split_once(end).unwrap_or_else(|| panic!("{end}: {module}")).0
+    };
+    for (part, read) in [
+        (part("X.ɵfac=", ";X.ɵcmp="), "ɵɵdirectiveInject(11)"),
+        (part("X.ɵcmp=", ",encapsulation:"), "useFactory:()=>{return11;}"),
+        (part("X.ɵcmp=", ",encapsulation:"), "ɵɵviewQuery(_c0,5,22"),
+        (part("X.ɵcmp=", ",encapsulation:"), "ɵɵviewQuerySignal(ctx.signal,_c0,5,11"),
+        (part("i0.ɵsetClassMetadata(X", "));})();"), "useValue:22"),
+    ] {
+        assert!(part.contains(read), "{read}: {part}");
+        assert!(code.contains(part), "{part}\nis not in\n{code}");
+    }
+}
