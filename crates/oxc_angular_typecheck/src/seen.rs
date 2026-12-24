@@ -15,7 +15,7 @@ use tsrs_core::collections::SyncMap;
 use tsrs_core::tspath;
 use tsrs_vfs::{Entries, FS, FileInfo};
 
-use crate::overlay::{Overlay, OverlayFs};
+use crate::overlay::{Overlay, OverlayFs, trimmed};
 use crate::session::on_workers;
 
 /// Decides where the imports of a package lead.
@@ -29,12 +29,6 @@ pub struct Seen {
     entries: SyncMap<String, Arc<Entries>>,
     stats: SyncMap<String, Option<FileInfo>>,
     real_paths: SyncMap<String, String>,
-}
-
-/// `path` without the slash at its end.
-fn trimmed(path: &str) -> &str {
-    let root = tspath::get_root_length(path);
-    if path.len() > root { path.trim_end_matches('/') } else { path }
 }
 
 impl Seen {

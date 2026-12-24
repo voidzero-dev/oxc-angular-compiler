@@ -46,6 +46,12 @@ pub struct Overlay {
     files: RwLock<Files>,
 }
 
+/// `path` without the slash at its end.
+pub(crate) fn trimmed(path: &str) -> &str {
+    let root = tspath::get_root_length(path);
+    if path.len() > root { path.trim_end_matches('/') } else { path }
+}
+
 /// The directory that a path is in, and its name there; `None` for a root.
 pub(crate) fn split(path: &str) -> Option<(&str, &str)> {
     let (directory, name) = path.trim_end_matches('/').rsplit_once('/')?;
@@ -234,24 +240,12 @@ impl FS for OverlayFs {
         Err(format!("the type checker does not touch files: {path}"))
     }
     fn directory_exists(&self, path: &str) -> bool {
-        let key = self.0.key(path);
-        let trimmed = if key.len() > tspath::get_root_length(&key) {
-            key.trim_end_matches('/')
-        } else {
-            &key
-        };
-        read(&self.0.files).directories.contains_key(trimmed)
+        read(&self.0.files).directories.contains_key(&self.0.key(trimmed(path)))
             || self.0.base.is_some_and(|base| base.directory_exists(path))
     }
     fn get_accessible_entries(&self, path: &str) -> Entries {
-        let key = self.0.key(path);
-        let trimmed = if key.len() > tspath::get_root_length(&key) {
-            key.trim_end_matches('/')
-        } else {
-            &key
-        };
         let files = read(&self.0.files);
-        let own = files.directories.get(trimmed);
+        let own = files.directories.get(&self.0.key(trimmed(path)));
         let Some(base) = self.0.base else {
             return own.map_or_else(Entries::default, |directory| Entries {
                 files: directory.files.iter().cloned().collect(),

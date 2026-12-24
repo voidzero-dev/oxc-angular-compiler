@@ -1,9 +1,5 @@
 //! Ported from `@angular/compiler-cli`, `src/ngtsc/typecheck/src/shim.ts`.
 
-/// What a check file has before anything is checked. ngtsc adds one for each source file to the
-/// first program, so that the names of its files do not change later.
-pub const EMPTY_CHECK_FILE: &str = "export const USED_FOR_NG_TYPE_CHECKING = true;";
-
 /// The path of the check file of a source file: `foo.ngtypecheck.ts` for `foo.ts` and `foo.tsx`.
 pub fn shim_for(file_name: &str) -> String {
     let stem = file_name.strip_suffix(".ts").or_else(|| file_name.strip_suffix(".tsx"));

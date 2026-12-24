@@ -110,11 +110,12 @@ mod tests {
 
     #[test]
     fn reports_what_ngc_reports() {
+        const NONE: [i32; 0] = [];
         assert_eq!(codes(&["--strictTemplates"]), [5023]);
         assert_eq!(codes(&["--project"]), [6044]);
         assert_eq!(codes(&["--target", "es1"]), [6046]);
         // Those of ngc itself.
-        assert!(codes(&["-w", "--i18nFile", "a.xlf", "--missingTranslation=error"]).is_empty());
-        assert!(codes(&["--watch=false", "--no-watch", "--locale"]).is_empty());
+        assert_eq!(codes(&["-w", "--i18nFile", "a.xlf", "--missingTranslation=error"]), NONE);
+        assert_eq!(codes(&["--watch=false", "--no-watch", "--locale"]), NONE);
     }
 }

@@ -20,7 +20,7 @@ use oxc_ast::ast::{
     TSTypeParameterDeclaration, TSTypeParameterInstantiation, VariableDeclarator,
 };
 use oxc_ast_visit::Visit;
-use oxc_span::{GetSpan, Span};
+use oxc_span::GetSpan;
 use rustc_hash::FxHashMap;
 
 use crate::parsed::ParsedFile;
@@ -275,15 +275,6 @@ impl<'f, 'a> Names<'f, 'a> {
     /// The place of a class with a name in the classes of the file.
     pub fn class(&self, class: &Class<'_>) -> Option<u32> {
         self.class_places.get(&class.span.start).copied()
-    }
-
-    /// The innermost class around a place.
-    pub fn class_around(&self, span: Span) -> Option<u32> {
-        let before = self.classes.partition_point(|node| node.class.span.start <= span.start);
-        let around = self.classes[..before]
-            .iter()
-            .rposition(|node| node.class.span.contains_inclusive(span))?;
-        u32::try_from(around).ok()
     }
 
     /// What a scope declares.

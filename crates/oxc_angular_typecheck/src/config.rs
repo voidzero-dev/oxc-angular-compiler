@@ -691,7 +691,7 @@ fn get_extended_config_path(config_file: &str, extends: &str, host: &ConfigHost)
 
 /// `NgCompilerOptions` (`ngtsc/core/api/src/{public_options,options}.ts`): the options that decide
 /// what is reported.
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 #[expect(missing_docs, reason = "upstream's names")]
 pub struct NgCompilerOptions {
     /// The version of Angular, if it is known; see [`Config::set_angular_version`].
@@ -735,7 +735,7 @@ pub struct NgCompilerOptions {
 
 /// `NgCompilerOptions.extendedDiagnostics`. The values are as the tsconfig has them; see
 /// [`verify_compatible_type_check_options`].
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct ExtendedDiagnosticsOptions {
     /// The category of the checks that `checks` does not name.
     pub default_category: Option<String>,

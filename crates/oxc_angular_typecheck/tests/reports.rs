@@ -7,6 +7,8 @@
 //! ORACLE_REPORTS=<directory> cargo test -p oxc_angular_typecheck -- --ignored reports
 //! ```
 
+#![expect(clippy::print_stdout, reason = "the counts are for who runs it")]
+
 use std::path::Path;
 
 use oxc_angular_compiler::AngularVersion;

@@ -255,7 +255,7 @@ impl NgProgram {
             let parts = Parts::new(&new);
             let is_same = *new.compiler_options() == *self.session.options_of_config()
                 && parts.project == *self.project.options()
-                && format!("{:?}", parts.angular) == format!("{:?}", self.angular);
+                && parts.angular == self.angular;
             if !is_same {
                 self.pending = Pending::default();
                 return self.reconfigure(new);
