@@ -130,6 +130,9 @@ struct File {
     values: Found<Option<StaticValue>>,
     /// Its functions that an input's `transform` names, by the same names.
     functions: Found<Option<TransformFunction>>,
+    /// What its types are at runtime (see
+    /// `CrossFileAnalyzer::described_type`), by their names: `NS.Alias`.
+    runtime_types: Found<Option<String>>,
 }
 
 /// A map read far more often than it is written to.
@@ -394,6 +397,7 @@ impl Modules {
             bindings_of: Found::default(),
             values: Found::default(),
             functions: Found::default(),
+            runtime_types: Found::default(),
         });
         let mut ids = self.ids.write().unwrap_or_else(PoisonError::into_inner);
         // Another thread may have added it.
@@ -545,6 +549,17 @@ impl Modules {
         read: impl FnOnce() -> Option<TransformFunction>,
     ) -> Option<TransformFunction> {
         find_once(&self.file(file).functions, &path.join("."), read)
+    }
+
+    /// What the type `path` of `file` is at runtime, from `read()` the first
+    /// time.
+    pub(super) fn runtime_type_of(
+        &self,
+        file: FileId,
+        path: &[String],
+        read: impl FnOnce() -> Option<String>,
+    ) -> Option<String> {
+        find_once(&self.file(file).runtime_types, &path.join("."), read)
     }
 
     /// [`real_path`] of `path`.

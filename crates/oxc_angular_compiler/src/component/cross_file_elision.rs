@@ -15,7 +15,7 @@
 //!   to the opaque import reference.
 
 use std::borrow::Cow;
-use std::cell::RefCell;
+use std::cell::{OnceCell, RefCell};
 use std::collections::HashMap;
 use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
@@ -28,6 +28,7 @@ use oxc_ast::ast::{
     Program, Statement, TSNamespaceDeclarationBody,
 };
 use oxc_parser::Parser;
+use oxc_semantic::{Scoping, SemanticBuilder};
 use oxc_span::SourceType;
 use rustc_hash::{FxHashMap, FxHashSet};
 
@@ -48,7 +49,7 @@ mod modules;
 mod ng_module_scope;
 mod project_tsconfig;
 
-pub(crate) use const_enums::PathEnd;
+pub(crate) use const_enums::{ExportedType, PathEnd, TypeDeclaration, can_be_called};
 
 /// `replacements` as [`Modules`] looks them up: with the real path of each
 /// file, and the replaced ones also as given.
@@ -230,6 +231,8 @@ struct ParsedFile {
     consts: StringConsts<'static>,
     program: &'static Program<'static>,
     allocator: Box<Allocator>,
+    /// Its scopes and the values of its enums: see [`Self::scoping`].
+    scoping: OnceCell<Scoping>,
 }
 
 impl ParsedFile {
@@ -246,6 +249,15 @@ impl ParsedFile {
         // that same lifetime in them, i.e. from the allocator.
         let consts = unsafe { &*std::ptr::from_ref(&self.consts).cast::<StringConsts<'_>>() };
         f(&self.allocator, self.program, consts)
+    }
+
+    /// Its scopes and the values of its enums, built for the first type of it
+    /// that `emitDecoratorMetadata` describes.
+    fn scoping(&self) -> &Scoping {
+        self.scoping.get_or_init(|| {
+            let builder = SemanticBuilder::new().with_enum_eval(true);
+            builder.build(self.program).semantic.into_scoping()
+        })
     }
 }
 
@@ -843,6 +855,26 @@ impl CrossFileAnalyzer {
         CrossFileResolver { inner: Rc::clone(&self.inner), from_file }
     }
 
+    /// What `describe` says of the type `declaration`, given the scopes, the
+    /// consts and the path of the file that declares it.
+    pub(crate) fn described_type(
+        &self,
+        declaration: &TypeDeclaration,
+        describe: impl FnOnce(&Scoping, &StringConsts<'_>, &Path) -> Option<String>,
+    ) -> Option<String> {
+        let modules = &self.inner.modules;
+        let path = modules.path(declaration.file);
+        let read = || {
+            let file = self.inner.parsed_file(&path)?;
+            file.with(|_, _, consts| describe(file.scoping(), consts, Path::new(&path)))
+        };
+        // What a package declares stays the same for all files of a build.
+        if ng_module_scope::in_node_modules(&path) {
+            return modules.runtime_type_of(declaration.file, &declaration.path, read);
+        }
+        read()
+    }
+
     /// The files read to resolve exported values since the last call, for
     /// `TransformResult::dependencies` / watch wiring: each once, sorted.
     pub(crate) fn take_value_dependencies(&self) -> Vec<String> {
@@ -1438,7 +1470,7 @@ impl Inner {
         let consts = crate::directive::collect_string_consts(arena, program)
             .with_angular_version(self.modules.angular_version())
             .with_resolver(Rc::new(resolver));
-        ParsedFile { consts, program, allocator }
+        ParsedFile { consts, program, allocator, scoping: OnceCell::new() }
     }
 
     /// The initializer expression of `export default <expr>`, searching the
