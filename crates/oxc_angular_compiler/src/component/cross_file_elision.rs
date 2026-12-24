@@ -335,6 +335,10 @@ impl ImportValueResolver for CrossFileResolver {
         self.inner.foreign_name(target, &self.from_file, source)
     }
 
+    fn import_failure(&self, target: &ForeignRef) -> Option<(String, String)> {
+        self.inner.import_failure(target, &self.from_file)
+    }
+
     fn host_directive(
         &self,
         target: &ForeignRef,

@@ -1861,6 +1861,12 @@ pub(crate) trait ImportValueResolver {
         None
     }
 
+    /// The name of the class `target`, and why the output can't import it. `None` when it can.
+    fn import_failure(&self, target: &ForeignRef) -> Option<(String, String)> {
+        let _ = target;
+        None
+    }
+
     /// What a `hostDirectives` that names the class `target` is checked with.
     /// `depth` counts the classes that inherit from it.
     fn host_directive(

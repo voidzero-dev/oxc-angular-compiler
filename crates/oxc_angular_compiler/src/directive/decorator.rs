@@ -3650,7 +3650,8 @@ pub fn evaluate_host_directives<'a>(
 }
 
 /// The error for the `hostDirectives` of a class: a value that isn't an array,
-/// an entry that isn't a reference to a class, or a mapping that isn't a string.
+/// an entry that isn't a reference to a class, or a mapping that isn't a string,
+/// or a class that the output can't import.
 pub fn host_directives_error<'a>(
     allocator: &'a Allocator,
     class: &'a Class<'a>,
@@ -3658,7 +3659,34 @@ pub fn host_directives_error<'a>(
 ) -> Option<OxcDiagnostic> {
     let (config, decorator_name) = angular_decorator_config(class, consts)?;
     let expr = config_property(config?, "hostDirectives")?;
-    read_host_directives(allocator, expr, decorator_name, consts).err().map(OxcDiagnostic::from)
+    match read_host_directives(allocator, expr, decorator_name, consts) {
+        Ok(entries) => {
+            entries.iter().find_map(|entry| unimportable_host_directive(entry, expr, consts))
+        }
+        Err(error) => Some(error.into()),
+    }
+}
+
+/// NG3004 for the class of `entry`. ngtsc has it at the class, in its file.
+#[cfg(feature = "cross_file_elision")]
+fn unimportable_host_directive(
+    entry: &HostDirectiveEntry<'_>,
+    expr: &Expression<'_>,
+    consts: &StringConsts<'_>,
+) -> Option<OxcDiagnostic> {
+    let Some(HostDirectiveDeclaration::Imported(target)) = &entry.declaration else { return None };
+    let (class, reason) = consts.resolver()?.import_failure(target)?;
+    let span = entry.written.map_or_else(|| expr.span(), GetSpan::span);
+    Some(FatalError::import_failure(&class, reason, span).into())
+}
+
+#[cfg(not(feature = "cross_file_elision"))]
+fn unimportable_host_directive(
+    _: &HostDirectiveEntry<'_>,
+    _: &Expression<'_>,
+    _: &StringConsts<'_>,
+) -> Option<OxcDiagnostic> {
+    None
 }
 
 fn read_host_directives<'a>(

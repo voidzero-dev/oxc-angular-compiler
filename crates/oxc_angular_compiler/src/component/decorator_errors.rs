@@ -602,11 +602,9 @@ impl<'a> ReadList<'_, 'a> {
                     return Err(self.no_class_error(&fault.name, origin));
                 }
                 ForeignFaultKind::Unimportable(reason) => {
-                    let message = format!("Unable to import class {}.", fault.name);
                     let origin = direct.unwrap_or(self.class_span);
                     self.list.unimportable.get_or_insert_with(|| {
-                        FatalError::new(ErrorCode::ImportGenerationFailure, message, origin)
-                            .with_help(reason)
+                        FatalError::import_failure(&fault.name, reason, origin)
                     });
                 }
                 _ => self.list.entries.push(ModuleEntry::Fault(fault, origin)),

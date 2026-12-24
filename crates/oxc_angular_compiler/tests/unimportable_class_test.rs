@@ -1,6 +1,6 @@
-//! NG3004 for a class in a list of an NgModule that the output can't import: a package that
-//! doesn't export it, or a relative path that leaves the `rootDirs` of the tsconfig. Expected
-//! errors are ngtsc's, of 19.0.0 to 22.3.4.
+//! NG3004 for a class in a list of an NgModule or in `hostDirectives` that the output can't
+//! import: a package that doesn't export it, or a relative path that leaves the `rootDirs` of the
+//! tsconfig. Expected errors are ngtsc's, of 19.0.0 to 22.3.4.
 #![cfg(feature = "cross_file_elision")]
 
 use std::path::Path;
@@ -184,4 +184,37 @@ import {Near} from './near';
         files[0].1 = base;
         assert_eq!(errors(dir.path(), source, &files), expected, "{base}");
     }
+}
+
+#[test]
+fn host_directive_outside_the_root_dirs_cannot_be_imported() {
+    // ngtsc has the error at the class, in its file.
+    let source = "import {Component, Directive, forwardRef} from '@angular/core';
+import {Alone, Dir, Plain} from '../lib/dir';
+import * as lib from '../lib/dir';
+import {Near} from './near';
+const HOST = [Alone];
+@Component({selector: 'a', template: '<x>', hostDirectives: [Near, Alone]}) export class A {}
+@Directive({hostDirectives: [{directive: Alone, inputs: ['x']}]}) export class B {}
+@Directive({hostDirectives: [forwardRef(() => lib.Alone)]}) export class C {}
+@Directive({hostDirectives: HOST}) export class D {}
+@Directive({hostDirectives: [Dir, Plain]}) export class E {}
+@Directive({hostDirectives: [Near]}) export class F {}
+";
+    let near = "import {Directive} from '@angular/core';\n\
+                @Directive({selector: 'n'}) export class Near {}\n";
+    let files = [
+        ("tsconfig.json", r#"{"compilerOptions": {"rootDirs": ["./app"]}}"#),
+        ("lib/dir.ts", OUTSIDE),
+        ("app/near.ts", near),
+    ];
+    let expected = [
+        outside("Alone", "Alone"),
+        outside("Alone", "Alone"),
+        outside("forwardRef(() => lib.Alone)", "Alone"),
+        outside("HOST", "Alone"),
+        outside("Dir", "Dir"),
+    ];
+    let dir = TempDir::new().unwrap();
+    assert_eq!(errors(dir.path(), source, &files), expected);
 }

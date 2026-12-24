@@ -251,6 +251,12 @@ impl FatalError {
         self
     }
 
+    /// NG3004 for a `class` that the output can't import, for `reason`.
+    pub(crate) fn import_failure(class: &str, reason: String, span: Span) -> Self {
+        let message = format!("Unable to import class {class}.");
+        Self::new(ErrorCode::ImportGenerationFailure, message, span).with_help(reason)
+    }
+
     pub(crate) fn with_help(mut self, help: String) -> Self {
         self.help = Some(help);
         self

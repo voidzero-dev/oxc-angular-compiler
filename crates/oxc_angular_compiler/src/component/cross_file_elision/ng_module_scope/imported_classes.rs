@@ -113,6 +113,18 @@ impl Inner {
         }
     }
 
+    /// See [`ImportValueResolver::import_failure`].
+    pub(in crate::component::cross_file_elision) fn import_failure(
+        &self,
+        target: &ForeignRef,
+        from_file: &Path,
+    ) -> Option<(String, String)> {
+        let class = self.foreign_class(target)?;
+        let file = self.modules.real_path(&from_file.to_string_lossy());
+        let reason = self.unimportable(&class, &file, false)?;
+        Some((class.decl.name, reason))
+    }
+
     fn outside_call(
         &self,
         decl: &Decl,
@@ -229,6 +241,10 @@ impl Inner {
     /// tsconfig (ngtsc's `AbsoluteModuleStrategy` and `LogicalProjectStrategy`). `is_direct`:
     /// `file` imports it.
     fn unimportable(&self, class: &ClassRef, file: &str, is_direct: bool) -> Option<String> {
+        // ngtsc has another error for a class without a name.
+        if class.decl.name == "default" {
+            return None;
+        }
         let Some(module) = &class.owner else {
             let roots = self.modules.tsconfig()?.compiler_options.root_dirs.as_deref()?;
             let path = self.modules.real_path(&class.decl.file);
