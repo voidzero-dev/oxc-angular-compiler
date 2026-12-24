@@ -189,6 +189,7 @@ fn mutate(random: &mut Random, text: &str, other: &str) -> Option<String> {
         1 => lines.insert(line, lines.get(line).copied()?),
         2 => {
             let other = random.below(lines.len());
+            lines.get(line)?;
             lines.swap(line, other);
         }
         3 => lines.insert(line, "\n"),
@@ -692,7 +693,7 @@ fn read_directory(directory: &Path, prefix: &str, files: &mut BTreeMap<String, S
             if !matches!(name.as_str(), "node_modules" | ".git" | "dist") {
                 read_directory(&entry.path(), &path, files);
             }
-        } else if kind.is_file()
+        } else if !kind.is_symlink()
             && [".ts", ".html", ".css", ".scss", ".json"].iter().any(|it| name.ends_with(it))
             && let Ok(text) = std::fs::read_to_string(entry.path())
         {
@@ -720,15 +721,15 @@ fn follows_random_edits() {
     if let Ok(only) = std::env::var("UPDATES_ONLY") {
         projects.retain(|project| project.contains(&only));
     }
-    assert!(!projects.is_empty());
+    assert_ne!(projects.len(), 0);
     for (project, seed) in projects.iter().flat_map(|it| (seed..seed + seeds).map(move |s| (it, s)))
     {
         let own = format!("{}/", project.rsplit_once('/').unwrap().0);
-        let is_used = |path: &&String| {
+        let is_used = |path: &str| {
             path.starts_with(&own) || path.contains("/packages/") || path.contains("tsconfig.base")
         };
-        let used: Vec<_> = files.keys().filter(is_used).cloned().collect();
-        world.reset(&used.into_iter().map(|path| (path.clone(), files[&path].clone())).collect());
+        let used = files.iter().filter(|(path, _)| is_used(path));
+        world.reset(&used.map(|(path, text)| (path.clone(), text.clone())).collect());
         follow(&mut world, project, &cases::one_checker(), seed, steps);
     }
 }
@@ -763,4 +764,230 @@ fn project() {
             Err(panic) => std::panic::resume_unwind(panic),
         }
     }
+}
+
+/// A project on the disk, whose program is compared with a new one after each change.
+struct Watched {
+    directory: String,
+    overlay: Arc<Overlay>,
+    program: Option<NgProgram>,
+}
+
+impl Watched {
+    fn new(name: &str, files: &[(&str, &str)]) -> Self {
+        let directory = Path::new(env!("CARGO_TARGET_TMPDIR")).join(name);
+        let _ = std::fs::remove_dir_all(&directory);
+        std::fs::create_dir_all(&directory).unwrap();
+        let directory = std::fs::canonicalize(directory).unwrap().to_str().unwrap().to_string();
+        let mut watched = Self { directory, overlay: Overlay::on_disk(), program: None };
+        for (path, text) in files {
+            watched.write(path, text);
+        }
+        let program = open(&watched.overlay, &watched.directory, &cases::one_checker());
+        watched.program = Some(program);
+        watched.compare("the first program", &Changes::default());
+        watched
+    }
+
+    fn path(&self, name: &str) -> String {
+        format!("{}/{name}", self.directory)
+    }
+
+    fn write(&self, name: &str, text: impl AsRef<[u8]>) {
+        let path = self.path(name);
+        std::fs::create_dir_all(Path::new(&path).parent().unwrap()).unwrap();
+        std::fs::write(path, text).unwrap();
+    }
+
+    fn remove(&self, name: &str) {
+        std::fs::remove_file(self.path(name)).unwrap();
+    }
+
+    /// All that is reported after the changes, which has to be what a new program reports.
+    fn compare(&mut self, step: &str, changes: &Changes) -> String {
+        let program = self.program.take().unwrap().update(changes);
+        let actual = describe(&program);
+        self.program = Some(program);
+        let (tsconfig, options) = (self.directory.as_str(), cases::one_checker());
+        let config = read_configuration(tsconfig, "/", &self.overlay);
+        let expected = if config.errors.is_empty() {
+            describe(&NgProgram::open(config, &self.overlay, options))
+        } else {
+            config.errors.iter().map(cases::lines).collect()
+        };
+        assert!(actual == expected, "{step} (- new, + updated)\n{}", diff(&expected, &actual));
+        actual
+    }
+
+    /// Tells the program of files that have changed.
+    fn follow(&mut self, step: &str, files: &[&str]) -> String {
+        let files = files.iter().map(|name| self.path(name)).collect();
+        self.compare(step, &Changes { files, ..Changes::default() })
+    }
+}
+
+/// Has the errors with these codes, and no others of these.
+#[track_caller]
+fn expect_codes(found: &str, there: &[&str], gone: &[&str]) {
+    for code in there {
+        assert!(found.contains(code), "no {code} in\n{found}");
+    }
+    for code in gone {
+        assert!(!found.contains(code), "{code} in\n{found}");
+    }
+}
+
+/// What a watcher tells of files on the disk.
+#[test]
+fn follows_files_on_the_disk() {
+    let packages = std::fs::canonicalize(
+        Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../oxc_angular_project/tests/fixtures/packages"),
+    )
+    .unwrap();
+    let base = format!(
+        r#"{{ "compilerOptions": {{ "strict": true, "skipLibCheck": true, "types": [], "lib": ["es2022", "dom"],
+            "module": "es2022", "moduleResolution": "bundler", "experimentalDecorators": true,
+            "paths": {{ "@angular/*": ["{}/@angular/*"] }} }} }}"#,
+        packages.to_str().unwrap()
+    );
+    let tsconfig = r#"{ "extends": "./tsconfig.base.json", "include": ["src"],
+        "angularCompilerOptions": { "strictTemplates": true } }"#;
+    let main = "import { Component } from '@angular/core';
+import { later } from './later';
+import { some } from 'some';
+@Component({ selector: 'app-main', templateUrl: './main.html', styleUrls: ['./main.css'] })
+export class Main { name: string = some; count: number = later; }
+";
+    let mut watched = Watched::new(
+        "updates",
+        &[
+            ("tsconfig.json", tsconfig),
+            ("tsconfig.base.json", &base),
+            ("src/main.ts", main),
+            ("src/main.css", ""),
+            ("node_modules/some/package.json", r#"{ "name": "some", "types": "index.d.ts" }"#),
+            ("node_modules/some/index.d.ts", "export declare const some: string;\n"),
+            ("node_modules/some/other.d.ts", "export declare const some: number;\n"),
+        ],
+    );
+    expect_codes(&watched.follow("nothing", &[]), &["TS2307", "NG2008"], &["TS2322"]);
+
+    // Files that something was looking for.
+    watched.write("src/main.html", "{{ missing }}");
+    expect_codes(&watched.follow("a template", &["src/main.html"]), &["TS2339"], &["NG2008"]);
+    watched.write("src/main.html", "{{ name }}");
+    expect_codes(&watched.follow("its text", &["src/main.html"]), &["TS2307"], &["TS2339"]);
+    watched.write("src/later.ts", "export const later = 'a';\n");
+    expect_codes(&watched.follow("an import", &["src/later.ts"]), &["TS2322"], &["TS2307"]);
+    watched.remove("src/main.css");
+    expect_codes(&watched.follow("no style", &["src/main.css"]), &["NG2008"], &[]);
+    watched.write("src/main.css", "a {}");
+    expect_codes(&watched.follow("the style", &["src/main.css"]), &[], &["NG2008"]);
+    // One that `include` leads to, and one that it does not.
+    watched.write("src/more.ts", "export const more: number = null;\n");
+    watched.write("more.ts", "export const more: number = null;\n");
+    let found = watched.follow("new sources", &["src/more.ts", "more.ts"]);
+    assert_eq!(found.matches("TS2322").count(), 2, "{found}");
+    watched.remove("src/more.ts");
+    let found = watched.follow("one less", &["src/more.ts"]);
+    assert_eq!(found.matches("TS2322").count(), 1, "{found}");
+
+    // Packages.
+    watched.write("node_modules/some/index.d.ts", "export declare const some: Date;\n");
+    expect_codes(&watched.follow("typings", &["node_modules/some/index.d.ts"]), &["'Date'"], &[]);
+    let package = r#"{ "name": "some", "types": "other.d.ts" }"#;
+    watched.write("node_modules/some/package.json", package);
+    let found = watched.follow("a package.json", &["node_modules/some/package.json"]);
+    expect_codes(&found, &["'number'"], &["'Date'"]);
+
+    // The configuration, which can be wrong for a moment.
+    watched.write("tsconfig.base.json", base.replace("\"strict\": true", "\"strict\": false"));
+    watched.write("src/later.ts", "export const later = null;\n");
+    let found = watched.follow("an option", &["tsconfig.base.json", "src/later.ts"]);
+    assert_eq!(found.matches("TS2322").count(), 1, "{found}");
+    watched.write("tsconfig.json", &tsconfig[..40]);
+    watched.write("src/later.ts", "export const later = 1;\n");
+    watched.follow("half a tsconfig", &["tsconfig.json", "src/later.ts"]);
+    watched.write("src/main.html", "{{ missing }}");
+    watched.follow("a change in between", &["src/main.html"]);
+    watched.write("tsconfig.json", tsconfig);
+    expect_codes(&watched.follow("a tsconfig", &["tsconfig.json"]), &["TS2339"], &[]);
+    watched.write("tsconfig.base.json", &base);
+    watched.follow("the old option", &["tsconfig.base.json"]);
+    let files = r#""files": ["src/later.ts"]"#;
+    watched.write("tsconfig.json", tsconfig.replace(r#""include": ["src"]"#, files));
+    let found = watched.follow("other files", &["tsconfig.json"]);
+    expect_codes(&found, &[], &["TS2339", "TS2322"]);
+    watched.write("tsconfig.json", tsconfig);
+    watched.follow("the old files", &["tsconfig.json"]);
+
+    // No text, or no file.
+    watched.write("src/later.ts", b"export const later = '\xf0\x9f\x98\xff");
+    watched.follow("no UTF-8", &["src/later.ts"]);
+    watched.remove("src/later.ts");
+    std::fs::create_dir(watched.path("src/later.ts")).unwrap();
+    watched.follow("a directory with the name of a file", &["src/later.ts"]);
+    std::fs::remove_dir(watched.path("src/later.ts")).unwrap();
+    watched.write("src/later/index.ts", "export const later = 1;\n");
+    watched.follow("a directory that an import leads to", &["src/later.ts", "src/later"]);
+    std::fs::rename(watched.path("src/later"), watched.path("src/old")).unwrap();
+    let found = watched.follow("another name of a directory", &["src/later", "src/old"]);
+    expect_codes(&found, &["TS2307"], &[]);
+
+    // Nobody knows what has changed.
+    watched.write("src/later.ts", "export const later = 'a';\n");
+    watched.write("src/main.html", "{{ other }}");
+    let changes = Changes { is_incomplete: true, ..Changes::default() };
+    let found = watched.compare("changes that are not known", &changes);
+    expect_codes(&found, &["TS2339", "TS2322"], &["TS2307"]);
+
+    // Two files that import each other, and nothing at all.
+    watched.write("src/later.ts", "import { Main } from './main';\nexport const later = Main;\n");
+    watched.follow("a circle", &["src/later.ts"]);
+    let sources = ["src/main.ts", "src/later.ts", "src/old/index.ts"];
+    for name in sources {
+        watched.remove(name);
+    }
+    watched.follow("no sources", &sources);
+    watched.write("src/main.ts", main);
+    expect_codes(&watched.follow("one again", &["src/main.ts"]), &["TS2307"], &[]);
+}
+
+/// The watcher knows a file by its own path, and the program by that of a symbolic link.
+#[test]
+#[cfg(unix)]
+fn follows_links() {
+    let tsconfig = r#"{ "compilerOptions": { "strict": true, "types": [], "lib": ["es2022"],
+        "moduleResolution": "bundler", "module": "es2022", "preserveSymlinks": true }, "files": ["src/main.ts"] }"#;
+    let link = |watched: &Watched, to: &str, name: &str| {
+        std::os::unix::fs::symlink(watched.path(to), watched.path(name)).unwrap();
+    };
+    let text = "import { a } from './linked';\nimport { b } from './links/b';\n\
+                export const x: string = a;\nexport const y: string = b;\n";
+    let files = [("tsconfig.json", tsconfig), ("src/main.ts", text)];
+    let mut watched = Watched::new("links", &files);
+    watched.write("shared/a.ts", "export const a = 1;\n");
+    watched.write("shared/parts/b.ts", "export const b = '';\n");
+    link(&watched, "shared/a.ts", "src/linked.ts");
+    link(&watched, "shared/parts", "src/links");
+    let found = watched.follow("links", &["src/linked.ts", "src/links"]);
+    expect_codes(&found, &["TS2322"], &["TS2307"]);
+    watched.write("shared/a.ts", "export const a = '';\n");
+    expect_codes(&watched.follow("a linked file", &["shared/a.ts"]), &[], &["TS2322"]);
+    watched.write("shared/parts/b.ts", "export const b = 1;\n");
+    let found = watched.follow("a file in a linked directory", &["shared/parts/b.ts"]);
+    expect_codes(&found, &["TS2322"], &[]);
+    watched.remove("shared/a.ts");
+    let found = watched.follow("a link to nowhere", &["shared/a.ts"]);
+    expect_codes(&found, &["TS2307"], &[]);
+    watched.write("shared/a.ts", "export const a = 2;\n");
+    let found = watched.follow("the file of the link again", &["shared/a.ts"]);
+    assert_eq!(found.matches("TS2322").count(), 2, "{found}");
+    // The other way round, without `preserveSymlinks`.
+    watched.write("tsconfig.json", tsconfig.replace(": true }, \"files", ": false }, \"files"));
+    watched.follow("paths of the files", &["tsconfig.json"]);
+    watched.write("shared/a.ts", "export const a = '';\n");
+    let found = watched.follow("a file by its own path", &["shared/a.ts"]);
+    assert_eq!(found.matches("TS2322").count(), 1, "{found}");
 }

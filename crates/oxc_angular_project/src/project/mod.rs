@@ -44,7 +44,7 @@ use files::Files;
 use update::Changes;
 
 pub use exports::{ExportMap, ExportedSymbol, Symbol, SymbolKind};
-pub use update::{Dependencies, Update};
+pub use update::{Dependencies, FileChanges, Update};
 
 use crate::host::Host;
 use crate::ids::{ClassId, FileId};
@@ -101,8 +101,22 @@ impl Project {
     /// [`Self::update`]: the new ones, and others with a class that an NgModule of a new one declares.
     pub fn set_sources(&mut self, sources: &[String]) -> Vec<FileId> {
         let declarations = self.declarations.take();
-        self.sources = sources.iter().map(|path| self.file(path)).collect();
+        self.read_sources(sources);
+        let mut changes = Changes::default();
+        self.compare_declarations(declarations, &mut changes);
+        self.take_affected(&changes)
+    }
+
+    fn read_sources(&mut self, sources: &[String]) {
+        let new = sources.iter().map(|path| self.file(path)).collect();
+        let old = std::mem::replace(&mut self.sources, new);
         self.source_places = self.sources.iter().copied().zip(0..).collect();
+        // Nobody keeps the check file of one that is no source any more.
+        for file in old {
+            if !self.source_places.contains_key(&file) {
+                self.files.slot_mut(file).dependencies = OnceLock::new();
+            }
+        }
         let project = &*self;
         project.sources.par_iter().with_min_len(8).for_each_init(
             Allocator::default,
@@ -112,9 +126,6 @@ impl Project {
                 allocator.reset();
             },
         );
-        let mut changes = Changes::default();
-        self.compare_declarations(declarations, &mut changes);
-        self.take_affected(&changes)
     }
 
     /// Adds a file with a record that is known, or replaces its record. This does not make it a
@@ -151,6 +162,18 @@ impl Project {
     /// The id of a path. This does not read the file, and there may be none.
     pub fn file(&self, path: &str) -> FileId {
         self.files.id(path)
+    }
+
+    /// Whether there was a file at a path when somebody asked for what is in it. `None` if nobody
+    /// has: then a change of it does not matter to the project.
+    pub fn has_file(&self, path: &str) -> Option<bool> {
+        self.files.slot(self.files.find(path)?).content.get().map(Option::is_some)
+    }
+
+    /// The files that somebody has asked for, whether or not there is one.
+    pub fn asked_files(&self) -> impl Iterator<Item = &str> {
+        let is_asked = |file: &FileId| self.files.slot(*file).content.get().is_some();
+        self.files.all().filter(is_asked).map(|file| self.path(file))
     }
 
     /// The path of a file.

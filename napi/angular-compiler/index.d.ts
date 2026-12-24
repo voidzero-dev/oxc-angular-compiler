@@ -1696,6 +1696,11 @@ export interface TypeCheckChanges {
   removed?: Array<string>
   /** Texts to use instead of those on the disk. */
   files?: Record<string, string>
+  /**
+   * Whether there are changes that nobody knows of, as when a watcher has lost events. The next
+   * check looks at all files then. Default: `false`.
+   */
+  isIncomplete?: boolean
 }
 
 /** An error or a warning. */

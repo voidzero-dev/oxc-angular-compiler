@@ -8,7 +8,7 @@ use oxc_angular_compiler::AngularVersion;
 ///
 /// The caller reads the tsconfig. Options that only the check files depend on are
 /// `TypeCheckingConfig` of `oxc_angular_tcb`.
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Options {
     /// The version of `@angular/core`; `None` for the newest. Before 19, a class without
     /// `standalone` is not standalone.

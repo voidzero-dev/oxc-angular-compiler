@@ -252,11 +252,19 @@ pub fn related_of(
     diagnostic
         .related_information()
         .iter()
-        .map(|related| RelatedInformation {
-            code: related.code(),
-            category: related.category().into(),
-            location: location_of(related, texts),
-            message: message_of(related),
+        .map(|related| {
+            let mut location = location_of(related, texts);
+            // "The parser expected to find a '}' to match the '{' token here." In TypeScript 6 it is
+            // at the token, in 7 it is in front of it.
+            if let (1007, Some(location)) = (related.code(), &mut location) {
+                location.length = 1;
+            }
+            RelatedInformation {
+                code: related.code(),
+                category: related.category().into(),
+                location,
+                message: message_of(related),
+            }
         })
         .collect()
 }

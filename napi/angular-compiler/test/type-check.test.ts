@@ -135,6 +135,19 @@ describe('TypeChecker', () => {
     expect(await codes()).toEqual([])
   })
 
+  it('looks at all files after changes that nobody knows of', async () => {
+    const project = createProject()
+    const checker = new TypeChecker({ tsconfig: project.tsconfig, angularVersion })
+    expect((await checker.check()).errorCount).toBe(0)
+    project.edit('src/app.html', 'user()', 'count')
+    checker.update({ isIncomplete: true })
+    expect((await checker.check()).errorCount).toBe(1)
+    project.edit('src/app.html', 'count', 'user()')
+    project.write('src/new.ts', 'export const a: string = 1\nexport const b: string = 1\n')
+    checker.update({ isIncomplete: true })
+    expect((await checker.check()).errorCount).toBe(2)
+  })
+
   it('sees a change with the check that is called after it', async () => {
     const { path, tsconfig } = createProject()
     const checker = new TypeChecker({ tsconfig, angularVersion })

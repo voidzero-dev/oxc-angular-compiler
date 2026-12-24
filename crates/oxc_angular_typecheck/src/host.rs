@@ -41,12 +41,13 @@ pub struct ProgramHost {
 
 impl ProgramHost {
     fn read_file(&self, path: &str) -> Option<String> {
-        if !path.starts_with("bundled:") {
-            return self.overlay.read(path);
-        }
-        // A library of TypeScript, which is on no disk. An error can lead to one.
+        // The text that the type checker sees, though there may be a newer one by now. The libraries
+        // of TypeScript are on no disk.
         let guard = self.program.0.read().unwrap_or_else(PoisonError::into_inner);
-        Some((*guard)?.get_source_file(path)?.text().to_owned())
+        match guard.and_then(|program| program.get_source_file(path)) {
+            Some(file) => Some(file.text().to_owned()),
+            None => self.overlay.read(path),
+        }
     }
 }
 

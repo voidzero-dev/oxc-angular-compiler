@@ -74,7 +74,7 @@ pub enum Question {
 }
 
 /// A diagnostic, if the type checker agrees.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Candidate {
     /// What is reported.
     pub finding: TemplateFinding,
@@ -83,7 +83,7 @@ pub struct Candidate {
 }
 
 /// What a [`Candidate`] depends on.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Probe {
     /// The symbol that the question is about.
     pub symbol: SymbolQuery,

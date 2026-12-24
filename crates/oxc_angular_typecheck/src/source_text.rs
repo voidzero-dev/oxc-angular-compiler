@@ -19,6 +19,15 @@ pub struct SourceText {
     lines: OnceLock<Vec<u32>>,
 }
 
+impl PartialEq for SourceText {
+    fn eq(&self, other: &Self) -> bool {
+        // The rest is made from the text.
+        self.name == other.name && self.text == other.text
+    }
+}
+
+impl Eq for SourceText {}
+
 #[derive(Clone, Copy, Debug)]
 struct WideCharacter {
     byte_end: u32,

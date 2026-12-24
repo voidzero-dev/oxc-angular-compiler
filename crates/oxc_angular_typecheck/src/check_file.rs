@@ -22,7 +22,7 @@ use crate::source_text::SourceText;
 ///
 /// [`inline_source`]: CheckFile::inline_source
 /// [`copied_source`]: CheckFile::copied_source
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct CheckFile {
     /// The source file, with its text as it is in the project. Its name is the path of the file.
     pub source: Arc<SourceText>,
@@ -47,7 +47,7 @@ pub struct CheckFile {
 }
 
 /// A class with a type-check block.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct CheckedClass {
     /// The id of the block, such as `tcb1`.
     pub id: String,
@@ -62,7 +62,7 @@ pub struct CheckedClass {
 }
 
 /// `SourceMapping`: where a template is.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum TemplateMapping {
     /// In a string of the source file, position by position.
     Direct,
@@ -74,7 +74,7 @@ pub enum TemplateMapping {
 }
 
 /// A template that has a text of its own.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct TemplateText {
     /// The text, with the name that diagnostics show.
     pub text: Arc<SourceText>,
@@ -111,7 +111,7 @@ impl TemplateMapping {
 }
 
 /// An error of the template's parser.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ParseError {
     /// Where it is in the template's text, or in the source file for a direct mapping.
     pub span: SourceRange,
@@ -120,7 +120,7 @@ pub struct ParseError {
 }
 
 /// Something wrong in a template that the type checker does not have to be asked for.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct TemplateFinding {
     /// The id of the class's block.
     pub id: String,
@@ -150,7 +150,7 @@ pub enum FindingPlace {
 }
 
 /// A place that explains a [`TemplateFinding`].
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct RelatedMessage {
     /// The message.
     pub text: String,

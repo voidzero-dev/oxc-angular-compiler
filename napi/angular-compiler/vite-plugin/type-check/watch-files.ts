@@ -1,7 +1,7 @@
 import { readdirSync, statSync, watch, type FSWatcher } from 'node:fs'
 import { join, sep } from 'node:path'
 
-type Change = 'changed' | 'added' | 'removed'
+export type Change = 'changed' | 'added' | 'removed'
 
 /**
  * Watches all files in a directory and those below it.
@@ -11,11 +11,13 @@ type Change = 'changed' | 'added' | 'removed'
  *
  * @param isIgnored whether to leave out files and directories of this name
  * @param onChange is called with the absolute path of a file, maybe more than once for a change
+ * @param onLost is called when files changed and the system does not say which
  */
 export function watchFiles(
   root: string,
   isIgnored: (name: string) => boolean,
   onChange: (path: string, change: Change) => void,
+  onLost: () => void,
 ): { close(): void } {
   const files = new Set<string>()
   const directories = new Map<string, FSWatcher | undefined>()
@@ -23,9 +25,10 @@ export function watchFiles(
 
   const start = (directory: string) => {
     const watcher = watch(directory, { recursive: isRecursive }, (_, name) => {
-      // Too much happened at once for the system to say what.
-      if (name === null) return scan(directory)
-      if (!name.split(sep).some(isIgnored)) update(join(directory, name))
+      if (name === null) {
+        scan(directory)
+        onLost()
+      } else if (!name.split(sep).some(isIgnored)) update(join(directory, name))
     })
     // A directory that is removed. The one above it says so too.
     watcher.on('error', () => {})

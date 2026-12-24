@@ -34,6 +34,19 @@ pub struct Update {
     pub affected: Vec<FileId>,
 }
 
+/// What happened to the files of a project.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct FileChanges<'c> {
+    /// The files that were changed, added or removed.
+    pub paths: &'c [&'c str],
+    /// The source files, if there can be other ones or an import can lead elsewhere: see
+    /// [`Project::set_sources`].
+    pub sources: Option<&'c [String]>,
+    /// Whether every check file has to be made again, since something may have changed that is in no
+    /// record, such as the place where a `templateUrl` leads.
+    pub all_check_files: bool,
+}
+
 /// The files that changed, while an update finds out what that means.
 #[derive(Default)]
 pub(super) struct Changes {
@@ -42,6 +55,9 @@ pub(super) struct Changes {
     /// The files whose record means something else to other files: it is another one, or a name in
     /// it leads elsewhere.
     altered: FxHashSet<FileId>,
+    /// The files with a class that was completed again. What only its own check file shows of it, such
+    /// as its template, may be something else now.
+    completed: FxHashSet<FileId>,
 }
 
 impl Project {
@@ -68,16 +84,23 @@ impl Project {
     /// - a name that a file re-exports can be something else, though only the file that has the
     ///   `export *` to it has changed;
     /// - a class can be computed with the constant of another file
-    ///   ([`ClassRecord::is_pending`](crate::record::ClassRecord::is_pending));
+    ///   ([`ClassRecord::is_pending`](crate::record::ClassRecord::is_pending)), or with the names in
+    ///   its template;
     /// - another NgModule can declare a class, or the list of one can have an error now, which is
     ///   not said by any file that the class leads to.
     ///
     /// Each of these was computed before and is computed again here, and a file for which it
     /// is different counts as one whose record changed.
     pub fn update(&mut self, paths: &[&str]) -> Update {
+        self.update_files(FileChanges { paths, ..FileChanges::default() })
+    }
+
+    /// The same as [`Self::update`], and [`Self::set_sources`] in one step.
+    pub fn update_files(&mut self, happened: FileChanges<'_>) -> Update {
+        let FileChanges { paths, sources, all_check_files } = happened;
         let mut update = Update::default();
         let mut changes = Changes::default();
-        let mut has_other_files = false;
+        let (mut has_other_files, mut is_reordered) = (false, false);
         let mut allocator = Allocator::default();
         for path in paths {
             let file = self.file(path);
@@ -102,15 +125,37 @@ impl Project {
             // The positions in it are other ones.
             slot.completed = OnceLock::new();
         }
-        if has_other_files {
+        if has_other_files || sources.is_some() {
             self.host.files_changed();
             self.resolve_again(&mut changes);
         }
         if !changes.altered.is_empty() {
             self.export_again(&mut changes);
-            self.complete_again(&mut changes);
+        }
+        if !changes.altered.is_empty() || all_check_files {
+            self.complete_again(&mut changes, all_check_files);
+        }
+        self.forget_places(&changes);
+        let is_same = |known: &[FileId], sources: &[String]| {
+            let known = known.iter().map(|&file| self.path(file));
+            known.eq(sources.iter().map(String::as_str))
+        };
+        let sources = sources.filter(|sources| !is_same(&self.sources, sources));
+        if !changes.altered.is_empty() || sources.is_some() {
             let declarations = self.declarations.take();
+            if let Some(sources) = sources {
+                let known: Vec<FileId> = self.sources.clone();
+                self.read_sources(sources);
+                // The order of the classes in a scope is that of their files.
+                let mut places = known.iter().map(|&file| self.source_place(file));
+                is_reordered = !places.by_ref().filter(|&place| place != usize::MAX).is_sorted();
+            }
             self.compare_declarations(declarations, &mut changes);
+        }
+        if all_check_files || is_reordered {
+            for file in self.sources.clone() {
+                self.files.slot_mut(file).dependencies = OnceLock::new();
+            }
         }
         update.affected = self.take_affected(&changes);
         update
@@ -154,19 +199,31 @@ impl Project {
         );
     }
 
-    /// Completes the classes again that were completed with values of a file that changed.
-    fn complete_again(&mut self, changes: &mut Changes) {
-        if self.files.all().all(|file| self.files.slot(file).completed.get().is_none()) {
+    /// Completes the classes again that were completed with values of a file that changed, or all.
+    fn complete_again(&mut self, changes: &mut Changes, all: bool) {
+        let is_completed = |file: &FileId| self.files.slot(*file).completed.get().is_some();
+        let completed: Vec<FileId> = self.files.all().filter(is_completed).collect();
+        if completed.is_empty() {
             return;
         }
-        let imported = self.files.all().map(|file| {
-            let modules = self.files.slot(file).modules.get().into_iter().flatten();
-            (file, modules.filter_map(|module| *module.get()?).collect::<Vec<_>>())
-        });
-        let imported: Vec<_> = imported.collect();
-        let reached = reaching(&changes.altered, imported.iter().map(|(file, to)| (*file, &**to)));
+        let is_template = |file: &FileId| FileKind::of(self.path(*file)) == FileKind::Template;
+        let reached = if all || changes.altered.iter().any(is_template) {
+            // Which class has which template is not known if there is something wrong with it. That
+            // the record of a template changes is rare.
+            completed
+        } else {
+            let imported = self.files.all().map(|file| {
+                let modules = self.files.slot(file).modules.get().into_iter().flatten();
+                (file, modules.filter_map(|module| *module.get()?).collect::<Vec<_>>())
+            });
+            let imported: Vec<_> = imported.collect();
+            let imported = imported.iter().map(|(file, to)| (*file, &**to));
+            let reached = reaching(&changes.altered, imported);
+            completed.into_iter().filter(|file| reached.contains(file)).collect()
+        };
         for file in reached {
             let Some(old) = self.files.slot_mut(file).completed.take() else { continue };
+            changes.completed.insert(file);
             let is_same = (0..).zip(&old).all(|(index, old)| {
                 let new = || self.completed_class(ClassId { file, index });
                 old.get().is_none_or(|old| old.as_deref() == new())
@@ -174,6 +231,31 @@ impl Project {
             if !is_same {
                 changes.altered.insert(file);
             }
+        }
+    }
+
+    /// Completes the classes again whose errors point to a file that changed. A place is no part of
+    /// what a record says, and the classes are the same.
+    fn forget_places(&mut self, changes: &Changes) {
+        if changes.changed.is_empty() {
+            return;
+        }
+        let has_changed =
+            |file: Option<FileId>| file.is_some_and(|it| changes.changed.contains(&it));
+        let points_to_changed = |file: &FileId| {
+            let classes = self.files.slot(*file).completed.get().into_iter().flatten();
+            let records = classes.filter_map(|class| class.get()?.as_deref());
+            let errors = records.flat_map(|record| {
+                let of_injectable = record.injectable.iter().flat_map(|it| &it.errors.0);
+                record.errors.0.iter().chain(of_injectable)
+            });
+            let mut files =
+                errors.flat_map(|error| error.related.iter().map(|it| it.file).chain([error.file]));
+            files.any(has_changed)
+        };
+        let files: Vec<FileId> = self.files.all().filter(points_to_changed).collect();
+        for file in files {
+            self.files.slot_mut(file).completed = OnceLock::new();
         }
     }
 
@@ -189,10 +271,11 @@ impl Project {
 
     /// The source files whose check file has to be made again. Their dependencies are forgotten.
     pub(super) fn take_affected(&mut self, changes: &Changes) -> Vec<FileId> {
-        let Changes { changed, altered } = changes;
+        let Changes { changed, altered, completed } = changes;
         let is_affected = |file: &FileId| {
             let dependencies = self.files.slot(*file).dependencies.get();
             changed.contains(file)
+                || completed.contains(file)
                 || dependencies.is_none_or(|dependencies| {
                     dependencies.templates.iter().any(|file| changed.contains(file))
                         || dependencies.records.iter().any(|file| altered.contains(file))
@@ -236,7 +319,7 @@ mod tests {
     use std::collections::BTreeMap;
     use std::sync::{Arc, Mutex, PoisonError};
 
-    use super::{Dependencies, Project};
+    use super::{Dependencies, FileChanges, Project};
     use crate::host::Host;
     use crate::options::Options;
 
@@ -297,6 +380,44 @@ mod tests {
         assert!(project.record(b).is_none());
         project.set_sources(&[sources[0].clone(), sources[2].clone()]);
         assert_eq!(project.sources(), [a, c]);
+    }
+
+    #[test]
+    fn follows_the_source_files() {
+        let files = Files::default();
+        let sources = ["/a.ts", "/b.ts", "/c.ts"].map(str::to_owned);
+        for path in &sources {
+            files.write(path, "import '/d.ts';");
+        }
+        let mut project = Project::open(Box::new(files.clone()), Options::default(), &sources);
+        let [a, b, c] = sources.each_ref().map(|path| project.file(path));
+        let know_all = |project: &Project| {
+            for &file in project.sources() {
+                let records = [file].into();
+                project.set_dependencies(file, Dependencies { records, ..Dependencies::default() });
+            }
+        };
+        let follow = |project: &mut Project, paths: &[&str], sources: &[&str], all: bool| {
+            let sources: Vec<String> = sources.iter().map(|path| (*path).to_owned()).collect();
+            let sources = Some(&*sources);
+            project.update_files(FileChanges { paths, sources, all_check_files: all }).affected
+        };
+        know_all(&project);
+        assert_eq!(project.has_file("/d.ts"), None);
+        assert_eq!(project.module(a, 0), None);
+        let known = ["/a.ts", "/b.ts", "/c.ts"];
+        assert_eq!(follow(&mut project, &[], &known, false), []);
+        assert_eq!(follow(&mut project, &[], &known, true), [a, b, c]);
+        know_all(&project);
+        // Now the import of the first one leads to a file. Nobody has asked for the others.
+        files.write("/d.ts", "");
+        let added = ["/d.ts", "/a.ts", "/b.ts", "/c.ts"];
+        let affected = follow(&mut project, &["/d.ts"], &added, false);
+        let d = project.file("/d.ts");
+        assert_eq!((affected, project.has_file("/d.ts")), (vec![d, a], Some(true)));
+        know_all(&project);
+        assert_eq!(follow(&mut project, &[], &["/a.ts", "/c.ts"], false), []);
+        assert_eq!(follow(&mut project, &[], &["/c.ts", "/a.ts"], false), [c, a]);
     }
 
     #[test]

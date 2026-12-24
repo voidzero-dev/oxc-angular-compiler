@@ -13,7 +13,7 @@
 static ALLOC: mimalloc_safe::MiMalloc = mimalloc_safe::MiMalloc;
 
 mod one_of;
-mod typecheck;
+pub mod typecheck;
 mod utf16;
 
 use std::collections::HashMap;

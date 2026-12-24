@@ -141,6 +141,18 @@ strip = "symbols"
 [profile.dev.package]
 insta.opt-level = 3
 similar.opt-level = 3
+# What checks types in the tests. A build from scratch and one run of the tests of
+# `oxc_angular_typecheck` take 507 s of CPU time with this and 810 s without, the tests alone 89 s and 521 s.
+tsrs_ast.opt-level = 2
+tsrs_binder.opt-level = 2
+tsrs_checker.opt-level = 2
+tsrs_compiler.opt-level = 2
+tsrs_core.opt-level = 2
+tsrs_module.opt-level = 2
+tsrs_parser.opt-level = 2
+tsrs_scanner.opt-level = 2
+tsrs_tsoptions.opt-level = 2
+tsrs_vfs.opt-level = 2
 
 [profile.release]
 opt-level = 3

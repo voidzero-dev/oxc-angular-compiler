@@ -57,6 +57,9 @@ pub struct TypeCheckChanges {
     pub removed: Option<Vec<String>>,
     /// Texts to use instead of those on the disk.
     pub files: Option<HashMap<String, String>>,
+    /// Whether there are changes that nobody knows of, as when a watcher has lost events. The next
+    /// check looks at all files then. Default: `false`.
+    pub is_incomplete: Option<bool>,
 }
 
 /// What a check returns.
@@ -242,7 +245,13 @@ impl Project {
         output: &TypeCheckOutput,
     ) -> TypeCheckResult {
         let program = match self.program.take() {
-            Some(program) if changes.files.is_empty() && changes.texts.is_empty() => program,
+            Some(program)
+                if changes.files.is_empty()
+                    && changes.texts.is_empty()
+                    && !changes.is_incomplete =>
+            {
+                program
+            }
             Some(program) => program.update(&changes),
             None => {
                 let files = self.files.get_or_insert_with(Overlay::on_disk);
@@ -351,7 +360,9 @@ impl TypeChecker {
         let settings = Settings {
             tsconfig: options.tsconfig,
             arguments: options.args.unwrap_or_default(),
-            current_directory: options.current_directory.unwrap_or_else(current_directory),
+            current_directory: options
+                .current_directory
+                .map_or_else(current_directory, with_slashes),
             checkers: options.checkers.map(|count| count as usize),
             angular_version: options.angular_version.map(Into::into),
         };
@@ -363,9 +374,11 @@ impl TypeChecker {
     /// Says what changed. The next check sees it; one that is running does not.
     #[napi]
     pub fn update(&self, changes: TypeCheckChanges) {
-        let TypeCheckChanges { changed, added, removed, files } = changes;
+        let TypeCheckChanges { changed, added, removed, files, is_incomplete } = changes;
         let mut changes = lock(&self.0.changes);
+        changes.is_incomplete |= is_incomplete == Some(true);
         for path in [changed, added, removed].into_iter().flatten().flatten() {
+            let path = with_slashes(path);
             // What was in memory does not count any longer.
             changes.texts.push((path.clone(), None));
             changes.files.push(path);
@@ -384,17 +397,22 @@ impl TypeChecker {
 /// Adds texts that are not on the disk.
 fn add_texts(changes: &mut Changes, files: Option<HashMap<String, String>>) {
     let texts = files.into_iter().flatten();
-    changes.texts.extend(texts.map(|(path, text)| (path, Some(text.into()))));
+    changes.texts.extend(texts.map(|(path, text)| (with_slashes(path), Some(text.into()))));
+}
+
+/// The path as TypeScript writes it.
+fn with_slashes(path: String) -> String {
+    if cfg!(windows) { path.replace('\\', "/") } else { path }
 }
 
 fn current_directory() -> String {
-    std::env::current_dir().unwrap_or_default().to_string_lossy().into_owned()
+    with_slashes(std::env::current_dir().unwrap_or_default().to_string_lossy().into_owned())
 }
 
 /// The path of the tsconfig that is checked with these options. There may be no such file.
 #[napi]
 pub fn type_check_project(options: TypeCheckOptions) -> String {
-    let directory = options.current_directory.unwrap_or_else(current_directory);
+    let directory = options.current_directory.map_or_else(current_directory, with_slashes);
     let arguments = match options.tsconfig {
         Some(tsconfig) => vec!["--project".to_string(), tsconfig],
         None => options.args.unwrap_or_default(),

@@ -48,7 +48,7 @@ describe('oxc-ngc', () => {
     const reference = '{ "path": "./tsconfig.app.json" }'
     const cases: Record<string, { files?: Record<string, string>; args?: string[] }> = {
       // The first one, as TypeScript keeps the directory that it starts in.
-      'a tsconfig that is not JSON': { files: { 'tsconfig.json': '{ "files": [ }' } },
+      'a tsconfig that is not JSON': { files: { 'tsconfig.json': '{ "files": []' } },
       'no errors': {},
       'an error in a template': { files: template },
       'an error of TypeScript': { files },

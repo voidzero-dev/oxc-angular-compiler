@@ -97,115 +97,220 @@ struct Checked {
     extended: Vec<Candidate>,
 }
 
-/// Makes the type-check files of some source files in parallel, [on the workers](on_workers), and
-/// adds them and all errors on the way to a compilation.
+/// What is known of a source file besides its type-check file.
+#[derive(Default)]
+struct Made {
+    /// What its templates have shown of their components.
+    template_errors: Vec<(ClassId, TemplateErrors)>,
+    /// What [`crate::foreign_component`] finds.
+    foreign: FxHashMap<ClassId, Vec<Diagnostic>>,
+    /// The error that ends the compilation.
+    fatal: Option<Diagnostic>,
+    /// The other files that an error in a template points to.
+    places: FxHashSet<FileId>,
+}
+
+/// What is made of a source file.
+struct NewFile {
+    source: FileId,
+    made: Made,
+    check_file: Option<CheckFile>,
+    validation: Vec<Diagnostic>,
+}
+
+/// The type-check files of a project and all that is found on the way to them.
 ///
-/// The files have to be in the order of the program ([`Session::source_files`]), as ngtsc reports
-/// what is in them in this order. `options` has to say
-/// [`CopySourceToTcb`](oxc_angular_tcb::ngtsc::context::InliningMode::CopySourceToTcb).
+/// They are kept for as long as nothing changes that they are made from, which the project knows
+/// ([`Update::affected`]), or the text of a file that something in them points to. What is wrong in
+/// the classes is found again after each change: it needs no template, and any file can decide it.
 ///
-/// [`Session::source_files`]: crate::Session::source_files
-pub fn check_sources<'r>(
+/// [`Update::affected`]: oxc_angular_project::project::Update::affected
+#[derive(Default)]
+pub struct Checks {
+    made: FxHashMap<FileId, Made>,
+    /// The source of each of [`Compilation::check_files`].
+    sources: Vec<FileId>,
+}
+
+/// What is different in the type-check files after [`Checks::update`].
+#[derive(Clone, Debug, Default)]
+pub struct CheckFileChanges {
+    /// The places in [`Compilation::check_files`] of those that are new or other ones.
+    pub changed: Vec<usize>,
+    /// The paths of those that there are no longer.
+    pub removed: Vec<String>,
+}
+
+impl Checks {
+    /// Whether something in a type-check file points to another source file.
+    pub fn has_places(&self) -> bool {
+        self.made.values().any(|made| !made.places.is_empty())
+    }
+
+    /// Whether something in the type-check file of a source file points to one of `files`.
+    pub fn points_to(&self, source: FileId, files: &FxHashSet<FileId>) -> bool {
+        self.made.get(&source).is_some_and(|made| !made.places.is_disjoint(files))
+    }
+
+    /// Makes the type-check files of some source files in parallel, [on the workers](on_workers),
+    /// and puts them and all errors on the way into a compilation. That has to be the one of the
+    /// call before, if there was one.
+    ///
+    /// `affected` has every source file that is new, or whose type-check file can be another one.
+    /// The [sources of the project](Project::sources) have to be in the order of the program
+    /// ([`Session::source_files`]), as ngtsc reports what is in them in this order. `options` has to
+    /// say [`CopySourceToTcb`](oxc_angular_tcb::ngtsc::context::InliningMode::CopySourceToTcb).
+    ///
+    /// [`Session::source_files`]: crate::Session::source_files
+    pub fn update<'r>(
+        &mut self,
+        registry: &'r Registry<'r>,
+        scopes: &TypeCheckScopes<'r>,
+        options: CheckOptions<'_>,
+        extended: &ExtendedTemplateChecker,
+        affected: &[FileId],
+        compilation: &mut Compilation,
+    ) -> CheckFileChanges {
+        on_workers(|| {
+            let project = registry.project();
+            let texts = Texts::new(project, options.config.changes, project.sources());
+            let mut check_files: FxHashMap<FileId, CheckFile> =
+                self.sources.drain(..).zip(compilation.check_files.drain(..)).collect();
+            let mut changes = CheckFileChanges::default();
+            let mut changed = FxHashSet::default();
+            for new in make(registry, scopes, options, extended, affected, &texts) {
+                let NewFile { source, made, check_file, validation } = new;
+                self.made.insert(source, made);
+                let path = project.path(source);
+                if validation.is_empty() {
+                    compilation.validation.remove(path);
+                } else {
+                    compilation.validation.insert(path.to_string(), validation);
+                }
+                match check_file {
+                    // One that is made again is often the same.
+                    Some(new) if check_files.get(&source) != Some(&new) => {
+                        changed.insert(source);
+                        check_files.insert(source, new);
+                    }
+                    Some(_) => {}
+                    None => {
+                        let old = check_files.remove(&source);
+                        changes.removed.extend(old.map(|file| file.path));
+                    }
+                }
+            }
+
+            for &source in project.sources() {
+                let Some(file) = check_files.remove(&source) else { continue };
+                if changed.contains(&source) {
+                    changes.changed.push(self.sources.len());
+                }
+                self.sources.push(source);
+                compilation.check_files.push(file);
+            }
+            changes.removed.extend(check_files.into_values().map(|file| file.path));
+            if self.made.len() > project.sources().len() {
+                let sources: FxHashSet<FileId> = project.sources().iter().copied().collect();
+                self.made.retain(|source, _| sources.contains(source));
+                let paths: FxHashSet<&str> =
+                    sources.iter().map(|&source| project.path(source)).collect();
+                compilation.validation.retain(|path, _| paths.contains(path.as_str()));
+            }
+            // ngtsc stops at the first one.
+            let mut made = project.sources().iter().filter_map(|source| self.made.get(source));
+            compilation.fatal_error = made.find_map(|made| made.fatal.clone());
+            compilation.non_template_diagnostics = self.class_diagnostics(registry, &texts);
+            changes
+        })
+    }
+
+    /// The errors in the decorators of all classes.
+    fn class_diagnostics(&self, registry: &Registry<'_>, texts: &Texts<'_>) -> Vec<Diagnostic> {
+        let project = registry.project();
+        let none = Made::default();
+        let of_file = |&file: &FileId| {
+            let made = self.made.get(&file).unwrap_or(&none);
+            let mut all = Vec::new();
+            for class in project.classes(file) {
+                let mut templates = made.template_errors.iter();
+                let found = templates.find(|(owner, _)| *owner == class);
+                let found = found.map_or_default(|(_, found)| found.clone());
+                let diagnostics = registry.class_diagnostics(class, found);
+                all.extend(diagnostics.into_iter().map(|error| class_diagnostic(error, texts)));
+                all.extend(made.foreign.get(&class).into_iter().flatten().cloned());
+            }
+            all
+        };
+        let found = project.sources().par_iter().with_min_len(16).map(of_file);
+        found.collect::<Vec<_>>().concat()
+    }
+}
+
+/// Makes the type-check files of some source files, in any order.
+fn make<'r>(
     registry: &'r Registry<'r>,
     scopes: &TypeCheckScopes<'r>,
     options: CheckOptions<'_>,
     extended: &ExtendedTemplateChecker,
     files: &[FileId],
-    compilation: &mut Compilation,
-) {
-    on_workers(|| {
-        let project = registry.project();
-        let texts = Texts::new(project, options.config.changes, files);
-        let unused_imports = match options.config.unused_standalone_imports {
-            DiagnosticSeverity::Error => Some(Category::Error),
-            DiagnosticSeverity::Warning => Some(Category::Warning),
-            DiagnosticSeverity::Suppress => None,
-        };
-        let mut made = CheckFiles::new(registry, scopes, options).all(files, |class| {
-            let mut checked = check_templates(class, &texts, registry, extended);
-            if class.nodes.is_some() && checked.foreign.is_empty() {
-                checked.unused_imports = validation::check_unused_imports(
-                    registry,
-                    class.class,
-                    class.bound,
-                    &texts.get(class.class.file),
-                    unused_imports,
-                );
-            }
-            checked
-        });
-        let angular_version = project.options().angular_version;
-        compilation.validation.par_extend(made.par_iter_mut().filter_map(|made| {
-            let unused = made.found.iter_mut().filter_map(|class| class.unused_imports.take());
-            let file = texts.get(made.source);
-            let found =
-                validation::get_diagnostics_for_file(&file, unused.collect(), angular_version);
-            (!found.is_empty()).then(|| (file.name.clone(), found))
-        }));
-        for made in made {
-            let CheckedFile { source, check_file, sources, found, template_errors, bind_errors } =
-                made;
-            let mut errors = ClassErrors::default();
-            errors.templates.extend(template_errors);
-            if let Some(file) = check_file {
-                let text = texts.get(source);
-                if let Some((_, error)) = &file.error {
-                    let location = Location::new(&text, first_token(&text), text.utf16_len());
-                    errors.fatal = Some(Diagnostic {
-                        location: Some(location),
-                        ..Diagnostic::global(
-                            ng_error_code(error.code as u32),
-                            Category::Error,
-                            MessageChain::from_flattened(error.message.as_str()),
-                        )
-                    });
-                }
-                let file = convert(file, sources, found, text, &texts, registry, &mut errors);
-                compilation.check_files.push(file);
-            }
-            if let Some((_, error)) = bind_errors.first() {
-                errors.fatal = Some(unknown_error(format!("Error: {error}")));
-            }
-            add_class_diagnostics(registry, source, errors, &texts, compilation);
+    texts: &Texts<'_>,
+) -> Vec<NewFile> {
+    let unused_imports = match options.config.unused_standalone_imports {
+        DiagnosticSeverity::Error => Some(Category::Error),
+        DiagnosticSeverity::Warning => Some(Category::Warning),
+        DiagnosticSeverity::Suppress => None,
+    };
+    let checked = CheckFiles::new(registry, scopes, options).all(files, |class| {
+        let mut checked = check_templates(class, texts, registry, extended);
+        if class.nodes.is_some() && checked.foreign.is_empty() {
+            checked.unused_imports = validation::check_unused_imports(
+                registry,
+                class.class,
+                class.bound,
+                &texts.get(class.class.file),
+                unused_imports,
+            );
         }
+        checked
     });
-}
-
-/// What is wrong in the classes of a file besides what the registry knows.
-#[derive(Default)]
-struct ClassErrors {
-    /// What the templates have shown of their components.
-    templates: FxHashMap<ClassId, TemplateErrors>,
-    /// What [`crate::foreign_component`] finds.
-    foreign: FxHashMap<ClassId, Vec<Diagnostic>>,
-    /// The error that ends the compilation.
-    fatal: Option<Diagnostic>,
+    let angular_version = registry.project().options().angular_version;
+    let new_file = |checked: CheckedFile<Checked>| {
+        let CheckedFile { source, check_file, sources, mut found, template_errors, bind_errors } =
+            checked;
+        let text = texts.get(source);
+        let unused = found.iter_mut().filter_map(|class| class.unused_imports.take()).collect();
+        let validation = validation::get_diagnostics_for_file(&text, unused, angular_version);
+        let errors = template_errors.iter();
+        let errors = errors.flat_map(|(_, found)| found.import.iter().chain(&found.defer_blocks));
+        let places = errors.flat_map(|error| error.related.iter().map(|related| related.file));
+        let places = places.filter(|&file| file != source).collect();
+        let mut made = Made { template_errors, places, ..Made::default() };
+        let check_file = check_file.map(|file| {
+            if let Some((_, error)) = &file.error {
+                let location = Location::new(&text, first_token(&text), text.utf16_len());
+                made.fatal = Some(Diagnostic {
+                    location: Some(location),
+                    ..Diagnostic::global(
+                        ng_error_code(error.code as u32),
+                        Category::Error,
+                        MessageChain::from_flattened(error.message.as_str()),
+                    )
+                });
+            }
+            convert(file, sources, found, text, texts, registry, &mut made)
+        });
+        if let Some((_, error)) = bind_errors.first() {
+            made.fatal = Some(unknown_error(format!("Error: {error}")));
+        }
+        NewFile { source, made, check_file, validation }
+    };
+    checked.into_par_iter().map(new_file).collect()
 }
 
 /// `getStart()` of a source file, in UTF-16 units.
 fn first_token(source: &SourceText) -> u32 {
     source.utf16(tsrs_scanner::skip_trivia(&source.text, 0))
-}
-
-/// The errors in the decorators of the classes of a file.
-fn add_class_diagnostics(
-    registry: &Registry<'_>,
-    file: FileId,
-    mut errors: ClassErrors,
-    texts: &Texts<'_>,
-    compilation: &mut Compilation,
-) {
-    for class in registry.project().classes(file) {
-        let found = errors.templates.remove(&class).unwrap_or_default();
-        let diagnostics = registry.class_diagnostics(class, found);
-        let all = &mut compilation.non_template_diagnostics;
-        all.extend(diagnostics.into_iter().map(|error| class_diagnostic(error, texts)));
-        all.extend(errors.foreign.remove(&class).into_iter().flatten());
-    }
-    // ngtsc stops at the first one.
-    if compilation.fatal_error.is_none() {
-        compilation.fatal_error = errors.fatal;
-    }
 }
 
 /// `makeDiagnostic`: an error in a class.
@@ -274,7 +379,7 @@ fn check_templates(
 }
 
 /// The type-check file without the classes that ngtsc makes no block for. The errors of these go to
-/// `errors`.
+/// `made`.
 fn convert(
     file: tcb::CheckFile,
     sources: Vec<tcb::BlockSource>,
@@ -282,7 +387,7 @@ fn convert(
     source: Arc<SourceText>,
     texts: &Texts<'_>,
     registry: &Registry<'_>,
-    errors: &mut ClassErrors,
+    made: &mut Made,
 ) -> CheckFile {
     let mut classes: Vec<CheckedClass> = file
         .blocks
@@ -319,7 +424,7 @@ fn convert(
         let block = finding.block as usize;
         let class = classes.get(block)?;
         let is_reported = found.get(block).is_none_or(|checked| checked.foreign.is_empty());
-        is_reported.then(|| template_finding(finding, class, &source, texts))
+        is_reported.then(|| template_finding(finding, class, &source, texts, &mut made.places))
     });
     let genesis = genesis.collect();
     let (mut semantics, mut extended) = (Vec::new(), Vec::new());
@@ -340,7 +445,7 @@ fn convert(
                     Vec::new(),
                 )
             });
-            errors.foreign.insert(block.class, foreign.collect());
+            made.foreign.insert(block.class, foreign.collect());
             failed.insert(class.id.clone());
         }
         semantics.extend(checked.semantics);
@@ -365,6 +470,7 @@ fn template_finding(
     class: &CheckedClass,
     source: &Arc<SourceText>,
     texts: &Texts<'_>,
+    places: &mut FxHashSet<FileId>,
 ) -> TemplateFinding {
     use tcb_diagnostics::{RelatedFile, Source};
     TemplateFinding {
@@ -390,7 +496,10 @@ fn template_finding(
                 span: related.span,
                 file: related.file.map(|file| match file {
                     RelatedFile::Source => Arc::clone(source),
-                    RelatedFile::File(file) => texts.get(file),
+                    RelatedFile::File(file) => {
+                        places.insert(file);
+                        texts.get(file)
+                    }
                 }),
             })
             .collect(),
