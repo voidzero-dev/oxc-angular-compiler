@@ -399,6 +399,19 @@ impl AngularVersion {
         self.cmp_release(&Self::new(21, 2, 0).with_prerelease(Prerelease::Next(2))).is_ge()
     }
 
+    /// Check if `ChangeDetectionStrategy` or `ViewEncapsulation` of this
+    /// version has a member that some version has
+    /// (`ExperimentalIsolatedShadowDom` is there since v21.0.0-rc.2).
+    pub fn has_enum_member(&self, member: &str) -> bool {
+        match member {
+            "Eager" => self.has_eager_change_detection(),
+            "ExperimentalIsolatedShadowDom" => {
+                self.cmp_release(&Self::new(21, 0, 0).with_prerelease(Prerelease::Rc(2))).is_ge()
+            }
+            _ => true,
+        }
+    }
+
     /// Check if ngtsc's `signalMetadataTransform` names the signals that
     /// `function` of `@angular/core` or `@angular/common` creates (checked
     /// against the published compilers; `None` for the transform itself).
