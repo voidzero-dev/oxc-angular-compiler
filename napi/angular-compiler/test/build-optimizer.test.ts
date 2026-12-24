@@ -1,4 +1,4 @@
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs'
 import { SourceMap, type SourceMapping } from 'node:module'
 import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
@@ -61,7 +61,7 @@ export { Service };
 `
 
 beforeAll(() => {
-  root = mkdtempSync(join(tmpdir(), 'build-optimizer-test-'))
+  root = realpathSync.native(mkdtempSync(join(tmpdir(), 'build-optimizer-test-')))
   writePackage('zone.js', undefined, { 'fesm2015/zone.js': ZONE })
   writePackage('@angular/core', false, { 'fesm2022/core.mjs': TOKEN })
   writePackage('@angular/build', undefined, { 'fesm2022/build.mjs': TOKEN })
