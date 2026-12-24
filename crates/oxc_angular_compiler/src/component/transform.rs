@@ -7731,24 +7731,32 @@ fn transform_angular_file_aot(
                     // Like ngtsc in full and partial compilation, ɵinj leaves
                     // out the directives, pipes and provider-less standalone
                     // components of `imports`, and lists what it keeps of a
-                    // partly left out entry one by one (#623). A nested class
-                    // may name a binding of its function, so it keeps the
-                    // lists as written.
-                    if !site.nested
-                        && let Some(entries) =
-                            crate::ng_module::injector_entries(class, string_consts)
+                    // partly left out entry one by one (#623).
+                    #[cfg_attr(not(feature = "cross_file_elision"), allow(unused_mut))]
+                    if let Some(mut entries) =
+                        crate::ng_module::injector_entries(class, string_consts)
                     {
                         #[cfg_attr(not(feature = "cross_file_elision"), allow(unused_mut))]
-                        let mut plans =
-                            entries.local_plans(class, &parser_ret.program, string_consts);
+                        let mut plans = entries.local_plans(
+                            class,
+                            &parser_ret.program,
+                            string_consts,
+                            site.nested,
+                        );
                         #[cfg(feature = "cross_file_elision")]
                         if options.resolve_imported_values
                             && let Some(analyzer) = &cross_file_analyzer
                         {
+                            let mut class_name = ng_module_metadata.class_name.as_str();
+                            if site.nested {
+                                entries.retain_imported(string_consts);
+                                // It names a class of the top level.
+                                class_name = "";
+                            }
                             plans.merge(&analyzer.injector_plans(
                                 std::path::Path::new(path),
                                 source,
-                                ng_module_metadata.class_name.as_str(),
+                                class_name,
                                 string_consts,
                                 entries.imports(),
                                 entries.exports(),

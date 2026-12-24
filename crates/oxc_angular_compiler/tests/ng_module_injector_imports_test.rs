@@ -286,22 +286,44 @@ import { Directive } from './my-decorators';
 }
 
 #[test]
-fn a_module_in_a_function_keeps_its_lists() {
-    // A nested class could name a binding of its function, which the file's
-    // top-level classes don't show, so its lists stay as written.
-    let got = compile_injectors(
-        "app.ts",
-        r"
-import { Directive, NgModule } from '@angular/core';
+fn the_lists_of_a_module_in_a_function_or_namespace() {
+    // The names are those of the function or namespace.
+    let source = r"
+import { Component, Directive, NgModule, forwardRef } from '@angular/core';
 @Directive({ selector: '[d]' }) export class D {}
+@Component({ selector: 'c', template: '' }) export class Shadowed {}
 export function make() {
-  @NgModule({ imports: [D] }) class Inner {}
-  return Inner;
+  @Directive({ selector: '[a]' }) class A {}
+  @NgModule({}) class Shadowed {}
+  @NgModule({ providers: [] }) class Prov {}
+  @Component({ selector: 'n', template: '', imports: [A] }) class None {}
+  @Component({ selector: 'p', template: '', imports: [Prov] }) class Has {}
+  const PART = [A, Shadowed];
+  const ALL = [Shadowed, Prov];
+  @NgModule({ imports: [A, None, Has, Shadowed, D], exports: [A, None, Prov] }) class M1 {}
+  @NgModule({ imports: [...PART, ...ALL, ALL], exports: PART }) class M2 {}
+  @NgModule({ imports: [forwardRef(() => Later), forwardRef(() => LaterD)] }) class M3 {}
+  @NgModule({}) class Later {}
+  @Directive({}) class LaterD {}
 }
-",
+export namespace N {
+  @NgModule({ imports: [D] }) export class M {}
+}
+";
+    assert_module_imports(
+        "app.ts",
+        source,
+        &[
+            ("Shadowed", None),
+            ("Prov", None),
+            ("M1", Some("Has,Shadowed,Prov")),
+            ("M2", Some("Shadowed,ALL,ALL,Shadowed")),
+            ("M3", Some("forwardRef(()=>Later)")),
+            ("Later", None),
+            ("M", None),
+        ],
         &options(CompilationMode::Full),
     );
-    assert_eq!(got, vec!["/*@__PURE__*/i0.ɵɵdefineInjector({imports:[D]})".to_string()]);
 }
 
 /// The ngtsc case of standalone components with and without providers, in
@@ -613,6 +635,36 @@ mod cross_file {
     ) -> [String; 2] {
         let path = write(dir, "src/app.ts", source);
         assert_module_imports(path.to_str().unwrap(), source, expected, &cross_file())
+    }
+
+    #[test]
+    fn a_module_in_a_function_leaves_out_imported_directives() {
+        let dir = TempDir::new().unwrap();
+        let far = "import { Directive, NgModule } from '@angular/core';
+@Directive({ selector: '[f]' }) export class FarDir {}
+@NgModule({}) export class FarModule {}
+export const LIST = [FarDir, FarModule];
+";
+        write(&dir, "src/far.ts", far);
+        let source = "import { NgModule } from '@angular/core';
+import { FarDir, FarModule, LIST } from './far';
+import * as far from './far';
+export function make() {
+  @NgModule({ imports: [FarDir, far.FarModule, far.FarDir], exports: [FarDir, FarModule] }) class M1 {}
+  @NgModule({ imports: LIST }) class M2 {}
+}
+export function other() {
+  @NgModule({}) class FarDir {}
+  @NgModule({ imports: [FarDir, far.FarDir] }) class M3 {}
+}
+";
+        let expected = [
+            ("M1", Some("far.FarModule,FarModule")),
+            ("M2", Some("i1.FarModule")),
+            ("FarDir", None),
+            ("M3", Some("FarDir")),
+        ];
+        check_modules(&dir, source, &expected);
     }
 
     /// `node_modules/fakelib`: a package's declaration file.
