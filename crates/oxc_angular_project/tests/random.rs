@@ -9,7 +9,13 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write;
 use std::fs;
+use std::iter::repeat_with;
 use std::path::Path;
+
+/// Whether a file has an extension.
+fn is_a(name: &str, extension: &str) -> bool {
+    Path::new(name).extension().is_some_and(|other| other == extension)
+}
 
 /// `splitmix64`
 pub struct Random(u64);
@@ -125,7 +131,7 @@ impl RandomProject {
         }
         for name in project.names() {
             // The oracle needs all templates.
-            if project.random.chance(92) || name.ends_with(".html") {
+            if project.random.chance(92) || is_a(&name, "html") {
                 project.write(&name);
             }
         }
@@ -155,7 +161,7 @@ impl RandomProject {
     /// The names of the source files.
     pub fn sources(&self) -> impl Iterator<Item = &str> {
         let names = self.texts.keys().map(String::as_str);
-        names.filter(|name| name.starts_with("src/") && name.ends_with(".ts"))
+        names.filter(|name| name.starts_with("src/") && is_a(name, "ts"))
     }
 
     /// Changes a few files, and returns their names.
@@ -172,9 +178,9 @@ impl RandomProject {
                     }
                 }
                 // Only the positions are other ones.
-                1 if !name.ends_with(".json") => {
+                1 if !is_a(&name, "json") => {
                     if let Some(text) = self.texts.get_mut(&name) {
-                        let comment = if name.ends_with(".html") { "<!-- -->\n" } else { "// \n" };
+                        let comment = if is_a(&name, "html") { "<!-- -->\n" } else { "// \n" };
                         text.insert_str(0, comment);
                     }
                 }
@@ -193,7 +199,7 @@ impl RandomProject {
             let end = digits.find(|letter: char| !letter.is_ascii_digit());
             digits[..end.unwrap_or(digits.len())].parse().expect("the name has a number")
         };
-        let text = if name.ends_with(".html") {
+        let text = if is_a(name, "html") {
             self.template()
         } else if name.ends_with("package.json") {
             format!(r#"{{"name": "p{number}", "version": "1.0.0", "types": "./index.d.ts"}}"#)
@@ -692,7 +698,7 @@ impl<'p> Typings<'p> {
             return "never".into();
         }
         let names: Vec<_> =
-            (0..count).map(|_| format!("typeof {}", self.refer_before(kinds))).collect();
+            repeat_with(|| format!("typeof {}", self.refer_before(kinds))).take(count).collect();
         format!("[{}]", names.join(", "))
     }
 

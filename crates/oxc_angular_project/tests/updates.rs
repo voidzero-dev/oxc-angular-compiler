@@ -11,6 +11,7 @@ use oxc_angular_project::options::Options;
 use oxc_angular_project::project::{Dependencies, Project};
 use oxc_angular_project::registry::Registry;
 use oxc_angular_project::scope::TypeCheckScopes;
+use oxc_str::CompactStr;
 use serde_json::{Value, json};
 
 use crate::random::RandomProject;
@@ -90,7 +91,7 @@ fn known(project: &Project, affected: &[FileId]) -> Known {
                 "own": describer.flattened(class),
                 "hostDirectives": describer.resolved_host_directives(class),
                 "ngContent": project.ng_content_selectors(class).map(|selectors| {
-                    selectors.iter().map(|selector| selector.as_str()).collect::<Vec<_>>()
+                    selectors.iter().map(CompactStr::as_str).collect::<Vec<_>>()
                 }),
                 "directives": directives.collect::<Vec<_>>(),
             }));

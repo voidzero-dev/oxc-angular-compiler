@@ -87,6 +87,16 @@ pub enum SymbolKind<'p> {
     Global(&'p str),
 }
 
+/// What a file has by a name.
+enum Export {
+    /// It has no such export.
+    None,
+    /// An export that leads nowhere.
+    Dangling,
+    /// An export of this.
+    Symbol(ExportedSymbol),
+}
+
 impl ExportMap {
     /// The name by which to import a declaration of a file, if this one exports it.
     pub fn name_of(&self, file: FileId, name: &str) -> Option<&str> {
@@ -220,7 +230,10 @@ impl Project {
         if let Some((module, name)) = re_exported(record, target) {
             let target = self.module(file, module)?;
             return match name {
-                Some(name) => self.find_export(target, name, trail)?,
+                Some(name) => match self.find_export(target, name, trail) {
+                    Export::Symbol(symbol) => Some(symbol),
+                    Export::None | Export::Dangling => None,
+                },
                 None => Some(ExportedSymbol::Namespace(target)),
             };
         }
@@ -232,31 +245,35 @@ impl Project {
         }
     }
 
-    /// The export of a file with a name, if it has one. `Some(None)` is one that leads nowhere.
-    fn find_export(
-        &self,
-        file: FileId,
-        name: &Name,
-        trail: &mut Vec<(FileId, Name)>,
-    ) -> Option<Option<ExportedSymbol>> {
+    /// The export of a file with a name.
+    fn find_export(&self, file: FileId, name: &Name, trail: &mut Vec<(FileId, Name)>) -> Export {
         if let Some(known) = self.complete_exports(file) {
-            let found = known.get(name).cloned();
-            return (found.is_some() || known.dangling.contains(name)).then_some(found);
+            return match known.get(name) {
+                Some(symbol) => Export::Symbol(symbol.clone()),
+                None if known.dangling.contains(name) => Export::Dangling,
+                None => Export::None,
+            };
         }
         if trail.iter().any(|(known, of)| *known == file && of == name) {
-            return None;
+            return Export::None;
         }
         trail.push((file, name.clone()));
-        let record = self.record(file)?;
+        let Some(record) = self.record(file) else { return Export::None };
         if let Some(export) = record.exports.iter().find(|export| export.name == *name) {
-            return Some(self.follow(file, record, &export.target, trail));
+            let symbol = self.follow(file, record, &export.target, trail);
+            return symbol.map_or(Export::Dangling, Export::Symbol);
         }
         if name == "default" {
-            return None;
+            return Export::None;
         }
-        let modules = record.star_exports.iter();
-        let mut targets = modules.filter_map(|&module| self.module(file, module));
-        targets.find_map(|target| self.find_export(target, name, trail))
+        for &module in &record.star_exports {
+            let Some(target) = self.module(file, module) else { continue };
+            let found = self.find_export(target, name, trail);
+            if !matches!(found, Export::None) {
+                return found;
+            }
+        }
+        Export::None
     }
 
     /// What a name in the type of a file is. `None` if it leads nowhere: a module that is not found,

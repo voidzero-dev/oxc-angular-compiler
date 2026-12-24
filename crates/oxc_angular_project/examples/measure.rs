@@ -62,7 +62,9 @@ fn collect(directory: &Path, sources: &mut Vec<String>) {
             if !name.starts_with('.') && name != "node_modules" && name != "dist" {
                 collect(&path, sources);
             }
-        } else if name.ends_with(".ts") && !name.ends_with(".d.ts") && !name.ends_with(".spec.ts") {
+        } else if path.extension().is_some_and(|extension| extension == "ts")
+            && ![".d.ts", ".spec.ts"].iter().any(|end| name.ends_with(end))
+        {
             sources.push(path.to_string_lossy().into_owned());
         }
     }
