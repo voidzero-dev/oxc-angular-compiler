@@ -2,6 +2,7 @@
 //! the template of a structural directive has.
 
 use oxc_allocator::Allocator;
+use oxc_angular_binder::changes::Changes;
 use oxc_angular_binder::directive_matching::{SelectorMatcher, SelectorlessMatcher};
 use oxc_angular_binder::t2_api::{
     BindingConsumer, DirectiveId, DirectiveMeta, ForeignComponentMeta, Target, TemplateEntity,
@@ -40,6 +41,7 @@ fn with_bound<R>(
         directives: &directives,
         directive_matcher: Some(&DirectiveMatcher::Selector(matcher)),
         foreign_component_matcher: Some(&SelectorlessMatcher::new(foreign)),
+        changes: Changes::NEWEST,
     };
     let allocator = Allocator::default();
     let template = Template {
@@ -80,6 +82,7 @@ fn a_target_is_not_empty() {
         directives: &[],
         directive_matcher: None,
         foreign_component_matcher: None,
+        changes: Changes::NEWEST,
     };
     let error = binder.bind(Target { template: None, host: None }).unwrap_err();
     assert_eq!(error.to_string(), "Empty bound targets are not supported");

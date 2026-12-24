@@ -26,6 +26,7 @@ use oxc_span::Span;
 use oxc_str::Ident;
 use rustc_hash::{FxHashMap, FxHashSet};
 
+use crate::changes::{Change, Changes};
 use crate::directive_matching::{
     NodeSelector, SelectorMatcher, SelectorlessMatcher, is_ng_template,
 };
@@ -91,6 +92,8 @@ pub struct R3TargetBinder<'t> {
     pub directive_matcher: Option<&'t DirectiveMatcher>,
     /// Finds foreign components by the name of an element.
     pub foreign_component_matcher: Option<&'t SelectorlessMatcher<ForeignComponentMeta<'t>>>,
+    /// What the version of Angular has.
+    pub changes: Changes,
 }
 
 impl<'t> R3TargetBinder<'t> {
@@ -484,6 +487,7 @@ struct DirectiveBinder<'t, 'a> {
     directive_table: &'t [DirectiveMeta<'t>],
     directive_matcher: Option<&'t DirectiveMatcher>,
     foreign_matcher: Option<&'t SelectorlessMatcher<ForeignComponentMeta<'t>>>,
+    changes: Changes,
     /// Indicates whether we are visiting elements within a `defer` block.
     is_in_defer_block: bool,
     /// The first error. Upstream stops there; here the result is not used.
@@ -522,6 +526,7 @@ impl<'t, 'a> DirectiveBinder<'t, 'a> {
             directive_table: target.directives,
             directive_matcher: target.directive_matcher,
             foreign_matcher: target.foreign_component_matcher,
+            changes: target.changes,
             is_in_defer_block: false,
             error: None,
             css_selector: NodeSelector::default(),
@@ -735,7 +740,11 @@ impl<'t, 'a> DirectiveBinder<'t, 'a> {
         if matched_directives.is_empty() {
             return;
         }
-        let directives = self.dedupe_and_merge_directives(node, matched_directives);
+        let directives = if self.changes.has(Change::ConflictingHostDirectiveBindings) {
+            self.dedupe_and_merge_directives(node, matched_directives)
+        } else {
+            matched_directives.to_vec()
+        };
         self.used_directives.extend(&directives);
         if !self.is_in_defer_block {
             self.eager_directives.extend(&directives);

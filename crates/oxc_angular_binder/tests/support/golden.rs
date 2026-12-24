@@ -3,6 +3,7 @@
 use std::path::{Path, PathBuf};
 
 use oxc_allocator::Allocator;
+use oxc_angular_binder::changes::Changes;
 use oxc_angular_binder::directive_matching::{CssSelector, SelectorMatcher, SelectorlessMatcher};
 use oxc_angular_binder::offsets::OffsetMap;
 use oxc_angular_binder::property_mapping::{Binding, ClassPropertyMapping};
@@ -105,6 +106,7 @@ impl Target {
             directives: &directives,
             directive_matcher: matcher.as_ref(),
             foreign_component_matcher: foreign.as_ref(),
+            changes: Changes::NEWEST,
         };
         let ids = self.host_directives.iter().copied().map(DirectiveId);
         let host = host.map(|node| HostTarget { node, directives: ids.collect() });

@@ -204,6 +204,7 @@ fn run(case: &Case) -> Texts {
                 directives: &scope.metas,
                 directive_matcher: scope.matcher.as_ref(),
                 foreign_component_matcher: scope.foreign_matcher.as_ref(),
+                changes: Changes::NEWEST,
             };
             let host = element.as_ref().map(|node| HostTarget {
                 node,

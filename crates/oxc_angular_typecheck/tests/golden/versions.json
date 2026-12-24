@@ -1570,6 +1570,54 @@
    ]
  },
  {
+  "name": "host directives that are on an element more than once",
+  "changes": ["ConflictingHostDirectiveBindings"],
+  "tsconfig": "{\"compilerOptions\":{\"target\":\"es2022\",\"module\":\"es2022\",\"moduleResolution\":\"bundler\",\"strict\":true,\"noLib\":true,\"experimentalDecorators\":true,\"types\":[]},\"angularCompilerOptions\":{\"strictTemplates\":true},\"files\":[\"lib.d.ts\",\"main.ts\"]}",
+  "files": [
+   ["main.ts","import {\n  AnimationCallbackEvent, Component, CUSTOM_ELEMENTS_SCHEMA, Directive, EventEmitter, HostListener,\n  Input, Output, Pipe, TemplateRef, input, signal,\n} from '@angular/core';\nimport { NgForOf, NgIf } from '@angular/common';\n@Directive({ selector: '[host]' })\nexport class Host { @Input('host') value = 0; @Output() out = new EventEmitter<number>(); }\n@Directive({ selector: '[a]', hostDirectives: [{ directive: Host, inputs: ['host: d'] }] })\nexport class A {}\n@Directive({ selector: '[b]', hostDirectives: [{ directive: Host, inputs: ['host: e'] }] })\nexport class B {}\n@Directive({ selector: '[c]', hostDirectives: [{ directive: Host, outputs: ['out'] }] })\nexport class C {}\n@Component({\n  selector: 'app-main',\n  imports: [Host, A, B, C],\n  template: `<b a b [d]=\"s\" [e]=\"s\"></b> <b a [host]=\"s\" [d]=\"s\"></b> <b a c [d]=\"s\" (out)=\"f($event)\"></b>`,\n})\nexport class Main {\n  s = 'a'; f(value: string) {}\n}\n"]
+  ],
+  "reports": [
+    {
+     "from": "19.0.7",
+     "to": "21.2.28",
+     "diagnostics": [
+      {"code":2322,"category":"Error","file":"/main.ts","span":[773,1],"message":"Type 'string' is not assignable to type 'number'."},
+      {"code":2322,"category":"Error","file":"/main.ts","span":[781,1],"message":"Type 'string' is not assignable to type 'number'."},
+      {"code":2322,"category":"Error","file":"/main.ts","span":[810,1],"message":"Type 'string' is not assignable to type 'number'."},
+      {"code":2322,"category":"Error","file":"/main.ts","span":[799,4],"message":"Type 'string' is not assignable to type 'number'."},
+      {"code":2322,"category":"Error","file":"/main.ts","span":[830,1],"message":"Type 'string' is not assignable to type 'number'."},
+      {"code":2345,"category":"Error","file":"/main.ts","span":[846,6],"message":"Argument of type 'number' is not assignable to parameter of type 'string'."}
+     ]
+    },
+    {
+     "from": "22.0.8",
+     "to": "22.0.8",
+     "diagnostics": [
+      {"code":2322,"category":"Error","file":"/main.ts","span":[773,1],"message":"Type 'string' is not assignable to type 'number'."},
+      {"code":2322,"category":"Error","file":"/main.ts","span":[799,4],"message":"Type 'string' is not assignable to type 'number'."},
+      {"code":2322,"category":"Error","file":"/main.ts","span":[830,1],"message":"Type 'string' is not assignable to type 'number'."},
+      {"code":2345,"category":"Error","file":"/main.ts","span":[846,6],"message":"Argument of type 'number' is not assignable to parameter of type 'string'."},
+      {"code":"NG8002","category":"Error","file":"/main.ts","span":[780,7],"message":"Can't bind to 'e' since it isn't a known property of 'b'."},
+      {"code":"NG8002","category":"Error","file":"/main.ts","span":[809,7],"message":"Can't bind to 'd' since it isn't a known property of 'b'."},
+      {"code":-99,"category":"Error","file":"/main.ts","span":[766,1],"message":"Input declared in Host.value is exposed under the following conflicting names: \"d\", \"e\". An input can only be exposed under a single name."}
+     ]
+    },
+    {
+     "from": "22.2.7",
+     "to": "22.3.4",
+     "diagnostics": [
+      {"code":2322,"category":"Error","file":"/main.ts","span":[773,1],"message":"Type 'string' is not assignable to type 'number'."},
+      {"code":2322,"category":"Error","file":"/main.ts","span":[799,4],"message":"Type 'string' is not assignable to type 'number'."},
+      {"code":2322,"category":"Error","file":"/main.ts","span":[830,1],"message":"Type 'string' is not assignable to type 'number'."},
+      {"code":2345,"category":"Error","file":"/main.ts","span":[846,6],"message":"Argument of type 'number' is not assignable to parameter of type 'string'."},
+      {"code":"NG8002","category":"Error","file":"/main.ts","span":[780,7],"message":"Can't bind to 'e' since it isn't a known property of 'b'. Find more at https://next.angular.dev/errors/NG8002"},
+      {"code":"NG8002","category":"Error","file":"/main.ts","span":[809,7],"message":"Can't bind to 'd' since it isn't a known property of 'b'. Find more at https://next.angular.dev/errors/NG8002"},
+      {"code":"NG8024","category":"Error","file":"/main.ts","span":[766,1],"message":"Input declared in Host.value is exposed under the following conflicting names: \"d\", \"e\". An input can only be exposed under a single name. Find more at https://next.angular.dev/errors/NG8024"}
+     ]
+    }
+   ]
+ },
+ {
   "name": "conflicting names of host directives",
   "changes": ["ConflictingHostDirectiveBindings"],
   "tsconfig": "{\"compilerOptions\":{\"target\":\"es2022\",\"module\":\"es2022\",\"moduleResolution\":\"bundler\",\"strict\":true,\"noLib\":true,\"experimentalDecorators\":true,\"types\":[]},\"angularCompilerOptions\":{\"strictTemplates\":true},\"files\":[\"lib.d.ts\",\"main.ts\"]}",

@@ -334,6 +334,22 @@ export class Box {}`,
     }),
   },
   {
+    name: 'host directives that are on an element more than once',
+    changes: ['ConflictingHostDirectiveBindings'],
+    files: main('<b a b [d]="s" [e]="s"></b> <b a [host]="s" [d]="s"></b> <b a c [d]="s" (out)="f($event)"></b>', {
+      imports: 'Host, A, B, C',
+      before: `@Directive({ selector: '[host]' })
+export class Host { @Input('host') value = 0; @Output() out = new EventEmitter<number>(); }
+@Directive({ selector: '[a]', hostDirectives: [{ directive: Host, inputs: ['host: d'] }] })
+export class A {}
+@Directive({ selector: '[b]', hostDirectives: [{ directive: Host, inputs: ['host: e'] }] })
+export class B {}
+@Directive({ selector: '[c]', hostDirectives: [{ directive: Host, outputs: ['out'] }] })
+export class C {}`,
+      body: "s = 'a'; f(value: string) {}",
+    }),
+  },
+  {
     name: 'conflicting names of host directives',
     changes: ['ConflictingHostDirectiveBindings'],
     files: main('<b a b></b>', {

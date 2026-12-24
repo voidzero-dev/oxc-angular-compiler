@@ -207,7 +207,7 @@ impl<'o, 'r> CheckFiles<'o, 'r> {
         let mut bound = Vec::with_capacity(classes.len());
         for (at, class) in &classes {
             let made: &mut CheckedFile<T> = &mut made[*at];
-            let target = match class.bind() {
+            let target = match class.bind(self.options.config.changes) {
                 Ok(target) => target,
                 Err(error) => {
                     made.bind_errors.push((class.reference.class, error));
@@ -406,12 +406,13 @@ impl<T> CheckedFile<T> {
 }
 
 impl<'t> Pending<'t, '_> {
-    fn bind(&self) -> Result<R3BoundTarget<'_, 't>, BindError> {
+    fn bind(&self, changes: Changes) -> Result<R3BoundTarget<'_, 't>, BindError> {
         let binder = R3TargetBinder {
             directives: &self.scope.metas,
             directive_matcher: self.scope.matcher.as_ref(),
             // Upstream leaves it out for a directive. That has no template with a component.
             foreign_component_matcher: self.scope.foreign_matcher.as_ref(),
+            changes,
         };
         let template = self.template.as_ref().map(|template| template.nodes);
         let host = self.host.as_ref().map(|node| HostTarget {
