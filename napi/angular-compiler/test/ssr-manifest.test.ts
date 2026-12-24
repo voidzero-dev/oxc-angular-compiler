@@ -15,7 +15,7 @@ import { basename, dirname, join } from 'node:path'
 import { fileURLToPath, pathToFileURL } from 'node:url'
 import { runInNewContext } from 'node:vm'
 
-import { createBuilder, type InlineConfig } from 'vite'
+import { createBuilder, type InlineConfig, normalizePath } from 'vite'
 import { afterAll, describe, it, expect, onTestFinished } from 'vitest'
 /**
  * Tests for SSR manifest generation.
@@ -364,6 +364,52 @@ describe('SSR Manifest Generation (Issue #60)', () => {
       expect(app.baseHref).toBe("/o'app/")
       expect(await app.bootstrap()).toBe('bootstrap')
       expect(imported).toEqual([ssrEntryImport])
+    })
+
+    it('adds the event dispatch contract to index.server.html, like the Angular CLI', async () => {
+      // @angular/build src/utils/index-file/add-event-dispatch-contract.ts emits the
+      // script after the <body> start tag, then nonce.ts gives it the page's nonce.
+      const contract = 'window.a=`${1}\\`;"</p>"\n'
+      const script = (nonce = '') =>
+        `<script type="text/javascript" id="ng-event-dispatch-contract"${nonce}>${contract}</script>`
+      const cases: [string, string][] = [
+        [
+          '<html><body><app-root></app-root></body></html>',
+          `<html><body>${script()}<app-root></app-root></body></html>`,
+        ],
+        [
+          '<!-- <body> --><html>\r\n<BODY class="a>b" data-x=1\r\nhidden >\r<app-root></app-root>',
+          `<!-- <body> --><html>\n<BODY class="a>b" data-x=1\nhidden >${script()}\n<app-root></app-root>`,
+        ],
+        ['<body ngcm><app-root></app-root>', `<body ngcm>${script()}<app-root></app-root>`],
+        ['<body a=>x', `<body a=>${script()}x`],
+        ['<body/>x', `<body/>${script()}x`],
+        [
+          '<body><app-root ngCspNonce="a&quot;&amp;1"></app-root>',
+          `<body>${script(' nonce="a&quot;&amp;1"')}<app-root ngCspNonce="a&quot;&amp;1"></app-root>`,
+        ],
+        [
+          '<body><app-root ngCspNonce="{{ nonce }}"></app-root>',
+          `<body>${script(' nonce="{{ nonce }}"')}<app-root ngCspNonce="{{ nonce }}"></app-root>`,
+        ],
+        // No <body> start tag: the CLI adds nothing.
+        ['<html><app-root></app-root></html>', '<html><app-root></app-root></html>'],
+        ['<html><body class="x', '<html><body class="x'],
+        ['', ''],
+      ]
+      for (const [page, server] of cases) {
+        const manifest = { ssrEntryImport: './main.server', baseHref: '/', indexHtmlContent: page }
+        const pages = await readPages(
+          generateAppManifestCode({ ...manifest, eventDispatchContract: contract }),
+        )
+        expect(pages.server, page).toEqual({
+          size: Buffer.byteLength(server, 'utf-8'),
+          hash: '',
+          text: server,
+        })
+        // index.csr.html has no server-rendered page to replay events on.
+        expect(pages.csr, page).toEqual((await readPages(generateAppManifestCode(manifest))).csr)
+      }
     })
   })
 
@@ -739,15 +785,30 @@ describe('SSR Manifest Generation (Issue #60)', () => {
       [...roots, ...stamps].forEach((path) => rmSync(path, { recursive: true, force: true })),
     )
 
+    // The event dispatch contract of the @angular/core in tempRoot.
+    const CONTRACT = 'contract(`${1}`)\n'
+    /** index.server.html of `html`: the contract is after its `<body>`. */
+    const served = (html: string) =>
+      html.replace(
+        '<body>',
+        () =>
+          `<body><script type="text/javascript" id="ng-event-dispatch-contract">${CONTRACT}</script>`,
+      )
+
     /**
      * A root with the source index.html, an @angular/ssr before 22.2 (no
-     * beasties) and, when given, a built `dist/client/index.html`.
+     * beasties), an @angular/core with an event dispatch contract and, when
+     * given, a built `dist/client/index.html`.
      */
     function tempRoot(built?: string): string {
       const root = mkdtempSync(join(tmpdir(), 'oxc-angular-ssr-manifest-'))
       roots.push(root)
       writeFileSync(join(root, 'index.html'), SOURCE)
       writeSsrPackage(root, {})
+      const core = join(root, 'node_modules/@angular/core')
+      mkdirSync(core)
+      writeFileSync(join(core, 'package.json'), '{ "name": "@angular/core" }')
+      writeFileSync(join(core, 'event-dispatch-contract.min.js'), CONTRACT)
       if (built) {
         mkdirSync(join(root, 'dist/client'), { recursive: true })
         writeFileSync(join(root, 'dist/client/index.html'), built)
@@ -1005,7 +1066,7 @@ describe('SSR Manifest Generation (Issue #60)', () => {
         expect(await readPages(out!)).toEqual({
           names: ['index.csr.html', 'index.server.html'],
           csr: { size: 138, hash: '', text: BUILT.replace('<body>', '<body ngcm="">') },
-          server: { size: 130, hash: '', text: BUILT },
+          server: { size: Buffer.byteLength(served(BUILT)), hash: '', text: served(BUILT) },
         })
         // The server waited for this page, so the client does not rebuild it.
         expect(build.watched).toHaveLength(1)
@@ -1220,6 +1281,7 @@ describe('SSR Manifest Generation (Issue #60)', () => {
           ssrEntryImport: './main.server',
           baseHref: '/',
           indexHtmlContent: PAGE,
+          eventDispatchContract: CONTRACT,
         })
         expect(runInNewContext(literal(out))).toBe(runInNewContext(literal(outside)))
         // The text has LF where the page has CRLF or CR, so its size is 35, not 36.
@@ -1260,7 +1322,7 @@ describe('SSR Manifest Generation (Issue #60)', () => {
             hash: '',
             text: PAGE.replace('<body>', '<body ngcm="">'),
           },
-          server: { size: Buffer.byteLength(PAGE), hash: '', text: PAGE },
+          server: { size: Buffer.byteLength(served(PAGE)), hash: '', text: served(PAGE) },
         })
 
         // A server build that is not `--app --watch` emits no placeholders, so it fills in none.
@@ -1292,6 +1354,50 @@ describe('SSR Manifest Generation (Issue #60)', () => {
       expect(code).toContain('/assets/index-abc.js')
       expect(code).not.toContain('__oxc_angular')
       expect(build.warnings).toEqual([])
+    })
+
+    it('adds the event dispatch contract of the @angular/core that the entry imports', async () => {
+      const core = (root: string, dir: string, contract: string) => {
+        const path = join(root, dir, 'node_modules/@angular/core')
+        mkdirSync(path, { recursive: true })
+        writeFileSync(join(path, 'package.json'), '{}')
+        writeFileSync(join(path, 'event-dispatch-contract.min.js'), contract)
+      }
+      const contractOf = async (code: string | undefined) =>
+        /id="ng-event-dispatch-contract">(.*?)<\/script>/s.exec(
+          (await readPages(code!)).server.text,
+        )?.[1]
+
+      const root = tempRoot(BUILT)
+      expect(await contractOf((await serverBuild(root)).code)).toBe(CONTRACT)
+      core(root, 'src', 'nearer()')
+      expect(await contractOf((await serverBuild(root)).code)).toBe('nearer()')
+
+      // An entry in another package than the app: from main.server.ts.
+      const apart = tempRoot(BUILT)
+      rmSync(join(apart, 'node_modules/@angular/core'), { recursive: true })
+      core(apart, 'app', 'app()')
+      const build = app(apart, { options: { ssrEntry: 'app/src/main.server.ts' } })
+      expect(await contractOf((await build.server(ENGINE))[0])).toBe('app()')
+      expect(build.warnings).toEqual([])
+
+      // Not found: a warning for each entry, once.
+      rmSync(join(apart, 'app'), { recursive: true })
+      for (const watch of [false, true]) {
+        const none = app(apart, { builder: true, watch })
+        await none.clientStart()
+        await none.clientBundle(page(BUILT))
+        for (let round = 0; round < 2; round++) {
+          const [code] = await none.server(ENGINE)
+          expect(await contractOf(watch ? await none.render(code!) : code)).toBeUndefined()
+        }
+        expect(none.warnings).toEqual([
+          `could not read @angular/core/event-dispatch-contract.min.js from ${normalizePath(join(apart, 'src/server0.ts'))} ` +
+            '(Error: @angular/core not found), so rendered pages do not replay the events before ' +
+            'hydration, and `@defer` blocks with `hydrate on interaction` or `hydrate on hover` ' +
+            'do not hydrate.',
+        ])
+      }
     })
 
     it('falls back to a minimal page without any index.html', async () => {
@@ -1435,7 +1541,7 @@ describe('SSR Manifest Generation (Issue #60)', () => {
 
       it('lists the CSS files with a warning when @angular/ssr is not found at build time', async () => {
         const root = tempRoot()
-        rmSync(join(root, 'node_modules'), { recursive: true })
+        rmSync(join(root, 'node_modules/@angular/ssr'), { recursive: true })
         const build = app(root, { builder: true })
         await build.clientStart()
         await build.clientBundle({ ...page(CSS_PAGE), ...cssAsset('assets/index-abc.css', CSS) })
@@ -1451,7 +1557,7 @@ describe('SSR Manifest Generation (Issue #60)', () => {
       it('turns inlining off with inlineCriticalCss: false', async () => {
         // Without @angular/ssr too: nothing is resolved, so nothing warns.
         const noSsr = tempRoot()
-        rmSync(join(noSsr, 'node_modules'), { recursive: true })
+        rmSync(join(noSsr, 'node_modules/@angular/ssr'), { recursive: true })
         for (const root of [tempRoot(), newRoot(), noSsr]) {
           const { app, warnings } = await manifest(
             root,

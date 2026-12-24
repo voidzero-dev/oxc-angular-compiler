@@ -11,6 +11,7 @@
  * 2. Appends an import of the manifest setup to files that use AngularNodeAppEngine/AngularAppEngine
  * 3. Provides the client's built index.html as a server asset for SSR rendering
  * 4. Gives @angular/ssr the client's CSS for critical CSS inlining (see critical-css.ts)
+ * 5. Adds the event dispatch contract to the server's page, for event replay (see contractCode)
  *
  * @see https://github.com/voidzero-dev/oxc-angular-compiler/issues/60
  */
@@ -31,6 +32,7 @@ import {
   cssForLinkMedia,
   detectCriticalCss,
   findNonce,
+  findPackageJson,
   linkedCssFiles,
   linkedCssMedia,
   PLANS_KEEP_MEDIA,
@@ -99,17 +101,29 @@ export function generateAppManifestCode(options: {
   indexHtmlContent: string
   /** The manifest's critical CSS fields and CSS assets (see criticalCssCode); default: none. */
   criticalCss?: CriticalCssCode
+  /** The text of `@angular/core/event-dispatch-contract.min.js` (see contractCode); default: none. */
+  eventDispatchContract?: string
 }): string {
   const { ssrEntryImport, baseHref, indexHtmlContent, criticalCss = NO_CRITICAL_CSS } = options
-  return appManifestCode(
-    ssrEntryImport,
-    baseHref,
-    `\`${pageLiteralBody(indexHtmlContent)}\``,
-    String(pageSize(indexHtmlContent)),
-    String(ngcmOffset(indexHtmlContent)),
-    criticalCss.fields,
-    criticalCss.assets,
-  )
+  return appManifestCode(ssrEntryImport, baseHref, {
+    page: `\`${pageLiteralBody(indexHtmlContent)}\``,
+    size: String(pageSize(indexHtmlContent)),
+    ngcmAt: String(ngcmOffset(indexHtmlContent)),
+    contract: contractCode(indexHtmlContent, options.eventDispatchContract),
+    criticalCss,
+  })
+}
+
+/** What the app manifest takes from the page and its CSS, as JavaScript expressions. */
+interface PageCode {
+  page: string
+  /** The page's size (see pageSize). */
+  size: string
+  /** The page's ngcmOffset. */
+  ngcmAt: string
+  /** See contractCode. */
+  contract: string
+  criticalCss: CriticalCssCode
 }
 
 /** The critical CSS parts of the app manifest, as object literals of one line. */
@@ -241,18 +255,36 @@ export function ngcmOffset(page: string): number {
 }
 
 /**
- * The app manifest, with the page, its size and its ngcmOffset as JavaScript
- * expressions.
+ * What index.server.html adds to the page, as an array literal of one line: the
+ * offset in the text of the page (-1 to add nothing), the text and its size.
+ *
+ * Like the Angular CLI's addEventDispatchContract (@angular/build
+ * src/utils/index-file/add-event-dispatch-contract.ts), a script with `contract`
+ * goes after the first `<body>` start tag: it records the events before the
+ * app hydrates. @angular/platform-server fills it in when the app uses event
+ * replay or incremental hydration (`hydrate on interaction` and `hover` need it)
+ * and removes it otherwise, and it does neither without the script. The CLI's
+ * addNonce then gives the script the page's nonce. No `<body>` start tag adds
+ * nothing.
  */
-function appManifestCode(
-  ssrEntryImport: string,
-  baseHref: string,
-  page: string,
-  size: string,
-  ngcmAt: string,
-  criticalCssFields: string,
-  criticalCssAssets: string,
-): string {
+function contractCode(page: string, contract: string | undefined): string {
+  const html = pageText(page)
+  const tag = contract === undefined ? undefined : bodyStartTag(html)
+  if (!tag) return "[-1, '', 0]"
+  const nonce = findNonce(html)
+  const script =
+    '<script type="text/javascript" id="ng-event-dispatch-contract"' +
+    `${nonce ? ` nonce="${escapeAttribute(nonce)}"` : ''}>${contract}</script>`
+  return `[${tag.end}, ${guardedJson(script)}, ${Buffer.byteLength(script, 'utf-8')}]`
+}
+
+/** An attribute value as parse5 writes it between double quotes. */
+function escapeAttribute(value: string): string {
+  return value.replaceAll('&', '&amp;').replaceAll('\u00a0', '&nbsp;').replaceAll('"', '&quot;')
+}
+
+/** The app manifest for the page. */
+function appManifestCode(ssrEntryImport: string, baseHref: string, page: PageCode): string {
   // Like the Angular CLI in server output mode, ship the page as both assets.
   // `index.server.html` is rendered on the server. `index.csr.html` is served
   // as is: for `RenderMode.Client` routes, and by
@@ -260,8 +292,9 @@ function appManifestCode(
   // gone in 22) when a request fails header validation with no `allowedHosts`
   // (as here); later patches also fail any untrusted X-Forwarded-* header.
   // The page is embedded once; index.csr.html adds the CLI's `ngcm` attribute
-  // to its <body> (see ngcmOffset). @angular/ssr only calls `text()` of these
-  // two assets, never reads `size` or `hash`.
+  // to its <body> (see ngcmOffset), and index.server.html the CLI's event
+  // dispatch contract (see contractCode). @angular/ssr only calls `text()` of
+  // these two assets, never reads `size` or `hash`.
   // Like the CLI, the manifest gives @angular/ssr the client CSS, so rendered
   // pages get critical CSS: CSS server assets and `inlineCriticalCss` before
   // 22.2, `criticalCssPlans` and `nonce` in 22.2+ (see criticalCssCode). The
@@ -270,25 +303,24 @@ function appManifestCode(
   return `
 import { ɵsetAngularAppManifest as __oxc_setAppManifest } from '@angular/ssr';
 
-const __oxc_indexHtml = {
-  size: ${size},
+const __oxc_page = {
+  size: ${page.size},
   hash: '',
-  text: () => Promise.resolve(${page}),
+  text: () => Promise.resolve(${page.page}),
 };
+const __oxc_pageWith = (at, added, size) => ({
+  size: __oxc_page.size + size,
+  hash: '',
+  text: () => __oxc_page.text().then((html) => at < 0 ? html : html.slice(0, at) + added + html.slice(at)),
+});
 
-const __oxc_ngcmAt = ${ngcmAt};
-const __oxc_indexCsrHtml = {
-  size: __oxc_indexHtml.size + (__oxc_ngcmAt < 0 ? 0 : 8),
-  hash: '',
-  text: () =>
-    __oxc_indexHtml.text().then((html) =>
-      __oxc_ngcmAt < 0 ? html : html.slice(0, __oxc_ngcmAt) + ' ngcm=""' + html.slice(__oxc_ngcmAt),
-    ),
-};
+const __oxc_ngcmAt = ${page.ngcmAt};
+const __oxc_indexCsrHtml = __oxc_pageWith(__oxc_ngcmAt, ' ngcm=""', __oxc_ngcmAt < 0 ? 0 : 8);
+const __oxc_indexHtml = __oxc_pageWith(...${page.contract});
 
 __oxc_setAppManifest({
   bootstrap: () => import(${quoted(ssrEntryImport)}).then(m => m.default),
-  ...${criticalCssFields},
+  ...${page.criticalCss.fields},
   baseHref: ${quoted(baseHref)},
   locale: undefined,
   routes: undefined,
@@ -296,7 +328,7 @@ __oxc_setAppManifest({
   assets: ${mapAndObject(`{
     'index.csr.html': __oxc_indexCsrHtml,
     'index.server.html': __oxc_indexHtml,
-    ...${criticalCssAssets},
+    ...${page.criticalCss.assets},
   }`)},
 });
 `
@@ -435,6 +467,18 @@ function bundleCss(bundle: Rolldown.OutputBundle): CssFile[] {
   return files
 }
 
+/**
+ * The text of `@angular/core/event-dispatch-contract.min.js`, which the Angular
+ * CLI reads too, from the @angular/core that one of the files imports.
+ */
+async function readEventDispatchContract(fromFiles: string[]): Promise<string> {
+  for (const file of fromFiles) {
+    const core = findPackageJson('@angular/core', dirname(file))
+    if (core) return readFile(join(dirname(core), 'event-dispatch-contract.min.js'), 'utf-8')
+  }
+  throw new Error('@angular/core not found')
+}
+
 /** What a server embeds from a client round, to compare rounds. */
 function clientKey(page: string, css: readonly CssFile[]): string {
   return JSON.stringify([page, css])
@@ -549,6 +593,8 @@ export function ssrManifestPlugin(options: SsrManifestPluginOptions): Plugin {
   // Object literals of the critical CSS fields and the CSS assets (see criticalCssCode).
   const CSS_FIELDS_TOKEN = `${PAGE_PREFIX}_css_fields_${nonce}__`
   const CSS_ASSETS_TOKEN = `${PAGE_PREFIX}_css_assets_${nonce}__`
+  // The array literal of contractCode.
+  const CONTRACT_TOKEN = `${PAGE_PREFIX}_contract_${nonce}__`
   const inlineCriticalCss = options.inlineCriticalCss !== false
 
   let resolvedConfig: ResolvedConfig
@@ -604,6 +650,25 @@ export function ssrManifestPlugin(options: SsrManifestPluginOptions): Plugin {
       warn(result.warning)
     }
     return result
+  }
+
+  // The event dispatch contract of the @angular/core of each server entry.
+  const eventDispatchContracts = new Map<string, Promise<string | undefined>>()
+  const eventDispatchContract = (entry: string, warn: (message: string) => void) => {
+    let contract = eventDispatchContracts.get(entry)
+    if (!contract) {
+      contract = readEventDispatchContract([entry, ssrEntryPath]).catch((error: unknown) => {
+        // Once per entry, also across watch rounds.
+        warn(
+          `could not read @angular/core/event-dispatch-contract.min.js from ${entry} ` +
+            `(${String(error)}), so rendered pages do not replay the events before hydration, ` +
+            'and `@defer` blocks with `hydrate on interaction` or `hydrate on hover` do not hydrate.',
+        )
+        return undefined
+      })
+      eventDispatchContracts.set(entry, contract)
+    }
+    return contract
   }
 
   const serverState = (name: string): ServerState => {
@@ -876,15 +941,13 @@ export function ssrManifestPlugin(options: SsrManifestPluginOptions): Plugin {
         let appManifest: string
         if (isAppWatchServer(this.environment, this.meta)) {
           watchEntries.set(this.environment.name, entry)
-          appManifest = appManifestCode(
-            ssrEntryImport,
-            baseHref,
-            PAGE_TOKEN,
-            PAGE_SIZE_TOKEN,
-            PAGE_NGCM_TOKEN,
-            CSS_FIELDS_TOKEN,
-            CSS_ASSETS_TOKEN,
-          )
+          appManifest = appManifestCode(ssrEntryImport, baseHref, {
+            page: PAGE_TOKEN,
+            size: PAGE_SIZE_TOKEN,
+            ngcmAt: PAGE_NGCM_TOKEN,
+            contract: CONTRACT_TOKEN,
+            criticalCss: { fields: CSS_FIELDS_TOKEN, assets: CSS_ASSETS_TOKEN },
+          })
         } else {
           const page = indexHtmlContent || ''
           const warn = (message: string) => this.warn(message)
@@ -899,6 +962,7 @@ export function ssrManifestPlugin(options: SsrManifestPluginOptions): Plugin {
               resolvedConfig.base,
               warn,
             ),
+            eventDispatchContract: await eventDispatchContract(entry, warn),
           })
         }
 
@@ -971,6 +1035,10 @@ export function ssrManifestPlugin(options: SsrManifestPluginOptions): Plugin {
         const support = entry === undefined ? undefined : await detectSupport(entry, warn)
         // One line each (see CriticalCssCode), and the CSS file count may change between rounds.
         const criticalCss = criticalCssCode(support, page, css, resolvedConfig.base, warn)
+        const contract = contractCode(
+          page,
+          entry === undefined ? undefined : await eventDispatchContract(entry, warn),
+        )
 
         // One line, so the code after it keeps its line in the source map. A
         // template literal reads CRLF and CR as LF, so the text is the same as
@@ -982,6 +1050,7 @@ export function ssrManifestPlugin(options: SsrManifestPluginOptions): Plugin {
             .replaceAll(PAGE_NGCM_TOKEN, String(ngcmOffset(page)))
             .replaceAll(CSS_FIELDS_TOKEN, () => criticalCss.fields)
             .replaceAll(CSS_ASSETS_TOKEN, () => criticalCss.assets)
+            .replaceAll(CONTRACT_TOKEN, () => contract)
             .replaceAll(PAGE_TOKEN, () => literal),
           map: null,
         }

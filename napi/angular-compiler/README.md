@@ -412,6 +412,17 @@ would lack the linker, `ngServerMode` and the other defines. Other dependencies
 stay external, unless you set `ssr.noExternal`. An entry of `ssr.external` wins.
 In Vitest, the plugin sets neither: use `test.server.deps.inline` there.
 
+### Event replay and incremental hydration
+
+Like the Angular CLI, the plugin puts the event dispatch contract of the
+installed `@angular/core` at the start of the `<body>` of the page the server
+renders. This small inline script records events until the app hydrates:
+`withEventReplay()`, `@defer (hydrate on interaction)` and
+`@defer (hydrate on hover)` do not work without it. `@angular/ssr` removes it
+from the page when the app uses neither. It gets the page's `ngCspNonce` as
+`nonce`. `index.csr.html`, which has nothing to hydrate, does not have it, and
+neither has a page whose `index.html` has no `<body>` tag.
+
 ### Critical CSS in SSR
 
 Like the Angular CLI, the SSR manifest gives `@angular/ssr` the CSS files of

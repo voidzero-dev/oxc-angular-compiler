@@ -103,7 +103,7 @@ export async function detectCriticalCss(fromFile: string): Promise<CriticalCssSu
  * from NODE_PATH (which pnpm sets for its scripts), where @angular/ssr's own
  * `import 'beasties/runtime'` does not look.
  */
-function findPackageJson(name: string, fromDir: string): string | undefined {
+export function findPackageJson(name: string, fromDir: string): string | undefined {
   for (let dir = fromDir; ; dir = dirname(dir)) {
     if (basename(dir) !== 'node_modules') {
       const path = join(dir, 'node_modules', name, 'package.json')
