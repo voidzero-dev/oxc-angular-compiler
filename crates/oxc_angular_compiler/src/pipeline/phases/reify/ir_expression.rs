@@ -5,18 +5,18 @@ use oxc_str::Ident;
 
 use crate::ast::expression::AngularExpression;
 use crate::ir::expression::{IrExpression, TwoWayBindingSetExpr};
-use crate::ir::ops::XrefId;
+use crate::ir::ops::{UpdateOp, XrefId};
 use crate::output::ast::{
     ArrowFunctionBody, ArrowFunctionExpr, BinaryOperator, BinaryOperatorExpr, ConditionalExpr,
-    FnParam, InvokeFunctionExpr, LiteralArrayExpr, LiteralExpr, LiteralMapEntry, LiteralMapExpr,
-    LiteralValue, OutputExpression, ParenthesizedExpr, ReadKeyExpr, ReadPropExpr, ReadVarExpr,
-    SpreadElementExpr,
+    DeclareVarStmt, FnParam, InvokeFunctionExpr, LiteralArrayExpr, LiteralExpr, LiteralMapEntry,
+    LiteralMapExpr, LiteralValue, OutputExpression, OutputStatement, ParenthesizedExpr,
+    ReadKeyExpr, ReadPropExpr, ReadVarExpr, ReturnStatement, SpreadElementExpr,
 };
 use crate::pipeline::expression_store::ExpressionStore;
 use crate::r3::{Identifiers, get_pipe_bind_instruction, get_pure_function_instruction};
 
 use super::angular_expression::convert_angular_expression;
-use super::utils::{create_instruction_call_expr, create_value_interpolate_expr};
+use super::utils::{create_instruction_call_expr, create_value_interpolate_expr, with_source_span};
 
 /// Converts an IR expression to an output expression.
 ///
@@ -45,27 +45,25 @@ pub fn convert_ir_expression<'a>(
                 }
             };
             OutputExpression::ReadVar(Box::new_in(
-                ReadVarExpr { name: var_name, source_span: var.source_span },
+                ReadVarExpr { name: var_name, source_span: None },
                 &allocator,
             ))
         }
 
-        IrExpression::Context(ctx) => {
+        IrExpression::Context(_) => {
             // Reference to the component context
             // This becomes `ctx` in the generated code
             OutputExpression::ReadVar(Box::new_in(
-                ReadVarExpr { name: Ident::from("ctx"), source_span: ctx.source_span },
+                ReadVarExpr { name: Ident::from("ctx"), source_span: None },
                 &allocator,
             ))
         }
 
         IrExpression::LexicalRead(lexical) => {
-            // Special cases for function parameters or context reference
-            // $event is a function parameter in event handlers
             // ctx is the context parameter itself (from resolve_contexts for conditional aliases)
-            if lexical.name.as_str() == "$event" || lexical.name.as_str() == "ctx" {
+            if lexical.name.as_str() == "ctx" {
                 OutputExpression::ReadVar(Box::new_in(
-                    ReadVarExpr { name: lexical.name.clone(), source_span: lexical.source_span },
+                    ReadVarExpr { name: lexical.name.clone(), source_span: None },
                     &allocator,
                 ))
             } else {
@@ -100,10 +98,10 @@ pub fn convert_ir_expression<'a>(
             convert_angular_expression(allocator, angular_expr, root_xref)
         }
 
-        IrExpression::Empty(empty) => {
+        IrExpression::Empty(_) => {
             // Empty expression becomes undefined
             OutputExpression::Literal(Box::new_in(
-                LiteralExpr { value: LiteralValue::Undefined, source_span: empty.source_span },
+                LiteralExpr { value: LiteralValue::Undefined, source_span: None },
                 &allocator,
             ))
         }
@@ -197,7 +195,7 @@ pub fn convert_ir_expression<'a>(
             let slot = pipe
                 .target_slot
                 .slot
-                .map_or(LiteralValue::Null, |slot| LiteralValue::Number(slot.0 as f64));
+                .map_or(LiteralValue::Null, |slot| LiteralValue::Number(f64::from(slot.0)));
             args.push(OutputExpression::Literal(Box::new_in(
                 LiteralExpr { value: slot, source_span: None },
                 &allocator,
@@ -329,10 +327,7 @@ pub fn convert_ir_expression<'a>(
             // Just output the slot number as a literal (-1.0 if no slot)
             let value = if let Some(slot) = slot_lit.slot.slot { slot.0 as f64 } else { -1.0 };
             OutputExpression::Literal(Box::new_in(
-                LiteralExpr {
-                    value: LiteralValue::Number(value),
-                    source_span: slot_lit.source_span,
-                },
+                LiteralExpr { value: LiteralValue::Number(value), source_span: None },
                 &allocator,
             ))
         }
@@ -347,7 +342,13 @@ pub fn convert_ir_expression<'a>(
                 expressions,
                 root_xref,
             ));
-            create_instruction_call_expr(allocator, core_namespace, Identifiers::STORE_LET, args)
+            let call = create_instruction_call_expr(
+                allocator,
+                core_namespace,
+                Identifiers::STORE_LET,
+                args,
+            );
+            with_source_span(call, Some(store.source_span))
         }
 
         IrExpression::ContextLetReference(ctx_let) => {
@@ -482,7 +483,7 @@ pub fn convert_ir_expression<'a>(
             // For single expression with empty surrounding strings, use ɵɵinterpolate(expr)
             // This is the simple form that just stringifies the value without prefix/suffix.
             // Note: we use expr_count=0 to select ɵɵinterpolate instead of ɵɵinterpolate1.
-            if expr_count == 1 && interp.strings.iter().all(|s| s.is_empty()) {
+            let call = if expr_count == 1 && interp.strings.iter().all(|s| s.is_empty()) {
                 args.push(convert_ir_expression(
                     &allocator,
                     core_namespace,
@@ -528,7 +529,8 @@ pub fn convert_ir_expression<'a>(
                     }
                 }
                 create_value_interpolate_expr(allocator, core_namespace, args, expr_count)
-            }
+            };
+            with_source_span(call, interp.source_span)
         }
 
         IrExpression::TwoWayBindingSet(tbs) => {
@@ -1023,6 +1025,9 @@ pub fn convert_ir_expression<'a>(
                     quoted,
                     is_spread,
                     key_as_written: false,
+                    shorthand: false,
+                    comments: None,
+                    key_span: None,
                 });
             }
             OutputExpression::LiteralMap(Box::new_in(
@@ -1068,6 +1073,9 @@ pub fn convert_ir_expression<'a>(
                     quoted,
                     is_spread,
                     key_as_written: false,
+                    shorthand: false,
+                    comments: None,
+                    key_span: None,
                 });
             }
             OutputExpression::LiteralMap(Box::new_in(
@@ -1308,12 +1316,35 @@ pub fn convert_ir_expression<'a>(
                 expressions,
                 root_xref,
             );
+            // The declarations of its temporary variables, the only operations of one in place.
+            let mut statements = OxcVec::new_in(&allocator);
+            for op in &arrow_fn.ops {
+                if let UpdateOp::Statement(op) = op
+                    && let OutputStatement::DeclareVar(variable) = &op.statement
+                {
+                    statements.push(OutputStatement::DeclareVar(Box::new_in(
+                        DeclareVarStmt {
+                            name: variable.name,
+                            value: None,
+                            modifiers: variable.modifiers,
+                            leading_comment: None,
+                            source_span: None,
+                        },
+                        &allocator,
+                    )));
+                }
+            }
+            let body = if statements.is_empty() {
+                ArrowFunctionBody::Expression(Box::new_in(body, &allocator))
+            } else {
+                statements.push(OutputStatement::Return(Box::new_in(
+                    ReturnStatement { value: body, source_span: None },
+                    &allocator,
+                )));
+                ArrowFunctionBody::Statements(statements)
+            };
             OutputExpression::ArrowFunction(Box::new_in(
-                ArrowFunctionExpr {
-                    params,
-                    body: ArrowFunctionBody::Expression(Box::new_in(body, &allocator)),
-                    source_span: arrow_fn.source_span,
-                },
+                ArrowFunctionExpr { params, body, source_span: arrow_fn.source_span },
                 &allocator,
             ))
         }
@@ -1416,74 +1447,38 @@ fn is_settable_property_target(target: &IrExpression<'_>) -> bool {
 }
 
 /// Creates an assignment expression (target = value).
+///
+/// A `?.` in the chain of the target, which JavaScript does not let assign to, becomes a `.`. The
+/// template has an error then. Those in its keys stay: `obj[a?.b] = $event`.
 fn create_assignment<'a>(
     allocator: &'a oxc_allocator::Allocator,
     target: &OutputExpression<'a>,
     value: &OutputExpression<'a>,
 ) -> OutputExpression<'a> {
+    let mut target = target.clone_in(allocator);
+    let mut link = &mut target;
+    loop {
+        link = match link {
+            OutputExpression::ReadProp(read) => {
+                read.optional = false;
+                &mut read.receiver
+            }
+            OutputExpression::ReadKey(read) => {
+                read.optional = false;
+                &mut read.receiver
+            }
+            _ => break,
+        };
+    }
     OutputExpression::BinaryOperator(Box::new_in(
         BinaryOperatorExpr {
             operator: BinaryOperator::Assign,
-            lhs: Box::new_in(clone_output_expression(allocator, target), &allocator),
-            rhs: Box::new_in(clone_output_expression(allocator, value), &allocator),
+            lhs: Box::new_in(target, &allocator),
+            rhs: Box::new_in(value.clone_in(allocator), &allocator),
             source_span: None,
         },
         &allocator,
     ))
-}
-
-/// Clones an output expression (shallow clone for use in multiple places).
-fn clone_output_expression<'a>(
-    allocator: &'a oxc_allocator::Allocator,
-    expr: &OutputExpression<'a>,
-) -> OutputExpression<'a> {
-    match expr {
-        OutputExpression::ReadVar(rv) => OutputExpression::ReadVar(Box::new_in(
-            ReadVarExpr { name: rv.name.clone(), source_span: rv.source_span },
-            &allocator,
-        )),
-        OutputExpression::ReadProp(rp) => OutputExpression::ReadProp(Box::new_in(
-            ReadPropExpr {
-                receiver: Box::new_in(clone_output_expression(allocator, &rp.receiver), &allocator),
-                name: rp.name.clone(),
-                // Intentionally non-optional: `clone_output_expression` is only used to
-                // build the write-back assignment `target = value` for two-way bindings
-                // (see `create_assignment`), and an optional chain (`a?.b`) is not a legal
-                // assignment target — emitting `a?.b = $event` would be a JS SyntaxError.
-                optional: false,
-                source_span: rp.source_span,
-            },
-            &allocator,
-        )),
-        OutputExpression::ReadKey(rk) => OutputExpression::ReadKey(Box::new_in(
-            ReadKeyExpr {
-                receiver: Box::new_in(clone_output_expression(allocator, &rk.receiver), &allocator),
-                index: Box::new_in(clone_output_expression(allocator, &rk.index), &allocator),
-                // Non-optional for the same reason as the `ReadProp` arm above: this
-                // clone only ever forms a two-way write-back assignment target.
-                optional: false,
-                source_span: rk.source_span,
-            },
-            &allocator,
-        )),
-        OutputExpression::Literal(lit) => OutputExpression::Literal(Box::new_in(
-            LiteralExpr { value: clone_literal_value(&lit.value), source_span: lit.source_span },
-            &allocator,
-        )),
-        // For all other types, use the built-in clone_in
-        other => other.clone_in(allocator),
-    }
-}
-
-/// Clones a literal value.
-fn clone_literal_value<'a>(value: &LiteralValue<'a>) -> LiteralValue<'a> {
-    match value {
-        LiteralValue::Null => LiteralValue::Null,
-        LiteralValue::Undefined => LiteralValue::Undefined,
-        LiteralValue::Boolean(b) => LiteralValue::Boolean(*b),
-        LiteralValue::Number(n) => LiteralValue::Number(*n),
-        LiteralValue::String(s) => LiteralValue::String(s.clone()),
-    }
 }
 
 /// Converts an IR binary operator to an output binary operator.

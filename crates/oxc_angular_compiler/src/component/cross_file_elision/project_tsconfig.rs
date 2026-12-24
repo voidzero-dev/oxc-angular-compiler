@@ -30,7 +30,6 @@
 
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, LazyLock, Mutex, PoisonError};
-use std::time::SystemTime;
 
 use oxc_resolver::{
     ResolveError, ResolveOptions, Resolver, TsConfig, TsconfigDiscovery, TsconfigOptions,
@@ -38,12 +37,7 @@ use oxc_resolver::{
 };
 use rustc_hash::{FxHashMap, FxHashSet};
 
-/// When a file was last changed, and its size; `None` when it can't be read.
-type FileStamp = Option<(Option<SystemTime>, u64)>;
-
-fn stamp(path: &Path) -> FileStamp {
-    std::fs::metadata(path).ok().map(|meta| (meta.modified().ok(), meta.len()))
-}
+use crate::util::file_stamp::FileStamp;
 
 /// A loaded tsconfig, with the resolver that loaded it: it finds the
 /// project a file belongs to among the tsconfigs already loaded.
@@ -58,7 +52,7 @@ struct Entry {
     /// the way points elsewhere, it names a file never stamped.
     config_file: PathBuf,
     loaded: Option<Arc<Loaded>>,
-    files: Vec<(PathBuf, FileStamp)>,
+    files: Vec<(PathBuf, Option<FileStamp>)>,
 }
 
 /// `tsconfig_path`, relative to the current directory when it is relative,
@@ -101,12 +95,12 @@ fn load(tsconfig_path: &Path) -> Option<Arc<Loaded>> {
     let config_file = PathBuf::from(super::real_path(tsconfig_path));
     if let Some(entry) = CACHE.lock().unwrap_or_else(PoisonError::into_inner).get(tsconfig_path)
         && entry.config_file == config_file
-        && entry.files.iter().all(|(file, read_at)| stamp(file) == *read_at)
+        && entry.files.iter().all(|(file, read_at)| FileStamp::of(file) == *read_at)
     {
         return entry.loaded.clone();
     }
     // Stamped before reading: an edit made while reading is seen next time.
-    let mut files = vec![(config_file.clone(), stamp(&config_file))];
+    let mut files = vec![(config_file.clone(), FileStamp::of(&config_file))];
     let resolver = Resolver::new(ResolveOptions {
         tsconfig: Some(TsconfigDiscovery::Manual(TsconfigOptions {
             config_file: config_file.clone(),
@@ -142,7 +136,7 @@ fn load(tsconfig_path: &Path) -> Option<Arc<Loaded>> {
 /// read but could not, with its stamp now. Returns whether a change to the
 /// files stamped shows every change that would load differently: `false`
 /// when something it names could not be loaded from a known path.
-fn collect_files(tsconfig: &Arc<TsConfig>, files: &mut Vec<(PathBuf, FileStamp)>) -> bool {
+fn collect_files(tsconfig: &Arc<TsConfig>, files: &mut Vec<(PathBuf, Option<FileStamp>)>) -> bool {
     let mut seen: FxHashSet<PathBuf> = files.iter().map(|(file, _)| file.clone()).collect();
     let mut complete = true;
     let mut pending = vec![Arc::clone(tsconfig)];
@@ -180,7 +174,7 @@ fn collect_files(tsconfig: &Arc<TsConfig>, files: &mut Vec<(PathBuf, FileStamp)>
             .chain(missing);
         for file in read {
             if seen.insert(file.clone()) {
-                let read_at = stamp(&file);
+                let read_at = FileStamp::of(&file);
                 files.push((file, read_at));
             }
         }

@@ -8,7 +8,7 @@
 //! Expected text is what `@angular/compiler-cli` 22.2.3 writes for the same
 //! sources, except that a barrel is kept as written.
 
-use std::collections::HashMap;
+use indexmap::IndexMap;
 
 use oxc_allocator::Allocator;
 use oxc_angular_compiler::{
@@ -29,7 +29,7 @@ fn transform(source: &str, mode: CompilationMode) -> TransformResult {
 fn dts<'r>(
     result: &'r TransformResult,
     class_name: &str,
-) -> (&'r str, &'r HashMap<String, String>) {
+) -> (&'r str, &'r IndexMap<String, String>) {
     let decl = result
         .dts_declarations
         .iter()
@@ -38,7 +38,7 @@ fn dts<'r>(
     (&decl.members, &decl.namespace_imports)
 }
 
-fn map(entries: &[(&str, &str)]) -> HashMap<String, String> {
+fn map(entries: &[(&str, &str)]) -> IndexMap<String, String> {
     entries.iter().map(|(alias, module)| ((*alias).to_string(), (*module).to_string())).collect()
 }
 
@@ -447,4 +447,21 @@ export class XM {}
             );
         }
     }
+}
+
+/// ngtsc writes the bare `Generic`, which doesn't type-check ("requires 2 type
+/// argument(s)"), while it writes the arguments for every other class.
+#[test]
+fn a_generic_ng_module_has_type_arguments() {
+    let source = "import { NgModule } from '@angular/core';
+@NgModule({}) export class Generic<A, B = A> {}
+";
+    let result = transform(source, CompilationMode::Full);
+    let (members, _) = dts(&result, "Generic");
+    assert_eq!(
+        members,
+        "static ɵfac: i0.ɵɵFactoryDeclaration<Generic<any, any>, never>;
+static ɵmod: i0.ɵɵNgModuleDeclaration<Generic<any, any>, never, never, never>;
+static ɵinj: i0.ɵɵInjectorDeclaration<Generic<any, any>>;"
+    );
 }

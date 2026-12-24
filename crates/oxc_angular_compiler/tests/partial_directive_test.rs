@@ -210,6 +210,7 @@ fn host_directive_with_forward_ref_wraps_directive() {
     let manual_meta = R3DirectiveMetadata {
         name: Ident::from("HostingDir"),
         r#type: read_var(&allocator, "HostingDir"),
+        type_span: oxc_span::Span::empty(0),
         type_argument_count: 0,
         deps: None::<Vec<'_, FacDep<'_>>>,
         selector: Some(Ident::from("[hostingDir]")),
@@ -217,6 +218,7 @@ fn host_directive_with_forward_ref_wraps_directive() {
         view_queries: Vec::new_in(&&allocator),
         host: R3HostMetadata::new(&allocator),
         uses_on_changes: false,
+        control_create: None,
         inputs: Vec::new_in(&&allocator),
         outputs: Vec::new_in(&&allocator),
         uses_inheritance: false,
@@ -244,7 +246,7 @@ fn host_directive_with_forward_ref_wraps_directive() {
     );
     let js = emit(&expr);
     assert!(
-        js.contains("forwardRef(function") && js.contains("return FwdHostDir"),
+        js.contains("forwardRef(() =>FwdHostDir)"),
         "expected forwardRef-wrapped host directive, got: {js}"
     );
 }
@@ -261,6 +263,7 @@ fn outputs_emitted_as_object_map() {
     let meta = R3DirectiveMetadata {
         name: Ident::from("MyDir"),
         r#type: read_var(&allocator, "MyDir"),
+        type_span: oxc_span::Span::empty(0),
         type_argument_count: 0,
         deps: None::<Vec<'_, FacDep<'_>>>,
         selector: Some(Ident::from("[myDir]")),
@@ -268,6 +271,7 @@ fn outputs_emitted_as_object_map() {
         view_queries: Vec::new_in(&&allocator),
         host: R3HostMetadata::new(&allocator),
         uses_on_changes: false,
+        control_create: None,
         inputs: Vec::new_in(&&allocator),
         outputs,
         uses_inheritance: false,
@@ -306,6 +310,7 @@ fn directive_uses_inheritance_and_on_changes() {
     let manual = R3DirectiveMetadata {
         name: Ident::from("InheritingDir"),
         r#type: read_var(&allocator, "InheritingDir"),
+        type_span: oxc_span::Span::empty(0),
         type_argument_count: 0,
         deps: None::<Vec<'_, FacDep<'_>>>,
         selector: Some(Ident::from("[inheritingDir]")),
@@ -313,6 +318,7 @@ fn directive_uses_inheritance_and_on_changes() {
         view_queries: Vec::new_in(&&allocator),
         host: R3HostMetadata::new(&allocator),
         uses_on_changes: true,
+        control_create: None,
         inputs: Vec::new_in(&&allocator),
         outputs: Vec::new_in(&&allocator),
         uses_inheritance: true,
@@ -340,6 +346,7 @@ fn directive_export_as_emitted_as_string_array() {
     let meta = R3DirectiveMetadata {
         name: Ident::from("MyDir"),
         r#type: read_var(&allocator, "MyDir"),
+        type_span: oxc_span::Span::empty(0),
         type_argument_count: 0,
         deps: None::<Vec<'_, FacDep<'_>>>,
         selector: Some(Ident::from("[myDir]")),
@@ -347,6 +354,7 @@ fn directive_export_as_emitted_as_string_array() {
         view_queries: Vec::new_in(&&allocator),
         host: R3HostMetadata::new(&allocator),
         uses_on_changes: false,
+        control_create: None,
         inputs: Vec::new_in(&&allocator),
         outputs: Vec::new_in(&&allocator),
         uses_inheritance: false,

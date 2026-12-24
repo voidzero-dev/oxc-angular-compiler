@@ -25,24 +25,6 @@ pub fn parse_deferred_time(value: &str) -> Option<f64> {
     Some(number.parse::<f64>().ok()? * multiplier)
 }
 
-/// Gets the start position of trigger parameters (after the keyword).
-/// This strips the keyword (like "minimum" or "after") and returns the rest.
-pub fn get_trigger_parameters_start(expression: &str) -> usize {
-    // Find the first whitespace after the keyword
-    for (i, c) in expression.char_indices() {
-        if c.is_whitespace() {
-            // Skip all whitespace
-            for (j, c2) in expression[i..].char_indices() {
-                if !c2.is_whitespace() {
-                    return i + j;
-                }
-            }
-            return expression.len();
-        }
-    }
-    expression.len()
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;

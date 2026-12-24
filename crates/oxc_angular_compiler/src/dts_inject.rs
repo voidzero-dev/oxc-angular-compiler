@@ -25,12 +25,14 @@
 //! alias per module identity, collision-free against every identifier in
 //! the emitted file.
 
+use std::borrow::Cow;
+
 use rustc_hash::{FxHashMap, FxHashSet};
 
 use oxc_allocator::Allocator;
 use oxc_ast::ast::{
-    ClassBody, ClassElement, Declaration, Expression, ImportDeclarationSpecifier, Program,
-    PropertyKey, Statement, TSNamespaceDeclarationBody, TSQualifiedName, TSTypeName,
+    ClassBody, ClassElement, Declaration, ImportDeclarationSpecifier, Program, PropertyKey,
+    Statement, TSNamespaceDeclarationBody, TSQualifiedName, TSTypeName,
 };
 use oxc_ast_visit::{Visit, walk};
 use oxc_parser::Parser;
@@ -85,12 +87,12 @@ struct MemberHead {
 
 /// `i0`, `i0_1`, `i0_2`, … — the first name not colliding with `names`.
 /// Matches `check_unique_identifier_name` in ngtsc's ImportManager.
-fn uniquify_identifier(base: &str, names: &FxHashSet<String>) -> String {
+fn uniquify_identifier(base: &str, names: &FxHashSet<Cow<'_, str>>) -> String {
     if !names.contains(base) {
         return base.to_string();
     }
     let mut counter = 1;
-    while names.contains(&format!("{base}_{counter}")) {
+    while names.contains(format!("{base}_{counter}").as_str()) {
         counter += 1;
     }
     format!("{base}_{counter}")
@@ -120,120 +122,98 @@ fn namespace_imports_of(program: &Program<'_>) -> FxHashMap<String, String> {
 /// visitor collected (`IdentifierName`, `IdentifierReference`,
 /// `BindingIdentifier`, `LabelIdentifier`).
 struct IdentifierCollector<'a> {
-    names: &'a mut FxHashSet<String>,
+    names: FxHashSet<Cow<'a, str>>,
 }
 
-impl<'a> Visit<'a> for IdentifierCollector<'_> {
+impl<'a> Visit<'a> for IdentifierCollector<'a> {
     fn visit_identifier_name(&mut self, it: &oxc_ast::ast::IdentifierName<'a>) {
-        self.names.insert(it.name.to_string());
+        self.names.insert(it.name.as_str().into());
         walk::walk_identifier_name(self, it);
     }
 
     fn visit_identifier_reference(&mut self, it: &oxc_ast::ast::IdentifierReference<'a>) {
-        self.names.insert(it.name.to_string());
+        self.names.insert(it.name.as_str().into());
         walk::walk_identifier_reference(self, it);
     }
 
     fn visit_binding_identifier(&mut self, it: &oxc_ast::ast::BindingIdentifier<'a>) {
-        self.names.insert(it.name.to_string());
+        self.names.insert(it.name.as_str().into());
         walk::walk_binding_identifier(self, it);
     }
 
     fn visit_label_identifier(&mut self, it: &oxc_ast::ast::LabelIdentifier<'a>) {
-        self.names.insert(it.name.to_string());
+        self.names.insert(it.name.as_str().into());
         walk::walk_label_identifier(self, it);
     }
 }
 
-fn collect_identifiers(program: &Program<'_>) -> FxHashSet<String> {
-    let mut names = FxHashSet::default();
-    let mut collector = IdentifierCollector { names: &mut names };
+fn collect_identifiers<'a>(program: &Program<'a>) -> FxHashSet<Cow<'a, str>> {
+    let mut collector = IdentifierCollector { names: FxHashSet::default() };
     collector.visit_program(program);
-    names
+    collector.names
 }
 
-/// The `ClassBody` of the class named `class_name`, searching through
-/// export wrappers and ambient module blocks (the latter covers
-/// `declare module` declarations a bundler may wrap library classes in).
-/// A dotted name (`NS.App`) is the class `App` of namespace `NS`. A class
-/// declared in `statements` comes before one of the same name in a block.
-fn find_class_body<'a, 'b>(
+/// Adds the `ClassBody` of each class in `statements` to `bodies`, by name,
+/// searching through export wrappers and ambient module blocks (the latter
+/// covers `declare module` declarations a bundler may wrap library classes
+/// in). The first class of a name stays, and one declared in `statements`
+/// comes before one in a block.
+fn collect_class_bodies<'a, 'b>(
     statements: &'b [Statement<'a>],
-    class_name: &str,
-) -> Option<&'b ClassBody<'a>> {
-    if class_name.contains('.') {
-        let path: std::vec::Vec<&str> = class_name.split('.').collect();
-        return find_qualified_class_body(statements, &path);
-    }
-
+    bodies: &mut FxHashMap<&'b str, &'b ClassBody<'a>>,
+) {
     fn from_namespace<'a, 'b>(
         ns: &'b oxc_ast::ast::TSNamespaceDeclaration<'a>,
-        class_name: &str,
-    ) -> Option<&'b ClassBody<'a>> {
+        bodies: &mut FxHashMap<&'b str, &'b ClassBody<'a>>,
+    ) {
         match &ns.body {
             TSNamespaceDeclarationBody::TSModuleBlock(block) => {
-                find_class_body(&block.body, class_name)
+                collect_class_bodies(&block.body, bodies);
             }
             TSNamespaceDeclarationBody::TSNamespaceDeclaration(inner) => {
-                from_namespace(inner, class_name)
+                from_namespace(inner, bodies);
             }
         }
     }
 
-    fn from_declaration<'a, 'b>(
-        decl: &'b Declaration<'a>,
-        class_name: &str,
-        in_block: bool,
-    ) -> Option<&'b ClassBody<'a>> {
+    let declaration = |stmt: &'b Statement<'a>| match stmt {
+        // `export declare class` — oxc splits export-with-declaration
+        // into `ExportDeclaration`, while `export { a }` is
+        // `ExportNamedDeclaration` (which never wraps a declaration).
+        Statement::ExportDeclaration(export) => Some(&export.declaration),
+        other => other.as_declaration(),
+    };
+
+    for stmt in statements {
+        let class = match stmt {
+            Statement::ExportDefaultDeclaration(export) => match &export.declaration {
+                oxc_ast::ast::ExportDefaultDeclarationKind::ClassDeclaration(class) => class,
+                _ => continue,
+            },
+            _ => match declaration(stmt) {
+                Some(Declaration::ClassDeclaration(class)) => class,
+                _ => continue,
+            },
+        };
+        if let Some(id) = &class.id {
+            bodies.entry(id.name.as_str()).or_insert(&class.body);
+        }
+    }
+    for decl in statements.iter().filter_map(declaration) {
         match decl {
-            Declaration::ClassDeclaration(class) => {
-                if !in_block && class.id.as_ref().map(|id| id.name.as_str()) == Some(class_name) {
-                    Some(&*class.body)
-                } else {
-                    None
-                }
-            }
-            _ if !in_block => None,
             // `declare module "pkg" { export class … }`
             Declaration::TSExternalModuleDeclaration(module) => {
-                module.body.as_deref().and_then(|block| find_class_body(&block.body, class_name))
-            }
-            Declaration::TSNamespaceDeclaration(ns) => from_namespace(ns, class_name),
-            Declaration::TSGlobalDeclaration(global) => {
-                find_class_body(&global.body.body, class_name)
-            }
-            _ => None,
-        }
-    }
-
-    for in_block in [false, true] {
-        for stmt in statements {
-            let found = match stmt {
-                // `export declare class` — oxc splits export-with-declaration
-                // into `ExportDeclaration`, while `export { a }` is
-                // `ExportNamedDeclaration` (which never wraps a declaration).
-                Statement::ExportDeclaration(export) => {
-                    from_declaration(&export.declaration, class_name, in_block)
+                if let Some(block) = &module.body {
+                    collect_class_bodies(&block.body, bodies);
                 }
-                Statement::ExportDefaultDeclaration(export) => match &export.declaration {
-                    oxc_ast::ast::ExportDefaultDeclarationKind::ClassDeclaration(class)
-                        if !in_block
-                            && class.id.as_ref().map(|id| id.name.as_str()) == Some(class_name) =>
-                    {
-                        Some(&*class.body)
-                    }
-                    _ => None,
-                },
-                other => other
-                    .as_declaration()
-                    .and_then(|decl| from_declaration(decl, class_name, in_block)),
-            };
-            if found.is_some() {
-                return found;
             }
+            Declaration::TSNamespaceDeclaration(ns) => from_namespace(ns, bodies),
+            Declaration::TSGlobalDeclaration(global) => {
+                collect_class_bodies(&global.body.body, bodies);
+            }
+            _ => {}
         }
     }
-    None
 }
 
 /// The class at `path` (`["A", "B", "C"]` for `A.B.C`): every segment but the
@@ -414,6 +394,9 @@ fn parse_members(
     const PREFIX: &str = "declare class X {\n";
     let wrapped = format!("{PREFIX}{members}\n}}");
 
+    if !crate::parser::source_fits(&wrapped) {
+        return None;
+    }
     let allocator = Allocator::default();
     let ret = Parser::new(&allocator, &wrapped, SourceType::d_ts()).parse();
     if !ret.diagnostics.is_empty() {
@@ -620,7 +603,7 @@ pub fn inject_dts_declarations_with_identity_map(
 /// The insertions [`inject_dts_declarations`] makes, as `(byte position,
 /// text)` in the order they were planned. Empty when nothing is injected.
 fn plan_splices(source: &str, declarations: &[DtsInjectDeclaration]) -> Vec<(usize, String)> {
-    if declarations.is_empty() {
+    if declarations.is_empty() || !crate::parser::source_fits(source) {
         return vec![];
     }
 
@@ -633,6 +616,8 @@ fn plan_splices(source: &str, declarations: &[DtsInjectDeclaration]) -> Vec<(usi
 
     let mut file_names = collect_identifiers(program);
     let existing_imports = namespace_imports_of(program);
+    let mut class_bodies = FxHashMap::default();
+    collect_class_bodies(&program.body, &mut class_bodies);
 
     // Identity resolution is relative to each declaration's source module —
     // the same "./dep" in two directories is two modules. Emitted
@@ -674,7 +659,7 @@ fn plan_splices(source: &str, declarations: &[DtsInjectDeclaration]) -> Vec<(usi
             _ => uniquify_identifier(preferred, &file_names),
         };
         canonical.insert(head.resolved.clone(), (head.module.clone(), alias.clone()));
-        file_names.insert(alias.clone());
+        file_names.insert(alias.clone().into());
         alias
     };
 
@@ -691,7 +676,15 @@ fn plan_splices(source: &str, declarations: &[DtsInjectDeclaration]) -> Vec<(usi
             continue;
         }
 
-        let Some(body) = find_class_body(&program.body, &declaration.class_name) else {
+        // A dotted name (`NS.App`) is the class `App` of namespace `NS`.
+        let class_name = declaration.class_name.as_str();
+        let body = if class_name.contains('.') {
+            let path: std::vec::Vec<&str> = class_name.split('.').collect();
+            find_qualified_class_body(&program.body, &path)
+        } else {
+            class_bodies.get(class_name).copied()
+        };
+        let Some(body) = body else {
             continue;
         };
         let existing = existing_member_names(body);
@@ -869,7 +862,7 @@ fn shift_mappings(source: &str, splices: &[(usize, String)], mappings: &str) -> 
         let gap = &source[scanned..*pos];
         match gap.rfind('\n') {
             Some(last) => {
-                line += gap.bytes().filter(|&b| b == b'\n').count();
+                line += memchr::memchr_iter(b'\n', gap.as_bytes()).count();
                 col = utf16_len(&gap[last + 1..]);
             }
             None => col += utf16_len(gap),
@@ -1104,6 +1097,42 @@ mod tests {
             apply_splices(source, &merge_splices(splices.clone())),
             old_apply(source, &splices)
         );
+    }
+
+    #[test]
+    fn a_class_of_the_file_comes_before_one_of_its_name_in_a_block() {
+        let declaration = |class_name: &str| DtsInjectDeclaration {
+            class_name: class_name.into(),
+            members: "static ɵfac: 1;".into(),
+            namespace_imports: FxHashMap::default(),
+            source_file: None,
+        };
+        let source = "declare module \"m\" {
+    namespace N { class A {} class B {} }
+    class B {}
+    class C {}
+}
+declare namespace O.P { class A {} class C {} class D {} }
+declare global { class D {} class E {} }
+export default class A {}
+declare class F {}
+export declare class F {}
+";
+        let injected = |class: &str| {
+            source.replacen(class, &class.replace("{}", "{\n    static ɵfac: 1;\n}"), 1)
+        };
+        for (name, expected) in [
+            ("A", injected("default class A {}")),
+            ("B", injected("}\n    class B {}")),
+            ("C", injected("class C {}")),
+            ("D", injected("class D {}")),
+            ("E", injected("class E {}")),
+            ("F", injected("declare class F {}")),
+            ("G", source.to_string()),
+        ] {
+            let output = inject_dts_declarations(source, &[declaration(name)]);
+            assert_eq!(output, expected, "{name}");
+        }
     }
 
     #[test]

@@ -26,7 +26,7 @@ use oxc_str::Ident;
 use crate::ast::expression::{
     AbsoluteSourceSpan, AngularExpression, TemplateBinding, TemplateBindingIdentifier,
 };
-use crate::parser::TemplateSyntax;
+use crate::parser::{InterpolationMarkers, TemplateSyntax};
 
 /// Result of parsing template bindings (microsyntax).
 pub struct TemplateBindingParseResult<'a> {
@@ -51,10 +51,11 @@ pub struct StripCommentsResult<'a> {
 /// Finds the start of a `//` comment outside string quotes.
 ///
 /// Like Angular's `_commentStart`, a backslash skips the next character, so
-/// `/^\//` and `'it\'s'` do not start a comment.
+/// `/^\//` and `'it\'s'` do not start a comment
+/// (see [`TemplateSyntax::escapes_before_comments`]).
 ///
 /// Returns `None` if no comment is found, or the byte position of `//`.
-pub fn find_comment_start(input: &str) -> Option<usize> {
+pub fn find_comment_start(input: &str, syntax: TemplateSyntax) -> Option<usize> {
     let bytes = input.as_bytes();
     let mut outer_quote: Option<u8> = None;
 
@@ -62,7 +63,7 @@ pub fn find_comment_start(input: &str) -> Option<usize> {
     while let Some((i, ch)) = chars.next() {
         match ch {
             // Angular's _commentStart skips escaped slashes and quotes alike.
-            b'\\' => {
+            b'\\' if syntax.escapes_before_comments => {
                 chars.next();
             }
             b'/' if outer_quote.is_none() && bytes.get(i + 1) == Some(&b'/') => return Some(i),
@@ -76,8 +77,8 @@ pub fn find_comment_start(input: &str) -> Option<usize> {
 }
 
 /// Strips `//` comments from an expression, respecting string quotes.
-pub fn strip_comments(input: &str) -> StripCommentsResult<'_> {
-    match find_comment_start(input) {
+pub fn strip_comments(input: &str, syntax: TemplateSyntax) -> StripCommentsResult<'_> {
+    match find_comment_start(input, syntax) {
         Some(pos) => StripCommentsResult {
             stripped: &input[..pos],
             has_comments: true,
@@ -92,7 +93,8 @@ pub fn strip_comments(input: &str) -> StripCommentsResult<'_> {
 /// As Angular's `parseInterpolation` checks it: there is a comment, and what is before
 /// it is blank by JavaScript's `trim` and gives the lexer no token.
 pub fn is_comment_only(expression: &str) -> bool {
-    let stripped = strip_comments(expression);
+    // Without a token before it, there is no escape before it.
+    let stripped = strip_comments(expression, TemplateSyntax::LATEST);
     stripped.has_comments
         && stripped
             .stripped
@@ -138,6 +140,7 @@ pub struct BindingParser<'a> {
     direct_pipe_references: bool,
     /// The template, or a part of it, and where that starts.
     template: (&'a str, u32),
+    markers: InterpolationMarkers<'a>,
 }
 
 impl<'a> BindingParser<'a> {
@@ -148,7 +151,13 @@ impl<'a> BindingParser<'a> {
 
     /// Creates a new binding parser for the given syntax.
     pub fn with_syntax(allocator: &'a Allocator, syntax: TemplateSyntax) -> Self {
-        Self { allocator, syntax, direct_pipe_references: false, template: ("", 0) }
+        Self {
+            allocator,
+            syntax,
+            direct_pipe_references: false,
+            template: ("", 0),
+            markers: InterpolationMarkers::default(),
+        }
     }
 
     /// Reads a pipe with a capitalized name as a reference to its class, as Angular does in a
@@ -175,6 +184,18 @@ impl<'a> BindingParser<'a> {
         self
     }
 
+    /// Sets what starts and ends an interpolation.
+    #[must_use]
+    pub fn with_interpolation(mut self, markers: InterpolationMarkers<'a>) -> Self {
+        self.markers = markers;
+        self
+    }
+
+    /// What starts and ends an interpolation.
+    pub(crate) fn interpolation(&self) -> InterpolationMarkers<'a> {
+        self.markers
+    }
+
     /// The template from an offset on.
     fn template_from(&self, offset: u32) -> &'a str {
         let (template, start) = self.template;
@@ -191,6 +212,7 @@ impl<'a> BindingParser<'a> {
         Parser::with_syntax(self.allocator, value, span.start, self.syntax)
             .with_template(self.template_from(span.start))
             .with_direct_pipe_references(self.direct_pipe_references)
+            .with_interpolation(self.markers)
     }
 
     /// Parses a property binding expression.
@@ -275,11 +297,12 @@ impl<'a> BindingParser<'a> {
         // literal text like "/ " before interpolations.
         let parser = Parser::for_interpolation(self.allocator, value, span.start, self.syntax)
             .with_direct_pipe_references(self.direct_pipe_references)
+            .with_interpolation(self.markers)
             .with_interpolation_spans(interpolation_spans);
         parser.parse_interpolation(start_delimiter, end_delimiter)
     }
 
-    /// Parses an interpolation with default delimiters as Angular does with no
+    /// Parses an interpolation with this parser's markers as Angular does with no
     /// interpolation tokens (an ICU placeholder's text): every error is left at the
     /// whole text, and the expressions' errors print the whole text as their input.
     pub fn parse_interpolation_without_tokens(
@@ -290,14 +313,15 @@ impl<'a> BindingParser<'a> {
         self.parse_default_interpolation(value, span, std::vec::Vec::new())
     }
 
-    /// Parses an interpolation with default delimiters (`{{` and `}}`).
+    /// Parses an interpolation with this parser's markers (`{{` and `}}` by default).
     pub fn parse_default_interpolation(
         &self,
         value: &'a str,
         span: Span,
         interpolation_spans: std::vec::Vec<Span>,
     ) -> Option<ParseResult<'a>> {
-        self.parse_interpolation(value, span, "{{", "}}", interpolation_spans)
+        let InterpolationMarkers { start, end } = self.markers;
+        self.parse_interpolation(value, span, start, end, interpolation_spans)
     }
 
     /// Extracts the expression from a parse result.
@@ -349,7 +373,7 @@ impl<'a> BindingParser<'a> {
 
 #[cfg(test)]
 mod tests {
-    use super::find_comment_start;
+    use super::{TemplateSyntax, find_comment_start};
 
     /// Same results as Angular's `_commentStart`, as byte offsets.
     #[test]
@@ -364,7 +388,22 @@ mod tests {
             ("\\", None),
             ("\\é//", Some(3)),
         ] {
-            assert_eq!(find_comment_start(input), expected, "{input}");
+            assert_eq!(find_comment_start(input, TemplateSyntax::LATEST), expected, "{input}");
+        }
+    }
+
+    /// The same of `@angular/compiler` 22.2.3.
+    #[test]
+    fn find_comment_start_reads_an_escaped_quote_before_v22_2_4() {
+        let syntax = TemplateSyntax { escapes_before_comments: false, ..TemplateSyntax::LATEST };
+        for (input, expected) in [
+            ("a // b", Some(2)),
+            (r"/\//", Some(2)),
+            (r"'\'//'", Some(3)),
+            (r"'\'' // c", None),
+            (r"'a\\' // c", Some(6)),
+        ] {
+            assert_eq!(find_comment_start(input, syntax), expected, "{input}");
         }
     }
 }

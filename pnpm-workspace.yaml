@@ -3,6 +3,7 @@ packages:
   - 'napi/playground'
   - 'napi/angular-compiler/e2e/app'
   - 'napi/angular-compiler/e2e/compare'
+  - 'napi/angular-compiler/e2e/ngtsc-specs'
   - 'napi/angular-compiler/benchmarks/*'
 
 allowBuilds:

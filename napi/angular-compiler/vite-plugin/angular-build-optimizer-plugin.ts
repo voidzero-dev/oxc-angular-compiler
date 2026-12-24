@@ -4,6 +4,9 @@ import { dirname, join } from 'node:path'
 import { optimizeAngularPackage } from '#binding'
 import { createFilter, type Plugin } from 'vite'
 
+import { isServerEnvironment } from './angular-server-plugin.js'
+import { readsSourcemap } from './utils/sourcemap.js'
+
 type SideEffectsFilter = (id: string) => boolean
 
 /**
@@ -56,18 +59,60 @@ function createSideEffectsResolver(): SideEffectsFilter {
   return (id) => filterForDir(dirname(id))(id)
 }
 
+/** A file of an `@angular/*` package. */
+const ANGULAR_PACKAGE_REGEX = /[\\/]node_modules[\\/]@angular[\\/]/
+
+/** A script, compiled to JavaScript by the time the optimizer's `transform` gets it. */
+const SCRIPT_REGEX = /\.[cm]?[jt]sx?(?:\?|$)/
+
+/**
+ * What the code of a file has to contain for the optimizer to change it, unless it is of an
+ * `@angular/*` package: `ADVANCED_OPTIMIZATION_TOKENS` and `DECORATOR_TOKENS` of the Angular CLI's
+ * `JavaScriptTransformer`.
+ */
+const OPTIMIZER_TOKENS_REGEX =
+  /ɵ|InjectionToken|INJECTOR_KEY|ctorParameters|decorators|propDecorators|__decorate|__esDecorate/
+
+/**
+ * A script that has one of the tokens or is of an `@angular/*` package, so that no other module
+ * comes to JavaScript. It takes Rolldown's filter expressions, as `id` and `code` of a filter
+ * object must both match. Vite's types only have the object, but a build leaves the filter to
+ * Rolldown.
+ */
+const OPTIMIZER_FILTER: object = [
+  {
+    kind: 'include',
+    expr: {
+      kind: 'and',
+      args: [
+        { kind: 'id', pattern: SCRIPT_REGEX, params: {} },
+        {
+          kind: 'or',
+          args: [
+            { kind: 'code', pattern: OPTIMIZER_TOKENS_REGEX },
+            { kind: 'id', pattern: ANGULAR_PACKAGE_REGEX, params: {} },
+          ],
+        },
+      ],
+    },
+  },
+]
+
 /**
  * Build optimizer plugin for Angular production builds.
  *
  * This plugin:
  * 1. Sets up Angular-specific build defines (ngDevMode, ngJitMode, etc.)
- * 2. Applies the Angular build optimizer to pre-compiled packages from node_modules
+ * 2. Applies the Angular build optimizer to every script that has something for it: the
+ *    application's compiled code, its libraries and the `@angular/*` packages. Not with `jit`,
+ *    which needs the metadata the optimizer removes (the CLI's `advancedOptimizations` need
+ *    `aot`, too)
  *
  * The optimizer enables better tree-shaking by:
  * - Removing Angular metadata calls (ɵsetClassMetadata, etc.)
  * - Wrapping static fields in pure IIFEs
- * - Adding /* @__PURE__ *\/ annotations to top-level calls of side-effect-free
- *   `@angular/*` packages
+ * - Adding /* @__PURE__ *\/ annotations to top-level `new InjectionToken()` expressions, and to
+ *   all top-level calls of side-effect-free `@angular/*` packages
  * - Optimizing TypeScript enum patterns
  */
 export function buildOptimizerPlugin({
@@ -110,43 +155,44 @@ export function buildOptimizerPlugin({
     // `ngServerMode` is set per environment: one config can build the browser
     // and the server bundles (`vite build --app`, `builder.buildApp`), and
     // `vite build --ssr` builds the `ssr` environment. Like the Angular CLI, a
-    // server bundle gets `true` and a production browser bundle `false`.
+    // server bundle gets `true` (from `serverEnvironmentPlugin`) and a production
+    // browser bundle `false`.
     configEnvironment(name, config) {
-      // Vite's default when `consumer` is not set.
-      const consumer = config.consumer ?? (name === 'client' ? 'client' : 'server')
-      if (consumer === 'server') {
-        return { define: { ngServerMode: 'true' } }
-      }
-      if (isProd) {
+      if (isProd && !isServerEnvironment(name, config)) {
         return { define: { ngServerMode: 'false' } }
       }
       return undefined
     },
     transform: {
-      filter: {
-        // Match Angular FESM packages (e.g., @angular/core/fesm2022/core.mjs, @ngrx/store/fesm2022/ngrx-store.mjs)
-        id: /fesm20.*\.[cm]?js$/,
-      },
+      filter: OPTIMIZER_FILTER,
       async handler(code, id) {
         // Only optimize in production builds
-        if (!isProd) {
+        if (!isProd || jit) {
           return
         }
 
         try {
-          // Like the Angular CLI, only add top-level pure annotations to `@angular/*` packages
-          // that declare themselves side-effect-free.
-          const markPure = /[\\/]node_modules[\\/]@angular[\\/]/.test(id) && !hasSideEffects(id)
+          const sideEffectFree = !hasSideEffects(id.replace(/[?#].*$/, ''))
           const result = await optimizeAngularPackage(code, id, {
             // Like the Angular CLI (and the linker before it): maps for code outside
-            // node_modules (a workspace library's FESM), node_modules only with
+            // node_modules (the application, a workspace library), node_modules only with
             // `thirdPartySourcemaps`. A `null` map would drop the linker's.
-            sourcemap: sourcemap && (thirdPartySourcemaps || !/[\\/]node_modules[\\/]/.test(id)),
+            sourcemap:
+              sourcemap &&
+              (thirdPartySourcemaps || !/[\\/]node_modules[\\/]/.test(id)) &&
+              readsSourcemap(this),
             elideMetadata: true,
             wrapStaticMembers: true,
-            markPure,
+            wrapDecorators: sideEffectFree,
+            // Like the Angular CLI, only add pure annotations to all top-level calls in `@angular/*`
+            // packages that declare themselves side-effect-free.
+            markPure: sideEffectFree && ANGULAR_PACKAGE_REGEX.test(id),
+            markInjectionTokens: true,
             adjustEnums: true,
           })
+          if (result.code === code) {
+            return
+          }
 
           return {
             code: result.code,

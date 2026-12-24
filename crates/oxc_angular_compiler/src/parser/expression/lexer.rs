@@ -362,6 +362,19 @@ impl<'a> Token<'a> {
         self.token_type == TokenType::TemplateTail
     }
 
+    /// Check if a template literal ends with this part (Angular's `isTemplateLiteralEnd`): a whole
+    /// literal without `${`, or the part after the last `}`. After an error the parser can start
+    /// at the latter, and reads it like the former.
+    pub fn is_template_end(&self) -> bool {
+        self.is_no_substitution_template() || self.is_template_tail()
+    }
+
+    /// Check if a `${` follows this part of a template literal (Angular's
+    /// `isTemplateLiteralPart`).
+    pub fn is_template_part(&self) -> bool {
+        self.is_template_head() || self.is_template_middle()
+    }
+
     /// Returns true if this is a no-substitution template.
     pub fn is_no_substitution_template(&self) -> bool {
         self.token_type == TokenType::NoSubstitutionTemplate
@@ -407,7 +420,7 @@ impl<'a> Token<'a> {
 }
 
 /// Whether `text` is a keyword of the Angular expression parser.
-fn is_keyword(text: &str, syntax: TemplateSyntax) -> bool {
+pub(crate) fn is_keyword(text: &str, syntax: TemplateSyntax) -> bool {
     match text {
         "var" | "let" | "as" | "null" | "undefined" | "true" | "false" | "if" | "else" | "this"
         | "typeof" => true,
@@ -745,12 +758,11 @@ impl<'a> Lexer<'a> {
             None => self.brace_stack.pop(),
         };
         if closed == Some(Brace::Interpolation) {
-            self.tokens.push(Token::new_character(
-                start,
-                self.index,
-                chars::RBRACE,
-                self.allocator,
-            ));
+            self.tokens.push(if self.syntax.recovers_at_template_braces {
+                Token::new_character(start, self.index, chars::RBRACE, self.allocator)
+            } else {
+                Token::new_operator(start, self.index, "}", self.allocator)
+            });
             return self.scan_template_literal_part(self.index, false);
         }
         Token::new_character(start, self.index, chars::RBRACE, self.allocator)

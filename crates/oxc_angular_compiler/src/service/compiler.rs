@@ -18,9 +18,10 @@ use oxc_allocator::{Allocator, Box, Vec};
 use oxc_str::Ident;
 
 use super::metadata::R3ServiceMetadata;
+use crate::injectable::create_use_factory_wrapper;
 use crate::output::ast::{
-    FunctionExpr, InvokeFunctionExpr, LiteralExpr, LiteralMapEntry, LiteralMapExpr, LiteralValue,
-    OutputExpression, OutputStatement, ReadPropExpr, ReadVarExpr, ReturnStatement, clone_callee,
+    InvokeFunctionExpr, LiteralExpr, LiteralMapEntry, LiteralMapExpr, LiteralValue,
+    OutputExpression, ReadPropExpr, ReadVarExpr,
 };
 use crate::r3::Identifiers;
 
@@ -55,7 +56,7 @@ fn build_factory_expression<'a>(
 ) -> OutputExpression<'a> {
     match &metadata.factory {
         None => create_factory_delegation(allocator, &metadata.r#type),
-        Some(user_factory) => create_factory_arrow(allocator, user_factory),
+        Some(user_factory) => create_use_factory_wrapper(allocator, user_factory),
     }
 }
 
@@ -71,36 +72,6 @@ fn create_factory_delegation<'a>(
             optional: false,
             source_span: None,
         },
-        &allocator,
-    ))
-}
-
-/// `() => factory()` — wraps a user-supplied factory in an arrow that calls it.
-fn create_factory_arrow<'a>(
-    allocator: &'a Allocator,
-    factory: &OutputExpression<'a>,
-) -> OutputExpression<'a> {
-    let params = Vec::new_in(&allocator);
-
-    let factory_call = OutputExpression::InvokeFunction(Box::new_in(
-        InvokeFunctionExpr {
-            fn_expr: Box::new_in(clone_callee(factory, allocator), &allocator),
-            args: Vec::new_in(&allocator),
-            pure: false,
-            optional: false,
-            source_span: None,
-        },
-        &allocator,
-    ));
-
-    let mut body = Vec::new_in(&allocator);
-    body.push(OutputStatement::Return(Box::new_in(
-        ReturnStatement { value: factory_call, source_span: None },
-        &allocator,
-    )));
-
-    OutputExpression::Function(Box::new_in(
-        FunctionExpr { name: None, params, statements: body, source_span: None },
         &allocator,
     ))
 }

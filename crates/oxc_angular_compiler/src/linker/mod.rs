@@ -37,36 +37,40 @@ use std::borrow::Cow;
 
 use oxc_allocator::Allocator;
 use oxc_ast::ast::{
-    Argument, ArrayExpressionElement, BindingPattern, CallExpression, Decorator,
-    ExportDefaultDeclaration, Expression, ExpressionStatement, Function, IdentifierReference,
-    MethodDefinition, ObjectExpression, ObjectMethodProperty, ObjectPropertyKind, Program,
-    PropertyKey, Statement,
+    CallExpression, Decorator, ExportDefaultDeclaration, Expression, ExpressionStatement, Function,
+    IdentifierReference, MethodDefinition, ObjectMethodProperty, Program, Statement,
 };
 use oxc_ast_visit::{Visit, walk};
 use oxc_diagnostics::OxcDiagnostic;
 use oxc_parser::Parser;
 use oxc_semantic::{Scoping, SemanticBuilder};
 use oxc_span::{GetSpan, SourceType, Span};
-use oxc_syntax::operator::UnaryOperator;
 use oxc_syntax::reference::ReferenceId;
 use oxc_syntax::scope::{ScopeFlags, ScopeId};
 use rustc_hash::FxHashMap;
 
 use crate::AngularVersion;
+use crate::diagnostics::with_parser_position;
 use crate::directive::split_query_predicate;
 use crate::optimizer::Edit;
 use crate::output::ast::{
     DeclareVarStmt, LiteralArrayExpr, LiteralExpr, LiteralValue, OutputExpression, OutputStatement,
     StmtModifier,
 };
-use crate::output::emitter::JsEmitter;
 use crate::output::emitter::escape_string_for_linker;
 use crate::output::emitter::is_left_hand_side_source;
+use crate::output::emitter::{JsEmitter, ts_ignore_comment};
+use crate::output::source_map::EmittedCode;
+use crate::parser::{InterpolationMarkers, source_fits, too_deep_source};
 use crate::pipeline::constant_pool::{ConstantPool, SharedPool};
 use crate::pipeline::emit::declare_pooled_constants_from;
 use crate::pipeline::phases::parse_extracted_styles::parse_style_string;
 use crate::pipeline::selector::{CssSelector, R3SelectorElement, parse_selector_to_r3_selector};
-use crate::util::lone_surrogate::js_str_to_str;
+use crate::util::LineIndex;
+
+mod ast;
+
+use ast::{AstObject, AstValue, LinkError, into_object_order};
 
 /// Check if an object property key needs quoting because it contains unsafe characters.
 ///
@@ -106,10 +110,27 @@ pub struct LinkResult {
     pub map: Option<String>,
     /// Whether any declarations were linked.
     pub linked: bool,
-    /// The errors of each directive or component whose `host` or template has errors. That
+    /// The error of each declaration that can't be linked: its metadata doesn't have the
+    /// expected shape, its `host` or template has errors, or it needs a newer Angular. That
     /// declaration stays as it is; a build should fail on them, as Angular's linker throws a
     /// `FatalLinkerError`.
     pub errors: Vec<OxcDiagnostic>,
+    /// The declarations that need a newer Angular, with
+    /// [`UnknownDeclarationVersionHandling::Warn`]. They are linked.
+    pub warnings: Vec<OxcDiagnostic>,
+}
+
+/// What to do about a declaration whose `minVersion` is newer than the application's Angular,
+/// like Angular's linker option of the same name.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum UnknownDeclarationVersionHandling {
+    /// Link it without a word.
+    Ignore,
+    /// Link it with a warning.
+    Warn,
+    /// Report an error and leave the declaration as it is.
+    #[default]
+    Error,
 }
 
 /// Options for linking Angular partial declarations.
@@ -125,6 +146,15 @@ pub struct LinkOptions {
 
     /// Generate a source map from the linked code back to `code`.
     pub sourcemap: bool,
+
+    /// Write the `declarations`, `imports` and `exports` of an NgModule for JIT compilation, as
+    /// Angular's linker does with this option: as arrays, unless one of them holds a forward
+    /// declaration. Without it, Angular's linker leaves them out and Oxc writes functions.
+    pub linker_jit_mode: bool,
+
+    /// What to do about a declaration that needs a newer Angular than `angular_version`.
+    /// Without a version there is nothing to compare, and all are linked.
+    pub unknown_declaration_version_handling: UnknownDeclarationVersionHandling,
 }
 
 /// Link Angular partial declarations in a JavaScript file.
@@ -147,6 +177,13 @@ pub fn link_with_options(
     if !code.contains("ngDeclare") {
         return LinkResult { code: code.to_string(), ..LinkResult::default() };
     }
+    if !source_fits(code) {
+        return LinkResult {
+            code: code.to_string(),
+            errors: vec![too_deep_source()],
+            ..LinkResult::default()
+        };
+    }
 
     let source_type = SourceType::from_path(filename).unwrap_or(SourceType::mjs());
     let parser_result = Parser::new(allocator, code, source_type).parse();
@@ -157,7 +194,7 @@ pub fn link_with_options(
 
     let program = parser_result.program;
     let mut edits: Vec<Edit> = Vec::new();
-    let mut errors: Vec<OxcDiagnostic> = Vec::new();
+    let mut diagnostics = LinkDiagnostics::default();
 
     // Walk all statements looking for ɵɵngDeclare* calls
     collect_declaration_edits(
@@ -167,11 +204,12 @@ pub fn link_with_options(
         filename,
         options,
         &mut edits,
-        &mut errors,
+        &mut diagnostics,
     );
+    let LinkDiagnostics { errors, warnings } = diagnostics;
 
     if edits.is_empty() {
-        return LinkResult { code: code.to_string(), map: None, linked: false, errors };
+        return LinkResult { code: code.to_string(), map: None, linked: false, errors, warnings };
     }
 
     let (linked_code, map) = if options.sourcemap {
@@ -180,7 +218,14 @@ pub fn link_with_options(
         (crate::optimizer::apply_edits(code, edits), None)
     };
 
-    LinkResult { code: linked_code, map, linked: true, errors }
+    LinkResult { code: linked_code, map, linked: true, errors, warnings }
+}
+
+/// See [`LinkResult`].
+#[derive(Default)]
+struct LinkDiagnostics {
+    errors: Vec<OxcDiagnostic>,
+    warnings: Vec<OxcDiagnostic>,
 }
 
 /// Find all ɵɵngDeclare* calls and generate edits.
@@ -194,21 +239,23 @@ fn collect_declaration_edits<'a>(
     filename: &str,
     options: &LinkOptions,
     edits: &mut Vec<Edit>,
-    errors: &mut Vec<OxcDiagnostic>,
+    diagnostics: &mut LinkDiagnostics,
 ) {
     let scoping = SemanticBuilder::new().build(program).semantic.into_scoping();
     let mut collector = DeclarationCollector {
         allocator,
         source,
+        lines: LineIndex::of_file(source),
         filename,
         options,
         edits,
-        errors,
+        diagnostics,
         statement_start: None,
         decorator: None,
         scoping,
         constant_scopes: FxHashMap::default(),
         method: None,
+        linked_around: None,
         emit_scopes: FxHashMap::default(),
     };
     collector.visit_program(program);
@@ -217,8 +264,7 @@ fn collect_declaration_edits<'a>(
     for scope in collector.emit_scopes.into_values() {
         if !scope.statements_js.is_empty() {
             // After a declaration starting at the same place, so before its text
-            let mut edit = Edit::insert(scope.insert_at, scope.statements_js);
-            edit.priority = 1;
+            let edit = Edit::insert_code(scope.insert_at, scope.statements_js).with_priority(1);
             collector.edits.push(edit);
         }
     }
@@ -226,7 +272,7 @@ fn collect_declaration_edits<'a>(
 
 /// The state of a constant pool carried from one declaration to the next, and
 /// between the steps of one declaration.
-#[derive(Default, Clone)]
+#[derive(Default)]
 struct LinkPool<'a> {
     /// The next `_c` constant index.
     next_index: u32,
@@ -240,6 +286,11 @@ impl<'a> LinkPool<'a> {
         let mut pool = ConstantPool::with_starting_index(allocator, self.next_index);
         pool.inherit_shared(std::mem::take(&mut self.shared));
         pool
+    }
+
+    /// The state to go back to if the next declaration fails to link.
+    fn save(&mut self) -> Self {
+        Self { next_index: self.next_index, shared: self.shared.share() }
     }
 
     /// Carries what `pool` pooled on to the next one.
@@ -258,17 +309,18 @@ struct EmitScope<'a> {
     /// The scope's pool.
     pool: LinkPool<'a>,
     /// The pooled constants and child template functions, as JS.
-    statements_js: String,
+    statements_js: EmittedCode,
 }
 
 struct DeclarationCollector<'s, 'a> {
     allocator: &'a Allocator,
     source: &'s str,
+    /// The lines of `source`, for the errors.
+    lines: LineIndex<'s>,
     filename: &'s str,
     options: &'s LinkOptions,
     edits: &'s mut Vec<Edit>,
-    /// Errors of the declarations that do not link (see [`LinkResult::errors`])
-    errors: &'s mut Vec<OxcDiagnostic>,
+    diagnostics: &'s mut LinkDiagnostics,
     /// The expression of the statement being visited, and whether a `;` may go before it: true for a statement in
     /// a statement list, false for `export default` or the bare body of `if`, a loop or a label
     statement_start: Option<(Span, bool)>,
@@ -281,6 +333,8 @@ struct DeclarationCollector<'s, 'a> {
     constant_scopes: FxHashMap<ScopeId, u32>,
     /// The function of the method being visited
     method: Option<Span>,
+    /// The linked code of the declaration whose arguments are being visited (see [`Self::link_nested`])
+    linked_around: Option<EmittedCode>,
     emit_scopes: FxHashMap<ScopeId, EmitScope<'a>>,
 }
 
@@ -294,8 +348,8 @@ impl<'a> DeclarationCollector<'_, 'a> {
     /// The scope whose constant pool a declaration with `ng_import` uses, like
     /// `BabelDeclarationScope.getConstantScopeRef`: the scope binding the
     /// namespace, if it can hold constants. `None` keeps the constants local.
-    fn constant_scope(&self, ng_import: &Expression<'a>) -> Option<ScopeId> {
-        let mut expr = ng_import.without_parentheses();
+    fn constant_scope(&self, ng_import: AstValue<'_>) -> Option<ScopeId> {
+        let mut expr = ng_import.expression();
         while let Some(member) = expr.as_member_expression() {
             expr = member.object().without_parentheses();
         }
@@ -309,10 +363,11 @@ impl<'a> DeclarationCollector<'_, 'a> {
     /// inside `scope`, such as a class declared in the function that declares
     /// the component. At the top of `scope` it would throw, so unlike Angular's
     /// linker, which moves it there anyway, it stays local.
-    fn defer_deps_use_inner_binding(&self, meta: &ObjectExpression<'a>, scope: ScopeId) -> bool {
-        let Some(deps) = get_array_property(meta, "deferBlockDependencies") else { return false };
+    fn defer_deps_use_inner_binding(&self, meta: AstObject<'_>, scope: ScopeId) -> bool {
+        let Some(deps) = meta.get("deferBlockDependencies") else { return false };
+        let span = deps.span();
         let mut references = ReferenceCollector(Vec::new());
-        references.visit_array_expression(deps);
+        references.visit_expression(deps.expression());
         references.0.into_iter().any(|reference| {
             let Some(symbol) = self.scoping.get_reference(reference).symbol_id() else {
                 return false;
@@ -320,66 +375,177 @@ impl<'a> DeclarationCollector<'_, 'a> {
             let symbol_scope = self.scoping.symbol_scope_id(symbol);
             // Neither visible from the top of `scope` nor bound in the functions themselves
             !self.scoping.scope_ancestors(scope).any(|ancestor| ancestor == symbol_scope)
-                && !deps.span.contains_inclusive(self.scoping.symbol_span(symbol))
+                && !span.contains_inclusive(self.scoping.symbol_span(symbol))
         })
     }
 
+    /// Links a declaration, or reports why it can't be.
+    fn link(&mut self, name: &str, call: &CallExpression<'a>) -> Option<EmittedCode> {
+        // Angular's plugin only takes a call whose arguments are all expressions
+        if call.arguments.iter().any(oxc_ast::ast::Argument::is_spread) {
+            return None;
+        }
+        match self.link_call(name, call) {
+            Ok(linked) => Some(linked),
+            Err(mut error) => {
+                error.span.get_or_insert(call.span);
+                let error = located_error(error, &self.lines, self.filename);
+                self.diagnostics.errors.push(error);
+                None
+            }
+        }
+    }
+
+    /// Links the declarations in the arguments of `call` that `linked`, its own linked code, has
+    /// copied: Angular's plugin visits the code it puts in as well.
+    fn link_nested(&mut self, call: &CallExpression<'a>, linked: EmittedCode) -> EmittedCode {
+        if !linked.code.contains("ngDeclare") {
+            return linked;
+        }
+        let edits = std::mem::take(self.edits);
+        let around = self.linked_around.replace(linked);
+        let statement_start = self.statement_start.take();
+        let decorator = self.decorator.take();
+        walk::walk_arguments(self, &call.arguments);
+        self.decorator = decorator;
+        self.statement_start = statement_start;
+        let mut linked = std::mem::replace(&mut self.linked_around, around).unwrap_or_default();
+        let mut nested = std::mem::replace(self.edits, edits);
+        // A longer one can have the text of a shorter one in it
+        nested.sort_by_key(|edit| std::cmp::Reverse(edit.end - edit.start));
+        for Edit { start, end, replacement: code, marks, .. } in nested {
+            let declaration = &self.source[start as usize..end as usize];
+            linked.replace_all(declaration, &EmittedCode { code, marks });
+        }
+        linked
+    }
+
     /// Links a declaration, with the pool of its constant scope or one of its own.
-    fn link(&mut self, name: &str, call: &CallExpression<'a>) -> Option<Edit> {
-        let meta = get_metadata_object(call)?;
-        let ng_import = get_property_expression(meta, "ngImport").or(match &call.callee {
-            Expression::StaticMemberExpression(member) => Some(&member.object),
-            _ => None,
-        });
-        let Some(scope) = ng_import
-            .and_then(|ng_import| self.constant_scope(ng_import))
+    fn link_call(
+        &mut self,
+        name: &str,
+        call: &CallExpression<'a>,
+    ) -> Result<EmittedCode, LinkError> {
+        let [argument] = call.arguments.as_slice() else {
+            return Err(LinkError::new(
+                format!(
+                    "Invalid function call: It should have only a single object literal argument, but contained {}.",
+                    call.arguments.len()
+                ),
+                call.span,
+            ));
+        };
+        let meta = AstValue::new(argument.to_expression()).object()?;
+        let ng_import = meta.value("ngImport")?;
+        self.check_version(meta, call.span)?;
+
+        let Some(scope) = self
+            .constant_scope(ng_import)
             .filter(|&scope| !self.defer_deps_use_inner_binding(meta, scope))
         else {
             // Angular's `LocalEmitScope`: the constants go in an IIFE with the definition
             let mut pool = LinkPool::default();
-            let (definition, statements) = link_declaration(
+            let (mut definition, statements) = link_declaration(
                 name,
-                call,
-                self.source,
+                meta,
+                ng_import,
+                &self.lines,
                 self.filename,
                 self.options,
                 self.allocator,
                 &mut pool,
-                self.errors,
             )?;
-            let replacement = if statements.is_empty() {
-                definition
-            } else {
+            if !statements.is_empty() {
                 // The IIFE only declares the constants and child template functions
                 // of the pure define call, so it is pure too: without the annotation
                 // bundlers would keep unused classes
-                format!("/*@__PURE__*/ (() => {{\n{statements}\nreturn {definition};\n}})()")
-            };
-            return Some(Edit::replace(call.span.start, call.span.end, replacement));
+                let mut iife = EmittedCode::from("/*@__PURE__*/ (function () {\n".to_string());
+                iife.push_code(&statements);
+                iife.push_str("\nreturn ");
+                iife.push_code(&definition);
+                iife.push_str(";\n})()");
+                definition = iife;
+            }
+            self.map_lines(&mut definition, call);
+            return Ok(definition);
         };
         let insert_at = self.constant_scopes[&scope];
         let emit_scope = self.emit_scopes.entry(scope).or_insert_with(|| EmitScope {
             insert_at,
             pool: LinkPool::default(),
-            statements_js: String::new(),
+            statements_js: EmittedCode::default(),
         });
-        // A declaration that fails to link pools nothing
-        let saved = emit_scope.pool.clone();
-        let Some((definition, statements)) = link_declaration(
+        let saved = emit_scope.pool.save();
+        let (mut definition, mut statements) = link_declaration(
             name,
-            call,
-            self.source,
+            meta,
+            ng_import,
+            &self.lines,
             self.filename,
             self.options,
             self.allocator,
             &mut emit_scope.pool,
-            self.errors,
-        ) else {
+        )
+        .inspect_err(|_| {
+            // A declaration that fails to link pools nothing
             emit_scope.pool = saved;
-            return None;
+        })?;
+        if !statements.is_empty() {
+            if self.options.sourcemap {
+                statements.mark_lines(call.span.start);
+            }
+            emit_scope.statements_js.push_code(&statements);
+        }
+        self.map_lines(&mut definition, call);
+        Ok(definition)
+    }
+
+    /// Like in the source map of the Angular CLI, each line of the linked code maps to the
+    /// declaration, up to the code that a part of the template maps to.
+    fn map_lines(&self, code: &mut EmittedCode, call: &CallExpression<'_>) {
+        if self.options.sourcemap {
+            code.mark_lines(call.span.start);
+        }
+    }
+
+    /// Checks that the application's Angular can link the declaration, like
+    /// `PartialLinkerSelector.getLinker`: a `minVersion` newer than it is reported as
+    /// [`LinkOptions::unknown_declaration_version_handling`] says. Prerelease tags don't count.
+    fn check_version(&mut self, meta: AstObject<'_>, call: Span) -> Result<(), LinkError> {
+        let min_version_value = meta.value("minVersion")?;
+        let min_version = min_version_value.string()?;
+        let version = meta.value("version")?.string()?;
+        if version == PLACEHOLDER_VERSION {
+            return Ok(());
+        }
+        let Some(needed) = parse_semver(&min_version) else {
+            let message = format!("Invalid Version: {min_version}");
+            return Err(LinkError::new(message, min_version_value.span()));
         };
-        emit_scope.statements_js.push_str(&statements);
-        Some(Edit::replace(call.span.start, call.span.end, definition))
+        let is_known = self.options.angular_version.is_none_or(|v| {
+            let linker = (u64::from(v.major), u64::from(v.minor), u64::from(v.patch));
+            // An unpublished Angular has the version 0.0.0
+            linker == (0, 0, 0) || (needed.major, needed.minor, needed.patch) <= linker
+        });
+        let handling = self.options.unknown_declaration_version_handling;
+        if is_known || handling == UnknownDeclarationVersionHandling::Ignore {
+            return Ok(());
+        }
+        let message = format!(
+            "This application depends upon a library published using Angular version {version}, \
+             which requires Angular version {min_version} or newer to work correctly.\n\
+             Consider upgrading your application to use a more recent version of Angular."
+        );
+        if handling == UnknownDeclarationVersionHandling::Error {
+            return Err(LinkError::new(message, call));
+        }
+        let warning = LinkError::new(
+            format!("{message}\nAttempting to continue using this version of Angular."),
+            call,
+        );
+        let warning = located_error(warning, &self.lines, self.filename);
+        self.diagnostics.warnings.push(warning.with_severity(oxc_diagnostics::Severity::Warning));
+        Ok(())
     }
 }
 
@@ -435,7 +601,9 @@ impl<'a> Visit<'a> for DeclarationCollector<'_, 'a> {
     }
 
     fn visit_function(&mut self, func: &Function<'a>, flags: ScopeFlags) {
+        // The text of a function in a declaration is replaced with it, so no constants go there
         if self.method != Some(func.span)
+            && self.linked_around.is_none()
             && let Some(body) = &func.body
             && let Some(scope) = func.scope_id.get()
         {
@@ -481,24 +649,31 @@ impl<'a> Visit<'a> for DeclarationCollector<'_, 'a> {
 
     fn visit_call_expression(&mut self, call: &CallExpression<'a>) {
         if let Some(name) = get_declare_name(call)
-            && let Some(mut edit) = self.link(name, call)
+            && self.linked_around.as_ref().is_none_or(|linked| {
+                linked.code.contains(&self.source[call.span.start as usize..call.span.end as usize])
+            })
+            && let Some(linked) = self.link(name, call)
         {
+            let mut linked = self.link_nested(call, linked);
             // A linked factory is a `function` expression: where it starts a longer statement, such as
             // `ɵɵngDeclareFactory(…).name;`, it would be read as a declaration, so it gets parentheses (and, in a
             // statement list, a `;` so that they do not call the line before)
             // `@function …` does not parse either
-            if self.decorator.is_some_and(|expr| expr.start == call.span.start) {
-                edit.replacement = format!("({})", edit.replacement);
+            let opening = if self.decorator.is_some_and(|expr| expr.start == call.span.start) {
+                Some("(")
             } else if let Some((expr, is_statement)) = self.statement_start
                 && expr.start == call.span.start
                 && expr != call.span
             {
-                let semicolon = if is_statement { ";" } else { "" };
-                edit.replacement = format!("{semicolon}({})", edit.replacement);
+                Some(if is_statement { ";(" } else { "(" })
+            } else {
+                None
+            };
+            if let Some(opening) = opening {
+                linked = linked.between(opening, ")");
+                self.map_lines(&mut linked, call);
             }
-            // The edit replaces the whole call, so a declaration nested in its arguments
-            // must not get an overlapping edit of its own.
-            self.edits.push(edit);
+            self.edits.push(Edit::replace_with_code(call.span.start, call.span.end, linked));
             return;
         }
         walk::walk_call_expression(self, call);
@@ -506,10 +681,25 @@ impl<'a> Visit<'a> for DeclarationCollector<'_, 'a> {
 }
 
 /// Check if a call expression is a ɵɵngDeclare* call and return the declaration name.
+///
+/// The callee is read like Angular's linker plugin reads it (`getCalleeName`): a name, or a
+/// member read by name or by a string. An optional call or member (`i0?.ɵɵngDeclareFactory()`)
+/// is another node for Babel, and stays as it is.
 fn get_declare_name<'a>(call: &'a CallExpression<'a>) -> Option<&'a str> {
-    let name = match &call.callee {
+    if call.optional {
+        return None;
+    }
+    let name = match call.callee.without_parentheses() {
         Expression::Identifier(ident) => ident.name.as_str(),
-        Expression::StaticMemberExpression(member) => member.property.name.as_str(),
+        Expression::StaticMemberExpression(member) if !member.optional => {
+            member.property.name.as_str()
+        }
+        Expression::ComputedMemberExpression(member) if !member.optional => {
+            match member.expression.without_parentheses() {
+                Expression::StringLiteral(name) => name.value.as_str()?,
+                _ => return None,
+            }
+        }
         _ => return None,
     };
 
@@ -528,497 +718,155 @@ fn get_declare_name<'a>(call: &'a CallExpression<'a>) -> Option<&'a str> {
     }
 }
 
-/// Get the Angular import namespace (e.g., "i0") used to reference core symbols
-/// in the linked output.
-///
-/// Prefers the declaration's own `ngImport` property, which is what the upstream
-/// TS linker uses (it emits `importExpr(R3.core)`, resolved via the file's import
-/// manager). This is important for bundles where a tool (e.g. esbuild's dep
-/// optimizer) has rewritten the `i0.ɵɵngDeclare*(...)` member call into a bare
-/// `ɵɵngDeclare*(...)` call while renaming the namespace import (e.g. to
-/// `core_exports`): the callee no longer carries the namespace, but `ngImport`
-/// still points at the correct alias. Falls back to the callee's object, then
-/// `i0`.
-fn get_ng_import_namespace<'a>(call: &'a CallExpression<'a>) -> &'a str {
-    if let Some(meta) = get_metadata_object(call)
-        && let Some(ns) = get_identifier_property(meta, "ngImport")
-    {
-        return ns;
+/// The version a declaration was compiled with, from its `version`.
+enum DeclarationVersion {
+    /// `0.0.0-PLACEHOLDER`, of a development build: the newest behaviour.
+    Placeholder,
+    Release(semver::Version),
+    /// Not a version. Only a directive or component fails to link with it.
+    Invalid,
+}
+
+impl DeclarationVersion {
+    fn parse(version: &str) -> Self {
+        if version == PLACEHOLDER_VERSION {
+            return Self::Placeholder;
+        }
+        parse_semver(version).map_or(Self::Invalid, Self::Release)
     }
 
-    match &call.callee {
-        Expression::StaticMemberExpression(member) => {
-            if let Expression::Identifier(ident) = &member.object {
-                return ident.name.as_str();
-            }
-            crate::r3::CORE_ALIAS
+    /// Whether the version is `major.minor` or newer, whatever its prerelease tag.
+    fn is_since(&self, major: u64, minor: u64) -> bool {
+        match self {
+            Self::Placeholder => true,
+            Self::Release(version) => (version.major, version.minor) >= (major, minor),
+            Self::Invalid => false,
         }
-        _ => crate::r3::CORE_ALIAS,
     }
-}
 
-/// Read an identifier-valued property (e.g. `ngImport: i0`) from an object.
-fn get_identifier_property<'a>(obj: &'a ObjectExpression<'a>, name: &str) -> Option<&'a str> {
-    obj.properties.iter().find_map(|prop| match prop {
-        ObjectPropertyKind::ObjectProperty(p)
-            if matches!(&p.key, PropertyKey::StaticIdentifier(ident) if ident.name == name) =>
-        {
-            match &p.value {
-                Expression::Identifier(ident) => Some(ident.name.as_str()),
-                _ => None,
-            }
+    /// Whether a declaration without `isStandalone` is standalone (`getDefaultStandaloneValue`):
+    /// from 19.0.0, whose own prereleases come before it.
+    fn is_standalone_by_default(&self) -> bool {
+        match self {
+            Self::Placeholder => true,
+            Self::Release(version) => *version >= semver::Version::new(19, 0, 0),
+            Self::Invalid => false,
         }
-        _ => None,
-    })
-}
-
-/// Get the metadata object from a ɵɵngDeclare* call's first argument.
-fn get_metadata_object<'a>(call: &'a CallExpression<'a>) -> Option<&'a ObjectExpression<'a>> {
-    call.arguments.first().and_then(|arg| {
-        if let Argument::ObjectExpression(obj) = arg { Some(obj.as_ref()) } else { None }
-    })
-}
-
-/// Extract a static string from an expression.
-/// Handles both regular string literals (`"..."`) and template literals with no expressions (`` `...` ``).
-fn as_static_string<'a>(expr: &'a Expression<'a>) -> Option<&'a str> {
-    match expr {
-        Expression::StringLiteral(lit) => lit.value.as_str(),
-        Expression::TemplateLiteral(tl) if tl.expressions.is_empty() => {
-            tl.quasis.first()?.value.cooked?.as_str()
-        }
-        _ => None,
     }
 }
 
-/// A static string (see [`as_static_string`]) as a JS string literal: its
-/// value quoted and escaped, or, for a value with a lone surrogate
-/// (`'\uD800'`), which has no `&str`, the literal as written.
-fn static_string_literal<'a>(expr: &'a Expression<'a>, source: &str) -> Option<String> {
-    if let Some(value) = as_static_string(expr) {
-        return Some(escape_string_for_linker(value));
-    }
-    let has_lone_surrogate = match expr {
-        Expression::StringLiteral(lit) => lit.value.has_lone_surrogate(),
-        Expression::TemplateLiteral(tl) if tl.expressions.is_empty() => {
-            tl.quasis.first().and_then(|q| q.value.cooked).is_some_and(|c| c.has_lone_surrogate())
-        }
-        _ => false,
-    };
-    has_lone_surrogate
-        .then(|| source[expr.span().start as usize..expr.span().end as usize].to_string())
+/// The version of a development build of Angular.
+const PLACEHOLDER_VERSION: &str = "0.0.0-PLACEHOLDER";
+
+/// A version as npm's `semver` reads it: trimmed, with an optional leading `v`.
+fn parse_semver(version: &str) -> Option<semver::Version> {
+    let version = version.trim();
+    semver::Version::parse(version.strip_prefix('v').unwrap_or(version)).ok()
 }
 
-/// Extract a string property value from an object expression.
-fn get_string_property<'a>(obj: &'a ObjectExpression<'a>, name: &str) -> Option<&'a str> {
-    obj.properties.iter().find_map(|prop| match prop {
-        ObjectPropertyKind::ObjectProperty(prop)
-            if matches!(&prop.key, PropertyKey::StaticIdentifier(ident) if ident.name == name) =>
-        {
-            as_static_string(&prop.value)
-        }
-        _ => None,
-    })
-}
-
-/// Extract the source text of a property value from an object expression.
-fn get_property_source<'a>(
-    obj: &'a ObjectExpression<'a>,
-    name: &str,
+/// The class a declaration is for.
+#[derive(Clone, Copy)]
+struct DeclaredType<'a> {
+    /// The name that names what's generated: the last one of `ns.Cmp`.
+    name: &'a str,
+    /// The expression that reads the class.
     source: &'a str,
-) -> Option<&'a str> {
-    for prop in &obj.properties {
-        if let ObjectPropertyKind::ObjectProperty(prop) = prop
-            && matches!(&prop.key, PropertyKey::StaticIdentifier(ident) if ident.name == name)
-        {
-            let span = prop.value.span();
-            return Some(&source[span.start as usize..span.end as usize]);
-        }
-    }
-    None
 }
 
-/// Extract the Expression value of a named property from an object expression.
-fn get_property_expression<'a>(
-    obj: &'a ObjectExpression<'a>,
-    name: &str,
-) -> Option<&'a Expression<'a>> {
-    for prop in &obj.properties {
-        if let ObjectPropertyKind::ObjectProperty(prop) = prop
-            && matches!(&prop.key, PropertyKey::StaticIdentifier(ident) if ident.name == name)
-        {
-            return Some(&prop.value);
-        }
-    }
-    None
-}
-
-/// Extract the return value source from a function expression body.
-///
-/// Handles both `function() { return expr; }` and `() => expr` forms.
-fn extract_function_return_source<'a>(expr: &Expression<'a>, source: &'a str) -> Option<&'a str> {
-    let span = extract_function_return(expr)?.span();
-    Some(&source[span.start as usize..span.end as usize])
-}
-
-/// The value a function expression returns: the first `return` of
-/// `function() { return expr; }` or `() => { return expr; }`, or the body of
-/// `() => expr`.
-fn extract_function_return<'e, 'a>(expr: &'e Expression<'a>) -> Option<&'e Expression<'a>> {
-    let body = match expr {
-        Expression::FunctionExpression(func) => func.body.as_deref()?,
-        Expression::ArrowFunctionExpression(arrow) => {
-            if let Some(expr) = arrow.get_expression() {
-                return Some(expr);
-            }
-            arrow.get_function_body()?
-        }
-        _ => return None,
-    };
-    body.statements.iter().find_map(|stmt| match stmt {
-        Statement::ReturnStatement(ret) => ret.argument.as_ref(),
-        _ => None,
-    })
-}
-
-/// Unwrap a `forwardRef(function() { return X; })` or `forwardRef(() => X)` call expression.
-///
-/// Returns `(unwrapped_source, was_forward_ref)`.
-/// If the expression is not a forwardRef call, returns the raw source text.
-/// Aligns with Angular TS linker's `extractForwardRef()` in `util.ts`.
-fn extract_forward_ref<'a>(expr: &Expression<'a>, source: &'a str) -> (&'a str, bool) {
-    if let Expression::CallExpression(call) = expr {
-        let is_forward_ref = match &call.callee {
-            Expression::Identifier(ident) => ident.name == "forwardRef",
-            // Angular's own fesm bundles reach core through a namespace import, so
-            // they ship `i0.forwardRef(...)` rather than a bare call. The TS linker
-            // matches on `callee.getSymbolName()`, which returns the property name
-            // for a member expression, so both forms have to unwrap here too.
-            Expression::StaticMemberExpression(member) => member.property.name == "forwardRef",
-            _ => false,
+impl<'a> DeclaredType<'a> {
+    fn read(meta: AstObject<'a>, source: &'a str) -> Result<Self, LinkError> {
+        let value = meta.value("type")?;
+        let Some(name) = value.symbol_name() else {
+            return Err(LinkError::new(
+                "Unsupported type, its name could not be determined",
+                value.span(),
+            ));
         };
-        if is_forward_ref {
-            if let Some(arg) = call.arguments.first() {
-                let arg_expr = match arg {
-                    Argument::SpreadElement(_) => {
-                        let span = expr.span();
-                        return (&source[span.start as usize..span.end as usize], false);
-                    }
-                    _ => arg.to_expression(),
-                };
-                if let Some(return_source) = extract_function_return_source(arg_expr, source) {
-                    return (return_source, true);
-                }
-            }
-        }
+        let span = value.span();
+        Ok(Self { name, source: &source[span.start as usize..span.end as usize] })
     }
-    let span = expr.span();
-    (&source[span.start as usize..span.end as usize], false)
-}
-
-/// Get a property's source text, unwrapping any `forwardRef()` wrapper.
-///
-/// Returns `Some((source_text, was_forward_ref))` if the property exists.
-fn get_property_source_unwrapping_forward_ref<'a>(
-    obj: &'a ObjectExpression<'a>,
-    name: &str,
-    source: &'a str,
-) -> Option<(&'a str, bool)> {
-    let expr = get_property_expression(obj, name)?;
-    Some(extract_forward_ref(expr, source))
-}
-
-/// Check if a property value is a function expression (forward declaration wrapper).
-///
-/// In NgModule partial declarations, forward declarations are wrapped as:
-/// `declarations: function() { return [Foo, Bar]; }`
-fn is_function_wrapped_property(obj: &ObjectExpression<'_>, name: &str) -> bool {
-    if let Some(expr) = get_property_expression(obj, name) {
-        return matches!(
-            expr,
-            Expression::FunctionExpression(_) | Expression::ArrowFunctionExpression(_)
-        );
-    }
-    false
-}
-
-/// Get a property's source, unwrapping function wrappers for NgModule forward declarations.
-///
-/// If the property value is `function() { return [Foo]; }`, returns the source of `[Foo]`.
-/// Otherwise returns the raw property source.
-fn get_property_source_unwrapping_function<'a>(
-    obj: &'a ObjectExpression<'a>,
-    name: &str,
-    source: &'a str,
-) -> Option<&'a str> {
-    let expr = get_property_expression(obj, name)?;
-    if let Some(return_source) = extract_function_return_source(expr, source) {
-        Some(return_source)
-    } else {
-        let span = expr.span();
-        Some(&source[span.start as usize..span.end as usize])
-    }
-}
-
-/// Check if a property exists in an object expression.
-fn has_property(obj: &ObjectExpression<'_>, name: &str) -> bool {
-    obj.properties.iter().any(|prop| {
-        matches!(prop,
-            ObjectPropertyKind::ObjectProperty(p)
-            if matches!(&p.key, PropertyKey::StaticIdentifier(ident) if ident.name == name)
-        )
-    })
-}
-
-/// Check if a property exists and its value is `null`.
-fn is_property_null(obj: &ObjectExpression<'_>, name: &str) -> bool {
-    obj.properties.iter().any(|prop| {
-        matches!(prop,
-            ObjectPropertyKind::ObjectProperty(p)
-            if matches!(&p.key, PropertyKey::StaticIdentifier(ident) if ident.name == name)
-                && matches!(&p.value, Expression::NullLiteral(_))
-        )
-    })
-}
-
-/// Check if a property exists and its value is `false` (or a minified `!1`,
-/// see [`as_boolean_literal`]).
-fn is_property_false(obj: &ObjectExpression<'_>, name: &str) -> bool {
-    obj.properties.iter().any(|prop| {
-        matches!(prop,
-            ObjectPropertyKind::ObjectProperty(p)
-            if matches!(&p.key, PropertyKey::StaticIdentifier(ident) if ident.name == name)
-                && as_boolean_literal(&p.value) == Some(false)
-        )
-    })
-}
-
-/// Check if a property exists and its value is a specific static string
-/// (string literal or template literal with no substitutions).
-fn is_property_string(obj: &ObjectExpression<'_>, name: &str, value: &str) -> bool {
-    obj.properties.iter().any(|prop| {
-        let ObjectPropertyKind::ObjectProperty(p) = prop else { return false };
-        matches!(&p.key, PropertyKey::StaticIdentifier(ident) if ident.name == name)
-            && as_static_string(&p.value) == Some(value)
-    })
-}
-
-/// Extract an object expression property value from an object expression.
-fn get_object_property<'a>(
-    obj: &'a ObjectExpression<'a>,
-    name: &str,
-) -> Option<&'a ObjectExpression<'a>> {
-    for prop in &obj.properties {
-        if let ObjectPropertyKind::ObjectProperty(prop) = prop
-            && matches!(&prop.key, PropertyKey::StaticIdentifier(ident) if ident.name == name)
-            && let Expression::ObjectExpression(inner) = &prop.value
-        {
-            return Some(inner.as_ref());
-        }
-    }
-    None
-}
-
-/// The value of a boolean literal, read like Angular's linker
-/// (`parseBooleanLiteral` in `@angular/compiler-cli/linker/babel`): `true` /
-/// `false`, or the `!0` / `!1` that minifiers (Terser, esbuild, Rolldown) write
-/// for them in published libraries (`isMinifiedBooleanLiteral`: a prefix `!` on
-/// the number `0` or `1`). Parentheses are not part of the value (Babel's AST
-/// has none). `None` for anything else, `!2` included.
-#[expect(clippy::float_cmp, reason = "Angular compares the number's value exactly")]
-fn as_boolean_literal(expr: &Expression<'_>) -> Option<bool> {
-    match expr.without_parentheses() {
-        Expression::BooleanLiteral(lit) => Some(lit.value),
-        Expression::UnaryExpression(unary) if unary.operator == UnaryOperator::LogicalNot => {
-            match unary.argument.without_parentheses() {
-                Expression::NumericLiteral(num) if num.value == 0.0 || num.value == 1.0 => {
-                    Some(num.value == 0.0)
-                }
-                _ => None,
-            }
-        }
-        _ => None,
-    }
-}
-
-/// Extract boolean property value (see [`as_boolean_literal`]).
-fn get_bool_property(obj: &ObjectExpression<'_>, name: &str) -> Option<bool> {
-    for prop in &obj.properties {
-        if let ObjectPropertyKind::ObjectProperty(prop) = prop
-            && matches!(&prop.key, PropertyKey::StaticIdentifier(ident) if ident.name == name)
-            && let Some(value) = as_boolean_literal(&prop.value)
-        {
-            return Some(value);
-        }
-    }
-    None
-}
-
-/// Determine the default value for `standalone` based on the declaration's `version` field.
-/// Angular v19+ defaults to `true`; earlier versions default to `false`.
-/// The special placeholder version `"0.0.0-PLACEHOLDER"` (used in dev builds) defaults to `true`.
-fn get_default_standalone_value(meta: &ObjectExpression<'_>) -> bool {
-    if let Some(version_str) = get_string_property(meta, "version") {
-        if version_str == "0.0.0-PLACEHOLDER" {
-            return true;
-        }
-        if let Ok(version) = semver::Version::parse(version_str) {
-            return version.major >= 19;
-        }
-    }
-    true // If we can't determine the version, default to true (latest behavior)
-}
-
-/// Whether the declaration's `version` implies OnPush is the default change
-/// detection strategy. Angular v22 made OnPush the default; anything compiled
-/// against an earlier version meant `Eager`. The placeholder version used by dev
-/// builds tracks the newest behaviour.
-///
-/// Mirrors `hasOnPushByDefault` in the TS linker's `partial_component_linker_1.ts`.
-fn has_on_push_by_default(meta: &ObjectExpression<'_>) -> bool {
-    if let Some(version_str) = get_string_property(meta, "version") {
-        if version_str == "0.0.0-PLACEHOLDER" {
-            return true;
-        }
-        if let Ok(version) = semver::Version::parse(version_str) {
-            return version.major >= 22;
-        }
-    }
-    true // If we can't determine the version, default to true (latest behavior)
 }
 
 /// Whether a component's or directive's template and host bindings link `?.`
 /// the legacy way (`a == null ? null : a.b`, giving `null`) rather than
 /// natively (giving `undefined`), like `legacyOptionalChaining` in Angular's
 /// linker: for a declaration before v22, and always with a linker before
-/// v22.0.0-next.10, which has no such option. The placeholder version used by
-/// dev builds tracks the newest behaviour.
+/// v22.0.0-next.10, which has no such option.
 fn uses_legacy_optional_chaining(
-    meta: &ObjectExpression<'_>,
+    version: &DeclarationVersion,
     angular_version: Option<AngularVersion>,
 ) -> bool {
-    if angular_version.is_some_and(|version| !version.links_native_optional_chaining()) {
-        return true;
-    }
-    // `version` or `"version"`, read like npm's `semver`: trimmed, with an
-    // optional leading `v`.
-    let version = meta.properties.iter().find_map(|prop| match prop {
-        ObjectPropertyKind::ObjectProperty(prop)
-            if prop.key.static_name().is_some_and(|name| name == "version") =>
-        {
-            as_static_string(&prop.value)
-        }
-        _ => None,
-    });
-    version
-        .map(str::trim)
-        .filter(|version| *version != "0.0.0-PLACEHOLDER")
-        .and_then(|version| {
-            semver::Version::parse(version.strip_prefix('v').unwrap_or(version)).ok()
-        })
-        .is_some_and(|version| version.major < 22)
+    angular_version.is_some_and(|version| !version.links_native_optional_chaining())
+        || !version.is_since(22, 0)
 }
 
-/// Extract the `deps` array from a factory metadata object and generate inject calls.
+/// What a factory creates, the `target` of a declaration (`FactoryTarget`).
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum FactoryTarget {
+    /// A directive or a component.
+    Directive,
+    Pipe,
+    /// An injectable, an NgModule or a service.
+    Injectable,
+}
+
+impl FactoryTarget {
+    /// The target from the member of the enum that `value` reads (`parseEnum`).
+    fn read(value: AstValue<'_>) -> Result<Self, LinkError> {
+        match value.symbol_name() {
+            Some("Directive" | "Component") => Ok(Self::Directive),
+            Some("Pipe") => Ok(Self::Pipe),
+            Some("Injectable" | "NgModule" | "Service") => Ok(Self::Injectable),
+            // Angular prints the enum itself
+            Some(_) => {
+                Err(LinkError::new("Unsupported enum value for [object Object]", value.span()))
+            }
+            None => Err(LinkError::new("Expected value to have a symbol name", value.span())),
+        }
+    }
+}
+
+/// The inject calls for the `deps` of a factory or an injectable.
 ///
 /// The `target` parameter determines the inject function and flags:
 /// - Directive/Component/Pipe → `ɵɵdirectiveInject` (Pipe also adds ForPipe flag = 16)
-/// - Injectable/NgModule → `ɵɵinject`
-fn extract_deps_source(obj: &ObjectExpression<'_>, source: &str, ns: &str, target: &str) -> String {
-    // Determine inject function based on target
+/// - Injectable/NgModule/Service → `ɵɵinject`
+fn link_deps<'a>(
+    deps: &[AstValue<'a>],
+    source: &'a str,
+    ns: &str,
+    target: FactoryTarget,
+) -> Result<String, LinkError> {
     let inject_fn = match target {
-        "Directive" | "Pipe" => format!("{ns}.\u{0275}\u{0275}directiveInject"),
-        _ => format!("{ns}.\u{0275}\u{0275}inject"),
+        FactoryTarget::Directive | FactoryTarget::Pipe => "\u{0275}\u{0275}directiveInject",
+        FactoryTarget::Injectable => "\u{0275}\u{0275}inject",
     };
-    let is_pipe = target == "Pipe";
+    let mut calls = Vec::with_capacity(deps.len());
+    for dep in deps {
+        let dep = dep.object()?;
+        let is_set = |name: &str| Ok(dep.boolean(name)?.unwrap_or(false));
+        let is_attribute = is_set("attribute")?;
+        let token = dep.value("token")?.source(source);
+        let flags = [
+            ("host", 1u32),  // InjectFlags.Host
+            ("optional", 8), // InjectFlags.Optional
+            ("self", 2),     // InjectFlags.Self
+            ("skipSelf", 4), // InjectFlags.SkipSelf
+        ]
+        .into_iter()
+        .try_fold(0, |flags, (name, flag)| Ok(if is_set(name)? { flags | flag } else { flags }))?;
+        let flags = if target == FactoryTarget::Pipe { flags | 16 } else { flags }; // ForPipe
 
-    for prop in &obj.properties {
-        if let ObjectPropertyKind::ObjectProperty(prop) = prop
-            && matches!(&prop.key, PropertyKey::StaticIdentifier(ident) if ident.name == "deps")
-            && let Expression::ArrayExpression(arr) = &prop.value
-        {
-            if arr.elements.is_empty() {
-                return String::new();
-            }
-            // Generate inject calls for each dependency
-            let deps: Vec<String> = arr
-                .elements
-                .iter()
-                .enumerate()
-                .filter_map(|(index, el)| {
-                    use oxc_ast::ast::ArrayExpressionElement;
-                    let expr = match el {
-                        ArrayExpressionElement::SpreadElement(_) => return None,
-                        _ => el.to_expression(),
-                    };
-                    let span = expr.span();
-                    let dep_source = &source[span.start as usize..span.end as usize];
-
-                    // Check if it's an object with token/attribute/flags
-                    if let Expression::ObjectExpression(dep_obj) = expr {
-                        let token = get_property_source(dep_obj.as_ref(), "token", source);
-                        let optional = get_bool_property(dep_obj.as_ref(), "optional");
-                        let self_flag = get_bool_property(dep_obj.as_ref(), "self");
-                        let skip_self = get_bool_property(dep_obj.as_ref(), "skipSelf");
-                        let host = get_bool_property(dep_obj.as_ref(), "host");
-                        let is_attribute =
-                            get_bool_property(dep_obj.as_ref(), "attribute") == Some(true);
-
-                        // @Attribute() injection: use token as the attribute name
-                        if is_attribute {
-                            if let Some(token) = token {
-                                return Some(format!(
-                                    "{ns}.\u{0275}\u{0275}injectAttribute({token})"
-                                ));
-                            }
-                        }
-
-                        if let Some(token) = token {
-                            // token: null → unresolvable dependency
-                            if is_property_null(dep_obj.as_ref(), "token") {
-                                return Some(format!(
-                                    "{ns}.\u{0275}\u{0275}invalidFactoryDep({index})"
-                                ));
-                            }
-
-                            // Build inject flags
-                            let mut flags = 0u32;
-                            if optional == Some(true) {
-                                flags |= 8; // InjectFlags.Optional
-                            }
-                            if self_flag == Some(true) {
-                                flags |= 2; // InjectFlags.Self
-                            }
-                            if skip_self == Some(true) {
-                                flags |= 4; // InjectFlags.SkipSelf
-                            }
-                            if host == Some(true) {
-                                flags |= 1; // InjectFlags.Host
-                            }
-                            if is_pipe {
-                                flags |= 16; // InjectFlags.ForPipe
-                            }
-                            if flags != 0 {
-                                return Some(format!("{inject_fn}({token}, {flags})"));
-                            }
-                            return Some(format!("{inject_fn}({token})"));
-                        }
-                        if is_pipe {
-                            Some(format!("{inject_fn}({dep_source}, 16)"))
-                        } else {
-                            Some(format!("{inject_fn}({dep_source})"))
-                        }
-                    } else if is_pipe {
-                        Some(format!("{inject_fn}({dep_source}, 16)"))
-                    } else {
-                        Some(format!("{inject_fn}({dep_source})"))
-                    }
-                })
-                .collect();
-            return deps.join(", ");
-        }
+        calls.push(if is_attribute {
+            // @Attribute() injection: the token is the attribute's name
+            format!("{ns}.\u{0275}\u{0275}injectAttribute({token})")
+        } else if flags != 0 {
+            format!("{ns}.{inject_fn}({token}, {flags})")
+        } else {
+            format!("{ns}.{inject_fn}({token})")
+        });
     }
-    String::new()
+    Ok(calls.join(", "))
 }
 
 /// Parse a CSS selector string into Angular's internal selector array format.
@@ -1049,70 +897,40 @@ fn parse_selector(selector: &str) -> String {
     format!("[{}]", selector_strs.join(", "))
 }
 
-/// Build the `hostAttrs` flat array from the partial declaration's `host` object.
-///
-/// The `host` object in partial declarations has sub-properties:
-/// - `attributes`: `{ "role": "tree", "tabindex": "-1" }` → `["role", "tree", "tabindex", "-1"]`
+/// Build the `hostAttrs` flat array from a declaration's `host`:
+/// - the attributes: `{ "role": "tree", "tabindex": "-1" }` → `["role", "tree", "tabindex", "-1"]`
 /// - `classAttribute`: `"cdk-tree"` → `[1, "cdk-tree"]` (1 = AttributeMarker.Classes)
 /// - `styleAttribute`: `"display: block"` → `[2, "display", "block"]` (2 = AttributeMarker.Styles)
 ///
 /// Properties and listeners go into `hostBindings`, not `hostAttrs`, and so do
 /// `animate.*` attributes (see [`host_animation_attribute`]).
 fn build_host_attrs(
-    host_obj: &ObjectExpression<'_>,
+    host: &DeclaredHost<'_>,
     source: &str,
     angular_version: Option<AngularVersion>,
 ) -> String {
     let mut attrs: Vec<String> = Vec::new();
 
     // Static attributes: { "role": "tree", "tabindex": "-1" }
-    if let Some(attr_obj) = get_object_property(host_obj, "attributes") {
-        for prop in &attr_obj.properties {
-            if let ObjectPropertyKind::ObjectProperty(p) = prop {
-                if host_animation_attribute(p, angular_version).is_some() {
-                    continue;
-                }
-                let key = match &p.key {
-                    // Angular's linker reads the map with `AstObject.toLiteral`
-                    // (linker/src/ast/ast_value.ts), which assigns into a plain
-                    // `{}`: a `__proto__` key is lost there.
-                    PropertyKey::StaticIdentifier(ident) if ident.name == "__proto__" => continue,
-                    PropertyKey::StaticStringLiteral(s) | PropertyKey::StringLiteral(s)
-                        if s.value.as_str() == Some("__proto__") =>
-                    {
-                        continue;
-                    }
-                    PropertyKey::StaticIdentifier(ident) => escape_string_for_linker(&ident.name),
-                    // A lone surrogate (`'\uD800'`) has no `&str`: keep the key
-                    // as written.
-                    PropertyKey::StaticStringLiteral(s) | PropertyKey::StringLiteral(s) => {
-                        match s.value.as_str() {
-                            Some(key) => escape_string_for_linker(key),
-                            None => source[s.span.start as usize..s.span.end as usize].to_string(),
-                        }
-                    }
-                    _ => continue,
-                };
-                // Static strings (including template literals a bundler may have
-                // emitted) are emitted cooked and quoted like Angular's output.
-                // Angular's linker copies the value node as is (`getOpaque()`),
-                // so a value with text outside ASCII keeps its source text.
-                let value = as_static_string(&p.value).filter(|s| s.is_ascii()).map_or_else(
-                    || {
-                        let span = p.value.span();
-                        source[span.start as usize..span.end as usize].to_string()
-                    },
-                    escape_string_for_linker,
-                );
-                attrs.push(key);
-                attrs.push(value);
-            }
+    for (key, value) in &host.attributes {
+        if host_animation_attribute(key, *value, angular_version).is_some() {
+            continue;
         }
+        // Static strings (including template literals a bundler may have
+        // emitted) are emitted cooked and quoted like Angular's output.
+        // Angular's linker copies the value node as is (`getOpaque()`),
+        // so a value with text outside ASCII keeps its source text.
+        let value = value.as_string().filter(|s| s.is_ascii()).map_or_else(
+            || value.source(source).into_owned(),
+            |value| escape_string_for_linker(&value),
+        );
+        attrs.push(escape_string_for_linker(key));
+        attrs.push(value);
     }
 
     // Class attribute: "cdk-tree" → [1, "cdk-tree"]
     // AttributeMarker.Classes = 1
-    if let Some(class_attr) = get_string_property(host_obj, "classAttribute") {
+    if let Some(class_attr) = &host.class_attr {
         // Split classes and add each separately
         attrs.push("1".to_string()); // AttributeMarker.Classes
         for class in class_attr.split_whitespace() {
@@ -1122,7 +940,7 @@ fn build_host_attrs(
 
     // Style attribute: "display: block" → [2, "display", "block"]
     // AttributeMarker.Styles = 2
-    if let Some(style_attr) = get_string_property(host_obj, "styleAttribute") {
+    if let Some(style_attr) = &host.style_attr {
         attrs.push("2".to_string()); // AttributeMarker.Styles
         // Parse like the template pipeline's `parse_extracted_styles` phase, which
         // skips `;` and `:` inside quotes and parentheses (`url('a;b')`).
@@ -1135,137 +953,114 @@ fn build_host_attrs(
     attrs.join(", ")
 }
 
-/// Get the factory target from metadata.
-fn get_factory_target(obj: &ObjectExpression<'_>, source: &str) -> &'static str {
-    if let Some(target_src) = get_property_source(obj, "target", source) {
-        if target_src.contains("Pipe") {
-            return "Pipe";
-        }
-        if target_src.contains("Directive") || target_src.contains("Component") {
-            return "Directive";
-        }
-        if target_src.contains("NgModule") {
-            return "NgModule";
-        }
-    }
-    "Injectable"
-}
-
 /// Link a single ɵɵngDeclare* call, generating the definition and the
 /// statements its constants and child template functions need, with `pool`.
-/// What keeps it from linking and should fail the build goes to `errors`.
 #[expect(clippy::too_many_arguments)]
 fn link_declaration<'a>(
     name: &str,
-    call: &CallExpression<'_>,
-    source: &str,
+    meta: AstObject<'_>,
+    ng_import: AstValue<'_>,
+    lines: &LineIndex<'_>,
     filename: &str,
     options: &LinkOptions,
     allocator: &'a Allocator,
     pool: &mut LinkPool<'a>,
-    errors: &mut Vec<OxcDiagnostic>,
-) -> Option<(String, String)> {
-    let meta = get_metadata_object(call)?;
-    let ns = get_ng_import_namespace(call);
-    let type_name = get_property_source(meta, "type", source)?;
+) -> Result<(EmittedCode, EmittedCode), LinkError> {
+    let source = lines.text();
+    let ns = &*parenthesize_left_side_of_access(ng_import, source);
+    let version = DeclarationVersion::parse(&meta.value("version")?.string()?);
+    let ts_ignore = ts_ignore_comment(options.angular_version);
 
     let replacement = match name {
-        DECLARE_FACTORY => link_factory(meta, source, ns, type_name),
-        DECLARE_INJECTABLE => link_injectable(meta, source, ns, type_name),
-        DECLARE_SERVICE => link_service(meta, source, ns, type_name),
-        DECLARE_INJECTOR => link_injector(meta, source, ns, type_name),
-        DECLARE_NG_MODULE => link_ng_module(meta, source, ns, type_name),
-        DECLARE_PIPE => link_pipe(meta, source, ns, type_name),
-        DECLARE_CLASS_METADATA => link_class_metadata(meta, source, ns, type_name),
-        DECLARE_CLASS_METADATA_ASYNC => link_class_metadata_async(meta, source, ns, type_name),
+        DECLARE_FACTORY => link_factory(meta, source, ns, ts_ignore),
+        DECLARE_INJECTABLE => link_injectable(meta, source, ns, ts_ignore),
+        DECLARE_SERVICE => link_service(meta, source, ns),
+        DECLARE_INJECTOR => link_injector(meta, source, ns),
+        DECLARE_NG_MODULE => link_ng_module(meta, source, ns, options.linker_jit_mode),
+        DECLARE_PIPE => link_pipe(meta, source, ns, &version),
+        DECLARE_CLASS_METADATA => link_class_metadata(meta, source, ns),
+        DECLARE_CLASS_METADATA_ASYNC => link_class_metadata_async(meta, source, ns),
         DECLARE_DIRECTIVE => {
-            if let Some(error) = host_errors(meta, source, filename, options) {
-                errors.push(error);
-                return None;
-            }
-            return Some(link_directive(meta, source, ns, type_name, options, allocator, pool));
+            return link_directive(meta, lines, filename, ns, &version, options, allocator, pool)
+                .map(|(definition, statements)| (definition.into(), statements.into()));
         }
-        DECLARE_COMPONENT => {
-            if let Some(error) = host_errors(meta, source, filename, options) {
-                errors.push(error);
-                return None;
-            }
-            return link_component(
-                meta, source, filename, ns, type_name, options, allocator, pool, errors,
-            );
+        _ => {
+            return link_component(meta, lines, filename, ns, &version, options, allocator, pool);
         }
-        _ => return None,
     };
 
-    Some((replacement?, String::new()))
+    Ok((replacement?.into(), EmittedCode::default()))
 }
 
 /// Link ɵɵngDeclareFactory → factory function.
 fn link_factory(
-    meta: &ObjectExpression<'_>,
+    meta: AstObject<'_>,
     source: &str,
     ns: &str,
-    type_name: &str,
-) -> Option<String> {
-    let target = get_factory_target(meta, source);
+    ts_ignore: &str,
+) -> Result<String, LinkError> {
+    let ty = DeclaredType::read(meta, source)?;
+    let DeclaredType { name, source: type_source } = ty;
+    let target = FactoryTarget::read(meta.value("target")?)?;
 
-    // Check if deps are specified and not null.
-    // `deps: null` means "inherit from parent" → use ɵɵgetInheritedFactory
-    // `deps: 'invalid'` means unresolvable params → use ɵɵinvalidFactory
-    // `deps: [...]` means explicit dependencies → generate inject calls
-    let has_deps = has_property(meta, "deps")
-        && !is_property_null(meta, "deps")
-        && !is_property_string(meta, "deps", "invalid");
-    let is_invalid_deps = is_property_string(meta, "deps", "invalid");
-
-    if is_invalid_deps {
-        return Some(format!(
-            "function {type_name}_Factory(__ngFactoryType__) {{\n\
+    let deps = meta.get("deps");
+    Ok(match deps {
+        // `deps: [...]` means explicit dependencies → generate inject calls
+        Some(deps) if deps.is_array() => {
+            let deps = link_deps(&deps.array()?, source, ns, target)?;
+            let ts_ignore = if deps.is_empty() { "" } else { ts_ignore };
+            format!(
+                "function {name}_Factory(__ngFactoryType__) {{\n\
+                {ts_ignore}return new (__ngFactoryType__ || {type_source})({deps});\n\
+                }}"
+            )
+        }
+        // `deps: 'invalid'` means unresolvable params → use ɵɵinvalidFactory
+        Some(deps) if deps.as_string().is_some() => format!(
+            "function {name}_Factory(__ngFactoryType__) {{\n\
             {ns}.\u{0275}\u{0275}invalidFactory();\n\
             }}"
-        ));
-    } else if has_deps {
-        let deps = extract_deps_source(meta, source, ns, target);
-        Some(format!(
-            "function {type_name}_Factory(__ngFactoryType__) {{\n\
-            return new (__ngFactoryType__ || {type_name})({deps});\n\
-            }}"
-        ))
-    } else {
-        // Inherited factory (no constructor) - use getInheritedFactory
-        Some(format!(
+        ),
+        // `deps: null`, or none at all, means "inherit from parent" → use ɵɵgetInheritedFactory
+        _ => format!(
             "/*@__PURE__*/ (() => {{\n\
-            let \u{0275}{type_name}_BaseFactory;\n\
-            return function {type_name}_Factory(__ngFactoryType__) {{\n\
-              return (\u{0275}{type_name}_BaseFactory || (\u{0275}{type_name}_BaseFactory = {ns}.\u{0275}\u{0275}getInheritedFactory({type_name})))(__ngFactoryType__ || {type_name});\n\
+            let \u{0275}{name}_BaseFactory;\n\
+            return function {name}_Factory(__ngFactoryType__) {{\n\
+              return (\u{0275}{name}_BaseFactory || (\u{0275}{name}_BaseFactory = {ns}.\u{0275}\u{0275}getInheritedFactory({type_source})))(__ngFactoryType__ || {type_source});\n\
             }};\n\
             }})()"
-        ))
-    }
+        ),
+    })
 }
 
-/// Parenthesize source that will be the object of a property access, as TS's
+/// Parenthesize an expression that will be the object of a property access, as TS's
 /// `parenthesizeLeftSideOfAccess` does when Angular's linker builds
 /// `useClass.ɵfac`. Without it, `flag ? A : B` would read `B.ɵfac` alone and
 /// `Maybe?.cls` would pull `.ɵfac` into its optional chain.
-fn parenthesize_left_side_of_access(source: &str) -> Cow<'_, str> {
-    let allocator = Allocator::default();
-    let is_optional_chain = Parser::new(&allocator, source, SourceType::mjs())
-        .parse_expression()
-        .is_ok_and(|expr| matches!(expr, Expression::ChainExpression(_)));
-    if is_optional_chain || !is_left_hand_side_source(source) {
-        Cow::Owned(format!("({source})"))
-    } else {
-        Cow::Borrowed(source)
+fn parenthesize_left_side_of_access<'a>(value: AstValue<'a>, source: &'a str) -> Cow<'a, str> {
+    let text = value.source(source);
+    match value.expression() {
+        Expression::Identifier(_) | Expression::SequenceExpression(_) => text,
+        expr if !matches!(expr, Expression::ChainExpression(_))
+            && is_left_hand_side_source(&text) =>
+        {
+            text
+        }
+        _ => Cow::Owned(format!("({text})")),
     }
 }
 
 /// Generate the conditional factory pattern used by Angular for injectable linking.
 /// `ctor_type` is used in the if-branch: `new (ctor_type)()`.
 /// `non_ctor_expr` is used in the else-branch.
-fn format_conditional_factory(type_name: &str, ctor_type: &str, non_ctor_expr: &str) -> String {
+fn format_conditional_factory(
+    type_name: &str,
+    ctor_type: &str,
+    non_ctor_expr: &str,
+    ts_ignore: &str,
+) -> String {
     format!(
-        "function {type_name}_Factory(__ngFactoryType__) {{ let __ngConditionalFactory__ = null; if (__ngFactoryType__) {{ __ngConditionalFactory__ = new ({ctor_type})(); }} else {{ __ngConditionalFactory__ = {non_ctor_expr}; }} return __ngConditionalFactory__; }}"
+        "function {type_name}_Factory(__ngFactoryType__) {{ let __ngConditionalFactory__ = null; if (__ngFactoryType__) {{ __ngConditionalFactory__ = new ({ctor_type})(); }} else {{ {ts_ignore}__ngConditionalFactory__ = {non_ctor_expr}; }} return __ngConditionalFactory__; }}"
     )
 }
 
@@ -1278,95 +1073,76 @@ fn format_conditional_factory(type_name: &str, ctor_type: &str, non_ctor_expr: &
 /// Aligns with TS linker's `PartialInjectableLinkerVersion1`: unwraps `forwardRef()` on
 /// `providedIn`, `useClass`, `useExisting`, and `useValue` (but NOT `useFactory`).
 fn link_injectable(
-    meta: &ObjectExpression<'_>,
+    meta: AstObject<'_>,
     source: &str,
     ns: &str,
-    type_name: &str,
-) -> Option<String> {
-    // Unwrap forwardRef on providedIn (TS linker: extractForwardRef(metaObj.getValue('providedIn')))
-    let provided_in = get_property_source_unwrapping_forward_ref(meta, "providedIn", source);
-    // Angular omits providedIn when null; only include when explicitly set to a non-null value
-    let provided_in_suffix = match provided_in {
-        Some(("null", _)) | None => String::new(),
-        Some((val, _)) => format!(", providedIn: {val}"),
+    ts_ignore: &str,
+) -> Result<String, LinkError> {
+    let DeclaredType { name, source: type_source } = DeclaredType::read(meta, source)?;
+    let unwrap_forward_ref =
+        |name: &str| meta.get(name).map(AstValue::unwrap_forward_ref).transpose();
+
+    let provided_in_suffix = match unwrap_forward_ref("providedIn")? {
+        None => String::new(),
+        // `ɵprov` is a static field, so the module may not exist yet: the `forwardRef` stays
+        // (`convertFromMaybeForwardRefExpression` in `compileInjectable`).
+        Some((value, true)) => {
+            format!(", providedIn: {ns}.forwardRef(() => {})", arrow_body(value, source))
+        }
+        Some((value, false)) => format!(", providedIn: {}", value.source(source)),
+    };
+    let use_class = unwrap_forward_ref("useClass")?;
+    let use_factory = meta.source("useFactory", source);
+    let use_existing = unwrap_forward_ref("useExisting")?;
+    let use_value = unwrap_forward_ref("useValue")?;
+    let deps = match meta.get("deps") {
+        Some(deps) => Some(link_deps(&deps.array()?, source, ns, FactoryTarget::Injectable)?),
+        None => None,
     };
 
-    // Check for useClass, useFactory, useExisting, useValue
-    // Unwrap forwardRef on useClass (TS linker: extractForwardRef(metaObj.getValue('useClass')))
-    if let Some((use_class, _)) =
-        get_property_source_unwrapping_forward_ref(meta, "useClass", source)
-    {
-        if has_property(meta, "deps") {
-            // Case 5: useClass with deps — delegated conditional factory
-            let deps = extract_deps_source(meta, source, ns, "Injectable");
-            let non_ctor_expr = format!("new ({use_class})({deps})");
-            let factory =
-                format_conditional_factory(type_name, "__ngFactoryType__", &non_ctor_expr);
-            return Some(format!(
-                "/*@__PURE__*/ {ns}.\u{0275}\u{0275}defineInjectable({{ token: {type_name}, factory: {factory}{provided_in_suffix} }})"
-            ));
+    let factory = if let Some((use_class, _)) = use_class {
+        if let Some(deps) = deps {
+            // useClass with deps — delegated conditional factory
+            let non_ctor_expr = format!("new ({})({deps})", use_class.source(source));
+            format_conditional_factory(name, "__ngFactoryType__", &non_ctor_expr, ts_ignore)
+        } else {
+            // useClass without deps: delegate to useClass's own factory, also when that is the
+            // declaration's class (Angular compares the nodes, which are never the same here)
+            let use_class = parenthesize_left_side_of_access(use_class, source);
+            format!("(__ngFactoryType__) => {use_class}.\u{0275}fac(__ngFactoryType__)")
         }
-        // useClass without deps: delegate to useClass's own factory
-        if use_class != type_name {
-            // Case 7: useClass !== type without deps
-            let use_class = parenthesize_left_side_of_access(use_class);
-            return Some(format!(
-                "/*@__PURE__*/ {ns}.\u{0275}\u{0275}defineInjectable({{ token: {type_name}, factory: function {type_name}_Factory(__ngFactoryType__) {{ return {use_class}.\u{0275}fac(__ngFactoryType__); }}{provided_in_suffix} }})"
-            ));
-        }
-        // Case 6: useClass === type without deps — simple factory with __ngFactoryType__ fallback
-        return Some(format!(
-            "/*@__PURE__*/ {ns}.\u{0275}\u{0275}defineInjectable({{ token: {type_name}, factory: function {type_name}_Factory(__ngFactoryType__) {{ return new (__ngFactoryType__ || {type_name})(); }}{provided_in_suffix} }})"
-        ));
-    }
-
-    // useFactory: NOT unwrapped (TS linker: metaObj.getOpaque('useFactory'))
-    if let Some(use_factory) = get_property_source(meta, "useFactory", source) {
-        if has_property(meta, "deps") {
-            // Case 4: useFactory with deps — delegated conditional factory
-            let deps = extract_deps_source(meta, source, ns, "Injectable");
+    } else if let Some(use_factory) = use_factory {
+        if let Some(deps) = deps {
+            // useFactory with deps — delegated conditional factory
             let non_ctor_expr = format!("({use_factory})({deps})");
-            let factory =
-                format_conditional_factory(type_name, "__ngFactoryType__", &non_ctor_expr);
-            return Some(format!(
-                "/*@__PURE__*/ {ns}.\u{0275}\u{0275}defineInjectable({{ token: {type_name}, factory: {factory}{provided_in_suffix} }})"
-            ));
+            format_conditional_factory(name, "__ngFactoryType__", &non_ctor_expr, ts_ignore)
+        } else {
+            // useFactory without deps — wrap in arrow function
+            format!("() => ({use_factory})()")
         }
-        // Case 3: useFactory without deps — wrap in arrow function
-        return Some(format!(
-            "/*@__PURE__*/ {ns}.\u{0275}\u{0275}defineInjectable({{ token: {type_name}, factory: () => ({use_factory})(){provided_in_suffix} }})"
-        ));
-    }
+    } else if let Some((value, _)) = use_value {
+        // useValue — expression conditional factory
+        let ctor_type = format!("__ngFactoryType__ || {type_source}");
+        format_conditional_factory(name, &ctor_type, &value.source(source), ts_ignore)
+    } else if let Some((use_existing, _)) = use_existing {
+        // useExisting — expression conditional factory
+        let non_ctor_expr = format!("{ns}.\u{0275}\u{0275}inject({})", use_existing.source(source));
+        let ctor_type = format!("__ngFactoryType__ || {type_source}");
+        format_conditional_factory(name, &ctor_type, &non_ctor_expr, ts_ignore)
+    } else {
+        // Default: use the class factory
+        format!("{type_source}.\u{0275}fac")
+    };
 
-    // Unwrap forwardRef on useExisting (TS linker: extractForwardRef(metaObj.getValue('useExisting')))
-    if let Some((use_existing, _)) =
-        get_property_source_unwrapping_forward_ref(meta, "useExisting", source)
-    {
-        // Case 2: useExisting — expression conditional factory
-        let non_ctor_expr = format!("{ns}.\u{0275}\u{0275}inject({use_existing})");
-        let ctor_type = format!("__ngFactoryType__ || {type_name}");
-        let factory = format_conditional_factory(type_name, &ctor_type, &non_ctor_expr);
-        return Some(format!(
-            "/*@__PURE__*/ {ns}.\u{0275}\u{0275}defineInjectable({{ token: {type_name}, factory: {factory}{provided_in_suffix} }})"
-        ));
-    }
-
-    // Unwrap forwardRef on useValue (TS linker: extractForwardRef(metaObj.getValue('useValue')))
-    if let Some((use_value, _)) =
-        get_property_source_unwrapping_forward_ref(meta, "useValue", source)
-    {
-        // Case 1: useValue — expression conditional factory
-        let ctor_type = format!("__ngFactoryType__ || {type_name}");
-        let factory = format_conditional_factory(type_name, &ctor_type, use_value);
-        return Some(format!(
-            "/*@__PURE__*/ {ns}.\u{0275}\u{0275}defineInjectable({{ token: {type_name}, factory: {factory}{provided_in_suffix} }})"
-        ));
-    }
-
-    // Default: use the class factory
-    Some(format!(
-        "/*@__PURE__*/ {ns}.\u{0275}\u{0275}defineInjectable({{ token: {type_name}, factory: {type_name}.\u{0275}fac{provided_in_suffix} }})"
+    Ok(format!(
+        "/*@__PURE__*/ {ns}.\u{0275}\u{0275}defineInjectable({{ token: {type_source}, factory: {factory}{provided_in_suffix} }})"
     ))
+}
+
+/// An expression as the body of an arrow function: an object literal would be a block.
+fn arrow_body<'a>(value: AstValue<'a>, source: &'a str) -> Cow<'a, str> {
+    let text = value.source(source);
+    if value.is_object() { Cow::Owned(format!("({text})")) } else { text }
 }
 
 /// Link ɵɵngDeclareService → ɵɵdefineService.
@@ -1377,47 +1153,38 @@ fn link_injectable(
 ///
 /// - No `factory` field → delegate to the class factory: `{Type}.ɵfac`.
 /// - `factory` field → wrap in an arrow that calls it: `() => (factory)()`.
-/// - `autoProvided: false` is the only `autoProvided` value ever emitted (the
-///   partial compiler omits it otherwise).
-fn link_service(
-    meta: &ObjectExpression<'_>,
-    source: &str,
-    ns: &str,
-    type_name: &str,
-) -> Option<String> {
-    let factory = match get_property_source(meta, "factory", source) {
+/// - `autoProvided` is only written when it's `false`.
+fn link_service(meta: AstObject<'_>, source: &str, ns: &str) -> Result<String, LinkError> {
+    let DeclaredType { source: type_source, .. } = DeclaredType::read(meta, source)?;
+    let auto_provided_suffix =
+        if meta.boolean("autoProvided")? == Some(false) { ", autoProvided: false" } else { "" };
+    let factory = match meta.source("factory", source) {
         // `factory: () => (userFactory)()` — wrap the supplied factory.
         Some(user_factory) => format!("() => ({user_factory})()"),
         // No factory supplied — delegate to the class's own ɵfac.
-        None => format!("{type_name}.\u{0275}fac"),
+        None => format!("{type_source}.\u{0275}fac"),
     };
 
-    // Only `autoProvided: false` is ever present in the declaration.
-    let auto_provided_suffix =
-        if is_property_false(meta, "autoProvided") { ", autoProvided: false" } else { "" };
-
-    Some(format!(
-        "/*@__PURE__*/ {ns}.\u{0275}\u{0275}defineService({{ token: {type_name}, factory: {factory}{auto_provided_suffix} }})"
+    Ok(format!(
+        "/*@__PURE__*/ {ns}.\u{0275}\u{0275}defineService({{ token: {type_source}, factory: {factory}{auto_provided_suffix} }})"
     ))
 }
 
 /// Link ɵɵngDeclareInjector → ɵɵdefineInjector.
-fn link_injector(
-    meta: &ObjectExpression<'_>,
-    source: &str,
-    ns: &str,
-    _type_name: &str,
-) -> Option<String> {
+fn link_injector(meta: AstObject<'_>, source: &str, ns: &str) -> Result<String, LinkError> {
+    DeclaredType::read(meta, source)?;
     let mut parts = vec![];
 
-    if let Some(providers) = get_property_source(meta, "providers", source) {
+    if let Some(providers) = meta.source("providers", source) {
         parts.push(format!("providers: {providers}"));
     }
-    if let Some(imports) = get_property_source(meta, "imports", source) {
-        parts.push(format!("imports: {imports}"));
+    if let Some(imports) = meta.get("imports")
+        && !imports.array()?.is_empty()
+    {
+        parts.push(format!("imports: {}", imports.source(source)));
     }
 
-    Some(format!("/*@__PURE__*/ {ns}.\u{0275}\u{0275}defineInjector({{ {} }})", parts.join(", ")))
+    Ok(format!("/*@__PURE__*/ {ns}.\u{0275}\u{0275}defineInjector({{ {} }})", parts.join(", ")))
 }
 
 /// Link ɵɵngDeclareNgModule → ɵɵdefineNgModule.
@@ -1426,183 +1193,134 @@ fn link_injector(
 /// The OXC linker always emits inline scope (equivalent to `selectorScopeMode: Inline`)
 /// since it operates on FESM bundles without full AOT scope resolution context.
 ///
-/// declarations, imports and exports are always `() => [...]`. bootstrap is too when any
-/// of the four is wrapped in a function (forward declaration), matching the TS
-/// compiler's `containsForwardDecls` behavior.
+/// declarations, imports and exports are `() => [...]`, with `jit_mode` only when any of
+/// the four is wrapped in a function (forward declaration), matching the TS compiler's
+/// `containsForwardDecls` behavior. bootstrap is always written like that.
 fn link_ng_module(
-    meta: &ObjectExpression<'_>,
+    meta: AstObject<'_>,
     source: &str,
     ns: &str,
-    type_name: &str,
-) -> Option<String> {
-    let mut parts = vec![format!("type: {type_name}")];
+    jit_mode: bool,
+) -> Result<String, LinkError> {
+    let type_source = meta.value("type")?.source(source);
+    let mut parts = vec![format!("type: {type_source}")];
 
-    // Check if any array property uses a function wrapper (forward declaration).
-    // Per TS linker: if ANY uses forward declarations, ALL arrays must be wrapped.
-    let contains_forward_decls = is_function_wrapped_property(meta, "bootstrap")
-        || is_function_wrapped_property(meta, "declarations")
-        || is_function_wrapped_property(meta, "imports")
-        || is_function_wrapped_property(meta, "exports");
-
-    // The list `name` is, unwrapping a function. A function returning it,
-    // `() => [...]`, as Angular writes forward declarations, when `lazy`.
-    let list = |name: &str, lazy: bool| {
-        let expr = get_property_expression(meta, name)?;
-        let list = extract_function_return(expr).unwrap_or(expr);
-        let span = list.span();
-        let list_source = &source[span.start as usize..span.end as usize];
-        Some(match list {
-            _ if !lazy => list_source.to_string(),
-            // Not a block, nor the arrow's last argument.
-            Expression::ObjectExpression(_) | Expression::SequenceExpression(_) => {
-                format!("() => ({list_source})")
-            }
-            _ => format!("() => {list_source}"),
-        })
+    // A list of classes, unwrapping the function a forward declaration has, such as
+    // `declarations: function() { return [Foo, Bar]; }`. An empty one is left out.
+    let mut contains_forward_decls = false;
+    let mut list = |name: &str| -> Result<Option<Cow<'_, str>>, LinkError> {
+        let Some(mut value) = meta.get(name) else { return Ok(None) };
+        if value.is_function() {
+            // If any list is a function, `bootstrap` becomes one too.
+            contains_forward_decls = true;
+            value = value.function_return()?;
+        }
+        Ok((!value.array()?.is_empty()).then(|| value.source(source)))
     };
-
-    // Bootstrap is always emitted inline (not affected by selectorScopeMode).
-    if let Some(bootstrap) = list("bootstrap", contains_forward_decls) {
-        parts.push(format!("bootstrap: {bootstrap}"));
-    }
-
+    let bootstrap = list("bootstrap")?;
     // declarations, imports, and exports must be included so Angular's runtime DepsTracker
     // can resolve which pipes/directives an NgModule provides to standalone components.
     // Without these, getNgModuleDef(type).exports is empty → NG0302/NG0303 errors.
     // Angular's linker (without JIT) leaves them out, as ngtsc lists what a component
     // uses itself. They are read lazily: in an import cycle with a file that declares
     // one of the classes, this file can run before that class exists.
-    for field in ["declarations", "imports", "exports"] {
-        if let Some(list) = list(field, true) {
-            parts.push(format!("{field}: {list}"));
+    let scope = [
+        ("declarations", list("declarations")?),
+        ("imports", list("imports")?),
+        ("exports", list("exports")?),
+    ];
+
+    let arrow = |is_lazy: bool| if is_lazy { "() => " } else { "" };
+    // Bootstrap is always emitted inline (not affected by selectorScopeMode).
+    if let Some(bootstrap) = bootstrap {
+        parts.push(format!("bootstrap: {}{bootstrap}", arrow(contains_forward_decls)));
+    }
+    for (field, list) in scope {
+        if let Some(list) = list {
+            parts.push(format!("{field}: {}{list}", arrow(contains_forward_decls || !jit_mode)));
         }
     }
-    if let Some(schemas) = get_property_source(meta, "schemas", source) {
-        parts.push(format!("schemas: {schemas}"));
+    if let Some(schemas) = meta.get("schemas")
+        && !schemas.array()?.is_empty()
+    {
+        parts.push(format!("schemas: {}", schemas.source(source)));
     }
-    let id_source = get_property_source(meta, "id", source);
-    if let Some(id) = id_source {
+    let id = meta.source("id", source);
+    if let Some(id) = &id {
         parts.push(format!("id: {id}"));
     }
 
     let define_call =
         format!("/*@__PURE__*/ {ns}.\u{0275}\u{0275}defineNgModule({{ {} }})", parts.join(", "));
-    if let Some(id) = id_source {
-        Some(format!(
-            "(() => {{ {ns}.\u{0275}\u{0275}registerNgModuleType({type_name}, {id}); return {define_call}; }})()"
-        ))
-    } else {
-        Some(define_call)
-    }
+    Ok(match id {
+        Some(id) => format!(
+            "(function () {{ {ns}.\u{0275}\u{0275}registerNgModuleType({type_source}, {id}); return {define_call}; }})()"
+        ),
+        None => define_call,
+    })
 }
 
 /// Link ɵɵngDeclarePipe → ɵɵdefinePipe.
 fn link_pipe(
-    meta: &ObjectExpression<'_>,
+    meta: AstObject<'_>,
     source: &str,
     ns: &str,
-    type_name: &str,
-) -> Option<String> {
-    let pipe_name = escape_string_for_linker(get_string_property(meta, "name")?);
-    // Angular emits `pure` as a new literal (`o.literal(meta.pure)`), so a
-    // minified `!1` comes out as `false`. A value that isn't a boolean is
-    // copied as written.
-    let pure = get_bool_property(meta, "pure")
-        .map(|pure| if pure { "true" } else { "false" })
-        .or_else(|| get_property_source(meta, "pure", source))
-        .unwrap_or("true");
-    let standalone = get_bool_property(meta, "isStandalone")
-        .unwrap_or_else(|| get_default_standalone_value(meta));
+    version: &DeclarationVersion,
+) -> Result<String, LinkError> {
+    let DeclaredType { source: type_source, .. } = DeclaredType::read(meta, source)?;
+    let pure = meta.boolean("pure")?.unwrap_or(true);
+    let standalone =
+        meta.boolean("isStandalone")?.unwrap_or_else(|| version.is_standalone_by_default());
+    let pipe_name = escape_string_for_linker(&meta.value("name")?.string()?);
+    let standalone_part = if standalone { "" } else { ", standalone: false" };
 
-    let standalone_part =
-        if standalone { String::new() } else { ", standalone: false".to_string() };
-
-    Some(format!(
-        "/*@__PURE__*/ {ns}.\u{0275}\u{0275}definePipe({{ name: {pipe_name}, type: {type_name}, pure: {pure}{standalone_part} }})"
+    Ok(format!(
+        "/*@__PURE__*/ {ns}.\u{0275}\u{0275}definePipe({{ name: {pipe_name}, type: {type_source}, pure: {pure}{standalone_part} }})"
     ))
 }
 
+/// The arguments of `ɵsetClassMetadata` after the class: `decorators`, `ctorParameters` and
+/// `propDecorators` of `meta`.
+fn class_metadata_arguments(meta: AstObject<'_>, source: &str) -> Result<String, LinkError> {
+    let decorators = meta.value("decorators")?.source(source);
+    let or_null = |name: &str| meta.source(name, source).unwrap_or(Cow::Borrowed("null"));
+    Ok(format!("{decorators}, {}, {}", or_null("ctorParameters"), or_null("propDecorators")))
+}
+
 /// Link ɵɵngDeclareClassMetadata → ɵɵsetClassMetadata.
-fn link_class_metadata(
-    meta: &ObjectExpression<'_>,
-    source: &str,
-    ns: &str,
-    type_name: &str,
-) -> Option<String> {
-    let decorators = get_property_source(meta, "decorators", source).unwrap_or("[]");
-    let ctor_params = get_property_source(meta, "ctorParameters", source);
-    let prop_decorators = get_property_source(meta, "propDecorators", source);
+fn link_class_metadata(meta: AstObject<'_>, source: &str, ns: &str) -> Result<String, LinkError> {
+    let type_source = meta.value("type")?.source(source);
+    let arguments = class_metadata_arguments(meta, source)?;
 
-    let ctor_str = ctor_params.unwrap_or("null");
-    let prop_str = prop_decorators.unwrap_or("null");
-
-    Some(format!(
-        "(() => {{ (typeof ngDevMode === \"undefined\" || ngDevMode) && {ns}.\u{0275}setClassMetadata({type_name}, {decorators}, {ctor_str}, {prop_str}); }})()"
+    Ok(format!(
+        "(() => {{ (typeof ngDevMode === \"undefined\" || ngDevMode) && {ns}.\u{0275}setClassMetadata({type_source}, {arguments}); }})()"
     ))
 }
 
 /// Link ɵɵngDeclareClassMetadataAsync → ɵɵsetClassMetadataAsync.
+///
+/// `resolveMetadata` is a function of the deferred classes that returns the metadata
+/// `ɵɵngDeclareClassMetadata` has: `A => ({ decorators: […], … })`.
 fn link_class_metadata_async(
-    meta: &ObjectExpression<'_>,
+    meta: AstObject<'_>,
     source: &str,
     ns: &str,
-    type_name: &str,
-) -> Option<String> {
-    let resolver_fn = get_property_source(meta, "resolveDeferredDeps", source)?;
+) -> Result<String, LinkError> {
+    let resolve_metadata = meta.value("resolveMetadata")?;
+    if !resolve_metadata.is_function() {
+        return Err(LinkError::new(
+            "Unsupported `resolveMetadata` value. Expected a function.",
+            resolve_metadata.span(),
+        ));
+    }
+    let params = resolve_metadata.function_parameters()?.join(", ");
+    let resolver_fn = meta.value("resolveDeferredDeps")?.source(source);
+    let type_source = meta.value("type")?.source(source);
+    let arguments =
+        class_metadata_arguments(resolve_metadata.function_return()?.object()?, source)?;
 
-    // Extract the resolveMetadata arrow function to get:
-    // 1. Parameter names for the inner callback
-    // 2. The inner object expression containing decorators/ctorParameters/propDecorators
-    let resolve_metadata_arrow =
-        get_property_expression(meta, "resolveMetadata").and_then(|expr| match expr {
-            Expression::ArrowFunctionExpression(arrow) => Some(arrow.as_ref()),
-            _ => None,
-        });
-
-    // Extract parameter names from the arrow function
-    let param_names: Vec<&str> = resolve_metadata_arrow
-        .map(|arrow| {
-            arrow
-                .params
-                .items
-                .iter()
-                .filter_map(|param| match &param.pattern {
-                    BindingPattern::BindingIdentifier(ident) => Some(ident.name.as_str()),
-                    _ => None,
-                })
-                .collect()
-        })
-        .unwrap_or_default();
-
-    // Extract the inner object expression from the arrow body.
-    // The arrow has an expression body: (params) => ({...})
-    // The expression may be wrapped in a ParenthesizedExpression.
-    let inner_obj: Option<&ObjectExpression<'_>> = resolve_metadata_arrow.and_then(|arrow| {
-        let mut expr = arrow.get_expression()?;
-        // Unwrap parenthesized expression if present: ({...})
-        while let Expression::ParenthesizedExpression(paren) = expr {
-            expr = &paren.expression;
-        }
-        if let Expression::ObjectExpression(obj) = expr {
-            return Some(obj.as_ref());
-        }
-        None
-    });
-
-    // Read decorators/ctorParameters/propDecorators from the inner object if available,
-    // otherwise fall back to top-level (for backwards compatibility)
-    let source_obj = inner_obj.unwrap_or(meta);
-    let decorators = get_property_source(source_obj, "decorators", source).unwrap_or("[]");
-    let ctor_params = get_property_source(source_obj, "ctorParameters", source);
-    let prop_decorators = get_property_source(source_obj, "propDecorators", source);
-
-    let ctor_str = ctor_params.unwrap_or("null");
-    let prop_str = prop_decorators.unwrap_or("null");
-
-    let params_str = param_names.join(", ");
-
-    Some(format!(
-        "(() => {{ (typeof ngDevMode === \"undefined\" || ngDevMode) && {ns}.\u{0275}setClassMetadataAsync({type_name}, {resolver_fn}, ({params_str}) => {{ {ns}.\u{0275}setClassMetadata({type_name}, {decorators}, {ctor_str}, {prop_str}); }}); }})()"
+    Ok(format!(
+        "(() => {{ (typeof ngDevMode === \"undefined\" || ngDevMode) && {ns}.\u{0275}setClassMetadataAsync({type_source}, {resolver_fn}, ({params}) => {{ {ns}.\u{0275}setClassMetadata({type_source}, {arguments}); }}); }})()"
     ))
 }
 
@@ -1616,281 +1334,210 @@ fn link_class_metadata_async(
 ///      isSignal: bool, transformFunction: expr }` (Angular 16+ object format)
 ///
 /// Definition format (`ɵɵdefineDirective`):
-///   - `propertyName: "publicName"` (simple, same as declaration)
-///   - `propertyName: [InputFlags, "publicName", "declaredName", transform?]` (array format)
+///   - `propertyName: "publicName"` (no flags, and the names are the same)
+///   - `propertyName: [InputFlags, "publicName", "declaredName"?, transform?]` (array format)
 ///
 /// InputFlags: None=0, SignalBased=1, HasDecoratorInputTransform=2
-fn convert_inputs_to_definition_format(inputs_obj: &ObjectExpression<'_>, source: &str) -> String {
+///
+/// Also tells whether an input has a transform.
+fn link_inputs(meta: AstObject<'_>, source: &str) -> Result<(Option<String>, bool), LinkError> {
+    let Some(inputs) = meta.object("inputs")? else { return Ok((None, false)) };
     let mut entries: Vec<String> = Vec::new();
+    let mut has_transform = false;
 
-    for prop in &inputs_obj.properties {
-        let ObjectPropertyKind::ObjectProperty(p) = prop else { continue };
-
-        // The key for the output object, and the key as a string literal (the
-        // public and declared name when the object form leaves them out).
-        let (quoted_key, key_literal) = match &p.key {
-            PropertyKey::StaticIdentifier(ident) => {
-                (quote_key(&ident.name), escape_string_for_linker(&ident.name))
-            }
-            PropertyKey::StaticStringLiteral(s) | PropertyKey::StringLiteral(s) => {
-                match s.value.as_str() {
-                    Some(key) => (quote_key(key), escape_string_for_linker(key)),
-                    // A lone surrogate (`'\uD800'`) has no `&str`: use the key as written.
-                    None => {
-                        let key = source[s.span.start as usize..s.span.end as usize].to_string();
-                        (key.clone(), key)
-                    }
+    for (key, value) in inputs.literal_entries() {
+        let (public_name, declared_name, is_signal, transform) = if value.is_object() {
+            // Object: Angular 16+ format
+            let input = value.object()?;
+            // Angular emits `transformFunction: null` for inputs without transforms.
+            let transform = input.value("transformFunction")?;
+            let declared_name = input.value("classPropertyName")?.string()?;
+            let public_name = input.value("publicName")?.string()?;
+            let is_signal = input.value("isSignal")?.boolean()?;
+            // Not part of the definition
+            input.value("isRequired")?.boolean()?;
+            (public_name, declared_name, is_signal, (!transform.is_null()).then_some(transform))
+        } else if let Some(public_name) = value.as_string() {
+            (public_name, key.clone(), false, None)
+        } else {
+            match value.array()?.as_slice() {
+                [public_name, declared_name] => {
+                    (public_name.string()?, declared_name.string()?, false, None)
                 }
-            }
-            _ => {
-                // Fallback: use source text
-                let span = p.span();
-                entries.push(source[span.start as usize..span.end as usize].to_string());
-                continue;
+                // Since Angular 16.1: the transform function of the input.
+                [public_name, declared_name, transform] => {
+                    (public_name.string()?, declared_name.string()?, false, Some(*transform))
+                }
+                _ => {
+                    return Err(LinkError::new(
+                        "Unsupported input, expected a string or an array containing two strings and an optional function",
+                        value.span(),
+                    ));
+                }
             }
         };
 
-        // Simple string: propertyName: "publicName" → keep as is. The value may
-        // arrive as a template literal when a bundler rewrote the string.
-        if let Some(public_name) = static_string_literal(&p.value, source) {
-            entries.push(format!("{quoted_key}: {public_name}"));
-            continue;
-        }
-
-        match &p.value {
-            // Array: check if it's declaration format [publicName, classPropertyName]
-            // and convert to definition format [InputFlags, publicName, classPropertyName]
-            Expression::ArrayExpression(arr) => {
-                let val = &source[p.value.span().start as usize..p.value.span().end as usize];
-                let first_is_string = arr
-                    .elements
-                    .first()
-                    .and_then(ArrayExpressionElement::as_expression)
-                    .and_then(|first| static_string_literal(first, source))
-                    .is_some();
-
-                if !first_is_string {
-                    // Already in definition format or unknown, keep as is.
-                    entries.push(format!("{quoted_key}: {val}"));
-                    continue;
-                }
-
-                let arr_source = &source[arr.span.start as usize + 1..arr.span.end as usize - 1];
-                // The names as new literals, like the Angular linker reads them
-                // (`getString()`), so an escape comes out as raw text; the
-                // transform function stays as written.
-                let names = || -> Option<String> {
-                    let mut parts = Vec::with_capacity(arr.elements.len());
-                    for (i, element) in arr.elements.iter().enumerate() {
-                        let element = element.as_expression()?;
-                        parts.push(if i < 2 {
-                            static_string_literal(element, source)?
-                        } else {
-                            let span = element.span();
-                            source[span.start as usize..span.end as usize].to_string()
-                        });
-                    }
-                    Some(parts.join(", "))
-                };
-                match arr.elements.len() {
-                    // Declaration format: ["publicName", "classPropertyName"]
-                    // Convert to: [0, "publicName", "classPropertyName"]
-                    2 => entries.push(format!(
-                        "{quoted_key}: [0, {}]",
-                        names().as_deref().unwrap_or(arr_source)
-                    )),
-                    // Since Angular 16.1, support multi-directive inputs, so we need to convert to the definition format.
-                    // Declaration format: ["publicName", "classPropertyName", transformFn]
-                    // Convert to: [2, "publicName", "classPropertyName", transformFn]
-                    3 => entries.push(format!(
-                        "{quoted_key}: [2, {}]",
-                        names().as_deref().unwrap_or(arr_source)
-                    )),
-                    // 4+ elements likely already in definition format, keep as is.
-                    _ => entries.push(format!("{quoted_key}: {val}")),
-                }
-            }
-            // Object: Angular 16+ format with classPropertyName, publicName, isRequired, etc.
-            Expression::ObjectExpression(obj) => {
-                // `get_string_property`, as a string literal.
-                let name_literal = |name: &str| {
-                    obj.properties.iter().find_map(|prop| match prop {
-                        ObjectPropertyKind::ObjectProperty(prop)
-                            if matches!(&prop.key, PropertyKey::StaticIdentifier(ident) if ident.name == name) =>
-                        {
-                            static_string_literal(&prop.value, source)
-                        }
-                        _ => None,
-                    })
-                };
-                let public_name = name_literal("publicName").unwrap_or_else(|| key_literal.clone());
-                let declared_name =
-                    name_literal("classPropertyName").unwrap_or_else(|| key_literal.clone());
-                let is_signal = get_bool_property(obj, "isSignal").unwrap_or(false);
-                let is_required = get_bool_property(obj, "isRequired").unwrap_or(false);
-                // Angular emits `transformFunction: null` for signal inputs without
-                // transforms. Filter out "null" to avoid setting HasDecoratorInputTransform.
-                let transform =
-                    get_property_source(obj, "transformFunction", source).filter(|v| *v != "null");
-
-                let mut flags = 0u32;
-                if is_signal {
-                    flags |= 1; // InputFlags.SignalBased
-                }
-                if transform.is_some() {
-                    flags |= 2; // InputFlags.HasDecoratorInputTransform
-                }
-                // isRequired is expressed via InputFlags.SignalBased for signal inputs
-                // and is checked separately for non-signal inputs
-                let _ = is_required;
-
-                if flags == 0 && transform.is_none() && public_name == declared_name {
-                    // Simple case: no flags, no transform, names match
-                    entries.push(format!("{quoted_key}: {public_name}"));
-                } else if let Some(transform_fn) = transform {
-                    entries.push(format!(
-                        "{quoted_key}: [{flags}, {public_name}, {declared_name}, {transform_fn}]"
-                    ));
-                } else {
-                    entries
-                        .push(format!("{quoted_key}: [{flags}, {public_name}, {declared_name}]"));
-                }
-            }
-            // Unknown format, keep as is
-            _ => {
-                let val = &source[p.value.span().start as usize..p.value.span().end as usize];
-                entries.push(format!("{quoted_key}: {val}"));
-            }
-        }
+        let flags = u32::from(is_signal) // InputFlags.SignalBased
+            | if transform.is_some() { 2 } else { 0 }; // InputFlags.HasDecoratorInputTransform
+        let key = quote_key(&key);
+        let public = escape_string_for_linker(&public_name);
+        let declared = || escape_string_for_linker(&declared_name);
+        has_transform |= transform.is_some();
+        entries.push(if let Some(transform) = transform {
+            format!("{key}: [{flags}, {public}, {}, {}]", declared(), transform.source(source))
+        } else if public_name != declared_name {
+            format!("{key}: [{flags}, {public}, {}]", declared())
+        } else if flags != 0 {
+            format!("{key}: [{flags}, {public}]")
+        } else {
+            format!("{key}: {public}")
+        });
     }
 
-    format!("{{ {} }}", entries.join(", "))
+    Ok(((!entries.is_empty()).then(|| format!("{{ {} }}", entries.join(", "))), has_transform))
 }
 
 /// A directive's `outputs` for the definition. The Angular linker reads each
 /// public name as a string (`toLiteral(value => value.getString())`) and
-/// prints it as a new literal, so an escape in the declaration (`"öut"`)
-/// comes out as raw text (`"öut"`). An entry that isn't a key with a static
-/// string keeps the whole object as written.
-fn link_outputs(meta: &ObjectExpression<'_>, source: &str) -> Option<String> {
-    let as_written = get_property_source(meta, "outputs", source)?;
-    let Some(outputs) = get_object_property(meta, "outputs") else {
-        return Some(as_written.to_string());
-    };
-    if outputs.properties.is_empty() {
-        return Some(as_written.to_string());
-    }
-    let mut entries = Vec::with_capacity(outputs.properties.len());
-    for prop in &outputs.properties {
-        let ObjectPropertyKind::ObjectProperty(p) = prop else {
-            return Some(as_written.to_string());
-        };
-        let key = match &p.key {
-            PropertyKey::StaticIdentifier(ident) => quote_key(&ident.name),
-            PropertyKey::StaticStringLiteral(s) | PropertyKey::StringLiteral(s) => {
-                match s.value.as_str() {
-                    Some(key) => quote_key(key),
-                    None => return Some(as_written.to_string()),
-                }
-            }
-            _ => return Some(as_written.to_string()),
-        };
-        let Some(value) = static_string_literal(&p.value, source) else {
-            return Some(as_written.to_string());
-        };
-        entries.push(format!("{key}: {value}"));
-    }
-    Some(format!("{{ {} }}", entries.join(", ")))
+/// prints it as a new literal, so an escape in the declaration (`"\xF6ut"`)
+/// comes out as raw text (`"öut"`).
+fn link_outputs(meta: AstObject<'_>) -> Result<Option<String>, LinkError> {
+    let Some(outputs) = meta.object("outputs")? else { return Ok(None) };
+    let entries = outputs
+        .literal_entries()
+        .into_iter()
+        .map(|(key, value)| {
+            Ok(format!("{}: {}", quote_key(&key), escape_string_for_linker(&value.string()?)))
+        })
+        .collect::<Result<Vec<_>, LinkError>>()?;
+    Ok((!entries.is_empty()).then(|| format!("{{ {} }}", entries.join(", "))))
 }
 
 /// A directive's `exportAs` for the definition: each name read as a string and
 /// printed as a new literal, as the Angular linker does
 /// (`getArray('exportAs').map(entry => entry.getString())`).
-fn link_export_as(meta: &ObjectExpression<'_>, source: &str) -> Option<String> {
-    let as_written = get_property_source(meta, "exportAs", source)?;
-    let Some(names) = get_array_property(meta, "exportAs") else {
-        return Some(as_written.to_string());
-    };
-    let names: Option<Vec<String>> = names
-        .elements
-        .iter()
-        .map(|element| static_string_literal(element.as_expression()?, source))
-        .collect();
-    Some(names.map_or_else(|| as_written.to_string(), |names| format!("[{}]", names.join(", "))))
+fn link_export_as(meta: AstObject<'_>) -> Result<Option<String>, LinkError> {
+    let Some(names) = meta.get("exportAs") else { return Ok(None) };
+    let names: Vec<String> =
+        names.strings()?.iter().map(|name| escape_string_for_linker(name)).collect();
+    Ok(Some(format!("[{}]", names.join(", "))))
 }
 
 /// Link ɵɵngDeclareDirective → ɵɵdefineDirective.
+#[expect(clippy::too_many_arguments)]
 fn link_directive<'a>(
-    meta: &ObjectExpression<'_>,
-    source: &str,
+    meta: AstObject<'_>,
+    lines: &LineIndex<'_>,
+    filename: &str,
     ns: &str,
-    type_name: &str,
+    version: &DeclarationVersion,
     options: &LinkOptions,
     allocator: &'a Allocator,
     pool: &mut LinkPool<'a>,
-) -> (String, String) {
-    let mut parts = vec![format!("type: {type_name}")];
-
-    if let Some(selector) = get_string_property(meta, "selector") {
-        parts.push(format!("selectors: {}", parse_selector(selector)));
-    }
-
-    // Content queries, then view queries — pooled before the host bindings
-    let LinkedQueries { content_queries, view_query, mut declarations_js } =
-        link_queries(allocator, pool, meta, source, ns, type_name, options.angular_version);
-    if let Some(cq_fn) = content_queries {
-        parts.push(format!("contentQueries: {cq_fn}"));
-    }
-    if let Some(vq_fn) = view_query {
-        parts.push(format!("viewQuery: {vq_fn}"));
-    }
-
-    if let Some(inputs_obj) = get_object_property(meta, "inputs") {
-        let converted = convert_inputs_to_definition_format(inputs_obj, source);
-        parts.push(format!("inputs: {converted}"));
-    }
-    if let Some(outputs) = link_outputs(meta, source) {
-        parts.push(format!("outputs: {outputs}"));
-    }
-    if let Some(export_as) = link_export_as(meta, source) {
-        parts.push(format!("exportAs: {export_as}"));
-    }
-    let standalone = get_bool_property(meta, "isStandalone")
-        .unwrap_or_else(|| get_default_standalone_value(meta));
-    if !standalone {
-        parts.push("standalone: false".to_string());
-    }
-
-    if get_bool_property(meta, "isSignal") == Some(true) {
-        parts.push("signals: true".to_string());
-    }
-
-    if let Some(features) = build_features(meta, source, ns, options.angular_version, false) {
+) -> Result<(String, String), LinkError> {
+    let source = lines.text();
+    let fields =
+        link_directive_fields(meta, lines, filename, ns, version, options, allocator, pool)?;
+    let mut parts = fields.parts;
+    if let Some(features) = build_features(
+        meta,
+        fields.host.as_ref(),
+        fields.has_input_transform,
+        source,
+        ns,
+        options.angular_version,
+        false,
+    )? {
         parts.push(format!("features: {features}"));
     }
 
+    let define_call =
+        format!("/*@__PURE__*/ {ns}.\u{0275}\u{0275}defineDirective({{ {} }})", parts.join(", "));
+    Ok((define_call, fields.declarations_js))
+}
+
+/// What a directive's and a component's definition have in common.
+struct DirectiveFields<'m> {
+    ty: DeclaredType<'m>,
+    selector: Option<Cow<'m, str>>,
+    host: Option<DeclaredHost<'m>>,
+    is_standalone: bool,
+    legacy_optional_chaining: bool,
+    has_input_transform: bool,
+    /// The properties of the definition, in Angular's order.
+    parts: Vec<String>,
+    /// The declarations of the constants they use, as JS.
+    declarations_js: String,
+}
+
+/// The fields a directive and a component share, up to the features, like Angular's
+/// `toR3DirectiveMeta` and `baseDirectiveFields`. The queries' predicates are pooled first, then
+/// the host bindings' constants.
+#[expect(clippy::too_many_arguments)]
+fn link_directive_fields<'a, 'm>(
+    meta: AstObject<'m>,
+    lines: &LineIndex<'m>,
+    filename: &str,
+    ns: &str,
+    version: &DeclarationVersion,
+    options: &LinkOptions,
+    allocator: &'a Allocator,
+    pool: &mut LinkPool<'a>,
+) -> Result<DirectiveFields<'m>, LinkError> {
+    let source = lines.text();
+    if matches!(version, DeclarationVersion::Invalid) {
+        let version = meta.value("version")?;
+        let message = format!("Invalid Version: {}", version.string()?);
+        return Err(LinkError::new(message, version.span()));
+    }
+    let angular_version = options.angular_version;
+    let ty = DeclaredType::read(meta, source)?;
+    let host = DeclaredHost::read(meta)?;
+    if let Some(host) = &host {
+        check_host(host, lines, filename, options)?;
+    }
+    let selector = meta.string("selector")?;
+    let legacy_optional_chaining = uses_legacy_optional_chaining(version, angular_version);
+
+    let mut parts = vec![format!("type: {}", ty.source)];
+    if let Some(selector) = selector.as_deref().filter(|selector| !selector.is_empty()) {
+        parts.push(format!("selectors: {}", parse_selector(selector)));
+    }
+
+    // Content queries, then view queries
+    let LinkedQueries { content_queries, view_query, mut declarations_js } =
+        link_queries(allocator, pool, meta, source, ns, ty.name, angular_version)?;
+    if let Some(content_queries) = content_queries {
+        parts.push(format!("contentQueries: {content_queries}"));
+    }
+    if let Some(view_query) = view_query {
+        parts.push(format!("viewQuery: {view_query}"));
+    }
+
     // Host bindings (hostAttrs, hostVars, hostBindings)
-    if let Some(host_obj) = get_object_property(meta, "host") {
+    if let Some(host) = &host {
         // Static attributes → hostAttrs
-        let host_attrs = build_host_attrs(host_obj, source, options.angular_version);
+        let host_attrs = build_host_attrs(host, source, angular_version);
         if !host_attrs.is_empty() {
             parts.push(format!("hostAttrs: [{host_attrs}]"));
         }
 
-        // Dynamic bindings → hostVars + hostBindings function
-        let host_input = extract_host_metadata_input(host_obj, options.angular_version);
-        let selector = get_string_property(meta, "selector");
+        // Dynamic bindings → hostVars + hostBindings function, compiled through the
+        // full Angular expression parser
         if let Some(host_output) = crate::component::compile_host_bindings_for_linker(
             allocator,
-            &host_input,
-            type_name,
-            selector,
+            &host_metadata_input(host, angular_version),
+            ty.name,
+            selector.as_deref(),
             pool.next_index,
             &mut pool.shared,
             ns,
-            options.angular_version,
-            uses_legacy_optional_chaining(meta, options.angular_version),
+            angular_version,
+            legacy_optional_chaining,
         ) {
+            if !host_output.errors.is_empty() {
+                return Err(host_pipeline_error(&host_output.errors, host));
+            }
             pool.next_index = host_output.next_pool_index;
             if host_output.host_vars > 0 {
                 parts.push(format!("hostVars: {}", host_output.host_vars));
@@ -1900,134 +1547,138 @@ fn link_directive<'a>(
         }
     }
 
-    let define_call =
-        format!("/*@__PURE__*/ {ns}.\u{0275}\u{0275}defineDirective({{ {} }})", parts.join(", "));
-    (define_call, declarations_js)
-}
-
-/// Extract an array expression property value from an object expression.
-fn get_array_property<'a>(
-    obj: &'a ObjectExpression<'a>,
-    name: &str,
-) -> Option<&'a oxc_ast::ast::ArrayExpression<'a>> {
-    for prop in &obj.properties {
-        if let ObjectPropertyKind::ObjectProperty(prop) = prop
-            && matches!(&prop.key, PropertyKey::StaticIdentifier(ident) if ident.name == name)
-            && let Expression::ArrayExpression(arr) = &prop.value
-        {
-            return Some(arr.as_ref());
-        }
+    let (inputs, has_input_transform) = link_inputs(meta, source)?;
+    if let Some(inputs) = inputs {
+        parts.push(format!("inputs: {inputs}"));
     }
-    None
+    if let Some(outputs) = link_outputs(meta)? {
+        parts.push(format!("outputs: {outputs}"));
+    }
+    if let Some(export_as) = link_export_as(meta)? {
+        parts.push(format!("exportAs: {export_as}"));
+    }
+    let is_standalone =
+        meta.boolean("isStandalone")?.unwrap_or_else(|| version.is_standalone_by_default());
+    if !is_standalone {
+        parts.push("standalone: false".to_string());
+    }
+    if angular_version.is_some_and(|v| v.reads_signals_flag())
+        && meta.boolean("isSignal")? == Some(true)
+    {
+        parts.push("signals: true".to_string());
+    }
+
+    Ok(DirectiveFields {
+        ty,
+        selector,
+        host,
+        is_standalone,
+        legacy_optional_chaining,
+        has_input_transform,
+        parts,
+        declarations_js,
+    })
 }
 
-/// Extract dependency type references from the `dependencies` array in component metadata.
-///
-/// In partial declarations, dependencies look like:
-/// ```javascript
-/// dependencies: [{ kind: "directive", type: RouterOutlet, selector: "...", ... }]
-/// ```
-/// Extract host properties and listeners from the `host` metadata object into a
-/// `HostMetadataInput` for compilation through the full Angular expression parser.
-///
-/// The partial declaration format stores host bindings as:
+/// The `host` of a directive or component, as Angular's linker reads it (`toHostMetadata`):
 /// ```javascript
 /// host: {
+///   attributes: { "role": "tree" },
 ///   properties: { "id": "this.dirId", "attr.aria-disabled": "disabled" },
-///   listeners: { "click": "onClick($event)" }
+///   listeners: { "click": "onClick($event)" },
+///   classAttribute: "cdk-tree",
+///   styleAttribute: "display: block"
 /// }
 /// ```
 ///
 /// The keys are the bare names ngtsc's `parseHostBindings` stores, without the
-/// `[…]` / `(…)` of the `host:` key. `HostMetadataInput` takes `host:` keys, and
-/// the host binding compiler strips one pair of brackets from them, so each key
-/// is wrapped back: a name that itself starts and ends with brackets
-/// (`"[y]"` from `'[[y]]'`) then keeps them, as with Angular's linker.
-///
-/// The values are Angular template expression strings that must be compiled through
-/// the Angular expression parser (not simple string interpolation).
-fn extract_host_metadata_input(
-    host_obj: &ObjectExpression<'_>,
-    angular_version: Option<AngularVersion>,
-) -> crate::component::HostMetadataInput {
-    let mut input = crate::component::HostMetadataInput::default();
-
-    if let Some(properties) = get_object_property(host_obj, "properties") {
-        for prop in &properties.properties {
-            let ObjectPropertyKind::ObjectProperty(p) = prop else { continue };
-            let key = match &p.key {
-                PropertyKey::StaticIdentifier(ident) => ident.name.to_string(),
-                PropertyKey::StaticStringLiteral(s) | PropertyKey::StringLiteral(s) => {
-                    match s.value.as_str() {
-                        Some(key) => key.to_string(),
-                        None => continue,
-                    }
-                }
-                _ => continue,
-            };
-            // Lost in Angular's linker, as in `build_host_attrs`.
-            if key == "__proto__" {
-                continue;
-            }
-            let Some(value) = as_static_string(&p.value) else { continue };
-            input.properties.push((format!("[{key}]"), value.to_string()));
-        }
-    }
-
-    // The other static attributes go into `hostAttrs` (`build_host_attrs`).
-    if let Some(attributes) = get_object_property(host_obj, "attributes") {
-        for prop in &attributes.properties {
-            let ObjectPropertyKind::ObjectProperty(p) = prop else { continue };
-            if let Some((key, value)) = host_animation_attribute(p, angular_version) {
-                input.attributes.push((key.to_string(), value.to_string()));
-            }
-        }
-    }
-
-    if let Some(listeners) = get_object_property(host_obj, "listeners") {
-        for prop in &listeners.properties {
-            let ObjectPropertyKind::ObjectProperty(p) = prop else { continue };
-            let key = match &p.key {
-                PropertyKey::StaticIdentifier(ident) => ident.name.to_string(),
-                PropertyKey::StaticStringLiteral(s) | PropertyKey::StringLiteral(s) => {
-                    match s.value.as_str() {
-                        Some(key) => key.to_string(),
-                        None => continue,
-                    }
-                }
-                _ => continue,
-            };
-            if key == "__proto__" {
-                continue;
-            }
-            let Some(value) = as_static_string(&p.value) else { continue };
-            input.listeners.push((format!("({key})"), value.to_string()));
-        }
-    }
-
-    input
+/// `[…]` / `(…)` of the `host:` key, and the values of properties and listeners Angular
+/// template expressions.
+struct DeclaredHost<'m> {
+    span: Span,
+    /// The static attributes but the `class` and `style` that `class_attr` and `style_attr` set.
+    attributes: Vec<(Cow<'m, str>, AstValue<'m>)>,
+    properties: Vec<(Cow<'m, str>, Cow<'m, str>)>,
+    listeners: Vec<(Cow<'m, str>, Cow<'m, str>)>,
+    class_attr: Option<Cow<'m, str>>,
+    style_attr: Option<Cow<'m, str>>,
 }
 
-/// The name and value of a static `animate.*` host attribute. Angular's linker
+impl<'m> DeclaredHost<'m> {
+    fn read(meta: AstObject<'m>) -> Result<Option<Self>, LinkError> {
+        let Some(value) = meta.get("host") else { return Ok(None) };
+        let host = value.object()?;
+        let special = |name: &str| Ok(host.string(name)?.filter(|value| !value.is_empty()));
+        let style_attr = special("styleAttribute")?;
+        let class_attr = special("classAttribute")?;
+        let mut attributes =
+            host.object("attributes")?.map(AstObject::literal_entries).unwrap_or_default();
+        attributes.retain(|(key, _)| match &**key {
+            "class" => class_attr.is_none(),
+            "style" => style_attr.is_none(),
+            _ => true,
+        });
+        let expressions = |name: &str| -> Result<Vec<_>, LinkError> {
+            let entries = host.object(name)?.map(AstObject::literal_entries).unwrap_or_default();
+            entries.into_iter().map(|(key, value)| Ok((key, value.string()?))).collect()
+        };
+        Ok(Some(Self {
+            span: value.span(),
+            attributes,
+            listeners: expressions("listeners")?,
+            properties: expressions("properties")?,
+            class_attr,
+            style_attr,
+        }))
+    }
+}
+
+/// The host bindings as input for the compiler of `host:` metadata.
+///
+/// `HostMetadataInput` takes `host:` keys, and the host binding compiler strips one pair of
+/// brackets from them, so each key is wrapped back: a name that itself starts and ends with
+/// brackets (`"[y]"` from `'[[y]]'`) then keeps them, as with Angular's linker. The static
+/// attributes go into `hostAttrs` (`build_host_attrs`), but for `animate.*`.
+fn host_metadata_input(
+    host: &DeclaredHost<'_>,
+    angular_version: Option<AngularVersion>,
+) -> crate::component::HostMetadataInput {
+    let wrap = |entries: &[(Cow<'_, str>, Cow<'_, str>)], open: char, close: char| {
+        entries
+            .iter()
+            .map(|(key, value)| (format!("{open}{key}{close}"), value.to_string()))
+            .collect()
+    };
+    crate::component::HostMetadataInput {
+        properties: wrap(&host.properties, '[', ']'),
+        attributes: host
+            .attributes
+            .iter()
+            .filter_map(|(key, value)| {
+                let value = host_animation_attribute(key, *value, angular_version)?;
+                Some((key.to_string(), value.into_owned()))
+            })
+            .collect(),
+        listeners: wrap(&host.listeners, '(', ')'),
+        ..Default::default()
+    }
+}
+
+/// The value of a static `animate.*` host attribute. Angular's linker
 /// ingests it with the other host attributes (`ingestHostAttribute`), and
 /// binding specialization makes it `ɵɵanimateEnter` / `ɵɵanimateLeave("value")`
 /// rather than a `hostAttrs` entry. Before v20.2 it stays in `hostAttrs`.
-fn host_animation_attribute<'a>(
-    prop: &'a oxc_ast::ast::ObjectProperty<'a>,
+fn host_animation_attribute<'m>(
+    key: &str,
+    value: AstValue<'m>,
     angular_version: Option<AngularVersion>,
-) -> Option<(&'a str, &'a str)> {
-    if angular_version.is_some_and(|v| !v.supports_animate_instructions()) {
+) -> Option<Cow<'m, str>> {
+    if !key.starts_with("animate.")
+        || angular_version.is_some_and(|v| !v.supports_animate_instructions())
+    {
         return None;
     }
-    let key = match &prop.key {
-        PropertyKey::StaticIdentifier(ident) => ident.name.as_str(),
-        PropertyKey::StaticStringLiteral(s) | PropertyKey::StringLiteral(s) => s.value.as_str()?,
-        _ => return None,
-    };
-    if !key.starts_with("animate.") {
-        return None;
-    }
-    Some((key, as_static_string(&prop.value)?))
+    value.as_string()
 }
 
 /// Build a query function (contentQueries or viewQuery) from query metadata.
@@ -2039,19 +1690,19 @@ fn host_animation_attribute<'a>(
 ///
 /// View query metadata format:
 /// ```javascript
-/// { propertyName: "child", first: true, predicate: SomeType, static: true }
+/// { propertyName: "child", first: true, predicate: SomeType, descendants: true, static: true }
 /// ```
 fn build_queries(
-    queries: &oxc_ast::ast::ArrayExpression<'_>,
+    queries: &[AstValue<'_>],
     source: &str,
     ns: &str,
     type_name: &str,
     is_content_query: bool,
     pool: &mut ConstantPool<'_>,
     angular_version: Option<AngularVersion>,
-) -> Option<String> {
-    if queries.elements.is_empty() {
-        return None;
+) -> Result<Option<String>, LinkError> {
+    if queries.is_empty() {
+        return Ok(None);
     }
 
     let mut create_stmts: Vec<String> = Vec::new();
@@ -2073,53 +1724,33 @@ fn build_queries(
             count => update_stmts.push(format!("{ns}.\u{0275}\u{0275}queryAdvance({count})")),
         };
 
-    for el in &queries.elements {
-        let expr = match el {
-            ArrayExpressionElement::SpreadElement(_) => continue,
-            _ => el.to_expression(),
-        };
-        let Expression::ObjectExpression(query_obj) = expr else { continue };
+    for query in queries {
+        let query = query.object()?;
 
-        let prop_name =
-            get_string_property(query_obj.as_ref(), "propertyName").unwrap_or("unknown");
-        let first = get_bool_property(query_obj.as_ref(), "first").unwrap_or(false);
-        let is_static = get_bool_property(query_obj.as_ref(), "static").unwrap_or(false);
-        let descendants = get_bool_property(query_obj.as_ref(), "descendants").unwrap_or(false);
-        let is_signal = get_bool_property(query_obj.as_ref(), "isSignal").unwrap_or(false);
-        let read = get_property_source(query_obj.as_ref(), "read", source);
-
-        // Build predicate — can be a type reference or string array.
-        // For type references, unwrap forwardRef() (TS linker: extractForwardRef(predicateExpr)).
-        let predicate = if let Some(expr) = get_property_expression(query_obj.as_ref(), "predicate")
-        {
-            if let Expression::ArrayExpression(selectors) = expr {
-                // String array predicate — split into its refs and pooled as a
-                // constant (Angular's `getConstLiteral(..., true)`), or passed
-                // through as-is
-                query_selectors(selectors).map_or_else(
-                    || source[expr.span().start as usize..expr.span().end as usize].to_string(),
-                    |selectors| {
-                        JsEmitter::for_linker()
-                            .emit_expression(&pool_string_array(pool, &selectors))
-                    },
-                )
-            } else {
-                // Type reference — unwrap forwardRef if present
-                let (src, _) = extract_forward_ref(expr, source);
-                src.to_string()
-            }
+        // The predicate is an array of strings, split into its refs and pooled as a
+        // constant (Angular's `getConstLiteral(..., true)`), or a type reference, whose
+        // forwardRef() is unwrapped (TS linker: extractForwardRef(predicateExpr)).
+        let predicate = query.value("predicate")?;
+        let predicate = if predicate.is_array() {
+            let selectors = predicate.strings()?;
+            let refs = query_refs(&selectors);
+            JsEmitter::for_linker().emit_expression(&pool_string_array(pool, &refs)).into()
         } else {
-            "null".to_string()
+            predicate.unwrap_forward_ref()?.0.source(source)
         };
+
+        let prop_name = query.value("propertyName")?.string()?;
+        let first = query.boolean("first")?.unwrap_or(false);
+        let descendants = query.boolean("descendants")?.unwrap_or(false);
+        let emit_distinct = query.boolean("emitDistinctChangesOnly")?.unwrap_or(true);
+        let read = query.source("read", source);
+        let is_static = query.boolean("static")?.unwrap_or(false);
+        let is_signal = query.boolean("isSignal")?.unwrap_or(false);
 
         // Calculate flags: DESCENDANTS=1, IS_STATIC=2, EMIT_DISTINCT_CHANGES_ONLY=4
-        // View queries always have descendants=true; content queries read it from metadata.
-        // emitDistinctChangesOnly: read from metadata (default true), aligned with TS linker.
-        let emit_distinct =
-            get_bool_property(query_obj.as_ref(), "emitDistinctChangesOnly").unwrap_or(true);
-        let has_descendants = if is_content_query { descendants } else { true };
+        // (`toQueryFlags`). ngtsc writes `descendants: true` for every view query.
         let mut flags = 0u32;
-        if has_descendants {
+        if descendants {
             flags |= 1; // DESCENDANTS
         }
         if is_static {
@@ -2174,47 +1805,24 @@ fn build_queries(
     let create_block = create_stmts.join(";\n");
     let update_block = update_stmts.join(";\n");
 
-    if is_content_query {
-        Some(format!(
+    Ok(Some(if is_content_query {
+        format!(
             "function {type_name}_ContentQueries(rf, ctx, dirIndex) {{\nif (rf & 1) {{\n{create_block};\n}}\nif (rf & 2) {{\n{update_block};\n}}\n}}"
-        ))
+        )
     } else {
-        Some(format!(
+        format!(
             "function {type_name}_Query(rf, ctx) {{\nif (rf & 1) {{\n{create_block};\n}}\nif (rf & 2) {{\n{update_block};\n}}\n}}"
-        ))
-    }
+        )
+    }))
 }
 
-/// The refs of a string array query predicate, or `None` if an entry is not a
-/// static string.
+/// The refs of a string array query predicate.
 ///
 /// Each entry may hold comma-separated refs (`"a, b"`), split and trimmed with
 /// the empty parts kept (`"x, "` gives `x` and an empty ref), as Angular's
-/// `getQueryPredicate` does (see [`split_query_predicate`]). An entry with a
-/// lone surrogate (`"\uD800"`) is kept as described in
-/// [`crate::util::lone_surrogate`], so that it is pooled like any other.
-fn query_selectors<'a>(
-    selectors: &'a oxc_ast::ast::ArrayExpression<'a>,
-) -> Option<Vec<Cow<'a, str>>> {
-    let mut refs = Vec::new();
-    for el in &selectors.elements {
-        let selector = match el.as_expression()? {
-            Expression::StringLiteral(lit) => lit.value,
-            Expression::TemplateLiteral(tl) if tl.expressions.is_empty() => {
-                tl.quasis.first()?.value.cooked?
-            }
-            _ => return None,
-        };
-        match js_str_to_str(selector) {
-            Cow::Borrowed(selector) => {
-                refs.extend(split_query_predicate(selector).map(Cow::Borrowed));
-            }
-            Cow::Owned(selector) => refs.extend(
-                split_query_predicate(&selector).map(|selector| Cow::Owned(selector.to_string())),
-            ),
-        }
-    }
-    Some(refs)
+/// `getQueryPredicate` does (see [`split_query_predicate`]).
+fn query_refs<'s>(selectors: &'s [Cow<'_, str>]) -> Vec<&'s str> {
+    selectors.iter().flat_map(|selector| split_query_predicate(selector)).collect()
 }
 
 /// Pool an array of strings as one constant, as Angular's `getQueryPredicate`
@@ -2262,23 +1870,23 @@ struct LinkedQueries {
 fn link_queries<'a>(
     allocator: &'a Allocator,
     link_pool: &mut LinkPool<'a>,
-    meta: &ObjectExpression<'_>,
+    meta: AstObject<'_>,
     source: &str,
     ns: &str,
     type_name: &str,
     angular_version: Option<AngularVersion>,
-) -> LinkedQueries {
+) -> Result<LinkedQueries, LinkError> {
     let mut pool = link_pool.open(allocator);
-    let content_queries = get_array_property(meta, "queries").and_then(|queries| {
-        build_queries(queries, source, ns, type_name, true, &mut pool, angular_version)
-    });
-    let view_query = get_array_property(meta, "viewQueries").and_then(|queries| {
-        build_queries(queries, source, ns, type_name, false, &mut pool, angular_version)
-    });
+    let queries = meta.array("queries")?;
+    let content_queries =
+        build_queries(&queries, source, ns, type_name, true, &mut pool, angular_version)?;
+    let view_queries = meta.array("viewQueries")?;
+    let view_query =
+        build_queries(&view_queries, source, ns, type_name, false, &mut pool, angular_version)?;
 
     let declarations_js = declare_pooled_constants_js(&mut pool, ns);
     link_pool.close(&mut pool);
-    LinkedQueries { content_queries, view_query, declarations_js }
+    Ok(LinkedQueries { content_queries, view_query, declarations_js })
 }
 
 /// The declarations of the constants in `pool` as JS.
@@ -2300,20 +1908,23 @@ fn declare_pooled_constants_js(pool: &mut ConstantPool<'_>, ns: &str) -> String 
 /// - `usesInheritance: true` → `ns.ɵɵInheritDefinitionFeature`
 /// - `usesOnChanges: true` → `ns.ɵɵNgOnChangesFeature`
 /// - `controlCreate: { passThroughInput }` → `ns.ɵɵControlFeature(passThroughInput)`
-/// Order is important: ProvidersFeature → HostDirectivesFeature → InheritDefinitionFeature → NgOnChangesFeature → ControlFeature
+///
+/// Order is important: ProvidersFeature → InputTransformsFeature → HostDirectivesFeature → InheritDefinitionFeature → NgOnChangesFeature → ControlFeature
 /// (see packages/compiler/src/render3/view/compiler.ts:119-161)
 fn build_features(
-    meta: &ObjectExpression<'_>,
+    meta: AstObject<'_>,
+    host: Option<&DeclaredHost<'_>>,
+    has_input_transform: bool,
     source: &str,
     ns: &str,
     angular_version: Option<AngularVersion>,
     template_animations_feature: bool,
-) -> Option<String> {
+) -> Result<Option<String>, LinkError> {
     let mut features: Vec<String> = Vec::new();
 
     // 1. ProvidersFeature — must come before InheritDefinitionFeature
-    let providers = get_property_source(meta, "providers", source);
-    let view_providers = get_property_source(meta, "viewProviders", source);
+    let providers = meta.source("providers", source);
+    let view_providers = meta.source("viewProviders", source);
     match (providers, view_providers) {
         (Some(p), Some(vp)) => {
             features.push(format!("{ns}.\u{0275}\u{0275}ProvidersFeature({p}, {vp})"));
@@ -2327,30 +1938,38 @@ fn build_features(
         (None, None) => {}
     }
 
+    // InputTransformsFeature — before v19.1.7, for an input with a transform
+    if has_input_transform && angular_version.is_some_and(|v| v.needs_input_transforms_feature()) {
+        features.push(format!("{ns}.\u{0275}\u{0275}InputTransformsFeature"));
+    }
+
     // 2. HostDirectivesFeature — must come before InheritDefinitionFeature
-    if let Some(host_directives) = get_property_expression(meta, "hostDirectives")
-        .and_then(|expr| host_directives_feature_arg(expr, source))
-    {
+    if let Some(host_directives) = host_directives_feature_arg(meta, source)? {
         features.push(format!("{ns}.\u{0275}\u{0275}HostDirectivesFeature({host_directives})"));
     }
 
     // 3. InheritDefinitionFeature
-    if get_bool_property(meta, "usesInheritance") == Some(true) {
+    if meta.boolean("usesInheritance")? == Some(true) {
         features.push(format!("{ns}.\u{0275}\u{0275}InheritDefinitionFeature"));
     }
 
     // 4. NgOnChangesFeature
-    if get_bool_property(meta, "usesOnChanges") == Some(true) {
+    if meta.boolean("usesOnChanges")? == Some(true) {
         features.push(format!("{ns}.\u{0275}\u{0275}NgOnChangesFeature"));
     }
 
     // 5. ControlFeature — for signal form directives declaring controlCreate
     //    `controlCreate: { passThroughInput: "formField" | null }`
-    //    emits `ɵɵControlFeature("formField")` or `ɵɵControlFeature(null)`
-    if let Some(control_create) = get_object_property(meta, "controlCreate") {
-        let pass_through = match get_string_property(control_create, "passThroughInput") {
-            Some(s) => escape_string_for_linker(s),
-            None => "null".to_string(),
+    //    emits `ɵɵControlFeature("formField")` or `ɵɵControlFeature(null)`,
+    //    which an older core doesn't have and an older linker doesn't read
+    if angular_version.is_none_or(|v| v.supports_control_feature())
+        && let Some(control_create) = meta.object("controlCreate")?
+    {
+        let pass_through = control_create.value("passThroughInput")?;
+        let pass_through = if pass_through.is_null() {
+            "null".to_string()
+        } else {
+            escape_string_for_linker(&pass_through.string()?)
         };
         features.push(format!("{ns}.\u{0275}\u{0275}ControlFeature({pass_through})"));
     }
@@ -2358,13 +1977,12 @@ fn build_features(
     // 6. AnimationsFeature — v20.2.0 to v20.3.0, for a host `animate.leave`
     //    or one in a component's template (`template_animations_feature`)
     if angular_version.is_some_and(|v| v.needs_animations_feature())
-        && (template_animations_feature
-            || get_object_property(meta, "host").is_some_and(has_animate_leave_host))
+        && (template_animations_feature || host.is_some_and(has_animate_leave_host))
     {
         features.push(format!("{ns}.\u{0275}\u{0275}AnimationsFeature()"));
     }
 
-    if features.is_empty() { None } else { Some(format!("[{}]", features.join(", "))) }
+    Ok((!features.is_empty()).then(|| format!("[{}]", features.join(", "))))
 }
 
 /// The `ɵɵHostDirectivesFeature` argument for a partial `hostDirectives`
@@ -2373,34 +1991,26 @@ fn build_features(
 /// becomes `X`, an entry with no mapping is the bare directive, and any
 /// forward reference wraps the list in `function () { return [...]; }` so
 /// it's read after the classes are defined. `None` for an empty array, which
-/// gets no feature (`meta.hostDirectives?.length`). A shape this can't read
-/// is copied as written.
-fn host_directives_feature_arg(expr: &Expression<'_>, source: &str) -> Option<String> {
-    let as_written = || {
-        let span = expr.span();
-        Some(source[span.start as usize..span.end as usize].to_string())
-    };
-    let Expression::ArrayExpression(array) = expr else { return as_written() };
-    if array.elements.is_empty() {
-        return None;
+/// gets no feature (`meta.hostDirectives?.length`).
+fn host_directives_feature_arg(
+    meta: AstObject<'_>,
+    source: &str,
+) -> Result<Option<String>, LinkError> {
+    let host_directives = meta.array("hostDirectives")?;
+    if host_directives.is_empty() {
+        return Ok(None);
     }
-    let mut entries = Vec::with_capacity(array.elements.len());
+    let mut entries = Vec::with_capacity(host_directives.len());
     let mut has_forward_ref = false;
-    for element in &array.elements {
-        let Some(Expression::ObjectExpression(object)) = element.as_expression() else {
-            return as_written();
-        };
-        let Some(directive) = host_directive_entry_property(object, "directive") else {
-            return as_written();
-        };
-        let (directive, is_forward_ref) = extract_forward_ref(directive, source);
+    for host_directive in host_directives {
+        let host_directive = host_directive.object()?;
+        let (directive, is_forward_ref) =
+            host_directive.value("directive")?.unwrap_forward_ref()?;
+        let directive = directive.source(source);
         has_forward_ref |= is_forward_ref;
         let mut mappings = Vec::new();
         for key in ["inputs", "outputs"] {
-            let Some(value) = host_directive_entry_property(object, key) else { continue };
-            let Some(mapping) = host_directive_binding_mapping(value) else {
-                return as_written();
-            };
+            let mapping = host_directive_binding_mapping(&host_directive.array(key)?)?;
             if !mapping.is_empty() {
                 let pairs: Vec<String> = mapping
                     .iter()
@@ -2412,171 +2022,103 @@ fn host_directives_feature_arg(expr: &Expression<'_>, source: &str) -> Option<St
             }
         }
         if mappings.is_empty() {
-            entries.push(directive.to_string());
+            entries.push(directive.into_owned());
         } else {
             entries.push(format!("{{ directive: {directive}, {} }}", mappings.join(", ")));
         }
     }
     let list = format!("[{}]", entries.join(", "));
-    Some(if has_forward_ref { format!("function () {{ return {list}; }}") } else { list })
+    Ok(Some(if has_forward_ref { format!("function () {{ return {list}; }}") } else { list }))
 }
 
-/// A property of a partial host directive entry, read like Angular's linker
-/// reads an object literal: the key may be a name or a quoted string, and when
-/// a key is written twice the last one wins.
-fn host_directive_entry_property<'a>(
-    object: &'a ObjectExpression<'a>,
-    name: &str,
-) -> Option<&'a Expression<'a>> {
-    object.properties.iter().rev().find_map(|prop| match prop {
-        ObjectPropertyKind::ObjectProperty(prop) => {
-            let key = match &prop.key {
-                PropertyKey::StaticIdentifier(ident) => ident.name.as_str(),
-                PropertyKey::StaticStringLiteral(s) | PropertyKey::StringLiteral(s) => {
-                    s.value.as_str()?
-                }
-                _ => return None,
-            };
-            (key == name).then_some(&prop.value)
-        }
-        ObjectPropertyKind::MethodProperty(_) | ObjectPropertyKind::SpreadProperty(_) => None,
-    })
-}
+/// The fields of a host directive's `inputs` or `outputs`, each with its alias.
+type BindingMapping<'a> = Vec<(Cow<'a, str>, Cow<'a, str>)>;
 
 /// A partial host directive `inputs` / `outputs` array read like Angular's
 /// `getHostDirectiveBindingMapping`: pairs collected into an object, so a
 /// trailing odd element is dropped, a field listed twice keeps its first
-/// place and its last alias, and array-index fields come first. `None` when
-/// it isn't an array of strings.
-fn host_directive_binding_mapping<'a>(expr: &'a Expression<'a>) -> Option<Vec<(&'a str, &'a str)>> {
-    let Expression::ArrayExpression(array) = expr else { return None };
-    let mut mapping: Vec<(&str, &str)> = Vec::new();
-    for pair in array.elements.chunks_exact(2) {
-        let field = as_static_string(pair[0].as_expression()?)?;
-        let alias = as_static_string(pair[1].as_expression()?)?;
+/// place and its last alias, and array-index fields come first.
+fn host_directive_binding_mapping<'a>(
+    names: &[AstValue<'a>],
+) -> Result<BindingMapping<'a>, LinkError> {
+    let mut mapping = BindingMapping::new();
+    for [field, alias] in names.as_chunks::<2>().0 {
+        let (field, alias) = (field.string()?, alias.string()?);
         match mapping.iter_mut().find(|(f, _)| *f == field) {
             Some(entry) => entry.1 = alias,
             None => mapping.push((field, alias)),
         }
     }
-    // Array-index keys come first, in numeric order, as in a JS object.
-    let index = |key: &str| {
-        let canonical =
-            key == "0" || (!key.starts_with('0') && key.bytes().all(|b| b.is_ascii_digit()));
-        if canonical { key.parse::<u32>().ok().filter(|n| *n != u32::MAX) } else { None }
-    };
-    mapping.sort_by_key(|(field, _)| index(field).map_or((1, 0), |n| (0, n)));
-    Some(mapping)
+    into_object_order(&mut mapping);
+    Ok(mapping)
 }
 
 /// Whether the partial `host: { attributes, properties, listeners }` has an
 /// `animate.leave` key, as ngtsc's `hasAnimationHostBinding` checks.
-fn has_animate_leave_host(host: &ObjectExpression<'_>) -> bool {
-    let keys = |name: &str| -> std::vec::Vec<&str> {
-        get_object_property(host, name)
-            .map(|obj| {
-                obj.properties
-                    .iter()
-                    .filter_map(|prop| match prop {
-                        ObjectPropertyKind::ObjectProperty(p) => match &p.key {
-                            PropertyKey::StaticIdentifier(ident) => Some(ident.name.as_str()),
-                            PropertyKey::StaticStringLiteral(s) | PropertyKey::StringLiteral(s) => {
-                                s.value.as_str()
-                            }
-                            _ => None,
-                        },
-                        ObjectPropertyKind::MethodProperty(_)
-                        | ObjectPropertyKind::SpreadProperty(_) => None,
-                    })
-                    .collect()
-            })
-            .unwrap_or_default()
-    };
+fn has_animate_leave_host(host: &DeclaredHost<'_>) -> bool {
     crate::directive::has_animate_leave_host_binding(
-        keys("attributes"),
-        keys("properties"),
-        keys("listeners"),
+        host.attributes.iter().map(|(key, _)| &**key),
+        host.properties.iter().map(|(key, _)| &**key),
+        host.listeners.iter().map(|(key, _)| &**key),
     )
-}
-
-/// Whether a component is not standalone or has a directive, component or NgModule
-/// dependency, as Angular's linker sets `hasDirectiveDependencies` (before the `@defer`
-/// blocks' dependencies, which [`crate::component::compile_template_for_linker`] adds).
-fn has_directive_dependencies(meta: &ObjectExpression<'_>) -> bool {
-    let standalone = get_bool_property(meta, "isStandalone")
-        .unwrap_or_else(|| get_default_standalone_value(meta));
-    !standalone
-        || get_array_property(meta, "dependencies").is_some_and(|deps| {
-            deps.elements.iter().any(|dep| match dep.as_expression() {
-                Some(Expression::ObjectExpression(dep)) => matches!(
-                    get_string_property(dep, "kind"),
-                    Some("directive" | "component" | "ngmodule")
-                ),
-                _ => false,
-            })
-        })
 }
 
 /// The error for a partial directive or component whose `host` has errors, like
 /// the `FatalLinkerError` Angular's `toR3DirectiveMeta` throws from 22.3.0-rc.0
 /// (see [`AngularVersion::links_with_host_binding_checks`]; before, the linker
 /// ignores these errors): the errors of `verifyHostBindings`, joined with "\n",
-/// at the `host` object. The declaration stays as it is. Only the binding names
-/// are checked, as for `host:` metadata (`host_binding_errors`); the expressions
-/// are not parsed for errors.
+/// at the `host` object. The declaration stays as it is.
 ///
 /// The listeners include the `@HostListener` names, which ngtsc merges into the
 /// partial `host.listeners` without checking them, so `@HostListener('@fade')`
 /// compiles with ngtsc but fails to link.
 ///
-/// In every version, a listener on an unknown global target (`(windows:resize)`) makes the
-/// linker throw when it emits the declaration.
-fn host_errors(
-    meta: &ObjectExpression<'_>,
-    source: &str,
+/// What Angular throws when it emits the host bindings, such as for a listener on an unknown
+/// global target, is reported by [`host_pipeline_error`].
+fn check_host(
+    host: &DeclaredHost<'_>,
+    lines: &LineIndex<'_>,
     filename: &str,
     options: &LinkOptions,
-) -> Option<OxcDiagnostic> {
-    let host_obj = get_object_property(meta, "host")?;
-    let input = extract_host_metadata_input(host_obj, None);
-    let listeners = input.listeners.iter().map(|(key, _)| key.as_str());
-    let target_error =
-        || crate::directive::host_event_target_error(listeners.clone(), options.angular_version);
-    let keys = listeners.clone().chain(input.properties.iter().map(|(key, _)| key.as_str()));
-    // `parseEvent` / `parsePropertyBinding` report a missing name in every version;
-    // only ngtsc's `parseHostBindings` once kept `()` / `[]` as attributes. The
-    // linker check and the namespaced event check both start in 22.3.0-rc.0.
-    let checks_keys = options.angular_version.is_none_or(|v| v.links_with_host_binding_checks());
-    let message = checks_keys
-        .then(|| crate::directive::host_key_errors(keys, true, true))
-        .flatten()
-        .or_else(target_error)?;
-    let span = get_property_expression(meta, "host").map(GetSpan::span);
-    Some(located_error(message, span, source, filename))
+) -> Result<(), LinkError> {
+    if !options.angular_version.is_none_or(|v| v.links_with_host_binding_checks()) {
+        return Ok(());
+    }
+    let input = host_metadata_input(host, None);
+    let entries = input.listeners.iter().chain(&input.properties);
+    let entries = entries.map(|(key, value)| (key.as_str(), value.as_str()));
+    let errors =
+        crate::directive::host_errors(&Allocator::default(), entries, options.angular_version);
+    if errors.is_empty() {
+        return Ok(());
+    }
+    let (line, column) = lines.line_and_column(host.span.start);
+    let errors: Vec<String> = errors
+        .iter()
+        .map(|error| with_parser_position(error, filename, line - 1, column - 1))
+        .collect();
+    Err(LinkError::new(errors.join("\n"), host.span))
+}
+
+/// The error for a partial directive or component whose host bindings the pipeline cannot
+/// compile, at the `host` object. Angular's linker rethrows it as a `FatalLinkerError`.
+fn host_pipeline_error(diagnostics: &[OxcDiagnostic], host: &DeclaredHost<'_>) -> LinkError {
+    let messages: Vec<&str> = diagnostics.iter().map(|error| &*error.message).collect();
+    LinkError::new(messages.join("\n"), host.span)
 }
 
 /// An error with the label `span` and its `file:line:column` as help.
-fn located_error(
-    message: String,
-    span: Option<Span>,
-    source: &str,
-    filename: &str,
-) -> OxcDiagnostic {
-    let error = OxcDiagnostic::error(message);
-    let Some(span) = span else { return error };
-    let (line, column) = crate::util::file_line_and_column(source, span.start);
-    error.with_label(span).with_help(format!("{filename}:{line}:{column}"))
+fn located_error(error: LinkError, lines: &LineIndex<'_>, filename: &str) -> OxcDiagnostic {
+    let diagnostic = OxcDiagnostic::error(error.message);
+    let Some(span) = error.span else { return diagnostic };
+    let (line, column) = lines.line_and_column(span.start);
+    diagnostic.with_label(span).with_help(format!("{filename}:{line}:{column}"))
 }
 
 /// The error for a partial component whose template has errors, like the `FatalLinkerError`
 /// Angular's `PartialComponentLinkerVersion1` throws: "Errors found in the template:" and each
 /// error, at the `template` string.
-fn template_errors(
-    diagnostics: &[OxcDiagnostic],
-    template: Option<Span>,
-    source: &str,
-    filename: &str,
-) -> OxcDiagnostic {
+fn template_errors(diagnostics: &[OxcDiagnostic], template: Span) -> LinkError {
     let mut message = String::from("Errors found in the template:");
     for diagnostic in diagnostics {
         message.push('\n');
@@ -2587,7 +2129,127 @@ fn template_errors(
             message.push(')');
         }
     }
-    located_error(message, template, source, filename)
+    LinkError::new(message, template)
+}
+
+/// The classes a template uses, from a component's `dependencies`.
+#[derive(Default)]
+struct Dependencies {
+    types: Vec<String>,
+    /// Whether one of them was a `forwardRef()`, which makes the list a function
+    /// (`DeclarationListEmitMode.Closure`).
+    has_forward_ref: bool,
+    /// Whether one is a directive, a component or an NgModule. Only the new style of
+    /// declaration tells, as in Angular's linker.
+    has_directives: bool,
+}
+
+impl Dependencies {
+    /// Reads the dependencies of a component. There are two ways to declare them: libraries of
+    /// v14 and later have a unified `dependencies` array, older ones an array of `components`,
+    /// one of `directives`, and an object of `pipes` by name.
+    fn read(meta: AstObject<'_>, source: &str) -> Result<Self, LinkError> {
+        let mut dependencies = Self::default();
+        for name in ["components", "directives"] {
+            for directive in meta.array(name)? {
+                let directive = directive.object()?;
+                let ty = dependencies.read_type(directive.value("type")?, source)?;
+                check_directive_dependency(directive)?;
+                dependencies.types.push(ty);
+            }
+        }
+        if let Some(pipes) = meta.object("pipes")? {
+            for (_, pipe) in pipes.entries() {
+                let ty = dependencies.read_type(pipe, source)?;
+                dependencies.types.push(ty);
+            }
+        }
+        for dependency in meta.array("dependencies")? {
+            let dependency = dependency.object()?;
+            let ty = dependencies.read_type(dependency.value("type")?, source)?;
+            match &*dependency.value("kind")?.string()? {
+                "directive" | "component" => {
+                    dependencies.has_directives = true;
+                    check_directive_dependency(dependency)?;
+                }
+                "pipe" => {
+                    dependency.value("name")?.string()?;
+                }
+                "ngmodule" => dependencies.has_directives = true,
+                // Unknown kinds of dependencies are skipped.
+                _ => continue,
+            }
+            dependencies.types.push(ty);
+        }
+        Ok(dependencies)
+    }
+
+    /// Aligns with TS linker's `extractDeclarationTypeExpr`, which calls `extractForwardRef`
+    /// on each dependency type.
+    fn read_type(&mut self, ty: AstValue<'_>, source: &str) -> Result<String, LinkError> {
+        let (ty, is_forward_ref) = ty.unwrap_forward_ref()?;
+        self.has_forward_ref |= is_forward_ref;
+        Ok(ty.source(source).into_owned())
+    }
+}
+
+/// Checks the shape of a directive or component a template uses, which Angular's linker reads
+/// for its metadata (`makeDirectiveMetadata`). None of it goes into the definition.
+fn check_directive_dependency(directive: AstObject<'_>) -> Result<(), LinkError> {
+    directive.value("selector")?.string()?;
+    for name in ["inputs", "outputs", "exportAs"] {
+        directive.strings(name)?;
+    }
+    Ok(())
+}
+
+/// The markers of a component's `interpolation` (`parseInterpolationConfig`), which the linkers
+/// before Angular 21.0.0-next.6 read.
+fn read_interpolation<'a>(
+    meta: AstObject<'_>,
+    options: &LinkOptions,
+    allocator: &'a Allocator,
+) -> Result<Option<InterpolationMarkers<'a>>, LinkError> {
+    if !options.angular_version.is_some_and(|v| v.reads_interpolation_markers()) {
+        return Ok(None);
+    }
+    let Some(value) = meta.get("interpolation") else { return Ok(None) };
+    let markers =
+        value.array()?.into_iter().map(AstValue::string).collect::<Result<Vec<_>, _>>()?;
+    let [start, end] = markers.as_slice() else {
+        return Err(LinkError::new(
+            "Unsupported interpolation config, expected an array containing exactly two strings",
+            value.span(),
+        ));
+    };
+    let markers =
+        InterpolationMarkers { start: allocator.alloc_str(start), end: allocator.alloc_str(end) };
+    markers.error().map_or(Ok(Some(markers)), |message| Err(LinkError::new(message, value.span())))
+}
+
+/// The value of the `ViewEncapsulation` member an `encapsulation` reads.
+fn read_encapsulation(value: AstValue<'_>) -> Result<u32, LinkError> {
+    match value.symbol_name() {
+        Some("Emulated") => Ok(0),
+        Some("None") => Ok(2),
+        Some("ShadowDom") => Ok(3),
+        Some("ExperimentalIsolatedShadowDom") => Ok(4),
+        Some(_) => Err(LinkError::new("Unsupported encapsulation", value.span())),
+        None => Err(LinkError::new("Expected encapsulation to have a symbol name", value.span())),
+    }
+}
+
+/// Whether the `ChangeDetectionStrategy` member a `changeDetection` reads is `OnPush`.
+fn read_is_on_push(value: AstValue<'_>) -> Result<bool, LinkError> {
+    match value.symbol_name() {
+        Some("OnPush") => Ok(true),
+        Some("Default" | "Eager") => Ok(false),
+        Some(_) => Err(LinkError::new("Unsupported change detection strategy", value.span())),
+        None => Err(LinkError::new(
+            "Expected change detection strategy to have a symbol name",
+            value.span(),
+        )),
+    }
 }
 
 /// Link ɵɵngDeclareComponent → ɵɵdefineComponent.
@@ -2605,74 +2267,65 @@ fn template_errors(
 /// ```
 #[expect(clippy::too_many_arguments)]
 fn link_component<'a>(
-    meta: &ObjectExpression<'_>,
-    source: &str,
+    meta: AstObject<'_>,
+    lines: &LineIndex<'_>,
     filename: &str,
     ns: &str,
-    type_name: &str,
+    version: &DeclarationVersion,
     options: &LinkOptions,
     allocator: &'a Allocator,
     pool: &mut LinkPool<'a>,
-    errors: &mut Vec<OxcDiagnostic>,
-) -> Option<(String, String)> {
-    // Extract template string - required for component linking
-    let template = get_string_property(meta, "template")?;
-    let preserve_whitespaces = get_bool_property(meta, "preserveWhitespaces").unwrap_or(false);
-
-    // Compile the template using the full template compilation pipeline.
-    let template_ref: &str = allocator.alloc_str(template);
+) -> Result<(EmittedCode, EmittedCode), LinkError> {
+    let source = lines.text();
+    let template_value = meta.value("template")?;
+    let Some(template) = template_value.as_string() else {
+        return Err(LinkError::new(
+            format!(
+                "Expected the template string to be wrapped in quotes but got: {}",
+                template_value.source(source)
+            ),
+            template_value.span(),
+        ));
+    };
+    meta.boolean("isInline")?;
+    let syntax = crate::component::LinkerTemplateSyntax {
+        preserve_whitespaces: meta.boolean("preserveWhitespaces")?.unwrap_or(false),
+        blocks: version.is_since(17, 0),
+        let_declarations: version.is_since(18, 1),
+        interpolation: read_interpolation(meta, options, allocator)?,
+    };
+    let dependencies = Dependencies::read(meta, source)?;
 
     // `deferBlockDependencies: [() => [import("./a").then(m => m.A)], null]`,
-    // one entry per `@defer` block, emitted as written. Parentheses are not part
-    // of an entry (Babel's AST has none), so `(null)` is null too.
-    let defer_block_deps: Vec<Option<&str>> = get_array_property(meta, "deferBlockDependencies")
-        .map(|deps| {
-            deps.elements
-                .iter()
-                .map(|el| match el.as_expression().map(Expression::without_parentheses) {
-                    Some(Expression::NullLiteral(_)) | None => None,
-                    Some(expr) => {
-                        let span = expr.span();
-                        Some(&source[span.start as usize..span.end as usize])
-                    }
-                })
-                .collect()
-        })
-        .unwrap_or_default();
+    // one entry per `@defer` block, emitted as written.
+    let defer_block_deps: Vec<Option<Cow<'_, str>>> = meta
+        .array("deferBlockDependencies")?
+        .into_iter()
+        .map(|deps| (!deps.is_null()).then(|| deps.source(source)))
+        .collect();
 
     // Angular's `compileComponentFromMetadata` compiles the queries and the
     // host bindings (in `baseDirectiveFields`) before the template, with one
     // pool: the query predicates come first, then the host bindings'
     // constants, and the template reuses equal ones.
-    let LinkedQueries { content_queries, view_query, declarations_js: query_declarations_js } =
-        link_queries(allocator, pool, meta, source, ns, type_name, options.angular_version);
-    let legacy_optional_chaining = uses_legacy_optional_chaining(meta, options.angular_version);
-    let host_obj = get_object_property(meta, "host");
-    let host_output = host_obj.and_then(|host_obj| {
-        // Extract host properties and listeners as HostMetadataInput and compile
-        // through the full Angular expression parser for correct output.
-        crate::component::compile_host_bindings_for_linker(
-            allocator,
-            &extract_host_metadata_input(host_obj, options.angular_version),
-            type_name,
-            get_string_property(meta, "selector"),
-            pool.next_index,
-            &mut pool.shared,
-            ns,
-            options.angular_version,
-            legacy_optional_chaining,
-        )
-    });
-    if let Some(host_output) = &host_output {
-        pool.next_index = host_output.next_pool_index;
-    }
+    let DirectiveFields {
+        ty,
+        selector,
+        host,
+        is_standalone,
+        legacy_optional_chaining,
+        has_input_transform,
+        parts,
+        declarations_js: directive_declarations_js,
+    } = link_directive_fields(meta, lines, filename, ns, version, options, allocator, pool)?;
 
     // Pool the `attrs` const when the first selector has attributes, after the
     // host bindings and before the template. Only Angular before
     // v22.0.0-next.4 adds it, in `compileComponentFromMetadata` after
     // `baseDirectiveFields`.
     let mut attrs_pool = pool.open(allocator);
-    let attrs = get_string_property(meta, "selector")
+    let attrs = selector
+        .as_deref()
         .filter(|_| options.angular_version.is_some_and(|v| v.emits_selector_attrs()))
         .and_then(|selector| CssSelector::parse(selector).into_iter().next())
         .map(|first_selector| first_selector.get_attrs())
@@ -2686,254 +2339,82 @@ fn link_component<'a>(
 
     let template_output = crate::component::compile_template_for_linker(
         allocator,
-        template_ref,
-        type_name,
+        allocator.alloc_str(&template),
+        (lines, template_value.span()),
+        ty.name,
         filename,
-        preserve_whitespaces,
+        &syntax,
         ns,
         options.angular_version,
         &defer_block_deps,
-        has_directive_dependencies(meta),
+        !is_standalone || dependencies.has_directives,
         legacy_optional_chaining,
         pool.next_index,
         &mut pool.shared,
-    );
-    let template_output = match template_output {
-        Ok(output) => output,
-        Err(diagnostics) => {
-            let template = get_property_expression(meta, "template").map(GetSpan::span);
-            errors.push(template_errors(&diagnostics, template, source, filename));
-            return None;
-        }
-    };
+        options.sourcemap,
+    )
+    .map_err(|diagnostics| template_errors(&diagnostics, template_value.span()))?;
     pool.next_index = template_output.next_pool_index;
 
-    // Build the defineComponent properties
-    let mut parts: Vec<String> = Vec::new();
-    let mut host_binding_declarations_js = String::new();
+    let mut definition = EmittedCode::from(format!(
+        "/*@__PURE__*/ {ns}.\u{0275}\u{0275}defineComponent({{ {}",
+        parts.join(", ")
+    ));
 
-    // 1. type
-    parts.push(format!("type: {type_name}"));
-
-    // 2. selectors
-    if let Some(selector) = get_string_property(meta, "selector") {
-        parts.push(format!("selectors: {}", parse_selector(selector)));
-    }
-
-    // 3. contentQueries
-    if let Some(cq_fn) = content_queries {
-        parts.push(format!("contentQueries: {cq_fn}"));
-    }
-
-    // 4. viewQuery
-    if let Some(vq_fn) = view_query {
-        parts.push(format!("viewQuery: {vq_fn}"));
-    }
-
-    // 5-7. Host bindings (hostAttrs, hostVars, hostBindings)
-    if let Some(host_obj) = host_obj {
-        // Static attributes → hostAttrs
-        let host_attrs = build_host_attrs(host_obj, source, options.angular_version);
-        if !host_attrs.is_empty() {
-            parts.push(format!("hostAttrs: [{host_attrs}]"));
-        }
-
-        // Dynamic bindings → hostVars + hostBindings function (compiled above)
-        if let Some(host_output) = host_output {
-            if host_output.host_vars > 0 {
-                parts.push(format!("hostVars: {}", host_output.host_vars));
-            }
-            parts.push(format!("hostBindings: {}", host_output.fn_js));
-            if !host_output.declarations_js.is_empty() {
-                host_binding_declarations_js = host_output.declarations_js;
-            }
-        }
-    }
-
-    // 8. inputs
-    if let Some(inputs_obj) = get_object_property(meta, "inputs") {
-        let converted = convert_inputs_to_definition_format(inputs_obj, source);
-        parts.push(format!("inputs: {converted}"));
-    }
-
-    // 9. outputs
-    if let Some(outputs) = link_outputs(meta, source) {
-        parts.push(format!("outputs: {outputs}"));
-    }
-
-    // 10. exportAs
-    if let Some(export_as) = link_export_as(meta, source) {
-        parts.push(format!("exportAs: {export_as}"));
-    }
-
-    // 11. standalone
-    let standalone = get_bool_property(meta, "isStandalone")
-        .unwrap_or_else(|| get_default_standalone_value(meta));
-    if !standalone {
-        parts.push("standalone: false".to_string());
-    }
-
-    // 11b. signals
-    if get_bool_property(meta, "isSignal") == Some(true) {
-        parts.push("signals: true".to_string());
-    }
-
-    // 12. features
+    // features
     if let Some(features) = build_features(
         meta,
+        host.as_ref(),
+        has_input_transform,
         source,
         ns,
         options.angular_version,
         template_output.animations_feature,
-    ) {
-        parts.push(format!("features: {features}"));
+    )? {
+        definition.push_property("features", &features);
     }
 
-    // 12b. attrs (pooled above, before Angular v22)
+    // attrs (pooled above, before Angular v22)
     if let Some(attrs) = attrs {
-        parts.push(format!("attrs: {attrs}"));
+        definition.push_property("attrs", &attrs);
     }
 
-    // 13. ngContentSelectors (from template compilation)
+    // ngContentSelectors, decls, vars, consts and template, from template compilation
     if let Some(ref ng_content_selectors) = template_output.ng_content_selectors_js {
-        parts.push(format!("ngContentSelectors: {ng_content_selectors}"));
+        definition.push_property("ngContentSelectors", ng_content_selectors);
     }
-
-    // 14. decls (from template compilation)
-    parts.push(format!("decls: {}", template_output.decls));
-
-    // 15. vars (from template compilation)
-    parts.push(format!("vars: {}", template_output.vars));
-
-    // 16. consts (from template compilation)
+    definition.push_property("decls", &template_output.decls.to_string());
+    definition.push_property("vars", &template_output.vars.to_string());
     if let Some(ref consts) = template_output.consts_js {
-        parts.push(format!("consts: {consts}"));
+        definition.push_property("consts", "");
+        definition.push_code(consts);
+    }
+    definition.push_property("template", "");
+    definition.push_code(&template_output.template_fn_js);
+
+    // dependencies
+    if !dependencies.types.is_empty() {
+        // DeclarationListEmitMode.Closure: wrap in arrow function
+        let arrow = if dependencies.has_forward_ref { "() => " } else { "" };
+        definition
+            .push_property("dependencies", &format!("{arrow}[{}]", dependencies.types.join(", ")));
     }
 
-    // 17. template
-    parts.push(format!("template: {}", template_output.template_fn_js));
-
-    // 18. dependencies — support both new-style (v14+) and old-style (v12-v13) fields
-    // Aligns with TS linker's `extractDeclarationTypeExpr` which calls `extractForwardRef`
-    // on each dependency type. If any uses `forwardRef`, the entire array is wrapped in
-    // `() => [...]` (DeclarationListEmitMode.Closure).
-    {
-        let capacity = get_array_property(meta, "dependencies").map_or(0, |a| a.elements.len())
-            + get_array_property(meta, "directives").map_or(0, |a| a.elements.len())
-            + get_array_property(meta, "components").map_or(0, |a| a.elements.len())
-            + get_object_property(meta, "pipes").map_or(0, |o| o.properties.len());
-        let mut dep_types: Vec<String> = Vec::with_capacity(capacity);
-        let mut has_forward_ref = false;
-
-        // Helper: extract type source from a dependency object, unwrapping forwardRef
-        let mut extract_dep_type = |obj: &ObjectExpression<'_>| -> Option<String> {
-            if let Some(type_expr) = get_property_expression(obj, "type") {
-                let (type_src, is_fwd) = extract_forward_ref(type_expr, source);
-                if is_fwd {
-                    has_forward_ref = true;
-                }
-                Some(type_src.to_string())
-            } else {
-                None
-            }
-        };
-
-        // New style: unified `dependencies` array (v14+)
-        if let Some(deps_arr) = get_array_property(meta, "dependencies") {
-            for el in &deps_arr.elements {
-                let expr = match el {
-                    ArrayExpressionElement::SpreadElement(_) => continue,
-                    _ => el.to_expression(),
-                };
-                if let Expression::ObjectExpression(obj) = expr {
-                    if let Some(type_src) = extract_dep_type(obj.as_ref()) {
-                        dep_types.push(type_src);
-                    }
-                }
-            }
-        }
-
-        // Old style: separate `directives` array (v12-v13)
-        if let Some(dirs_arr) = get_array_property(meta, "directives") {
-            for el in &dirs_arr.elements {
-                let expr = match el {
-                    ArrayExpressionElement::SpreadElement(_) => continue,
-                    _ => el.to_expression(),
-                };
-                if let Expression::ObjectExpression(obj) = expr {
-                    if let Some(type_src) = extract_dep_type(obj.as_ref()) {
-                        dep_types.push(type_src);
-                    }
-                }
-            }
-        }
-
-        // Old style: separate `components` array (v12-v13)
-        if let Some(comps_arr) = get_array_property(meta, "components") {
-            for el in &comps_arr.elements {
-                let expr = match el {
-                    ArrayExpressionElement::SpreadElement(_) => continue,
-                    _ => el.to_expression(),
-                };
-                if let Expression::ObjectExpression(obj) = expr {
-                    if let Some(type_src) = extract_dep_type(obj.as_ref()) {
-                        dep_types.push(type_src);
-                    }
-                }
-            }
-        }
-
-        // Old style: `pipes` object { pipeName: PipeType, ... } (v12-v13)
-        if let Some(pipes_obj) = get_object_property(meta, "pipes") {
-            for prop in &pipes_obj.properties {
-                if let ObjectPropertyKind::ObjectProperty(p) = prop {
-                    let type_expr = &p.value;
-                    let (type_src, is_fwd) = extract_forward_ref(type_expr, source);
-                    if is_fwd {
-                        has_forward_ref = true;
-                    }
-                    dep_types.push(type_src.to_string());
-                }
-            }
-        }
-
-        if !dep_types.is_empty() {
-            let deps_array = format!("[{}]", dep_types.join(", "));
-            if has_forward_ref {
-                // DeclarationListEmitMode.Closure: wrap in arrow function
-                parts.push(format!("dependencies: () => {deps_array}"));
-            } else {
-                parts.push(format!("dependencies: {deps_array}"));
-            }
-        }
-    }
-
-    // 19-20. styles + encapsulation (interdependent)
-    // Determine encapsulation mode: Emulated is the default
-    let is_emulated = match get_property_source(meta, "encapsulation", source) {
-        Some(encap) if encap.contains("None") => false,
-        Some(encap) if encap.contains("ShadowDom") => false,
-        _ => true, // Emulated is the default
-    };
-    let is_shadow_dom = matches!(
-        get_property_source(meta, "encapsulation", source),
-        Some(encap) if encap.contains("ShadowDom")
-    );
+    // styles + encapsulation (interdependent)
+    let encapsulation = meta.get("encapsulation").map_or(Ok(0), read_encapsulation)?;
+    let is_emulated = encapsulation == 0;
 
     // Process styles: apply CSS scoping for Emulated encapsulation
     let mut has_styles = false;
     let mut styles_declarations_js = String::new();
-    if let Some(styles_arr) = get_array_property(meta, "styles") {
+    let styles = meta.strings("styles")?;
+    if !styles.is_empty() {
         // A long style is shared once the scope uses it twice (Angular's
         // `constantPool.getConstLiteral(literal(style))`, after the template)
         let mut styles_pool = pool.open(allocator);
         let emitter = JsEmitter::with_core_namespace(ns);
         let mut scoped_styles: Vec<OutputExpression<'a>> = Vec::new();
-        for el in &styles_arr.elements {
-            // `as_expression` returns None for spreads and elisions (e.g. `[, "a"]`),
-            // where `to_expression` would panic.
-            let Some(expr) = el.as_expression() else { continue };
-            let Some(style) = as_static_string(expr) else { continue };
+        for style in &styles {
             // Angular's `compileComponentFromMetadata` namespaces CSS variables
             // before scoping, in every encapsulation mode.
             let style = crate::styles::namespace_css_variables(style, options.angular_version);
@@ -2999,29 +2480,25 @@ fn link_component<'a>(
             has_styles = true;
             let scoped_styles: Vec<String> =
                 scoped_styles.iter().map(|style| emitter.emit_expression(style)).collect();
-            parts.push(format!("styles: [{}]", scoped_styles.join(", ")));
+            definition.push_property("styles", &format!("[{}]", scoped_styles.join(", ")));
         }
     }
 
     // Encapsulation: downgrade Emulated → None when no styles
     // (per Angular compiler.ts: "If there is no style, don't generate css selectors on elements")
-    if is_shadow_dom {
-        parts.push("encapsulation: 3".to_string());
-    } else if !is_emulated {
-        // Explicitly set to None
-        parts.push("encapsulation: 2".to_string());
+    if !is_emulated {
+        definition.push_property("encapsulation", &encapsulation.to_string());
     } else if !has_styles {
-        // Emulated with no styles → downgrade to None
-        parts.push("encapsulation: 2".to_string());
+        definition.push_property("encapsulation", "2");
     }
     // else: Emulated with styles is the default (0), no need to emit
 
-    // 21. data (animations)
-    if let Some(animations) = get_property_source(meta, "animations", source) {
-        parts.push(format!("data: {{ animation: {animations} }}"));
+    // data (animations)
+    if let Some(animations) = meta.source("animations", source) {
+        definition.push_property("data", &format!("{{ animation: {animations} }}"));
     }
 
-    // 22. changeDetection — resolve the enum member to its numeric value.
+    // changeDetection — resolve the enum member to its numeric value.
     // Angular v22: OnPush = 0, Eager = 1 (Default is a deprecated alias for
     // Eager). The runtime computes `onPush = changeDetection !== Eager`.
     //
@@ -3031,44 +2508,42 @@ fn link_component<'a>(
     // only an explicit OnPush gives a field.
     let pre_v22_linker =
         options.angular_version.is_some_and(|v| !v.change_detection_default_is_on_push());
-    if let Some(cd) = get_property_source(meta, "changeDetection", source) {
-        if cd.contains("Eager") || cd.contains("Default") {
-            if !pre_v22_linker {
-                parts.push("changeDetection: 1".to_string());
-            }
-        } else if cd.contains("OnPush") {
-            // Emitted explicitly rather than left to the runtime default. The TS
-            // compiler omits OnPush here, but it ships with the runtime it targets;
-            // this linker may not know the consumer's version
-            // (`LinkOptions.angular_version` is optional) and supports back to v19.
-            // Pre-v22 runtimes compute `onPush = changeDetection === OnPush`,
-            // so an absent field reads as Default there and the component would
-            // silently lose OnPush. `0` is correct on both.
-            parts.push("changeDetection: 0".to_string());
+    match meta.get("changeDetection").map(read_is_on_push).transpose()? {
+        // Emitted explicitly unless the runtime is known to default to OnPush.
+        // The TS compiler ships with the runtime it targets; this linker may
+        // not know the consumer's version (`LinkOptions.angular_version` is
+        // optional) and supports back to v19. Pre-v22 runtimes compute
+        // `onPush = changeDetection === OnPush`, so an absent field reads as
+        // Default there and the component would silently lose OnPush. `0` is
+        // correct on both.
+        Some(true) if pre_v22_linker || options.angular_version.is_none() => {
+            definition.push_property("changeDetection", "0");
         }
-    } else if !pre_v22_linker && !has_on_push_by_default(meta) {
+        Some(true) => {}
+        _ if pre_v22_linker => {}
+        Some(false) => definition.push_property("changeDetection", "1"),
         // Omitted. Which strategy that meant depends on the version the library
-        // was compiled against, and the runtime reads an absent field as OnPush,
-        // so a pre-v22 declaration has to say Eager out loud. Without this a
-        // component silently switches from Eager to OnPush and stops re-rendering
-        // on anything that is not a signal or input change.
-        parts.push("changeDetection: 1".to_string());
+        // was compiled against (Angular v22 made OnPush the default), and the
+        // runtime reads an absent field as OnPush, so a pre-v22 declaration has
+        // to say Eager out loud. Without this a component silently switches from
+        // Eager to OnPush and stops re-rendering on anything that is not a signal
+        // or input change.
+        None if !version.is_since(22, 0) => definition.push_property("changeDetection", "1"),
+        None => {}
     }
 
-    let define_component =
-        format!("/*@__PURE__*/ {ns}.\u{0275}\u{0275}defineComponent({{ {} }})", parts.join(", "));
+    definition.push_str(" })");
 
     // The query, host binding, attrs, template and style declarations, in the
     // order they were pooled
-    let mut declarations = query_declarations_js;
-    declarations.push_str(&host_binding_declarations_js);
+    let mut declarations = EmittedCode::from(directive_declarations_js);
     declarations.push_str(&attrs_declarations_js);
-    declarations.push_str(&template_output.declarations_js);
-    if !declarations.is_empty() && !declarations.ends_with('\n') {
-        declarations.push('\n');
+    declarations.push_code(&template_output.declarations_js);
+    if !declarations.is_empty() && !declarations.code.ends_with('\n') {
+        declarations.push_str("\n");
     }
     declarations.push_str(&styles_declarations_js);
-    Some((define_component, declarations))
+    Ok((definition, declarations))
 }
 
 #[cfg(test)]
@@ -3198,8 +2673,8 @@ MyPipe.ɵfac = i0.ɵɵngDeclareFactory({ minVersion: "12.0.0", version: "20.0.0"
     }
 
     #[test]
-    fn test_link_factory_pipe_plain_dep_has_for_pipe_flag() {
-        // Pipe with a plain identifier dep (not an object with token) should still get ForPipe flag 16.
+    fn test_link_factory_plain_dep_is_an_error() {
+        // A dependency is an object with a token, never the token itself.
         let allocator = Allocator::default();
         let code = r#"
 import * as i0 from "@angular/core";
@@ -3208,17 +2683,12 @@ class MyPipe {
 MyPipe.ɵfac = i0.ɵɵngDeclareFactory({ minVersion: "12.0.0", version: "20.0.0", ngImport: i0, type: MyPipe, deps: [SomeService], target: i0.ɵɵFactoryTarget.Pipe });
 "#;
         let result = link(&allocator, code, "test.mjs");
-        assert!(result.linked);
-        assert!(
-            result.code.contains("directiveInject(SomeService, 16)"),
-            "Pipe plain deps should have ForPipe flag (16), got: {}",
-            result.code
-        );
+        assert_eq!(result.errors[0].message, "Unsupported syntax, expected an object literal.");
+        assert_eq!(result.code, code);
     }
 
     #[test]
-    fn test_link_factory_pipe_object_dep_without_token_has_for_pipe_flag() {
-        // Pipe with an object dep that has no explicit token property should still get ForPipe flag 16.
+    fn test_link_factory_dep_without_token_is_an_error() {
         let allocator = Allocator::default();
         let code = r#"
 import * as i0 from "@angular/core";
@@ -3227,12 +2697,8 @@ class MyPipe {
 MyPipe.ɵfac = i0.ɵɵngDeclareFactory({ minVersion: "12.0.0", version: "20.0.0", ngImport: i0, type: MyPipe, deps: [{ optional: true }], target: i0.ɵɵFactoryTarget.Pipe });
 "#;
         let result = link(&allocator, code, "test.mjs");
-        assert!(result.linked);
-        assert!(
-            result.code.contains("directiveInject({ optional: true }, 16)"),
-            "Pipe object dep without token should have ForPipe flag (16), got: {}",
-            result.code
-        );
+        assert_eq!(result.errors[0].message, "Expected property 'token' to be present.");
+        assert_eq!(result.code, code);
     }
 
     #[test]
@@ -3262,7 +2728,7 @@ MyDirective.ɵfac = i0.ɵɵngDeclareFactory({ minVersion: "12.0.0", version: "20
 
     #[test]
     fn test_link_factory_token_null_dep() {
-        // When token is null in a dep, should generate ɵɵinvalidFactoryDep(index).
+        // Angular's linker takes any token as written, so `null` throws when injected.
         let allocator = Allocator::default();
         let code = r#"
 import * as i0 from "@angular/core";
@@ -3273,8 +2739,8 @@ MyService.ɵfac = i0.ɵɵngDeclareFactory({ minVersion: "12.0.0", version: "20.0
         let result = link(&allocator, code, "test.mjs");
         assert!(result.linked);
         assert!(
-            result.code.contains("invalidFactoryDep(1)"),
-            "token: null should generate invalidFactoryDep with correct index, got: {}",
+            result.code.contains("(i0.ɵɵinject(i0.Renderer2), i0.ɵɵinject(null))"),
+            "token: null should be injected as written, got: {}",
             result.code
         );
     }
@@ -3316,17 +2782,17 @@ S3.ɵprov = i0.ɵɵngDeclareInjectable({ minVersion: "12.0.0", version: "22.2.2"
         let result = link(&allocator, code, "test.mjs");
         assert!(result.linked);
         assert!(
-            result.code.contains("return (Maybe?.cls).\u{0275}fac(__ngFactoryType__);"),
+            result.code.contains("=> (Maybe?.cls).\u{0275}fac(__ngFactoryType__)"),
             "optional chain should be parenthesized, got:\n{}",
             result.code
         );
         assert!(
-            result.code.contains("return (flag ? A : B).\u{0275}fac(__ngFactoryType__);"),
+            result.code.contains("=> (flag ? A : B).\u{0275}fac(__ngFactoryType__)"),
             "conditional should be parenthesized, got:\n{}",
             result.code
         );
         assert!(
-            result.code.contains("return Ns.Other.\u{0275}fac(__ngFactoryType__);"),
+            result.code.contains("=> Ns.Other.\u{0275}fac(__ngFactoryType__)"),
             "plain member access should stay bare, got:\n{}",
             result.code
         );
@@ -3992,7 +3458,7 @@ MyComp.ɵcmp = i0.ɵɵngDeclareComponent({ minVersion: "17.0.0", version: "20.0.
         assert!(result.linked);
         // Signal input flag = 1, NOT 3 (1 | 2). Must not include HasDecoratorInputTransform.
         assert!(
-            result.code.contains(r#"name: [1, "name", "name"]"#),
+            result.code.contains(r#"name: [1, "name"]"#),
             "Signal input with null transform should have flags=1 (SignalBased only), got:\n{}",
             result.code
         );
@@ -4455,13 +3921,21 @@ class MyDirective {
 }
 MyDirective.ɵdir = i0.ɵɵngDeclareDirective({ minVersion: "17.0.0", version: "20.0.0", ngImport: i0, type: MyDirective, selector: "[myDir]", isStandalone: true, isSignal: true, inputs: { value: { classPropertyName: "value", publicName: "value", isSignal: true, isRequired: true, transformFunction: null } } });
 "#;
-        let result = link(&allocator, code, "test.mjs");
+        let options = LinkOptions {
+            angular_version: Some(AngularVersion::new(22, 2, 0)),
+            ..LinkOptions::default()
+        };
+        let result = link_with_options(&allocator, code, "test.mjs", &options);
         assert!(result.linked);
         assert!(
             result.code.contains("signals: true"),
             "Signal directive should have signals: true, got:\n{}",
             result.code
         );
+        // Angular's linker no longer reads `isSignal` from 22.3.0-rc.0
+        let result = link(&allocator, code, "test.mjs");
+        assert!(result.linked);
+        assert!(!result.code.contains("signals: true"), "{}", result.code);
     }
 
     /// Issue #72: Signal-based component should emit signals: true
@@ -4474,13 +3948,21 @@ class MyComponent {
 }
 MyComponent.ɵcmp = i0.ɵɵngDeclareComponent({ minVersion: "17.0.0", version: "20.0.0", ngImport: i0, type: MyComponent, selector: "my-comp", isStandalone: true, isSignal: true, inputs: { value: { classPropertyName: "value", publicName: "value", isSignal: true, isRequired: true, transformFunction: null } }, template: "<div></div>" });
 "#;
-        let result = link(&allocator, code, "test.mjs");
+        let options = LinkOptions {
+            angular_version: Some(AngularVersion::new(22, 2, 0)),
+            ..LinkOptions::default()
+        };
+        let result = link_with_options(&allocator, code, "test.mjs", &options);
         assert!(result.linked);
         assert!(
             result.code.contains("signals: true"),
             "Signal component should have signals: true, got:\n{}",
             result.code
         );
+        // Angular's linker no longer reads `isSignal` from 22.3.0-rc.0
+        let result = link(&allocator, code, "test.mjs");
+        assert!(result.linked);
+        assert!(!result.code.contains("signals: true"), "{}", result.code);
     }
 
     /// Non-signal directive should NOT emit signals: true
@@ -4711,7 +4193,7 @@ AsyncPipe.ɵpipe = i0.ɵɵngDeclarePipe({ minVersion: "14.0.0", version: "19.0.0
     }
 
     #[test]
-    fn test_link_component_v19_prerelease_defaults_standalone_true() {
+    fn test_link_component_v19_prerelease_defaults_standalone_false() {
         let allocator = Allocator::default();
         let code = r#"
 import * as i0 from "@angular/core";
@@ -4721,8 +4203,8 @@ MyComponent.ɵcmp = i0.ɵɵngDeclareComponent({ minVersion: "14.0.0", version: "
         let result = link(&allocator, code, "test.mjs");
         assert!(result.linked);
         assert!(
-            !result.code.contains("standalone"),
-            "v19.0.0-rc.1 component without isStandalone should omit standalone (true is default), got:\n{}",
+            result.code.contains("standalone: false"),
+            "v19.0.0-rc.1 is before 19.0.0, from which standalone is the default, got:\n{}",
             result.code
         );
     }
@@ -4920,7 +4402,7 @@ MyModule.ɵmod = i0.ɵɵngDeclareNgModule({ minVersion: "14.0.0", version: "20.0
             result.code
         );
         assert!(
-            result.code.contains("(() => {") && result.code.contains("})()"),
+            result.code.contains("(function () {") && result.code.contains("})()"),
             "Should be wrapped in an IIFE when id is present, got:\n{}",
             result.code
         );
@@ -5102,7 +4584,7 @@ MyService.ɵprov = i0.ɵɵngDeclareInjectable({ minVersion: "12.0.0", version: "
     }
 
     #[test]
-    fn test_link_injectable_use_class_same_type_no_deps_ngfactory_type() {
+    fn test_link_injectable_use_class_same_type_no_deps() {
         let allocator = Allocator::default();
         let code = r#"
 import * as i0 from "@angular/core";
@@ -5112,14 +4594,12 @@ MyService.ɵprov = i0.ɵɵngDeclareInjectable({ minVersion: "12.0.0", version: "
 "#;
         let result = link(&allocator, code, "test.mjs");
         assert!(result.linked);
+        // The class may have constructor dependencies, which only its own factory knows.
         assert!(
-            result.code.contains("__ngFactoryType__"),
-            "useClass===type without deps should have __ngFactoryType__ param, got: {}",
-            result.code
-        );
-        assert!(
-            result.code.contains("__ngFactoryType__ || MyService"),
-            "useClass===type without deps should use __ngFactoryType__ || TypeName, got: {}",
+            result
+                .code
+                .contains("factory: (__ngFactoryType__) => MyService.ɵfac(__ngFactoryType__)"),
+            "useClass===type without deps should use the class's factory, got: {}",
             result.code
         );
     }
@@ -5199,26 +4679,23 @@ MyComponent.ɵcmp = i0.ɵɵngDeclareComponent({ minVersion: "12.0.0", version: "
         let result = link(&allocator, code, "test.mjs");
         assert!(result.linked, "Should be linked");
         assert!(
-            result.code.contains("dependencies: [i1.NgIf, i2.ChildComponent, i1.AsyncPipe]"),
-            "Should extract all dependency types into dependencies array, got:\n{}",
+            result.code.contains("dependencies: [i2.ChildComponent, i1.NgIf, i1.AsyncPipe]"),
+            "Should list the components, then the directives and pipes, got:\n{}",
             result.code
         );
     }
 
     #[test]
-    fn test_link_ng_module_lazy_list_keeps_its_value() {
-        // A sequence or an object literal returned is the arrow's value, not its last
-        // argument or its block.
-        let allocator = Allocator::default();
-        let code = r#"
-import * as i0 from "@angular/core";
-class M {}
-M.ɵmod = i0.ɵɵngDeclareNgModule({ minVersion: "14.0.0", version: "20.0.0", ngImport: i0, type: M, declarations: function() { return foo(), [A]; }, imports: () => { return {a: A}; }, exports: SHARED });
-"#;
-        let result = link(&allocator, code, "test.mjs");
-        assert!(result.code.contains("declarations: () => (foo(), [A])"), "{}", result.code);
-        assert!(result.code.contains("imports: () => ({a: A})"), "{}", result.code);
-        assert!(result.code.contains("exports: () => SHARED"), "{}", result.code);
+    fn test_link_ng_module_list_that_is_no_array_is_an_error() {
+        for list in ["SHARED", "function() { return foo(), [A]; }", "() => { return {a: A}; }"] {
+            let allocator = Allocator::default();
+            let code = format!(
+                "import * as i0 from \"@angular/core\";\nclass M {{}}\nM.ɵmod = i0.ɵɵngDeclareNgModule({{ minVersion: \"14.0.0\", version: \"20.0.0\", ngImport: i0, type: M, exports: {list} }});\n"
+            );
+            let result = link(&allocator, &code, "test.mjs");
+            assert_eq!(result.errors[0].message, "Unsupported syntax, expected an array literal.");
+            assert_eq!(result.code, code);
+        }
     }
 
     #[test]
@@ -5282,7 +4759,8 @@ MyService.ɵprov = i0.ɵɵngDeclareInjectable({ minVersion: "12.0.0", version: "
 
     #[test]
     fn test_link_injectable_forward_ref_provided_in() {
-        // forwardRef in providedIn should be unwrapped
+        // `providedIn` is read when the class is evaluated, so its forwardRef stays,
+        // as Angular's linker writes it: an arrow on the `ngImport` namespace.
         let allocator = Allocator::default();
         let code = r#"
 import * as i0 from "@angular/core";
@@ -5292,8 +4770,8 @@ MyService.ɵprov = i0.ɵɵngDeclareInjectable({ minVersion: "12.0.0", version: "
         let result = link(&allocator, code, "test.mjs");
         assert!(result.linked, "Should have linked");
         assert!(
-            result.code.contains("providedIn: SomeModule"),
-            "providedIn should have forwardRef unwrapped, got:\n{}",
+            result.code.contains("providedIn: i0.forwardRef(() => SomeModule)"),
+            "providedIn should keep its forwardRef, got:\n{}",
             result.code
         );
     }
@@ -5301,7 +4779,7 @@ MyService.ɵprov = i0.ɵɵngDeclareInjectable({ minVersion: "12.0.0", version: "
     // Angular's own fesm bundles reference core through the `i0` namespace import,
     // so every forwardRef they ship is `i0.forwardRef(...)` rather than a bare
     // `forwardRef(...)`. The TS linker matches on `callee.getSymbolName()`, which
-    // returns the property name for a member expression, so both forms unwrap.
+    // returns the property name for a member expression, so both forms are read.
 
     #[test]
     fn test_link_injectable_namespaced_forward_ref_use_class() {
@@ -5341,8 +4819,8 @@ MyService.ɵprov = i0.ɵɵngDeclareInjectable({ minVersion: "12.0.0", version: "
         let result = link(&allocator, code, "test.mjs");
         assert!(result.linked, "Should have linked");
         assert!(
-            result.code.contains("providedIn: SomeModule"),
-            "providedIn should have forwardRef unwrapped, got:\n{}",
+            result.code.contains("providedIn: i0.forwardRef(() => SomeModule)"),
+            "providedIn should keep its forwardRef, got:\n{}",
             result.code
         );
     }
@@ -5479,9 +4957,8 @@ MyService.ɵprov = i0.ɵɵngDeclareInjectable({ minVersion: "12.0.0", version: "
     }
 
     #[test]
-    fn test_link_injectable_non_forward_ref_member_call_is_untouched() {
-        // Guard against over-matching: only a callee *named* `forwardRef` unwraps.
-        // Any other member call is passed through verbatim.
+    fn test_link_injectable_non_forward_ref_member_call_is_an_error() {
+        // Only a callee *named* `forwardRef` unwraps. Angular's linker takes no other call.
         let allocator = Allocator::default();
         let code = r#"
 import * as i0 from "@angular/core";
@@ -5489,12 +4966,11 @@ class MyService {}
 MyService.ɵprov = i0.ɵɵngDeclareInjectable({ minVersion: "12.0.0", version: "20.0.0", ngImport: i0, type: MyService, useValue: config.getDefault(() => Fallback) });
 "#;
         let result = link(&allocator, code, "test.mjs");
-        assert!(result.linked, "Should have linked");
-        assert!(
-            result.code.contains("config.getDefault(() => Fallback)"),
-            "Non-forwardRef call should pass through verbatim, got:\n{}",
-            result.code
+        assert_eq!(
+            result.errors[0].message,
+            "Unsupported expression, expected a `forwardRef()` call or a type reference"
         );
+        assert_eq!(result.code, code);
     }
 
     #[test]

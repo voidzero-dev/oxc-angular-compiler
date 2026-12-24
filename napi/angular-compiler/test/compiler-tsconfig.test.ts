@@ -86,7 +86,7 @@ async function transform(plugin: Plugin, file: string, code: string) {
   const errors: string[] = []
   const result = (await handler.handler.call(
     {
-      error: (message: string) => errors.push(message),
+      error: ({ message }: { message: string }) => errors.push(message),
       warn: () => {},
       addWatchFile: () => {},
     } as any,
@@ -253,12 +253,16 @@ describe('with only the root tsconfig.json', () => {
     'follows a paths alias (set in %s) to a const enum, a decorator value and a base class',
     async (pathsIn) => {
       const root = tempRoot(ngNewProject(pathsIn))
-      const { plugin } = await resolvedPlugin(root, { strictInjectionParameters: true })
-      const { code, errors } = await transform(plugin, join(root, 'src/app/app.ts'), APP)
+      const compile = async (strictInjectionParameters: boolean) => {
+        const { plugin } = await resolvedPlugin(root, { strictInjectionParameters })
+        return transform(plugin, join(root, 'src/app/app.ts'), APP)
+      }
 
+      const { code } = await compile(false)
       expect(code).toContain('selectors:[["app-root"]]')
       expect(code).toContain('color = 2 /* Color.Green */')
       // NG2016, as ngtsc reports it for the base read through the alias.
+      const { errors } = await compile(true)
       expect(errors).toHaveLength(1)
       expect(errors[0]).toContain('The component App inherits its constructor from Base')
     },

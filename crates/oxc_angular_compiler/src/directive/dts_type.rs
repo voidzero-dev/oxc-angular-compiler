@@ -108,11 +108,18 @@ pub(crate) struct TypePrinter<'s, 'a> {
     /// The alias `@angular/core` names are printed through — the namespace
     /// the file's `ImportManager` picked (`i0`, or `i0_1`, … when a user
     /// binding collided), like ngtsc's `TypeEmitter` qualifier.
-    pub core_ns: &'a str,
-    /// Set when the type references a module other than `@angular/core`.
-    /// ngtsc would add an `import * as iN` for it; oxc emits `unknown` instead,
-    /// since aliases numbered per source file can't be merged into bundled
-    /// declaration files safely.
+    pub core_ns: &'s str,
+    /// Names the export of another module (specifier, export name): `i1.Opts`,
+    /// after adding `import * as i1`, like ngtsc's `TypeEmitter`.
+    /// Without a specifier, a type `source` declares, which is another file
+    /// when [`Self::foreign`] is set. `None` when it has no such name.
+    pub other_type: &'s mut dyn FnMut(Option<&str>, &str) -> Option<String>,
+    /// Whether the type is written in another file than the one the `.d.ts`
+    /// is for, so the names that file declares are another module's.
+    pub foreign: bool,
+    /// Set when the type references another module in a way that isn't an
+    /// export of it (`typeof imported`, `R.X` of `import R = require('m')`).
+    /// The whole type is `unknown` then.
     pub other_module: bool,
     /// TypeScript's printer dedupes comments through `containerPos` /
     /// `containerEnd`: a node's leading comments are skipped when its `pos`
@@ -606,7 +613,7 @@ impl<'a> TypePrinter<'_, 'a> {
                     // ReadonlyKeyword | MinusToken ReadonlyKeyword` — the sign
                     // and `readonly` are separate tokens (`{ - /** j */
                     // readonly … }` prints `- /** j */readonly`).
-                    let mut start = skip_trivia(self.source, m.span.start as usize + 1);
+                    let start = skip_trivia(self.source, m.span.start as usize + 1);
                     if readonly != &TSMappedTypeModifierOperator::True {
                         let sign =
                             if readonly == &TSMappedTypeModifierOperator::Plus { "+" } else { "-" };
@@ -665,7 +672,7 @@ impl<'a> TypePrinter<'_, 'a> {
                     // `questionToken` is `QuestionToken | PlusToken
                     // QuestionToken | MinusToken QuestionToken` — separate
                     // tokens, like `readonlyToken` above.
-                    let mut start =
+                    let start =
                         skip_trivia(self.source, skip_trivia(self.source, after as usize) + 1);
                     if optional != &TSMappedTypeModifierOperator::True {
                         let sign =
@@ -1309,6 +1316,7 @@ impl<'a> TypePrinter<'_, 'a> {
             Resolved::Name(parts, aliased) => {
                 let (head, members) = (parts[0], &parts[1..]);
                 if aliased && self.scope.import(head).is_none() && self.scope.declares(head) {
+                    self.other_module |= self.foreign;
                     written
                 } else {
                     let rest: String = members.iter().map(|m| format!(".{m}")).collect();
@@ -1480,8 +1488,8 @@ impl<'a> TypePrinter<'_, 'a> {
         }
     }
 
-    /// `@angular/core` names become `i0.Name`; local and global names stay as
-    /// written; names from other modules set `other_module`.
+    /// `@angular/core` names become `i0.Name`, an export of another module
+    /// `i1.Name`; local and global names stay as written.
     ///
     /// A qualified name whose head the file declares (`NS.T`, `C.T` for a
     /// class merged with a namespace, `A.B.T`, `E.T` for an enum merged with
@@ -1553,6 +1561,11 @@ impl<'a> TypePrinter<'_, 'a> {
     /// first.
     fn resolved_name(&mut self, parts: &[&str]) -> String {
         let (head, members) = (parts[0], &parts[1..]);
+        if self.foreign && self.scope.import(head).is_none() && self.scope.declares(head) {
+            let written = members.is_empty().then(|| (self.other_type)(None, head)).flatten();
+            self.other_module |= written.is_none();
+            return written.unwrap_or_default();
+        }
         if let [qualifier @ .., last] = parts
             && !members.is_empty()
             && self.scope.import(head).is_none()
@@ -1560,6 +1573,18 @@ impl<'a> TypePrinter<'_, 'a> {
             && !self.scope.is_enum_member(qualifier, last)
         {
             return (*last).to_string();
+        }
+        if let Some(import) = self.scope.import(head).filter(|import| import.module != CORE) {
+            let export = match (import.imported, members) {
+                (Some(export), []) => Some(export),
+                (None, [export]) => Some(*export),
+                _ => None,
+            };
+            if let Some(written) =
+                export.and_then(|export| (self.other_type)(Some(import.module), export))
+            {
+                return written;
+            }
         }
         let rest: String = members.iter().map(|m| format!(".{m}")).collect();
         self.value_name(head, &rest)
@@ -1578,7 +1603,10 @@ impl<'a> TypePrinter<'_, 'a> {
                 self.other_module = true;
                 format!("{head}{rest}")
             }
-            None => format!("{head}{rest}"),
+            None => {
+                self.other_module |= self.foreign && self.scope.declares(head);
+                format!("{head}{rest}")
+            }
         }
     }
 

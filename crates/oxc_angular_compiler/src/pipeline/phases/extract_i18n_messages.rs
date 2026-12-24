@@ -141,6 +141,10 @@ pub fn extract_i18n_messages(job: &mut ComponentCompilationJob<'_>) {
                                 ),
                                 associated_message_id: metadata
                                     .and_then(|m| m.associated_message_id),
+                                spans: oxc_allocator::Vec::from_iter_in(
+                                    metadata.into_iter().flat_map(|m| m.spans.iter().copied()),
+                                    &allocator,
+                                ),
                                 legacy_ids: oxc_allocator::Vec::from_iter_in(
                                     metadata.into_iter().flat_map(|m| m.legacy_ids.iter().copied()),
                                     &allocator,
@@ -166,7 +170,8 @@ pub fn extract_i18n_messages(job: &mut ComponentCompilationJob<'_>) {
 
     // Third pass: handle ICU sub-messages
     // Collect ICU info first to avoid borrow issues
-    let mut icu_sub_message_associations: Vec<(XrefId, XrefId, Option<Ident<'_>>)> = Vec::new();
+    let mut sub_messages: FxHashMap<XrefId, Vec<XrefId>> = FxHashMap::default(); // by root message
+    let mut message_placeholders: FxHashMap<XrefId, Option<Ident<'_>>> = FxHashMap::default();
 
     for view_xref in &view_xrefs {
         let view = if view_xref.0 == 0 { Some(&job.root) } else { job.view(*view_xref) };
@@ -198,13 +203,18 @@ pub fn extract_i18n_messages(job: &mut ComponentCompilationJob<'_>) {
 
                                     if let Some(&(_, root_ctx)) = i18n_blocks.get(&actual_root_xref)
                                     {
-                                        if let Some(root_ctx_xref) = root_ctx {
-                                            // Record the association: (root_ctx, sub_ctx, placeholder)
-                                            icu_sub_message_associations.push((
-                                                root_ctx_xref,
-                                                ctx_xref,
-                                                icu_op.icu_placeholder.clone(),
-                                            ));
+                                        if let Some(root_ctx_xref) = root_ctx
+                                            && let (Some(&root_message), Some(&sub_message)) = (
+                                                i18n_messages_by_context.get(&root_ctx_xref),
+                                                i18n_messages_by_context.get(&ctx_xref),
+                                            )
+                                        {
+                                            sub_messages
+                                                .entry(root_message)
+                                                .or_default()
+                                                .push(sub_message);
+                                            message_placeholders
+                                                .insert(sub_message, icu_op.icu_placeholder);
                                         }
                                     }
                                 }
@@ -217,25 +227,15 @@ pub fn extract_i18n_messages(job: &mut ComponentCompilationJob<'_>) {
     }
 
     // Apply the ICU sub-message associations to the message ops
-    for (root_ctx_xref, sub_ctx_xref, placeholder) in icu_sub_message_associations {
-        if let (Some(&root_msg_xref), Some(&sub_msg_xref)) = (
-            i18n_messages_by_context.get(&root_ctx_xref),
-            i18n_messages_by_context.get(&sub_ctx_xref),
-        ) {
-            // Find the sub-message and set its placeholder
-            for view_xref in &view_xrefs {
-                let view =
-                    if view_xref.0 == 0 { Some(&mut job.root) } else { job.view_mut(*view_xref) };
-
-                if let Some(view) = view {
-                    for op in view.create.iter_mut() {
-                        if let CreateOp::I18nMessage(msg) = op {
-                            if msg.xref == sub_msg_xref {
-                                msg.message_placeholder = placeholder.clone();
-                            } else if msg.xref == root_msg_xref {
-                                msg.sub_messages.push(sub_msg_xref);
-                            }
-                        }
+    if !sub_messages.is_empty() {
+        for view in job.all_views_mut() {
+            for op in view.create.iter_mut() {
+                if let CreateOp::I18nMessage(msg) = op {
+                    if let Some(placeholder) = message_placeholders.remove(&msg.xref) {
+                        msg.message_placeholder = placeholder;
+                    }
+                    if let Some(sub_messages) = sub_messages.remove(&msg.xref) {
+                        msg.sub_messages.extend(sub_messages);
                     }
                 }
             }
@@ -249,13 +249,10 @@ pub fn extract_i18n_messages(job: &mut ComponentCompilationJob<'_>) {
             std::iter::once(job.root.xref).chain(job.views.keys().copied()).collect();
 
         // Collect IcuPlaceholder info first (to avoid borrow issues)
-        let mut icu_placeholders_to_process: Vec<(
-            XrefId,                // view_xref
-            NonNull<CreateOp<'_>>, // op_ptr
-            XrefId,                // icu_context_xref
-            Ident<'_>,             // placeholder name
-            String,                // formatted value
-        )> = Vec::new();
+        let mut icu_placeholders: Vec<(XrefId, NonNull<CreateOp<'_>>)> = Vec::new(); // view, op
+        // The names and formatted values by ICU context
+        let mut placeholder_literals: FxHashMap<XrefId, Vec<(Ident<'_>, Ident<'_>)>> =
+            FxHashMap::default();
 
         for view_xref in &view_xrefs_for_icu {
             let view = if view_xref.0 == 0 { Some(&job.root) } else { job.view(*view_xref) };
@@ -279,12 +276,10 @@ pub fn extract_i18n_messages(job: &mut ComponentCompilationJob<'_>) {
                                     icu_placeholder.expression_placeholders.as_slice(),
                                 );
 
-                                icu_placeholders_to_process.push((
-                                    *view_xref,
-                                    NonNull::from(op),
-                                    icu_context,
-                                    icu_placeholder.name.clone(),
-                                    formatted,
+                                icu_placeholders.push((*view_xref, NonNull::from(op)));
+                                placeholder_literals.entry(icu_context).or_default().push((
+                                    icu_placeholder.name,
+                                    Ident::from(allocator.alloc_str(&formatted)),
                                 ));
                             }
                         }
@@ -294,29 +289,21 @@ pub fn extract_i18n_messages(job: &mut ComponentCompilationJob<'_>) {
             }
         }
 
-        // Apply ICU placeholder values to contexts and remove the ops
-        for (view_xref, op_ptr, context_xref, name, formatted) in icu_placeholders_to_process {
-            // Find the I18nContext and add the icu_placeholder_literal
-            // Allocate the formatted string in the arena
-            let formatted_atom = Ident::from(allocator.alloc_str(&formatted));
-            for vx in &view_xrefs_for_icu {
-                let view = if vx.0 == 0 { Some(&mut job.root) } else { job.view_mut(*vx) };
-
-                if let Some(view) = view {
-                    for op in view.create.iter_mut() {
-                        if let CreateOp::I18nContext(ctx_op) = op {
-                            if ctx_op.xref == context_xref {
-                                ctx_op
-                                    .icu_placeholder_literals
-                                    .insert(name.clone(), formatted_atom.clone());
-                                break;
-                            }
+        // Apply ICU placeholder values to contexts
+        if !placeholder_literals.is_empty() {
+            for view in job.all_views_mut() {
+                for op in view.create.iter_mut() {
+                    if let CreateOp::I18nContext(ctx_op) = op {
+                        if let Some(literals) = placeholder_literals.remove(&ctx_op.xref) {
+                            ctx_op.icu_placeholder_literals.extend(literals);
                         }
                     }
                 }
             }
+        }
 
-            // Remove the IcuPlaceholder op
+        // Remove the IcuPlaceholder ops
+        for (view_xref, op_ptr) in icu_placeholders {
             if view_xref.0 == 0 {
                 unsafe {
                     job.root.create.remove(op_ptr);

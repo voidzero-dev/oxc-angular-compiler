@@ -266,7 +266,7 @@ fn selectorless_component_node_is_reported() {
     let mut job = ingest_component(&allocator, Ident::from("X"), r3.nodes);
     let result = compile_template(&mut job);
 
-    let messages: Vec<&str> = job.diagnostics.iter().map(|d| &*d.message).collect();
+    let messages: Vec<&str> = job.emit_errors.iter().map(|d| &*d.message).collect();
     assert_eq!(
         messages,
         [
@@ -350,7 +350,9 @@ fn missing_stylesheet_link_is_a_resource_error() {
     );
     let messages: Vec<String> = result.diagnostics.iter().map(|d| d.message.to_string()).collect();
     assert!(
-        messages.iter().any(|m| m.contains("style URL './theme.css' could not be resolved")),
+        messages
+            .iter()
+            .any(|m| m == "Could not find stylesheet file './theme.css' linked from the template."),
         "{messages:?}"
     );
 }

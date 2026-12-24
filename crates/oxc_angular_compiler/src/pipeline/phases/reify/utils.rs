@@ -1,11 +1,12 @@
 //! Shared utilities for the reify phase.
 
 use oxc_allocator::{Box, Vec as OxcVec};
+use oxc_span::Span;
 use oxc_str::Ident;
 
 use crate::output::ast::{
-    ExpressionStatement, InvokeFunctionExpr, OutputExpression, OutputStatement, ReadPropExpr,
-    ReadVarExpr,
+    ExpressionStatement, InvokeFunctionExpr, LiteralArrayExpr, OutputExpression, OutputStatement,
+    ReadPropExpr, ReadVarExpr,
 };
 
 /// Creates an instruction call statement.
@@ -49,6 +50,17 @@ pub fn create_instruction_call_stmt<'a>(
     ))
 }
 
+/// The instruction `call`, which the source map has at `source_span` of the template.
+pub fn with_source_span(
+    mut call: OutputExpression<'_>,
+    source_span: Option<Span>,
+) -> OutputExpression<'_> {
+    if let OutputExpression::InvokeFunction(invoke) = &mut call {
+        invoke.source_span = source_span;
+    }
+    call
+}
+
 /// Creates an instruction call expression (not statement).
 pub fn create_instruction_call_expr<'a>(
     allocator: &'a oxc_allocator::Allocator,
@@ -84,6 +96,29 @@ pub fn create_instruction_call_expr<'a>(
     ))
 }
 
+/// The most expressions an `ɵɵ*Interpolate1`-`8` instruction takes.
+const MAX_CONSTANT_INTERPOLATION_ARITY: usize = 8;
+
+/// The arguments an interpolation instruction takes for the interleaved strings and
+/// expressions: the `*InterpolateV` instruction, used from nine expressions on, takes them
+/// as one array.
+///
+/// Mirrors `callVariadicInstructionExpr` in Angular's `instruction.ts`.
+pub fn create_variadic_interpolation_args<'a>(
+    allocator: &'a oxc_allocator::Allocator,
+    interpolation_args: OxcVec<'a, OutputExpression<'a>>,
+    expr_count: usize,
+) -> OxcVec<'a, OutputExpression<'a>> {
+    if expr_count <= MAX_CONSTANT_INTERPOLATION_ARITY {
+        return interpolation_args;
+    }
+    let array = OutputExpression::LiteralArray(Box::new_in(
+        LiteralArrayExpr { entries: interpolation_args, source_span: None },
+        &allocator,
+    ));
+    OxcVec::from_array_in([array], &allocator)
+}
+
 /// Creates a value interpolation expression (ɵɵinterpolate1-8 or ɵɵinterpolateV).
 ///
 /// This is used for property/attribute bindings with interpolation like `[title]="Hello {{name}}"`.
@@ -102,6 +137,6 @@ pub fn create_value_interpolate_expr<'a>(
         allocator,
         core_namespace,
         get_interpolate_instruction(expr_count),
-        args,
+        create_variadic_interpolation_args(allocator, args, expr_count),
     )
 }

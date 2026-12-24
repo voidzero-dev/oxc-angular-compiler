@@ -775,6 +775,24 @@ impl<'a> R3Visitor<'a> for R3Humanizer<'_> {
         }
     }
 
+    fn visit_content_block(&mut self, block: &oxc_angular_compiler::ast::r3::R3ContentBlock<'a>) {
+        if self.mode == HumanizeMode::SourceSpans {
+            let source_span = self.span_text(&block.source_span);
+            let start_span = self.span_text(&block.start_source_span);
+            let end_span =
+                block.end_source_span.map_or_else(|| "<empty>".to_string(), |s| self.span_text(&s));
+            self.result.push(vec!["ContentBlock".to_string(), source_span, start_span, end_span]);
+        } else {
+            self.result.push(vec!["ContentBlock".to_string(), block.name.to_string()]);
+            for variable in &block.variables {
+                self.visit_variable(variable);
+            }
+        }
+        for child in &block.children {
+            child.visit(self);
+        }
+    }
+
     fn visit_if_block(&mut self, block: &oxc_angular_compiler::ast::r3::R3IfBlock<'a>) {
         // Output [IfBlock] first, then visit branches
         let row = if self.mode == HumanizeMode::SourceSpans {

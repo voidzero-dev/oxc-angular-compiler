@@ -9,6 +9,7 @@ use oxc_str::Ident;
 use super::dependency::R3DependencyMetadata;
 use crate::directive::R3InputMetadata;
 use crate::output::ast::OutputExpression;
+use crate::parser::InterpolationMarkers;
 
 /// Angular prerelease tag (`-next.N` / `-rc.N` in the published version).
 ///
@@ -59,6 +60,20 @@ pub struct AngularVersion {
     pub prerelease: Option<Prerelease>,
 }
 
+/// See [`AngularVersion::legacy_control_instructions`].
+#[derive(Debug, Clone, Copy)]
+pub struct LegacyControls {
+    /// The properties that are bound with `ɵɵcontrol`.
+    pub names: &'static [&'static str],
+    /// Whether the name of the property is the second argument of `ɵɵcontrol`.
+    pub passes_name: bool,
+    /// Whether `ɵɵcontrolCreate()` follows the end of the element, not its start.
+    pub create_after_end: bool,
+    /// Whether `ɵɵcontrol` comes after the other bindings of its element. If not, it stays where
+    /// the template has it, and the bindings before and after it are ordered separately.
+    pub ordered: bool,
+}
+
 impl AngularVersion {
     /// Create a new AngularVersion for a stable release.
     pub const fn new(major: u32, minor: u32, patch: u32) -> Self {
@@ -80,21 +95,23 @@ impl AngularVersion {
         self.major >= 19
     }
 
-    /// Check if this version supports `ɵɵconditionalCreate`/`ɵɵconditionalBranchCreate` (v20.0.0+).
+    /// Check if this version supports `ɵɵconditionalCreate`/`ɵɵconditionalBranchCreate`
+    /// (v20.0.0-next.4+).
     ///
     /// Angular v20 introduced `ɵɵconditionalCreate` and `ɵɵconditionalBranchCreate`
     /// instructions for `@if`/`@switch` blocks. Earlier versions use `ɵɵtemplate` instead.
     pub fn supports_conditional_create(&self) -> bool {
-        self.major >= 20
+        self.cmp_release(&Self::new(20, 0, 0).with_prerelease(Prerelease::Next(4))).is_ge()
     }
 
-    /// Check if this version supports standalone `ɵɵinterpolate*` instructions (v20.0.0+).
+    /// Check if this version supports standalone `ɵɵinterpolate*` instructions (v20.0.0-rc.2+).
     ///
     /// Angular v20 introduced standalone `ɵɵinterpolate1`–`ɵɵinterpolateV` instructions
     /// used as nested calls within `ɵɵproperty`/`ɵɵattribute`. Earlier versions use
     /// combined `ɵɵpropertyInterpolate*`/`ɵɵattributeInterpolate*` instructions.
+    /// `@angular/compiler@20.0.0-rc.2` itself does so for attributes only, and rc.3 for all.
     pub fn supports_value_interpolation(&self) -> bool {
-        self.major >= 20
+        self.cmp_release(&Self::new(20, 0, 0).with_prerelease(Prerelease::Rc(2))).is_ge()
     }
 
     /// Check if an interpolation call drops a trailing `""` argument when no
@@ -117,12 +134,12 @@ impl AngularVersion {
         self.cmp_release(&Self::new(20, 2, 0).with_prerelease(Prerelease::Next(2))).is_ge()
     }
 
-    /// Check if this version supports `ɵɵdomProperty` (v20.0.0+).
+    /// Check if this version supports `ɵɵdomProperty` (v20.0.0-next.5+).
     ///
     /// Angular v20 introduced `ɵɵdomProperty` for host/DomOnly property bindings.
     /// Earlier versions use `ɵɵhostProperty` instead.
     pub fn supports_dom_property(&self) -> bool {
-        self.major >= 20
+        self.cmp_release(&Self::new(20, 0, 0).with_prerelease(Prerelease::Next(5))).is_ge()
     }
 
     /// Check if this version supports `ɵɵanimateEnter`/`ɵɵanimateLeave` (v20.2.0+).
@@ -163,6 +180,82 @@ impl AngularVersion {
         self.cmp_release(&Self::new(20, 0, 0).with_prerelease(Prerelease::Next(2))).is_ge()
     }
 
+    /// Check if `a ?? b` is emitted as it is (v20.0.0-next.1+).
+    ///
+    /// Before, the `generateNullishCoalesceExpressions` phase expanded it to
+    /// `(tmp = a) !== null && tmp !== undefined ? tmp : b` (verified against the
+    /// published `@angular/compiler@20.0.0-next.0` and `@20.0.0-next.1`).
+    pub fn emits_native_nullish_coalescing(&self) -> bool {
+        self.cmp_release(&Self::new(20, 0, 0).with_prerelease(Prerelease::Next(1))).is_ge()
+    }
+
+    /// Check if `ɵɵlistener` takes the global event target right after the
+    /// handler (v20.0.0-next.3+).
+    ///
+    /// Before, its signature was `ɵɵlistener(name, fn, useCapture, targetResolver)`
+    /// and the compiler passed `false` before the resolver (verified against the
+    /// published `@angular/compiler@20.0.0-next.2` and `@20.0.0-next.3`).
+    pub fn listener_drops_use_capture(&self) -> bool {
+        self.cmp_release(&Self::new(20, 0, 0).with_prerelease(Prerelease::Next(3))).is_ge()
+    }
+
+    /// Check if a `@let` that only its own view reads loses its `ɵɵdeclareLet`,
+    /// and with it its slot (v20.0.0-rc.1+).
+    ///
+    /// Before, only its `ɵɵstoreLet` was removed (verified against the published
+    /// `@angular/compiler@20.0.0-rc.0` and `@20.0.0-rc.1`).
+    pub fn removes_unused_declare_let(&self) -> bool {
+        self.cmp_release(&Self::new(20, 0, 0).with_prerelease(Prerelease::Rc(1))).is_ge()
+    }
+
+    /// Check if the `ɵɵi18nExp()` of a view are made after its `@let` declarations are optimized
+    /// (v20.0.0-rc.1+).
+    ///
+    /// Before, they were made first (`convertI18nText` to `applyI18nExpressions` ran before
+    /// `createVariadicPipes`), so a `@let` that needs no slot comes after the i18n block before it,
+    /// and they count for the names of temporary variables (verified against ngtsc 19.0.0, 19.2.17
+    /// and 20.0.7).
+    pub fn makes_i18n_expressions_last(&self) -> bool {
+        self.cmp_release(&Self::new(20, 0, 0).with_prerelease(Prerelease::Rc(1))).is_ge()
+    }
+
+    /// Check if the target of `name = value` is resolved like a read of the name
+    /// (v20.1.0-next.0+).
+    ///
+    /// Before, it was always a property of the component, even when a template
+    /// variable has the name (verified against the published
+    /// `@angular/compiler@20.0.7` and `@20.1.0-next.0`).
+    pub fn resolves_assigned_names(&self) -> bool {
+        self.cmp_release(&Self::new(20, 1, 0).with_prerelease(Prerelease::Next(0))).is_ge()
+    }
+
+    /// Check if the variables of an `[animate.enter]` or `[animate.leave]` are counted once
+    /// (v21.2.0-next.0+).
+    ///
+    /// Before, `countVariables` visited each expression of the handler twice, with the
+    /// instruction and as one of `unit.ops()`, and the second visit decided its offset (verified
+    /// against ngtsc 20.3.0, 20.3.7, 21.0.0 and 21.2.10).
+    pub fn counts_animation_variables_once(&self) -> bool {
+        self.cmp_release(&Self::new(21, 2, 0).with_prerelease(Prerelease::Next(0))).is_ge()
+    }
+
+    /// Check if a listener that doesn't need its view loses its
+    /// `ɵɵrestoreView()`/`ɵɵresetView()` pair (v21.2.0-next.0+).
+    ///
+    /// `optimizeSaveRestoreView` is not in the published
+    /// `@angular/compiler@21.1.6`.
+    pub fn removes_unused_restore_view(&self) -> bool {
+        self.cmp_release(&Self::new(21, 2, 0).with_prerelease(Prerelease::Next(0))).is_ge()
+    }
+
+    /// Check if an illegal forward read of a `@let` or read of an outer variable in a
+    /// `track` expression becomes `ɵɵinvalid()` (v22.3.0-next.4+).
+    ///
+    /// Before, a forward `@let` read became `undefined`, and the `track` one stayed.
+    pub fn supports_invalid_instruction(&self) -> bool {
+        self.cmp_release(&Self::new(22, 3, 0).with_prerelease(Prerelease::Next(4))).is_ge()
+    }
+
     /// Check if the expression serializer prints `- -a` with its space, not as `--a`
     /// (v22.3.0-next.0+, which has the `--` operator).
     pub fn separates_unary_operators(&self) -> bool {
@@ -175,6 +268,100 @@ impl AngularVersion {
     /// writes to, so the compiler adds it (`addFeatures`). v20.3.1 dropped both.
     pub fn needs_animations_feature(&self) -> bool {
         self.major == 20 && (self.minor == 2 || (self.minor == 3 && self.patch == 0))
+    }
+
+    /// Check if `@Pipe()` and `@Pipe(null!)` compile, to a pipe named after its
+    /// class (v20.1.0-next.0+). Before, compiler-cli reports "@Pipe must have
+    /// exactly one argument" and `@angular/compiler` has no fallback name.
+    pub fn supports_pipe_without_metadata(&self) -> bool {
+        self.cmp_release(&Self::new(20, 1, 0).with_prerelease(Prerelease::Next(0))).is_ge()
+    }
+
+    /// Check if `@Component.interpolation` and the `interpolation` of a partial
+    /// declaration set the markers of the template's interpolations (before
+    /// v21.0.0-next.6).
+    pub fn reads_interpolation_markers(&self) -> bool {
+        self.cmp_release(&Self::new(21, 0, 0).with_prerelease(Prerelease::Next(6))).is_lt()
+    }
+
+    /// Check if a component without a template is told which fields it can have
+    /// (v21.1.0-rc.0+). Before, ngtsc says "component is missing a template".
+    pub fn names_template_fields(&self) -> bool {
+        self.cmp_release(&Self::new(21, 1, 0).with_prerelease(Prerelease::Rc(0))).is_ge()
+    }
+
+    /// Check if `ɵsetClassMetadata` lists signal members (`input()`,
+    /// `viewChild()`, ...) as if they had decorators
+    /// (`UndecoratedMetadataExtractor` in compiler-cli): since 20.3.5 and
+    /// 21.0.0-next.8. Before, it lists decorated members only.
+    pub fn lists_signal_members_in_class_metadata(&self) -> bool {
+        if self.major == 20 {
+            return self.cmp_release(&Self::new(20, 3, 5)).is_ge();
+        }
+        self.cmp_release(&Self::new(21, 0, 0).with_prerelease(Prerelease::Next(8))).is_ge()
+    }
+
+    /// Check if `ɵsetClassMetadata` inlines the template and styles of a
+    /// component whose decorator is imported under another name (`Component as
+    /// Cmp`): since 22.3.4 and 22.4.0-next.2. Before,
+    /// `transformDecoratorResources` compares the name as written.
+    pub fn inlines_resources_of_an_aliased_component(&self) -> bool {
+        self.fixed_since(&[
+            Self::new(22, 3, 4),
+            Self::new(22, 4, 0).with_prerelease(Prerelease::Next(2)),
+        ])
+    }
+
+    /// Check if the `.d.ts` types `ɵprov` as `ɵɵInjectableDeclaration<any>`
+    /// (`createInjectableType`): since 22.1.6 and 22.2.0-next.6. Before,
+    /// 22.1.5 and 22.2.0-next.5 included, it writes the class (published
+    /// `@angular/compiler` packages).
+    pub fn types_injectables_as_any(&self) -> bool {
+        self.fixed_since(&[
+            Self::new(22, 1, 6),
+            Self::new(22, 2, 0).with_prerelease(Prerelease::Next(6)),
+        ])
+    }
+
+    /// Check if `input(1) as any` and `(input(1))` are read like `input(1)`
+    /// (`tryParseInitializerApi` in compiler-cli): since 20.0.5 and
+    /// 20.1.0-next.3. Before, the member is no input, output or query.
+    pub fn unwraps_initializer_apis(&self) -> bool {
+        self.fixed_since(&[
+            Self::new(20, 0, 5),
+            Self::new(20, 1, 0).with_prerelease(Prerelease::Next(3)),
+        ])
+    }
+
+    /// Check if a constructor parameter's type is written through the file's own
+    /// import (`ɵɵinject(Svc)`), not a generated one (`ɵɵinject(i1.Svc)`): since
+    /// 22.3.2 (`reusableImport` in compiler-cli's `typeToValue`; there is no
+    /// 22.3.1).
+    pub fn reuses_constructor_type_imports(&self) -> bool {
+        self.cmp_release(&Self::new(22, 3, 2)).is_ge()
+    }
+
+    /// Check if a member of a namespace import (`import * as ns`) can be
+    /// referred to as `ns.x`, like an input's `transform: ns.toNumber`: since
+    /// 22.3.2 (`Reference.getExpressionIn` in compiler-cli). Before, only an
+    /// identifier could, so ngtsc rejected that transform.
+    pub fn names_namespace_members(&self) -> bool {
+        self.cmp_release(&Self::new(22, 3, 2)).is_ge()
+    }
+
+    /// Check if `@Component.animations` can't be used with `animate.enter` and
+    /// `animate.leave` (v21.0.0-next.9+).
+    pub fn rejects_mixed_animations(&self) -> bool {
+        self.cmp_release(&Self::new(21, 0, 0).with_prerelease(Prerelease::Next(9))).is_ge()
+    }
+
+    /// Check if a field initializer or the constructor can't call a required
+    /// input, model or query (v20.3.1+ / v21.0.0-next.4+).
+    pub fn rejects_required_initializer_invocations(&self) -> bool {
+        self.fixed_since(&[
+            Self::new(20, 3, 1),
+            Self::new(21, 0, 0).with_prerelease(Prerelease::Next(4)),
+        ])
     }
 
     /// Check if this version supports the `@Service` decorator (v22.0.0+).
@@ -199,14 +386,81 @@ impl AngularVersion {
         self.major >= 22
     }
 
-    /// Check if this version emits control instructions at all (v21.2.0+).
-    ///
-    /// Angular's `specializeControlProperties` phase and the
-    /// `ɵɵcontrolCreate()`/`ɵɵcontrol()` instructions were introduced in
-    /// v21.2.0 for the `formField` control directive. Earlier versions never
-    /// emit them.
+    /// Check if this version has `ChangeDetectionStrategy.Eager`
+    /// (v21.2.0-next.2+), the value that was only named `Default` before.
+    pub fn has_eager_change_detection(&self) -> bool {
+        self.cmp_release(&Self::new(21, 2, 0).with_prerelease(Prerelease::Next(2))).is_ge()
+    }
+
+    /// Check if ngtsc's `signalMetadataTransform` names the signals that
+    /// `function` of `@angular/core` or `@angular/common` creates (checked
+    /// against the published compilers; `None` for the transform itself).
+    pub fn names_signals_of(&self, function: Option<&str>) -> bool {
+        let next =
+            |major, minor, n| Self::new(major, minor, 0).with_prerelease(Prerelease::Next(n));
+        match function {
+            Some("linkedSignal") => self.fixed_since(&[Self::new(20, 3, 3), next(21, 0, 6)]),
+            Some("resource" | "httpResource") => self.is_at_least(21, 0, 1),
+            Some("afterRenderEffect") => self.fixed_since(&[Self::new(22, 2, 1), next(22, 3, 0)]),
+            _ => self.cmp_release(&next(20, 1, 0)).is_ge(),
+        }
+    }
+
+    /// Check if ngtsc's `signalMetadataTransform` looks the function up by its
+    /// source text, to know its package (v21.0.1+, with `httpResource`).
+    pub fn names_signals_by_source_text(&self) -> bool {
+        self.is_at_least(21, 0, 1)
+    }
+
+    /// Check if ngtsc's `signalMetadataTransform` also names a required query
+    /// (`viewChild.required('x')`; v22.0.6+ / v22.1.0-next.5+). Before, it
+    /// took the locator for the options of the call and left it alone.
+    pub fn names_required_queries(&self) -> bool {
+        self.fixed_since(&[
+            Self::new(22, 0, 6),
+            Self::new(22, 1, 0).with_prerelease(Prerelease::Next(5)),
+        ])
+    }
+
+    /// Check if this version has the `specializeControlProperties` phase
+    /// (v21.2.0-next.2+): `ɵɵcontrol()` follows the `ɵɵproperty()` of the
+    /// `formField` control directive and takes no arguments. See
+    /// [`Self::legacy_control_instructions`] for the versions before.
     pub fn supports_control_instructions(&self) -> bool {
-        self.major > 21 || (self.major == 21 && self.minor >= 2)
+        self.cmp_release(&Self::new(21, 2, 0).with_prerelease(Prerelease::Next(2))).is_ge()
+    }
+
+    /// How this version writes control instructions if it has them, but not the
+    /// `specializeControlProperties` phase (v21.0.0-next.7 to v21.2.0-next.1):
+    /// `ɵɵcontrol(value)` stands in for the `ɵɵproperty()`. Each change was
+    /// checked against the published `@angular/compiler` before and after it.
+    pub fn legacy_control_instructions(&self) -> Option<LegacyControls> {
+        let version =
+            |minor, patch, prerelease| Self::new(21, minor, patch).with_prerelease(prerelease);
+        let first = version(0, 0, Prerelease::Next(7));
+        if self.cmp_release(&first).is_lt() || self.supports_control_instructions() {
+            return None;
+        }
+        // `formField` came with the second argument of `ɵɵcontrol`.
+        let has_form_field =
+            self.fixed_since(&[Self::new(21, 0, 7), version(1, 0, Prerelease::Rc(0))]);
+        let ordered = self.fixed_since(&[Self::new(21, 0, 9), Self::new(21, 1, 0)]);
+        let names: &[&str] = if self.cmp_release(&first).is_eq() {
+            &["control"]
+        } else if !has_form_field {
+            &["field"]
+        } else if !ordered {
+            &["field", "formField"]
+        } else {
+            &["formField"]
+        };
+        Some(LegacyControls {
+            names,
+            passes_name: has_form_field,
+            create_after_end: self
+                .fixed_since(&[Self::new(21, 0, 3), version(1, 0, Prerelease::Next(1))]),
+            ordered,
+        })
     }
 
     /// Check if this version emits control instructions for the extended set of
@@ -362,6 +616,21 @@ impl AngularVersion {
         self.is_at_least(22, 0, 0)
     }
 
+    /// Check if `ɵɵdefer` gets a flag for a block with `hydrate` triggers (v19.0.2+ /
+    /// v19.1.0-next.1+).
+    pub fn flags_hydrated_defer_blocks(&self) -> bool {
+        self.fixed_since(&[
+            Self::new(19, 0, 2),
+            Self::new(19, 1, 0).with_prerelease(Prerelease::Next(1)),
+        ])
+    }
+
+    /// Check if the pipes a template uses are listed after its directives, not in the order of
+    /// `imports` (v20.1.0-next.0+).
+    pub fn lists_pipes_after_directives(&self) -> bool {
+        self.cmp_release(&Self::new(20, 1, 0).with_prerelease(Prerelease::Next(0))).is_ge()
+    }
+
     /// Check if this version emits the `attrs` field on `ɵcmp` (before
     /// v22.0.0-next.4).
     ///
@@ -420,6 +689,13 @@ impl AngularVersion {
         ])
     }
 
+    /// Check if the JIT transform writes `transform: undefined` into the
+    /// `Input` decorator of an `input()` field, not of a `model()` one (before
+    /// v22.3.0-next.3, checked against the published compilers).
+    pub fn jit_signal_inputs_have_transform(&self) -> bool {
+        self.cmp_release(&Self::new(22, 3, 0).with_prerelease(Prerelease::Next(3))).is_lt()
+    }
+
     /// Check if this version namespaces the name of an `@property` rule
     /// (`@property --x` to `@property --%NS%x`; v22.1.6+ / v22.2.0-next.6+,
     /// `angular/angular@9b80d4ce9e`).
@@ -446,6 +722,22 @@ impl AngularVersion {
             return matches!(self.prerelease, Some(prerelease) if prerelease < Prerelease::Rc(0));
         }
         self.major < 22
+    }
+
+    /// Check if `ShadowCss` turns `:host(.a, .b)` into a selector for `.a` and one for `.b`
+    /// (before v22.0.0-rc.0). Since then it keeps a list as it is (verified against the
+    /// published `@angular/compiler@22.0.0-next.12` and `@22.0.0-rc.0`).
+    pub fn expands_host_selector_lists(&self) -> bool {
+        self.cmp_release(&Self::new(22, 0, 0).with_prerelease(Prerelease::Rc(0))).is_lt()
+    }
+
+    /// Check if `ShadowCss` leaves a newline for each CSS comment, besides those in it
+    /// (before v21.2.6 / v22.0.0-next.5).
+    pub fn ends_css_comments_with_newline(&self) -> bool {
+        !self.fixed_since(&[
+            Self::new(21, 2, 6),
+            Self::new(22, 0, 0).with_prerelease(Prerelease::Next(5)),
+        ])
     }
 
     /// Check if this version is `major.minor.patch` or newer.
@@ -548,6 +840,22 @@ impl AngularVersion {
             Self::new(21, 2, 16),
             Self::new(22, 0, 0).with_prerelease(Prerelease::Rc(3)),
         ])
+    }
+
+    /// Check if generated code that may have type errors has a `/* @ts-ignore */` (v22+): a
+    /// factory with dependencies, the `import()` of a deferred dependency, `$localize`, ...
+    ///
+    /// First in 22.0.0-next.4 (`tsIgnoreComment` of the published `@angular/compiler` packages).
+    pub fn emits_ts_ignore_comments(&self) -> bool {
+        self.fixed_since(&[Self::new(22, 0, 0).with_prerelease(Prerelease::Next(4))])
+    }
+
+    /// Check if the messages of a template after the first 250 are in functions of their own
+    /// (v22.1.8+ / v22.2.0+), for the limits of TypeScript's control flow analysis.
+    ///
+    /// The first of the published `@angular/compiler` packages with `MESSAGE_EXTRACTION_LIMIT`.
+    pub fn extracts_i18n_messages(&self) -> bool {
+        self.fixed_since(&[Self::new(22, 1, 8), Self::new(22, 2, 0)])
     }
 
     /// Check if the parser drops the leading colon of a tag or attribute name (before
@@ -663,6 +971,18 @@ impl AngularVersion {
             && self.cmp_release(&Self::new(20, 2, 0).with_prerelease(Prerelease::Next(2))).is_ge()
     }
 
+    /// Check if this version's constant pool has a key for `void a`. Before, Angular throws for
+    /// one in an array or object literal of a template (`[a, void 1]`).
+    ///
+    /// First in 22.2.6 and 22.3.0-rc.0 (`GenericKeyFn` of the published `@angular/compiler`
+    /// packages); not in 22.2.5, 22.3.0-next.4 or the last release of an older line.
+    pub fn pools_void_expressions(&self) -> bool {
+        self.fixed_since(&[
+            Self::new(22, 2, 6),
+            Self::new(22, 3, 0).with_prerelease(Prerelease::Rc(0)),
+        ])
+    }
+
     /// Check if this version reports a `[]` / `()` host key ("Property name
     /// is missing in binding" / "Event name is missing in binding").
     ///
@@ -680,7 +1000,8 @@ impl AngularVersion {
     /// Check if this version rejects a template binding to an event attribute
     /// (`[attr.onclick]`, `bind-attr.onclick`, `attr.onclick="{{x}}"`,
     /// `*attr.onclick="x"`): "Binding to event attribute 'onclick' is disallowed
-    /// for security reasons, please use (click)=...".
+    /// for security reasons, please use (click)=...". The same versions check the `host`
+    /// (`[onclick]`, `[attr.onclick]`).
     ///
     /// First in 20.3.20, 21.2.13 and 22.0.0-next.12; not in 20.3.19, 21.2.12,
     /// 22.0.0-next.11 or any 19.x, 20.0-20.2 or 21.0-21.1 release (published
@@ -701,6 +1022,25 @@ impl AngularVersion {
     /// (21.2.27 too) still strips it (published `@angular/compiler` packages).
     pub fn strips_data_attribute_prefix(&self) -> bool {
         self.cmp_release(&Self::new(22, 0, 0).with_prerelease(Prerelease::Next(0))).is_lt()
+    }
+
+    /// Check if the compiler reads the `signals` flag of a decorator and emits
+    /// `signals: true`. Removed in 22.3.0-rc.0; still in 22.3.0-next.4.
+    pub fn reads_signals_flag(&self) -> bool {
+        self.cmp_release(&Self::new(22, 3, 0).with_prerelease(Prerelease::Rc(0))).is_lt()
+    }
+
+    /// Check if a definition lists `ɵɵInputTransformsFeature` for an input with
+    /// a transform. The runtime of these versions runs the transforms only
+    /// through it. Removed in 19.1.7.
+    pub fn needs_input_transforms_feature(&self) -> bool {
+        self.cmp_release(&Self::new(19, 1, 7)).is_lt()
+    }
+
+    /// Check if a directive with a `ɵngControlCreate` method gets
+    /// `ɵɵControlFeature`. First in 21.2.0-next.2.
+    pub fn supports_control_feature(&self) -> bool {
+        self.cmp_release(&Self::new(21, 2, 0).with_prerelease(Prerelease::Next(2))).is_ge()
     }
 
     /// Check if the template check of
@@ -812,6 +1152,8 @@ pub enum ViewEncapsulation {
     None,
     /// Native Shadow DOM encapsulation.
     ShadowDom,
+    /// Shadow DOM without the document's global styles. Angular v21+.
+    ExperimentalIsolatedShadowDom,
 }
 
 /// Change detection strategy for the component.
@@ -848,6 +1190,9 @@ pub struct ComponentMetadata<'a> {
     /// The span of the class declaration.
     pub class_span: Span,
 
+    /// Where the class has its name.
+    pub class_name_span: Span,
+
     /// Where TypeScript puts the class name's `pos`: the end of the `class`
     /// keyword. `setClassDebugInfo`'s `lineNumber` is its line.
     pub class_name_pos: u32,
@@ -873,6 +1218,12 @@ pub struct ComponentMetadata<'a> {
     /// cover): `styles` is then empty and must not be read as "no styles".
     /// `true` when `styles` was absent or fully evaluated.
     pub styles_resolved: bool,
+
+    /// How many of `styles`, from the start, are the contents of `style_urls`.
+    pub url_styles_len: usize,
+
+    /// The control directive definition of a `ɵngControlCreate` method.
+    pub control_create: Option<crate::directive::ControlCreate<'a>>,
 
     /// URLs to external stylesheet files.
     pub style_urls: Vec<'a, Ident<'a>>,
@@ -920,6 +1271,9 @@ pub struct ComponentMetadata<'a> {
     /// one and the project-wide `TransformOptions::preserve_whitespaces`
     /// applies.
     pub preserve_whitespaces: Option<bool>,
+
+    /// The decorator's `interpolation`, for a version that reads it.
+    pub interpolation: Option<InterpolationMarkers<'a>>,
 
     /// Constructor parameter dependencies for DI.
     ///
@@ -1034,6 +1388,13 @@ pub struct ComponentMetadata<'a> {
     /// Which literal `@Component.deferredImports` is written as, if any.
     pub deferred_imports_form: Option<DeferredImportsForm>,
 
+    /// Where `@Component.foreignImports` (components of other frameworks) is, unless it is
+    /// empty. The compiler does not support it.
+    pub foreign_imports: Option<Span>,
+
+    /// The `deferredImports` value, where ngtsc reports its errors.
+    pub deferred_imports_span: Option<Span>,
+
     /// The object form of `@Component.deferredImports` (Angular v22.2+):
     /// each block name with the classes its list names, in source order.
     /// `deferred_imports` lists them all once. Like ngtsc's local
@@ -1068,6 +1429,9 @@ pub struct ComponentMetadata<'a> {
     /// Stores the full expression (e.g., `[trigger('open', [transition(...)])]`)
     /// not just identifier names.
     pub animations: Option<OutputExpression<'a>>,
+
+    /// Where `animations` is written.
+    pub animations_span: Option<Span>,
 
     /// Schemas for the component.
     ///
@@ -1128,6 +1492,10 @@ pub struct HostDirectiveMetadata<'a> {
     /// reference as written.
     pub namespace: Option<Ident<'a>>,
 
+    /// The members read off `directive`, for a class with no name of its own
+    /// in this file: `["X"]` for `obj.X` with an imported `obj`.
+    pub members: Vec<'a, Ident<'a>>,
+
     /// Input mappings: (publicName, internalName) pairs.
     /// Empty if no inputs are exposed.
     pub inputs: Vec<'a, (Ident<'a>, Ident<'a>)>,
@@ -1153,6 +1521,7 @@ impl<'a> HostDirectiveMetadata<'a> {
             source_module: None,
             export_name: None,
             namespace: None,
+            members: Vec::new_in(&allocator),
             inputs: Vec::new_in(&allocator),
             outputs: Vec::new_in(&allocator),
             is_forward_reference: false,
@@ -1397,6 +1766,7 @@ impl<'a> ComponentMetadata<'a> {
         Self {
             class_name,
             class_span,
+            class_name_span: Span::empty(0),
             class_name_pos: class_span.start,
             selector: None,
             template: None,
@@ -1404,6 +1774,8 @@ impl<'a> ComponentMetadata<'a> {
             template_url: None,
             styles: Vec::new_in(&allocator),
             styles_resolved: true,
+            url_styles_len: 0,
+            control_create: None,
             style_urls: Vec::new_in(&allocator),
             standalone: implicit_standalone,
             encapsulation: ViewEncapsulation::default(),
@@ -1414,6 +1786,7 @@ impl<'a> ComponentMetadata<'a> {
             import_refs: Vec::new_in(&allocator),
             export_as: Vec::new_in(&allocator),
             preserve_whitespaces: None,
+            interpolation: None,
             constructor_deps: None,
             inputs: Vec::new_in(&allocator),
             outputs: Vec::new_in(&allocator),
@@ -1430,11 +1803,14 @@ impl<'a> ComponentMetadata<'a> {
             raw_imports: None,
             deferred_imports: Vec::new_in(&allocator),
             deferred_imports_form: None,
+            foreign_imports: None,
+            deferred_imports_span: None,
             deferred_imports_by_block: Vec::new_in(&allocator),
             deferred_import_refs: Vec::new_in(&allocator),
             deferred_import_mentions: Vec::new_in(&allocator),
             imports_provably_empty: false,
             animations: None,
+            animations_span: None,
             schemas: Vec::new_in(&allocator),
             is_signal: false,
         }

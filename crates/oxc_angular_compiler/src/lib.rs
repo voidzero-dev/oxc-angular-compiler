@@ -65,7 +65,7 @@ pub use transform::{HtmlToR3Transform, html_to_r3::html_ast_to_r3_ast};
 
 // The NAPI binding uses it to print code frame headers in the same line and
 // column units as `helpMessage` and `ngc`.
-pub use util::{file_line_and_column, line_and_column};
+pub use util::{LineIndex, file_line_and_column, line_and_column};
 
 // The target binder uses it to split class attributes and trim as JavaScript does.
 pub use util::chars::is_js_whitespace;
@@ -78,17 +78,18 @@ pub use util::lone_surrogate::encode_utf16;
 pub use component::{
     AngularVersion, ChangeDetectionStrategy, CompiledComponent, ComponentHmrFingerprint,
     ComponentHmrUpdate, ComponentHmrUpdateInput, ComponentMetadata, ComponentResourceUrls,
-    HmrTemplateCompileOutput, HostMetadata, HostMetadataInput, ImportInfo, ImportMap,
-    NamespaceRegistry, Prerelease, ResolvedResources, TemplateCompileOutput, TransformOptions,
-    TransformResult, ViewEncapsulation, build_import_map, compile_component_hmr_update,
-    compile_component_template, compile_for_hmr, compile_template_for_hmr, compile_template_to_js,
-    compile_template_to_js_with_options, component_hmr_fingerprint, extract_component_metadata,
-    extract_component_resource_urls, transform_angular_file,
+    HmrTemplateCompileOutput, HostMetadata, HostMetadataInput, ImportInfo, ImportMap, InlineStyle,
+    NamespaceRegistry, Prerelease, ProcessedStyle, ResolvedResources, TemplateCompileOutput,
+    TransformOptions, TransformResult, ViewEncapsulation, build_import_map,
+    compile_component_hmr_update, compile_component_template, compile_for_hmr,
+    compile_template_for_hmr, compile_template_to_js, compile_template_to_js_with_options,
+    component_hmr_fingerprint, extract_component_metadata, extract_component_resource_urls,
+    transform_angular_file,
 };
 
 // Re-export cross-file elision types when feature is enabled
 #[cfg(feature = "cross_file_elision")]
-pub use component::CrossFileAnalyzer;
+pub use component::{CrossFileAnalyzer, ModuleCache};
 
 // Re-export HMR types
 pub use hmr::{
@@ -192,7 +193,9 @@ pub use dts_inject::{
 };
 
 // Re-export linker types
-pub use linker::{LinkOptions, LinkResult, link, link_with_options};
+pub use linker::{
+    LinkOptions, LinkResult, UnknownDeclarationVersionHandling, link, link_with_options,
+};
 
 // Re-export optimizer types
 pub use optimizer::{OptimizeOptions, OptimizeResult, optimize};

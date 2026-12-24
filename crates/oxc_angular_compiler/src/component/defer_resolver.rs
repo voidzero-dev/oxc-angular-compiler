@@ -788,55 +788,43 @@ impl<'a> R3Visitor<'a> for CandidateMatcher<'_, 'a> {
     }
 }
 
-/// Whether any element or template anywhere in the template (`@defer` blocks
-/// included) matches one of `selectors`, as ngc's `R3TargetBinder` matches a
-/// scope's directives. A selectorless component or directive counts as a
-/// match, since nothing here can tell what it resolves to.
-pub(super) fn template_may_match_selectors(
+/// Where a component's template uses a component, directive or pipe.
+#[derive(Default)]
+pub(super) struct TemplateUse {
+    /// Outside the main content of every `@defer` block.
+    pub eager: bool,
+    /// In the main content of a `@defer` block.
+    pub deferred: bool,
+    /// The template is a selectorless one, where nothing here can tell what a
+    /// component or directive resolves to.
+    pub selectorless: bool,
+}
+
+/// Where `nodes`, parsed from `template`, match the `candidate` the component
+/// itself is: its own class is the first entry of a standalone component's
+/// scope (`StandaloneComponentScopeReader`).
+pub(super) fn own_use(nodes: &[R3Node<'_>], candidate: &Candidate<'_>) -> TemplateUse {
+    template_uses(nodes, std::slice::from_ref(candidate)).pop().unwrap_or_default()
+}
+
+/// Where `nodes` match each of the `candidates`, as ngc's `R3TargetBinder`
+/// matches a scope's directives and pipes.
+pub(super) fn template_uses(
     nodes: &[R3Node<'_>],
-    selectors: &[CssSelector],
-) -> bool {
-    struct Matcher<'s> {
-        selectors: &'s [CssSelector],
-        matched: bool,
-    }
-
-    impl Matcher<'_> {
-        fn record(&mut self, element: &CssSelector) {
-            self.matched |= self.selectors.iter().any(|selector| selector.matches(element));
-        }
-    }
-
-    impl<'a> R3Visitor<'a> for Matcher<'_> {
-        fn visit_element(&mut self, element: &R3Element<'a>) {
-            self.matched |= !element.directives.is_empty();
-            self.record(&element_selector(
-                &element.name,
-                &element.attributes,
-                &element.inputs,
-                &element.outputs,
-            ));
-            self.visit_element_children(element);
-        }
-
-        fn visit_template(&mut self, template: &R3Template<'a>) {
-            self.matched |= !template.directives.is_empty();
-            self.record(&template_selector(template));
-            self.visit_template_children(template);
-        }
-
-        fn visit_component(&mut self, _component: &R3Component<'a>) {
-            self.matched = true;
-        }
-
-        fn visit_directive(&mut self, _directive: &R3Directive<'a>) {
-            self.matched = true;
-        }
-    }
-
-    let mut matcher = Matcher { selectors, matched: false };
+    candidates: &[Candidate<'_>],
+) -> std::vec::Vec<TemplateUse> {
+    let mut matcher = CandidateMatcher::new(candidates);
     visit_all(&mut matcher, nodes);
-    matcher.matched
+    let CandidateMatcher { eager, deferred, selectorless, .. } = matcher;
+    eager
+        .into_iter()
+        .zip(deferred)
+        .map(|(eager, deferred)| TemplateUse {
+            eager: eager && !selectorless,
+            deferred: deferred && !selectorless,
+            selectorless,
+        })
+        .collect()
 }
 
 /// An element as Angular matches directives against it

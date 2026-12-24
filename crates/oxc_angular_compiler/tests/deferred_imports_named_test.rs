@@ -56,8 +56,8 @@ fn component(config: &str, template: &str) -> String {
     )
 }
 
-const LAZY_A: &str = "import(\"./a\").then((m)=>m.A)";
-const LAZY_B: &str = "import(\"./b\").then((m)=>m.B)";
+const LAZY_A: &str = "/*@ts-ignore*/import(\"./a\").then((m)=>m.A)";
+const LAZY_B: &str = "/*@ts-ignore*/import(\"./b\").then((m)=>m.B)";
 
 #[test]
 fn each_named_block_gets_its_own_dependency_function() {
@@ -273,7 +273,8 @@ fn bad_names_are_parse_errors() {
 #[test]
 fn array_is_an_error_from_v22_2_0_next_5() {
     let source = component("deferredImports: [A]", "@defer { <cmp-a /> }");
-    let error = "'deferredImports' must be an object mapping block names to dependency arrays.";
+    let error = "'deferredImports' must be an object mapping block names to dependency arrays. \
+                 Value is of type '[A]'.";
     for v in
         [None, Some(version("22.2.0-next.5")), Some(version("22.2.0")), Some(version("23.0.0"))]
     {
@@ -287,14 +288,16 @@ fn array_is_an_error_from_v22_2_0_next_5() {
 
 #[test]
 fn before_v22_2_name_is_an_unknown_trigger() {
-    let source = component("deferredImports: { blk: [A] }", "@defer (name blk) { <cmp-a /> }");
+    let source = component("deferredImports: [A]", "@defer (name blk) { <cmp-a /> }");
     for v in ["22.1.0", "22.2.0-next.3", "21.2.0"] {
         assert_eq!(errors(&source, Some(version(v))), ["Unrecognized trigger"], "{v}");
     }
-    let source = component("deferredImports: { blk: [A] }", "@defer { <cmp-a /> }");
+    // With another error in the decorator, ngtsc doesn't look at the template.
+    let source = component("deferredImports: { blk: [A] }", "@defer (name blk) { <cmp-a /> }");
     assert_eq!(
         errors(&source, Some(version("22.1.0"))),
-        ["'deferredImports' must be an array of components, directives, or pipes."]
+        ["'deferredImports' must be an array of components, directives, or pipes. \
+          Value is of type '{ blk: Array }'."]
     );
 }
 

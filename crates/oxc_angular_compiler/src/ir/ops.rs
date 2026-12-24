@@ -212,22 +212,31 @@ pub enum CreateOp<'a> {
     Statement(CreateStatementOp<'a>),
 }
 
-impl CreateOp<'_> {
-    /// The xref of an op that creates an element or a container (Angular's
-    /// `isElementOrContainerOp`), which attributes can target.
-    pub fn element_or_container_xref(&self) -> Option<XrefId> {
+impl<'a> CreateOp<'a> {
+    /// The xref and the local references of an op that creates an element or a container, which
+    /// includes the embedded views of `<ng-template>` and of the control flow blocks. Attributes
+    /// can target these.
+    ///
+    /// Mirrors Angular's `isElementOrContainerOp`.
+    pub fn element_or_container(&self) -> Option<(XrefId, &[LocalRef<'a>])> {
         match self {
-            CreateOp::Element(op) => Some(op.xref),
-            CreateOp::ElementStart(op) => Some(op.xref),
-            CreateOp::Container(op) => Some(op.xref),
-            CreateOp::ContainerStart(op) => Some(op.xref),
-            CreateOp::Template(op) => Some(op.xref),
-            CreateOp::RepeaterCreate(op) => Some(op.xref),
-            CreateOp::Conditional(op) => Some(op.xref),
-            CreateOp::ConditionalBranch(op) => Some(op.xref),
-            CreateOp::BoundaryCreate(op) => Some(op.xref),
+            CreateOp::Element(op) => Some((op.xref, &op.local_refs)),
+            CreateOp::ElementStart(op) => Some((op.xref, &op.local_refs)),
+            CreateOp::Container(op) => Some((op.xref, &op.local_refs)),
+            CreateOp::ContainerStart(op) => Some((op.xref, &op.local_refs)),
+            CreateOp::Template(op) => Some((op.xref, &op.local_refs)),
+            CreateOp::Conditional(op) => Some((op.xref, &op.local_refs)),
+            CreateOp::ConditionalBranch(op) => Some((op.xref, &op.local_refs)),
+            // These two can't have local references.
+            CreateOp::RepeaterCreate(op) => Some((op.xref, &[])),
+            CreateOp::BoundaryCreate(op) => Some((op.xref, &[])),
             _ => None,
         }
+    }
+
+    /// The xref of an op that creates an element or a container.
+    pub fn element_or_container_xref(&self) -> Option<XrefId> {
+        self.element_or_container().map(|(xref, _)| xref)
     }
 }
 
@@ -496,6 +505,16 @@ impl<'a> Default for UpdateOpBase<'a> {
     }
 }
 
+impl UpdateOp<'_> {
+    /// How many ops Angular has in place of this one (see [`UpdateVariableOp::unused`]).
+    pub fn angular_op_count(&self) -> usize {
+        match self {
+            Self::Variable(variable) => 1 + variable.unused as usize,
+            _ => 1,
+        }
+    }
+}
+
 /// Update-time operation.
 #[derive(Debug)]
 pub enum UpdateOp<'a> {
@@ -545,6 +564,36 @@ pub enum UpdateOp<'a> {
     Statement(StatementOp<'a>),
     /// Defer with condition (evaluated on every change detection).
     DeferWhen(DeferWhenOp<'a>),
+}
+
+impl UpdateOp<'_> {
+    /// The span of the template that the operation is for. A variable and a statement have none,
+    /// but their expressions can.
+    pub fn source_span(&self) -> Option<Span> {
+        match self {
+            UpdateOp::Advance(op) => op.base.source_span,
+            UpdateOp::Property(op) => op.base.source_span,
+            UpdateOp::DomProperty(op) => op.base.source_span,
+            UpdateOp::TwoWayProperty(op) => op.base.source_span,
+            UpdateOp::Attribute(op) => op.base.source_span,
+            UpdateOp::StyleProp(op) => op.base.source_span,
+            UpdateOp::ClassProp(op) => op.base.source_span,
+            UpdateOp::StyleMap(op) => op.base.source_span,
+            UpdateOp::ClassMap(op) => op.base.source_span,
+            UpdateOp::AnimationBinding(op) => op.base.source_span,
+            UpdateOp::Binding(op) => op.base.source_span,
+            UpdateOp::Control(op) => op.base.source_span,
+            UpdateOp::InterpolateText(op) => op.base.source_span,
+            UpdateOp::I18nExpression(op) => op.base.source_span,
+            UpdateOp::I18nApply(op) => op.base.source_span,
+            UpdateOp::Conditional(op) => op.base.source_span,
+            UpdateOp::Boundary(op) => op.base.source_span,
+            UpdateOp::Repeater(op) => op.base.source_span,
+            UpdateOp::DeferWhen(op) => op.base.source_span,
+            UpdateOp::StoreLet(op) => op.base.source_span,
+            UpdateOp::ListEnd(_) | UpdateOp::Variable(_) | UpdateOp::Statement(_) => None,
+        }
+    }
 }
 
 impl<'a> Op for UpdateOp<'a> {
@@ -705,6 +754,8 @@ pub struct ListEndOp<'a> {
 pub struct ElementStartOp<'a> {
     /// Common operation metadata.
     pub base: CreateOpBase<'a>,
+    /// Span of the whole element, while `base` has the one of its start tag.
+    pub whole_source_span: Option<Span>,
     /// Cross-reference ID.
     pub xref: XrefId,
     /// Element tag name.
@@ -809,6 +860,8 @@ pub struct TemplateOp<'a> {
 pub struct ContainerStartOp<'a> {
     /// Common operation metadata.
     pub base: CreateOpBase<'a>,
+    /// Span of the whole container, while `base` has the one of its start tag.
+    pub whole_source_span: Option<Span>,
     /// Cross-reference ID.
     pub xref: XrefId,
     /// Assigned slot.
@@ -1233,6 +1286,9 @@ pub struct I18nMessageOp<'a> {
     pub placeholder_sources: Vec<'a, (Ident<'a>, Ident<'a>)>,
     /// For an ICU sub-message, its `$localize` id, written on the parent's ICU placeholder.
     pub associated_message_id: Option<Ident<'a>>,
+    /// The span of the message in the template and those of its pieces, as
+    /// [`crate::i18n::ast::localize_spans`] has them. Empty without a source map.
+    pub spans: Vec<'a, Span>,
     /// Legacy message ids, written in the `$localize` metadata block.
     pub legacy_ids: Vec<'a, Ident<'a>>,
     /// Whether message needs postprocessing (has params with multiple values).
@@ -2152,6 +2208,9 @@ pub struct UpdateVariableOp<'a> {
     /// Whether this variable was declared locally within the same view (e.g., @let declarations).
     /// Local variables take precedence during name resolution over non-local variables.
     pub local: bool,
+    /// How many unused variables Angular has next to this one that `generate_variables`
+    /// leaves out. They count in the names of the temporary variables.
+    pub unused: u32,
 }
 
 /// Control binding.
@@ -2167,6 +2226,20 @@ pub struct ControlOp<'a> {
     pub expression: Box<'a, IrExpression<'a>>,
     /// Security context.
     pub security_context: SecurityContext,
+    /// The arguments of `ɵɵcontrol`.
+    pub arguments: ControlArguments,
+}
+
+/// The arguments of `ɵɵcontrol` in a [`ControlOp`]. With any, the op stands in for the property
+/// op, as in Angular before v21.2.0-next.2.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ControlArguments {
+    /// None: the property op is still there.
+    None,
+    /// The value.
+    Value,
+    /// The value and the name of the property.
+    ValueAndName,
 }
 
 /// An output AST statement for listener handlers.

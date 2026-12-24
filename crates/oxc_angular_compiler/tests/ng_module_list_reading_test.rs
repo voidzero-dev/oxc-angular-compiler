@@ -42,6 +42,12 @@ export { H as "h-dir" };
 export const DECLS = [H];
 "#;
 
+const DEP4: &str = r"
+import { LibModule } from 'fakelib';
+import { OtherModule } from './dep';
+export const LIB_MODS = [LibModule.forRoot(), OtherModule];
+";
+
 const FAKELIB: &str = r"
 import * as i0 from '@angular/core';
 import { ModuleWithProviders } from '@angular/core';
@@ -73,6 +79,7 @@ fn project() -> TempDir {
     write(&dir, "src/dep.ts", DEP);
     write(&dir, "src/dep2.ts", DEP2);
     write(&dir, "src/dep3.ts", DEP3);
+    write(&dir, "src/dep4.ts", DEP4);
     write(
         &dir,
         "node_modules/fakelib/package.json",
@@ -250,6 +257,34 @@ const LIST = [DepModule];
         "{imports:[i1.LibModule,i1.LibTwoModule]}",
         "imports:[i1.LibModule,i1.LibTwoModule]",
         "never,[typeofi1.LibModule,typeofi1.LibTwoModule],never",
+    );
+}
+
+#[test]
+fn imported_lists_an_object_or_a_call_gives() {
+    check(
+        &format!(
+            "{H}import {{ DepModule, DEP_LIST }} from './dep';
+const O = {{ mods: [DepModule, DEP_LIST] }};
+function pick(list: any) {{ return list; }}
+@NgModule({{ imports: [O.mods], exports: pick(DEP_LIST) }}) export class M {{}}"
+        ),
+        "import*asi1from'./dep';",
+        "{imports:[DepModule,i1.DepModule,i1.OtherModule],exports:[i1.DepModule,i1.OtherModule]}",
+        "imports:[DepModule,i1.DepModule,i1.OtherModule],exports:[i1.DepModule,i1.OtherModule]",
+        "never,[typeofi1.DepModule,typeofi1.DepModule,typeofi1.OtherModule],[typeofi1.DepModule,typeofi1.OtherModule]",
+    );
+    // Only the type of the package's method tells its NgModule.
+    check(
+        &format!(
+            "{H}import {{ LIB_MODS }} from './dep4';
+const O = {{ libs: [LIB_MODS] }};
+@NgModule({{ imports: [O.libs] }}) export class M {{}}"
+        ),
+        "import*asi1from'fakelib';",
+        "{imports:[i1.LibModule,i2.OtherModule]}",
+        "imports:[i1.LibModule,i2.OtherModule]",
+        "never,[typeofi1.LibModule,typeofi2.OtherModule],never",
     );
 }
 

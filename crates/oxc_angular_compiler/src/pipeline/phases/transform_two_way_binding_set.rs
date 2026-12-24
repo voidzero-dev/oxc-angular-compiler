@@ -94,7 +94,7 @@ fn validate_two_way_binding_target(expr: &IrExpression<'_>) -> Option<OxcDiagnos
                         // Invalid target - report error
                         Some(
                             OxcDiagnostic::error(
-                                "Unsupported expression in two-way action binding",
+                                "Unsupported expression in two-way action binding.",
                             )
                             .with_help(
                                 "Two-way bindings require a property read or keyed read expression",
@@ -124,7 +124,7 @@ fn validate_two_way_binding_target(expr: &IrExpression<'_>) -> Option<OxcDiagnos
             | IrExpression::ResolvedSafePropertyRead(_) => None,
             // Other IR expression types are not valid for two-way binding
             _ => Some(
-                OxcDiagnostic::error("Unsupported expression in two-way action binding")
+                OxcDiagnostic::error("Unsupported expression in two-way action binding.")
                     .with_help("Two-way bindings require a property read or keyed read expression")
                     .with_label(Span::default()),
             ),

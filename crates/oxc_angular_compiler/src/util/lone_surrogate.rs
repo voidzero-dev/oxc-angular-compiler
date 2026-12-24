@@ -19,10 +19,12 @@ use oxc_str::{Ident, JSStr};
 
 /// The first character of a stored lone surrogate.
 const MARK: char = '\u{FDD0}';
+/// The first byte of [`MARK`].
+const MARK_BYTE: u8 = 0xEF;
 /// The second character of a stored lone code unit `0xD800`.
 const BASE: u32 = 0x10_F800;
 /// The length in bytes of a stored lone surrogate: every second character takes four.
-pub(crate) const STORED_LEN: usize = MARK.len_utf8() + 4;
+pub const STORED_LEN: usize = MARK.len_utf8() + 4;
 
 /// `value` as a `&str`, with each lone surrogate stored as described above.
 pub(crate) fn js_str_to_str(value: JSStr<'_>) -> Cow<'_, str> {
@@ -66,22 +68,35 @@ pub(crate) enum Piece {
 /// The pieces of `s`: its characters, with each stored lone surrogate as one
 /// [`Piece::Lone`].
 pub(crate) fn pieces(s: &str) -> impl Iterator<Item = Piece> + '_ {
-    let mut chars = s.chars().peekable();
+    let mut rest = s;
     std::iter::from_fn(move || {
-        let c = chars.next()?;
-        if c == MARK
-            && let Some(unit) = chars.peek().and_then(|&next| stored_unit(next))
-        {
-            chars.next();
-            return Some(Piece::Lone(unit));
-        }
-        Some(Piece::Char(c))
+        let piece;
+        (piece, rest) = split_first_piece(rest)?;
+        Some(piece)
     })
+}
+
+/// The first of the [`pieces`] of `s`, and the text after it.
+pub fn split_first_piece(s: &str) -> Option<(Piece, &str)> {
+    let mut chars = s.chars();
+    let c = chars.next()?;
+    let rest = chars.as_str();
+    if c == MARK
+        && let Some(unit) = chars.next().and_then(stored_unit)
+    {
+        return Some((Piece::Lone(unit), chars.as_str()));
+    }
+    Some((Piece::Char(c), rest))
+}
+
+/// Whether `s` has a [`MARK`]. Hardly any string even has its first byte.
+fn has_mark(s: &str) -> bool {
+    memchr::memchr(MARK_BYTE, s.as_bytes()).is_some() && s.contains(MARK)
 }
 
 /// Whether `s` stores a lone surrogate.
 pub(crate) fn has_lone_surrogate(s: &str) -> bool {
-    s.contains(MARK) && pieces(s).any(|piece| matches!(piece, Piece::Lone(_)))
+    has_mark(s) && pieces(s).any(|piece| matches!(piece, Piece::Lone(_)))
 }
 
 /// The UTF-16 code units of `s`, with each stored lone surrogate as its unit.
@@ -108,7 +123,7 @@ pub fn push_lone_surrogate(out: &mut String, unit: u16) {
 
 /// Appends `text` to `out` as JavaScript's `+` does: a high surrogate that ends `out` and a low one that
 /// starts `text` make their character.
-pub(crate) fn push_joined(out: &mut String, text: &str) {
+pub fn push_joined(out: &mut String, text: &str) {
     match joined(out, text) {
         Some((character, rest)) => {
             out.truncate(out.len() - STORED_LEN);
@@ -117,11 +132,6 @@ pub(crate) fn push_joined(out: &mut String, text: &str) {
         }
         None => out.push_str(text),
     }
-}
-
-/// Whether [`push_joined`] makes one character of the end of `before` and the start of `after`.
-pub(crate) fn is_joined(before: &str, after: &str) -> bool {
-    joined(before, after).is_some()
 }
 
 /// The character a high surrogate at the end of `before` and a low one at the start of `after` make, and the rest
@@ -138,7 +148,7 @@ fn joined<'s>(before: &str, after: &'s str) -> Option<(char, &'s str)> {
 /// The length of `s` in UTF-16 code units, a stored lone surrogate counting
 /// as the one unit it stands for (as JavaScript's `length`).
 pub fn utf16_len(s: &str) -> usize {
-    if s.contains(MARK) { encode_utf16(s).count() } else { s.encode_utf16().count() }
+    if has_mark(s) { encode_utf16(s).count() } else { s.encode_utf16().count() }
 }
 
 /// Whether `first` followed by `second` is a stored lone surrogate.
@@ -179,7 +189,6 @@ mod tests {
         let join = |a: &str, b: &str| {
             let mut out = a.to_string();
             push_joined(&mut out, b);
-            assert_eq!(is_joined(a, b), out.len() != a.len() + b.len());
             out
         };
         let (high, low) = (stored(0xD83D), stored(0xDE00));

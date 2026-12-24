@@ -407,7 +407,7 @@ export class Cut {}
         .map(|diagnostic| {
             let message = diagnostic.message.to_string();
             let message = message.strip_prefix("Parser Error: ").unwrap_or(&message);
-            let message = message.rsplit_once(" in ./cut.html@").map_or(message, |(m, _)| m);
+            let message = message.rsplit_once(" in /x/cut.html@").map_or(message, |(m, _)| m);
             let help = diagnostic.help.as_deref().unwrap_or_default();
             let position = help.strip_prefix("./cut.html:").unwrap_or(help);
             (message.to_string(), position.to_string())
@@ -522,7 +522,7 @@ fn output_is_ngcs() {
 /// Only an ngNonBindable element starts an i18n block when its R3 children are empty.
 /// An `i18n` element whose only HTML children are dropped from the R3 children
 /// (`<script>`, `<style>`, `<link rel="stylesheet">`) compiles with no errors, as before,
-/// and an `i18n` element with only `@let` children keeps its output.
+/// and so does an `i18n` element with only `@let` children.
 /// (Angular's `parseTemplate` gives 0 errors for these; ngc crashes on the first three.)
 #[test]
 fn i18n_element_with_only_dropped_children_compiles() {
@@ -558,6 +558,8 @@ export class Cut {}
         if template.contains("@let") {
             // The message has no content, so there is no i18n block.
             assert!(!result.code.contains("ɵɵi18n"), "{template:?}: {}", result.code);
+            // Nothing reads the declaration, so ngtsc only evaluates its value.
+            assert!(!result.code.contains("ɵɵdeclareLet("), "{template:?}: {}", result.code);
         }
     }
 }

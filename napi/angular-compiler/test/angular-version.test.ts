@@ -107,7 +107,7 @@ async function transform(options: PluginOptions, root: string): Promise<string> 
   try {
     const result = await plugin.transform.handler.call(
       {
-        error(message: string) {
+        error({ message }: { message: string }) {
           throw new Error(message)
         },
         warn() {},

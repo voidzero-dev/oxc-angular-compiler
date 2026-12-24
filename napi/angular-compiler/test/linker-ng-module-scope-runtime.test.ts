@@ -13,9 +13,13 @@ import { createRequire } from 'node:module'
 import { dirname, join, relative, resolve } from 'node:path'
 import { fileURLToPath, pathToFileURL } from 'node:url'
 
-import { afterAll, beforeAll, describe, expect, it } from 'vitest'
+import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest'
 
 import { linkAngularPackageSync, transformAngularFileSync } from '../index.js'
+
+// Each test starts processes that load Angular, which takes seconds on a busy
+// machine.
+vi.setConfig({ testTimeout: 60_000 })
 
 const TMP = join(fileURLToPath(new URL('.', import.meta.url)), '.linker-ng-module-scope-tmp')
 let nextCase = 0

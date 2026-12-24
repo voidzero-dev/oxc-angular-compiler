@@ -523,7 +523,9 @@ describe('augmentDeclarations with a tsconfig', { timeout: 60_000 }, () => {
 
     expect(result.errors).toHaveLength(1)
     expect(result.errors[0].file).toBe(join(dir, 'src/lib/foo.component.ts'))
-    expect(result.errors[0].message).toContain('COMPONENT_RESOURCE_NOT_FOUND')
+    expect(result.errors[0].message).toContain(
+      "Could not find template file './foo.component.html'.",
+    )
     expect(read(join(dir, 'dist/lib/foo.component.d.ts'))).toBe(plain)
     expect(read(join(dir, 'dist/lib/bar.directive.d.ts'))).toBe(NGC['lib/bar.directive.d.ts'])
   })

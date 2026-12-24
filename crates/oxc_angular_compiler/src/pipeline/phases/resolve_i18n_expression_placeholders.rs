@@ -12,6 +12,9 @@ use crate::ir::i18n_params::{I18nParamValue, I18nParamValueContent};
 use crate::ir::ops::{CreateOp, UpdateOp, XrefId};
 use crate::pipeline::compilation::ComponentCompilationJob;
 
+/// The value of a placeholder: its name, the value and when it is resolved.
+type ContextUpdate<'a> = (Ident<'a>, I18nParamValue, I18nParamResolutionTime);
+
 /// Resolves expression placeholders in i18n messages.
 ///
 /// This phase assigns expression indices to i18n expression ops and updates
@@ -19,26 +22,12 @@ use crate::pipeline::compilation::ComponentCompilationJob;
 pub fn resolve_i18n_expression_placeholders(job: &mut ComponentCompilationJob<'_>) {
     let allocator = job.allocator;
 
-    // Record all of the i18n context ops, and the sub-template index for each i18n op.
+    // Record the sub-template index for each i18n op.
     let mut sub_template_indices: FxHashMap<XrefId, Option<u32>> = FxHashMap::default();
-    let mut i18n_context_xrefs: FxHashMap<XrefId, XrefId> = FxHashMap::default(); // context xref -> view xref
-    let mut icu_placeholder_xrefs: FxHashMap<XrefId, XrefId> = FxHashMap::default(); // icu xref -> view xref
-
-    // Collect from all views
     for view in job.all_views() {
-        let view_xref = view.xref;
         for op in view.create.iter() {
-            match op {
-                CreateOp::I18nStart(i18n_op) => {
-                    sub_template_indices.insert(i18n_op.xref, i18n_op.sub_template_index);
-                }
-                CreateOp::I18nContext(ctx_op) => {
-                    i18n_context_xrefs.insert(ctx_op.xref, view_xref);
-                }
-                CreateOp::IcuPlaceholder(icu_op) => {
-                    icu_placeholder_xrefs.insert(icu_op.xref, view_xref);
-                }
-                _ => {}
+            if let CreateOp::I18nStart(i18n_op) = op {
+                sub_template_indices.insert(i18n_op.xref, i18n_op.sub_template_index);
             }
         }
     }
@@ -46,17 +35,10 @@ pub fn resolve_i18n_expression_placeholders(job: &mut ComponentCompilationJob<'_
     // Keep track of the next available expression index for each i18n message.
     let mut expression_indices: FxHashMap<XrefId, u32> = FxHashMap::default();
 
-    // Collect expression info and prepare updates
-    // (context_xref, placeholder_name, value, resolution_time, icu_placeholder_xref)
-    struct ExprUpdate<'a> {
-        context_xref: XrefId,
-        placeholder: Option<Ident<'a>>,
-        value: I18nParamValue,
-        resolution_time: I18nParamResolutionTime,
-        icu_placeholder: Option<XrefId>,
-    }
-
-    let mut updates: Vec<ExprUpdate<'_>> = Vec::new();
+    // Collect the placeholder values of each context, in order
+    let mut context_updates: FxHashMap<XrefId, Vec<ContextUpdate<'_>>> = FxHashMap::default();
+    // And those of each ICU placeholder
+    let mut icu_updates: FxHashMap<XrefId, Vec<I18nParamValue>> = FxHashMap::default();
 
     for view in job.all_views() {
         for op in view.update.iter() {
@@ -82,71 +64,55 @@ pub fn resolve_i18n_expression_placeholders(job: &mut ComponentCompilationJob<'_
                     I18nParamValueFlags::EXPRESSION_INDEX,
                 );
 
-                updates.push(ExprUpdate {
-                    context_xref: i18n_expr.context,
-                    placeholder: i18n_expr.i18n_placeholder.clone(),
-                    value,
-                    resolution_time: i18n_expr.resolution_time,
-                    icu_placeholder: i18n_expr.icu_placeholder,
-                });
+                if let Some(placeholder) = i18n_expr.i18n_placeholder {
+                    context_updates.entry(i18n_expr.context).or_default().push((
+                        placeholder,
+                        value,
+                        i18n_expr.resolution_time,
+                    ));
+                }
+                if let Some(icu_xref) = i18n_expr.icu_placeholder {
+                    icu_updates.entry(icu_xref).or_default().push(value);
+                }
             }
         }
     }
 
-    // Apply updates to I18nContext params
-    for update in updates {
-        // Update i18n context params if there's a placeholder
-        if let Some(placeholder) = update.placeholder {
-            if let Some(&view_xref) = i18n_context_xrefs.get(&update.context_xref) {
-                let view =
-                    if view_xref.0 == 0 { Some(&mut job.root) } else { job.view_mut(view_xref) };
+    if context_updates.is_empty() && icu_updates.is_empty() {
+        return;
+    }
 
-                if let Some(view) = view {
-                    for op in view.create.iter_mut() {
-                        if let CreateOp::I18nContext(ctx_op) = op {
-                            if ctx_op.xref == update.context_xref {
-                                // Choose params or postprocessing_params based on resolution time
-                                let params = if update.resolution_time
-                                    == I18nParamResolutionTime::Creation
-                                {
-                                    &mut ctx_op.params
-                                } else {
-                                    &mut ctx_op.postprocessing_params
-                                };
+    for view in job.all_views_mut() {
+        for op in view.create.iter_mut() {
+            match op {
+                // Update i18n context params
+                CreateOp::I18nContext(ctx_op) => {
+                    let updates = context_updates.remove(&ctx_op.xref).unwrap_or_default();
+                    for (placeholder, value, resolution_time) in updates {
+                        // Choose params or postprocessing_params based on resolution time
+                        let params = if resolution_time == I18nParamResolutionTime::Creation {
+                            &mut ctx_op.params
+                        } else {
+                            &mut ctx_op.postprocessing_params
+                        };
 
-                                // Add to params map
-                                let placeholder_atom = Ident::from(placeholder.as_str());
-                                if let Some(values) = params.get_mut(&placeholder_atom) {
-                                    values.push(update.value);
-                                } else {
-                                    let mut values = oxc_allocator::Vec::new_in(&allocator);
-                                    values.push(update.value);
-                                    params.insert(placeholder_atom, values);
-                                }
-                                break;
-                            }
+                        // Add to params map
+                        if let Some(values) = params.get_mut(&placeholder) {
+                            values.push(value);
+                        } else {
+                            let mut values = oxc_allocator::Vec::new_in(&allocator);
+                            values.push(value);
+                            params.insert(placeholder, values);
                         }
                     }
                 }
-            }
-        }
-
-        // Update ICU placeholder if present
-        if let Some(icu_xref) = update.icu_placeholder {
-            if let Some(&view_xref) = icu_placeholder_xrefs.get(&icu_xref) {
-                let view =
-                    if view_xref.0 == 0 { Some(&mut job.root) } else { job.view_mut(view_xref) };
-
-                if let Some(view) = view {
-                    for op in view.create.iter_mut() {
-                        if let CreateOp::IcuPlaceholder(icu_op) = op {
-                            if icu_op.xref == icu_xref {
-                                icu_op.expression_placeholders.push(update.value);
-                                break;
-                            }
-                        }
+                // Update ICU placeholders
+                CreateOp::IcuPlaceholder(icu_op) => {
+                    for value in icu_updates.remove(&icu_op.xref).unwrap_or_default() {
+                        icu_op.expression_placeholders.push(value);
                     }
                 }
+                _ => {}
             }
         }
     }

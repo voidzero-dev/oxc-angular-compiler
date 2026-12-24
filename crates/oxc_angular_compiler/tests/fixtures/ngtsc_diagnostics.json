@@ -1,0 +1,2914 @@
+{
+  "compilerCli": "22.3.3",
+  "cases": [
+    {
+      "name": "host_expressions",
+      "files": {
+        "host_expressions.ts": "import { Component, Directive } from '@angular/core';\nconst SHARED = { '[id]': 'a b' };\n// A binding's expression.\n@Directive({ selector: '[a]', host: { '[id]': 'a b' } }) export class A1 { a: any }\n@Directive({ selector: '[a]', host: { role: 'x', '[id]': 'a | b' } }) export class A2 { a: any }\n@Directive({ selector: '[a]', host: { '[id]': 'a; b' } }) export class A3 { a: any }\n@Directive({ selector: '[a]', host: { '[id]': 'a = 1' } }) export class A4 { a: any }\n@Directive({ selector: '[a]', host: { '[id]': '{{a}}' } }) export class A5 { a: any }\n@Component({ selector: 'a', template: '', host: { '[id]': 'a b' } }) export class A6 { a: any }\n@Component({ selector: 'a', template: '', host: { '[id]': 'f(a | b) + (a | c)' } }) export class A7 { a: any }\n// A listener's.\n@Directive({ selector: '[a]', host: { '(click)': 'a |' } }) export class B1 { a: any }\n@Directive({ selector: '[a]', host: { '(click)': '' } }) export class B2 { a: any }\n@Directive({ selector: '[a]', host: { '(click)': 'a(' } }) export class B3 { a: any }\n@Directive({ selector: '[a]', host: { '(click)': 'a = ' } }) export class B4 { a: any }\n@Directive({ selector: '[a]', host: { '(click)': `if` } }) export class B5 { a: any }\n@Directive({ selector: '[a]', host: { '()': 'a b' } }) export class B6 { a: any }\n// Every error, listeners first; the position is the first one's.\n@Directive({ selector: '[a]', host: { '[id]': 'a b', '(click)': 'a +', '[onclick]': 'a' } }) export class C1 { a: any }\n@Directive({ selector: '[a]', host: SHARED }) export class C2 { a: any }\n@Directive({ selector: '[a]', host: { ...SHARED } }) export class C3 { a: any }\n@Directive({ selector: '[a]', host: { '(@t)': 'a b', '[@]': 'a |' } }) export class C4 { a: any }\n// Valid ones. A legacy animation takes a pipe, and an attribute has no expression.\n@Directive({\n  selector: '[a]',\n  host: {\n    '[id]': 'a', '[@t]': 'a | b', '[@u]': '', id: 'a b', class: '{{', '[attr.x]': 'a // b c',\n    '(click)': 'a = 1; b()', '(x)': 'a ? b() : c($event.target!)', '(window:resize)': 'f($event)', '(@t.done)': 'f()',\n    '[class.a]': `!a && (b ?? c)`, '[style.width.px]': 'a?.b[0]', '(blur)': 'void f()', '[lang]': 'this.a',\n  },\n}) export class D1 { a: any; b: any; c: any; f: any }\n"
+      },
+      "errors": [
+        {
+          "code": "NG5001",
+          "at": "4:47+5",
+          "message": "Unexpected token 'b' at column 3 in [a b]"
+        },
+        {
+          "code": "NG5001",
+          "at": "5:58+7",
+          "message": "Host binding expression cannot contain pipes[a | b]"
+        },
+        {
+          "code": "NG5001",
+          "at": "6:47+6",
+          "message": "Binding expression cannot contain chained expression at column 4 in [a; b]"
+        },
+        {
+          "code": "NG5001",
+          "at": "7:47+7",
+          "message": "Bindings cannot contain assignments at column 5 in [a = 1]"
+        },
+        {
+          "code": "NG5001",
+          "at": "8:47+7",
+          "message": "Got interpolation ({{}}) where expression was expected at column 0 in [{{a}}] Unexpected token {, expected identifier, keyword, or string at column 2 in [{{a}}] Unexpected token '}' at column 5 in [{{a}}]"
+        },
+        {
+          "code": "NG5001",
+          "at": "9:59+5",
+          "message": "Unexpected token 'b' at column 3 in [a b]"
+        },
+        {
+          "code": "NG5001",
+          "at": "10:59+20",
+          "message": "Host binding expression cannot contain pipes pipes[f(a | b) + (a | c)]"
+        },
+        {
+          "code": "NG5001",
+          "at": "12:50+5",
+          "message": "Cannot have a pipe in an action expression at the end of the expression [a |] Unexpected end of input, expected identifier or keyword at the end of the expression [a |]"
+        },
+        {
+          "code": "NG5001",
+          "at": "13:37+17",
+          "message": "Empty expressions are not allowed"
+        },
+        {
+          "code": "NG5001",
+          "at": "14:50+4",
+          "message": "Unexpected end of expression: a( at the end of the expression [a(] Missing expected ) at the end of the expression [a(]"
+        },
+        {
+          "code": "NG5001",
+          "at": "15:50+6",
+          "message": "Unexpected end of expression: a = at the end of the expression [a = ]"
+        },
+        {
+          "code": "NG5001",
+          "at": "16:50+4",
+          "message": "Unexpected token if at column 1 in [if] Empty expressions are not allowed"
+        },
+        {
+          "code": "NG5001",
+          "at": "17:37+15",
+          "message": "Event name is missing in binding Unexpected token 'b' at column 3 in [a b]"
+        },
+        {
+          "code": "NG5001",
+          "at": "19:65+5",
+          "message": "Unexpected end of expression: a + at the end of the expression [a +] Unexpected token 'b' at column 3 in [a b] Binding to event property 'onclick' is disallowed for security reasons, please use (click)=... If 'onclick' is a directive input, make sure the directive is imported by the current module"
+        },
+        {
+          "code": "NG5001",
+          "at": "20:37+6",
+          "message": "Unexpected token 'b' at column 3 in [a b]"
+        },
+        {
+          "code": "NG5001",
+          "at": "21:37+13",
+          "message": "Unexpected token 'b' at column 3 in [a b]"
+        },
+        {
+          "code": "NG5001",
+          "at": "22:47+5",
+          "message": "Unexpected token 'b' at column 3 in [a b] The animation trigger output event (@t) is missing its phase value name (start or done are currently supported) Animation trigger is missing Unexpected end of input, expected identifier or keyword at the end of the expression [a |]"
+        }
+      ]
+    },
+    {
+      "name": "fatal_error_stops_the_class",
+      "files": {
+        "fatal_error_stops_the_class.ts": "import { Component, ContentChild, Input } from '@angular/core';\n// The class is not compiled, so the errors of its template are not reported.\n@Component({ selector: 'a', template: '{{ a b }}', encapsulation: 7 as any }) export class A1 {}\n@Component({ selector: 'a', template: '{{ a b }}', inputs: 1 as any }) export class A2 {}\n@Component({ selector: 'a', template: '{{ a b }}', host: { '(x)': '' } }) export class A3 {}\n@Component({ selector: 'a', template: '{{ a b }}', styles: 1 as any }) export class A4 {}\n@Component({ selector: 'a', template: '{{ a b }}' }) export class A5 { constructor(s: string) {} }\n@Component({ selector: 'a', template: '{{ a b }}' }) export class A6 { @Input({ transform: 1 as any }) a: any; }\n@Component({ selector: 'a', template: '{{ a b }}' }) export class A7 { a: any; }\n@Component({ selector: 'a', template: '{{ a }}' }) export class A8 { a: any; }\n"
+      },
+      "errors": [
+        {
+          "code": "NG1010",
+          "at": "3:67+8",
+          "message": "encapsulation must be a member of ViewEncapsulation enum from @angular/core Value is of type 'number'"
+        },
+        {
+          "code": "NG1010",
+          "at": "4:60+8",
+          "message": "Failed to resolve @Directive.inputs to an array Value is of type 'number'"
+        },
+        {
+          "code": "NG5001",
+          "at": "5:58+13",
+          "message": "Empty expressions are not allowed"
+        },
+        {
+          "code": "NG1010",
+          "at": "6:60+8",
+          "message": "Failed to resolve @Component.styles to a string or an array of strings Value is of type 'number'"
+        },
+        {
+          "code": "NG2003",
+          "at": "7:84+1",
+          "message": "No suitable injection token for parameter 's' of class 'A5'. Consider using the @Inject decorator to specify an injection token",
+          "related": ["7:87+6 This type is not supported as injection token"]
+        },
+        {
+          "code": "NG1010",
+          "at": "8:79+23",
+          "message": "Input transform must be a function Value is of type 'number'"
+        },
+        {
+          "code": "NG5002",
+          "at": "9:40+9",
+          "message": "Unexpected token 'b' at column 4 in [ a b ]"
+        }
+      ]
+    },
+    {
+      "name": "component_template",
+      "files": {
+        "component_template.ts": "import { Component } from '@angular/core';\n// A component needs a template.\n@Component({ selector: 'a-a' }) export class A1 {}\n@Component({}) export class A2 {}\n@Component() export class A3 {}\n@Component({ selector: 'a-a', styles: 'a {}' }) export class A4 {}\n@Component({ selector: 'a-a', styles: 1 as any }) export class A5 {}\n@Component({ selector: 'a-a', template: undefined }) export class A6 {}\n@Component({ selector: 'a-a', template: '' }) export class A7 {}\n@Component({ selector: 'a-a', ['template']: '' }) export class A8 {}\n// `interpolation`.\n@Component({ template: '', interpolation: ['{'] as any } as any) export class B1 {}\n@Component({ template: '', interpolation: ['{', 1] } as any) export class B2 {}\n@Component({ template: '', interpolation: '{}' } as any) export class B3 {}\n@Component({ template: '', interpolation: ['{', '}', '|'] } as any) export class B4 {}\n@Component({ template: 1, interpolation: '{}', preserveWhitespaces: true } as any) export class B5 {}\n@Component({ template: 1, interpolation: '{}', preserveWhitespaces: 1 } as any) export class B6 {}\n@Component({ template: '', interpolation: ['{{', '}}'] } as any) export class B7 {}\n// An error that ngtsc throws hides the ones before it.\n@Component({ template: 1, styles: 1 } as any) export class C1 {}\n@Component({ template: 1, styleUrl: 1 } as any) export class C2 {}\n@Component({ template: 1, standalone: false, imports: [], schemas: [] } as any) export class C3 {}\n@Component({ template: 1, imports: [1], schemas: 1 } as any) export class C4 {}\n"
+      },
+      "errors": [
+        {
+          "code": "NG2001",
+          "at": "3:1+31",
+          "message": "@Component is missing a template. Add either a `template` or `templateUrl`"
+        },
+        {
+          "code": "NG2001",
+          "at": "4:1+14",
+          "message": "@Component is missing a template. Add either a `template` or `templateUrl`"
+        },
+        {
+          "code": "NG2001",
+          "at": "5:1+12",
+          "message": "@Component is missing a template. Add either a `template` or `templateUrl`"
+        },
+        {
+          "code": "NG2001",
+          "at": "6:1+47",
+          "message": "@Component is missing a template. Add either a `template` or `templateUrl`"
+        },
+        {
+          "code": "NG1010",
+          "at": "7:39+8",
+          "message": "Failed to resolve @Component.styles to a string or an array of strings Value is of type 'number'"
+        },
+        {
+          "code": "NG1010",
+          "at": "8:41+9",
+          "message": "template must be a string Value is of type 'undefined'"
+        },
+        {
+          "code": "NG2001",
+          "at": "10:1+49",
+          "message": "@Component is missing a template. Add either a `template` or `templateUrl`"
+        },
+        {
+          "code": "NG1010",
+          "at": "12:43+12",
+          "message": "interpolation must be an array with 2 elements of string type Value is of type '[string]'"
+        },
+        {
+          "code": "NG1010",
+          "at": "13:43+8",
+          "message": "interpolation must be an array with 2 elements of string type Value is of type '[string, number]'"
+        },
+        {
+          "code": "NG1010",
+          "at": "14:43+4",
+          "message": "interpolation must be an array with 2 elements of string type Value is of type 'string'"
+        },
+        {
+          "code": "NG1010",
+          "at": "15:43+15",
+          "message": "interpolation must be an array with 2 elements of string type Value is of type '[string, string, string]'"
+        },
+        {
+          "code": "NG1010",
+          "at": "16:42+4",
+          "message": "interpolation must be an array with 2 elements of string type Value is of type 'string'"
+        },
+        {
+          "code": "NG1010",
+          "at": "17:69+1",
+          "message": "preserveWhitespaces must be a boolean Value is of type 'number'"
+        },
+        {
+          "code": "NG1010",
+          "at": "20:35+1",
+          "message": "Failed to resolve @Component.styles to a string or an array of strings Value is of type 'number'"
+        },
+        {
+          "code": "NG1010",
+          "at": "21:37+1",
+          "message": "styleUrl must be a string Value is of type 'number'"
+        },
+        {
+          "code": "NG1010",
+          "at": "22:24+1",
+          "message": "template must be a string Value is of type 'number'"
+        },
+        {
+          "code": "NG2010",
+          "at": "22:55+2",
+          "message": "'imports' is only valid on a component that is standalone",
+          "related": ["22:94+2 Did you forget to add 'standalone: true' to this @Component?"]
+        },
+        {
+          "code": "NG2010",
+          "at": "22:68+2",
+          "message": "'schemas' is only valid on a component that is standalone"
+        },
+        {
+          "code": "NG1010",
+          "at": "23:50+1",
+          "message": "Component.schemas must be an array Value is of type 'number'"
+        }
+      ]
+    },
+    {
+      "name": "component_shadow_dom_selector",
+      "files": {
+        "component_shadow_dom_selector.ts": "import { Component, ViewEncapsulation } from '@angular/core';\nconst { ShadowDom } = ViewEncapsulation;\nconst SELECTOR = 'noHyphen';\n@Component({ template: '', encapsulation: ViewEncapsulation.ShadowDom, selector: 'one' }) export class A1 {}\n@Component({ template: '', encapsulation: ViewEncapsulation.ShadowDom, selector: 'my-Cmp' }) export class A2 {}\n@Component({ template: '', encapsulation: ViewEncapsulation.ShadowDom, selector: 'My-cmp' }) export class A3 {}\n@Component({ template: '', encapsulation: ViewEncapsulation.ShadowDom, selector: '1-cmp' }) export class A4 {}\n@Component({ template: '', encapsulation: ViewEncapsulation.ShadowDom, selector: SELECTOR }) export class A5 {}\n@Component({ template: '', encapsulation: ViewEncapsulation.ExperimentalIsolatedShadowDom, selector: 'one' }) export class A6 {}\n@Component({ template: '{{a b}}', encapsulation: ViewEncapsulation.ShadowDom, selector: 'one' }) export class A7 { a: any }\n// Fine ones, and the ones ngtsc doesn't check.\n@Component({ template: '', encapsulation: ViewEncapsulation.ShadowDom, selector: 'my-cmp' }) export class B1 {}\n@Component({ template: '', encapsulation: ViewEncapsulation.ShadowDom }) export class B2 {}\n@Component({ template: '', encapsulation: ViewEncapsulation.ShadowDom, selector: 'one[A]' }) export class B3 {}\n@Component({ template: '', encapsulation: ViewEncapsulation.ShadowDom, selector: '.One' }) export class B4 {}\n@Component({ template: '', encapsulation: ViewEncapsulation.Emulated, selector: 'One' }) export class B5 {}\n@Component({ template: '', selector: 'One' }) export class B6 {}\n"
+      },
+      "errors": [
+        {
+          "code": "NG2009",
+          "at": "4:82+5",
+          "message": "Selector of a component that uses ViewEncapsulation.ShadowDom must contain a hyphen"
+        },
+        {
+          "code": "NG2009",
+          "at": "5:82+8",
+          "message": "Selector of a ShadowDom-encapsulated component must all be in lower case"
+        },
+        {
+          "code": "NG2009",
+          "at": "6:82+8",
+          "message": "Selector of a ShadowDom-encapsulated component must start with a lower case letter"
+        },
+        {
+          "code": "NG2009",
+          "at": "7:82+7",
+          "message": "Selector of a ShadowDom-encapsulated component must start with a lower case letter"
+        },
+        {
+          "code": "NG2009",
+          "at": "8:82+8",
+          "message": "Selector of a ShadowDom-encapsulated component must all be in lower case"
+        },
+        {
+          "code": "NG2009",
+          "at": "9:102+5",
+          "message": "Selector of a component that uses ViewEncapsulation.ShadowDom must contain a hyphen"
+        },
+        {
+          "code": "NG5002",
+          "at": "10:25+7",
+          "message": "Unexpected token 'b' at column 3 in [a b]"
+        },
+        {
+          "code": "NG2009",
+          "at": "10:89+5",
+          "message": "Selector of a component that uses ViewEncapsulation.ShadowDom must contain a hyphen"
+        }
+      ]
+    },
+    {
+      "name": "component_imports",
+      "files": {
+        "component_imports.ts": "import { CUSTOM_ELEMENTS_SCHEMA, Component, Directive, Injectable, NO_ERRORS_SCHEMA, NgModule, Pipe, forwardRef } from '@angular/core';\nimport * as core from '@angular/core';\nimport { NgIf, NgFor, CommonModule } from '@angular/common';\nimport * as common from '@angular/common';\n@Directive({ selector: '[d]' }) export class D {}\n@Directive({ selector: '[n]', standalone: false }) export class NotStandalone {}\n@Component({ selector: 'n-c', template: '', standalone: false }) export class NotStandaloneCmp {}\n@Pipe({ name: 'n', standalone: false }) export class NotStandalonePipe { transform() {} }\n@Directive({ selector: '[u]', standalone: false }) export class Undeclared {}\n@NgModule({ declarations: [NotStandalone, [NotStandaloneCmp], NotStandalonePipe], exports: [NotStandalone] })\nexport class M { static forRoot() { return { ngModule: M, providers: [] }; } }\n@Injectable() export class Service {}\nexport class Plain { static list = [D, 'x']; }\nexport function fn() {}\nconst DIRECTIVES = [D, NgIf];\nconst NOT_STANDALONE = [NotStandalone];\nconst BAD = [D, 1];\ndeclare const cond: boolean;\nenum E { a }\n// Not an array, or an entry that isn't a class.\n@Component({ template: '', imports: D as any }) export class A1 {}\n@Component({ template: '', imports: 'x' as any }) export class A2 {}\n@Component({ template: '', imports: {} as any }) export class A3 {}\n@Component({ template: '', imports: ['x', D, null as any, [1 as any, D], undefined] as any }) export class A4 {}\n@Component({ template: '', imports: [fn, (cond), { a: 1 }] as any }) export class A5 {}\n@Component({ template: '', imports: BAD as any }) export class A6 {}\n@Component({ template: '', imports: [D, ...BAD] as any }) export class A7 {}\n@Component({ template: '', imports: [D, BAD] as any }) export class A8 {}\n@Component({ template: '', imports: [M.forRoot()] as any }) export class A9 {}\n@Component({ template: '', imports: [common] as any }) export class A10 {}\n@Component({ template: '', imports: Plain.list as any }) export class A11 {}\n@Component({ template: '', imports: [E.a, E] as any }) export class A12 {}\n@Component({ template: '{{ a b }}', imports: [1] as any }) export class A13 { a: any }\n// A class that can't be imported.\n@Component({ template: '', imports: [NotStandalone, NotStandaloneCmp, NotStandalonePipe, Undeclared] }) export class B1 {}\n@Component({ template: '', imports: [Service, Plain, D, M] as any }) export class B2 {}\n@Component({ template: '', imports: NOT_STANDALONE }) export class B3 {}\n@Component({ template: '', imports: [[D, NotStandalone], ...NOT_STANDALONE] }) export class B4 {}\n@Component({ template: '', imports: [forwardRef(() => NotStandalone), (Undeclared as any)] }) export class B5 {}\n@Component({ template: '{{ a b }}', imports: [Undeclared] }) export class B6 { a: any }\n@Component({ template: '', imports: [forwardRef(() => Later)] }) export class B7 {}\n@Directive({ selector: '[l]', standalone: false }) export class Later {}\n// `imports` and `schemas` of a component in an NgModule.\n@Component({ template: '', standalone: false, imports: [D] }) export class C1 {}\n@Component({ template: '', standalone: false, schemas: [NO_ERRORS_SCHEMA] }) export class C2 {}\n@Component({ template: '{{ a b }}', standalone: false, imports: 1 as any, schemas: 2 as any }) export class C3 { a: any }\n@Component({ template: '{{ a b }}', standalone: false, schemas: 2 as any }) export class C4 { a: any }\n@Component({ template: '', standalone: false, deferredImports: { a: [] } } as any) export class C5 {}\n// `schemas`.\n@Component({ template: '', schemas: NO_ERRORS_SCHEMA as any }) export class S1 {}\n@Component({ template: '', schemas: ['x'] as any }) export class S2 {}\n@Component({ template: '', schemas: [CUSTOM_ELEMENTS_SCHEMA, D] as any }) export class S3 {}\n@Component({ template: '', schemas: [Component] as any }) export class S4 {}\n@Component({ template: '', schemas: [NO_ERRORS_SCHEMA, core.Injectable] as any }) export class S5 {}\n@Component({ template: '', schemas: [[NO_ERRORS_SCHEMA]] as any }) export class S6 {}\n// Fine ones.\n@Component({ template: '', imports: [D, NgIf, common.NgForOf, CommonModule, M, DIRECTIVES, ...DIRECTIVES, [NgFor]] }) export class V1 {}\n@Component({ template: '', imports: [forwardRef(() => Later2), cond ? D : NgIf], schemas: [CUSTOM_ELEMENTS_SCHEMA, core.NO_ERRORS_SCHEMA] }) export class V2 {}\n@Directive({ selector: '[l2]' }) export class Later2 {}\n@Component({ template: '', imports: [], schemas: [] }) export class V3 {}\n@Component({ template: '', imports: DIRECTIVES }) export class V4 {}\n@Component({ template: '', standalone: false }) export class V5 {}\n"
+      },
+      "errors": [
+        {
+          "code": "NG1010",
+          "at": "21:37+8",
+          "message": "'imports' must be an array of components, directives, pipes, or NgModules. Value is a reference to 'D'",
+          "related": ["5:46+1 Reference is declared here"]
+        },
+        {
+          "code": "NG1010",
+          "at": "22:37+10",
+          "message": "'imports' must be an array of components, directives, pipes, or NgModules. Value is of type 'string'"
+        },
+        {
+          "code": "NG1010",
+          "at": "23:37+9",
+          "message": "'imports' must be an array of components, directives, pipes, or NgModules. Value is of type '{}'"
+        },
+        {
+          "code": "NG1010",
+          "at": "24:37+54",
+          "message": "'imports' must be an array of components, directives, pipes, or NgModules. Value is of type '[string, D, null, Array, undefined]'"
+        },
+        {
+          "code": "NG1010",
+          "at": "24:37+54",
+          "message": "'imports' must be an array of components, directives, pipes, or NgModules. Value is of type '[string, D, null, Array, undefined]'"
+        },
+        {
+          "code": "NG1010",
+          "at": "24:37+54",
+          "message": "'imports' must be an array of components, directives, pipes, or NgModules. Value is of type '[number, D]'"
+        },
+        {
+          "code": "NG1010",
+          "at": "24:37+54",
+          "message": "'imports' must be an array of components, directives, pipes, or NgModules. Value is of type '[string, D, null, Array, undefined]'"
+        },
+        {
+          "code": "NG1010",
+          "at": "25:37+29",
+          "message": "'imports' must be an array of components, directives, pipes, or NgModules. Value is of type '[fn, cond, object]'"
+        },
+        {
+          "code": "NG1010",
+          "at": "25:38+2",
+          "message": "'imports' must be an array of components, directives, pipes, or NgModules. Value is a reference to 'fn'",
+          "related": ["14:17+2 Reference is declared here"]
+        },
+        {
+          "code": "NG1010",
+          "at": "25:43+4",
+          "message": "'imports' must be an array of components, directives, pipes, or NgModules. Value is a reference to 'cond'",
+          "related": ["18:15+4 Reference is declared here"]
+        },
+        {
+          "code": "NG1010",
+          "at": "26:37+10",
+          "message": "'imports' must be an array of components, directives, pipes, or NgModules. Value is of type '[D, number]'"
+        },
+        {
+          "code": "NG1010",
+          "at": "27:37+18",
+          "message": "'imports' must be an array of components, directives, pipes, or NgModules. Value is of type '[D, D, number]'"
+        },
+        {
+          "code": "NG1010",
+          "at": "28:37+15",
+          "message": "'imports' must be an array of components, directives, pipes, or NgModules. Value is of type '[D, number]'"
+        },
+        {
+          "code": "NG2012",
+          "at": "29:37+20",
+          "message": "Component imports contains a ModuleWithProviders value, likely the result of a 'Module.forRoot()'-style call. These calls are not used to configure components and are not valid in standalone component imports - consider importing them in the application bootstrap instead"
+        },
+        {
+          "code": "NG1010",
+          "at": "30:37+15",
+          "message": "'imports' must be an array of components, directives, pipes, or NgModules. Value is of type '[(module)]'"
+        },
+        {
+          "code": "NG1010",
+          "at": "31:37+17",
+          "message": "'imports' must be an array of components, directives, pipes, or NgModules. Value is of type '[D, string]'"
+        },
+        {
+          "code": "NG1010",
+          "at": "32:37+15",
+          "message": "'imports' must be an array of components, directives, pipes, or NgModules. Value is of type '[E, object]'"
+        },
+        {
+          "code": "NG1010",
+          "at": "32:37+15",
+          "message": "'imports' must be an array of components, directives, pipes, or NgModules. Value is of type '[E, object]'"
+        },
+        {
+          "code": "NG1010",
+          "at": "33:46+10",
+          "message": "'imports' must be an array of components, directives, pipes, or NgModules. Value is of type '[number]'"
+        },
+        {
+          "code": "NG2011",
+          "at": "35:38+13",
+          "message": "The directive 'NotStandalone' appears in 'imports', but is not standalone and cannot be imported directly",
+          "related": ["11:14+1 It can be imported using its 'M' NgModule instead"]
+        },
+        {
+          "code": "NG2011",
+          "at": "35:53+16",
+          "message": "The component 'NotStandaloneCmp' appears in 'imports', but is not standalone and cannot be imported directly",
+          "related": [
+            "11:14+1 It's declared in the 'M' NgModule, but is not exported. Consider exporting it and importing the NgModule instead"
+          ]
+        },
+        {
+          "code": "NG2011",
+          "at": "35:71+17",
+          "message": "The pipe 'NotStandalonePipe' appears in 'imports', but is not standalone and cannot be imported directly",
+          "related": [
+            "11:14+1 It's declared in the 'M' NgModule, but is not exported. Consider exporting it and importing the NgModule instead"
+          ]
+        },
+        {
+          "code": "NG2011",
+          "at": "35:90+10",
+          "message": "The directive 'Undeclared' appears in 'imports', but is not standalone and cannot be imported directly. It must be imported via an NgModule"
+        },
+        {
+          "code": "NG2012",
+          "at": "36:38+7",
+          "message": "Component imports must be standalone components, directives, pipes, or must be NgModules"
+        },
+        {
+          "code": "NG2012",
+          "at": "36:47+5",
+          "message": "Component imports must be standalone components, directives, pipes, or must be NgModules"
+        },
+        {
+          "code": "NG2011",
+          "at": "37:37+14",
+          "message": "The directive 'NotStandalone' appears in 'imports', but is not standalone and cannot be imported directly",
+          "related": ["11:14+1 It can be imported using its 'M' NgModule instead"]
+        },
+        {
+          "code": "NG2011",
+          "at": "38:37+39",
+          "message": "The directive 'NotStandalone' appears in 'imports', but is not standalone and cannot be imported directly",
+          "related": ["11:14+1 It can be imported using its 'M' NgModule instead"]
+        },
+        {
+          "code": "NG2011",
+          "at": "38:42+13",
+          "message": "The directive 'NotStandalone' appears in 'imports', but is not standalone and cannot be imported directly",
+          "related": ["11:14+1 It can be imported using its 'M' NgModule instead"]
+        },
+        {
+          "code": "NG2011",
+          "at": "39:55+13",
+          "message": "The directive 'NotStandalone' appears in 'imports', but is not standalone and cannot be imported directly",
+          "related": ["11:14+1 It can be imported using its 'M' NgModule instead"]
+        },
+        {
+          "code": "NG2011",
+          "at": "39:72+10",
+          "message": "The directive 'Undeclared' appears in 'imports', but is not standalone and cannot be imported directly. It must be imported via an NgModule"
+        },
+        {
+          "code": "NG2011",
+          "at": "40:47+10",
+          "message": "The directive 'Undeclared' appears in 'imports', but is not standalone and cannot be imported directly. It must be imported via an NgModule"
+        },
+        {
+          "code": "NG2011",
+          "at": "41:55+5",
+          "message": "The directive 'Later' appears in 'imports', but is not standalone and cannot be imported directly. It must be imported via an NgModule"
+        },
+        {
+          "code": "NG2010",
+          "at": "44:56+3",
+          "message": "'imports' is only valid on a component that is standalone",
+          "related": ["44:76+2 Did you forget to add 'standalone: true' to this @Component?"]
+        },
+        {
+          "code": "NG2010",
+          "at": "45:56+18",
+          "message": "'schemas' is only valid on a component that is standalone"
+        },
+        {
+          "code": "NG2010",
+          "at": "46:65+8",
+          "message": "'imports' is only valid on a component that is standalone",
+          "related": ["46:109+2 Did you forget to add 'standalone: true' to this @Component?"]
+        },
+        {
+          "code": "NG2010",
+          "at": "46:84+8",
+          "message": "'schemas' is only valid on a component that is standalone"
+        },
+        {
+          "code": "NG5002",
+          "at": "47:25+9",
+          "message": "Unexpected token 'b' at column 4 in [ a b ]"
+        },
+        {
+          "code": "NG2010",
+          "at": "47:65+8",
+          "message": "'schemas' is only valid on a component that is standalone"
+        },
+        {
+          "code": "NG2010",
+          "at": "48:64+9",
+          "message": "'deferredImports' is only valid on a component that is standalone",
+          "related": ["48:97+2 Did you forget to add 'standalone: true' to this @Component?"]
+        },
+        {
+          "code": "NG1010",
+          "at": "50:37+23",
+          "message": "Component.schemas must be an array Value is a reference to 'NO_ERRORS_SCHEMA'"
+        },
+        {
+          "code": "NG1010",
+          "at": "51:37+12",
+          "message": "Component.schemas must be an array of schemas Value is of type '[string]'"
+        },
+        {
+          "code": "NG1010",
+          "at": "52:37+34",
+          "message": "Component.schemas must be an array of schemas Value is of type '[CUSTOM_ELEMENTS_SCHEMA, D]'"
+        },
+        {
+          "code": "NG1010",
+          "at": "53:37+18",
+          "message": "'Component' is not a valid Component schema Value is a reference to 'Component'"
+        },
+        {
+          "code": "NG1010",
+          "at": "54:37+42",
+          "message": "'Injectable' is not a valid Component schema Value is a reference to 'Injectable'"
+        },
+        {
+          "code": "NG1010",
+          "at": "55:37+27",
+          "message": "Component.schemas must be an array of schemas Value is of type '[Array]'"
+        }
+      ]
+    },
+    {
+      "name": "component_deferred_imports",
+      "files": {
+        "component_deferred_imports.ts": "import { Component, Directive, NgModule } from '@angular/core';\n@Directive({ selector: '[d]' }) export class D {}\n@Directive({ selector: '[n]', standalone: false }) export class NotStandalone {}\n@NgModule({}) export class M {}\nconst BLOCKS = { a: [D, 1] };\n@Component({ template: '', deferredImports: [D] } as any) export class A1 {}\n@Component({ template: '', deferredImports: D } as any) export class A2 {}\n@Component({ template: '', deferredImports: { a: D, 'b': [1], ['c']: ['x'], a2: [[1]] } } as any) export class A3 {}\n@Component({ template: '', deferredImports: BLOCKS } as any) export class A4 {}\n@Component({ template: '', imports: [1], deferredImports: 'x' } as any) export class A5 {}\n@Component({ template: '', deferredImports: { a: [NotStandalone], b: [M, NotStandalone] } } as any) export class A6 {}\n@Component({ template: '@defer (name a) { <p d></p> }', deferredImports: { a: [D] } } as any) export class V1 {}\n"
+      },
+      "errors": [
+        {
+          "code": "NG1010",
+          "at": "6:45+3",
+          "message": "'deferredImports' must be an object mapping block names to dependency arrays. Value is of type '[D]'"
+        },
+        {
+          "code": "NG1010",
+          "at": "7:45+1",
+          "message": "'deferredImports' must be an object mapping block names to dependency arrays. Value is a reference to 'D'",
+          "related": ["2:46+1 Reference is declared here"]
+        },
+        {
+          "code": "NG1010",
+          "at": "8:45+43",
+          "message": "'imports' must be an array of components, directives, pipes, or NgModules. Value is of type '[string]'"
+        },
+        {
+          "code": "NG1010",
+          "at": "8:50+1",
+          "message": "'imports' must be an array of components, directives, pipes, or NgModules. Value is a reference to 'D'",
+          "related": ["2:46+1 Reference is declared here"]
+        },
+        {
+          "code": "NG1010",
+          "at": "8:59+1",
+          "message": "'imports' must be an array of components, directives, pipes, or NgModules. Value is of type 'number'"
+        },
+        {
+          "code": "NG1010",
+          "at": "8:83+1",
+          "message": "'imports' must be an array of components, directives, pipes, or NgModules. Value is of type 'number'"
+        },
+        {
+          "code": "NG1010",
+          "at": "9:45+6",
+          "message": "'imports' must be an array of components, directives, pipes, or NgModules. Value is of type '[D, number]'"
+        },
+        {
+          "code": "NG1010",
+          "at": "10:38+1",
+          "message": "'imports' must be an array of components, directives, pipes, or NgModules. Value is of type 'number'"
+        },
+        {
+          "code": "NG1010",
+          "at": "10:59+3",
+          "message": "'deferredImports' must be an object mapping block names to dependency arrays. Value is of type 'string'"
+        },
+        {
+          "code": "NG2011",
+          "at": "11:51+13",
+          "message": "The directive 'NotStandalone' appears in 'imports', but is not standalone and cannot be imported directly. It must be imported via an NgModule"
+        },
+        {
+          "code": "NG2022",
+          "at": "11:71+1",
+          "message": "Component deferred imports must be standalone components, directives or pipes"
+        }
+      ]
+    },
+    {
+      "name": "component_animations",
+      "files": {
+        "component_animations.ts": "import { Component } from '@angular/core';\ndeclare const triggers: any[];\n@Component({ animations: triggers, template: '<p animate.enter=\"x\"></p>' }) export class A1 {}\n@Component({ animations: [], template: '@if (a) { <p [animate.leave]=\"a\"></p> }' }) export class A2 { a: any }\n@Component({ animations: triggers, template: '<p animate.enter=\"x\">{{a b}}</p>' }) export class A3 { a: any }\n@Component({ animations: triggers, template: '<p [class.animate.enter]=\"a\"></p>' }) export class A4 { a: any }\n// Fine ones.\n@Component({ template: '<p animate.enter=\"x\" [animate.leave]=\"a\"></p>' }) export class V1 { a: any }\n@Component({ animations: triggers, template: '<p [@open]=\"a\" [class.animate]=\"a\" title=\"animate.enter\"></p>' }) export class V2 { a: any }\n@Component({ animations: triggers, template: '<p (animate.leave)=\"f()\"></p>' }) export class V3 { f() {} }\n@Component({ animations: triggers, template: '<ng-template animate.enter=\"x\"></ng-template>' }) export class V4 {}\n"
+      },
+      "errors": [
+        {
+          "code": "NG2027",
+          "at": "3:26+8",
+          "message": "A component cannot have both the '@Component.animations' property (legacy animations) and use 'animate.enter' or 'animate.leave' in the template"
+        },
+        {
+          "code": "NG2027",
+          "at": "4:26+2",
+          "message": "A component cannot have both the '@Component.animations' property (legacy animations) and use 'animate.enter' or 'animate.leave' in the template"
+        },
+        {
+          "code": "NG2027",
+          "at": "5:26+8",
+          "message": "A component cannot have both the '@Component.animations' property (legacy animations) and use 'animate.enter' or 'animate.leave' in the template"
+        },
+        {
+          "code": "NG2027",
+          "at": "6:26+8",
+          "message": "A component cannot have both the '@Component.animations' property (legacy animations) and use 'animate.enter' or 'animate.leave' in the template"
+        }
+      ]
+    },
+    {
+      "name": "component_and_directive_arguments",
+      "files": {
+        "component_and_directive_arguments.ts": "import { Component as Cmp, Component, Directive } from '@angular/core';\nimport * as core from '@angular/core';\nconst CONFIG = { selector: '[a]' };\nconst ARGS: [{}] = [CONFIG];\n@Directive(CONFIG) export class A1 {}\n@Directive({}, 1 as any) export class A2 {}\n@Directive('x' as any) export class A3 {}\n@Directive(null!) export class A4 {}\n@Directive({ selector: '[a]' } satisfies {}) export class A5 {}\n@Directive(<any>{ selector: '[a]' }) export class A6 {}\n@Directive({ selector: '[a]' }!) export class A7 {}\n@Directive(...ARGS) export class A8 {}\n@Component(CONFIG as any) export class A9 {}\n@Cmp((CONFIG)) export class A10 {}\n@core.Component({ template: '' }, 1 as any) export class A11 {}\n@Cmp({ template: '' }, 1 as any) export class A12 {}\n@Directive(1 as any, 2 as any) export class A13 { constructor(x: string) {} }\n// Fine ones.\n@Directive() export class V1 {}\n@Directive export class V2 {}\n@Directive({}) export class V3 {}\n@Directive(({ selector: '[a]' })) export class V4 {}\n@Directive({ selector: '[a]' } as Directive) export class V5 {}\n@Component(({ template: '' } as Component)) export class V6 {}\n"
+      },
+      "errors": [
+        {
+          "code": "NG1001",
+          "at": "5:12+6",
+          "message": "@Directive argument must be an object literal"
+        },
+        {
+          "code": "NG1002",
+          "at": "6:1+24",
+          "message": "Incorrect number of arguments to @Directive decorator"
+        },
+        {
+          "code": "NG1001",
+          "at": "7:12+3",
+          "message": "@Directive argument must be an object literal"
+        },
+        {
+          "code": "NG1001",
+          "at": "8:12+5",
+          "message": "@Directive argument must be an object literal"
+        },
+        {
+          "code": "NG1001",
+          "at": "9:12+32",
+          "message": "@Directive argument must be an object literal"
+        },
+        {
+          "code": "NG1001",
+          "at": "10:12+24",
+          "message": "@Directive argument must be an object literal"
+        },
+        {
+          "code": "NG1001",
+          "at": "11:12+20",
+          "message": "@Directive argument must be an object literal"
+        },
+        {
+          "code": "NG1001",
+          "at": "12:12+7",
+          "message": "@Directive argument must be an object literal"
+        },
+        {
+          "code": "NG1001",
+          "at": "13:12+6",
+          "message": "@Component argument must be an object literal"
+        },
+        {
+          "code": "NG1001",
+          "at": "14:7+6",
+          "message": "@Cmp argument must be an object literal"
+        },
+        {
+          "code": "NG1002",
+          "at": "15:1+43",
+          "message": "Incorrect number of arguments to @Component decorator"
+        },
+        {
+          "code": "NG1002",
+          "at": "16:1+32",
+          "message": "Incorrect number of arguments to @Cmp decorator"
+        },
+        {
+          "code": "NG1002",
+          "at": "17:1+30",
+          "message": "Incorrect number of arguments to @Directive decorator"
+        }
+      ]
+    },
+    {
+      "name": "injectable_arguments",
+      "files": {
+        "injectable_arguments.ts": "import { Component, Directive, Inject, Injectable } from '@angular/core';\nconst CONFIG = { providedIn: 'root' } as const;\nconst DEPS = ['x'];\nexport class Use { constructor(x: string) {} }\n@Injectable(CONFIG) export class A1 {}\n@Injectable export class A2 {}\n@Injectable(({ providedIn: 'root' })) export class A3 {}\n@Injectable({ providedIn: 'root' } as Injectable) export class A4 {}\n@Injectable({ providedIn: 'root', useClass: Use, deps: DEPS }) export class A5 {}\n@Injectable({ providedIn: 'root', useFactory: () => 1, deps: DEPS as any }) export class A6 {}\n@Injectable({} as any, 1 as any, 2 as any) export class A7 {}\n@Injectable(null!) export class A8 { constructor(@Inject() x: string) {} }\n@Component({ template: '{{a b}}' }) @Injectable(CONFIG) export class A9 { a: any }\n@Directive(CONFIG as any) @Injectable(CONFIG) export class A10 {}\n// Fine ones.\n@Injectable() export class V1 {}\n@Injectable({}) export class V2 {}\n@Injectable({ providedIn: 'root', useClass: Use, deps: ['x'] }) export class V3 {}\n@Injectable({ providedIn: 'root', useValue: 1, deps: DEPS } as any) export class V4 {}\n@Injectable({ providedIn: 'root', useFactory: () => 1 }) export class V5 {}\n"
+      },
+      "errors": [
+        {
+          "code": "NG1001",
+          "at": "5:13+6",
+          "message": "@Injectable argument must be an object literal"
+        },
+        {
+          "code": "NG1003",
+          "at": "6:1+11",
+          "message": "@Injectable must be called"
+        },
+        {
+          "code": "NG1001",
+          "at": "7:13+24",
+          "message": "@Injectable argument must be an object literal"
+        },
+        {
+          "code": "NG1001",
+          "at": "8:13+36",
+          "message": "@Injectable argument must be an object literal"
+        },
+        {
+          "code": "NG1011",
+          "at": "9:56+4",
+          "message": "@Injectable deps metadata must be an inline array"
+        },
+        {
+          "code": "NG1011",
+          "at": "10:62+11",
+          "message": "@Injectable deps metadata must be an inline array"
+        },
+        {
+          "code": "NG1002",
+          "at": "11:34+8",
+          "message": "Too many arguments to @Injectable"
+        },
+        {
+          "code": "NG1001",
+          "at": "12:13+5",
+          "message": "@Injectable argument must be an object literal"
+        },
+        {
+          "code": "NG5002",
+          "at": "13:25+7",
+          "message": "Unexpected token 'b' at column 3 in [a b]"
+        },
+        {
+          "code": "NG1001",
+          "at": "13:49+6",
+          "message": "@Injectable argument must be an object literal"
+        },
+        {
+          "code": "NG1001",
+          "at": "14:12+6",
+          "message": "@Directive argument must be an object literal"
+        },
+        {
+          "code": "NG1001",
+          "at": "14:39+6",
+          "message": "@Injectable argument must be an object literal"
+        },
+        {
+          "code": "NG1001",
+          "at": "19:13+54",
+          "message": "@Injectable argument must be an object literal"
+        }
+      ]
+    },
+    {
+      "name": "pipe_arguments",
+      "files": {
+        "pipe_arguments.ts": "import { Pipe } from '@angular/core';\nconst NAME = 'name';\nconst CONFIG = { name: 'a' };\nconst FLAGS = { pure: false };\ndeclare const no: boolean;\n@Pipe export class A1 { transform() {} }\n@Pipe(CONFIG) export class A2 { transform() {} }\n@Pipe({} as any) export class A3 { transform() {} }\n@Pipe({ pure: 1 } as any) export class A4 { transform() {} }\n@Pipe({ name: 1 as any }) export class A5 { transform() {} }\n@Pipe({ name: 'a', pure: 'x' as any }) export class A6 { transform() {} }\n@Pipe({ name: 'a', pure: true, standalone: 0 as any }) export class A7 { transform() {} }\n@Pipe({ name: 'a', pure: no }) export class A8 { transform() {} }\n@Pipe({ name: 1, pure: 1 } as any) export class A9 { transform() {} constructor(x: string) {} }\n@Pipe({ name: 'a' } satisfies {}) export class A10 { transform() {} }\n// Fine ones.\n@Pipe(({ name: 'a' })) export class V1 { transform() {} }\n@Pipe({ name: NAME } as Pipe) export class V2 { transform() {} }\n@Pipe({ name: `${NAME}s`, pure: !true, standalone: FLAGS.pure }) export class V3 { transform() {} }\n@Pipe({ name: 'a' }, 1 as any) export class V4 { transform() {} }\n"
+      },
+      "errors": [
+        {
+          "code": "NG1003",
+          "at": "6:1+5",
+          "message": "@Pipe must be called"
+        },
+        {
+          "code": "NG1001",
+          "at": "7:7+6",
+          "message": "@Pipe must have a literal argument"
+        },
+        {
+          "code": "NG2002",
+          "at": "8:7+2",
+          "message": "@Pipe decorator is missing name field"
+        },
+        {
+          "code": "NG2002",
+          "at": "9:7+11",
+          "message": "@Pipe decorator is missing name field"
+        },
+        {
+          "code": "NG1010",
+          "at": "10:15+8",
+          "message": "@Pipe.name must be a string Value is of type 'number'"
+        },
+        {
+          "code": "NG1010",
+          "at": "11:26+10",
+          "message": "@Pipe.pure must be a boolean Value is of type 'string'"
+        },
+        {
+          "code": "NG1010",
+          "at": "12:44+8",
+          "message": "standalone flag must be a boolean Value is of type 'number'"
+        },
+        {
+          "code": "NG1010",
+          "at": "13:26+2",
+          "message": "@Pipe.pure must be a boolean Value is a reference to 'no'",
+          "related": ["5:15+2 Reference is declared here"]
+        },
+        {
+          "code": "NG1010",
+          "at": "14:15+1",
+          "message": "@Pipe.name must be a string Value is of type 'number'"
+        },
+        {
+          "code": "NG1001",
+          "at": "15:7+26",
+          "message": "@Pipe must have a literal argument"
+        }
+      ]
+    },
+    {
+      "name": "service_arguments",
+      "files": {
+        "service_arguments.ts": "import { Service } from '@angular/core';\nconst CONFIG = {};\nconst NO = false;\n@Service export class A1 {}\n@Service(CONFIG) export class A2 {}\n@Service(({})) export class A3 {}\n@Service({ autoProvided: 1 as any }) export class A4 {}\n@Service({ autoProvided: NO }) export class A5 {}\n@Service({ autoProvided: (false) }) export class A6 {}\n@Service({} as any, 1 as any, 2 as any) export class A7 {}\nexport class Base { constructor(readonly x: string) {} }\nexport class Middle extends Base {}\nconst Alias = Middle;\n@Service() export class B1 { constructor(x: string) {} }\n@Service() export class B2 extends Base {}\n@Service() export class B3 extends Middle {}\n@Service() export class B4 extends Alias {}\n@Service(CONFIG) export class B5 extends Base {}\n// Fine ones.\nexport class NoParams { constructor() {} }\ndeclare const Unknown: any;\n@Service() export class V1 {}\n@Service({ autoProvided: false, factory: () => new V2() }) export class V2 {}\n@Service() export class V3 extends NoParams {}\n@Service() export class V4 extends Base { constructor() { super(''); } }\n@Service() export class V5 extends Unknown {}\n"
+      },
+      "errors": [
+        {
+          "code": "NG1003",
+          "at": "4:1+8",
+          "message": "@Service must be called"
+        },
+        {
+          "code": "NG1001",
+          "at": "5:10+6",
+          "message": "@Service argument must be an object literal"
+        },
+        {
+          "code": "NG1001",
+          "at": "6:10+4",
+          "message": "@Service argument must be an object literal"
+        },
+        {
+          "code": "NG1010",
+          "at": "7:10+26",
+          "message": "`autoProvided` property must be a boolean literal"
+        },
+        {
+          "code": "NG1010",
+          "at": "8:10+20",
+          "message": "`autoProvided` property must be a boolean literal"
+        },
+        {
+          "code": "NG1010",
+          "at": "9:10+25",
+          "message": "`autoProvided` property must be a boolean literal"
+        },
+        {
+          "code": "NG1002",
+          "at": "10:31+8",
+          "message": "Too many arguments to @Service"
+        },
+        {
+          "code": "NG2028",
+          "at": "14:25+2",
+          "message": "@Service class cannot use constructor dependency injection. Use the `inject` function instead"
+        },
+        {
+          "code": "NG2028",
+          "at": "15:25+2",
+          "message": "@Service class cannot use constructor dependency injection. Use the `inject` function instead"
+        },
+        {
+          "code": "NG2028",
+          "at": "16:25+2",
+          "message": "@Service class cannot use constructor dependency injection. Use the `inject` function instead"
+        },
+        {
+          "code": "NG2028",
+          "at": "17:25+2",
+          "message": "@Service class cannot use constructor dependency injection. Use the `inject` function instead"
+        },
+        {
+          "code": "NG1001",
+          "at": "18:10+6",
+          "message": "@Service argument must be an object literal"
+        }
+      ]
+    },
+    {
+      "name": "ng_module_arguments",
+      "files": {
+        "ng_module_arguments.ts": "import { CUSTOM_ELEMENTS_SCHEMA, Component, Directive, NgModule, forwardRef } from '@angular/core';\nimport { CommonModule, NgIf } from '@angular/common';\nimport { RouterModule } from '@angular/router';\ndeclare const module: any;\nconst CONFIG = {};\n@Directive({ selector: '[d]', standalone: false }) export class D {}\n@Component({ selector: 'c-c', template: '', standalone: false }) export class C {}\n@Component({ selector: 's-c', template: '' }) export class Standalone {}\nexport function fn() {}\ndeclare const external: any;\nconst LIST = [D, 1];\n@NgModule export class A1 {}\n@NgModule({}, 1 as any) export class A2 {}\n@NgModule(CONFIG) export class A3 {}\n@NgModule({ imports: 1, declarations: 2 } as any) export class A4 {}\n@NgModule({ imports: 1, exports: 2 } as any) export class A5 {}\n@NgModule({ exports: { a: 1 } } as any) export class A6 {}\n@NgModule({ bootstrap: C } as any) export class A7 {}\n@NgModule({ imports: [CommonModule, [NgIf, 'x']] } as any) export class A8 {}\n@NgModule({ declarations: [fn] } as any) export class A9 {}\n@NgModule({ declarations: LIST } as any) export class A10 {}\n@NgModule({ imports: [{ ngModule: 1 }] } as any) export class A11 {}\n@NgModule({ schemas: ['x'], id: module.id } as any) export class A12 {}\n@NgModule({ schemas: CUSTOM_ELEMENTS_SCHEMA } as any) export class A13 {}\n@NgModule({ bootstrap: [Standalone], schemas: 1 } as any) export class A14 {}\n@NgModule({ bootstrap: [Standalone] }) export class A15 { constructor(x: string) {} }\n@NgModule({ imports: [external] }) export class A16 {}\n@NgModule({ id: module.id }) export class W1 {}\n@NgModule({ id: (module.id) }) export class V1 {}\n@NgModule() export class V2 {}\n@NgModule(({ id: module['id'], bootstrap: [C, forwardRef(() => C)] }) as NgModule) export class V3 {}\n@NgModule({ schemas: [CUSTOM_ELEMENTS_SCHEMA], imports: [CommonModule, [NgIf], { ngModule: V2, providers: [] } as any] }) export class V4 {}\n"
+      },
+      "errors": [
+        {
+          "code": "NG1010",
+          "at": "9:1+23",
+          "message": "Value at position 0 in the NgModule.declarations of A9 is not a class Value is a reference to 'fn'",
+          "related": ["9:17+2 Reference is declared here"]
+        },
+        {
+          "code": "NG1010",
+          "at": "10:15+13",
+          "message": "Value at position 0 in the NgModule.imports of A16 is not a class Value is a reference to 'external'",
+          "related": ["10:15+8 Reference is declared here"]
+        },
+        {
+          "code": "NG1002",
+          "at": "12:1+9",
+          "message": "Incorrect number of arguments to @NgModule decorator"
+        },
+        {
+          "code": "NG1002",
+          "at": "13:1+23",
+          "message": "Incorrect number of arguments to @NgModule decorator"
+        },
+        {
+          "code": "NG1001",
+          "at": "14:11+6",
+          "message": "@NgModule argument must be an object literal"
+        },
+        {
+          "code": "NG1010",
+          "at": "15:39+1",
+          "message": "Expected array when reading the NgModule.declarations of A4 Value is of type 'number'"
+        },
+        {
+          "code": "NG1010",
+          "at": "16:22+1",
+          "message": "Expected array when reading the NgModule.imports of A5 Value is of type 'number'"
+        },
+        {
+          "code": "NG1010",
+          "at": "17:22+8",
+          "message": "Expected array when reading the NgModule.exports of A6 Value is of type '{ a: number }'"
+        },
+        {
+          "code": "NG1010",
+          "at": "18:24+1",
+          "message": "Expected array when reading the NgModule.bootstrap of A7 Value is a reference to 'C'",
+          "related": ["7:79+1 Reference is declared here"]
+        },
+        {
+          "code": "NG1010",
+          "at": "19:22+27",
+          "message": "Value at position 2 in the NgModule.imports of A8 is not a reference Value is of type 'string'"
+        },
+        {
+          "code": "NG1010",
+          "at": "21:27+4",
+          "message": "Value at position 1 in the NgModule.declarations of A10 is not a reference Value is of type 'number'"
+        },
+        {
+          "code": "NG1010",
+          "at": "22:22+17",
+          "message": "Value at position 0 in the NgModule.imports of A11 is not a reference Value is of type 'number'"
+        },
+        {
+          "code": "NG1010",
+          "at": "23:22+5",
+          "message": "NgModule.schemas must be an array of schemas Value is of type '[string]'"
+        },
+        {
+          "code": "NG6100",
+          "at": "23:33+9",
+          "message": "Using 'module.id' for NgModule.id is a common anti-pattern that is ignored by the Angular compiler",
+          "warning": true
+        },
+        {
+          "code": "NG1010",
+          "at": "24:22+22",
+          "message": "NgModule.schemas must be an array Value is a reference to 'CUSTOM_ELEMENTS_SCHEMA'"
+        },
+        {
+          "code": "NG6009",
+          "at": "25:25+10",
+          "message": "The `Standalone` class is a standalone component, which can not be used in the `@NgModule.bootstrap` array. Use the `bootstrapApplication` function for bootstrap instead",
+          "related": ["25:1+77 The 'bootstrap' array is present on this NgModule"]
+        },
+        {
+          "code": "NG1010",
+          "at": "25:47+1",
+          "message": "NgModule.schemas must be an array Value is of type 'number'"
+        },
+        {
+          "code": "NG2003",
+          "at": "26:71+1",
+          "message": "No suitable injection token for parameter 'x' of class 'A15'. Consider using the @Inject decorator to specify an injection token",
+          "related": ["26:74+6 This type is not supported as injection token"]
+        },
+        {
+          "code": "NG6100",
+          "at": "28:17+9",
+          "message": "Using 'module.id' for NgModule.id is a common anti-pattern that is ignored by the Angular compiler",
+          "warning": true
+        }
+      ]
+    },
+    {
+      "name": "inherited_ctor",
+      "files": {
+        "inherited_ctor.ts": "import { Component, Directive, Inject, Injectable, NgModule, Pipe, Service } from '@angular/core';\nexport class Undecorated { constructor(readonly x: string) {} }\nexport class NoParams { constructor() {} }\nexport class Middle extends Undecorated {}\nexport class MiddleNoParams extends NoParams {}\nexport class Rest { constructor(...x: string[]) {} }\nexport class WithFac { static ɵfac: any; constructor(readonly x: string) {} }\n@Directive() export class Decorated { constructor(readonly x: NoParams) {} }\n@Directive() export class DecoratedNoCtor extends Undecorated {}\n@Directive({ jit: true }) export class Jit { constructor(readonly x: NoParams) {} }\n@Injectable() @Directive({ jit: true }) export class JitInjectable { constructor(readonly x: NoParams) {} }\n@Service() export class Srv { constructor(readonly x: NoParams) {} }\n@Pipe({ name: 'p' }) export class P { constructor(readonly x: NoParams) {} }\n@NgModule() export class M { constructor(readonly x: NoParams) {} }\nexport abstract class AbstractBase { constructor(@Inject('t') readonly x: string) {} }\nexport function mixin<T extends new (...args: any[]) => {}>(base: T) { return class extends base {}; }\nconst Alias = Undecorated;\n\n@Component({ template: '{{a b}}' }) export class A1 extends Undecorated {}\n@Directive() export class A2 extends Undecorated {}\n@Injectable() export class A3 extends Undecorated {}\n@Injectable({ providedIn: 'root' }) export class A4 extends Middle {}\n@Directive() export abstract class A5 extends Undecorated {}\n@Directive() export class A6 extends Rest {}\n@Directive() export class A7 extends DecoratedNoCtor {}\n@Directive() export class A8 extends Jit {}\n@Directive() export class A9 extends Srv {}\n@Injectable() @Directive() export class A10 extends Undecorated {}\n@Injectable() export class A11 extends AbstractBase {}\n@Directive() export class A12 extends Alias {}\n@Injectable({ providedIn: 'root', useFactory: () => 1 }) @Component({ template: '' }) export class A13 extends (Undecorated) {}\n// Fine ones.\n@Component({ template: '' }) export class V1 extends NoParams {}\n@Directive() export class V2 extends MiddleNoParams {}\n@Directive() export class V3 extends Undecorated { constructor() { super(''); } }\n@Directive() export class V4 extends WithFac {}\n@Directive() export class V5 extends Decorated {}\n@Directive() export class V6 extends JitInjectable {}\n@Directive() export class V7 extends P {}\n@Directive() export class V8 extends M {}\n@Injectable({ providedIn: 'root', useFactory: () => 1 }) export class V9 extends Undecorated {}\n@Injectable({ providedIn: 'root', useValue: 1 }) export class V10 extends Undecorated {}\n@Pipe({ name: 'v' }) export class V11 extends Undecorated {}\n@NgModule() export class V12 extends Undecorated {}\n@Directive() export class V13 extends mixin(Undecorated) {}\n@Directive({ jit: true }) export class V14 extends Undecorated {}\nexport class V15 extends Undecorated {}\n@Directive() export class V16 {}\n"
+      },
+      "errors": [
+        {
+          "code": "NG2006",
+          "at": "9:27+15",
+          "message": "The directive DecoratedNoCtor inherits its constructor from Undecorated, but the latter does not have an Angular decorator of its own. Dependency injection will not be able to resolve the parameters of Undecorated's constructor. Either add a @Directive decorator to Undecorated, or add an explicit constructor to DecoratedNoCtor"
+        },
+        {
+          "code": "NG2028",
+          "at": "12:25+3",
+          "message": "@Service class cannot use constructor dependency injection. Use the `inject` function instead"
+        },
+        {
+          "code": "NG2006",
+          "at": "19:50+2",
+          "message": "The component A1 inherits its constructor from Undecorated, but the latter does not have an Angular decorator of its own. Dependency injection will not be able to resolve the parameters of Undecorated's constructor. Either add a @Directive decorator to Undecorated, or add an explicit constructor to A1"
+        },
+        {
+          "code": "NG2006",
+          "at": "20:27+2",
+          "message": "The directive A2 inherits its constructor from Undecorated, but the latter does not have an Angular decorator of its own. Dependency injection will not be able to resolve the parameters of Undecorated's constructor. Either add a @Directive decorator to Undecorated, or add an explicit constructor to A2"
+        },
+        {
+          "code": "NG2006",
+          "at": "21:28+2",
+          "message": "The injectable A3 inherits its constructor from Undecorated, but the latter does not have an Angular decorator of its own. Dependency injection will not be able to resolve the parameters of Undecorated's constructor. Either add a @Injectable decorator to Undecorated, or add an explicit constructor to A3"
+        },
+        {
+          "code": "NG2006",
+          "at": "22:50+2",
+          "message": "The injectable A4 inherits its constructor from Undecorated, but the latter does not have an Angular decorator of its own. Dependency injection will not be able to resolve the parameters of Undecorated's constructor. Either add a @Injectable decorator to Undecorated, or add an explicit constructor to A4"
+        },
+        {
+          "code": "NG2006",
+          "at": "23:36+2",
+          "message": "The directive A5 inherits its constructor from Undecorated, but the latter does not have an Angular decorator of its own. Dependency injection will not be able to resolve the parameters of Undecorated's constructor. Either add a @Directive decorator to Undecorated, or add an explicit constructor to A5"
+        },
+        {
+          "code": "NG2006",
+          "at": "24:27+2",
+          "message": "The directive A6 inherits its constructor from Rest, but the latter does not have an Angular decorator of its own. Dependency injection will not be able to resolve the parameters of Rest's constructor. Either add a @Directive decorator to Rest, or add an explicit constructor to A6"
+        },
+        {
+          "code": "NG2006",
+          "at": "25:27+2",
+          "message": "The directive A7 inherits its constructor from Undecorated, but the latter does not have an Angular decorator of its own. Dependency injection will not be able to resolve the parameters of Undecorated's constructor. Either add a @Directive decorator to Undecorated, or add an explicit constructor to A7"
+        },
+        {
+          "code": "NG2006",
+          "at": "26:27+2",
+          "message": "The directive A8 inherits its constructor from Jit, but the latter does not have an Angular decorator of its own. Dependency injection will not be able to resolve the parameters of Jit's constructor. Either add a @Directive decorator to Jit, or add an explicit constructor to A8"
+        },
+        {
+          "code": "NG2006",
+          "at": "27:27+2",
+          "message": "The directive A9 inherits its constructor from Srv, but the latter does not have an Angular decorator of its own. Dependency injection will not be able to resolve the parameters of Srv's constructor. Either add a @Directive decorator to Srv, or add an explicit constructor to A9"
+        },
+        {
+          "code": "NG2006",
+          "at": "28:41+3",
+          "message": "The directive A10 inherits its constructor from Undecorated, but the latter does not have an Angular decorator of its own. Dependency injection will not be able to resolve the parameters of Undecorated's constructor. Either add a @Directive decorator to Undecorated, or add an explicit constructor to A10"
+        },
+        {
+          "code": "NG2006",
+          "at": "28:41+3",
+          "message": "The injectable A10 inherits its constructor from Undecorated, but the latter does not have an Angular decorator of its own. Dependency injection will not be able to resolve the parameters of Undecorated's constructor. Either add a @Injectable decorator to Undecorated, or add an explicit constructor to A10"
+        },
+        {
+          "code": "NG2006",
+          "at": "29:28+3",
+          "message": "The injectable A11 inherits its constructor from AbstractBase, but the latter does not have an Angular decorator of its own. Dependency injection will not be able to resolve the parameters of AbstractBase's constructor. Either add a @Injectable decorator to AbstractBase, or add an explicit constructor to A11"
+        },
+        {
+          "code": "NG2006",
+          "at": "30:27+3",
+          "message": "The directive A12 inherits its constructor from Undecorated, but the latter does not have an Angular decorator of its own. Dependency injection will not be able to resolve the parameters of Undecorated's constructor. Either add a @Directive decorator to Undecorated, or add an explicit constructor to A12"
+        },
+        {
+          "code": "NG2006",
+          "at": "31:100+3",
+          "message": "The component A13 inherits its constructor from Undecorated, but the latter does not have an Angular decorator of its own. Dependency injection will not be able to resolve the parameters of Undecorated's constructor. Either add a @Directive decorator to Undecorated, or add an explicit constructor to A13"
+        }
+      ]
+    },
+    {
+      "name": "inherited_ctor_strict",
+      "options": {
+        "strictInjectionParameters": true
+      },
+      "files": {
+        "inherited_ctor_strict.ts": "import { Component, Directive, Injectable } from '@angular/core';\nexport class Undecorated { constructor(readonly x: string) {} }\n@Directive() export class Invalid { constructor(readonly x: string) {} }\n@Component({ template: '{{a b}}' }) export class A1 extends Undecorated {}\n@Component({ template: '{{a b}}' }) export class A2 extends Invalid {}\n@Injectable() export abstract class A3 extends Undecorated {}\n// Fine.\n@Directive() export abstract class V1 extends Invalid {}\n"
+      },
+      "errors": [
+        {
+          "code": "NG2006",
+          "at": "4:50+2",
+          "message": "The component A1 inherits its constructor from Undecorated, but the latter does not have an Angular decorator of its own. Dependency injection will not be able to resolve the parameters of Undecorated's constructor. Either add a @Directive decorator to Undecorated, or add an explicit constructor to A1"
+        },
+        {
+          "code": "NG2016",
+          "at": "5:50+2",
+          "message": "The component A2 inherits its constructor from Invalid, but the latter has a constructor parameter that is not compatible with dependency injection. Either add an explicit constructor to A2 or change Invalid's constructor to use parameters that are valid for DI"
+        },
+        {
+          "code": "NG2006",
+          "at": "6:37+2",
+          "message": "The injectable A3 inherits its constructor from Undecorated, but the latter does not have an Angular decorator of its own. Dependency injection will not be able to resolve the parameters of Undecorated's constructor. Either add a @Injectable decorator to Undecorated, or add an explicit constructor to A3"
+        }
+      ]
+    },
+    {
+      "name": "inherited_ctor_of_import",
+      "files": {
+        "inherited_ctor_of_import.ts": "import { Component, Directive, Injectable, Service } from '@angular/core';\nimport * as ns from './base';\nimport { Alias, Decorated, Derived, Jit, NoParams, Undecorated } from './base';\nimport DefaultBase from './default';\n@Component({ template: '' }) export class A1 extends Undecorated {}\n@Directive() export class A2 extends ns.Undecorated {}\n@Injectable() export class A3 extends Alias {}\n@Injectable() export class A4 extends Derived {}\n@Directive() export class A5 extends DefaultBase {}\n@Service() export class A6 extends Derived {}\n@Service() export class A7 extends Decorated {}\n@Component({ template: '' }) export class A8 extends Jit {}\n// Fine ones.\n@Directive() export class V1 extends Decorated {}\n@Directive() export class V2 extends NoParams {}\n@Service() export class V3 extends NoParams {}\n@Directive() export class V4 extends Undecorated { constructor() { super(''); } }\n",
+        "base.ts": "import { Directive, Inject } from '@angular/core';\nimport DefaultBase from './default';\nexport class Undecorated { constructor(readonly x: string) {} }\nexport class NoParams { constructor() {} }\n@Directive() export class Decorated { constructor(@Inject('t') readonly x: string) {} }\n@Directive({ jit: true }) export class Jit { constructor(readonly x: NoParams) {} }\nexport class Derived extends DefaultBase {}\nexport const Alias = Undecorated;\n",
+        "default.ts": "export default class Root { constructor(...x: string[]) {} }\n"
+      },
+      "errors": [
+        {
+          "code": "NG2006",
+          "file": "inherited_ctor_of_import.ts",
+          "at": "5:43+2",
+          "message": "The component A1 inherits its constructor from Undecorated, but the latter does not have an Angular decorator of its own. Dependency injection will not be able to resolve the parameters of Undecorated's constructor. Either add a @Directive decorator to Undecorated, or add an explicit constructor to A1"
+        },
+        {
+          "code": "NG2006",
+          "file": "inherited_ctor_of_import.ts",
+          "at": "6:27+2",
+          "message": "The directive A2 inherits its constructor from Undecorated, but the latter does not have an Angular decorator of its own. Dependency injection will not be able to resolve the parameters of Undecorated's constructor. Either add a @Directive decorator to Undecorated, or add an explicit constructor to A2"
+        },
+        {
+          "code": "NG2006",
+          "file": "inherited_ctor_of_import.ts",
+          "at": "7:28+2",
+          "message": "The injectable A3 inherits its constructor from Undecorated, but the latter does not have an Angular decorator of its own. Dependency injection will not be able to resolve the parameters of Undecorated's constructor. Either add a @Injectable decorator to Undecorated, or add an explicit constructor to A3"
+        },
+        {
+          "code": "NG2006",
+          "file": "inherited_ctor_of_import.ts",
+          "at": "8:28+2",
+          "message": "The injectable A4 inherits its constructor from Root, but the latter does not have an Angular decorator of its own. Dependency injection will not be able to resolve the parameters of Root's constructor. Either add a @Injectable decorator to Root, or add an explicit constructor to A4"
+        },
+        {
+          "code": "NG2006",
+          "file": "inherited_ctor_of_import.ts",
+          "at": "9:27+2",
+          "message": "The directive A5 inherits its constructor from Root, but the latter does not have an Angular decorator of its own. Dependency injection will not be able to resolve the parameters of Root's constructor. Either add a @Directive decorator to Root, or add an explicit constructor to A5"
+        },
+        {
+          "code": "NG2028",
+          "file": "inherited_ctor_of_import.ts",
+          "at": "10:25+2",
+          "message": "@Service class cannot use constructor dependency injection. Use the `inject` function instead"
+        },
+        {
+          "code": "NG2028",
+          "file": "inherited_ctor_of_import.ts",
+          "at": "11:25+2",
+          "message": "@Service class cannot use constructor dependency injection. Use the `inject` function instead"
+        },
+        {
+          "code": "NG2006",
+          "file": "inherited_ctor_of_import.ts",
+          "at": "12:43+2",
+          "message": "The component A8 inherits its constructor from Jit, but the latter does not have an Angular decorator of its own. Dependency injection will not be able to resolve the parameters of Jit's constructor. Either add a @Directive decorator to Jit, or add an explicit constructor to A8"
+        }
+      ]
+    },
+    {
+      "name": "undecorated_class",
+      "files": {
+        "undecorated_class.ts": "import { ContentChildren, HostBinding, HostListener, Input as In, Injectable, Output, Pipe, ViewChild, input } from '@angular/core';\nimport * as core from '@angular/core';\ndeclare const Other: any;\nexport class A1 { @In() x: any; }\nexport class A2 { @Output() x: any; }\nexport class A3 { @HostBinding() x: any; }\nexport class A4 { @HostListener('a') x() {} }\nexport class A5 { @ViewChild('a') x: any; }\nexport class A6 { ngOnChanges() {} }\nexport class A7 { ngOnInit() {} }\nexport class A8 { ngOnDestroy() {} }\nexport class A9 { 'ngAfterViewInit'() {} }\nexport class A10 { @In() static x: any; }\nexport class A11 { @ContentChildren('a') get x(): any { return 1; } }\nexport abstract class A12 { abstract ngDoCheck(): void; }\nexport class A13 { @core.Input() x: any; }\nexport function make() { class A14 { ngAfterContentInit() {} } return A14; }\nclass A15 { ngAfterViewChecked() {} ngAfterContentChecked() {} }\nexport namespace N { export class A16 { ngOnInit() {} } }\ndeclare class A17 { ngOnInit(): void; }\n// Fine ones.\n@Injectable() export class V1 { @In() x: any; ngOnInit() {} }\n@Pipe({ name: 'p' }) export class V2 { @In() x: any; transform() {} }\nexport class V3 { x = input(1); }\nexport class V4 { static ngOnInit() {} }\nexport class V5 { ngOnInit = () => {}; }\nexport class V6 { get ngOnInit() { return () => {}; } }\nexport class V7 { @Other() x: any; @Other.Input() y: any; }\n@Other() export class V8 { @In() x: any; }\nexport const V9 = class { ngOnInit() {} };\nexport interface V10 { ngOnInit(): void; }\nexport const V11 = { ngOnInit() {} };\nexport class V12 { ngOnInitialize() {} }\n"
+      },
+      "errors": [
+        {
+          "code": "NG2007",
+          "at": "4:14+2",
+          "message": "Class is using Angular features but is not decorated. Please add an explicit Angular decorator"
+        },
+        {
+          "code": "NG2007",
+          "at": "5:14+2",
+          "message": "Class is using Angular features but is not decorated. Please add an explicit Angular decorator"
+        },
+        {
+          "code": "NG2007",
+          "at": "6:14+2",
+          "message": "Class is using Angular features but is not decorated. Please add an explicit Angular decorator"
+        },
+        {
+          "code": "NG2007",
+          "at": "7:14+2",
+          "message": "Class is using Angular features but is not decorated. Please add an explicit Angular decorator"
+        },
+        {
+          "code": "NG2007",
+          "at": "8:14+2",
+          "message": "Class is using Angular features but is not decorated. Please add an explicit Angular decorator"
+        },
+        {
+          "code": "NG2007",
+          "at": "9:14+2",
+          "message": "Class is using Angular features but is not decorated. Please add an explicit Angular decorator"
+        },
+        {
+          "code": "NG2007",
+          "at": "10:14+2",
+          "message": "Class is using Angular features but is not decorated. Please add an explicit Angular decorator"
+        },
+        {
+          "code": "NG2007",
+          "at": "11:14+2",
+          "message": "Class is using Angular features but is not decorated. Please add an explicit Angular decorator"
+        },
+        {
+          "code": "NG2007",
+          "at": "12:14+2",
+          "message": "Class is using Angular features but is not decorated. Please add an explicit Angular decorator"
+        },
+        {
+          "code": "NG2007",
+          "at": "13:14+3",
+          "message": "Class is using Angular features but is not decorated. Please add an explicit Angular decorator"
+        },
+        {
+          "code": "NG2007",
+          "at": "14:14+3",
+          "message": "Class is using Angular features but is not decorated. Please add an explicit Angular decorator"
+        },
+        {
+          "code": "NG2007",
+          "at": "15:23+3",
+          "message": "Class is using Angular features but is not decorated. Please add an explicit Angular decorator"
+        },
+        {
+          "code": "NG2007",
+          "at": "16:14+3",
+          "message": "Class is using Angular features but is not decorated. Please add an explicit Angular decorator"
+        },
+        {
+          "code": "NG2007",
+          "at": "17:32+3",
+          "message": "Class is using Angular features but is not decorated. Please add an explicit Angular decorator"
+        },
+        {
+          "code": "NG2007",
+          "at": "18:7+3",
+          "message": "Class is using Angular features but is not decorated. Please add an explicit Angular decorator"
+        },
+        {
+          "code": "NG2007",
+          "at": "19:35+3",
+          "message": "Class is using Angular features but is not decorated. Please add an explicit Angular decorator"
+        },
+        {
+          "code": "NG2007",
+          "at": "20:15+3",
+          "message": "Class is using Angular features but is not decorated. Please add an explicit Angular decorator"
+        },
+        {
+          "code": "NG8110",
+          "at": "24:23+8",
+          "message": "Unsupported call to the input function. This function can only be used as the initializer of a property on a @Component or @Directive class"
+        }
+      ]
+    },
+    {
+      "name": "ng_module_scope",
+      "files": {
+        "ng_module_scope.ts": "import { Component, Directive, Injectable, NgModule, Pipe, forwardRef } from '@angular/core';\nimport { CommonModule } from '@angular/common';\n@Component({ selector: 'c-c', template: '', standalone: false }) export class C {}\n@Directive({ selector: '[d]', standalone: false }) export class D {}\n@Pipe({ name: 'p', standalone: false }) export class P { transform() {} }\n@Component({ selector: 's-c', template: '' }) export class SC {}\n@Directive({ selector: '[sd]' }) export class SD {}\n@Pipe({ name: 'sp' }) export class SP { transform() {} }\n@Directive({ standalone: false }) export class NoSelector {}\n@Component({ template: '', standalone: false }) export class NoSelectorComponent {}\n@Directive({ standalone: false }) export class NoSelector2 {}\nexport class Plain {}\n@Injectable() export class Srv {}\nconst LIST = [SC, Plain];\n@NgModule({ declarations: [C, D, P], exports: [C, D, P] }) export class Good {}\n@NgModule({ declarations: [SC, SD, SP] }) export class A1 {}\n@NgModule({ declarations: [Plain, Srv, Good] }) export class A2 {}\n@NgModule({ declarations: LIST }) export class A3 {}\n@NgModule({ imports: [C, D, P] }) export class A4 {}\n@NgModule({ imports: [Plain, Srv] }) export class A5 {}\n@NgModule({ imports: [A1, A2] }) export class A6 {}\n@NgModule({ exports: [A1] }) export class A7 {}\n@NgModule({ imports: [A7], exports: [A7] }) export class A8 {}\n@NgModule({ exports: [SC, C, Plain, Srv] }) export class A9 {}\n@NgModule({ imports: [CommonModule], exports: [SD, P] }) export class A10 {}\n@NgModule({ imports: [A11] }) export class A11 {}\n@NgModule({ exports: [A12] }) export class A12 {}\n@NgModule({ imports: [forwardRef(() => A14)] }) export class A13 {}\n@NgModule({ imports: [A13] }) export class A14 {}\n@NgModule({ declarations: [NoSelector] }) export class A15 {}\n@NgModule({ declarations: [NoSelector2], imports: [Plain] }) export class A16 {}\n// Fine ones.\n@NgModule({ imports: [Good, SC, SD, SP], exports: [Good, SC, SD, SP, C, D, P] }) export class V1 {}\n@NgModule({ imports: [CommonModule, V1], exports: [CommonModule, V1] }) export class V2 {}\n@NgModule({ declarations: [NoSelectorComponent] }) export class V3 {}\n@NgModule({ exports: [[Good], { ngModule: V1 } as any] }) export class V4 {}\n"
+      },
+      "errors": [
+        {
+          "code": "NG6007",
+          "at": "6:60+2",
+          "message": "The Component 'SC' is declared by more than one NgModule",
+          "related": [
+            "16:28+2 'SC' is listed in the declarations of the NgModule 'A1'",
+            "18:48+2 'SC' is listed in the declarations of the NgModule 'A3'"
+          ]
+        },
+        {
+          "code": "NG2004",
+          "at": "9:1+60",
+          "message": "Directive NoSelector has no selector, please add it!"
+        },
+        {
+          "code": "NG6008",
+          "at": "16:28+2",
+          "message": "Component SC is standalone, and cannot be declared in an NgModule. Did you mean to import it instead?"
+        },
+        {
+          "code": "NG6008",
+          "at": "16:32+2",
+          "message": "Directive SD is standalone, and cannot be declared in an NgModule. Did you mean to import it instead?"
+        },
+        {
+          "code": "NG6008",
+          "at": "16:36+2",
+          "message": "Pipe SP is standalone, and cannot be declared in an NgModule. Did you mean to import it instead?"
+        },
+        {
+          "code": "NG6001",
+          "at": "17:28+5",
+          "message": "The class 'Plain' is listed in the declarations of the NgModule 'A2', but is not a directive, a component, or a pipe. Either remove it from the NgModule's declarations, or add an appropriate Angular decorator",
+          "related": ["12:14+5 'Plain' is declared here"]
+        },
+        {
+          "code": "NG6001",
+          "at": "17:35+3",
+          "message": "The class 'Srv' is listed in the declarations of the NgModule 'A2', but is not a directive, a component, or a pipe. Either remove it from the NgModule's declarations, or add an appropriate Angular decorator",
+          "related": ["13:28+3 'Srv' is declared here"]
+        },
+        {
+          "code": "NG6001",
+          "at": "17:40+4",
+          "message": "The class 'Good' is listed in the declarations of the NgModule 'A2', but is not a directive, a component, or a pipe. Either remove it from the NgModule's declarations, or add an appropriate Angular decorator",
+          "related": ["15:73+4 'Good' is declared here"]
+        },
+        {
+          "code": "NG6008",
+          "at": "18:27+4",
+          "message": "Component SC is standalone, and cannot be declared in an NgModule. Did you mean to import it instead?"
+        },
+        {
+          "code": "NG6001",
+          "at": "18:27+4",
+          "message": "The class 'Plain' is listed in the declarations of the NgModule 'A3', but is not a directive, a component, or a pipe. Either remove it from the NgModule's declarations, or add an appropriate Angular decorator",
+          "related": ["12:14+5 'Plain' is declared here"]
+        },
+        {
+          "code": "NG2011",
+          "at": "19:23+1",
+          "message": "The component 'C' appears in 'imports', but is not standalone and cannot be imported directly",
+          "related": ["15:73+4 It can be imported using its 'Good' NgModule instead"]
+        },
+        {
+          "code": "NG2011",
+          "at": "19:26+1",
+          "message": "The directive 'D' appears in 'imports', but is not standalone and cannot be imported directly",
+          "related": ["15:73+4 It can be imported using its 'Good' NgModule instead"]
+        },
+        {
+          "code": "NG2011",
+          "at": "19:29+1",
+          "message": "The pipe 'P' appears in 'imports', but is not standalone and cannot be imported directly",
+          "related": ["15:73+4 It can be imported using its 'Good' NgModule instead"]
+        },
+        {
+          "code": "NG6002",
+          "at": "20:23+5",
+          "message": "'Plain' does not appear to be an NgModule class",
+          "related": ["12:14+5 Is it missing an @NgModule annotation?"]
+        },
+        {
+          "code": "NG6002",
+          "at": "20:30+3",
+          "message": "'Srv' does not appear to be an NgModule class",
+          "related": ["13:28+3 Is it missing an @NgModule annotation?"]
+        },
+        {
+          "code": "NG6002",
+          "at": "21:23+2",
+          "message": "This import contains errors, which may affect components that depend on this NgModule"
+        },
+        {
+          "code": "NG6002",
+          "at": "21:27+2",
+          "message": "This import contains errors, which may affect components that depend on this NgModule"
+        },
+        {
+          "code": "NG6003",
+          "at": "22:23+2",
+          "message": "This export contains errors, which may affect components that depend on this NgModule"
+        },
+        {
+          "code": "NG6002",
+          "at": "23:23+2",
+          "message": "This import contains errors, which may affect components that depend on this NgModule"
+        },
+        {
+          "code": "NG6003",
+          "at": "23:38+2",
+          "message": "This export contains errors, which may affect components that depend on this NgModule"
+        },
+        {
+          "code": "NG6004",
+          "at": "24:23+2",
+          "message": "Can't be exported from this NgModule, as it must be imported first"
+        },
+        {
+          "code": "NG6004",
+          "at": "24:27+1",
+          "message": "Can't be exported from this NgModule, as it must be either declared by this NgModule, or imported here via its NgModule first"
+        },
+        {
+          "code": "NG6003",
+          "at": "24:30+5",
+          "message": "'Plain' does not appear to be an NgModule, Component, Directive, or Pipe class",
+          "related": ["12:14+5 Is it missing an Angular annotation?"]
+        },
+        {
+          "code": "NG6003",
+          "at": "24:37+3",
+          "message": "'Srv' does not appear to be an NgModule, Component, Directive, or Pipe class",
+          "related": ["13:28+3 Is it missing an Angular annotation?"]
+        },
+        {
+          "code": "NG6004",
+          "at": "25:48+2",
+          "message": "Can't be exported from this NgModule, as it must be imported first"
+        },
+        {
+          "code": "NG6004",
+          "at": "25:52+1",
+          "message": "Can't be exported from this NgModule, as it must be either declared by this NgModule, or imported here via its NgModule first"
+        },
+        {
+          "code": "NG6002",
+          "at": "26:44+3",
+          "message": "NgModule \"import\" field contains a cycle"
+        },
+        {
+          "code": "NG6003",
+          "at": "27:44+3",
+          "message": "NgModule \"export\" field contains a cycle"
+        },
+        {
+          "code": "NG6002",
+          "at": "28:40+3",
+          "message": "This import contains errors, which may affect components that depend on this NgModule"
+        },
+        {
+          "code": "NG6002",
+          "at": "28:62+3",
+          "message": "NgModule \"import\" field contains a cycle"
+        },
+        {
+          "code": "NG6002",
+          "at": "31:52+5",
+          "message": "'Plain' does not appear to be an NgModule class",
+          "related": ["12:14+5 Is it missing an @NgModule annotation?"]
+        }
+      ]
+    },
+    {
+      "name": "declared_twice",
+      "files": {
+        "declared_twice.ts": "import { Component, Directive, NgModule, Pipe } from '@angular/core';\n@Component({ selector: 'c-c', template: '', standalone: false }) export class C {}\n@Directive({ selector: '[d]', standalone: false }) export class D {}\n@Pipe({ name: 'p', standalone: false }) export class P { transform() {} }\n@Pipe({ name: 'o', standalone: false }) export class Once { transform() {} }\nconst LIST = [P];\n@NgModule({ declarations: [C, D, D, Once] }) export class M1 {}\n@NgModule({ declarations: [C, LIST] }) export class M2 {}\n@NgModule({ declarations: [[C], LIST], exports: [P] }) export class M3 {}\n@NgModule({ declarations: [] }) export class M4 {}\n@NgModule({ imports: [M1, M4] }) export class M5 {}\n"
+      },
+      "errors": [
+        {
+          "code": "NG6007",
+          "at": "2:79+1",
+          "message": "The Component 'C' is declared by more than one NgModule",
+          "related": [
+            "7:28+1 'C' is listed in the declarations of the NgModule 'M1'",
+            "8:28+1 'C' is listed in the declarations of the NgModule 'M2'",
+            "9:29+1 'C' is listed in the declarations of the NgModule 'M3'"
+          ]
+        },
+        {
+          "code": "NG6007",
+          "at": "4:54+1",
+          "message": "The Pipe 'P' is declared by more than one NgModule",
+          "related": [
+            "8:53+2 'P' is listed in the declarations of the NgModule 'M2'",
+            "9:69+2 'P' is listed in the declarations of the NgModule 'M3'"
+          ]
+        },
+        {
+          "code": "NG6002",
+          "at": "11:23+2",
+          "message": "This import contains errors, which may affect components that depend on this NgModule"
+        }
+      ]
+    },
+    {
+      "name": "providers",
+      "files": {
+        "providers.ts": "import { Component, Directive, Inject, Injectable, InjectionToken, NgModule, Service, forwardRef } from '@angular/core';\nexport class NoCtor {}\nexport class NoParams { constructor() {} }\nexport class Undecorated { constructor(readonly x: string) {} }\nexport class Inherits extends Undecorated {}\nexport class WithFac { static ɵfac: any; constructor(readonly x: string) {} }\n@Injectable() export class Srv { constructor(readonly x: NoParams) {} }\n@Service() export class NewSrv {}\n@Directive() export class Dir { constructor(readonly x: NoParams) {} }\nconst T = new InjectionToken<unknown>('t');\nconst LIST = [Undecorated];\nconst USE = { provide: T, useClass: Undecorated };\nconst Alias = Undecorated;\ndeclare const external: any;\n@Directive({ providers: [Undecorated] }) export class A1 {}\n@Directive({ providers: LIST }) export class A2 {}\n@Directive({ providers: [USE, LIST] }) export class A3 {}\n@Directive({ providers: [{ provide: T, useClass: Undecorated }, [Alias]] }) export class A4 {}\n@Component({ template: '{{a b}}', viewProviders: [Undecorated], providers: [Undecorated] }) export class A5 {}\n@NgModule({ providers: [NoCtor, Undecorated, ...LIST] }) export class A6 {}\n// Fine ones.\n@Component({ template: '', providers: [NoCtor, NoParams, Inherits, WithFac, Srv, NewSrv, Dir], viewProviders: [Srv] }) export class V1 {}\n@Directive({ providers: [{ provide: T, useClass: Undecorated, deps: [T] }, { provide: T, useExisting: Undecorated }] }) export class V2 {}\n@Directive({ providers: [{ provide: T, useFactory: () => new Undecorated('') }, { provide: Undecorated, useValue: 1 }] }) export class V3 {}\n@NgModule({ providers: [external, forwardRef(() => Undecorated)] }) export class V4 {}\n@Directive({ providers: external }) export class V5 {}\n@Directive({ providers: Undecorated as any }) export class V7 {}\n@Component({ template: '', providers: { provide: T, useClass: Undecorated } as any }) export class V8 {}\n@NgModule({}) export class V6 { constructor(@Inject(T) readonly t: unknown) {} }\n"
+      },
+      "errors": [
+        {
+          "code": "NG2005",
+          "at": "15:26+11",
+          "message": "The class 'Undecorated' cannot be created via dependency injection, as it does not have an Angular decorator. This will result in an error at runtime. Either add the @Injectable() decorator to 'Undecorated', or configure a different provider (such as a provider with 'useFactory')",
+          "related": ["4:1+63 'Undecorated' is declared here"]
+        },
+        {
+          "code": "NG2005",
+          "at": "16:25+4",
+          "message": "The class 'Undecorated' cannot be created via dependency injection, as it does not have an Angular decorator. This will result in an error at runtime. Either add the @Injectable() decorator to 'Undecorated', or configure a different provider (such as a provider with 'useFactory')",
+          "related": ["4:1+63 'Undecorated' is declared here"]
+        },
+        {
+          "code": "NG2005",
+          "at": "17:25+11",
+          "message": "The class 'Undecorated' cannot be created via dependency injection, as it does not have an Angular decorator. This will result in an error at runtime. Either add the @Injectable() decorator to 'Undecorated', or configure a different provider (such as a provider with 'useFactory')",
+          "related": ["4:1+63 'Undecorated' is declared here"]
+        },
+        {
+          "code": "NG2005",
+          "at": "17:25+11",
+          "message": "The class 'Undecorated' cannot be created via dependency injection, as it does not have an Angular decorator. This will result in an error at runtime. Either add the @Injectable() decorator to 'Undecorated', or configure a different provider (such as a provider with 'useFactory')",
+          "related": ["4:1+63 'Undecorated' is declared here"]
+        },
+        {
+          "code": "NG2005",
+          "at": "18:50+11",
+          "message": "The class 'Undecorated' cannot be created via dependency injection, as it does not have an Angular decorator. This will result in an error at runtime. Either add the @Injectable() decorator to 'Undecorated', or configure a different provider (such as a provider with 'useFactory')",
+          "related": ["4:1+63 'Undecorated' is declared here"]
+        },
+        {
+          "code": "NG2005",
+          "at": "18:66+5",
+          "message": "The class 'Undecorated' cannot be created via dependency injection, as it does not have an Angular decorator. This will result in an error at runtime. Either add the @Injectable() decorator to 'Undecorated', or configure a different provider (such as a provider with 'useFactory')",
+          "related": ["4:1+63 'Undecorated' is declared here"]
+        },
+        {
+          "code": "NG2005",
+          "at": "19:51+11",
+          "message": "The class 'Undecorated' cannot be created via dependency injection, as it does not have an Angular decorator. This will result in an error at runtime. Either add the @Injectable() decorator to 'Undecorated', or configure a different provider (such as a provider with 'useFactory')",
+          "related": ["4:1+63 'Undecorated' is declared here"]
+        },
+        {
+          "code": "NG2005",
+          "at": "19:77+11",
+          "message": "The class 'Undecorated' cannot be created via dependency injection, as it does not have an Angular decorator. This will result in an error at runtime. Either add the @Injectable() decorator to 'Undecorated', or configure a different provider (such as a provider with 'useFactory')",
+          "related": ["4:1+63 'Undecorated' is declared here"]
+        },
+        {
+          "code": "NG2005",
+          "at": "20:24+30",
+          "message": "The class 'Undecorated' cannot be created via dependency injection, as it does not have an Angular decorator. This will result in an error at runtime. Either add the @Injectable() decorator to 'Undecorated', or configure a different provider (such as a provider with 'useFactory')",
+          "related": ["4:1+63 'Undecorated' is declared here"]
+        },
+        {
+          "code": "NG2005",
+          "at": "20:33+11",
+          "message": "The class 'Undecorated' cannot be created via dependency injection, as it does not have an Angular decorator. This will result in an error at runtime. Either add the @Injectable() decorator to 'Undecorated', or configure a different provider (such as a provider with 'useFactory')",
+          "related": ["4:1+63 'Undecorated' is declared here"]
+        }
+      ]
+    },
+    {
+      "name": "host_directives",
+      "files": {
+        "host_directives.ts": "import { Component, Directive, EventEmitter, Injectable, Input, NgModule, Output, Pipe, forwardRef, input, model, output } from '@angular/core';\n@Directive() export class D { @Input() x: any; @Input('al') b: any; @Output() o = new EventEmitter(); @Input() y: any; @Output() p: any; }\n@Directive() export class Required { @Input({ required: true }) r: any; s = input.required<string>({ alias: 'sig' }); @Input() t: any; }\n@Directive({ inputs: ['x', { name: 'q', alias: 'quux', required: true }], outputs: ['x: y'] } as any) export class Io { x: any; q: any; }\n@Directive() export class Signals { a = input(1); m = model(1); z = output(); }\n@Directive() export class Child extends D { @Input('renamed') x2: any; @Input('over') override y: any; }\n@Directive() export class OfUndecorated extends (class {} as any) {}\n@Directive({ selector: '[ns]', standalone: false }) export class NotStandalone {}\n@Component({ selector: 'c-c', template: '' }) export class C {}\n@Component({ selector: 'n-c', template: '', standalone: false }) export class NotStandaloneC {}\n@Pipe({ name: 'p' }) export class P { transform() {} }\n@NgModule() export class M {}\n@Injectable() export class Srv {}\nexport class Plain {}\nexport function fn() {}\nconst HD = [Plain];\nconst N = { directive: Plain, inputs: ['x'] };\nconst NAME = 'x';\n@Directive({ hostDirectives: Plain as any }) export class A1 {}\n@Directive({ hostDirectives: [1 as any] }) export class A2 {}\n@Directive({ hostDirectives: [fn as any] }) export class A3 {}\n@Directive({ hostDirectives: [Plain, P, M, Srv] }) export class A4 {}\n@Directive({ hostDirectives: [C, NotStandalone, NotStandaloneC] }) export class A5 {}\n@Directive({ hostDirectives: HD }) export class A6 {}\n@Directive({ hostDirectives: [N, { directive: Plain }, forwardRef(() => Plain)] }) export class A7 {}\n@Directive({ hostDirectives: [...HD] }) export class A8 {}\n@Directive({ hostDirectives: [{ directive: D, inputs: ['zz', 'b'], outputs: ['x'] }] }) export class A9 {}\n@Directive({ hostDirectives: [{ directive: D, inputs: ['x: y', 'al: x'], outputs: ['o: p'] }] }) export class A10 {}\n@Directive({ hostDirectives: [{ directive: D, inputs: ['x', 1 as any] }] }) export class A11 {}\n@Directive({ hostDirectives: [{ directive: D, outputs: [['o', 'p']] as any }] }) export class A12 {}\n@Directive({ hostDirectives: [Required] }) export class A13 {}\n@Directive({ hostDirectives: [{ directive: Required, inputs: ['r: other'] }] }) export class A14 {}\n@Directive({ hostDirectives: [{ directive: Io, inputs: ['x'] }] }) export class A15 {}\n@Directive({ hostDirectives: [{ directive: Child, inputs: ['y'] }] }) export class A16 {}\n@Component({ template: '{{a b}}', hostDirectives: [Plain] }) export class A17 {}\n@Directive({ hostDirectives: [{ inputs: ['x'] } as any] }) export class A18 {}\n// Fine ones.\n@Directive({ hostDirectives: [D, { directive: D, inputs: ['x: q', 'al', NAME], outputs: ['o', 'p: r'] }] }) export class V1 {}\n@Directive({ hostDirectives: [{ directive: Required, inputs: ['r', 'sig: s'] }] }) export class V2 {}\n@Directive({ hostDirectives: [{ directive: Io, inputs: ['quux'], outputs: ['y'] }] }) export class V3 {}\n@Directive({ hostDirectives: [{ directive: Signals, inputs: ['a', 'm'], outputs: ['z', 'mChange'] }] }) export class V4 {}\n@Directive({ hostDirectives: [{ directive: Child, inputs: ['x', 'al', 'renamed', 'over'], outputs: ['o'] }] }) export class V5 {}\n@Component({ template: '', hostDirectives: [forwardRef(() => Later), { directive: forwardRef(() => Later), inputs: ['w'] }] }) export class V6 {}\n@Directive() export class Later { @Input() w: any; }\n@Directive({ hostDirectives: [{ directive: D, inputs: 'x' as any }] }) export class V7 {}\n@Directive({ hostDirectives: [{ directive: D, inputs: ['x:x', 'x: x'] }] }) export class V8 {}\n"
+      },
+      "errors": [
+        {
+          "code": "NG1010",
+          "at": "19:30+12",
+          "message": "hostDirectives must be an array Value is a reference to 'Plain'",
+          "related": ["14:14+5 Reference is declared here"]
+        },
+        {
+          "code": "NG1010",
+          "at": "20:30+10",
+          "message": "Host directive must be a reference Value is of type 'number'"
+        },
+        {
+          "code": "NG1010",
+          "at": "21:30+11",
+          "message": "Host directive reference must be a class Value is a reference to 'fn'",
+          "related": ["15:17+2 Reference is declared here"]
+        },
+        {
+          "code": "NG2013",
+          "at": "22:31+5",
+          "message": "Plain must be a standalone directive to be used as a host directive"
+        },
+        {
+          "code": "NG2013",
+          "at": "22:38+1",
+          "message": "P must be a standalone directive to be used as a host directive"
+        },
+        {
+          "code": "NG2013",
+          "at": "22:41+1",
+          "message": "M must be a standalone directive to be used as a host directive"
+        },
+        {
+          "code": "NG2013",
+          "at": "22:44+3",
+          "message": "Srv must be a standalone directive to be used as a host directive"
+        },
+        {
+          "code": "NG2015",
+          "at": "23:31+1",
+          "message": "Host directive C cannot be a component"
+        },
+        {
+          "code": "NG2014",
+          "at": "23:34+13",
+          "message": "Host directive NotStandalone must be standalone"
+        },
+        {
+          "code": "NG2014",
+          "at": "23:49+14",
+          "message": "Host directive NotStandaloneC must be standalone"
+        },
+        {
+          "code": "NG2015",
+          "at": "23:49+14",
+          "message": "Host directive NotStandaloneC cannot be a component"
+        },
+        {
+          "code": "NG2013",
+          "at": "24:30+2",
+          "message": "Plain must be a standalone directive to be used as a host directive"
+        },
+        {
+          "code": "NG2013",
+          "at": "25:30+50",
+          "message": "Plain must be a standalone directive to be used as a host directive"
+        },
+        {
+          "code": "NG2013",
+          "at": "25:47+5",
+          "message": "Plain must be a standalone directive to be used as a host directive"
+        },
+        {
+          "code": "NG2013",
+          "at": "25:73+5",
+          "message": "Plain must be a standalone directive to be used as a host directive"
+        },
+        {
+          "code": "NG2013",
+          "at": "26:30+7",
+          "message": "Plain must be a standalone directive to be used as a host directive"
+        },
+        {
+          "code": "NG2017",
+          "at": "27:44+1",
+          "message": "Directive D does not have an input with a public name of zz"
+        },
+        {
+          "code": "NG2017",
+          "at": "27:44+1",
+          "message": "Directive D does not have an input with a public name of b"
+        },
+        {
+          "code": "NG2017",
+          "at": "27:44+1",
+          "message": "Directive D does not have an output with a public name of x"
+        },
+        {
+          "code": "NG2018",
+          "at": "28:44+1",
+          "message": "Cannot alias input x of host directive D to y, because it already has a different input with the same public name"
+        },
+        {
+          "code": "NG2018",
+          "at": "28:44+1",
+          "message": "Cannot alias input al of host directive D to x, because it already has a different input with the same public name"
+        },
+        {
+          "code": "NG2018",
+          "at": "28:44+1",
+          "message": "Cannot alias output o of host directive D to p, because it already has a different output with the same public name"
+        },
+        {
+          "code": "NG1010",
+          "at": "29:30+43",
+          "message": "Failed to resolve @Directive.hostDirectives.D.input at position 1 to a string Value is of type 'number'"
+        },
+        {
+          "code": "NG1010",
+          "at": "30:30+48",
+          "message": "Failed to resolve @Directive.hostDirectives.D.output at position 0 to a string Value is of type '[string, string]'"
+        },
+        {
+          "code": "NG2019",
+          "at": "31:31+8",
+          "message": "Required inputs 'r', 'sig' from host directive Required must be exposed"
+        },
+        {
+          "code": "NG2019",
+          "at": "32:44+8",
+          "message": "Required input 'sig' from host directive Required must be exposed"
+        },
+        {
+          "code": "NG2019",
+          "at": "33:44+2",
+          "message": "Required input 'quux' from host directive Io must be exposed"
+        },
+        {
+          "code": "NG2017",
+          "at": "34:44+5",
+          "message": "Directive Child does not have an input with a public name of y"
+        },
+        {
+          "code": "NG2013",
+          "at": "35:52+5",
+          "message": "Plain must be a standalone directive to be used as a host directive"
+        },
+        {
+          "code": "NG1010",
+          "at": "36:30+26",
+          "message": "Host directive must be a reference Value is of type 'undefined'"
+        }
+      ]
+    },
+    {
+      "name": "signal_query_options",
+      "files": {
+        "signal_query_options.ts": "import * as core from '@angular/core';\nimport { Directive, ElementRef, contentChild, contentChildren, viewChild, viewChildren } from '@angular/core';\ndeclare const ext: any;\nconst read = ElementRef;\nconst descendants = true;\nclass T<X = any> {}\n@Directive() export class A1 { x = viewChild(T, { read: 'a' as any }); }\n@Directive() export class A2 { x = contentChildren('a', { descendants: 1 as any }); }\n@Directive() export class A3 { x = contentChildren('a', { descendants: ext }); }\n@Directive() export class A4 { x = viewChild('a', { read: ext.a.b }); }\n@Directive() export class A5 { x = contentChildren('a', { descendants: !0 }); }\n@Directive() export class A6 { x = contentChildren('a', { descendants }); }\n@Directive() export class A7 { x = viewChild('a', { read: ext['b'] }); }\n@Directive() export class A8 { x = viewChild('a', { read: ext! }); }\n@Directive() export class A9 { x = viewChild('a', { read: (<any>ext) }); }\n@Directive() export class A10 { x = viewChild('a', { read: ext satisfies any }); }\n@Directive() export class A11 { x = contentChildren('a', { descendants: (true) }); }\n@Directive() export class A12 { x = contentChildren('a', { descendants: true as any }); }\n@Directive() export class A13 { x = contentChildren('a', { descendants: ext, read: ext() } as any); y = viewChild(); }\n@Directive() export class A14 { x = contentChildren('a', { descendants: ext, read: ext() }); }\n@Directive() export class A15 { x = viewChild('a', { read: undefined }); y = viewChild.required('b', { read: null as any }); }\n// Fine ones.\n@Directive() export class V1 { x = viewChild(T, { read: ElementRef }); y = viewChildren('a', { read: core.ElementRef }); }\n@Directive() export class V2 { x = viewChild('a', { read }); y = viewChildren('a', { read: ((ElementRef as any)) }); }\n@Directive() export class V3 { x = contentChild('a', { read: T<string> as any, descendants: false }); }\n@Directive() export class V4 { x = contentChildren('a', { ['read']: ext(), ['descendants']: ext } as {}); }\n@Directive() export class V5 { x = contentChildren('a', { ['read']: ext() }); y = contentChildren('a', { ['descendants']: ext }); }\n@Directive() export class V6 { x = contentChildren('a', { read: ext(), read: T } ); y = viewChild('a', { debugName: ext() }); }\n@Directive() export class V7 { x = contentChildren('a', { read() {} } as any); y = viewChild('a', {}); }\n@Directive() export class V8 { x = contentChildren('a', { get read() { return T; } }); }\n@Directive() export class V9 { x = contentChildren('a', { read() {} }); }\n"
+      },
+      "errors": [
+        {
+          "code": "NG1011",
+          "at": "7:57+3",
+          "message": "Query \"read\" option expected a literal class reference"
+        },
+        {
+          "code": "NG1010",
+          "at": "8:72+8",
+          "message": "Expected \"descendants\" option to be a boolean literal"
+        },
+        {
+          "code": "NG1010",
+          "at": "9:72+3",
+          "message": "Expected \"descendants\" option to be a boolean literal"
+        },
+        {
+          "code": "NG1011",
+          "at": "10:59+7",
+          "message": "Query \"read\" option expected a literal class reference"
+        },
+        {
+          "code": "NG1010",
+          "at": "11:72+2",
+          "message": "Expected \"descendants\" option to be a boolean literal"
+        },
+        {
+          "code": "NG1010",
+          "at": "12:59+11",
+          "message": "Expected \"descendants\" option to be a boolean literal"
+        },
+        {
+          "code": "NG1011",
+          "at": "13:59+8",
+          "message": "Query \"read\" option expected a literal class reference"
+        },
+        {
+          "code": "NG1011",
+          "at": "14:59+4",
+          "message": "Query \"read\" option expected a literal class reference"
+        },
+        {
+          "code": "NG1011",
+          "at": "15:60+8",
+          "message": "Query \"read\" option expected a literal class reference"
+        },
+        {
+          "code": "NG1011",
+          "at": "16:60+17",
+          "message": "Query \"read\" option expected a literal class reference"
+        },
+        {
+          "code": "NG1010",
+          "at": "17:73+6",
+          "message": "Expected \"descendants\" option to be a boolean literal"
+        },
+        {
+          "code": "NG1010",
+          "at": "18:73+11",
+          "message": "Expected \"descendants\" option to be a boolean literal"
+        },
+        {
+          "code": "NG1010",
+          "at": "19:58+40",
+          "message": "Argument needs to be an object literal"
+        },
+        {
+          "code": "NG1011",
+          "at": "20:84+5",
+          "message": "Query \"read\" option expected a literal class reference"
+        },
+        {
+          "code": "NG1011",
+          "at": "21:110+4",
+          "message": "Query \"read\" option expected a literal class reference"
+        },
+        {
+          "code": "NG1010",
+          "at": "26:57+47",
+          "message": "Argument needs to be an object literal"
+        },
+        {
+          "code": "NG1010",
+          "at": "29:57+20",
+          "message": "Argument needs to be an object literal"
+        }
+      ]
+    },
+    {
+      "name": "required_initializers",
+      "files": {
+        "required_initializers.ts": "import * as core from '@angular/core';\nimport { Directive, contentChild, effect, input, input as inp, model, output, viewChild, viewChildren } from '@angular/core';\ndeclare function use(...args: any[]): any;\n@Directive() export class A1 { a = input.required<string>(); b = this.a(); }\n@Directive() export class A2 { b = this.a(); a = model.required<string>(); }\n@Directive() export class A3 { a = viewChild.required('x'); constructor() { use(this.a()); } }\n@Directive() export class A4 { a = contentChild.required('x'); constructor(public x = this.a()) { } }\n@Directive() export class A5 { a = core.input.required<string>(); b = use(1, [this.a()], { c: this.a() }); }\n@Directive() export class A6 { a = inp.required<string>(); b = this.a?.(); c = this?.a(); static d = (this as any).a(); }\n@Directive() export class A7 { a = input.required<string>() as any; b = (input.required<string>()); c = this.a(); d = this.b(); }\n@Directive() export class A8 { a = input.required<string>(); b = { m() { return (this as any).a(); }, n() { return this.a(); } } as any; }\n@Directive() export class A9 { a = input.required<string>(); b = new (class { x = this.a(); declare a: any; })(); }\n@Directive() export class A10 { a = input.required<string>(); constructor() { function f(this: any) { return this.a(); } use(f); if (this.a()) { for (const x of this.a()) {} } } }\nexport class NoDecorator { a = input.required<string>(); b = this.a(); }\n@Directive() export class A12 { a = input.required<string>(); b = this.a().length; c = `${this.a()}`; accessor d = this.a(); [this.a()] = 1; }\n@Directive() export class A13 { a = input.required<string>(); b = this.a()(); constructor() { class Inner { constructor() { use(this.a()); } a() {} } use(Inner); } }\n// Fine ones.\n@Directive() export class V1 { a = input.required<string>(); b = () => this.a(); c = effect(() => use(this.a())); d = this.a; e = use(this.a); }\n@Directive() export class V2 { a = input.required<string>(); m() { return this.a(); } get g() { return this.a(); } b = function (this: any) { return this.a(); }; }\n@Directive() export class V3 { a = input<string>(); b = this.a(); q = viewChild('x'); r = this.q(); s = viewChildren('x'); t = this.s(); o = output(); }\n@Directive() export class V4 { a = input.required<string>(); b = (this.a)(); c = this.a!(); d = (this as any).a(); e = this['a'](); f = new (this.a as any)(); }\n@Directive() export class V5 { a = input.required<string>(); constructor() { effect(() => { use(this.a()); }); queueMicrotask(function (this: any) { this.a(); }); } }\n@Directive() export class V6 { 'a' = input.required<string>(); b = this.a(); }\nfunction shadow(input: any) { class S { a = input.required(); b = this.a(); } return S; }\n"
+      },
+      "errors": [
+        {
+          "code": "NG8118",
+          "at": "4:66+6",
+          "message": "`a` is a required `input` and does not have a value in this context"
+        },
+        {
+          "code": "NG8118",
+          "at": "5:36+6",
+          "message": "`a` is a required `model` and does not have a value in this context"
+        },
+        {
+          "code": "NG8118",
+          "at": "6:81+6",
+          "message": "`a` is a required `viewChild` and does not have a value in this context"
+        },
+        {
+          "code": "NG8118",
+          "at": "7:87+6",
+          "message": "`a` is a required `contentChild` and does not have a value in this context"
+        },
+        {
+          "code": "NG8118",
+          "at": "8:79+6",
+          "message": "`a` is a required `core.input` and does not have a value in this context"
+        },
+        {
+          "code": "NG8118",
+          "at": "8:95+6",
+          "message": "`a` is a required `core.input` and does not have a value in this context"
+        },
+        {
+          "code": "NG8118",
+          "at": "9:64+6",
+          "message": "`a` is a required `inp` and does not have a value in this context"
+        },
+        {
+          "code": "NG8118",
+          "at": "9:80+7",
+          "message": "`a` is a required `inp` and does not have a value in this context"
+        },
+        {
+          "code": "NG8118",
+          "at": "10:105+6",
+          "message": "`a` is a required `input.required` and does not have a value in this context"
+        },
+        {
+          "code": "NG8118",
+          "at": "10:119+6",
+          "message": "`b` is a required `input.required` and does not have a value in this context"
+        },
+        {
+          "code": "NG8118",
+          "at": "11:116+6",
+          "message": "`a` is a required `input` and does not have a value in this context"
+        },
+        {
+          "code": "NG8118",
+          "at": "12:83+6",
+          "message": "`a` is a required `input` and does not have a value in this context"
+        },
+        {
+          "code": "NG8118",
+          "at": "13:110+6",
+          "message": "`a` is a required `input` and does not have a value in this context"
+        },
+        {
+          "code": "NG8118",
+          "at": "13:134+6",
+          "message": "`a` is a required `input` and does not have a value in this context"
+        },
+        {
+          "code": "NG8118",
+          "at": "13:162+6",
+          "message": "`a` is a required `input` and does not have a value in this context"
+        },
+        {
+          "code": "NG8110",
+          "at": "14:32+24",
+          "message": "Unsupported call to the input.required function. This function can only be used as the initializer of a property on a @Component or @Directive class"
+        },
+        {
+          "code": "NG8118",
+          "at": "14:62+6",
+          "message": "`a` is a required `input` and does not have a value in this context"
+        },
+        {
+          "code": "NG8118",
+          "at": "15:67+6",
+          "message": "`a` is a required `input` and does not have a value in this context"
+        },
+        {
+          "code": "NG8118",
+          "at": "15:91+6",
+          "message": "`a` is a required `input` and does not have a value in this context"
+        },
+        {
+          "code": "NG8118",
+          "at": "15:116+6",
+          "message": "`a` is a required `input` and does not have a value in this context"
+        },
+        {
+          "code": "NG8118",
+          "at": "16:67+6",
+          "message": "`a` is a required `input` and does not have a value in this context"
+        },
+        {
+          "code": "NG8118",
+          "at": "16:129+6",
+          "message": "`a` is a required `input` and does not have a value in this context"
+        }
+      ]
+    },
+    {
+      "name": "duplicate_decorated_members",
+      "files": {
+        "duplicate_decorated_members.ts": "import { Component, Directive, HostBinding, Injectable, Input, NgModule, Pipe, Service } from '@angular/core';\ndeclare const other: any;\ndeclare const K: unique symbol;\n@Injectable() export class A1 { @Input() get g() { return 1; } @Input() set g(v: any) {} }\n@Injectable() export class A2 { @Input() g: any; @Input() g: any; }\n@Directive() export class A3 { @Input() get g() { return 1; } @HostBinding('x') set g(v: any) {} @other m() {} @other() 'm': any; @other m: any; }\n@Component({ template: '{{a b}}' }) export class A4 { @other() get g() { return 1; } @other() set g(v: any) {} }\n@Component({ template: '', standalone: false, imports: [] }) export class A5 { @other() get g() { return 1; } @other() set g(v: any) {} }\n@Component({}) export class A6 { @other() get g() { return 1; } @other() set g(v: any) {} }\n@Component() export class A10 { @other() get g() { return 1; } @other() set g(v: any) {} }\n@Component({ template: \"\", encapsulation: 9 as any }) export class A11 { @other() get g() { return 1; } @other() set g(v: any) {} }\n@Pipe({ name: 'p' }) export class A7 { @other() get g() { return 1; } @other() set g(v: any) {} transform() {} }\n@NgModule({ imports: [A7] }) export class A8 { @other() get g() { return 1; } @other() set g(v: any) {} }\n@Service() export class A9 { @other() get g() { return 1; } @other() set g(v: any) {} }\n// Fine ones.\n@Directive() export class V1 { @Input() get g() { return 1; } set g(v: any) {} get h() { return 1; } @Input() set h(v: any) {} }\n@Directive() export class V2 { @other static g: any; @other g: any; @other #p: any; @other ['x']: any; @other ['x']: any; @other 1: any; @other 1: any; @other [K]: any; }\n@Directive() export class V3 { @other.a.b() g: any; @other() g: any; @(other.a)() h: any; @other h: any; }\nexport class V4 { @other() get g() { return 1; } @other() set g(v: any) {} }\n"
+      },
+      "errors": [
+        {
+          "code": "NG1012",
+          "at": "4:77+1",
+          "message": "Duplicate decorated properties found on class 'A1': g"
+        },
+        {
+          "code": "NG1012",
+          "at": "5:59+1",
+          "message": "Duplicate decorated properties found on class 'A2': g"
+        },
+        {
+          "code": "NG1012",
+          "at": "6:85+1",
+          "message": "Duplicate decorated properties found on class 'A3': g, m, m"
+        },
+        {
+          "code": "NG1012",
+          "at": "7:99+1",
+          "message": "Duplicate decorated properties found on class 'A4': g"
+        },
+        {
+          "code": "NG1012",
+          "at": "8:124+1",
+          "message": "Duplicate decorated properties found on class 'A5': g"
+        },
+        {
+          "code": "NG1012",
+          "at": "9:78+1",
+          "message": "Duplicate decorated properties found on class 'A6': g"
+        },
+        {
+          "code": "NG1012",
+          "at": "10:77+1",
+          "message": "Duplicate decorated properties found on class 'A10': g"
+        },
+        {
+          "code": "NG1010",
+          "at": "11:43+8",
+          "message": "encapsulation must be a member of ViewEncapsulation enum from @angular/core Value is of type 'number'"
+        },
+        {
+          "code": "NG1012",
+          "at": "12:84+1",
+          "message": "Duplicate decorated properties found on class 'A7': g"
+        },
+        {
+          "code": "NG1012",
+          "at": "13:92+1",
+          "message": "Duplicate decorated properties found on class 'A8': g"
+        },
+        {
+          "code": "NG1012",
+          "at": "14:74+1",
+          "message": "Duplicate decorated properties found on class 'A9': g"
+        }
+      ]
+    },
+    {
+      "name": "strict_standalone",
+      "options": {
+        "strictStandalone": true
+      },
+      "files": {
+        "strict_standalone.ts": "import { Component, Directive, NgModule, Pipe } from '@angular/core';\nconst no = false;\n@Component({ selector: 'a-1', template: '', standalone: false }) export class A1 {}\n@Directive({ selector: '[a-2]', standalone: no }) export class A2 {}\n@Pipe({ name: 'a3', standalone: false }) export class A3 { transform() {} }\n@Component({ selector: 'a-4', template: '{{a b}}', standalone: false }) export class A4 {}\n@Component({ selector: 'a-5', standalone: false }) export class A5 {}\n@Component({ selector: 'a-6', template: '', standalone: false, imports: [] }) export class A6 {}\n@Component({ selector: 'a-7', template: '', standalone: false, encapsulation: 9 as any }) export class A7 {}\n@Directive({ selector: ':not(', standalone: false }) export class A8 {}\n@Pipe({ name: 1 as any, standalone: false }) export class A9 { transform() {} }\n@NgModule({ declarations: [A2, A3, A6] }) export class M1 {}\n@NgModule({ declarations: [A3] }) export class M2 {}\n// Fine ones.\n@Component({ selector: 'v-1', template: '' }) export class V1 {}\n@Directive({ selector: '[v-2]', standalone: true }) export class V2 {}\n@Pipe({ name: 'v3', standalone: !no }) export class V3 { transform() {} }\n"
+      },
+      "errors": [
+        {
+          "code": "NG2023",
+          "at": "3:57+5",
+          "message": "Only standalone components/directives are allowed when 'strictStandalone' is enabled"
+        },
+        {
+          "code": "NG2023",
+          "at": "4:45+2",
+          "message": "Only standalone components/directives are allowed when 'strictStandalone' is enabled"
+        },
+        {
+          "code": "NG2023",
+          "at": "5:33+5",
+          "message": "Only standalone pipes are allowed when 'strictStandalone' is enabled"
+        },
+        {
+          "code": "NG6007",
+          "at": "5:55+2",
+          "message": "The Pipe 'A3' is declared by more than one NgModule",
+          "related": [
+            "12:32+2 'A3' is listed in the declarations of the NgModule 'M1'",
+            "13:28+2 'A3' is listed in the declarations of the NgModule 'M2'"
+          ]
+        },
+        {
+          "code": "NG5002",
+          "at": "6:42+7",
+          "message": "Unexpected token 'b' at column 3 in [a b]"
+        },
+        {
+          "code": "NG2023",
+          "at": "6:64+5",
+          "message": "Only standalone components/directives are allowed when 'strictStandalone' is enabled"
+        },
+        {
+          "code": "NG2001",
+          "at": "7:1+50",
+          "message": "@Component is missing a template. Add either a `template` or `templateUrl`"
+        },
+        {
+          "code": "NG2023",
+          "at": "7:43+5",
+          "message": "Only standalone components/directives are allowed when 'strictStandalone' is enabled"
+        },
+        {
+          "code": "NG2023",
+          "at": "8:57+5",
+          "message": "Only standalone components/directives are allowed when 'strictStandalone' is enabled"
+        },
+        {
+          "code": "NG2010",
+          "at": "8:73+2",
+          "message": "'imports' is only valid on a component that is standalone",
+          "related": ["8:92+2 Did you forget to add 'standalone: true' to this @Component?"]
+        },
+        {
+          "code": "NG1010",
+          "at": "9:79+8",
+          "message": "encapsulation must be a member of ViewEncapsulation enum from @angular/core Value is of type 'number'"
+        },
+        {
+          "code": "NG2023",
+          "at": "10:45+5",
+          "message": "Only standalone components/directives are allowed when 'strictStandalone' is enabled"
+        },
+        {
+          "code": "NG1010",
+          "at": "11:15+8",
+          "message": "@Pipe.name must be a string Value is of type 'number'"
+        }
+      ]
+    },
+    {
+      "name": "without_strict_standalone",
+      "files": {
+        "without_strict_standalone.ts": "import { Component, Directive, Pipe } from '@angular/core';\n@Component({ selector: 'a-1', template: '', standalone: false }) export class A1 {}\n@Directive({ selector: '[a-2]', standalone: false }) export class A2 {}\n@Pipe({ name: 'a3', standalone: false }) export class A3 { transform() {} }\n"
+      },
+      "errors": []
+    },
+    {
+      "name": "imported_host_directives",
+      "files": {
+        "imported_host_directives.ts": "import { Component, Directive } from '@angular/core';\nimport * as ns from './dirs';\nimport Default, { Cmp, D as Renamed, NotStandalone, Plain, Child, WithForeignBase, D } from './index';\n@Directive({ hostDirectives: [Plain, Cmp, NotStandalone] }) export class A1 {}\n@Directive({ hostDirectives: [ns.D, ns.Plain] }) export class A2 {}\n@Directive({ hostDirectives: [{ directive: Renamed, inputs: ['r', 'zz'] }, { directive: D, inputs: ['r: x'], outputs: ['q'] }] }) export class A3 {}\n@Component({ template: '', hostDirectives: [Default, { directive: Child, inputs: ['x'] }] }) export class A4 {}\n@Directive({ hostDirectives: [WithForeignBase, { directive: WithForeignBase, inputs: ['al: t'] }] }) export class A5 {}\n@Directive({ hostDirectives: ns.LIST }) export class A6 {}\n// Fine ones.\n@Directive({ hostDirectives: [{ directive: D, inputs: ['r: s', 'x'], outputs: ['o'] }, { directive: ns.Child, inputs: ['r'] }] }) export class V1 {}\n@Component({ template: '', hostDirectives: [{ directive: WithForeignBase, inputs: ['r', 'al'] }] }) export class V2 {}\n",
+        "index.ts": "export * from './dirs';\nexport { default } from './dirs';\n",
+        "dirs.ts": "import { Component, Directive, EventEmitter, Input, Output } from '@angular/core';\nimport { Foreign } from './foreign';\nconst REQUIRED = { required: true };\n@Directive() export class D { @Input(REQUIRED) r: any; @Input() x: any; @Output() o = new EventEmitter(); }\n@Directive() export class Child extends D { @Input() override x: any; }\n@Directive() export class WithForeignBase extends Foreign { @Input({ required: true, alias: 'al' }) b: any; @Input() t: any; }\n@Directive({ selector: '[n]', standalone: false }) export class NotStandalone {}\n@Component({ selector: 'c-c', template: '' }) export class Cmp {}\nexport class Plain {}\n@Directive() export default class Default { @Input({ required: true }) d: any; }\nexport const LIST = [Plain];\n",
+        "foreign.ts": "import { Directive, Input } from '@angular/core';\n@Directive() export class Foreign { @Input({ required: true }) r: any; }\n"
+      },
+      "errors": [
+        {
+          "code": "NG2013",
+          "file": "imported_host_directives.ts",
+          "at": "4:31+5",
+          "message": "Plain must be a standalone directive to be used as a host directive"
+        },
+        {
+          "code": "NG2015",
+          "file": "imported_host_directives.ts",
+          "at": "4:38+3",
+          "message": "Host directive Cmp cannot be a component"
+        },
+        {
+          "code": "NG2014",
+          "file": "imported_host_directives.ts",
+          "at": "4:43+13",
+          "message": "Host directive NotStandalone must be standalone"
+        },
+        {
+          "code": "NG2019",
+          "file": "imported_host_directives.ts",
+          "at": "5:30+16",
+          "message": "Required input 'r' from host directive D must be exposed"
+        },
+        {
+          "code": "NG2013",
+          "file": "imported_host_directives.ts",
+          "at": "5:30+16",
+          "message": "Plain must be a standalone directive to be used as a host directive"
+        },
+        {
+          "code": "NG2017",
+          "file": "imported_host_directives.ts",
+          "at": "6:44+7",
+          "message": "Directive D does not have an input with a public name of zz"
+        },
+        {
+          "code": "NG2018",
+          "file": "imported_host_directives.ts",
+          "at": "6:89+1",
+          "message": "Cannot alias input r of host directive D to x, because it already has a different input with the same public name"
+        },
+        {
+          "code": "NG2017",
+          "file": "imported_host_directives.ts",
+          "at": "6:89+1",
+          "message": "Directive D does not have an output with a public name of q"
+        },
+        {
+          "code": "NG2019",
+          "file": "imported_host_directives.ts",
+          "at": "7:45+7",
+          "message": "Required input 'd' from host directive Default must be exposed"
+        },
+        {
+          "code": "NG2019",
+          "file": "imported_host_directives.ts",
+          "at": "7:67+5",
+          "message": "Required input 'r' from host directive Child must be exposed"
+        },
+        {
+          "code": "NG2019",
+          "file": "imported_host_directives.ts",
+          "at": "8:31+15",
+          "message": "Required inputs 'r', 'al' from host directive WithForeignBase must be exposed"
+        },
+        {
+          "code": "NG2018",
+          "file": "imported_host_directives.ts",
+          "at": "8:61+15",
+          "message": "Cannot alias input al of host directive WithForeignBase to t, because it already has a different input with the same public name"
+        },
+        {
+          "code": "NG2019",
+          "file": "imported_host_directives.ts",
+          "at": "8:61+15",
+          "message": "Required input 'r' from host directive WithForeignBase must be exposed"
+        },
+        {
+          "code": "NG2013",
+          "file": "imported_host_directives.ts",
+          "at": "9:30+7",
+          "message": "Plain must be a standalone directive to be used as a host directive"
+        }
+      ]
+    },
+    {
+      "name": "lists_of_constants",
+      "files": {
+        "lists_of_constants.ts": "import { Component, Directive, NgModule } from '@angular/core';\n@Directive({ selector: '[d]' }) export class Dir {}\nconst FUNCTION = () => {};\nconst ALIAS = FUNCTION;\nconst TUPLE = [() => {}] as const;\nconst LIST = [Dir, FUNCTION];\nconst NESTED = [Dir, [FUNCTION, TUPLE]];\nconst CREATED = [Dir, new Dir()];\nconst { bound } = { bound: [() => 1] };\nlet variable = [/a/];\nconst CLASSES = [Dir, [Dir]];\n// What ngtsc can't evaluate, through constants.\n@Component({ template: '', imports: [TUPLE] }) export class A1 {}\n@Component({ template: '', imports: [FUNCTION, Dir] }) export class A2 {}\n@Component({ template: '', imports: [ALIAS] }) export class A3 {}\n@Component({ template: '', imports: LIST }) export class A4 {}\n@Component({ template: '', imports: FUNCTION }) export class A5 {}\n@Component({ template: '', imports: [...TUPLE] }) export class A6 {}\n@Component({ template: '', imports: [...LIST] }) export class A7 {}\n@Component({ template: '', imports: [...[() => {}, Dir]] }) export class A8 {}\n@Component({ template: '', imports: [...[FUNCTION, Dir], 'a'] }) export class A9 {}\n@Component({ template: '', imports: [NESTED] }) export class A10 {}\n@Component({ template: '', imports: NESTED }) export class A11 {}\n@Component({ template: '', imports: [CREATED, variable, bound] }) export class A12 {}\n@Component({ template: '', imports: [[TUPLE], Dir] }) export class A13 {}\n@Component({ template: '', imports: [Dir, ...LIST] }) export class A14 {}\n// `deferredImports` and `schemas`.\n@Component({ template: '@defer {<b></b>}', deferredImports: { a: [TUPLE], b: LIST, c: FUNCTION } }) export class B1 {}\n@Component({ template: '', schemas: TUPLE }) export class B2 {}\n@Component({ template: '', schemas: [FUNCTION] }) export class B3 {}\n@Component({ template: '', schemas: FUNCTION }) export class B4 {}\n// An NgModule's lists.\n@NgModule({ imports: [TUPLE] }) export class C1 {}\n@NgModule({ exports: [Dir, ALIAS] }) export class C2 {}\n@NgModule({ imports: LIST }) export class C3 {}\n@NgModule({ imports: FUNCTION }) export class C4 {}\n@NgModule({ exports: [...TUPLE] }) export class C5 {}\n@NgModule({ imports: [Dir, ...LIST, 'a'] }) export class C6 {}\n@NgModule({ exports: [Dir, NESTED] }) export class C7 {}\n@NgModule({ schemas: TUPLE }) export class C8 {}\n// Fine ones.\n@Component({ template: '', imports: [CLASSES, ...CLASSES] }) export class D1 {}\n@NgModule({ imports: [CLASSES], exports: CLASSES }) export class D2 {}\n"
+      },
+      "errors": [
+        {
+          "code": "NG1010",
+          "at": "13:38+5",
+          "message": "'imports' must be an array of components, directives, pipes, or NgModules. Value is of type '[(not statically analyzable)]'"
+        },
+        {
+          "code": "NG1010",
+          "at": "14:38+8",
+          "message": "'imports' must be an array of components, directives, pipes, or NgModules. Value could not be determined statically",
+          "related": ["3:18+8 This syntax is not supported"]
+        },
+        {
+          "code": "NG1010",
+          "at": "15:38+5",
+          "message": "'imports' must be an array of components, directives, pipes, or NgModules. Value could not be determined statically",
+          "related": [
+            "4:15+8 Unable to evaluate this expression statically",
+            "3:18+8 This syntax is not supported"
+          ]
+        },
+        {
+          "code": "NG1010",
+          "at": "16:37+4",
+          "message": "'imports' must be an array of components, directives, pipes, or NgModules. Value is of type '[Dir, (not statically analyzable)]'"
+        },
+        {
+          "code": "NG1010",
+          "at": "17:37+8",
+          "message": "'imports' must be an array of components, directives, pipes, or NgModules. Value could not be determined statically",
+          "related": ["3:18+8 This syntax is not supported"]
+        },
+        {
+          "code": "NG1010",
+          "at": "18:38+8",
+          "message": "'imports' must be an array of components, directives, pipes, or NgModules. Value could not be determined statically",
+          "related": ["5:16+8 This syntax is not supported"]
+        },
+        {
+          "code": "NG1010",
+          "at": "19:37+9",
+          "message": "'imports' must be an array of components, directives, pipes, or NgModules. Value is of type '[Dir, (not statically analyzable)]'"
+        },
+        {
+          "code": "NG1010",
+          "at": "20:42+8",
+          "message": "'imports' must be an array of components, directives, pipes, or NgModules. Value could not be determined statically",
+          "related": ["20:42+8 This syntax is not supported"]
+        },
+        {
+          "code": "NG1010",
+          "at": "21:37+25",
+          "message": "'imports' must be an array of components, directives, pipes, or NgModules. Value is of type '[(not statically analyzable), Dir, string]'"
+        },
+        {
+          "code": "NG1010",
+          "at": "21:42+8",
+          "message": "'imports' must be an array of components, directives, pipes, or NgModules. Value could not be determined statically",
+          "related": ["3:18+8 This syntax is not supported"]
+        },
+        {
+          "code": "NG1010",
+          "at": "22:38+6",
+          "message": "'imports' must be an array of components, directives, pipes, or NgModules. Value is of type '[(not statically analyzable), Array]'"
+        },
+        {
+          "code": "NG1010",
+          "at": "22:38+6",
+          "message": "'imports' must be an array of components, directives, pipes, or NgModules. Value is of type '[(not statically analyzable)]'"
+        },
+        {
+          "code": "NG1010",
+          "at": "23:37+6",
+          "message": "'imports' must be an array of components, directives, pipes, or NgModules. Value is of type '[(not statically analyzable), Array]'"
+        },
+        {
+          "code": "NG1010",
+          "at": "23:37+6",
+          "message": "'imports' must be an array of components, directives, pipes, or NgModules. Value is of type '[(not statically analyzable)]'"
+        },
+        {
+          "code": "NG1010",
+          "at": "24:38+7",
+          "message": "'imports' must be an array of components, directives, pipes, or NgModules. Value is of type '[Dir, (not statically analyzable)]'"
+        },
+        {
+          "code": "NG1010",
+          "at": "24:47+8",
+          "message": "'imports' must be an array of components, directives, pipes, or NgModules. Value is of type '[(not statically analyzable)]'"
+        },
+        {
+          "code": "NG1010",
+          "at": "24:57+5",
+          "message": "'imports' must be an array of components, directives, pipes, or NgModules. Value is of type '[(not statically analyzable)]'"
+        },
+        {
+          "code": "NG1010",
+          "at": "25:39+5",
+          "message": "'imports' must be an array of components, directives, pipes, or NgModules. Value is of type '[(not statically analyzable)]'"
+        },
+        {
+          "code": "NG1010",
+          "at": "26:37+14",
+          "message": "'imports' must be an array of components, directives, pipes, or NgModules. Value is of type '[Dir, Dir, (not statically analyzable)]'"
+        },
+        {
+          "code": "NG1010",
+          "at": "28:67+5",
+          "message": "'imports' must be an array of components, directives, pipes, or NgModules. Value is of type '[(not statically analyzable)]'"
+        },
+        {
+          "code": "NG1010",
+          "at": "28:78+4",
+          "message": "'imports' must be an array of components, directives, pipes, or NgModules. Value is of type '[Dir, (not statically analyzable)]'"
+        },
+        {
+          "code": "NG1010",
+          "at": "28:87+8",
+          "message": "'imports' must be an array of components, directives, pipes, or NgModules. Value could not be determined statically",
+          "related": ["3:18+8 This syntax is not supported"]
+        },
+        {
+          "code": "NG1010",
+          "at": "29:37+5",
+          "message": "Component.schemas must be an array of schemas Value is of type '[(not statically analyzable)]'"
+        },
+        {
+          "code": "NG1010",
+          "at": "30:37+10",
+          "message": "Component.schemas must be an array of schemas Value is of type '[(not statically analyzable)]'"
+        },
+        {
+          "code": "NG1010",
+          "at": "31:37+8",
+          "message": "Component.schemas must be an array Value could not be determined statically",
+          "related": ["3:18+8 This syntax is not supported"]
+        },
+        {
+          "code": "NG1010",
+          "at": "33:22+7",
+          "message": "Value at position 0 in the NgModule.imports of C1 is not a reference Value could not be determined statically",
+          "related": ["5:16+8 This syntax is not supported"]
+        },
+        {
+          "code": "NG1010",
+          "at": "34:22+12",
+          "message": "Value at position 1 in the NgModule.exports of C2 is not a reference Value could not be determined statically",
+          "related": [
+            "34:28+5 Unable to evaluate this expression statically",
+            "4:15+8 Unable to evaluate this expression statically",
+            "3:18+8 This syntax is not supported"
+          ]
+        },
+        {
+          "code": "NG1010",
+          "at": "35:22+4",
+          "message": "Value at position 1 in the NgModule.imports of C3 is not a reference Value could not be determined statically",
+          "related": [
+            "6:20+8 Unable to evaluate this expression statically",
+            "3:18+8 This syntax is not supported"
+          ]
+        },
+        {
+          "code": "NG1010",
+          "at": "36:22+8",
+          "message": "Expected array when reading the NgModule.imports of C4 Value could not be determined statically",
+          "related": ["3:18+8 This syntax is not supported"]
+        },
+        {
+          "code": "NG1010",
+          "at": "37:22+10",
+          "message": "Value at position 0 in the NgModule.exports of C5 is not a reference Value could not be determined statically",
+          "related": ["5:16+8 This syntax is not supported"]
+        },
+        {
+          "code": "NG1010",
+          "at": "38:22+19",
+          "message": "Value at position 2 in the NgModule.imports of C6 is not a reference Value could not be determined statically",
+          "related": [
+            "6:20+8 Unable to evaluate this expression statically",
+            "3:18+8 This syntax is not supported"
+          ]
+        },
+        {
+          "code": "NG1010",
+          "at": "39:22+13",
+          "message": "Value at position 2 in the NgModule.exports of C7 is not a reference Value could not be determined statically",
+          "related": [
+            "7:23+8 Unable to evaluate this expression statically",
+            "3:18+8 This syntax is not supported"
+          ]
+        },
+        {
+          "code": "NG1010",
+          "at": "40:22+5",
+          "message": "NgModule.schemas must be an array of schemas Value is of type '[(not statically analyzable)]'"
+        }
+      ]
+    },
+    {
+      "name": "lists_with_values_of_other_files",
+      "files": {
+        "lists_with_values_of_other_files.ts": "import { Component, Directive, NgModule } from '@angular/core';\nimport * as lib from './lib';\nimport { LIST, make } from './lib';\n@Directive({ selector: '[d]' }) export class Dir {}\nconst VALUES = [LIST, [make()], ...LIST, lib.LIST, lib.make(), lib.Other];\n@Component({ template: '', imports: [VALUES, Dir] }) export class A1 {}\n@NgModule({ imports: [VALUES], exports: [...VALUES] }) export class A2 {}\n",
+        "lib.ts": "import { Directive } from '@angular/core';\n@Directive({ selector: '[o]' }) export class Other {}\nexport const LIST = [Other];\nexport function make() { return Other; }\n"
+      },
+      "errors": []
+    },
+    {
+      "name": "undecorated_member_names",
+      "files": {
+        "undecorated_member_names.ts": "import {Directive, HostBinding, Input} from '@angular/core';\nexport class Hook { ngOnInit() {} }\nexport class StringHook { 'ngOnInit'() {} }\nexport class ComputedHook { ['ngOnInit']() {} }\nexport class Named { @Input() a = 1; }\nexport class StringNamed { @Input() 'a-b' = 1; }\nexport class NumberNamed { @Input() 1 = 2; }\nexport class ComputedNamed { @Input() ['a'] = 2; }\nexport class TemplateNamed { @HostBinding('title') [`a`] = 2; }\n@Directive() export class D { @Input() [`a`] = 2; }\n"
+      },
+      "errors": [
+        {
+          "code": "NG2007",
+          "at": "2:14+4",
+          "message": "Class is using Angular features but is not decorated. Please add an explicit Angular decorator"
+        },
+        {
+          "code": "NG2007",
+          "at": "3:14+10",
+          "message": "Class is using Angular features but is not decorated. Please add an explicit Angular decorator"
+        },
+        {
+          "code": "NG2007",
+          "at": "5:14+5",
+          "message": "Class is using Angular features but is not decorated. Please add an explicit Angular decorator"
+        },
+        {
+          "code": "NG2007",
+          "at": "6:14+11",
+          "message": "Class is using Angular features but is not decorated. Please add an explicit Angular decorator"
+        }
+      ]
+    },
+    {
+      "name": "host_directives_wrapped",
+      "files": {
+        "host_directives_wrapped.ts": "import {Directive} from '@angular/core';\n@Directive({selector: 'a', hostDirectives: [] as any}) export class A {}\n@Directive({selector: 'b', hostDirectives: ([])!}) export class B {}\n@Directive({selector: 'c', hostDirectives: [] satisfies any}) export class C {}\n@Directive({selector: 'd', hostDirectives: <any>[]}) export class D {}\n"
+      },
+      "errors": [
+        {
+          "code": "NG1010",
+          "at": "4:44+16",
+          "message": "hostDirectives must be an array Value could not be determined statically",
+          "related": ["4:44+16 This syntax is not supported"]
+        },
+        {
+          "code": "NG1010",
+          "at": "5:44+7",
+          "message": "hostDirectives must be an array Value could not be determined statically",
+          "related": ["5:44+7 This syntax is not supported"]
+        }
+      ]
+    },
+    {
+      "name": "first_decorator_of_a_kind",
+      "options": {
+        "strictInjectionParameters": true
+      },
+      "files": {
+        "first_decorator_of_a_kind.ts": "import {Directive, Injectable} from '@angular/core';\n@Directive({selector: '[a]'}) @Directive() export class A { constructor(x: string) {} }\n@Directive() @Directive({selector: '[b]'}) export class B { constructor(x: string) {} }\n@Injectable() @Injectable({providedIn: 'root', useValue: 1}) export class C { constructor(x: string) {} }\n@Injectable({providedIn: 'root', useValue: 1}) @Injectable() export class D { constructor(x: string) {} }\n"
+      },
+      "errors": [
+        {
+          "code": "NG2003",
+          "at": "2:73+1",
+          "message": "No suitable injection token for parameter 'x' of class 'A'. Consider using the @Inject decorator to specify an injection token",
+          "related": ["2:76+6 This type is not supported as injection token"]
+        },
+        {
+          "code": "NG2003",
+          "at": "4:91+1",
+          "message": "No suitable injection token for parameter 'x' of class 'C'. Consider using the @Inject decorator to specify an injection token",
+          "related": ["4:94+6 This type is not supported as injection token"]
+        }
+      ]
+    },
+    {
+      "name": "uses_of_failed_classes",
+      "files": {
+        "uses_of_failed_classes.ts": "import {Component, Directive, Injectable, NgModule, Pipe} from \"@angular/core\";\nexport class Dep {}\n@Component({selector: 1 as any, template: ''}) export class BadCmp { constructor(a: Dep) {} }\n@Directive({selector: 1 as any}) export class BadDir { constructor(a: Dep) {} }\n@Pipe({name: 1 as any}) export class BadPipe { constructor(a: Dep) {} transform() {} }\n@NgModule({imports: 1 as any}) export class BadMod { constructor(a: Dep) {} }\n@Injectable(1 as any) export class BadInj { constructor(a: Dep) {} }\n@Injectable() @Directive({selector: 1 as any}) export class HalfBad { constructor(a: Dep) {} }\n@Component({selector: 'x', template: '', providers: [BadCmp, BadDir, BadPipe, BadMod, BadInj, HalfBad]}) export class UseP {}\n@Component({selector: 'y', template: '', imports: [BadCmp, BadDir, BadPipe, BadMod, HalfBad]}) export class UseI {}\n@Component({selector: 'yd', template: '@defer {<b></b>}', deferredImports: [BadCmp, BadDir, BadPipe]} as any) export class UseD {}\n@Directive({selector: 'z', hostDirectives: [BadDir, BadCmp, HalfBad]}) export class UseH {}\n@Directive({selector: 'e1'}) export class E1 extends BadCmp {}\n@Directive({selector: 'e2'}) export class E2 extends BadDir {}\n@Directive({selector: 'e3'}) export class E3 extends HalfBad {}\n@Injectable() export class E4 extends BadInj {}\n@Pipe({name: 'e5'}) export class E5 extends BadPipe {}\n@Component({selector: 'e6', template: ''}) export class E6 extends BadMod {}\n@NgModule({declarations: [BadCmp, BadDir, BadPipe]}) export class ModD {}\n@NgModule({imports: [BadCmp, BadDir, BadPipe, BadMod]}) export class ModI {}\n@NgModule({exports: [BadCmp, BadDir, BadPipe, BadMod], providers: [BadInj, {provide: 1, useClass: BadInj}]}) export class ModE {}\n@NgModule({bootstrap: [BadCmp]}) export class ModB {}\n@Component({selector: 'nf', template: '', styleUrls: 5 as any}) export class SoftBad { constructor(a: Dep) {} }\n@Component({selector: 'nf2', template: '', imports: 5 as any}) export class SoftBad2 { constructor(a: Dep) {} }\n@Component({selector: 'xx', template: '', providers: [SoftBad, SoftBad2], imports: [SoftBad, SoftBad2]}) export class UseS {}\n@Component({selector: 'e7', template: ''}) export class E7 extends SoftBad {}\n@Component({selector: 'e8', template: ''}) export class E8 extends SoftBad2 {}\n"
+      },
+      "errors": [
+        {
+          "code": "NG1010",
+          "at": "3:23+8",
+          "message": "selector must be a string Value is of type 'number'"
+        },
+        {
+          "code": "NG1010",
+          "at": "4:23+8",
+          "message": "selector must be a string Value is of type 'number'"
+        },
+        {
+          "code": "NG1010",
+          "at": "5:14+8",
+          "message": "@Pipe.name must be a string Value is of type 'number'"
+        },
+        {
+          "code": "NG1010",
+          "at": "6:21+8",
+          "message": "Expected array when reading the NgModule.imports of BadMod Value is of type 'number'"
+        },
+        {
+          "code": "NG1001",
+          "at": "7:13+8",
+          "message": "@Injectable argument must be an object literal"
+        },
+        {
+          "code": "NG1010",
+          "at": "8:37+8",
+          "message": "selector must be a string Value is of type 'number'"
+        },
+        {
+          "code": "NG2005",
+          "at": "9:54+6",
+          "message": "The class 'BadCmp' cannot be created via dependency injection, as it does not have an Angular decorator. This will result in an error at runtime. Either add the @Injectable() decorator to 'BadCmp', or configure a different provider (such as a provider with 'useFactory')",
+          "related": ["3:1+93 'BadCmp' is declared here"]
+        },
+        {
+          "code": "NG2005",
+          "at": "9:62+6",
+          "message": "The class 'BadDir' cannot be created via dependency injection, as it does not have an Angular decorator. This will result in an error at runtime. Either add the @Injectable() decorator to 'BadDir', or configure a different provider (such as a provider with 'useFactory')",
+          "related": ["4:1+79 'BadDir' is declared here"]
+        },
+        {
+          "code": "NG2005",
+          "at": "9:70+7",
+          "message": "The class 'BadPipe' cannot be created via dependency injection, as it does not have an Angular decorator. This will result in an error at runtime. Either add the @Injectable() decorator to 'BadPipe', or configure a different provider (such as a provider with 'useFactory')",
+          "related": ["5:1+86 'BadPipe' is declared here"]
+        },
+        {
+          "code": "NG2005",
+          "at": "9:79+6",
+          "message": "The class 'BadMod' cannot be created via dependency injection, as it does not have an Angular decorator. This will result in an error at runtime. Either add the @Injectable() decorator to 'BadMod', or configure a different provider (such as a provider with 'useFactory')",
+          "related": ["6:1+77 'BadMod' is declared here"]
+        },
+        {
+          "code": "NG2005",
+          "at": "9:87+6",
+          "message": "The class 'BadInj' cannot be created via dependency injection, as it does not have an Angular decorator. This will result in an error at runtime. Either add the @Injectable() decorator to 'BadInj', or configure a different provider (such as a provider with 'useFactory')",
+          "related": ["7:1+68 'BadInj' is declared here"]
+        },
+        {
+          "code": "NG2012",
+          "at": "10:52+6",
+          "message": "Component imports must be standalone components, directives, pipes, or must be NgModules"
+        },
+        {
+          "code": "NG2012",
+          "at": "10:60+6",
+          "message": "Component imports must be standalone components, directives, pipes, or must be NgModules"
+        },
+        {
+          "code": "NG2012",
+          "at": "10:68+7",
+          "message": "Component imports must be standalone components, directives, pipes, or must be NgModules"
+        },
+        {
+          "code": "NG2012",
+          "at": "10:77+6",
+          "message": "Component imports must be standalone components, directives, pipes, or must be NgModules"
+        },
+        {
+          "code": "NG2012",
+          "at": "10:85+7",
+          "message": "Component imports must be standalone components, directives, pipes, or must be NgModules"
+        },
+        {
+          "code": "NG1010",
+          "at": "11:76+25",
+          "message": "'deferredImports' must be an object mapping block names to dependency arrays. Value is of type '[BadCmp, BadDir, BadPipe]'"
+        },
+        {
+          "code": "NG2013",
+          "at": "12:45+6",
+          "message": "BadDir must be a standalone directive to be used as a host directive"
+        },
+        {
+          "code": "NG2013",
+          "at": "12:53+6",
+          "message": "BadCmp must be a standalone directive to be used as a host directive"
+        },
+        {
+          "code": "NG2013",
+          "at": "12:61+7",
+          "message": "HalfBad must be a standalone directive to be used as a host directive"
+        },
+        {
+          "code": "NG2006",
+          "at": "13:43+2",
+          "message": "The directive E1 inherits its constructor from BadCmp, but the latter does not have an Angular decorator of its own. Dependency injection will not be able to resolve the parameters of BadCmp's constructor. Either add a @Directive decorator to BadCmp, or add an explicit constructor to E1"
+        },
+        {
+          "code": "NG2006",
+          "at": "14:43+2",
+          "message": "The directive E2 inherits its constructor from BadDir, but the latter does not have an Angular decorator of its own. Dependency injection will not be able to resolve the parameters of BadDir's constructor. Either add a @Directive decorator to BadDir, or add an explicit constructor to E2"
+        },
+        {
+          "code": "NG2006",
+          "at": "16:28+2",
+          "message": "The injectable E4 inherits its constructor from BadInj, but the latter does not have an Angular decorator of its own. Dependency injection will not be able to resolve the parameters of BadInj's constructor. Either add a @Injectable decorator to BadInj, or add an explicit constructor to E4"
+        },
+        {
+          "code": "NG2006",
+          "at": "18:57+2",
+          "message": "The component E6 inherits its constructor from BadMod, but the latter does not have an Angular decorator of its own. Dependency injection will not be able to resolve the parameters of BadMod's constructor. Either add a @Directive decorator to BadMod, or add an explicit constructor to E6"
+        },
+        {
+          "code": "NG6001",
+          "at": "19:27+6",
+          "message": "The class 'BadCmp' is listed in the declarations of the NgModule 'ModD', but is not a directive, a component, or a pipe. Either remove it from the NgModule's declarations, or add an appropriate Angular decorator",
+          "related": ["3:61+6 'BadCmp' is declared here"]
+        },
+        {
+          "code": "NG6001",
+          "at": "19:35+6",
+          "message": "The class 'BadDir' is listed in the declarations of the NgModule 'ModD', but is not a directive, a component, or a pipe. Either remove it from the NgModule's declarations, or add an appropriate Angular decorator",
+          "related": ["4:47+6 'BadDir' is declared here"]
+        },
+        {
+          "code": "NG6001",
+          "at": "19:43+7",
+          "message": "The class 'BadPipe' is listed in the declarations of the NgModule 'ModD', but is not a directive, a component, or a pipe. Either remove it from the NgModule's declarations, or add an appropriate Angular decorator",
+          "related": ["5:38+7 'BadPipe' is declared here"]
+        },
+        {
+          "code": "NG6002",
+          "at": "20:22+6",
+          "message": "'BadCmp' does not appear to be an NgModule class",
+          "related": ["3:61+6 Is it missing an @NgModule annotation?"]
+        },
+        {
+          "code": "NG6002",
+          "at": "20:30+6",
+          "message": "'BadDir' does not appear to be an NgModule class",
+          "related": ["4:47+6 Is it missing an @NgModule annotation?"]
+        },
+        {
+          "code": "NG6002",
+          "at": "20:38+7",
+          "message": "'BadPipe' does not appear to be an NgModule class",
+          "related": ["5:38+7 Is it missing an @NgModule annotation?"]
+        },
+        {
+          "code": "NG6002",
+          "at": "20:47+6",
+          "message": "'BadMod' does not appear to be an NgModule class",
+          "related": ["6:45+6 Is it missing an @NgModule annotation?"]
+        },
+        {
+          "code": "NG6003",
+          "at": "21:22+6",
+          "message": "'BadCmp' does not appear to be an NgModule, Component, Directive, or Pipe class",
+          "related": ["3:61+6 Is it missing an Angular annotation?"]
+        },
+        {
+          "code": "NG6003",
+          "at": "21:30+6",
+          "message": "'BadDir' does not appear to be an NgModule, Component, Directive, or Pipe class",
+          "related": ["4:47+6 Is it missing an Angular annotation?"]
+        },
+        {
+          "code": "NG6003",
+          "at": "21:38+7",
+          "message": "'BadPipe' does not appear to be an NgModule, Component, Directive, or Pipe class",
+          "related": ["5:38+7 Is it missing an Angular annotation?"]
+        },
+        {
+          "code": "NG6003",
+          "at": "21:47+6",
+          "message": "'BadMod' does not appear to be an NgModule, Component, Directive, or Pipe class",
+          "related": ["6:45+6 Is it missing an Angular annotation?"]
+        },
+        {
+          "code": "NG2005",
+          "at": "21:68+6",
+          "message": "The class 'BadInj' cannot be created via dependency injection, as it does not have an Angular decorator. This will result in an error at runtime. Either add the @Injectable() decorator to 'BadInj', or configure a different provider (such as a provider with 'useFactory')",
+          "related": ["7:1+68 'BadInj' is declared here"]
+        },
+        {
+          "code": "NG2005",
+          "at": "21:99+6",
+          "message": "The class 'BadInj' cannot be created via dependency injection, as it does not have an Angular decorator. This will result in an error at runtime. Either add the @Injectable() decorator to 'BadInj', or configure a different provider (such as a provider with 'useFactory')",
+          "related": ["7:1+68 'BadInj' is declared here"]
+        },
+        {
+          "code": "NG1010",
+          "at": "23:54+8",
+          "message": "styleUrls must be an array of strings Value is of type 'number'"
+        },
+        {
+          "code": "NG1010",
+          "at": "24:53+8",
+          "message": "'imports' must be an array of components, directives, pipes, or NgModules. Value is of type 'number'"
+        },
+        {
+          "code": "NG2005",
+          "at": "25:55+7",
+          "message": "The class 'SoftBad' cannot be created via dependency injection, as it does not have an Angular decorator. This will result in an error at runtime. Either add the @Injectable() decorator to 'SoftBad', or configure a different provider (such as a provider with 'useFactory')",
+          "related": ["23:1+111 'SoftBad' is declared here"]
+        },
+        {
+          "code": "NG2012",
+          "at": "25:85+7",
+          "message": "Component imports must be standalone components, directives, pipes, or must be NgModules"
+        },
+        {
+          "code": "NG2006",
+          "at": "26:57+2",
+          "message": "The component E7 inherits its constructor from SoftBad, but the latter does not have an Angular decorator of its own. Dependency injection will not be able to resolve the parameters of SoftBad's constructor. Either add a @Directive decorator to SoftBad, or add an explicit constructor to E7"
+        }
+      ]
+    },
+    {
+      "name": "uses_of_classes_without_token",
+      "options": {
+        "strictInjectionParameters": true
+      },
+      "files": {
+        "uses_of_classes_without_token.ts": "import {Component, Directive, Injectable, Pipe} from '@angular/core';\n@Component({selector: 'u', template: '', providers: [Cmp, Dir, Lenient, Inj, Abs, Both]}) export class Use {}\n@Component({selector: 'a', template: ''}) export class Cmp { constructor(a: string) {} }\n@Directive({selector: 'b'}) export class Dir { constructor(a: string) {} }\n@Directive() export class Lenient { constructor(a: string) {} }\n@Injectable() export class Inj { constructor(a: string) {} }\n@Injectable() export abstract class Abs { constructor(a: string) {} }\n@Injectable({providedIn: 'root', useValue: 1}) @Pipe({name: 'p'}) export class Both { constructor(a: string) {} transform() {} }\n@Directive({selector: 'e1'}) export class E1 extends Cmp {}\n@Directive({selector: 'e2'}) export class E2 extends Dir {}\n@Directive({selector: 'e3'}) export class E3 extends Lenient {}\n@Injectable() export class E4 extends Inj {}\n@Injectable() export class E5 extends Both {}\n"
+      },
+      "errors": [
+        {
+          "code": "NG2005",
+          "at": "2:54+3",
+          "message": "The class 'Cmp' cannot be created via dependency injection, as it does not have an Angular decorator. This will result in an error at runtime. Either add the @Injectable() decorator to 'Cmp', or configure a different provider (such as a provider with 'useFactory')",
+          "related": ["3:1+88 'Cmp' is declared here"]
+        },
+        {
+          "code": "NG2005",
+          "at": "2:59+3",
+          "message": "The class 'Dir' cannot be created via dependency injection, as it does not have an Angular decorator. This will result in an error at runtime. Either add the @Injectable() decorator to 'Dir', or configure a different provider (such as a provider with 'useFactory')",
+          "related": ["4:1+74 'Dir' is declared here"]
+        },
+        {
+          "code": "NG2005",
+          "at": "2:73+3",
+          "message": "The class 'Inj' cannot be created via dependency injection, as it does not have an Angular decorator. This will result in an error at runtime. Either add the @Injectable() decorator to 'Inj', or configure a different provider (such as a provider with 'useFactory')",
+          "related": ["6:1+60 'Inj' is declared here"]
+        },
+        {
+          "code": "NG2003",
+          "at": "3:74+1",
+          "message": "No suitable injection token for parameter 'a' of class 'Cmp'. Consider using the @Inject decorator to specify an injection token",
+          "related": ["3:77+6 This type is not supported as injection token"]
+        },
+        {
+          "code": "NG2003",
+          "at": "4:60+1",
+          "message": "No suitable injection token for parameter 'a' of class 'Dir'. Consider using the @Inject decorator to specify an injection token",
+          "related": ["4:63+6 This type is not supported as injection token"]
+        },
+        {
+          "code": "NG2003",
+          "at": "6:46+1",
+          "message": "No suitable injection token for parameter 'a' of class 'Inj'. Consider using the @Inject decorator to specify an injection token",
+          "related": ["6:49+6 This type is not supported as injection token"]
+        },
+        {
+          "code": "NG2003",
+          "at": "8:99+1",
+          "message": "No suitable injection token for parameter 'a' of class 'Both'. Consider using the @Inject decorator to specify an injection token",
+          "related": ["8:102+6 This type is not supported as injection token"]
+        },
+        {
+          "code": "NG2006",
+          "at": "9:43+2",
+          "message": "The directive E1 inherits its constructor from Cmp, but the latter does not have an Angular decorator of its own. Dependency injection will not be able to resolve the parameters of Cmp's constructor. Either add a @Directive decorator to Cmp, or add an explicit constructor to E1"
+        },
+        {
+          "code": "NG2006",
+          "at": "10:43+2",
+          "message": "The directive E2 inherits its constructor from Dir, but the latter does not have an Angular decorator of its own. Dependency injection will not be able to resolve the parameters of Dir's constructor. Either add a @Directive decorator to Dir, or add an explicit constructor to E2"
+        },
+        {
+          "code": "NG2016",
+          "at": "11:43+2",
+          "message": "The directive E3 inherits its constructor from Lenient, but the latter has a constructor parameter that is not compatible with dependency injection. Either add an explicit constructor to E3 or change Lenient's constructor to use parameters that are valid for DI"
+        },
+        {
+          "code": "NG2006",
+          "at": "12:28+2",
+          "message": "The injectable E4 inherits its constructor from Inj, but the latter does not have an Angular decorator of its own. Dependency injection will not be able to resolve the parameters of Inj's constructor. Either add a @Injectable decorator to Inj, or add an explicit constructor to E4"
+        },
+        {
+          "code": "NG2016",
+          "at": "13:28+2",
+          "message": "The injectable E5 inherits its constructor from Both, but the latter has a constructor parameter that is not compatible with dependency injection. Either add an explicit constructor to E5 or change Both's constructor to use parameters that are valid for DI"
+        }
+      ]
+    },
+    {
+      "name": "values_ngtsc_never_reads",
+      "files": {
+        "values_ngtsc_never_reads.ts": "import {Component, Directive, ModuleWithProviders, NgModule} from '@angular/core';\n@Directive({selector: 'd-d'}) export class D {}\nfunction returned() { return [D]; }\nfunction computed() { const list = [D]; return list; }\ndeclare function declared(): any;\nconst arrow = () => D;\nconst list = [D, computed(), returned()] as const;\nconst object = {computed: computed(), returned: returned()};\nconst withMethod = {list: [D], method() { return D; }};\nclass K { static read = [D]; static computed = computed(); static nested = {list: [[computed()]]}; }\n\n@Component({template: '', imports: [K.computed]}) export class C1 {}\n@Component({template: '', imports: [list[1]]}) export class C2 {}\n@Component({template: '', imports: [object.computed]}) export class C3 {}\n@Component({template: '', imports: [object['computed']]}) export class C4 {}\n@Component({template: '', imports: [K.nested.list[0]]}) export class C5 {}\n@Component({template: '', imports: [computed()]}) export class C6 {}\n@Component({template: '', imports: computed()}) export class C7 {}\n@Component({template: '', imports: [computed()[0]]}) export class C8 {}\n@Component({template: '', imports: [declared()]}) export class C9 {}\n@Component({template: '', imports: [arrow()]}) export class C10 {}\n@Component({template: '', imports: [withMethod.list]}) export class C11 {}\n@Component({template: '', imports: [K.read, list[0], list[2], object.returned, returned(), returned()[0]]}) export class C12 {}\n\n@NgModule({}) export class M {\n  static typed(): ModuleWithProviders<M> { const module = M; return {ngModule: module}; }\n  static returned() { return {ngModule: M}; }\n  static computed() { const module = M; return {ngModule: module}; }\n}\n@NgModule({imports: [M.computed()]}) export class M1 {}\n@NgModule({exports: [K.computed]}) export class M2 {}\n@NgModule({declarations: list[1]}) export class M3 {}\n@NgModule({imports: [M.typed(), M.returned(), K.read, returned()]}) export class M4 {}\n"
+      },
+      "errors": [
+        {
+          "code": "NG1010",
+          "at": "12:37+10",
+          "message": "'imports' must be an array of components, directives, pipes, or NgModules. Value could not be determined statically",
+          "related": [
+            "10:48+10 Unable to evaluate function call of complex function. A function must have exactly one return statement",
+            "4:1+54 Function is declared here"
+          ]
+        },
+        {
+          "code": "NG1010",
+          "at": "13:37+7",
+          "message": "'imports' must be an array of components, directives, pipes, or NgModules. Value could not be determined statically",
+          "related": [
+            "7:18+10 Unable to evaluate function call of complex function. A function must have exactly one return statement",
+            "4:1+54 Function is declared here"
+          ]
+        },
+        {
+          "code": "NG1010",
+          "at": "14:37+15",
+          "message": "'imports' must be an array of components, directives, pipes, or NgModules. Value could not be determined statically",
+          "related": [
+            "8:27+10 Unable to evaluate function call of complex function. A function must have exactly one return statement",
+            "4:1+54 Function is declared here"
+          ]
+        },
+        {
+          "code": "NG1010",
+          "at": "15:37+18",
+          "message": "'imports' must be an array of components, directives, pipes, or NgModules. Value could not be determined statically",
+          "related": [
+            "8:27+10 Unable to evaluate function call of complex function. A function must have exactly one return statement",
+            "4:1+54 Function is declared here"
+          ]
+        },
+        {
+          "code": "NG1010",
+          "at": "16:37+16",
+          "message": "'imports' must be an array of components, directives, pipes, or NgModules. Value is of type '[(not statically analyzable)]'"
+        },
+        {
+          "code": "NG1010",
+          "at": "17:37+10",
+          "message": "'imports' must be an array of components, directives, pipes, or NgModules. Value could not be determined statically",
+          "related": [
+            "17:37+10 Unable to evaluate function call of complex function. A function must have exactly one return statement",
+            "4:1+54 Function is declared here"
+          ]
+        },
+        {
+          "code": "NG1010",
+          "at": "18:36+10",
+          "message": "'imports' must be an array of components, directives, pipes, or NgModules. Value could not be determined statically",
+          "related": [
+            "18:36+10 Unable to evaluate function call of complex function. A function must have exactly one return statement",
+            "4:1+54 Function is declared here"
+          ]
+        },
+        {
+          "code": "NG1010",
+          "at": "19:37+13",
+          "message": "'imports' must be an array of components, directives, pipes, or NgModules. Value could not be determined statically",
+          "related": [
+            "19:37+10 Unable to evaluate function call of complex function. A function must have exactly one return statement",
+            "4:1+54 Function is declared here"
+          ]
+        },
+        {
+          "code": "NG1010",
+          "at": "20:37+10",
+          "message": "'imports' must be an array of components, directives, pipes, or NgModules. Value could not be determined statically",
+          "related": [
+            "20:37+8 A value for 'declared' cannot be determined statically, as it is an external declaration"
+          ]
+        },
+        {
+          "code": "NG1010",
+          "at": "21:37+7",
+          "message": "'imports' must be an array of components, directives, pipes, or NgModules. Value could not be determined statically",
+          "related": [
+            "21:37+5 Unable to evaluate this expression statically",
+            "6:15+7 This syntax is not supported"
+          ]
+        },
+        {
+          "code": "NG1010",
+          "at": "22:37+15",
+          "message": "'imports' must be an array of components, directives, pipes, or NgModules. Value could not be determined statically",
+          "related": [
+            "22:37+10 Unable to evaluate this expression statically",
+            "9:20+35 Unable to evaluate statically"
+          ]
+        },
+        {
+          "code": "NG1010",
+          "at": "30:21+14",
+          "message": "Value at position 0 in the NgModule.imports of M1 is not a reference Value could not be determined statically",
+          "related": [
+            "30:22+12 Unable to evaluate function call of complex function. A function must have exactly one return statement",
+            "28:3+66 Function is declared here"
+          ]
+        },
+        {
+          "code": "NG1010",
+          "at": "31:21+12",
+          "message": "Value at position 0 in the NgModule.exports of M2 is not a reference Value could not be determined statically",
+          "related": [
+            "31:22+10 Unable to evaluate this expression statically",
+            "10:48+10 Unable to evaluate function call of complex function. A function must have exactly one return statement",
+            "4:1+54 Function is declared here"
+          ]
+        },
+        {
+          "code": "NG1010",
+          "at": "32:26+7",
+          "message": "Expected array when reading the NgModule.declarations of M3 Value could not be determined statically",
+          "related": [
+            "7:18+10 Unable to evaluate function call of complex function. A function must have exactly one return statement",
+            "4:1+54 Function is declared here"
+          ]
+        }
+      ]
+    }
+  ]
+}

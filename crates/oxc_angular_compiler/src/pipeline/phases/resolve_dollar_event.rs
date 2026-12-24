@@ -24,7 +24,7 @@ const DOLLAR_EVENT: &str = "$event";
 /// 2. Marks the listener as consuming $event
 ///
 /// Expressions stored as raw AST (Ast/ExpressionRef) cannot be rewritten here;
-/// they are still emitted correctly by the reify phase's `$event` special-case.
+/// resolve_names turns their `$event` into the same variable read.
 pub fn resolve_dollar_event(job: &mut ComponentCompilationJob<'_>) {
     // We need to borrow the expression store separately from the views
     // to avoid mutable borrow conflicts. We use a raw pointer to the store
@@ -124,7 +124,7 @@ fn resolve_dollar_event_in_expr<'a>(
                 crate::output::ast::OutputExpression::ReadVar(oxc_allocator::Box::new_in(
                     crate::output::ast::ReadVarExpr {
                         name: lexical.name.clone(),
-                        source_span: lexical.source_span,
+                        source_span: None,
                     },
                     &allocator,
                 )),
@@ -151,26 +151,12 @@ fn ast_expression_contains_dollar_event(
 
     match expr {
         AngularExpression::PropertyRead(pr) => {
-            if pr.name.as_str() == DOLLAR_EVENT {
-                // Check if receiver is implicit (just "$event" by itself)
-                if matches!(
-                    pr.receiver,
-                    AngularExpression::ImplicitReceiver(_) | AngularExpression::ThisReceiver(_)
-                ) {
-                    return true;
-                }
-            }
-            ast_expression_contains_dollar_event(&pr.receiver)
+            // `$event` by itself. `this.$event` is a read of the component's property.
+            (pr.name.as_str() == DOLLAR_EVENT
+                && matches!(pr.receiver, AngularExpression::ImplicitReceiver(_)))
+                || ast_expression_contains_dollar_event(&pr.receiver)
         }
         AngularExpression::SafePropertyRead(spr) => {
-            if spr.name.as_str() == DOLLAR_EVENT {
-                if matches!(
-                    spr.receiver,
-                    AngularExpression::ImplicitReceiver(_) | AngularExpression::ThisReceiver(_)
-                ) {
-                    return true;
-                }
-            }
             ast_expression_contains_dollar_event(&spr.receiver)
         }
         AngularExpression::Call(call) => {
@@ -241,7 +227,8 @@ fn ast_expression_contains_dollar_event(
             ast_expression_contains_dollar_event(&spread.expression)
         }
         AngularExpression::ArrowFunction(arrow) => {
-            ast_expression_contains_dollar_event(&arrow.body)
+            !arrow.parameters.iter().any(|param| param.name.as_str() == DOLLAR_EVENT)
+                && ast_expression_contains_dollar_event(&arrow.body)
         }
         // Leaf expressions
         AngularExpression::Empty(_)

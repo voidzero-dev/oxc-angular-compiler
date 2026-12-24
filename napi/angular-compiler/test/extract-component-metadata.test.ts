@@ -295,3 +295,16 @@ describe('extractComponentMetadataSync template', () => {
     expect(templateOf("'<p>a\\\nb</p>'")).toBe('<p>ab</p>')
   })
 })
+
+it('extractComponentMetadataSync gives the change detection strategy only when the class sets one', () => {
+  const strategy = (metadata: string) =>
+    extractComponentMetadataSync(
+      `import { ChangeDetectionStrategy, Component } from '@angular/core';
+@Component({ template: '', ${metadata} }) export class X {}`,
+      'x.component.ts',
+    )[0].changeDetection
+  expect(strategy('')).toBeUndefined()
+  for (const name of ['OnPush', 'Eager', 'Default']) {
+    expect(strategy(`changeDetection: ChangeDetectionStrategy.${name}`)).toBe(name)
+  }
+})

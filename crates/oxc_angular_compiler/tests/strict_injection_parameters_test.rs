@@ -82,7 +82,7 @@ fn run(body: &str, options: &TransformOptions) -> (Vec<Ng2003>, Vec<String>, Str
 fn classes(diags: &[Ng2003]) -> Vec<&str> {
     diags
         .iter()
-        .map(|d| d.message.rsplit("of class '").next().unwrap().trim_end_matches("'."))
+        .map(|d| d.message.rsplit("of class '").next().unwrap().split_once("'. ").unwrap().0)
         .collect()
 }
 
@@ -95,7 +95,10 @@ const TYPE_ONLY: &str = "This type is imported using a type-only import, which p
 
 fn ng2003(param: &str, class: &str, help: &str, labels: &[(&str, Option<&str>)]) -> Ng2003 {
     Ng2003 {
-        message: format!("No suitable injection token for parameter '{param}' of class '{class}'."),
+        message: format!(
+            "No suitable injection token for parameter '{param}' of class '{class}'. \
+             Find more at https://angular.dev/errors/NG2003"
+        ),
         help: help.to_string(),
         labels: labels.iter().map(|(t, m)| (t.to_string(), m.map(str::to_string))).collect(),
     }
@@ -358,9 +361,9 @@ fn service_conflict() {
     assert_eq!(other, other_off);
 }
 
-/// A nested class keeps its decorators when it is `jit: true` or names a
-/// binding of the enclosing function; ngtsc still checks its `@Injectable`
-/// (22.3.0, full and partial: NG2003 for N1, N2 and N3).
+/// A nested class keeps its decorators when it is `jit: true`; ngtsc still
+/// checks its `@Injectable` (22.3.0, full and partial: NG2003 for N1, N2,
+/// which reads a binding of the enclosing function, and N3).
 #[test]
 fn nested_classes() {
     let body = "export function f() {

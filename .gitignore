@@ -21,6 +21,9 @@ node_modules
 *.node
 /napi/angular-compiler/npm
 
+# Sources, bundles and results of the ngtsc specs harness
+/napi/angular-compiler/e2e/ngtsc-specs/.work
+
 # Claude Code
 .claude
 

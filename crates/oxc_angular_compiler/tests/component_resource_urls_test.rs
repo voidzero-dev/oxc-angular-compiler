@@ -153,7 +153,10 @@ export class B {}
     let result = transform("/app/a.component.ts", source, &options, &without);
     assert_eq!(result.missing_link_urls, vec!["./link.css", "./link.css"]);
     assert_eq!(result.diagnostics.len(), 2, "{}", error_messages(&result));
-    assert!(error_messages(&result).contains("COMPONENT_RESOURCE_NOT_FOUND"));
+    assert!(
+        error_messages(&result)
+            .contains("Could not find stylesheet file './link.css' linked from the template.")
+    );
     assert!(result.dependencies.contains(&"./link.css".to_string()), "{:?}", result.dependencies);
 
     // With it: compiled after the decorator's `styleUrl`, as ngtsc does.

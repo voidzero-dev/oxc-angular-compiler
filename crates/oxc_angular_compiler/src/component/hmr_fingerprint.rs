@@ -18,12 +18,13 @@
 use std::hash::{DefaultHasher, Hasher};
 
 use oxc_allocator::Allocator;
-use oxc_ast::ast::{Argument, Class, Expression, ObjectPropertyKind, Program, PropertyKey};
+use oxc_ast::ast::{Class, Expression, ObjectPropertyKind, PropertyKey};
 use oxc_parser::Parser;
 use oxc_span::{GetSpan, SourceType, Span};
 
 use super::decorator::find_component_decorator;
 use crate::directive::{StringConsts, collect_string_consts};
+use crate::parser::source_fits;
 
 /// The HMR fingerprint of a component file.
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
@@ -41,7 +42,8 @@ pub struct ComponentHmrFingerprint {
 /// Parse `source` and take its HMR fingerprint for the components named in
 /// `class_names` (the ones the transform compiled).
 ///
-/// A source with syntax errors excludes nothing: what the parser recovered
+/// A source with syntax errors excludes nothing (nor does one that nests
+/// deeper than [`crate::parser::MAX_SOURCE_DEPTH`]): what the parser recovered
 /// is not something to trust with an HMR decision, so any edit that leaves
 /// it broken reloads the page.
 pub fn component_hmr_fingerprint(
@@ -50,7 +52,7 @@ pub fn component_hmr_fingerprint(
     source: &str,
     class_names: &[&str],
 ) -> ComponentHmrFingerprint {
-    if class_names.is_empty() {
+    if class_names.is_empty() || !source_fits(source) {
         return fingerprint_with_exclusions(source, Vec::new(), Vec::new());
     }
     let source_type = SourceType::from_path(path).unwrap_or_default();
@@ -59,16 +61,16 @@ pub fn component_hmr_fingerprint(
         return fingerprint_with_exclusions(source, Vec::new(), Vec::new());
     }
     let consts = collect_string_consts(allocator, &parser_ret.program);
-    hmr_fingerprint_of_program(&parser_ret.program, source, &consts, |name| {
-        class_names.contains(&name)
-    })
+    let classes = crate::util::declared_classes(&parser_ret.program);
+    hmr_fingerprint_of_classes(&classes, source, &consts, |name| class_names.contains(&name))
 }
 
-/// [`component_hmr_fingerprint`] on an already parsed program. `consts` must
+/// [`component_hmr_fingerprint`] of an already parsed program with these
+/// [`declared_classes`](crate::util::declared_classes). `consts` must
 /// be collected from the same program; `is_compiled` says which class names
 /// to read.
-pub(super) fn hmr_fingerprint_of_program(
-    program: &Program<'_>,
+pub(super) fn hmr_fingerprint_of_classes(
+    declared_classes: &[crate::util::DeclaredClass<'_, '_>],
     source: &str,
     consts: &StringConsts<'_>,
     is_compiled: impl Fn(&str) -> bool,
@@ -78,9 +80,8 @@ pub(super) fn hmr_fingerprint_of_program(
     // Every class the transform compiles, nested ones too. A name two classes
     // declare compiles without HMR, so neither is read, nor is a `namespace`
     // member.
-    let declared_classes = crate::util::declared_classes(program);
-    let ambiguous = super::transform::ambiguous_class_names(&declared_classes);
-    for declared in &declared_classes {
+    let ambiguous = super::transform::ambiguous_class_names(declared_classes);
+    for declared in declared_classes {
         let class = declared.class;
         let Some(id) = &class.id else { continue };
         if declared.namespace.is_some()
@@ -108,10 +109,7 @@ fn collect_excluded_ranges(
     let Some(decorator) = find_component_decorator(&class.decorators, consts) else {
         return false;
     };
-    let Expression::CallExpression(call) = &decorator.expression else { return false };
-    let Some(Argument::ObjectExpression(config)) = call.arguments.first() else {
-        return false;
-    };
+    let Some(config) = crate::directive::class_decorator_config(decorator) else { return false };
     for property in &config.properties {
         let ObjectPropertyKind::ObjectProperty(property) = property else { continue };
         // `get template() {}`, `styles() {}` and `{ styles }` name the field

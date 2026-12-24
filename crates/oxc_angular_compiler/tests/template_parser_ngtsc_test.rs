@@ -3,8 +3,12 @@
 //! Every expected template function, message and offset is what
 //! `@angular/compiler-cli` 22.3.3 gives for the same inline template.
 
+#[path = "utils/parser_error.rs"]
+mod parser_error;
+
 use oxc_allocator::Allocator;
 use oxc_angular_compiler::{TransformOptions, TransformResult, transform_angular_file};
+use parser_error::without_parser_position;
 
 const PREFIX: &str = "import { Component } from '@angular/core';\n\
      @Component({ selector: 'x', standalone: false, template: `";
@@ -84,7 +88,10 @@ fn assert_errors(cases: &[(&str, &[(usize, &str)])]) {
             .iter()
             .map(|d| {
                 let label = d.labels.first().unwrap_or_else(|| panic!("expected a label: {d:?}"));
-                (label.offset() as usize - PREFIX.len(), d.message.replace(HINT, "..."))
+                (
+                    label.offset() as usize - PREFIX.len(),
+                    without_parser_position(&d.message.replace(HINT, "...")),
+                )
             })
             .collect();
         let errors: Vec<(usize, &str)> = errors.iter().map(|(at, m)| (*at, m.as_str())).collect();

@@ -353,6 +353,7 @@ const PAGE_PREFIX = '__oxc_angular_index_html'
 // which resolves to `<entry path>?oxc-angular-ssr-manifest`. Neither looks like a
 // bare import, so `external` rules for bare imports do not catch them.
 const MANIFEST_QUERY = '?oxc-angular-ssr-manifest'
+const MANIFEST_FILTER = /\?oxc-angular-ssr-manifest$/
 
 const MINIMAL_PAGE = '<!DOCTYPE html><html><head></head><body><app-root></app-root></body></html>'
 
@@ -800,40 +801,49 @@ export function ssrManifestPlugin(options: SsrManifestPluginOptions): Plugin {
       },
     },
 
-    transform(code, id) {
-      if (this.environment?.config.consumer !== 'server') return
+    transform: {
+      // The bundler tests the filter itself, so it does not hand each module of
+      // the build over to JavaScript. The same for `resolveId` and `load`.
+      filter: {
+        id: { exclude: [/node_modules/, /^\0/] },
+        code: ['AngularNodeAppEngine', 'AngularAppEngine'],
+      },
+      handler(code, id) {
+        if (this.environment?.config.consumer !== 'server') return
 
-      // Inject manifest setup into files that use AngularNodeAppEngine or AngularAppEngine
-      // These are the SSR entry points that need the manifest before constructing the engine.
-      // Code that already sets the manifest is skipped: a server environment can bundle
-      // the output of another one (Nitro builds the `ssr` service, then bundles it).
-      if (
-        !id.includes('node_modules') &&
-        !id.startsWith('\0') &&
-        (code.includes('AngularNodeAppEngine') || code.includes('AngularAppEngine')) &&
-        !code.includes('ɵsetAngularAppManifest') &&
-        !code.includes(MANIFEST_QUERY)
-      ) {
-        // Only warn about the page when a manifest embeds it, once per build.
-        const warning = fallbackWarnings.get(this.environment.name)
-        if (warning) {
-          fallbackWarnings.delete(this.environment.name)
-          this.warn(warning)
-        }
+        // Inject manifest setup into files that use AngularNodeAppEngine or AngularAppEngine
+        // These are the SSR entry points that need the manifest before constructing the engine.
+        // Code that already sets the manifest is skipped: a server environment can bundle
+        // the output of another one (Nitro builds the `ssr` service, then bundles it).
+        if (
+          !id.includes('node_modules') &&
+          !id.startsWith('\0') &&
+          (code.includes('AngularNodeAppEngine') || code.includes('AngularAppEngine')) &&
+          !code.includes('ɵsetAngularAppManifest') &&
+          !code.includes(MANIFEST_QUERY)
+        ) {
+          // Only warn about the page when a manifest embeds it, once per build.
+          const warning = fallbackWarnings.get(this.environment.name)
+          if (warning) {
+            fallbackWarnings.delete(this.environment.name)
+            this.warn(warning)
+          }
 
-        return {
-          // ESM evaluates this last dependency after the user's imports (including
-          // @angular/compiler), but before the entry constructs its app engine.
-          code: `${code}\nimport ${JSON.stringify('./' + basename(id) + MANIFEST_QUERY)};\n`,
-          map: null,
+          return {
+            // ESM evaluates this last dependency after the user's imports (including
+            // @angular/compiler), but before the entry constructs its app engine.
+            code: `${code}\nimport ${JSON.stringify('./' + basename(id) + MANIFEST_QUERY)};\n`,
+            map: null,
+          }
         }
-      }
+      },
     },
 
     resolveId: {
       // Before Vite's resolver, which marks the modules of a `"sideEffects": false`
       // package as free of side effects. This one exports nothing, so it would go.
       order: 'pre',
+      filter: { id: MANIFEST_FILTER },
       handler(source, importer) {
         if (!importer || this.environment?.config.consumer !== 'server') return
         if (source.endsWith(MANIFEST_QUERY)) {
@@ -843,53 +853,56 @@ export function ssrManifestPlugin(options: SsrManifestPluginOptions): Plugin {
       },
     },
 
-    async load(id) {
-      if (!id.endsWith(MANIFEST_QUERY) || this.environment?.config.consumer !== 'server') return
-      const baseHref = resolvedConfig.base || '/'
-      const entry = id.slice(0, -MANIFEST_QUERY.length)
+    load: {
+      filter: { id: MANIFEST_FILTER },
+      async handler(id) {
+        if (!id.endsWith(MANIFEST_QUERY) || this.environment?.config.consumer !== 'server') return
+        const baseHref = resolvedConfig.base || '/'
+        const entry = id.slice(0, -MANIFEST_QUERY.length)
 
-      // Import main.server.ts relative to the entry, the directory of this module.
-      const fileDir = dirname(id)
-      let ssrEntryImport = normalizePath(relative(fileDir, ssrEntryPath)).replace(/\.ts$/, '')
-      if (!ssrEntryImport.startsWith('.')) {
-        ssrEntryImport = './' + ssrEntryImport
-      }
+        // Import main.server.ts relative to the entry, the directory of this module.
+        const fileDir = dirname(id)
+        let ssrEntryImport = normalizePath(relative(fileDir, ssrEntryPath)).replace(/\.ts$/, '')
+        if (!ssrEntryImport.startsWith('.')) {
+          ssrEntryImport = './' + ssrEntryImport
+        }
 
-      // In `vite build --app --watch`, renderChunk fills in the page and its CSS.
-      let appManifest: string
-      if (isAppWatchServer(this.environment, this.meta)) {
-        watchEntries.set(this.environment.name, entry)
-        appManifest = appManifestCode(
-          ssrEntryImport,
-          baseHref,
-          PAGE_TOKEN,
-          PAGE_SIZE_TOKEN,
-          PAGE_NGCM_TOKEN,
-          CSS_FIELDS_TOKEN,
-          CSS_ASSETS_TOKEN,
-        )
-      } else {
-        const page = indexHtmlContent || ''
-        const warn = (message: string) => this.warn(message)
-        appManifest = generateAppManifestCode({
-          ssrEntryImport,
-          baseHref,
-          indexHtmlContent: page,
-          criticalCss: criticalCssCode(
-            await detectSupport(entry, warn),
-            page,
-            indexCss,
-            resolvedConfig.base,
-            warn,
-          ),
+        // In `vite build --app --watch`, renderChunk fills in the page and its CSS.
+        let appManifest: string
+        if (isAppWatchServer(this.environment, this.meta)) {
+          watchEntries.set(this.environment.name, entry)
+          appManifest = appManifestCode(
+            ssrEntryImport,
+            baseHref,
+            PAGE_TOKEN,
+            PAGE_SIZE_TOKEN,
+            PAGE_NGCM_TOKEN,
+            CSS_FIELDS_TOKEN,
+            CSS_ASSETS_TOKEN,
+          )
+        } else {
+          const page = indexHtmlContent || ''
+          const warn = (message: string) => this.warn(message)
+          appManifest = generateAppManifestCode({
+            ssrEntryImport,
+            baseHref,
+            indexHtmlContent: page,
+            criticalCss: criticalCssCode(
+              await detectSupport(entry, warn),
+              page,
+              indexCss,
+              resolvedConfig.base,
+              warn,
+            ),
+          })
+        }
+
+        const engineManifest = generateAppEngineManifestCode({
+          basePath: baseHref,
         })
-      }
 
-      const engineManifest = generateAppEngineManifestCode({
-        basePath: baseHref,
-      })
-
-      return appManifest + engineManifest
+        return appManifest + engineManifest
+      },
     },
 
     async renderChunk(code) {

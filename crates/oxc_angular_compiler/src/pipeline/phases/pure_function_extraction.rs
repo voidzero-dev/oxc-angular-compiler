@@ -15,13 +15,15 @@
 //!
 //! Ported from Angular's `template/pipeline/src/phases/pure_function_extraction.ts`.
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 
 use oxc_allocator::Box;
+use oxc_diagnostics::OxcDiagnostic;
 
+use crate::AngularVersion;
 use crate::ir::expression::{
     IrExpression, VisitorContextFlag, transform_expressions_in_create_op,
-    transform_expressions_in_update_op,
+    transform_expressions_in_expression, transform_expressions_in_update_op,
 };
 use crate::output::ast::{OutputExpression, ReadVarExpr};
 use crate::pipeline::compilation::{
@@ -40,6 +42,7 @@ use crate::pipeline::constant_pool::ConstantPool;
 /// 6. Clears the body (set to None)
 pub fn extract_pure_functions(job: &mut ComponentCompilationJob<'_>) {
     let allocator = job.allocator;
+    let void_literals = VoidLiterals::new(job.angular_version);
 
     // Use RefCell to allow interior mutability of the pool during visitor traversal.
     // This is needed because we need to pool functions immediately as they're found,
@@ -63,7 +66,7 @@ pub fn extract_pure_functions(job: &mut ComponentCompilationJob<'_>) {
                 transform_expressions_in_create_op(
                     op,
                     &|expr, _flags| {
-                        extract_pure_function(allocator, expr, &pool_cell);
+                        extract_pure_function(allocator, expr, &pool_cell, &void_literals);
                     },
                     VisitorContextFlag::NONE,
                 );
@@ -74,12 +77,50 @@ pub fn extract_pure_functions(job: &mut ComponentCompilationJob<'_>) {
                 transform_expressions_in_update_op(
                     op,
                     &|expr, _flags| {
-                        extract_pure_function(allocator, expr, &pool_cell);
+                        extract_pure_function(allocator, expr, &pool_cell, &void_literals);
                     },
                     VisitorContextFlag::NONE,
                 );
             }
         }
+    }
+
+    job.diagnostics.extend(void_literals.error());
+}
+
+/// Finds a `void a` in an array or object literal, for which Angular throws before
+/// [`AngularVersion::pools_void_expressions`].
+struct VoidLiterals {
+    allowed: bool,
+    found: Cell<bool>,
+}
+
+impl VoidLiterals {
+    fn new(version: Option<AngularVersion>) -> Self {
+        Self {
+            allowed: version.is_none_or(|v| v.pools_void_expressions()),
+            found: Cell::new(false),
+        }
+    }
+
+    fn check(&self, body: &mut IrExpression<'_>) {
+        if !self.allowed {
+            transform_expressions_in_expression(
+                body,
+                &|expr, _flags| {
+                    self.found.set(self.found.get() || matches!(expr, IrExpression::Void(_)));
+                },
+                VisitorContextFlag::NONE,
+            );
+        }
+    }
+
+    fn error(&self) -> Option<OxcDiagnostic> {
+        self.found.get().then(|| {
+            OxcDiagnostic::error(
+                "PureFunctionConstant does not handle expressions of type VoidExpr",
+            )
+        })
     }
 }
 
@@ -91,11 +132,13 @@ fn extract_pure_function<'a>(
     allocator: &'a oxc_allocator::Allocator,
     expr: &mut IrExpression<'a>,
     pool_cell: &RefCell<&mut ConstantPool<'a>>,
+    void_literals: &VoidLiterals,
 ) {
     if let IrExpression::PureFunction(pf) = expr {
         if let Some(body_box) = pf.body.take() {
             // Unbox the body expression
-            let body = oxc_allocator::Box::unbox(body_box);
+            let mut body = oxc_allocator::Box::unbox(body_box);
+            void_literals.check(&mut body);
 
             // Generate a key from the body and arg count
             let body_key = generate_expression_key(&body);
@@ -185,6 +228,9 @@ fn generate_expression_key(expr: &IrExpression<'_>) -> String {
                 .collect();
             format!("{{{}}}", entries.join(","))
         }
+
+        // VoidExpr -> `void(${keyOf(expr)})`
+        IrExpression::Void(v) => format!("void({})", generate_expression_key(&v.expr)),
 
         // Other IR expressions - generate keys for nested structures
         IrExpression::Reference(r) => format!("ref({})", r.target.0),
@@ -457,6 +503,7 @@ fn generate_angular_expression_key(expr: &crate::ast::expression::AngularExpress
 /// Host version - only processes the root unit (no embedded views).
 pub fn extract_pure_functions_for_host(job: &mut HostBindingCompilationJob<'_>) {
     let allocator = job.allocator;
+    let void_literals = VoidLiterals::new(job.angular_version);
 
     // Use RefCell to allow interior mutability of the pool during visitor traversal.
     let pool_cell = RefCell::new(&mut job.pool);
@@ -466,7 +513,7 @@ pub fn extract_pure_functions_for_host(job: &mut HostBindingCompilationJob<'_>) 
         transform_expressions_in_create_op(
             op,
             &|expr, _flags| {
-                extract_pure_function(allocator, expr, &pool_cell);
+                extract_pure_function(allocator, expr, &pool_cell, &void_literals);
             },
             VisitorContextFlag::NONE,
         );
@@ -477,9 +524,10 @@ pub fn extract_pure_functions_for_host(job: &mut HostBindingCompilationJob<'_>) 
         transform_expressions_in_update_op(
             op,
             &|expr, _flags| {
-                extract_pure_function(allocator, expr, &pool_cell);
+                extract_pure_function(allocator, expr, &pool_cell, &void_literals);
             },
             VisitorContextFlag::NONE,
         );
     }
+    job.diagnostics.extend(void_literals.error());
 }

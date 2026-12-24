@@ -18,6 +18,9 @@ pub struct TemplateSyntax {
     /// A `}` closes the `{` or `${` opened last (v19.2.14+ / v20.0.0-rc.3+). Before, it closed
     /// a `${` only when no `{` at all was open, so `` {a: `${b}`} `` was an error.
     pub nested_template_literals: bool,
+    /// The parser goes on at the `}` of a `${` after an error in it (v20.3.3+ / v21.0.0-next.6+).
+    /// Before, that `}` was no brace but an operator, which no error stopped at.
+    pub recovers_at_template_braces: bool,
     /// `**`, and `void` as an operator, not a name (v20.0.0-next.0+).
     pub exponentiation_and_void: bool,
     /// Tagged template literals: `` tag`a` `` (v20.0.0-next.1+).
@@ -40,9 +43,27 @@ pub struct TemplateSyntax {
     /// A `${` of a template literal must close after its expression (v22.2.4+ /
     /// v22.3.0-next.3+). Before, `` `${a b}` `` read as `` `${a}` ``.
     pub checks_template_literal_expressions: bool,
+    /// A backslash before a quote or slash is no part of a `//` comment or of the string before
+    /// it (v22.2.4+ / v22.3.0-next.3+). Before, `'\'' // c` had no comment, and `/[/]\//` had one.
+    pub escapes_before_comments: bool,
+    /// A lexer error skipped after another error is located at the token whose index is the
+    /// error's column, so mostly "at the end of the expression" (v20.1.0-next.3+). Before, it was
+    /// located at the error itself.
+    pub misplaces_skipped_lexer_errors: bool,
+    /// `()` is not the empty expression (v20.0.0-next.2+,
+    /// [`AngularVersion::keeps_parenthesized_expressions`]). Before, `a[()]` was an empty key too.
+    pub empty_parentheses: bool,
     /// `(a` is "Missing closing parentheses" (v20.0.1+ / v20.1.0-next.0+), not
     /// "Missing expected )".
     pub reports_missing_parentheses: bool,
+
+    /// An error in one `{{ }}` of a text is reported at it and prints its expression (v20.1.0-rc.0+).
+    /// Before, it was reported at the whole text, and printed all of it.
+    ///
+    /// The parser before v20.1.0-next.0 also has one list of errors for all expressions, so
+    /// `[a]="[,]" [b]="c"` reports the error of `a` a second time at `b`, and at every expression
+    /// after it. That is not copied: each error is reported once, at its own expression.
+    pub interpolation_error_spans: bool,
 
     /// An `@` that starts no known block or `@let` is text (v20.1.1+ / v20.2.0-next.1+). Before,
     /// every `@` started a block, so `me@example.com` was an incomplete block.
@@ -89,6 +110,7 @@ impl TemplateSyntax {
     pub const LATEST: Self = Self {
         template_literals: true,
         nested_template_literals: true,
+        recovers_at_template_braces: true,
         exponentiation_and_void: true,
         tagged_templates: true,
         in_operator: true,
@@ -99,7 +121,11 @@ impl TemplateSyntax {
         arrow_functions_and_instanceof: true,
         increment_and_decrement: true,
         checks_template_literal_expressions: true,
+        escapes_before_comments: true,
+        misplaces_skipped_lexer_errors: true,
+        empty_parentheses: true,
         reports_missing_parentheses: true,
+        interpolation_error_spans: true,
         text_at_signs: true,
         content_blocks: true,
         boundary_blocks: true,
@@ -133,6 +159,7 @@ impl TemplateSyntax {
         Self {
             template_literals: since(&[next(19, 2, 0)]),
             nested_template_literals: since(&[AngularVersion::new(19, 2, 14), rc(20, 0, 3)]),
+            recovers_at_template_braces: since(&[AngularVersion::new(20, 3, 3), next(21, 0, 6)]),
             exponentiation_and_void: since(&[next(20, 0, 0)]),
             tagged_templates: since(&[next(20, 0, 1)]),
             in_operator,
@@ -146,7 +173,11 @@ impl TemplateSyntax {
                 AngularVersion::new(22, 2, 4),
                 next(22, 3, 3),
             ]),
+            escapes_before_comments: since(&[AngularVersion::new(22, 2, 4), next(22, 3, 3)]),
+            misplaces_skipped_lexer_errors: since(&[next(20, 1, 3)]),
+            empty_parentheses: since(&[next(20, 0, 2)]),
             reports_missing_parentheses: since(&[AngularVersion::new(20, 0, 1), next(20, 1, 0)]),
+            interpolation_error_spans: since(&[rc(20, 1, 0)]),
             text_at_signs: since(&[AngularVersion::new(20, 1, 1), next(20, 2, 1)]),
             content_blocks: since(&[next(22, 1, 0)]),
             boundary_blocks: since(&[next(22, 2, 6)]),
@@ -163,6 +194,47 @@ impl TemplateSyntax {
             triggers_without_placeholder: since(&[AngularVersion::new(20, 0, 1), next(20, 1, 0)]),
             drops_leading_colon: version.drops_leading_colon_of_names(),
         }
+    }
+}
+
+/// What starts and ends an interpolation: `{{` and `}}`, or a component's `interpolation`, which
+/// Angular read before 21.0.0-next.6.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct InterpolationMarkers<'a> {
+    /// The start marker.
+    pub start: &'a str,
+    /// The end marker.
+    pub end: &'a str,
+}
+
+impl InterpolationMarkers<'_> {
+    /// The markers as the options of a parse hold them.
+    pub fn to_owned(self) -> (String, String) {
+        (self.start.to_string(), self.end.to_string())
+    }
+
+    /// The message of Angular's `assertInterpolationSymbols` when a marker means something else in
+    /// a template.
+    pub fn error(&self) -> Option<String> {
+        let is_unusable = |marker: &str| {
+            let mut chars = marker.chars();
+            marker.contains(['@', '<', '>'])
+                || marker.starts_with("//")
+                || matches!((chars.next(), chars.next()), (Some('{' | '}'), None))
+                || marker.bytes().zip(marker.bytes().skip(1)).any(|(first, second)| {
+                    first == b'&' && (second == b'#' || second.is_ascii_alphabetic())
+                })
+                || marker.chars().all(crate::util::chars::is_js_whitespace)
+        };
+        (is_unusable(self.start) || is_unusable(self.end)).then(|| {
+            format!("['{}', '{}'] contains unusable interpolation symbol.", self.start, self.end)
+        })
+    }
+}
+
+impl Default for InterpolationMarkers<'_> {
+    fn default() -> Self {
+        Self { start: "{{", end: "}}" }
     }
 }
 

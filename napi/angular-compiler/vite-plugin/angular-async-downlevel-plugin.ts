@@ -5,6 +5,8 @@ import { dirname, join, resolve } from 'node:path'
 import { transformForBrowser } from '#binding'
 import type { DevEnvironment, Logger, Plugin, Rolldown, UserConfig } from 'vite'
 
+import { readsSourcemap } from './utils/sourcemap.js'
+
 // Scripts, with an optional Vite query string (`?v=…`). `.cjs` only for package
 // files in builds: an app's `.cjs` is left out.
 const SCRIPT_REGEX = /\.(?:[jt]sx?|m[jt]s|cjs)(?:\?.*)?$/
@@ -78,7 +80,7 @@ export function asyncDownlevelPlugin({
       handler(code: string, id: string) {
         if (!downlevelAsync || id.startsWith('\0')) return
         // The optimizer logs nothing (`logLevel: 'silent'`): Vite's logger.
-        return downlevelPackageFile(code, id, true, (message) => logger?.warn(message))
+        return downlevelPackageFile(code, id, true, sourcemap, (message) => logger?.warn(message))
       },
     },
   } satisfies Rolldown.Plugin
@@ -108,6 +110,7 @@ export function asyncDownlevelPlugin({
     code: string,
     path: string,
     bundled: boolean,
+    sourcemap: boolean,
     warn: (message: string) => void,
   ) {
     let errors: string | undefined
@@ -175,6 +178,7 @@ export function asyncDownlevelPlugin({
         // runs it as a script, which cannot import the helpers.
         if (CLASSIC_WORKER_REGEX.test(id)) return
 
+        const map = sourcemap && readsSourcemap(this)
         const path = id.replace(POSTFIX_REGEX, '')
         // Another environment's prebundled files are package files too, wherever
         // `cacheDir` is.
@@ -183,7 +187,7 @@ export function asyncDownlevelPlugin({
           // JavaScript only: TypeScript there is already stripped, and must not be
           // read as TypeScript again. `.cjs` only when bundled.
           if (!(bundled ? /\.[cm]?js$/ : /\.m?js$/).test(path)) return
-          return downlevelPackageFile(code, path, bundled, (message) => this.warn(message))
+          return downlevelPackageFile(code, path, bundled, map, (message) => this.warn(message))
         }
         // In the app, modules with a query are not scripts of the app.
         if (path !== id || path.endsWith('.cjs')) return
@@ -198,7 +202,7 @@ export function asyncDownlevelPlugin({
           : id.replace(SCRIPT_EXT_REGEX, '.mjs')
         const result = await transformForBrowser(code, filename, {
           downlevelAsync: true,
-          sourcemap,
+          sourcemap: map,
         })
         if (result.errors.length > 0) {
           this.error(result.errors.map((error) => error.message).join('\n'))

@@ -447,6 +447,7 @@ impl<'t, 'a> Tree<'_, 't, 'a> {
             | R3Node::ForLoopBlockEmpty(_)
             | R3Node::IfBlockBranch(_)
             | R3Node::BoundaryErrorBlock(_)
+            | R3Node::ContentBlock(_)
             | R3Node::HostElement(_) => self.line(depth, format!("unexpected {node:?}")),
         }
     }

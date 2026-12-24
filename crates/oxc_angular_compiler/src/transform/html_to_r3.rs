@@ -24,10 +24,10 @@ use crate::ast::html::{
 use crate::ast::r3::{
     I18nBlockPlaceholder, I18nContainer, I18nIcu, I18nIcuPlaceholder, I18nMessage, I18nMeta,
     I18nNode, I18nPlaceholder, I18nTagPlaceholder, I18nText, R3BoundAttribute, R3BoundEvent,
-    R3BoundText, R3Comment, R3Component, R3Content, R3DeferredBlock, R3Directive, R3Element,
-    R3ForLoopBlock, R3Icu, R3IcuPlaceholder, R3IfBlock, R3IfBlockBranch, R3LetDeclaration, R3Node,
-    R3ParseResult, R3Reference, R3SwitchBlock, R3Template, R3TemplateAttr, R3Text, R3TextAttribute,
-    R3Variable, SecurityContext,
+    R3BoundText, R3Comment, R3Component, R3Content, R3ContentBlock, R3DeferredBlock, R3Directive,
+    R3Element, R3ForLoopBlock, R3Icu, R3IcuPlaceholder, R3IfBlock, R3IfBlockBranch,
+    R3LetDeclaration, R3Node, R3ParseResult, R3Reference, R3SwitchBlock, R3Template,
+    R3TemplateAttr, R3Text, R3TextAttribute, R3Variable, SecurityContext,
 };
 use crate::directive::parse_event_target;
 use crate::i18n::parser::I18nMessageFactory;
@@ -38,11 +38,15 @@ use crate::parser::expression::{
 use crate::parser::html::{
     merge_ns_and_name, split_ns_name, trim_icu_whitespace, trim_message_whitespace,
 };
-use crate::parser::{MAX_CALL_STACK_ERROR, TemplateSyntax, depth_limit_reached, depth_limits};
+use crate::parser::{
+    InterpolationMarkers, MAX_CALL_STACK_ERROR, TemplateSyntax, depth_limit_reached, depth_limits,
+};
+use crate::pipeline::selector::CssSelector;
 use crate::schema::{
     element_security_context_for, is_known_element, is_stripped_script, is_trusted_types_sink_at,
     strips_namespaced_svg_style, uses_namespaced_schema,
 };
+use crate::transform::content_blocks::parse_content_block_parameters;
 use crate::transform::control_flow::{
     parse_conditional_params, parse_defer_triggers, parse_loading_parameters,
     parse_placeholder_parameters,
@@ -145,19 +149,27 @@ fn binding_delims(name: &str) -> Option<(&'static str, &str)> {
 /// template cannot set an inline event handler. A plain `[onclick]` is not
 /// checked here, since it may be a directive input.
 ///
-/// Before 20.3.20 / 21.2.13 / 22.0.0-next.12 nothing is checked. Up to
-/// 22.3.0-next.4 only `attr.` names whose rest starts with `on` (ignoring
-/// case) are rejected. From 22.3.0-rc.0 the check reads the local name after
-/// the last `:` (`attr.xlink:onclick`, `:xlink:onclick`) and also rejects a
-/// name that starts with a colon (`attr.:foo`, `:foo`).
+/// Before 20.3.20 / 21.2.13 / 22.0.0-next.12 no event attribute is checked. Up to
+/// 22.3.0-next.4 only `attr.` names whose rest starts with `on` (ignoring case) are
+/// rejected, and Angular throws where it splits a name of one leading colon (`:foo`,
+/// `attr.::foo`) into its namespace and local name. From 22.3.0-rc.0 the check reads
+/// the local name after the last `:` (`attr.xlink:onclick`, `:xlink:onclick`) and also
+/// rejects a name that starts with a colon (`attr.:foo`, `:foo`).
 /// Reference: r3_template_transform.ts (`categorizePropertyAttributes`),
 /// binding_parser.ts (`createBoundElementProperty`) and
 /// dom_element_schema_registry.ts (`validateAttribute` / `validateProperty`).
 fn bound_property_name_error(name: &str, version: Option<AngularVersion>) -> Option<String> {
+    let namespaced = version.is_none_or(|v| v.rejects_namespaced_event_attribute_bindings());
+    if !namespaced {
+        // The first colon of an attribute's name ends its namespace, here an empty one.
+        let split = name.strip_prefix("attr.:").unwrap_or(name);
+        if split.starts_with(':') && !split[1..].contains(':') {
+            return Some(format!("Unsupported format \"{split}\" expecting \":namespace:name\""));
+        }
+    }
     if version.is_some_and(|v| !v.rejects_template_event_attribute_bindings()) {
         return None;
     }
-    let namespaced = version.is_none_or(|v| v.rejects_namespaced_event_attribute_bindings());
     if let Some(attr_name) = name.strip_prefix("attr.") {
         if namespaced {
             return validate_attribute_name(attr_name);
@@ -200,10 +212,10 @@ fn validate_attribute_name(name: &str) -> Option<String> {
 
 /// Whether `value` has an interpolation, as Angular's `splitInterpolation` finds
 /// them: a `{{` with a `}}` after it.
-fn has_interpolation(value: &str) -> bool {
-    value.find("{{").is_some_and(|start| {
-        crate::parser::expression::Parser::find_interpolation_end(&value[start + 2..], "}}")
-            .is_some()
+fn has_interpolation(value: &str, markers: InterpolationMarkers<'_>) -> bool {
+    value.find(markers.start).is_some_and(|start| {
+        let rest = &value[start + markers.start.len()..];
+        crate::parser::expression::Parser::find_interpolation_end(rest, markers.end).is_some()
     })
 }
 
@@ -326,7 +338,8 @@ fn event_key_span(name: &str, key_span: Span) -> Span {
 /// `index`th expression: at token `2 * index + 1` of the text or attribute value
 /// (`interpolatedTokens[i * 2 + 1]`). That token is the interpolation's `{{ }}` unless
 /// an HTML entity comes before it (`&amp; {{ a + }}` is reported at the `&amp;`).
-/// `None` when there is no such token: then the errors are at the whole value, and print it.
+/// `None` when there is no such token: then the errors are at the whole value, and print it, as
+/// all were before [`TemplateSyntax::interpolation_error_spans`].
 fn interpolation_error_span(tokens: &[InterpolatedToken<'_>], index: usize) -> Option<Span> {
     tokens.get(2 * index + 1).map(|token| token.span)
 }
@@ -378,7 +391,7 @@ impl TemplateIndexMap {
 /// An entity *in* an interpolation only matters before a character that is not ASCII, as spans
 /// are bytes and Angular's are UTF-16 units. An interpolation that has no token (in a `<textarea>`
 /// or an ICU) needs it for the length of the value, which is in its span if it is blank.
-fn needs_tokens(tokens: &[InterpolatedToken<'_>], value: &str) -> bool {
+fn needs_tokens(tokens: &[InterpolatedToken<'_>], value: &str, start_marker: &str) -> bool {
     let mut has_interpolation = false;
     let mut has_entity = false;
     for token in tokens {
@@ -391,7 +404,7 @@ fn needs_tokens(tokens: &[InterpolatedToken<'_>], value: &str) -> bool {
             InterpolatedTokenType::Text => {}
         }
     }
-    if has_interpolation { has_entity && !value.is_ascii() } else { value.contains("{{") }
+    if has_interpolation { has_entity && !value.is_ascii() } else { value.contains(start_marker) }
 }
 
 /// Finds the byte offsets of UTF-16 indices in a text of the template.
@@ -476,6 +489,8 @@ pub struct TransformOptions {
     /// Angular's `i18nPreserveWhitespaceForLegacyExtraction: false`: message ids and legacy ids
     /// ignore insignificant whitespace.
     pub i18n_trims_message_ids: bool,
+    /// Whether a source map will need where the pieces of each i18n message are.
+    pub i18n_message_spans: bool,
 }
 
 /// Inserts or updates a var entry in an ordered Vec, preserving first-insertion order.
@@ -514,6 +529,7 @@ pub struct HtmlToR3Transform<'a> {
     style_urls: Vec<'a, Ident<'a>>,
     ng_content_selectors: Vec<'a, Ident<'a>>,
     comment_nodes: Option<Vec<'a, R3Comment<'a>>>,
+    has_content_blocks: bool,
     processed_nodes: FxHashSet<usize>,
     /// Depth counter for ngNonBindable. When > 0, bindings are suppressed.
     non_bindable_depth: u32,
@@ -547,6 +563,8 @@ pub struct HtmlToR3Transform<'a> {
     /// Whether message ids ignore insignificant whitespace
     /// (`i18nPreserveWhitespaceForLegacyExtraction: false`).
     trims_message_ids: bool,
+    /// Whether to keep the spans of messages (see [`TransformOptions::i18n_message_spans`]).
+    i18n_message_spans: bool,
     /// The children of each element as parsed, before whitespace removal, keyed by the
     /// element's start offset. Angular computes message ids and legacy ids on the untrimmed
     /// template.
@@ -618,6 +636,7 @@ impl<'a> HtmlToR3Transform<'a> {
             style_urls: Vec::new_in(&allocator),
             ng_content_selectors: Vec::new_in(&allocator),
             comment_nodes,
+            has_content_blocks: false,
             processed_nodes: FxHashSet::default(),
             non_bindable_depth: 0,
             i18n_depth: 0,
@@ -630,6 +649,7 @@ impl<'a> HtmlToR3Transform<'a> {
             message_names: MessagePlaceholderNames::default(),
             legacy_message_ids: options.enable_i18n_legacy_message_id_format,
             trims_message_ids: options.i18n_trims_message_ids,
+            i18n_message_spans: options.i18n_message_spans,
             untrimmed_children: FxHashMap::default(),
             untrimmed_nodes: None,
             removed_whitespace: false,
@@ -645,6 +665,15 @@ impl<'a> HtmlToR3Transform<'a> {
     #[must_use]
     pub fn with_selectorless(mut self, enabled: bool) -> Self {
         self.binding_parser = self.binding_parser.with_direct_pipe_references(enabled);
+        self
+    }
+
+    /// Sets what starts and ends an interpolation, if not `{{` and `}}`.
+    #[must_use]
+    pub fn with_interpolation(mut self, markers: Option<InterpolationMarkers<'a>>) -> Self {
+        if let Some(markers) = markers {
+            self.binding_parser = self.binding_parser.with_interpolation(markers);
+        }
         self
     }
 
@@ -740,6 +769,15 @@ impl<'a> HtmlToR3Transform<'a> {
             sources.push((name, Ident::from(source)));
         }
         sources
+    }
+
+    /// The spans of `message` and its pieces, if the source map needs them.
+    fn message_spans(&self, message: &crate::i18n::ast::Message) -> Vec<'a, Span> {
+        let mut spans = Vec::new_in(&self.allocator);
+        if self.i18n_message_spans {
+            spans.extend(crate::i18n::ast::localize_spans(&message.nodes));
+        }
+        spans
     }
 
     /// Returns the template source file that i18n messages point into.
@@ -898,6 +936,8 @@ impl<'a> HtmlToR3Transform<'a> {
         let (binding_type, name, unit) = self.split_property_name(key);
         let security_context = match binding_type {
             BindingType::Style => SecurityContext::Style,
+            BindingType::Property => self.security_context("ng-template", name),
+            // A class has none, and the others are dropped.
             _ => SecurityContext::None,
         };
         (
@@ -986,6 +1026,7 @@ impl<'a> HtmlToR3Transform<'a> {
             style_urls: self.style_urls,
             ng_content_selectors: self.ng_content_selectors,
             comment_nodes: self.comment_nodes,
+            has_content_blocks: self.has_content_blocks,
         }
     }
 
@@ -1302,6 +1343,7 @@ impl<'a> HtmlToR3Transform<'a> {
         // This is needed because the message text comes from the original HTML content.
         // Ported from Angular's I18nMetaVisitor._generateI18nMessage in i18n/meta.ts.
         let mut placeholder_sources = Vec::new_in(&self.allocator);
+        let mut spans = Vec::new_in(&self.allocator);
         let (i18n_message_string, legacy_ids, message_id) = if let Some(attr) = i18n_attr {
             if element.children.is_empty() {
                 i18n_attr = None;
@@ -1329,6 +1371,7 @@ impl<'a> HtmlToR3Transform<'a> {
                 }
                 collect_placeholder_names(&message.nodes, &mut self.message_names);
                 placeholder_sources = self.placeholder_sources(&message);
+                spans = self.message_spans(&message);
                 // The message id and legacy ids are computed before whitespace removal.
                 let first_pass = match self.untrimmed_children.get(&element.span.start) {
                     Some(children)
@@ -1380,6 +1423,7 @@ impl<'a> HtmlToR3Transform<'a> {
                 message.legacy_ids = legacy_ids;
                 message.id = message_id;
                 message.placeholder_sources = placeholder_sources;
+                message.spans = spans;
             }
             Some(meta)
         } else if self.i18n_depth > 0 && !has_i18n_attr {
@@ -1585,10 +1629,10 @@ impl<'a> HtmlToR3Transform<'a> {
 
             // `tagName` is the resolved host tag (`_getComponentTagName`), so it
             // carries an explicit, implicit, or inherited prefix.
-            let tag_name = host_tag.map(|tag| Ident::from_in(tag, &self.allocator));
+            let tag_name = host_tag.map(|tag| Ident::from_in(tag, self.allocator));
 
             // "ComponentName:prefix:tag_name" or "ComponentName:tag_name"
-            let full_name = Ident::from_in(element.full_name(), &self.allocator);
+            let full_name = Ident::from_in(element.full_name(), self.allocator);
 
             // Create R3Component for uppercase element names
             let r3_component = R3Component {
@@ -1642,7 +1686,7 @@ impl<'a> HtmlToR3Transform<'a> {
     /// Visits an HTML component (selectorless component AST node).
     fn visit_html_component(&mut self, component: &HtmlComponent<'a>) -> Option<R3Node<'a>> {
         let host_tag = component.tag_name.as_ref().map(Ident::as_str);
-        if let Some(tag) = host_tag.as_deref()
+        if let Some(tag) = host_tag
             && UNSUPPORTED_SELECTORLESS_TAGS.contains(&tag)
         {
             self.report_error(
@@ -1653,9 +1697,8 @@ impl<'a> HtmlToR3Transform<'a> {
         }
 
         // `tagName === null` is not a Trusted Types sink. `full_name` is the class.
-        let i18n_element_name = host_tag.as_deref();
-        let security_name =
-            Self::component_security_name(host_tag.as_deref(), self.angular_version);
+        let i18n_element_name = host_tag;
+        let security_name = Self::component_security_name(host_tag, self.angular_version);
         let (attributes, inputs, outputs, references, _variables, template_attrs, property_errors) =
             self.parse_attributes(&component.attrs, &security_name, i18n_element_name, false);
 
@@ -1839,7 +1882,10 @@ impl<'a> HtmlToR3Transform<'a> {
                         Some((BANANA_BOX_START | "[", name)) => Some(name),
                         Some(_) => None,
                         None => (!attr_name.starts_with('#')
-                            && has_interpolation(attr.value.as_str()))
+                            && has_interpolation(
+                                attr.value.as_str(),
+                                self.binding_parser.interpolation(),
+                            ))
                         .then_some(attr_name),
                     },
                 };
@@ -2311,6 +2357,7 @@ impl<'a> HtmlToR3Transform<'a> {
         i18n_message.legacy_ids = legacy_ids;
         i18n_message.id = message_id;
         i18n_message.placeholder_sources = self.placeholder_sources(&icu_message);
+        i18n_message.spans = self.message_spans(&icu_message);
 
         // The pipeline identifies the ICU by a message holding a single IcuPlaceholder.
         let expression_placeholder = match icu_message.nodes.first() {
@@ -2386,6 +2433,9 @@ impl<'a> HtmlToR3Transform<'a> {
     }
 
     /// Angular's `replaceNgsp`: the `&ngsp;` pseudo-entity (U+E500) is a space.
+    ///
+    /// Before 22.3.0-rc.0 Angular forgot it for a text in `ngNonBindable` when whitespace is
+    /// preserved, and showed the character U+E500. That is not copied.
     fn replace_ngsp(&self, text: &'a str) -> &'a str {
         use crate::parser::html::NGSP_UNICODE;
 
@@ -2414,11 +2464,17 @@ impl<'a> HtmlToR3Transform<'a> {
             } else {
                 value_str
             };
-            let expr = if needs_tokens(&text.tokens, value_str) {
-                self.parse_interpolation_with_tokens(interpolation_text, &text.tokens, text.span)
-            } else {
-                self.parse_interpolation(interpolation_text, text.span, &text.tokens)
-            };
+            let expr =
+                if needs_tokens(&text.tokens, value_str, self.binding_parser.interpolation().start)
+                {
+                    self.parse_interpolation_with_tokens(
+                        interpolation_text,
+                        &text.tokens,
+                        text.span,
+                    )
+                } else {
+                    self.parse_interpolation(interpolation_text, text.span, &text.tokens)
+                };
 
             if let Some(expr) = expr {
                 let i18n_meta = (self.i18n_depth > 0).then(|| self.create_i18n_meta_for_text(text));
@@ -2461,6 +2517,10 @@ impl<'a> HtmlToR3Transform<'a> {
     /// TypeScript returns an array [startText, ...children, endText].flat(Infinity),
     /// but since our visitor returns a single node, we create a wrapper template
     /// containing all the text nodes and children.
+    ///
+    /// The text is the one of the template. Angular takes it from the file, so in a template in a
+    /// string literal with escapes it shows their backslashes (`@if (a === \'b\') {`), as in the
+    /// markup of an ICU. That is an upstream bug and not copied.
     fn visit_block_as_text(&mut self, block: &HtmlBlock<'a>) -> Option<R3Node<'a>> {
         let mut nodes = Vec::new_in(&self.allocator);
 
@@ -2758,6 +2818,7 @@ impl<'a> HtmlToR3Transform<'a> {
                     .collect();
                 self.visit_boundary_block(block, &connected)
             }
+            BlockType::Content => self.visit_content_block(block),
             BlockType::Placeholder | BlockType::Loading | BlockType::Error => {
                 // Standalone @placeholder/@loading/@error without a preceding @defer - emit error and create UnknownBlock
                 // Reference: r3_template_transform.ts:539-544
@@ -3468,6 +3529,15 @@ impl<'a> HtmlToR3Transform<'a> {
         }
         self.report_block_errors(errors);
 
+        // Before consecutive cases were allowed, Angular put the `@default` block last.
+        if !self.binding_parser.syntax().consecutive_cases
+            && let Some(index) = groups.iter().position(|group: &R3SwitchBlockCaseGroup<'_>| {
+                group.cases.iter().any(|case| case.expression.is_none())
+            })
+        {
+            groups[index..].rotate_left(1);
+        }
+
         let switch_block = R3SwitchBlock {
             expression,
             groups,
@@ -3483,6 +3553,36 @@ impl<'a> HtmlToR3Transform<'a> {
             return None;
         }
         Some(R3Node::SwitchBlock(Box::new_in(switch_block, &self.allocator)))
+    }
+
+    /// Visits a @content block (Angular's `createContentBlock` in `r3_content_blocks.ts`).
+    fn visit_content_block(&mut self, block: &HtmlBlock<'a>) -> Option<R3Node<'a>> {
+        let mut errors = BlockErrors::new();
+        let parameters = parse_content_block_parameters(self.allocator, block, &mut errors);
+        let node = parameters.map(|(name, variables)| {
+            self.has_content_blocks = true;
+            let children = self.visit_children(&block.children);
+            let i18n = self.create_block_placeholder(
+                "content",
+                &[],
+                block.span,
+                block.start_span,
+                block.end_span,
+            );
+            let content = R3ContentBlock {
+                name,
+                variables,
+                children,
+                name_span: block.name_span,
+                source_span: block.span,
+                start_source_span: block.start_span,
+                end_source_span: block.end_span,
+                i18n,
+            };
+            R3Node::ContentBlock(Box::new_in(content, &self.allocator))
+        });
+        self.report_block_errors(errors);
+        node
     }
 
     /// Visits a @defer block with connected @placeholder, @loading, @error blocks.
@@ -3910,7 +4010,10 @@ impl<'a> HtmlToR3Transform<'a> {
                             );
                         }
                         BindingPrefix::On => {
-                            self.report_binding_error("Event name is missing in binding", attr.span)
+                            self.report_binding_error(
+                                "Event name is missing in binding",
+                                attr.span,
+                            );
                         }
                         _ => {}
                     }
@@ -4140,6 +4243,7 @@ impl<'a> HtmlToR3Transform<'a> {
     ) -> I18nMeta<'a> {
         let (message_string, nodes, mut legacy_message) = self.create_attribute_i18n_message(attr);
         let placeholder_sources = self.placeholder_sources(&legacy_message);
+        let spans = self.message_spans(&legacy_message);
         if self.trims_message_ids {
             legacy_message =
                 self.first_pass_factory().create_attribute_message(attr, self.i18n_source_file());
@@ -4152,6 +4256,7 @@ impl<'a> HtmlToR3Transform<'a> {
             legacy_message.custom_id = message.custom_id.to_string();
             legacy_message.id = legacy_message.custom_id.clone();
             message.placeholder_sources = placeholder_sources;
+            message.spans = spans;
             message.legacy_ids = self.legacy_ids(&legacy_message);
             message.id = self.message_id(&legacy_message);
         }
@@ -5105,8 +5210,11 @@ impl<'a> HtmlToR3Transform<'a> {
         span: Span,
         tokens: &[InterpolatedToken<'a>],
     ) -> Option<AngularExpression<'a>> {
-        let interpolation_spans =
-            tokens.iter().skip(1).step_by(2).map(|token| token.span).collect();
+        let interpolation_spans = if self.binding_parser.syntax().interpolation_error_spans {
+            tokens.iter().skip(1).step_by(2).map(|token| token.span).collect()
+        } else {
+            std::vec::Vec::new()
+        };
         if let Some(result) =
             self.binding_parser.parse_default_interpolation(text, span, interpolation_spans)
         {
@@ -5133,8 +5241,8 @@ impl<'a> HtmlToR3Transform<'a> {
         use crate::ast::expression::Interpolation;
         use crate::parser::expression::Parser;
 
-        const START: &str = "{{";
-        const END: &str = "}}";
+        let InterpolationMarkers { start: start_marker, end: end_marker } =
+            self.binding_parser.interpolation();
 
         let source: &'a str = self.source_text;
         let mut template = Utf16Cursor::new(source.get(span.start as usize..).unwrap_or_default());
@@ -5152,15 +5260,16 @@ impl<'a> HtmlToR3Transform<'a> {
 
         // Angular's `splitInterpolation`: a `{{` with no `}}` after it is text.
         let mut pos = 0;
-        while let Some(found) = input[pos..].find(START) {
+        while let Some(found) = input[pos..].find(start_marker) {
             let full_start = pos + found;
-            let expr_start = full_start + START.len();
-            let Some(expr_len) = Parser::find_interpolation_end(&input[expr_start..], END) else {
+            let expr_start = full_start + start_marker.len();
+            let Some(expr_len) = Parser::find_interpolation_end(&input[expr_start..], end_marker)
+            else {
                 break;
             };
             let expr_end = expr_start + expr_len;
             strings.push(Ident::from_in(&input[pos..full_start], self.allocator));
-            pos = expr_end + END.len();
+            pos = expr_end + end_marker.len();
 
             utf16_cursor.1 += lone_surrogate::utf16_len(&input[utf16_cursor.0..full_start]);
             utf16_cursor.0 = full_start;
@@ -5176,7 +5285,11 @@ impl<'a> HtmlToR3Transform<'a> {
                     blank_interpolation_error(column, input),
                 ));
             }
-            let at = interpolation_error_span(tokens, count);
+            let at = if self.binding_parser.syntax().interpolation_error_spans {
+                interpolation_error_span(tokens, count)
+            } else {
+                None
+            };
             count += 1;
             if is_comment_only(expr_text) {
                 errors.push((
@@ -5190,7 +5303,7 @@ impl<'a> HtmlToR3Transform<'a> {
             }
 
             let offset = index_map.get_or_insert_with(|| TemplateIndexMap::new(tokens)).get(column)
-                + START.len();
+                + lone_surrogate::utf16_len(start_marker);
             let start = template.byte_offset(offset);
             let error_input = at.is_none().then(|| {
                 let end = template.byte_offset(offset + lone_surrogate::utf16_len(input));
@@ -5241,7 +5354,7 @@ impl<'a> HtmlToR3Transform<'a> {
         // See: Angular's parser.ts _consumeAttr which decodes entities in ATTR_VALUE_INTERPOLATION.
         let value = attr.value.as_str();
         let tokens = attr.value_tokens.as_ref().map_or(&[][..], |tokens| tokens.as_slice());
-        if needs_tokens(tokens, value) {
+        if needs_tokens(tokens, value, self.binding_parser.interpolation().start) {
             self.parse_interpolation_with_tokens(value, tokens, value_span)
         } else {
             self.parse_interpolation(value, value_span, tokens)
@@ -5475,14 +5588,19 @@ impl<'a> HtmlToR3Transform<'a> {
     /// Gets the ng-content selector.
     /// `preparseElement` lowercases the attribute name, keeps the last
     /// `select`, and defaults a missing or empty one to `*`.
-    fn get_ng_content_selector(&self, element: &HtmlElement<'a>) -> Ident<'a> {
-        let mut selector = Ident::from("*");
-        for attr in &element.attrs {
-            if attr.name.as_str().eq_ignore_ascii_case("select") {
-                selector = attr.value;
-            }
+    ///
+    /// Angular's `CssSelector.parse` throws for a selector it can't read, when
+    /// the component is emitted. It is an error of the attribute here.
+    fn get_ng_content_selector(&mut self, element: &HtmlElement<'a>) -> Ident<'a> {
+        let mut select = element.attrs.iter().rev();
+        let select = select.find(|attr| attr.name.as_str().eq_ignore_ascii_case("select"));
+        let Some(select) = select.filter(|attr| !attr.value.is_empty()) else {
+            return Ident::from("*");
+        };
+        if let Some(error) = CssSelector::syntax_error(&select.value) {
+            self.report_error(&error, select.span);
         }
-        if selector.is_empty() { Ident::from("*") } else { selector }
+        select.value
     }
 }
 
@@ -5607,6 +5725,7 @@ fn parse_i18n_meta_with_message<'a>(
         message_string: Ident::from_in(message_string, allocator),
         placeholder_sources: Vec::new_in(&allocator),
         associated_message_id: Ident::from(""),
+        spans: Vec::new_in(&allocator),
     })
 }
 
@@ -6204,15 +6323,19 @@ mod template_parser_tests {
         for source in ["<p>a {{ }}</p>", r#"<p title="a {{}}"></p>"#, "<p>&amp; {{ }}</p>"] {
             let (_, errors) = transform(source);
             assert!(
-                errors.iter().any(|msg| msg
-                    .starts_with("Blank expressions are not allowed in interpolated strings")),
+                errors.iter().any(|msg| msg.starts_with(
+                    "Parser Error: Blank expressions are not allowed in interpolated strings"
+                )),
                 "{source}: {errors:?}"
             );
         }
         let (_, errors) = transform("<p>a {{ }}</p>");
         assert_eq!(
             errors,
-            ["Blank expressions are not allowed in interpolated strings at column 2 in [a {{ }}]"]
+            [
+                "Parser Error: Blank expressions are not allowed in interpolated strings at column 2 \
+              in [a {{ }}]"
+            ]
         );
     }
 }

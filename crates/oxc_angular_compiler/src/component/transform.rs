@@ -5,71 +5,97 @@
 
 use std::collections::HashMap;
 
+use std::fmt::Write as _;
 use std::path::Path;
+use std::rc::Rc;
 
 use oxc_allocator::{Allocator, FromIn, TakeIn, Vec as OxcVec};
 use oxc_ast::ast::{
-    Argument, Declaration, ExportDefaultDeclarationKind, Expression, ImportDeclarationSpecifier,
+    Declaration, ExportDefaultDeclarationKind, Expression, ImportDeclarationSpecifier,
     ImportOrExportKind, ModuleExportName, ObjectPropertyKind, Program, PropertyKey, Statement,
 };
-use oxc_diagnostics::OxcDiagnostic;
+use oxc_diagnostics::{LabeledSpan, OxcDiagnostic};
 use oxc_parser::Parser;
 use oxc_span::{GetSpan, SourceType, Span};
 use oxc_str::Ident;
 
 use crate::r3::CORE;
-use crate::util::line_and_column;
+use crate::util::LineIndex;
 use crate::util::lone_surrogate::{Piece, js_str_to_str, pieces};
-use rustc_hash::FxHashMap;
+use indexmap::IndexMap;
+use rustc_hash::{FxHashMap, FxHashSet};
 
-use crate::optimizer::{Edit, apply_edits, apply_edits_with_sourcemap};
+use crate::optimizer::{
+    Edit, EditedSource, apply_edits, apply_edits_with_map_files, apply_edits_with_sourcemap,
+};
 
+use super::class_errors::{
+    LocalImports, is_standalone_component, is_standalone_declarable, standalone_import_errors,
+};
 #[cfg(feature = "cross_file_elision")]
 use super::cross_file_elision::CrossFileAnalyzer;
 use super::decorator::{
-    collect_constructor_decorator_spans, collect_member_decorator_spans,
-    extract_component_metadata, find_component_decorator,
+    MissingResource, collect_angular_decorator_spans, component_errors, extract_component_metadata,
+    find_component_decorator, resource_not_found_errors,
 };
+use super::decorator_errors::{
+    directive_argument_error, find_service_decorator, injectable_error, ng_module_errors,
+    pipe_error, primary_decorator, service_error, strict_standalone_error, undecorated_class_error,
+};
+#[cfg(feature = "cross_file_elision")]
+use super::decorator_metadata::DecoratorMetadata;
 use super::definition::{const_value_to_expression, generate_component_definitions};
 use super::hoist::{collect_hoist_edits, program_has_angular_decorated_class};
+use super::host_directive_errors::{FileInfo, host_directive_errors};
 use super::import_elision::{ImportElisionAnalyzer, import_elision_edits};
 use super::metadata::{
     AngularVersion, ComponentMetadata, HostMetadata, ImportRef, TemplateDependency,
 };
 use super::namespace_registry::NamespaceRegistry;
+use super::scope_errors::{ModuleScopes, provider_errors};
 use super::signal_debug_name;
-use crate::ast::r3::{R3BoundAttribute, R3BoundEvent, SecurityContext};
-use crate::class_metadata::{
-    R3ClassMetadata, R3DeferPerComponentDependency, build_ctor_params_metadata_in,
-    build_decorator_metadata_array, build_prop_decorators_metadata_in, compile_class_metadata,
-    compile_component_class_metadata,
+use crate::ast::r3::{
+    R3BoundAttribute, R3BoundEvent, R3ContentBlock, R3Node, R3Visitor, SecurityContext, visit_all,
 };
-use crate::diagnostics::{ErrorCode, add_guide_links, ng_error};
+use crate::class_debug_info::ClassLines;
+use crate::class_metadata::{
+    R3ClassMetadata, build_ctor_params_metadata_in, build_decorator_metadata_array,
+    build_prop_decorators_metadata_in, compile_class_metadata, compile_component_class_metadata,
+    duplicate_decorated_members_error,
+};
+use crate::diagnostics::{
+    ErrorCode, PARSER_ERROR, add_guide_links, ng_error, with_parser_position,
+};
 use crate::directive::collect_string_consts;
 use crate::directive::{
-    R3QueryMetadata, StrictScope, create_content_queries_function, create_view_queries_function,
-    decorator_io_errors, extract_class_queries, extract_directive_metadata,
-    find_directive_decorator, generate_directive_definitions, host_event_target_error,
-    inherited_ctor_errors, injectable_param_token_error, param_decorator_errors, param_token_error,
-    parse_host_property_name, styles_error,
+    CtorScope, FailedClasses, R3QueryMetadata, StrictScope, create_content_queries_function,
+    create_view_queries_function, decorator_io_errors, directive_flag_error, extract_class_queries,
+    extract_directive_metadata, find_directive_decorator, generate_directive_definitions,
+    host_directives_error, inherited_ctor, inherited_ctor_errors, injectable_param_token_error,
+    param_decorator_errors, param_token_error, parse_host_property_name, selector_syntax_error,
 };
 use crate::dts;
+use crate::hmr::{HmrFunctionParameters, HmrReads, top_level_names};
 use crate::injectable::{
     extract_injectable_metadata_in, find_injectable_decorator,
     generate_injectable_definition_from_decorator,
 };
+use crate::ng_module::module_with_providers::NestedNames;
 use crate::ng_module::{
     extract_ng_module_metadata_in, find_ng_module_decorator, generate_full_ng_module_definition,
 };
 use crate::output::ast::{
     ArrowFunctionBody, ArrowFunctionExpr, DeclareFunctionStmt, DeclareVarStmt, FunctionExpr,
     LiteralValue, OutputAstBuilder, OutputExpression, OutputStatement, RawSourceExpr, ReadPropExpr,
-    ReadVarExpr, StmtModifier,
+    ReadVarExpr, RecursiveOutputAstVisitor, StmtModifier,
 };
 use crate::output::emitter::JsEmitter;
+use crate::output::source_map::{ClassNames, EmittedCode, MapFiles, file_span, host_bindings_span};
 use crate::parser::expression::BindingParser;
 use crate::parser::html::{HtmlParser, remove_whitespaces};
-use crate::parser::{ParseTemplateOptions, TemplateSyntax};
+use crate::parser::{
+    InterpolationMarkers, ParseTemplateOptions, TemplateSyntax, source_fits, too_deep_source,
+};
 use crate::pipe::{
     extract_pipe_metadata_in, find_pipe_decorator, generate_full_pipe_definition_from_decorator,
 };
@@ -201,7 +227,8 @@ pub struct TransformOptions {
     /// includes the file is used. A tsconfig that can't be found, read or
     /// parsed is ignored. With `cross_file_elision` or
     /// `resolve_imported_values`, its `lib` and `target` also tell whether
-    /// `Iterator` has a value (es2025, esnext).
+    /// `Iterator` has a value (es2025, esnext), and its
+    /// `emitDecoratorMetadata` applies to the classes lowered for JIT.
     #[cfg(feature = "cross_file_elision")]
     pub tsconfig_path: Option<std::path::PathBuf>,
 
@@ -217,6 +244,15 @@ pub struct TransformOptions {
     /// replaced again.
     #[cfg(feature = "cross_file_elision")]
     pub file_replacements: Option<HashMap<std::path::PathBuf, std::path::PathBuf>>,
+
+    /// Share what the cross-file analysis (`resolve_imported_values`,
+    /// `cross_file_elision`) finds with the other files compiled with the
+    /// same cache: the files modules lead to, and what they hold.
+    ///
+    /// Without one, each file finds it again, and sees every change on disk.
+    /// With one, the caller clears it when a file changes.
+    #[cfg(feature = "cross_file_elision")]
+    pub module_cache: Option<super::cross_file_elision::ModuleCache>,
 
     /// Resolved import paths for host directives and other imports.
     ///
@@ -253,6 +289,20 @@ pub struct TransformOptions {
     /// final CSS strings that are embedded in component definitions.
     pub minify_component_styles: bool,
 
+    /// The browsers minified component styles have to work in.
+    ///
+    /// Default: `None`, the latest browsers.
+    pub component_style_targets: Option<crate::styles::StyleTargets>,
+
+    /// The build tool preprocesses inline styles, too: what it made of those it knows.
+    ///
+    /// Only the compiler sees all inline styles (constants, `<style>` elements in templates), so
+    /// it lists the ones it finds and that are not here, in
+    /// [`TransformResult::unprocessed_styles`]. The tool can process those and compile again.
+    ///
+    /// Default: `None`, inline styles are plain CSS.
+    pub processed_styles: Option<Vec<ProcessedStyle>>,
+
     /// Selects between full Ivy emit (`ɵɵdefine*`) and partial-declaration
     /// emit (`ɵɵngDeclare*`).
     ///
@@ -275,6 +325,27 @@ pub struct TransformOptions {
     ///
     /// Default: `true`, as in ngtsc.
     pub i18n_preserve_whitespace_for_legacy_extraction: bool,
+
+    /// Angular's `i18nNormalizeLineEndingsInICUs` compiler option: read `\r\n` in the switch value
+    /// of an ICU of a `templateUrl` file as `\n`, as everywhere else in a template. It changes the
+    /// ids of the messages with such an ICU. An inline template is always read that way.
+    ///
+    /// Default: `false`, as in ngtsc.
+    pub i18n_normalize_line_endings_in_icus: bool,
+
+    /// ngtsc's `externalRuntimeStyles` option, for a development server that serves the stylesheets:
+    /// the files of `styleUrl`, `styleUrls` and the template's `<link rel="stylesheet">`s are not
+    /// read. The component names them, resolved against its file, in
+    /// `ɵɵExternalStylesFeature`, and the runtime loads them. Inline styles stay in the component.
+    ///
+    /// Default: `false`, as in ngtsc.
+    pub external_runtime_styles: bool,
+
+    /// Angular's `onlyExplicitDeferDependencyImports` compiler option: `@defer` loads only the
+    /// classes of `deferredImports` with a dynamic `import()`, none of `imports`.
+    ///
+    /// Default: `false`, as in ngtsc.
+    pub only_explicit_defer_dependency_imports: bool,
 
     /// Angular's `forbidOrphanComponents` compiler option: every component's
     /// `ɵsetClassDebugInfo` call gets `forbidOrphanRendering: true`, so that in dev
@@ -348,6 +419,46 @@ pub struct TransformOptions {
     /// Default: `false`, as in ngtsc (the Angular CLI turns it on in new
     /// projects' `tsconfig.json`).
     pub strict_injection_parameters: bool,
+
+    /// Angular's `strictStandalone` compiler option: report NG2023 for a
+    /// component, directive or pipe with `standalone: false`. Not used in JIT
+    /// mode.
+    ///
+    /// Default: `false`, as in ngtsc.
+    pub strict_standalone: bool,
+
+    /// Angular's `compileNonExportedClasses` compiler option: when `false`, a
+    /// class the file doesn't export keeps its decorators and isn't compiled,
+    /// unless it is a standalone component, directive or pipe. Not used in JIT
+    /// mode.
+    ///
+    /// Default: `true`, as in ngtsc.
+    pub compile_non_exported_classes: bool,
+
+    /// TypeScript's `importHelpers` compiler option: the helpers of lowered
+    /// decorators (`__decorate`, `__param`, `__metadata`) are imported from
+    /// `tslib` when `true`, else declared in the file. For the classes of JIT
+    /// mode, and those with `jit: true`.
+    ///
+    /// Default: `None`, the value in the tsconfig (`tsconfig_path`) where
+    /// `cross_file_elision` or `resolve_imported_values` reads other files,
+    /// else `false`, as in TypeScript.
+    pub import_helpers: Option<bool>,
+
+    /// TypeScript's `useDefineForClassFields` compiler option. For JIT mode,
+    /// whose output is JavaScript: when `false`, a field's initializer runs in
+    /// the constructor, after the parameter properties are assigned, and a
+    /// field without one is dropped, as `tsc` does. Else fields stay class
+    /// fields, whose initializers can't read a parameter property. AOT output
+    /// is TypeScript: the transform that strips the types lowers its fields. For
+    /// it, a derived class with fields gets the constructor `tsc` writes, by
+    /// which Angular knows that the dependencies are those of the base class.
+    ///
+    /// Default: `None`, the value in the tsconfig (`tsconfig_path`) where
+    /// `cross_file_elision` or `resolve_imported_values` reads other files
+    /// (without it there, whether its `target` is ES2022 or newer), else
+    /// `true`.
+    pub use_define_for_class_fields: Option<bool>,
 }
 
 /// Input for host metadata when passed via TransformOptions.
@@ -398,25 +509,47 @@ impl Default for TransformOptions {
             tsconfig_path: None,
             #[cfg(feature = "cross_file_elision")]
             file_replacements: None,
+            #[cfg(feature = "cross_file_elision")]
+            module_cache: None,
             // Resolved imports for host directives
             resolved_imports: None,
             // Class metadata for TestBed support — matches ngc, which always emits
             // it; production bundles strip the guarded call via tree-shaking.
             emit_class_metadata: true,
             minify_component_styles: false,
+            component_style_targets: None,
+            processed_styles: None,
             compilation_mode: crate::CompilationMode::Full,
             enable_i18n_legacy_message_id_format: false,
             i18n_preserve_whitespace_for_legacy_extraction: true,
+            i18n_normalize_line_endings_in_icus: false,
+            external_runtime_styles: false,
+            only_explicit_defer_dependency_imports: false,
             forbid_orphan_components: false,
             enable_template_source_locations: false,
             root_dirs: None,
             use_case_sensitive_file_names: true,
             strict_injection_parameters: false,
+            strict_standalone: false,
+            compile_non_exported_classes: true,
+            import_helpers: None,
+            use_define_for_class_fields: None,
         }
     }
 }
 
 impl TransformOptions {
+    /// Whether the target compiler has [`AngularVersion::reads_signals_flag`];
+    /// the newest one doesn't.
+    fn reads_signals_flag(&self) -> bool {
+        self.angular_version.is_some_and(|v| v.reads_signals_flag())
+    }
+
+    /// See [`AngularVersion::supports_control_feature`].
+    fn supports_control_feature(&self) -> bool {
+        self.angular_version.is_none_or(|v| v.supports_control_feature())
+    }
+
     /// Compute the implicit standalone value based on the Angular version.
     ///
     /// - Returns `true` for Angular v19+ or when version is unknown (None)
@@ -440,6 +573,60 @@ pub struct ResolvedResources {
     pub styles: HashMap<String, Vec<String>>,
 }
 
+/// A style written in a component: in `styles`, or in a `<style>` element of its template.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct InlineStyle {
+    /// The text, as the compiler reads it.
+    pub source: String,
+
+    /// The `templateUrl`, as written, of the template with the `<style>` element. `None` for a
+    /// style in the component's file.
+    pub template_url: Option<String>,
+}
+
+/// An [`InlineStyle`] and the CSS to use for it.
+#[derive(Debug, Clone, Default)]
+pub struct ProcessedStyle {
+    /// The style as written.
+    pub style: InlineStyle,
+
+    /// The CSS.
+    pub css: String,
+}
+
+/// Replaces the inline styles in `styles` with what `options.processed_styles` has for them.
+/// Returns the ones it does not have, as [`TransformResult::unprocessed_styles`].
+fn use_processed_styles<'a>(
+    allocator: &'a Allocator,
+    styles: &mut [Ident<'a>],
+    template_url: Option<&str>,
+    options: &TransformOptions,
+) -> Vec<InlineStyle> {
+    use oxc_allocator::FromIn;
+
+    let Some(processed) = &options.processed_styles else { return Vec::new() };
+    let mut unprocessed = Vec::new();
+    for style in styles {
+        // An empty style is none, whatever its language.
+        if style.trim().is_empty() {
+            continue;
+        }
+        let known = processed.iter().find(|known| {
+            known.style.source == style.as_str()
+                && known.style.template_url.as_deref() == template_url
+        });
+        if let Some(known) = known {
+            *style = Ident::from_in(known.css.as_str(), allocator);
+        } else {
+            unprocessed.push(InlineStyle {
+                source: style.to_string(),
+                template_url: template_url.map(str::to_string),
+            });
+        }
+    }
+    unprocessed
+}
+
 /// Result of transforming an Angular file.
 #[derive(Debug, Default)]
 pub struct TransformResult {
@@ -454,12 +641,13 @@ pub struct TransformResult {
     pub dependencies: Vec<String>,
 
     /// Template updates for HMR.
-    /// Maps component ID (path@ClassName) to compiled template function.
-    pub template_updates: HashMap<String, String>,
+    /// Maps component ID (path@ClassName, the path relative to the root
+    /// directories) to compiled template function.
+    pub template_updates: IndexMap<String, String>,
 
     /// Style updates for HMR.
     /// Maps component ID to list of styles.
-    pub style_updates: HashMap<String, Vec<String>>,
+    pub style_updates: IndexMap<String, Vec<String>>,
 
     /// For HMR: maps the ID of each compiled component (path@ClassName) to its
     /// `@Component` decorator's callee as written in the source (`Component`,
@@ -468,7 +656,7 @@ pub struct TransformResult {
     ///
     /// Deprecated: kept for existing callers; the bundled Vite plugin no
     /// longer reads it and uses [`Self::hmr_fingerprint`] instead.
-    pub component_decorators: HashMap<String, String>,
+    pub component_decorators: IndexMap<String, String>,
 
     /// For HMR: the fingerprint of the source with the inline `template` /
     /// `styles` values of the compiled components left out (see
@@ -492,6 +680,10 @@ pub struct TransformResult {
     /// component that links it), and only resources that were passed are
     /// checked.
     pub missing_link_urls: Vec<String>,
+
+    /// Inline styles [`TransformOptions::processed_styles`] does not have. They are compiled as
+    /// written. Empty without that option.
+    pub unprocessed_styles: Vec<InlineStyle>,
 
     /// Number of components found in the file.
     pub component_count: usize,
@@ -875,14 +1067,13 @@ fn module_export_name_to_str<'a>(name: &ModuleExportName<'a>) -> Option<&'a str>
 /// This ensures the factory works correctly even after import elision.
 ///
 /// Only type-annotation tokens are rewritten. Like ngtsc's `getConstructorDependencies`
-/// (`annotations/common/src/di.ts`), an `@Inject(TOKEN)` token is the expression as
-/// written, and a default import (`import Foo from './foo'`) stays `Foo`
-/// (`typeToValue`'s LOCAL reference with a `defaultImportStatement`). Import elision
-/// keeps both imports.
+/// (`annotations/common/src/di.ts`), an `@Inject(TOKEN)` or `@Attribute(NAME)` token is
+/// the expression as written, and a default import (`import Foo from './foo'`) stays `Foo`
+/// (`typeToValue`'s LOCAL reference with a `defaultImportStatement`), as does a type
+/// written through its own import (`StringConsts::reuses_import`). Import elision keeps
+/// these imports.
 ///
-/// A token that is not imported but names an interface or type alias declared in the
-/// file has no value either, so the dep is invalid, as for a type-only import (#653).
-/// So does a class type parameter.
+/// A type that names no value gives no token, so the dep is invalid.
 fn resolve_factory_dep_namespaces<'a>(
     allocator: &'a Allocator,
     deps: &mut oxc_allocator::Vec<'a, crate::factory::R3DependencyMetadata<'a>>,
@@ -896,65 +1087,40 @@ fn resolve_factory_dep_namespaces<'a>(
         .map(|ctor| crate::util::ctor_params(&ctor.value.params).collect())
         .unwrap_or_default();
     let type_params = crate::class_metadata::type_param_names_of(class);
-    let is_inject_with_token = |decorator: &oxc_ast::ast::Decorator<'a>| {
-        crate::directive::angular_param_decorator(decorator, Some(string_consts)) == Some("Inject")
-            && matches!(
-                &decorator.expression,
-                Expression::CallExpression(call) if !call.arguments.is_empty()
-            )
-    };
     for (index, dep) in deps.iter_mut().enumerate() {
         let Some(token) = dep.token.as_mut() else { continue };
-        let from_inject = params
-            .get(index)
-            .is_some_and(|param| param.decorators.iter().any(is_inject_with_token));
+        let from_decorator = params.get(index).is_some_and(|param| {
+            crate::factory::ParamDecorators::read(param.decorators, Some(string_consts))
+                .token
+                .is_some()
+        });
         let is_member_chain = matches!(token, OutputExpression::ReadProp(_));
-        let no_value =
-            member_chain_path(token).is_some_and(|path| string_consts.is_imported_no_value(&path));
-        let root = member_chain_root(token);
-        // Only process bare variable references (ReadVar)
-        let OutputExpression::ReadVar(var) = root else { continue };
+        let path = member_chain_path(token);
+        // Only a name, or a member chain on one, can be an import.
+        let OutputExpression::ReadVar(var) = member_chain_root(token) else { continue };
         let name = var.name;
-        // A class type parameter has no value (`typeToValue` in
-        // reflection/src/type_to_value.ts), even one named like an import.
-        if !from_inject && !is_member_chain && type_params.contains(&name) {
+        let import_info = import_map.get(&name);
+        // A type names no value when it is a class type parameter (even one named like an
+        // import), an interface, a type alias or a `const enum` (#653).
+        let names_no_value = !from_decorator
+            && (!is_member_chain && type_params.contains(&name)
+                || path.as_ref().is_some_and(|path| {
+                    string_consts.type_names_no_value(path, class, import_info.is_some())
+                }));
+        // Type-only imports (`import type { X }` / `import { type X }`) are erased at runtime,
+        // so they cannot be used as DI tokens either (#288). Flag the dep so the factory
+        // collapses to `ɵɵinvalidFactory()` and avoid registering a namespace that would
+        // otherwise add a runtime import for the module.
+        if names_no_value || import_info.is_some_and(|info| info.is_type_only) {
             dep.token = None;
             dep.type_only_invalid = true;
             continue;
         }
-        // Look up this identifier in the import map
-        let Some(import_info) = import_map.get(&name) else {
-            // An interface or type alias declared in the file is erased too, so
-            // ngtsc has no value for it either (`interface Foo` → `ɵɵinvalidFactory()`).
-            // See issue #653.
-            if !from_inject
-                && let Some(decls) = string_consts.local_decls()
-                && let Some(path) = dep.token.as_ref().and_then(member_chain_path)
-                && decls.is_type_only_token(&path, class)
-            {
-                dep.token = None;
-                dep.type_only_invalid = true;
-            }
-            continue;
-        };
-        if import_info.is_type_only {
-            // Type-only imports (`import type { X }` / `import { type X }`) are erased
-            // at runtime, so they cannot be used as DI tokens. Flag the dep so the
-            // factory collapses to `ɵɵinvalidFactory()` and avoid registering a
-            // namespace that would otherwise add a runtime import for the module.
-            // See issue #288.
-            dep.token = None;
-            dep.type_only_invalid = true;
-            continue;
-        }
-        // An import the cross-file analysis followed to an interface or type
-        // alias has no value either (ngtsc's `noValueDeclaration`).
-        if !from_inject && no_value {
-            dep.token = None;
-            dep.type_only_invalid = true;
-            continue;
-        }
-        if from_inject || import_info.is_default_import {
+        let Some(import_info) = import_info else { continue };
+        if from_decorator
+            || import_info.is_default_import
+            || path.is_some_and(|path| string_consts.reuses_import(&path, class))
+        {
             continue;
         }
         // Replace with namespace-prefixed reference: i1.Store instead of Store
@@ -965,7 +1131,7 @@ fn resolve_factory_dep_namespaces<'a>(
             },
             &allocator,
         ));
-        *root = if is_member_chain && !import_info.is_named_import {
+        *member_chain_root(token) = if is_member_chain && !import_info.is_named_import {
             // `ns.X` for `import * as ns`: the emitted namespace import is `ns` itself.
             namespace
         } else {
@@ -1044,26 +1210,57 @@ fn dts_export_ref<'a>(
     dts::export_member(registry.get_or_assign(module).as_str(), export)
 }
 
-/// For a host directive `ns.X` / `ns["x"]` read off `import * as ns`, the
-/// namespace's import and the export name.
-fn host_directive_namespace_member<'e, 'a>(
-    expr: &'e OutputExpression<'a>,
-    import_map: &'e ImportMap<'a>,
-) -> Option<(&'e ImportInfo<'a>, Ident<'a>)> {
-    let (receiver, export) = match expr {
-        OutputExpression::ReadProp(prop) => (&prop.receiver, prop.name),
-        OutputExpression::ReadKey(key) => match &*key.index {
-            OutputExpression::Literal(lit) => match &lit.value {
-                LiteralValue::String(name) => (&key.receiver, *name),
-                _ => return None,
-            },
+/// Where a host directive comes from, when it's imported: the module, the
+/// export's name, and the members read off the export. `ns.X` (`import * as
+/// ns`) is the export `X`; `obj.X` is the member `X` of the export `obj`. The
+/// names are the module's: `Foo` for `import { Foo as Bar }`, `default` for a
+/// default import.
+fn host_directive_source<'a>(
+    expr: &OutputExpression<'a>,
+    import_map: &ImportMap<'a>,
+) -> Option<(Ident<'a>, Ident<'a>, std::vec::Vec<Ident<'a>>)> {
+    let mut members = std::vec::Vec::new();
+    let mut expr = expr;
+    let (module, export) = loop {
+        expr = match expr {
+            OutputExpression::ReadProp(prop) => {
+                members.push(prop.name);
+                &*prop.receiver
+            }
+            OutputExpression::ReadKey(key) => {
+                let OutputExpression::Literal(literal) = &*key.index else { return None };
+                let LiteralValue::String(name) = &literal.value else { return None };
+                members.push(*name);
+                &*key.receiver
+            }
+            OutputExpression::External(external) => {
+                break (external.value.module_name?, external.value.name?);
+            }
+            OutputExpression::ReadVar(var) => {
+                let info = import_map.get(&var.name)?;
+                let member = if info.is_named_import { None } else { members.pop() };
+                let export = member.unwrap_or_else(|| {
+                    info.string_export_name.or(info.imported_name).unwrap_or(var.name)
+                });
+                break (info.source_module, export);
+            }
             _ => return None,
-        },
-        _ => return None,
+        };
     };
-    let OutputExpression::ReadVar(namespace) = &**receiver else { return None };
-    let info = import_map.get(&namespace.name).filter(|info| !info.is_named_import)?;
-    Some((info, export))
+    members.reverse();
+    Some((module, export, members))
+}
+
+/// The `.d.ts` type of a host directive that [`host_directive_source`] found.
+fn dts_host_directive_ref<'a>(
+    module: &Ident<'a>,
+    export: &str,
+    members: &[Ident<'a>],
+    registry: &mut NamespaceRegistry<'a>,
+) -> String {
+    members.iter().fold(dts_export_ref(module, export, registry), |object, member| {
+        dts::export_member(&object, member)
+    })
 }
 
 /// `i1.name` for the export `name` of `specifier` in the `.d.ts`, or
@@ -1079,12 +1276,11 @@ fn dts_module_ref<'a>(
 
 /// Resolves namespace imports for host directive references in `R3HostDirectiveMetadata`.
 ///
-/// Replaces bare `ReadVar("X")` references with namespace-prefixed `ReadProp(ReadVar("i1"), "X")`
-/// for any host directive that has a corresponding import in the import map,
-/// and `ns.X` (`import * as ns`) with `i1.X`. Like ngtsc's `toR3Reference`, the
-/// module's export name is used: `i1.Foo` for `import { Foo as Bar }`,
-/// `i1.default` for a default import, `i1["s-dir"]` for a string export name.
-/// This ensures the compiled output works correctly even after import elision.
+/// Reads each imported host directive off a namespace import of its module,
+/// like ngtsc's `toR3Reference`: `i1.Foo` for `import { Foo as Bar }` and for
+/// `ns.Foo` (`import * as ns`), `i1.default` for a default import,
+/// `i1["s-dir"]` for a string export name. This ensures the compiled output
+/// works correctly even after import elision.
 fn resolve_host_directive_namespaces<'a>(
     allocator: &'a Allocator,
     host_directives: &mut oxc_allocator::Vec<'a, crate::R3HostDirectiveMetadata<'a>>,
@@ -1092,25 +1288,16 @@ fn resolve_host_directive_namespaces<'a>(
     namespace_registry: &mut NamespaceRegistry<'a>,
 ) {
     for hd in host_directives.iter_mut() {
-        let (source_module, export) = match &hd.directive {
-            OutputExpression::ReadVar(var) => {
-                let Some(info) = import_map.get(&var.name) else { continue };
-                let export = info.string_export_name.or(info.imported_name).unwrap_or(var.name);
-                (info.source_module, export)
-            }
-            expr => {
-                let Some((info, export)) = host_directive_namespace_member(expr, import_map) else {
-                    continue;
-                };
-                (info.source_module, export)
-            }
+        let Some((module, export, members)) = host_directive_source(&hd.directive, import_map)
+        else {
+            continue;
         };
-        let namespace = namespace_registry.get_or_assign(&source_module);
-        hd.directive = OutputAstBuilder::export_read(
-            allocator,
-            OutputAstBuilder::variable(allocator, namespace),
-            export,
-        );
+        let namespace = namespace_registry.get_or_assign(&module);
+        hd.directive = std::iter::once(export)
+            .chain(members)
+            .fold(OutputAstBuilder::variable(allocator, namespace), |object, member| {
+                OutputAstBuilder::export_read(allocator, object, member)
+            });
     }
 }
 
@@ -1140,14 +1327,57 @@ fn find_last_import_end(program_body: &[Statement<'_>]) -> Option<usize> {
     last_import_end.map(|pos| pos as usize)
 }
 
+/// Emits code of a class that has nothing from a template.
+struct ClassEmitter(JsEmitter);
+
+impl ClassEmitter {
+    fn expression(&self, expr: &OutputExpression<'_>) -> EmittedCode {
+        emit_class_expression(&self.0, expr)
+    }
+
+    fn statement(&self, stmt: &OutputStatement<'_>) -> EmittedCode {
+        let mut code = self.0.emit_statement_code(stmt);
+        code.resolve_positions(|_| None);
+        code
+    }
+}
+
+/// Emits an expression that has nothing from a template.
+fn emit_class_expression(emitter: &JsEmitter, expr: &OutputExpression<'_>) -> EmittedCode {
+    let mut code = emitter.emit_expression_code(expr);
+    code.resolve_positions(|_| None);
+    code
+}
+
+/// Where the classes of a file are declared.
+fn class_names(scoping: &oxc_semantic::Scoping) -> ClassNames {
+    scoping
+        .symbol_ids()
+        .filter(|&symbol| scoping.symbol_flags(symbol).is_class())
+        .map(|symbol| {
+            let name = scoping.symbol_name(symbol).to_string();
+            (name, file_span(scoping.symbol_span(symbol)))
+        })
+        .collect()
+}
+
+/// The static fields of a class: `static {name} = {value};` lines.
+fn static_fields<const N: usize>(fields: [(&str, EmittedCode); N]) -> EmittedCode {
+    let mut code = EmittedCode::default();
+    for (name, value) in &fields {
+        code.push_static_field(name, value);
+    }
+    code
+}
+
 /// Build the `ɵsetClassMetadata(...)` declaration string for a non-`@Component`
 /// decorated class (`@Directive`/`@Pipe`/`@Injectable`/`@NgModule`/`@Service`).
 ///
 /// Mirrors the `@Component` metadata block (without template/style inlining):
 /// emits the decorator metadata, `ctorParameters` (reflected from the class, with
 /// imported token types namespace-prefixed via the import map), and prop decorators
-/// (real `@Input`/`@Output`/query plus synthesized initializer-API). Returns an
-/// empty string when metadata emission is disabled. Matches ngc, which emits
+/// (real `@Input`/`@Output`/query plus synthesized initializer-API). Returns no
+/// code when metadata emission is disabled. Matches ngc, which emits
 /// `setClassMetadata` for all decorated classes (needed for TestBed overrides).
 ///
 /// The decorators array lists ALL of the class's `@angular/core` decorators in
@@ -1164,9 +1394,10 @@ fn build_set_class_metadata_decls<'a>(
     string_consts: &crate::directive::StringConsts<'a>,
     import_map: &ImportMap<'a>,
     namespace_registry: &mut NamespaceRegistry<'a>,
-) -> String {
+    emitter: &ClassEmitter,
+) -> EmittedCode {
     if !options.emit_class_metadata || options.advanced_optimizations {
-        return String::new();
+        return EmittedCode::default();
     }
 
     let angular_decorators: std::vec::Vec<_> = class
@@ -1175,7 +1406,7 @@ fn build_set_class_metadata_decls<'a>(
         .filter(|d| crate::directive::is_angular_core_decorator(d, Some(string_consts)))
         .collect();
     if angular_decorators.is_empty() {
-        return String::new();
+        return EmittedCode::default();
     }
 
     let type_expr = OutputExpression::ReadVar(oxc_allocator::Box::new_in(
@@ -1222,8 +1453,9 @@ fn build_set_class_metadata_decls<'a>(
             &class_metadata,
         ),
     };
-    let emitter = JsEmitter::new();
-    format!("{};", emitter.emit_expression(&metadata_expr))
+    let mut code = emitter.expression(&metadata_expr);
+    code.push_str(";");
+    code
 }
 
 // ============================================================================
@@ -1271,6 +1503,8 @@ struct JitClassInfo {
     /// the class's __decorate call, after the class decorators (TypeScript's
     /// order).
     param_decorator_texts: std::vec::Vec<(usize, String)>,
+    /// What `emitDecoratorMetadata` adds to the class decorators.
+    metadata: std::vec::Vec<MetadataCall>,
     /// Non-Angular member decorators that need __decorate() calls.
     non_angular_member_decorators: std::vec::Vec<JitNonAngularMemberDecorator>,
     /// Whether the class becomes `let X = class X {}` with an `X = __decorate(...)`:
@@ -1287,8 +1521,88 @@ struct JitClassInfo {
     /// Whether any initializer got one: ngtsc's initializer API transform
     /// then doesn't look at the classes inside this one.
     synthesized_signal_apis: bool,
+    /// The initializer API calls ngtsc's transform throws for.
+    initializer_api_errors: std::vec::Vec<OxcDiagnostic>,
     /// The temporaries of the [`JitMemberKey::Temp`] keys, in source order.
     key_temps: std::vec::Vec<String>,
+    /// How the class body names the class, if not by its own name.
+    self_alias: Option<JitSelfAlias>,
+}
+
+impl JitClassInfo {
+    /// Whether it needs `__param`.
+    fn has_param_decorators(&self) -> bool {
+        !self.param_decorator_texts.is_empty()
+            || self
+                .non_angular_member_decorators
+                .iter()
+                .any(|m| !m.param_decorator_texts.is_empty())
+    }
+
+    /// Whether it needs `__metadata`.
+    fn has_metadata(&self) -> bool {
+        !self.metadata.is_empty()
+            || self.non_angular_member_decorators.iter().any(|m| !m.metadata.is_empty())
+    }
+}
+
+/// The variable a decorated class reads itself through (`A_1`), as in
+/// TypeScript's emit: inside `class A {}`, `A` is the undecorated class, and a
+/// class decorator may return another one.
+struct JitSelfAlias {
+    name: String,
+    /// The reads of the class in its body.
+    reads: std::vec::Vec<Span>,
+}
+
+impl JitSelfAlias {
+    /// The alias for `class`, when it has a decorator that isn't Angular's and
+    /// reads itself. Angular's return the class they get, so without another
+    /// one `A` is the same class everywhere.
+    fn new(
+        class: &oxc_ast::ast::Class<'_>,
+        program: &Program<'_>,
+        scoping: &oxc_semantic::Scoping,
+        string_consts: &crate::directive::StringConsts<'_>,
+        names: &mut JitKeyTemps,
+    ) -> Option<Self> {
+        /// Finds the reads outside of decorators, which move out of the class.
+        /// TypeScript leaves the shorthand in `{ A }` alone too.
+        struct SelfReads<'s> {
+            scoping: &'s oxc_semantic::Scoping,
+            class: oxc_syntax::symbol::SymbolId,
+            spans: std::vec::Vec<Span>,
+        }
+        impl<'a> oxc_ast_visit::Visit<'a> for SelfReads<'_> {
+            fn visit_identifier_reference(&mut self, it: &oxc_ast::ast::IdentifierReference<'a>) {
+                let is_self = it.reference_id.get().is_some_and(|id| {
+                    let reference = self.scoping.get_reference(id);
+                    reference.is_value() && reference.symbol_id() == Some(self.class)
+                });
+                if is_self {
+                    self.spans.push(it.span);
+                }
+            }
+            fn visit_decorator(&mut self, _: &oxc_ast::ast::Decorator<'a>) {}
+            fn visit_object_property(&mut self, it: &oxc_ast::ast::ObjectProperty<'a>) {
+                if !it.shorthand {
+                    oxc_ast_visit::walk::walk_object_property(self, it);
+                }
+            }
+        }
+
+        if class.decorators.iter().all(|decorator| {
+            crate::directive::is_angular_core_decorator(decorator, Some(string_consts))
+        }) {
+            return None;
+        }
+        let id = class.id.as_ref()?;
+        let mut reads =
+            SelfReads { scoping, class: id.symbol_id.get()?, spans: std::vec::Vec::new() };
+        oxc_ast_visit::Visit::visit_class_body(&mut reads, &class.body);
+        (!reads.spans.is_empty())
+            .then(|| Self { name: names.next_alias(&id.name, program), reads: reads.spans })
+    }
 }
 
 /// What reading a class's decorators needs besides the class itself.
@@ -1302,6 +1616,26 @@ struct JitDecoratorScope<'s> {
     /// constructor parameter decorators. They go with the decorator text the
     /// class moves.
     nested: &'s [Edit],
+    angular_version: Option<AngularVersion>,
+    /// With `emitDecoratorMetadata`.
+    metadata: Option<&'s dyn TypeMetadata>,
+}
+
+/// The arguments of a `__metadata` call: a key and a type.
+pub(super) type MetadataCall = (&'static str, String);
+
+/// What `emitDecoratorMetadata` adds to the decorators TypeScript lowers. It
+/// takes the types of other files (see `decorator_metadata`).
+pub(super) trait TypeMetadata {
+    /// What it adds to the decorators of `class`.
+    fn of_class(&self, class: &oxc_ast::ast::Class<'_>) -> std::vec::Vec<MetadataCall>;
+
+    /// What it adds to the decorators of `element`, a member of `class`.
+    fn of_member(
+        &self,
+        class: &oxc_ast::ast::Class<'_>,
+        element: &oxc_ast::ast::ClassElement<'_>,
+    ) -> std::vec::Vec<MetadataCall>;
 }
 
 impl JitDecoratorScope<'_> {
@@ -1419,6 +1753,10 @@ struct JitNonAngularMemberDecorator {
     is_property: bool,
     /// The decorator expression texts (e.g., "Selector()", "Action(AddTodo)").
     decorator_texts: std::vec::Vec<String>,
+    /// The decorators of a method's parameters, by the parameter's index.
+    param_decorator_texts: std::vec::Vec<(usize, String)>,
+    /// What `emitDecoratorMetadata` adds to the decorators.
+    metadata: std::vec::Vec<MetadataCall>,
 }
 
 /// How a member's `__decorate` call names the member, as TypeScript's
@@ -1433,62 +1771,6 @@ enum JitMemberKey {
     /// temporary: the key becomes `[_a = key]` and `__decorate` gets `_a`.
     /// Holds the start of the key expression.
     Temp(u32),
-}
-
-/// Whether the class declares its own constructor with at least one parameter,
-/// a rest parameter included (`getConstructorParameters` lists it).
-///
-/// Used by the `@Service` handler to catch the common-but-broken pattern of
-/// declaring constructor-based DI on a service: upstream service.ts:278-309
-/// surfaces a diagnostic because `@Service` ɵfac is generated with empty
-/// deps, so those parameters would silently become `undefined` at runtime.
-///
-/// Unlike upstream, we don't walk to base classes — that requires cross-file
-/// resolution that oxc doesn't perform. Upstream's LOCAL compilation mode
-/// also skips that walk, and our single-file transform is closer to LOCAL
-/// mode than to a full reflector.
-fn class_has_own_constructor_params(class: &oxc_ast::ast::Class<'_>) -> bool {
-    crate::util::find_constructor(class)
-        .is_some_and(|ctor| !ctor.value.params.items.is_empty() || ctor.value.params.rest.is_some())
-}
-
-/// Return the `@Service` decorator on a class iff the `Service` identifier
-/// resolves to `@angular/core` via the import map. Returns `None` for a bare
-/// `@Service()` from a third-party library.
-///
-/// `Service` is a common export name in DI containers and web frameworks, so
-/// matching by name alone would misclassify unrelated decorators. Mirrors
-/// the gate in [`find_angular_decorator`].
-fn find_angular_service_decorator<'a>(
-    class: &'a oxc_ast::ast::Class<'a>,
-    import_map: &ImportMap<'a>,
-) -> Option<&'a oxc_ast::ast::Decorator<'a>> {
-    for decorator in &class.decorators {
-        let Expression::CallExpression(call) = &decorator.expression else { continue };
-        let from_angular_core = match &call.callee {
-            Expression::Identifier(id) => {
-                is_angular_core_export(import_map, id.name.as_str(), "Service")
-            }
-            // Namespace form `@ns.Service()`: accept when `ns` is a
-            // namespace import from `@angular/core`. Without this, AOT
-            // would silently skip namespaced services that the JIT path
-            // already classifies correctly.
-            Expression::StaticMemberExpression(member) => {
-                member.property.name.as_str() == "Service"
-                    && match &member.object {
-                        Expression::Identifier(ns) => {
-                            is_angular_core_namespace(import_map, ns.name.as_str())
-                        }
-                        _ => false,
-                    }
-            }
-            _ => false,
-        };
-        if from_angular_core {
-            return Some(decorator);
-        }
-    }
-    None
 }
 
 /// Whether `local_name` resolves to the named `@angular/core` export.
@@ -1522,23 +1804,6 @@ pub(crate) fn is_angular_core_namespace(import_map: &ImportMap<'_>, local_name: 
     import_map
         .get(&Ident::from(local_name))
         .is_some_and(|info| info.source_module.as_str() == CORE && !info.is_named_import)
-}
-
-/// Return the name of the first non-`Service` `@angular/core` decorator on
-/// the class, if any. Used to enforce upstream's collision rule (see
-/// `service.ts:101-116`): `@Service` cannot coexist with another Angular
-/// decorator on the same class. Only Angular's count (imported from
-/// `@angular/core`, see [`crate::directive::angular_class_decorator`]): an
-/// unrelated `@thirdParty.Component()` on an @Service class doesn't block it.
-fn find_conflicting_angular_decorator(
-    class: &oxc_ast::ast::Class<'_>,
-    string_consts: &crate::directive::StringConsts<'_>,
-) -> Option<&'static str> {
-    class
-        .decorators
-        .iter()
-        .filter(|d| matches!(d.expression, Expression::CallExpression(_)))
-        .find_map(|d| crate::directive::angular_class_decorator(d, string_consts))
 }
 
 /// Find any Angular decorator on a class and return its kind and the decorator reference.
@@ -1599,23 +1864,9 @@ fn find_angular_decorator<'a>(
 /// Mirrors ngtsc's `extractDirectiveMetadata` / `NgModuleDecoratorHandler.analyze`
 /// (`shared.ts:176`, `ng_module/handler.ts:352`): mere presence of the `jit`
 /// property forces JIT — `directive.has('jit')` — regardless of the value.
-fn decorator_forces_jit(decorator: &oxc_ast::ast::Decorator<'_>) -> bool {
-    let Expression::CallExpression(call) = &decorator.expression else { return false };
-    let Some(Argument::ObjectExpression(config)) = call.arguments.first() else {
-        return false;
-    };
-    for prop in &config.properties {
-        let ObjectPropertyKind::ObjectProperty(prop) = prop else { continue };
-        let is_jit = match &prop.key {
-            PropertyKey::StaticIdentifier(id) => id.name.as_str() == "jit",
-            PropertyKey::StaticStringLiteral(s) | PropertyKey::StringLiteral(s) => s.value == "jit",
-            _ => false,
-        };
-        if is_jit {
-            return true;
-        }
-    }
-    false
+fn decorator_forces_jit<'a>(decorator: &'a oxc_ast::ast::Decorator<'a>) -> bool {
+    crate::directive::class_decorator_config(decorator)
+        .is_some_and(|config| crate::directive::config_property(config, "jit").is_some())
 }
 
 /// The `@Component`/`@Directive`/`@NgModule` decorator on `class` that sets
@@ -1728,7 +1979,8 @@ fn extract_jit_ctor_params(
 /// - Non-Angular decorators → emitted as `__decorate([...], target, "name", desc)` calls
 ///
 /// `synthesize_signal_apis` adds the decorators for `input()`, `output()`, ...
-/// initializers; the third value tells whether any was added.
+/// initializers; the third value tells whether any was added, the last has the
+/// calls that can't get one.
 fn extract_all_jit_member_decorators(
     source: &str,
     class: &oxc_ast::ast::Class<'_>,
@@ -1736,12 +1988,18 @@ fn extract_all_jit_member_decorators(
     core_namespace: &str,
     synthesize_signal_apis: bool,
     scope: JitDecoratorScope<'_>,
-) -> (std::vec::Vec<JitMemberDecorator>, std::vec::Vec<JitNonAngularMemberDecorator>, bool) {
+) -> (
+    std::vec::Vec<JitMemberDecorator>,
+    std::vec::Vec<JitNonAngularMemberDecorator>,
+    bool,
+    std::vec::Vec<OxcDiagnostic>,
+) {
     use oxc_ast::ast::{ClassElement, MethodDefinitionKind, PropertyKey};
 
     let mut angular_members: std::vec::Vec<JitMemberDecorator> = std::vec::Vec::new();
     let mut non_angular_members: std::vec::Vec<JitNonAngularMemberDecorator> = std::vec::Vec::new();
     let mut synthesized_any = false;
+    let mut errors: std::vec::Vec<OxcDiagnostic> = std::vec::Vec::new();
 
     for element in &class.body.body {
         // `ambient`: a member TypeScript strips from the class body (`declare
@@ -1780,6 +2038,33 @@ fn extract_all_jit_member_decorators(
                 }
                 _ => continue,
             };
+        // TypeScript lowers these, Angular's too: ngtsc only reads those of a
+        // constructor. Those of a setter without other decorators are dropped.
+        let mut param_decorator_texts = std::vec::Vec::new();
+        let is_setter =
+            matches!(element, ClassElement::MethodDefinition(method) if method.kind.is_set());
+        if let ClassElement::MethodDefinition(method) = element
+            && !bodyless
+        {
+            for (index, param) in crate::util::ctor_params(&method.value.params).enumerate() {
+                param_decorator_texts.extend(
+                    param
+                        .decorators
+                        .iter()
+                        .map(|decorator| (index, scope.text(source, decorator.expression.span()))),
+                );
+            }
+        }
+        let member_metadata =
+            || scope.metadata.map(|types| types.of_member(class, element)).unwrap_or_default();
+        // The initializer, if ngtsc looks for an initializer API in it.
+        let signal_initializer = initializer.filter(|init| {
+            synthesize_signal_apis
+                && !scope.binds_locally(crate::directive::unwrap_initializer_api_expr(
+                    init,
+                    scope.angular_version,
+                ))
+        });
         // A lone surrogate (`'\uD800'`) in a string key is stored as
         // [`crate::util::lone_surrogate`] describes.
         let (member_name, quoted_key) = match key {
@@ -1787,15 +2072,34 @@ fn extract_all_jit_member_decorators(
             PropertyKey::StaticStringLiteral(s) | PropertyKey::StringLiteral(s) => {
                 (js_str_to_str(s.value).into_owned(), true)
             }
-            // A private name can't be decorated.
-            PropertyKey::PrivateIdentifier(_) => continue,
+            // A private name can't be decorated, nor be an input, output or
+            // query: only the error for that is of interest.
+            PropertyKey::PrivateIdentifier(id) => {
+                if let Some(init) = signal_initializer
+                    && let Err(error) = synthesize_signal_api_decorators(
+                        source,
+                        element,
+                        init,
+                        &id.name,
+                        &rustc_hash::FxHashSet::default(),
+                        string_consts,
+                        core_namespace,
+                        scope.angular_version,
+                    )
+                {
+                    errors.push(error);
+                }
+                continue;
+            }
             _ => {
                 // Any other name (`1`, `[key]`) is one ngtsc's
                 // `transformClassElement` can't analyze: it leaves every
                 // decorator of the member to TypeScript's own `__decorate`
                 // emit, and there are no initializer API decorators
                 // (`reflectClassMember` gives no member).
-                if decorators.is_empty() || bodyless {
+                if decorators.is_empty() && (param_decorator_texts.is_empty() || is_setter)
+                    || bodyless
+                {
                     continue;
                 }
                 // A literal key, or any key of an `ambient` member, is emitted
@@ -1823,6 +2127,8 @@ fn extract_all_jit_member_decorators(
                         .iter()
                         .map(|decorator| scope.text(source, decorator.expression.span()))
                         .collect(),
+                    param_decorator_texts,
+                    metadata: member_metadata(),
                 });
                 continue;
             }
@@ -1889,17 +2195,21 @@ fn extract_all_jit_member_decorators(
         // initializers so the runtime JIT facade can discover them via `propDecorators`.
         // Mirrors `packages/compiler-cli/src/ngtsc/transform/jit/src/initializer_api_transforms/`.
         // When an explicit matching decorator already exists, the explicit one wins.
-        if let Some(init) = initializer.filter(|init| {
-            synthesize_signal_apis && !scope.binds_locally(unwrap_jit_initializer(init))
-        }) {
+        if let Some(init) = signal_initializer {
             let synthesized = synthesize_signal_api_decorators(
                 source,
+                element,
                 init,
                 &member_name,
                 &explicit_field_decorators,
                 string_consts,
                 core_namespace,
-            );
+                scope.angular_version,
+            )
+            .unwrap_or_else(|error| {
+                errors.push(error);
+                std::vec::Vec::new()
+            });
             // Upstream inserts the synthesized decorator ahead of the member's
             // existing decorators (`[newDecorator, ...member.node.modifiers]`),
             // so it precedes any explicit ones in `propDecorators`.
@@ -1909,6 +2219,11 @@ fn extract_all_jit_member_decorators(
 
         let lowers_angular = !angular_decs.is_empty();
         if lowers_angular {
+            // ngtsc lists only the members with an identifier for a name, and
+            // no `accessor`: the others stay for TypeScript's `__decorate`. At
+            // runtime `propDecorators` hides what that writes
+            // (`_ownPropMetadata`), so `@Input() 'a-b'` next to `@Input() a` is
+            // no input there. Oxc lists every member with a static name.
             angular_members.push(JitMemberDecorator {
                 member_name: member_name.clone(),
                 quoted_key,
@@ -1925,7 +2240,7 @@ fn extract_all_jit_member_decorators(
             .filter(|(_, read)| !bodyless && (*read || !lowers_angular))
             .map(|(text, _)| text)
             .collect();
-        if !decorator_texts.is_empty() {
+        if !decorator_texts.is_empty() || !(param_decorator_texts.is_empty() || is_setter) {
             // ngtsc rebuilds a member it lowers Angular decorators of, and
             // TypeScript then emits a `declare` one as a field that keeps
             // `static`: the other decorators target the class.
@@ -1937,78 +2252,29 @@ fn extract_all_jit_member_decorators(
                 is_static,
                 is_property,
                 decorator_texts,
+                param_decorator_texts,
+                metadata: member_metadata(),
             });
         }
     }
 
-    (angular_members, non_angular_members, synthesized_any)
+    (angular_members, non_angular_members, synthesized_any, errors)
 }
 
-/// Strip `as`/`satisfies`/parenthesized wrappers around an initializer expression,
-/// mirroring ngc's `tryParseInitializerApi` (e.g. `x = input(0) as any`, `x = (input(0))`).
-fn unwrap_jit_initializer<'a, 'b>(expr: &'b Expression<'a>) -> &'b Expression<'a> {
-    match expr {
-        Expression::TSAsExpression(e) => unwrap_jit_initializer(&e.expression),
-        Expression::TSSatisfiesExpression(e) => unwrap_jit_initializer(&e.expression),
-        Expression::ParenthesizedExpression(e) => unwrap_jit_initializer(&e.expression),
-        _ => expr,
-    }
-}
-
-/// Recognized initializer API kinds. Used to dispatch synthesis.
-#[derive(Debug, Clone, Copy)]
-enum InitializerApiKind {
-    Input,
-    InputRequired,
-    Output,
-    OutputFromObservable,
-    Model,
-    ModelRequired,
-    ViewChild,
-    ViewChildRequired,
-    ViewChildren,
-    ContentChild,
-    ContentChildRequired,
-    ContentChildren,
-}
-
-/// Identify which initializer API a call expression represents.
-///
-/// Like ngtsc's `tryParseInitializerApi`, only Angular's functions count:
-/// `input(...)` / `input.required(...)` with `input` imported by name from
-/// `@angular/core` (`outputFromObservable` from `@angular/core/rxjs-interop`),
-/// under any alias, or `core.input(...)` / `core.input.required(...)` through a
-/// namespace import (see [`crate::directive::initializer_api`]).
-fn classify_initializer_api(
-    callee: &Expression<'_>,
-    string_consts: &crate::directive::StringConsts<'_>,
-) -> Option<InitializerApiKind> {
-    use crate::directive::{
-        INPUT_API, MODEL_API, OUTPUT_API, OUTPUT_FROM_OBSERVABLE_API, QUERY_APIS,
-    };
-    let apis = [INPUT_API, MODEL_API, OUTPUT_API, OUTPUT_FROM_OBSERVABLE_API]
-        .into_iter()
-        .chain(QUERY_APIS)
-        .collect::<std::vec::Vec<_>>();
-    let ((function, _), required) =
-        crate::directive::initializer_api(callee, Some(string_consts), &apis)?;
-    Some(match (function, required) {
-        ("input", false) => InitializerApiKind::Input,
-        ("input", true) => InitializerApiKind::InputRequired,
-        ("model", false) => InitializerApiKind::Model,
-        ("model", true) => InitializerApiKind::ModelRequired,
-        ("output", false) => InitializerApiKind::Output,
-        ("outputFromObservable", false) => InitializerApiKind::OutputFromObservable,
-        ("viewChild", false) => InitializerApiKind::ViewChild,
-        ("viewChild", true) => InitializerApiKind::ViewChildRequired,
-        ("viewChildren", false) => InitializerApiKind::ViewChildren,
-        ("contentChild", false) => InitializerApiKind::ContentChild,
-        ("contentChild", true) => InitializerApiKind::ContentChildRequired,
-        ("contentChildren", false) => InitializerApiKind::ContentChildren,
-        // `output.required()`, `viewChildren.required()`, ...
-        _ => return None,
-    })
-}
+/// The initializer APIs ngtsc's JIT transform lowers to decorators.
+const INITIALIZER_APIS: [crate::directive::InitializerApi; 8] = {
+    let [view_child, view_children, content_child, content_children] = crate::directive::QUERY_APIS;
+    [
+        crate::directive::INPUT_API,
+        crate::directive::OUTPUT_API,
+        crate::directive::OUTPUT_FROM_OBSERVABLE_API,
+        view_child,
+        view_children,
+        content_child,
+        content_children,
+        crate::directive::MODEL_API,
+    ]
+};
 
 /// Namespace alias under which `@angular/core` is imported when JIT synthesis needs
 /// to reference decorator names that the user didn't import (e.g. `Input` for a
@@ -2046,6 +2312,86 @@ impl<'a> oxc_ast_visit::Visit<'a> for DecoratorIdentifiers<'a> {
     fn visit_identifier_reference(&mut self, it: &oxc_ast::ast::IdentifierReference<'a>) {
         self.0.insert(it.name.as_str());
     }
+}
+
+/// The declared classes that `isStaticallyExported` finds no export of: neither `export` before the
+/// class, also in a namespace, nor an `export { Name }` or `export default Name` of the file.
+fn non_exported_classes(
+    program: &Program<'_>,
+    declared_classes: &[crate::util::DeclaredClass<'_, '_>],
+) -> FxHashSet<Span> {
+    #[derive(Default)]
+    struct Exported(FxHashSet<Span>);
+    impl<'a> oxc_ast_visit::Visit<'a> for Exported {
+        fn visit_export_declaration(&mut self, export: &oxc_ast::ast::ExportDeclaration<'a>) {
+            if let Declaration::ClassDeclaration(class) = &export.declaration {
+                self.0.insert(class.span);
+            }
+            oxc_ast_visit::walk::walk_export_declaration(self, export);
+        }
+        fn visit_export_default_declaration(
+            &mut self,
+            export: &oxc_ast::ast::ExportDefaultDeclaration<'a>,
+        ) {
+            if let ExportDefaultDeclarationKind::ClassDeclaration(class) = &export.declaration {
+                self.0.insert(class.span);
+            }
+            oxc_ast_visit::walk::walk_export_default_declaration(self, export);
+        }
+    }
+    let mut exported = Exported::default();
+    oxc_ast_visit::Visit::visit_program(&mut exported, program);
+
+    let mut names = FxHashSet::default();
+    for stmt in &program.body {
+        match stmt {
+            Statement::ExportNamedDeclaration(export) => {
+                names.extend(
+                    export.specifiers.iter().map(|specifier| specifier.local.name().as_str()),
+                );
+            }
+            Statement::ExportDefaultDeclaration(export) => {
+                if let ExportDefaultDeclarationKind::Identifier(id) = &export.declaration {
+                    names.insert(id.name.as_str());
+                }
+            }
+            _ => {}
+        }
+    }
+    let is_exported = |site: &crate::util::DeclaredClass<'_, '_>| {
+        exported.0.contains(&site.class.span)
+            || (!site.nested
+                && site.class.id.as_ref().is_some_and(|id| names.contains(id.name.as_str())))
+    };
+    declared_classes.iter().filter(|site| !is_exported(site)).map(|site| site.class.span).collect()
+}
+
+/// Whether ngtsc analyzes `class` and then leaves it as written, for
+/// `compileNonExportedClasses: false`: when it is not exported nor standalone.
+fn is_left_as_written<'a>(
+    non_exported: &FxHashSet<Span>,
+    class: &'a oxc_ast::ast::Class<'a>,
+    consts: &crate::directive::StringConsts<'a>,
+    options: &TransformOptions,
+) -> bool {
+    non_exported.contains(&class.span)
+        && !is_standalone_declarable(class, consts, options.implicit_standalone())
+}
+
+/// The metadata of the `@Injectable` that ngtsc compiles for `class`. That handler doesn't know
+/// that a class is standalone, so `compileNonExportedClasses: false` leaves it out next to a
+/// component that compiles.
+fn compiled_injectable_metadata<'a>(
+    non_exported: &FxHashSet<Span>,
+    allocator: &'a Allocator,
+    class: &'a oxc_ast::ast::Class<'a>,
+    source: &'a str,
+    consts: &crate::directive::StringConsts<'a>,
+) -> Option<crate::injectable::InjectableMetadata<'a>> {
+    if non_exported.contains(&class.span) {
+        return None;
+    }
+    extract_injectable_metadata_in(allocator, class, Some(source), Some(consts))
 }
 
 /// Identifier references inside every decorator on `class` and its
@@ -2087,49 +2433,153 @@ fn collect_decorator_identifiers<'a>(
     identifiers.0
 }
 
-/// Whether the Angular metadata of a class nested in a function or block (its
-/// decorators, an initializer API's arguments, or the constructor's parameter
-/// types) reads a binding that function or block declares, other than a class
-/// the output names as is.
-/// The decorator evaluator only sees the file's top-level bindings: it would
-/// miss a local `const` that ngtsc folds, or fold the top-level binding a
-/// local one shadows.
-fn names_enclosing_binding(
+/// What the names in a nested class's metadata resolve to.
+struct NestedScope<'a> {
+    consts: crate::directive::StringConsts<'a>,
+    /// The file's imports without those that something around the class
+    /// shadows, if any are.
+    import_map: Option<ImportMap<'a>>,
+}
+
+/// The [`NestedScope`]s of a file's classes, by the scope each is declared in.
+#[derive(Default)]
+struct NestedScopes<'a> {
+    scopes: FxHashMap<oxc_syntax::scope::ScopeId, NestedScope<'a>>,
+    /// The scope of each class that has one, by the class's span.
+    classes: FxHashMap<Span, oxc_syntax::scope::ScopeId>,
+}
+
+impl<'a> NestedScopes<'a> {
+    fn of(&self, class: &oxc_ast::ast::Class<'_>) -> Option<&NestedScope<'a>> {
+        self.scopes.get(self.classes.get(&class.span)?)
+    }
+
+    /// The consts and imports for `class`, those of the `file` unless it has a
+    /// scope of its own.
+    fn names<'s>(
+        &'s self,
+        class: &oxc_ast::ast::Class<'_>,
+        file: (&'s crate::directive::StringConsts<'a>, &'s ImportMap<'a>),
+    ) -> (&'s crate::directive::StringConsts<'a>, &'s ImportMap<'a>) {
+        self.of(class)
+            .map_or(file, |scope| (&scope.consts, scope.import_map.as_ref().unwrap_or(file.1)))
+    }
+
+    /// Whether the output of `class` depends on the scope it's in. An HMR update
+    /// of it would throw: it's a module, where a local class has no binding.
+    fn has_local_values(&self, class: &oxc_ast::ast::Class<'_>) -> bool {
+        self.classes.contains_key(&class.span)
+    }
+}
+
+/// The scopes of the classes of `declared` whose metadata doesn't read just
+/// the file's top-level bindings (see [`reads_enclosing`]).
+fn nested_scopes<'a>(
+    program: &'a oxc_ast::ast::Program<'a>,
+    declared: &[crate::util::DeclaredClass<'a, 'a>],
+    semantic: &'a oxc_semantic::Semantic<'a>,
+    string_consts: &crate::directive::StringConsts<'a>,
+    import_map: &ImportMap<'a>,
+) -> NestedScopes<'a> {
+    let mut nested = NestedScopes::default();
+    let scoping = semantic.scoping();
+    // Each scope a class is declared in, by the first class there.
+    let mut scopes = Vec::new();
+    let mut seen = FxHashSet::default();
+    for site in declared.iter().filter(|site| site.nested) {
+        let class = site.class;
+        if !reads_enclosing(class, semantic, string_consts) {
+            continue;
+        }
+        let Some(scope) = class.scope_id.get().and_then(|id| scoping.scope_parent_id(id)) else {
+            continue;
+        };
+        nested.classes.insert(class.span, scope);
+        if seen.insert(scope) {
+            scopes.push((class.span, scope));
+        }
+    }
+    if scopes.is_empty() {
+        return nested;
+    }
+    let views = crate::directive::FileScope::nested(program, &scopes, scoping);
+    nested.scopes.extend(scopes.into_iter().zip(views).map(|((_, id), scope)| {
+        let import_map = (!scope.hidden().is_empty()).then(|| {
+            let mut import_map = import_map.clone();
+            import_map.retain(|name, _| !scope.hidden().contains(name.as_str()));
+            import_map
+        });
+        (id, NestedScope { consts: string_consts.nested(scope), import_map })
+    }));
+    nested
+}
+
+/// Whether a class nested in a function or block reads a binding of it in its
+/// Angular metadata: in its decorators, an initializer API's arguments, or the
+/// constructor's parameter types. Only one that does needs its own
+/// [`NestedScope`].
+fn reads_enclosing(
     class: &oxc_ast::ast::Class<'_>,
     semantic: &oxc_semantic::Semantic<'_>,
     string_consts: &crate::directive::StringConsts<'_>,
 ) -> bool {
     use oxc_ast_visit::Visit;
-    struct LocalReads<'s> {
+    struct LocalReads<'s, 'c> {
         scoping: &'s oxc_semantic::Scoping,
+        string_consts: &'s crate::directive::StringConsts<'c>,
         class_span: Span,
+        class_name: Option<Span>,
         // Reading a constructor parameter type: the DI token.
         types: bool,
+        // Inside a namespace, whose other bodies can export a name oxc finds
+        // no binding for, or that of the file's top level.
+        in_namespace: bool,
         found: bool,
     }
-    impl<'a> Visit<'a> for LocalReads<'_> {
+    impl<'a> Visit<'a> for LocalReads<'_, '_> {
         fn visit_identifier_reference(&mut self, it: &oxc_ast::ast::IdentifierReference<'a>) {
             let scoping = self.scoping;
             let Some(reference) = it.reference_id.get().map(|id| scoping.get_reference(id)) else {
                 return;
             };
-            let Some(symbol) = reference.symbol_id().filter(|_| self.types || !reference.is_type())
-            else {
+            let Some(symbol) = reference.symbol_id() else {
+                self.found |= self.in_namespace;
                 return;
             };
-            // The class's own name and bindings inside the metadata
-            // (`useFactory: (dep) => ...`) are not the enclosing scope's.
+            if !self.types && reference.is_type() {
+                return;
+            }
+            if self.in_namespace
+                && scoping.symbol_scope_id(symbol) == scoping.root_scope_id()
+                && self.string_consts.scope().is_exported_around(self.class_span, &it.name)
+            {
+                self.found = true;
+                return;
+            }
+            // Bindings inside the metadata (`useFactory: (dep) => ...`) are not
+            // the enclosing scope's. The class's own name is, but it only
+            // matters when the file has another binding of that name.
             let span = scoping.symbol_span(symbol);
             if scoping.symbol_scope_id(symbol) == scoping.root_scope_id()
-                || (self.class_span.start <= span.start && span.end <= self.class_span.end)
+                || (self.class_span.contains_inclusive(span)
+                    && !(self.class_name == Some(span)
+                        && scoping.get_root_binding(it.name).is_some()))
             {
                 return;
             }
-            if !scoping.symbol_flags(symbol).is_class()
-                || scoping.get_root_binding(it.name).is_some()
+            self.found = true;
+        }
+        // A static member of the class itself (`template: Host.tpl`) has to be
+        // read.
+        fn visit_member_expression(&mut self, it: &oxc_ast::ast::MemberExpression<'a>) {
+            if let Expression::Identifier(id) = it.object()
+                && let Some(reference) = id.reference_id.get()
+                && let Some(symbol) = self.scoping.get_reference(reference).symbol_id()
+                && self.class_name == Some(self.scoping.symbol_span(symbol))
             {
                 self.found = true;
             }
+            oxc_ast_visit::walk::walk_member_expression(self, it);
         }
         // The token is the type's name, not its type arguments.
         fn visit_ts_type_reference(&mut self, it: &oxc_ast::ast::TSTypeReference<'a>) {
@@ -2137,10 +2587,16 @@ fn names_enclosing_binding(
         }
     }
 
+    let scoping = semantic.scoping();
     let mut reads = LocalReads {
-        scoping: semantic.scoping(),
+        scoping,
+        string_consts,
         class_span: class.span,
+        class_name: class.id.as_ref().map(|id| id.span),
         types: false,
+        in_namespace: class.scope_id.get().is_some_and(|id| {
+            scoping.scope_ancestors(id).any(|id| scoping.scope_flags(id).is_ts_module_block())
+        }),
         found: false,
     };
     for decorator in &class.decorators {
@@ -2171,9 +2627,17 @@ fn names_enclosing_binding(
                 for decorator in &property.decorators {
                     reads.visit_decorator(decorator);
                 }
-                if let Some(Expression::CallExpression(call)) =
-                    property.value.as_ref().map(unwrap_jit_initializer)
-                    && classify_initializer_api(&call.callee, string_consts).is_some()
+                let version = string_consts.angular_version();
+                if let Some(Expression::CallExpression(call)) = property
+                    .value
+                    .as_ref()
+                    .map(|value| crate::directive::unwrap_initializer_api_expr(value, version))
+                    && crate::directive::initializer_api(
+                        &call.callee,
+                        Some(string_consts),
+                        &INITIALIZER_APIS,
+                    )
+                    .is_some()
                 {
                     // The callee too: an enclosing `input` shadows the
                     // imported one, and the field is no input then.
@@ -2193,30 +2657,49 @@ fn names_enclosing_binding(
     reads.found
 }
 
-/// Every identifier a file has, like TypeScript's `SourceFile.identifiers`.
+/// Collects the identifiers of a file that a generated namespace alias can collide
+/// with (see [`has_alias_prefix`]).
 #[derive(Default)]
 struct FileIdentifiers(rustc_hash::FxHashSet<String>);
 
-impl<'a> oxc_ast_visit::Visit<'a> for FileIdentifiers {
-    fn visit_identifier_reference(&mut self, it: &oxc_ast::ast::IdentifierReference<'a>) {
-        self.0.insert(it.name.to_string());
-    }
-    fn visit_binding_identifier(&mut self, it: &oxc_ast::ast::BindingIdentifier<'a>) {
-        self.0.insert(it.name.to_string());
-    }
-    fn visit_identifier_name(&mut self, it: &oxc_ast::ast::IdentifierName<'a>) {
-        self.0.insert(it.name.to_string());
-    }
-    fn visit_label_identifier(&mut self, it: &oxc_ast::ast::LabelIdentifier<'a>) {
-        self.0.insert(it.name.to_string());
+impl FileIdentifiers {
+    fn add(&mut self, name: &str) {
+        if has_alias_prefix(name.as_bytes()) {
+            self.0.insert(name.to_string());
+        }
     }
 }
 
-/// Every identifier the file declares or references (TypeScript's
-/// `SourceFile.identifiers`), used to keep generated names from colliding.
+/// Whether `name` starts like the namespace aliases the compiler generates: `i0`,
+/// `i1`, ..., and `i0_1`, `i0_2`, ... for one that is taken.
+fn has_alias_prefix(name: &[u8]) -> bool {
+    matches!(name, [b'i', b'0'..=b'9', ..])
+}
+
+impl<'a> oxc_ast_visit::Visit<'a> for FileIdentifiers {
+    fn visit_identifier_reference(&mut self, it: &oxc_ast::ast::IdentifierReference<'a>) {
+        self.add(&it.name);
+    }
+    fn visit_binding_identifier(&mut self, it: &oxc_ast::ast::BindingIdentifier<'a>) {
+        self.add(&it.name);
+    }
+    fn visit_identifier_name(&mut self, it: &oxc_ast::ast::IdentifierName<'a>) {
+        self.add(&it.name);
+    }
+    fn visit_label_identifier(&mut self, it: &oxc_ast::ast::LabelIdentifier<'a>) {
+        self.add(&it.name);
+    }
+}
+
+/// The identifiers the file declares or references (TypeScript's
+/// `SourceFile.identifiers`) that a generated namespace alias can collide with.
 fn file_identifiers(program: &oxc_ast::ast::Program<'_>) -> rustc_hash::FxHashSet<String> {
     let mut identifiers = FileIdentifiers::default();
-    oxc_ast_visit::Visit::visit_program(&mut identifiers, program);
+    // An identifier can be written with `\u` escapes.
+    let source = program.source_text.as_bytes();
+    if source.windows(2).any(|pair| has_alias_prefix(pair) || pair == br"\u") {
+        oxc_ast_visit::Visit::visit_program(&mut identifiers, program);
+    }
     identifiers.0
 }
 
@@ -2277,127 +2760,132 @@ fn jit_angular_core_namespace<'a>(
 /// Synthesized decorator names are prefixed with `core_namespace` (e.g. `i0.Input`,
 /// see [`jit_angular_core_namespace`]). The caller is responsible for emitting the
 /// matching `import * as i0 from "@angular/core"` when any synthesis occurred.
+///
+/// A call ngtsc's transform throws for (on a private member, with options it
+/// can't read, ...) gives that error.
+#[expect(clippy::too_many_arguments)]
 fn synthesize_signal_api_decorators(
     source: &str,
+    element: &oxc_ast::ast::ClassElement<'_>,
     initializer: &Expression<'_>,
     field_name: &str,
     existing: &rustc_hash::FxHashSet<String>,
     string_consts: &crate::directive::StringConsts<'_>,
     core_namespace: &str,
-) -> std::vec::Vec<JitParamDecorator> {
-    let unwrapped = unwrap_jit_initializer(initializer);
-    let Expression::CallExpression(call) = unwrapped else { return std::vec::Vec::new() };
-    let Some(kind) = classify_initializer_api(&call.callee, string_consts) else {
-        return std::vec::Vec::new();
-    };
-    // The `alias` option, or the field name.
-    let alias_or_field_name = |options_index: usize| {
-        extract_string_option(call, options_index, "alias")
-            .unwrap_or_else(|| field_name.to_string())
+    angular_version: Option<AngularVersion>,
+) -> Result<std::vec::Vec<JitParamDecorator>, OxcDiagnostic> {
+    use crate::directive::{
+        INPUT_API, IO_ACCESS, MODEL_API, OUTPUT_API, OUTPUT_FROM_OBSERVABLE_API, QUERY_ACCESS,
+        QUERY_APIS,
     };
 
-    match kind {
-        InitializerApiKind::Input | InitializerApiKind::InputRequired => {
-            if existing.contains("Input") {
-                return std::vec::Vec::new();
-            }
-            let required = matches!(kind, InitializerApiKind::InputRequired);
-            // input(initial, options?) → options is args[1]; input.required(options?) → args[0].
-            let options_index = if required { 0 } else { 1 };
-            let alias = alias_or_field_name(options_index);
-            let args = format!(
-                "{{ isSignal: true, alias: \"{alias}\", required: {required}, transform: undefined }}",
-                alias = escape_js_string(&alias),
-                required = required,
-            );
-            std::vec::Vec::from([JitParamDecorator {
-                name: format!("{core_namespace}.Input"),
-                args: Some(args),
-            }])
-        }
-        InitializerApiKind::Output | InitializerApiKind::OutputFromObservable => {
-            if existing.contains("Output") {
-                return std::vec::Vec::new();
-            }
-            // output(options?) → args[0]; outputFromObservable(source, options?) → args[1].
-            let options_index =
-                if matches!(kind, InitializerApiKind::OutputFromObservable) { 1 } else { 0 };
-            let alias = alias_or_field_name(options_index);
-            let args = format!("\"{}\"", escape_js_string(&alias));
-            std::vec::Vec::from([JitParamDecorator {
-                name: format!("{core_namespace}.Output"),
-                args: Some(args),
-            }])
-        }
-        InitializerApiKind::Model | InitializerApiKind::ModelRequired => {
-            // model() is two bindings — block if either @Input or @Output is already present.
-            if existing.contains("Input") || existing.contains("Output") {
-                return std::vec::Vec::new();
-            }
-            let required = matches!(kind, InitializerApiKind::ModelRequired);
-            // Same arg layout as input.
-            let options_index = if required { 0 } else { 1 };
-            let alias = alias_or_field_name(options_index);
-            let input_args = format!(
-                "{{ isSignal: true, alias: \"{alias}\", required: {required}, transform: undefined }}",
-                alias = escape_js_string(&alias),
-                required = required,
-            );
-            let output_args = format!("\"{}Change\"", escape_js_string(&alias));
-            std::vec::Vec::from([
-                JitParamDecorator {
-                    name: format!("{core_namespace}.Input"),
-                    args: Some(input_args),
-                },
-                JitParamDecorator {
-                    name: format!("{core_namespace}.Output"),
-                    args: Some(output_args),
-                },
-            ])
-        }
-        InitializerApiKind::ViewChild
-        | InitializerApiKind::ViewChildRequired
-        | InitializerApiKind::ViewChildren
-        | InitializerApiKind::ContentChild
-        | InitializerApiKind::ContentChildRequired
-        | InitializerApiKind::ContentChildren => {
-            // Any existing query decorator blocks all query synthesis on this field.
-            const QUERY_DECS: &[&str] =
-                &["ViewChild", "ViewChildren", "ContentChild", "ContentChildren"];
-            if QUERY_DECS.iter().any(|d| existing.contains(*d)) {
-                return std::vec::Vec::new();
-            }
-            let decorator_name = match kind {
-                InitializerApiKind::ViewChild | InitializerApiKind::ViewChildRequired => {
-                    "ViewChild"
-                }
-                InitializerApiKind::ViewChildren => "ViewChildren",
-                InitializerApiKind::ContentChild | InitializerApiKind::ContentChildRequired => {
-                    "ContentChild"
-                }
-                InitializerApiKind::ContentChildren => "ContentChildren",
-                _ => unreachable!(),
-            };
-            // Mirror ngc query lowering: positional args carry over; isSignal is folded into
-            // the options object (spreading the existing options if present).
-            let Some(locator_arg) = call.arguments.first() else { return std::vec::Vec::new() };
-            let locator_text = source
-                [locator_arg.span().start as usize..locator_arg.span().end as usize]
-                .to_string();
-            let options_text = if let Some(opts_arg) = call.arguments.get(1) {
-                let opts_src =
-                    &source[opts_arg.span().start as usize..opts_arg.span().end as usize];
-                format!("{{ ...{}, isSignal: true }}", opts_src)
-            } else {
-                "{ isSignal: true }".to_string()
-            };
-            let args = format!("{locator_text}, {options_text}");
-            std::vec::Vec::from([JitParamDecorator {
-                name: format!("{core_namespace}.{decorator_name}"),
-                args: Some(args),
-            }])
+    const NONE: std::vec::Vec<JitParamDecorator> = std::vec::Vec::new();
+    let Expression::CallExpression(call) =
+        crate::directive::unwrap_initializer_api_expr(initializer, angular_version)
+    else {
+        return Ok(NONE);
+    };
+    let apis = INITIALIZER_APIS;
+    let Some((api, required)) =
+        crate::directive::initializer_api(&call.callee, Some(string_consts), &apis)
+    else {
+        return Ok(NONE);
+    };
+
+    // An explicit decorator of the kind this would add wins; `model()` is an
+    // input and an output, and any query decorator covers any query.
+    let (decorated, access): (&[&str], _) = if api == INPUT_API {
+        (&["Input"], IO_ACCESS)
+    } else if api == MODEL_API {
+        (&["Input", "Output"], IO_ACCESS)
+    } else if api == OUTPUT_API || api == OUTPUT_FROM_OBSERVABLE_API {
+        (&["Output"], IO_ACCESS)
+    } else {
+        (&["ViewChild", "ViewChildren", "ContentChild", "ContentChildren"], QUERY_ACCESS)
+    };
+    if decorated.iter().any(|name| existing.contains(*name)) {
+        return Ok(NONE);
+    }
+
+    if required && (api == OUTPUT_API || api == OUTPUT_FROM_OBSERVABLE_API) {
+        return Err(ng_error(
+            ErrorCode::InitializerApiNoRequiredFunction,
+            "Output does not support \".required()\".",
+        )
+        .with_label(call.span));
+    }
+    if let oxc_ast::ast::ClassElement::PropertyDefinition(property) = element {
+        let level = crate::directive::member_access_level(
+            &property.key,
+            property.accessibility,
+            property.readonly,
+        );
+        if let Some(error) =
+            crate::directive::initializer_api_access_error(api, level, access, call)
+        {
+            return Err(error.into());
         }
     }
+
+    let decorator = |name: &str, args: String| JitParamDecorator {
+        name: format!("{core_namespace}.{name}"),
+        args: Some(args),
+    };
+    if QUERY_APIS.contains(&api) {
+        if let Some(error) = crate::directive::signal_query_call_error(call) {
+            return Err(error.into());
+        }
+        // Mirror ngc query lowering: positional args carry over; isSignal is folded into
+        // the options object (spreading the existing options if present).
+        let text = |span: Span| &source[span.start as usize..span.end as usize];
+        let Some(locator) = call.arguments.first() else { return Ok(NONE) };
+        let locator = text(locator.span());
+        let args = match call.arguments.get(1) {
+            Some(options) => {
+                format!("{locator}, {{ ...{}, isSignal: true }}", text(options.span()))
+            }
+            None => format!("{locator}, {{ isSignal: true }}"),
+        };
+        // `viewChild` and friends are named like their decorators.
+        let (function, _) = api;
+        let name = format!("{}{}", function[..1].to_ascii_uppercase(), &function[1..]);
+        return Ok(std::vec::Vec::from([decorator(&name, args)]));
+    }
+
+    // The options come first for `output()` and the `.required` forms, which
+    // have no initial value, and second otherwise.
+    let options_index = usize::from(!required && api != OUTPUT_API);
+    let alias = crate::directive::literal_alias(call, options_index)?;
+    let alias = escape_js_string(alias.as_deref().unwrap_or(field_name));
+    if api == OUTPUT_API || api == OUTPUT_FROM_OBSERVABLE_API {
+        return Ok(std::vec::Vec::from([decorator("Output", format!("\"{alias}\""))]));
+    }
+    let transform = if api == INPUT_API
+        && angular_version.is_some_and(|v| v.jit_signal_inputs_have_transform())
+    {
+        ", transform: undefined"
+    } else {
+        ""
+    };
+    let input = decorator(
+        "Input",
+        format!("{{ isSignal: true, alias: \"{alias}\", required: {required}{transform} }}"),
+    );
+    Ok(if api == MODEL_API {
+        std::vec::Vec::from([input, decorator("Output", format!("\"{alias}Change\""))])
+    } else {
+        std::vec::Vec::from([input])
+    })
+}
+
+/// Whether ngtsc's initializer API transform (`transform.ts`) looks at `class`:
+/// a named `@Component` or `@Directive` class.
+fn initializer_apis_are_lowered(
+    class: &oxc_ast::ast::Class<'_>,
+    kind: AngularDecoratorKind,
+) -> bool {
+    class.id.is_some()
+        && matches!(kind, AngularDecoratorKind::Component | AngularDecoratorKind::Directive)
 }
 
 /// The `input()` fields of the jit-forced `@Component`/`@Directive` classes,
@@ -2448,10 +2936,12 @@ fn jit_signal_input_fields(
                 continue;
             }
             let Some(Expression::CallExpression(call)) = &prop.value else { continue };
-            let is_signal_input = matches!(
-                classify_initializer_api(&call.callee, string_consts),
-                Some(InitializerApiKind::Input | InitializerApiKind::InputRequired)
-            );
+            let is_signal_input = crate::directive::initializer_api(
+                &call.callee,
+                Some(string_consts),
+                &[crate::directive::INPUT_API],
+            )
+            .is_some();
             let has_input_decorator = prop.decorators.iter().any(|decorator| {
                 crate::directive::angular_member_decorator(decorator, Some(string_consts))
                     == Some("Input")
@@ -2477,35 +2967,6 @@ fn jit_classes_need_angular_core_namespace(
             .iter()
             .any(|m| m.decorators.iter().any(|d| d.name.starts_with(&prefix)))
     })
-}
-
-/// Pull a string option (e.g. `alias`) from the object literal at `args[options_index]`.
-/// Returns `None` if the argument isn't an object literal or the option is missing/non-string.
-/// A lone surrogate (`'\uD800'`) is stored as [`crate::util::lone_surrogate`] describes.
-fn extract_string_option(
-    call: &oxc_ast::ast::CallExpression<'_>,
-    options_index: usize,
-    option_name: &str,
-) -> Option<String> {
-    let arg = call.arguments.get(options_index)?;
-    let Argument::ObjectExpression(obj) = arg else { return None };
-    for prop in &obj.properties {
-        let ObjectPropertyKind::ObjectProperty(prop) = prop else { continue };
-        let key_matches = match &prop.key {
-            PropertyKey::StaticIdentifier(id) => id.name.as_str() == option_name,
-            PropertyKey::StaticStringLiteral(s) | PropertyKey::StringLiteral(s) => {
-                s.value == option_name
-            }
-            _ => false,
-        };
-        if !key_matches {
-            continue;
-        }
-        if let Expression::StringLiteral(s) = &prop.value {
-            return Some(js_str_to_str(s.value).into_owned());
-        }
-    }
-    None
 }
 
 /// Minimal JS-string escape for values embedded in synthesized propDecorator text.
@@ -2832,6 +3293,11 @@ fn resolves_to_no_value(
 
 /// Whether `name` is bound by a type-only import: `import type { X }`,
 /// `import { type X }`, `import type X` or `import type * as X`.
+///
+/// ngtsc's JIT transform looks through the import at the class and writes
+/// `type: X` for it, but TypeScript drops the import: Angular gets a
+/// `ReferenceError` when it reads the parameters. Oxc writes `undefined`, as
+/// ngtsc does for a type without a value.
 fn is_type_only_import(program: &oxc_ast::ast::Program<'_>, name: &str) -> bool {
     use oxc_ast::ast::ImportDeclarationSpecifier;
     program.body.iter().any(|stmt| {
@@ -2916,10 +3382,11 @@ fn build_ctor_parameters_text(params: Option<&[JitCtorParam]>) -> Option<String>
 
 /// Build the modified decorator expression text for JIT __decorate call.
 ///
-/// For @Component decorators, replaces:
+/// For @Component decorators, replaces, like the Angular CLI's JIT resource transformer:
 /// - `templateUrl: './path'` → `template: __NG_CLI_RESOURCE__N`
-/// - `styleUrl: './path'` → `styles: [__NG_CLI_RESOURCE__N]`
-/// - `styleUrls: ['./a', './b']` → `styles: [__NG_CLI_RESOURCE__N, __NG_CLI_RESOURCE__M]`
+/// - `styles`, `styleUrl` and `styleUrls` → one `styles: [__NG_CLI_RESOURCE__N, ...]` at the end,
+///   the inline styles first. Each string is an import, so that a build tool can preprocess it;
+///   other elements stay as written.
 ///
 /// `consts` and `allocator` enable folding the same identifier and template-
 /// literal interpolation shapes as the AOT metadata extraction path (e.g.
@@ -2960,20 +3427,22 @@ fn build_jit_decorator_text<'a>(
     }
 
     // For Component decorators, check for resource properties to replace
-    let Expression::CallExpression(call) = &decorator.expression else {
-        return apply_jit_decorator_text_edits(expr_text, edits);
-    };
-
-    let Some(config_arg) = call.arguments.first() else {
-        return apply_jit_decorator_text_edits(expr_text, edits);
-    };
-
-    let Argument::ObjectExpression(config_obj) = config_arg else {
+    let Some(config_obj) = crate::directive::class_decorator_config(decorator) else {
         return apply_jit_decorator_text_edits(expr_text, edits);
     };
 
     // Collect the resource edits within the expression text
-    for prop in &config_obj.properties {
+    let mut import_resource = |specifier: String| {
+        let import_name = format!("__NG_CLI_RESOURCE__{}", *resource_counter);
+        *resource_counter += 1;
+        resource_imports.push((import_name.clone(), specifier));
+        import_name
+    };
+    let mut inline_styles = std::vec::Vec::new();
+    let mut external_styles = std::vec::Vec::new();
+    // Indices of the properties that go into the one `styles`
+    let mut style_properties = std::vec::Vec::new();
+    for (index, prop) in config_obj.properties.iter().enumerate() {
         if let ObjectPropertyKind::ObjectProperty(prop) = prop {
             let key_name = match &prop.key {
                 PropertyKey::StaticIdentifier(id) => Some(id.name.as_str()),
@@ -2989,37 +3458,47 @@ fn build_jit_decorator_text<'a>(
                     // const folder, then the partial evaluator) so JIT and AOT
                     // accept the same metadata shapes.
                     if let Some(url) = resolve(&prop.value) {
-                        let import_name = format!("__NG_CLI_RESOURCE__{}", *resource_counter);
-                        let specifier = format!("angular:jit:template:file;{}", url.as_str());
-                        resource_imports.push((import_name.clone(), specifier));
+                        let import_name =
+                            import_resource(format!("angular:jit:template:file;{}", url.as_str()));
 
                         // Replace the entire property: `templateUrl: './app.html'` → `template: __NG_CLI_RESOURCE__0`
                         let prop_start = prop.span.start as usize - expr_start;
                         let prop_end = prop.span.end as usize - expr_start;
                         edits.push((prop_start, prop_end, format!("template: {}", import_name)));
-
-                        *resource_counter += 1;
+                    }
+                }
+                Some("styles") => {
+                    if let Some(css) = string_literal_value(&prop.value) {
+                        inline_styles.push(import_resource(jit_inline_style(css)));
+                        style_properties.push(index);
+                    } else if let Expression::ArrayExpression(arr) = &prop.value {
+                        for elem in &arr.elements {
+                            match elem.as_expression().and_then(string_literal_value) {
+                                // Like no style at all
+                                Some("") => {}
+                                Some(css) => {
+                                    inline_styles.push(import_resource(jit_inline_style(css)));
+                                }
+                                None => inline_styles.push(elem.span().source_text(source).into()),
+                            }
+                        }
+                        style_properties.push(index);
                     }
                 }
                 Some("styleUrl") => {
                     // Single style URL
                     if let Some(url) = resolve(&prop.value) {
-                        let import_name = format!("__NG_CLI_RESOURCE__{}", *resource_counter);
-                        let specifier = format!("angular:jit:style:file;{}", url.as_str());
-                        resource_imports.push((import_name.clone(), specifier));
-
-                        let prop_start = prop.span.start as usize - expr_start;
-                        let prop_end = prop.span.end as usize - expr_start;
-                        edits.push((prop_start, prop_end, format!("styles: [{}]", import_name)));
-
-                        *resource_counter += 1;
+                        external_styles.push(import_resource(format!(
+                            "angular:jit:style:file;{}",
+                            url.as_str()
+                        )));
+                        style_properties.push(index);
                     }
                 }
                 Some("styleUrls") => {
                     // Array of style URLs — fold each element through the same
                     // resolver so `${DIR}/a.css`-style entries are accepted.
                     if let Expression::ArrayExpression(arr) = &prop.value {
-                        let mut style_refs = std::vec::Vec::new();
                         for elem in &arr.elements {
                             // ArrayExpressionElement variants that can hold a
                             // value expression all carry one — funnel them
@@ -3027,22 +3506,13 @@ fn build_jit_decorator_text<'a>(
                             // decide which shapes fold.
                             let Some(elem_expr) = elem.as_expression() else { continue };
                             if let Some(url) = resolve(elem_expr) {
-                                let import_name =
-                                    format!("__NG_CLI_RESOURCE__{}", *resource_counter);
-                                let specifier = format!("angular:jit:style:file;{}", url.as_str());
-                                resource_imports.push((import_name.clone(), specifier));
-                                style_refs.push(import_name);
-                                *resource_counter += 1;
+                                external_styles.push(import_resource(format!(
+                                    "angular:jit:style:file;{}",
+                                    url.as_str()
+                                )));
                             }
                         }
-
-                        let prop_start = prop.span.start as usize - expr_start;
-                        let prop_end = prop.span.end as usize - expr_start;
-                        edits.push((
-                            prop_start,
-                            prop_end,
-                            format!("styles: [{}]", style_refs.join(", ")),
-                        ));
+                        style_properties.push(index);
                     }
                 }
                 _ => {}
@@ -3050,7 +3520,62 @@ fn build_jit_decorator_text<'a>(
         }
     }
 
+    // Leave out the style properties, and end the object with the one `styles`. At the end it
+    // also wins over the `styles` of a spread, as in the CLI's output.
+    if !style_properties.is_empty() {
+        let last = config_obj.properties.len() - 1;
+        let start_of = |index: usize| config_obj.properties[index].span().start as usize;
+        // A signal `debugName` edit inside a property that goes would edit what is not there.
+        for &index in &style_properties {
+            let span = config_obj.properties[index].span();
+            let range = span.start as usize - expr_start..span.end as usize - expr_start;
+            edits.retain(|(start, ..)| !range.contains(start));
+            if index != last {
+                edits.push((range.start, start_of(index + 1) - expr_start, String::new()));
+            }
+        }
+        inline_styles.append(&mut external_styles);
+        let styles = format!("styles: [{}]", inline_styles.join(", "));
+        let last_end = config_obj.properties[last].span().end as usize - expr_start;
+        if style_properties.last() == Some(&last) {
+            edits.push((start_of(last) - expr_start, last_end, styles));
+        } else {
+            edits.push((last_end, last_end, format!(", {styles}")));
+        }
+    }
+
     apply_jit_decorator_text_edits(expr_text, edits)
+}
+
+/// The text of a string literal or a template literal without expressions, TypeScript's
+/// `isStringLiteralLike`.
+fn string_literal_value<'a>(expression: &'a Expression<'a>) -> Option<&'a str> {
+    match expression {
+        Expression::StringLiteral(literal) => literal.value.as_str(),
+        Expression::TemplateLiteral(literal) if literal.expressions.is_empty() => {
+            literal.quasis.first()?.value.cooked?.as_str()
+        }
+        _ => None,
+    }
+}
+
+/// The CLI's `generateJitInlineUri`: the CSS in base64, so that it is one specifier.
+fn jit_inline_style(css: &str) -> String {
+    const ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut specifier = String::from("angular:jit:style:inline;");
+    specifier.reserve(css.len().div_ceil(3) * 4);
+    for chunk in css.as_bytes().chunks(3) {
+        let bits = chunk.iter().fold(0u32, |bits, byte| bits << 8 | u32::from(*byte))
+            << (8 * (3 - chunk.len()));
+        for index in 0..4 {
+            specifier.push(if index <= chunk.len() {
+                ALPHABET[(bits >> (18 - 6 * index) & 63) as usize] as char
+            } else {
+                '='
+            });
+        }
+    }
+    specifier
 }
 
 /// The import line for a JIT resource (`angular:jit:template:file;./a.html`).
@@ -3078,126 +3603,12 @@ fn apply_jit_decorator_text_edits(
     result
 }
 
-/// Collect names of constructor parameters that have modifiers (parameter properties).
-/// These will generate field declarations in oxc 0.129.0 which we need to remove.
-fn collect_parameter_property_names(
-    program: &oxc_ast::ast::Program,
-) -> rustc_hash::FxHashSet<String> {
-    use oxc_ast::ast::{ClassElement, Statement};
-    use rustc_hash::FxHashSet;
-
-    let mut names = FxHashSet::default();
-
-    fn visit_class(class: &oxc_ast::ast::Class, names: &mut FxHashSet<String>) {
-        for element in &class.body.body {
-            if let ClassElement::MethodDefinition(method) = element {
-                if method.kind.is_constructor() {
-                    for param in &method.value.params.items {
-                        if param.accessibility.is_some() || param.readonly || param.r#override {
-                            if let Some(ident) = param.pattern.get_identifier_name() {
-                                names.insert(ident.to_string());
-                            }
-                        }
-                    }
-                }
-            }
-        }
-    }
-
-    for stmt in &program.body {
-        match stmt {
-            Statement::ClassDeclaration(class_decl) => {
-                visit_class(class_decl, &mut names);
-            }
-            Statement::ExportDeclaration(export) => {
-                if let oxc_ast::ast::Declaration::ClassDeclaration(class_decl) = &export.declaration
-                {
-                    visit_class(class_decl, &mut names);
-                }
-            }
-            Statement::ExportDefaultDeclaration(export) => {
-                if let oxc_ast::ast::ExportDefaultDeclarationKind::ClassDeclaration(class_decl) =
-                    &export.declaration
-                {
-                    visit_class(class_decl, &mut names);
-                }
-            }
-            Statement::VariableDeclaration(var_decl) => {
-                // Handle: let AppComponent = class AppComponent { ... }
-                for declarator in &var_decl.declarations {
-                    if let Some(oxc_ast::ast::Expression::ClassExpression(class_expr)) =
-                        &declarator.init
-                    {
-                        visit_class(class_expr, &mut names);
-                    }
-                }
-            }
-            _ => {}
-        }
-    }
-
-    names
-}
-
-/// Remove field declarations that were generated from parameter properties.
-/// oxc 0.129.0 generates field declarations for parameter properties, but we don't want them in JIT mode.
-fn remove_parameter_property_fields(
-    program: &mut oxc_ast::ast::Program,
-    param_names: &rustc_hash::FxHashSet<String>,
-) {
-    use oxc_ast::ast::{ClassElement, Statement};
-
-    fn visit_class(class: &mut oxc_ast::ast::Class, param_names: &rustc_hash::FxHashSet<String>) {
-        class.body.body.retain(|element| {
-            if let ClassElement::PropertyDefinition(prop) = element {
-                // Remove field if it:
-                // 1. Has no initializer
-                // 2. Has no decorators
-                // 3. Matches a parameter property name
-                if prop.value.is_none() && prop.decorators.is_empty() {
-                    if let oxc_ast::ast::PropertyKey::StaticIdentifier(ident) = &prop.key {
-                        if param_names.contains(ident.name.as_str()) {
-                            return false; // Remove this field
-                        }
-                    }
-                }
-            }
-            true // Keep this element
-        });
-    }
-
-    for stmt in &mut program.body {
-        match stmt {
-            Statement::ClassDeclaration(class_decl) => {
-                visit_class(class_decl, param_names);
-            }
-            Statement::ExportDeclaration(export) => {
-                if let oxc_ast::ast::Declaration::ClassDeclaration(class_decl) =
-                    &mut export.declaration
-                {
-                    visit_class(class_decl, param_names);
-                }
-            }
-            Statement::ExportDefaultDeclaration(export) => {
-                if let oxc_ast::ast::ExportDefaultDeclarationKind::ClassDeclaration(class_decl) =
-                    &mut export.declaration
-                {
-                    visit_class(class_decl, param_names);
-                }
-            }
-            Statement::VariableDeclaration(var_decl) => {
-                // Handle: let AppComponent = class AppComponent { ... }
-                for declarator in &mut var_decl.declarations {
-                    if let Some(oxc_ast::ast::Expression::ClassExpression(class_expr)) =
-                        &mut declarator.init
-                    {
-                        visit_class(class_expr, param_names);
-                    }
-                }
-            }
-            _ => {}
-        }
-    }
+/// The TypeScript options that change JIT output.
+struct JitCompilerOptions {
+    /// [`TransformOptions::use_define_for_class_fields`].
+    use_define: bool,
+    /// Whether the imports without a value use stay.
+    verbatim_module_syntax: bool,
 }
 
 /// Transform an Angular TypeScript file in JIT (Just-In-Time) compilation mode.
@@ -3213,6 +3624,13 @@ fn remove_parameter_property_fields(
 /// `namespace_param_placeholder` names the namespace exports that go through
 /// the parameter of the namespace's function (see [`namespace_name_is_shadowed`]):
 /// each one is renamed to that parameter once the namespace is lowered.
+///
+/// Without `use_define`, class fields become assignments (see
+/// [`TransformOptions::use_define_for_class_fields`]).
+///
+/// `diagnostics` takes what the transformer can't compile (`export let` in a
+/// `namespace`), at its place in `code`. Its output is wrong then.
+#[allow(clippy::too_many_arguments)]
 fn strip_typescript(
     allocator: &Allocator,
     path: &str,
@@ -3220,7 +3638,10 @@ fn strip_typescript(
     sourcemap: bool,
     namespace_param_placeholder: Option<&str>,
     imported_enum_reads: Option<&super::ambient_enum_reads::ImportedEnumReads>,
+    compiler_options: &JitCompilerOptions,
+    diagnostics: &mut std::vec::Vec<OxcDiagnostic>,
 ) -> (String, Option<String>) {
+    let JitCompilerOptions { use_define, verbatim_module_syntax } = *compiler_options;
     let source_type = SourceType::from_path(path).unwrap_or_default();
     let parser_ret = Parser::new(allocator, code, source_type).parse();
     if parser_ret.fatal_error {
@@ -3229,21 +3650,18 @@ fn strip_typescript(
 
     let mut program = parser_ret.program;
 
-    // Collect parameter property names before oxc transforms them.
-    // In oxc 0.129.0, parameter properties generate field declarations which we need to remove.
-    let param_property_names = collect_parameter_property_names(&program);
-
     // An import whose specifiers all carry inline `type` modifiers has no runtime
-    // bindings. Promote it to `import type` so `only_remove_type_imports` elides
-    // the whole statement instead of leaving a bare side-effect import behind.
+    // bindings. Promote it to `import type` so the transformer elides the whole
+    // statement instead of leaving a bare side-effect import behind.
     // This intentionally diverges from tsc's verbatimModuleSyntax (which keeps
     // `import {}` for side effects) to match Angular CLI's esbuild pipeline;
     // side effects need an explicit `import 'mod'`, which is left untouched.
+    // `import {} from 'mod'` goes too, unless `verbatimModuleSyntax` keeps it.
     for stmt in &mut program.body {
         if let Statement::ImportDeclaration(import_decl) = stmt
             && import_decl.import_kind == ImportOrExportKind::Value
             && import_decl.specifiers.as_ref().is_some_and(|specs| {
-                !specs.is_empty()
+                !(specs.is_empty() && verbatim_module_syntax)
                     && specs.iter().all(|spec| {
                         matches!(
                             spec,
@@ -3300,6 +3718,13 @@ fn strip_typescript(
     }
     oxc_ast_visit::VisitMut::visit_program(&mut KeepConstEnumObjects { ambient: 0 }, &mut program);
 
+    if !use_define {
+        super::inherited_constructor::add_inherited_constructors(
+            &mut program,
+            oxc_ast::builder::AstBuilder::new(allocator),
+        );
+    }
+
     // The transformer's enum lowering reads the member values that
     // `with_enum_eval` computes; without them it panics on any `enum`.
     let build_scoping = |program: &Program<'_>| {
@@ -3334,31 +3759,48 @@ fn strip_typescript(
         oxc_ast::builder::AstBuilder::new(allocator),
         imported_enum_reads,
     );
-    let has_dropped_imports =
-        imported_enum_reads.is_some_and(|reads| !reads.dropped_imports.is_empty());
-    if !ambient_reads.is_empty() || has_dropped_imports {
+    let has_dropped_exports =
+        imported_enum_reads.is_some_and(|reads| !reads.dropped_exports.is_empty());
+    if !ambient_reads.is_empty() || has_dropped_exports {
         oxc_ast_visit::VisitMut::visit_program(&mut ambient_reads, &mut program);
-        ambient_reads.drop_imports(&mut program);
+        ambient_reads.drop_exports(&mut program);
         ambient_reads.drop_aliases(&mut program);
         scoping = build_scoping(&program);
     }
 
+    let ast = oxc_ast::builder::AstBuilder::new(allocator);
+    if super::merged_namespaces::read_through_namespaces(&mut program, &scoping, ast) {
+        scoping = build_scoping(&program);
+    }
+
     let ts_options = oxc_transformer::TypeScriptOptions {
-        only_remove_type_imports: true,
+        only_remove_type_imports: verbatim_module_syntax,
         optimize_const_enums: true,
+        remove_class_fields_without_initializer: !use_define,
         ..Default::default()
     };
 
-    let transform_options =
-        oxc_transformer::TransformOptions { typescript: ts_options, ..Default::default() };
+    // This alone moves the fields into the constructor, and the static ones
+    // into static blocks, as `tsc` does: the class properties plugin would
+    // lower `#private` members too.
+    let assumptions = oxc_transformer::CompilerAssumptions {
+        set_public_class_fields: !use_define,
+        ..Default::default()
+    };
+    // Auto-accessors take part in the order of the initializers. The legacy
+    // decorators transform lowers them as `tsc` does; without it they stay, and
+    // so do the fields before them. No decorator is left to lower.
+    let decorator = oxc_transformer::DecoratorOptions { legacy: !use_define, ..Default::default() };
+    let transform_options = oxc_transformer::TransformOptions {
+        typescript: ts_options,
+        assumptions,
+        decorator,
+        ..Default::default()
+    };
 
     let transformer =
         oxc_transformer::Transformer::new(allocator, Path::new(path), &transform_options);
-    transformer.build_with_scoping(scoping, &mut program);
-
-    // Remove field declarations that were generated from parameter properties.
-    // oxc 0.129.0 adds field declarations for parameter properties, but we don't want them in JIT mode.
-    remove_parameter_property_fields(&mut program, &param_property_names);
+    diagnostics.extend(transformer.build_with_scoping(scoping, &mut program).diagnostics);
 
     if let Some(placeholder) = namespace_param_placeholder {
         let mut renamer = NamespaceParamRenamer { placeholder, params: std::vec::Vec::new() };
@@ -3640,8 +4082,29 @@ fn compose_sourcemaps(outer: &str, inner: &str) -> String {
     outer_map.compose(inner_map).to_json_string()
 }
 
-/// The local names the lowered classes call tslib's `__decorate` and
-/// `__param` by. TypeScript's `importHelpers` imports a helper under a unique
+/// TypeScript's `__decorate`, without `importHelpers`.
+const DECORATE_HELPER: &str = r#" || function (decorators, target, key, desc) {
+    var c = arguments.length, r = c < 3 ? target : desc === null ? desc = Object.getOwnPropertyDescriptor(target, key) : desc, d;
+    if (typeof Reflect === "object" && typeof Reflect.decorate === "function") r = Reflect.decorate(decorators, target, key, desc);
+    else for (var i = decorators.length - 1; i >= 0; i--) if (d = decorators[i]) r = (c < 3 ? d(r) : c > 3 ? d(target, key, r) : d(target, key)) || r;
+    return c > 3 && r && Object.defineProperty(target, key, r), r;
+};
+"#;
+
+/// TypeScript's `__param`, without `importHelpers`.
+const PARAM_HELPER: &str = " || function (paramIndex, decorator) {
+    return function (target, key) { decorator(target, key, paramIndex); }
+};
+";
+
+/// TypeScript's `__metadata`, without `importHelpers`.
+const METADATA_HELPER: &str = r#" || function (k, v) {
+    if (typeof Reflect === "object" && typeof Reflect.metadata === "function") return Reflect.metadata(k, v);
+};
+"#;
+
+/// The local names the lowered classes call TypeScript's `__decorate`,
+/// `__param` and `__metadata` by. TypeScript's `importHelpers` imports a helper under a unique
 /// name: the helper's own name unless an identifier of the file has that text
 /// (a binding, a reference, a property or type name, anywhere in the file),
 /// else the first free `__decorate_1`, `__decorate_2`, ... A string or comment
@@ -3649,6 +4112,23 @@ fn compose_sourcemaps(outer: &str, inner: &str) -> String {
 struct JitHelperNames {
     decorate: String,
     param: String,
+    metadata: String,
+}
+
+/// Which helpers besides `__decorate` the lowered classes of a file need.
+#[derive(Clone, Copy)]
+struct JitHelperUses {
+    param: bool,
+    metadata: bool,
+}
+
+impl JitHelperUses {
+    fn of(classes: &[JitClassInfo]) -> Self {
+        Self {
+            param: classes.iter().any(JitClassInfo::has_param_decorators),
+            metadata: classes.iter().any(JitClassInfo::has_metadata),
+        }
+    }
 }
 
 impl JitHelperNames {
@@ -3658,7 +4138,7 @@ impl JitHelperNames {
         struct Collector(rustc_hash::FxHashSet<String>);
         impl Collector {
             fn note(&mut self, name: &str) {
-                if name.starts_with("__decorate") || name.starts_with("__param") {
+                if ["__decorate", "__param", "__metadata"].iter().any(|h| name.starts_with(h)) {
                     self.0.insert(name.to_string());
                 }
             }
@@ -3691,21 +4171,83 @@ impl JitHelperNames {
                 .find(|name| !collector.0.contains(name))
                 .expect("a free name")
         };
-        Self { decorate: unique("__decorate"), param: unique("__param") }
+        Self {
+            decorate: unique("__decorate"),
+            param: unique("__param"),
+            metadata: unique("__metadata"),
+        }
     }
 
-    /// The `import { __decorate, __param } from "tslib";` line, with
-    /// `__param` only when `needs_param`.
-    fn tslib_import(&self, needs_param: bool) -> String {
+    /// Declares the helpers where TypeScript does without `importHelpers`: at
+    /// the top of the file, below its directives, or the comments that have an
+    /// empty line below them.
+    fn declarations_edit(&self, uses: JitHelperUses, source: &str, program: &Program<'_>) -> Edit {
+        let mut text =
+            format!("var {} = (this && this.__decorate){DECORATE_HELPER}", self.decorate);
+        if uses.param {
+            let _ = write!(text, "var {} = (this && this.__param){PARAM_HELPER}", self.param);
+        }
+        if uses.metadata {
+            let _ =
+                write!(text, "var {} = (this && this.__metadata){METADATA_HELPER}", self.metadata);
+        }
+        let last_directive = program.directives.last().map(|directive| directive.span.end);
+        let above = last_directive
+            .or_else(|| detached_comments_end(source, program))
+            .or_else(|| Some(program.hashbang.as_ref()?.span.end));
+        if let Some(end) = above {
+            Edit::insert(end, format!("\n{}", text.trim_end()))
+        } else {
+            let bom = if source.starts_with('\u{FEFF}') { '\u{FEFF}'.len_utf8() } else { 0 };
+            Edit::insert(bom as u32, text)
+        }
+        .with_priority(20)
+    }
+
+    /// The `__param(0, decorator)` of parameter decorators.
+    fn param_calls(&self, decorators: &[(usize, String)]) -> impl Iterator<Item = String> {
+        decorators.iter().map(|(index, text)| format!("{}({index}, {text})", self.param))
+    }
+
+    /// The `__metadata("design:type", X)` of what `emitDecoratorMetadata` adds.
+    fn metadata_calls(&self, metadata: &[MetadataCall]) -> impl Iterator<Item = String> {
+        metadata.iter().map(|(key, value)| format!("{}(\"{key}\", {value})", self.metadata))
+    }
+
+    /// The `import { __decorate, __param, __metadata } from "tslib";` line,
+    /// with the helpers in use.
+    fn tslib_import(&self, uses: JitHelperUses) -> String {
         let specifier = |name: &str, local: &str| {
             if name == local { name.to_string() } else { format!("{name} as {local}") }
         };
         let mut specifiers = vec![specifier("__decorate", &self.decorate)];
-        if needs_param {
+        if uses.param {
             specifiers.push(specifier("__param", &self.param));
+        }
+        if uses.metadata {
+            specifiers.push(specifier("__metadata", &self.metadata));
         }
         format!("import {{ {} }} from \"tslib\";\n", specifiers.join(", "))
     }
+}
+
+/// The end of the comments TypeScript prints ahead of the file's first
+/// statement and what it adds before that (`emitDetachedComments`): those at
+/// the top, up to an empty line. `None` when no empty line follows them.
+fn detached_comments_end(source: &str, program: &Program<'_>) -> Option<u32> {
+    let is_empty_line =
+        |start: u32, end: u32| source[start as usize..end as usize].matches('\n').count() >= 2;
+    let first = program.body.first()?.span().start;
+    let mut comments =
+        program.comments.iter().map(|comment| comment.span).take_while(|span| span.end <= first);
+    let mut last = comments.next()?;
+    for comment in comments {
+        if is_empty_line(last.end, comment.start) {
+            return Some(last.end);
+        }
+        last = comment;
+    }
+    is_empty_line(last.end, first).then_some(last.end)
 }
 
 /// Every name bound at the program's top level (imports, declarations,
@@ -3926,7 +4468,8 @@ fn top_level_binding_names(program: &Program<'_>) -> rustc_hash::FxHashSet<Strin
 
 /// Names for the temporaries of computed member keys ([`JitMemberKey::Temp`]),
 /// in TypeScript's sequence (`_a` to `_z` without `_i` and `_n`, then `_0`,
-/// `_1`, ...), skipping every name the file uses.
+/// `_1`, ...), and for the alias of a class ([`JitSelfAlias`]), skipping every
+/// name the file uses.
 #[derive(Default)]
 struct JitKeyTemps {
     taken: Option<rustc_hash::FxHashSet<String>>,
@@ -3944,8 +4487,18 @@ impl JitKeyTemps {
         info.key_temps = (0..needed).map(|_| self.next(program)).collect();
     }
 
-    fn next(&mut self, program: &Program<'_>) -> String {
-        let taken = self.taken.get_or_insert_with(|| {
+    /// The first free of `<class_name>_1`, `<class_name>_2`, ...
+    fn next_alias(&mut self, class_name: &str, program: &Program<'_>) -> String {
+        let taken = self.taken(program);
+        (1..)
+            .map(|n| format!("{class_name}_{n}"))
+            .find(|name| taken.insert(name.clone()))
+            .expect("a free name")
+    }
+
+    /// Every name the file uses, and those given out.
+    fn taken(&mut self, program: &Program<'_>) -> &mut rustc_hash::FxHashSet<String> {
+        self.taken.get_or_insert_with(|| {
             #[derive(Default)]
             struct Names(rustc_hash::FxHashSet<String>);
             impl<'a> oxc_ast_visit::Visit<'a> for Names {
@@ -3962,7 +4515,10 @@ impl JitKeyTemps {
             let mut names = Names::default();
             oxc_ast_visit::Visit::visit_program(&mut names, program);
             names.0
-        });
+        })
+    }
+
+    fn next(&mut self, program: &Program<'_>) -> String {
         loop {
             let count = self.count;
             self.count += 1;
@@ -3975,7 +4531,7 @@ impl JitKeyTemps {
             } else {
                 format!("_{}", count - 26)
             };
-            if taken.insert(name.clone()) {
+            if self.taken(program).insert(name.clone()) {
                 return name;
             }
         }
@@ -4077,13 +4633,16 @@ fn collect_jit_class_info<'a>(
         member_decorators: std::vec::Vec::new(),
         all_class_decorator_texts,
         param_decorator_texts: std::vec::Vec::new(),
+        metadata: std::vec::Vec::new(),
         non_angular_member_decorators: std::vec::Vec::new(),
         restructure: false,
         namespace: None,
         has_angular_decorator,
         synthesize_signal_apis,
         synthesized_signal_apis: false,
+        initializer_api_errors: std::vec::Vec::new(),
         key_temps: std::vec::Vec::new(),
+        self_alias: None,
     };
     read_jit_class_members(&mut info, source, class, string_consts, core_namespace, scope);
     info.restructure = !info.all_class_decorator_texts.is_empty()
@@ -4111,17 +4670,24 @@ fn read_jit_class_members(
         info.has_angular_decorator || params.iter().any(|p| !p.decorators.is_empty())
     });
     info.param_decorator_texts = param_decorator_texts;
+    if !info.all_class_decorator_texts.is_empty() || !info.param_decorator_texts.is_empty() {
+        info.metadata = scope.metadata.map(|types| types.of_class(class)).unwrap_or_default();
+    }
 
     // Extract Angular and non-Angular member decorators.
-    (info.member_decorators, info.non_angular_member_decorators, info.synthesized_signal_apis) =
-        extract_all_jit_member_decorators(
-            source,
-            class,
-            string_consts,
-            core_namespace,
-            info.synthesize_signal_apis,
-            scope,
-        );
+    (
+        info.member_decorators,
+        info.non_angular_member_decorators,
+        info.synthesized_signal_apis,
+        info.initializer_api_errors,
+    ) = extract_all_jit_member_decorators(
+        source,
+        class,
+        string_consts,
+        core_namespace,
+        info.synthesize_signal_apis,
+        scope,
+    );
 }
 
 /// Generate the text edits that downlevel one class to JIT output:
@@ -4179,6 +4745,19 @@ fn jit_class_edits(
         }
     }
 
+    // Extra (Ivy) statics, then ctorParameters and propDecorators, which go
+    // inside the class body (before closing `}`).
+    let mut class_statics = String::new();
+    if !extra_statics.is_empty() {
+        class_statics.push_str(&format!("\n{};", extra_statics));
+    }
+    if let Some(ctor_text) = build_ctor_parameters_text(jit_info.ctor_params.as_deref()) {
+        class_statics.push_str(&format!("\n{};", ctor_text));
+    }
+    if let Some(prop_text) = build_prop_decorators_text(&jit_info.member_decorators) {
+        class_statics.push_str(&format!("\n{};", prop_text));
+    }
+
     // Class restructuring: `export class X` → `let X = class X`. `class_start`
     // includes the decorators (their deletes begin there), so the replace ends
     // at `class_start`, never inside them. A class with no class-level
@@ -4190,11 +4769,32 @@ fn jit_class_edits(
             } else {
                 jit_info.class_start
             };
+        // A static initializer runs before `A_1 = class A {}` assigns.
+        let has_static_initializer = !class_statics.is_empty()
+            || class.body.body.iter().any(|element| {
+                use oxc_ast::ast::ClassElement;
+                matches!(element, ClassElement::StaticBlock(_))
+                    || matches!(element, ClassElement::PropertyDefinition(p) if p.r#static)
+                    || matches!(element, ClassElement::AccessorProperty(p) if p.r#static)
+            });
+        let alias = match &jit_info.self_alias {
+            Some(alias) if has_static_initializer => {
+                let assign = format!(" static {{ {} = this; }}", alias.name);
+                edits.push(Edit::insert(class.body.span.start + 1, assign).with_priority(1));
+                String::new()
+            }
+            Some(alias) => format!("{} = ", alias.name),
+            None => String::new(),
+        };
         edits.push(Edit::replace(
             insert_start,
             jit_info.class_start,
-            format!("let {} = ", jit_info.class_name),
+            format!("let {} = {alias}", jit_info.class_name),
         ));
+    }
+    if let Some(alias) = &jit_info.self_alias {
+        let reads = alias.reads.iter();
+        edits.extend(reads.map(|read| Edit::replace(read.start, read.end, alias.name.clone())));
     }
 
     // For abstract classes, strip the `abstract` keyword — class expressions
@@ -4219,23 +4819,9 @@ fn jit_class_edits(
         }
     }
 
-    // Add extra (Ivy) statics, then ctorParameters and propDecorators inside
-    // the class body (before closing `}`).
-    {
-        let mut class_statics = String::new();
-        if !extra_statics.is_empty() {
-            class_statics.push_str(&format!("\n{};", extra_statics));
-        }
-        if let Some(ctor_text) = build_ctor_parameters_text(jit_info.ctor_params.as_deref()) {
-            class_statics.push_str(&format!("\n{};", ctor_text));
-        }
-        if let Some(prop_text) = build_prop_decorators_text(&jit_info.member_decorators) {
-            class_statics.push_str(&format!("\n{};", prop_text));
-        }
-        if !class_statics.is_empty() {
-            class_statics.push('\n');
-            edits.push(Edit::insert(jit_info.class_body_end - 1, class_statics));
-        }
+    if !class_statics.is_empty() {
+        class_statics.push('\n');
+        edits.push(Edit::insert(jit_info.class_body_end - 1, class_statics));
     }
 
     // After class body, add member __decorate calls, then class __decorate call, then export
@@ -4259,8 +4845,11 @@ fn jit_class_edits(
             }
         })
         .collect();
-    if !jit_info.key_temps.is_empty() {
-        after_class.push_str(&format!("var {};\n", jit_info.key_temps.join(", ")));
+    let alias = jit_info.self_alias.as_ref().map(|alias| alias.name.as_str());
+    let temps: std::vec::Vec<&str> =
+        jit_info.key_temps.iter().map(String::as_str).chain(alias).collect();
+    if !temps.is_empty() {
+        let _ = writeln!(after_class, "var {};", temps.join(", "));
     }
 
     // Emit __decorate() for non-Angular member decorators (before class __decorate).
@@ -4278,10 +4867,13 @@ fn jit_class_edits(
         // TypeScript uses `null` for methods/accessors (reads existing descriptor)
         // and `void 0` for properties (no existing descriptor).
         let desc = if member_dec.is_property { "void 0" } else { "null" };
+        let mut decorators = member_dec.decorator_texts.clone();
+        decorators.extend(helpers.param_calls(&member_dec.param_decorator_texts));
+        decorators.extend(helpers.metadata_calls(&member_dec.metadata));
         after_class.push_str(&format!(
             "{}([{}], {}, {}, {});\n",
             helpers.decorate,
-            member_dec.decorator_texts.join(", "),
+            decorators.join(", "),
             target,
             key,
             desc
@@ -4289,20 +4881,19 @@ fn jit_class_edits(
     }
 
     // Emit class-level __decorate() with ALL class decorators
-    let param_decorator_texts = jit_info
-        .param_decorator_texts
-        .iter()
-        .map(|(index, text)| format!("{}({index}, {text})", helpers.param));
+    let param_decorator_texts = helpers.param_calls(&jit_info.param_decorator_texts);
     let all_decorator_text = jit_info
         .all_class_decorator_texts
         .iter()
         .cloned()
         .chain(param_decorator_texts)
+        .chain(helpers.metadata_calls(&jit_info.metadata))
         .collect::<std::vec::Vec<_>>()
         .join(",\n    ");
     if !all_decorator_text.is_empty() {
+        let alias = alias.map(|alias| format!("{alias} = ")).unwrap_or_default();
         after_class.push_str(&format!(
-            "{} = {}([\n    {}\n], {});\n",
+            "{} = {alias}{}([\n    {}\n], {});\n",
             jit_info.class_name, helpers.decorate, all_decorator_text, jit_info.class_name
         ));
     }
@@ -4423,8 +5014,20 @@ impl<'a> oxc_ast_visit::Visit<'a> for JitClassCollector<'a> {
     }
 }
 
+/// The error for a `@Service` that the target version doesn't have. ngtsc has
+/// none: there TypeScript finds no such export in `@angular/core`.
+fn service_version_error(
+    class_name: &str,
+    decorator: &oxc_ast::ast::Decorator<'_>,
+) -> OxcDiagnostic {
+    OxcDiagnostic::error(format!(
+        "The @Service decorator on '{class_name}' requires Angular v22 or later."
+    ))
+    .with_label(decorator.span)
+}
+
 /// JIT mode produces output compatible with Angular's JIT runtime compiler:
-/// - Decorators are downleveled using `__decorate` from tslib
+/// - Decorators are downleveled using TypeScript's `__decorate`
 /// - `templateUrl` is replaced with `angular:jit:template:file;` imports
 /// - `styleUrl`/`styleUrls` are replaced with `angular:jit:style:file;` imports
 /// - Constructor parameters are emitted as `ctorParameters` static property
@@ -4436,6 +5039,10 @@ fn transform_angular_file_jit(
     options: &TransformOptions,
 ) -> TransformResult {
     let mut result = TransformResult::new();
+    if !source_fits(source) {
+        result.diagnostics.push(too_deep_source());
+        return result;
+    }
 
     // 1. Parse the TypeScript file
     let source_type = SourceType::from_path(path).unwrap_or_default();
@@ -4443,7 +5050,8 @@ fn transform_angular_file_jit(
 
     if !parser_ret.diagnostics.is_empty() {
         for error in parser_ret.diagnostics {
-            result.diagnostics.push(OxcDiagnostic::error(error.to_string()));
+            let labels = error.labels.iter().cloned();
+            result.diagnostics.push(OxcDiagnostic::error(error.to_string()).with_labels(labels));
         }
     }
 
@@ -4459,23 +5067,21 @@ fn transform_angular_file_jit(
     #[cfg(feature = "cross_file_elision")]
     let string_consts = string_consts.with_iterator_value(iterator_has_value(options, path));
 
-    // The bindings, to resolve the decorators of nested classes and the
-    // validation's calls. Semantic errors are dropped, as in the AOT path.
+    // The bindings, to resolve the decorators of nested classes. Semantic
+    // errors are dropped, as in the AOT path. ngtsc's source-file rules
+    // (UNSUPPORTED_INITIALIZER_API_USAGE) are part of its type check, which a
+    // JIT build doesn't run.
     let semantic = oxc_semantic::SemanticBuilder::new()
-        .with_build_nodes(crate::validation::initializer_api_usage_needs_semantic(
-            &parser_ret.program,
-        ))
+        // For the type of an enum (see `decorator_metadata`).
+        .with_enum_eval(source.contains("enum"))
         .build(&parser_ret.program)
         .semantic;
-    let scope = JitDecoratorScope { scoping: Some(semantic.scoping()), nested: &[] };
-
-    // ngtsc's source-file rules (validation/): initializer APIs used outside a
-    // class member initializer (UNSUPPORTED_INITIALIZER_API_USAGE).
-    result.diagnostics.extend(crate::validation::initializer_api_usage_errors_with_semantic(
-        &parser_ret.program,
-        &string_consts,
-        &semantic,
-    ));
+    let scope = JitDecoratorScope {
+        scoping: Some(semantic.scoping()),
+        nested: &[],
+        angular_version: options.angular_version,
+        ..Default::default()
+    };
 
     // Build an import map so `find_angular_decorator` can verify that a bare
     // `@Service()` is actually Angular's, not a same-named decorator from
@@ -4492,31 +5098,44 @@ fn transform_angular_file_jit(
     let cross_file_analyzer: Option<CrossFileAnalyzer> =
         if options.resolve_imported_values { new_cross_file_analyzer(path, options) } else { None };
     #[cfg(feature = "cross_file_elision")]
+    let declared_classes = match &cross_file_analyzer {
+        Some(_) => crate::util::declared_classes(&parser_ret.program),
+        None => std::vec::Vec::new(),
+    };
+    #[cfg(feature = "cross_file_elision")]
     let string_consts = match &cross_file_analyzer {
         Some(analyzer) => {
-            let (const_enums, no_values) =
-                imported_type_ends(&parser_ret.program, &mut import_map, analyzer, path);
-            result.dependencies.extend(analyzer.take_value_dependencies());
-            string_consts.with_imported_const_enums(const_enums).with_imported_no_values(no_values)
+            imported_type_ends(&declared_classes, &mut import_map, analyzer, path, None)
+                .record(string_consts)
         }
         None => string_consts,
     };
 
+    #[cfg(feature = "cross_file_elision")]
+    let decorator_metadata = DecoratorMetadata::new(
+        semantic.scoping(),
+        &string_consts,
+        cross_file_analyzer.as_ref(),
+        path,
+        strict_by_default(options),
+    );
+    #[cfg(feature = "cross_file_elision")]
+    let scope = JitDecoratorScope {
+        metadata: decorator_metadata.as_ref().map(|types| types as &dyn TypeMetadata),
+        ..scope
+    };
+
     // With `resolve_imported_values`, reads of other files' ambient `const
-    // enum`s are inlined, and imports with no runtime value dropped.
+    // enum`s are inlined, and exports with no runtime value dropped.
     #[cfg(feature = "cross_file_elision")]
     let imported_enum_reads = cross_file_analyzer.as_ref().map(|analyzer| {
-        let mut reads = super::ambient_enum_reads::collect_imported_reads(
+        super::ambient_enum_reads::collect_imported_reads(
             &parser_ret.program,
+            &declared_classes,
             semantic.scoping(),
             analyzer,
             path,
-        );
-        // The transformer keeps every import it isn't told to drop
-        // (`only_remove_type_imports`): each one with no value use is looked up.
-        reads.drop_valueless(analyzer, path, |_| true);
-        result.dependencies.extend(analyzer.take_value_dependencies());
-        reads
+        )
     });
     #[cfg(not(feature = "cross_file_elision"))]
     let imported_enum_reads: Option<super::ambient_enum_reads::ImportedEnumReads> = None;
@@ -4546,6 +5165,7 @@ fn transform_angular_file_jit(
     // The name a namespace's export goes through when the namespace's own
     // name is shadowed in its body (see `namespace` below).
     let mut namespace_param_placeholder: Option<String> = None;
+    let mut has_angular_class = false;
 
     for site in collector.classes {
         let class = site.class;
@@ -4581,13 +5201,10 @@ fn transform_angular_file_jit(
         // older version, surface the gap and leave the decorator unchanged (pass-through)
         // so the JIT downlevel pipeline doesn't emit metadata the runtime can't consume.
         // When the version is unknown, assume support (matches the `map_or(true, …)` pattern).
-        if matches!(angular, Some((AngularDecoratorKind::Service, _)))
+        if let Some((AngularDecoratorKind::Service, decorator)) = &angular
             && !options.angular_version.map_or(true, |v| v.supports_service_decorator())
         {
-            result.diagnostics.push(OxcDiagnostic::error(format!(
-                "The @Service decorator on '{}' requires Angular v22 or later.",
-                class_name
-            )));
+            result.diagnostics.push(service_version_error(&class_name, decorator));
             continue;
         }
 
@@ -4604,7 +5221,7 @@ fn transform_angular_file_jit(
             &mut resource_imports,
             &string_consts,
             core_namespace.as_str(),
-            angular.is_some()
+            angular.is_some_and(|(kind, _)| initializer_apis_are_lowered(class, kind))
                 && !synthesized_class_spans
                     .iter()
                     .any(|outer| outer.start <= class.span.start && class.span.end <= outer.end),
@@ -4612,16 +5229,33 @@ fn transform_angular_file_jit(
         );
 
         // Without an Angular class decorator, ngtsc leaves a class that gets
-        // neither `ctorParameters` nor `propDecorators` unchanged.
-        if angular.is_none() && info.ctor_params.is_none() && info.member_decorators.is_empty() {
+        // neither `ctorParameters` nor `propDecorators` unchanged, and
+        // TypeScript lowers its decorators. In a file with no other class, the
+        // transform that strips the types does that.
+        let is_angular =
+            angular.is_some() || info.ctor_params.is_some() || !info.member_decorators.is_empty();
+        has_angular_class |= is_angular;
+        if !is_angular
+            && info.all_class_decorator_texts.is_empty()
+            && info.non_angular_member_decorators.is_empty()
+            && info.param_decorator_texts.is_empty()
+        {
             continue;
         }
         info.namespace = namespace;
+        result.diagnostics.append(&mut info.initializer_api_errors);
         if info.synthesized_signal_apis {
             synthesized_class_spans.push(class.span);
         }
 
         key_temps.assign(&mut info, &parser_ret.program);
+        info.self_alias = JitSelfAlias::new(
+            class,
+            &parser_ret.program,
+            semantic.scoping(),
+            &string_consts,
+            &mut key_temps,
+        );
 
         result.component_count +=
             if matches!(angular, Some((AngularDecoratorKind::Component, _))) { 1 } else { 0 };
@@ -4629,7 +5263,14 @@ fn transform_angular_file_jit(
         jit_class_nodes.push(class);
     }
 
-    if jit_classes.is_empty() {
+    #[cfg(feature = "cross_file_elision")]
+    if let Some(analyzer) = &cross_file_analyzer {
+        result.dependencies.extend(analyzer.take_value_dependencies());
+        // Most of them are in order already.
+        result.dependencies.sort();
+    }
+
+    if !has_angular_class {
         // No Angular classes found, return source as-is
         if options.sourcemap {
             let (code, map) = apply_edits_with_sourcemap(source, vec![], path);
@@ -4644,14 +5285,18 @@ fn transform_angular_file_jit(
     // 4. Build edits
     let mut edits: std::vec::Vec<Edit> = std::vec::Vec::new();
 
-    // Build the additional imports text (tslib + resource imports + Angular namespace
+    // Build the additional imports text (helpers + resource imports + Angular namespace
     // when signal-API lowering synthesized decorators that need to resolve to
     // `i0.Input`/`i0.Output`/etc. at runtime).
     let mut additional_imports = String::new();
     // `__param` lowers a parameter decorator that isn't Angular's.
     let helpers = JitHelperNames::new(&parser_ret.program);
-    let needs_param = jit_classes.iter().any(|c| !c.param_decorator_texts.is_empty());
-    additional_imports.push_str(&helpers.tslib_import(needs_param));
+    let helper_uses = JitHelperUses::of(&jit_classes);
+    if imports_helpers(options, path) {
+        additional_imports.push_str(&helpers.tslib_import(helper_uses));
+    } else {
+        edits.push(helpers.declarations_edit(helper_uses, source, &parser_ret.program));
+    }
     if !core_namespace_imported
         && jit_classes_need_angular_core_namespace(&jit_classes, core_namespace.as_str())
     {
@@ -4725,28 +5370,45 @@ fn transform_angular_file_jit(
     edits.extend(class_edits.into_iter().flatten());
 
     // Apply all edits
-    if options.sourcemap {
-        let (code, map) = apply_edits_with_sourcemap(source, edits, path);
-        result.code = code;
-        result.map = map;
-    } else {
-        result.code = apply_edits(source, edits);
-    }
+    let edited = EditedSource::new(source, edits, options.sourcemap.then_some(path));
 
     // 5. Strip TypeScript syntax from JIT output. The printer moves code
     // around, so chain its map onto the edit map.
+    let mut transformer_diagnostics = std::vec::Vec::new();
     let (code, codegen_map) = strip_typescript(
         allocator,
         path,
-        &result.code,
+        &edited.code,
         options.sourcemap,
         namespace_param_placeholder.as_deref(),
         imported_enum_reads.as_ref(),
+        &JitCompilerOptions {
+            use_define: uses_define_for_class_fields(options, path),
+            #[cfg(feature = "cross_file_elision")]
+            verbatim_module_syntax: cross_file_analyzer
+                .as_ref()
+                .is_some_and(CrossFileAnalyzer::verbatim_module_syntax),
+            #[cfg(not(feature = "cross_file_elision"))]
+            verbatim_module_syntax: false,
+        },
+        &mut transformer_diagnostics,
     );
-    if let (Some(edit_map), Some(codegen_map)) = (&result.map, &codegen_map) {
-        result.map = Some(compose_sourcemaps(codegen_map, edit_map));
-    }
+    result.map = match (&edited.map, &codegen_map) {
+        (Some(edit_map), Some(codegen_map)) => Some(compose_sourcemaps(codegen_map, edit_map)),
+        _ => edited.map.clone(),
+    };
     result.code = code;
+    // Vite's transform of AOT output fails the build with these.
+    for mut diagnostic in transformer_diagnostics {
+        for label in &mut diagnostic.labels {
+            let span = label.span();
+            let start = edited.source_offset(span.start);
+            let end = edited.source_offset(span.end).max(start);
+            let text = label.label().map(str::to_string);
+            *label = LabeledSpan::new_with_span(text, Span::new(start, end));
+        }
+        result.diagnostics.push(diagnostic.with_severity(oxc_diagnostics::Severity::Error));
+    }
 
     // The printer above writes the resource specifiers as raw text; the Angular
     // CLI's TypeScript printer escapes text outside ASCII in them.
@@ -4801,21 +5463,31 @@ pub fn transform_angular_file(
     let mut result = if options.jit {
         transform_angular_file_jit(allocator, path, source, options)
     } else {
-        transform_angular_file_aot(allocator, path, source, options, resolved_resources)
+        let failed = std::rc::Rc::default();
+        let resources = resolved_resources;
+        transform_angular_file_aot(allocator, path, source, options, resources, None, failed)
     };
     add_guide_links(&mut result.diagnostics, options.angular_version);
     result
 }
 
-/// [`transform_angular_file`] when `options.jit` is off.
+/// [`transform_angular_file`] when `options.jit` is off. With `update`, only the class it is for
+/// compiles, the way the file does: its update function reads what the running component passes.
+/// `failed` are the classes a first pass found an error in the decorators of.
 fn transform_angular_file_aot(
     allocator: &Allocator,
     path: &str,
     source: &str,
     options: &TransformOptions,
     resolved_resources: Option<&ResolvedResources>,
+    mut update: Option<&mut HmrUpdateCompile<'_>>,
+    failed: std::rc::Rc<FailedClasses>,
 ) -> TransformResult {
     let mut result = TransformResult::new();
+    if !source_fits(source) {
+        result.diagnostics.push(too_deep_source());
+        return result;
+    }
 
     // 1. Parse the TypeScript file
     let source_type = SourceType::from_path(path).unwrap_or_default();
@@ -4825,7 +5497,11 @@ fn transform_angular_file_aot(
     let parsed_cleanly = parser_ret.diagnostics.is_empty();
     if !parsed_cleanly {
         for error in parser_ret.diagnostics {
-            result.diagnostics.push(OxcDiagnostic::error(error.to_string()));
+            let labels = error.labels.iter().cloned();
+            result.diagnostics.push(OxcDiagnostic::error(error.to_string()).with_labels(labels));
+        }
+        if update.is_some() {
+            return result;
         }
         // Still continue to try to generate output for partial results
     }
@@ -4844,13 +5520,21 @@ fn transform_angular_file_aot(
     // `transform_angular_file_jit`) follows the same convention.
     // Enum evaluation gives the members of the file's ambient `const enum`s,
     // whose reads are inlined below (`ambient_enum_reads`).
+    //
+    // An HMR update reports none of the file's errors: its transform does.
+    let validates_initializers = update.is_none();
     let semantic = oxc_semantic::SemanticBuilder::new()
-        .with_build_nodes(crate::validation::initializer_api_usage_needs_semantic(
-            &parser_ret.program,
-        ))
+        .with_build_nodes(
+            validates_initializers
+                && crate::validation::initializer_api_usage_needs_semantic(&parser_ret.program),
+        )
         .with_enum_eval(source.contains("enum"))
         .build(&parser_ret.program)
         .semantic;
+
+    // The classes declared in a function body or block too: ngtsc compiles
+    // them.
+    let declared_classes = crate::util::declared_classes(&parser_ret.program);
 
     // Run import elision analysis on the original program.
     // This identifies type-only imports that can be removed.
@@ -4862,6 +5546,7 @@ fn transform_angular_file_aot(
     let import_elision = ImportElisionAnalyzer::analyze_with_semantic(
         &parser_ret.program,
         &semantic,
+        &declared_classes,
         options.emit_class_metadata && !options.advanced_optimizations,
     );
 
@@ -4870,7 +5555,19 @@ fn transform_angular_file_aot(
     // The external_declarations are things like _c0 constants and child view functions that
     // go outside the class.
     // (property_assignments, decls_before_class, decls_after_class)
-    let mut class_definitions: HashMap<Span, (String, String, String)> = HashMap::new();
+    let mut class_definitions: HashMap<Span, (EmittedCode, EmittedCode, EmittedCode)> =
+        HashMap::new();
+    // The templates of `templateUrl`s, for the source map.
+    let mut map_files = MapFiles::default();
+    if options.sourcemap {
+        map_files.class_names = Some(Rc::new(class_names(semantic.scoping())));
+    }
+    let emitter = ClassEmitter(
+        JsEmitter::new()
+            .for_version(options.angular_version)
+            .with_marks(options.sourcemap)
+            .with_class_names(map_files.class_names.as_ref()),
+    );
     let mut decorator_spans_to_remove: Vec<Span> = Vec::new();
     // Collect class positions from original AST for edit-based output.
     // (class span, class_body_end)
@@ -4879,9 +5576,9 @@ fn transform_angular_file_aot(
     // declares exists.
     #[cfg_attr(not(feature = "cross_file_elision"), allow(unused_mut))]
     let mut decls_at_end = String::new();
-    // The compiled classes of a `namespace` body: ngtsc adds no statement
-    // after them there.
-    let mut namespace_compiled: rustc_hash::FxHashSet<Span> = rustc_hash::FxHashSet::default();
+    // The compiled classes of a `namespace` body or `case` clause: ngtsc adds
+    // no statement after them there.
+    let mut without_statements: rustc_hash::FxHashSet<Span> = rustc_hash::FxHashSet::default();
 
     // Classes that opted out of AOT via `jit: true` in their decorator
     // metadata: downleveled like JIT-mode classes (no Ivy definitions) while
@@ -4900,8 +5597,10 @@ fn transform_angular_file_aot(
     // Lazily collected once a nameless jit-forced class needs a name
     // (top-level bindings + synthesized names).
     let mut taken_names: Option<rustc_hash::FxHashSet<String>> = None;
+    // What an HMR update function can be passed, collected for the first component.
+    let mut file_top_level_names: Option<rustc_hash::FxHashSet<&str>> = None;
     let mut jit_key_temps = JitKeyTemps::default();
-    // The local names of tslib's helpers, chosen once a jit-forced class is
+    // The local names of TypeScript's helpers, chosen once a jit-forced class is
     // lowered.
     let mut jit_helpers: Option<JitHelperNames> = None;
     // Set when a jit-forced class also carries @Injectable: the emitted
@@ -4925,8 +5624,11 @@ fn transform_angular_file_aot(
     // collides with any identifier in the file — otherwise the emitted
     // `import * as i0` would redeclare a user binding of the same name.
     let file_used_names = file_identifiers(&parser_ret.program);
-    let mut file_namespace_registry =
-        NamespaceRegistry::with_file_scope(allocator, None, Some(file_used_names.clone()));
+    let mut file_namespace_registry = if update.is_some() {
+        NamespaceRegistry::for_hmr_update(allocator)
+    } else {
+        NamespaceRegistry::with_file_scope(allocator, None, Some(file_used_names.clone()))
+    };
     jit_core_namespace = Some((file_namespace_registry.angular_core_ns(), false));
     // The `.d.ts` has its own registry, like upstream's second ImportManager
     // (`IvyDeclarationDtsTransform`, declaration.ts:96-98): its `iN` are
@@ -4938,6 +5640,7 @@ fn transform_angular_file_aot(
     let mut dts_namespace_registry =
         NamespaceRegistry::with_file_scope(allocator, None, Some(file_used_names));
     let dts_core_namespace = dts_namespace_registry.angular_core_ns();
+    let prov_type = dts::ProvType::of(options.angular_version);
 
     // Shared constant pool index across all components in this file.
     // This ensures constant names (_c0, _c1, etc.) don't conflict when
@@ -4949,7 +5652,9 @@ fn transform_angular_file_aot(
     // components whose ɵcmp has a long style inline that a later component
     // may share: (class span, ɵcmp, its emitted text).
     let mut shared_pool = SharedPool::default();
-    let mut inline_style_cmps: Vec<(Span, OutputExpression<'_>, String)> = Vec::new();
+    let mut class_lines = ClassLines::new(source);
+    let lines = LineIndex::of_file(source);
+    let mut inline_style_cmps: Vec<InlineStyleCmp<'_>> = Vec::new();
 
     // The components compiled for HMR, whose inline template and styles the
     // HMR fingerprint leaves out.
@@ -5029,14 +5734,22 @@ fn transform_angular_file_aot(
     let string_consts =
         with_imported_values(string_consts, cross_file_analyzer.as_ref(), path, options)
             .with_iterator_value(iterator_value);
+    let string_consts = string_consts
+        .with_angular_version(options.angular_version)
+        .with_path(allocator.alloc_str(path))
+        .with_failed_classes(std::rc::Rc::clone(&failed));
 
     // ngtsc's source-file rules (validation/): initializer APIs used outside a
-    // class member initializer (UNSUPPORTED_INITIALIZER_API_USAGE).
-    result.diagnostics.extend(crate::validation::initializer_api_usage_errors_with_semantic(
-        &parser_ret.program,
-        &string_consts,
-        &semantic,
-    ));
+    // class member initializer (UNSUPPORTED_INITIALIZER_API_USAGE), and required
+    // ones read too early (FORBIDDEN_REQUIRED_INITIALIZER_INVOCATION).
+    if validates_initializers {
+        result.diagnostics.extend(crate::validation::initializer_api_usage_errors_with_semantic(
+            &parser_ret.program,
+            &string_consts,
+            &semantic,
+            options.angular_version,
+        ));
+    }
 
     #[cfg(feature = "cross_file_elision")]
     let mut import_map =
@@ -5066,15 +5779,61 @@ fn transform_angular_file_aot(
     #[cfg(feature = "cross_file_elision")]
     let string_consts = match &cross_file_analyzer {
         Some(analyzer) if options.resolve_imported_values => {
-            let (const_enums, no_values) =
-                imported_type_ends(&parser_ret.program, &mut import_map, analyzer, path);
-            string_consts.with_imported_const_enums(const_enums).with_imported_no_values(no_values)
+            let ends = imported_type_ends(
+                &declared_classes,
+                &mut import_map,
+                analyzer,
+                path,
+                options
+                    .angular_version
+                    .is_some_and(|version| version.reuses_constructor_type_imports())
+                    .then(|| semantic.scoping()),
+            );
+            ends.record(string_consts)
         }
         _ => string_consts,
     };
+    // For the `jit: true` classes.
+    #[cfg(feature = "cross_file_elision")]
+    let decorator_metadata = DecoratorMetadata::new(
+        semantic.scoping(),
+        &string_consts,
+        cross_file_analyzer.as_ref(),
+        path,
+        strict_by_default(options),
+    );
+    // With `verbatimModuleSyntax`, imports used only in types stay.
+    #[cfg(feature = "cross_file_elision")]
+    let verbatim_module_syntax =
+        cross_file_analyzer.as_ref().is_some_and(CrossFileAnalyzer::verbatim_module_syntax);
+    #[cfg(feature = "cross_file_elision")]
+    if verbatim_module_syntax {
+        import_elision_mut.keep_type_uses();
+    } else if let Some(analyzer) = &cross_file_analyzer
+        && let Some(strict_null_checks) =
+            analyzer.emits_decorator_metadata(strict_by_default(options))
+    {
+        import_elision_mut.keep_decorator_metadata_types(
+            &parser_ret.program,
+            semantic.scoping(),
+            strict_null_checks,
+            |source, name| {
+                use super::cross_file_elision::PathEnd;
+                let (end, type_only) =
+                    analyzer.export_end(source, &[name], std::path::Path::new(path));
+                !type_only && matches!(end, PathEnd::Value | PathEnd::Unknown)
+            },
+        );
+    }
     // A default import kept only for such a `type:` is not needed now.
     #[cfg(feature = "cross_file_elision")]
     import_elision_mut.release_const_enum_ctor_types(
+        &parser_ret.program,
+        &string_consts,
+        options.emit_class_metadata && !options.advanced_optimizations,
+    );
+    #[cfg(feature = "cross_file_elision")]
+    import_elision_mut.keep_reused_ctor_types(
         &parser_ret.program,
         &string_consts,
         options.emit_class_metadata && !options.advanced_optimizations,
@@ -5093,6 +5852,7 @@ fn transform_angular_file_aot(
         source,
         semantic.scoping(),
         &jit_signal_input_fields(&parser_ret.program, &string_consts),
+        options.angular_version,
     );
     // A read of the file's own ambient `const enum` (`NS.E.K`, `G.A` of a
     // `declare global` block, `E.K` of a `declare const enum`) is inlined like
@@ -5116,6 +5876,7 @@ fn transform_angular_file_aot(
         Some(analyzer) if options.resolve_imported_values => {
             let mut reads = super::ambient_enum_reads::collect_imported_reads(
                 &parser_ret.program,
+                &declared_classes,
                 semantic.scoping(),
                 analyzer,
                 path,
@@ -5128,6 +5889,16 @@ fn transform_angular_file_aot(
         }
         _ => None,
     };
+    // 2. Walk AST to find @Component decorated classes and extract metadata.
+    // ngtsc also compiles a class declared in a function body or block: its
+    // definitions stay on the class, and the constants and child template
+    // functions its compile declares go to the file top level.
+    super::merged_namespaces::add_namespaced_reads(
+        &parser_ret.program,
+        &declared_classes,
+        semantic.scoping(),
+        &mut debug_names,
+    );
     let debug_names_scope = signal_debug_name::FileDebugNames::enter(source, debug_names);
 
     // The imports a `jit: true` class's downleveled output keeps live, found
@@ -5249,40 +6020,97 @@ fn transform_angular_file_aot(
     let deferrable_marks: std::cell::RefCell<FxHashMap<Span, std::vec::Vec<Ident<'_>>>> =
         std::cell::RefCell::default();
 
-    // 2. Walk AST to find @Component decorated classes and extract metadata.
-    // ngtsc also compiles a class declared in a function body or block: its
-    // definitions stay on the class, and the constants and child template
-    // functions its compile declares go to the file top level.
-    let declared_classes = crate::util::declared_classes(&parser_ret.program);
-    // The `strictInjectionParameters` checks follow an `extends` clause to a
-    // class declared anywhere in the file.
-    let class_decls: std::vec::Vec<&oxc_ast::ast::Class<'_>> =
-        if options.strict_injection_parameters {
-            declared_classes.iter().map(|site| site.class).collect()
-        } else {
-            std::vec::Vec::new()
-        };
+    // The checks of a constructor follow an `extends` clause to a class
+    // declared anywhere in the file.
+    let class_decls: std::cell::OnceCell<std::vec::Vec<&oxc_ast::ast::Class<'_>>> =
+        std::cell::OnceCell::new();
     // And skip a class in a namespace declared in more than one block: oxc
     // does not merge the blocks' bindings, as TypeScript does.
-    let merged_namespaces = if options.strict_injection_parameters {
-        crate::directive::merged_namespace_scopes(&parser_ret.program, semantic.scoping())
-    } else {
-        rustc_hash::FxHashSet::default()
+    let merged_namespaces = std::cell::OnceCell::new();
+    let strict_scope = || StrictScope {
+        scoping: semantic.scoping(),
+        classes: class_decls
+            .get_or_init(|| declared_classes.iter().map(|site| site.class).collect()),
+        merged_namespaces: merged_namespaces.get_or_init(|| {
+            crate::directive::merged_namespace_scopes(&parser_ret.program, semantic.scoping())
+        }),
     };
     // HMR finds a component by `{path}@{name}`, so a name two classes of the
     // file declare (in two functions) names neither: they compile without it.
-    let hmr_options = options.hmr.then(|| TransformOptions { hmr: false, ..options.clone() });
+    let no_hmr_options = std::cell::OnceCell::new();
     let ambiguous_names = ambiguous_class_names(&declared_classes);
+    // A class whose metadata names a binding of the functions, blocks and
+    // namespaces it's nested in resolves its names from there.
+    let nested_scopes = nested_scopes(
+        &parser_ret.program,
+        &declared_classes,
+        &semantic,
+        &string_consts,
+        &import_map,
+    );
+    let file_scope = (&string_consts, &import_map);
+    let consts_of = |class: &oxc_ast::ast::Class<'_>| {
+        nested_scopes.of(class).map_or(file_scope.0, |scope| &scope.consts)
+    };
+    // The classes `compileNonExportedClasses: false` is about.
+    let non_exported = if options.compile_non_exported_classes {
+        FxHashSet::default()
+    } else {
+        non_exported_classes(&parser_ret.program, &declared_classes)
+    };
+    if !non_exported.is_empty() {
+        for site in &declared_classes {
+            let class = site.class;
+            let consts = consts_of(class);
+            if is_left_as_written(&non_exported, class, consts, options) {
+                for name in collect_decorator_identifiers(class) {
+                    import_elision_mut.preserve(name);
+                }
+            } else if non_exported.contains(&class.span)
+                && let Some(decorator) = find_injectable_decorator(&class.decorators, Some(consts))
+            {
+                let mut identifiers = DecoratorIdentifiers::default();
+                oxc_ast_visit::Visit::visit_decorator(&mut identifiers, decorator);
+                for name in identifiers.0 {
+                    import_elision_mut.preserve(name);
+                }
+            }
+        }
+    }
+    let mut module_scopes: Option<ModuleScopes<'_>> = None;
+    let mut found_failed = FailedClasses::default();
+    let is_update = update.is_some();
+    if let Some(update) = &mut update {
+        // Those of the file are not the update's.
+        result.diagnostics.clear();
+        let fingerprint = super::hmr_fingerprint::hmr_fingerprint_of_classes(
+            &declared_classes,
+            source,
+            &string_consts,
+            |name| update.compiled_class_names.contains(&name),
+        )
+        .fingerprint;
+        update.same_source =
+            update.source_fingerprint.is_none_or(|expected| expected == fingerprint);
+        update.result.fingerprint = Some(fingerprint);
+    }
     for site in &declared_classes {
         let class = site.class;
+        // The file has no HMR code for the others either (see `no_hmr_options`).
+        if let Some(update) = &update
+            && (class.id.as_ref().is_none_or(|id| id.name != update.class_name)
+                || site.namespace.is_some()
+                || nested_scopes.has_local_values(class)
+                || ambiguous_names.contains(update.class_name))
+        {
+            continue;
+        }
         let stmt = site.top_level;
         let stmt_start = if site.nested { class.span.start } else { stmt.span().start };
-        // A nested `jit: true` class keeps its decorators, as does one whose
-        // metadata names a binding of the enclosing function: the evaluator
-        // only sees the file's top-level bindings.
-        let keeps_decorators = site.nested
-            && (find_jit_forced_decorator(class, &string_consts).is_some()
-                || names_enclosing_binding(class, &semantic, &string_consts));
+        let (string_consts, import_map) = nested_scopes.names(class, file_scope);
+        // A nested `jit: true` class keeps its decorators.
+        let keeps_decorators =
+            site.nested && find_jit_forced_decorator(class, string_consts).is_some();
         // A class in a function or block is not in the `.d.ts`; a `namespace`
         // member is, under its dotted name: another class of the file may
         // have its name.
@@ -5293,80 +6121,115 @@ fn transform_angular_file_aot(
             }
             declaration
         };
-        // NG2016 for a base imported from another file: followed where it is
-        // declared, like ngtsc's program-wide `findInheritedCtor`, only where
-        // oxc reads other files (`resolve_imported_values`). Otherwise such a
-        // base is not checked.
-        let imported_invalid_ctor = |base: crate::directive::ImportedBase| {
+        // A base imported from another file is followed where it is declared,
+        // like ngtsc's program-wide `findInheritedCtor`, only where oxc reads
+        // other files (`resolve_imported_values`). Otherwise such a base is not
+        // checked.
+        let imported_ctor = |base: crate::directive::ImportedBase| {
             #[cfg(feature = "cross_file_elision")]
             if options.resolve_imported_values
                 && let Some(analyzer) = &cross_file_analyzer
             {
-                return analyzer.imported_invalid_ctor(
+                return analyzer.imported_ctor(
                     std::path::Path::new(path),
                     &base,
-                    iterator_value,
+                    options.strict_injection_parameters.then_some(iterator_value),
                 );
             }
             let _ = base;
             None
         };
-        // `strictInjectionParameters`: ngtsc's @Injectable handler checks the
-        // constructor on its own, whatever the class's other decorators do
-        // (a @Service conflict, `jit: true`, a nested class kept as is), and
-        // the component, directive and injectable handlers check an inherited
-        // one (NG2016). `injectable_only` for a class oxc keeps as is.
-        let strict_errors = |injectable_only: bool| {
-            let mut errors = std::vec::Vec::new();
-            if options.strict_injection_parameters {
-                let scope = StrictScope {
-                    scoping: semantic.scoping(),
-                    classes: &class_decls,
-                    merged_namespaces: &merged_namespaces,
-                };
-                errors = inherited_ctor_errors(
-                    class,
-                    &import_map,
-                    &string_consts,
-                    scope,
-                    injectable_only,
-                    &imported_invalid_ctor,
-                );
-                if param_decorator_errors(class, &string_consts).is_empty() {
-                    errors.extend(injectable_param_token_error(
-                        class,
-                        &import_map,
-                        &string_consts,
-                        scope,
-                    ));
+        // The type of the first parameter of a function of another file, for
+        // the `.d.ts`. It is only read where oxc reads other files; without
+        // that it is `unknown`, as in ngtsc's local compilation. Packages are
+        // only read for a library's declarations.
+        let dts_transform_param =
+            |module: &str, export: &str, type_ref: &mut dyn FnMut(&str, &str) -> String| {
+                #[cfg(feature = "cross_file_elision")]
+                if options.resolve_imported_values
+                    && let Some(analyzer) = &cross_file_analyzer
+                {
+                    return analyzer.imported_transform_type(
+                        std::path::Path::new(path),
+                        module,
+                        export,
+                        dts_core_namespace.as_str(),
+                        options.compilation_mode == crate::CompilationMode::Partial,
+                        type_ref,
+                    );
                 }
+                let _ = (module, export, type_ref);
+                None
+            };
+        let inherited_ctor = || {
+            let full = Some((import_map, strict_scope()));
+            inherited_ctor(class, CtorScope { consts: string_consts, full }, &imported_ctor)
+        };
+        // ngtsc's @Injectable handler checks the constructor on its own,
+        // whatever the class's other decorators do (a @Service conflict,
+        // `jit: true`, a nested class kept as is), and the component, directive
+        // and injectable handlers check an inherited one (NG2006, NG2016).
+        // `injectable_only` for a class oxc keeps as is, and one whose component
+        // or directive metadata has an error: ngtsc doesn't resolve it.
+        let ctor_errors = |injectable_only: bool| {
+            let strict = options.strict_injection_parameters;
+            let mut errors = inherited_ctor_errors(
+                class,
+                string_consts,
+                strict,
+                injectable_only,
+                inherited_ctor,
+            );
+            if strict && param_decorator_errors(class, string_consts).is_empty() {
+                errors.extend(injectable_param_token_error(
+                    class,
+                    import_map,
+                    string_consts,
+                    strict_scope(),
+                ));
             }
             errors
         };
         if !keeps_decorators {
-            if site.namespace.is_some() {
-                namespace_compiled.insert(class.span);
+            if !site.takes_statements() {
+                without_statements.insert(class.span);
             }
 
-            // Pre-flight: catch @Service co-located with another Angular
-            // decorator before the primary-decorator branches dispatch.
-            // Upstream service.ts:101-116 rejects this combination; without
-            // this early check, @Component / @Directive / @Pipe / @NgModule /
-            // @Injectable would win the branch race and compile the class
-            // (leaving the @Service decorator removed inconsistently) instead
-            // of producing the intended diagnostic.
-            if find_angular_service_decorator(class, &import_map).is_some() {
-                if let Some(conflict_name) =
-                    find_conflicting_angular_decorator(class, &string_consts)
+            result.diagnostics.extend(undecorated_class_error(class, string_consts));
+
+            // ngtsc compiles a class with two of `@Component`, `@Directive`,
+            // `@Pipe` and `@NgModule` to nothing, whatever they say.
+            let primary = match primary_decorator(class, string_consts) {
+                Ok(primary) => primary,
+                Err(error) => {
+                    result.diagnostics.push(error);
+                    found_failed.primary.insert(class.span);
+                    found_failed.injectable.insert(class.span);
+                    continue;
+                }
+            };
+
+            // `@Service` (Angular v22+) has its own handler too. Its errors are
+            // reported before the primary decorator's branches dispatch, which
+            // would compile the class and leave `@Service` out.
+            let service_decorator = find_service_decorator(class, string_consts);
+            if let Some(decorator) = service_decorator {
+                // Version gate: v22+ runtime introduced ɵɵdefineService. Unknown
+                // version defaults to "supports" (matches the JIT-side gate).
+                let error = if options
+                    .angular_version
+                    .is_some_and(|v| !v.supports_service_decorator())
+                    && primary.is_none()
+                    && find_injectable_decorator(&class.decorators, Some(string_consts)).is_none()
                 {
-                    let class_name_for_diag =
-                        class.id.as_ref().map_or(String::new(), |id| id.name.to_string());
-                    result.diagnostics.push(OxcDiagnostic::error(format!(
-                        "Cannot apply more than one Angular decorator on an @Service class. \
-                         '{}' is also decorated with @{}.",
-                        class_name_for_diag, conflict_name
-                    )));
-                    result.diagnostics.extend(strict_errors(false));
+                    let name = class.id.as_ref().map_or("", |id| id.name.as_str());
+                    Some(service_version_error(name, decorator))
+                } else {
+                    service_error(class, decorator, string_consts, inherited_ctor)
+                };
+                if let Some(error) = error {
+                    result.diagnostics.push(error);
+                    result.diagnostics.extend(ctor_errors(false));
                     continue;
                 }
             }
@@ -5377,8 +6240,7 @@ fn transform_angular_file_aot(
             // and downlevels the decorators through the JIT transform
             // (compiler.ts:848-870). Same here: the class is lowered like a
             // JIT-mode class while the rest of the file still compiles AOT.
-            if let Some((jit_kind, jit_decorator)) =
-                find_jit_forced_decorator(class, &string_consts)
+            if let Some((jit_kind, jit_decorator)) = find_jit_forced_decorator(class, string_consts)
             {
                 let core_namespace = jit_core_namespace
                     .get_or_insert_with(|| {
@@ -5413,12 +6275,27 @@ fn transform_angular_file_aot(
                     Some((jit_decorator, jit_kind)),
                     &mut jit_resource_counter,
                     &mut jit_resource_imports,
-                    &string_consts,
+                    string_consts,
                     core_namespace.as_str(),
-                    true,
-                    JitDecoratorScope::default(),
+                    initializer_apis_are_lowered(class, jit_kind),
+                    JitDecoratorScope {
+                        angular_version: options.angular_version,
+                        #[cfg(feature = "cross_file_elision")]
+                        metadata: decorator_metadata
+                            .as_ref()
+                            .map(|types| types as &dyn TypeMetadata),
+                        ..Default::default()
+                    },
                 );
+                result.diagnostics.append(&mut info.initializer_api_errors);
                 jit_key_temps.assign(&mut info, &parser_ret.program);
+                info.self_alias = JitSelfAlias::new(
+                    class,
+                    &parser_ret.program,
+                    semantic.scoping(),
+                    string_consts,
+                    &mut jit_key_temps,
+                );
 
                 // A co-located @Injectable still compiles: upstream's
                 // InjectableHandler runs independently of the jitForced
@@ -5426,14 +6303,15 @@ fn transform_angular_file_aot(
                 // setClassMetadata) alongside the downleveled decorators,
                 // and still checks its constructor under
                 // `strictInjectionParameters`.
-                result.diagnostics.extend(strict_errors(false));
+                result.diagnostics.extend(ctor_errors(false));
                 let mut extra_statics = String::new();
                 let mut after_class_extra = String::new();
-                if let Some(mut injectable_metadata) = extract_injectable_metadata_in(
+                if let Some(mut injectable_metadata) = compiled_injectable_metadata(
+                    &non_exported,
                     allocator,
                     class,
-                    Some(source),
-                    Some(&string_consts),
+                    source,
+                    string_consts,
                 ) {
                     // Same namespace resolution the standalone-@Injectable
                     // branch applies to factory deps.
@@ -5442,8 +6320,8 @@ fn transform_angular_file_aot(
                             &allocator,
                             deps,
                             class,
-                            &string_consts,
-                            &import_map,
+                            string_consts,
+                            import_map,
                             &mut file_namespace_registry,
                         );
                     }
@@ -5455,11 +6333,11 @@ fn transform_angular_file_aot(
                         options.angular_version,
                     ) {
                         jit_emitted_i0_statics = true;
-                        let emitter = JsEmitter::new();
+                        let js_emitter = JsEmitter::new().for_version(options.angular_version);
                         extra_statics = format!(
                             "static ɵfac = {};\nstatic ɵprov = {};",
-                            emitter.emit_expression(&inj_def.fac_definition),
-                            emitter.emit_expression(&inj_def.prov_definition)
+                            js_emitter.emit_expression(&inj_def.fac_definition),
+                            js_emitter.emit_expression(&inj_def.prov_definition)
                         );
                         let type_argument_count =
                             class.type_parameters.as_ref().map_or(0, |tp| tp.params.len() as u32);
@@ -5467,6 +6345,7 @@ fn transform_angular_file_aot(
                             dts_core_namespace.as_str(),
                             &injectable_metadata,
                             type_argument_count,
+                            prov_type,
                         ));
                         // `build_set_class_metadata_decls` lists every
                         // @angular/core class decorator itself, so the
@@ -5478,10 +6357,12 @@ fn transform_angular_file_aot(
                             &info.class_name,
                             options,
                             source,
-                            &string_consts,
-                            &import_map,
+                            string_consts,
+                            import_map,
                             &mut file_namespace_registry,
-                        );
+                            &emitter,
+                        )
+                        .code;
                     }
                 }
 
@@ -5501,82 +6382,287 @@ fn transform_angular_file_aot(
             // Compute implicit_standalone based on Angular version
             let implicit_standalone = options.implicit_standalone();
 
-            // `inputs:`/`outputs:` forms ngtsc rejects, rather than dropping them silently.
-            let io_errors = decorator_io_errors(
-                allocator,
-                class,
-                Some(source),
-                &string_consts,
-                options.angular_version,
-            );
-            result.diagnostics.extend(io_errors.iter().cloned());
-            if io_errors.is_empty() {
-                // Constructor parameter decorators: ngtsc's
-                // `getConstructorDependencies` (arity, unexpected decorators)
-                // runs only once the io/query checks passed. Upstream also
-                // throws earlier — malformed decorator args, a missing
-                // selector — for shapes oxc doesn't diagnose yet, so this
-                // can be the first error where ngtsc would report another.
-                let param_errors = param_decorator_errors(class, &string_consts);
-                result.diagnostics.extend(param_errors.iter().cloned());
-                if param_errors.is_empty() {
-                    // NG2003 comes once the parameters are read.
-                    let token_error = param_token_error(class, &import_map, &string_consts);
-                    if token_error.is_some() {
-                        result.diagnostics.extend(token_error);
-                    } else {
-                        // `styles` resolves in the component handler, after
-                        // `extractDirectiveMetadata` — including the constructor
-                        // checks above — has passed.
-                        result.diagnostics.extend(styles_error(class, &string_consts));
+            // Whether an error ends ngtsc's analysis of the class, as its first
+            // error does.
+            let mut stops = true;
+            let mut local_imports = LocalImports::default();
+            let mut module_errors = std::vec::Vec::new();
+            // An NgModule is resolved with those of its errors ngtsc doesn't throw.
+            let mut is_analyzed = false;
+            // Whether an error leaves ngtsc without metadata of the primary
+            // decorator, and of the `@Injectable`.
+            let mut primary_failed = primary.is_some();
+            let errors_before = result.diagnostics.len();
+            let argument_error = match primary {
+                Some(("Component" | "Directive", decorator)) => directive_argument_error(decorator),
+                Some(("Pipe", decorator)) => pipe_error(decorator, string_consts),
+                Some((_, decorator)) => {
+                    let is_standalone =
+                        |class| is_standalone_component(class, string_consts, implicit_standalone);
+                    match ng_module_errors(class, decorator, string_consts, is_standalone) {
+                        Ok((errors, _)) => {
+                            module_errors = errors;
+                            None
+                        }
+                        Err(error) => Some(error),
+                    }
+                }
+                None => None,
+            };
+            // The `@Injectable` handler reads the class on its own.
+            let injectable_decorator =
+                find_injectable_decorator(&class.decorators, Some(string_consts));
+            let injectable_error =
+                injectable_decorator.and_then(|decorator| injectable_error(class, decorator));
+            let argument_failed =
+                argument_error.is_some() || (primary.is_none() && injectable_error.is_some());
+            let mut injectable_failed = injectable_error.is_some();
+            let argument_errors = argument_error.into_iter().chain(injectable_error);
+            result.diagnostics.extend(argument_errors.map(OxcDiagnostic::from));
+            if !argument_failed {
+                // `inputs:`/`outputs:` forms ngtsc rejects, rather than dropping them silently.
+                let io_errors = decorator_io_errors(
+                    allocator,
+                    class,
+                    Some(source),
+                    string_consts,
+                    options.angular_version,
+                );
+                result.diagnostics.extend(io_errors.iter().cloned());
+                if io_errors.is_empty() {
+                    // Constructor parameter decorators: ngtsc's
+                    // `getConstructorDependencies` (arity, unexpected decorators)
+                    // runs only once the io/query checks passed.
+                    let param_errors = param_decorator_errors(class, string_consts);
+                    result.diagnostics.extend(param_errors.iter().cloned());
+                    if param_errors.is_empty() {
+                        // NG2003 comes once the parameters are read.
+                        let token_error = param_token_error(class, import_map, string_consts);
+                        let error = token_error
+                            .or_else(|| {
+                                directive_flag_error(class, string_consts, options.angular_version)
+                            })
+                            .or_else(|| host_directives_error(allocator, class, string_consts))
+                            .or_else(|| selector_syntax_error(class, string_consts));
+                        if error.is_some() {
+                            result.diagnostics.extend(error);
+                        } else {
+                            // The component handler reads its own fields after
+                            // `extractDirectiveMetadata` — including the constructor
+                            // checks above — has passed.
+                            let found =
+                                component_errors(class, string_consts, options.angular_version);
+                            stops = found.stops;
+                            local_imports = found.imports;
+                            is_analyzed = matches!(primary, Some(("NgModule", _)));
+                            stops |= module_errors
+                                .iter()
+                                .any(|error| error.severity == oxc_diagnostics::Severity::Error);
+                            // Last comes the metadata for TestBed. An error there
+                            // is thrown, so those that aren't are lost.
+                            let has_handler = primary.is_some()
+                                || injectable_decorator.is_some()
+                                || service_decorator.is_some();
+                            let duplicate = if has_handler
+                                && options.emit_class_metadata
+                                && !options.advanced_optimizations
+                                && !found.is_fatal
+                            {
+                                duplicate_decorated_members_error(allocator, class)
+                            } else {
+                                None
+                            };
+                            if let Some(error) = duplicate {
+                                result.diagnostics.push(error);
+                                stops = true;
+                                is_analyzed = false;
+                                injectable_failed = true;
+                            } else {
+                                primary_failed &= found.is_fatal;
+                                if options.strict_standalone && !found.is_fatal {
+                                    result.diagnostics.extend(primary.and_then(
+                                        |(kind, decorator)| {
+                                            strict_standalone_error(kind, decorator, string_consts)
+                                        },
+                                    ));
+                                }
+                                result.diagnostics.extend(found.errors);
+                                result.diagnostics.append(&mut module_errors);
+                            }
+                        }
                     }
                 }
             }
-            result.diagnostics.extend(strict_errors(false));
+            // ngtsc analyzes the class, and then drops the analysis.
+            let is_left_as_written =
+                is_left_as_written(&non_exported, class, string_consts, options);
+            let ctor_errors = ctor_errors(stops || is_left_as_written);
+            stops |= is_left_as_written || !ctor_errors.is_empty();
+            is_analyzed &= !is_left_as_written;
+            result.diagnostics.extend(ctor_errors);
+            if result.diagnostics.len() > errors_before {
+                if primary_failed {
+                    found_failed.primary.insert(class.span);
+                }
+                if injectable_decorator.is_some()
+                    && (injectable_failed
+                        || !param_decorator_errors(class, string_consts).is_empty()
+                        || options.strict_injection_parameters
+                            && injectable_param_token_error(
+                                class,
+                                import_map,
+                                string_consts,
+                                strict_scope(),
+                            )
+                            .is_some())
+                {
+                    found_failed.injectable.insert(class.span);
+                }
+            }
+            if !stops || is_analyzed {
+                // The checks ngtsc's `resolve` makes once every class is analyzed.
+                // With an error there it doesn't look at the template either.
+                let mut errors = standalone_import_errors(
+                    &local_imports,
+                    &declared_classes,
+                    &consts_of,
+                    implicit_standalone,
+                );
+                let scopes = module_scopes
+                    .get_or_insert_with(|| ModuleScopes::new(&declared_classes, &consts_of));
+                let mut only_error = None;
+                match primary {
+                    Some(("NgModule", _)) => match scopes.module_errors(
+                        class,
+                        &declared_classes,
+                        &consts_of,
+                        implicit_standalone,
+                    ) {
+                        Ok(found) => errors.extend(found),
+                        Err(error) => only_error = Some(error),
+                    },
+                    Some((kind, _)) => {
+                        errors.extend(scopes.duplicate_declaration_error(class, kind));
+                    }
+                    None => {}
+                }
+                if let Some(error) = only_error {
+                    errors = vec![error];
+                } else if let Some((kind, decorator)) = primary
+                    && let Some(config) = crate::directive::class_decorator_config(decorator)
+                {
+                    let fields: &[&str] = match kind {
+                        "Component" => &["providers", "viewProviders"],
+                        "Pipe" => &[],
+                        _ => &["providers"],
+                    };
+                    for field in fields {
+                        if let Some(expr) = crate::directive::config_property(config, field) {
+                            errors.extend(provider_errors(expr, string_consts));
+                        }
+                    }
+                    if matches!(kind, "Component" | "Directive")
+                        && let Some(expr) =
+                            crate::directive::config_property(config, "hostDirectives")
+                    {
+                        let consts = string_consts;
+                        let file = FileInfo { allocator, source, consts, implicit_standalone };
+                        errors.extend(host_directive_errors(expr, file));
+                    }
+                }
+                stops |= !errors.is_empty();
+                result.diagnostics.extend(errors);
+            }
+            if stops {
+                // ngtsc compiles no class whose decorator it can't analyze,
+                // nor reports the errors of its template. A build tool still
+                // has to watch the files the component names.
+                if let Some(metadata) = extract_component_metadata(
+                    allocator,
+                    class,
+                    implicit_standalone,
+                    import_map,
+                    Some(source),
+                    string_consts,
+                ) {
+                    let template_url = metadata.template_url.iter();
+                    let urls = template_url.chain(&metadata.style_urls);
+                    result.dependencies.extend(urls.map(ToString::to_string));
+                }
+                continue;
+            }
 
             if let Some(mut metadata) = extract_component_metadata(
                 &allocator,
                 class,
                 implicit_standalone,
-                &import_map,
+                import_map,
                 Some(source),
-                &string_consts,
+                string_consts,
             ) {
+                // The declaration as ngtsc reports it: with its decorators and
+                // modifiers.
+                metadata.class_span.start = class
+                    .decorators
+                    .first()
+                    .map_or(stmt_start, |decorator| decorator.span.start.min(stmt_start));
+                metadata.is_signal &= options.reads_signals_flag();
+                metadata.control_create =
+                    metadata.control_create.filter(|_| options.supports_control_feature());
                 // Track external resource dependencies before resolution so build tools
                 // still learn which sibling files to watch when the resource isn't in
                 // `resolved_resources` or compilation fails downstream.
                 if let Some(template_url) = &metadata.template_url {
                     result.dependencies.push(template_url.to_string());
                 }
-                for style_url in &metadata.style_urls {
-                    result.dependencies.push(style_url.to_string());
+                if !options.external_runtime_styles {
+                    for style_url in &metadata.style_urls {
+                        result.dependencies.push(style_url.to_string());
+                    }
                 }
+
+                result.unprocessed_styles.extend(use_processed_styles(
+                    allocator,
+                    &mut metadata.styles,
+                    None,
+                    options,
+                ));
 
                 // 3. Resolve external styles and merge into metadata
                 let missing_style_urls =
-                    resolve_styles(allocator, &mut metadata, resolved_resources);
+                    resolve_styles(allocator, &mut metadata, resolved_resources, path, options);
 
                 // 4. Resolve template from inline or external source
                 let (template_source, missing_template_url) =
                     resolve_template(&metadata, resolved_resources);
                 let class_name = metadata.class_name.to_string();
 
-                // Resources were provided but a styleUrl was not among them:
-                // fail loudly like ngc (COMPONENT_RESOURCE_NOT_FOUND) instead
-                // of silently dropping the styles (#314).
-                for style_url in &missing_style_urls {
-                    result.diagnostics.push(OxcDiagnostic::error(format!(
-                        "Component '{}': style URL '{}' could not be resolved \
-                         (COMPONENT_RESOURCE_NOT_FOUND)",
-                        class_name, style_url
-                    )));
-                }
-                if let Some(template_url) = &missing_template_url {
-                    result.diagnostics.push(OxcDiagnostic::error(format!(
-                        "Component '{}': template URL '{}' could not be resolved \
-                         (COMPONENT_RESOURCE_NOT_FOUND)",
-                        class_name, template_url
-                    )));
+                // Resources were provided but a templateUrl or styleUrl was
+                // not among them (#314).
+                if let Some(update) = &mut update {
+                    let result = &mut *update.result;
+                    result.template_url = metadata.template_url.as_ref().map(ToString::to_string);
+                    result.style_urls =
+                        metadata.style_urls.iter().map(ToString::to_string).collect();
+                    result.missing_template_url = missing_template_url;
+                    result.missing_style_urls = missing_style_urls;
+                    // An empty file is what an editor's truncate-then-write leaves of a template
+                    // for a moment; there is nothing to send until the next save.
+                    if metadata.template_url.is_some()
+                        && template_source.as_deref().is_some_and(str::is_empty)
+                    {
+                        continue;
+                    }
+                } else if missing_template_url.is_some() || !missing_style_urls.is_empty() {
+                    let template = missing_template_url.as_deref().map(MissingResource::Template);
+                    let styles =
+                        missing_style_urls.iter().map(|url| MissingResource::Stylesheet(url));
+                    result.diagnostics.extend(resource_not_found_errors(
+                        allocator,
+                        class,
+                        string_consts,
+                        template.into_iter().chain(styles),
+                    ));
                 }
 
                 if let Some(template_string) = template_source {
@@ -5589,7 +6675,7 @@ fn transform_angular_file_aot(
                     // queries, then `queries:` in the decorator, as ngtsc orders them.
                     // Predicates are pooled by compile_component_full.
                     let (view_queries, content_queries) =
-                        extract_class_queries(allocator, class, Some(source), &string_consts);
+                        extract_class_queries(allocator, class, Some(source), string_consts);
 
                     // Collect content query property names for .d.ts generation
                     // (before content_queries is moved into compile_component_full)
@@ -5624,19 +6710,12 @@ fn transform_angular_file_aot(
                             {
                                 let mut deferrable_marks = deferrable_marks.borrow_mut();
                                 // Every class the transform compiles, nested
-                                // ones too. A nested class keeping its
-                                // decorators keeps its `imports` entry.
+                                // ones too.
                                 for other in &declared_classes {
-                                    let other_nested = other.nested;
                                     let other = other.class;
-                                    if other.span == class.span
-                                        || (other_nested
-                                            && names_enclosing_binding(
-                                                other,
-                                                &semantic,
-                                                &string_consts,
-                                            ))
-                                    {
+                                    let (string_consts, import_map) =
+                                        nested_scopes.names(other, file_scope);
+                                    if other.span == class.span {
                                         continue;
                                     }
                                     marks += marks_of(
@@ -5647,8 +6726,8 @@ fn transform_angular_file_aot(
                                                 path,
                                                 source,
                                                 options,
-                                                &import_map,
-                                                &string_consts,
+                                                import_map,
+                                                string_consts,
                                                 resolved_resources,
                                                 import_selector,
                                             )
@@ -5678,15 +6757,24 @@ fn transform_angular_file_aot(
                     #[cfg(not(feature = "cross_file_elision"))]
                     let ng_module_exports: Option<NgModuleExports<'_>> = None;
 
-                    // A `namespace` member has nowhere to put its HMR code.
-                    let options = match &hmr_options {
-                        Some(no_hmr)
-                            if site.namespace.is_some()
-                                || ambiguous_names.contains(class_name.as_str()) =>
-                        {
-                            no_hmr
-                        }
-                        _ => options,
+                    // A member of a `namespace` or `case` clause has nowhere to put its
+                    // HMR code.
+                    let options = if options.hmr
+                        && (!site.takes_statements()
+                            || nested_scopes.has_local_values(class)
+                            || ambiguous_names.contains(class_name.as_str()))
+                    {
+                        no_hmr_options
+                            .get_or_init(|| TransformOptions { hmr: false, ..options.clone() })
+                    } else {
+                        options
+                    };
+
+                    let file = FileInfo {
+                        allocator,
+                        source,
+                        consts: string_consts,
+                        implicit_standalone: options.implicit_standalone(),
                     };
 
                     // 4. Compile the template and generate ɵcmp/ɵfac
@@ -5697,25 +6785,29 @@ fn transform_angular_file_aot(
                         template,
                         &mut metadata,
                         path,
-                        source,
+                        &lines,
                         options,
                         view_queries,
                         content_queries,
+                        &mut class_lines,
                         shared_pool_index,
                         &mut shared_pool,
                         &mut file_namespace_registry,
-                        &import_map,
+                        import_map,
                         resolved_resources,
                         import_selector,
                         can_defer,
                         ng_module_exports,
-                        false,
+                        Some(file),
+                        update.as_ref().map(|update| update.same_source),
+                        &mut map_files,
                     ) {
                         Ok(mut compilation_result) => {
                             // Update the shared pool index for the next component
                             shared_pool_index = compilation_result.next_pool_index;
                             apply_inherited_fixups(
                                 allocator,
+                                &emitter.0,
                                 std::mem::take(&mut compilation_result.inherited_fixups),
                                 &mut inline_style_cmps,
                                 &mut class_definitions,
@@ -5736,21 +6828,29 @@ fn transform_angular_file_aot(
                             for style_url in &compilation_result.template_style_urls {
                                 result.dependencies.push(style_url.clone());
                             }
-                            for style_url in &compilation_result.missing_link_urls {
-                                result.diagnostics.push(OxcDiagnostic::error(format!(
-                                    "Component '{}': style URL '{}' could not be resolved \
-                                     (COMPONENT_RESOURCE_NOT_FOUND)",
-                                    class_name, style_url
-                                )));
+                            if update.is_none() && !compilation_result.missing_link_urls.is_empty()
+                            {
+                                result.diagnostics.extend(resource_not_found_errors(
+                                    allocator,
+                                    class,
+                                    string_consts,
+                                    compilation_result
+                                        .missing_link_urls
+                                        .iter()
+                                        .map(|url| MissingResource::LinkedStylesheet(url)),
+                                ));
                             }
                             result
                                 .missing_link_urls
                                 .extend(compilation_result.missing_link_urls.iter().cloned());
+                            result
+                                .unprocessed_styles
+                                .extend_from_slice(&compilation_result.unprocessed_styles);
 
-                            let component_id = format!("{}@{}", path, class_name);
+                            let component_id = hmr_component_id(path, &class_name, options);
 
                             let component_decorator =
-                                find_component_decorator(&class.decorators, &string_consts);
+                                find_component_decorator(&class.decorators, string_consts);
 
                             // Store for HMR if enabled
                             if options.hmr {
@@ -5769,23 +6869,17 @@ fn transform_angular_file_aot(
                                             .to_string(),
                                     );
                                 }
-                                hmr_compiled_classes.push(class_name.clone());
+                                hmr_compiled_classes.push(class_name);
                             }
 
                             // Track the decorator span to remove
                             if let Some(decorator) = component_decorator {
                                 decorator_spans_to_remove.push(decorator.span);
                             }
-                            // Collect constructor parameter decorators (@Optional, @Inject, etc.)
-                            collect_constructor_decorator_spans(
+                            // Collect member and constructor parameter decorators
+                            collect_angular_decorator_spans(
                                 class,
-                                &string_consts,
-                                &mut decorator_spans_to_remove,
-                            );
-                            // Collect member decorators (@Input, @Output, @HostBinding, etc.)
-                            collect_member_decorator_spans(
-                                class,
-                                &string_consts,
+                                string_consts,
                                 &mut decorator_spans_to_remove,
                             );
 
@@ -5794,23 +6888,25 @@ fn transform_angular_file_aot(
                             // External declarations (child view functions, constants) go BEFORE the class.
                             // Note: The /*@__PURE__*/ annotation is already included in cmp_js by the emitter.
                             // ES2022 style: static fields INSIDE the class body
-                            let mut property_assignments = format!(
-                                "static ɵfac = {};\nstatic ɵcmp = {};",
-                                compilation_result.fac_js, compilation_result.cmp_js
-                            );
+                            let mut property_assignments = EmittedCode::default();
+                            property_assignments
+                                .push_static_field("ɵfac", &compilation_result.fac_js);
+                            property_assignments
+                                .push_static_field("ɵcmp", &compilation_result.cmp_js);
 
                             // Check if the class also has an @Injectable decorator.
                             // @Injectable is SHARED precedence and can coexist with @Component.
-                            let has_injectable = extract_injectable_metadata_in(
+                            let has_injectable = compiled_injectable_metadata(
+                                &non_exported,
                                 allocator,
                                 class,
-                                Some(source),
-                                Some(&string_consts),
+                                source,
+                                string_consts,
                             );
                             if let Some(injectable_metadata) = &has_injectable {
                                 if let Some(span) = find_injectable_decorator(
                                     &class.decorators,
-                                    Some(&string_consts),
+                                    Some(string_consts),
                                 )
                                 .map(|d| d.span)
                                 {
@@ -5823,11 +6919,10 @@ fn transform_angular_file_aot(
                                     options.compilation_mode,
                                     options.angular_version,
                                 ) {
-                                    let emitter = JsEmitter::new();
-                                    property_assignments.push_str(&format!(
-                                        "\nstatic ɵprov = {};",
-                                        emitter.emit_expression(&inj_def.prov_definition)
-                                    ));
+                                    property_assignments.push_static_field(
+                                        "ɵprov",
+                                        &emitter.expression(&inj_def.prov_definition),
+                                    );
                                 }
                             }
                             let has_injectable = has_injectable.is_some();
@@ -5840,172 +6935,67 @@ fn transform_angular_file_aot(
                             // (annotations/common/src/util.ts): class metadata, then
                             // class debug info, then the HMR initializer.
                             let decls_before_class = compilation_result.declarations_js.clone();
-                            let mut decls_after_class = String::new();
+                            let mut decls_after_class = EmittedCode::default();
 
                             // Add class metadata for TestBed support (before debug info and HMR)
-                            // Only emit when enabled and not in advanced optimizations mode
-                            if options.emit_class_metadata && !options.advanced_optimizations {
-                                // List ALL of the class's `@angular/core` decorators, in
-                                // source order — ngtsc's `extractClassMetadata` filters on
-                                // `isAngularDecorator` (imported from `@angular/core`), so
-                                // a second `@Component` (kept on the emitted class like
-                                // ngtsc's `__decorate` entry) or a co-located `@Injectable`
-                                // appears alongside the decorator that was compiled
-                                // (issue #521).
-                                let angular_decorators: std::vec::Vec<_> = class
-                                    .decorators
-                                    .iter()
-                                    .filter(|d| {
-                                        crate::directive::is_angular_core_decorator(
-                                            d,
-                                            Some(&string_consts),
-                                        )
-                                    })
-                                    .collect();
-                                if !angular_decorators.is_empty() {
-                                    let emitter = JsEmitter::new();
+                            let class_metadata = component_class_metadata(
+                                allocator,
+                                class,
+                                source,
+                                template,
+                                &metadata,
+                                compilation_result.has_defer_block,
+                                options,
+                                string_consts,
+                                import_map,
+                                &mut file_namespace_registry,
+                            );
+                            let class_metadata_js =
+                                class_metadata.as_ref().map(|expr| emitter.expression(expr));
 
-                                    // Build the type expression: reference to the class
-                                    let type_expr = crate::output::ast::OutputExpression::ReadVar(
-                                        oxc_allocator::Box::new_in(
-                                            ReadVarExpr {
-                                                name: Ident::from(class_name.as_str()),
-                                                source_span: None,
-                                            },
-                                            &allocator,
-                                        ),
-                                    );
+                            if let Some(update) = &mut update {
+                                update.finish(
+                                    &metadata,
+                                    compilation_result,
+                                    class_metadata
+                                        .as_ref()
+                                        .zip(class_metadata_js.as_ref().map(|js| js.code.as_str())),
+                                    &file_namespace_registry,
+                                    &top_level_names(&parser_ret.program),
+                                );
+                                continue;
+                            }
 
-                                    // Build metadata from the class AST
-                                    // Pass constructor deps and namespace registry so that
-                                    // imported types get namespace-prefixed references
-                                    // (e.g., i1.SomeService instead of bare SomeService)
-                                    let ctor_deps_slice =
-                                        metadata.constructor_deps.as_ref().map(|v| v.as_slice());
-                                    let class_metadata = R3ClassMetadata {
-                                        r#type: type_expr,
-                                        decorators: build_decorator_metadata_array(
-                                            &allocator,
-                                            &angular_decorators,
-                                            Some(source),
-                                            Some(template),
-                                            Some(metadata.styles.as_slice()),
-                                            component_decorator,
-                                            Some(&string_consts),
-                                        ),
-                                        ctor_parameters: build_ctor_params_metadata_in(
-                                            &allocator,
-                                            class,
-                                            ctor_deps_slice,
-                                            &mut file_namespace_registry,
-                                            &import_map,
-                                            Some(source),
-                                            Some(&string_consts),
-                                        ),
-                                        prop_decorators: build_prop_decorators_metadata_in(
-                                            &allocator,
-                                            class,
-                                            Some(source),
-                                            &mut file_namespace_registry,
-                                            Some(&string_consts),
-                                        ),
-                                    };
-
-                                    // If the component opted into lazy loading via
-                                    // `@Component.deferredImports` AND actually uses
-                                    // `@defer` in its template, emit
-                                    // `ɵsetClassMetadataAsync` so the TestBed-facing
-                                    // metadata is built lazily inside a callback that
-                                    // receives the dynamically-imported classes as
-                                    // parameters. The decorator object literal still
-                                    // references symbols like `LazyCmp` by name, but
-                                    // those names resolve to the callback's parameters
-                                    // — there's no static reference to the import in
-                                    // the emitted code, so bundlers can tree-shake the
-                                    // `import { LazyCmp } from './lazy'` declaration in
-                                    // production builds (the sync `setClassMetadata`
-                                    // call is itself dev-only and gets dropped too).
-                                    //
-                                    // When the template has no `@defer` block we fall
-                                    // back to plain `setClassMetadata`: the resolver
-                                    // and async wrapper would never run, and emitting
-                                    // them would leave a stray `import(...)` in the
-                                    // output that defeats tree-shaking.
-                                    let deferred_deps: oxc_allocator::Vec<
-                                        R3DeferPerComponentDependency<'_>,
-                                    > = if compilation_result.has_defer_block {
-                                        super::defer_resolver::build_defer_per_component_deps(
-                                            &allocator,
-                                            &metadata.deferred_imports,
-                                            &import_map,
-                                        )
-                                    } else {
-                                        oxc_allocator::Vec::new_in(&allocator)
-                                    };
-                                    let core_namespace =
-                                        file_namespace_registry.angular_core_ns().as_str();
-                                    let metadata_expr = match options.compilation_mode {
-                                        crate::CompilationMode::Partial => {
-                                            // Partial mode mirrors upstream's
-                                            // compileComponentDeclareClassMetadata
-                                            // (class_metadata.ts:50): empty deferred
-                                            // deps → sync ɵɵngDeclareClassMetadata; one
-                                            // or more → async ɵɵngDeclareClassMetadataAsync.
-                                            crate::partial::compile_component_declare_class_metadata(
-                                                &allocator,
-                                                core_namespace,
-                                                allocator.alloc_str(
-                                                    &crate::partial::declaration_version(
-                                                        options.angular_version,
-                                                    ),
-                                                ),
-                                                &class_metadata,
-                                                deferred_deps.as_slice(),
-                                            )
-                                        }
-                                        crate::CompilationMode::Full => {
-                                            if deferred_deps.is_empty() {
-                                                compile_class_metadata(
-                                                    allocator,
-                                                    core_namespace,
-                                                    &class_metadata,
-                                                )
-                                            } else {
-                                                compile_component_class_metadata(
-                                                    &allocator,
-                                                    core_namespace,
-                                                    &class_metadata,
-                                                    Some(deferred_deps.as_slice()),
-                                                )
-                                            }
-                                        }
-                                    };
-                                    let metadata_js = emitter.emit_expression(&metadata_expr);
-
-                                    if !decls_after_class.is_empty() {
-                                        decls_after_class.push('\n');
-                                    }
-                                    decls_after_class.push_str(&metadata_js);
-                                    decls_after_class.push(';');
-                                }
+                            if let Some(metadata_js) = &class_metadata_js {
+                                decls_after_class.push_line(metadata_js);
+                                decls_after_class.push_str(";");
                             }
 
                             // Add class debug info (after class metadata, before HMR)
                             if let Some(debug_info_js) = &compilation_result.class_debug_info_js {
-                                if !decls_after_class.is_empty() {
-                                    decls_after_class.push('\n');
-                                }
-                                decls_after_class.push_str(debug_info_js);
-                                decls_after_class.push(';');
+                                decls_after_class.push_line(debug_info_js);
+                                decls_after_class.push_str(";");
                             }
 
                             // Add HMR initializer last
-                            if let Some(hmr_js) = &compilation_result.hmr_initializer_js {
-                                if !decls_after_class.is_empty() {
-                                    decls_after_class.push('\n');
-                                }
-                                decls_after_class.push_str(hmr_js);
-                                decls_after_class.push(';');
+                            if let Some(reads) = compilation_result.hmr_reads.take() {
+                                let top_level_names = file_top_level_names
+                                    .get_or_insert_with(|| top_level_names(&parser_ret.program));
+                                let parameters = hmr_parameters(
+                                    &metadata,
+                                    reads,
+                                    class_metadata.as_ref(),
+                                    &file_namespace_registry,
+                                    top_level_names,
+                                );
+                                let initializer = hmr_initializer(
+                                    allocator,
+                                    &metadata,
+                                    &component_id,
+                                    parameters,
+                                );
+                                decls_after_class.push_line(&emitter.expression(&initializer));
+                                decls_after_class.push_str(";");
                             }
 
                             class_definitions.insert(
@@ -6013,11 +7003,12 @@ fn transform_angular_file_aot(
                                 (property_assignments, decls_before_class, decls_after_class),
                             );
                             if let Some(cmp_definition) = compilation_result.cmp_definition.take() {
-                                inline_style_cmps.push((
-                                    class.span,
+                                inline_style_cmps.push(InlineStyleCmp {
+                                    class_span: class.span,
                                     cmp_definition,
-                                    compilation_result.cmp_js.clone(),
-                                ));
+                                    cmp_js: compilation_result.cmp_js.clone(),
+                                    template_positions: compilation_result.template_positions,
+                                });
                             }
                             class_positions.push((class.span, class.body.span.end));
 
@@ -6026,22 +7017,16 @@ fn transform_angular_file_aot(
                                 .type_parameters
                                 .as_ref()
                                 .map_or(0, |tp| tp.params.len() as u32);
-                            let accept_types = crate::directive::input_transform_types(
-                                class,
-                                &string_consts,
-                                source,
-                                &parser_ret.program.comments,
-                                dts_core_namespace.as_str(),
-                            );
                             if in_dts {
                                 let host_directive_types: Vec<String> = metadata
                                     .host_directives
                                     .iter()
                                     .map(|hd| match (&hd.source_module, hd.namespace) {
                                         // `ns.X`, or an import: the module's export.
-                                        (Some(module), _) => dts_export_ref(
+                                        (Some(module), _) => dts_host_directive_ref(
                                             module,
                                             hd.export_name.unwrap_or(hd.directive).as_str(),
+                                            &hd.members,
                                             &mut dts_namespace_registry,
                                         ),
                                         // `ns.X` with no module to alias: as written.
@@ -6051,13 +7036,29 @@ fn transform_angular_file_aot(
                                         (None, None) => hd.directive.to_string(),
                                     })
                                     .collect();
+                                let accept_types = crate::directive::input_transform_types(
+                                    class,
+                                    string_consts,
+                                    source,
+                                    &parser_ret.program.comments,
+                                    dts_core_namespace.as_str(),
+                                    &dts_transform_param,
+                                    &mut |module, export| {
+                                        dts_module_ref(
+                                            allocator,
+                                            module,
+                                            export,
+                                            &mut dts_namespace_registry,
+                                        )
+                                    },
+                                );
                                 result.dts_declarations.push(dts_entry(
                                     dts::generate_component_dts(
                                         dts_core_namespace.as_str(),
                                         &metadata,
                                         type_argument_count,
                                         &content_query_names,
-                                        has_injectable,
+                                        has_injectable.then_some(prov_type),
                                         &compilation_result.ng_content_selectors,
                                         &accept_types,
                                         &host_directive_types,
@@ -6071,26 +7072,29 @@ fn transform_angular_file_aot(
                             result.diagnostics.extend(diags);
                         }
                     }
-                } else if missing_template_url.is_none()
+                } else if resolved_resources.is_none()
                     && let Some(template_url) = &metadata.template_url
                 {
-                    // External template not resolved: the class is emitted
-                    // without its compiled definition, so fail loudly like
-                    // ngc's COMPONENT_RESOURCE_NOT_FOUND instead of letting
-                    // the build ship a broken component (#314).
-                    result.diagnostics.push(OxcDiagnostic::error(format!(
-                        "Component '{}': template URL '{}' could not be resolved \
-                         (COMPONENT_RESOURCE_NOT_FOUND); the component was emitted \
-                         without its compiled definition",
-                        class_name, template_url
-                    )));
+                    // No resources were passed at all: the class is emitted
+                    // without its compiled definition, so fail loudly instead
+                    // of letting the build ship a broken component (#314).
+                    result.diagnostics.extend(
+                        resource_not_found_errors(
+                            allocator,
+                            class,
+                            string_consts,
+                            [MissingResource::Template(template_url)],
+                        )
+                        .into_iter()
+                        .map(|error| {
+                            error.with_help(
+                                "The component was emitted without its compiled definition.",
+                            )
+                        }),
+                    );
                 }
-                // A `template:` value that isn't statically resolvable
-                // (`extract_string_value` returned `None`) reaches neither
-                // branch: the component is emitted with no ɵcmp and no
-                // diagnostic. Upstream errors instead ("Unresolved identifier
-                // found for @Component.template field" in local mode /
-                // "template must be a string") — pre-existing gap.
+                // A `template:` value that isn't statically resolvable reaches
+                // neither branch: `component_errors` reported it.
             } else {
                 // Not a @Component - check if it's a @Directive
                 // We need to compile @Directive classes properly to generate ɵdir/ɵfac
@@ -6102,25 +7106,23 @@ fn transform_angular_file_aot(
                     class,
                     implicit_standalone,
                     Some(source),
-                    &string_consts,
+                    string_consts,
                 ) {
+                    directive_metadata.is_signal &= options.reads_signals_flag();
+                    directive_metadata.control_create = directive_metadata
+                        .control_create
+                        .filter(|_| options.supports_control_feature());
                     // Track decorator span for removal
                     if let Some(span) =
-                        find_directive_decorator(&class.decorators, Some(&string_consts))
+                        find_directive_decorator(&class.decorators, Some(string_consts))
                             .map(|d| d.span)
                     {
                         decorator_spans_to_remove.push(span);
                     }
-                    // Collect constructor parameter decorators (@Optional, @Inject, etc.)
-                    collect_constructor_decorator_spans(
+                    // Collect member and constructor parameter decorators
+                    collect_angular_decorator_spans(
                         class,
-                        &string_consts,
-                        &mut decorator_spans_to_remove,
-                    );
-                    // Collect member decorators (@Input, @Output, @HostBinding, etc.)
-                    collect_member_decorator_spans(
-                        class,
-                        &string_consts,
+                        string_consts,
                         &mut decorator_spans_to_remove,
                     );
 
@@ -6132,8 +7134,8 @@ fn transform_angular_file_aot(
                             &allocator,
                             deps,
                             class,
-                            &string_consts,
-                            &import_map,
+                            string_consts,
+                            import_map,
                             &mut file_namespace_registry,
                         );
                     }
@@ -6145,20 +7147,14 @@ fn transform_angular_file_aot(
                         directive_metadata
                             .host_directives
                             .iter()
-                            .map(|hd| match &hd.directive {
-                                OutputExpression::ReadVar(var) => dts_type_ref(
-                                    var.name.as_str(),
-                                    &import_map,
+                            .map(|hd| match host_directive_source(&hd.directive, import_map) {
+                                Some((module, export, members)) => dts_host_directive_ref(
+                                    &module,
+                                    export.as_str(),
+                                    &members,
                                     &mut dts_namespace_registry,
                                 ),
-                                expr => match host_directive_namespace_member(expr, &import_map) {
-                                    Some((info, export)) => dts_export_ref(
-                                        &info.source_module,
-                                        export.as_str(),
-                                        &mut dts_namespace_registry,
-                                    ),
-                                    None => dts::extract_directive_name_from_expr(expr),
-                                },
+                                None => dts::extract_directive_name_from_expr(&hd.directive),
                             })
                             .collect()
                     } else {
@@ -6172,16 +7168,9 @@ fn transform_angular_file_aot(
                     resolve_host_directive_namespaces(
                         &allocator,
                         &mut directive_metadata.host_directives,
-                        &import_map,
+                        import_map,
                         &mut file_namespace_registry,
                     );
-
-                    if !matches!(options.compilation_mode, crate::CompilationMode::Partial) {
-                        let listeners = &directive_metadata.host.listeners;
-                        let listeners = listeners.iter().map(|(name, _)| name.as_str());
-                        let error = host_event_target_error(listeners, options.angular_version);
-                        result.diagnostics.extend(error.map(OxcDiagnostic::error));
-                    }
 
                     // Compile directive and generate definitions
                     // Pass shared_pool_index to ensure unique constant names across the file
@@ -6193,33 +7182,33 @@ fn transform_angular_file_aot(
                         &mut shared_pool,
                         options.compilation_mode,
                         options.angular_version,
+                        options.legacy_optional_chaining,
                     );
 
                     // Update shared_pool_index for the next compilation
                     shared_pool_index = definitions.next_pool_index;
+                    result.diagnostics.extend(definitions.errors);
 
-                    // Use JsEmitter to emit the expressions
-                    let emitter = JsEmitter::new();
                     let class_name = directive_metadata.name.to_string();
                     // Order: ɵfac BEFORE ɵdir (Angular convention)
                     // ES2022 style: static fields INSIDE the class body
-                    let mut property_assignments = format!(
-                        "static ɵfac = {};\nstatic ɵdir = {};",
-                        emitter.emit_expression(&definitions.fac_definition),
-                        emitter.emit_expression(&definitions.dir_definition)
-                    );
+                    let mut property_assignments = static_fields([
+                        ("ɵfac", emitter.expression(&definitions.fac_definition)),
+                        ("ɵdir", emitter.expression(&definitions.dir_definition)),
+                    ]);
 
                     // Check if the class also has an @Injectable decorator.
                     // @Injectable is SHARED precedence and can coexist with @Directive.
-                    let has_injectable = extract_injectable_metadata_in(
+                    let has_injectable = compiled_injectable_metadata(
+                        &non_exported,
                         allocator,
                         class,
-                        Some(source),
-                        Some(&string_consts),
+                        source,
+                        string_consts,
                     );
                     if let Some(injectable_metadata) = &has_injectable {
                         if let Some(span) =
-                            find_injectable_decorator(&class.decorators, Some(&string_consts))
+                            find_injectable_decorator(&class.decorators, Some(string_consts))
                                 .map(|d| d.span)
                         {
                             decorator_spans_to_remove.push(span);
@@ -6231,10 +7220,10 @@ fn transform_angular_file_aot(
                             options.compilation_mode,
                             options.angular_version,
                         ) {
-                            property_assignments.push_str(&format!(
-                                "\nstatic ɵprov = {};",
-                                emitter.emit_expression(&inj_def.prov_definition)
-                            ));
+                            property_assignments.push_static_field(
+                                "ɵprov",
+                                &emitter.expression(&inj_def.prov_definition),
+                            );
                         }
                     }
                     let has_injectable = has_injectable.is_some();
@@ -6243,18 +7232,27 @@ fn transform_angular_file_aot(
                     let type_argument_count =
                         class.type_parameters.as_ref().map_or(0, |tp| tp.params.len() as u32);
                     directive_metadata.type_argument_count = type_argument_count;
-                    let accept_types = crate::directive::input_transform_types(
-                        class,
-                        &string_consts,
-                        source,
-                        &parser_ret.program.comments,
-                        dts_core_namespace.as_str(),
-                    );
                     if in_dts {
+                        let accept_types = crate::directive::input_transform_types(
+                            class,
+                            string_consts,
+                            source,
+                            &parser_ret.program.comments,
+                            dts_core_namespace.as_str(),
+                            &dts_transform_param,
+                            &mut |module, export| {
+                                dts_module_ref(
+                                    allocator,
+                                    module,
+                                    export,
+                                    &mut dts_namespace_registry,
+                                )
+                            },
+                        );
                         result.dts_declarations.push(dts_entry(dts::generate_directive_dts(
                             dts_core_namespace.as_str(),
                             &directive_metadata,
-                            has_injectable,
+                            has_injectable.then_some(prov_type),
                             &accept_types,
                             &host_directive_types,
                         )));
@@ -6268,19 +7266,17 @@ fn transform_angular_file_aot(
                         &class_name,
                         options,
                         source,
-                        &string_consts,
-                        &import_map,
+                        string_consts,
+                        import_map,
                         &mut file_namespace_registry,
+                        &emitter,
                     );
 
                     class_positions.push((class.span, class.body.span.end));
                     // Constants pooled by the host bindings are declared before the class.
-                    let mut decls_before_class = String::new();
+                    let mut decls_before_class = EmittedCode::default();
                     for stmt in &definitions.statements {
-                        if !decls_before_class.is_empty() {
-                            decls_before_class.push('\n');
-                        }
-                        decls_before_class.push_str(&emitter.emit_statement(stmt));
+                        decls_before_class.push_line(&emitter.statement(stmt));
                     }
 
                     class_definitions.insert(
@@ -6292,7 +7288,7 @@ fn transform_angular_file_aot(
                     class,
                     implicit_standalone,
                     Some(source),
-                    Some(&string_consts),
+                    Some(string_consts),
                 ) {
                     // Not a @Component or @Directive - check if it's a @Pipe (PRIMARY)
                     // We need to compile @Pipe classes to generate ɵpipe and ɵfac definitions.
@@ -6301,14 +7297,14 @@ fn transform_angular_file_aot(
 
                     // Track decorator span for removal
                     if let Some(span) =
-                        find_pipe_decorator(&class.decorators, Some(&string_consts)).map(|d| d.span)
+                        find_pipe_decorator(&class.decorators, Some(string_consts)).map(|d| d.span)
                     {
                         decorator_spans_to_remove.push(span);
                     }
-                    // Collect constructor parameter decorators (@Optional, @Inject, etc.)
-                    collect_constructor_decorator_spans(
+                    // Collect member and constructor parameter decorators
+                    collect_angular_decorator_spans(
                         class,
-                        &string_consts,
+                        string_consts,
                         &mut decorator_spans_to_remove,
                     );
 
@@ -6318,8 +7314,8 @@ fn transform_angular_file_aot(
                             &allocator,
                             deps,
                             class,
-                            &string_consts,
-                            &import_map,
+                            string_consts,
+                            import_map,
                             &mut file_namespace_registry,
                         );
                     }
@@ -6332,28 +7328,26 @@ fn transform_angular_file_aot(
                         options.compilation_mode,
                         options.angular_version,
                     ) {
-                        // Use JsEmitter to emit both expressions
-                        let emitter = JsEmitter::new();
                         let class_name = pipe_metadata.class_name.to_string();
                         // Order: ɵfac BEFORE ɵpipe (Angular convention)
                         // ES2022 style: static fields INSIDE the class body
-                        let mut property_assignments = format!(
-                            "static ɵfac = {};\nstatic ɵpipe = {};",
-                            emitter.emit_expression(&definition.fac_definition),
-                            emitter.emit_expression(&definition.pipe_definition)
-                        );
+                        let mut property_assignments = static_fields([
+                            ("ɵfac", emitter.expression(&definition.fac_definition)),
+                            ("ɵpipe", emitter.expression(&definition.pipe_definition)),
+                        ]);
 
                         // Check if the class also has an @Injectable decorator (issue #65).
                         // @Injectable is SHARED precedence and can coexist with @Pipe.
-                        let has_injectable = extract_injectable_metadata_in(
+                        let has_injectable = compiled_injectable_metadata(
+                            &non_exported,
                             allocator,
                             class,
-                            Some(source),
-                            Some(&string_consts),
+                            source,
+                            string_consts,
                         );
                         if let Some(injectable_metadata) = &has_injectable {
                             if let Some(span) =
-                                find_injectable_decorator(&class.decorators, Some(&string_consts))
+                                find_injectable_decorator(&class.decorators, Some(string_consts))
                                     .map(|d| d.span)
                             {
                                 decorator_spans_to_remove.push(span);
@@ -6365,10 +7359,10 @@ fn transform_angular_file_aot(
                                 options.compilation_mode,
                                 options.angular_version,
                             ) {
-                                property_assignments.push_str(&format!(
-                                    "\nstatic ɵprov = {};",
-                                    emitter.emit_expression(&inj_def.prov_definition)
-                                ));
+                                property_assignments.push_static_field(
+                                    "ɵprov",
+                                    &emitter.expression(&inj_def.prov_definition),
+                                );
                             }
                         }
                         let has_injectable = has_injectable.is_some();
@@ -6381,7 +7375,7 @@ fn transform_angular_file_aot(
                                 dts_core_namespace.as_str(),
                                 &pipe_metadata,
                                 type_argument_count,
-                                has_injectable,
+                                has_injectable.then_some(prov_type),
                             )));
                         }
 
@@ -6392,22 +7386,23 @@ fn transform_angular_file_aot(
                             &class_name,
                             options,
                             source,
-                            &string_consts,
-                            &import_map,
+                            string_consts,
+                            import_map,
                             &mut file_namespace_registry,
+                            &emitter,
                         );
 
                         class_positions.push((class.span, class.body.span.end));
                         class_definitions.insert(
                             class.span,
-                            (property_assignments, String::new(), decls_after_class),
+                            (property_assignments, EmittedCode::default(), decls_after_class),
                         );
                     }
                 } else if let Some(mut ng_module_metadata) = extract_ng_module_metadata_in(
                     allocator,
                     class,
                     Some(source),
-                    Some(&string_consts),
+                    Some(string_consts),
                 ) {
                     // Not a @Component, @Directive, @Injectable, or @Pipe - check if it's an @NgModule
                     // We need to compile @NgModule classes to generate ɵmod, ɵfac, and ɵinj definitions.
@@ -6417,15 +7412,15 @@ fn transform_angular_file_aot(
 
                     // Track decorator span for removal
                     if let Some(span) =
-                        find_ng_module_decorator(&class.decorators, Some(&string_consts))
+                        find_ng_module_decorator(&class.decorators, Some(string_consts))
                             .map(|d| d.span)
                     {
                         decorator_spans_to_remove.push(span);
                     }
-                    // Collect constructor parameter decorators (@Optional, @Inject, etc.)
-                    collect_constructor_decorator_spans(
+                    // Collect member and constructor parameter decorators
+                    collect_angular_decorator_spans(
                         class,
-                        &string_consts,
+                        string_consts,
                         &mut decorator_spans_to_remove,
                     );
 
@@ -6435,8 +7430,8 @@ fn transform_angular_file_aot(
                             &allocator,
                             deps,
                             class,
-                            &string_consts,
-                            &import_map,
+                            string_consts,
+                            import_map,
                             &mut file_namespace_registry,
                         );
                     }
@@ -6444,28 +7439,25 @@ fn transform_angular_file_aot(
                     // Read the lists like ngtsc: the partial declaration
                     // and the full-mode scope list what they give, and in
                     // both modes they are wrapped when one names a class
-                    // declared later. A class in a function may see local
-                    // bindings: it stays as before.
-                    let module_lists = if site.nested {
-                        None
-                    } else {
-                        resolve_ng_module_lists(
-                            allocator,
-                            &parser_ret.program,
-                            class,
-                            &mut ng_module_metadata,
-                            &string_consts,
-                            &import_map,
-                            &import_elision_mut,
-                            #[cfg(feature = "cross_file_elision")]
-                            cross_file_analyzer
-                                .as_ref()
-                                .filter(|_| options.resolve_imported_values)
-                                .map(|analyzer| (analyzer, path, source)),
-                            &mut file_namespace_registry,
-                            matches!(options.compilation_mode, crate::CompilationMode::Partial),
-                        )
-                    };
+                    // declared later. An entry of a nested class that names a
+                    // binding of its function or namespace stays as written.
+                    let module_lists = resolve_ng_module_lists(
+                        allocator,
+                        &parser_ret.program,
+                        class,
+                        &mut ng_module_metadata,
+                        string_consts,
+                        site.nested.then(|| NestedNames { scoping: semantic.scoping(), source }),
+                        import_map,
+                        &import_elision_mut,
+                        #[cfg(feature = "cross_file_elision")]
+                        cross_file_analyzer
+                            .as_ref()
+                            .filter(|_| options.resolve_imported_values)
+                            .map(|analyzer| (analyzer, path, source)),
+                        &mut file_namespace_registry,
+                        matches!(options.compilation_mode, crate::CompilationMode::Partial),
+                    );
 
                     // Like ngtsc in full and partial compilation, ɵinj leaves
                     // out the directives, pipes and provider-less standalone
@@ -6475,10 +7467,11 @@ fn transform_angular_file_aot(
                     // lists as written.
                     if !site.nested
                         && let Some(entries) =
-                            crate::ng_module::injector_entries(class, &string_consts)
+                            crate::ng_module::injector_entries(class, string_consts)
                     {
                         #[cfg_attr(not(feature = "cross_file_elision"), allow(unused_mut))]
-                        let mut plans = entries.local_plans(&parser_ret.program, &string_consts);
+                        let mut plans =
+                            entries.local_plans(class, &parser_ret.program, string_consts);
                         #[cfg(feature = "cross_file_elision")]
                         if options.resolve_imported_values
                             && let Some(analyzer) = &cross_file_analyzer
@@ -6487,7 +7480,7 @@ fn transform_angular_file_aot(
                                 std::path::Path::new(path),
                                 source,
                                 ng_module_metadata.class_name.as_str(),
-                                &string_consts,
+                                string_consts,
                                 entries.imports(),
                                 entries.exports(),
                             ));
@@ -6511,30 +7504,33 @@ fn transform_angular_file_aot(
                         options.compilation_mode,
                         options.angular_version,
                     ) {
-                        let emitter = JsEmitter::new();
                         let class_name = ng_module_metadata.class_name.to_string();
 
                         // Generate static field definitions
-                        // Order: ɵfac BEFORE ɵmod BEFORE ɵinj (Angular convention)
+                        // Order: ɵfac BEFORE ɵmod BEFORE ɵinj (Angular convention),
+                        // and the ɵprov of an `@Injectable` last. ngtsc writes that
+                        // one first (its injectable handler runs before the NgModule
+                        // one), so its `factory: X.ɵfac` is undefined and `inject(X)`
+                        // throws "record.factory is not a function".
                         // ES2022 style: static fields INSIDE the class body
-                        let mut property_assignments = format!(
-                            "static ɵfac = {};\nstatic ɵmod = {};\nstatic ɵinj = {};",
-                            emitter.emit_expression(&definition.fac_definition),
-                            emitter.emit_expression(&definition.mod_definition),
-                            emitter.emit_expression(&definition.inj_definition)
-                        );
+                        let mut property_assignments = static_fields([
+                            ("ɵfac", emitter.expression(&definition.fac_definition)),
+                            ("ɵmod", emitter.expression(&definition.mod_definition)),
+                            ("ɵinj", emitter.expression(&definition.inj_definition)),
+                        ]);
 
                         // Check if the class also has an @Injectable decorator.
                         // @Injectable is SHARED precedence and can coexist with @NgModule.
-                        let has_injectable = extract_injectable_metadata_in(
+                        let has_injectable = compiled_injectable_metadata(
+                            &non_exported,
                             allocator,
                             class,
-                            Some(source),
-                            Some(&string_consts),
+                            source,
+                            string_consts,
                         );
                         if let Some(injectable_metadata) = &has_injectable {
                             if let Some(span) =
-                                find_injectable_decorator(&class.decorators, Some(&string_consts))
+                                find_injectable_decorator(&class.decorators, Some(string_consts))
                                     .map(|d| d.span)
                             {
                                 decorator_spans_to_remove.push(span);
@@ -6546,22 +7542,13 @@ fn transform_angular_file_aot(
                                 options.compilation_mode,
                                 options.angular_version,
                             ) {
-                                property_assignments.push_str(&format!(
-                                    "\nstatic ɵprov = {};",
-                                    emitter.emit_expression(&inj_def.prov_definition)
-                                ));
+                                property_assignments.push_static_field(
+                                    "ɵprov",
+                                    &emitter.expression(&inj_def.prov_definition),
+                                );
                             }
                         }
                         let has_injectable = has_injectable.is_some();
-
-                        // Collect any side-effect statements as external declarations
-                        let mut external_decls = String::new();
-                        for stmt in &definition.statements {
-                            if !external_decls.is_empty() {
-                                external_decls.push('\n');
-                            }
-                            external_decls.push_str(&emitter.emit_statement(stmt));
-                        }
 
                         // Generate .d.ts type declaration for this NgModule
                         let type_argument_count =
@@ -6576,7 +7563,7 @@ fn transform_angular_file_aot(
                                     Some(specifier) => {
                                         dts_module_ref(allocator, specifier, name, registry)
                                     }
-                                    None => dts_type_ref(name, &import_map, registry),
+                                    None => dts_type_ref(name, import_map, registry),
                                 }
                             };
                             let [declarations, imports, exports] = match &module_lists {
@@ -6598,7 +7585,7 @@ fn transform_angular_file_aot(
                                 dts_core_namespace.as_str(),
                                 &ng_module_metadata,
                                 type_argument_count,
-                                has_injectable,
+                                has_injectable.then_some(prov_type),
                                 [&declarations, &imports, &exports],
                             )));
                         }
@@ -6607,21 +7594,30 @@ fn transform_angular_file_aot(
                         // ngtsc's `insertMetadataStatement` (ng_module/src/handler.ts)
                         // unshifts it in front of the ɵmod statements, so it comes
                         // before the `ɵɵsetNgModuleScope` IIFE.
-                        let metadata = build_set_class_metadata_decls(
+                        let mut external_decls = build_set_class_metadata_decls(
                             &allocator,
                             class,
                             &class_name,
                             options,
                             source,
-                            &string_consts,
-                            &import_map,
+                            string_consts,
+                            import_map,
                             &mut file_namespace_registry,
+                            &emitter,
                         );
-                        if !metadata.is_empty() {
-                            if !external_decls.is_empty() {
-                                external_decls.insert(0, '\n');
+                        let mut statements = &definition.statements[..];
+                        if without_statements.remove(&class.span) {
+                            // In a `namespace` or `case` clause, ngtsc leaves
+                            // the scope out too: its components list their
+                            // dependencies. Here the scope is what a component
+                            // finds them by, so it is the one statement kept.
+                            external_decls = EmittedCode::default();
+                            if ng_module_metadata.id.is_some() {
+                                statements = statements.split_last().map_or(&[], |(_, rest)| rest);
                             }
-                            external_decls.insert_str(0, &metadata);
+                        }
+                        for stmt in statements {
+                            external_decls.push_line(&emitter.statement(stmt));
                         }
 
                         // A partial declaration of a component this module
@@ -6654,40 +7650,12 @@ fn transform_angular_file_aot(
                         class_positions.push((class.span, class.body.span.end));
                         class_definitions.insert(
                             class.span,
-                            (property_assignments, String::new(), external_decls),
+                            (property_assignments, EmittedCode::default(), external_decls),
                         );
                     }
-                } else if let Some(service_decorator) =
-                    find_angular_service_decorator(class, &import_map)
-                {
+                } else if let Some(service_decorator) = service_decorator {
                     // Standalone @Service (Angular v22+). Mirrors the standalone-@Injectable
                     // branch below but emits ɵɵdefineService and a deps-less ɵfac.
-                    let class_name_for_diag =
-                        class.id.as_ref().map_or(String::new(), |id| id.name.to_string());
-
-                    // Version gate: v22+ runtime introduced ɵɵdefineService. Unknown
-                    // version defaults to "supports" (matches the JIT-side gate).
-                    if !options.angular_version.map_or(true, |v| v.supports_service_decorator()) {
-                        result.diagnostics.push(OxcDiagnostic::error(format!(
-                            "The @Service decorator on '{}' requires Angular v22 or later.",
-                            class_name_for_diag
-                        )));
-                        continue;
-                    }
-
-                    // Constructor DI diagnostic: @Service ɵfac is generated with
-                    // empty deps, so any constructor parameter would silently
-                    // become `undefined` at runtime. Surface upstream's error
-                    // (service.ts:312-318) instead of emitting broken code.
-                    if class_has_own_constructor_params(class) {
-                        result.diagnostics.push(OxcDiagnostic::error(
-                            "@Service class cannot use constructor dependency injection. \
-                             Use the `inject` function instead."
-                                .to_string(),
-                        ));
-                        continue;
-                    }
-
                     if let Some(service_metadata) =
                         extract_service_metadata(allocator, class, service_decorator, Some(source))
                     {
@@ -6697,13 +7665,11 @@ fn transform_angular_file_aot(
                         // stripped — re-searching by literal name would miss
                         // them.
                         decorator_spans_to_remove.push(service_decorator.span);
-                        // Even though @Service ɵfac doesn't inject ctor params, the
-                        // user's constructor may still carry @Inject/@Optional/etc.
-                        // decorators that need to be stripped from the output (the
+                        // Collect member and constructor parameter decorators (the
                         // class metadata IIFE will pick them up).
-                        collect_constructor_decorator_spans(
+                        collect_angular_decorator_spans(
                             class,
-                            &string_consts,
+                            string_consts,
                             &mut decorator_spans_to_remove,
                         );
 
@@ -6718,20 +7684,19 @@ fn transform_angular_file_aot(
                             options.angular_version,
                         );
 
-                        let emitter = JsEmitter::new();
                         let class_name = service_metadata.class_name.to_string();
 
-                        let property_assignments = format!(
-                            "static ɵfac = {};\nstatic ɵprov = {};",
-                            emitter.emit_expression(&definition.fac_definition),
-                            emitter.emit_expression(&definition.prov_definition)
-                        );
+                        let property_assignments = static_fields([
+                            ("ɵfac", emitter.expression(&definition.fac_definition)),
+                            ("ɵprov", emitter.expression(&definition.prov_definition)),
+                        ]);
 
                         if in_dts {
                             result.dts_declarations.push(dts_entry(dts::generate_service_dts(
                                 dts_core_namespace.as_str(),
                                 &service_metadata,
                                 type_argument_count,
+                                prov_type,
                             )));
                         }
 
@@ -6741,22 +7706,24 @@ fn transform_angular_file_aot(
                             &class_name,
                             options,
                             source,
-                            &string_consts,
-                            &import_map,
+                            string_consts,
+                            import_map,
                             &mut file_namespace_registry,
+                            &emitter,
                         );
 
                         class_positions.push((class.span, class.body.span.end));
                         class_definitions.insert(
                             class.span,
-                            (property_assignments, String::new(), decls_after_class),
+                            (property_assignments, EmittedCode::default(), decls_after_class),
                         );
                     }
-                } else if let Some(mut injectable_metadata) = extract_injectable_metadata_in(
+                } else if let Some(mut injectable_metadata) = compiled_injectable_metadata(
+                    &non_exported,
                     allocator,
                     class,
-                    Some(source),
-                    Some(&string_consts),
+                    source,
+                    string_consts,
                 ) {
                     // Standalone @Injectable (no PRIMARY decorator on the class)
                     // We need to compile @Injectable classes to generate ɵprov and ɵfac definitions.
@@ -6765,15 +7732,15 @@ fn transform_angular_file_aot(
 
                     // Track decorator span for removal
                     if let Some(span) =
-                        find_injectable_decorator(&class.decorators, Some(&string_consts))
+                        find_injectable_decorator(&class.decorators, Some(string_consts))
                             .map(|d| d.span)
                     {
                         decorator_spans_to_remove.push(span);
                     }
-                    // Collect constructor parameter decorators (@Optional, @Inject, etc.)
-                    collect_constructor_decorator_spans(
+                    // Collect member and constructor parameter decorators
+                    collect_angular_decorator_spans(
                         class,
-                        &string_consts,
+                        string_consts,
                         &mut decorator_spans_to_remove,
                     );
 
@@ -6783,8 +7750,8 @@ fn transform_angular_file_aot(
                             &allocator,
                             deps,
                             class,
-                            &string_consts,
-                            &import_map,
+                            string_consts,
+                            import_map,
                             &mut file_namespace_registry,
                         );
                     }
@@ -6797,15 +7764,13 @@ fn transform_angular_file_aot(
                         options.compilation_mode,
                         options.angular_version,
                     ) {
-                        let emitter = JsEmitter::new();
                         let class_name = injectable_metadata.class_name.to_string();
 
                         // ES2022 style: static fields INSIDE the class body
-                        let property_assignments = format!(
-                            "static ɵfac = {};\nstatic ɵprov = {};",
-                            emitter.emit_expression(&definition.fac_definition),
-                            emitter.emit_expression(&definition.prov_definition)
-                        );
+                        let property_assignments = static_fields([
+                            ("ɵfac", emitter.expression(&definition.fac_definition)),
+                            ("ɵprov", emitter.expression(&definition.prov_definition)),
+                        ]);
 
                         // Generate .d.ts type declaration for this injectable
                         let type_argument_count =
@@ -6815,6 +7780,7 @@ fn transform_angular_file_aot(
                                 dts_core_namespace.as_str(),
                                 &injectable_metadata,
                                 type_argument_count,
+                                prov_type,
                             )));
                         }
 
@@ -6825,22 +7791,37 @@ fn transform_angular_file_aot(
                             &class_name,
                             options,
                             source,
-                            &string_consts,
-                            &import_map,
+                            string_consts,
+                            import_map,
                             &mut file_namespace_registry,
+                            &emitter,
                         );
 
                         class_positions.push((class.span, class.body.span.end));
                         class_definitions.insert(
                             class.span,
-                            (property_assignments, String::new(), decls_after_class),
+                            (property_assignments, EmittedCode::default(), decls_after_class),
                         );
                     }
                 }
             }
         } else {
-            result.diagnostics.extend(strict_errors(true));
+            result.diagnostics.extend(ctor_errors(true));
         }
+    }
+
+    // The update is written: nothing reads the code of the file.
+    if is_update {
+        return result;
+    }
+
+    // What uses a class whose decorator failed can come before it in the file.
+    if failed.is_empty() && !found_failed.is_empty() && declared_classes.len() > 1 {
+        let failed = std::rc::Rc::new(found_failed);
+        let resources = resolved_resources;
+        return transform_angular_file_aot(
+            allocator, path, source, options, resources, None, failed,
+        );
     }
 
     // The analyzer counts an Angular constructor parameter decorator, and the Angular decorator of a `declare`
@@ -6918,10 +7899,13 @@ fn transform_angular_file_aot(
     // looked up: dropping it changes nothing, so its file isn't read.
     #[cfg(feature = "cross_file_elision")]
     if let (Some(reads), Some(analyzer)) = (&mut imported_enum_reads, &cross_file_analyzer) {
-        reads.drop_valueless(analyzer, path, |name| !import_elision_mut.should_elide(name));
+        reads.drop_valueless(analyzer, path, |name| {
+            !verbatim_module_syntax && !import_elision_mut.should_elide(name)
+        });
         for name in &reads.dropped_imports {
             import_elision_mut.force_elide(Ident::from_in(name.as_str(), allocator));
         }
+        import_elision_mut.elide_exports(std::mem::take(&mut reads.dropped_exports));
     }
     let elision_edits = import_elision_edits(source, &parser_ret.program, &import_elision_mut);
 
@@ -6929,7 +7913,7 @@ fn transform_angular_file_aot(
     // Must be computed before merging other edits, since we need to check if the
     // insert position falls inside an import elision edit span.
     //
-    // jit-forced classes additionally need tslib's `__decorate`/`__param`, the
+    // jit-forced classes additionally need TypeScript's `__decorate`/`__param`, the
     // `@angular/core` namespace for synthesized signal-API propDecorators, and
     // the `angular:jit:*` resource imports — same as `transform_angular_file_jit`.
     // The helpers get local names no identifier of the file uses, so a file
@@ -6938,8 +7922,12 @@ fn transform_angular_file_aot(
     let mut additional_imports = String::new();
     let mut jit_needs_core_ns = false;
     if let Some(helpers) = jit_helpers.as_ref().filter(|_| !jit_classes.is_empty()) {
-        let needs_param = jit_classes.iter().any(|c| !c.param_decorator_texts.is_empty());
-        additional_imports.push_str(&helpers.tslib_import(needs_param));
+        let helper_uses = JitHelperUses::of(&jit_classes);
+        if imports_helpers(options, path) {
+            additional_imports.push_str(&helpers.tslib_import(helper_uses));
+        } else {
+            jit_edits.push(helpers.declarations_edit(helper_uses, source, &parser_ret.program));
+        }
         let (core_namespace, core_namespace_imported) = jit_core_namespace
             .unwrap_or_else(|| jit_angular_core_namespace(&parser_ret.program, allocator));
         jit_needs_core_ns = !core_namespace_imported
@@ -7024,28 +8012,26 @@ fn transform_angular_file_aot(
     // 5d. Class definition insertion edits. Every class's constants and child
     // view functions go after the imports, joined into one edit in the order
     // the classes compiled, as ngtsc declares its constant pool's statements.
-    let mut decls_after_imports = String::new();
+    let mut decls_after_imports = EmittedCode::default();
     for (class_span, class_body_end) in &class_positions {
         if let Some((property_assignments, decls_before_class, decls_after_class)) =
             class_definitions.get(class_span)
         {
             // Static fields inside class body (before closing `}`)
             if !property_assignments.is_empty() {
-                edits.push(Edit::insert(
-                    class_body_end - 1,
-                    format!("\n{}\n", property_assignments),
-                ));
+                let fields = property_assignments.between("\n", "\n");
+                edits.push(Edit::insert_code(class_body_end - 1, fields));
             }
 
             // Constants/child views after the imports
             if !decls_before_class.is_empty() {
-                decls_after_imports.push_str(decls_before_class);
-                decls_after_imports.push('\n');
+                decls_after_imports.push_code(decls_before_class);
+                decls_after_imports.push_str("\n");
             }
 
             // Debug info/class metadata/HMR after the class
-            if !decls_after_class.is_empty() && !namespace_compiled.contains(class_span) {
-                edits.push(Edit::insert(*class_body_end, format!("\n{}", decls_after_class)));
+            if !decls_after_class.is_empty() && !without_statements.contains(class_span) {
+                edits.push(Edit::insert_code(*class_body_end, decls_after_class.between("\n", "")));
             }
         }
     }
@@ -7081,7 +8067,7 @@ fn transform_angular_file_aot(
                     .map_or(stmt.span().start, |first| first.span.start.min(stmt.span().start))
             });
         let start = first_statement.map_or(after_imports, |start| start.min(after_imports));
-        edits.push(Edit::insert(start, decls_after_imports));
+        edits.push(Edit::insert_code(start, decls_after_imports));
     }
 
     // 5e. TDZ-safe hoisting of top-level bindings referenced by decorator
@@ -7108,7 +8094,14 @@ fn transform_angular_file_aot(
         ));
     }
 
-    // 5f. The signal `debugName` edits of the text the file keeps.
+    // 5f. The constructors that Angular's runtime compiler reads as inherited
+    // ones, where the transform that strips the types lowers class fields.
+    if source.contains("extends") && !uses_define_for_class_fields(options, path) {
+        edits
+            .extend(super::inherited_constructor::inherited_constructor_edits(&parser_ret.program));
+    }
+
+    // 5g. The signal `debugName` edits of the text the file keeps.
     let debug_name_edits = debug_names_scope.finish().into_file_edits(&edits);
     edits.extend(debug_name_edits);
 
@@ -7119,7 +8112,7 @@ fn transform_angular_file_aot(
     // the `.d.ts` — what upstream's `IvyDeclarationDtsTransform`
     // `ImportManager` adds when a declaration references an external type.
     if !result.dts_declarations.is_empty() {
-        let module_by_alias: HashMap<String, String> = dts_namespace_registry
+        let module_by_alias: IndexMap<String, String> = dts_namespace_registry
             .get_all_modules()
             .into_iter()
             .map(|(module, alias)| (alias.as_str().to_string(), module.as_str().to_string()))
@@ -7138,7 +8131,7 @@ fn transform_angular_file_aot(
 
     // Apply all edits in one pass
     if options.sourcemap {
-        let (code, map) = apply_edits_with_sourcemap(source, edits, path);
+        let (code, map) = apply_edits_with_map_files(source, edits, path, &map_files);
         result.code = code;
         result.map = map;
     } else {
@@ -7153,6 +8146,8 @@ fn transform_angular_file_aot(
         && let Some(analyzer) = &cross_file_analyzer
     {
         result.dependencies.extend(analyzer.take_value_dependencies());
+        // Most of them are in order already.
+        result.dependencies.sort();
     }
 
     // Taken from this parse, for exactly the classes compiled above, so it
@@ -7160,8 +8155,8 @@ fn transform_angular_file_aot(
     // these class names.
     if options.hmr {
         let fingerprint = if parsed_cleanly {
-            super::hmr_fingerprint::hmr_fingerprint_of_program(
-                &parser_ret.program,
+            super::hmr_fingerprint::hmr_fingerprint_of_classes(
+                &declared_classes,
                 source,
                 &string_consts,
                 |name| hmr_compiled_classes.iter().any(|compiled| compiled == name),
@@ -7183,20 +8178,23 @@ struct FullCompilationResult<'a> {
     template_js: Option<String>,
 
     /// ɵcmp definition as JavaScript.
-    cmp_js: String,
+    cmp_js: EmittedCode,
 
     /// ɵfac factory function as JavaScript.
-    fac_js: String,
+    fac_js: EmittedCode,
 
     /// Additional declarations (child view functions, constants).
-    declarations_js: String,
+    declarations_js: EmittedCode,
 
-    /// HMR initialization code (if HMR is enabled).
-    hmr_initializer_js: Option<String>,
+    /// Where the template's text is, for the source map.
+    template_positions: TemplatePositions,
+
+    /// The names the definitions read, if HMR is enabled.
+    hmr_reads: Option<HmrReads<'a>>,
 
     /// Class debug info statement (for dev mode runtime errors).
     /// Wrapped in ngDevMode guard: `(() => { (typeof ngDevMode === "undefined" || ngDevMode) && i0.ɵsetClassDebugInfo(...); })();`
-    class_debug_info_js: Option<String>,
+    class_debug_info_js: Option<EmittedCode>,
 
     /// The next constant pool index to use for the next component.
     /// This is used to share pool state across multiple components in the same file.
@@ -7234,6 +8232,9 @@ struct FullCompilationResult<'a> {
     /// a missing decorator `styleUrl`: the caller surfaces
     /// COMPONENT_RESOURCE_NOT_FOUND in the result diagnostics.
     missing_link_urls: Vec<String>,
+
+    /// The template's `<style>` elements `options.processed_styles` does not have.
+    unprocessed_styles: Vec<InlineStyle>,
 
     /// The template fields of the ɵcmp, for an HMR update compile only.
     hmr_update: Option<HmrUpdateParts>,
@@ -7321,10 +8322,11 @@ fn scope_dependencies<'a>(
 #[expect(clippy::too_many_arguments)]
 fn resolve_ng_module_lists<'a>(
     allocator: &'a Allocator,
-    program: &Program<'_>,
-    class: &oxc_ast::ast::Class<'_>,
+    program: &'a Program<'a>,
+    class: &'a oxc_ast::ast::Class<'a>,
     metadata: &mut crate::ng_module::NgModuleMetadata<'a>,
-    string_consts: &crate::directive::StringConsts<'_>,
+    string_consts: &crate::directive::StringConsts<'a>,
+    nested: Option<NestedNames<'_>>,
     import_map: &ImportMap<'_>,
     import_elision: &ImportElisionAnalyzer<'_>,
     #[cfg(feature = "cross_file_elision")] analyzer: Option<(&CrossFileAnalyzer, &str, &str)>,
@@ -7345,12 +8347,6 @@ fn resolve_ng_module_lists<'a>(
     let binding = |name: &str| match import_map.get(&Ident::from(name)) {
         Some(info) if info.is_type_only => Binding::Other,
         Some(info) if !info.is_named_import => Binding::Namespace,
-        Some(info)
-            if info.source_module == "@angular/core"
-                && info.imported_name.as_ref().is_some_and(|name| name == "forwardRef") =>
-        {
-            Binding::ForwardRef
-        }
         Some(_) => Binding::Import { kept: !import_elision.should_elide(name) },
         None => Binding::Other,
     };
@@ -7364,39 +8360,34 @@ fn resolve_ng_module_lists<'a>(
     let resolve_imported = resolve.as_ref().map(|resolve| resolve as ResolveImported<'_>);
     #[cfg(not(feature = "cross_file_elision"))]
     let resolve_imported = None;
-    let current = [
-        &metadata.bootstrap[..],
-        &metadata.declarations[..],
-        &metadata.imports[..],
-        &metadata.exports[..],
-    ];
     let lists = read_module_lists(
         program,
         class,
         string_consts,
-        current,
         metadata.contains_forward_decls,
+        nested,
         binding,
         resolve_imported,
     )?;
     metadata.contains_forward_decls = lists.wrap;
-    // In the order ngtsc lists them (declarations, imports, exports), so
-    // namespaces are numbered like ngtsc's. In full mode this comes after
-    // the factory and before ɵinj, as in ngtsc.
+    // In the order ngtsc lists them (bootstrap, declarations, imports,
+    // exports), so namespaces are numbered like ngtsc's. In full mode this
+    // comes after the factory and before ɵinj, as in ngtsc.
     let mut namespace_of =
         |specifier: &str| registry.get_or_assign(&Ident::from(allocator.alloc_str(specifier)));
-    let mut emit = |key: ListKey| {
+    let mut emit = |key: ListKey, written: &Option<_>| {
         // A full-mode list with an unread entry stays as written, and takes
-        // no namespace.
-        if partial || lists.is_complete(key) {
-            lists.emit(allocator, key, &mut namespace_of)
+        // no namespace. So does `bootstrap`, which the runtime doesn't flatten.
+        if lists.is_complete(key) || (partial && !matches!(key, ListKey::Bootstrap)) {
+            lists.emit(allocator, key, written.as_ref(), &mut namespace_of)
         } else {
             None
         }
     };
-    metadata.partial_declarations = emit(ListKey::Declarations);
-    metadata.partial_imports = emit(ListKey::Imports);
-    metadata.partial_exports = emit(ListKey::Exports);
+    metadata.partial_bootstrap = emit(ListKey::Bootstrap, &None);
+    metadata.partial_declarations = emit(ListKey::Declarations, &metadata.declarations_scope_expr);
+    metadata.partial_imports = emit(ListKey::Imports, &metadata.imports_scope_expr);
+    metadata.partial_exports = emit(ListKey::Exports, &metadata.exports_scope_expr);
     if !partial {
         if metadata.partial_declarations.is_some() {
             metadata.declarations_scope_expr = None;
@@ -7447,26 +8438,57 @@ fn set_component_scope_statement<'a>(
     )
 }
 
-/// The constructor parameter types of `program` (`kc: KeyCodes`,
+/// What [`imported_type_ends`] found for the constructor parameter types of
+/// a file, each as written.
+#[cfg(feature = "cross_file_elision")]
+#[derive(Default)]
+pub struct ImportedTypeEnds<'a> {
+    /// The types that end at a `const enum`.
+    const_enums: rustc_hash::FxHashSet<Vec<Ident<'a>>>,
+    /// The types with no value: an interface or type alias.
+    no_values: rustc_hash::FxHashSet<Vec<Ident<'a>>>,
+    /// The types written through the file's own import.
+    reused: rustc_hash::FxHashSet<Vec<Ident<'a>>>,
+    /// The names of imports that a class, by its start, can't read.
+    hidden: rustc_hash::FxHashSet<(u32, Ident<'a>)>,
+}
+
+#[cfg(feature = "cross_file_elision")]
+impl<'a> ImportedTypeEnds<'a> {
+    pub(crate) fn record(
+        self,
+        consts: crate::directive::StringConsts<'a>,
+    ) -> crate::directive::StringConsts<'a> {
+        consts
+            .with_imported_const_enums(self.const_enums)
+            .with_imported_no_values(self.no_values)
+            .with_reused_imports(self.reused, self.hidden)
+    }
+}
+
+/// The constructor parameter types of `classes` (`kc: KeyCodes`,
 /// `k.KeyCodes`, `NS.Inner`, after `T | null` narrowing) that start at an
-/// import and that `analyzer` follows to a `const enum` (`.0`) or to a name
-/// with no value, an interface or type alias (`.1`), as written. Also sets
+/// import and that `analyzer` follows to a `const enum`, to a name with no
+/// value or, with `reuse_in` (the file's scoping), to a value the file's own
+/// import can name: compiler-cli's `isReusableImport` and `hasValueExport`.
+/// That import has to be what its name means at the class, and not a name the
+/// factory binds (`<Class>_Factory`, `__ngFactoryType__`). Also sets
 /// [`ImportInfo::is_const_enum`] on an import used as the whole type of a
 /// `const enum`. A type-only import is looked up too: its `type:` is
 /// `undefined` anyway, but NG2003 then says the type has no value, as
 /// ngtsc's `typeToValue` does.
 #[cfg(feature = "cross_file_elision")]
 pub(crate) fn imported_type_ends<'a>(
-    program: &Program<'a>,
+    classes: &[crate::util::DeclaredClass<'_, 'a>],
     import_map: &mut ImportMap<'a>,
     analyzer: &CrossFileAnalyzer,
     path: &str,
-) -> (rustc_hash::FxHashSet<Vec<Ident<'a>>>, rustc_hash::FxHashSet<Vec<Ident<'a>>>) {
+    reuse_in: Option<&oxc_semantic::Scoping>,
+) -> ImportedTypeEnds<'a> {
     use super::cross_file_elision::PathEnd;
     let mut checked: rustc_hash::FxHashSet<Vec<Ident<'a>>> = rustc_hash::FxHashSet::default();
-    let mut const_enums = rustc_hash::FxHashSet::default();
-    let mut no_values = rustc_hash::FxHashSet::default();
-    for site in crate::util::declared_classes(program) {
+    let mut ends = ImportedTypeEnds::default();
+    for site in classes {
         let Some(ctor) = crate::util::find_constructor(site.class) else { continue };
         // With no decorator on the class or a parameter, nothing reads the
         // parameter types (ngtsc emits nothing for such a class), so don't
@@ -7487,6 +8509,11 @@ pub(crate) fn imported_type_ends<'a>(
             else {
                 continue;
             };
+            if let Some(scoping) = reuse_in
+                && !names_import_at(scoping, site.class, &type_path[0])
+            {
+                ends.hidden.insert((site.class.span.start, type_path[0]));
+            }
             if !checked.insert(type_path.clone()) {
                 continue;
             }
@@ -7501,25 +8528,50 @@ pub(crate) fn imported_type_ends<'a>(
             if export_path.is_empty() {
                 continue;
             }
-            match analyzer.type_path_end(
+            let (end, type_only) = analyzer.export_end(
                 info.source_module.as_str(),
                 &export_path,
                 std::path::Path::new(path),
-            ) {
+            );
+            match end {
                 PathEnd::ConstEnum => {
                     if type_path.len() == 1 && !info.is_type_only {
                         info.is_const_enum = true;
                     }
-                    const_enums.insert(type_path);
+                    ends.const_enums.insert(type_path);
                 }
                 PathEnd::NoValue => {
-                    no_values.insert(type_path);
+                    ends.no_values.insert(type_path);
                 }
-                PathEnd::Unknown => {}
+                PathEnd::Value if reuse_in.is_some() && !type_only && !info.is_type_only => {
+                    ends.reused.insert(type_path);
+                }
+                PathEnd::Value | PathEnd::Unknown => {}
             }
         }
     }
-    (const_enums, no_values)
+    ends
+}
+
+/// Whether the import `name` is what its name means in `class`'s factory
+/// (compiler-cli's `isReusableImport`).
+#[cfg(feature = "cross_file_elision")]
+fn names_import_at(
+    scoping: &oxc_semantic::Scoping,
+    class: &oxc_ast::ast::Class<'_>,
+    name: &str,
+) -> bool {
+    if matches!(name, "__ngFactoryType__" | "__ngConditionalFactory__")
+        || class
+            .id
+            .as_ref()
+            .is_some_and(|id| name.strip_suffix("_Factory") == Some(id.name.as_str()))
+    {
+        return false;
+    }
+    class.scope_id.get().is_some_and(|scope| {
+        scoping.find_binding(scope, name.into()) == scoping.get_root_binding(name.into())
+    })
 }
 
 /// Whether the global `Iterator` has a value under the `lib` and `target`
@@ -7534,15 +8586,59 @@ fn iterator_has_value(
     options: &TransformOptions,
     path: &str,
 ) -> super::tsconfig_lib::IteratorValue {
-    let read = options.resolve_imported_values || options.cross_file_elision;
-    match options.tsconfig_path.as_deref() {
-        Some(tsconfig) if read => {
-            let project = project_file(path, options)
-                .and_then(|file| super::cross_file_elision::project_tsconfig_file(tsconfig, &file));
-            super::tsconfig_lib::iterator_has_value(project.as_deref().unwrap_or(tsconfig))
-        }
-        _ => super::tsconfig_lib::IteratorValue { has_value: false, known: false },
-    }
+    read_tsconfig(options, path, super::tsconfig_lib::iterator_has_value)
+        .unwrap_or(super::tsconfig_lib::IteratorValue { has_value: false, known: false })
+}
+
+/// `read` of the tsconfig of the project that compiles `path`, where oxc
+/// reads other files.
+#[cfg(feature = "cross_file_elision")]
+fn read_tsconfig<T>(
+    options: &TransformOptions,
+    path: &str,
+    read: fn(&std::path::Path) -> T,
+) -> Option<T> {
+    let tsconfig = options
+        .tsconfig_path
+        .as_deref()
+        .filter(|_| options.resolve_imported_values || options.cross_file_elision)?;
+    let project = project_file(path, options)
+        .and_then(|file| super::cross_file_elision::project_tsconfig_file(tsconfig, &file));
+    Some(read(project.as_deref().unwrap_or(tsconfig)))
+}
+
+/// Whether a project that doesn't say so has `strict` types: with TypeScript
+/// 6, which Angular 22 needs.
+#[cfg(feature = "cross_file_elision")]
+fn strict_by_default(options: &TransformOptions) -> bool {
+    options.angular_version.is_none_or(|version| version.major >= 22)
+}
+
+/// Whether the helpers of lowered decorators come from `tslib` (see
+/// [`TransformOptions::import_helpers`]).
+fn imports_helpers(options: &TransformOptions, path: &str) -> bool {
+    #[cfg(feature = "cross_file_elision")]
+    let in_tsconfig = || read_tsconfig(options, path, super::tsconfig_lib::import_helpers);
+    #[cfg(not(feature = "cross_file_elision"))]
+    let in_tsconfig = || {
+        let _ = path;
+        None
+    };
+    options.import_helpers.or_else(in_tsconfig).unwrap_or(false)
+}
+
+/// Whether class fields stay class fields in JIT mode (see
+/// [`TransformOptions::use_define_for_class_fields`]).
+fn uses_define_for_class_fields(options: &TransformOptions, path: &str) -> bool {
+    #[cfg(feature = "cross_file_elision")]
+    let in_tsconfig =
+        || read_tsconfig(options, path, super::tsconfig_lib::use_define_for_class_fields).flatten();
+    #[cfg(not(feature = "cross_file_elision"))]
+    let in_tsconfig = || {
+        let _ = path;
+        None
+    };
+    options.use_define_for_class_fields.or_else(in_tsconfig).unwrap_or(true)
 }
 
 /// The compiled file a project's `files` / `include` are matched against:
@@ -7568,7 +8664,12 @@ fn project_file(path: &str, options: &TransformOptions) -> Option<std::path::Pat
 fn new_cross_file_analyzer(path: &str, options: &TransformOptions) -> Option<CrossFileAnalyzer> {
     // The file picks its project among the tsconfig's references.
     project_file(path, options).map(|file| {
-        let analyzer = CrossFileAnalyzer::for_file(&file, options.tsconfig_path.as_deref());
+        let tsconfig_path = options.tsconfig_path.as_deref();
+        if let Some(cache) = &options.module_cache {
+            let replacements = options.file_replacements.as_ref();
+            return CrossFileAnalyzer::with_module_cache(&file, tsconfig_path, replacements, cache);
+        }
+        let analyzer = CrossFileAnalyzer::for_file(&file, tsconfig_path);
         match &options.file_replacements {
             Some(replacements) => analyzer.with_file_replacements(replacements),
             None => analyzer,
@@ -7630,6 +8731,9 @@ pub fn extract_component_resource_urls(
 ) -> ComponentResourceUrls {
     let default_options = TransformOptions::default();
     let options = options.unwrap_or(&default_options);
+    if !source_fits(source) {
+        return ComponentResourceUrls::default();
+    }
 
     let source_type = SourceType::from_path(path).unwrap_or_default();
     let parser_ret = Parser::new(allocator, source, source_type).parse();
@@ -7686,7 +8790,7 @@ pub struct ComponentHmrUpdateInput<'s> {
 pub struct ComponentHmrUpdate {
     /// The update module (see [`crate::generate_hmr_update_module`]). `None`
     /// when there is nothing to send: the class is not a compiled
-    /// `@Component`, its template is empty or missing from the resources, or
+    /// `@Component`, its `templateUrl` is empty or missing from the resources, or
     /// compiling it failed (see `diagnostics`).
     pub module: Option<String>,
 
@@ -7720,6 +8824,10 @@ pub struct ComponentHmrUpdate {
     /// Read the ones that can be read and call again.
     pub missing_style_urls: Vec<String>,
 
+    /// Inline styles `options.processed_styles` does not have, as
+    /// [`TransformResult::unprocessed_styles`].
+    pub unprocessed_styles: Vec<InlineStyle>,
+
     /// The HMR fingerprint of `source` for `compiled_class_names`, as
     /// [`super::component_hmr_fingerprint`] computes it. `None` when the
     /// source did not parse.
@@ -7748,8 +8856,8 @@ pub struct ComponentHmrUpdate {
 ///   class lists `deferredImports` gets no dependency function, since the
 ///   dynamic imports would resolve against the module's own URL.
 ///
-/// HMR always compiles the full (AOT) output; `jit` and partial
-/// `compilation_mode` are ignored.
+/// HMR always compiles the full (AOT) output without a source map; `jit`,
+/// partial `compilation_mode` and `sourcemap` are ignored.
 pub fn compile_component_hmr_update(
     allocator: &Allocator,
     path: &str,
@@ -7761,10 +8869,14 @@ pub fn compile_component_hmr_update(
     let default_options = TransformOptions::default();
     let options = options.unwrap_or(&default_options);
     let options_full;
-    let options = if options.jit || options.compilation_mode != crate::CompilationMode::Full {
+    let full = options.compilation_mode == crate::CompilationMode::Full;
+    let options = if !options.hmr || options.jit || !full || options.sourcemap {
         options_full = TransformOptions {
+            hmr: true,
             jit: false,
             compilation_mode: crate::CompilationMode::Full,
+            // The module has no map.
+            sourcemap: false,
             ..options.clone()
         };
         &options_full
@@ -7773,154 +8885,283 @@ pub fn compile_component_hmr_update(
     };
     let empty_resources = ResolvedResources::default();
     let resources = resolved_resources.unwrap_or(&empty_resources);
-    let class_name = input.class_name;
-
     let mut update = ComponentHmrUpdate {
-        component_id: format!("{path}@{class_name}"),
+        component_id: hmr_component_id(path, input.class_name, options),
         ..ComponentHmrUpdate::default()
     };
-
-    let source_type = SourceType::from_path(path).unwrap_or_default();
-    let parser_ret = Parser::new(allocator, source, source_type).parse();
-    if !parser_ret.diagnostics.is_empty() {
-        update.diagnostics.extend(
-            parser_ret.diagnostics.into_iter().map(|e| OxcDiagnostic::error(e.to_string())),
-        );
-        return update;
-    }
-    let program = &parser_ret.program;
-
-    #[cfg(feature = "cross_file_elision")]
-    let cross_file_analyzer =
-        if options.resolve_imported_values { new_cross_file_analyzer(path, options) } else { None };
-    let string_consts = collect_string_consts(allocator, program);
-    #[cfg(feature = "cross_file_elision")]
-    let string_consts =
-        with_imported_values(string_consts, cross_file_analyzer.as_ref(), path, options)
-            .with_iterator_value(iterator_has_value(options, path));
-
-    let default_class_names = [class_name];
-    let compiled_class_names = input.compiled_class_names.unwrap_or(&default_class_names);
-    let fingerprint = super::hmr_fingerprint::hmr_fingerprint_of_program(
-        program,
-        source,
-        &string_consts,
-        |name| compiled_class_names.contains(&name),
-    )
-    .fingerprint;
-    let source_matches = input.source_fingerprint.is_none_or(|expected| expected == fingerprint);
-    update.fingerprint = Some(fingerprint);
-
-    // A nested class too: the transform compiles those, with an HMR
-    // initializer like ngtsc's, unless another class has its name or it is a
-    // `namespace` member.
-    let declared_classes = crate::util::declared_classes(program);
-    if ambiguous_class_names(&declared_classes).contains(class_name) {
-        return update;
-    }
-    let Some(class) = declared_classes.into_iter().find_map(|declared| {
-        let class = declared.class;
-        (declared.namespace.is_none() && class.id.as_ref().is_some_and(|id| id.name == class_name))
-            .then_some(class)
-    }) else {
-        return update;
+    let mut compile = HmrUpdateCompile {
+        class_name: input.class_name,
+        source_fingerprint: input.source_fingerprint,
+        compiled_class_names: input
+            .compiled_class_names
+            .unwrap_or(std::slice::from_ref(&input.class_name)),
+        same_source: true,
+        result: &mut update,
     };
-    // `jit: true` opts the class out of AOT; the transform compiles no ɵcmp.
-    if find_jit_forced_decorator(class, &string_consts).is_some() {
-        return update;
-    }
-
-    let import_map = build_import_map(allocator, &program.body, options.resolved_imports.as_ref());
-    let Some(mut metadata) = extract_component_metadata(
+    let file = transform_angular_file_aot(
         allocator,
-        class,
-        options.implicit_standalone(),
-        &import_map,
-        Some(source),
-        &string_consts,
-    ) else {
-        return update;
-    };
-
-    update.template_url = metadata.template_url.as_ref().map(ToString::to_string);
-    update.style_urls = metadata.style_urls.iter().map(ToString::to_string).collect();
-    let styles_known = metadata.styles_resolved;
-    update.missing_style_urls = resolve_styles(allocator, &mut metadata, Some(resources));
-    let (template, missing_template_url) = resolve_template(&metadata, Some(resources));
-    if missing_template_url.is_some() {
-        update.missing_template_url = missing_template_url;
-        return update;
-    }
-    // An empty template is what an editor's truncate-then-write leaves for a
-    // moment; there is nothing to send until the next save.
-    let Some(template) = template.filter(|template| !template.is_empty()) else {
-        return update;
-    };
-    let template = allocator.alloc_str(&template);
-
-    let (view_queries, content_queries) =
-        extract_class_queries(allocator, class, Some(source), &string_consts);
-    // `i0` like the update module binds it, whatever alias the file needs.
-    let mut namespace_registry = NamespaceRegistry::new(allocator);
-    let compiled = match compile_component_full(
-        allocator,
-        template,
-        &mut metadata,
         path,
         source,
         options,
-        view_queries,
-        content_queries,
-        0,
-        &mut SharedPool::default(),
-        &mut namespace_registry,
-        &import_map,
         Some(resources),
-        None,
-        None,
-        None,
-        true,
-    ) {
-        Ok(compiled) => compiled,
-        Err(diagnostics) => {
-            update.diagnostics = diagnostics;
-            add_guide_links(&mut update.diagnostics, options.angular_version);
-            return update;
-        }
-    };
-    update.template_style_urls = compiled.template_style_urls;
-    update.missing_style_urls.extend(compiled.missing_link_urls);
-    // `compile_component_full` returns Err for anything that breaks the
-    // output, so what is left does not stop the update.
-    let Some(parts) = compiled.hmr_update else {
-        return update;
-    };
-
-    // A stylesheet that could not be read is not proof the component has no
-    // styles, and neither is an empty answer from a source the running
-    // component was not compiled from: only a complete answer may clear the
-    // live styles. Content that was read is sent either way.
-    let complete = update.missing_style_urls.is_empty() && source_matches;
-    update.styles =
-        (styles_known && (complete || !parts.styles.is_empty())).then_some(parts.styles);
-
-    update.module =
-        Some(crate::hmr::generate_hmr_update_module(&crate::hmr::HmrUpdateModuleOptions {
-            component_id: &update.component_id,
-            class_name,
-            template: Some(crate::hmr::HmrTemplateFields {
-                template_js: &parts.template_js,
-                decls: parts.decls,
-                vars: parts.vars,
-                consts_js: parts.consts_js.as_deref(),
-                ng_content_selectors_js: parts.ng_content_selectors_js.as_deref(),
-                animations_feature: parts.animations_feature,
-            }),
-            styles: update.styles.as_deref(),
-            declarations_js: Some(parts.declarations_js.as_str()).filter(|d| !d.is_empty()),
-        }));
-    update.template_js = parts.template_js;
+        Some(&mut compile),
+        std::rc::Rc::default(),
+    );
+    update.unprocessed_styles = file.unprocessed_styles;
+    update.diagnostics = file.diagnostics;
+    add_guide_links(&mut update.diagnostics, options.angular_version);
     update
+}
+
+/// The class an HMR update is for, in the compile of its file.
+struct HmrUpdateCompile<'u> {
+    class_name: &'u str,
+    source_fingerprint: Option<&'u str>,
+    compiled_class_names: &'u [&'u str],
+    /// Whether the running component comes from this source, but for its template and styles.
+    same_source: bool,
+    result: &'u mut ComponentHmrUpdate,
+}
+
+impl HmrUpdateCompile<'_> {
+    /// Writes the update module of the class once it compiled.
+    fn finish<'a>(
+        &mut self,
+        metadata: &ComponentMetadata<'a>,
+        compiled: FullCompilationResult<'a>,
+        class_metadata: Option<(&OutputExpression<'a>, &str)>,
+        namespaces: &NamespaceRegistry<'a>,
+        top_level_names: &rustc_hash::FxHashSet<&str>,
+    ) {
+        let update = &mut *self.result;
+        update.template_style_urls = compiled.template_style_urls;
+        update.missing_style_urls.extend(compiled.missing_link_urls);
+        // `compile_component_full` returns Err for anything that breaks the
+        // output, so what is left does not stop the update.
+        let (Some(parts), Some(reads)) = (compiled.hmr_update, compiled.hmr_reads) else { return };
+
+        // A stylesheet that could not be read is not proof the component has no
+        // styles, and neither is an empty answer from a source the running
+        // component was not compiled from: only a complete answer may clear the
+        // live styles. Content that was read is sent either way.
+        let complete = update.missing_style_urls.is_empty() && self.same_source;
+        update.styles = (metadata.styles_resolved && (complete || !parts.styles.is_empty()))
+            .then_some(parts.styles);
+
+        // Only the component compiled from the same source passes what this one reads. Any passes
+        // `@angular/core` first.
+        let mut parameters = hmr_parameters(
+            metadata,
+            reads,
+            class_metadata.map(|(e, _)| e),
+            namespaces,
+            top_level_names,
+        );
+        if !self.same_source {
+            parameters.namespaces.truncate(1);
+            parameters.locals.clear();
+        }
+        let function = crate::hmr::HmrUpdateFunction {
+            component_id: &update.component_id,
+            class_name: self.class_name,
+            namespaces: parameters.namespaces.iter().map(|n| n.assigned_name.as_str()).collect(),
+            locals: parameters.locals.iter().map(oxc_str::Ident::as_str).collect(),
+        };
+        update.module = Some(if complete && metadata.styles_resolved {
+            function.with_definitions(
+                &compiled.declarations_js.code,
+                &compiled.fac_js.code,
+                &compiled.cmp_js.code,
+                class_metadata
+                    .map(|(_, js)| js)
+                    .into_iter()
+                    .chain(compiled.class_debug_info_js.as_ref().map(|js| js.code.as_str())),
+            )
+        } else {
+            function.with_live_definition(
+                Some(parts.declarations_js.as_str()).filter(|js| !js.is_empty()),
+                Some(crate::hmr::HmrTemplateFields {
+                    template_js: &parts.template_js,
+                    decls: parts.decls,
+                    vars: parts.vars,
+                    consts_js: parts.consts_js.as_deref(),
+                    ng_content_selectors_js: parts.ng_content_selectors_js.as_deref(),
+                    animations_feature: parts.animations_feature,
+                }),
+                update.styles.as_deref(),
+                metadata.encapsulation == super::metadata::ViewEncapsulation::Emulated,
+            )
+        });
+        update.template_js = parts.template_js;
+    }
+}
+
+/// The id that the HMR code of a component and the development server know it by: its class, and
+/// its file relative to the root directories (`extractHmrMetatadata` in ngtsc).
+fn hmr_component_id(path: &str, class_name: &str, options: &TransformOptions) -> String {
+    use super::source_locations::{project_relative_path, to_file_name_lower_case};
+    let Some(roots) = &options.root_dirs else { return format!("{path}@{class_name}") };
+    let case_sensitive = options.use_case_sensitive_file_names;
+    let file = project_relative_path(path, roots, case_sensitive)
+        .filter(|file| !file.is_empty())
+        .unwrap_or_else(|| {
+            if case_sensitive { path.to_string() } else { to_file_name_lower_case(path) }
+        });
+    format!("{file}@{class_name}")
+}
+
+/// What the update function of a component is passed: the modules and the names of the file that
+/// `reads`, those of its definitions, and its `ɵsetClassMetadata` name.
+fn hmr_parameters<'a>(
+    metadata: &ComponentMetadata<'a>,
+    mut reads: HmrReads<'a>,
+    class_metadata: Option<&OutputExpression<'a>>,
+    namespaces: &NamespaceRegistry<'a>,
+    top_level_names: &rustc_hash::FxHashSet<&str>,
+) -> HmrFunctionParameters<'a> {
+    if let Some(class_metadata) = class_metadata {
+        reads.visit_expression(class_metadata);
+    }
+    // What the functions of the `@defer` blocks can read. ngtsc takes what they do read, which
+    // the next template may change.
+    let by_block = metadata.deferred_imports_by_block.iter().flat_map(|(_, classes)| classes);
+    for class in by_block.chain(&metadata.deferred_imports) {
+        let import = metadata.deferred_import_refs.iter().find(|import| import.key == *class);
+        reads.add(import.and_then(|import| import.namespace).unwrap_or(*class));
+    }
+    reads.dependencies(
+        metadata.class_name.as_str(),
+        |alias| namespaces.module_of(alias),
+        top_level_names,
+    )
+}
+
+/// The code that listens for the updates of a component (`compileHmrInitializer` in ngtsc).
+fn hmr_initializer<'a>(
+    allocator: &'a Allocator,
+    metadata: &ComponentMetadata<'a>,
+    component_id: &str,
+    parameters: HmrFunctionParameters<'a>,
+) -> OutputExpression<'a> {
+    let read = |name| {
+        OutputExpression::ReadVar(oxc_allocator::Box::new_in(
+            ReadVarExpr { name, source_span: None },
+            &allocator,
+        ))
+    };
+    let class_name = metadata.class_name;
+    let file = component_id.rsplit_once('@').map_or(component_id, |(file, _)| file);
+    let mut meta =
+        crate::hmr::HmrMetadata::new(read(class_name), class_name, Ident::from_in(file, allocator));
+    meta.namespace_dependencies = parameters.namespaces;
+    for name in parameters.locals {
+        meta.add_local_dependency(name, read(name));
+    }
+    crate::hmr::compile_hmr_initializer(allocator, &meta)
+}
+
+/// `ɵsetClassMetadata` of a component, when `options` ask for it.
+#[expect(clippy::too_many_arguments)]
+fn component_class_metadata<'a>(
+    allocator: &'a Allocator,
+    class: &'a oxc_ast::ast::Class<'a>,
+    source: &'a str,
+    template: &'a str,
+    metadata: &ComponentMetadata<'a>,
+    has_defer_block: bool,
+    options: &TransformOptions,
+    string_consts: &crate::directive::StringConsts<'a>,
+    import_map: &ImportMap<'a>,
+    namespaces: &mut NamespaceRegistry<'a>,
+) -> Option<OutputExpression<'a>> {
+    use crate::output::ast::{OutputExpression, ReadVarExpr};
+
+    if !options.emit_class_metadata || options.advanced_optimizations {
+        return None;
+    }
+    // ALL of the class's `@angular/core` decorators, in source order: ngtsc's
+    // `extractClassMetadata` filters on `isAngularDecorator`, so a second
+    // `@Component` (kept on the emitted class like ngtsc's `__decorate` entry)
+    // or a co-located `@Injectable` appears alongside the decorator that was
+    // compiled (issue #521).
+    let angular_decorators: std::vec::Vec<_> = class
+        .decorators
+        .iter()
+        .filter(|d| crate::directive::is_angular_core_decorator(d, Some(string_consts)))
+        .collect();
+    if angular_decorators.is_empty() {
+        return None;
+    }
+    // Constructor deps and the namespace registry give imported types their
+    // namespace (`i1.SomeService` instead of `SomeService`).
+    let class_metadata = R3ClassMetadata {
+        r#type: OutputExpression::ReadVar(oxc_allocator::Box::new_in(
+            ReadVarExpr { name: metadata.class_name, source_span: None },
+            &allocator,
+        )),
+        decorators: build_decorator_metadata_array(
+            allocator,
+            &angular_decorators,
+            Some(source),
+            Some(template),
+            Some(metadata.styles.as_slice()),
+            find_component_decorator(&class.decorators, string_consts),
+            Some(string_consts),
+        ),
+        ctor_parameters: build_ctor_params_metadata_in(
+            allocator,
+            class,
+            metadata.constructor_deps.as_ref().map(|v| v.as_slice()),
+            namespaces,
+            import_map,
+            Some(source),
+            Some(string_consts),
+        ),
+        prop_decorators: build_prop_decorators_metadata_in(
+            allocator,
+            class,
+            Some(source),
+            namespaces,
+            Some(string_consts),
+        ),
+    };
+    // With `deferredImports` and a `@defer` that loads them, the metadata
+    // comes from `ɵsetClassMetadataAsync`: its callback gets the loaded classes
+    // as parameters, so nothing else names the imports and bundlers drop them.
+    // Without `@defer`, or under HMR, the classes are imported as usual.
+    let deferred_deps = if has_defer_block && !options.hmr {
+        super::defer_resolver::build_defer_per_component_deps(
+            allocator,
+            &metadata.deferred_imports,
+            import_map,
+        )
+    } else {
+        oxc_allocator::Vec::new_in(&allocator)
+    };
+    let core_namespace = namespaces.angular_core_ns().as_str();
+    Some(match options.compilation_mode {
+        // Like `compileComponentDeclareClassMetadata` (class_metadata.ts:50):
+        // sync `ɵɵngDeclareClassMetadata` without deferred deps, else
+        // `ɵɵngDeclareClassMetadataAsync`.
+        crate::CompilationMode::Partial => {
+            crate::partial::compile_component_declare_class_metadata(
+                allocator,
+                core_namespace,
+                allocator.alloc_str(&crate::partial::declaration_version(options.angular_version)),
+                &class_metadata,
+                deferred_deps.as_slice(),
+            )
+        }
+        crate::CompilationMode::Full if deferred_deps.is_empty() => {
+            compile_class_metadata(allocator, core_namespace, &class_metadata)
+        }
+        crate::CompilationMode::Full => compile_component_class_metadata(
+            allocator,
+            core_namespace,
+            &class_metadata,
+            Some(deferred_deps.as_slice()),
+        ),
+    })
 }
 
 /// Compile a component template and generate ɵcmp/ɵfac definitions.
@@ -7941,14 +9182,18 @@ fn compile_component_partial<'a>(
     core_namespace: &'a str,
     template: &'a str,
     template_source: Option<&'a str>,
+    template_has_blocks: bool,
     metadata: &ComponentMetadata<'a>,
     view_queries: &[R3QueryMetadata<'a>],
     content_queries: &[R3QueryMetadata<'a>],
     defer_block_dependencies: &[Option<OutputExpression<'a>>],
     import_scopes: &[(Ident<'a>, OxcVec<'a, TemplateDependency<'a>>)],
+    local_imports: &[crate::partial::component::LocalImport<'a>],
     angular_version: Option<AngularVersion>,
     pool_starting_index: u32,
     namespace_registry: &mut NamespaceRegistry<'a>,
+    emitter: &JsEmitter,
+    template_positions: TemplatePositions,
 ) -> FullCompilationResult<'a> {
     let version = allocator.alloc_str(&crate::partial::declaration_version(angular_version));
     // ngtsc emits `ɵfac` before `ɵcmp`, so the factory's dependencies take
@@ -7968,11 +9213,20 @@ fn compile_component_partial<'a>(
     let inputs = crate::partial::PartialComponentInputs {
         template,
         template_source,
+        template_span: if metadata.template.is_none() {
+            Some(Span::sized(0, template.len() as u32))
+        } else {
+            metadata.template_span.map(|text| file_span(Span::new(text.start - 1, text.end + 1)))
+        },
+        template_has_blocks,
+        has_eager_change_detection: angular_version
+            .is_none_or(|version| version.has_eager_change_detection()),
         is_inline: metadata.template.is_some(),
         content_queries,
         view_queries,
         defer_block_dependencies,
         import_scopes,
+        local_imports,
         host_directive_refs: &host_directive_refs,
     };
     let cmp_expr = crate::partial::compile_declare_component_from_metadata(
@@ -7995,23 +9249,28 @@ fn compile_component_partial<'a>(
     // so err on the side of detection.
     let has_defer_block = template.contains("@defer");
 
-    let emitter = JsEmitter::new();
+    let mut cmp_js = emitter.emit_expression_code(&cmp_expr);
+    let mut fac_js = emitter.emit_expression_code(&fac_expr);
+    for code in [&mut cmp_js, &mut fac_js] {
+        code.resolve_positions(|offset| template_positions.get(offset));
+    }
     FullCompilationResult {
         template_js: None,
-        cmp_js: emitter.emit_expression(&cmp_expr),
-        fac_js: emitter.emit_expression(&fac_expr),
-        declarations_js: String::new(),
-        hmr_initializer_js: None,
+        cmp_js,
+        fac_js,
+        declarations_js: EmittedCode::default(),
+        template_positions,
+        hmr_reads: None,
         class_debug_info_js: None,
         next_pool_index: pool_starting_index,
         ng_content_selectors: Vec::new(),
         has_defer_block,
         implicitly_deferred_imports: Vec::new(),
         explicitly_deferred_imports: Vec::new(),
-        // Partial mode only parses the template to report its errors; the
-        // linker collects link URLs at consumer build time.
+        // Set by the caller, which has read the template.
         template_style_urls: Vec::new(),
         missing_link_urls: Vec::new(),
+        unprocessed_styles: Vec::new(),
         hmr_update: None,
         cmp_definition: None,
         inherited_fixups: Vec::new(),
@@ -8020,23 +9279,21 @@ fn compile_component_partial<'a>(
 
 /// Where a template's text lives, so a parse error in it can be reported with a position.
 enum TemplateOrigin<'s> {
-    /// The text is `source[offset..]`, and `source` is the text the diagnostics are
-    /// rendered against.
+    /// The text is `source.text()[offset..]`, and `source` is the text the diagnostics
+    /// are rendered against.
     InSource {
         path: &'s str,
-        source: &'s str,
+        source: &'s LineIndex<'s>,
         offset: u32,
         /// For a template written with escapes or with CR line breaks, the source
         /// offset of each template byte, then the end of the literal: an escape maps
         /// to its backslash, as in Angular's `EscapedCharacterCursor`. `None` when
         /// the template is the source text as written.
         raw_offsets: Option<Vec<u32>>,
-        /// Whether `source` is a whole file, as TypeScript reads it: a leading BOM
-        /// is not part of the text, so it takes no column.
-        whole_file: bool,
     },
-    /// The text is a separate file, named as the component wrote its `templateUrl`.
-    External { url: &'s str },
+    /// The text is a separate file, named as the component in the file `path` wrote its
+    /// `templateUrl`.
+    External { url: &'s str, path: &'s str },
     /// The text cannot be located in a file.
     Unknown,
 }
@@ -8050,7 +9307,7 @@ impl<'s> TemplateOrigin<'s> {
         metadata: &'s ComponentMetadata<'_>,
         template: &str,
         path: &'s str,
-        source: &'s str,
+        source: &'s LineIndex<'s>,
         resolved_resources: Option<&ResolvedResources>,
     ) -> Self {
         // With `templateUrl` set and resolved resources present, the resolved
@@ -8062,13 +9319,20 @@ impl<'s> TemplateOrigin<'s> {
         if let Some(url) = &metadata.template_url
             && resolved_resources.is_some()
         {
-            return Self::External { url: url.as_str() };
+            return Self::External { url: url.as_str(), path };
         }
         if metadata.template.as_ref().is_none_or(|inline| inline.as_str() != template) {
             return Self::Unknown;
         }
-        let Some(span) = metadata.template_span else { return Self::Unknown };
-        let Some(raw) = source.get(span.start as usize..span.end as usize) else {
+        metadata
+            .template_span
+            .map_or(Self::Unknown, |span| Self::of_literal(template, path, source, span))
+    }
+
+    /// The origin of a `template` that is the string or template literal of `source` whose text,
+    /// without its quotes, is at `span`.
+    fn of_literal(template: &str, path: &'s str, source: &'s LineIndex<'s>, span: Span) -> Self {
+        let Some(raw) = source.text().get(span.start as usize..span.end as usize) else {
             return Self::Unknown;
         };
         let raw_offsets = if raw == template {
@@ -8078,7 +9342,7 @@ impl<'s> TemplateOrigin<'s> {
             let is_template_literal = span
                 .start
                 .checked_sub(1)
-                .is_some_and(|quote| source.as_bytes().get(quote as usize) == Some(&b'`'));
+                .is_some_and(|quote| source.text().as_bytes().get(quote as usize) == Some(&b'`'));
             match super::source_locations::cook_literal(raw, span.start, is_template_literal) {
                 Some((cooked, mut offsets)) if cooked == template => {
                     offsets.push(span.end);
@@ -8087,7 +9351,60 @@ impl<'s> TemplateOrigin<'s> {
                 _ => return Self::Unknown,
             }
         };
-        Self::InSource { path, source, offset: span.start, raw_offsets, whole_file: true }
+        Self::InSource { path, source, offset: span.start, raw_offsets }
+    }
+}
+
+/// Where the text of a template is among the positions of the source map (see
+/// [`Mark`](crate::output::source_map::Mark)).
+enum TemplatePositions {
+    /// All of it, from this position on.
+    From(u32),
+    /// The position of each byte, then of the end.
+    Each(Vec<u32>),
+    /// It is not the text of a file. ngtsc maps no code of a template that is not one string or
+    /// template literal, as it may come from several files.
+    Unknown,
+}
+
+impl TemplatePositions {
+    /// The positions of a component's template, whose file is added to `map_files` if it has one.
+    fn of_component(
+        metadata: &ComponentMetadata<'_>,
+        template: &str,
+        path: &str,
+        source: &LineIndex<'_>,
+        root_dirs: Option<&[String]>,
+        resolved_resources: Option<&ResolvedResources>,
+        map_files: &mut MapFiles,
+    ) -> Self {
+        match TemplateOrigin::of_component(metadata, template, path, source, resolved_resources) {
+            TemplateOrigin::External { url, path } => {
+                let name = super::source_locations::resource_path(path, url, root_dirs);
+                map_files
+                    .add(source.text().len(), &name, template)
+                    .map_or(Self::Unknown, Self::From)
+            }
+            origin => Self::of_literal(origin),
+        }
+    }
+
+    /// The positions of a template that is a literal of the file, if `origin` says so.
+    fn of_literal(origin: TemplateOrigin<'_>) -> Self {
+        match origin {
+            TemplateOrigin::InSource { raw_offsets: Some(offsets), .. } => Self::Each(offsets),
+            TemplateOrigin::InSource { offset, .. } => Self::From(offset),
+            TemplateOrigin::External { .. } | TemplateOrigin::Unknown => Self::Unknown,
+        }
+    }
+
+    /// The position of a byte offset in the template.
+    fn get(&self, offset: u32) -> Option<u32> {
+        match self {
+            Self::From(start) => Some(start + offset),
+            Self::Each(positions) => positions.get(offset as usize).or(positions.last()).copied(),
+            Self::Unknown => None,
+        }
     }
 }
 
@@ -8114,87 +9431,152 @@ fn raw_template_literal<'a>(
     })
 }
 
-/// Converts a template error (from the HTML parser or the HTML-to-R3 transform) to a
-/// diagnostic that says where it is: as a label when the template is part of the
+/// Converts template errors (from the HTML parser or the HTML-to-R3 transform) to
+/// diagnostics that say where they are: as a label when the template is part of the
 /// rendered source, and as `file:line:column` (or a line and column within the
 /// template) in the help text. An error without a position keeps only its message.
-fn html_parse_error_diagnostic(
-    error: &crate::util::ParseError,
-    origin: &TemplateOrigin<'_>,
-) -> OxcDiagnostic {
-    // A message quoting template text with a lone surrogate (`\uD83D`) shows it
-    // as U+FFFD, as ngc's message reads once it is written out as UTF-8.
-    let diagnostic = ng_error(
-        ErrorCode::TemplateParseError,
-        crate::util::lone_surrogate::lossy(&error.msg).into_owned(),
-    );
-    // An error with an empty default span has no position. The transform places
-    // expression parser errors where Angular reports them, so this is a fallback.
-    if error.span.start.file.content.is_empty() {
-        return diagnostic;
-    }
-    let span = Span::new(error.span.start.offset, error.span.end.offset);
-    located_in_template(diagnostic, &error.span.start.file.content, span, origin)
+fn html_parse_error_diagnostics<'t>(
+    errors: &'t [crate::util::ParseError],
+    origin: &'t TemplateOrigin<'t>,
+) -> impl Iterator<Item = OxcDiagnostic> + 't {
+    let mut locator = TemplateLocator::new(origin);
+    errors.iter().map(move |error| {
+        // A message quoting template text with a lone surrogate (`\uD83D`) shows it
+        // as U+FFFD, as ngc's message reads once it is written out as UTF-8.
+        let diagnostic = ng_error(
+            ErrorCode::TemplateParseError,
+            crate::util::lone_surrogate::lossy(&error.msg).into_owned(),
+        );
+        // An error with an empty default span has no position. The transform places
+        // expression parser errors where Angular reports them, so this is a fallback.
+        if error.span.start.file.content.is_empty() {
+            return diagnostic;
+        }
+        let span = Span::new(error.span.start.offset, error.span.end.offset);
+        locator.locate(diagnostic, &error.span.start.file.content, span)
+    })
 }
 
 /// The errors Angular throws when it emits a template, located at their label, which is a span
 /// in `template`, as [`html_parse_error_diagnostic`] does.
-fn emit_error_diagnostics(
+fn emit_error_diagnostics<'t>(
     errors: Vec<OxcDiagnostic>,
-    template: &str,
-    origin: &TemplateOrigin<'_>,
-) -> impl Iterator<Item = OxcDiagnostic> {
-    errors.into_iter().map(|error| {
+    template: &'t str,
+    origin: &'t TemplateOrigin<'t>,
+) -> impl Iterator<Item = OxcDiagnostic> + 't {
+    let mut locator = TemplateLocator::new(origin);
+    errors.into_iter().map(move |error| {
         let Some(label) = error.labels.first() else { return error };
-        let start = label.offset() as u32;
-        let span = Span::new(start, start + label.len() as u32);
-        located_in_template(OxcDiagnostic::error(error.message.clone()), template, span, origin)
+        let start = label.offset();
+        let span = Span::new(start, start + label.len());
+        locator.locate(OxcDiagnostic::error(error.message.clone()), template, span)
     })
 }
 
-/// `diagnostic` at `span`, a span in `template`.
-fn located_in_template(
-    diagnostic: OxcDiagnostic,
+/// Angular's `analyzeForeignComponentFeatures`, for a component without foreign components: no
+/// `@content` block has a valid parent.
+fn misplaced_content_block_diagnostics(
+    nodes: &[R3Node<'_>],
     template: &str,
-    span: Span,
     origin: &TemplateOrigin<'_>,
-) -> OxcDiagnostic {
-    let Span { start, end, .. } = span;
-    match origin {
-        TemplateOrigin::InSource { path, source, offset, raw_offsets, whole_file } => {
-            // A template offset past the end maps to the end of the literal.
-            let map = |at: u32| match raw_offsets {
-                Some(raw) => raw.get(at as usize).or(raw.last()).copied().unwrap_or(*offset),
-                None => offset + at,
-            };
-            let (start, mut end) = (map(start), map(end.max(start)));
-            // ngc's `getTemplateDiagnostics` widens an empty span by one, so the
-            // label covers the character at the error (the closing quote at the end).
-            if end <= start {
-                let width = source
-                    .get(start as usize..)
-                    .and_then(|rest| rest.chars().next())
-                    .map_or(0, char::len_utf8);
-                end = start + u32::try_from(width).unwrap_or(0);
-            }
-            let (line, column) = if *whole_file {
-                crate::util::file_line_and_column(source, start)
-            } else {
-                line_and_column(source, start)
-            };
-            diagnostic
-                .with_label(Span::new(start, end))
-                .with_help(format!("{path}:{line}:{column}"))
-        }
-        TemplateOrigin::External { url } => {
-            let (line, column) = line_and_column(template, start);
-            diagnostic.with_help(format!("{url}:{line}:{column}"))
-        }
-        TemplateOrigin::Unknown => {
-            let (line, column) = line_and_column(template, start);
-            diagnostic.with_help(format!("line {line}, column {column} of the template"))
+    diagnostics: &mut Vec<OxcDiagnostic>,
+) {
+    struct Finder(Vec<Span>);
+    impl<'a> R3Visitor<'a> for Finder {
+        fn visit_content_block(&mut self, block: &R3ContentBlock<'a>) {
+            self.0.push(block.source_span);
+            visit_all(self, &block.children);
         }
     }
+    let mut finder = Finder(Vec::new());
+    visit_all(&mut finder, nodes);
+    let mut locator = TemplateLocator::new(origin);
+    diagnostics.extend(finder.0.into_iter().map(|span| {
+        let diagnostic = ng_error(
+            ErrorCode::InvalidContentPlacement,
+            "@content blocks are only valid as direct children of foreign components.",
+        );
+        locator.locate(diagnostic, template, span)
+    }));
+}
+
+/// Places diagnostics in a template.
+struct TemplateLocator<'t> {
+    origin: &'t TemplateOrigin<'t>,
+    /// The lines of the template the last position was in, when it has no place in a source.
+    lines: Option<LineIndex<'t>>,
+}
+
+impl<'t> TemplateLocator<'t> {
+    fn new(origin: &'t TemplateOrigin<'t>) -> Self {
+        Self { origin, lines: None }
+    }
+
+    /// `diagnostic` at `span`, a span in `template`.
+    fn locate(
+        &mut self,
+        diagnostic: OxcDiagnostic,
+        template: &'t str,
+        span: Span,
+    ) -> OxcDiagnostic {
+        let Span { start, end, .. } = span;
+        match self.origin {
+            TemplateOrigin::InSource { path, source, offset, raw_offsets } => {
+                // A template offset past the end maps to the end of the literal.
+                let map = |at: u32| match raw_offsets {
+                    Some(raw) => raw.get(at as usize).or(raw.last()).copied().unwrap_or(*offset),
+                    None => offset + at,
+                };
+                let (start, mut end) = (map(start), map(end.max(start)));
+                // ngc's `getTemplateDiagnostics` widens an empty span by one, so the
+                // label covers the character at the error (the closing quote at the end).
+                if end <= start {
+                    let width = source
+                        .text()
+                        .get(start as usize..)
+                        .and_then(|rest| rest.chars().next())
+                        .map_or(0, char::len_utf8);
+                    end = start + u32::try_from(width).unwrap_or(0);
+                }
+                let (line, column) = source.line_and_column(start);
+                end_parser_error(diagnostic, path, line, column)
+                    .with_label(Span::new(start, end))
+                    .with_help(format!("{path}:{line}:{column}"))
+            }
+            TemplateOrigin::External { url, path } => {
+                let (line, column) = self.line_and_column(template, start);
+                let file = super::source_locations::resource_path(path, url, None);
+                end_parser_error(diagnostic, &file, line, column)
+                    .with_help(format!("{url}:{line}:{column}"))
+            }
+            TemplateOrigin::Unknown => {
+                let (line, column) = self.line_and_column(template, start);
+                end_parser_error(diagnostic, "", line, column)
+                    .with_help(format!("line {line}, column {column} of the template"))
+            }
+        }
+    }
+
+    fn line_and_column(&mut self, template: &'t str, offset: u32) -> (usize, usize) {
+        if !self.lines.as_ref().is_some_and(|lines| std::ptr::eq(lines.text(), template)) {
+            self.lines = None;
+        }
+        self.lines.get_or_insert_with(|| LineIndex::of_text(template)).line_and_column(offset)
+    }
+}
+
+/// `diagnostic` with [`with_parser_position`], where a template's lines and columns count from 0.
+fn end_parser_error(
+    mut diagnostic: OxcDiagnostic,
+    file: &str,
+    line: usize,
+    column: usize,
+) -> OxcDiagnostic {
+    if diagnostic.message.starts_with(PARSER_ERROR) {
+        diagnostic.message =
+            with_parser_position(&diagnostic.message, file, line - 1, column - 1).into();
+    }
+    diagnostic
 }
 
 /// The standalone component or directive a class an `imports` entry names
@@ -8288,10 +9670,13 @@ struct DeferCandidates<'a> {
 /// spread, a nested array, `ns.Cmp`) is never marked, as ngc's
 /// `registerDeferrableCandidate` skips anything but an identifier, and the
 /// classes it brings in stay eager, like the classes of a `const` array
-/// (`imports: IMPORTS`).
+/// (`imports: IMPORTS`). `own` is the component itself, the first candidate:
+/// its class comes first in ngc's scope.
 fn implicit_defer_candidates<'a>(
     metadata: &ComponentMetadata<'a>,
     nodes: &[crate::ast::r3::R3Node<'a>],
+    own: Option<super::defer_resolver::Candidate<'a>>,
+    angular_version: Option<AngularVersion>,
     import_selector: ImportSelector<'_>,
 ) -> Option<DeferCandidates<'a>> {
     if let Some(OutputExpression::LiteralArray(raw_imports)) = &metadata.raw_imports
@@ -8307,6 +9692,10 @@ fn implicit_defer_candidates<'a>(
     // scope does; an identifier naming it may still lazy-load it.
     let mut candidates: std::vec::Vec<super::defer_resolver::Candidate<'a>> = std::vec::Vec::new();
     let mut declarations = std::vec::Vec::new();
+    if let Some(own) = own {
+        declarations.push((String::new(), own.0.to_string()));
+        candidates.push(own);
+    }
     for import in &metadata.import_refs {
         let Some(class) = import_selector(import) else { continue };
         if class.is_imported {
@@ -8326,9 +9715,11 @@ fn implicit_defer_candidates<'a>(
     }
     // ngc's declarations list the pipes after the directives
     // (`componentDependenciesToDeclarations`).
-    candidates.sort_by_key(|(_, class_use)| {
-        matches!(class_use, super::defer_resolver::CandidateUse::Pipe(_))
-    });
+    if angular_version.is_none_or(|v| v.lists_pipes_after_directives()) {
+        candidates.sort_by_key(|(_, class_use)| {
+            matches!(class_use, super::defer_resolver::CandidateUse::Pipe(_))
+        });
+    }
     let block_only = super::defer_resolver::implicitly_deferred_imports(nodes, &candidates);
     let marked = metadata
         .import_entry_classes
@@ -8338,6 +9729,136 @@ fn implicit_defer_candidates<'a>(
         .filter(|name| block_only.contains(name) && imported.contains(name))
         .collect();
     Some(DeferCandidates { candidates, block_only, marked })
+}
+
+/// A component as an entry of its own `dependencies`
+/// (`componentDependenciesToDeclarations` in ngtsc's component `handler.ts`).
+fn own_dependency<'a>(
+    allocator: &'a Allocator,
+    metadata: &ComponentMetadata<'a>,
+) -> super::metadata::TemplateDependency<'a> {
+    let mut itself = super::metadata::TemplateDependency::directive(
+        allocator,
+        metadata.class_name,
+        metadata.selector.unwrap_or_else(|| Ident::from("ng-component")),
+        true,
+    );
+    itself.inputs.extend(metadata.inputs.iter().map(|input| input.binding_property_name));
+    itself.outputs.extend(metadata.outputs.iter().map(|(_, binding)| *binding));
+    itself.export_as.extend(metadata.export_as.iter().copied());
+    itself
+}
+
+/// The class of this file that `name` in a component's `imports` refers to, as
+/// an entry of the component's `dependencies`, with its span. `None` for a
+/// class of another file, and for one the compiler leaves to the JIT compiler
+/// or doesn't compile.
+fn local_dependency<'a>(
+    name: Ident<'a>,
+    import_map: &ImportMap<'a>,
+    file: FileInfo<'_, 'a>,
+) -> Option<(super::metadata::TemplateDependency<'a>, Span)> {
+    use super::metadata::{TemplateDependency, TemplateDependencyKind};
+    use crate::directive::{Evaluator, RefKind, Value};
+    let FileInfo { allocator, source, consts, implicit_standalone } = file;
+    let value = Evaluator::this_file(consts).evaluate_name(name.as_str());
+    let Value::Reference { kind: RefKind::Class(class), .. } = value else { return None };
+    if find_jit_forced_decorator(class, consts).is_some() {
+        return None;
+    }
+    let source = Some(source);
+    let class_name = class.id.as_ref()?.name;
+    let dependency = if let Some(metadata) = extract_component_metadata(
+        allocator,
+        class,
+        implicit_standalone,
+        import_map,
+        source,
+        consts,
+    ) {
+        own_dependency(allocator, &metadata)
+    } else if let Some(metadata) =
+        extract_directive_metadata(allocator, class, implicit_standalone, source, consts)
+    {
+        let mut directive = TemplateDependency::directive(allocator, class_name, class_name, false);
+        // No template matches one without a selector.
+        directive.selector = metadata.selector;
+        directive.inputs.extend(metadata.inputs.iter().map(|input| input.binding_property_name));
+        directive.outputs.extend(metadata.outputs.iter().map(|(_, binding)| *binding));
+        directive.export_as.extend(metadata.export_as.iter().copied());
+        directive
+    } else if let Some(metadata) =
+        extract_pipe_metadata_in(allocator, class, implicit_standalone, source, Some(consts))
+    {
+        // Without a name, ngtsc has it by that of the class.
+        TemplateDependency::pipe(allocator, class_name, metadata.pipe_name.unwrap_or(class_name))
+    } else if find_ng_module_decorator(&class.decorators, Some(consts)).is_some() {
+        TemplateDependency {
+            kind: TemplateDependencyKind::NgModule,
+            selector: None,
+            ..TemplateDependency::directive(allocator, class_name, class_name, false)
+        }
+    } else {
+        return None;
+    };
+    Some((dependency, class.span))
+}
+
+/// The classes of this file in the scope of a component, for its partial
+/// declaration, and whether its `dependencies` are written as functions
+/// (`handleDependencyCycles` in ngtsc's component `handler.ts`): because one of
+/// `import_refs`, the entries of `imports`, is, or a class the template uses is
+/// declared after the component.
+fn local_imports<'a>(
+    metadata: &ComponentMetadata<'a>,
+    nodes: &[crate::ast::r3::R3Node<'a>],
+    import_refs: &[ImportRef<'a>],
+    import_scopes: &[(Ident<'a>, OxcVec<'a, TemplateDependency<'a>>)],
+    import_map: &ImportMap<'a>,
+    file: Option<FileInfo<'_, 'a>>,
+) -> (std::vec::Vec<crate::partial::component::LocalImport<'a>>, bool) {
+    use super::defer_resolver::{CandidateUse, template_uses};
+    use super::metadata::TemplateDependencyKind;
+    use crate::partial::component::LocalImport;
+    use crate::pipeline::selector::CssSelector;
+    let names = metadata.import_refs.iter().filter(|import| import.namespace.is_none());
+    let exported = import_scopes.iter().flat_map(|(_, scope)| scope);
+    let exported = exported.filter(|exported| exported.type_namespace.is_none());
+    let names = names.map(|import| import.name).chain(exported.map(|exported| exported.type_name));
+    let mut imports: std::vec::Vec<LocalImport<'a>> = std::vec::Vec::new();
+    let mut classes = std::vec::Vec::new();
+    let mut candidates = std::vec::Vec::new();
+    for name in names {
+        if imports.iter().any(|import| import.name == name) {
+            continue;
+        }
+        let found = file.and_then(|file| local_dependency(name, import_map, file));
+        let Some((dependency, class)) = found else { continue };
+        let class_use = match (&dependency.kind, &dependency.selector, &dependency.pipe_name) {
+            (TemplateDependencyKind::Pipe, _, Some(name)) => CandidateUse::Pipe(name.to_string()),
+            (_, selector, _) => CandidateUse::Selectors(
+                selector.map_or_else(std::vec::Vec::new, |selector| CssSelector::parse(&selector)),
+            ),
+        };
+        candidates.push((name, class_use));
+        classes.push(class);
+        imports.push(LocalImport { name, dependency, is_used: true });
+    }
+    // What only `@defer` blocks use and is still in `imports` here is in none of
+    // their functions.
+    for (import, uses) in imports.iter_mut().zip(template_uses(nodes, &candidates)) {
+        import.is_used = matches!(import.dependency.kind, TemplateDependencyKind::NgModule)
+            || uses.eager
+            || uses.deferred
+            || uses.selectorless;
+    }
+    let end = metadata.class_span.end;
+    let is_forward = import_refs.iter().any(|import| import.is_forward_reference)
+        || imports.iter().zip(&classes).any(|(import, class)| import.is_used && class.start >= end)
+        || metadata.import_refs.iter().any(|import| {
+            import.span.start >= end && !imports.iter().any(|local| local.name == import.key)
+        });
+    (imports, is_forward)
 }
 
 /// The class names two or more classes of the file declare (in different
@@ -8412,6 +9933,7 @@ fn component_deferrable_marks<'a>(
         enable_let_syntax: true,
         tokenize_expansion_forms: true,
         syntax: TemplateSyntax::of(options.angular_version),
+        interpolation: metadata.interpolation.map(InterpolationMarkers::to_owned),
         ..Default::default()
     };
     let html_result = HtmlParser::with_options(allocator, template, path, &parse_options).parse();
@@ -8429,15 +9951,23 @@ fn component_deferrable_marks<'a>(
         angular_version: options.angular_version,
         enable_i18n_legacy_message_id_format: options.enable_i18n_legacy_message_id_format,
         i18n_trims_message_ids: !options.i18n_preserve_whitespace_for_legacy_extraction,
+        i18n_message_spans: options.sourcemap,
     };
     let r3_result = HtmlToR3Transform::new(allocator, template, r3_transform_options)
+        .with_interpolation(metadata.interpolation)
         .with_untrimmed_nodes(untrimmed)
         .transform(nodes);
     if !r3_result.errors.is_empty() {
         return std::vec::Vec::new();
     }
-    implicit_defer_candidates(&metadata, &r3_result.nodes, import_selector)
-        .map_or_else(std::vec::Vec::new, |candidates| candidates.marked)
+    implicit_defer_candidates(
+        &metadata,
+        &r3_result.nodes,
+        None,
+        options.angular_version,
+        import_selector,
+    )
+    .map_or_else(std::vec::Vec::new, |candidates| candidates.marked)
 }
 
 /// What each `@defer` block uses, with the block's span.
@@ -8448,10 +9978,15 @@ type DeferBlockDependencies<'a> = std::vec::Vec<(Span, std::vec::Vec<Ident<'a>>)
 /// and partial compilations (#313). Returns what each block uses, keyed by the
 /// block's span, when the blocks get their own dependency functions, and the
 /// names now lazy-loaded, which join `metadata.deferred_imports`. Needs
-/// cross-file analysis for the selectors; skipped under HMR, like ngc.
+/// cross-file analysis for the selectors. Under HMR the blocks' functions name
+/// eager dependencies only, like ngc's (`canDeferDeps`).
+///
+/// `own` is the component itself when a `@defer` block uses it: with nothing
+/// else to resolve, its blocks still get a function that lists it.
 fn resolve_implicit_defer<'a>(
     metadata: &mut ComponentMetadata<'a>,
     nodes: &[crate::ast::r3::R3Node<'a>],
+    own: Option<super::defer_resolver::Candidate<'a>>,
     options: &TransformOptions,
     import_selector: Option<ImportSelector<'_>>,
     can_defer: Option<CanDefer<'_>>,
@@ -8460,11 +9995,27 @@ fn resolve_implicit_defer<'a>(
     // What each `@defer` block uses, keyed by the block's span, when its own
     // dependency function can be built (see below).
     let mut defer_block_dependencies = None;
+    // Without block functions the blocks read `dependencies`. The runtime
+    // finds the component itself there when it resolves `imports`.
+    if let Some(own) = &own
+        && metadata.deferred_imports.is_empty()
+        && !options.jit
+        && (options.compilation_mode.is_partial()
+            || metadata.declaration_list_emit_mode
+                == super::metadata::DeclarationListEmitMode::Direct)
+    {
+        defer_block_dependencies =
+            super::defer_resolver::defer_block_dependencies(nodes, std::slice::from_ref(own));
+    }
     if let Some(import_selector) = import_selector
         && let Some(can_defer) = can_defer
-        && !options.hmr
-        && let Some(DeferCandidates { candidates, block_only, marked }) =
-            implicit_defer_candidates(metadata, nodes, import_selector)
+        && let Some(DeferCandidates { candidates, block_only, marked }) = implicit_defer_candidates(
+            metadata,
+            nodes,
+            own,
+            options.angular_version,
+            import_selector,
+        )
     {
         // ngc's `DeferredSymbolTracker.canDefer`, over the whole file: the
         // `imports` entries this component marks are handed over with the
@@ -8472,9 +10023,12 @@ fn resolve_implicit_defer<'a>(
         // class two entries name is listed once (`seenDeps` in
         // `resolveAllDeferredDependencies`).
         let mut deferred = std::vec::Vec::new();
-        for &name in &block_only {
-            if !deferred.contains(&name) && marked.contains(&name) && can_defer(&name, &marked) {
-                deferred.push(name);
+        if !options.hmr && !options.only_explicit_defer_dependency_imports {
+            for &name in &block_only {
+                if !deferred.contains(&name) && marked.contains(&name) && can_defer(&name, &marked)
+                {
+                    deferred.push(name);
+                }
             }
         }
         // ngc's full compilation gives each `@defer` block its own dependency
@@ -8502,7 +10056,12 @@ fn resolve_implicit_defer<'a>(
         // dependency function per block, an entry used only inside `@defer`
         // blocks leaves it even when it can't be lazy-loaded: the blocks'
         // functions provide it. Otherwise only the deferred entries leave.
-        let removed = if defer_block_dependencies.is_some() { &block_only } else { &deferred };
+        // With HMR all stay: they have to fit whatever template comes next.
+        let removed = if defer_block_dependencies.is_some() && !options.hmr {
+            &block_only
+        } else {
+            &deferred
+        };
         if !removed.is_empty() {
             let is_removed = |name: &str| removed.iter().any(|d| d.as_str() == name);
             metadata.imports.retain(|name| !is_removed(name.as_str()));
@@ -8513,7 +10072,8 @@ fn resolve_implicit_defer<'a>(
                     !classes.next().copied().flatten().is_some_and(|(name, _)| is_removed(&name))
                 });
                 // Nothing left to resolve at runtime: like a standalone
-                // component without `imports`, it gets no `dependencies`.
+                // component without `imports`, it gets no `dependencies`
+                // but itself.
                 if raw_imports.entries.is_empty()
                     && defer_block_dependencies.is_some()
                     && metadata.standalone
@@ -8545,20 +10105,26 @@ fn deferred_imports_diagnostics(
 ) -> Vec<OxcDiagnostic> {
     use super::metadata::DeferredImportsForm;
     let mut diagnostics = Vec::new();
+    // Without `deferredImports`, ngtsc reports the class.
+    let span = metadata.deferred_imports_span.unwrap_or(metadata.class_span);
+    let error = |code: ErrorCode, message: String| ng_error(code, message).with_label(span);
     match metadata.deferred_imports_form {
         Some(DeferredImportsForm::Array)
             if angular_version.is_none_or(|v| v.requires_named_deferred_imports()) =>
         {
-            diagnostics.push(OxcDiagnostic::error(
-                "'deferredImports' must be an object mapping block names to dependency arrays.",
+            diagnostics.push(error(
+                ErrorCode::ValueHasWrongType,
+                "'deferredImports' must be an object mapping block names to dependency arrays."
+                    .into(),
             ));
             return diagnostics;
         }
         Some(DeferredImportsForm::Object)
             if !angular_version.is_none_or(|v| v.supports_named_deferred_imports()) =>
         {
-            diagnostics.push(OxcDiagnostic::error(
-                "'deferredImports' must be an array of components, directives, or pipes.",
+            diagnostics.push(error(
+                ErrorCode::ValueHasWrongType,
+                "'deferredImports' must be an array of components, directives, or pipes.".into(),
             ));
             return diagnostics;
         }
@@ -8568,23 +10134,30 @@ fn deferred_imports_diagnostics(
     for (_, name) in blocks {
         match (metadata.deferred_imports_form, name) {
             (Some(DeferredImportsForm::Object), None) => {
-                diagnostics.push(OxcDiagnostic::error(
+                diagnostics.push(error(
+                    ErrorCode::DeferBlockMissingNameParameter,
                     "@defer block must specify a 'name' parameter (e.g. '@defer (name blockName)') \
-                     when 'deferredImports' is defined.",
+                     when 'deferredImports' is defined."
+                        .into(),
                 ));
             }
             (Some(DeferredImportsForm::Object), Some(name))
                 if !by_block.iter().any(|(block, _)| block == name) =>
             {
-                diagnostics.push(OxcDiagnostic::error(format!(
-                    "The 'name' parameter references block '{name}' which is missing from \
-                     '@Component.deferredImports'."
-                )));
+                diagnostics.push(error(
+                    ErrorCode::DeferBlockUnknownNameParameter,
+                    format!(
+                        "The 'name' parameter references block '{name}' which is missing from \
+                         '@Component.deferredImports'."
+                    ),
+                ));
             }
             (None | Some(DeferredImportsForm::Array), Some(_)) => {
-                diagnostics.push(OxcDiagnostic::error(
+                diagnostics.push(error(
+                    ErrorCode::DeferBlockInvalidNameParameter,
                     "The 'name' parameter can only be used when '@Component.deferredImports' is \
-                     defined.",
+                     defined."
+                        .into(),
                 ));
             }
             _ => {}
@@ -8650,10 +10223,11 @@ fn compile_component_full<'a>(
     template: &'a str,
     metadata: &mut ComponentMetadata<'a>,
     file_path: &str,
-    source: &str,
+    lines: &LineIndex<'_>,
     options: &TransformOptions,
     view_queries: OxcVec<'a, R3QueryMetadata<'a>>,
     content_queries: OxcVec<'a, R3QueryMetadata<'a>>,
+    class_lines: &mut ClassLines<'_>,
     pool_starting_index: u32,
     shared_pool: &mut SharedPool<'a>,
     namespace_registry: &mut NamespaceRegistry<'a>,
@@ -8662,11 +10236,28 @@ fn compile_component_full<'a>(
     import_selector: Option<ImportSelector<'_>>,
     can_defer: Option<CanDefer<'_>>,
     ng_module_exports: Option<NgModuleExports<'_>>,
-    hmr_update: bool,
+    file: Option<FileInfo<'_, 'a>>,
+    // For an HMR update: whether the running component comes from this source, but for its
+    // template and styles.
+    hmr_update: Option<bool>,
+    map_files: &mut MapFiles,
 ) -> Result<FullCompilationResult<'a>, Vec<OxcDiagnostic>> {
     use oxc_allocator::FromIn;
 
+    let source = lines.text();
     let mut diagnostics = Vec::new();
+
+    // Without this, the elements of foreign components would compile to plain elements.
+    let syntax = TemplateSyntax::of(options.angular_version);
+    if let Some(span) = metadata.foreign_imports.filter(|_| syntax.content_blocks) {
+        diagnostics.push(
+            OxcDiagnostic::error("'foreignImports' is not supported.").with_label(span).with_help(
+                "Foreign components are an internal feature of Angular, which the types of \
+                     '@angular/core' do not have.",
+            ),
+        );
+        return Err(diagnostics);
+    }
 
     // The decorator's `preserveWhitespaces` wins over the project-wide option
     // (`parseTemplateDeclaration` in ngtsc's component resources.ts). Written
@@ -8685,7 +10276,10 @@ fn compile_component_full<'a>(
         enable_let_syntax: true,
         // Always enable ICU expansion forms - Angular forces this in template.ts:152
         tokenize_expansion_forms: true,
-        syntax: TemplateSyntax::of(options.angular_version),
+        i18n_normalize_line_endings_in_icus: options.i18n_normalize_line_endings_in_icus
+            || (metadata.template_url.is_none() && metadata.template_span.is_some()),
+        syntax,
+        interpolation: metadata.interpolation.map(InterpolationMarkers::to_owned),
         ..Default::default()
     };
     let parser = HtmlParser::with_options(allocator, template, file_path, &parse_options);
@@ -8693,10 +10287,8 @@ fn compile_component_full<'a>(
 
     if !html_result.errors.is_empty() {
         let template_origin =
-            TemplateOrigin::of_component(metadata, template, file_path, source, resolved_resources);
-        for error in &html_result.errors {
-            diagnostics.push(html_parse_error_diagnostic(error, &template_origin));
-        }
+            TemplateOrigin::of_component(metadata, template, file_path, lines, resolved_resources);
+        diagnostics.extend(html_parse_error_diagnostics(&html_result.errors, &template_origin));
         return Err(diagnostics);
     }
 
@@ -8720,8 +10312,10 @@ fn compile_component_full<'a>(
         angular_version: options.angular_version,
         enable_i18n_legacy_message_id_format: options.enable_i18n_legacy_message_id_format,
         i18n_trims_message_ids: !options.i18n_preserve_whitespace_for_legacy_extraction,
+        i18n_message_spans: options.sourcemap,
     };
     let transformer = HtmlToR3Transform::new(allocator, template, r3_transform_options)
+        .with_interpolation(metadata.interpolation)
         .with_untrimmed_nodes(untrimmed)
         .with_raw_literal(raw_template_literal(
             allocator,
@@ -8732,13 +10326,40 @@ fn compile_component_full<'a>(
         ));
     let r3_result = transformer.transform(nodes);
 
-    if !r3_result.errors.is_empty() {
+    // ngtsc reports what is wrong with the features of a template before its own errors, which
+    // it only finds when it type-checks the component. With one of these, it doesn't.
+    if let Some(span) = metadata.animations_span
+        && options.angular_version.is_none_or(|v| v.rejects_mixed_animations())
+        && crate::directive::template_uses_animations(&r3_result.nodes)
+    {
+        diagnostics.push(
+            ng_error(
+                ErrorCode::ComponentAnimationsConflict,
+                "A component cannot have both the '@Component.animations' property (legacy \
+                 animations) and use 'animate.enter' or 'animate.leave' in the template.",
+            )
+            .with_label(span),
+        );
+    }
+
+    if !diagnostics.is_empty() || !r3_result.errors.is_empty() || r3_result.has_content_blocks {
         let template_origin =
-            TemplateOrigin::of_component(metadata, template, file_path, source, resolved_resources);
-        for error in &r3_result.errors {
-            diagnostics.push(html_parse_error_diagnostic(error, &template_origin));
+            TemplateOrigin::of_component(metadata, template, file_path, lines, resolved_resources);
+        if r3_result.has_content_blocks {
+            misplaced_content_block_diagnostics(
+                &r3_result.nodes,
+                template,
+                &template_origin,
+                &mut diagnostics,
+            );
         }
-        return Err(diagnostics);
+        if !diagnostics.is_empty() {
+            return Err(diagnostics);
+        }
+        diagnostics.extend(html_parse_error_diagnostics(&r3_result.errors, &template_origin));
+        if !diagnostics.is_empty() {
+            return Err(diagnostics);
+        }
     }
 
     // `@defer` blocks with their `name`, outer blocks first.
@@ -8754,15 +10375,94 @@ fn compile_component_full<'a>(
     // With block names, each block loads its own list, and no `imports`
     // entry is deferred: ngtsc doesn't bind the template to find what only
     // `@defer` uses (`resolveDeferBlocks` in its component `handler.ts`).
-    // An HMR update module keeps a null dependency function (see below).
+    //
+    // The dependency functions name classes of the file. An update of a component from another
+    // source cannot tell which of them it is passed, so it has no functions: the live
+    // `dependencies` hold every class.
+    let has_defer_functions = hmr_update.unwrap_or(true);
     let named_defer_blocks = (metadata.deferred_imports_form
         == Some(super::metadata::DeferredImportsForm::Object))
     .then(|| {
-        (!options.jit && !hmr_update)
+        (!options.jit && has_defer_functions)
             .then(|| named_defer_block_dependencies(metadata, &defer_blocks))
     });
     let explicitly_deferred_imports =
         explicitly_deferred_imports(metadata, !defer_blocks.is_empty(), options, import_map);
+
+    // A standalone component is the first entry of its own scope, with its
+    // selector, or `ng-component` when it has none
+    // (`StandaloneComponentScopeReader`): it is a dependency when its template
+    // uses it. At runtime `ɵɵgetComponentDepsFactory` adds it to `imports`.
+    let own = (metadata.standalone
+        && (options.compilation_mode.is_partial()
+            || metadata.raw_imports.is_none()
+            || metadata.imports_provably_empty
+            || !defer_blocks.is_empty()))
+    .then(|| {
+        let selector = metadata.selector.as_ref().map_or("ng-component", |s| s.as_str());
+        let selectors = crate::pipeline::selector::CssSelector::parse(selector);
+        (metadata.class_name, super::defer_resolver::CandidateUse::Selectors(selectors))
+    });
+    let own_use = own
+        .as_ref()
+        .map_or_else(Default::default, |own| super::defer_resolver::own_use(&r3_result.nodes, own));
+    // With `deferredImports`, a block's function lists only what that gives the
+    // block, so the block needs the component among the eager ones.
+    if own_use.eager || (own_use.deferred && metadata.deferred_imports_form.is_some()) {
+        let itself = own_dependency(allocator, metadata);
+        metadata.declarations.insert(0, itself);
+    }
+    let own = own.filter(|_| own_use.deferred);
+
+    // Resolve stylesheet `<link>`s the preparser collected (`_extractTemplateStyleUrls`):
+    // they compile to styles like decorator `styleUrls` (handler.ts resolves both through
+    // `resourceLoader`), so they come right after those. The template's `<style>`s come
+    // last, after the decorator's `styles`.
+    let mut missing_link_urls = Vec::new();
+    let template_style_urls: Vec<String> = if options.external_runtime_styles {
+        add_external_styles(
+            allocator,
+            metadata,
+            r3_result.style_urls.iter().copied(),
+            file_path,
+            options,
+        );
+        Vec::new()
+    } else {
+        r3_result.style_urls.iter().map(ToString::to_string).collect()
+    };
+    if let Some(resources) = resolved_resources
+        && !options.external_runtime_styles
+    {
+        let mut linked = std::vec::Vec::new();
+        for style_url in &r3_result.style_urls {
+            if let Some(style_contents) = resources.styles.get(style_url.as_str()) {
+                // Read like `templateUrl` files: without a leading BOM.
+                let read = |style: &String| Ident::from_in(strip_bom(style), allocator);
+                linked.extend(style_contents.iter().map(read));
+            } else {
+                missing_link_urls.push(style_url.to_string());
+            }
+        }
+        if !linked.is_empty() {
+            let own = metadata.styles.split_off(metadata.url_styles_len);
+            metadata.styles.extend(linked);
+            metadata.styles.extend(own);
+        }
+    }
+    let first_template_style = metadata.styles.len();
+    metadata.styles.extend(r3_result.styles.iter().copied());
+    let template_url = metadata.template_url.filter(|_| resolved_resources.is_some());
+    let unprocessed_styles = use_processed_styles(
+        allocator,
+        &mut metadata.styles[first_template_style..],
+        template_url.as_ref().map(Ident::as_str),
+        options,
+    );
+
+    // The `<ng-content>` selectors for the `.d.ts`, whatever the mode.
+    let ng_content_selectors: Vec<String> =
+        r3_result.ng_content_selectors.iter().map(|s| s.to_string()).collect();
 
     // Partial mode stops here. Its declaration carries the template as a
     // verbatim string for the linker to compile at consumer build time, but
@@ -8782,6 +10482,7 @@ fn compile_component_full<'a>(
             None => resolve_implicit_defer(
                 metadata,
                 &r3_result.nodes,
+                own,
                 options,
                 import_selector,
                 can_defer,
@@ -8851,6 +10552,17 @@ fn compile_component_full<'a>(
                 Some((import.key, dependencies))
             })
             .collect();
+        let (local_imports, is_forward) = local_imports(
+            metadata,
+            &r3_result.nodes,
+            &import_refs,
+            &import_scopes,
+            import_map,
+            file,
+        );
+        if is_forward {
+            metadata.declaration_list_emit_mode = super::metadata::DeclarationListEmitMode::Closure;
+        }
         // ngtsc emits an inline string or template literal as the source node
         // (`inlineTemplateLiteralExpression`), so a template with text outside
         // ASCII keeps its source text rather than being escaped.
@@ -8862,55 +10574,47 @@ fn compile_component_full<'a>(
             })
             .and_then(|span| source.get(span.start as usize - 1..span.end as usize + 1))
             .map(|text| &*allocator.alloc_str(text));
+        let template_positions = if options.sourcemap {
+            TemplatePositions::of_component(
+                metadata,
+                template,
+                file_path,
+                lines,
+                options.root_dirs.as_deref(),
+                resolved_resources,
+                map_files,
+            )
+        } else {
+            TemplatePositions::Unknown
+        };
         let mut result = compile_component_partial(
             allocator,
             namespace_registry.angular_core_ns().as_str(),
             template,
             template_source,
+            crate::partial::component::template_has_blocks(template, &r3_result.nodes),
             metadata,
             &view_queries,
             &content_queries,
             &defer_block_dependencies,
             &import_scopes,
+            &local_imports,
             options.angular_version,
             pool_starting_index,
             namespace_registry,
+            &JsEmitter::new()
+                .for_version(options.angular_version)
+                .with_marks(options.sourcemap)
+                .with_class_names(map_files.class_names.as_ref()),
+            template_positions,
         );
         result.implicitly_deferred_imports = implicitly_deferred_imports;
         result.explicitly_deferred_imports = explicitly_deferred_imports;
+        result.template_style_urls = template_style_urls;
+        result.missing_link_urls = missing_link_urls;
+        result.unprocessed_styles = unprocessed_styles;
+        result.ng_content_selectors = ng_content_selectors;
         return Ok(result);
-    }
-
-    // Capture ng-content selectors from the R3 AST for .d.ts generation
-    let ng_content_selectors: Vec<String> =
-        r3_result.ng_content_selectors.iter().map(|s| s.to_string()).collect();
-
-    // Resolve stylesheet `<link>`s the preparser collected (`_extractTemplateStyleUrls`):
-    // they compile to styles like decorator `styleUrls` (handler.ts resolves both through
-    // `resourceLoader` and the link element is removed from the template). Upstream puts
-    // external styles before inline ones; the file's own ordering keeps URL contents after
-    // the decorator's inline styles, and the links land ahead of the `<style>` contents
-    // below, like upstream.
-    let mut missing_link_urls = Vec::new();
-    let template_style_urls: Vec<String> =
-        r3_result.style_urls.iter().map(ToString::to_string).collect();
-    if let Some(resources) = resolved_resources {
-        for style_url in &r3_result.style_urls {
-            if let Some(style_contents) = resources.styles.get(style_url.as_str()) {
-                // Read like `templateUrl` files: without a leading BOM.
-                for style in style_contents {
-                    metadata.styles.push(Ident::from_in(strip_bom(style), &allocator));
-                }
-            } else {
-                missing_link_urls.push(style_url.to_string());
-            }
-        }
-    }
-
-    // Merge inline template styles into component metadata
-    // These are styles from <style> tags directly in the template HTML
-    for style in r3_result.styles.iter() {
-        metadata.styles.push(style.clone());
     }
 
     // Stage 3-5: Ingest and compile
@@ -8924,22 +10628,18 @@ fn compile_component_full<'a>(
     // read by `compileComponentFromMetadata`). Its local mode assumes
     // dependencies, since it cannot see the imported classes. OXC can prove
     // the scope empty only when `imports` and `deferredImports` are absent or
-    // `[]`: a standalone scope then holds just the component itself
-    // (`StandaloneComponentScopeReader`), with its selector, or
-    // `ng-component` when it has none. Anything less certain stays Full,
-    // which works for every template.
+    // `[]`: a standalone scope then holds just the component itself (`own_use`
+    // above). Anything less certain stays Full, which works for every template.
     //
     // Note: DomOnly mode is always used for host bindings (separate code path).
     let mode = if metadata.standalone
         && metadata.imports_provably_empty
         && !options.jit
         && options.angular_version.is_none_or(|v| v.supports_dom_only_templates())
-        && !super::defer_resolver::template_may_match_selectors(
-            &r3_result.nodes,
-            &crate::pipeline::selector::CssSelector::parse(
-                metadata.selector.as_ref().map_or("ng-component", |s| s.as_str()),
-            ),
-        ) {
+        && !own_use.eager
+        && !own_use.deferred
+        && !own_use.selectorless
+    {
         TemplateCompilationMode::DomOnly
     } else {
         TemplateCompilationMode::Full
@@ -8951,14 +10651,20 @@ fn compile_component_full<'a>(
     if !metadata.deferred_imports.is_empty() && !metadata.imports.is_empty() {
         let eager: rustc_hash::FxHashSet<&str> =
             metadata.imports.iter().map(|i| i.as_str()).collect();
-        for deferred in &metadata.deferred_imports {
-            if eager.contains(deferred.as_str()) {
-                diagnostics.push(OxcDiagnostic::error(format!(
-                    "`{}` is imported via both `@Component.imports` and `@Component.deferredImports`. \
-                     To fix this, make sure that dependencies are imported only once.",
-                    deferred.as_str()
-                )));
-            }
+        if let Some(deferred) =
+            metadata.deferred_imports.iter().find(|name| eager.contains(name.as_str()))
+        {
+            diagnostics.push(
+                ng_error(
+                    ErrorCode::DeferredDependencyImportedEagerly,
+                    format!(
+                        "`The `{deferred}`` is imported via both `@Component.imports` and \
+                         `@Component.deferredImports`. To fix this, make sure that dependencies \
+                         are imported only once."
+                    ),
+                )
+                .with_label(metadata.deferred_imports_span.unwrap_or(metadata.class_span)),
+            );
         }
         if !diagnostics.is_empty() {
             return Err(diagnostics);
@@ -8973,9 +10679,14 @@ fn compile_component_full<'a>(
         metadata.import_refs.iter().chain(&metadata.deferred_import_refs).copied().collect();
     let (defer_block_dependencies, implicitly_deferred_imports) = match named_defer_blocks {
         Some(blocks) => (blocks, std::vec::Vec::new()),
-        None => {
-            resolve_implicit_defer(metadata, &r3_result.nodes, options, import_selector, can_defer)
-        }
+        None => resolve_implicit_defer(
+            metadata,
+            &r3_result.nodes,
+            own,
+            options,
+            import_selector.filter(|_| has_defer_functions),
+            can_defer,
+        ),
     };
 
     // Build the deferrable-dependencies resolver from
@@ -9008,21 +10719,25 @@ fn compile_component_full<'a>(
         options.angular_version.is_some_and(|v| v.needs_animations_feature())
             && crate::directive::template_uses_animate_leave(&r3_result.nodes);
 
-    // An HMR update module cannot carry the resolver: its dynamic `import()`s
-    // would resolve against the update module's URL, not the component file.
-    // The update keeps a null dependency function instead (PerComponent mode
-    // below), as `compile_template_for_hmr` always has.
-    let defer_resolver_fn =
-        if metadata.deferred_imports.is_empty() || hmr_update || defer_block_dependencies.is_some()
-        {
-            None
-        } else if has_defer_block {
-            super::defer_resolver::build_defer_resolver_expression(allocator, metadata, import_map)
-        } else {
-            // `deferredImports` declared but no `@defer` block — the resolver
-            // would be unused dead code. Leave it off.
-            None
-        };
+    // With HMR, ngtsc loads nothing lazily (`canDeferDeps`): an `import()` in an update module
+    // would resolve against that module, not the file.
+    let defer_resolver_fn = if metadata.deferred_imports.is_empty()
+        || !has_defer_block
+        || !has_defer_functions
+        || defer_block_dependencies.is_some()
+    {
+        None
+    } else if options.hmr {
+        super::defer_resolver::compile_defer_block_resolver(
+            allocator,
+            &metadata.deferred_imports,
+            &[],
+            &import_refs,
+            import_map,
+        )
+    } else {
+        super::defer_resolver::build_defer_resolver_expression(allocator, metadata, import_map)
+    };
 
     // When we have a resolver, switch to PerComponent emit mode so the
     // ingest stage threads `all_deferrable_deps_fn` into each `DeferOp`.
@@ -9030,7 +10745,7 @@ fn compile_component_full<'a>(
     // place (and `all_deferrable_deps_fn = None`). Per-block dependencies
     // never come with a resolver, so they get PerBlock.
     let defer_block_deps_emit_mode = if defer_resolver_fn.is_some()
-        || (hmr_update && !metadata.deferred_imports.is_empty() && has_defer_block)
+        || (!has_defer_functions && !metadata.deferred_imports.is_empty() && has_defer_block)
     {
         DeferBlockDepsEmitMode::PerComponent
     } else if options.jit {
@@ -9081,6 +10796,7 @@ fn compile_component_full<'a>(
         relative_template_path,
         enable_debug_locations,
         template_source,
+        mapped_template: options.sourcemap.then_some(template),
         // PerComponent mode: pass the shared resolver expression so the
         // ingest stage attaches it to every defer block's create op.
         all_deferrable_deps_fn: defer_resolver_fn,
@@ -9092,7 +10808,7 @@ fn compile_component_full<'a>(
                 let deps_fn = super::defer_resolver::compile_defer_block_resolver(
                     allocator,
                     &dependencies,
-                    &metadata.deferred_imports,
+                    if options.hmr { &[] } else { &metadata.deferred_imports },
                     &import_refs,
                     import_map,
                 );
@@ -9117,7 +10833,7 @@ fn compile_component_full<'a>(
     // Reuse the literals the file's earlier classes pooled, and avoid the names
     // they claimed: ngtsc compiles the whole file with one constant pool. They are handed on only once this
     // component compiled, as a failed one does not move `shared_pool_index`.
-    job.pool.inherit_shared(shared_pool.clone());
+    job.pool.inherit_shared(shared_pool.share());
 
     // BEFORE template compilation: Pool query predicates, then the host
     // bindings' constants, then the selector attrs, as Angular's
@@ -9164,11 +10880,6 @@ fn compile_component_full<'a>(
     // template's pool from theirs, as both are one pool in Angular.
     let query_constant_count = job.pool.len();
     let mut component_pool = job.pool.take_shared();
-    if let Some(host) = &metadata.host {
-        let listeners = host.listeners.iter().map(|(name, _)| name.as_str());
-        let error = host_event_target_error(listeners, options.angular_version);
-        job.emit_errors.extend(error.map(OxcDiagnostic::error));
-    }
     let host_binding_output = compile_component_host_bindings(
         &allocator,
         job.core_namespace.as_str(),
@@ -9184,12 +10895,14 @@ fn compile_component_full<'a>(
     let (host_binding_result, host_binding_next_pool_index, host_binding_declarations) =
         match host_binding_output {
             Some(output) => {
+                job.emit_errors.extend(output.result.errors);
                 let declarations = output.result.declarations;
                 let result = HostBindingCompilationResult {
                     host_binding_fn: output.result.host_binding_fn,
                     host_attrs: output.result.host_attrs,
                     host_vars: output.result.host_vars,
                     declarations: OxcVec::new_in(&allocator),
+                    errors: Vec::new(),
                 };
                 (Some(result), Some(output.next_pool_index), declarations)
             }
@@ -9214,7 +10927,7 @@ fn compile_component_full<'a>(
 
     if !job.emit_errors.is_empty() {
         let template_origin =
-            TemplateOrigin::of_component(metadata, template, file_path, source, resolved_resources);
+            TemplateOrigin::of_component(metadata, template, file_path, lines, resolved_resources);
         diagnostics.extend(emit_error_diagnostics(job.emit_errors, template, &template_origin));
         return Err(diagnostics);
     }
@@ -9240,30 +10953,33 @@ fn compile_component_full<'a>(
     );
 
     // Emit JavaScript
-    let emitter = JsEmitter::new();
+    let emitter = JsEmitter::new()
+        .for_version(options.angular_version)
+        .with_marks(options.sourcemap)
+        .with_class_names(map_files.class_names.as_ref());
 
     // Emit declarations in the order they were pooled: the query predicates
     // (the template pool's first constants), the host bindings' constants,
     // then the template's (constants, child view functions).
-    let mut declarations_js = String::new();
+    let mut declarations_js = EmittedCode::default();
     let (query_declarations, template_declarations) =
         compiled.declarations.split_at(query_constant_count);
     for decl in
         query_declarations.iter().chain(&host_binding_declarations).chain(template_declarations)
     {
-        declarations_js.push_str(&emitter.emit_statement(decl));
-        declarations_js.push('\n');
+        declarations_js.push_code(&emitter.emit_statement_code(decl));
+        declarations_js.push_str("\n");
     }
 
     // An HMR update replaces the template fields of the live definition, so
     // it takes them from the definition just built: the same text the full
     // transform emits. The host bindings' declarations go along too, as the
     // template may share their constants.
-    let hmr_update = hmr_update.then(|| HmrUpdateParts {
+    let hmr_update = hmr_update.is_some().then(|| HmrUpdateParts {
         template_js: cmp_definition_field(&definitions.cmp_definition, "template")
             .map(|template| emitter.emit_expression(template))
             .unwrap_or_default(),
-        declarations_js: declarations_js.clone(),
+        declarations_js: declarations_js.code.clone(),
         consts_js: cmp_definition_field(&definitions.cmp_definition, "consts")
             .map(|consts| emitter.emit_expression(consts)),
         decls: job.root.decl_count.unwrap_or(0),
@@ -9279,8 +10995,8 @@ fn compile_component_full<'a>(
 
     // Emit the long styles this component shared (the pool's last constants)
     for decl in &declare_pooled_constants_from(&mut job.pool, template_constant_count) {
-        declarations_js.push_str(&emitter.emit_statement(decl));
-        declarations_js.push('\n');
+        declarations_js.push_code(&emitter.emit_statement_code(decl));
+        declarations_js.push_str("\n");
     }
     let inherited_fixups = job.pool.take_inherited_fixups();
 
@@ -9316,50 +11032,41 @@ fn compile_component_full<'a>(
     };
     *shared_pool = job.pool.take_shared();
 
-    let cmp_js = emitter.emit_expression(&definitions.cmp_definition);
-    let fac_js = emitter.emit_expression(&definitions.fac_definition);
+    // Those of `ɵsetClassMetadata` come once the caller compiled it.
+    let hmr_reads = options.hmr.then(|| {
+        let mut reads = HmrReads::new(allocator);
+        reads.add_definition(&definitions.cmp_definition);
+        reads.visit_expression(&definitions.fac_definition);
+        reads
+    });
+
+    let mut cmp_js = emitter.emit_expression_code(&definitions.cmp_definition);
+    let mut fac_js = emitter.emit_expression_code(&definitions.fac_definition);
+    let template_positions = if options.sourcemap {
+        TemplatePositions::of_component(
+            metadata,
+            template,
+            file_path,
+            lines,
+            options.root_dirs.as_deref(),
+            resolved_resources,
+            map_files,
+        )
+    } else {
+        TemplatePositions::Unknown
+    };
+    for code in [&mut cmp_js, &mut fac_js, &mut declarations_js] {
+        code.resolve_positions(|offset| template_positions.get(offset));
+    }
     // A later component may share a long style this one has inline; keep the
     // ɵcmp to point it at the constant then.
     let cmp_definition = cmp_definition_has_inline_long_style(&definitions.cmp_definition)
         .then_some(definitions.cmp_definition);
 
-    // Generate HMR initialization code if enabled
-    let hmr_initializer_js = if options.hmr {
-        use crate::hmr::{HmrMetadata, compile_hmr_initializer};
-        use crate::output::ast::{OutputExpression, ReadVarExpr};
-
-        // Create component type expression (reference to the class)
-        let component_type = OutputExpression::ReadVar(oxc_allocator::Box::new_in(
-            ReadVarExpr { name: metadata.class_name.clone(), source_span: None },
-            &allocator,
-        ));
-
-        // Build HMR metadata
-        let mut hmr_meta = HmrMetadata::new(
-            component_type,
-            metadata.class_name.clone(),
-            Ident::from_in(file_path, &allocator),
-        );
-
-        // Add the @angular/core namespace dependency under whatever alias the
-        // file's registry assigned (`i0`, a uniquified `i0_1`, or a reused
-        // `import * as ns`).
-        let core_ns = namespace_registry.get_or_assign(&Ident::from(CORE));
-        hmr_meta.add_namespace_dependency(Ident::from(CORE), core_ns);
-
-        // Generate the HMR initializer expression
-        let hmr_expr = compile_hmr_initializer(allocator, &hmr_meta);
-
-        // Emit to JavaScript
-        Some(emitter.emit_expression(&hmr_expr))
-    } else {
-        None
-    };
-
     // Generate class debug info for dev-mode runtime errors
     // This provides class name, file path, and line number for better error messages
     let class_debug_info_js = if !options.advanced_optimizations {
-        use crate::class_debug_info::{R3ClassDebugInfo, compile_class_debug_info, line_number_at};
+        use crate::class_debug_info::{R3ClassDebugInfo, compile_class_debug_info};
         use crate::output::ast::{OutputExpression, ReadVarExpr};
 
         // Create component type expression (reference to the class)
@@ -9370,7 +11077,7 @@ fn compile_component_full<'a>(
 
         // The 1-indexed line of the `class` keyword (ngtsc uses `clazz.name.pos`,
         // which sits right after it), with TypeScript's line-break rules.
-        let class_line_number = line_number_at(source, metadata.class_name_pos as usize);
+        let class_line_number = class_lines.line_at(metadata.class_name_pos as usize);
 
         // Build the debug info with the actual class declaration line number
         // ngtsc's `extractClassDebugInfo` gives the path relative to the
@@ -9398,7 +11105,7 @@ fn compile_component_full<'a>(
         let debug_info_expr =
             compile_class_debug_info(allocator, job.core_namespace.as_str(), &debug_info);
 
-        Some(emitter.emit_expression(&debug_info_expr))
+        Some(emit_class_expression(&emitter, &debug_info_expr))
     } else {
         None
     };
@@ -9421,7 +11128,8 @@ fn compile_component_full<'a>(
         cmp_js,
         fac_js,
         declarations_js,
-        hmr_initializer_js,
+        template_positions,
+        hmr_reads,
         class_debug_info_js,
         next_pool_index,
         ng_content_selectors,
@@ -9430,6 +11138,7 @@ fn compile_component_full<'a>(
         explicitly_deferred_imports,
         template_style_urls,
         missing_link_urls,
+        unprocessed_styles,
         hmr_update,
         cmp_definition,
         inherited_fixups,
@@ -9512,25 +11221,33 @@ fn cmp_definition_has_inline_long_style(cmp_definition: &OutputExpression<'_>) -
     styles.entries.iter().any(is_long_string_literal)
 }
 
+/// A compiled component whose ɵcmp has a long style inline (see [`apply_inherited_fixups`]).
+struct InlineStyleCmp<'a> {
+    class_span: Span,
+    cmp_definition: OutputExpression<'a>,
+    /// The code of the ɵcmp, as it is in the component's `class_definitions` entry.
+    cmp_js: EmittedCode,
+    template_positions: TemplatePositions,
+}
+
 /// Points the earlier component's inline first use of a long style that a
 /// later component shared at the shared constant, like the `FixupExpression`
 /// ngtsc's single file pool resolves. The constant is declared with the
 /// current component's declarations, where ngtsc pools it: all of them go
 /// after the imports, before the earlier component.
 ///
-/// `inline_style_cmps` holds the components whose ɵcmp has a long style inline,
-/// with the ɵcmp text in their `class_definitions` entry.
+/// `inline_style_cmps` holds the components whose ɵcmp has a long style inline.
 fn apply_inherited_fixups<'a>(
     allocator: &'a Allocator,
+    emitter: &JsEmitter,
     fixups: Vec<InheritedFixup<'a>>,
-    inline_style_cmps: &mut [(Span, OutputExpression<'a>, String)],
-    class_definitions: &mut HashMap<Span, (String, String, String)>,
-    current_declarations_js: &mut String,
+    inline_style_cmps: &mut [InlineStyleCmp<'a>],
+    class_definitions: &mut HashMap<Span, (EmittedCode, EmittedCode, EmittedCode)>,
+    current_declarations_js: &mut EmittedCode,
 ) {
-    let emitter = JsEmitter::new();
     for fixup in fixups {
         let declaration =
-            emitter.emit_statement(&OutputStatement::DeclareVar(oxc_allocator::Box::new_in(
+            emitter.emit_statement_code(&OutputStatement::DeclareVar(oxc_allocator::Box::new_in(
                 DeclareVarStmt {
                     name: fixup.name,
                     value: Some(fixup.value.clone_in(allocator)),
@@ -9540,9 +11257,11 @@ fn apply_inherited_fixups<'a>(
                 },
                 &allocator,
             )));
-        let first_use = inline_style_cmps.iter_mut().find_map(|(class_span, cmp, cmp_js)| {
+        current_declarations_js.push_code(&declaration);
+        current_declarations_js.push_str("\n");
+        let first_use = inline_style_cmps.iter_mut().find_map(|component| {
             let Some(OutputExpression::LiteralArray(styles)) =
-                cmp_definition_field_mut(cmp, "styles")
+                cmp_definition_field_mut(&mut component.cmp_definition, "styles")
             else {
                 return None;
             };
@@ -9552,18 +11271,17 @@ fn apply_inherited_fixups<'a>(
                 ReadVarExpr { name: fixup.name, source_span: None },
                 &allocator,
             ));
-            Some((class_span, emitter.emit_expression(cmp), cmp_js))
+            Some(component)
         });
-        let first_use = first_use.and_then(|(class_span, new_cmp_js, cmp_js)| {
-            Some((class_definitions.get_mut(class_span)?, new_cmp_js, cmp_js))
-        });
-        current_declarations_js.push_str(&declaration);
-        current_declarations_js.push('\n');
-        let Some(((property_assignments, ..), new_cmp_js, cmp_js)) = first_use else {
+        let Some(component) = first_use else { continue };
+        let Some((property_assignments, ..)) = class_definitions.get_mut(&component.class_span)
+        else {
             continue;
         };
-        *property_assignments = property_assignments.replacen(cmp_js.as_str(), &new_cmp_js, 1);
-        *cmp_js = new_cmp_js;
+        let mut cmp_js = emitter.emit_expression_code(&component.cmp_definition);
+        cmp_js.resolve_positions(|offset| component.template_positions.get(offset));
+        property_assignments.replace_first(&component.cmp_js, &cmp_js);
+        component.cmp_js = cmp_js;
     }
 }
 
@@ -9606,7 +11324,8 @@ fn strip_bom(text: &str) -> &str {
     text.strip_prefix('\u{FEFF}').unwrap_or(text)
 }
 
-/// Resolve external styles and merge into component metadata.
+/// Resolve external styles and put them before the component's own `styles`, as
+/// ngtsc does: "external resources (styleUrls) precede inline styles".
 ///
 /// Returns the styleUrls that were NOT found in `resources` (only when
 /// resources were provided), so the caller can surface a
@@ -9615,12 +11334,21 @@ fn resolve_styles<'a>(
     allocator: &'a Allocator,
     metadata: &mut ComponentMetadata<'a>,
     resources: Option<&ResolvedResources>,
+    path: &str,
+    options: &TransformOptions,
 ) -> Vec<String> {
     use oxc_allocator::FromIn;
 
     let mut missing = Vec::new();
 
+    if options.external_runtime_styles {
+        let urls: std::vec::Vec<_> = metadata.style_urls.iter().copied().collect();
+        add_external_styles(allocator, metadata, urls, path, options);
+        return missing;
+    }
+
     if let Some(resources) = resources {
+        let own = std::mem::replace(&mut metadata.styles, OxcVec::new_in(&allocator));
         // Resolve each styleUrl from the resources
         for style_url in &metadata.style_urls {
             if let Some(style_contents) = resources.styles.get(style_url.as_str()) {
@@ -9633,9 +11361,27 @@ fn resolve_styles<'a>(
                 missing.push(style_url.to_string());
             }
         }
+        metadata.url_styles_len = metadata.styles.len();
+        metadata.styles.extend(own);
     }
 
     missing
+}
+
+/// Adds the stylesheets `urls` of the component in the file `path` to those the runtime loads
+/// (`externalRuntimeStyles`).
+fn add_external_styles<'a>(
+    allocator: &'a Allocator,
+    metadata: &mut ComponentMetadata<'a>,
+    urls: impl IntoIterator<Item = Ident<'a>>,
+    path: &str,
+    options: &TransformOptions,
+) {
+    let root_dirs = options.root_dirs.as_deref();
+    metadata.external_styles.extend(urls.into_iter().map(|url| {
+        let file = super::source_locations::resource_path(path, url.as_str(), root_dirs);
+        Ident::from(allocator.alloc_str(&file))
+    }));
 }
 
 /// Compile a component template to JavaScript.
@@ -9681,9 +11427,7 @@ pub fn compile_component_template<'a>(
         // positions stay template-relative (same as `compile_template_for_hmr`
         // and `compile_template_for_linker`).
         let template_origin = TemplateOrigin::Unknown;
-        for error in &html_result.errors {
-            diagnostics.push(html_parse_error_diagnostic(error, &template_origin));
-        }
+        diagnostics.extend(html_parse_error_diagnostics(&html_result.errors, &template_origin));
         return Err(diagnostics);
     }
 
@@ -9708,9 +11452,7 @@ pub fn compile_component_template<'a>(
 
     if !r3_result.errors.is_empty() {
         let template_origin = TemplateOrigin::Unknown;
-        for error in &r3_result.errors {
-            diagnostics.push(html_parse_error_diagnostic(error, &template_origin));
-        }
+        diagnostics.extend(html_parse_error_diagnostics(&r3_result.errors, &template_origin));
         return Err(diagnostics);
     }
 
@@ -9766,10 +11508,7 @@ pub fn compile_template_to_js_with_options<'a>(
     file_path: &str,
     options: &TransformOptions,
 ) -> Result<TemplateCompileOutput, Vec<OxcDiagnostic>> {
-    use std::sync::Arc;
-
     use crate::pipeline::ingest::{IngestOptions, ingest_component_with_options};
-    use crate::util::ParseSourceFile;
     use oxc_allocator::FromIn;
 
     let mut diagnostics = Vec::new();
@@ -9779,6 +11518,7 @@ pub fn compile_template_to_js_with_options<'a>(
     let parse_options = ParseTemplateOptions {
         // Use preserve_whitespaces from options, defaulting to false (Angular's default)
         preserve_whitespaces: options.preserve_whitespaces.unwrap_or(false),
+        i18n_normalize_line_endings_in_icus: options.i18n_normalize_line_endings_in_icus,
         // Enable modern syntax features (block syntax, let declarations)
         enable_block_syntax: true,
         enable_let_syntax: true,
@@ -9793,14 +11533,11 @@ pub fn compile_template_to_js_with_options<'a>(
     if !html_result.errors.is_empty() {
         let template_origin = TemplateOrigin::InSource {
             path: file_path,
-            source: template,
+            source: &LineIndex::of_text(template),
             offset: 0,
             raw_offsets: None,
-            whole_file: false,
         };
-        for error in &html_result.errors {
-            diagnostics.push(html_parse_error_diagnostic(error, &template_origin));
-        }
+        diagnostics.extend(html_parse_error_diagnostics(&html_result.errors, &template_origin));
         return Err(diagnostics);
     }
 
@@ -9819,6 +11556,7 @@ pub fn compile_template_to_js_with_options<'a>(
         angular_version: options.angular_version,
         enable_i18n_legacy_message_id_format: options.enable_i18n_legacy_message_id_format,
         i18n_trims_message_ids: !options.i18n_preserve_whitespace_for_legacy_extraction,
+        i18n_message_spans: options.sourcemap,
     };
     let transformer = HtmlToR3Transform::new(allocator, template, r3_transform_options)
         .with_untrimmed_nodes(untrimmed);
@@ -9827,14 +11565,11 @@ pub fn compile_template_to_js_with_options<'a>(
     if !r3_result.errors.is_empty() {
         let template_origin = TemplateOrigin::InSource {
             path: file_path,
-            source: template,
+            source: &LineIndex::of_text(template),
             offset: 0,
             raw_offsets: None,
-            whole_file: false,
         };
-        for error in &r3_result.errors {
-            diagnostics.push(html_parse_error_diagnostic(error, &template_origin));
-        }
+        diagnostics.extend(html_parse_error_diagnostics(&r3_result.errors, &template_origin));
         return Err(diagnostics);
     }
 
@@ -9859,6 +11594,7 @@ pub fn compile_template_to_js_with_options<'a>(
         relative_template_path: None,
         enable_debug_locations,
         template_source: None,
+        mapped_template: options.sourcemap.then_some(template),
         all_deferrable_deps_fn: None,
         defer_blocks: FxHashMap::default(),
         pool_starting_index: 0, // Standalone template compilation starts from 0
@@ -9880,10 +11616,7 @@ pub fn compile_template_to_js_with_options<'a>(
     // runs `baseDirectiveFields` first, with one pool): their constants come
     // first, and the template reuses equal ones.
     let mut component_pool = job.pool.take_shared();
-    let host_output = options.host.as_ref().and_then(|host_input| {
-        let listeners = host_input.listeners.iter().map(|(name, _)| name.as_str());
-        let error = host_event_target_error(listeners, options.angular_version);
-        job.emit_errors.extend(error.map(OxcDiagnostic::error));
+    let mut host_output = options.host.as_ref().and_then(|host_input| {
         compile_host_bindings_from_input(
             allocator,
             crate::r3::CORE_ALIAS,
@@ -9897,8 +11630,9 @@ pub fn compile_template_to_js_with_options<'a>(
         )
     });
     job.pool.inherit_shared(component_pool);
-    if let Some((_, next_pool_index)) = &host_output {
+    if let Some((host_result, next_pool_index)) = &mut host_output {
         job.pool.continue_from(*next_pool_index);
+        job.emit_errors.append(&mut host_result.errors);
     }
 
     let compiled = compile_template(&mut job);
@@ -9909,16 +11643,15 @@ pub fn compile_template_to_js_with_options<'a>(
     if !job.emit_errors.is_empty() {
         let template_origin = TemplateOrigin::InSource {
             path: file_path,
-            source: template,
+            source: &LineIndex::of_text(template),
             offset: 0,
             raw_offsets: None,
-            whole_file: false,
         };
         diagnostics.extend(emit_error_diagnostics(job.emit_errors, template, &template_origin));
         return Err(diagnostics);
     }
 
-    let emitter = JsEmitter::new();
+    let emitter = JsEmitter::new().for_version(options.angular_version);
 
     // Build a list of all statements to emit:
     // 1. Declarations (child view functions, pooled constants)
@@ -9973,9 +11706,8 @@ pub fn compile_template_to_js_with_options<'a>(
 
     // Generate code with optional source map
     if options.sourcemap {
-        let source_file = Arc::new(ParseSourceFile::new(template, file_path));
-        let (code, map) =
-            emitter.emit_statements_with_source_map(&all_statements, source_file, None);
+        let code = emitter.with_marks(true).emit_statements_code(&all_statements);
+        let (code, map) = code.into_code_and_map(file_path, template, Some(file_path));
         Ok(TemplateCompileOutput::with_source_map(code, map))
     } else {
         let code = emitter.emit_statements(&all_statements);
@@ -10005,6 +11737,7 @@ pub fn compile_template_for_hmr<'a>(
     let parse_options = ParseTemplateOptions {
         // Use preserve_whitespaces from options, defaulting to false (Angular's default)
         preserve_whitespaces: options.preserve_whitespaces.unwrap_or(false),
+        i18n_normalize_line_endings_in_icus: options.i18n_normalize_line_endings_in_icus,
         enable_block_syntax: true,
         enable_let_syntax: true,
         tokenize_expansion_forms: true,
@@ -10020,9 +11753,7 @@ pub fn compile_template_for_hmr<'a>(
         // locatable origin (same as `compile_component_template` /
         // `compile_template_for_linker`) and positions stay template-relative.
         let template_origin = TemplateOrigin::Unknown;
-        for error in &html_result.errors {
-            diagnostics.push(html_parse_error_diagnostic(error, &template_origin));
-        }
+        diagnostics.extend(html_parse_error_diagnostics(&html_result.errors, &template_origin));
         return Err(diagnostics);
     }
 
@@ -10041,6 +11772,7 @@ pub fn compile_template_for_hmr<'a>(
         angular_version: options.angular_version,
         enable_i18n_legacy_message_id_format: options.enable_i18n_legacy_message_id_format,
         i18n_trims_message_ids: !options.i18n_preserve_whitespace_for_legacy_extraction,
+        i18n_message_spans: options.sourcemap,
     };
     let transformer = HtmlToR3Transform::new(allocator, template, r3_transform_options)
         .with_untrimmed_nodes(untrimmed);
@@ -10048,9 +11780,7 @@ pub fn compile_template_for_hmr<'a>(
 
     if !r3_result.errors.is_empty() {
         let template_origin = TemplateOrigin::Unknown;
-        for error in &r3_result.errors {
-            diagnostics.push(html_parse_error_diagnostic(error, &template_origin));
-        }
+        diagnostics.extend(html_parse_error_diagnostics(&r3_result.errors, &template_origin));
         return Err(diagnostics);
     }
 
@@ -10081,6 +11811,7 @@ pub fn compile_template_for_hmr<'a>(
         relative_template_path: None,
         enable_debug_locations,
         template_source: None,
+        mapped_template: options.sourcemap.then_some(template),
         all_deferrable_deps_fn: None,
         defer_blocks: FxHashMap::default(),
         pool_starting_index: 0, // HMR template compilation starts from 0
@@ -10117,7 +11848,7 @@ pub fn compile_template_for_hmr<'a>(
         return Err(diagnostics);
     }
 
-    let emitter = JsEmitter::new();
+    let emitter = JsEmitter::new().for_version(options.angular_version);
 
     // Emit the template function
     let fn_expr = OutputExpression::Function(Box::new_in(compiled.template_fn, &allocator));
@@ -10285,6 +12016,11 @@ fn compile_component_host_bindings<'a>(
 
     // Get component name and selector
     let component_name = metadata.class_name.clone();
+    // Without a selector the bindings are sanitized for any host element. ngtsc
+    // did that for `ng-component` alone, which leaves a URL unsanitized on the
+    // `<a>` of `createComponent`'s `hostElement`; it has the sanitizer since the
+    // releases of `sanitizes_host_bindings_on_concrete_hosts`. The older ones
+    // are not copied: they are the ones that security fix is for.
     let component_selector = metadata.selector.clone().unwrap_or_else(|| Ident::from(""));
 
     // Convert HostMetadata to HostBindingInput
@@ -10293,6 +12029,7 @@ fn compile_component_host_bindings<'a>(
         host,
         component_name,
         component_selector,
+        host_bindings_span(metadata.class_name_span),
         TemplateSyntax::of(angular_version),
     );
 
@@ -10320,17 +12057,20 @@ fn compile_component_host_bindings<'a>(
 ///
 /// This function parses the host binding expressions from the decorator
 /// and creates the properly typed structures needed for ingestion.
+///
+/// The bindings are at `type_span`, where the component has its name, as in Angular's
+/// `createHostBindingsFunction`.
 fn convert_host_metadata_to_input<'a>(
     allocator: &'a Allocator,
     host: &HostMetadata<'a>,
     component_name: Ident<'a>,
     component_selector: Ident<'a>,
+    type_span: Span,
     syntax: TemplateSyntax,
 ) -> HostBindingInput<'a> {
     use oxc_allocator::FromIn;
 
     let binding_parser = BindingParser::with_syntax(allocator, syntax);
-    let empty_span = Span::empty(0);
 
     // Convert property bindings: "[class.active]" -> R3BoundAttribute
     let mut properties: OxcVec<'a, R3BoundAttribute<'a>> = OxcVec::new_in(&allocator);
@@ -10348,8 +12088,11 @@ fn convert_host_metadata_to_input<'a>(
         let (binding_type, final_name, unit) = parse_host_property_name(prop_name);
 
         // Parse the value expression
-        let value_str = allocator.alloc_str(value.as_str());
-        let parse_result = binding_parser.parse_binding(value_str, empty_span);
+        let value_str = allocator.alloc_str(crate::directive::compiler::host_property_expression(
+            binding_type,
+            value.as_str(),
+        ));
+        let parse_result = binding_parser.parse_binding(value_str, type_span);
 
         properties.push(R3BoundAttribute {
             name: Ident::from_in(final_name, &allocator),
@@ -10357,9 +12100,9 @@ fn convert_host_metadata_to_input<'a>(
             security_context: SecurityContext::None,
             value: parse_result.ast,
             unit: unit.map(|u| Ident::from_in(u, &allocator)),
-            source_span: empty_span,
-            key_span: empty_span,
-            value_span: Some(empty_span),
+            source_span: type_span,
+            key_span: type_span,
+            value_span: Some(type_span),
             i18n: None,
         });
     }
@@ -10381,7 +12124,7 @@ fn convert_host_metadata_to_input<'a>(
 
         // Parse the handler expression
         let value_str = allocator.alloc_str(value.as_str());
-        let parse_result = binding_parser.parse_event(value_str, empty_span);
+        let parse_result = binding_parser.parse_event(value_str, type_span);
 
         events.push(R3BoundEvent {
             name: Ident::from_in(effective_name, &allocator),
@@ -10389,9 +12132,9 @@ fn convert_host_metadata_to_input<'a>(
             handler: parse_result.ast,
             target: target.map(|t| Ident::from_in(t, &allocator)),
             phase: phase.map(|p| Ident::from_in(p.as_str(), &allocator)),
-            source_span: empty_span,
-            handler_span: empty_span,
-            key_span: empty_span,
+            source_span: type_span,
+            handler_span: type_span,
+            key_span: type_span,
         });
     }
 
@@ -10551,6 +12294,7 @@ fn compile_host_bindings_from_input<'a>(
 
     // Get component name and selector as atoms
     let component_name_atom = Ident::from_in(component_name, &allocator);
+    // `compile_component_host_bindings` says why it isn't `ng-component`.
     let component_selector =
         selector.map(|s| Ident::from_in(s, &allocator)).unwrap_or_else(|| Ident::from(""));
 
@@ -10560,6 +12304,7 @@ fn compile_host_bindings_from_input<'a>(
         &host,
         component_name_atom,
         component_selector,
+        Span::empty(0),
         TemplateSyntax::of(angular_version),
     );
     let mut job = ingest_host_binding_with_version(
@@ -10592,6 +12337,8 @@ pub struct LinkerHostBindingOutput {
     /// The next available pool index after host binding compilation.
     /// Used to continue constant numbering in template compilation.
     pub next_pool_index: u32,
+    /// The errors of the bindings. A declaration that has some must not link.
+    pub errors: std::vec::Vec<OxcDiagnostic>,
 }
 
 /// Compile host bindings for the linker, returning the emitted JS function + hostVars count.
@@ -10642,7 +12389,8 @@ pub fn compile_host_bindings_for_linker<'a>(
         emitter.emit_expression(&expr)
     })?;
 
-    Some(LinkerHostBindingOutput { fn_js, host_vars, declarations_js, next_pool_index })
+    let errors = result.errors;
+    Some(LinkerHostBindingOutput { fn_js, host_vars, declarations_js, next_pool_index, errors })
 }
 
 /// Output from compiling a template for the linker.
@@ -10653,11 +12401,11 @@ pub fn compile_host_bindings_for_linker<'a>(
 pub struct LinkerTemplateOutput {
     /// The declarations (child view functions, pooled constants) as JavaScript code.
     /// These need to be emitted before the `defineComponent` call.
-    pub declarations_js: String,
+    pub declarations_js: EmittedCode,
 
     /// The main template function as a JavaScript expression
     /// (`function ComponentName_Template(rf, ctx) { ... }`).
-    pub template_fn_js: String,
+    pub template_fn_js: EmittedCode,
 
     /// The next available pool index after template compilation.
     pub next_pool_index: u32,
@@ -10669,7 +12417,7 @@ pub struct LinkerTemplateOutput {
     pub vars: u32,
 
     /// The consts array as a JavaScript expression string, if any.
-    pub consts_js: Option<String>,
+    pub consts_js: Option<EmittedCode>,
 
     /// The ngContentSelectors array as a JavaScript expression string, if any.
     pub ng_content_selectors_js: Option<String>,
@@ -10678,6 +12426,19 @@ pub struct LinkerTemplateOutput {
     /// `animate.leave` and the version is v20.2.0 to v20.3.0. Angular's linker
     /// runs the same `addFeatures` as a full compile.
     pub animations_feature: bool,
+}
+
+/// How the linker parses a template, which depends on the version its library was compiled with.
+#[derive(Debug, Clone, Copy)]
+pub struct LinkerTemplateSyntax<'a> {
+    /// The component's `preserveWhitespaces`.
+    pub preserve_whitespaces: bool,
+    /// Whether `@if (…) {…}` is a block rather than text.
+    pub blocks: bool,
+    /// Whether `@let x = …;` is a declaration rather than text.
+    pub let_declarations: bool,
+    /// The component's `interpolation`.
+    pub interpolation: Option<InterpolationMarkers<'a>>,
 }
 
 /// Compile a template for the linker, returning all data needed to build a `defineComponent` call.
@@ -10691,46 +12452,55 @@ pub struct LinkerTemplateOutput {
 /// (and the earlier declarations of the scope) pooled, from `shared_pool` (see
 /// [`compile_host_bindings_for_linker`]), which gets what the template pools.
 ///
+/// `template_literal` is the file (as [`LineIndex::of_file`]) and the span of the string in it
+/// that `template` is the value of.
+///
 /// `has_directive_dependencies` is Angular's linker's `!isStandalone` or a directive,
 /// component or NgModule dependency. A `@defer` block with a dependency function counts too,
 /// and without any the template is compiled in DomOnly mode. `legacy_optional_chaining` is
-/// the declaration's `legacyOptionalChaining`.
+/// the declaration's `legacyOptionalChaining`. With `sourcemap`, the code has marks for the
+/// positions in the file.
 pub fn compile_template_for_linker<'a>(
     allocator: &'a Allocator,
     template: &'a str,
+    template_literal: (&LineIndex<'_>, Span),
     component_name: &str,
     file_path: &str,
-    preserve_whitespaces: bool,
+    syntax: &LinkerTemplateSyntax<'a>,
     core_namespace: &str,
     angular_version: Option<crate::AngularVersion>,
-    defer_block_deps: &[Option<&str>],
+    defer_block_deps: &[Option<std::borrow::Cow<'_, str>>],
     has_directive_dependencies: bool,
     legacy_optional_chaining: bool,
     pool_starting_index: u32,
     shared_pool: &mut SharedPool<'a>,
+    sourcemap: bool,
 ) -> Result<LinkerTemplateOutput, std::vec::Vec<OxcDiagnostic>> {
     use crate::pipeline::ingest::{IngestOptions, ingest_component_with_options};
     use oxc_allocator::FromIn;
 
     let mut diagnostics = std::vec::Vec::new();
+    let template_origin = || {
+        let (source, Span { start, end, .. }) = template_literal;
+        TemplateOrigin::of_literal(template, file_path, source, Span::new(start + 1, end - 1))
+    };
 
     // Stage 1: Parse HTML
     let parse_options = ParseTemplateOptions {
-        preserve_whitespaces,
-        enable_block_syntax: true,
-        enable_let_syntax: true,
+        preserve_whitespaces: syntax.preserve_whitespaces,
+        enable_block_syntax: syntax.blocks,
+        enable_let_syntax: syntax.let_declarations,
         tokenize_expansion_forms: true,
         syntax: TemplateSyntax::of(angular_version),
+        interpolation: syntax.interpolation.map(InterpolationMarkers::to_owned),
         ..Default::default()
     };
     let parser = HtmlParser::with_options(allocator, template, file_path, &parse_options);
     let html_result = parser.parse();
 
     if !html_result.errors.is_empty() {
-        let template_origin = TemplateOrigin::Unknown;
-        for error in &html_result.errors {
-            diagnostics.push(html_parse_error_diagnostic(error, &template_origin));
-        }
+        let template_origin = template_origin();
+        diagnostics.extend(html_parse_error_diagnostics(&html_result.errors, &template_origin));
         return Err(diagnostics);
     }
 
@@ -10746,16 +12516,16 @@ pub fn compile_template_for_linker<'a>(
     let r3_transform_options = R3TransformOptions {
         collect_comment_nodes: parse_options.collect_comment_nodes,
         angular_version,
+        i18n_message_spans: sourcemap,
         ..R3TransformOptions::default()
     };
-    let transformer = HtmlToR3Transform::new(allocator, template, r3_transform_options);
+    let transformer = HtmlToR3Transform::new(allocator, template, r3_transform_options)
+        .with_interpolation(syntax.interpolation);
     let r3_result = transformer.transform(nodes);
 
     if !r3_result.errors.is_empty() {
-        let template_origin = TemplateOrigin::Unknown;
-        for error in &r3_result.errors {
-            diagnostics.push(html_parse_error_diagnostic(error, &template_origin));
-        }
+        let template_origin = template_origin();
+        diagnostics.extend(html_parse_error_diagnostics(&r3_result.errors, &template_origin));
         return Err(diagnostics);
     }
 
@@ -10769,9 +12539,13 @@ pub fn compile_template_for_linker<'a>(
         .into_iter()
         .enumerate()
         .map(|(i, span)| {
-            let deps_fn = defer_block_deps.get(i).copied().flatten().map(|source| {
+            let deps_fn = defer_block_deps.get(i).and_then(Option::as_deref).map(|source| {
                 OutputExpression::RawSource(oxc_allocator::Box::new_in(
-                    RawSourceExpr { source: Ident::from_in(source, &allocator), source_span: None },
+                    RawSourceExpr {
+                        source: Ident::from_in(source, &allocator),
+                        is_copy: false,
+                        source_span: None,
+                    },
                     &allocator,
                 ))
             });
@@ -10798,6 +12572,7 @@ pub fn compile_template_for_linker<'a>(
         relative_template_path: None,
         enable_debug_locations: false,
         template_source: None,
+        mapped_template: sourcemap.then_some(template),
         all_deferrable_deps_fn: None,
         defer_blocks,
         pool_starting_index,
@@ -10825,7 +12600,7 @@ pub fn compile_template_for_linker<'a>(
     diagnostics.extend(job.diagnostics.into_iter());
 
     if !job.emit_errors.is_empty() {
-        let template_origin = TemplateOrigin::Unknown;
+        let template_origin = template_origin();
         diagnostics.extend(emit_error_diagnostics(job.emit_errors, template, &template_origin));
         return Err(diagnostics);
     }
@@ -10834,7 +12609,9 @@ pub fn compile_template_for_linker<'a>(
     let decls = job.root.decl_count.unwrap_or(0);
     let vars = job.root.vars.unwrap_or(0);
 
-    let emitter = JsEmitter::with_core_namespace(core_namespace);
+    let emitter = JsEmitter::with_core_namespace(core_namespace)
+        .for_version(angular_version)
+        .with_marks(sourcemap);
 
     // Emit consts array as JS expression
     let consts_js = if !job.consts.is_empty() {
@@ -10881,7 +12658,7 @@ pub fn compile_template_for_linker<'a>(
                 &allocator,
             ))
         };
-        Some(emitter.emit_expression(&consts_expr))
+        Some(emitter.emit_expression_code(&consts_expr))
     } else {
         None
     };
@@ -10891,12 +12668,12 @@ pub fn compile_template_for_linker<'a>(
         job.content_selectors.take().map(|expr| emitter.emit_expression(&expr));
 
     // The main template function goes inline in the definition, as in Angular's output
-    let template_fn_js = emitter.emit_expression(&OutputExpression::Function(
+    let template_fn_js = emitter.emit_expression_code(&OutputExpression::Function(
         oxc_allocator::Box::new_in(compiled.template_fn, &allocator),
     ));
-    let declarations_js = emitter.emit_statements(&compiled.declarations);
+    let declarations_js = emitter.emit_statements_code(&compiled.declarations);
 
-    Ok(LinkerTemplateOutput {
+    let mut output = LinkerTemplateOutput {
         declarations_js,
         template_fn_js,
         next_pool_index,
@@ -10905,7 +12682,15 @@ pub fn compile_template_for_linker<'a>(
         consts_js,
         ng_content_selectors_js,
         animations_feature,
-    })
+    };
+    if sourcemap {
+        let positions = TemplatePositions::of_literal(template_origin());
+        let codes = [&mut output.declarations_js, &mut output.template_fn_js];
+        for code in codes.into_iter().chain(&mut output.consts_js) {
+            code.resolve_positions(|offset| positions.get(offset));
+        }
+    }
+    Ok(output)
 }
 
 #[cfg(test)]
@@ -12156,7 +13941,8 @@ import { NgModule, Component } from '@angular/core';
 
 @Component({
     selector: 'app-root',
-    template: '<div>Hello</div>'
+    template: '<div>Hello</div>',
+    standalone: false
 })
 export class AppComponent {}
 
@@ -12197,18 +13983,19 @@ export class AppModule {}
         let source = r#"
 import { Component, Directive, Injectable, Pipe, NgModule } from '@angular/core';
 
-@Pipe({ name: 'myPipe' })
+@Pipe({ name: 'myPipe', standalone: false })
 export class MyPipe {}
 
 @Injectable({ providedIn: 'root' })
 export class MyService {}
 
-@Directive({ selector: '[myDirective]' })
+@Directive({ selector: '[myDirective]', standalone: false })
 export class MyDirective {}
 
 @Component({
     selector: 'app-root',
-    template: '<div myDirective>{{ value | myPipe }}</div>'
+    template: '<div myDirective>{{ value | myPipe }}</div>',
+    standalone: false
 })
 export class AppComponent {
     value = 'test';

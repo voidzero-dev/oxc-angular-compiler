@@ -13,49 +13,29 @@
 //! them the way TypeScript resolves its symbol. Anything that can't be
 //! followed gives [`PathEnd::Unknown`], and the caller keeps today's output.
 //!
-//! The shapes are also kept for the whole process (see [`FILE_SHAPES`]):
-//! each transform call has its own analyzer, a package's typings are large
+//! The shapes are kept for the whole process (see [`super::modules`]): each
+//! transform call has its own analyzer, a package's typings are large
 //! (`@angular/core` reads about 670 KB), and a dev server or watch build
 //! compiles the files importing one project file again and again.
 
+use std::cell::OnceCell;
 use std::path::Path;
-use std::sync::{Arc, LazyLock, Mutex, PoisonError};
-use std::time::SystemTime;
 
-use oxc_allocator::Allocator;
 use oxc_ast::ast::{
     Declaration, ExportDefaultDeclarationKind, ImportDeclarationSpecifier, Program, Statement,
     TSEnumDeclaration, TSImportEqualsDeclaration, TSModuleReference, TSNamespaceDeclarationBody,
 };
-use oxc_parser::Parser;
 use oxc_semantic::{Scoping, SemanticBuilder};
 use oxc_span::SourceType;
-use oxc_syntax::constant_value::ConstantValue;
 use rustc_hash::{FxHashMap, FxHashSet};
 
+use super::modules::{FileId, Searched};
 use super::{CrossFileAnalyzer, Inner, MAX_EXPORT_CHAIN};
-
-/// The shapes of the files (package and project files alike) any analyzer
-/// has read, by the path the resolver gives (a real path), with the
-/// [`FileStamp`] they were read at. A file whose stamp changed is read
-/// again, and one that can't be read any more is forgotten.
-static FILE_SHAPES: LazyLock<Mutex<FileShapes>> = LazyLock::new(Mutex::default);
-
-type FileShapes = FxHashMap<String, (FileStamp, Arc<EnumShape>)>;
-
-/// When a file was last changed, and its size.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct FileStamp {
-    modified: Option<SystemTime>,
-    len: u64,
-}
+use crate::component::ambient_enum_reads::{EnumMembers, enum_members};
 
 /// Names in one scope: a file's top level, or the exported members of the
 /// namespaces of one name.
 type Scope = FxHashMap<String, Binding>;
-
-/// The member values of a `const enum`, by member name.
-pub(crate) type EnumMembers = FxHashMap<String, ConstantValue>;
 
 /// What a name is bound to in a [`Scope`]. One name can be a `const enum`
 /// and a namespace at once: TypeScript merges them.
@@ -100,9 +80,12 @@ struct Binding {
 /// [`CrossFileAnalyzer::type_path_end`]).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub(crate) enum PathEnd {
-    /// A value, or anything that can't be followed: today's output.
+    /// Anything that can't be followed: today's output.
     #[default]
     Unknown,
+    /// A name with a value declaration: a class, function, variable, plain
+    /// enum or a namespace holding more than types.
+    Value,
     /// A `const enum`: no value in ngtsc's `typeToValue`.
     ConstEnum,
     /// Only an interface or type alias (no value declaration).
@@ -122,7 +105,8 @@ enum Export {
     /// `export const enum X`, `export { X as Y }`, `export default X`: the
     /// top-level binding it names.
     Local(String),
-    /// `export { name as Y } from 'spec'`, `export type` too.
+    /// `export { name as Y } from 'spec'`, `export type` too (see
+    /// [`EnumShape::type_only_exports`]).
     From { spec: String, name: String },
     /// `export * as Y from 'spec'`.
     Namespace { spec: String },
@@ -136,10 +120,25 @@ enum Export {
 pub(super) struct EnumShape {
     locals: Scope,
     exports: FxHashMap<String, Export>,
-    /// The specifiers of `export * from`, in source order.
-    stars: Vec<String>,
+    /// The specifiers of `export * from`, in source order, and whether each
+    /// is an `export type *`.
+    stars: Vec<(String, bool)>,
     /// `export =`: the module's exports can't be read.
     opaque: bool,
+    /// The exports written with `type` (`export type { X }`): the module has
+    /// no value under that name, whatever the name ends at.
+    type_only_exports: FxHashSet<String>,
+    /// The imports written with `type`.
+    type_only_imports: FxHashSet<String>,
+}
+
+/// What a walk of [`Inner::export_path`] went through.
+#[derive(Debug, Default)]
+struct Walked {
+    /// The paths already looked at.
+    seen: Searched,
+    /// Whether an import or export on the way is written with `type`.
+    type_only: bool,
 }
 
 impl CrossFileAnalyzer {
@@ -156,13 +155,27 @@ impl CrossFileAnalyzer {
         path: &[&str],
         from_file: &Path,
     ) -> PathEnd {
-        let Some(file) = self.inner.resolve_types(&from_file.to_string_lossy(), import_source)
-        else {
-            return PathEnd::Unknown;
+        self.export_end(import_source, path, from_file).0
+    }
+
+    /// [`Self::type_path_end`], and whether an import or export on the way is
+    /// written with `type`: the module then has no value to import under that
+    /// name, even when the name ends at a class.
+    pub(crate) fn export_end(
+        &self,
+        import_source: &str,
+        path: &[&str],
+        from_file: &Path,
+    ) -> (PathEnd, bool) {
+        let Some(file) = self.inner.types_of(from_file, import_source) else {
+            return (PathEnd::Unknown, false);
         };
-        self.inner
-            .export_path(&file, path, 0, &mut FxHashSet::default(), &Binding::path_end)
-            .unwrap_or_default()
+        let mut walked = Walked::default();
+        let end = self
+            .inner
+            .export_path(file, path, 0, &mut walked, &Binding::path_end)
+            .unwrap_or_default();
+        (end, walked.type_only)
     }
 
     /// The member values of the `const enum` that `path` (as in
@@ -178,9 +191,9 @@ impl CrossFileAnalyzer {
         from_file: &Path,
         ambient_only: bool,
     ) -> Option<EnumMembers> {
-        let file = self.inner.resolve_types(&from_file.to_string_lossy(), import_source)?;
+        let file = self.inner.types_of(from_file, import_source)?;
         self.inner
-            .export_path(&file, path, 0, &mut FxHashSet::default(), &|binding: &Binding| {
+            .export_path(file, path, 0, &mut Walked::default(), &|binding: &Binding| {
                 (binding.const_enum
                     && !(ambient_only && binding.concrete_enum)
                     && binding.members.is_none())
@@ -191,48 +204,60 @@ impl CrossFileAnalyzer {
 }
 
 impl Inner {
+    /// The file `spec`, as `from_file` writes it, names.
+    fn types_of(&self, from_file: &Path, spec: &str) -> Option<FileId> {
+        self.resolve_types_from(self.modules.id(&from_file.to_string_lossy()), spec)
+    }
+
     /// `at_end` of the binding `path` ends at, when the module `file`
     /// exports `path[0]`: `Some(T::default())` when unsure, `None` when it
-    /// doesn't export that name. `seen` holds the `(file, path)` pairs
-    /// already looked at, so a cycle or a second way to the same file ends.
+    /// doesn't export that name, or `walked` was there already.
     fn export_path<T: Default>(
         &self,
-        file: &str,
+        file: FileId,
         path: &[&str],
         depth: u16,
-        seen: &mut FxHashSet<(String, String)>,
+        walked: &mut Walked,
         at_end: &impl Fn(&Binding) -> T,
     ) -> Option<T> {
         let (name, rest) = path.split_first()?;
-        if !seen.insert((file.to_string(), path.join("."))) {
+        if !walked.seen.insert(file, path) {
             return None;
         }
         if depth > MAX_EXPORT_CHAIN {
             return Some(T::default());
         }
-        let Some(shape) = self.enum_shape(file) else { return Some(T::default()) };
+        let Some(facts) = self.modules.facts(file) else { return Some(T::default()) };
+        let Some(shape) = &facts.shape else { return Some(T::default()) };
         if shape.opaque {
             return Some(T::default());
         }
+        walked.type_only |= shape.type_only_exports.contains(*name);
         match shape.exports.get(*name) {
             Some(Export::Local(local)) => {
-                Some(self.local_path(file, &shape, local, rest, depth, seen, at_end))
+                Some(self.local_path(file, shape, local, rest, depth, walked, at_end))
             }
             Some(Export::From { spec, name }) => {
                 let path: Vec<&str> =
                     std::iter::once(name.as_str()).chain(rest.iter().copied()).collect();
-                Some(self.module_path(file, spec, &path, depth, seen, at_end))
+                Some(self.module_path(file, spec, &path, depth, walked, at_end))
             }
             Some(Export::Namespace { spec }) if !rest.is_empty() => {
-                Some(self.module_path(file, spec, rest, depth, seen, at_end))
+                Some(self.module_path(file, spec, rest, depth, walked, at_end))
             }
             Some(Export::Namespace { .. } | Export::Other) => Some(T::default()),
             // `export *` leaves out `default`.
             None if *name == "default" => None,
             // Only a plain `export *` adds names: `export * as ns` adds one.
-            None => shape.stars.iter().find_map(|spec| match self.resolve_types(file, spec) {
-                Some(target) => self.export_path(&target, path, depth + 1, seen, at_end),
-                None => Some(T::default()),
+            None => shape.stars.iter().find_map(|(spec, type_only)| {
+                let Some(target) = self.resolve_types_from(file, spec) else {
+                    return Some(T::default());
+                };
+                let before = walked.type_only;
+                let end = self.export_path(target, path, depth + 1, walked, at_end);
+                walked.type_only =
+                    if end.is_some() { walked.type_only || *type_only } else { before };
+                end
             }),
         }
     }
@@ -241,15 +266,15 @@ impl Inner {
     /// has to export `path[0]`.
     fn module_path<T: Default>(
         &self,
-        file: &str,
+        file: FileId,
         spec: &str,
         path: &[&str],
         depth: u16,
-        seen: &mut FxHashSet<(String, String)>,
+        walked: &mut Walked,
         at_end: &impl Fn(&Binding) -> T,
     ) -> T {
-        self.resolve_types(file, spec)
-            .and_then(|target| self.export_path(&target, path, depth + 1, seen, at_end))
+        self.resolve_types_from(file, spec)
+            .and_then(|target| self.export_path(target, path, depth + 1, walked, at_end))
             .unwrap_or_default()
     }
 
@@ -258,105 +283,49 @@ impl Inner {
     #[expect(clippy::too_many_arguments)]
     fn local_path<T: Default>(
         &self,
-        file: &str,
+        file: FileId,
         shape: &EnumShape,
         local: &str,
         rest: &[&str],
         depth: u16,
-        seen: &mut FxHashSet<(String, String)>,
+        walked: &mut Walked,
         at_end: &impl Fn(&Binding) -> T,
     ) -> T {
         let Some(binding) = shape.locals.get(local) else { return T::default() };
+        walked.type_only |= shape.type_only_imports.contains(local);
         match &binding.import {
             Some(Import::Named { spec, name }) => {
                 let path: Vec<&str> =
                     std::iter::once(name.as_str()).chain(rest.iter().copied()).collect();
-                self.module_path(file, spec, &path, depth, seen, at_end)
+                self.module_path(file, spec, &path, depth, walked, at_end)
             }
             Some(Import::Namespace { spec }) if !rest.is_empty() => {
-                self.module_path(file, spec, rest, depth, seen, at_end)
+                self.module_path(file, spec, rest, depth, walked, at_end)
             }
             Some(Import::Namespace { .. }) => T::default(),
             None => binding.walk(rest).map(at_end).unwrap_or_default(),
         }
     }
-
-    /// The [`EnumShape`] of `file`, read on first use. `None` when it can't
-    /// be read or parsed.
-    fn enum_shape(&self, file: &str) -> Option<Arc<EnumShape>> {
-        if let Some(shape) = self.enum_shapes.borrow().get(file) {
-            return Some(Arc::clone(shape));
-        }
-        let shape = cached_shape(file)?;
-        self.enum_shapes.borrow_mut().insert(file.to_string(), Arc::clone(&shape));
-        Some(shape)
-    }
 }
 
-/// The [`EnumShape`] of `file`, from [`FILE_SHAPES`] while the file keeps
-/// its modification time and size.
-fn cached_shape(file: &str) -> Option<Arc<EnumShape>> {
-    let forget = || {
-        FILE_SHAPES.lock().unwrap_or_else(PoisonError::into_inner).remove(file);
-    };
-    let Ok(meta) = std::fs::metadata(file) else {
-        forget();
-        return None;
-    };
-    let stamp = FileStamp { modified: meta.modified().ok(), len: meta.len() };
-    let cached = FILE_SHAPES
-        .lock()
-        .unwrap_or_else(PoisonError::into_inner)
-        .get(file)
-        .filter(|(read_at, _)| *read_at == stamp)
-        .map(|(_, shape)| Arc::clone(shape));
-    if cached.is_some() {
-        return cached;
-    }
-    // Read without the lock: another thread may read the same file too.
-    let Some(shape) = read_shape(file) else {
-        forget();
-        return None;
-    };
-    let shape = Arc::new(shape);
-    FILE_SHAPES
-        .lock()
-        .unwrap_or_else(PoisonError::into_inner)
-        .insert(file.to_string(), (stamp, Arc::clone(&shape)));
-    Some(shape)
+/// The [`EnumShape`] of `program`, a file of `source_type`.
+pub(super) fn enum_shape_of(program: &Program<'_>, source_type: SourceType) -> EnumShape {
+    collect_enum_shape(program, source_type.is_typescript_definition())
 }
 
-/// Read and parse `file` into its [`EnumShape`].
-fn read_shape(file: &str) -> Option<EnumShape> {
-    let source = std::fs::read_to_string(file).ok()?;
-    let allocator = Allocator::default();
-    let source_type = SourceType::from_path(file).unwrap_or_default();
-    let parsed = Parser::new(&allocator, &source, source_type).parse();
-    if parsed.fatal_error {
-        return None;
-    }
-    // The member values: only a file with a `const enum` needs them.
-    let scoping = source.contains("enum").then(|| {
-        SemanticBuilder::new().with_enum_eval(true).build(&parsed.program).semantic.into_scoping()
-    });
-    let declaration_file = source_type.is_typescript_definition();
-    Some(collect_enum_shape(&parsed.program, declaration_file, scoping.as_ref()))
+/// The scoping of a file with its enum members evaluated, built for the
+/// first `const enum`: few files have one.
+struct EnumValues<'p, 'a> {
+    program: &'p Program<'a>,
+    scoping: OnceCell<Scoping>,
 }
 
-/// The members of the `const enum` `e` that `scoping` evaluated.
-fn enum_members(e: &TSEnumDeclaration<'_>, scoping: Option<&Scoping>) -> EnumMembers {
-    let mut members = EnumMembers::default();
-    let (Some(scoping), Some(scope)) = (scoping, e.body.scope_id.get()) else { return members };
-    for member in &e.body.members {
-        let Some(name) = member.id.static_name().as_str() else { continue };
-        if let Some(value) = scoping
-            .get_binding(scope, name.into())
-            .and_then(|symbol| scoping.get_enum_member_value(symbol))
-        {
-            members.insert(name.to_string(), value.clone());
-        }
+impl EnumValues<'_, '_> {
+    fn scoping(&self) -> &Scoping {
+        self.scoping.get_or_init(|| {
+            SemanticBuilder::new().with_enum_eval(true).build(self.program).semantic.into_scoping()
+        })
     }
-    members
 }
 
 /// Record the `const enum` `e` in `binding`. `ambient` is whether it is in
@@ -365,7 +334,7 @@ fn add_const_enum(
     binding: &mut Binding,
     e: &TSEnumDeclaration<'_>,
     ambient: bool,
-    scoping: Option<&Scoping>,
+    scoping: &Scoping,
 ) {
     binding.const_enum = true;
     binding.concrete_enum |= !(ambient || e.declare);
@@ -395,6 +364,8 @@ impl Binding {
             && self.import.is_none()
         {
             PathEnd::NoValue
+        } else if self.value_decl {
+            PathEnd::Value
         } else {
             PathEnd::Unknown
         }
@@ -443,11 +414,7 @@ impl Binding {
 /// `.d.ts` file: without `export {}`, `export ... from`, `export *`,
 /// `export =` or `export default <expr>`, its top-level declarations are
 /// exported even without `export` (TypeScript's `ExportContext`).
-fn collect_enum_shape(
-    program: &Program<'_>,
-    declaration_file: bool,
-    scoping: Option<&Scoping>,
-) -> EnumShape {
+fn collect_enum_shape(program: &Program<'_>, declaration_file: bool) -> EnumShape {
     let export_context = declaration_file
         && !program.body.iter().any(|stmt| match stmt {
             Statement::ExportNamedDeclaration(_)
@@ -458,18 +425,20 @@ fn collect_enum_shape(
             _ => false,
         });
     let mut shape = EnumShape::default();
-    let mut walk = Walk { scoping, next_block: 0, blocks: Vec::new() };
+    let values = &EnumValues { program, scoping: OnceCell::new() };
+    let mut walk = Walk { values, next_block: 0, blocks: Vec::new() };
     for stmt in &program.body {
         match stmt {
             Statement::ImportDeclaration(import) => {
                 let Some(spec) = import.source.value.as_str() else { continue };
+                let type_only = import.import_kind.is_type();
                 for specifier in import.specifiers.iter().flatten() {
                     let (local, import) = match specifier {
                         ImportDeclarationSpecifier::ImportSpecifier(s) => (
                             &s.local.name,
                             Import::Named {
                                 spec: spec.to_string(),
-                                name: s.imported.name().to_string(),
+                                name: s.imported.name().into_string(),
                             },
                         ),
                         ImportDeclarationSpecifier::ImportDefaultSpecifier(s) => (
@@ -480,7 +449,12 @@ fn collect_enum_shape(
                             (&s.local.name, Import::Namespace { spec: spec.to_string() })
                         }
                     };
-                    shape.locals.entry(local.to_string()).or_default().import = Some(import);
+                    shape.locals.entry(local.into_string()).or_default().import = Some(import);
+                    let is_type = matches!(specifier,
+                        ImportDeclarationSpecifier::ImportSpecifier(s) if s.import_kind.is_type());
+                    if is_type || type_only {
+                        shape.type_only_imports.insert(local.into_string());
+                    }
                 }
             }
             Statement::ExportDeclaration(export) => {
@@ -488,37 +462,48 @@ fn collect_enum_shape(
             }
             Statement::ExportNamedDeclaration(export) => {
                 for spec in &export.specifiers {
-                    let local = spec.local.name().to_string();
+                    if export.export_kind.is_type() || spec.export_kind.is_type() {
+                        shape.type_only_exports.insert(spec.exported.name().into_string());
+                    }
+                    let local = spec.local.name().into_string();
                     add_export(&mut shape, &spec.exported.name(), Export::Local(local));
                 }
             }
             Statement::ExportFromDeclaration(export) => {
                 let Some(spec) = export.source.value.as_str() else { continue };
                 for specifier in &export.specifiers {
-                    let name = specifier.local.name().to_string();
+                    if export.export_kind.is_type() || specifier.export_kind.is_type() {
+                        shape.type_only_exports.insert(specifier.exported.name().into_string());
+                    }
+                    let name = specifier.local.name().into_string();
                     let how = Export::From { spec: spec.to_string(), name };
                     add_export(&mut shape, &specifier.exported.name(), how);
                 }
             }
             Statement::ExportAllDeclaration(export) => {
                 let Some(spec) = export.source.value.as_str() else { continue };
+                let type_only = export.export_kind.is_type();
                 match &export.exported {
                     Some(name) => {
+                        if type_only {
+                            shape.type_only_exports.insert(name.name().into_string());
+                        }
                         let how = Export::Namespace { spec: spec.to_string() };
                         add_export(&mut shape, &name.name(), how);
                     }
-                    None => shape.stars.push(spec.to_string()),
+                    None => shape.stars.push((spec.to_string(), type_only)),
                 }
             }
             Statement::ExportDefaultDeclaration(export) => {
                 let how = match &export.declaration {
                     ExportDefaultDeclarationKind::Identifier(id) => {
-                        Export::Local(id.name.to_string())
+                        Export::Local(id.name.into_string())
                     }
                     // `export default interface I {}` binds `I` too.
                     ExportDefaultDeclarationKind::TSInterfaceDeclaration(iface) => {
-                        shape.locals.entry(iface.id.name.to_string()).or_default().type_decl = true;
-                        Export::Local(iface.id.name.to_string())
+                        shape.locals.entry(iface.id.name.into_string()).or_default().type_decl =
+                            true;
+                        Export::Local(iface.id.name.into_string())
                     }
                     _ => Export::Other,
                 };
@@ -586,7 +571,7 @@ fn declare_in(
         Declaration::TSEnumDeclaration(e) => {
             let binding = bind(scope, names, &e.id.name);
             if e.r#const {
-                add_const_enum(binding, e, ambient, walk.scoping);
+                add_const_enum(binding, e, ambient, walk.values.scoping());
             } else {
                 binding.value_decl = true;
             }
@@ -637,7 +622,7 @@ const MANY_BLOCKS: u32 = u32::MAX;
 
 /// State while reading a file's declarations.
 struct Walk<'s> {
-    scoping: Option<&'s Scoping>,
+    values: &'s EnumValues<'s, 's>,
     /// The id the next namespace block gets.
     next_block: u32,
     /// The namespace blocks being read, outermost first.
@@ -816,14 +801,15 @@ fn resolve_aliases(top: &mut Scope) {
 fn collect_alias_targets<'s>(
     scope: &'s Scope,
     chain: &mut Vec<&'s Scope>,
-    key: &mut Vec<String>,
+    key: &mut Vec<&'s str>,
     found: &mut Vec<(Vec<String>, AliasTarget)>,
 ) {
     chain.push(scope);
     for (name, binding) in scope {
-        key.push(name.clone());
+        key.push(name);
         if let Some(alias) = &binding.alias {
-            found.push((key.clone(), alias_target(chain, alias, &binding.alias_blocks)));
+            let key = key.iter().map(ToString::to_string).collect();
+            found.push((key, alias_target(chain, alias, &binding.alias_blocks)));
         }
         if let Some(members) = &binding.members {
             collect_alias_targets(members, chain, key, found);

@@ -9,6 +9,25 @@
  */
 export declare const __napiBindingTarget: 'native' | 'wasm32-wasi' | 'wasm32-wasip1'
 
+/**
+ * The files imports lead to and what they hold, kept for the next files.
+ *
+ * With `resolveImportedValues`, the compiler looks up and reads the files the
+ * compiled file imports, directly or not. Files compiled with the same
+ * `ModuleCache` share that work; without one, each does it again.
+ *
+ * It is believed as it is: call `clear` when a file changes, appears or goes
+ * away.
+ */
+export declare class ModuleCache {
+  constructor()
+  /**
+   * Forget everything. A file being compiled meanwhile may still use what
+   * was known before.
+   */
+  clear(): void
+}
+
 /** Angular version for version-conditional behavior. */
 export interface AngularVersion {
   /** Major version number (e.g., 19 for Angular 19.0.0). */
@@ -57,8 +76,7 @@ export interface ClassMetadataNapiCompileResult {
 /**
  * Compile class metadata for an Angular decorated class (async).
  *
- * This is the async version of `compileClassMetadataSync`. Use this when
- * compiling class metadata in a non-blocking context.
+ * Runs on a worker thread.
  */
 export declare function compileClassMetadata(
   source: string,
@@ -182,8 +200,7 @@ export declare function compileForHmrSync(
 /**
  * Compile an Angular template to JavaScript (async).
  *
- * This is the async version of `compileTemplateSync`. Use this when
- * compiling templates in a non-blocking context.
+ * Runs on a worker thread.
  */
 export declare function compileTemplate(
   template: string,
@@ -216,6 +233,11 @@ export interface ComponentExtractionResult {
  * The result equals `TransformResult.hmrFingerprint` for the same source
  * and class names, so a build tool can compare the two to decide between an
  * HMR update (equal: only those values changed) and a full reload.
+ *
+ * # Errors
+ *
+ * Throws when the source nests too deep for the calling thread and a thread with a
+ * larger stack could not be started.
  */
 export declare function componentHmrFingerprint(
   source: string,
@@ -254,8 +276,8 @@ export interface ComponentHmrUpdateOptions {
 export interface ComponentHmrUpdateResult {
   /**
    * The update module, or an empty string when there is nothing to send:
-   * the class is not a compiled `@Component`, its template is empty, its
-   * `templateUrl` is missing from the resources (see `missingTemplateUrl`),
+   * the class is not a compiled `@Component`, its `templateUrl` is empty or
+   * missing from the resources (see `missingTemplateUrl`),
    * or compiling failed (see `errors`).
    */
   hmrModule: string
@@ -284,6 +306,11 @@ export interface ComponentHmrUpdateResult {
    * resources. Read the ones that can be read and call again.
    */
   missingStyleUrls: Array<string>
+  /**
+   * The inline styles that `resolvedResources.processedStyles` does not
+   * have. Process them and call again.
+   */
+  unprocessedStyles: Array<InlineStyle>
   /**
    * The HMR fingerprint of the source for `compiledClassNames` (as
    * `componentHmrFingerprint` computes it), or `null` when it did not
@@ -487,6 +514,11 @@ export declare function encodeComponentId(componentId: string): string
  * # Returns
  *
  * A `ComponentExtractionResult` containing all found elements.
+ *
+ * # Errors
+ *
+ * Throws when the source nests deeper than 5000 levels, or too deep for the calling
+ * thread when a thread with a larger stack could not be started.
  */
 export declare function extractAngularComponentByAst(
   source: string,
@@ -507,6 +539,11 @@ export declare function extractAngularComponentByAst(
  * # Returns
  *
  * A vector of `ExtractedComponentMetadata` for each component found.
+ *
+ * # Errors
+ *
+ * Throws when the source nests deeper than 5000 levels, or too deep for the calling
+ * thread when a thread with a larger stack could not be started.
  */
 export declare function extractComponentMetadataSync(
   source: string,
@@ -516,14 +553,14 @@ export declare function extractComponentMetadataSync(
 /**
  * Extract templateUrl and styleUrls from all @Component decorators in a file (async).
  *
- * This is the async version of `extractComponentUrlsSync`. Use this when
- * extracting URLs in a non-blocking context. Pass the `TransformOptions` the
- * file will be transformed with, so the URLs are read the same way.
+ * Runs on a worker thread. Pass the `TransformOptions` the file will be
+ * transformed with, so the URLs are read the same way, and the `ModuleCache`.
  */
 export declare function extractComponentUrls(
   source: string,
   filename: string,
   options?: TransformOptions | undefined | null,
+  moduleCache?: ModuleCache | undefined | null,
 ): Promise<ComponentUrls>
 
 /** Extracted component metadata from a `@Component` decorator. */
@@ -557,10 +594,17 @@ export interface ExtractedComponentMetadata {
   styleUrls: Array<string>
   /** Whether this is a standalone component. */
   standalone: boolean
-  /** View encapsulation mode: "Emulated" | "None" | "ShadowDom". */
-  encapsulation: string
-  /** Change detection strategy: "Default" | "OnPush". */
-  changeDetection: string
+  /**
+   * View encapsulation mode: "Emulated" | "None" | "ShadowDom" |
+   * "ExperimentalIsolatedShadowDom".
+   */
+  encapsulation: 'Emulated' | 'None' | 'ShadowDom' | 'ExperimentalIsolatedShadowDom'
+  /**
+   * Change detection strategy the decorator sets: "OnPush" | "Eager" |
+   * "Default" (the name of "Eager" before v22). Without one Angular uses
+   * "OnPush" since v22, and "Default" before.
+   */
+  changeDetection?: 'OnPush' | 'Eager' | 'Default'
   /** Host bindings and listeners. */
   host?: ComponentHostMetadata
   /** Component imports (for standalone components). */
@@ -805,6 +849,11 @@ export interface HostMetadataInput {
  * and emits the namespace imports they reference, canonicalized one alias
  * per module identity. See `dts_inject` in `oxc_angular_compiler` for the
  * full contract.
+ *
+ * # Errors
+ *
+ * Throws when the source nests too deep for the calling thread and a thread with a
+ * larger stack could not be started.
  */
 export declare function injectDtsDeclarations(
   source: string,
@@ -815,6 +864,11 @@ export declare function injectDtsDeclarations(
  * [`inject_dts_declarations`], plus `mappings` from the new code back to
  * `source` (source index 0), e.g. for a bundler `transform` hook. Injected
  * text is unmapped. Nothing injected gives no `mappings`.
+ *
+ * # Errors
+ *
+ * Throws when the source nests too deep for the calling thread and a thread with a
+ * larger stack could not be started.
  */
 export declare function injectDtsDeclarationsWithIdentityMap(
   source: string,
@@ -826,6 +880,11 @@ export declare function injectDtsDeclarationsWithIdentityMap(
  * existing declaration map to fit the new code. Original tokens keep their
  * mapping, injected text is unmapped. Nothing injected gives `mappings`
  * back as is; bad VLQ gives no `mappings`.
+ *
+ * # Errors
+ *
+ * Throws when the source nests too deep for the calling thread and a thread with a
+ * larger stack could not be started.
  */
 export declare function injectDtsDeclarationsWithMap(
   source: string,
@@ -866,6 +925,20 @@ export interface InjectorNapiCompileResult {
 }
 
 /**
+ * A style written in a component: in `styles`, or in a `<style>` element of
+ * its template.
+ */
+export interface InlineStyle {
+  /** The text, as the compiler reads it. */
+  source: string
+  /**
+   * The `templateUrl`, as written, of the template with the `<style>`
+   * element. Not set for a style in the component's file.
+   */
+  templateUrl?: string
+}
+
+/**
  * Link Angular partial declarations in a JavaScript file (async).
  *
  * This is the async version of `linkAngularPackageSync`. Use this when
@@ -897,7 +970,7 @@ export declare function linkAngularPackage(
  *
  * A `LinkResult` containing the linked code. If no partial declarations
  * were found, the original code is returned with `linked: false`. A
- * component whose template has errors is left as it is and reported in
+ * declaration that can't be linked is left as it is and reported in
  * `errors`.
  */
 export declare function linkAngularPackageSync(
@@ -921,6 +994,20 @@ export interface LinkOptions {
    * Default: false
    */
   sourcemap?: boolean
+  /**
+   * Write the lists of an NgModule for JIT compilation: `declarations`,
+   * `imports` and `exports` as arrays, unless one of them holds a forward
+   * declaration.
+   * Default: false, which writes them as functions
+   */
+  linkerJitMode?: boolean
+  /**
+   * What to do about a declaration that needs a newer Angular than
+   * `angularVersion` (its `minVersion`): report an error and leave it
+   * unlinked, or link it, with a warning or without.
+   * Default: `'error'`, as in Angular's linker
+   */
+  unknownDeclarationVersionHandling?: 'ignore' | 'warn' | 'error'
 }
 
 /** Result of linking Angular partial declarations. */
@@ -932,18 +1019,46 @@ export interface LinkResult {
   /** Whether any declarations were linked. */
   linked: boolean
   /**
-   * The errors of each component whose template has errors. That component
-   * is left as it is; a build should fail on them, as Angular's linker
-   * throws for them.
+   * The error of each declaration that can't be linked, such as a component
+   * whose template has errors or one that needs a newer Angular. That
+   * declaration is left as it is; a build should fail on them, as Angular's
+   * linker throws for them.
    */
   errors: Array<OxcError>
+  /**
+   * The declarations that need a newer Angular, with
+   * `unknownDeclarationVersionHandling: 'warn'`. They are linked.
+   */
+  warnings: Array<OxcError>
 }
+
+/**
+ * Minify a component's stylesheet that is not compiled into a component definition: in JIT mode,
+ * the component imports it and Angular scopes it at run time.
+ *
+ * # Arguments
+ *
+ * * `css` - The CSS to minify
+ * * `targets` - The browsers to support, as in `TransformOptions.componentStyleTargets`
+ *
+ * # Returns
+ *
+ * The minified CSS, or `css` as it is when it cannot be parsed.
+ *
+ * # Errors
+ *
+ * Throws when the CSS nests too deep to minify on the calling thread and a
+ * thread with a larger stack could not be started.
+ */
+export declare function minifyComponentStyle(
+  css: string,
+  targets?: StyleTargets | undefined | null,
+): string
 
 /**
  * Optimize an Angular package file for better tree-shaking (async).
  *
- * This is the async version of `optimizeAngularPackageSync`. Use this when
- * optimizing packages in a non-blocking context.
+ * Runs on a worker thread.
  */
 export declare function optimizeAngularPackage(
   code: string,
@@ -954,8 +1069,8 @@ export declare function optimizeAngularPackage(
 /**
  * Options for the Angular build optimizer.
  *
- * The optimizer applies transformations to pre-compiled Angular packages
- * (from node_modules/@angular/*) to enable better tree-shaking.
+ * The optimizer applies transformations to compiled Angular code (packages such
+ * as node_modules/@angular/*, and applications) to enable better tree-shaking.
  */
 export interface OptimizeOptions {
   /** Generate source maps. */
@@ -971,10 +1086,24 @@ export interface OptimizeOptions {
    */
   wrapStaticMembers?: boolean
   /**
-   * Add `@__PURE__` annotations to top-level calls.
+   * Also wrap classes that TypeScript's `__decorate` helper is called for.
+   * Decorators can have side effects, so set it only for files known to have
+   * none (`sideEffects: false` in their `package.json`).
+   * Default: false
+   */
+  wrapDecorators?: boolean
+  /**
+   * Add `@__PURE__` annotations to top-level calls. Any call can have side
+   * effects, so set it to false for files not known to have none.
    * Default: true
    */
   markPure?: boolean
+  /**
+   * Add `@__PURE__` annotations to top-level `new InjectionToken()`
+   * expressions, which have no side effects in any file.
+   * Default: true
+   */
+  markInjectionTokens?: boolean
   /**
    * Optimize TypeScript enum patterns to IIFEs.
    * Default: true
@@ -982,11 +1111,11 @@ export interface OptimizeOptions {
   adjustEnums?: boolean
 }
 
-/** Result of optimizing an Angular package file. */
+/** Result of optimizing a compiled Angular file. */
 export interface OptimizeResult {
   /** The optimized code. */
   code: string
-  /** Source map (if sourcemap option was enabled). */
+  /** Source map (if sourcemap option was enabled and the code changed). */
   map?: string
 }
 
@@ -1011,6 +1140,16 @@ export interface PipeCompileResult {
   errors: Array<OxcError>
 }
 
+/** An inline style and the CSS to use for it. */
+export interface ProcessedStyle {
+  /** `InlineStyle.source`. */
+  source: string
+  /** `InlineStyle.templateUrl`. */
+  templateUrl?: string
+  /** The CSS. */
+  css: string
+}
+
 /**
  * Pre-resolved external resources for file transformation.
  *
@@ -1028,6 +1167,31 @@ export interface ResolvedResources {
    * Pass as a plain object: `{ './styles.scss': ['compiled css'] }`, not `new Map()`.
    */
   styles: Record<string, string[]>
+  /**
+   * The CSS of inline styles, for a build tool that preprocesses those too.
+   *
+   * Only the compiler sees all of them (constants, `<style>` elements in
+   * templates). Pass `[]` to get the ones to process in the result's
+   * `unprocessedStyles`, then call again with their CSS. Without it,
+   * inline styles are plain CSS.
+   */
+  processedStyles?: Array<ProcessedStyle>
+}
+
+/**
+ * Browser versions, in the format of Lightning CSS's `targets`: the oldest
+ * version of each browser to support, as `major << 16 | minor << 8 | patch`.
+ */
+export interface StyleTargets {
+  android?: number
+  chrome?: number
+  edge?: number
+  firefox?: number
+  ie?: number
+  ios_saf?: number
+  opera?: number
+  safari?: number
+  samsung?: number
 }
 
 /** Result of compiling an Angular template. */
@@ -1072,6 +1236,8 @@ export interface TopLevelDeclarations {
  * * `filename` - The file path (for source maps and error messages)
  * * `options` - Transformation options
  * * `resolved_resources` - Optional pre-resolved external resources
+ * * `module_cache` - Shares what is read of imported files with the other
+ *   files compiled with it
  *
  * # Returns
  *
@@ -1082,6 +1248,7 @@ export declare function transformAngularFile(
   filename: string,
   options?: TransformOptions | undefined | null,
   resolvedResources?: ResolvedResources | undefined | null,
+  moduleCache?: ModuleCache | undefined | null,
 ): Promise<TransformResult>
 
 export declare function transformAngularFileSync(
@@ -1089,6 +1256,7 @@ export declare function transformAngularFileSync(
   filename: string,
   options?: TransformOptions | undefined | null,
   resolvedResources?: ResolvedResources | undefined | null,
+  moduleCache?: ModuleCache | undefined | null,
 ): TransformResult
 
 /** `transformForBrowserSync` on a worker thread */
@@ -1102,6 +1270,11 @@ export declare function transformForBrowser(
  * TypeScript stripped as `tsc` does it with Angular's settings (`experimentalDecorators`,
  * `useDefineForClassFields: false`, target ES2022) and `async` downleveled to generators, which zone.js needs;
  * JavaScript gets only the downleveling. Runtime helpers are imported from `@oxc-project/runtime`.
+ *
+ * # Errors
+ *
+ * Throws when the source nests too deep for the calling thread and a thread with a
+ * larger stack could not be started.
  */
 export declare function transformForBrowserSync(
   code: string,
@@ -1166,6 +1339,31 @@ export interface TransformOptions {
    */
   i18nPreserveWhitespaceForLegacyExtraction?: boolean
   /**
+   * The `i18nNormalizeLineEndingsInICUs` Angular compiler option.
+   *
+   * When `true`, `\r\n` in the switch value of an ICU of a `templateUrl` file is read as `\n`,
+   * as everywhere else in a template, which changes the ids of the messages with such an ICU.
+   * Set it to the value that the translations were extracted with. Defaults to `false`.
+   */
+  i18nNormalizeLineEndingsInICUs?: boolean
+  /**
+   * The `externalRuntimeStyles` Angular compiler option, for a development server that serves
+   * the stylesheets itself.
+   *
+   * When `true`, the files of `styleUrl`, `styleUrls` and the template's stylesheet `<link>`s
+   * need no `resolvedResources`: the component names them, resolved against its file, in
+   * `ɵɵExternalStylesFeature`, and the runtime loads them. Inline styles stay in the
+   * component. Defaults to `false`.
+   */
+  externalRuntimeStyles?: boolean
+  /**
+   * The `onlyExplicitDeferDependencyImports` Angular compiler option.
+   *
+   * When `true`, `@defer` loads only the classes of `deferredImports` with a dynamic
+   * `import()`, none of `imports`. Defaults to `false`.
+   */
+  onlyExplicitDeferDependencyImports?: boolean
+  /**
    * The `forbidOrphanComponents` Angular compiler option
    * (`angularCompilerOptions.forbidOrphanComponents` in `tsconfig.json`).
    *
@@ -1190,17 +1388,18 @@ export interface TransformOptions {
    * resolve against the working directory.
    *
    * When set, `ɵsetClassDebugInfo`'s `filePath` is relative to the first
-   * root that contains the file (and left out when none does). The names of
-   * `goog.getMsg` messages contain the shortest path relative to a root.
-   * When unset, both have the path given to the transform.
+   * root that contains the file (and left out when none does), and so is the
+   * path in the component IDs of HMR. The names of `goog.getMsg` messages
+   * contain the shortest path relative to a root. When unset, all have the
+   * path given to the transform.
    */
   rootDirs?: Array<string>
   /**
    * TypeScript's `ts.sys.useCaseSensitiveFileNames`. When `false` (macOS
    * and Windows by default), the paths made relative to `rootDirs` are
-   * lowercased, like ngtsc does: `ɵsetClassDebugInfo`'s `filePath` and the
-   * `ɵɵattachSourceLocations` path. The HMR id keeps its case. Defaults to
-   * `true`.
+   * lowercased, like ngtsc does: `ɵsetClassDebugInfo`'s `filePath`, the
+   * `ɵɵattachSourceLocations` path and the component IDs of HMR. Defaults
+   * to `true`.
    */
   useCaseSensitiveFileNames?: boolean
   /**
@@ -1221,23 +1420,67 @@ export interface TransformOptions {
    * turns it on in `tsconfig.json`).
    */
   strictInjectionParameters?: boolean
-  /** The CSS selector that identifies this component in a template. */
+  /**
+   * The `strictStandalone` Angular compiler option
+   * (`angularCompilerOptions.strictStandalone` in `tsconfig.json`).
+   *
+   * When `true`, a component, directive or pipe with `standalone: false` is
+   * an error (NG2023). Not used in JIT mode. Defaults to `false`, as in
+   * ngtsc.
+   */
+  strictStandalone?: boolean
+  /**
+   * The `compileNonExportedClasses` Angular compiler option
+   * (`angularCompilerOptions.compileNonExportedClasses` in `tsconfig.json`).
+   *
+   * When `false`, a class that the file doesn't export keeps its decorators
+   * and is not compiled, unless it is a standalone component, directive or
+   * pipe. Not used in JIT mode. Defaults to `true`, as in ngtsc.
+   */
+  compileNonExportedClasses?: boolean
+  /**
+   * TypeScript's `importHelpers` compiler option.
+   *
+   * The helpers of lowered decorators (`__decorate`, `__param`,
+   * `__metadata`) are imported from `tslib` when `true`, else declared in
+   * each file. For the classes of JIT mode, and those with `jit: true`.
+   * Defaults to the value in the tsconfig (`tsconfigPath`, with
+   * `crossFileElision` or `resolveImportedValues`), else `false`, as in
+   * TypeScript.
+   */
+  importHelpers?: boolean
+  /**
+   * TypeScript's `useDefineForClassFields` compiler option.
+   *
+   * For JIT mode, whose output is JavaScript: when `false`, a field's
+   * initializer runs in the constructor, after the parameter properties are
+   * assigned, and a field without one is dropped, as `tsc` does. Else fields
+   * stay class fields, whose initializers can't read a parameter property.
+   * AOT output is TypeScript: the transform that strips the types lowers its
+   * fields. For it, a derived class with fields gets the constructor `tsc`
+   * writes, by which Angular knows that the dependencies are those of the
+   * base class. Defaults to the value in the tsconfig (`tsconfigPath`, with
+   * `crossFileElision` or `resolveImportedValues`; without it there, whether
+   * its `target` is ES2022 or newer), else `true`.
+   */
+  useDefineForClassFields?: boolean
+  /** Has no effect: the selector comes from the decorator. */
   selector?: string
   /**
-   * Whether this component is standalone.
-   * When not set, defaults based on Angular version (true for v19+, false for v18-).
+   * Has no effect: whether a component is standalone comes from its decorator,
+   * else from `angularVersion` (true for v19+, false for v18-).
    */
   standalone?: boolean
   /**
-   * View encapsulation mode: "Emulated" | "None" | "ShadowDom".
-   * Defaults to "Emulated" if not specified.
+   * View encapsulation mode: "Emulated" | "None" | "ShadowDom" |
+   * "ExperimentalIsolatedShadowDom". Defaults to "Emulated".
+   *
+   * Only for `compileForHmr`. `transformAngularFile` reads it from the
+   * decorator, and `compileTemplate` compiles no styles.
    */
-  encapsulation?: string
-  /**
-   * Change detection strategy: "Default" | "OnPush".
-   * Defaults to "Default" if not specified.
-   */
-  changeDetection?: string
+  encapsulation?: 'Emulated' | 'None' | 'ShadowDom' | 'ExperimentalIsolatedShadowDom'
+  /** Has no effect: the strategy comes from the decorator. */
+  changeDetection?: 'OnPush' | 'Eager' | 'Default'
   /**
    * Project-wide `preserveWhitespaces` (`angularCompilerOptions`): the
    * default for components whose decorator does not set it.
@@ -1247,6 +1490,8 @@ export interface TransformOptions {
   /**
    * Host bindings metadata for the component.
    * Contains property bindings, attribute bindings, and event listeners.
+   *
+   * Only for `compileTemplate`. `transformAngularFile` reads it from the class.
    */
   host?: HostMetadataInput
   /**
@@ -1286,8 +1531,9 @@ export interface TransformOptions {
    * and to read `lib` / `target` (whether the global `Iterator` has a
    * value), following `extends`; under a tsconfig that lists `references`,
    * the referenced project that includes the file is used. A tsconfig that
-   * can't be found, read or parsed is ignored. Read once per process and
-   * again when one of its files changes.
+   * can't be found, read or parsed is ignored. Its `emitDecoratorMetadata`
+   * applies to the classes of JIT mode and those with `jit: true`. Read once
+   * per process and again when one of its files changes.
    */
   tsconfigPath?: string
   /**
@@ -1320,6 +1566,14 @@ export interface TransformOptions {
    */
   minifyComponentStyles?: boolean
   /**
+   * The browsers minified component styles have to work in.
+   *
+   * The minifier lowers syntax they do not support. By default it uses the
+   * latest syntax, also where the CSS has an older equivalent
+   * (`max-width: 1px` becomes `width<=1px`).
+   */
+  componentStyleTargets?: StyleTargets
+  /**
    * Compilation mode: `"full"` (default) or `"partial"`.
    *
    * - `"full"` emits fully-resolved Ivy definitions (`ɵɵdefineComponent`,
@@ -1329,7 +1583,7 @@ export interface TransformOptions {
    *   linker (also exposed by this package) to expand the declarations
    *   into full Ivy form at their build time.
    */
-  compilationMode?: string
+  compilationMode?: 'full' | 'partial'
   /**
    * Resolved import paths for host directives and other imports.
    *
@@ -1383,10 +1637,15 @@ export interface TransformResult {
    * ngtsc loads these like `styleUrls`, relative to the component file, but
    * they are only known once the template is parsed. A build tool can read
    * them, add them to `resolvedResources.styles` and transform again. Each
-   * one also has a COMPONENT_RESOURCE_NOT_FOUND entry in `errors` (one per
-   * component that links it).
+   * one also has an error NG2008 ("Could not find stylesheet file") in
+   * `errors` (one per component that links it).
    */
   missingLinkUrls: Array<string>
+  /**
+   * The inline styles that `resolvedResources.processedStyles` does not
+   * have. They are compiled as written. Empty without that option.
+   */
+  unprocessedStyles: Array<InlineStyle>
   /**
    * `.d.ts` type declarations for Angular classes.
    *

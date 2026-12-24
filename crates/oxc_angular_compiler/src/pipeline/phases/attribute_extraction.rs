@@ -11,13 +11,15 @@
 
 use std::ptr::NonNull;
 
+use oxc_diagnostics::OxcDiagnostic;
 use rustc_hash::{FxHashMap, FxHashSet};
 
 use crate::ast::r3::SecurityContext;
 use crate::ir::enums::BindingKind;
 use crate::ir::expression::IrExpression;
 use crate::ir::ops::{
-    ClassPropOp, CreateOp, CreateOpBase, ExtractedAttributeOp, StylePropOp, UpdateOp, XrefId,
+    ClassPropOp, ControlArguments, CreateOp, CreateOpBase, ExtractedAttributeOp, StylePropOp,
+    UpdateOp, XrefId,
 };
 use crate::pipeline::compilation::{ComponentCompilationJob, HostBindingCompilationJob};
 
@@ -218,6 +220,23 @@ fn process_view_attributes<'a>(
                         trusted_value_fn: None, // Set by resolve_sanitizers phase
                     };
                     extracted_attrs.push((prop_op.target, extracted));
+                }
+                // Before v21.2.0-next.2 (see `specialize_control_properties`).
+                UpdateOp::Control(control) if control.arguments != ControlArguments::None => {
+                    let extracted = ExtractedAttributeOp {
+                        base: CreateOpBase::default(),
+                        target: control.target,
+                        binding_kind: BindingKind::Property,
+                        namespace: None,
+                        name: control.name,
+                        value: None,
+                        security_context: control.security_context,
+                        truthy_expression: false,
+                        i18n_context: None,
+                        i18n_message: None,
+                        trusted_value_fn: None,
+                    };
+                    extracted_attrs.push((control.target, extracted));
                 }
                 UpdateOp::TwoWayProperty(twp_op) => {
                     let extracted = ExtractedAttributeOp {
@@ -579,6 +598,16 @@ pub fn extract_attributes_for_host(job: &mut HostBindingCompilationJob<'_>) {
                     // Mark this op for removal
                     ops_to_remove.push(std::ptr::NonNull::from(op));
                 }
+            }
+            // Angular extracts the name of a class or style without a value
+            // (`"[class.x]": ""`) for the element of the binding, which a host has not.
+            UpdateOp::StyleProp(StylePropOp { expression, .. })
+            | UpdateOp::ClassProp(ClassPropOp { expression, .. })
+                if expression.is_empty() =>
+            {
+                job.diagnostics.push(OxcDiagnostic::error(
+                    "All attributes should have an element-like target.",
+                ));
             }
             _ => {}
         }

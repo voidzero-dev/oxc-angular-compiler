@@ -7,6 +7,7 @@
 use std::borrow::Cow;
 
 use oxc_diagnostics::OxcDiagnostic;
+use oxc_span::Span;
 
 use crate::component::AngularVersion;
 
@@ -194,6 +195,74 @@ pub fn ng_error(code: ErrorCode, message: impl Into<Cow<'static, str>>) -> OxcDi
 #[cold]
 pub fn ng_warning(code: ErrorCode, message: impl Into<Cow<'static, str>>) -> OxcDiagnostic {
     OxcDiagnostic::warn(message).with_error_code_num(code.as_str())
+}
+
+/// Starts the message of an error of the expression parser.
+pub(crate) const PARSER_ERROR: &str = "Parser Error: ";
+
+/// The message of an error, with the position of the expression at the end when it is one of the
+/// expression parser: `Parser Error: ... in file.ts@7:17`. Port of `getParseError`, where the
+/// parser adds it.
+pub(crate) fn with_parser_position(
+    message: &str,
+    file: &str,
+    line: usize,
+    column: usize,
+) -> String {
+    if message.starts_with(PARSER_ERROR) {
+        format!("{message} in {file}@{line}:{column}")
+    } else {
+        message.to_string()
+    }
+}
+
+/// An error found while a class is read, at one node of the source. Port of
+/// `FatalDiagnosticError`: the class is not read any further.
+#[derive(Debug, Clone)]
+pub(crate) struct FatalError {
+    /// `None` for an error that ngtsc does not have, because it reads the whole
+    /// program where oxc reads one file.
+    code: Option<ErrorCode>,
+    message: String,
+    span: Span,
+    /// ngtsc's `relatedInformation`: other nodes of this file that explain it.
+    related: Vec<(Span, String)>,
+}
+
+impl FatalError {
+    #[cold]
+    pub(crate) fn new(code: ErrorCode, message: impl Into<String>, span: Span) -> Self {
+        Self { code: Some(code), message: message.into(), span, related: Vec::new() }
+    }
+
+    /// An error that ngtsc does not have.
+    #[cold]
+    pub(crate) fn without_code(message: impl Into<String>, span: Span) -> Self {
+        Self { code: None, message: message.into(), span, related: Vec::new() }
+    }
+
+    pub(crate) fn with_related(
+        mut self,
+        related: impl IntoIterator<Item = (Span, String)>,
+    ) -> Self {
+        self.related.extend(related);
+        self
+    }
+}
+
+impl From<FatalError> for OxcDiagnostic {
+    fn from(error: FatalError) -> Self {
+        let diagnostic = match error.code {
+            Some(code) => ng_error(code, error.message),
+            None => OxcDiagnostic::error(error.message),
+        };
+        error
+            .related
+            .into_iter()
+            .fold(diagnostic.with_label(error.span), |diagnostic, (span, message)| {
+                diagnostic.and_label(span.label(message))
+            })
+    }
 }
 
 /// Ends the message of each diagnostic whose code has a guide with the link to

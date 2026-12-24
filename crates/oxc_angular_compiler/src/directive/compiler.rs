@@ -15,6 +15,7 @@
 //! ```
 
 use oxc_allocator::{Allocator, Box, Vec};
+use oxc_diagnostics::OxcDiagnostic;
 use oxc_span::Span;
 use oxc_str::Ident;
 
@@ -35,7 +36,6 @@ use crate::pipeline::emit::{
     HostBindingCompilationResult, compile_host_bindings, emit_pooled_constant_value,
 };
 use crate::pipeline::ingest::{HostAttributes, HostBindingInput, ingest_host_binding_with_version};
-use crate::pipeline::phases::reify::unknown_event_target_error;
 use crate::pipeline::selector::{
     parse_selector_to_r3_selector as parse_css_to_r3, r3_selector_to_output_expr,
 };
@@ -55,6 +55,9 @@ pub struct DirectiveCompileResult<'a> {
     /// The next available pool index after compilation.
     /// Used to track constant pool usage across multiple directives in the same file.
     pub next_pool_index: u32,
+
+    /// What Angular throws while it compiles the host bindings.
+    pub errors: std::vec::Vec<OxcDiagnostic>,
 }
 
 /// Compiles a directive from its metadata.
@@ -78,6 +81,7 @@ pub fn compile_directive<'a>(
         pool_starting_index,
         &mut SharedPool::default(),
         angular_version,
+        None,
     )
 }
 
@@ -85,6 +89,7 @@ pub fn compile_directive<'a>(
 ///
 /// `shared_pool` holds what the earlier classes of the file pooled. The directive's query
 /// predicates reuse those literals and add to them, as ngtsc has one pool per file.
+/// `legacy_optional_chaining` is ngtsc's option of that name, for the host bindings.
 pub fn compile_directive_from_metadata<'a>(
     allocator: &'a Allocator,
     core_namespace: &'a str,
@@ -92,15 +97,17 @@ pub fn compile_directive_from_metadata<'a>(
     pool_starting_index: u32,
     shared_pool: &mut SharedPool<'a>,
     angular_version: Option<crate::AngularVersion>,
+    legacy_optional_chaining: Option<bool>,
 ) -> DirectiveCompileResult<'a> {
     // Build the base directive fields, passing pool_starting_index for host bindings
-    let (definition_map, next_pool_index, host_declarations) = build_base_directive_fields(
+    let (definition_map, next_pool_index, host_declarations, errors) = build_base_directive_fields(
         allocator,
         core_namespace,
         metadata,
         pool_starting_index,
         shared_pool,
         angular_version,
+        legacy_optional_chaining,
     );
 
     // Add features
@@ -116,16 +123,17 @@ pub fn compile_directive_from_metadata<'a>(
         statements.push(decl);
     }
 
-    DirectiveCompileResult { expression, statements, next_pool_index }
+    DirectiveCompileResult { expression, statements, next_pool_index, errors }
 }
 
 /// Builds the base directive definition map.
 ///
 /// Corresponds to `baseDirectiveFields()` in Angular's compiler.
 ///
-/// Returns a tuple of (entries, next_pool_index, host_declarations) where next_pool_index is the
-/// next available constant pool index after host binding compilation, and host_declarations
-/// contains any pooled constants (pure functions) from host binding compilation.
+/// Returns a tuple of (entries, next_pool_index, host_declarations, errors) where next_pool_index
+/// is the next available constant pool index after host binding compilation, host_declarations
+/// contains any pooled constants (pure functions) from host binding compilation, and errors are
+/// what Angular throws in it.
 fn build_base_directive_fields<'a>(
     allocator: &'a Allocator,
     core_namespace: &'a str,
@@ -133,9 +141,16 @@ fn build_base_directive_fields<'a>(
     pool_starting_index: u32,
     shared_pool: &mut SharedPool<'a>,
     angular_version: Option<crate::AngularVersion>,
-) -> (Vec<'a, LiteralMapEntry<'a>>, u32, oxc_allocator::Vec<'a, OutputStatement<'a>>) {
+    legacy_optional_chaining: Option<bool>,
+) -> (
+    Vec<'a, LiteralMapEntry<'a>>,
+    u32,
+    oxc_allocator::Vec<'a, OutputStatement<'a>>,
+    std::vec::Vec<OxcDiagnostic>,
+) {
     let mut entries = Vec::new_in(&allocator);
     let mut host_declarations = oxc_allocator::Vec::new_in(&allocator);
+    let mut errors = std::vec::Vec::new();
 
     // type: MyDirective
     entries.push(LiteralMapEntry::new(
@@ -218,8 +233,10 @@ fn build_base_directive_fields<'a>(
             next_pool_index,
             shared_pool,
             angular_version,
+            legacy_optional_chaining,
         ) {
             next_pool_index = new_pool_index;
+            errors = result.errors;
 
             // hostAttrs: [...] - static host attributes
             // Note: Property/TwoWayProperty bindings are excluded from hostAttrs
@@ -314,7 +331,7 @@ fn build_base_directive_fields<'a>(
         ));
     }
 
-    (entries, next_pool_index, host_declarations)
+    (entries, next_pool_index, host_declarations, errors)
 }
 
 /// Adds features to the definition map.
@@ -338,6 +355,17 @@ fn add_features<'a>(
             core_namespace,
             Identifiers::PROVIDERS_FEATURE,
             args,
+        ));
+    }
+
+    // InputTransformsFeature (before v19.1.7)
+    if angular_version.is_some_and(|v| v.needs_input_transforms_feature())
+        && metadata.inputs.iter().any(|input| input.transform_function.is_some())
+    {
+        features.push(create_feature_ref(
+            allocator,
+            core_namespace,
+            Identifiers::INPUT_TRANSFORMS_FEATURE,
         ));
     }
 
@@ -370,6 +398,18 @@ fn add_features<'a>(
             allocator,
             core_namespace,
             Identifiers::NG_ON_CHANGES_FEATURE,
+        ));
+    }
+
+    // ControlFeature
+    if let Some(control_create) = &metadata.control_create {
+        let mut args = Vec::new_in(&allocator);
+        args.push(control_create.pass_through_literal(allocator));
+        features.push(create_feature_call(
+            allocator,
+            core_namespace,
+            Identifiers::CONTROL_FEATURE,
+            args,
         ));
     }
 
@@ -657,6 +697,7 @@ fn compile_directive_host_bindings<'a>(
     pool_starting_index: u32,
     shared_pool: &mut SharedPool<'a>,
     angular_version: Option<crate::AngularVersion>,
+    legacy_optional_chaining: Option<bool>,
 ) -> Option<(HostBindingCompilationResult<'a>, u32)> {
     let host = &metadata.host;
 
@@ -675,6 +716,7 @@ fn compile_directive_host_bindings<'a>(
         host,
         directive_name,
         directive_selector,
+        metadata.type_span,
         TemplateSyntax::of(angular_version),
     );
 
@@ -685,7 +727,7 @@ fn compile_directive_host_bindings<'a>(
         input,
         pool_starting_index,
         angular_version,
-        None,
+        legacy_optional_chaining,
     );
     job.core_namespace = Ident::from(core_namespace);
     job.pool.inherit_shared(std::mem::take(shared_pool));
@@ -707,17 +749,20 @@ fn compile_directive_host_bindings<'a>(
 ///
 /// This function parses the property and listener strings and passes through
 /// the already-compiled attribute expressions.
+///
+/// The bindings are at `type_span`, where the directive has its name, as in Angular's
+/// `createHostBindingsFunction`.
 fn convert_r3_host_metadata_to_input<'a>(
     allocator: &'a Allocator,
     host: &R3HostMetadata<'a>,
     directive_name: Ident<'a>,
     directive_selector: Ident<'a>,
+    type_span: Span,
     syntax: TemplateSyntax,
 ) -> HostBindingInput<'a> {
     use oxc_allocator::FromIn;
 
     let binding_parser = BindingParser::with_syntax(allocator, syntax);
-    let empty_span = Span::empty(0);
 
     // Convert property bindings: "[class.active]" -> R3BoundAttribute
     let mut properties: Vec<'a, R3BoundAttribute<'a>> = Vec::new_in(&allocator);
@@ -735,8 +780,8 @@ fn convert_r3_host_metadata_to_input<'a>(
         let (binding_type, final_name, unit) = parse_host_property_name(prop_name);
 
         // Parse the value expression
-        let value_str = allocator.alloc_str(value.as_str());
-        let parse_result = binding_parser.parse_binding(value_str, empty_span);
+        let value_str = allocator.alloc_str(host_property_expression(binding_type, value.as_str()));
+        let parse_result = binding_parser.parse_binding(value_str, type_span);
 
         properties.push(R3BoundAttribute {
             name: Ident::from_in(final_name, &allocator),
@@ -744,9 +789,9 @@ fn convert_r3_host_metadata_to_input<'a>(
             security_context: SecurityContext::None,
             value: parse_result.ast,
             unit: unit.map(|u| Ident::from_in(u, &allocator)),
-            source_span: empty_span,
-            key_span: empty_span,
-            value_span: Some(empty_span),
+            source_span: type_span,
+            key_span: type_span,
+            value_span: Some(type_span),
             i18n: None,
         });
     }
@@ -767,7 +812,7 @@ fn convert_r3_host_metadata_to_input<'a>(
 
         // Parse the handler expression
         let value_str = allocator.alloc_str(value.as_str());
-        let parse_result = binding_parser.parse_event(value_str, empty_span);
+        let parse_result = binding_parser.parse_event(value_str, type_span);
 
         events.push(R3BoundEvent {
             name: Ident::from_in(effective_name, &allocator),
@@ -775,9 +820,9 @@ fn convert_r3_host_metadata_to_input<'a>(
             handler: parse_result.ast,
             target: target.map(|t| Ident::from_in(t, &allocator)),
             phase: phase.map(|p| Ident::from_in(p.as_str(), &allocator)),
-            source_span: empty_span,
-            handler_span: empty_span,
-            key_span: empty_span,
+            source_span: type_span,
+            handler_span: type_span,
+            key_span: type_span,
         });
     }
 
@@ -844,6 +889,16 @@ pub(crate) fn parse_host_property_name(name: &str) -> (BindingType, &str, Option
     }
 }
 
+/// The expression of a host property: like `_parseLegacyAnimation`, `undefined` for a legacy
+/// animation without a value.
+pub fn host_property_expression(binding_type: BindingType, value: &str) -> &str {
+    if value.is_empty() && binding_type == BindingType::LegacyAnimation {
+        "undefined"
+    } else {
+        value
+    }
+}
+
 /// A host listener name (without its parentheses) split as Angular's `parseEvent`
 /// does: the event name, its type, the legacy animation phase and the target.
 ///
@@ -880,30 +935,11 @@ pub(crate) fn classify_host_event(
 
 /// The event name and the target of an event binding's name: `window:resize` is `resize` on
 /// `window`. Any text before a `:` is a target, as in Angular's `parseEventListenerName`.
-pub(crate) fn parse_event_target(event_name: &str) -> (&str, Option<&str>) {
+pub fn parse_event_target(event_name: &str) -> (&str, Option<&str>) {
     match event_name.split_once(':') {
         Some((target, name)) => (js_trim(name), Some(js_trim(target))),
         None => (event_name, None),
     }
-}
-
-/// The error Angular throws when it emits the host listeners of a class (`(windows:resize)`
-/// or `windows:resize`): for the first one on a global target it does not know.
-pub(crate) fn host_event_target_error<'n>(
-    mut listeners: impl Iterator<Item = &'n str>,
-    angular_version: Option<crate::AngularVersion>,
-) -> Option<String> {
-    listeners.find_map(|name| {
-        let name = name.strip_prefix('(').and_then(|n| n.strip_suffix(')')).unwrap_or(name);
-        let (event, event_type, _, target) = classify_host_event(name);
-        // An animation listener has no target.
-        if event_type == ParsedEventType::Animation
-            && angular_version.is_none_or(|v| v.supports_animate_instructions())
-        {
-            return None;
-        }
-        unknown_event_target_error(target?, event)
-    })
 }
 
 /// Creates a feature call expression: ns.FeatureName(args)
@@ -1068,6 +1104,7 @@ mod tests {
         let metadata = R3DirectiveMetadata {
             name: Ident::from("MyDirective"),
             r#type: type_expr,
+            type_span: oxc_span::Span::empty(0),
             type_argument_count: 0,
             deps: None,
             selector: Some(Ident::from("[myDir]")),
@@ -1075,6 +1112,7 @@ mod tests {
             view_queries: Vec::new_in(&&allocator),
             host: R3HostMetadata::new(&allocator),
             uses_on_changes: false,
+            control_create: None,
             inputs: Vec::new_in(&&allocator),
             outputs: Vec::new_in(&&allocator),
             uses_inheritance: false,
@@ -1112,6 +1150,7 @@ mod tests {
         let metadata = R3DirectiveMetadata {
             name: Ident::from("TestDirective"),
             r#type: type_expr,
+            type_span: oxc_span::Span::empty(0),
             type_argument_count: 0,
             deps: None,
             selector: Some(Ident::from("[test]")),
@@ -1119,6 +1158,7 @@ mod tests {
             view_queries: Vec::new_in(&&allocator),
             host: R3HostMetadata::new(&allocator),
             uses_on_changes: false,
+            control_create: None,
             inputs,
             outputs,
             uses_inheritance: false,
@@ -1365,6 +1405,7 @@ mod tests {
         let metadata = R3DirectiveMetadata {
             name: Ident::from("FeatureDirective"),
             r#type: type_expr,
+            type_span: oxc_span::Span::empty(0),
             type_argument_count: 0,
             deps: None,
             selector: Some(Ident::from("[feature]")),
@@ -1372,6 +1413,7 @@ mod tests {
             view_queries: Vec::new_in(&&allocator),
             host: R3HostMetadata::new(&allocator),
             uses_on_changes: true,
+            control_create: None,
             inputs: Vec::new_in(&&allocator),
             outputs: Vec::new_in(&&allocator),
             uses_inheritance: true,
@@ -1407,6 +1449,7 @@ mod tests {
         let metadata = R3DirectiveMetadata {
             name: Ident::from("ExportDirective"),
             r#type: type_expr,
+            type_span: oxc_span::Span::empty(0),
             type_argument_count: 0,
             deps: None,
             selector: Some(Ident::from("[export]")),
@@ -1414,6 +1457,7 @@ mod tests {
             view_queries: Vec::new_in(&&allocator),
             host: R3HostMetadata::new(&allocator),
             uses_on_changes: false,
+            control_create: None,
             inputs: Vec::new_in(&&allocator),
             outputs: Vec::new_in(&&allocator),
             uses_inheritance: false,
@@ -1447,6 +1491,7 @@ mod tests {
         let metadata = R3DirectiveMetadata {
             name: Ident::from("BodyTemplateDirective"),
             r#type: type_expr,
+            type_span: oxc_span::Span::empty(0),
             type_argument_count: 0,
             deps: None,
             selector: Some(Ident::from("ng-template[body]")),
@@ -1454,6 +1499,7 @@ mod tests {
             view_queries: Vec::new_in(&&allocator),
             host: R3HostMetadata::new(&allocator),
             uses_on_changes: false,
+            control_create: None,
             inputs: Vec::new_in(&&allocator),
             outputs: Vec::new_in(&&allocator),
             uses_inheritance: false,
@@ -1502,6 +1548,7 @@ mod tests {
         let metadata = R3DirectiveMetadata {
             name: Ident::from("PrimaryButtonDirective"),
             r#type: type_expr,
+            type_span: oxc_span::Span::empty(0),
             type_argument_count: 0,
             deps: None,
             selector: Some(Ident::from("button.primary")),
@@ -1509,6 +1556,7 @@ mod tests {
             view_queries: Vec::new_in(&&allocator),
             host: R3HostMetadata::new(&allocator),
             uses_on_changes: false,
+            control_create: None,
             inputs: Vec::new_in(&&allocator),
             outputs: Vec::new_in(&&allocator),
             uses_inheritance: false,
@@ -1564,6 +1612,7 @@ mod tests {
         let metadata = R3DirectiveMetadata {
             name: Ident::from("TooltipTrigger"),
             r#type: type_expr,
+            type_span: oxc_span::Span::empty(0),
             type_argument_count: 0,
             deps: None,
             selector: Some(Ident::from("[uTooltip]")),
@@ -1571,6 +1620,7 @@ mod tests {
             view_queries: Vec::new_in(&&allocator),
             host: R3HostMetadata::new(&allocator),
             uses_on_changes: false,
+            control_create: None,
             inputs: Vec::new_in(&&allocator),
             outputs: Vec::new_in(&&allocator),
             uses_inheritance: false,
@@ -1630,6 +1680,7 @@ mod tests {
         let metadata = R3DirectiveMetadata {
             name: Ident::from("MyDirective"),
             r#type: type_expr,
+            type_span: oxc_span::Span::empty(0),
             type_argument_count: 0,
             deps: None,
             selector: Some(Ident::from("[myDir]")),
@@ -1637,6 +1688,7 @@ mod tests {
             view_queries: Vec::new_in(&&allocator),
             host: R3HostMetadata::new(&allocator),
             uses_on_changes: false,
+            control_create: None,
             inputs: Vec::new_in(&&allocator),
             outputs: Vec::new_in(&&allocator),
             uses_inheritance: false,

@@ -1,8 +1,9 @@
 //! Angular Build Optimizer for production builds.
 //!
-//! This module implements the Angular build optimizer, which applies JavaScript
-//! AST transformations to pre-compiled Angular packages (`node_modules/@angular/*`)
-//! to enable better tree-shaking.
+//! This module implements the Angular build optimizer: JavaScript transformations that let a
+//! bundler drop unused Angular code. It is a port of the "advanced optimizations" of the Angular
+//! CLI (`@angular/build`, `src/tools/oxc/oxc-transform.ts`), for pre-compiled packages
+//! (`node_modules/@angular/*`) as well as the compiled code of an application.
 //!
 //! ## Transformations
 //!
@@ -36,15 +37,32 @@ mod adjust_static_members;
 mod adjust_typescript_enums;
 mod elide_metadata;
 mod mark_top_level_pure;
+mod purity;
 
 use oxc_allocator::Allocator;
+use oxc_ast::ast::{
+    ArrowFunctionExpression, BlockStatement, CallExpression, Class, Function, FunctionBody,
+    FunctionType, NewExpression, Program, Statement,
+};
+use oxc_ast_visit::{Visit, walk};
 use oxc_parser::Parser;
 use oxc_span::SourceType;
+use oxc_syntax::scope::ScopeFlags;
 
-pub use adjust_static_members::AdjustStaticMembersTransformer;
-pub use adjust_typescript_enums::AdjustTypeScriptEnumsTransformer;
-pub use elide_metadata::ElideMetadataTransformer;
-pub use mark_top_level_pure::MarkTopLevelPureTransformer;
+use adjust_static_members::adjust_static_members;
+use adjust_typescript_enums::adjust_typescript_enums;
+use elide_metadata::is_metadata_call;
+use mark_top_level_pure::{is_markable_call, is_side_effect_free_constructor};
+use purity::has_pure_comment;
+
+use crate::output::source_map::{EmittedCode, MapFiles, Mark, MarkTokens};
+use crate::util::{is_line_break, plain_run};
+
+/// The pure annotation string.
+const PURE_ANNOTATION: &str = "/* @__PURE__ */ ";
+
+/// The pure annotation for IIFEs (uses #__PURE__ format to match Angular's output).
+const PURE_IIFE_ANNOTATION: &str = "/*#__PURE__*/";
 
 /// Options for the build optimizer.
 #[derive(Debug, Clone, Default)]
@@ -60,9 +78,20 @@ pub struct OptimizeOptions {
     /// Default: true
     pub wrap_static_members: bool,
 
-    /// Add `/* @__PURE__ */` annotations to top-level calls.
+    /// Also wrap classes that TypeScript's `__decorate` helper is called for. Decorators can have
+    /// side effects, so set it only for files known to have none (`sideEffects: false` in their
+    /// `package.json`).
+    pub wrap_decorators: bool,
+
+    /// Add `/* @__PURE__ */` annotations to top-level calls. Any call can have side effects, so
+    /// set it only for `@angular/*` files known to have none.
     /// Default: true
     pub mark_pure: bool,
+
+    /// Add `/* @__PURE__ */` annotations to top-level `new InjectionToken()` expressions, which
+    /// are free of side effects in any file.
+    /// Default: true
+    pub mark_injection_tokens: bool,
 
     /// Optimize TypeScript enum patterns to IIFEs.
     /// Default: true
@@ -70,32 +99,34 @@ pub struct OptimizeOptions {
 }
 
 impl OptimizeOptions {
-    /// Create options with all transformations enabled.
+    /// Create options with all transformations enabled, for a file without side effects.
     pub fn all() -> Self {
         Self {
             sourcemap: false,
             elide_metadata: true,
             wrap_static_members: true,
+            wrap_decorators: true,
             mark_pure: true,
+            mark_injection_tokens: true,
             adjust_enums: true,
         }
     }
 }
 
-/// Result of optimizing an Angular package file.
+/// Result of optimizing a JavaScript file.
 #[derive(Debug, Clone, Default)]
 pub struct OptimizeResult {
     /// The optimized code.
     pub code: String,
 
-    /// Source map (if sourcemap option was enabled).
+    /// Source map (if sourcemap option was enabled and the code changed).
     pub map: Option<String>,
 }
 
-/// Optimize an Angular package file for better tree-shaking.
+/// Optimize a compiled Angular file for better tree-shaking.
 ///
 /// This function applies the Angular build optimizer transformations to
-/// pre-compiled Angular packages. It parses the JavaScript, applies the
+/// compiled Angular code. It parses the JavaScript, applies the
 /// enabled transformations, and generates optimized output.
 ///
 /// # Arguments
@@ -114,8 +145,17 @@ pub fn optimize(
     filename: &str,
     options: OptimizeOptions,
 ) -> OptimizeResult {
-    // Parse JavaScript (Angular packages are pre-compiled JS, not TypeScript)
-    let source_type = SourceType::from_path(filename).unwrap_or(SourceType::mjs());
+    // Too deep to parse: return original code, as if parsing failed
+    if !crate::parser::source_fits(code) {
+        return OptimizeResult { code: code.to_string(), map: None };
+    }
+
+    // An application's `.ts` file is compiled to JavaScript already, where `a < b, c > (d)` is no
+    // call with type arguments.
+    let source_type = SourceType::from_path(filename)
+        .ok()
+        .filter(|source_type| !source_type.is_typescript())
+        .unwrap_or(SourceType::mjs());
     let parser_result = Parser::new(allocator, code, source_type).parse();
 
     // If parsing failed, return original code
@@ -123,45 +163,139 @@ pub fn optimize(
         return OptimizeResult { code: code.to_string(), map: None };
     }
 
-    let program = parser_result.program;
+    let sourcemap = options.sourcemap;
+    let mut optimizer = Optimizer {
+        source: code,
+        options,
+        edits: Vec::new(),
+        function_depth: 0,
+        class_depth: 0,
+        in_function_expression: false,
+    };
+    optimizer.visit_program(&parser_result.program);
+    let edits = optimizer.edits;
 
-    // Build up a list of transformations to apply.
-    // Each transformation produces a set of edits (deletions, replacements, insertions).
-    // We'll collect them all, sort by position, and apply them in reverse order.
-    let mut edits: Vec<Edit> = Vec::new();
-
-    // Phase 1: Elide Angular metadata
-    if options.elide_metadata {
-        let transformer = ElideMetadataTransformer::new();
-        edits.extend(transformer.transform(&program, code));
-    }
-
-    // Phase 2: Adjust static members (wrap in pure IIFE)
-    if options.wrap_static_members {
-        let transformer = AdjustStaticMembersTransformer::new();
-        edits.extend(transformer.transform(&program, code));
-    }
-
-    // Phase 3: Mark top-level calls as pure
-    if options.mark_pure {
-        let transformer = MarkTopLevelPureTransformer::new();
-        edits.extend(transformer.transform(&program, code));
-    }
-
-    // Phase 4: Adjust TypeScript enums
-    if options.adjust_enums {
-        let transformer = AdjustTypeScriptEnumsTransformer::new();
-        edits.extend(transformer.transform(&program, code));
-    }
-
-    // Apply edits
-    let (optimized_code, map) = if options.sourcemap {
+    let (code, map) = if edits.is_empty() {
+        (code.to_string(), None)
+    } else if sourcemap {
         apply_edits_with_sourcemap(code, edits, filename)
     } else {
         (apply_edits(code, edits), None)
     };
+    OptimizeResult { code, map }
+}
 
-    OptimizeResult { code: optimized_code, map }
+/// Collects the edits of all enabled transformations in one walk over the program.
+struct Optimizer<'s> {
+    source: &'s str,
+    options: OptimizeOptions,
+    edits: Vec<Edit>,
+    /// Number of functions around the current node.
+    function_depth: u32,
+    /// Number of classes around the current node.
+    class_depth: u32,
+    /// Whether the innermost function around the current node is a function expression (or
+    /// method) or an arrow function, not a function declaration.
+    in_function_expression: bool,
+}
+
+impl Optimizer<'_> {
+    /// The body of the program, a function or a block.
+    fn adjust_statements(&mut self, statements: &[Statement<'_>]) {
+        if self.options.adjust_enums {
+            adjust_typescript_enums(statements, self.source, &mut self.edits);
+        }
+        if self.options.wrap_static_members {
+            adjust_static_members(
+                statements,
+                self.source,
+                self.options.wrap_decorators,
+                &mut self.edits,
+            );
+        }
+    }
+
+    /// Whether the current node runs when the module does. The CLI counts all of a class out,
+    /// also what runs when the class is defined.
+    fn at_top_level(&self) -> bool {
+        self.function_depth == 0 && self.class_depth == 0
+    }
+
+    fn mark_pure(&mut self, position: u32, annotation: &str) {
+        // `a()` and `a().b()` start at one place, where one annotation is enough
+        let marked = self.edits.last().is_some_and(|edit| {
+            edit.start == position && edit.end == position && edit.priority == 0
+        });
+        if !marked && !has_pure_comment(self.source, position) {
+            self.edits.push(Edit::insert(position, annotation.to_string()));
+        }
+    }
+
+    fn in_function(&mut self, is_expression: bool, walk: impl FnOnce(&mut Self)) {
+        let outer = std::mem::replace(&mut self.in_function_expression, is_expression);
+        self.function_depth += 1;
+        walk(self);
+        self.function_depth -= 1;
+        self.in_function_expression = outer;
+    }
+}
+
+impl<'a> Visit<'a> for Optimizer<'_> {
+    fn visit_program(&mut self, program: &Program<'a>) {
+        self.adjust_statements(&program.body);
+        walk::walk_program(self, program);
+    }
+
+    fn visit_function_body(&mut self, body: &FunctionBody<'a>) {
+        self.adjust_statements(&body.statements);
+        walk::walk_function_body(self, body);
+    }
+
+    fn visit_block_statement(&mut self, block: &BlockStatement<'a>) {
+        self.adjust_statements(&block.body);
+        walk::walk_block_statement(self, block);
+    }
+
+    fn visit_function(&mut self, function: &Function<'a>, flags: ScopeFlags) {
+        let is_expression = function.r#type == FunctionType::FunctionExpression;
+        self.in_function(is_expression, |visitor| walk::walk_function(visitor, function, flags));
+    }
+
+    fn visit_arrow_function_expression(&mut self, function: &ArrowFunctionExpression<'a>) {
+        self.in_function(true, |visitor| walk::walk_arrow_function_expression(visitor, function));
+    }
+
+    fn visit_class(&mut self, class: &Class<'a>) {
+        self.class_depth += 1;
+        walk::walk_class(self, class);
+        self.class_depth -= 1;
+    }
+
+    fn visit_call_expression(&mut self, call: &CallExpression<'a>) {
+        if self.options.elide_metadata && self.in_function_expression && is_metadata_call(call) {
+            self.edits.push(Edit::replace(call.span.start, call.span.end, "void 0".to_string()));
+            return;
+        }
+        if self.options.mark_pure && self.at_top_level() && is_markable_call(call) {
+            let annotation = if call.callee.without_parentheses().is_function() {
+                PURE_IIFE_ANNOTATION
+            } else {
+                PURE_ANNOTATION
+            };
+            self.mark_pure(call.span.start, annotation);
+        }
+        walk::walk_call_expression(self, call);
+    }
+
+    fn visit_new_expression(&mut self, expr: &NewExpression<'a>) {
+        if (self.options.mark_pure
+            || (self.options.mark_injection_tokens && is_side_effect_free_constructor(expr)))
+            && self.at_top_level()
+        {
+            self.mark_pure(expr.span.start, PURE_ANNOTATION);
+        }
+        walk::walk_new_expression(self, expr);
+    }
 }
 
 /// A source code edit operation.
@@ -173,24 +307,36 @@ pub struct Edit {
     pub end: u32,
     /// Replacement text (empty for deletions)
     pub replacement: String,
-    /// Priority for ordering edits at the same position (higher = applied later)
+    /// Priority for ordering edits at the same position (higher = earlier in the output)
     pub priority: i32,
+    /// Where the replacement comes from, for the source map. Unmapped if empty.
+    pub marks: Vec<Mark>,
 }
 
 impl Edit {
     /// Create a deletion edit.
     pub fn delete(start: u32, end: u32) -> Self {
-        Self { start, end, replacement: String::new(), priority: 0 }
+        Self::replace(start, end, String::new())
     }
 
     /// Create a replacement edit.
     pub fn replace(start: u32, end: u32, replacement: String) -> Self {
-        Self { start, end, replacement, priority: 0 }
+        Self { start, end, replacement, priority: 0, marks: Vec::new() }
     }
 
     /// Create an insertion edit (at a position, replacing nothing).
     pub fn insert(position: u32, text: String) -> Self {
-        Self { start: position, end: position, replacement: text, priority: 0 }
+        Self::replace(position, position, text)
+    }
+
+    /// Create a replacement edit of generated code.
+    pub fn replace_with_code(start: u32, end: u32, code: EmittedCode) -> Self {
+        Self { marks: code.marks, ..Self::replace(start, end, code.code) }
+    }
+
+    /// Create an insertion edit of generated code.
+    pub fn insert_code(position: u32, code: EmittedCode) -> Self {
+        Self::replace_with_code(position, position, code)
     }
 
     /// Set the priority for this edit.
@@ -200,226 +346,176 @@ impl Edit {
     }
 }
 
-/// Apply edits to source code.
+/// Order edits as their texts appear in the output, and drop the ones that cannot apply: out of
+/// bounds, or inside a range that another edit replaces.
 ///
-/// Edits are sorted by position (descending) so that applying them
-/// from the end doesn't invalidate earlier positions.
-pub fn apply_edits(code: &str, mut edits: Vec<Edit>) -> String {
+/// At one position, the edit with the highest priority comes first, and of equal ones the last.
+fn resolve_edits(code: &str, mut edits: Vec<Edit>) -> Vec<Edit> {
+    edits.reverse();
+    edits.sort_by_key(|edit| (edit.start, std::cmp::Reverse(edit.priority)));
+    let mut replaced_until = 0;
+    edits.retain(|edit| {
+        let applies = edit.start >= replaced_until
+            && edit.start <= edit.end
+            && edit.end as usize <= code.len();
+        if applies {
+            replaced_until = edit.end;
+        }
+        applies
+    });
+    edits
+}
+
+/// Apply edits to source code.
+pub fn apply_edits(code: &str, edits: Vec<Edit>) -> String {
     if edits.is_empty() {
         return code.to_string();
     }
+    apply_resolved_edits(code, &resolve_edits(code, edits))
+}
 
-    // Sort edits by position (descending), then by priority (ascending)
-    // This ensures we process from end to start, and lower priority edits first
-    edits.sort_by(|a, b| match b.start.cmp(&a.start) {
-        std::cmp::Ordering::Equal => a.priority.cmp(&b.priority),
-        other => other,
-    });
-
-    let mut result = code.to_string();
-
+fn apply_resolved_edits(code: &str, edits: &[Edit]) -> String {
+    let inserted: usize = edits.iter().map(|edit| edit.replacement.len()).sum();
+    let mut result = String::with_capacity(code.len() + inserted);
+    let mut position = 0;
     for edit in edits {
-        let start = edit.start as usize;
-        let end = edit.end as usize;
-
-        // Bounds check
-        if start > result.len() || end > result.len() || start > end {
-            continue;
-        }
-
-        result = format!("{}{}{}", &result[..start], edit.replacement, &result[end..]);
+        result.push_str(&code[position..edit.start as usize]);
+        result.push_str(&edit.replacement);
+        position = edit.end as usize;
     }
-
+    result.push_str(&code[position..]);
     result
 }
 
-/// Apply edits to source code and generate a source map.
-///
-/// Uses the same edit-application algorithm as `apply_edits`, then generates
-/// a source map by finding where unchanged source segments appear in the
-/// actual output — guaranteeing the sourcemap is consistent with the output
-/// regardless of edit ordering.
+/// Apply edits to source code and generate a source map: the segments of the source that no edit
+/// touches map to where they came from.
 pub fn apply_edits_with_sourcemap(
     code: &str,
     edits: Vec<Edit>,
     filename: &str,
 ) -> (String, Option<String>) {
-    // Generate the output using the existing algorithm
-    let output = apply_edits(code, edits.clone());
+    apply_edits_with_map_files(code, edits, filename, &MapFiles::default())
+}
 
-    // Generate sourcemap by finding unchanged source segments in the actual output
-    let map = generate_sourcemap_from_edits(code, &output, edits, filename);
+/// A source with its edits applied, which can tell where a position of the result comes from.
+pub(crate) struct EditedSource {
+    pub code: String,
+    /// The source map, for the `filename` it was asked with.
+    pub map: Option<String>,
+    edits: Vec<Edit>,
+}
+
+impl EditedSource {
+    pub fn new(source: &str, edits: Vec<Edit>, sourcemap_for: Option<&str>) -> Self {
+        let edits = resolve_edits(source, edits);
+        let code = apply_resolved_edits(source, &edits);
+        let map = sourcemap_for.map(|filename| {
+            generate_sourcemap_from_edits(source, &code, &edits, filename, &MapFiles::default())
+        });
+        Self { code, map, edits }
+    }
+
+    /// The offset in the source of `offset` in [`Self::code`]: for one in the text of an edit,
+    /// where that edit starts.
+    pub fn source_offset(&self, offset: u32) -> u32 {
+        // The ends of the last edit before `offset`, in the code and in the source.
+        let (mut code_end, mut source_end) = (0, 0);
+        for edit in &self.edits {
+            let edit_start = code_end + (edit.start - source_end);
+            if offset < edit_start {
+                break;
+            }
+            let len = u32::try_from(edit.replacement.len()).unwrap_or(u32::MAX);
+            (code_end, source_end) = (edit_start.saturating_add(len), edit.end);
+            if offset < code_end {
+                return edit.start;
+            }
+        }
+        source_end + (offset - code_end)
+    }
+}
+
+/// [`apply_edits_with_sourcemap`] with marks that point into `files`, too.
+pub fn apply_edits_with_map_files(
+    code: &str,
+    edits: Vec<Edit>,
+    filename: &str,
+    files: &MapFiles,
+) -> (String, Option<String>) {
+    let edits = resolve_edits(code, edits);
+    let output = apply_resolved_edits(code, &edits);
+    let map = generate_sourcemap_from_edits(code, &output, &edits, filename, files);
     (output, Some(map))
 }
 
-/// Generate a source map by finding unchanged source segments in the actual output.
-///
-/// Instead of independently modeling how edits transform positions (which could
-/// diverge from `apply_edits`'s reverse-order mutating algorithm), this function:
-/// 1. Computes which source byte ranges are untouched by any edit
-/// 2. Locates each unchanged segment in the actual output string
-/// 3. Generates identity mappings for those segments
-///
-/// This guarantees the sourcemap is always consistent with the actual output.
+/// Generate the source map of `output`, which is `source` with `edits` applied. The edits are
+/// resolved ([`resolve_edits`]): in source order, none inside another.
 fn generate_sourcemap_from_edits(
     source: &str,
     output: &str,
-    edits: Vec<Edit>,
+    edits: &[Edit],
     filename: &str,
+    files: &MapFiles,
 ) -> String {
     let mut builder = oxc_sourcemap::SourceMapBuilder::default();
     builder.set_source_and_content(filename, source);
-
-    if edits.is_empty() {
-        // Identity mapping — every line maps 1:1
-        add_line_mappings_for_segment(&mut builder, source, (0, 0), (0, 0), None, None, false);
-        return builder.into_sourcemap().to_json_string();
-    }
-
-    // 1. Collect all edit boundary positions.
-    //    Every edit start/end position is a point where the output may differ from
-    //    the source. We need to split unchanged ranges at ALL edit positions —
-    //    including pure insertions (start == end) — because insertions embed new
-    //    text within what would otherwise be a contiguous source segment, breaking
-    //    `find(segment)` in step 3.
-    let code_len = source.len() as u32;
-    let mut boundary_points: Vec<u32> = Vec::new();
-    let mut deleted_ranges: Vec<(u32, u32)> = Vec::new();
-
-    for edit in &edits {
-        if edit.start > code_len || edit.end > code_len || edit.start > edit.end {
-            continue;
-        }
-        boundary_points.push(edit.start);
-        boundary_points.push(edit.end);
-        if edit.start < edit.end {
-            deleted_ranges.push((edit.start, edit.end));
-        }
-    }
-
-    boundary_points.push(0);
-    boundary_points.push(code_len);
-    boundary_points.sort_unstable();
-    boundary_points.dedup();
-
-    // Merge overlapping deleted ranges for quick overlap checks
-    deleted_ranges.sort_by_key(|r| r.0);
-    let mut merged_deleted: Vec<(u32, u32)> = Vec::new();
-    for (s, e) in deleted_ranges {
-        if let Some(last) = merged_deleted.last_mut() {
-            if s <= last.1 {
-                last.1 = last.1.max(e);
-                continue;
-            }
-        }
-        merged_deleted.push((s, e));
-    }
-
-    // 2. Compute unchanged source sub-ranges.
-    //    A sub-range [boundary[i], boundary[i+1]) is unchanged if it doesn't
-    //    overlap with any deletion range.
-    let mut unchanged: Vec<(u32, u32)> = Vec::new();
-    for window in boundary_points.windows(2) {
-        let (start, end) = (window[0], window[1]);
-        if start >= end {
-            continue;
-        }
-        // Check if this sub-range overlaps with any merged deletion
-        let overlaps = merged_deleted.iter().any(|(del_s, del_e)| start < *del_e && end > *del_s);
-        if !overlaps {
-            unchanged.push((start, end));
-        }
-    }
-
-    // 3. Compute the output byte offset for each unchanged segment and generate mappings.
-    //    Instead of using string search (which can false-match replacement text for
-    //    short segments like `}`), we compute the exact output position using the
-    //    edit shift formula:
-    //      output_pos(S) = S + Σ (replacement.len() - (end - start))
-    //                      for all edits where end <= S
-    //    This is exact for non-overlapping edits.
-
-    // Precompute edit shifts sorted by end position for efficient prefix-sum lookup
-    let mut edit_shifts: Vec<(u32, i64)> = edits
+    let mark_positions = edits
         .iter()
-        .filter(|e| e.start <= code_len && e.end <= code_len && e.start <= e.end)
-        .map(|e| (e.end, e.replacement.len() as i64 - (e.end as i64 - e.start as i64)))
-        .collect();
-    edit_shifts.sort_by_key(|(end, _)| *end);
+        .any(|edit| !edit.marks.is_empty())
+        .then(|| files.register(&mut builder, source));
 
-    // Source starts of edits that replace non-empty text with non-empty text. Such text maps
-    // to the start of what it replaced, also when it starts a line.
-    let mut replaced_starts: Vec<u32> = edits
-        .iter()
-        .filter(|e| e.start < e.end && e.end <= code_len && !e.replacement.is_empty())
-        .map(|e| e.start)
-        .collect();
-    replaced_starts.sort_unstable();
-    replaced_starts.dedup();
-
-    // `unchanged` is in ascending source order, so the edit-shift prefix sum and
-    // both line/column cursors only move forward: linear in the input size
-    // instead of rescanning from the start for every segment.
-    let mut shift_idx = 0;
-    let mut net_shift: i64 = 0;
+    // Both positions only move forward, so both cursors scan their string at most once.
     let mut src_cursor = LineColCursor::new(source);
     let mut out_cursor = LineColCursor::new(output);
-
-    for (src_start, src_end) in &unchanged {
-        let segment = &source[*src_start as usize..*src_end as usize];
-        if segment.is_empty() {
-            continue;
+    let mut src_start = 0;
+    let mut out_start = 0;
+    let mut tokens = MarkTokens::default();
+    for index in 0..=edits.len() {
+        let src_end = edits.get(index).map_or(source.len(), |edit| edit.start as usize);
+        let segment = &source[src_start..src_end];
+        let out_end = out_start + segment.len();
+        if !segment.is_empty() || edits.is_empty() {
+            let src_pos = src_cursor.line_col(src_start);
+            let out_pos = out_cursor.line_col(out_start);
+            tokens.finish_before(&mut builder, out_pos);
+            // What follows the segment can differ between the two sides, and decides
+            // whether a `\r` that ends the segment ends a line.
+            let src_after = source[src_end..].chars().next();
+            let out_after = output[out_end..].chars().next();
+            // Text that replaces other text maps to the start of what it replaced, also when it
+            // starts a line, unless it has marks of its own.
+            let map_trailing_line_start = edits[index..]
+                .iter()
+                .take_while(|edit| edit.start as usize == src_end)
+                .any(|edit| {
+                    edit.start < edit.end && !edit.replacement.is_empty() && edit.marks.is_empty()
+                });
+            let (out_pos, src_pos) = add_line_mappings_for_segment(
+                &mut builder,
+                segment,
+                out_pos,
+                src_pos,
+                out_after,
+                src_after,
+                map_trailing_line_start,
+            );
+            out_cursor.skip_to(out_end, out_pos);
+            src_cursor.skip_to(src_end, src_pos);
         }
-        // Compute output byte offset: src_start + net shift from all edits ending at or before src_start
-        while let Some((end, shift)) = edit_shifts.get(shift_idx) {
-            if *end > *src_start {
-                break;
+        if let Some(edit) = edits.get(index) {
+            if let Some(positions) = &mark_positions {
+                for mark in &edit.marks {
+                    let generated = out_cursor.line_col(out_end + mark.offset as usize);
+                    tokens.add(&mut builder, generated, positions.find(mark.position));
+                }
             }
-            net_shift += shift;
-            shift_idx += 1;
+            src_start = edit.end as usize;
+            out_start = out_end + edit.replacement.len();
         }
-        let output_byte_pos = (*src_start as i64 + net_shift) as usize;
-
-        debug_assert!(
-            output_byte_pos + segment.len() <= output.len()
-                && &output[output_byte_pos..output_byte_pos + segment.len()] == segment,
-            "Sourcemap: computed output position {output_byte_pos} does not match \
-             segment {:?} (src {}..{})",
-            &segment[..segment.len().min(20)],
-            src_start,
-            src_end,
-        );
-
-        let src_pos = src_cursor.line_col(*src_start as usize);
-        let out_pos = out_cursor.line_col(output_byte_pos);
-        // What follows the segment can differ between the two sides, and decides
-        // whether a `\r` that ends the segment ends a line.
-        let src_after = source[*src_end as usize..].chars().next();
-        let out_after = output[output_byte_pos + segment.len()..].chars().next();
-        let map_trailing_line_start = replaced_starts.binary_search(src_end).is_ok();
-        add_line_mappings_for_segment(
-            &mut builder,
-            segment,
-            out_pos,
-            src_pos,
-            out_after,
-            src_after,
-            map_trailing_line_start,
-        );
     }
+    tokens.finish(&mut builder);
 
     builder.into_sourcemap().to_json_string()
-}
-
-/// Whether `ch`, followed by `next`, ends a line. Lines end where a JS engine ends
-/// them (ECMAScript `LineTerminatorSequence`): at `\n`, `\r`, U+2028 and U+2029, with
-/// `\r\n` ending one line, at its `\n`.
-fn is_line_break(ch: char, next: Option<char>) -> bool {
-    match ch {
-        '\n' | '\u{2028}' | '\u{2029}' => true,
-        '\r' => next != Some('\n'),
-        _ => false,
-    }
 }
 
 /// Computes line and column (UTF-16 code units) for byte offsets in a string.
@@ -446,17 +542,29 @@ impl<'a> LineColCursor<'a> {
         Self { text, offset: 0, line: 0, col: 0 }
     }
 
+    /// Moves to `offset`, whose line and column are known, without a scan.
+    fn skip_to(&mut self, offset: usize, (line, col): (u32, u32)) {
+        (self.offset, self.line, self.col) = (offset, line, col);
+    }
+
     /// Line and column after every character that starts before `offset`.
+    #[expect(clippy::cast_possible_truncation, reason = "a source is under 4 GiB")]
     fn line_col(&mut self, offset: usize) -> (u32, u32) {
         if offset < self.offset {
             *self = Self::new(self.text);
         }
-        let mut chars = self.text[self.offset..].chars().peekable();
-        while let Some(ch) = chars.next() {
-            if self.offset >= offset {
+        let end = offset.min(self.text.len());
+        while self.offset < end {
+            // Most characters are one column wide and end no line.
+            let plain = plain_run(&self.text.as_bytes()[self.offset..end]);
+            self.offset += plain;
+            self.col += plain as u32;
+            if self.offset >= end {
                 break;
             }
-            if is_line_break(ch, chars.peek().copied()) {
+            let mut chars = self.text[self.offset..].chars();
+            let Some(ch) = chars.next() else { break };
+            if is_line_break(ch, chars.next()) {
                 self.line += 1;
                 self.col = 0;
             } else {
@@ -467,6 +575,32 @@ impl<'a> LineColCursor<'a> {
         (self.line, self.col)
     }
 }
+
+/// What an ASCII character is for the mappings of a segment.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Character {
+    Word,
+    Space,
+    Punctuation,
+    /// One that ends a line, and any that is not ASCII.
+    Other,
+}
+
+const CHARACTERS: [Character; 256] = {
+    let mut characters = [Character::Other; 256];
+    let mut byte = 0u8;
+    while byte.is_ascii() {
+        characters[byte as usize] = match byte {
+            b'\n' | b'\r' => Character::Other,
+            b'_' | b'$' => Character::Word,
+            b' ' | b'\t' | b'\x0B' | b'\x0C' => Character::Space,
+            _ if byte.is_ascii_alphanumeric() => Character::Word,
+            _ => Character::Punctuation,
+        };
+        byte += 1;
+    }
+    characters
+};
 
 /// Add source map mappings for an unchanged segment of source code.
 ///
@@ -485,6 +619,8 @@ impl<'a> LineColCursor<'a> {
 /// its own start mapping. The exception is `map_trailing_line_start`, set when the next thing
 /// is replacement text: it then maps to the start of the text it replaced, as it would in the
 /// middle of a line.
+///
+/// Returns the output and source positions of the end of the segment.
 fn add_line_mappings_for_segment(
     builder: &mut oxc_sourcemap::SourceMapBuilder,
     segment: &str,
@@ -493,16 +629,44 @@ fn add_line_mappings_for_segment(
     out_after: Option<char>,
     src_after: Option<char>,
     map_trailing_line_start: bool,
-) {
+) -> ((u32, u32), (u32, u32)) {
     // Add mapping at the start of this segment
     builder.add_token(out_line, out_col, src_line, src_col, Some(0), None);
     // Whether the current position already has a mapping, so it is not added twice.
     let mut mapped_here = true;
     let mut previous_is_word = false;
 
-    let mut chars = segment.chars().peekable();
-    while let Some(ch) = chars.next() {
-        let next = chars.peek().copied();
+    let bytes = segment.as_bytes();
+    let mut at = 0;
+    while at < bytes.len() {
+        // ASCII characters that end no line, which most are: one column wide.
+        let class = CHARACTERS[bytes[at] as usize];
+        if class != Character::Other {
+            let is_word = class == Character::Word;
+            let is_space = class == Character::Space;
+            if !(mapped_here || is_space || (is_word && previous_is_word)) {
+                builder.add_token(out_line, out_col, src_line, src_col, Some(0), None);
+            }
+            previous_is_word = is_word;
+            mapped_here = false;
+            // The rest of a word or of white space has no mapping.
+            let start = at;
+            at += 1;
+            if is_word || is_space {
+                while bytes.get(at).is_some_and(|&byte| CHARACTERS[byte as usize] == class) {
+                    at += 1;
+                }
+            }
+            let width = (at - start) as u32;
+            out_col += width;
+            src_col += width;
+            continue;
+        }
+
+        let mut chars = segment[at..].chars();
+        let Some(ch) = chars.next() else { break };
+        at += ch.len_utf8();
+        let next = chars.next();
         let is_last = next.is_none();
         // Columns are UTF-16 code units, as `LineColCursor` counts them.
         let width = ch.len_utf16() as u32;
@@ -542,6 +706,7 @@ fn add_line_mappings_for_segment(
         out_col += width;
         src_col += width;
     }
+    ((out_line, out_col), (src_line, src_col))
 }
 
 #[cfg(test)]
@@ -588,6 +753,37 @@ mod tests {
         let edits = vec![Edit::insert(5, " beautiful".to_string())];
         let result = apply_edits(code, edits);
         assert_eq!(result, "hello beautiful world");
+    }
+
+    /// Edits at one position: the highest priority first, then the last one added. An edit inside
+    /// a replaced range has nothing to apply to.
+    #[test]
+    fn test_edited_source_offsets() {
+        let edits = vec![
+            Edit::insert(0, "++".to_string()),
+            Edit::delete(2, 4),
+            Edit::replace(6, 7, "xyz".to_string()),
+        ];
+        let edited = EditedSource::new("0123456789", edits, None);
+        assert_eq!(edited.code, "++0145xyz789");
+        let offsets: Vec<_> = (0..=12).map(|offset| edited.source_offset(offset)).collect();
+        assert_eq!(offsets, [0, 0, 0, 1, 4, 5, 6, 6, 6, 7, 8, 9, 10]);
+    }
+
+    #[test]
+    fn test_apply_edits_order_and_nesting() {
+        let edits = vec![
+            Edit::insert(5, "a".to_string()),
+            Edit::insert(5, "b".to_string()),
+            Edit::insert(5, "c".to_string()).with_priority(1),
+            Edit::replace(6, 11, "x".to_string()),
+            Edit::insert(8, "lost".to_string()),
+            Edit::replace(7, 9, "lost".to_string()),
+            Edit::insert(11, "!".to_string()),
+            Edit::insert(12, "out of bounds".to_string()),
+        ];
+        assert_eq!(apply_edits("hello world", edits.clone()), "hellocba x!");
+        assert_eq!(apply_edits_with_sourcemap("hello world", edits, "x.js").0, "hellocba x!");
     }
 
     #[test]

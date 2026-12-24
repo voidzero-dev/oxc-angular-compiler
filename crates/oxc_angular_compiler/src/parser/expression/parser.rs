@@ -23,13 +23,17 @@ use crate::util::chars::js_trim;
 
 use super::lexer::{Lexer, Token};
 use super::{TemplateBindingParseResult, is_comment_only, strip_comments};
-use crate::parser::{MAX_CALL_STACK_ERROR, TemplateSyntax, depth_limit_reached, depth_limits};
+use crate::diagnostics::PARSER_ERROR;
+use crate::parser::{
+    InterpolationMarkers, MAX_CALL_STACK_ERROR, TemplateSyntax, depth_limit_reached, depth_limits,
+};
 
 /// Angular's error for an interpolation with a blank expression (`{{ }}`), raised by
 /// `splitInterpolation`; `column` is the offset of the `{{` in `input`.
 pub fn blank_interpolation_error(column: usize, input: &str) -> String {
     format!(
-        "Blank expressions are not allowed in interpolated strings at column {column} in [{input}]"
+        "{PARSER_ERROR}Blank expressions are not allowed in interpolated strings at column {column} \
+         in [{input}]"
     )
 }
 
@@ -38,7 +42,8 @@ pub fn blank_interpolation_error(column: usize, input: &str) -> String {
 /// in `input`.
 pub fn comment_only_interpolation_error(column: usize, input: &str) -> String {
     format!(
-        "Interpolation expression cannot only contain a comment at column {column} in [{input}]"
+        "{PARSER_ERROR}Interpolation expression cannot only contain a comment at column {column} \
+         in [{input}]"
     )
 }
 
@@ -128,6 +133,8 @@ pub struct Parser<'a> {
     syntax: TemplateSyntax,
     /// Whether a pipe with a capitalized name is a reference to its class.
     direct_pipe_references: bool,
+    /// What starts and ends an interpolation in the template.
+    markers: InterpolationMarkers<'a>,
     /// Parsing errors.
     errors: std::vec::Vec<ParseError>,
     /// Absolute offset in the template.
@@ -190,7 +197,7 @@ impl<'a> Parser<'a> {
         // Strip comments from the source before tokenizing. The stripped source is a prefix
         // of `source`, so it is borrowed rather than copied.
         // The lexer's errors are error tokens, reported when the parser reaches them.
-        let lexer = Lexer::with_syntax(allocator, strip_comments(source).stripped, syntax);
+        let lexer = Lexer::with_syntax(allocator, strip_comments(source, syntax).stripped, syntax);
         Self::with_tokens(allocator, lexer.tokenize(), source, offset, syntax)
     }
 
@@ -234,6 +241,7 @@ impl<'a> Parser<'a> {
             source,
             syntax,
             direct_pipe_references: false,
+            markers: InterpolationMarkers::default(),
             errors: std::vec::Vec::new(),
             absolute_offset: offset,
             template_offsets: None,
@@ -251,6 +259,13 @@ impl<'a> Parser<'a> {
             nesting: 0,
             too_deep: false,
         }
+    }
+
+    /// Sets what starts and ends an interpolation in the template.
+    #[must_use]
+    pub fn with_interpolation(mut self, markers: InterpolationMarkers<'a>) -> Self {
+        self.markers = markers;
+        self
     }
 
     /// Sets the template spans of the interpolations in the input (the interpolation
@@ -288,13 +303,15 @@ impl<'a> Parser<'a> {
     /// Reports an input that starts with an interpolation (`{{ }}`), which is not allowed
     /// in the expression of a binding, as Angular's `_checkNoInterpolation`.
     fn check_no_interpolation(&mut self) {
+        let InterpolationMarkers { start, end } = self.markers;
         // It looks for the `}}` from the second character on.
-        if self.source.starts_with("{{")
-            && Self::find_interpolation_end(&self.source[1..], "}}").is_some()
+        if self.source.starts_with(start)
+            && let Some(first) = self.source.chars().next()
+            && Self::find_interpolation_end(&self.source[first.len_utf8()..], end).is_some()
         {
-            // `{{{{` and `}}}}` give `{{` and `}}`.
             let error_msg = format!(
-                "Got interpolation ({{{{}}}}) where expression was expected at column 0 in [{}]",
+                "{PARSER_ERROR}Got interpolation ({start}{end}) where expression was expected at \
+                 column 0 in [{}]",
                 self.source
             );
             self.errors.push(ParseError::new(Default::default(), error_msg));
@@ -612,7 +629,7 @@ impl<'a> Parser<'a> {
                 } else {
                     // `of` gives `ngForOf`, `trackBy` gives `ngForTrackBy`.
                     let source = format!("{directive}{}", capitalize_first(&key.source));
-                    let source = Ident::from_in(source, &self.allocator);
+                    let source = Ident::from_in(source, self.allocator);
                     let key = TemplateBindingIdentifier { source, span: key.span };
                     self.parse_directive_keyword_bindings(key, &mut bindings);
                 }
@@ -681,7 +698,7 @@ impl<'a> Parser<'a> {
                     joined.push_str(&token.str_value);
                 }
             }
-            source = Ident::from_in(joined, &self.allocator);
+            source = Ident::from_in(joined, self.allocator);
         }
         // Angular adds the length of the name to where it starts, also if it has quotes.
         let length = crate::util::lone_surrogate::utf16_len(&source);
@@ -872,7 +889,8 @@ impl<'a> Parser<'a> {
                         self.absolute_offset + expr_start as u32,
                         self.syntax,
                     )
-                    .with_direct_pipe_references(self.direct_pipe_references);
+                    .with_direct_pipe_references(self.direct_pipe_references)
+                    .with_interpolation(self.markers);
                     // Counted on from the previous interpolation, not from the start
                     // of the text, so many interpolations stay linear.
                     utf16_cursor.1 += crate::util::lone_surrogate::utf16_len(
@@ -1104,10 +1122,11 @@ impl<'a> Parser<'a> {
     }
 
     /// Records an error located at the token with index `token_index`, without
-    /// skipping. Angular's message: `{message} {location} [{input}]`.
+    /// skipping. Angular's message: `Parser Error: {message} {location} [{input}]`, which
+    /// [`with_parser_position`](crate::diagnostics::with_parser_position) ends.
     fn push_error_at_token(&mut self, message: &str, token_index: usize) {
         let location = self.location_text(token_index);
-        let error_msg = format!("{message} {location} [{}]", self.error_input());
+        let error_msg = format!("{PARSER_ERROR}{message} {location} [{}]", self.error_input());
         self.errors.push(ParseError::new(Default::default(), error_msg));
     }
 
@@ -1288,7 +1307,11 @@ impl<'a> Parser<'a> {
             // Angular reports a lexer error it skips, located by a quirk at the token
             // whose index is the error's column.
             if let Some(token) = self.peek().filter(|token| token.is_error()) {
-                let location = token.error_column();
+                let location = if self.syntax.misplaces_skipped_lexer_errors {
+                    token.error_column()
+                } else {
+                    self.index
+                };
                 self.push_lexer_error(self.index, location);
             }
 
@@ -2286,6 +2309,9 @@ impl<'a> Parser<'a> {
                 self.expect_character(')');
             }
             let (span, source_span) = self.spans_from(start);
+            if !self.syntax.empty_parentheses && matches!(expression, AngularExpression::Empty(_)) {
+                return expression;
+            }
             let paren = ParenthesizedExpression { span, source_span, expression };
             return AngularExpression::ParenthesizedExpression(Box::new_in(paren, &self.allocator));
         }
@@ -2492,8 +2518,8 @@ impl<'a> Parser<'a> {
         let mut expressions = Vec::new_in(&self.allocator);
 
         while let Some(token) = self.peek().cloned() {
-            let is_end = token.is_template_tail() || token.is_no_substitution_template();
-            if is_end || token.is_template_head() || token.is_template_middle() {
+            let is_end = token.is_template_end();
+            if is_end || token.is_template_part() {
                 self.advance();
                 let (span, source_span) = self.spans_from(token.index);
                 let text = token.str_value;
@@ -2502,7 +2528,9 @@ impl<'a> Parser<'a> {
                     break;
                 }
             } else if self.optional_operator("${") {
-                self.rbraces_expected += 1;
+                // `}` is a recovery point until it is expected.
+                let brace = u32::from(self.syntax.recovers_at_template_braces);
+                self.rbraces_expected += brace;
                 // Pipes are allowed inside template interpolations.
                 let expression = self.parse_pipe();
                 if matches!(expression, AngularExpression::Empty(_)) {
@@ -2512,7 +2540,7 @@ impl<'a> Parser<'a> {
                 if self.syntax.checks_template_literal_expressions {
                     self.expect_character('}');
                 }
-                self.rbraces_expected -= 1;
+                self.rbraces_expected -= brace;
             } else {
                 // Left over after an error.
                 if token.is_error() && self.syntax.checks_template_literal_expressions {

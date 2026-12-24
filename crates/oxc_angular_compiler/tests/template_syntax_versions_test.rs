@@ -4,8 +4,12 @@
 //! instructions of the newer output. Every expectation comes from the published
 //! `@angular/compiler` of the version it names (JIT facade).
 
+#[path = "utils/parser_error.rs"]
+mod parser_error;
+
 use oxc_allocator::Allocator;
 use oxc_angular_compiler::{AngularVersion, TransformOptions, transform_angular_file};
+use parser_error::without_parser_position;
 
 /// The code of a component with this template without white space, or the errors.
 fn compile(template: &str, version: &str) -> Result<String, Vec<String>> {
@@ -22,7 +26,7 @@ export class C {{}}"
     if result.diagnostics.is_empty() {
         Ok(result.code.chars().filter(|c| !c.is_whitespace()).collect())
     } else {
-        Err(result.diagnostics.iter().map(|d| d.message.to_string()).collect())
+        Err(result.diagnostics.iter().map(|d| without_parser_position(&d.message)).collect())
     }
 }
 
@@ -184,6 +188,62 @@ fn keywords_are_names_before_the_version_that_added_them() {
     assert_errors("{{ in }}", "22.0.0-next.0", &["Unexpected token in"]);
 }
 
+/// After an error in an object literal the parser goes on at the first `}`, which can be the one of
+/// a `${`. What follows it is then a tagged template literal: no error of its own. Before v20.3.3 the
+/// `}` of a `${` was no brace. Expected values from ngtsc of the versions named here.
+#[test]
+fn an_error_before_a_template_literal() {
+    const KEY: &str = "Unexpected token 1, expected identifier, keyword, or string at column 2";
+    let template = r#"<b [a]="{1: `${a}`, 'w': a}"></b>"#;
+    for version in ["19.2.17", "20.0.7", "20.3.0"] {
+        assert_errors(template, version, &[KEY]);
+    }
+    let middle = r#"<b [a]="{1: `a${b}c${d}e`, w: a}"></b>"#;
+    for version in ["20.3.36", "21.0.0", "21.2.28", "22.0.8", "22.3.4"] {
+        assert_errors(template, version, &[KEY, "Unexpected token ',' at column 11"]);
+        assert_errors(middle, version, &[KEY, "Unexpected token ',' at column 18"]);
+    }
+}
+
+/// Before 20.0.0-next.2 `()` is an empty expression after its error too. Expected values from
+/// ngtsc of the versions named here.
+#[test]
+fn empty_parentheses() {
+    const LOOP: &str = "@for loop must have a \"track\" expression";
+    let cases = [
+        ("{{ b[()] }}", "column 5", "Key access cannot be empty at column 6"),
+        ("{{ b[(())] }}", "column 6", "Key access cannot be empty at column 8"),
+        (r#"<b (click)="()"></b>"#, "column 2", "Empty expressions are not allowed"),
+        ("@for (i of a; track ()) {x}", "column 2", LOOP),
+    ];
+    for (template, column, empty) in cases {
+        let token = format!("Unexpected token ) at {column}");
+        assert_errors(template, "19.2.17", &[&token, empty]);
+        for version in ["20.0.7", "22.3.4"] {
+            assert_errors(template, version, &[&token]);
+        }
+    }
+}
+
+/// Where a lexer error is located when it is skipped after another error. Expected values from
+/// ngtsc of the versions named here.
+#[test]
+fn a_skipped_lexer_error() {
+    const TOKEN: &str = "Unexpected token 'b' at column 3";
+    const QUOTE: &str = "Lexer Error: Unterminated quote at column 6 in expression [a b 'y]";
+    let template = r#"<b [a]="a b 'y"></b>"#;
+    for version in ["19.2.17", "20.0.7"] {
+        assert_errors(template, version, &[TOKEN, &format!("{QUOTE} at column 7")]);
+    }
+    for version in ["20.3.0", "20.3.36", "22.3.4"] {
+        assert_errors(
+            template,
+            version,
+            &[TOKEN, &format!("{QUOTE} at the end of the expression")],
+        );
+    }
+}
+
 // ---------------------------------------------------------------------------
 // HTML
 // ---------------------------------------------------------------------------
@@ -214,6 +274,46 @@ fn an_unknown_block_name_is_an_error_before_20_1_1() {
     for version in ["20.1.1", "20.2.0-next.1", "21.0.0", "22.3.4"] {
         assert_code("me@example.com", version, r#""me@example.com""#);
         assert_code("@foo {{ a }}", version, r#"("@foo",ctx.a)"#);
+    }
+}
+
+/// The name of a block ends at the first character that is no letter, digit or `_`. An empty one
+/// takes no white space, so the `{` after it opens no block. Expected values from ngtsc of the
+/// versions named here.
+#[test]
+fn the_name_of_a_block_has_only_letters_digits_and_underscores() {
+    const EOF: &str = r#"Unexpected character "EOF" (Do you have an unescaped "{" in your template? Use "{{ '{' }}") to escape it.)"#;
+    const ICU: &str = "Invalid ICU message. Missing '}'.";
+    for version in ["19.2.17", "20.0.7"] {
+        assert_errors("a@ {{ b }}", version, &[r#"Incomplete block ""."#]);
+        assert_errors("a@$ {b}", version, &[EOF, r#"Incomplete block ""."#, ICU]);
+    }
+    for version in ["19.2.17", "20.0.7", "20.3.36", "21.2.28", "22.3.4"] {
+        assert_errors("@if$ (a) {a} b", version, &[EOF, r#"Incomplete block "if"."#, ICU]);
+    }
+    assert_code("a@ {{ b }}", "22.3.4", r#"("a@",ctx.b)"#);
+}
+
+/// `@content` was text between 20.1.1 and 22.1.0-next.0. The error for the block is ngtsc's:
+/// the JIT compiler throws "Unsupported template node: ContentBlock".
+#[test]
+fn content_blocks_since_22_1() {
+    let template = "@content (a) {x}";
+    assert_errors(template, "20.1.0", &["Unrecognized block @content."]);
+    for version in ["20.1.1", "22.0.0"] {
+        assert_code("@content x", version, r#""@contentx""#);
+        assert_errors(
+            template,
+            version,
+            &["Unexpected character \"EOF\"", "Invalid ICU message. Missing '}'."],
+        );
+    }
+    for version in ["22.1.0-next.0", "22.1.0"] {
+        assert_errors(
+            template,
+            version,
+            &["@content blocks are only valid as direct children of foreign components."],
+        );
     }
 }
 
@@ -395,4 +495,53 @@ fn trigger_without_placeholder_is_an_error_before_20_0_1() {
     }
     let template = "@defer (on hover) {a} @placeholder {b}";
     assert_code(template, "20.0.1", "ɵɵdeferOnHover(null");
+}
+
+#[test]
+fn interpolation_errors_are_at_the_whole_text_before_20_1() {
+    let errors = |version: &str| {
+        let allocator = Allocator::default();
+        let source = "import { Component } from '@angular/core';
+@Component({ selector: 'c', template: `<p title=\"x {{ a b }}\">x {{ c d }} {{ e( }}</p>` })
+export class C {}";
+        let options = TransformOptions {
+            angular_version: AngularVersion::parse(version),
+            ..Default::default()
+        };
+        transform_angular_file(&allocator, "/x/c.ts", source, Some(&options), None)
+            .diagnostics
+            .iter()
+            .map(|d| {
+                let message = without_parser_position(&d.message);
+                format!("{} {message}", d.help.as_deref().unwrap_or_default())
+            })
+            .collect::<Vec<_>>()
+    };
+    for version in ["19.0.0", "19.2.20", "20.0.7", "20.1.0-next.3"] {
+        assert_eq!(
+            errors(version),
+            [
+                "/x/c.ts:2:50 Unexpected token 'b' at column 4 in [x {{ a b }}]",
+                "/x/c.ts:2:63 Unexpected token 'd' at column 4 in [x {{ c d }} {{ e( }}]",
+                "/x/c.ts:2:63 Unexpected end of expression: x {{ c d }} {{ e( }} at the end of the \
+                 expression [x {{ c d }} {{ e( }}]",
+                "/x/c.ts:2:63 Missing expected ) at the end of the expression \
+                 [x {{ c d }} {{ e( }}]",
+            ],
+            "{version}"
+        );
+    }
+    for version in ["20.1.0-rc.0", "20.3.0", "22.3.0"] {
+        assert_eq!(
+            errors(version),
+            [
+                "/x/c.ts:2:52 Unexpected token 'b' at column 4 in [ a b ]",
+                "/x/c.ts:2:65 Unexpected token 'd' at column 4 in [ c d ]",
+                "/x/c.ts:2:75 Unexpected end of expression:  e(  at the end of the expression \
+                 [ e( ]",
+                "/x/c.ts:2:75 Missing expected ) at the end of the expression [ e( ]",
+            ],
+            "{version}"
+        );
+    }
 }

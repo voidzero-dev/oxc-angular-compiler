@@ -68,10 +68,11 @@ pub fn namespace_css_variables(css: &str, angular_version: Option<AngularVersion
     let mut out = String::with_capacity(css.len() + 16);
     let mut copied = 0;
     let mut i = 0;
-    while i < css.len() {
+    // A match starts with one of these: `--`, `var(` or `@property`.
+    while let Some(text) = memchr::memchr3(b'-', b'v', b'@', &css.as_bytes()[i..]) {
+        i += text;
         let Some(m) = match_at(css, i, property_rules) else {
-            // Advance by one char, not one byte.
-            i += css[i..].chars().next().map_or(1, char::len_utf8);
+            i += 1;
             continue;
         };
         if m.has_prefix || m.colon_end.is_some() {

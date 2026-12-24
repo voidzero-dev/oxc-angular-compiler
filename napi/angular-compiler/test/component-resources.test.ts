@@ -93,7 +93,7 @@ async function transform(plugin: Plugin, source: string, path: string) {
   const errors: string[] = []
   const result = (await plugin.transform.handler.call(
     {
-      error(message: string) {
+      error({ message }: { message: string }) {
         errors.push(message)
       },
       warn() {},
@@ -255,8 +255,9 @@ describe('template stylesheet links', () => {
     )
 
     expect(errors).toHaveLength(1)
-    expect(errors[0]).toContain('./absent-link.css')
-    expect(errors[0]).toContain('COMPONENT_RESOURCE_NOT_FOUND')
+    expect(errors[0]).toContain(
+      "Could not find stylesheet file './absent-link.css' linked from the template.",
+    )
   })
 
   it('hot-updates the component when a linked stylesheet changes', async () => {

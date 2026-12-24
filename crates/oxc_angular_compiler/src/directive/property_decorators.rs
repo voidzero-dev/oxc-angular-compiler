@@ -13,18 +13,20 @@
 
 use oxc_allocator::{Allocator, Vec};
 use oxc_ast::ast::{
-    Argument, ArrayExpressionElement, CallExpression, Class, ClassElement, Decorator, Expression,
-    MethodDefinitionKind, ObjectPropertyKind, PropertyKey, TSAccessibility,
+    Argument, CallExpression, Class, ClassElement, Decorator, Expression, MethodDefinitionKind,
+    ObjectPropertyKind, PropertyKey, TSAccessibility,
 };
 use oxc_span::{GetSpan, Span};
 use oxc_str::Ident;
 
+use super::decorator::value_error;
 use super::evaluator::{Evaluator, Value};
 use super::metadata::{QueryPredicate, R3InputMetadata, R3QueryMetadata};
+use crate::diagnostics::{ErrorCode, FatalError};
 use crate::output::ast::OutputExpression;
 use crate::output::oxc_converter::{convert_oxc_expression, make_raw_source};
 use crate::r3::CORE;
-use crate::util::lone_surrogate::{js_str_to_ident, js_str_to_str};
+use crate::util::lone_surrogate::{has_lone_surrogate, js_str_to_ident, js_str_to_str};
 
 // ============================================================================
 // Helper Functions
@@ -55,7 +57,7 @@ const MEMBER_DECORATORS: &[&str] = &[
 ];
 
 /// Angular's class decorators, which make a class compiled. (`@Service` is
-/// matched on its own, see `find_angular_service_decorator`.)
+/// matched on its own, see `find_service_decorator`.)
 const CLASS_DECORATORS: &[&str] = &["Component", "Directive", "Pipe", "Injectable", "NgModule"];
 
 /// Which of Angular's decorators `names` `decorator` is: `@X`, `@X()`, ...
@@ -198,7 +200,7 @@ pub fn find_angular_class_decorator<'a>(
 /// Find one of Angular's member decorators (`name`) in a list of decorators
 /// (see [`angular_member_decorator`]). Returns the first match.
 fn find_decorator_by_name<'a>(
-    decorators: &'a oxc_allocator::Vec<'a, Decorator<'a>>,
+    decorators: &'a [Decorator<'a>],
     name: &str,
     consts: Option<&super::StringConsts<'_>>,
 ) -> Option<&'a Decorator<'a>> {
@@ -350,12 +352,13 @@ pub(crate) fn initializer_api_access_error(
     level: AccessLevel,
     allowed: &[AccessLevel],
     call: &CallExpression<'_>,
-) -> Option<(String, Span)> {
+) -> Option<FatalError> {
     if allowed.contains(&level) {
         return None;
     }
     let allowed_names = allowed.iter().map(|l| l.name()).collect::<std::vec::Vec<_>>().join(", ");
-    Some((
+    Some(FatalError::new(
+        ErrorCode::InitializerApiDisallowedMemberVisibility,
         format!(
             "Cannot use \"{}\" on a class member that is declared as {}.\n\
              Update the class field to be either: {allowed_names}",
@@ -376,13 +379,14 @@ pub(crate) fn literal_alias_error<'a>(
     allocator: &'a Allocator,
     call: &'a CallExpression<'a>,
     options_index: usize,
-) -> Result<Option<Ident<'a>>, (String, Span)> {
+) -> Result<Option<Ident<'a>>, FatalError> {
     let Some(argument) = call.arguments.get(options_index) else {
         return Ok(None);
     };
     let Argument::ObjectExpression(options) = argument else {
-        return Err((
-            "Argument needs to be an object literal that is statically analyzable.".to_string(),
+        return Err(FatalError::new(
+            ErrorCode::ValueHasWrongType,
+            "Argument needs to be an object literal that is statically analyzable.",
             argument.span(),
         ));
     };
@@ -398,13 +402,46 @@ pub(crate) fn literal_alias_error<'a>(
         }
         return match extract_name_value(allocator, &prop.value) {
             Some(alias) => Ok(Some(alias)),
-            None => Err((
-                "Alias needs to be a string that is statically analyzable.".to_string(),
+            None => Err(FatalError::new(
+                ErrorCode::ValueHasWrongType,
+                "Alias needs to be a string that is statically analyzable.",
                 prop.value.span(),
             )),
         };
     }
     Ok(None)
+}
+
+/// [`literal_alias_error`] with the alias as an owned string.
+pub fn literal_alias(
+    call: &CallExpression<'_>,
+    options_index: usize,
+) -> Result<Option<String>, FatalError> {
+    let allocator = Allocator::default();
+    let alias = literal_alias_error(&allocator, call, options_index)?;
+    Ok(alias.map(|alias| alias.to_string()))
+}
+
+/// The errors of ngtsc's `tryParseSignalQueryFromInitializer` for the arguments
+/// of a signal query `call`, in its order.
+pub fn signal_query_call_error(call: &CallExpression<'_>) -> Option<FatalError> {
+    // `predicateNode === undefined`: only a call with NO first argument errors;
+    // a `...args` locator parses like any other.
+    if call.arguments.is_empty() {
+        return Some(FatalError::new(
+            ErrorCode::ValueHasWrongType,
+            "No locator specified.",
+            call.span,
+        ));
+    }
+    match call.arguments.get(1)? {
+        Argument::ObjectExpression(options) => signal_query_options(options).err(),
+        options => Some(FatalError::new(
+            ErrorCode::ValueHasWrongType,
+            "Argument needs to be an object literal.",
+            options.span(),
+        )),
+    }
 }
 
 /// Get the property key name as an Atom.
@@ -415,19 +452,6 @@ fn get_property_key_name<'a>(key: &PropertyKey<'a>) -> Option<Ident<'a>> {
         PropertyKey::StaticIdentifier(id) => Some(id.name.clone().into()),
         PropertyKey::StaticStringLiteral(lit) | PropertyKey::StringLiteral(lit) => {
             lit.value.as_str().map(Ident::from)
-        }
-        _ => None,
-    }
-}
-
-/// Extract a string value from an expression.
-///
-/// Handles string literals and simple template literals (no expressions).
-fn extract_string_value<'a>(expr: &Expression<'a>) -> Option<Ident<'a>> {
-    match expr {
-        Expression::StringLiteral(lit) => lit.value.as_str().map(Ident::from),
-        Expression::TemplateLiteral(tpl) if tpl.expressions.is_empty() => {
-            tpl.quasis.first().and_then(|q| q.value.cooked?.as_str()).map(Ident::from)
         }
         _ => None,
     }
@@ -471,6 +495,21 @@ pub fn try_unwrap_forward_ref<'a>(
     consts: Option<&super::StringConsts<'_>>,
 ) -> Option<&'a Expression<'a>> {
     let Expression::CallExpression(call) = unwrap_expression(expr) else { return None };
+    forward_ref_body(call, consts)
+}
+
+/// `X` for the call `forwardRef(() => X)` (see [`try_unwrap_forward_ref`]).
+pub fn forward_ref_target<'a>(
+    call: &'a CallExpression<'a>,
+    consts: &super::StringConsts<'_>,
+) -> Option<&'a Expression<'a>> {
+    forward_ref_body(call, Some(consts))
+}
+
+fn forward_ref_body<'a>(
+    call: &'a CallExpression<'a>,
+    consts: Option<&super::StringConsts<'_>>,
+) -> Option<&'a Expression<'a>> {
     let is_forward_ref = match &call.callee {
         Expression::Identifier(id) => match consts {
             Some(consts) => consts.scope().import(&id.name).is_some_and(|import| {
@@ -740,15 +779,25 @@ pub(crate) fn try_parse_signal_output<'a>(
     Some((property_name, binding_property_name))
 }
 
-/// Unwrap `as`/`satisfies`/parenthesized wrappers around an initializer-API call
+/// Unwrap `as`/parenthesized wrappers around an initializer-API call
 /// expression, matching ngc's `tryParseInitializerApi` which recurses through
 /// `isAsExpression` and `isParenthesizedExpression` (e.g. `x = input(0) as any`,
-/// `x = (input(0))`).
-pub(crate) fn unwrap_initializer_api_expr<'a, 'b>(expr: &'b Expression<'a>) -> &'b Expression<'a> {
-    match expr {
-        Expression::TSAsExpression(e) => unwrap_initializer_api_expr(&e.expression),
-        Expression::ParenthesizedExpression(e) => unwrap_initializer_api_expr(&e.expression),
-        _ => expr,
+/// `x = (input(0))`), since [`AngularVersion::unwraps_initializer_apis`].
+///
+/// [`AngularVersion::unwraps_initializer_apis`]: crate::AngularVersion::unwraps_initializer_apis
+pub(crate) fn unwrap_initializer_api_expr<'a, 'b>(
+    mut expr: &'b Expression<'a>,
+    version: Option<crate::AngularVersion>,
+) -> &'b Expression<'a> {
+    if version.is_some_and(|v| !v.unwraps_initializer_apis()) {
+        return expr;
+    }
+    loop {
+        expr = match expr {
+            Expression::TSAsExpression(e) => &e.expression,
+            Expression::ParenthesizedExpression(e) => &e.expression,
+            _ => return expr,
+        };
     }
 }
 
@@ -793,6 +842,20 @@ pub(crate) fn try_parse_signal_input<'a>(
     })
 }
 
+/// The decorators of a class member and the initializer of a field, an
+/// auto-accessor (`accessor x = input()`) included, as ngtsc's
+/// `reflectClassMember` reports them.
+fn field_parts<'c, 'a>(
+    element: &'c ClassElement<'a>,
+) -> Option<(&'c [Decorator<'a>], Option<&'c Expression<'a>>)> {
+    match element {
+        ClassElement::PropertyDefinition(prop) => Some((&prop.decorators, prop.value.as_ref())),
+        ClassElement::AccessorProperty(prop) => Some((&prop.decorators, prop.value.as_ref())),
+        ClassElement::MethodDefinition(method) => Some((&method.decorators, None)),
+        _ => None,
+    }
+}
+
 /// Extract @Input metadata from all properties in a class.
 ///
 /// This function handles both:
@@ -833,96 +896,32 @@ pub fn extract_input_metadata_in<'a>(
     let file = evaluator.as_ref().zip(consts);
 
     for element in &class.body.body {
-        match element {
-            ClassElement::PropertyDefinition(prop) => {
-                // First check for @Input decorator
-                if let Some(decorator) = find_decorator_by_name(&prop.decorators, "Input", consts) {
-                    let Some(class_property_name) = member_name_ident(allocator, element) else {
-                        continue;
-                    };
-
-                    let config = parse_input_config(allocator, decorator, source_text, file);
-
-                    let binding_property_name =
-                        config.alias.unwrap_or_else(|| class_property_name.clone());
-
-                    inputs.push(R3InputMetadata {
-                        class_property_name,
-                        binding_property_name,
-                        required: config.required,
-                        is_signal: false,
-                        transform_function: config.transform,
-                    });
-                }
-                // Then check for signal-based input (input(), input.required(), model(), model.required())
-                else if let Some(value) = &prop.value {
-                    if let Some(property_name) = member_name_ident(allocator, element) {
-                        // Check for model() first since it also creates an input
-                        if let Some(model_mapping) =
-                            try_parse_signal_model(allocator, value, property_name.clone(), consts)
-                        {
-                            inputs.push(model_mapping.input);
-                        }
-                        // Then check for input()
-                        else if let Some(signal_input) =
-                            try_parse_signal_input(allocator, value, property_name, consts)
-                        {
-                            inputs.push(signal_input);
-                        }
-                    }
-                }
-            }
-
-            ClassElement::AccessorProperty(prop) => {
-                let Some(decorator) = find_decorator_by_name(&prop.decorators, "Input", consts)
-                else {
-                    continue;
-                };
-
-                let Some(class_property_name) = member_name_ident(allocator, element) else {
-                    continue;
-                };
-
-                let config = parse_input_config(allocator, decorator, source_text, file);
-
-                let binding_property_name =
-                    config.alias.unwrap_or_else(|| class_property_name.clone());
-
-                inputs.push(R3InputMetadata {
-                    class_property_name,
-                    binding_property_name,
-                    required: config.required,
-                    is_signal: false,
-                    transform_function: config.transform,
-                });
-            }
-
-            // Methods with @Input decorator (setter-based inputs)
-            ClassElement::MethodDefinition(method) => {
-                let Some(decorator) = find_decorator_by_name(&method.decorators, "Input", consts)
-                else {
-                    continue;
-                };
-
-                let Some(class_property_name) = member_name_ident(allocator, element) else {
-                    continue;
-                };
-
-                let config = parse_input_config(allocator, decorator, source_text, file);
-
-                let binding_property_name =
-                    config.alias.unwrap_or_else(|| class_property_name.clone());
-
-                inputs.push(R3InputMetadata {
-                    class_property_name,
-                    binding_property_name,
-                    required: config.required,
-                    is_signal: false,
-                    transform_function: config.transform,
-                });
-            }
-
-            _ => {}
+        let Some((decorators, value)) = field_parts(element) else { continue };
+        let decorator = find_decorator_by_name(decorators, "Input", consts);
+        if decorator.is_none() && value.is_none() {
+            continue;
+        }
+        let Some(class_property_name) = member_name_ident(allocator, element) else {
+            continue;
+        };
+        if let Some(decorator) = decorator {
+            let config = parse_input_config(allocator, decorator, source_text, file);
+            let binding_property_name = config.alias.unwrap_or(class_property_name);
+            inputs.push(R3InputMetadata {
+                class_property_name,
+                binding_property_name,
+                required: config.required,
+                is_signal: false,
+                transform_function: config.transform,
+            });
+        } else if let Some(value) = value {
+            // `model()` first, since it also creates an input, then `input()`.
+            let model = try_parse_signal_model(allocator, value, class_property_name, consts);
+            inputs.extend(
+                model.map(|model| model.input).or_else(|| {
+                    try_parse_signal_input(allocator, value, class_property_name, consts)
+                }),
+            );
         }
     }
 
@@ -1013,80 +1012,26 @@ pub fn extract_output_metadata_in<'a>(
     let evaluator = consts.map(Evaluator::new);
 
     for element in &class.body.body {
-        match element {
-            ClassElement::PropertyDefinition(prop) => {
-                // First check for @Output decorator
-                if let Some(decorator) = find_decorator_by_name(&prop.decorators, "Output", consts)
-                {
-                    let Some(class_property_name) = member_name_ident(allocator, element) else {
-                        continue;
-                    };
-
-                    let config = parse_output_config(allocator, decorator, evaluator.as_ref());
-
-                    let binding_property_name =
-                        config.alias.unwrap_or_else(|| class_property_name.clone());
-
-                    outputs.push((class_property_name, binding_property_name));
-                }
-                // Then check for signal-based outputs (output(), model())
-                else if let Some(value) = &prop.value {
-                    if let Some(property_name) = member_name_ident(allocator, element) {
-                        // Check for output() signal first
-                        if let Some(output_mapping) =
-                            try_parse_signal_output(allocator, value, property_name.clone(), consts)
-                        {
-                            outputs.push(output_mapping);
-                        }
-                        // Then check for model() signal which also creates an output
-                        else if let Some(model_mapping) =
-                            try_parse_signal_model(allocator, value, property_name, consts)
-                        {
-                            outputs.push(model_mapping.output);
-                        }
-                    }
-                }
-            }
-
-            ClassElement::AccessorProperty(prop) => {
-                let Some(decorator) = find_decorator_by_name(&prop.decorators, "Output", consts)
-                else {
-                    continue;
-                };
-
-                let Some(class_property_name) = member_name_ident(allocator, element) else {
-                    continue;
-                };
-
-                let config = parse_output_config(allocator, decorator, evaluator.as_ref());
-
-                let binding_property_name =
-                    config.alias.unwrap_or_else(|| class_property_name.clone());
-
-                outputs.push((class_property_name, binding_property_name));
-            }
-
-            // `tryParseDecoratorOutput` accepts any member kind, so a
-            // decorated setter, getter or method is an output too.
-            ClassElement::MethodDefinition(method) => {
-                let Some(decorator) = find_decorator_by_name(&method.decorators, "Output", consts)
-                else {
-                    continue;
-                };
-
-                let Some(class_property_name) = member_name_ident(allocator, element) else {
-                    continue;
-                };
-
-                let config = parse_output_config(allocator, decorator, evaluator.as_ref());
-
-                let binding_property_name =
-                    config.alias.unwrap_or_else(|| class_property_name.clone());
-
-                outputs.push((class_property_name, binding_property_name));
-            }
-
-            _ => {}
+        // `tryParseDecoratorOutput` accepts any member kind, so a decorated
+        // setter, getter or method is an output too.
+        let Some((decorators, value)) = field_parts(element) else { continue };
+        let decorator = find_decorator_by_name(decorators, "Output", consts);
+        if decorator.is_none() && value.is_none() {
+            continue;
+        }
+        let Some(class_property_name) = member_name_ident(allocator, element) else {
+            continue;
+        };
+        if let Some(decorator) = decorator {
+            let config = parse_output_config(allocator, decorator, evaluator.as_ref());
+            outputs.push((class_property_name, config.alias.unwrap_or(class_property_name)));
+        } else if let Some(value) = value {
+            // `output()` first, then `model()`, which also creates an output.
+            let output = try_parse_signal_output(allocator, value, class_property_name, consts);
+            outputs.extend(output.or_else(|| {
+                try_parse_signal_model(allocator, value, class_property_name, consts)
+                    .map(|model| model.output)
+            }));
         }
     }
 
@@ -1307,63 +1252,45 @@ fn try_parse_signal_query<'a>(
         _ => SignalQueryType::ContentChildren,
     };
 
-    // Parse the predicate from the first argument
-    let predicate_arg = call_expr.arguments.first()?;
+    // The locator is the first argument, or what its `forwardRef` returns;
+    // `is_forward_ref` lets the partial emitter re-wrap a type predicate.
+    let argument = call_expr.arguments.first()?;
+    let unwrapped = argument.as_expression().and_then(|expr| try_unwrap_forward_ref(expr, consts));
     let mut is_forward_ref = false;
-    let predicate = match predicate_arg {
+    let selector = match unwrapped.or(argument.as_expression()) {
+        Some(Expression::StringLiteral(lit)) => Some(lit.value),
+        Some(Expression::TemplateLiteral(tpl)) if tpl.expressions.is_empty() => {
+            tpl.quasis.first().and_then(|quasi| quasi.value.cooked)
+        }
+        _ => None,
+    };
+    let predicate = if let Some(selector) = selector {
         // String selector: viewChild('myRef')
-        Argument::StringLiteral(lit) => {
-            let mut selectors = oxc_allocator::Vec::new_in(&allocator);
-            selectors.push(js_str_to_ident(lit.value, allocator));
-            QueryPredicate::Selectors(selectors)
-        }
-        // Type predicate: viewChild(TemplateRef) or viewChild(forwardRef(() => MyClass))
-        _ => {
-            // ngtsc emits a non-string locator as written (`WrappedNodeExpr`);
-            // a spread (`viewChild(...args)`) isn't an `Expression`, so only
-            // the raw source can stand in for it.
-            let output_expr = match predicate_arg.as_expression() {
-                Some(expr) => {
-                    // Unwrap forwardRef for evaluation; `is_forward_ref`
-                    // records it so the partial emitter can re-wrap the
-                    // predicate.
-                    let unwrapped = try_unwrap_forward_ref(expr, consts);
-                    is_forward_ref = unwrapped.is_some();
-                    let unwrapped_expr = unwrapped.unwrap_or(expr);
-                    convert_oxc_expression(allocator, unwrapped_expr, source_text).or_else(
-                        || make_raw_source(allocator, source_text, unwrapped_expr.span()),
-                    )?
-                }
-                None => make_raw_source(allocator, source_text, predicate_arg.span())?,
-            };
-            QueryPredicate::Type(output_expr)
-        }
+        let mut selectors = oxc_allocator::Vec::new_in(&allocator);
+        selectors.push(js_str_to_ident(selector, allocator));
+        QueryPredicate::Selectors(selectors)
+    } else {
+        // Type predicate: viewChild(TemplateRef) or viewChild(forwardRef(() => MyClass)).
+        // ngtsc emits it as written (`WrappedNodeExpr`); a spread
+        // (`viewChild(...args)`) isn't an `Expression`, so only the raw source
+        // can stand in for it.
+        is_forward_ref = unwrapped.is_some();
+        let span = unwrapped.map_or(argument.span(), GetSpan::span);
+        let converted = unwrapped
+            .or(argument.as_expression())
+            .and_then(|expr| convert_oxc_expression(allocator, expr, source_text));
+        QueryPredicate::Type(converted.or_else(|| make_raw_source(allocator, source_text, span))?)
     };
 
     // Parse options from the second argument if present
     let mut read: Option<OutputExpression<'a>> = None;
     let mut descendants = query_type.default_descendants();
 
-    if let Some(second_arg) = call_expr.arguments.get(1) {
-        if let Argument::ObjectExpression(obj) = second_arg {
-            for prop in &obj.properties {
-                if let ObjectPropertyKind::ObjectProperty(prop) = prop {
-                    let Some(key_name) = get_property_key_name(&prop.key) else {
-                        continue;
-                    };
-
-                    match key_name.as_str() {
-                        "read" => {
-                            read = convert_oxc_expression(allocator, &prop.value, source_text);
-                        }
-                        "descendants" => {
-                            descendants = extract_boolean_value(&prop.value).unwrap_or(descendants);
-                        }
-                        _ => {}
-                    }
-                }
-            }
-        }
+    if let Some(Argument::ObjectExpression(options)) = call_expr.arguments.get(1) {
+        // [`member_query_error`] reports the errors.
+        let options = signal_query_options(options).ok()?;
+        read = options.read.and_then(|read| convert_oxc_expression(allocator, read, source_text));
+        descendants = options.descendants.unwrap_or(descendants);
     }
 
     Some((
@@ -1380,6 +1307,54 @@ fn try_parse_signal_query<'a>(
             is_forward_ref,
         },
     ))
+}
+
+/// The options of a signal query that ngtsc reads.
+struct SignalQueryOptions<'a> {
+    read: Option<&'a Expression<'a>>,
+    descendants: Option<bool>,
+}
+
+/// ngtsc's `parseReadOption` and `parseDescendantsOption`: `read` has to be a
+/// name or a member of one, as it's emitted outside of the class.
+fn signal_query_options<'a>(
+    options: &'a oxc_ast::ast::ObjectExpression<'a>,
+) -> Result<SignalQueryOptions<'a>, FatalError> {
+    let read = match super::decorator::config_property(options, "read") {
+        Some(read) => Some(signal_query_read(read)?),
+        None => None,
+    };
+    let descendants = match super::decorator::config_property(options, "descendants") {
+        Some(Expression::BooleanLiteral(descendants)) => Some(descendants.value),
+        Some(descendants) => {
+            return Err(FatalError::new(
+                ErrorCode::ValueHasWrongType,
+                "Expected \"descendants\" option to be a boolean literal.",
+                descendants.span(),
+            ));
+        }
+        None => None,
+    };
+    Ok(SignalQueryOptions { read, descendants })
+}
+
+fn signal_query_read<'a>(read: &'a Expression<'a>) -> Result<&'a Expression<'a>, FatalError> {
+    match read {
+        Expression::ParenthesizedExpression(e) => signal_query_read(&e.expression),
+        Expression::TSAsExpression(e) => signal_query_read(&e.expression),
+        Expression::TSInstantiationExpression(e) => signal_query_read(&e.expression),
+        Expression::Identifier(_) => Ok(read),
+        Expression::StaticMemberExpression(member)
+            if matches!(member.object, Expression::Identifier(_)) =>
+        {
+            Ok(read)
+        }
+        _ => Err(FatalError::new(
+            ErrorCode::ValueNotLiteral,
+            "Query \"read\" option expected a literal class reference.",
+            read.span(),
+        )),
+    }
 }
 
 /// Extract @ViewChild and @ViewChildren metadata from all properties in a class.
@@ -1797,24 +1772,26 @@ pub(crate) fn extract_host_bindings_in<'a>(
     consts: Option<&super::StringConsts<'a>>,
 ) -> Vec<'a, (Ident<'a>, Ident<'a>)> {
     let mut bindings = Vec::new_in(&allocator);
+    let no_file = super::StringConsts::default();
+    let values = consts.unwrap_or(&no_file);
 
     for element in &class.body.body {
         let (decorators, property_name, is_static) = match element {
             ClassElement::PropertyDefinition(prop) => {
-                (&prop.decorators, get_property_key_name(&prop.key), prop.r#static)
+                (&prop.decorators, host_member_name(&prop.key), prop.r#static)
             }
             ClassElement::MethodDefinition(method) => {
-                (&method.decorators, get_property_key_name(&method.key), method.r#static)
+                (&method.decorators, host_member_name(&method.key), method.r#static)
             }
             ClassElement::AccessorProperty(prop) => {
-                (&prop.decorators, get_property_key_name(&prop.key), prop.r#static)
+                (&prop.decorators, host_member_name(&prop.key), prop.r#static)
             }
             _ => continue,
         };
 
         // ngtsc's `filterToMembersWithDecorator` ignores static members: a
         // `@HostBinding()` on one is not a host binding. Private (`#x`) members
-        // can't carry decorators, and `get_property_key_name` skips them anyway.
+        // can't carry decorators, and `host_member_name` skips them anyway.
         if is_static {
             continue;
         }
@@ -1828,33 +1805,64 @@ pub(crate) fn extract_host_bindings_in<'a>(
         for decorator in
             decorators.iter().filter(|d| angular_member_decorator(d, consts) == Some("HostBinding"))
         {
-            // Extract the host property name from the decorator argument
+            // An argument that isn't a string is an error `host_member_error` reports.
             let host_property_name =
-                extract_host_binding_name(decorator).unwrap_or_else(|| class_property_name.clone());
+                host_binding_name(allocator, decorator, &class_property_name, values)
+                    .unwrap_or(class_property_name);
 
-            bindings.push((host_property_name, class_property_name.clone()));
+            bindings.push((host_property_name, class_property_name));
         }
     }
 
     bindings
 }
 
-/// Extract the binding name from a @HostBinding decorator.
-///
-/// Returns the string argument if present, None otherwise.
-fn extract_host_binding_name<'a>(decorator: &'a Decorator<'a>) -> Option<Ident<'a>> {
-    let Expression::CallExpression(call) = &decorator.expression else {
-        return None;
-    };
+/// The name of a `@HostBinding` / `@HostListener` member: an identifier or a
+/// string key. A computed one (`['x']`) isn't a member ngtsc reflects.
+fn host_member_name<'a>(key: &PropertyKey<'a>) -> Option<Ident<'a>> {
+    if key.is_computed() { None } else { get_property_key_name(key) }
+}
 
-    let first_arg = call.arguments.first()?;
+/// The host property a `@HostBinding` binds: its argument, evaluated, or the
+/// member's name without one. The error is ngtsc's `extractHostBindings` one.
+fn host_binding_name<'a>(
+    allocator: &'a Allocator,
+    decorator: &'a Decorator<'a>,
+    member_name: &Ident<'a>,
+    consts: &super::StringConsts<'a>,
+) -> Result<Ident<'a>, FatalError> {
+    let args = decorator_call_arguments(decorator);
+    let Some(arg) = args.first() else { return Ok(*member_name) };
+    if args.len() != 1 {
+        let message =
+            format!("@HostBinding can have at most one argument, got {} argument(s)", args.len());
+        return Err(FatalError::new(ErrorCode::DecoratorArityWrong, message, decorator.span));
+    }
+    let message = || "@HostBinding's argument must be a string".to_string();
+    host_string(allocator, evaluate_argument(arg, consts))
+        .map_err(|value| value_error("@HostBinding", message, &value, decorator.span, consts))
+}
 
-    match first_arg {
-        Argument::StringLiteral(lit) => lit.value.as_str().map(Ident::from),
-        _ => {
-            let expr = first_arg.to_expression();
-            extract_string_value(expr)
-        }
+/// The arguments of a member decorator, none for a bare `@HostListener`.
+fn decorator_call_arguments<'a>(decorator: &'a Decorator<'a>) -> &'a [Argument<'a>] {
+    match &decorator.expression {
+        Expression::CallExpression(call) => &call.arguments,
+        _ => &[],
+    }
+}
+
+/// An argument's value; a spread one has none.
+fn evaluate_argument<'a>(arg: &'a Argument<'a>, consts: &super::StringConsts<'a>) -> Value<'a> {
+    arg.as_expression().map_or(Value::Dynamic, |expr| Evaluator::new(consts).evaluate(expr))
+}
+
+/// A string in host metadata. One with a lone surrogate (`'\uD800'`) has no
+/// form in the output AST, so it's a value oxc can't read.
+fn host_string<'a>(allocator: &'a Allocator, value: Value<'a>) -> Result<Ident<'a>, Value<'a>> {
+    match value {
+        Value::String(text) if has_lone_surrogate(&text) => Err(Value::Dynamic),
+        Value::String(text) => Ok(Ident::from(allocator.alloc_str(&text))),
+        value => Err(value),
     }
 }
 
@@ -1888,6 +1896,8 @@ pub(crate) fn extract_host_listeners_in<'a>(
     consts: Option<&super::StringConsts<'a>>,
 ) -> Vec<'a, (Ident<'a>, Ident<'a>, Vec<'a, Ident<'a>>)> {
     let mut listeners = Vec::new_in(&allocator);
+    let no_file = super::StringConsts::default();
+    let values = consts.unwrap_or(&no_file);
 
     for element in &class.body.body {
         // Handle MethodDefinition, PropertyDefinition (for arrow function
@@ -1896,13 +1906,13 @@ pub(crate) fn extract_host_listeners_in<'a>(
         // `filterToMembersWithDecorator` sees @HostListener on one.
         let (decorators, property_name, is_static) = match element {
             ClassElement::MethodDefinition(method) => {
-                (&method.decorators, get_property_key_name(&method.key), method.r#static)
+                (&method.decorators, host_member_name(&method.key), method.r#static)
             }
             ClassElement::PropertyDefinition(prop) => {
-                (&prop.decorators, get_property_key_name(&prop.key), prop.r#static)
+                (&prop.decorators, host_member_name(&prop.key), prop.r#static)
             }
             ClassElement::AccessorProperty(prop) => {
-                (&prop.decorators, get_property_key_name(&prop.key), prop.r#static)
+                (&prop.decorators, host_member_name(&prop.key), prop.r#static)
             }
             _ => continue,
         };
@@ -1923,13 +1933,12 @@ pub(crate) fn extract_host_listeners_in<'a>(
             .iter()
             .filter(|d| angular_member_decorator(d, consts) == Some("HostListener"))
         {
-            let (event_name, args) = parse_host_listener_config(allocator, decorator);
-
-            let Some(event_name) = event_name else {
-                continue;
-            };
-
-            listeners.push((event_name, method_name.clone(), args));
+            // Arguments ngtsc rejects are an error `host_member_error` reports.
+            if let Ok((event_name, args)) =
+                host_listener_config(allocator, decorator, &method_name, values)
+            {
+                listeners.push((event_name, method_name, args));
+            }
         }
     }
 
@@ -1938,177 +1947,103 @@ pub(crate) fn extract_host_listeners_in<'a>(
 
 /// ngtsc's error for the `@HostBinding` / `@HostListener` members, in
 /// `extractHostBindings` order (the `@HostBinding`s first, then the
-/// `@HostListener`s; the first error wins):
-///
-/// - an argument that is a string with a lone surrogate (`'\uD800'`). It has no
-///   `&str`, so oxc can't read it; rather than fall back (to the member name, no
-///   listener, no arguments) it reports what ngtsc reports for an argument it
-///   can't read.
-/// - from 22.3.0-rc.0, the `verifyHostBindings` errors of each `@HostBinding`'s
-///   host property name, at the decorator (see
-///   [`super::decorator::host_binding_decorator_error`]). The name is the
-///   argument as ngtsc's evaluator reads it (`const T = 'onx'; @HostBinding(T)`),
-///   or the member name when there is no argument. An argument oxc can't read
-///   to a string, and a computed member key (which ngtsc's reflection drops),
-///   are not checked.
-///
-/// Upstream's other argument checks aren't ported.
+/// `@HostListener`s; the first error wins): one for the arguments
+/// ([`host_binding_name`], [`host_listener_config`]), or, from 22.3.0-rc.0, a
+/// `verifyHostBindings` error of a `@HostBinding`'s host property name, at the
+/// decorator (see [`super::decorator::host_binding_decorator_error`]).
 pub(crate) fn host_member_error<'a>(
     allocator: &'a Allocator,
     class: &'a Class<'a>,
     consts: &super::StringConsts<'a>,
     angular_version: Option<crate::AngularVersion>,
-) -> Option<(String, Span)> {
-    // The members `extract_host_bindings_in` / `extract_host_listeners_in`
-    // compile, with each of their decorators, its call (if it is one), the
-    // member name and whether the key is computed.
+) -> Option<FatalError> {
+    // The decorators `extract_host_bindings_in` / `extract_host_listeners_in`
+    // compile, with the member name.
     let members = |name: &'static str| {
         class
             .body
             .body
             .iter()
             .filter_map(move |element| {
-                let (decorators, key, is_static, computed) = match element {
+                let (decorators, key, is_static) = match element {
                     ClassElement::PropertyDefinition(prop) => {
-                        (&prop.decorators, &prop.key, prop.r#static, prop.key.is_computed())
+                        (&prop.decorators, &prop.key, prop.r#static)
                     }
                     ClassElement::MethodDefinition(method) => {
-                        (&method.decorators, &method.key, method.r#static, method.key.is_computed())
+                        (&method.decorators, &method.key, method.r#static)
                     }
                     ClassElement::AccessorProperty(prop) => {
-                        (&prop.decorators, &prop.key, prop.r#static, prop.key.is_computed())
+                        (&prop.decorators, &prop.key, prop.r#static)
                     }
                     _ => return None,
                 };
-                if is_static {
+                if is_static || decorators.is_empty() {
                     return None;
                 }
-                let member_name = get_property_key_name(key)?;
+                let member_name = host_member_name(key)?;
                 // Every stacked decorator is compiled, so every one is checked
                 Some(decorators.iter().filter_map(move |decorator| {
-                    if angular_member_decorator(decorator, Some(consts)) != Some(name) {
-                        return None;
-                    }
-                    let call = match &decorator.expression {
-                        Expression::CallExpression(call) => Some(&**call),
-                        _ => None,
-                    };
-                    Some((decorator, call, member_name.clone(), computed))
+                    (angular_member_decorator(decorator, Some(consts)) == Some(name))
+                        .then_some((decorator, member_name))
                 }))
             })
             .flatten()
     };
-    let suffix = Value::Dynamic.wrong_type_suffix();
-    let is_lone = |arg: &Argument<'_>| arg.as_expression().is_some_and(is_lone_surrogate_literal);
     let verify = angular_version.is_none_or(|v| v.verifies_namespaced_host_bindings());
-    for (decorator, call, member_name, computed) in members("HostBinding") {
-        if call.is_some_and(|call| call.arguments.first().is_some_and(is_lone)) {
-            return Some((
-                format!("@HostBinding's argument must be a string{suffix}"),
-                decorator.span,
-            ));
-        }
-        if verify && !computed {
-            let prop = match call.and_then(|call| call.arguments.first()) {
-                Some(arg) => arg.as_expression().and_then(|expr| {
-                    super::decorator::evaluate_string_value(allocator, expr, consts)
-                }),
-                None => Some(member_name),
-            };
-            if let Some(prop) = prop
-                && let Some(error) = super::decorator::host_binding_decorator_error(prop.as_str())
-            {
-                return Some((error, decorator.span));
-            }
-        }
-    }
-    for (_, call, _, _) in members("HostListener") {
-        let Some(call) = call else { continue };
-        let Some(event_name) = call.arguments.first() else { continue };
-        if is_lone(event_name) {
-            let message = format!("@HostListener's event name argument must be a string{suffix}");
-            return Some((message, event_name.span()));
-        }
-        if let Some(Argument::ArrayExpression(args)) = call.arguments.get(1)
-            && let Some(position) = args
-                .elements
-                .iter()
-                .position(|elem| elem.as_expression().is_some_and(is_lone_surrogate_literal))
+    for (decorator, member_name) in members("HostBinding") {
+        let name = match host_binding_name(allocator, decorator, &member_name, consts) {
+            Ok(name) => name,
+            Err(error) => return Some(error),
+        };
+        if verify && let Some(error) = super::decorator::host_binding_decorator_error(name.as_str())
         {
-            let message = format!(
-                "Failed to resolve @HostListener.args at position {position} to a string{suffix}"
-            );
-            return Some((message, args.span));
+            return Some(FatalError::new(ErrorCode::HostBindingParseError, error, decorator.span));
         }
     }
-    None
+    members("HostListener").find_map(|(decorator, member_name)| {
+        host_listener_config(allocator, decorator, &member_name, consts).err()
+    })
 }
 
-/// A string literal, or a template literal without substitutions, holding a
-/// lone surrogate (`'\uD800'`).
-fn is_lone_surrogate_literal(expr: &Expression<'_>) -> bool {
-    match expr {
-        Expression::StringLiteral(lit) => lit.value.has_lone_surrogate(),
-        Expression::TemplateLiteral(tpl) if tpl.expressions.is_empty() => {
-            tpl.quasis.first().and_then(|q| q.value.cooked).is_some_and(|c| c.has_lone_surrogate())
-        }
-        _ => false,
-    }
-}
-
-/// Parse the configuration from a @HostListener decorator.
-///
-/// Returns the event name and list of argument expressions.
-fn parse_host_listener_config<'a>(
+/// The event and handler arguments of a `@HostListener`, evaluated: the event
+/// is the member's name without an argument. The error is ngtsc's
+/// `extractHostBindings` one.
+fn host_listener_config<'a>(
     allocator: &'a Allocator,
     decorator: &'a Decorator<'a>,
-) -> (Option<Ident<'a>>, Vec<'a, Ident<'a>>) {
-    let mut args = Vec::new_in(&allocator);
-
-    let Expression::CallExpression(call) = &decorator.expression else {
-        return (None, args);
-    };
-
-    // First argument: event name
-    let event_name = call.arguments.first().and_then(|arg| match arg {
-        Argument::StringLiteral(lit) => lit.value.as_str().map(Ident::from),
-        _ => {
-            let expr = arg.to_expression();
-            extract_string_value(expr)
-        }
-    });
-
-    // Second argument: array of argument strings. One with a lone surrogate
-    // (`'\uD800'`) can't be read; leaving out only that one would shift the
-    // later ones, so the whole list is left out, as for a second argument
-    // that isn't an array literal ([`host_member_error`] reports it).
-    if let Some(second_arg) = call.arguments.get(1) {
-        if let Argument::ArrayExpression(arr) = second_arg
-            && !arr
-                .elements
-                .iter()
-                .any(|elem| elem.as_expression().is_some_and(is_lone_surrogate_literal))
-        {
-            for elem in &arr.elements {
-                match elem {
-                    ArrayExpressionElement::StringLiteral(lit) => {
-                        if let Some(arg) = lit.value.as_str() {
-                            args.push(arg.into());
-                        }
-                    }
-                    ArrayExpressionElement::Elision(_) => {}
-                    _ => {
-                        let expr = elem.to_expression();
-                        if let Some(s) = extract_string_value(expr) {
-                            args.push(s);
-                        }
-                    }
-                }
-            }
+    member_name: &Ident<'a>,
+    consts: &super::StringConsts<'a>,
+) -> Result<(Ident<'a>, Vec<'a, Ident<'a>>), FatalError> {
+    const SUBJECT: &str = "@HostListener";
+    let mut handler_args = Vec::new_in(&allocator);
+    let args = decorator_call_arguments(decorator);
+    let Some(event) = args.first() else { return Ok((*member_name, handler_args)) };
+    if let Some(third) = args.get(2) {
+        return Err(FatalError::new(
+            ErrorCode::DecoratorArityWrong,
+            "@HostListener can have at most two arguments",
+            third.span(),
+        ));
+    }
+    let message = || "@HostListener's event name argument must be a string".to_string();
+    let event_name = host_string(allocator, evaluate_argument(event, consts))
+        .map_err(|value| value_error(SUBJECT, message, &value, event.span(), consts))?;
+    if let Some(arg) = args.get(1) {
+        let Value::Array(items) = evaluate_argument(arg, consts) else {
+            let value = evaluate_argument(arg, consts);
+            let message = || "@HostListener's second argument must be a string array".to_string();
+            return Err(value_error(SUBJECT, message, &value, arg.span(), consts));
+        };
+        for (position, item) in items.into_iter().enumerate() {
+            let message = || {
+                format!("Failed to resolve @HostListener.args at position {position} to a string")
+            };
+            let item = host_string(allocator, item)
+                .map_err(|value| value_error(SUBJECT, message, &value, arg.span(), consts))?;
+            handler_args.push(item);
         }
     }
-
-    (event_name, args)
+    Ok((event_name, handler_args))
 }
 
 // ============================================================================
@@ -2144,13 +2079,13 @@ pub(crate) struct DecoratorQueries<'a> {
     pub view: Vec<'a, R3QueryMetadata<'a>>,
     pub content: Vec<'a, R3QueryMetadata<'a>>,
     /// The first error ngtsc reports for them, and the node it reports it on.
-    pub error: Option<(String, Span)>,
+    pub error: Option<FatalError>,
 }
 
 const QUERY_TYPES: &[&str] = &["ViewChild", "ViewChildren", "ContentChild", "ContentChildren"];
 
 /// ngtsc's `unwrapExpression`: parentheses and `as` casts.
-fn unwrap_expression<'a>(mut expr: &'a Expression<'a>) -> &'a Expression<'a> {
+pub fn unwrap_expression<'a>(mut expr: &'a Expression<'a>) -> &'a Expression<'a> {
     loop {
         expr = match expr {
             Expression::ParenthesizedExpression(e) => &e.expression,
@@ -2210,12 +2145,13 @@ pub(crate) fn parse_decorator_queries<'a>(
         content: Vec::new_in(&allocator),
         error: None,
     };
-    let Some(query_data) = super::decorator::config_property(config, "queries", consts) else {
+    let Some(query_data) = super::decorator::config_property(config, "queries") else {
         return queries;
     };
     let Expression::ObjectExpression(query_data) = query_data else {
-        queries.error = Some((
-            "Decorator queries metadata must be an object literal".into(),
+        queries.error = Some(FatalError::new(
+            ErrorCode::ValueHasWrongType,
+            "Decorator queries metadata must be an object literal",
             query_data.span(),
         ));
         return queries;
@@ -2225,8 +2161,9 @@ pub(crate) fn parse_decorator_queries<'a>(
     let (mut content_exprs, mut view_exprs) = (std::vec::Vec::new(), std::vec::Vec::new());
     for (property_name, expr) in reflect_object_literal(query_data) {
         let not_a_query = || {
-            Some((
-                "Decorator query metadata must be an instance of a query type".into(),
+            Some(FatalError::new(
+                ErrorCode::ValueHasWrongType,
+                "Decorator query metadata must be an instance of a query type",
                 query_data.span,
             ))
         };
@@ -2305,7 +2242,8 @@ pub(crate) fn parse_decorator_queries<'a>(
         .chain(queries.view.iter().zip(view_exprs))
         .find(|(q, _)| signal_queries.iter().any(|name| name == q.property_name.as_str()));
     if let Some((_, span)) = collision {
-        queries.error = Some((
+        queries.error = Some(FatalError::new(
+            ErrorCode::InitializerApiDecoratorMetadataCollision,
             format!(
                 "Query is declared multiple times. \"@{decorator_name}\" declares a query for the same property."
             ),
@@ -2326,7 +2264,7 @@ fn member_query<'a>(
     span: Span,
     source_text: Option<&'a str>,
     consts: &super::StringConsts<'a>,
-) -> Result<R3QueryMetadata<'a>, (String, Span)> {
+) -> Result<R3QueryMetadata<'a>, FatalError> {
     // `@ViewChild` without a call has no arguments.
     let args: &'a [Argument<'a>] = match &decorator.expression {
         Expression::CallExpression(call) => &call.arguments,
@@ -2347,7 +2285,7 @@ pub(crate) fn member_query_error<'a>(
     class: &'a Class<'a>,
     source_text: Option<&'a str>,
     consts: &super::StringConsts<'a>,
-) -> Option<(String, Span)> {
+) -> Option<FatalError> {
     class.body.body.iter().find_map(|element| {
         // Upstream's `isPropertyTypeMember`: only getters, setters and
         // properties (incl. auto-accessors) may hold a query decorator.
@@ -2399,15 +2337,20 @@ pub(crate) fn member_query_error<'a>(
         // `tryGetQueryFromFieldDecorator` reports these collisions first,
         // before the member-kind and query metadata checks.
         if query_decorators.len() > 1 {
-            return Some(("Cannot combine multiple query decorators.".to_string(), span));
+            return Some(FatalError::new(
+                ErrorCode::DecoratorCollision,
+                "Cannot combine multiple query decorators.",
+                span,
+            ));
         }
         // `@Input` as written (`decorators.some(v => v.name === 'Input')`):
         // an aliased `@In` doesn't count, `@core.Input` does.
         if !query_decorators.is_empty()
             && decorators.iter().any(|d| decorator_written_name(d) == "Input")
         {
-            return Some((
-                "Cannot combine @Input decorators with query decorators".to_string(),
+            return Some(FatalError::new(
+                ErrorCode::DecoratorCollision,
+                "Cannot combine @Input decorators with query decorators",
                 span,
             ));
         }
@@ -2416,7 +2359,11 @@ pub(crate) fn member_query_error<'a>(
         // decorator metadata is parsed upstream (`isPropertyTypeMember`
         // precedes `extractDecoratorQueryMetadata`).
         if decorator.is_some() && !is_property_type {
-            return Some(("Query decorator must go on a property-type member".to_string(), span));
+            return Some(FatalError::new(
+                ErrorCode::DecoratorUnexpected,
+                "Query decorator must go on a property-type member",
+                span,
+            ));
         }
         // A query decorator's own errors come next (`tryGetQueryFromFieldDecorator`).
         if let Some((decorator, name)) = decorator
@@ -2439,24 +2386,18 @@ pub(crate) fn member_query_error<'a>(
             if let Some(error) = initializer_api_access_error(api, level, QUERY_ACCESS, call) {
                 return Some(error);
             }
-            // `predicateNode === undefined`: only a call with NO first
-            // argument errors; a `...args` locator parses like any other.
-            if call.arguments.is_empty() {
-                return Some(("No locator specified.".to_string(), call.span));
-            }
-            if let Some(options) = call.arguments.get(1)
-                && !matches!(options, Argument::ObjectExpression(_))
-            {
-                return Some((
-                    "Argument needs to be an object literal.".to_string(),
-                    options.span(),
-                ));
+            if let Some(error) = signal_query_call_error(call) {
+                return Some(error);
             }
         }
         // ngtsc rejects `@ViewChild` (and friends) with a signal query initializer.
         if let (Some((decorator, name)), Some(_)) = (decorator, signal) {
             let message = format!("Using @{name} with a signal-based query is not allowed.");
-            return Some((message, decorator.span));
+            return Some(FatalError::new(
+                ErrorCode::InitializerApiWithDisallowedDecorator,
+                message,
+                decorator.span,
+            ));
         }
         // A query on a static member (INCORRECTLY_DECLARED_ON_STATIC_MEMBER),
         // on the decorator or the call.
@@ -2465,8 +2406,11 @@ pub(crate) fn member_query_error<'a>(
                 .map(|(decorator, _)| decorator.span)
                 .or(signal.map(|(_, _, call)| call.span));
             if let Some(span) = node {
-                let message = "Query is incorrectly declared on a static class member.".to_string();
-                return Some((message, span));
+                return Some(FatalError::new(
+                    ErrorCode::IncorrectlyDeclaredOnStaticMember,
+                    "Query is incorrectly declared on a static class member.",
+                    span,
+                ));
             }
         }
         None
@@ -2487,15 +2431,18 @@ fn decorator_query<'a>(
     span: Span,
     property_name: &str,
     source_text: Option<&'a str>,
-) -> Result<R3QueryMetadata<'a>, (String, Span)> {
+) -> Result<R3QueryMetadata<'a>, FatalError> {
     use super::evaluator::Value;
     let Some(first) = args.first().and_then(Argument::as_expression) else {
-        return Err((format!("@{name} must have arguments"), span));
+        return Err(FatalError::new(
+            ErrorCode::DecoratorArityWrong,
+            format!("@{name} must have arguments"),
+            span,
+        ));
     };
     let unwrapped = try_unwrap_forward_ref(first, Some(consts));
     let is_forward_ref = unwrapped.is_some();
     let node = unwrapped.unwrap_or(first);
-    let at_node = |message: String| (message, node.span());
     let predicate = match evaluator.evaluate(node) {
         // Like ngtsc, a reference or a value that can't be statically
         // evaluated is wrapped in a `WrappedNodeExpr` and emitted as written,
@@ -2504,7 +2451,10 @@ fn decorator_query<'a>(
         Value::Reference { .. } | Value::Dynamic | Value::Function(_) => {
             let expr = convert_oxc_expression(allocator, node, source_text)
                 .or_else(|| make_raw_source(allocator, source_text, node.span()))
-                .ok_or_else(|| at_node(format!("@{name} predicate cannot be interpreted")))?;
+                .ok_or_else(|| {
+                    let message = format!("@{name} predicate cannot be interpreted");
+                    FatalError::without_code(message, node.span())
+                })?;
             QueryPredicate::Type(expr)
         }
         Value::String(s) => {
@@ -2516,7 +2466,7 @@ fn decorator_query<'a>(
             let mut selectors = Vec::new_in(&allocator);
             for (i, item) in items.iter().enumerate() {
                 let Value::String(s) = item else {
-                    return Err(at_node(super::decorator::value_error(
+                    return Err(super::decorator::value_error(
                         &format!("@{name} predicate"),
                         || {
                             format!(
@@ -2524,17 +2474,20 @@ fn decorator_query<'a>(
                             )
                         },
                         item,
-                    )));
+                        node.span(),
+                        consts,
+                    ));
                 };
                 selectors.push(Ident::from(allocator.alloc_str(s)));
             }
             QueryPredicate::Selectors(selectors)
         }
         other => {
-            return Err(at_node(format!(
-                "@{name} predicate cannot be interpreted{}",
-                other.wrong_type_suffix()
-            )));
+            return Err(other.wrong_type_error(
+                &format!("@{name} predicate cannot be interpreted"),
+                node.span(),
+                consts.scope(),
+            ));
         }
     };
 
@@ -2543,19 +2496,22 @@ fn decorator_query<'a>(
         let options = args[1].as_expression().map(unwrap_expression);
         let Some(Expression::ObjectExpression(options)) = options else {
             let span = options.map_or(args[1].span(), GetSpan::span);
-            return Err((format!("@{name} options must be an object literal"), span));
+            return Err(FatalError::new(
+                ErrorCode::DecoratorArgNotLiteral,
+                format!("@{name} options must be an object literal"),
+                span,
+            ));
         };
         for (key, value) in reflect_object_literal(options) {
             // ngtsc reports a bad `static` on the predicate, the others on their value.
             let flag = |option: &str, span: Span| match evaluator.evaluate(value) {
                 Value::Bool(b) => Ok(b),
-                other => Err((
-                    super::decorator::value_error(
-                        &format!("@{name} options.{option}"),
-                        || format!("@{name} options.{option} must be a boolean"),
-                        &other,
-                    ),
+                other => Err(super::decorator::value_error(
+                    &format!("@{name} options.{option}"),
+                    || format!("@{name} options.{option} must be a boolean"),
+                    &other,
                     span,
+                    consts,
                 )),
             };
             match key.as_str() {
@@ -2570,7 +2526,11 @@ fn decorator_query<'a>(
             }
         }
     } else if args.len() > 2 {
-        return Err(at_node(format!("@{name} has too many arguments")));
+        return Err(FatalError::new(
+            ErrorCode::DecoratorArityWrong,
+            format!("@{name} has too many arguments"),
+            node.span(),
+        ));
     }
 
     Ok(R3QueryMetadata {

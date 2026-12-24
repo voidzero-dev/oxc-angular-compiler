@@ -128,7 +128,7 @@ describe('compileFactory', () => {
     expect(result.errors).toHaveLength(0)
     expect(result.code).toContain('MyService_Factory')
     // @Self sets a flag bit (2)
-    expect(result.code).toMatch(/inject.*LocalService.*2/)
+    expect(result.code).toMatch(/inject.*LocalService.*2/s)
   })
 
   test('compiles factory with @SkipSelf dependency', async () => {
@@ -144,7 +144,7 @@ describe('compileFactory', () => {
     expect(result.errors).toHaveLength(0)
     expect(result.code).toContain('MyService_Factory')
     // @SkipSelf sets a flag bit
-    expect(result.code).toMatch(/inject.*ParentService.*4/)
+    expect(result.code).toMatch(/inject.*ParentService.*4/s)
   })
 
   test('compiles factory with @Host dependency', async () => {
@@ -160,7 +160,7 @@ describe('compileFactory', () => {
     expect(result.errors).toHaveLength(0)
     expect(result.code).toContain('MyService_Factory')
     // @Host sets a flag bit
-    expect(result.code).toMatch(/inject.*HostService.*1/)
+    expect(result.code).toMatch(/inject.*HostService.*1/s)
   })
 
   test('compiles factory with @Optional dependency', async () => {
@@ -176,7 +176,7 @@ describe('compileFactory', () => {
     expect(result.errors).toHaveLength(0)
     expect(result.code).toContain('MyService_Factory')
     // @Optional sets a flag bit (8)
-    expect(result.code).toMatch(/inject.*OptionalService.*8/)
+    expect(result.code).toMatch(/inject.*OptionalService.*8/s)
   })
 
   test('compiles factory with @Attribute dependency', async () => {
@@ -261,6 +261,6 @@ describe('compileFactory', () => {
     expect(result.errors).toHaveLength(0)
     expect(result.code).toContain('directiveInject')
     // Pipes use FOR_PIPE flag (16)
-    expect(result.code).toMatch(/directiveInject.*SomeService.*16/)
+    expect(result.code).toMatch(/directiveInject.*SomeService.*16/s)
   })
 })

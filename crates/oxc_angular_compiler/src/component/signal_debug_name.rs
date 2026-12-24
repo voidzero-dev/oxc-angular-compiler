@@ -29,6 +29,7 @@ use oxc_span::{GetSpan, Span};
 use oxc_syntax::symbol::SymbolId;
 use rustc_hash::FxHashSet;
 
+use super::metadata::AngularVersion;
 use crate::optimizer::Edit;
 use crate::output::emitter::escape_string;
 
@@ -50,6 +51,13 @@ const SIGNAL_FUNCTIONS: [(&str, &str); 13] = [
     ("httpResource", "common"),
 ];
 
+/// The `@angular/*` package `name` must be imported from, when it is one of
+/// the version's `signalFunctions`.
+fn signal_function_package(name: &str, version: Option<AngularVersion>) -> Option<&'static str> {
+    let &(_, package) = SIGNAL_FUNCTIONS.iter().find(|(function, _)| *function == name)?;
+    version.is_none_or(|version| version.names_signals_of(Some(name))).then_some(package)
+}
+
 /// The `debugName` edits for every signal the file creates, in source order.
 ///
 /// The transform's checks (`isVariableDeclarationCase` and friends) match
@@ -61,13 +69,20 @@ const SIGNAL_FUNCTIONS: [(&str, &str); 13] = [
 /// `jit_signal_inputs` are the `input()` fields ngtsc's JIT
 /// `signalInputsTransform` rebuilds first, under a synthesized name: there
 /// `node.name.getText()` throws and the field is left as is.
+///
+/// The transform came with v20.1, and learned some functions later
+/// ([`AngularVersion::names_signals_of`]).
 pub fn collect_signal_debug_names(
     program: &Program<'_>,
     source: &str,
     scoping: &Scoping,
     jit_signal_inputs: &FxHashSet<Span>,
+    version: Option<AngularVersion>,
 ) -> SignalDebugNames {
-    let imports = signal_function_imports(program);
+    if version.is_some_and(|version| !version.names_signals_of(None)) {
+        return SignalDebugNames::default();
+    }
+    let imports = signal_function_imports(program, version);
     // Nothing in the file can match: skip the walk.
     if imports.is_empty() {
         return SignalDebugNames::default();
@@ -78,6 +93,7 @@ pub fn collect_signal_debug_names(
         scoping,
         imports,
         jit_signal_inputs,
+        version,
         names: SignalDebugNames::default(),
     };
     visitor.visit_program(program);
@@ -101,6 +117,9 @@ pub struct SignalDebugNames {
     /// inlines (`D.X` -> `5 /* D.X */`), by span, with their value for the
     /// metadata printed from the AST (see [`inlined_const_enum`]).
     inlined_reads: rustc_hash::FxHashMap<(u32, u32), oxc_syntax::constant_value::ConstantValue>,
+    /// The names that are read from a merged namespace (see
+    /// `merged_namespaces`), by span, with that namespace.
+    namespaced_reads: rustc_hash::FxHashMap<(u32, u32), Box<str>>,
 }
 
 impl SignalDebugNames {
@@ -114,6 +133,20 @@ impl SignalDebugNames {
     ) {
         self.edits.push((span, Edit::replace(span.start, span.end, text)));
         self.inlined_reads.insert((span.start, span.end), value);
+    }
+
+    /// Read the name at `span` from `namespace`: `text` in the file and in
+    /// every slice of it printed elsewhere, if that needs a change.
+    pub(crate) fn add_namespaced_read(
+        &mut self,
+        span: Span,
+        namespace: &str,
+        text: Option<String>,
+    ) {
+        if let Some(text) = text {
+            self.edits.push((span, Edit::replace(span.start, span.end, text)));
+        }
+        self.namespaced_reads.insert((span.start, span.end), namespace.into());
     }
 
     /// Remove the top-level statement at `span`.
@@ -138,15 +171,24 @@ impl SignalDebugNames {
     /// or replaces (a decorator, a hoisted statement) are left out, since
     /// that text is printed again from [`source_text`] where it is kept.
     pub fn into_file_edits(self, edits: &[Edit]) -> Vec<Edit> {
+        if self.edits.is_empty() {
+            return Vec::new();
+        }
+        // The removed ranges by start, each with the furthest end so far
+        let mut removed: Vec<(u32, u32)> =
+            edits.iter().filter(|e| e.start < e.end).map(|e| (e.start, e.end)).collect();
+        removed.sort_unstable();
+        let mut furthest = 0;
+        for (_, end) in &mut removed {
+            furthest = furthest.max(*end);
+            *end = furthest;
+        }
         self.edits
             .into_iter()
             .map(|(_, edit)| edit)
             .filter(|edit| {
-                let is_removed = |other: &Edit| {
-                    let removes_text = other.start < other.end;
-                    removes_text && other.start < edit.end && edit.start < other.end
-                };
-                !edits.iter().any(is_removed)
+                let before = removed.partition_point(|&(start, _)| start < edit.end);
+                before == 0 || removed[before - 1].1 <= edit.start
             })
             .collect()
     }
@@ -231,12 +273,30 @@ pub(crate) fn inlined_const_enum(
     })
 }
 
+/// The namespace that the name at `span` of `source` is read from (see
+/// [`SignalDebugNames::add_namespaced_read`]), for an expression printed from
+/// the AST.
+pub fn namespace_of_read(source: &str, span: Span) -> Option<String> {
+    FILE_DEBUG_NAMES.with(|file| match &*file.borrow() {
+        Some((key, names)) if !names.namespaced_reads.is_empty() && *key == source_key(source) => {
+            names
+                .namespaced_reads
+                .get(&(span.start, span.end))
+                .map(std::string::ToString::to_string)
+        }
+        _ => None,
+    })
+}
+
 /// The bindings `expressionIsUsingAngularImportedSymbol` accepts: a named
 /// import (`import { signal } from ...`) whose local name is one of
 /// [`SIGNAL_FUNCTIONS`], from that function's package or one of its entry
 /// points (`@angular/core/rxjs-interop`, `@angular/common/http`). Upstream
 /// looks the package up by the local name, not the imported one.
-fn signal_function_imports(program: &Program<'_>) -> FxHashSet<SymbolId> {
+fn signal_function_imports(
+    program: &Program<'_>,
+    version: Option<AngularVersion>,
+) -> FxHashSet<SymbolId> {
     let mut imports = FxHashSet::default();
     for stmt in &program.body {
         let Statement::ImportDeclaration(import) = stmt else { continue };
@@ -247,9 +307,7 @@ fn signal_function_imports(program: &Program<'_>) -> FxHashSet<SymbolId> {
             let ImportDeclarationSpecifier::ImportSpecifier(specifier) = specifier else {
                 continue;
             };
-            let Some(&(_, owner)) =
-                SIGNAL_FUNCTIONS.iter().find(|(name, _)| specifier.local.name == *name)
-            else {
+            let Some(owner) = signal_function_package(&specifier.local.name, version) else {
                 continue;
             };
             let from_owner = package
@@ -274,13 +332,14 @@ struct SignalDebugNameVisitor<'s> {
     scoping: &'s Scoping,
     imports: FxHashSet<SymbolId>,
     jit_signal_inputs: &'s FxHashSet<Span>,
+    version: Option<AngularVersion>,
     names: SignalDebugNames,
 }
 
 impl<'a> Visit<'a> for SignalDebugNameVisitor<'_> {
     fn visit_variable_declarator(&mut self, it: &VariableDeclarator<'a>) {
         // `isVariableDeclarationCase`
-        let Some(call) = signal_function_call(it.init.as_ref()) else {
+        let Some(call) = signal_function_call(it.init.as_ref(), self.version) else {
             walk::walk_variable_declarator(self, it);
             return;
         };
@@ -296,7 +355,7 @@ impl<'a> Visit<'a> for SignalDebugNameVisitor<'_> {
         if let Expression::AssignmentExpression(assignment) = &it.expression
             && assignment.operator == AssignmentOperator::Assign
             && assignment.span.start == assignment.left.span().start
-            && let Some(call) = signal_function_call(Some(&assignment.right))
+            && let Some(call) = signal_function_call(Some(&assignment.right), self.version)
         {
             // `node.expression.left.name.text`
             let name = match &assignment.left {
@@ -318,7 +377,7 @@ impl<'a> Visit<'a> for SignalDebugNameVisitor<'_> {
 
     fn visit_property_definition(&mut self, it: &PropertyDefinition<'a>) {
         // `isPropertyDeclarationCase`
-        let Some(call) = signal_function_call(it.value.as_ref()) else {
+        let Some(call) = signal_function_call(it.value.as_ref(), self.version) else {
             walk::walk_property_definition(self, it);
             return;
         };
@@ -331,7 +390,7 @@ impl<'a> Visit<'a> for SignalDebugNameVisitor<'_> {
 
     fn visit_accessor_property(&mut self, it: &AccessorProperty<'a>) {
         // An `accessor` field is a property declaration upstream too.
-        let Some(call) = signal_function_call(it.value.as_ref()) else {
+        let Some(call) = signal_function_call(it.value.as_ref(), self.version) else {
             walk::walk_accessor_property(self, it);
             return;
         };
@@ -345,7 +404,7 @@ impl SignalDebugNameVisitor<'_> {
     /// `transformPropertyDeclaration`: only a call to Angular's own function
     /// gets the `debugName`.
     fn transform(&mut self, declaration: Span, call: &CallExpression<'_>, debug_name: &str) {
-        let Some(callee) = signal_function_reference(call) else { return };
+        let Some(callee) = signal_function_reference(call, self.version) else { return };
         let is_angular_import = callee
             .reference_id
             .get()
@@ -354,7 +413,16 @@ impl SignalDebugNameVisitor<'_> {
         if !is_angular_import {
             return;
         }
-        if let Some(edit) = insert_debug_name_into_call_expression(self.source, call, debug_name) {
+        // `signalFunctions.get(expression.getText())`: a name written with an
+        // escape (`\u0073ignal`) isn't found.
+        if callee.span.source_text(self.source) != callee.name
+            && self.version.is_none_or(|version| version.names_signals_by_source_text())
+        {
+            return;
+        }
+        if let Some(edit) =
+            insert_debug_name_into_call_expression(self.source, call, debug_name, self.version)
+        {
             self.names.edits.push((declaration, edit));
         }
     }
@@ -409,6 +477,7 @@ fn skip_trivia_forward(source: &str, comments: &[Comment], mut offset: usize) ->
 /// on the callee, or on the object of a `input.required` style callee.
 fn signal_function_call<'b, 'a>(
     init: Option<&'b Expression<'a>>,
+    version: Option<AngularVersion>,
 ) -> Option<&'b CallExpression<'a>> {
     let call = match init? {
         Expression::CallExpression(call) => call,
@@ -419,20 +488,21 @@ fn signal_function_call<'b, 'a>(
         },
         _ => return None,
     };
-    signal_function_reference(call).map(|_| call.as_ref())
+    signal_function_reference(call, version).map(|_| call.as_ref())
 }
 
 /// The identifier naming the signal function: `signal` in `signal(...)` and
 /// `input` in `input.required(...)`.
 fn signal_function_reference<'b, 'a>(
     call: &'b CallExpression<'a>,
+    version: Option<AngularVersion>,
 ) -> Option<&'b IdentifierReference<'a>> {
     let expression = match &call.callee {
         Expression::StaticMemberExpression(member) => &member.object,
         callee => callee,
     };
     let Expression::Identifier(id) = expression else { return None };
-    SIGNAL_FUNCTIONS.iter().any(|(name, _)| id.name == *name).then_some(id.as_ref())
+    signal_function_package(&id.name, version).map(|_| id.as_ref())
 }
 
 /// `insertDebugNameIntoCallExpression`: the edit that passes `debugName` to
@@ -448,8 +518,9 @@ fn insert_debug_name_into_call_expression(
     source: &str,
     call: &CallExpression<'_>,
     debug_name: &str,
+    version: Option<AngularVersion>,
 ) -> Option<Edit> {
-    let is_required_input = is_required_input_function(&call.callee);
+    let is_required_input = is_required_input_function(&call.callee, version);
     let has_no_args = call.arguments.is_empty();
     let options_first =
         has_no_args || is_signal_with_object_only_definition(source, call) || is_required_input;
@@ -503,11 +574,15 @@ fn ng_dev_mode_conditional(dev_mode_expression: &str, prod_mode_expression: &str
     )
 }
 
-/// `isRequiredInputFunction`: `input.required` or `model.required`.
-fn is_required_input_function(callee: &Expression<'_>) -> bool {
+/// `isRequiredInputFunction`: `input.required` or `model.required`. Before,
+/// `isRequiredSignalFunction` also accepted a required query.
+fn is_required_input_function(callee: &Expression<'_>, version: Option<AngularVersion>) -> bool {
     let Expression::StaticMemberExpression(member) = callee else { return false };
     let Expression::Identifier(parent) = &member.object else { return false };
-    member.property.name == "required" && (parent.name == "input" || parent.name == "model")
+    member.property.name == "required"
+        && (parent.name == "input"
+            || parent.name == "model"
+            || version.is_some_and(|version| !version.names_required_queries()))
 }
 
 /// `isSignalWithObjectOnlyDefinition`: `resource(...)`, or `linkedSignal`

@@ -18,7 +18,8 @@ readme = "README.md"
 workspace = true
 
 [lib]
-crate-type = ["cdylib", "lib"]
+# Only a `cdylib`: with an `rlib` in the list, cargo builds without the LTO of the release profile.
+crate-type = ["cdylib"]
 # The unit tests run with `cargo test`: `napi` loads the Node-API symbols at
 # runtime (its default `dyn-symbols` feature), so the test binary links without
 # Node. Doc tests stay off: the doc comments hold only CSS/TS/JS examples.
@@ -34,6 +35,7 @@ oxc_parser = { workspace = true }
 oxc_span = { workspace = true }
 oxc_str = { workspace = true }
 
+indexmap = { workspace = true }
 napi = { workspace = true }
 napi-derive = { workspace = true }
 

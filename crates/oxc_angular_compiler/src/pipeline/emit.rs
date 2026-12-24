@@ -6,6 +6,7 @@
 //! Ported from Angular's `template/pipeline/src/emit.ts`.
 
 use oxc_allocator::{Allocator, Vec as OxcVec};
+use oxc_diagnostics::{OxcDiagnostic, Severity};
 
 use crate::ir::expression::IrExpression;
 use crate::output::ast::{
@@ -22,6 +23,7 @@ use crate::ir::ops::XrefId;
 use super::compilation::{ComponentCompilationJob, HostBindingCompilationJob, ViewCompilationUnit};
 use super::constant_pool::ConstantPool;
 use super::phases;
+use super::phases::reify::utils::create_variadic_interpolation_args;
 
 // ============================================================================
 // Transform
@@ -273,8 +275,21 @@ pub fn compile_template<'a>(
 
     // Collect declarations from job.pool constants and statements
     let declarations = take_pool_declarations(&mut job.pool);
+    let error = take_error(&mut job.diagnostics);
+    // The host bindings come first.
+    if job.emit_errors.is_empty() {
+        job.emit_errors.extend(error);
+    }
 
     TemplateCompilationResult { template_fn, declarations }
+}
+
+/// Takes the errors out of a job's `diagnostics` and returns the first. Angular throws there,
+/// so the class has no definition, and the later errors are not found.
+fn take_error(diagnostics: &mut std::vec::Vec<OxcDiagnostic>) -> Option<OxcDiagnostic> {
+    diagnostics
+        .extract_if(.., |diagnostic| diagnostic.severity == Severity::Error)
+        .reduce(|first, _| first)
 }
 
 /// Declares the pooled constants and moves the statements (shared and child
@@ -506,6 +521,7 @@ fn convert_pure_function_body<'a>(
 
             // Choose instruction based on expression count
             let instruction = get_interpolate_instruction(expr_count);
+            let args = create_variadic_interpolation_args(allocator, args, expr_count);
 
             OutputExpression::InvokeFunction(Box::new_in(
                 InvokeFunctionExpr {
@@ -1159,6 +1175,9 @@ fn convert_pure_function_body<'a>(
                     quoted,
                     is_spread,
                     key_as_written: false,
+                    shorthand: false,
+                    comments: None,
+                    key_span: None,
                 });
             }
             OutputExpression::LiteralMap(Box::new_in(
@@ -1204,6 +1223,9 @@ fn convert_pure_function_body<'a>(
                     quoted,
                     is_spread,
                     key_as_written: false,
+                    shorthand: false,
+                    comments: None,
+                    key_span: None,
                 });
             }
             OutputExpression::LiteralMap(Box::new_in(
@@ -1429,7 +1451,7 @@ fn convert_ast_for_pure_function_body<'a>(
                 crate::ast::expression::LiteralValue::Undefined => LiteralValue::Undefined,
             };
             OutputExpression::Literal(Box::new_in(
-                LiteralExpr { value, source_span: None },
+                LiteralExpr { value, source_span: lit.source_span.to_mapped_span() },
                 &allocator,
             ))
         }
@@ -1477,6 +1499,16 @@ fn convert_ast_for_pure_function_body<'a>(
             }
             OutputExpression::LiteralMap(Box::new_in(
                 LiteralMapExpr { entries, source_span: None },
+                &allocator,
+            ))
+        }
+        AngularExpression::RegularExpressionLiteral(regex) => {
+            OutputExpression::RegularExpressionLiteral(Box::new_in(
+                crate::output::ast::RegularExpressionLiteralExpr {
+                    body: regex.body,
+                    flags: regex.flags,
+                    source_span: regex.source_span.to_mapped_span(),
+                },
                 &allocator,
             ))
         }
@@ -1667,6 +1699,8 @@ pub struct HostBindingCompilationResult<'a> {
     /// In Angular TS, template and host binding share the same ConstantPool,
     /// so host binding constants get emitted alongside template constants.
     pub declarations: OxcVec<'a, OutputStatement<'a>>,
+    /// What Angular throws while it compiles the bindings.
+    pub errors: std::vec::Vec<OxcDiagnostic>,
 }
 
 /// Compile host bindings from start to finish.
@@ -1699,8 +1733,9 @@ pub fn compile_host_bindings<'a>(
     // In Angular TS, template and host binding share the same ConstantPool,
     // so host binding pure functions get emitted alongside template constants.
     let declarations = take_pool_declarations(&mut job.pool);
+    let errors = take_error(&mut job.diagnostics).into_iter().collect();
 
-    HostBindingCompilationResult { host_binding_fn, host_attrs, host_vars, declarations }
+    HostBindingCompilationResult { host_binding_fn, host_attrs, host_vars, declarations, errors }
 }
 
 /// Converts an IR binary operator to an output binary operator.

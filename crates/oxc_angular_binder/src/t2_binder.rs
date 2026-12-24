@@ -375,6 +375,7 @@ impl<'t, 'a> Scopes<'t, 'a> {
             | R3Node::Text(_)
             | R3Node::BoundText(_)
             | R3Node::Icu(_)
+            | R3Node::ContentBlock(_)
             | R3Node::UnknownBlock(_)
             | R3Node::HostElement(_) => {}
         }
@@ -625,6 +626,7 @@ impl<'t, 'a> DirectiveBinder<'t, 'a> {
             | R3Node::Variable(_)
             | R3Node::Reference(_)
             | R3Node::Icu(_)
+            | R3Node::ContentBlock(_)
             | R3Node::UnknownBlock(_)
             | R3Node::LetDeclaration(_)
             | R3Node::HostElement(_) => {}
@@ -1199,6 +1201,7 @@ impl<'s, 't, 'a> TemplateBinder<'s, 't, 'a> {
             }
             R3Node::Comment(_)
             | R3Node::Text(_)
+            | R3Node::ContentBlock(_)
             | R3Node::UnknownBlock(_)
             | R3Node::HostElement(_) => {}
         }

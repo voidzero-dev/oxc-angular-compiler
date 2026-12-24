@@ -10,6 +10,7 @@ import { dirname, join } from 'node:path'
 
 import { afterAll, describe, expect, it } from 'vitest'
 
+import { angularOptionErrors } from '../vite-plugin/utils/angular-options.js'
 import { readAngularCompilerOptions, stripJsonc } from '../vite-plugin/utils/tsconfig.js'
 
 const roots: string[] = []
@@ -290,5 +291,70 @@ describe('stripJsonc', () => {
   it('keeps strings, escapes and commas between values', () => {
     const text = '{"a": "x\\"//y", "b": [1, 2,], /* c */ "c": {"d": 1,},}'
     expect(JSON.parse(stripJsonc(text))).toEqual({ a: 'x"//y', b: [1, 2], c: { d: 1 } })
+  })
+})
+
+/** ngtsc's own errors for `options`, as `angularOptionErrors` writes them. */
+async function ngtscOptionErrors(options: Record<string, unknown>) {
+  const { createCompilerHost, NgtscProgram } = await import('@angular/compiler-cli')
+  const compilerOptions = { ...options, noLib: true, types: [], experimentalDecorators: true }
+  const host = createCompilerHost({ options: compilerOptions })
+  const program = new NgtscProgram([], compilerOptions, host)
+  const errors = program.getNgOptionDiagnostics().map(({ code, messageText }) => ({
+    code: `NG${String(-code).replace(/^99/, '')}`,
+    message: messageText as string,
+  }))
+  try {
+    program.getNgSemanticDiagnostics()
+  } catch (error) {
+    return [...errors, { message: (error as Error).message }]
+  }
+  return errors
+}
+
+describe('angularOptionErrors', () => {
+  it.each([
+    [{}, []],
+    [{ strictTemplates: false }, []],
+    [{ extendedDiagnostics: {} }, []],
+    [{ extendedDiagnostics: { checks: {} }, strictTemplates: false }, ['NG4003']],
+    [{ extendedDiagnostics: { defaultCategory: 'nope' } }, ['NG4004']],
+    [
+      { extendedDiagnostics: { defaultCategory: 'suppress', checks: { nope: 'error' } } },
+      ['NG4005'],
+    ],
+    [{ extendedDiagnostics: { checks: { invalidBananaInBox: 'off' } } }, ['NG4004']],
+    [
+      { extendedDiagnostics: { checks: { a: 'b' }, defaultCategory: 'c' }, strictTemplates: false },
+      ['NG4003', 'NG4004', 'NG4005', 'NG4004'],
+    ],
+    [{ supportJitMode: false }, []],
+    [{ supportJitMode: false, forbidOrphanComponents: true }, [undefined]],
+    [{ supportJitMode: false, supportTestBed: false, compilationMode: 'partial' }, [undefined]],
+    [{ supportJitMode: false, compilationMode: 'partial' }, [undefined]],
+  ])('reports what ngtsc does: %j', async (options, codes) => {
+    const errors = angularOptionErrors(options)
+    expect(errors.map(({ code }) => code)).toEqual(codes)
+    expect(errors).toEqual(await ngtscOptionErrors(options))
+  })
+
+  it('knows the checks and options of older Angular versions', () => {
+    const check = (name: string, major: number, minor: number) =>
+      angularOptionErrors(
+        { extendedDiagnostics: { checks: { [name]: 'error' } } },
+        { major, minor, patch: 0 },
+      ).map(({ code }) => code)
+    expect(check('uninvokedFunctionInTextInterpolation', 20, 1)).toEqual(['NG4005'])
+    expect(check('uninvokedFunctionInTextInterpolation', 20, 2)).toEqual([])
+    expect(check('invalidBananaInBox', 19, 0)).toEqual([])
+    expect(check('nope', 22, 3)).toEqual(['NG4005'])
+    // Maybe a check of that version.
+    expect(check('nope', 22, 4)).toEqual([])
+
+    const options = { fullTemplateTypeCheck: false, strictTemplates: true }
+    expect(angularOptionErrors(options, { major: 21, minor: 2, patch: 0 })).toMatchObject([
+      { code: 'NG4002' },
+    ])
+    expect(angularOptionErrors(options)).toEqual([])
   })
 })

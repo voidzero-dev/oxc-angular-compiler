@@ -6,6 +6,9 @@
 
 mod utils;
 
+#[path = "utils/parser_error.rs"]
+mod parser_error;
+
 use oxc_allocator::Allocator;
 use oxc_angular_compiler::ast::expression::BindingType;
 use oxc_angular_compiler::ast::r3::R3Node;
@@ -13,6 +16,7 @@ use oxc_angular_compiler::parser::html::HtmlParser;
 use oxc_angular_compiler::transform::html_to_r3::{HtmlToR3Transform, TransformOptions};
 use oxc_angular_compiler::{AngularVersion, Prerelease};
 
+use parser_error::without_parser_position;
 use utils::unparse;
 
 // ============================================================================
@@ -122,6 +126,11 @@ enum R3NodeRef {
     BoundaryErrorBlock {
         expression: Option<String>,
         context_variables: Vec<(String, String)>,
+        children: Vec<R3NodeRef>,
+    },
+    ContentBlock {
+        name: String,
+        variables: Vec<(String, String)>,
         children: Vec<R3NodeRef>,
     },
     UnknownBlock {
@@ -324,6 +333,15 @@ fn convert_node(node: &R3Node<'_>) -> R3NodeRef {
             error_blocks: b.error_blocks.iter().map(convert_boundary_error_block).collect(),
         },
         R3Node::BoundaryErrorBlock(e) => convert_boundary_error_block(e),
+        R3Node::ContentBlock(b) => R3NodeRef::ContentBlock {
+            name: b.name.to_string(),
+            variables: b
+                .variables
+                .iter()
+                .map(|v| (v.name.to_string(), v.value.to_string()))
+                .collect(),
+            children: b.children.iter().map(convert_node).collect(),
+        },
         R3Node::UnknownBlock(b) => R3NodeRef::UnknownBlock { name: b.name.to_string() },
         R3Node::Variable(v) => {
             R3NodeRef::Variable { name: v.name.to_string(), value: v.value.to_string() }
@@ -698,6 +716,15 @@ impl R3AstHumanizer {
                     self.visit_node(child);
                 }
             }
+            R3NodeRef::ContentBlock { name, variables, children } => {
+                self.result.push(h!["ContentBlock", name.as_str()]);
+                for (name, value) in variables {
+                    self.result.push(h!["Variable", name.as_str(), value.as_str()]);
+                }
+                for child in children {
+                    self.visit_node(child);
+                }
+            }
             R3NodeRef::UnknownBlock { name } => {
                 self.result.push(h!["UnknownBlock", name.as_str()]);
             }
@@ -810,7 +837,7 @@ fn get_transform_errors(html: &str) -> Vec<String> {
     let transformer = HtmlToR3Transform::new(allocator_ref, html, options);
     let r3_result = transformer.transform(&html_result.nodes);
 
-    r3_result.errors.iter().map(|e| e.msg.clone()).collect()
+    r3_result.errors.iter().map(|e| without_parser_position(&e.msg)).collect()
 }
 
 /// Like `get_transform_errors`, targeting an Angular version.
@@ -823,7 +850,7 @@ fn get_transform_errors_with_version(html: &str, version: AngularVersion) -> Vec
         ..Default::default()
     };
     let r3_result = HtmlToR3Transform::new(&allocator, html, options).transform(&html_result.nodes);
-    r3_result.errors.iter().map(|e| e.msg.clone()).collect()
+    r3_result.errors.iter().map(|e| without_parser_position(&e.msg)).collect()
 }
 
 // ============================================================================
@@ -2272,7 +2299,7 @@ fn get_selectorless_transform_errors(html: &str) -> Vec<String> {
     let html_result = HtmlParser::with_selectorless(&allocator, html, "test.html").parse();
     let options = TransformOptions { collect_comment_nodes: false, ..Default::default() };
     let r3_result = HtmlToR3Transform::new(&allocator, html, options).transform(&html_result.nodes);
-    r3_result.errors.iter().map(|e| e.msg.clone()).collect()
+    r3_result.errors.iter().map(|e| without_parser_position(&e.msg)).collect()
 }
 
 /// #726: a legacy animation event needs a trigger name and a `start` / `done` phase,
@@ -3370,6 +3397,59 @@ mod boundary_blocks {
             errors,
             vec!["@error block can only be used after an @defer or @boundary block.".to_string()]
         );
+    }
+}
+
+/// Reference: r3_template_transform_spec.ts "@content blocks".
+mod content_blocks {
+    use super::*;
+
+    #[test]
+    fn should_parse_a_content_block() {
+        assert_eq!(
+            humanize("@content(icon) {<span>Icon content</span>}"),
+            vec![h!["ContentBlock", "icon"], h!["Element", "span"], h!["Text", "Icon content"],]
+        );
+    }
+
+    #[test]
+    fn should_parse_a_content_block_with_variables() {
+        assert_eq!(
+            humanize("@content(icon; let a, b) {<span>Icon content</span>}"),
+            vec![
+                h!["ContentBlock", "icon"],
+                h!["Variable", "a", ""],
+                h!["Variable", "b", ""],
+                h!["Element", "span"],
+                h!["Text", "Icon content"],
+            ]
+        );
+    }
+
+    #[test]
+    fn should_report_invalid_parameters() {
+        const COUNT: &str = r#"@content block must have one or two parameters, e.g. "@content(header)" or "@content(items; let item, index)""#;
+        let assigned = "@content block variables cannot be assigned a value";
+        let invalid = r#"Variable name "inv-alid" must be a valid JavaScript identifier"#;
+        for (template, expected) in [
+            ("@content {}", &[COUNT][..]),
+            ("@content(a; let b; let c) {}", &[COUNT]),
+            ("@content(icon, text) {}", &["@content block must have exactly one name parameter"]),
+            ("@content(inv-alid) {}", &["@content name must be a valid JavaScript identifier"]),
+            (
+                "@content(icon; a) {}",
+                &[r#"@content block variables must start with "let", e.g. "let item, index""#],
+            ),
+            ("@content(icon; let a = 123) {}", &[assigned]),
+            ("@content(icon; let a, b = something) {}", &[assigned]),
+            ("@content(icon; let inv-alid) {}", &[invalid]),
+            ("@content(icon; let a, inv-alid) {}", &[invalid]),
+            ("@content(icon; let inv-alid = 1) {}", &[assigned, invalid]),
+            ("@content(icon; let a,, b) {}", &["Invalid variable name in @content block"]),
+            ("@content(icon; let a, a) {}", &[r#"Duplicate variable name "a" in @content block"#]),
+        ] {
+            assert_eq!(get_transform_errors(template), expected, "{template}");
+        }
     }
 }
 

@@ -75,7 +75,13 @@ fn assert_error(preamble: &str, value: &str, message: &str) {
         .iter()
         .map(|l| &source[l.offset() as usize..(l.offset() + l.len()) as usize])
         .collect();
-    assert_eq!(labels, [value], "label for `styles: {value}`");
+    // A reference to a declaration of the file comes with that declaration.
+    let related = message.rsplit_once("Value is a reference to '").map(|(_, name)| {
+        assert_eq!(diagnostic.labels[1].label(), Some("Reference is declared here."));
+        name.trim_end_matches("'.")
+    });
+    let expected: Vec<&str> = std::iter::once(value).chain(related).collect();
+    assert_eq!(labels, expected, "labels for `styles: {value}`");
 }
 
 const NOT_STRINGS: &str = "Failed to resolve @Component.styles to a string or an array of strings";
@@ -304,7 +310,8 @@ fn the_last_styles_property_wins() {
     let compact: String = code.chars().filter(|c| !c.is_whitespace()).collect();
     assert!(compact.contains(r#"styles:[".a[_ngcontent-%COMP%]{color:red}"]"#), "{compact}");
 
-    // A good `styles` a later bad one shadows is fully replaced, error and all.
+    // A good `styles` a later bad one shadows is never read: the class has the
+    // bad one's error, and ngtsc doesn't compile it.
     let (code, diagnostics) = compile(&source("", "styles: ['.a { color: red }'], styles: 1"));
     let [diagnostic] = diagnostics.as_slice() else {
         panic!("expected one diagnostic, got {diagnostics:?}");
@@ -314,8 +321,73 @@ fn the_last_styles_property_wins() {
         "Failed to resolve @Component.styles to a string or an array of strings Value is of type \
          'number'.",
     );
-    let compact: String = code.chars().filter(|c| !c.is_whitespace()).collect();
-    let definition = &compact[compact.find("i0.ɵɵdefineComponent(").expect("definition")..];
-    let definition = &definition[..definition.find("(()=>{").unwrap_or(definition.len())];
-    assert!(!definition.contains("styles:"), "{compact}");
+    assert!(!code.contains("ɵɵdefineComponent"), "{code}");
+}
+
+/// The code, the message and the labelled text of the only error for `metadata`.
+#[track_caller]
+fn only_error(metadata: &str) -> (Option<String>, String, String) {
+    let source = source(
+        "declare function f(): string; const N = 5; const MIXED = ['./a.css', 7]; \
+         const URLS = ['./a.css'];",
+        metadata,
+    );
+    let (_, diagnostics) = compile(&source);
+    let [diagnostic] = diagnostics.as_slice() else {
+        panic!("expected one diagnostic for `{metadata}`, got {diagnostics:?}");
+    };
+    let label = &diagnostic.labels[0];
+    (
+        diagnostic.code.number.as_ref().map(ToString::to_string),
+        diagnostic.message.to_string(),
+        source[label.offset() as usize..(label.offset() + label.len()) as usize].to_string(),
+    )
+}
+
+/// ngtsc's `extractComponentStyleUrls`.
+#[test]
+fn style_urls_that_are_not_strings() {
+    const ONE: &str = "styleUrl must be a string";
+    const LIST: &str = "styleUrls must be an array of strings";
+    for (metadata, message, suffix, label) in [
+        ("styleUrl: 1", ONE, "Value is of type 'number'.", "1"),
+        ("styleUrl: ['./a.css']", ONE, "Value is of type '[string]'.", "['./a.css']"),
+        ("styleUrl: undefined", ONE, "Value is of type 'undefined'.", "undefined"),
+        ("styleUrls: ['./a.css', 2, 3]", ONE, "Value is of type 'number'.", "2"),
+        ("styleUrls: [f()]", ONE, "Value could not be determined statically.", "f()"),
+        ("styleUrls: [...['./a.css', 4]]", ONE, "Value is of type 'number'.", "4"),
+        ("styleUrls: './a.css'", LIST, "Value is of type 'string'.", "'./a.css'"),
+        ("styleUrls: ['./a.css', ...N]", LIST, "Value is of type 'number'.", "N"),
+        ("styleUrls: MIXED", LIST, "Value is of type '[string, number]'.", "MIXED"),
+        // Read before `styles`
+        ("styles: [1], styleUrl: 2", ONE, "Value is of type 'number'.", "2"),
+    ] {
+        assert_eq!(
+            only_error(metadata),
+            (Some("NG1010".to_string()), format!("{message} {suffix}"), label.to_string()),
+            "{metadata}"
+        );
+    }
+}
+
+#[test]
+fn style_url_and_style_urls() {
+    assert_eq!(
+        only_error("styleUrls: ['./a.css'], styleUrl: './b.css'"),
+        (
+            Some("NG2021".to_string()),
+            "@Component cannot define both `styleUrl` and `styleUrls`. Use `styleUrl` if the \
+             component has one stylesheet, or `styleUrls` if it has multiple"
+                .to_string(),
+            "'./b.css'".to_string()
+        )
+    );
+}
+
+#[test]
+fn a_style_url_from_another_file() {
+    let (code, message, label) = only_error("styleUrls: [OTHER]");
+    assert_eq!(code, None);
+    assert!(message.starts_with("@Component.styleUrls depends on 'OTHER'"), "{message}");
+    assert_eq!(label, "OTHER");
 }

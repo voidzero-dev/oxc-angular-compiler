@@ -151,6 +151,8 @@ fn is_constant_expression(expr: &AngularExpression<'_>) -> bool {
     match expr {
         // Literals are constant
         AngularExpression::LiteralPrimitive(_) => true,
+        // So is a regex the pool did not take (`/a/g`)
+        AngularExpression::RegularExpressionLiteral(_) => true,
         // Empty expression is constant
         AngularExpression::Empty(_) => true,
         // Nested arrays are constant if all elements are constant
@@ -211,7 +213,7 @@ fn resolve_expression_for_body<'a>(
         &mut expr,
         &|expr, _| {
             if let IrExpression::ExpressionRef(id) = expr {
-                let angular_expr = clone_angular_expression(expressions.get(*id), &allocator);
+                let angular_expr = clone_angular_expression(expressions.get(*id), allocator);
                 *expr = IrExpression::Ast(AllocBox::new_in(angular_expr, &allocator));
             }
         },

@@ -1,0 +1,701 @@
+//! The errors of ngtsc's component handler that need more than the value of one
+//! field: `imports`, `deferredImports` and `schemas`
+//! (`validateAndFlattenComponentImports` and `extractSchemas`), and the classes
+//! `imports` names (`validateStandaloneImports`).
+//!
+//! ngtsc reads these through the whole program. Here only what this file
+//! declares is checked: a class or value of another file is taken to be right.
+
+use oxc_ast::ast::{
+    ArrayExpressionElement, CallExpression, Class, ClassElement, Expression, ObjectExpression,
+    ObjectPropertyKind, TSType,
+};
+use oxc_diagnostics::OxcDiagnostic;
+use oxc_span::{GetSpan, Span};
+
+use super::metadata::AngularVersion;
+use crate::diagnostics::{ErrorCode, FatalError, ng_error};
+use crate::directive::{
+    Evaluator, RefKind, StringConsts, Value, angular_class_decorator, class_decorator_config,
+    config_property, evaluate_boolean, find_angular_class_decorator, forward_ref_target,
+    returns_only,
+};
+use crate::util::DeclaredClass;
+
+/// A class of this file that `imports` or another list names, and where.
+#[derive(Clone, Copy)]
+pub struct LocalImport<'a> {
+    pub(super) class: &'a Class<'a>,
+    pub(super) origin: Span,
+}
+
+/// The node an error about a value points at: an expression, or `...x`.
+#[derive(Clone, Copy)]
+struct Node<'a> {
+    span: Span,
+    expr: Option<&'a Expression<'a>>,
+}
+
+impl<'a> From<&'a Expression<'a>> for Node<'a> {
+    fn from(expr: &'a Expression<'a>) -> Self {
+        Self { span: expr.span(), expr: Some(expr) }
+    }
+}
+
+const IMPORTS_MESSAGE: &str =
+    "'imports' must be an array of components, directives, pipes, or NgModules.";
+
+/// ngtsc's `validateAndFlattenComponentImports`.
+struct ImportsCheck<'c, 'a> {
+    evaluator: Evaluator<'c, 'a>,
+    consts: &'c StringConsts<'a>,
+    message: &'static str,
+    errors: std::vec::Vec<OxcDiagnostic>,
+    classes: std::vec::Vec<LocalImport<'a>>,
+}
+
+impl<'a> ImportsCheck<'_, 'a> {
+    fn wrong_type(&mut self, value: &Value<'a>, span: Span) {
+        let error = value.wrong_type_error(self.message, span, self.consts.scope());
+        self.errors.push(error.into());
+    }
+
+    fn check(&mut self, expr: &'a Expression<'a>) {
+        match self.evaluator.evaluate(expr) {
+            Value::Array(values) => self.check_array(&values, expr.into(), Some(expr), Some(expr)),
+            value if is_certain(&value, Some(expr), self.consts) => {
+                self.wrong_type(&value, expr.span());
+            }
+            _ => {}
+        }
+    }
+
+    /// `deferredImports`. From v22.2 it maps the names of `@defer` blocks to
+    /// arrays; before, it's an array.
+    fn check_deferred(&mut self, expr: &'a Expression<'a>, version: Option<AngularVersion>) {
+        const ARRAY: &str =
+            "'deferredImports' must be an array of components, directives, or pipes.";
+        const OBJECT: &str =
+            "'deferredImports' must be an object mapping block names to dependency arrays.";
+        let needs_blocks = version.is_none_or(|v| v.requires_named_deferred_imports());
+        self.message = if needs_blocks { OBJECT } else { ARRAY };
+        match self.evaluator.evaluate(expr) {
+            Value::Object(blocks)
+                if version.is_none_or(|v| v.supports_named_deferred_imports()) =>
+            {
+                self.message = IMPORTS_MESSAGE;
+                for (index, block) in blocks.iter().enumerate() {
+                    // A repeated name has its last value.
+                    if blocks[index + 1..].iter().any(|other| other.key == block.key) {
+                        continue;
+                    }
+                    let written = block_dependencies(expr, &block.key).unwrap_or(expr);
+                    match &block.value {
+                        Value::Array(values) => {
+                            self.check_array(values, written.into(), Some(written), Some(written));
+                        }
+                        value if is_certain(value, Some(written), self.consts) => {
+                            self.wrong_type(value, written.span());
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            Value::Array(values) if !needs_blocks => {
+                self.check_array(&values, expr.into(), Some(expr), Some(expr));
+            }
+            value if is_certain(&value, Some(expr), self.consts) => {
+                self.wrong_type(&value, expr.span());
+            }
+            _ => {}
+        }
+    }
+
+    /// The `values` of the array at `container`, which is `written` there. It
+    /// may name a constant: `source` is what has the values.
+    fn check_array(
+        &mut self,
+        values: &[Value<'a>],
+        container: Node<'a>,
+        written: Option<&'a Expression<'a>>,
+        source: Option<&'a Expression<'a>>,
+    ) {
+        // The elements as written, when there's one for each value.
+        let elements = match container.expr {
+            Some(Expression::ArrayExpression(array)) if array.elements.len() == values.len() => {
+                Some(&array.elements)
+            }
+            _ => None,
+        };
+        let written = written
+            .map(|written| written_elements(written, &self.evaluator))
+            .filter(|written| written.len() == values.len());
+        let sources = source
+            .filter(|_| values.iter().any(|value| value.is_dynamic() || value.is_array()))
+            .map(|source| source_elements(source, &self.evaluator, self.consts))
+            .filter(|sources| sources.len() == values.len());
+        for (index, value) in values.iter().enumerate() {
+            let written = written.as_ref().and_then(|written| written[index]);
+            let source = sources.as_ref().and_then(|sources| sources[index]);
+            let element = elements.map(|elements| match &elements[index] {
+                ArrayExpressionElement::SpreadElement(spread) => {
+                    Node { span: spread.span, expr: None }
+                }
+                ArrayExpressionElement::Elision(elision) => Node { span: elision.span, expr: None },
+                element => element.to_expression().into(),
+            });
+            let value = match value {
+                Value::Forward(class) => class,
+                value => value,
+            };
+            match value {
+                Value::Array(values) => {
+                    self.check_array(values, element.unwrap_or(container), written, source);
+                }
+                Value::Reference { kind: RefKind::Import { .. } | RefKind::Ambient, .. } => {}
+                Value::Reference { kind, .. } => {
+                    let origin = written
+                        .and_then(|written| reference_origin(written, self.consts))
+                        .unwrap_or(container.span);
+                    match kind {
+                        RefKind::Class(class) => self.classes.push(LocalImport { class, origin }),
+                        _ => self.wrong_type(value, origin),
+                    }
+                }
+                value if value.prop("ngModule").is_some() => self.errors.push(
+                    ng_error(
+                        ErrorCode::ComponentUnknownImport,
+                        "Component imports contains a ModuleWithProviders value, likely the \
+                         result of a 'Module.forRoot()'-style call. These calls are not used to \
+                         configure components and are not valid in standalone component imports - \
+                         consider importing them in the application bootstrap instead.",
+                    )
+                    .with_label(container.span),
+                ),
+                value if !is_certain(value, source, self.consts) => {}
+                // ngtsc knows where a dynamic value is written.
+                value => match (element, written.filter(|_| value.is_dynamic())) {
+                    (_, Some(written)) => self.wrong_type(value, written.span()),
+                    (Some(element), None) => self.wrong_type(value, element.span),
+                    (None, None) => {
+                        self.wrong_type(&Value::Array(values.to_vec()), container.span);
+                    }
+                },
+            }
+        }
+    }
+}
+
+/// How each value of the array `expr` is written in it: `None` for one that
+/// comes from elsewhere (`...LIST`).
+pub(super) fn written_elements<'a>(
+    expr: &'a Expression<'a>,
+    evaluator: &Evaluator<'_, 'a>,
+) -> std::vec::Vec<Option<&'a Expression<'a>>> {
+    elements_with(expr, evaluator, &unwrapped)
+}
+
+/// How each value of the array `expr` is written, there or in the constants of
+/// this file it names (see [`source`]).
+pub(super) fn source_elements<'a>(
+    expr: &'a Expression<'a>,
+    evaluator: &Evaluator<'_, 'a>,
+    consts: &StringConsts<'a>,
+) -> std::vec::Vec<Option<&'a Expression<'a>>> {
+    elements_with(expr, evaluator, &|expr| source(expr, consts))
+}
+
+fn elements_with<'a>(
+    expr: &'a Expression<'a>,
+    evaluator: &Evaluator<'_, 'a>,
+    read: &dyn Fn(&'a Expression<'a>) -> &'a Expression<'a>,
+) -> std::vec::Vec<Option<&'a Expression<'a>>> {
+    let Expression::ArrayExpression(array) = read(expr) else { return std::vec::Vec::new() };
+    let elements = &array.elements;
+    let mut written = std::vec::Vec::with_capacity(elements.len());
+    for element in elements {
+        match element {
+            ArrayExpressionElement::SpreadElement(spread) => {
+                match evaluator.evaluate(&spread.argument) {
+                    Value::Array(values) => {
+                        let mut inner = elements_with(&spread.argument, evaluator, read);
+                        inner.resize(values.len(), None);
+                        written.extend(inner);
+                    }
+                    _ => written.push(None),
+                }
+            }
+            element => written.push(element.as_expression()),
+        }
+    }
+    written
+}
+
+/// `expr` without what ngtsc evaluates as the expression inside it.
+fn unwrapped<'a>(expr: &'a Expression<'a>) -> &'a Expression<'a> {
+    match expr {
+        Expression::ParenthesizedExpression(e) => unwrapped(&e.expression),
+        Expression::TSAsExpression(e) => unwrapped(&e.expression),
+        Expression::TSNonNullExpression(e) => unwrapped(&e.expression),
+        _ => expr,
+    }
+}
+
+/// How often [`source`] follows a name: names can lead to each other in a circle.
+const SOURCE_LIMIT: u32 = 16;
+
+/// Where the value of `expr` comes from: the initializer of the variable,
+/// static field, property or array element of this file that it names, or
+/// `expr` itself.
+fn source<'a>(expr: &'a Expression<'a>, consts: &StringConsts<'a>) -> &'a Expression<'a> {
+    source_within(expr, consts, &mut { SOURCE_LIMIT })
+}
+
+fn source_within<'a>(
+    expr: &'a Expression<'a>,
+    consts: &StringConsts<'a>,
+    limit: &mut u32,
+) -> &'a Expression<'a> {
+    let mut expr = unwrapped(expr);
+    while let Some(left) = limit.checked_sub(1) {
+        *limit = left;
+        let init = match expr {
+            Expression::Identifier(id) => consts.scope().initializer(&id.name),
+            Expression::StaticMemberExpression(member) => {
+                member_source(&member.object, &member.property.name, consts, limit)
+            }
+            Expression::ComputedMemberExpression(member) => match &member.expression {
+                Expression::StringLiteral(key) => key
+                    .value
+                    .as_str()
+                    .and_then(|key| member_source(&member.object, key, consts, limit)),
+                Expression::NumericLiteral(index) => {
+                    match source_within(&member.object, consts, limit) {
+                        Expression::ArrayExpression(array) => array
+                            .elements
+                            .iter()
+                            .take_while(|e| !matches!(e, ArrayExpressionElement::SpreadElement(_)))
+                            .enumerate()
+                            .find_map(|(i, e)| (i as f64 == index.value).then_some(e))
+                            .and_then(ArrayExpressionElement::as_expression),
+                        _ => None,
+                    }
+                }
+                _ => None,
+            },
+            _ => None,
+        };
+        let Some(init) = init else { break };
+        expr = unwrapped(init);
+    }
+    expr
+}
+
+/// What the property `key` of the object literal, or the static field `key` of
+/// the class of this file, that `object` names is initialized with.
+fn member_source<'a>(
+    object: &'a Expression<'a>,
+    key: &str,
+    consts: &StringConsts<'a>,
+    limit: &mut u32,
+) -> Option<&'a Expression<'a>> {
+    match source_within(object, consts, limit) {
+        Expression::ObjectExpression(object) => {
+            object.properties.iter().rev().find_map(|property| match property {
+                ObjectPropertyKind::ObjectProperty(property) => {
+                    property.key.is_specific_static_name(key).then_some(Some(&property.value))
+                }
+                // It may have the property too.
+                _ => Some(None),
+            })?
+        }
+        object @ Expression::Identifier(_) => {
+            let Value::Reference { kind: RefKind::Class(class), .. } =
+                Evaluator::this_file(consts).evaluate(object)
+            else {
+                return None;
+            };
+            class.body.body.iter().find_map(|element| match element {
+                ClassElement::PropertyDefinition(field)
+                    if field.r#static && field.key.is_specific_static_name(key) =>
+                {
+                    field.value.as_ref()
+                }
+                _ => None,
+            })
+        }
+        _ => None,
+    }
+}
+
+/// Whether ngtsc has no value for `written`, whatever the other files are: it
+/// is, or is a member or a call of, an expression ngtsc doesn't evaluate.
+fn never_evaluates<'a>(
+    written: &'a Expression<'a>,
+    consts: &StringConsts<'a>,
+    limit: &mut u32,
+) -> bool {
+    if *limit == 0 {
+        return false;
+    }
+    match source_within(written, consts, limit) {
+        Expression::NewExpression(_)
+        | Expression::ArrowFunctionExpression(_)
+        | Expression::FunctionExpression(_)
+        | Expression::ClassExpression(_)
+        | Expression::TSSatisfiesExpression(_)
+        | Expression::TSTypeAssertion(_)
+        | Expression::RegExpLiteral(_)
+        | Expression::TaggedTemplateExpression(_) => true,
+        Expression::ObjectExpression(object) => {
+            object.properties.iter().any(|p| matches!(p, ObjectPropertyKind::MethodProperty(_)))
+        }
+        Expression::StaticMemberExpression(member) => {
+            never_evaluates(&member.object, consts, limit)
+        }
+        Expression::ComputedMemberExpression(member) => {
+            never_evaluates(&member.object, consts, limit)
+        }
+        Expression::CallExpression(call) => {
+            calls_complex_function(call, consts) || never_evaluates(&call.callee, consts, limit)
+        }
+        _ => false,
+    }
+}
+
+/// Whether `call` calls a function of this file that does more than return a
+/// value. ngtsc has none for it, unless the function's return type is a
+/// `ModuleWithProviders` (`createModuleWithProvidersResolver`).
+fn calls_complex_function<'a>(call: &'a CallExpression<'a>, consts: &StringConsts<'a>) -> bool {
+    let Value::Reference { kind: RefKind::Function(function, overloads), .. } =
+        Evaluator::this_file(consts).evaluate(&call.callee)
+    else {
+        return false;
+    };
+    let is_overloaded = overloads > 0 && function.body.is_some();
+    let return_type = function.return_type.as_ref().map(|t| &t.type_annotation);
+    !is_overloaded
+        && !returns_only(function)
+        && !matches!(return_type, Some(TSType::TSTypeReference(_) | TSType::TSIntersectionType(_)))
+}
+
+/// The value `deferredImports` is written with for the block `name`.
+fn block_dependencies<'a>(expr: &'a Expression<'a>, name: &str) -> Option<&'a Expression<'a>> {
+    let Expression::ObjectExpression(blocks) = expr else { return None };
+    blocks.properties.iter().find_map(|property| match property {
+        ObjectPropertyKind::ObjectProperty(property) if !property.shorthand => {
+            property.key.is_specific_literal_name(name).then_some(&property.value)
+        }
+        _ => None,
+    })
+}
+
+/// Whether ngtsc has the same `value` for `written`, whatever the other files
+/// are. The evaluator gives a dynamic value to what it can't read here, which
+/// ngtsc may; only what ngtsc [never evaluates](never_evaluates) is one there too.
+pub(super) fn is_certain<'a>(
+    value: &Value<'a>,
+    written: Option<&'a Expression<'a>>,
+    consts: &StringConsts<'a>,
+) -> bool {
+    if value.is_import() {
+        return false;
+    }
+    !value.is_dynamic()
+        || written.is_some_and(|written| never_evaluates(written, consts, &mut { SOURCE_LIMIT }))
+}
+
+/// ngtsc's `Reference.getOriginForDiagnostics`: the identifier in `expr` that
+/// names the class (or other declaration) `expr` is. `None` when there's none,
+/// as in `ns.X`.
+pub(super) fn reference_origin<'a>(
+    expr: &'a Expression<'a>,
+    consts: &StringConsts<'a>,
+) -> Option<Span> {
+    match expr {
+        Expression::Identifier(id) => Some(id.span),
+        Expression::ParenthesizedExpression(e) => reference_origin(&e.expression, consts),
+        Expression::TSAsExpression(e) => reference_origin(&e.expression, consts),
+        Expression::TSNonNullExpression(e) => reference_origin(&e.expression, consts),
+        Expression::CallExpression(call) => {
+            reference_origin(forward_ref_target(call, consts)?, consts)
+        }
+        _ => None,
+    }
+}
+
+/// The errors of a standalone component's `imports` and `deferredImports`, and
+/// the classes of this file they name.
+pub fn component_import_errors<'a>(
+    config: &'a ObjectExpression<'a>,
+    consts: &StringConsts<'a>,
+    angular_version: Option<AngularVersion>,
+) -> (std::vec::Vec<OxcDiagnostic>, LocalImports<'a>) {
+    let mut check = ImportsCheck {
+        evaluator: Evaluator::this_file(consts),
+        consts,
+        message: IMPORTS_MESSAGE,
+        errors: std::vec::Vec::new(),
+        classes: std::vec::Vec::new(),
+    };
+    if let Some(imports) = config_property(config, "imports") {
+        check.check(imports);
+    }
+    let imports = std::mem::take(&mut check.classes);
+    if let Some(deferred) = config_property(config, "deferredImports") {
+        check.check_deferred(deferred, angular_version);
+        // A class in the lists of several blocks counts once.
+        let mut seen = std::vec::Vec::new();
+        check.classes.retain(|import| {
+            let is_new = !seen.contains(&import.class.span);
+            seen.push(import.class.span);
+            is_new
+        });
+    }
+    (check.errors, LocalImports { imports, deferred: check.classes })
+}
+
+/// The classes of this file that a component's `imports` and `deferredImports`
+/// name.
+#[derive(Default)]
+pub struct LocalImports<'a> {
+    imports: std::vec::Vec<LocalImport<'a>>,
+    deferred: std::vec::Vec<LocalImport<'a>>,
+}
+
+/// The error of `schemas` (ngtsc's `extractSchemas`). `context` is `Component`
+/// or `NgModule`.
+pub fn schemas_error<'a>(
+    expr: &'a Expression<'a>,
+    context: &str,
+    consts: &StringConsts<'a>,
+) -> Option<FatalError> {
+    let evaluator = Evaluator::this_file(consts);
+    let value = evaluator.evaluate(expr);
+    let error = |message: &str, value: &Value<'a>| {
+        Some(value.wrong_type_error(message, expr.span(), consts.scope()))
+    };
+    let is_angular = |local: Option<&str>| {
+        local
+            .and_then(|name| consts.scope().import(name))
+            .is_some_and(|import| import.module == crate::r3::CORE)
+    };
+    let Value::Array(schemas) = &value else {
+        let is_known = match &value {
+            Value::Reference { kind: RefKind::Import { local, namespace, .. }, .. } => {
+                is_angular(local.or(*namespace))
+            }
+            value => is_certain(value, Some(expr), consts),
+        };
+        return is_known
+            .then(|| error(&format!("{context}.schemas must be an array"), &value))
+            .flatten();
+    };
+    let mut sources = None;
+    for (index, schema) in schemas.iter().enumerate() {
+        match schema {
+            Value::Reference { name, kind: RefKind::Import { local, namespace, .. } } => {
+                // Another file may export one of Angular's.
+                if !is_angular(local.or(*namespace)) {
+                    return None;
+                }
+                if !matches!(name.as_str(), "CUSTOM_ELEMENTS_SCHEMA" | "NO_ERRORS_SCHEMA") {
+                    let message = format!("'{name}' is not a valid {context} schema");
+                    return error(&message, schema);
+                }
+            }
+            schema
+                if schema.is_dynamic() && {
+                    let sources =
+                        sources.get_or_insert_with(|| source_elements(expr, &evaluator, consts));
+                    !is_certain(schema, sources.get(index).copied().flatten(), consts)
+                } =>
+            {
+                return None;
+            }
+            _ => return error(&format!("{context}.schemas must be an array of schemas"), &value),
+        }
+    }
+    None
+}
+
+/// What ngtsc's metadata registry has for a class of this file.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum LocalKind {
+    /// A component or directive, by its name in messages, or a pipe.
+    Declarable {
+        kind: &'static str,
+        standalone: bool,
+    },
+    NgModule,
+    /// A class without any of those decorators.
+    None,
+}
+
+/// How ngtsc registers `class`: one whose decorator has an error like a class
+/// without it. `None` for a class that ngtsc doesn't analyze.
+pub(super) fn local_kind<'a>(
+    class: &'a Class<'a>,
+    consts: &StringConsts<'a>,
+    implicit_standalone: bool,
+) -> Option<LocalKind> {
+    let mut found = LocalKind::None;
+    if consts.failed_classes().primary.contains(&class.span) {
+        return Some(found);
+    }
+    for decorator in &class.decorators {
+        let kind = match angular_class_decorator(decorator, consts) {
+            Some("Component") => "component",
+            Some("Directive") => "directive",
+            Some("Pipe") => "pipe",
+            Some("NgModule") => "",
+            _ => continue,
+        };
+        if found != LocalKind::None {
+            return None;
+        }
+        found = if kind.is_empty() {
+            LocalKind::NgModule
+        } else {
+            let config = class_decorator_config(decorator);
+            if config.is_some_and(|config| config_property(config, "jit").is_some()) {
+                return None;
+            }
+            let standalone = config.and_then(|config| config_property(config, "standalone"));
+            let standalone = match standalone {
+                Some(expr) => evaluate_boolean(expr, consts).ok()?,
+                None => implicit_standalone,
+            };
+            LocalKind::Declarable { kind, standalone }
+        };
+    }
+    Some(found)
+}
+
+/// Whether `class` is a standalone component, directive or pipe, as far as this file shows.
+pub(super) fn is_standalone_declarable<'a>(
+    class: &'a Class<'a>,
+    consts: &StringConsts<'a>,
+    implicit_standalone: bool,
+) -> bool {
+    matches!(
+        local_kind(class, consts, implicit_standalone),
+        Some(LocalKind::Declarable { standalone: true, .. })
+    )
+}
+
+/// Whether `class` is a standalone component, as far as this file shows.
+pub(super) fn is_standalone_component<'a>(
+    class: &'a Class<'a>,
+    consts: &StringConsts<'a>,
+    implicit_standalone: bool,
+) -> bool {
+    matches!(
+        local_kind(class, consts, implicit_standalone),
+        Some(LocalKind::Declarable { kind: "component", standalone: true })
+    )
+}
+
+/// Gives what the names in the metadata of a class of the file resolve to: for
+/// a class nested in a function, from where it is.
+pub type ConstsOf<'s, 'a> = &'s dyn Fn(&Class<'a>) -> &'s StringConsts<'a>;
+
+/// The one NgModule of this file that declares `class`, and whether it exports
+/// it.
+fn declaring_module<'a>(
+    class: &'a Class<'a>,
+    classes: &[DeclaredClass<'a, 'a>],
+    consts_of: ConstsOf<'_, 'a>,
+) -> Option<(&'a Class<'a>, bool)> {
+    fn names<'a>(value: &Value<'a>, class: &'a Class<'a>) -> bool {
+        match value {
+            Value::Array(values) => values.iter().any(|value| names(value, class)),
+            Value::Forward(value) => names(value, class),
+            Value::Reference { kind: RefKind::Class(named), .. } => named.span == class.span,
+            _ => false,
+        }
+    }
+    let mut modules = classes.iter().filter_map(|site| {
+        let consts = consts_of(site.class);
+        let module = find_angular_class_decorator(&site.class.decorators, "NgModule", consts)?;
+        let config = class_decorator_config(module)?;
+        let has_class = |field| {
+            config_property(config, field)
+                .is_some_and(|expr| names(&Evaluator::this_file(consts).evaluate(expr), class))
+        };
+        has_class("declarations").then(|| (site.class, has_class("exports")))
+    });
+    modules.next().filter(|_| modules.next().is_none())
+}
+
+/// NG2011 (`makeNotStandaloneDiagnostic`) for the non-standalone class `import`
+/// of this file, a `kind` in messages, in an `imports` list.
+pub(super) fn not_standalone_error<'a>(
+    import: &LocalImport<'a>,
+    kind: &str,
+    classes: &[DeclaredClass<'a, 'a>],
+    consts_of: ConstsOf<'_, 'a>,
+) -> Option<OxcDiagnostic> {
+    let name = import.class.id.as_ref()?.name;
+    let mut message = format!(
+        "The {kind} '{name}' appears in 'imports', but is not standalone and cannot be imported \
+         directly."
+    );
+    let module = declaring_module(import.class, classes, consts_of);
+    let hint = module.and_then(|(module, is_exported)| {
+        let module = module.id.as_ref()?;
+        let name = module.name;
+        Some(module.span.label(if is_exported {
+            format!("It can be imported using its '{name}' NgModule instead.")
+        } else {
+            format!(
+                "It's declared in the '{name}' NgModule, but is not exported. Consider exporting \
+                 it and importing the NgModule instead."
+            )
+        }))
+    });
+    if hint.is_none() {
+        message.push_str(" It must be imported via an NgModule.");
+    }
+    let error = ng_error(ErrorCode::ComponentImportNotStandalone, message);
+    Some(error.with_label(import.origin).and_labels(hint))
+}
+
+/// ngtsc's `validateStandaloneImports`: the errors for the classes of this
+/// file in `imports` and `deferredImports` that a component can't import.
+pub fn standalone_import_errors<'a>(
+    imports: &LocalImports<'a>,
+    classes: &[DeclaredClass<'a, 'a>],
+    consts_of: ConstsOf<'_, 'a>,
+    implicit_standalone: bool,
+) -> std::vec::Vec<OxcDiagnostic> {
+    let imported = imports.imports.iter().map(|import| (import, false));
+    imported
+        .chain(imports.deferred.iter().map(|import| (import, true)))
+        .filter_map(|(import, is_deferred)| {
+            let class = import.class;
+            let kind = match local_kind(class, consts_of(class), implicit_standalone)? {
+                LocalKind::Declarable { standalone: true, .. } => return None,
+                LocalKind::Declarable { kind, .. } => kind,
+                LocalKind::NgModule if !is_deferred => return None,
+                _ => {
+                    let (code, message) = if is_deferred {
+                        (
+                            ErrorCode::ComponentUnknownDeferredImport,
+                            "Component deferred imports must be standalone components, directives \
+                             or pipes.",
+                        )
+                    } else {
+                        (
+                            ErrorCode::ComponentUnknownImport,
+                            "Component imports must be standalone components, directives, pipes, \
+                             or must be NgModules.",
+                        )
+                    };
+                    return Some(ng_error(code, message).with_label(import.origin));
+                }
+            };
+            not_standalone_error(import, kind, classes, consts_of)
+        })
+        .collect()
+}

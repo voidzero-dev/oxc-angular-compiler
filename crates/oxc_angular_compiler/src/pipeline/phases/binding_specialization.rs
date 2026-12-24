@@ -66,13 +66,13 @@ pub fn specialize_bindings(job: &mut ComponentCompilationJob<'_>) {
 
     // Process root view
     let root_non_bindable =
-        specialize_in_view(&mut job.root.update, &allocator, mode, animate, aria_attributes);
+        specialize_in_view(&mut job.root.update, allocator, mode, animate, aria_attributes);
     all_non_bindable.extend(root_non_bindable);
 
     // Process embedded views
     for view in job.views.values_mut() {
         let view_non_bindable =
-            specialize_in_view(&mut view.update, &allocator, mode, animate, aria_attributes);
+            specialize_in_view(&mut view.update, allocator, mode, animate, aria_attributes);
         all_non_bindable.extend(view_non_bindable);
     }
 

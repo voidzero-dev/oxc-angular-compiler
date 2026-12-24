@@ -4,7 +4,7 @@
 //! sources (full and partial JS, and the `.d.ts`), compared with whitespace
 //! removed. Two known differences:
 //! - ngtsc writes `forwardRef(() => X)` in partial output, oxc writes
-//!   `forwardRef(function () { return X; })`.
+//!   `forwardRef(() => X)`.
 //! - For a string export name (`export { X as "s-dir" }`) ngtsc writes
 //!   `i1.s-dir`, which does not parse; oxc writes `i1["s-dir"]`.
 
@@ -104,6 +104,19 @@ fn partial_writes_field_then_alias() {
 }
 
 #[test]
+fn a_mapping_that_is_no_array_is_left_out() {
+    let source = r"@Directive() export class H { @Input() color: any; }
+@Component({ selector: 'c', template: '', hostDirectives: [{ directive: H, inputs: 'color' as any }] }) export class Cmp {}
+@Directive({ hostDirectives: [{ directive: H, inputs: 1 as any, outputs: [] }] }) export class Dir {}";
+    let full = transform(source, CompilationMode::Full);
+    assert_has(&full.code, "i0.ɵɵHostDirectivesFeature([H])");
+    assert_has(&full.code, "i0.ɵɵHostDirectivesFeature([{ directive: H }])");
+    let partial = transform(source, CompilationMode::Partial);
+    let written = squash("hostDirectives: [{ directive: H }]");
+    assert_eq!(squash(&partial.code).matches(&written).count(), 2, "{}", partial.code);
+}
+
+#[test]
 fn partial_mapping_duplicates_and_several_pairs() {
     let source = r"@Directive({ selector: '[l]' }) export class L { @Input() color: string; @Input() x: string; @Output() changed = new EventEmitter(); }
 @Component({ selector: 'c', template: '', hostDirectives: [{ directive: L, inputs: ['color: c', 'x: y'], outputs: ['changed'] }] }) export class Cmp {}
@@ -122,7 +135,7 @@ fn partial_mapping_duplicates_and_several_pairs() {
 #[test]
 fn dts_mapping_is_keyed_by_field() {
     let source = r"import { H } from './dep';
-@Directive({ selector: '[l]' }) export class L {}
+@Directive({ selector: '[l]' }) export class L { @Input() color: any; @Output() changed = new EventEmitter(); }
 @Component({ selector: 'c', template: '', hostDirectives: [{ directive: H, inputs: ['color: c', 'x: y'], outputs: ['changed'] }] }) export class Cmp {}
 @Directive({ selector: '[d]', hostDirectives: [{ directive: L, inputs: ['color: c', 'color'], outputs: ['changed: ch'] }] }) export class Dir {}";
     for mode in MODES {
@@ -213,7 +226,7 @@ import * as dep from './dep';
     let result = transform(source, CompilationMode::Partial);
     assert_has(
         &result.code,
-        r#"hostDirectives: [{ directive: i0.forwardRef(function () { return i1.H; }) }, { directive: i0.forwardRef(function () { return i1.H; }), outputs: ["changed", "ch"] }]"#,
+        r#"hostDirectives: [{ directive: i0.forwardRef(() => i1.H) }, { directive: i0.forwardRef(() => i1.H), outputs: ["changed", "ch"] }]"#,
     );
     assert!(dts(&result, "Cmp").contains(
         r#"[{ directive: typeof i1.H; inputs: {}; outputs: {}; }, { directive: typeof i1.H; inputs: {}; outputs: { "changed": "ch"; }; }]"#
@@ -408,5 +421,102 @@ import * as dep from './dep';
         let partial = transform(source, CompilationMode::Partial);
         assert_has(&partial.code, "deps: [{ token: i1.Svc }]");
         assert_has(&partial.code, "hostDirectives: [{ directive: i2.H }]");
+    }
+}
+
+// ---- forward references, unnamed classes and errors -----------------------------
+
+/// ngtsc's forward-ref resolver sees a `forwardRef` wherever the evaluator
+/// reads it.
+#[test]
+fn forward_refs_in_constants() {
+    let source = r"const FWD = forwardRef(() => D1);
+const LIST = [D0, forwardRef(() => D1), { directive: forwardRef(() => D1), inputs: ['x'] }];
+@Directive({ selector: '[d0]' }) export class D0 {}
+@Directive({ selector: '[c1]', hostDirectives: [FWD] }) export class C1 {}
+@Component({ selector: 'c2', template: '', hostDirectives: LIST }) export class C2 {}
+@Directive({ selector: '[c3]', hostDirectives: [...LIST, D0] }) export class C3 {}
+@Directive({ selector: '[d1]' }) export class D1 { @Input() x: any; }";
+    let result = transform(source, CompilationMode::Full);
+    for expected in [
+        "type: C1, selectors: [['', 'c1', '']], features: [i0.ɵɵHostDirectivesFeature(function() { return [D1]; })]",
+        "type: C2, selectors: [['c2']], features: [i0.ɵɵHostDirectivesFeature(function() { return [D0, D1, { directive: D1, inputs: ['x', 'x'] }]; })]",
+        "type: C3, selectors: [['', 'c3', '']], features: [i0.ɵɵHostDirectivesFeature(function() { return [D0, D1, { directive: D1, inputs: ['x', 'x'] }, D0]; })]",
+    ] {
+        assert_has(&result.code, &expected.replace('\'', "\""));
+    }
+}
+
+/// A member of an imported object has no name here and can't be looked up in
+/// one file: it's read as it's written, like in ngtsc's local compilation.
+#[test]
+fn members_of_imported_objects() {
+    let source = r"import * as b from './barrel';
+import { deep, im as al } from './barrel';
+@Directive({ selector: '[c1]', hostDirectives: [deep.Tip, al['a-b'].Tip, b.deep.Tip] }) export class C1 {}
+@Component({ selector: 'c2', template: '', hostDirectives: [forwardRef(() => deep.Tip), { directive: b.G.Tip, inputs: ['x'] }] }) export class C2 {}";
+    let result = transform(source, CompilationMode::Full);
+    assert_imports(&result.code, &[("i0", "@angular/core"), ("i1", "./barrel")]);
+    assert_has(
+        &result.code,
+        r#"ɵɵHostDirectivesFeature([i1.deep.Tip, i1.im["a-b"].Tip, i1.deep.Tip])"#,
+    );
+    assert_has(
+        &result.code,
+        r#"ɵɵHostDirectivesFeature(function() { return [i1.deep.Tip, { directive: i1.G.Tip, inputs: ["x", "x"] }]; })"#,
+    );
+    assert_has(dts(&result, "C1"), r#"directive: typeof i1.im["a-b"].Tip;"#);
+    assert_has(dts(&result, "C2"), "directive: typeof i1.G.Tip;");
+
+    let partial = transform(source, CompilationMode::Partial);
+    assert_has(
+        &partial.code,
+        r#"hostDirectives: [{ directive: i1.deep.Tip }, { directive: i1.im["a-b"].Tip }, { directive: i1.deep.Tip }]"#,
+    );
+}
+
+/// The messages of ngtsc's `extractHostDirectives`, at the whole expression.
+#[test]
+fn entries_that_are_no_class_references() {
+    const NOT_AN_ARRAY: &str = "hostDirectives must be an array";
+    const NO_REFERENCE: &str = "Host directive must be a reference";
+    const NO_CLASS: &str = "Host directive reference must be a class";
+    const DYNAMIC: &str = "Value could not be determined statically.";
+    for (expr, message, value) in [
+        ("D0", NOT_AN_ARRAY, "Value is a reference to 'D0'."),
+        ("null", NOT_AN_ARRAY, "Value is of type 'null'."),
+        ("u", NOT_AN_ARRAY, DYNAMIC),
+        ("[f]", NO_CLASS, "Value is a reference to 'f'."),
+        ("[Math]", NO_CLASS, "Value is a reference to 'Math'."),
+        ("['x']", NO_REFERENCE, "Value is of type 'string'."),
+        ("[E.A]", NO_REFERENCE, "Value is of type 'E'."),
+        ("[{ inputs: ['a'] }]", NO_REFERENCE, "Value is of type 'undefined'."),
+        ("[D0,,]", NO_REFERENCE, "Value is of type 'undefined'."),
+        ("[u]", NO_REFERENCE, DYNAMIC),
+        ("[...u]", NO_REFERENCE, DYNAMIC),
+        ("[class {}]", NO_REFERENCE, DYNAMIC),
+        // Oxc's own error: ngtsc reads the other file.
+        ("LIST", "@Directive.hostDirectives depends on 'LIST'", ""),
+        ("[...LIST]", "@Directive.hostDirectives depends on 'LIST'", ""),
+        ("[pick()]", "@Directive.hostDirectives depends on 'pick'", ""),
+    ] {
+        let allocator = Allocator::default();
+        let source = format!(
+            "{HEADER}import {{ LIST, pick }} from './lists';
+@Directive({{ selector: '[d0]' }}) export class D0 {{}}
+function f() {{ return D0 }}
+enum E {{ A }}
+const u = Date.now();
+@Directive({{ selector: '[c]', hostDirectives: {expr} }}) export class C {{}}"
+        );
+        let result = transform_angular_file(&allocator, "src/test.ts", &source, None, None);
+        let [error] = result.diagnostics.as_slice() else {
+            panic!("{expr}: {:?}", result.diagnostics)
+        };
+        assert!(error.message.starts_with(message), "{expr}: {error}");
+        assert!(error.message.ends_with(value), "{expr}: {error}");
+        let label = &error.labels[0];
+        let start = source.find("hostDirectives: ").unwrap() + "hostDirectives: ".len();
+        assert_eq!((label.offset() as usize, label.len() as usize), (start, expr.len()), "{expr}");
     }
 }

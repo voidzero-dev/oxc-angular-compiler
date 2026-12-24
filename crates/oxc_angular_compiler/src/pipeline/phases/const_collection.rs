@@ -11,7 +11,7 @@
 use oxc_allocator::Vec as OxcVec;
 use oxc_diagnostics::OxcDiagnostic;
 use oxc_str::Ident;
-use rustc_hash::FxHashMap;
+use rustc_hash::{FxHashMap, FxHashSet};
 
 use oxc_allocator::Box;
 
@@ -80,7 +80,7 @@ struct ElementAttributes<'a> {
     compatibility: CompatibilityMode,
     /// Tracks known (kind, name) pairs to prevent duplicates.
     /// Ported from Angular's `private known = new Map<ir.BindingKind, Set<string>>();`
-    known: std::collections::HashMap<BindingKind, std::collections::HashSet<String>>,
+    known: FxHashMap<BindingKind, FxHashSet<String>>,
     /// Static attributes (namespace, name, value).
     /// Value can be a string literal or an expression (for i18n variable references).
     attributes: std::vec::Vec<(Option<Ident<'a>>, Ident<'a>, Option<AttributeValue<'a>>)>,
@@ -111,7 +111,7 @@ impl<'a> ElementAttributes<'a> {
             allocator,
             core_namespace,
             compatibility,
-            known: std::collections::HashMap::default(),
+            known: FxHashMap::default(),
             attributes: std::vec::Vec::new(),
             classes: std::vec::Vec::new(),
             styles: std::vec::Vec::new(),
@@ -594,7 +594,7 @@ fn serialize_attributes_to_array_expr<'a>(
         } else {
             // Angular's `literalOrArrayLiteral(undefined)` for an empty ngProjectAs.
             for value in [
-                LiteralValue::Number(AttributeMarker::ProjectAs as i32 as f64),
+                LiteralValue::Number(f64::from(AttributeMarker::ProjectAs as i32)),
                 LiteralValue::Undefined,
             ] {
                 entries.push(OutputExpression::Literal(Box::new_in(
@@ -785,7 +785,7 @@ pub fn collect_element_consts(job: &mut ComponentCompilationJob<'_>) {
     //
     // Ported from const_collection.ts lines 40-64 iteration pattern
     let mut xrefs_to_assign: std::vec::Vec<XrefToAssign> = std::vec::Vec::new();
-    let mut seen_xrefs: std::collections::HashSet<XrefId> = std::collections::HashSet::new();
+    let mut seen_xrefs: FxHashSet<XrefId> = FxHashSet::default();
 
     for view_xref in &view_xrefs {
         if let Some(view) = job.view(*view_xref) {
@@ -1027,7 +1027,7 @@ pub fn collect_element_consts_for_host(job: &mut HostBindingCompilationJob<'_>) 
                 // }
                 if attr.target != root_xref {
                     job.diagnostics.push(OxcDiagnostic::error(
-                        "Host binding attribute should target root xref",
+                        "An attribute would be const collected into the host binding's template function, but is not associated with the root xref.",
                     ));
                 }
                 attrs.add_for_host(attr);

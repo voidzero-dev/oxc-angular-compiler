@@ -113,7 +113,7 @@ fn merge_start_op<'a>(op: &mut CreateOp<'a>, allocator: &'a Allocator) {
                 base: CreateOpBase {
                     prev: start.base.prev,
                     next: start.base.next,
-                    source_span: start.base.source_span,
+                    source_span: start.whole_source_span,
                 },
                 xref: start.xref,
                 tag: start.tag.clone(),
@@ -136,7 +136,7 @@ fn merge_start_op<'a>(op: &mut CreateOp<'a>, allocator: &'a Allocator) {
                 base: CreateOpBase {
                     prev: start.base.prev,
                     next: start.base.next,
-                    source_span: start.base.source_span,
+                    source_span: start.whole_source_span,
                 },
                 xref: start.xref,
                 slot: start.slot,

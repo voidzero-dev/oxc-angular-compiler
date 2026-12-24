@@ -99,7 +99,7 @@ export class Parent {}
 
     assert_lazy(code, "./lazy", "LazyCmp");
     assert!(
-        compact.contains("constParent_Defer_1_DepsFn=()=>[import(\"./lazy\")")
+        compact.contains("constParent_Defer_1_DepsFn=()=>[/*@ts-ignore*/import(\"./lazy\")")
             && compact.contains("ɵɵdefer(1,0,Parent_Defer_1_DepsFn)"),
         "The block's resolver must be wired into `ɵɵdefer`. Output:\n{code}"
     );
@@ -370,8 +370,10 @@ export class ParentB {}
     let code = &result.code;
     assert_lazy(code, "./lazy", "LazyCmp");
     assert!(
-        compact(code).contains("setClassMetadataAsync(ParentA,()=>[import(\"./lazy\")")
-            && compact(code).contains("setClassMetadataAsync(ParentB,()=>[import(\"./lazy\")"),
+        compact(code)
+            .contains("setClassMetadataAsync(ParentA,()=>[/*@ts-ignore*/import(\"./lazy\")")
+            && compact(code)
+                .contains("setClassMetadataAsync(ParentB,()=>[/*@ts-ignore*/import(\"./lazy\")"),
         "{code}"
     );
     assert!(!code.contains("import { LazyCmp }"), "{code}");
@@ -403,8 +405,9 @@ export class Parent {}
 
     let code = &transform_with(&dir, source, &partial_options()).code;
     assert!(
-        compact(code)
-            .contains("deferBlockDependencies:[()=>[import(\"./lazy\").then((m)=>m.LazyCmp)]]"),
+        compact(code).contains(
+            "deferBlockDependencies:[()=>[/*@ts-ignore*/import(\"./lazy\").then((m)=>m.LazyCmp)]]"
+        ),
         "{code}"
     );
     assert!(!code.contains("import { LazyCmp }"), "{code}");
@@ -474,7 +477,7 @@ export class Parent {}
     let code = &transform(&dir, source).code;
     assert!(
         compact(code).contains(
-            "constParent_Defer_1_DepsFn=()=>[import(\"./lazy\").then((m)=>m.LazyCmp),OtherCmp,third.ThirdCmp];"
+            "constParent_Defer_1_DepsFn=()=>[/*@ts-ignore*/import(\"./lazy\").then((m)=>m.LazyCmp),OtherCmp,third.ThirdCmp];"
         ),
         "{code}"
     );
@@ -483,7 +486,7 @@ export class Parent {}
     let code = &transform_with(&dir, source, &partial_options()).code;
     assert!(
         compact(code).contains(
-            "deferBlockDependencies:[()=>[import(\"./lazy\").then((m)=>m.LazyCmp),OtherCmp,third.ThirdCmp]]"
+            "deferBlockDependencies:[()=>[/*@ts-ignore*/import(\"./lazy\").then((m)=>m.LazyCmp),OtherCmp,third.ThirdCmp]]"
         ),
         "{code}"
     );
@@ -739,7 +742,7 @@ export class Parent { name = ''; }
     let code = &transform(&dir, source).code;
     assert!(
         compact(code).contains(
-            "constParent_Defer_1_DepsFn=()=>[import(\"./lazy\").then((m)=>m.LazyCmp),import(\"./shout\").then((m)=>m.ShoutPipe)];"
+            "constParent_Defer_1_DepsFn=()=>[/*@ts-ignore*/import(\"./lazy\").then((m)=>m.LazyCmp),/*@ts-ignore*/import(\"./shout\").then((m)=>m.ShoutPipe)];"
         ),
         "{code}"
     );
@@ -748,10 +751,22 @@ export class Parent { name = ''; }
     assert!(code.contains("import { WhisperPipe } from './whisper'"), "{code}");
     assert!(!code.contains("import { ShoutPipe }"), "{code}");
 
+    // Before v20.1.0-next.0 the pipes keep their place in `imports` (ngtsc 19.2.17 and 20.0.7).
+    for version in [AngularVersion::new(19, 2, 17), AngularVersion::new(20, 0, 7)] {
+        let options = TransformOptions { angular_version: Some(version), ..options() };
+        let code = &transform_with(&dir, source, &options).code;
+        assert!(
+            compact(code).contains(
+                "constParent_Defer_1_DepsFn=()=>[import(\"./shout\").then((m)=>m.ShoutPipe),import(\"./lazy\").then((m)=>m.LazyCmp)];"
+            ),
+            "{code}"
+        );
+    }
+
     let code = &transform_with(&dir, source, &partial_options()).code;
     assert!(
         compact(code).contains(
-            "deferBlockDependencies:[()=>[import(\"./lazy\").then((m)=>m.LazyCmp),import(\"./shout\").then((m)=>m.ShoutPipe)],()=>[WhisperPipe]]"
+            "deferBlockDependencies:[()=>[/*@ts-ignore*/import(\"./lazy\").then((m)=>m.LazyCmp),/*@ts-ignore*/import(\"./shout\").then((m)=>m.ShoutPipe)],()=>[WhisperPipe]]"
         ),
         "{code}"
     );
@@ -1453,8 +1468,8 @@ export class Parent {}
     let compact = compact(code);
     assert!(
         compact.contains(
-            "constParent_Defer_1_DepsFn=()=>[import(\"./lazy\").then((m)=>m.LazyCmp)];\
-             constParent_Defer_5_DepsFn=()=>[import(\"./other\").then((m)=>m.OtherCmp)];"
+            "constParent_Defer_1_DepsFn=()=>[/*@ts-ignore*/import(\"./lazy\").then((m)=>m.LazyCmp)];\
+             constParent_Defer_5_DepsFn=()=>[/*@ts-ignore*/import(\"./other\").then((m)=>m.OtherCmp)];"
         ),
         "Each block must get its own resolver. Output:\n{code}"
     );
@@ -1463,8 +1478,8 @@ export class Parent {}
     assert!(!compact.contains("dependencies:"), "{code}");
     assert!(
         compact.contains(
-            "setClassMetadataAsync(Parent,()=>[import(\"./lazy\").then((m)=>m.LazyCmp),\
-             import(\"./other\").then((m)=>m.OtherCmp)],(LazyCmp,OtherCmp)=>"
+            "setClassMetadataAsync(Parent,()=>[/*@ts-ignore*/import(\"./lazy\").then((m)=>m.LazyCmp),\
+             /*@ts-ignore*/import(\"./other\").then((m)=>m.OtherCmp)],(LazyCmp,OtherCmp)=>"
         ),
         "{code}"
     );
@@ -1519,7 +1534,7 @@ export class Parent { @ViewChild(LazyCmp) lazy: any; }
     let code = &result.code;
     assert!(
         compact(code).contains(
-            "constParent_Defer_1_DepsFn=()=>[LazyCmp,import(\"./other\").then((m)=>m.OtherCmp)];"
+            "constParent_Defer_1_DepsFn=()=>[LazyCmp,/*@ts-ignore*/import(\"./other\").then((m)=>m.OtherCmp)];"
         ),
         "{code}"
     );
@@ -1579,7 +1594,7 @@ export class Parent {}
     let compact = compact(code);
     assert!(
         compact.contains(
-            "constParent_Defer_1_DepsFn=()=>[import(\"./lazy\").then((m)=>m.LazyCmp),LocalCmp];"
+            "constParent_Defer_1_DepsFn=()=>[/*@ts-ignore*/import(\"./lazy\").then((m)=>m.LazyCmp),LocalCmp];"
         ),
         "{code}"
     );
@@ -1610,12 +1625,12 @@ export class Parent {}
     let compact = compact(code);
     assert!(
         compact
-            .contains("constParent_Defer_1_DepsFn=()=>[import(\"./lazy\").then((m)=>m.LazyCmp)];"),
+            .contains("constParent_Defer_1_DepsFn=()=>[/*@ts-ignore*/import(\"./lazy\").then((m)=>m.LazyCmp)];"),
         "{code}"
     );
     assert!(
         compact.contains(
-            "constParent_Defer_0_Defer_2_DepsFn=()=>[import(\"./other\").then((m)=>m.OtherCmp)];"
+            "constParent_Defer_0_Defer_2_DepsFn=()=>[/*@ts-ignore*/import(\"./other\").then((m)=>m.OtherCmp)];"
         ),
         "{code}"
     );
@@ -1644,8 +1659,8 @@ export class Parent {}
     let code = &result.code;
     assert!(
         compact(code).contains(
-            "setClassMetadataAsync(Parent,()=>[import(\"./lazy\").then((m)=>m.LazyCmp),\
-             import(\"./other\").then((m)=>m.OtherCmp)],(LazyCmp,OtherCmp)=>"
+            "setClassMetadataAsync(Parent,()=>[/*@ts-ignore*/import(\"./lazy\").then((m)=>m.LazyCmp),\
+             /*@ts-ignore*/import(\"./other\").then((m)=>m.OtherCmp)],(LazyCmp,OtherCmp)=>"
         ),
         "{code}"
     );
@@ -1706,10 +1721,13 @@ export class My_TemplateCmp {
     );
     let code = &result.code;
     let compact = compact(code);
-    assert!(compact.contains("constFoo_Defer_1_DepsFn=()=>[import(\"./lazy\")"), "{code}");
+    assert!(
+        compact.contains("constFoo_Defer_1_DepsFn=()=>[/*@ts-ignore*/import(\"./lazy\")"),
+        "{code}"
+    );
     assert!(compact.contains("ɵɵdefer(1,0,Foo_Defer_1_DepsFn)"), "{code}");
     assert!(
-        compact.contains("constFoo_Template_Defer_1_DepsFn=()=>[import(\"./other\")"),
+        compact.contains("constFoo_Template_Defer_1_DepsFn=()=>[/*@ts-ignore*/import(\"./other\")"),
         "{code}"
     );
     assert!(compact.contains("ɵɵdefer(1,0,Foo_Template_Defer_1_DepsFn)"), "{code}");
@@ -1903,13 +1921,14 @@ export class C {}
 
 #[test]
 fn deps_fns_read_an_imports_array_through_let_an_alias_and_as_const() {
-    // ngc's partial evaluator reads any top-level variable, through `as const`
-    // and through a variable naming another one.
+    // ngc's partial evaluator reads any top-level variable, through `as const`,
+    // through a variable naming another one and through a destructuring.
     let dir = TempDir::new().unwrap();
     for declaration in [
         "let IMPORTS = [Dep, Dep2];",
         "const BASE = [Dep, Dep2];\nconst IMPORTS = BASE;",
         "const IMPORTS = [Dep, Dep2] as const;",
+        "const [IMPORTS] = [[Dep, Dep2]];",
     ] {
         let source = format!(
             r"
@@ -1968,14 +1987,15 @@ fn import_deferred_by_two_components_is_lazy_loaded() {
     let code = &result.code;
     let compact = compact(code);
     assert!(
-        compact.contains("constParentA_Defer_1_DepsFn=()=>[import(\"./lazy\")")
+        compact.contains("constParentA_Defer_1_DepsFn=()=>[/*@ts-ignore*/import(\"./lazy\")")
             && compact.contains("ɵɵdefer(2,0,ParentA_Defer_1_DepsFn,null,1);"),
         "Both components must load `LazyCmp` lazily, through one shared function. Output:\n{code}"
     );
     assert!(!code.contains("import { LazyCmp }"), "{code}");
     assert!(
-        compact.contains("setClassMetadataAsync(ParentA,()=>[import(\"./lazy\")")
-            && compact.contains("setClassMetadataAsync(ParentB,()=>[import(\"./lazy\")"),
+        compact.contains("setClassMetadataAsync(ParentA,()=>[/*@ts-ignore*/import(\"./lazy\")")
+            && compact
+                .contains("setClassMetadataAsync(ParentB,()=>[/*@ts-ignore*/import(\"./lazy\")"),
         "{code}"
     );
 }
@@ -2076,7 +2096,7 @@ export class Parent {}
     assert!(!code.contains("import { LazyCmp }"), "{code}");
     assert!(
         compact(code).contains(
-            "setClassMetadataAsync(Parent,()=>[import(\"./lazy\").then((m)=>m.LazyCmp)],(LazyCmp)=>"
+            "setClassMetadataAsync(Parent,()=>[/*@ts-ignore*/import(\"./lazy\").then((m)=>m.LazyCmp)],(LazyCmp)=>"
         ),
         "{code}"
     );
@@ -2144,14 +2164,16 @@ export class Parent {}
     let compact = compact(code);
 
     assert!(
-        compact.contains("deferBlockDependencies:[()=>[import(\"./lazy\").then((m)=>m.LazyCmp)]]"),
+        compact.contains(
+            "deferBlockDependencies:[()=>[/*@ts-ignore*/import(\"./lazy\").then((m)=>m.LazyCmp)]]"
+        ),
         "The block's resolver must be in the declaration. Output:\n{code}"
     );
     assert!(!compact.contains("dependencies:[{"), "Output:\n{code}");
     assert!(!code.contains("import { LazyCmp }"), "Output:\n{code}");
     assert!(
         compact.contains(
-            "ɵɵngDeclareClassMetadataAsync({minVersion:\"18.0.0\",version:\"22.2.3\",ngImport:i0,type:Parent,resolveDeferredDeps:()=>[import(\"./lazy\").then((m)=>m.LazyCmp)],resolveMetadata:(LazyCmp)=>"
+            "ɵɵngDeclareClassMetadataAsync({minVersion:\"18.0.0\",version:\"22.2.3\",ngImport:i0,type:Parent,resolveDeferredDeps:()=>[/*@ts-ignore*/import(\"./lazy\").then((m)=>m.LazyCmp)],resolveMetadata:(LazyCmp)=>"
         ),
         "Output:\n{code}"
     );
@@ -2161,7 +2183,7 @@ export class Parent {}
     let linked = oxc_angular_compiler::linker::link(&allocator, code, "parent.component.js");
     let linked = linked.code.chars().filter(|c| !c.is_whitespace()).collect::<String>();
     assert!(
-        linked.contains("constParent_Defer_1_DepsFn=()=>[import(\"./lazy\")")
+        linked.contains("constParent_Defer_1_DepsFn=()=>[/*@ts-ignore*/import(\"./lazy\")")
             && linked.contains("ɵɵdefer(1,0,Parent_Defer_1_DepsFn)"),
         "Linked:\n{linked}"
     );
@@ -2193,7 +2215,7 @@ export class Parent {}
 
     assert!(
         compact.contains(
-            "deferBlockDependencies:[null,()=>[import(\"./lazy\").then((m)=>m.LazyCmp),OtherCmp]]"
+            "deferBlockDependencies:[null,()=>[/*@ts-ignore*/import(\"./lazy\").then((m)=>m.LazyCmp),OtherCmp]]"
         ),
         "Output:\n{code}"
     );
@@ -2227,8 +2249,14 @@ export class Top {}
     let code = &result.code;
     let compact = compact(code);
     assert!(!code.contains("import { LazyCmp }"), "{code}");
-    assert!(compact.contains("setClassMetadataAsync(Inner,()=>[import(\"./lazy\")"), "{code}");
-    assert!(compact.contains("setClassMetadataAsync(Top,()=>[import(\"./lazy\")"), "{code}");
+    assert!(
+        compact.contains("setClassMetadataAsync(Inner,()=>[/*@ts-ignore*/import(\"./lazy\")"),
+        "{code}"
+    );
+    assert!(
+        compact.contains("setClassMetadataAsync(Top,()=>[/*@ts-ignore*/import(\"./lazy\")"),
+        "{code}"
+    );
     assert!(!compact.contains("=()=>[LazyCmp]"), "{code}");
 }
 
@@ -2258,8 +2286,14 @@ export function two() {
     let code = &result.code;
     let compact = compact(code);
     assert!(!code.contains("import { LazyCmp }"), "{code}");
-    assert!(compact.contains("setClassMetadataAsync(One,()=>[import(\"./lazy\")"), "{code}");
-    assert!(compact.contains("setClassMetadataAsync(Two,()=>[import(\"./lazy\")"), "{code}");
+    assert!(
+        compact.contains("setClassMetadataAsync(One,()=>[/*@ts-ignore*/import(\"./lazy\")"),
+        "{code}"
+    );
+    assert!(
+        compact.contains("setClassMetadataAsync(Two,()=>[/*@ts-ignore*/import(\"./lazy\")"),
+        "{code}"
+    );
 }
 
 #[test]
@@ -2290,8 +2324,8 @@ export function make() {
 
 #[test]
 fn nested_component_keeping_its_decorators_keeps_the_import() {
-    // `Inner` reads a binding of `make`, so it keeps its decorators and JIT
-    // compiles: its `imports` entry stays a reference to `LazyCmp`.
+    // `Inner` keeps its decorators and JIT compiles: its `imports` entry
+    // stays a reference to `LazyCmp`.
     let dir = TempDir::new().unwrap();
     lazy_cmp(&dir);
     let result = transform(
@@ -2300,8 +2334,8 @@ fn nested_component_keeping_its_decorators_keeps_the_import() {
 import { Component } from '@angular/core';
 import { LazyCmp } from './lazy';
 
-export function make(selector: string) {
-  @Component({ selector, imports: [LazyCmp], template: '@defer { <app-lazy/> }' })
+export function make() {
+  @Component({ selector: 'app-in', imports: [LazyCmp], template: '@defer { <app-lazy/> }', jit: true })
   class Inner {}
   return Inner;
 }
@@ -3090,4 +3124,37 @@ fn package_typings_listed_in_file_replacements_are_read_from_the_replacement() {
         "{:?}",
         result.dependencies
     );
+}
+
+/// With `onlyExplicitDeferDependencyImports`, or HMR, the function of a block names the classes it
+/// uses without loading them. Under HMR they stay in `dependencies`, too: the live component must
+/// fit whatever template comes next.
+#[test]
+fn implicit_dependencies_can_stay_eager() {
+    let dir = TempDir::new().unwrap();
+    lazy_cmp(&dir);
+    let source = r#"
+import { Component } from '@angular/core';
+import { LazyCmp } from './lazy';
+
+@Component({
+    selector: 'app-parent',
+    imports: [LazyCmp],
+    template: '@defer { <app-lazy/> }',
+})
+export class Parent {}
+"#;
+    for (options, dependencies) in [
+        (TransformOptions { only_explicit_defer_dependency_imports: true, ..options() }, false),
+        (TransformOptions { hmr: true, ..options() }, true),
+    ] {
+        let code = transform_with(&dir, source, &options).code;
+        assert_eager(&code, "./lazy");
+        assert!(code.contains("import { LazyCmp } from './lazy'"), "{code}");
+        let compact = compact(&code);
+        assert!(compact.contains("constParent_Defer_1_DepsFn=()=>[LazyCmp];"), "{code}");
+        assert!(compact.contains("ɵɵdefer(1,0,Parent_Defer_1_DepsFn)"), "{code}");
+        assert!(!compact.contains("ɵsetClassMetadataAsync"), "{code}");
+        assert_eq!(compact.contains("dependencies:"), dependencies, "{code}");
+    }
 }

@@ -6,6 +6,8 @@
 //! The generated modules export a function that Angular's `ɵɵreplaceMetadata`
 //! can call to apply the updated component definition.
 
+use std::fmt::Write;
+
 /// The fields of a component definition that its template decides, from a compile of
 /// the new template.
 #[derive(Debug, Clone, Copy)]
@@ -50,6 +52,13 @@ pub struct HmrUpdateModuleOptions<'a> {
     /// Compiled styles (CSS strings).
     pub styles: Option<&'a [String]>,
 
+    /// Whether the component's encapsulation is `Emulated`, set or by default.
+    /// `ɵɵdefineComponent` then gets `Emulated` only for a component with styles
+    /// and `None` for one without, so the module writes the one that goes with
+    /// `styles`. With the old one, styles added to a component that had none
+    /// would match nothing: they select an attribute its elements don't have.
+    pub emulated_encapsulation: bool,
+
     /// Constant declarations (child view functions, pooled constants) as JavaScript code.
     /// These are emitted before the component definition update.
     pub declarations_js: Option<&'a str>,
@@ -76,6 +85,7 @@ pub struct HmrUpdateModuleOptions<'a> {
 ///     ngContentSelectors: undefined,
 ///     template: function ComponentName_Template(rf, ctx) { ... },
 ///     styles: ["..."],
+///     encapsulation: 0,
 ///     tView: null,
 ///   };
 /// }
@@ -101,29 +111,190 @@ pub struct HmrUpdateModuleOptions<'a> {
 ///
 /// JavaScript code for the HMR update module.
 pub fn generate_hmr_update_module(options: &HmrUpdateModuleOptions<'_>) -> String {
-    let mut fields = std::vec::Vec::new();
-    if let Some(template) = &options.template {
-        fields.push(("decls", template.decls.to_string()));
-        fields.push(("vars", template.vars.to_string()));
-        fields.push(("consts", template.consts_js.unwrap_or("null").to_string()));
-        fields.push((
-            "ngContentSelectors",
-            template.ng_content_selectors_js.unwrap_or("undefined").to_string(),
-        ));
-        fields.push(("template", template.template_js.to_string()));
-    }
-    emit_update_module(
-        options.component_id,
-        options.class_name,
-        &fields,
-        options.styles,
+    HmrUpdateFunction::of_template(options.component_id, options.class_name).with_live_definition(
         options.declarations_js,
-        // A missing template is a styles-only update: the live tView still
-        // matches the template it was built for, so keep it and let
-        // recreateMatchingLViews re-render rather than rebuilding it.
-        options.template.is_some(),
-        options.template.is_some_and(|template| template.animations_feature),
+        options.template,
+        options.styles,
+        options.emulated_encapsulation,
     )
+}
+
+/// The update function of a component: what it is called with.
+#[derive(Debug)]
+pub struct HmrUpdateFunction<'a> {
+    /// Component ID (path@ClassName).
+    pub component_id: &'a str,
+
+    /// Component class name.
+    pub class_name: &'a str,
+
+    /// The names the generated code reads the modules it is passed through, `@angular/core` first.
+    pub namespaces: Vec<&'a str>,
+
+    /// The names of the component's file it is passed.
+    pub locals: Vec<&'a str>,
+}
+
+impl<'a> HmrUpdateFunction<'a> {
+    /// The function of a component of which only the template is known.
+    fn of_template(component_id: &'a str, class_name: &'a str) -> Self {
+        Self { component_id, class_name, namespaces: vec!["i0"], locals: Vec::new() }
+    }
+
+    /// The module of the function that defines the component again, as ngtsc writes it
+    /// (`compileHmrUpdateCallback`): the constants, `ɵfac`, `ɵcmp` and what follows them.
+    pub fn with_definitions<'s>(
+        &self,
+        declarations_js: &str,
+        fac_js: &str,
+        cmp_js: &str,
+        statements: impl IntoIterator<Item = &'s str>,
+    ) -> String {
+        let class_name = self.class_name;
+        let mut output = self.open(Some(declarations_js));
+        let _ = writeln!(output, "  {class_name}.ɵfac = {fac_js};");
+        let _ = writeln!(output, "  {class_name}.ɵcmp = {cmp_js};");
+        for statement in statements {
+            let _ = writeln!(output, "  {statement};");
+        }
+        output.push_str("}\n");
+        output
+    }
+
+    /// The module of the function that copies the live definition, as
+    /// [`generate_hmr_update_module`] describes it.
+    pub fn with_live_definition(
+        &self,
+        declarations_js: Option<&str>,
+        template: Option<HmrTemplateFields<'_>>,
+        styles: Option<&[String]>,
+        emulated_encapsulation: bool,
+    ) -> String {
+        let mut fields = std::vec::Vec::new();
+        if let Some(template) = &template {
+            fields.push(("decls", template.decls.to_string()));
+            fields.push(("vars", template.vars.to_string()));
+            fields.push(("consts", template.consts_js.unwrap_or("null").to_string()));
+            fields.push((
+                "ngContentSelectors",
+                template.ng_content_selectors_js.unwrap_or("undefined").to_string(),
+            ));
+            fields.push(("template", template.template_js.to_string()));
+        }
+        self.with_fields(
+            &fields,
+            styles,
+            emulated_encapsulation,
+            declarations_js,
+            // A missing template is a styles-only update: the live tView still
+            // matches the template it was built for, so keep it and let
+            // recreateMatchingLViews re-render rather than rebuilding it.
+            template.is_some(),
+            template.is_some_and(|template| template.animations_feature),
+        )
+    }
+
+    /// Emits an update module that copies the live definition and overrides `fields`
+    /// (name and JavaScript value) and, when known, `styles`, with the `encapsulation`
+    /// that goes with them for `emulated_encapsulation` (see
+    /// [`HmrUpdateModuleOptions::emulated_encapsulation`]). `clear_tview` writes
+    /// `tView: null`, making the runtime build the view for the new template; it
+    /// must only be set when `fields` replaces the template. `animations_feature`
+    /// runs `ɵɵAnimationsFeature()` on the new definition (see
+    /// [`HmrTemplateFields::animations_feature`]).
+    fn with_fields(
+        &self,
+        fields: &[(&str, String)],
+        styles: Option<&[String]>,
+        emulated_encapsulation: bool,
+        declarations_js: Option<&str>,
+        clear_tview: bool,
+        animations_feature: bool,
+    ) -> String {
+        let class_name = self.class_name;
+        let mut output = self.open(declarations_js);
+
+        output.push_str(&format!("  {class_name}.ɵcmp = {{\n"));
+        output.push_str(&format!("    ...{class_name}.ɵcmp,\n"));
+
+        for (name, value) in fields {
+            output.push_str(&format!("    {name}: {value},\n"));
+        }
+
+        // Add styles whenever the caller has an answer — an EMPTY list included.
+        // The definition above spreads `...ClassName.ɵcmp`, so every key this
+        // module does not emit keeps its previous value. A component that lost its
+        // last stylesheet therefore needs an explicit `styles: []` to clear it;
+        // omitting the key would leave the old CSS applied until a full reload.
+        // `None` stays omitted: that is "the caller does not know", not "empty".
+        if let Some(styles) = styles {
+            if styles.is_empty() {
+                output.push_str("    styles: [],\n");
+            } else {
+                output.push_str("    styles: [\n");
+                for style in styles {
+                    output.push_str("      ");
+                    output.push_str(&format!("{:?}", style));
+                    output.push_str(",\n");
+                }
+                output.push_str("    ],\n");
+            }
+            if emulated_encapsulation {
+                let encapsulation = if styles.is_empty() { 2 } else { 0 };
+                let _ = writeln!(output, "    encapsulation: {encapsulation},");
+            }
+        }
+
+        if clear_tview {
+            output.push_str("    tView: null,\n");
+        }
+        output.push_str("  };\n");
+        if animations_feature {
+            let core = self.namespaces[0];
+            let _ = writeln!(output, "  {core}.ɵɵAnimationsFeature()({class_name}.ɵcmp);");
+        }
+        output.push_str("}\n");
+
+        output
+    }
+
+    /// The function up to and with the constants `declarations_js` (child view functions, pooled
+    /// constants).
+    fn open(&self, declarations_js: Option<&str>) -> String {
+        let class_name = self.class_name;
+        let mut output = String::new();
+
+        // Add comment with component ID
+        let _ = writeln!(output, "// HMR update for: {}", self.component_id);
+
+        // Export a function that Angular's ɵɵreplaceMetadata will call
+        // The function signature matches what compileHmrUpdateCallback generates:
+        // function ClassName_UpdateMetadata(ClassName, ɵɵnamespaces, ...locals)
+        output.push_str(&format!(
+            "export default function {class_name}_UpdateMetadata({class_name}, ɵɵnamespaces"
+        ));
+        for local in &self.locals {
+            output.push_str(", ");
+            output.push_str(local);
+        }
+        output.push_str(") {\n");
+
+        for (index, namespace) in self.namespaces.iter().enumerate() {
+            let _ = writeln!(output, "  const {namespace} = ɵɵnamespaces[{index}];");
+        }
+
+        // Add constant declarations (child view functions, pooled constants)
+        // These must be declared before the component definition since the template may reference them
+        if let Some(declarations) = declarations_js {
+            // As they are: indenting a line that continues a template literal would change its
+            // text.
+            output.push_str(declarations);
+            if !declarations.ends_with('\n') {
+                output.push('\n');
+            }
+        }
+        output
+    }
 }
 
 /// Generate an HMR update module from a compiled template string.
@@ -170,95 +341,15 @@ pub fn generate_hmr_update_module_from_js(
         // `consts_js` clears them rather than keeping the old template's.
         fields.push(("consts", consts_js.unwrap_or("null").to_string()));
     }
-    emit_update_module(
-        component_id,
-        class_name,
+    HmrUpdateFunction::of_template(component_id, class_name).with_fields(
         &fields,
         styles,
+        // Not known here: the live definition's stays.
+        false,
         declarations_js,
         !template_js.is_empty(),
         false,
     )
-}
-
-/// Emits an update module that copies the live definition and overrides `fields`
-/// (name and JavaScript value) and, when known, `styles`. `clear_tview` writes
-/// `tView: null`, making the runtime build the view for the new template; it
-/// must only be set when `fields` replaces the template. `animations_feature`
-/// runs `ɵɵAnimationsFeature()` on the new definition (see
-/// [`HmrTemplateFields::animations_feature`]).
-fn emit_update_module(
-    component_id: &str,
-    class_name: &str,
-    fields: &[(&str, String)],
-    styles: Option<&[String]>,
-    declarations_js: Option<&str>,
-    clear_tview: bool,
-    animations_feature: bool,
-) -> String {
-    let mut output = String::new();
-
-    // Add comment with component ID
-    output.push_str(&format!("// HMR update for: {component_id}\n"));
-
-    // Export a function that Angular's ɵɵreplaceMetadata will call
-    // The function signature matches what compileHmrUpdateCallback generates:
-    // function ClassName_UpdateMetadata(ClassName, ɵɵnamespaces, ...locals)
-    output.push_str(&format!(
-        "export default function {class_name}_UpdateMetadata({class_name}, ɵɵnamespaces) {{\n"
-    ));
-
-    // Destructure the Angular core namespace from namespaces array
-    output.push_str("  const i0 = ɵɵnamespaces[0];\n");
-
-    // Add constant declarations (child view functions, pooled constants)
-    // These must be declared before the component definition since the template may reference them
-    if let Some(declarations) = declarations_js {
-        // Indent each line of declarations for consistent formatting
-        for line in declarations.lines() {
-            output.push_str("  ");
-            output.push_str(line);
-            output.push('\n');
-        }
-    }
-
-    output.push_str(&format!("  {class_name}.ɵcmp = {{\n"));
-    output.push_str(&format!("    ...{class_name}.ɵcmp,\n"));
-
-    for (name, value) in fields {
-        output.push_str(&format!("    {name}: {value},\n"));
-    }
-
-    // Add styles whenever the caller has an answer — an EMPTY list included.
-    // The definition above spreads `...ClassName.ɵcmp`, so every key this
-    // module does not emit keeps its previous value. A component that lost its
-    // last stylesheet therefore needs an explicit `styles: []` to clear it;
-    // omitting the key would leave the old CSS applied until a full reload.
-    // `None` stays omitted: that is "the caller does not know", not "empty".
-    if let Some(styles) = styles {
-        if styles.is_empty() {
-            output.push_str("    styles: [],\n");
-        } else {
-            output.push_str("    styles: [\n");
-            for style in styles {
-                output.push_str("      ");
-                output.push_str(&format!("{:?}", style));
-                output.push_str(",\n");
-            }
-            output.push_str("    ],\n");
-        }
-    }
-
-    if clear_tview {
-        output.push_str("    tView: null,\n");
-    }
-    output.push_str("  };\n");
-    if animations_feature {
-        output.push_str(&format!("  i0.ɵɵAnimationsFeature()({class_name}.ɵcmp);\n"));
-    }
-    output.push_str("}\n");
-
-    output
 }
 
 #[cfg(test)]
@@ -287,6 +378,7 @@ mod tests {
             class_name,
             template,
             styles,
+            emulated_encapsulation: true,
             declarations_js,
         })
     }

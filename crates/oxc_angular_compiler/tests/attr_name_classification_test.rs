@@ -12,6 +12,9 @@
 //!   `title="&#123;&#123;x&#125;&#125;"` binds `title` (same in 20.3.19, 20.3.20,
 //!   21.2.0, 21.2.13 and 22.3.0).
 
+#[path = "utils/parser_error.rs"]
+mod parser_error;
+
 use oxc_allocator::Allocator;
 use oxc_angular_compiler::ast::r3::{
     R3BoundAttribute, R3BoundEvent, R3Directive, R3Reference, R3TemplateAttr, R3TextAttribute,
@@ -22,6 +25,7 @@ use oxc_angular_compiler::transform::html_to_r3::{
     HtmlToR3Transform, TransformOptions as R3Options,
 };
 use oxc_angular_compiler::{AngularVersion, R3Node, TransformOptions, transform_angular_file};
+use parser_error::without_parser_position;
 
 const PREFIX: &str =
     "import { Component } from '@angular/core';\n@Component({ selector: 'x-cut', template: `";
@@ -48,7 +52,7 @@ fn compile(template: &str, angular_version: Option<AngularVersion>) -> (Vec<Erro
             let label = d.labels.first().unwrap_or_else(|| panic!("label: {d:?}"));
             let start = label.offset() as usize;
             let text = source[start..start + label.len() as usize].to_string();
-            (d.message.to_string(), text, start - PREFIX.len())
+            (without_parser_position(&d.message), text, start - PREFIX.len())
         })
         .collect();
     (errors, result.code)
@@ -62,7 +66,7 @@ fn pipeline_errors(template: &str, angular_version: Option<AngularVersion>) -> V
     let allocator = Allocator::default();
     let options = TransformOptions { angular_version, ..Default::default() };
     let result = transform_angular_file(&allocator, "/x/cut.ts", &source, Some(&options), None);
-    result.diagnostics.iter().map(|d| d.message.to_string()).collect()
+    result.diagnostics.iter().map(|d| without_parser_position(&d.message)).collect()
 }
 
 /// Asserts that `template` compiles without errors to code with every `want`
@@ -411,7 +415,7 @@ fn r3(html: &str, v: &str) -> (Vec<String>, Vec<String>) {
         .iter()
         .map(|e| {
             let text = &html[e.span.start.offset as usize..e.span.end.offset as usize];
-            format!("{} @ {text}", e.msg)
+            format!("{} @ {text}", without_parser_position(&e.msg))
         })
         .collect();
     (out, errors)

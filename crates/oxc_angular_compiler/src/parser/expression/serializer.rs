@@ -85,7 +85,7 @@ impl Serializer {
                 }
                 LiteralValue::Number(value) => self.out.push_str(&format_number_like_js(*value)),
                 LiteralValue::Boolean(value) => {
-                    self.out.push_str(if *value { "true" } else { "false" })
+                    self.out.push_str(if *value { "true" } else { "false" });
                 }
                 LiteralValue::Null => self.out.push_str("null"),
                 LiteralValue::Undefined => self.out.push_str("undefined"),

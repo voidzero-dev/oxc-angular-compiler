@@ -35,7 +35,7 @@ pub struct BoundaryErrorParams<'a> {
 }
 
 /// Matches `IDENTIFIER_PATTERN` (`/^[$A-Z_][0-9A-Z_$]*$/i`).
-fn is_identifier(s: &str) -> bool {
+pub(super) fn is_identifier(s: &str) -> bool {
     let mut chars = s.chars();
     matches!(chars.next(), Some(c) if c.is_ascii_alphabetic() || c == '_' || c == '$')
         && chars.all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '$')
@@ -43,7 +43,7 @@ fn is_identifier(s: &str) -> bool {
 
 /// Matches `LET_PATTERN` (`/^let\s+([\S\s]*)/`), returning the offset and text of the
 /// captured group.
-fn match_let(s: &str) -> Option<(usize, &str)> {
+pub(super) fn match_let(s: &str) -> Option<(usize, &str)> {
     let rest = s.strip_prefix("let")?;
     let trimmed = rest.trim_start_matches(is_js_whitespace);
     if trimmed.len() == rest.len() {

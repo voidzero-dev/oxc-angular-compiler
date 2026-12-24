@@ -32,6 +32,10 @@ use crate::pipeline::phases::parse_extracted_styles::hyphenate;
 /// Unicode letters/digits and would diverge for non-ASCII trigger names).
 fn sanitize_identifier(name: &str) -> String {
     use crate::util::lone_surrogate::{Piece, pieces};
+    // Most names are a class name with tag names.
+    if name.bytes().all(|byte| byte.is_ascii_alphanumeric() || byte == b'_') {
+        return name.to_string();
+    }
     // A stored lone surrogate (`util::lone_surrogate`) is the one code unit
     // Angular's `/\W/g` replaces.
     pieces(name)
@@ -982,6 +986,13 @@ fn process_function_ops_in_view<'a>(
         // use, so they share a name with them.
         for op in func.ops.iter_mut() {
             if let UpdateOp::Variable(var_op) = op {
+                // The copy of an arrow function made by a safe read (`b[() => i]?.x`) has
+                // the same variables: Angular's `clone()` keeps the op list of the
+                // original, so they are named once.
+                if let Some(name) = var_names.get(&var_op.xref) {
+                    var_op.name = name.clone();
+                    continue;
+                }
                 let semantic_names = if var_op.view == Some(own_view) {
                     &mut arrow_fn_semantic_var_names
                 } else {
@@ -1289,6 +1300,7 @@ mod tests {
             flags: VariableFlags::NONE,
             view: Some(view_xref),
             local: false,
+            unused: 0,
         }
     }
 

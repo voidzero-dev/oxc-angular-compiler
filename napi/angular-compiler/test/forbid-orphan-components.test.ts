@@ -40,7 +40,7 @@ async function transform(options: PluginOptions = {}): Promise<string> {
 
   const result = await plugin.transform.handler.call(
     {
-      error(message: string) {
+      error({ message }: { message: string }) {
         throw new Error(message)
       },
       warn() {},
@@ -71,6 +71,14 @@ describe('@oxc-angular/vite forbidOrphanComponents (ngtsc parity)', () => {
 
     expect(code.replace(/\s+/g, '')).toMatch(
       /ɵsetClassDebugInfo\(AppComponent,\{[^}]*forbidOrphanRendering:true\}\)/,
+    )
+  })
+})
+
+describe('@oxc-angular/vite strictStandalone', () => {
+  it('rejects `standalone: false`', async () => {
+    await expect(transform({ strictStandalone: true })).rejects.toThrow(
+      "Only standalone components/directives are allowed when 'strictStandalone' is enabled.",
     )
   })
 })

@@ -5,6 +5,8 @@
 //!
 //! Ported from Angular's `output/output_ast.ts`.
 
+use std::hash::{Hash, Hasher};
+
 use oxc_allocator::{Box, Vec};
 use oxc_span::Span;
 use oxc_str::Ident;
@@ -509,28 +511,59 @@ pub struct LiteralArrayExpr<'a> {
 /// Object literal entry.
 #[derive(Debug)]
 pub struct LiteralMapEntry<'a> {
+    /// The key; empty for a spread.
     pub key: Ident<'a>,
+    /// The value, or what is spread.
     pub value: OutputExpression<'a>,
+    /// Whether the key is printed in quotes.
     pub quoted: bool,
+    /// Whether it is a spread (`...value`).
     pub is_spread: bool,
     /// The key is source text, quotes included, printed as is. ngtsc copies an
     /// object from the source as written, so a quoted key with text outside ASCII
     /// (`'é-x'`) keeps its source form instead of being escaped.
     pub key_as_written: bool,
+    /// A shorthand property (`{ value }`) of the source, which ngtsc copies as written. It is
+    /// printed as one only while `value` is still the variable of that name.
+    pub shorthand: bool,
+    /// The comments of the source before the key and after the value, each followed by what
+    /// separates it from the next token. ngtsc copies them with the object.
+    pub comments: Option<(Ident<'a>, Ident<'a>)>,
+    /// Where the key is in the class's file, or the whole entry for a spread
+    /// (see [`crate::output::source_map::file_span`]). `None` for generated code.
+    pub key_span: Option<Span>,
 }
 
 impl<'a> LiteralMapEntry<'a> {
+    /// `key: value`.
     pub fn new(key: Ident<'a>, value: OutputExpression<'a>, quoted: bool) -> Self {
-        Self { key, value, quoted, is_spread: false, key_as_written: false }
+        Self {
+            key,
+            value,
+            quoted,
+            is_spread: false,
+            key_as_written: false,
+            shorthand: false,
+            comments: None,
+            key_span: None,
+        }
     }
 
+    /// `...value`.
     pub fn spread(value: OutputExpression<'a>) -> Self {
-        Self { key: Ident::from(""), value, quoted: false, is_spread: true, key_as_written: false }
+        Self { is_spread: true, ..Self::new(Ident::from(""), value, false) }
     }
 
     /// An entry whose key is a quoted key as written in the source.
     pub fn with_key_as_written(key: Ident<'a>, value: OutputExpression<'a>) -> Self {
-        Self { key, value, quoted: true, is_spread: false, key_as_written: true }
+        Self { key_as_written: true, ..Self::new(key, value, true) }
+    }
+
+    /// Whether the entry prints as a shorthand property: it was one in the source, and nothing
+    /// replaced the variable by another expression.
+    pub fn is_shorthand(&self) -> bool {
+        self.shorthand
+            && matches!(&self.value, OutputExpression::ReadVar(var) if var.name == self.key)
     }
 }
 
@@ -607,6 +640,13 @@ impl TemplateLiteralExpr<'_> {
                 .iter()
                 .zip(other.expressions.iter())
                 .all(|(x, y)| x.is_equivalent(y))
+    }
+
+    fn hash_equivalent(&self, hasher: &mut impl Hasher) {
+        for element in &self.elements {
+            element.text.as_str().hash(hasher);
+        }
+        hash_equivalent_all(&self.expressions, hasher);
     }
 }
 
@@ -849,8 +889,12 @@ pub struct LocalizedStringExpr<'a> {
     /// Raw strings of the message parts, with the escapes `$localize` reads to find the end of
     /// each metadata block (Angular's `createCookedRawString`).
     pub raw_message_parts: Vec<'a, Ident<'a>>,
+    /// Where each message part comes from.
+    pub message_part_spans: Vec<'a, Option<Span>>,
     /// Placeholder names.
     pub placeholder_names: Vec<'a, Ident<'a>>,
+    /// Where each placeholder comes from.
+    pub placeholder_spans: Vec<'a, Option<Span>>,
     /// Interpolated expressions.
     pub expressions: Vec<'a, OutputExpression<'a>>,
     /// Source span.
@@ -900,6 +944,8 @@ pub struct SpreadElementExpr<'a> {
 pub struct RawSourceExpr<'a> {
     /// The raw source text of the expression.
     pub source: Ident<'a>,
+    /// Whether `source` is the text at `source_span`, unchanged.
+    pub is_copy: bool,
     /// Source span.
     pub source_span: Option<Span>,
 }
@@ -921,6 +967,9 @@ pub enum OutputStatement<'a> {
     Return(Box<'a, ReturnStatement<'a>>),
     /// If statement.
     If(Box<'a, IfStmt<'a>>),
+    /// The comment `/* @ts-ignore */` before the next statement, printed for the versions of
+    /// Angular that write it (see [`JsEmitter::for_version`](super::emitter::JsEmitter::for_version)).
+    TsIgnore,
 }
 
 /// Variable declaration statement.
@@ -952,12 +1001,10 @@ pub enum LeadingComment<'a> {
 /// JSDoc comment for Closure Compiler compatibility.
 #[derive(Debug, Clone)]
 pub struct JsDocComment<'a> {
-    /// Description tag (@desc).
+    /// Description tag (`@desc`). Without one, the comment has `@suppress {msgDescriptions}`.
     pub description: Option<Ident<'a>>,
     /// Meaning tag (@meaning).
     pub meaning: Option<Ident<'a>>,
-    /// Suppress warnings (@suppress {msgDescriptions}).
-    pub suppress_msg_descriptions: bool,
 }
 
 /// Function declaration statement.
@@ -1020,6 +1067,41 @@ impl<'a> OutputExpression<'a> {
             OutputExpression::RegularExpressionLiteral(_) => true,
             _ => false,
         }
+    }
+
+    /// Sets where the expression comes from, unless it has a source span already.
+    pub fn set_missing_source_span(&mut self, span: Span) {
+        let source_span = match self {
+            OutputExpression::Literal(e) => &mut e.source_span,
+            OutputExpression::LiteralArray(e) => &mut e.source_span,
+            OutputExpression::LiteralMap(e) => &mut e.source_span,
+            OutputExpression::RegularExpressionLiteral(e) => &mut e.source_span,
+            OutputExpression::TemplateLiteral(e) => &mut e.source_span,
+            OutputExpression::TaggedTemplateLiteral(e) => &mut e.source_span,
+            OutputExpression::ReadVar(e) => &mut e.source_span,
+            OutputExpression::ReadProp(e) => &mut e.source_span,
+            OutputExpression::ReadKey(e) => &mut e.source_span,
+            OutputExpression::BinaryOperator(e) => &mut e.source_span,
+            OutputExpression::UnaryOperator(e) => &mut e.source_span,
+            OutputExpression::Conditional(e) => &mut e.source_span,
+            OutputExpression::Not(e) => &mut e.source_span,
+            OutputExpression::Typeof(e) => &mut e.source_span,
+            OutputExpression::Void(e) => &mut e.source_span,
+            OutputExpression::Parenthesized(e) => &mut e.source_span,
+            OutputExpression::Comma(e) => &mut e.source_span,
+            OutputExpression::Function(e) => &mut e.source_span,
+            OutputExpression::ArrowFunction(e) => &mut e.source_span,
+            OutputExpression::InvokeFunction(e) => &mut e.source_span,
+            OutputExpression::Instantiate(e) => &mut e.source_span,
+            OutputExpression::DynamicImport(e) => &mut e.source_span,
+            OutputExpression::External(e) => &mut e.source_span,
+            OutputExpression::LocalizedString(e) => &mut e.source_span,
+            OutputExpression::WrappedNode(e) => &mut e.source_span,
+            OutputExpression::WrappedIrNode(e) => &mut e.source_span,
+            OutputExpression::SpreadElement(e) => &mut e.source_span,
+            OutputExpression::RawSource(e) => &mut e.source_span,
+        };
+        source_span.get_or_insert(span);
     }
 
     /// Checks if two output expressions are structurally equivalent.
@@ -1190,6 +1272,94 @@ impl<'a> OutputExpression<'a> {
         }
     }
 
+    /// Hashes the expression so that equivalent ones ([`OutputExpression::is_equivalent`]) have
+    /// the same hash.
+    pub(crate) fn hash_equivalent(&self, hasher: &mut impl Hasher) {
+        std::mem::discriminant(self).hash(hasher);
+        match self {
+            OutputExpression::Literal(e) => match &e.value {
+                LiteralValue::Null | LiteralValue::Undefined => {}
+                LiteralValue::Boolean(value) => value.hash(hasher),
+                LiteralValue::Number(value) => hash_equivalent_number(*value, hasher),
+                LiteralValue::String(value) => value.as_str().hash(hasher),
+            },
+            OutputExpression::LiteralArray(e) => hash_equivalent_all(&e.entries, hasher),
+            OutputExpression::LiteralMap(e) => {
+                e.entries.len().hash(hasher);
+                for entry in &e.entries {
+                    entry.key.as_str().hash(hasher);
+                    entry.value.hash_equivalent(hasher);
+                }
+            }
+            OutputExpression::RegularExpressionLiteral(e) => e.body.as_str().hash(hasher),
+            OutputExpression::TemplateLiteral(e) => e.hash_equivalent(hasher),
+            OutputExpression::TaggedTemplateLiteral(e) => {
+                e.tag.hash_equivalent(hasher);
+                e.template.hash_equivalent(hasher);
+            }
+            OutputExpression::ReadVar(e) => e.name.as_str().hash(hasher),
+            OutputExpression::ReadProp(e) => {
+                e.name.as_str().hash(hasher);
+                e.receiver.hash_equivalent(hasher);
+            }
+            OutputExpression::ReadKey(e) => {
+                e.receiver.hash_equivalent(hasher);
+                e.index.hash_equivalent(hasher);
+            }
+            OutputExpression::BinaryOperator(e) => {
+                std::mem::discriminant(&e.operator).hash(hasher);
+                e.lhs.hash_equivalent(hasher);
+                e.rhs.hash_equivalent(hasher);
+            }
+            OutputExpression::UnaryOperator(e) => {
+                std::mem::discriminant(&e.operator).hash(hasher);
+                e.expr.hash_equivalent(hasher);
+            }
+            OutputExpression::Conditional(e) => {
+                e.condition.hash_equivalent(hasher);
+                e.true_case.hash_equivalent(hasher);
+                if let Some(false_case) = &e.false_case {
+                    false_case.hash_equivalent(hasher);
+                }
+            }
+            OutputExpression::Not(e) => e.condition.hash_equivalent(hasher),
+            OutputExpression::Typeof(e) => e.expr.hash_equivalent(hasher),
+            OutputExpression::Void(e) => e.expr.hash_equivalent(hasher),
+            OutputExpression::Parenthesized(e) => e.expr.hash_equivalent(hasher),
+            OutputExpression::Comma(e) => hash_equivalent_all(&e.parts, hasher),
+            OutputExpression::Function(e) => {
+                hash_equivalent_function(&e.params, &e.statements, hasher);
+            }
+            OutputExpression::ArrowFunction(e) => match &e.body {
+                ArrowFunctionBody::Expression(body) => {
+                    hash_equivalent_function(&e.params, &[], hasher);
+                    body.hash_equivalent(hasher);
+                }
+                ArrowFunctionBody::Statements(statements) => {
+                    hash_equivalent_function(&e.params, statements, hasher);
+                }
+            },
+            OutputExpression::InvokeFunction(e) => {
+                e.fn_expr.hash_equivalent(hasher);
+                hash_equivalent_all(&e.args, hasher);
+            }
+            OutputExpression::Instantiate(e) => {
+                e.class_expr.hash_equivalent(hasher);
+                hash_equivalent_all(&e.args, hasher);
+            }
+            OutputExpression::DynamicImport(e) => match &e.url {
+                DynamicImportUrl::String(url) => url.as_str().hash(hasher),
+                DynamicImportUrl::Expression(url) => url.hash_equivalent(hasher),
+            },
+            OutputExpression::External(e) => e.value.name.as_deref().hash(hasher),
+            OutputExpression::WrappedNode(e) => e.node_id.as_str().hash(hasher),
+            OutputExpression::SpreadElement(e) => e.expr.hash_equivalent(hasher),
+            OutputExpression::RawSource(e) => e.source.as_str().hash(hasher),
+            // Compared by identity, and never equivalent.
+            OutputExpression::WrappedIrNode(_) | OutputExpression::LocalizedString(_) => {}
+        }
+    }
+
     /// Clones this expression into a new allocator.
     pub fn clone_in(&self, allocator: &'a oxc_allocator::Allocator) -> Self {
         match self {
@@ -1219,6 +1389,9 @@ impl<'a> OutputExpression<'a> {
                         quoted: entry.quoted,
                         is_spread: entry.is_spread,
                         key_as_written: entry.key_as_written,
+                        shorthand: entry.shorthand,
+                        comments: entry.comments,
+                        key_span: entry.key_span,
                     });
                 }
                 OutputExpression::LiteralMap(Box::new_in(
@@ -1480,6 +1653,12 @@ impl<'a> OutputExpression<'a> {
                 let mut raw_message_parts =
                     Vec::with_capacity_in(e.raw_message_parts.len(), &allocator);
                 raw_message_parts.extend(e.raw_message_parts.iter().copied());
+                let mut message_part_spans =
+                    Vec::with_capacity_in(e.message_part_spans.len(), &allocator);
+                message_part_spans.extend(e.message_part_spans.iter().copied());
+                let mut placeholder_spans =
+                    Vec::with_capacity_in(e.placeholder_spans.len(), &allocator);
+                placeholder_spans.extend(e.placeholder_spans.iter().copied());
                 let mut placeholder_names =
                     Vec::with_capacity_in(e.placeholder_names.len(), &allocator);
                 for name in e.placeholder_names.iter() {
@@ -1496,7 +1675,9 @@ impl<'a> OutputExpression<'a> {
                         custom_id: e.custom_id.clone(),
                         message_parts,
                         raw_message_parts,
+                        message_part_spans,
                         placeholder_names,
+                        placeholder_spans,
                         expressions,
                         source_span: e.source_span,
                     },
@@ -1522,7 +1703,11 @@ impl<'a> OutputExpression<'a> {
                 &allocator,
             )),
             OutputExpression::RawSource(e) => OutputExpression::RawSource(Box::new_in(
-                RawSourceExpr { source: e.source.clone(), source_span: e.source_span },
+                RawSourceExpr {
+                    source: e.source.clone(),
+                    is_copy: e.is_copy,
+                    source_span: e.source_span,
+                },
                 &allocator,
             )),
         }
@@ -1558,8 +1743,62 @@ fn literal_value_equivalent(a: &LiteralValue<'_>, b: &LiteralValue<'_>) -> bool 
     }
 }
 
+fn hash_equivalent_all(expressions: &[OutputExpression<'_>], hasher: &mut impl Hasher) {
+    expressions.len().hash(hasher);
+    for expression in expressions {
+        expression.hash_equivalent(hasher);
+    }
+}
+
+/// Hashes a number: `0` and `-0` are equivalent, and so is `NaN` to itself.
+pub(crate) fn hash_equivalent_number(value: f64, hasher: &mut impl Hasher) {
+    let value = if value.is_nan() { f64::NAN } else { value + 0.0 };
+    value.to_bits().hash(hasher);
+}
+
+/// Hashes what decides whether two functions are equivalent, apart from their names.
+pub(crate) fn hash_equivalent_function(
+    params: &[FnParam<'_>],
+    statements: &[OutputStatement<'_>],
+    hasher: &mut impl Hasher,
+) {
+    params.len().hash(hasher);
+    for param in params {
+        param.name.as_str().hash(hasher);
+    }
+    hash_equivalent_statements(statements, hasher);
+}
+
+/// Hashes statements so that equivalent ones ([`statement_is_equivalent`]) have the same hash.
+fn hash_equivalent_statements(statements: &[OutputStatement<'_>], hasher: &mut impl Hasher) {
+    statements.len().hash(hasher);
+    for statement in statements {
+        std::mem::discriminant(statement).hash(hasher);
+        match statement {
+            OutputStatement::DeclareVar(e) => {
+                e.name.as_str().hash(hasher);
+                if let Some(value) = &e.value {
+                    value.hash_equivalent(hasher);
+                }
+            }
+            OutputStatement::DeclareFunction(e) => {
+                e.name.as_str().hash(hasher);
+                hash_equivalent_function(&e.params, &e.statements, hasher);
+            }
+            OutputStatement::Expression(e) => e.expr.hash_equivalent(hasher),
+            OutputStatement::Return(e) => e.value.hash_equivalent(hasher),
+            OutputStatement::If(e) => {
+                e.condition.hash_equivalent(hasher);
+                hash_equivalent_statements(&e.true_case, hasher);
+                hash_equivalent_statements(&e.false_case, hasher);
+            }
+            OutputStatement::TsIgnore => {}
+        }
+    }
+}
+
 /// Check if two output statements are equivalent for deduplication.
-fn statement_is_equivalent(a: &OutputStatement<'_>, b: &OutputStatement<'_>) -> bool {
+pub(crate) fn statement_is_equivalent(a: &OutputStatement<'_>, b: &OutputStatement<'_>) -> bool {
     match (a, b) {
         (OutputStatement::Return(ra), OutputStatement::Return(rb)) => {
             ra.value.is_equivalent(&rb.value)
@@ -1588,6 +1827,7 @@ fn statement_is_equivalent(a: &OutputStatement<'_>, b: &OutputStatement<'_>) -> 
                     .zip(fb.statements.iter())
                     .all(|(x, y)| statement_is_equivalent(x, y))
         }
+        (OutputStatement::TsIgnore, OutputStatement::TsIgnore) => true,
         (OutputStatement::If(ia), OutputStatement::If(ib)) => {
             ia.condition.is_equivalent(&ib.condition)
                 && ia.true_case.len() == ib.true_case.len()
@@ -1653,6 +1893,7 @@ pub fn clone_output_statement<'a>(
             },
             &allocator,
         )),
+        OutputStatement::TsIgnore => OutputStatement::TsIgnore,
         OutputStatement::DeclareFunction(s) => {
             let mut params = Vec::with_capacity_in(s.params.len(), &allocator);
             for param in s.params.iter() {
@@ -1955,6 +2196,9 @@ pub trait RecursiveOutputAstVisitor<'a> {
         self.visit_expression(&expr.expr);
     }
 
+    /// Visit an expression printed from the source of the file: text, with no sub-expressions.
+    fn visit_raw_source(&mut self, _expr: &RawSourceExpr<'a>) {}
+
     /// Visit any output expression (dispatches to specific visit methods).
     fn visit_expression(&mut self, expr: &OutputExpression<'a>) {
         match expr {
@@ -1985,9 +2229,7 @@ pub trait RecursiveOutputAstVisitor<'a> {
             OutputExpression::WrappedNode(e) => self.visit_wrapped_node(e),
             OutputExpression::WrappedIrNode(e) => self.visit_wrapped_ir_node(e),
             OutputExpression::SpreadElement(e) => self.visit_spread_element(e),
-            OutputExpression::RawSource(_) => {
-                // Raw source is opaque — no sub-expressions to visit
-            }
+            OutputExpression::RawSource(e) => self.visit_raw_source(e),
         }
     }
 
@@ -2034,6 +2276,7 @@ pub trait RecursiveOutputAstVisitor<'a> {
             OutputStatement::Expression(s) => self.visit_expression_statement(s),
             OutputStatement::Return(s) => self.visit_return_statement(s),
             OutputStatement::If(s) => self.visit_if_statement(s),
+            OutputStatement::TsIgnore => {}
         }
     }
 }
