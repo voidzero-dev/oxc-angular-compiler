@@ -208,6 +208,9 @@ pub struct UpdateStats {
 /// of the program's tables.
 const MAX_REPLACED_FILES: usize = 16;
 
+/// "Type originates at this import. A namespace-style import cannot be called or constructed …"
+const TYPE_ORIGINATES_AT_THIS_IMPORT: i32 = 7038;
+
 /// The program of a tsconfig and its type-check files.
 pub struct Session {
     config: ProgramConfig,
@@ -235,13 +238,22 @@ struct ProgramConfig {
     command_line: ParsedCommandLine,
     options: CompilerOptions,
     current_directory: String,
+    /// Whether a function that is imported with `import * as f` can be called.
+    calls_namespace_imports: bool,
     /// What `command_line` points to.
     _region: Region,
 }
 
 impl ProgramConfig {
     fn new(config: Config, checkers: Option<i64>, settings: Settings) -> Self {
-        let Config { project, command_line, mut options, region, .. } = config;
+        let Config {
+            project,
+            command_line,
+            mut options,
+            region,
+            calls_namespace_imports,
+            ..
+        } = config;
         options.checkers = checkers;
         if settings.fast && options.skip_lib_check.is_true() && tsrs_compiler::lazy_dts_allowed() {
             LAZY_DECLARATIONS.get_or_init(tsrs_compiler::enable_lazy_dts);
@@ -251,7 +263,7 @@ impl ProgramConfig {
             options.skip_lib_check = tsrs_core::Tristate::True;
         }
         let current_directory = tspath::get_directory_path(&project);
-        Self { command_line, options, current_directory, _region: region }
+        Self { command_line, options, current_directory, calls_namespace_imports, _region: region }
     }
 }
 
@@ -533,8 +545,16 @@ impl Session {
         checker: &mut Checker,
         file: P<SourceFile>,
     ) -> Vec<P<tsrs_ast::Diagnostic>> {
-        let diagnostics =
+        let mut diagnostics =
             self.program.get_semantic_diagnostics_with_checker(context, checker, file);
+        if self.config.calls_namespace_imports {
+            // Without `esModuleInterop` the import is the function itself.
+            let is_call_of_import = |diagnostic: &P<tsrs_ast::Diagnostic>| {
+                let mut related = diagnostic.related_information().iter();
+                related.any(|related| related.code() == TYPE_ORIGINATES_AT_THIS_IMPORT)
+            };
+            diagnostics.retain(|diagnostic| !is_call_of_import(diagnostic));
+        }
         tsrs_compiler::sort_and_deduplicate_diagnostics(&diagnostics)
     }
 }
