@@ -2,7 +2,7 @@ import { createHash } from 'node:crypto'
 import { existsSync, readFileSync, statSync } from 'node:fs'
 import { readFile } from 'node:fs/promises'
 import { SourceMap, type SourceMapPayload } from 'node:module'
-import { dirname, extname, isAbsolute, join, posix, relative, resolve } from 'node:path'
+import nodePath, { dirname, extname, isAbsolute, posix } from 'node:path'
 
 import { normalizePath, preprocessCSS, type ResolvedConfig } from 'vite'
 
@@ -23,8 +23,11 @@ export interface StyleAssetHost {
 const CSS_URL_REGEX =
   /\/\*[\s\S]*?\*\/|(?<![\w-]|@import\s*)url\(\s*(?:"((?:\\.|[^"\\])*)"|'((?:\\.|[^'\\])*)'|((?:\\[\da-f]+(?![\da-f])\s?|\\[^\da-f]|[^'"()\\\s])+))\s*\)|"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|(?<![\w-])((?:-webkit-)?image-set)\(|[()]/gi
 
-/** A URL that is not relative to the stylesheet: `/a.png`, `#id`, `data:…`, `//host/a.png`. */
-const NOT_RELATIVE_REGEX = /^(?:[/#]|[a-z][a-z\d+.-]*:|$)/i
+/**
+ * A URL that is not relative to the stylesheet: `/a.png`, `#id`, `data:…`, `//host/a.png`. One
+ * letter before a colon is a drive of Windows, see `rebased`.
+ */
+const NOT_RELATIVE_REGEX = /^(?:[/#]|[a-z][a-z\d+.-]+:|$)/i
 
 /**
  * The files that the component styles of one module refer to with relative `url()`s.
@@ -99,7 +102,7 @@ export class StyleAssets {
 
   async #urlFor(url: string, importer: string): Promise<string | undefined> {
     // Like esbuild, first a file whose name has the `?` or `#`.
-    const [, path = url, postfix = ''] = isFile(resolve(dirname(importer), url))
+    const [, path = url, postfix = ''] = isFile(nodePath.resolve(dirname(importer), url))
       ? [url, url]
       : (/^([^?#]*)(.*)$/s.exec(url) ?? [])
     const file = await this.#findFile(path, importer)
@@ -135,10 +138,9 @@ export class StyleAssets {
   }
 
   async #findFile(path: string, importer: string): Promise<string | undefined> {
-    const name = decoded(path)
-    const nextToIt = resolve(dirname(importer), name)
+    const nextToIt = resolveUrl(path, importer)
     if (isFile(nextToIt)) return nextToIt
-    const resolved = await this.host.resolve(name, importer)
+    const resolved = await this.host.resolve(decoded(path), importer)
     const file = resolved && !isFile(resolved) ? resolved.replace(/[?#].*$/, '') : resolved
     return file !== undefined && isAbsolute(file) && isFile(file) ? file : undefined
   }
@@ -149,7 +151,7 @@ export class StyleAssets {
  * strings that stand for one, in an `image-set()`. Vite finds the files of those in its own CSS,
  * and Lightning CSS writes a `url()` there as a string.
  */
-function relativeUrls(css: string): { text: string; index: number; length: number }[] {
+export function relativeUrls(css: string): { text: string; index: number; length: number }[] {
   if (!/url\(|image-set\(/i.test(css)) return []
   const urls: ReturnType<typeof relativeUrls> = []
   // The functions around a match: whether each is an `image-set()`.
@@ -271,14 +273,24 @@ export async function rebaseImportedUrls(
   return result + css.slice(end)
 }
 
-/** `url` of the stylesheet `file`, relative to the stylesheet `entry` that imports it. */
-function rebased(url: string, file: string, entry: string): string {
-  const dir = dirname(file)
+/** The file that `url`, without a query or fragment, names next to the stylesheet `importer`. */
+export function resolveUrl(url: string, importer: string, path = nodePath): string {
+  return path.resolve(path.dirname(importer), decoded(url))
+}
+
+/**
+ * `url` of the stylesheet `file`, relative to the stylesheet `entry` that imports it. On another
+ * drive of Windows, it starts with the drive. `path`: the rules for paths.
+ */
+export function rebased(url: string, file: string, entry: string, path = nodePath): string {
   // Without a dot, it can also name a package or an alias.
-  if (!url.startsWith('.') && !isFile(join(dir, decoded(url.replace(/[?#].*$/s, ''))))) return url
-  const prefix = encodeURI(normalizePath(relative(dirname(entry), dir)))
-  const path = posix.join(prefix.replace(/[?#]/g, encodeURIComponent), url)
-  return path.startsWith('.') ? path : `./${path}`
+  if (!url.startsWith('.') && !isFile(resolveUrl(url.replace(/[?#].*$/s, ''), file, path))) {
+    return url
+  }
+  const dir = path.relative(path.dirname(entry), path.dirname(file))
+  const prefix = encodeURI(dir.replaceAll(path.sep, '/')).replace(/[?#]/g, encodeURIComponent)
+  const result = posix.join(prefix, url)
+  return result.startsWith('.') || path.isAbsolute(dir) ? result : `./${result}`
 }
 
 /** What `rebaseLightningUrls` uses of the nodes that Lightning CSS gives to a visitor. */
