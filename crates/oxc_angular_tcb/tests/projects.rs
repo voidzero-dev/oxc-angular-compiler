@@ -27,11 +27,12 @@ use crate::support::golden;
 const PROJECTS: [&str; 2] = ["places", "transforms"];
 
 /// Those of `oxc_angular_project`.
-const FIXTURES: [&str; 10] = [
+const FIXTURES: [&str; 11] = [
     "errors",
     "inheritance",
     "injection",
     "modules",
+    "order",
     "references",
     "resources",
     "selectorless",

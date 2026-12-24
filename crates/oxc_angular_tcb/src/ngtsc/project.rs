@@ -291,22 +291,6 @@ impl<'o, 'r> CheckFiles<'o, 'r> {
         self.registry.import_error(class.reference.class, &|class| used.contains(&class))
     }
 
-    /// Whether `resolve` of the handlers finds an error in what a class lists.
-    fn has_errors(&self, class: ClassId) -> bool {
-        let count = |import_error| self.registry.class_diagnostics(class, import_error).len();
-        // With such an error there are only those that upstream finds before `resolve`.
-        let range = SourceRange { start: 0, end: 0 };
-        let error = ProjectDiagnostic {
-            code: 0,
-            file: class.file,
-            range,
-            message: String::new(),
-            related: Vec::new(),
-        };
-        let all = count(None);
-        all > 0 && all >= count(Some(error))
-    }
-
     /// The classes of a file that are checked (`typeCheck`). Tells the project what decides it.
     fn classes_of<'t>(&self, file: FileId, allocator: &'t Allocator) -> Vec<Pending<'t, 'r>> {
         let project = self.registry.project();
@@ -332,10 +316,9 @@ impl<'o, 'r> CheckFiles<'o, 'r> {
                 .extend(own.component.is_some().then(|| project.template_file(class)).flatten());
             // Components that had errors in their scopes are not type-checked, and neither are those
             // that `resolve` has not returned anything for.
-            if self.registry.is_poisoned(class)
+            if !self.registry.is_checked(class)
                 || scope.is_poisoned
                 || self.options.failed.is_some_and(|failed| failed.contains(&class))
-                || self.has_errors(class)
             {
                 continue;
             }
