@@ -111,19 +111,36 @@ impl<'a> ImportsCheck<'_, 'a> {
         self.field = Some(expr);
         match self.evaluator.evaluate(expr) {
             Value::Array(values) => self.check_array(&values, expr.into(), Some(expr), Some(expr)),
-            value if self.is_certain(&value) => {
-                self.wrong_type(&value, expr.span());
-            }
             value => {
-                if let Some((call, result)) = outside_call(&value, expr, true, self.consts)
-                    && let Some(error) = result.not_an_array(call, self.message, expr.span())
-                {
-                    self.fail(if result.is_dynamic() { self.traced(error) } else { error });
-                } else if self.is_dynamic_call(&value) {
-                    self.wrong_type(&Value::Dynamic, expr.span());
+                if !self.check_no_array(&value, expr) && self.consts.reads_imports() {
+                    // Most components write an array, for which no other file is read.
+                    let value = Evaluator::with_forward_refs(self.consts).evaluate(expr);
+                    if !value.is_array() {
+                        self.check_no_array(&value, expr);
+                    }
                 }
             }
         }
+    }
+
+    /// Reports the `value` of `expr`, where ngtsc wants another. Returns whether it is known to be
+    /// an error there.
+    fn check_no_array(&mut self, value: &Value<'a>, expr: &'a Expression<'a>) -> bool {
+        let value = if let Value::Forward(class) = value { class } else { value };
+        // Another file has the class or function.
+        let is_foreign = value.is_import() && !value.is_unread_import();
+        if is_foreign || self.is_certain(value) {
+            self.wrong_type(value, expr.span());
+        } else if let Some((call, result)) = outside_call(value, expr, true, self.consts)
+            && let Some(error) = result.not_an_array(call, self.message, expr.span())
+        {
+            self.fail(if result.is_dynamic() { self.traced(error) } else { error });
+        } else if self.is_dynamic_call(value) {
+            self.wrong_type(&Value::Dynamic, expr.span());
+        } else {
+            return false;
+        }
+        true
     }
 
     /// `deferredImports`. From v22.2 it maps the names of `@defer` blocks to
@@ -159,13 +176,9 @@ impl<'a> ImportsCheck<'_, 'a> {
                                 named.block = Some(block.key.clone());
                             }
                         }
-                        value if self.is_certain(value) => {
-                            self.wrong_type(value, written.span());
+                        value => {
+                            self.check_no_array(value, written);
                         }
-                        value if self.is_dynamic_call(value) => {
-                            self.wrong_type(&Value::Dynamic, written.span());
-                        }
-                        _ => {}
                     }
                 }
                 self.trail.block = None;
@@ -173,13 +186,9 @@ impl<'a> ImportsCheck<'_, 'a> {
             Value::Array(values) if !needs_blocks => {
                 self.check_array(&values, expr.into(), Some(expr), Some(expr));
             }
-            value if self.is_certain(&value) => {
-                self.wrong_type(&value, expr.span());
+            value => {
+                self.check_no_array(&value, expr);
             }
-            value if self.is_dynamic_call(&value) => {
-                self.wrong_type(&Value::Dynamic, expr.span());
-            }
-            _ => {}
         }
     }
 

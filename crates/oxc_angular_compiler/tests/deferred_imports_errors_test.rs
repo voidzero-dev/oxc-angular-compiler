@@ -20,6 +20,8 @@ export class Plain {}
 export const LIST = [A, [B]];
 export const MIXED = [A, 1];
 export const MODULES = [M];
+export const VALUES = {of: A, text: 'a', list: [A]};
+export function use() { return 1; }
 ";
 
 fn compile(source: &str, options: &TransformOptions) -> TransformResult {
@@ -396,6 +398,46 @@ fn what_a_list_of_another_file_has_wrong() {
             "@defer (name b) {<a-cmp/>}",
         );
         assert_eq!(errors(&source), [error]);
+    }
+}
+
+/// A class or another value of a file where ngtsc wants an array, also in `imports`.
+#[test]
+fn a_class_is_no_list() {
+    const IMPORTS: &str =
+        "'imports' must be an array of components, directives, pipes, or NgModules.";
+    const BLOCKS: &str =
+        "'deferredImports' must be an object mapping block names to dependency arrays.";
+    let import = "import {forwardRef} from '@angular/core';\nimport {A, Plain, use, VALUES} from \
+                  './a';\nimport * as a from './a';";
+    let error = |marked: &str, expected: &str, value: &str| {
+        format!("NG1010 {marked}: {expected} Value is {value}.")
+    };
+    for (value, is) in [
+        ("A", "a reference to 'A'"),
+        ("a.A", "a reference to 'A'"),
+        ("Plain", "a reference to 'Plain'"),
+        ("use", "a reference to 'use'"),
+        ("VALUES.of", "a reference to 'A'"),
+        ("forwardRef(() => A)", "a reference to 'A'"),
+        ("App", "a reference to 'App'"),
+        ("VALUES.text", "of type 'string'"),
+    ] {
+        let source = app(import, &format!("deferredImports: {value}"), "");
+        assert_eq!(errors(&source), [error(value, BLOCKS, is)]);
+        let older = "'deferredImports' must be an array of components, directives, or pipes.";
+        assert_eq!(errors_with(&source, &version("21.2.0")), [error(value, older, is)]);
+
+        let source =
+            app(import, &format!("deferredImports: {{b: {value}}}"), "@defer (name b) {<i></i>}");
+        assert_eq!(errors(&source), [error(value, IMPORTS, is)]);
+
+        let source = app(import, &format!("imports: {value}"), "");
+        assert_eq!(errors(&source), [error(value, IMPORTS, is)]);
+    }
+    for value in ["a.LIST", "LIST", "VALUES.list"] {
+        let import = "import {LIST, VALUES} from './a';\nimport * as a from './a';";
+        assert_eq!(errors(&app(import, &format!("imports: {value}"), "")), [""; 0]);
     }
 }
 
