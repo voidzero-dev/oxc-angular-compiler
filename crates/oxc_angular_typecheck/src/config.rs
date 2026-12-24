@@ -104,8 +104,14 @@ impl Config {
             tsrs_compiler::worker_pool()
                 .install(|| read_config(&project, &base_path, existing_options, &host))
         };
+        let mut flags = Vec::new();
         let (command_line, angular, errors) = match result {
             Ok((mut command_line, angular)) => {
+                flags.extend(angular.iter().filter_map(|(name, value)| {
+                    let is_flag = matches!(value, CompilerOptionsValue::Bool(_));
+                    is_flag.then(|| (name.clone(), value.clone()))
+                }));
+                let angular = NgCompilerOptions::from_json(&angular);
                 let errors = std::mem::take(&mut command_line.errors);
                 let errors = errors.iter().map(|error| without_place(error)).collect();
                 (command_line, angular, errors)
@@ -113,7 +119,17 @@ impl Config {
             // No program is made after this, so what is left out does not matter.
             Err(error) => (ParsedCommandLine::empty(), NgCompilerOptions::default(), vec![error]),
         };
-        let options = command_line.compiler_options().map_or_default(|options| (*options).clone());
+        let mut options =
+            command_line.compiler_options().map_or_default(|options| (*options).clone());
+        // `readConfiguration` gives TypeScript the options of `angularCompilerOptions` as if they
+        // were of the command line. Those that take a word or a path are no use to it like that.
+        for (name, value) in &flags {
+            // The only option that ngc itself has on the command line of a type check.
+            if name == "noEmit" && existing_options.is_some_and(|it| !it.no_emit.is_unknown()) {
+                continue;
+            }
+            tsrs_tsoptions::parse_compiler_options(name, value, &mut options);
+        }
         let mut config = Self {
             project,
             angular,
@@ -343,7 +359,7 @@ fn read_config(
     base_path: &str,
     existing_options: Option<&CompilerOptions>,
     host: &ConfigHost,
-) -> Result<(ParsedCommandLine, NgCompilerOptions), Diagnostic> {
+) -> Result<(ParsedCommandLine, Object), Diagnostic> {
     let config = read_config_file(project, host)?;
     let angular = config.as_object().map_or_default(|config| {
         read_angular_compiler_options(project, config, host, &mut Vec::new())
@@ -360,7 +376,7 @@ fn read_config(
     // ngc does not pass `references` to the program: an import of a referenced project leads to
     // whatever file is there.
     command_line.parsed_config.project_references = Vec::new();
-    Ok((command_line, NgCompilerOptions::from_json(&angular)))
+    Ok((command_line, angular))
 }
 
 /// `ts.readConfigFile`.
