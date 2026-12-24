@@ -621,7 +621,7 @@ fn read_deferred_blocks<'a>(
             _ => property
                 .key
                 .static_name()
-                .and_then(|name| Some(Ident::from(&*allocator.alloc_str(name.as_str()?)))),
+                .and_then(|name| Some(Ident::from(allocator.alloc_str(name.as_str()?)))),
         };
         let Some(block) = block else { continue };
         let mut dependencies = Vec::new_in(&allocator);

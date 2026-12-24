@@ -376,6 +376,7 @@ impl Scope {
             ForeignFaultKind::NoClass
             | ForeignFaultKind::Compiled
             | ForeignFaultKind::Unimportable(_) => return,
+            ForeignFaultKind::NgModule if list != "declaration" => return,
             ForeignFaultKind::Standalone(kind) => standalone_declaration(kind, name, origin),
             ForeignFaultKind::NotStandalone(kind) => {
                 // ngtsc knows the NgModule that declares it only in the same program.
@@ -383,16 +384,13 @@ impl Scope {
                     not_standalone_message(kind, name) + " It must be imported via an NgModule.";
                 ng_error(ErrorCode::ComponentImportNotStandalone, message).with_label(origin)
             }
-            ForeignFaultKind::NgModule | ForeignFaultKind::Undecorated(_)
-                if list == "declaration" =>
-            {
-                invalid_declaration(name, module, origin)
-            }
-            ForeignFaultKind::NgModule => return,
             ForeignFaultKind::Poisoned => poisoned_error(list, origin),
             // The advice is related information at the class for ngtsc.
-            ForeignFaultKind::Undecorated(file) => {
+            ForeignFaultKind::Undecorated(file) if list != "declaration" => {
                 not_a_module_error(name, list, origin).with_help(compile_advice(file, name, list))
+            }
+            ForeignFaultKind::NgModule | ForeignFaultKind::Undecorated(_) => {
+                invalid_declaration(name, module, origin)
             }
         };
         self.add_error(error);

@@ -6246,7 +6246,7 @@ fn transform_angular_file_aot(
     };
     #[cfg(feature = "cross_file_elision")]
     let read_foreign =
-        Some(&read_foreign as ReadForeign<'_, '_>).filter(|_| options.resolve_imported_values);
+        options.resolve_imported_values.then_some(&read_foreign as ReadForeign<'_, '_>);
     #[cfg(not(feature = "cross_file_elision"))]
     let read_foreign: Option<ReadForeign<'_, '_>> = None;
     let mut found_failed = FailedClasses::default();
