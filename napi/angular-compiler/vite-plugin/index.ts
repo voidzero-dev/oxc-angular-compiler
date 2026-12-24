@@ -76,6 +76,7 @@ import {
   isDtsFile,
   isProjectTsSource,
   matchDtsSources,
+  realPathOrSelf,
   type DtsClassDeclaration,
 } from './utils/dts.js'
 import { identitySourceMap, prependJitCompilerImport } from './utils/jit-compiler-import.js'
@@ -696,6 +697,20 @@ export function angular(options: PluginOptions = {}): Plugin[] {
     legacyOptionalChaining: options.legacyOptionalChaining,
     enableTemplateSourceLocations: options.enableTemplateSourceLocations ?? false,
     rootDirs: options.rootDirs?.map((dir) => resolve(workspaceRoot, dir)),
+  }
+
+  // ngtsc makes output paths relative to its root dirs (`rootDir`, else the
+  // working directory); `workspaceRoot` (the working directory by default)
+  // stands in for them. Vite and Rolldown name a file by its real path, so a
+  // root that is a link, or below one, is also in the list as what it is.
+  let rootDirs: string[] | undefined
+  function outputRootDirs(): string[] {
+    rootDirs ??= [
+      ...new Set(
+        (pluginOptions.rootDirs ?? [workspaceRoot]).flatMap((dir) => [dir, realPathOrSelf(dir)]),
+      ),
+    ]
+    return rootDirs
   }
 
   // JIT apps load the runtime compiler first (see `jit`). Library builds
@@ -1501,10 +1516,7 @@ export function angular(options: PluginOptions = {}): Plugin[] {
       compileNonExportedClasses: pluginOptions.compileNonExportedClasses,
       legacyOptionalChaining: pluginOptions.legacyOptionalChaining,
       enableTemplateSourceLocations: pluginOptions.enableTemplateSourceLocations,
-      // ngtsc makes output paths relative to its root dirs (`rootDir`, else the
-      // working directory); `workspaceRoot` (the working directory by default)
-      // stands in for them.
-      rootDirs: pluginOptions.rootDirs ?? [pluginOptions.workspaceRoot],
+      rootDirs: outputRootDirs(),
       useCaseSensitiveFileNames: useCaseSensitiveFileNames(),
       // Evaluate decorator metadata imported from other files the way
       // ngtsc's program-wide checker does (`inputs: INPUTS`, `@Input(OPTS)`,
