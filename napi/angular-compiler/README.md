@@ -497,6 +497,11 @@ plugin also augments the emitted `.d.ts` with Angular's Ivy type declarations
 (`static ɵfac`, `static ɵcmp`, …) so downstream consumers get full template
 type-checking against your library.
 
+Such a build leaves to the app what only the app
+knows, as ng-packagr does: `ngDevMode`, `ngJitMode`, `ngServerMode` and
+`ngI18nClosureMode` stay in the code, the build optimizer does not run, and
+`async` is not downleveled.
+
 ```typescript
 // tsdown.config.ts — Angular library build
 import { angular } from '@oxc-angular/vite'

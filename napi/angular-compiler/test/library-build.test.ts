@@ -1,6 +1,6 @@
 /**
- * Library builds with plain Rolldown, as tsdown runs it: no Vite, so none of its hooks
- * (`config`, `configResolved`) and none of its plugins.
+ * Library builds, most of them with plain Rolldown, as tsdown runs it: no Vite, so none of its
+ * hooks (`config`, `configResolved`) and none of its plugins.
  */
 import {
   mkdirSync,
@@ -23,6 +23,7 @@ import {
   type RolldownWatcherEvent,
 } from 'rolldown'
 import { dts } from 'rolldown-plugin-dts'
+import { build as buildWithVite, type Rolldown } from 'vite'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 
 import { angular, type PluginOptions } from '../vite-plugin/index.js'
@@ -295,6 +296,64 @@ export class A {
     expect(files['index.js']).toContain('"<b>template</b>"')
     expect(files['index.js']).toContain('"a b{color:red}"')
   }, 60_000)
+})
+
+// As ng-packagr: they are up to the app, whose build knows its mode, platform and zone.js.
+describe('what a library built with Vite leaves to the app', () => {
+  const source = `import { Component, InjectionToken } from '@angular/core';
+declare const ngDevMode: boolean, ngJitMode: boolean, ngServerMode: boolean;
+declare const ngI18nClosureMode: boolean;
+export const flags = () => [ngDevMode, ngJitMode, ngServerMode, ngI18nClosureMode];
+export const TOKEN = new InjectionToken<string>(ngDevMode ? 'TOKEN' : '');
+@Component({ template: '' })
+export class A {
+  static x = 1;
+  async load() { await Promise.resolve(); }
+}
+`
+
+  it.each([false, true])(
+    'the modes, the optimizer and the lowering of async (ssr: %s)',
+    async (ssr) => {
+      const root = createProject({
+        'src/public-api.ts': source,
+        'node_modules/zone.js/package.json': '{}',
+      })
+      const build = async (options: PluginOptions) => {
+        const result = await buildWithVite({
+          root,
+          configFile: false,
+          logLevel: 'silent',
+          mode: 'production',
+          plugins: [angular(options)],
+          build: {
+            write: false,
+            minify: false,
+            lib: { entry: 'src/public-api.ts', formats: ['es'] },
+            ssr,
+            rolldownOptions: { external },
+          },
+        })
+        return (result as Rolldown.RolldownOutput[])[0].output[0].code
+      }
+
+      const code = await build({ compilationMode: 'partial' })
+      expect(code.match(/flags = \(\) => \[([^\]]*)\]/)![1].replace(/\s/g, '')).toBe(
+        'ngDevMode,ngJitMode,ngServerMode,ngI18nClosureMode',
+      )
+      expect(code).toContain('new InjectionToken(ngDevMode ? "TOKEN" : "")')
+      expect(code).toContain('async load() {')
+      expect(code).toContain('ɵɵngDeclareClassMetadata')
+      expect(code).not.toContain('@__PURE__')
+
+      const app = await build({})
+      expect(app).not.toContain('ngDevMode')
+      expect(app).not.toContain('ngServerMode')
+      expect(app).toContain('@__PURE__')
+      expect(app.includes('async load() {')).toBe(ssr)
+    },
+    60_000,
+  )
 })
 
 describe('component styles outside Vite', () => {

@@ -267,6 +267,9 @@ export interface PluginOptions {
    *   library JavaScript, including workspace libraries) to expand the
    *   declarations back into full Ivy form at their build time.
    *
+   * A `'partial'` build also leaves `ngDevMode` and the like, the build
+   * optimizer and the downleveling of `async` to the app.
+   *
    * Setting `'partial'` on an app build is almost certainly wrong: the
    * runtime needs full definitions and the linker only links JavaScript
    * files (libraries), never the app's TypeScript. Use it from a separate
@@ -3623,11 +3626,14 @@ export function angular(options: PluginOptions = {}): Plugin[] {
       }),
     loadsJitCompiler && jitCompilerPlugin(() => workspaceRoot),
     serverEnvironmentPlugin({ partial: pluginOptions.compilationMode === 'partial' }),
-    buildOptimizerPlugin({
-      jit: pluginOptions.jit,
-      sourcemap: pluginOptions.sourceMap,
-      thirdPartySourcemaps: pluginOptions.vendorSourceMap,
-    }),
+    // The app that uses a library optimizes it, and sets `ngDevMode` and the like, as with
+    // ng-packagr.
+    pluginOptions.compilationMode !== 'partial' &&
+      buildOptimizerPlugin({
+        jit: pluginOptions.jit,
+        sourcemap: pluginOptions.sourceMap,
+        thirdPartySourcemaps: pluginOptions.vendorSourceMap,
+      }),
     ssrManifestPlugin({
       ssrEntry: options.ssrEntry,
       inlineCriticalCss: options.inlineCriticalCss,
@@ -3635,6 +3641,7 @@ export function angular(options: PluginOptions = {}): Plugin[] {
     asyncDownlevelPlugin({
       zoneless: options.zoneless,
       sourcemap: pluginOptions.sourceMap,
+      partial: pluginOptions.compilationMode === 'partial',
     }),
   ].filter(Boolean) as Plugin[]
 }

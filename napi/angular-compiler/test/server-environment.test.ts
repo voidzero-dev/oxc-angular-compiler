@@ -111,7 +111,9 @@ describe('a server environment', () => {
         command,
       )
       expect(environments.ssr!.resolve.noExternal).toEqual(expected)
-      expect(environments.ssr!.define?.ngServerMode).toBe(define)
+      // As with ng-packagr, a library's build leaves the mode to the app, too.
+      const isLibrary = command === 'build' && options.compilationMode === 'partial'
+      expect(environments.ssr!.define?.ngServerMode).toBe(isLibrary ? undefined : define)
       expect(environments.client!.resolve.noExternal).toEqual([])
       expect(environments.client!.define?.ngServerMode).not.toBe('true')
     }
