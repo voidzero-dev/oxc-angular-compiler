@@ -142,7 +142,8 @@ pub(super) fn directive_argument_error<'a>(decorator: &'a Decorator<'a>) -> Opti
 }
 
 /// NG2023 for a component, directive or pipe with `standalone: false`, which
-/// `strictStandalone` forbids. It doesn't end the analysis of the class.
+/// `strictStandalone` forbids. It doesn't end the analysis of the class since v22.1.4
+/// (`AngularVersion::keeps_strict_standalone_metadata`).
 pub(super) fn strict_standalone_error<'a>(
     kind: &str,
     decorator: &'a Decorator<'a>,
