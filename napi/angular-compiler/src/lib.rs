@@ -57,6 +57,35 @@ const INLINE_DEPTH_LIMITS: DepthLimits = if cfg!(debug_assertions) {
     DepthLimits { template: 32, expression: 64, css: 256, source: 256 }
 };
 
+/// The text of a source, with U+FFFD for each lone surrogate.
+///
+/// The functions that compile on another thread take sources as a [`Utf16String`]
+/// and call this there. Node reads arguments on its main thread, and to get UTF-8
+/// it goes over each character of a string twice. UTF-16 it copies at once.
+fn utf8_text(source: &[u16]) -> String {
+    const BLOCK: usize = 64;
+    let mut text = String::with_capacity(source.len());
+    let mut rest = source;
+    while let Some((block, after)) = rest.split_first_chunk::<BLOCK>() {
+        #[expect(clippy::cast_possible_truncation)]
+        let bytes = block.map(|unit| unit as u8);
+        if block.iter().fold(0, |all, unit| all | unit) < 0x80
+            && let Ok(ascii) = std::str::from_utf8(&bytes)
+        {
+            text.push_str(ascii);
+            rest = after;
+        } else {
+            // Not between the two units of a character.
+            let is_cut = (0xD800..0xDC00).contains(&block[BLOCK - 1]);
+            let (block, after) = rest.split_at(BLOCK - usize::from(is_cut));
+            text.push_str(&String::from_utf16_lossy(block));
+            rest = after;
+        }
+    }
+    text.push_str(&String::from_utf16_lossy(rest));
+    text
+}
+
 /// Runs `compile` so that a deep template, expression or source cannot overflow the
 /// stack and abort the process.
 ///
@@ -1942,7 +1971,7 @@ pub fn extract_component_urls_sync(
 
 /// Async task for extracting component URLs.
 pub struct ExtractComponentUrlsTask {
-    source: String,
+    source: Utf16String,
     filename: String,
     options: RustTransformOptions,
 }
@@ -1953,9 +1982,8 @@ impl Task for ExtractComponentUrlsTask {
     type Output = ComponentUrls;
 
     fn compute(&mut self) -> napi::Result<Self::Output> {
-        Ok(compile_guarded(|| {
-            extract_component_urls_sync(&self.source, &self.filename, &self.options)
-        })?)
+        let source = utf8_text(&self.source);
+        Ok(compile_guarded(|| extract_component_urls_sync(&source, &self.filename, &self.options))?)
     }
 
     fn resolve(&mut self, _: napi::Env, result: Self::Output) -> napi::Result<Self::JsValue> {
@@ -1971,7 +1999,7 @@ impl Task for ExtractComponentUrlsTask {
 /// `ModuleCache`.
 #[napi]
 pub fn extract_component_urls(
-    source: String,
+    source: Utf16String,
     filename: String,
     options: Option<TransformOptions>,
     module_cache: Option<&ModuleCache>,
@@ -2355,7 +2383,7 @@ impl ModuleCache {
 
 /// Async task for full Angular file transformation.
 pub struct TransformAngularFileTask {
-    source: String,
+    source: Utf16String,
     filename: String,
     options: RustTransformOptions,
     resolved_resources: Option<ResolvedResources>,
@@ -2369,13 +2397,14 @@ impl Task for TransformAngularFileTask {
     fn compute(&mut self) -> napi::Result<Self::Output> {
         use oxc_angular_compiler::transform_angular_file;
 
+        let source = utf8_text(&self.source);
         let rust_resources = convert_resources(self.resolved_resources.take(), &mut self.options);
 
         let result = compile_guarded(|| {
             transform_angular_file(
                 &Allocator::default(),
                 &self.filename,
-                &self.source,
+                &source,
                 Some(&self.options),
                 rust_resources.as_ref(),
             )
@@ -2397,7 +2426,7 @@ impl Task for TransformAngularFileTask {
         // errors — a warning-severity diagnostic would be promoted, and
         // `warnings` stays empty, so the vite plugin's `result.warnings` arm is
         // unreachable today)
-        let errors = js_errors(&self.filename, Source::File(&self.source), result.diagnostics);
+        let errors = js_errors(&self.filename, Source::File(&source), result.diagnostics);
 
         Ok(TransformResult {
             code: result.code,
@@ -2451,7 +2480,7 @@ impl Task for TransformAngularFileTask {
 /// A `TransformResult` containing the transformed code, dependencies, and any errors.
 #[napi]
 pub fn transform_angular_file(
-    source: String,
+    source: Utf16String,
     filename: String,
     options: Option<TransformOptions>,
     resolved_resources: Option<ResolvedResources>,
@@ -2463,7 +2492,7 @@ pub fn transform_angular_file(
 
 #[napi]
 pub fn transform_angular_file_sync(
-    source: String,
+    source: Utf16String,
     filename: String,
     options: Option<TransformOptions>,
     resolved_resources: Option<ResolvedResources>,
@@ -4089,7 +4118,7 @@ pub fn optimize_angular_package_sync(
 
 /// Async task for build optimization.
 pub struct OptimizeAngularPackageTask {
-    code: String,
+    code: Utf16String,
     filename: String,
     options: OptimizeOptions,
 }
@@ -4100,9 +4129,8 @@ impl Task for OptimizeAngularPackageTask {
     type Output = OptimizeResult;
 
     fn compute(&mut self) -> napi::Result<Self::Output> {
-        Ok(compile_guarded(|| {
-            optimize_angular_package_sync(&self.code, &self.filename, &self.options)
-        })?)
+        let code = utf8_text(&self.code);
+        Ok(compile_guarded(|| optimize_angular_package_sync(&code, &self.filename, &self.options))?)
     }
 
     fn resolve(&mut self, _: napi::Env, result: Self::Output) -> napi::Result<Self::JsValue> {
@@ -4116,7 +4144,7 @@ impl Task for OptimizeAngularPackageTask {
 /// optimizing packages in a non-blocking context.
 #[napi]
 pub fn optimize_angular_package(
-    code: String,
+    code: Utf16String,
     filename: String,
     options: OptimizeOptions,
 ) -> AsyncTask<OptimizeAngularPackageTask> {
@@ -4242,7 +4270,7 @@ pub struct LinkOptions {
 
 /// Async task for Angular linking.
 pub struct LinkAngularPackageTask {
-    code: String,
+    code: Utf16String,
     filename: String,
     options: Option<LinkOptions>,
 }
@@ -4254,7 +4282,7 @@ impl Task for LinkAngularPackageTask {
 
     fn compute(&mut self) -> napi::Result<Self::Output> {
         Ok(link_angular_package_sync(
-            std::mem::take(&mut self.code),
+            utf8_text(&self.code),
             std::mem::take(&mut self.filename),
             self.options.take(),
         ))
@@ -4271,7 +4299,7 @@ impl Task for LinkAngularPackageTask {
 /// linking packages in a non-blocking context.
 #[napi]
 pub fn link_angular_package(
-    code: String,
+    code: Utf16String,
     filename: String,
     options: Option<LinkOptions>,
 ) -> AsyncTask<LinkAngularPackageTask> {
@@ -4337,7 +4365,7 @@ pub fn transform_for_browser_sync(
 }
 
 pub struct TransformForBrowserTask {
-    code: String,
+    code: Utf16String,
     filename: String,
     options: Option<BrowserTransformOptions>,
 }
@@ -4349,7 +4377,7 @@ impl Task for TransformForBrowserTask {
 
     fn compute(&mut self) -> napi::Result<Self::Output> {
         transform_for_browser_sync(
-            std::mem::take(&mut self.code),
+            utf8_text(&self.code),
             std::mem::take(&mut self.filename),
             self.options.take(),
         )
@@ -4363,7 +4391,7 @@ impl Task for TransformForBrowserTask {
 /// `transformForBrowserSync` on a worker thread
 #[napi]
 pub fn transform_for_browser(
-    code: String,
+    code: Utf16String,
     filename: String,
     options: Option<BrowserTransformOptions>,
 ) -> AsyncTask<TransformForBrowserTask> {
@@ -4401,12 +4429,34 @@ mod tests {
              export class A {{}}\n"
         );
         let mut task = TransformAngularFileTask {
-            source,
+            source: source.into(),
             filename: "a.component.ts".to_string(),
             options: RustTransformOptions::default(),
             resolved_resources: None,
         };
         task.compute().unwrap()
+    }
+
+    #[test]
+    fn reads_utf16_as_utf8() {
+        // Each character at each place of a block, and across two of them.
+        for text in ["a", "é", "\u{275}", "😀", "a😀\u{275}b"] {
+            for before in 0..130 {
+                let text = "x".repeat(before) + &text.repeat(40) + &"y".repeat(70);
+                let units: Vec<u16> = text.encode_utf16().collect();
+                assert_eq!(utf8_text(&units), text);
+            }
+        }
+        // Lone surrogates, as V8 converts them.
+        for unit in [0xD83D, 0xDE00] {
+            for before in 0..70 {
+                let mut units = vec![u16::from(b'x'); before];
+                units.extend([unit; 3]);
+                units.extend([u16::from(b'y'); 70]);
+                let expected = "x".repeat(before) + "\u{FFFD}\u{FFFD}\u{FFFD}" + &"y".repeat(70);
+                assert_eq!(utf8_text(&units), expected);
+            }
+        }
     }
 
     #[test]
