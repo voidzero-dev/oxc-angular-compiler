@@ -1362,6 +1362,7 @@ pub fn decorator_io_errors<'a>(
     let evaluator = Evaluator::new(consts);
 
     let class_name = class.id.as_ref().map_or(String::new(), |id| id.name.to_string());
+    let rejects_duplicate_bindings = angular_version.is_none_or(|v| v.rejects_duplicate_bindings());
     // `parseInputFields`' `bindings` map: binding property name to the first
     // member bound to it (its name and node), for DUPLICATE_BINDING_NAME.
     let mut input_bindings = HashMap::<String, (String, Span)>::default();
@@ -1445,7 +1446,9 @@ pub fn decorator_io_errors<'a>(
             }
             // With the member's mapping parsed, `parseInputFields` rejects a
             // second member bound to the same name — before its static check.
-            let binding_name = if let Some(decorator) = decorator {
+            let binding_name = if !rejects_duplicate_bindings {
+                None
+            } else if let Some(decorator) = decorator {
                 let options = decorator_argument(decorator).map(|arg| evaluator.evaluate(arg));
                 Some(match &options {
                     Some(Value::String(alias)) => alias.clone(),
@@ -1622,7 +1625,9 @@ pub fn decorator_io_errors<'a>(
             }
             // Then a second member bound to the same name
             // (DUPLICATE_BINDING_NAME), before the metadata collision check.
-            let binding_name = if let Some(decorator) = decorator {
+            let binding_name = if !rejects_duplicate_bindings {
+                None
+            } else if let Some(decorator) = decorator {
                 let alias = decorator_argument(decorator)
                     .and_then(|arg| match evaluator.evaluate(arg) {
                         Value::String(alias) => Some(alias),

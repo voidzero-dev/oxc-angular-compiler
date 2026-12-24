@@ -556,6 +556,48 @@ fn text_for_a_missing_template() {
     }
 }
 
+/// Two members with one binding name are an error since 22.0.0-next.0. Before, both are listed.
+/// Compared with @angular/compiler-cli@19.0.0, 20.3.36, 21.2.28, 22.0.0-next.0 and 22.3.4.
+#[test]
+fn members_with_the_same_binding_name_before_22() {
+    let source = "import { Component, Directive, EventEmitter, Input, Output, input, model, output } from '@angular/core';
+@Directive({ selector: '[a]' }) export class A { modelValue = model<any>(); @Output() modelValueChange = new EventEmitter<any>(); @Input() a = 1; @Input('a') b = 2; }
+@Directive({ selector: '[b]' }) export class B { a = input(1); b = input(2, { alias: 'a' }); @Output('x') c = new EventEmitter(); d = output({ alias: 'x' }); }
+@Component({ selector: 'd', template: '' }) export class D { @Output() m = new EventEmitter(); @Output('m') n = new EventEmitter(); }";
+    for version in ["19.0.0", "20.3.36", "21.2.28"] {
+        let code = definitions(source, version);
+        assert_has(
+            &code,
+            r#"inputs:{modelValue:[1,"modelValue"],a:"a",b:[0,"a","b"]},outputs:{modelValue:"modelValueChange",modelValueChange:"modelValueChange"}"#,
+        );
+        assert_has(&code, r#"inputs:{a:[1,"a"],b:[1,"a","b"]},outputs:{c:"x",d:"x"}"#);
+        assert_has(&code, r#"outputs:{m:"m",n:"m"}"#);
+    }
+    for version in ["22.0.0-next.0", "22.0.0", "22.3.4"] {
+        assert_eq!(
+            errors(source, version),
+            [
+                "Input 'a' is bound to both 'a' and 'b'.",
+                "Input 'a' is bound to both 'a' and 'b'.",
+                "Output 'm' is bound to both 'm' and 'n'.",
+            ],
+            "{version}"
+        );
+    }
+
+    // The checks after it still run.
+    let source = "import { Directive, EventEmitter, Input, Output, model } from '@angular/core';
+@Directive({ selector: '[a]' }) export class A { @Input() a = 1; @Input('a') static b = 2; }
+@Directive({ selector: '[b]', outputs: ['valueChange'] }) export class B { value = model(1); valueChange = model(2); }";
+    assert_eq!(
+        errors(source, "21.2.28"),
+        [
+            "Input \"b\" is incorrectly declared as static member of \"A\".",
+            "Output \"valueChange\" is unexpectedly declared in @Directive as well.",
+        ]
+    );
+}
+
 /// Compared with @angular/compiler-cli@19.0.0, 20.3.0 and 21.0.0. `@Component.interpolation` is
 /// read up to 21.0.0-next.5.
 #[test]

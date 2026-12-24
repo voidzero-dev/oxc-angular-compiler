@@ -294,6 +294,12 @@ impl AngularVersion {
         ])
     }
 
+    /// Check if two members of a class can't be inputs, or outputs, of the same
+    /// name (`DUPLICATE_BINDING_NAME` in compiler-cli; v22.0.0-next.0+).
+    pub fn rejects_duplicate_bindings(&self) -> bool {
+        self.cmp_release(&Self::new(22, 0, 0).with_prerelease(Prerelease::Next(0))).is_ge()
+    }
+
     /// Check if `ɵsetClassMetadata` lists signal members (`input()`,
     /// `viewChild()`, ...) as if they had decorators
     /// (`UndecoratedMetadataExtractor` in compiler-cli): since 20.3.5 and
