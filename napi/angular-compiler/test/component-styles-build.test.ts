@@ -305,6 +305,22 @@ export class A {}
     60_000,
   )
 
+  it('rebuilds in watch mode when a template that is missing in JIT mode is created', async () => {
+    const root = createProject({
+      'main.ts': component('').replace("template: ''", "templateUrl: './new/a.html'"),
+    })
+    const { ended } = await watchBuild(root, { jit: true })
+    await expect(ended()).rejects.toThrow('Failed to read template')
+
+    const rebuilt = ended()
+    mkdirSync(join(root, 'tmp'))
+    writeFileSync(join(root, 'tmp/a.html'), 'text-1')
+    renameSync(join(root, 'tmp'), join(root, 'new'))
+    await rebuilt
+    const [file] = readdirSync(join(root, 'out/assets'))
+    expect(readFileSync(join(root, 'out/assets', file!), 'utf-8')).toContain('text-1')
+  }, 60_000)
+
   it('finds a partial that was missing when the stylesheet is saved', async () => {
     // Like the Angular CLI, which only watches the file with the error.
     const root = createProject({
