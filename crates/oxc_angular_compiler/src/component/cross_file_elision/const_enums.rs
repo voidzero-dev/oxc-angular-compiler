@@ -22,8 +22,9 @@ use std::cell::OnceCell;
 use std::path::Path;
 
 use oxc_ast::ast::{
-    Declaration, ExportDefaultDeclarationKind, ImportDeclarationSpecifier, Program, Statement,
-    TSEnumDeclaration, TSImportEqualsDeclaration, TSModuleReference, TSNamespaceDeclarationBody,
+    BindingIdentifier, Declaration, ExportDefaultDeclarationKind, ImportDeclarationSpecifier,
+    Program, Statement, TSEnumDeclaration, TSImportEqualsDeclaration, TSModuleReference,
+    TSNamespaceDeclarationBody,
 };
 use oxc_semantic::{Scoping, SemanticBuilder};
 use oxc_span::SourceType;
@@ -110,7 +111,7 @@ enum Export {
     From { spec: String, name: String },
     /// `export * as Y from 'spec'`.
     Namespace { spec: String },
-    /// Anything else (`export default class`, `export import X =
+    /// Anything else (`export default <expr>`, `export import X =
     /// require(...)`).
     Other,
 }
@@ -499,6 +500,14 @@ fn collect_enum_shape(program: &Program<'_>, declaration_file: bool) -> EnumShap
                     ExportDefaultDeclarationKind::Identifier(id) => {
                         Export::Local(id.name.into_string())
                     }
+                    ExportDefaultDeclarationKind::ClassDeclaration(class) => {
+                        default_value(&mut shape, class.id.as_ref());
+                        continue;
+                    }
+                    ExportDefaultDeclarationKind::FunctionDeclaration(function) => {
+                        default_value(&mut shape, function.id.as_ref());
+                        continue;
+                    }
                     // `export default interface I {}` binds `I` too.
                     ExportDefaultDeclarationKind::TSInterfaceDeclaration(iface) => {
                         shape.locals.entry(iface.id.name.into_string()).or_default().type_decl =
@@ -520,6 +529,17 @@ fn collect_enum_shape(program: &Program<'_>, declaration_file: bool) -> EnumShap
     resolve_aliases(&mut shape.locals);
     settle_namespace_values(&mut shape.locals);
     shape
+}
+
+/// The local name of an `export default class` without one: no source names it.
+const UNNAMED_DEFAULT: &str = "*default*";
+
+/// Export the class or function `id` as `default`, also where an
+/// `export default interface` came first: TypeScript merges them.
+fn default_value(shape: &mut EnumShape, id: Option<&BindingIdentifier<'_>>) {
+    let name = id.map_or(UNNAMED_DEFAULT, |id| id.name.as_str());
+    shape.locals.entry(name.to_string()).or_default().value_decl = true;
+    shape.exports.insert("default".to_string(), Export::Local(name.to_string()));
 }
 
 fn add_export(shape: &mut EnumShape, name: &str, how: Export) {
