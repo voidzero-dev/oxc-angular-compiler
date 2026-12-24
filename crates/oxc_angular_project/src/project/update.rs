@@ -86,10 +86,11 @@ impl Project {
             allocator.reset();
             let slot = self.files.slot_mut(file);
             let known = slot.content.take();
-            let was_there = matches!(known, Some(Some(_)));
+            // A specifier can lead to a file that nobody has read: then this is not known.
+            let was_there = known.as_ref().map(Option::is_some);
             let decides_modules =
                 FileKind::of(path) != FileKind::Template || path.ends_with("/package.json");
-            has_other_files |= was_there != content.is_some() && decides_modules;
+            has_other_files |= was_there != Some(content.is_some()) && decides_modules;
             if known.as_ref() != Some(&content) {
                 slot.modules = OnceLock::new();
                 // Nobody has asked for a file that was not read.
@@ -257,7 +258,7 @@ mod tests {
         }
 
         fn resolve_module(&self, specifier: &str, _from: &str) -> Option<String> {
-            Some(specifier.to_owned())
+            self.read(specifier).map(|_| specifier.to_owned())
         }
     }
 
@@ -296,5 +297,23 @@ mod tests {
         assert!(project.record(b).is_none());
         project.set_sources(&[sources[0].clone(), sources[2].clone()]);
         assert_eq!(project.sources(), [a, c]);
+    }
+
+    #[test]
+    fn a_file_that_was_not_read_can_come_and_go() {
+        let files = Files::default();
+        let sources = ["/a.ts".to_owned()];
+        files.write("/a.ts", "import { b } from '/b.ts'; export { b };");
+        files.write("/b.ts", "export const b = 1;");
+        let mut project = Project::open(Box::new(files.clone()), Options::default(), &sources);
+        let a = project.file("/a.ts");
+        // This only asks the host where the file is.
+        assert!(project.module(a, 0).is_some());
+        files.0.lock().unwrap_or_else(PoisonError::into_inner).remove("/b.ts");
+        project.update(&["/b.ts"]);
+        assert_eq!(project.module(a, 0), None);
+        files.write("/b.ts", "export const b = 1;");
+        project.update(&["/b.ts"]);
+        assert!(project.module(a, 0).is_some());
     }
 }

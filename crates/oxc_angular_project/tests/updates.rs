@@ -89,7 +89,6 @@ fn known(project: &Project, affected: &[FileId]) -> Known {
                 "class": describer.key(class),
                 "scope": describer.component_scope(class),
                 "own": describer.flattened(class),
-                "hostDirectives": describer.resolved_host_directives(class),
                 "ngContent": project.ng_content_selectors(class).map(|selectors| {
                     selectors.iter().map(CompactStr::as_str).collect::<Vec<_>>()
                 }),
