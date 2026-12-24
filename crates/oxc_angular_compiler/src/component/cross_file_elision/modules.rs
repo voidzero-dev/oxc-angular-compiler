@@ -18,12 +18,15 @@
 
 use std::collections::HashMap;
 use std::ffi::OsStr;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::sync::{Arc, LazyLock, Mutex, OnceLock, PoisonError, RwLock};
 
 use oxc_allocator::Allocator;
 use oxc_parser::Parser;
-use oxc_resolver::{Resolution, ResolveError, ResolveOptions, Resolver, TsConfig};
+use oxc_resolver::{
+    Resolution, ResolveError, ResolveOptions, Resolver, TsConfig, TsconfigDiscovery,
+    TsconfigOptions, TsconfigReferences,
+};
 use oxc_span::SourceType;
 use rustc_hash::FxHashMap;
 
@@ -267,12 +270,23 @@ impl Modules {
             .as_ref()
             .and_then(|tsconfig| tsconfig.compiler_options.custom_conditions.clone())
             .unwrap_or_default();
-        // No tsconfig in the options: the resolver would read it from disk
-        // again. [`Self::resolve`] and [`Self::resolve_dts`] map its aliases
-        // instead.
+        // Mostly no tsconfig in the options: the resolver would read it from
+        // disk again. [`Self::resolve`] and [`Self::resolve_dts`] map its
+        // aliases instead. Only the resolver can look for a file by the names
+        // that `moduleSuffixes` give it.
+        let has_suffixes = |tsconfig: &&Arc<TsConfig>| {
+            let suffixes = tsconfig.compiler_options.module_suffixes.as_deref();
+            suffixes.is_some_and(|suffixes| suffixes.iter().any(|suffix| !suffix.is_empty()))
+        };
         let options = ResolveOptions {
             extensions: vec![".ts".into(), ".tsx".into(), ".js".into(), ".jsx".into()],
             condition_names: custom_conditions.clone(),
+            tsconfig: tsconfig.as_ref().filter(has_suffixes).map(|tsconfig| {
+                TsconfigDiscovery::Manual(TsconfigOptions {
+                    config_file: tsconfig.path().to_path_buf(),
+                    references: TsconfigReferences::Disabled,
+                })
+            }),
             ..Default::default()
         };
         // `./x.js` names `x.ts` where that exists (TypeScript's
@@ -287,8 +301,7 @@ impl Modules {
         .into();
         let resolver = Resolver::new(ResolveOptions { extension_alias, ..options.clone() });
         // `resolve_dts` adds `types` to these, as `moduleResolution:
-        // "bundler"` does for an `import`. No tsconfig either, so it shares
-        // `resolver`'s cache.
+        // "bundler"` does for an `import`. It shares `resolver`'s cache.
         let condition_names =
             std::iter::once("import".to_string()).chain(custom_conditions).collect();
         let dts_resolver =
@@ -371,32 +384,67 @@ impl Modules {
     }
 
     fn find_source(&self, dir: &Path, spec: &str) -> Result<Resolution, ResolveError> {
-        if !dir.components().any(|c| c.as_os_str() == "node_modules") {
+        if !in_node_modules(&path_text(dir)) {
             for candidate in self.alias_targets(spec) {
                 if let Ok(resolution) = self.resolver.resolve(dir, &candidate) {
                     return Ok(resolution);
                 }
             }
         }
-        self.resolver.resolve(dir, spec)
+        self.resolver.resolve(dir, spec).or_else(|error| {
+            self.root_dir_targets(dir, spec)
+                .find_map(|target| self.resolver.resolve(dir, target.to_str()?).ok())
+                .ok_or(error)
+        })
     }
 
-    /// `resolver.resolve_dts`, with the tsconfig's `paths` and `baseUrl`.
+    /// Where the relative `spec` from `dir` leads in the other `rootDirs` of the tsconfig, in order
+    /// (TypeScript's `tryLoadModuleUsingRootDirs`).
+    fn root_dir_targets(&self, dir: &Path, spec: &str) -> impl Iterator<Item = PathBuf> {
+        let roots = self.tsconfig.as_ref().filter(|_| spec.starts_with('.'));
+        let roots = roots.and_then(|tsconfig| tsconfig.compiler_options.root_dirs.as_deref());
+        let roots = roots.unwrap_or_default();
+        let target = roots.first().map(|_| {
+            let mut target = dir.to_path_buf();
+            for part in Path::new(spec).components() {
+                match part {
+                    Component::CurDir => {}
+                    Component::ParentDir => _ = target.pop(),
+                    part => target.push(part),
+                }
+            }
+            target
+        });
+        let place = target.and_then(|target| {
+            let roots = roots.iter().filter(|root| target.starts_with(root));
+            let root = roots.max_by_key(|root| root.as_os_str().len())?;
+            Some((root, target.strip_prefix(root).ok()?.to_path_buf()))
+        });
+        place.into_iter().flat_map(move |(own, inner)| {
+            roots.iter().filter(move |root| *root != own).map(move |root| root.join(&inner))
+        })
+    }
+
+    /// `resolver.resolve_dts`, with the tsconfig's `paths`, `baseUrl` and `rootDirs`.
     fn resolve_dts(
         &self,
         resolver: &Resolver,
         dir: &Path,
         spec: &str,
     ) -> Result<Resolution, ResolveError> {
-        for candidate in self.alias_targets(spec) {
-            // The dts resolver has no tsconfig, so the file it resolves from
-            // only gives the directory.
-            let Some((from, specifier)) = dts_lookup(Path::new(&candidate)) else { continue };
-            if let Ok(resolution) = resolver.resolve_dts(&from, &specifier) {
-                return Ok(resolution);
-            }
+        // The dts resolver takes no aliases from a tsconfig, so the file it resolves from only
+        // gives the directory.
+        let find = |target: &Path| {
+            let (from, specifier) = dts_lookup(target)?;
+            resolver.resolve_dts(&from, &specifier).ok()
+        };
+        let aliased = self.alias_targets(spec);
+        if let Some(resolution) = aliased.iter().find_map(|target| find(Path::new(target))) {
+            return Ok(resolution);
         }
-        resolver.resolve_dts(dir.join("_"), spec)
+        resolver.resolve_dts(dir.join("_"), spec).or_else(|error| {
+            self.root_dir_targets(dir, spec).find_map(|target| find(&target)).ok_or(error)
+        })
     }
 
     /// The file `spec`, as written in `containing_file`, names as TypeScript
