@@ -628,7 +628,7 @@ It checks like the `@angular/core` that is installed for the project does, from
 Angular 19 to 22. Files are never written, with or without `--noEmit`.
 
 For the sources of [angular/components](https://github.com/angular/components),
-`oxc-ngc` took 1.3 s of CPU time and 270 MiB of memory, `ngc` 15 s and 590 MiB, for
+`oxc-ngc` took 1.2 s of CPU time and 270 MiB of memory, `ngc` 15 s and 600 MiB, for
 the same text (Linux x64, Node.js 22, Angular 22.3).
 
 TypeScript 7 decides about types (the port [tsrs](https://crates.io/crates/tsrs_core),
