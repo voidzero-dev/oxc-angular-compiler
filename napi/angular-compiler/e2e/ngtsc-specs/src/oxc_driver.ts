@@ -153,7 +153,22 @@ class OxcProgram {
       >[0],
       options,
     )
-    if (!fs.exists(tsconfigPath as AbsoluteFsPath)) this.writeTsconfig()
+    if (fs.exists(tsconfigPath as AbsoluteFsPath)) {
+      this.moveRootDirs(fs.readFile(tsconfigPath as AbsoluteFsPath))
+    } else {
+      this.writeTsconfig()
+    }
+  }
+
+  /** Points the absolute `rootDirs` of the spec's tsconfig.json, which is `text`, to the copy. */
+  private moveRootDirs(text: string): void {
+    const { config } = ts.parseConfigFileTextToJson(this.tsconfigPath, text)
+    const rootDirs: string[] | undefined = config?.compilerOptions?.rootDirs
+    if (!rootDirs?.some((dir) => dir.startsWith('/'))) return
+    config.compilerOptions.rootDirs = rootDirs.map((dir) =>
+      dir.startsWith('/') ? this.disk.toDisk(dir) : dir,
+    )
+    writeFileSync(this.tsconfigPath, JSON.stringify(config))
   }
 
   /** The compliance suites have no tsconfig.json; this is what theirs would say. */
@@ -323,15 +338,12 @@ class OxcProgram {
     const name = error.code?.name ?? ''
     const code = name === '' ? 0 : ngErrorCode(Number(name.slice('NG'.length)))
     const message = this.fromDisk(error.message)
+    const help = error.helpMessage === null ? null : this.fromDisk(error.helpMessage)
     const chainedAt = CHAINED_TEXT[name]?.exec(message)
     const messageText = message.slice(0, chainedAt?.index)
     // ngtsc puts its advice in a chained message too, and other places in related information.
     const advice =
-      chainedAt != null
-        ? message.slice(chainedAt.index + 1)
-        : position === null
-          ? error.helpMessage
-          : null
+      chainedAt != null ? message.slice(chainedAt.index + 1) : position === null ? help : null
     const isElsewhere = RELATED_IN_OTHER_FILE.has(name) && advice != null
     return {
       source: 'ngtsc',

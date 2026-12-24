@@ -1404,116 +1404,58 @@
   {
     "id": "imports-diagnostics",
     "category": "DIVERGENCE",
-    "reason": "No error for an entry of `imports` that is no class, but in a `.d.ts` file: a constant (NG1010); a `ModuleWithProviders` from a function of another file (NG2012).",
+    "reason": "No error for an entry of `imports` that a declaration file gives only by the type of a constant (`declare const external: [typeof A, …]`): Oxc doesn't evaluate such a type, and leaves the entry to run time (NG1010).",
     "specs": {
       "ngtsc/ngtsc": [
         "ngtsc behavioral tests should report imports diagnostic for declaration file in original expression"
-      ],
-      "ngtsc/scope": [
-        "ngtsc module scopes diagnostics imports should produce an error when a non-class is imported from a .d.ts dependency"
-      ],
-      "ngtsc/standalone": [
-        "ngtsc compilation of standalone types component-side should error when a standalone component imports a ModuleWithProviders using a foreign function"
       ]
     }
   },
   {
     "id": "ng-module-diagnostics",
     "category": "DIVERGENCE",
-    "reason": "No error about an NgModule for which other files must be read: an import that is no NgModule there, has errors itself or imports this one (NG6002), a declaration of a library (NG6001), or two exports with one name (NG6006).",
+    "reason": "Oxc compiles one file at a time. The errors here need the modules that an imported NgModule imports (NG6002, a cycle through three files), or a file that can't be read (NG6002, an NgModule in a declaration file that lists a class of a missing package). Two exports with one name (NG6006) are an error only with `generateDeepReexports`, an option for Bazel and Google's build that Oxc doesn't have.",
     "specs": {
       "ngtsc/ngtsc": [
-        "ngtsc behavioral tests NgModule invalid import/export errors should provide a hint when importing an invalid NgModule from a local library",
-        "ngtsc behavioral tests NgModule invalid import/export errors should provide a hint when importing an invalid NgModule from node_modules",
-        "ngtsc behavioral tests NgModule invalid import/export errors should provide a hint when importing an invalid NgModule in the current program",
         "ngtsc behavioral tests NgModule invalid import/export errors should report if an NgModule imports itself transitively",
         "ngtsc behavioral tests aliasing re-exports should error when two directives with the same declared name are exported from the same NgModule",
         "ngtsc behavioral tests should not throw, but issue a diagnostic when an `NgModule` from `d.ts` references non-existent classes"
-      ],
-      "ngtsc/scope": [
-        "ngtsc module scopes diagnostics declarations should detect when a declaration lives outside the current compilation",
-        "ngtsc module scopes diagnostics imports ReturnType failures should produce an error when `ReturnType` references a function returning an invalid type",
-        "ngtsc module scopes diagnostics imports ReturnType failures should produce an error when `ReturnType` references a non-function"
       ]
     }
   },
   {
     "id": "module-with-providers",
     "category": "DIVERGENCE",
-    "reason": "A `ModuleWithProviders` type of a library that names its NgModule through a namespace (`ModuleWithProviders<internal.Mod>`) is not followed: the declaration lists the class whose method is called. One without a type argument gives no error (NG6005).",
+    "reason": "The library of this spec writes `declare export class`, which TypeScript reads as an export with an error (TS1029). Oxc's parser takes the class without `export`, so the library doesn't export it and the declaration lists the class whose method is called. With `export declare class`, `ModuleWithProviders<internal.Mod>` gives the same output as ngtsc.",
     "specs": {
       "ngtsc/ngtsc": [
-        "ngtsc behavioral tests unwrapping ModuleWithProviders functions should extract the generic type if it is provided as qualified type name",
-        "ngtsc behavioral tests unwrapping ModuleWithProviders functions should extract the generic type if it is provided as qualified type name from another package",
-        "ngtsc behavioral tests unwrapping ModuleWithProviders functions should throw if ModuleWithProviders is missing its generic type argument"
+        "ngtsc behavioral tests unwrapping ModuleWithProviders functions should extract the generic type if it is provided as qualified type name"
       ]
     }
   },
   {
     "id": "injection-token-diagnostics",
     "category": "DIVERGENCE",
-    "reason": "No error for a constructor parameter whose type is a namespace import or comes from a missing module (NG2003).",
+    "reason": "No error for a constructor parameter whose type comes from a missing module (NG2003). Oxc can't tell it from one it doesn't resolve, and reports nothing about a file it can't read.",
     "specs": {
       "ngtsc/ngtsc": [
-        "ngtsc behavioral tests compiling invalid @Injectables with strictInjectionParameters = true should report an error when using a missing type as injection token",
-        "ngtsc behavioral tests namespace support should error for a namespace import as parameter type used for DI"
-      ]
-    }
-  },
-  {
-    "id": "inherited-constructor-diagnostics",
-    "category": "DIVERGENCE",
-    "reason": "No error for a constructor inherited from a class without a decorator in a `.d.ts` file (NG2006).",
-    "specs": {
-      "ngtsc/ngtsc": [
-        "ngtsc behavioral tests inherited directives should error when inheriting a constructor from an undecorated class in a .d.ts file"
+        "ngtsc behavioral tests compiling invalid @Injectables with strictInjectionParameters = true should report an error when using a missing type as injection token"
       ]
     }
   },
   {
     "id": "import-generation-diagnostics",
     "category": "DIVERGENCE",
-    "reason": "No error when the output would need a class that its file does not export or that `rootDirs` does not reach (NG3004), or an import cycle in partial mode (NG3003).",
+    "reason": "No error for a directive that a library doesn't export and that a component uses through an NgModule (NG3004): in full mode, Oxc doesn't look up the directives a template uses, nor does it write the code that checks a template's types. Neither for an import cycle between the files of an NgModule in partial mode (NG3003). A class that `declarations`, `imports`, `exports`, `bootstrap` or `hostDirectives` name has the error.",
     "specs": {
       "ngtsc/imports": [
-        "import generation should report an error when a library entry-point does not export the symbol",
-        "import generation should report an error when using a directive outside of rootDirs"
+        "import generation should report an error when a library entry-point does not export the symbol"
       ],
       "ngtsc/ngtsc": [
-        "ngtsc behavioral tests cycle detection should detect a simple cycle and fatally error if doing partial-compilation",
-        "ngtsc behavioral tests error handling should produce a diangostic if a generic parameter of the transform function cannot be referenced from the source file",
-        "ngtsc behavioral tests error handling should produce a diangostic if a sub-type of the transform function cannot be referenced from the source file",
-        "ngtsc behavioral tests error handling should produce a diangostic if the transform function type cannot be referenced from the source file"
+        "ngtsc behavioral tests cycle detection should detect a simple cycle and fatally error if doing partial-compilation"
       ],
       "ngtsc/template_typecheck": [
         "ngtsc type checking host directives generates diagnostic when the library does not export the host directive"
-      ]
-    }
-  },
-  {
-    "id": "defer-import-diagnostics",
-    "category": "DIVERGENCE",
-    "reason": "No error for a class of `deferredImports` that the template uses outside of the `@defer` blocks it is for, or that `imports` has too (NG8012-NG8014).",
-    "specs": {
-      "ngtsc/defer": [
-        "ngtsc @defer block @Component.deferredImports block-specific deferredImports mapping should report exactly one error (no duplicates) when an import is used in deferredImports but also provides eager symbols",
-        "ngtsc @defer block @Component.deferredImports error handling should produce an error when components from `deferredImports` are used outside of defer blocks",
-        "ngtsc @defer block @Component.deferredImports error handling should produce an error when pipes from `deferredImports` are used outside of defer blocks",
-        "ngtsc @defer block block-specific deferredImports type checking should report an error in nested defer block when using a component from an unassociated block",
-        "ngtsc @defer block block-specific deferredImports type checking should report an error when a deferred component is used in a defer block that does not include it",
-        "ngtsc @defer block block-specific deferredImports type checking should report an error when a deferred pipe is used in a defer block that does not include it",
-        "ngtsc @defer block block-specific deferredImports type checking should report an error when a structural directive from deferredImports is used in an unassociated defer block",
-        "ngtsc @defer block block-specific deferredImports type checking should report separate diagnostics for multiple deferred directives on the same element"
-      ]
-    }
-  },
-  {
-    "id": "ng-module-constant-exports",
-    "category": "DIVERGENCE",
-    "reason": "NgModule `exports` given as a constant array with classes of a library are copied as they are: `imports: [..., EXPORTS]` in `ɵinj` and `[typeof EXPORTS]` in the declaration, where ngtsc lists the NgModules, or the classes, in it.",
-    "specs": {
-      "ngtsc/ngtsc": [
-        "ngtsc behavioral tests should filter out directives and pipes from module exports in the injector def"
       ]
     }
   },
@@ -1528,17 +1470,6 @@
         "ngtsc incremental compilation should rebuild components whose imported dependencies have changed",
         "ngtsc incremental compilation should rebuild everything if a typings file changes",
         "ngtsc incremental compilation should rebuild only a Component (but with the correct CompilationScope) if its template has changed"
-      ]
-    }
-  },
-  {
-    "id": "input-transform-types",
-    "category": "DIVERGENCE",
-    "reason": "`ngAcceptInputType_x` is `unknown` where ngtsc writes the type of the transform's parameter, if that comes from a function of another file or needs an import.",
-    "specs": {
-      "ngtsc/ngtsc": [
-        "ngtsc behavioral tests input transforms should compile an input with an external transform function",
-        "ngtsc behavioral tests input transforms should compile an input with using an ambient type in the transform function"
       ]
     }
   },
@@ -1590,7 +1521,6 @@
       "ngtsc/local_compilation": [
         "local compilation @defer should handle `@Component.deferredImports` field",
         "local compilation @defer should handle defer blocks that rely on deps from `deferredImports` and `imports`",
-        "local compilation @defer should produce a diagnostic in case imports with symbols used in `deferredImports` can not be removed",
         "local compilation @defer should support importing multiple deferrable deps from a single file and use them within `@Component.deferrableImports` field",
         "local compilation LOCAL_COMPILATION_UNRESOLVED_CONST errors should show correct error message when using an external symbol for @Directive.exportAs argument",
         "local compilation LOCAL_COMPILATION_UNRESOLVED_CONST errors should show correct error message when using an external symbol for component @HostBinding's argument",
