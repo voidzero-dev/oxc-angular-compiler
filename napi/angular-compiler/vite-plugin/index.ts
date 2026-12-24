@@ -518,6 +518,20 @@ function isModuleForFile(mod: ModuleNode, normalizedFile: string): boolean {
 }
 
 /**
+ * Whether `mod` is the `.ts` file `file` of the project, and code imports it: the page shows
+ * something of it. Not if only a stylesheet does, which Tailwind makes of the class names in it. Vite
+ * would stop at a component, which accepts its own updates, and update nothing in the page.
+ */
+function isImportedScript(mod: EnvironmentModuleNode, file: string): boolean {
+  return (
+    mod.id === file &&
+    ANGULAR_TS_REGEX.test(file) &&
+    !NODE_MODULES_REGEX.test(file) &&
+    [...mod.importers].some((importer) => importer.type !== 'css')
+  )
+}
+
+/**
  * Make `mod` its own HMR boundary, so an update stops there instead of
  * propagating to the modules that import it.
  *
@@ -2970,7 +2984,11 @@ export function angular(options: PluginOptions = {}): Plugin[] {
         for (const ssr of serversWith(readers, server)) reloadServer(ssr, readers)
         if (!pluginOptions.liveReload) {
           modules = modulesWithoutReload(file, modules)
-        } else if (scriptDepReaders.has(file) || mayFixPage) {
+        } else if (
+          scriptDepReaders.has(file) ||
+          mayFixPage ||
+          modules.some((mod) => isImportedScript(mod, file))
+        ) {
           debugHmr('%s of %s: triggering full reload', type, file)
           server.ws.send({ type: 'full-reload', path: '*' })
         } else {

@@ -662,6 +662,52 @@ describe('a file that is created or deleted', () => {
     expect(await code('/a.ts')).toContain('text-1')
   })
 
+  it('reloads a page that has a script of it', async () => {
+    const files = {
+      'main.ts': "import './a'; import './late'; import './a.css';",
+      'a.ts': component("template: ''", "import { b } from './b'; console.log(b);"),
+      'b.ts': "export const b = 'text-1';",
+      'late.ts': component("template: 'text-1'"),
+      'a.css': '',
+      // Only a class name in the stylesheet of the page.
+      'scanned.ts': "export const c = 'text-1';",
+    }
+    let path: (file: string) => string = String
+    const { code, create, edit, remove, ...started } = await start(
+      files,
+      {},
+      {
+        plugins: [
+          {
+            name: 'scanner',
+            enforce: 'pre',
+            transform(_, id) {
+              if (id.endsWith('.css')) this.addWatchFile(path('scanned.ts'))
+            },
+          },
+        ],
+      },
+    )
+    path = started.path
+    for (const file of ['main.ts', 'a.ts', 'b.ts', 'late.ts', 'a.css']) await code(`/${file}`)
+
+    // Deleted and written again, as by `git checkout`: a component, and what one imports.
+    for (const file of ['late.ts', 'b.ts'] as const) {
+      expect(await remove(file), file).toContain('full-reload')
+      expect(await create(file, files[file].replace('text-1', 'text-2')), file).toContain(
+        'full-reload',
+      )
+      expect(await code(`/${file}`), file).toContain('text-2')
+    }
+
+    expect(await remove('scanned.ts')).toEqual(['update'])
+    expect(await create('scanned.ts', files['scanned.ts'])).toEqual(['update'])
+    // The page was loaded without it before it is deleted.
+    expect(await edit('main.ts', "import './a';")).toEqual(['full-reload'])
+    await code('/main.ts')
+    expect(await remove('late.ts')).not.toContain('full-reload')
+  })
+
   it('does nothing for one that no component uses', async () => {
     const { code, create, remove } = await start({ 'a.ts': component("template: ''") })
     await code('/a.ts')
