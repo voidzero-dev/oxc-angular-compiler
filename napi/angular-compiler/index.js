@@ -907,6 +907,7 @@ if (!nativeBinding) {
 
 const {
   ModuleCache,
+  TypeChecker,
   compileClassMetadata,
   compileComponentHmrUpdate,
   compileComponentHmrUpdateSync,
@@ -935,9 +936,11 @@ const {
   transformAngularFileSync,
   transformForBrowser,
   transformForBrowserSync,
+  typeCheckProject,
   Severity,
 } = nativeBinding
 export { ModuleCache }
+export { TypeChecker }
 export { compileClassMetadata }
 export { compileComponentHmrUpdate }
 export { compileComponentHmrUpdateSync }
@@ -966,5 +969,6 @@ export { transformAngularFile }
 export { transformAngularFileSync }
 export { transformForBrowser }
 export { transformForBrowserSync }
+export { typeCheckProject }
 export { Severity }
 export const __napiBindingTarget = __napiLoadedBindingTarget

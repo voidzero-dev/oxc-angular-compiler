@@ -1166,6 +1166,7 @@ dependencies = [
  "napi-derive",
  "oxc_allocator",
  "oxc_angular_compiler",
+ "oxc_angular_typecheck",
  "oxc_ast",
  "oxc_diagnostics",
  "oxc_napi",
