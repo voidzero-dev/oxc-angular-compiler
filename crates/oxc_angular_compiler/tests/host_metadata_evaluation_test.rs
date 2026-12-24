@@ -65,6 +65,10 @@ fn assert_same_as_literal(decorator: &str, preamble: &str, host: &str, literal: 
     );
 }
 
+/// For what no value is known, there are notes that say why. They are tested
+/// in `ngtsc_diagnostics_test.rs`.
+const DYNAMIC: &str = "Value could not be determined statically.";
+
 /// Compiling `host` reports exactly `message`, on the host expression.
 #[track_caller]
 fn assert_error(preamble: &str, host: &str, message: &str) {
@@ -78,6 +82,7 @@ fn assert_error(preamble: &str, host: &str, message: &str) {
         let labels: Vec<&str> = diagnostic
             .labels
             .iter()
+            .take(if message.ends_with(DYNAMIC) { 1 } else { usize::MAX })
             .map(|l| &source[l.offset() as usize..(l.offset() + l.len()) as usize])
             .collect();
         // A reference to a declaration of the file comes with that declaration.

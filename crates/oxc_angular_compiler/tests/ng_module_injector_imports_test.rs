@@ -887,9 +887,9 @@ export class M {}
 
     #[test]
     fn exports_stay_when_the_scope_cannot_be_read() {
-        // Oxc can't read `list()`, a function with more than a `return`, so
-        // it doesn't know whether `CmpA` is in the module's scope: `...EXP`
-        // stays as written. ngtsc can't either (NG1010). It reads `decls()`.
+        // Oxc can't read `list()`, so it doesn't know whether `CmpA` is in the
+        // module's scope: `...EXP` stays as written. ngtsc can't either
+        // (NG1010). It reads `decls()`.
         let dir = TempDir::new().unwrap();
         write(
             &dir,
@@ -902,7 +902,7 @@ import { Component, Directive, NgModule } from '@angular/core';
 @NgModule({}) export class SharedModule {}
 export const DECLS = [CmpA, DirB];
 export function decls() { return [CmpB]; }
-export function list() { const items = [CmpB]; return items; }
+export function list() { return [CmpB] satisfies any[]; }
 export const EXP = [CmpA, DirB, SharedModule];
 ",
         );
@@ -1153,11 +1153,10 @@ export class AppModule {}
     #[test]
     fn components_that_are_not_standalone_stay() {
         // ngtsc fails here (-992011: not standalone, can't be imported). Oxc
-        // only reports a component of this file. It keeps one from another
-        // file, a package or a list. The directives are left out.
+        // only reports a component of this file or a package. It keeps one
+        // from another file or a list. The directive is left out.
         let dir = TempDir::new().unwrap();
         dep(&dir);
-        fakelib(&dir);
         write(
             &dir,
             "src/list.ts",
@@ -1169,14 +1168,13 @@ export class AppModule {}
 import { Directive, NgModule } from '@angular/core';
 import { NonStdCmp } from './dep';
 import { NL } from './list';
-import { LibNonStdCmp, LibDir } from 'fakelib';
 @Directive({ selector: '[d]' }) export class Dir {}
 @NgModule({
-  imports: [NonStdCmp, LibNonStdCmp, [Dir, NonStdCmp], [LibDir, LibNonStdCmp], ...NL],
+  imports: [NonStdCmp, [Dir, NonStdCmp], ...NL],
 })
 export class M {}
 ",
-            &[("M", Some("NonStdCmp,LibNonStdCmp,NonStdCmp,LibNonStdCmp,NL"))],
+            &[("M", Some("NonStdCmp,NonStdCmp,NL"))],
         );
     }
 

@@ -23,7 +23,7 @@ use super::{
     Builtin, Evaluator, Frame, Key, PathKey, RefKind, Value, Variable, returned, value_node_span,
 };
 use crate::diagnostics::FatalError;
-use crate::ng_module::module_with_providers::OutsideCall;
+use crate::ng_module::module_with_providers::{OutsideCall, has_module_type};
 
 const NOT_EVALUATED: &str = "Unable to evaluate this expression statically.";
 const EXTERNAL_TAIL: &str = "cannot be determined statically, as it is an external declaration.";
@@ -113,6 +113,9 @@ impl FatalError {
         self.with_related(trace)
     }
 }
+
+const COMPLEX_FUNCTION: &str = "Unable to evaluate function call of complex function. A function \
+                                must have exactly one return statement.";
 
 /// Whether `value` is one of ngtsc's `DynamicValue`s for certain.
 fn is_dynamic(value: &Value<'_>) -> bool {
@@ -631,15 +634,14 @@ impl<'a> Tracer<'_, '_, 'a> {
                         return Some(Why::unknown(span));
                     }
                     OutsideCall::External { name } => Why::external(at, &name),
+                    OutsideCall::Complex => return Some(Why::new(span, COMPLEX_FUNCTION)),
                     _ => return None,
                 }
             }
-            Value::Reference { kind: RefKind::Function(..), .. }
+            // ngtsc reads the type when it has no value of the body.
+            Value::Reference { name, kind: RefKind::Function(function, _) }
                 if self.modules
-                    && !matches!(
-                        OutsideCall::read(call, true, self.consts),
-                        None | Some(OutsideCall::External { .. })
-                    ) =>
+                    && has_module_type(scope.first_declaration(name, function), self.consts) =>
             {
                 return None;
             }
@@ -658,11 +660,7 @@ impl<'a> Tracer<'_, '_, 'a> {
                     }
                     _ => {
                         let declared = value_node_span(&callee, at, scope);
-                        let mut why = Why::new(
-                            span,
-                            "Unable to evaluate function call of complex function. A function \
-                             must have exactly one return statement.",
-                        );
+                        let mut why = Why::new(span, COMPLEX_FUNCTION);
                         why.reasons.push((declared, "Function is declared here.".into()));
                         return Some(why);
                     }

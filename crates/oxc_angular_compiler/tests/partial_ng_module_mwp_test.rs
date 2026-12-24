@@ -579,10 +579,8 @@ fn lists_oxc_cant_read_keep_their_entries_as_written() {
     // `ɵɵsetNgModuleScope`, which the linker makes of the declaration, flattens
     // its lists and reads the module of a `ModuleWithProviders`, so an entry
     // Oxc can't name still counts:
-    // - an imported name inside a list, or a namespace member, without
-    //   cross-file analysis (ngtsc: `[DepModule, i1.DepModule]`);
-    // - a spread of a value that is no array, and `satisfies`, which ngtsc
-    //   rejects (error -991010).
+    // an imported name inside a list, or a namespace member, without
+    // cross-file analysis (ngtsc: `[DepModule, i1.DepModule]`).
     let code = partial(
         r"
 import { NgModule, ModuleWithProviders } from '@angular/core';
@@ -593,23 +591,16 @@ export class AModule {
   static forRoot(): ModuleWithProviders<AModule> { return { ngModule: AModule, providers: [] }; }
 }
 const LOCAL = [DepModule];
-const ONE = AModule.forRoot();
 function make() { return AModule; }
 function cond() { return true; }
 @NgModule({ imports: [...LOCAL, ns.DepModule] })
 export class ImportedModule {}
-@NgModule({ imports: [...(ONE as any)] })
-export class OneModule {}
-@NgModule({ imports: [...([AModule] satisfies any[])] })
-export class SatisfiesModule {}
 @NgModule({ imports: [[make()], ...(cond() ? [AModule] : [])] })
 export class EvaluatedModule {}
 ",
     );
     for (module, imports) in [
         ("ImportedModule", "LOCAL,ns.DepModule"),
-        ("OneModule", "(ONE)"),
-        ("SatisfiesModule", "([AModule])"),
         // ngtsc reads a function call and a condition too.
         ("EvaluatedModule", "AModule,AModule"),
     ] {
@@ -1002,40 +993,6 @@ export class AppModule {}
             code.contains("type:AppModule,imports:[i1.DepModule,i1.DepModule,i1.DepModule]}"),
             "{code}"
         );
-    }
-
-    #[test]
-    fn an_unreadable_entry_keeps_its_old_output() {
-        // No return type and a body ngtsc can't evaluate, and a method that
-        // names a class which is no NgModule.
-        let dir = TempDir::new().unwrap();
-        write(
-            &dir,
-            "dep.ts",
-            r"
-import { NgModule, ModuleWithProviders } from '@angular/core';
-@NgModule({})
-export class DepModule {}
-export class NotAModule {}
-export class Holder {
-  static loose() { const p: any[] = []; return { ngModule: DepModule, providers: p }; }
-  static wrong(): ModuleWithProviders<NotAModule> { return { ngModule: NotAModule, providers: [] }; }
-}
-",
-        );
-        let code = compile(
-            &dir,
-            "app.ts",
-            r"
-import { NgModule } from '@angular/core';
-import { Holder, DepModule } from './dep';
-@NgModule({ imports: [Holder.loose(), Holder.wrong(), DepModule] })
-export class AppModule {}
-",
-            CompilationMode::Partial,
-        );
-        assert!(code.contains("type:AppModule,imports:[Holder,Holder,DepModule]}"), "{code}");
-        assert!(!code.contains("import*asi1"), "{code}");
     }
 
     /// A module, a holder, and lists of them, for imports by name and

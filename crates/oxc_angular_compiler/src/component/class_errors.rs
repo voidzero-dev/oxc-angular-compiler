@@ -114,7 +114,7 @@ impl<'a> ImportsCheck<'_, 'a> {
                 if let Some((call, result)) = outside_call(&value, expr, true, self.consts)
                     && let Some(error) = result.not_an_array(call, self.message, expr.span())
                 {
-                    self.fail(if result.is_external() { self.traced(error) } else { error });
+                    self.fail(if result.is_dynamic() { self.traced(error) } else { error });
                 }
             }
         }
@@ -226,22 +226,20 @@ impl<'a> ImportsCheck<'_, 'a> {
                 value => value,
             };
             self.trail.indices.push(index);
+            let call = source.and_then(|source| outside_call(value, source, true, self.consts));
+            let is_dynamic = matches!(&call, Some((_, result)) if result.is_dynamic());
+            let (value, call) =
+                if is_dynamic { (&Value::Dynamic, None) } else { (value, call.as_ref()) };
             match value {
                 Value::Array(values) => {
                     let list = element.filter(|_| !is_flat).unwrap_or(container);
                     self.check_array(values, list, written, source);
                 }
                 Value::Reference { kind: RefKind::Ambient, .. } => {}
-                value
-                    if let Some(source) = source
-                        && let Some((call, result)) =
-                            outside_call(value, source, true, self.consts) =>
-                {
+                _ if let Some((call, result)) = call => {
                     let span = element.map_or(container.span, |element| element.span);
-                    if is_v19 && matches!(result, OutsideCall::External { .. }) {
-                        self.wrong_type(&whole(values), span);
-                    } else if let Some(error) = result.error(call, self.message, span) {
-                        self.fail(if result.is_external() { self.traced(error) } else { error });
+                    if let Some(error) = result.error(call, self.message, span) {
+                        self.fail(error);
                     } else {
                         // ngtsc knows the call when the type of the function tells.
                         let is_known = matches!(result, OutsideCall::Module { is_typed: true });
@@ -270,7 +268,7 @@ impl<'a> ImportsCheck<'_, 'a> {
                 value if value.prop("ngModule").is_some() => {
                     self.errors.push(module_with_providers_error(container.span));
                 }
-                value if !self.is_certain(value) => {}
+                value if !is_dynamic && !self.is_certain(value) => {}
                 // ngtsc knows where a dynamic value is written.
                 value => match (element, written.filter(|_| value.is_dynamic() && !is_v19)) {
                     (_, Some(written)) => self.wrong_type(value, written.span()),

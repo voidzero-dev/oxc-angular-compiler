@@ -3756,6 +3756,206 @@
           ]
         }
       ]
+    },
+    {
+      "name": "spreads_that_are_no_lists_and_functions_that_give_modules",
+      "files": {
+        "spreads_that_are_no_lists_and_functions_that_give_modules.ts": "import { NgModule, ModuleWithProviders } from '@angular/core';\n@NgModule({}) export class AModule {\n  static forRoot(): ModuleWithProviders<AModule> { return { ngModule: AModule, providers: [] }; }\n}\nconst ONE = AModule.forRoot();\n@NgModule({ imports: [...(ONE as any)] }) export class OneModule {}\n@NgModule({ imports: [...([AModule] satisfies any[])] }) export class SatisfiesModule {}\nexport function sat(): ModuleWithProviders<AModule> { return { ngModule: AModule } satisfies ModuleWithProviders<AModule>; }\nexport function two(): ModuleWithProviders<AModule> { const providers: any[] = []; return { ngModule: AModule, providers }; }\nexport function and(): ModuleWithProviders<AModule> & {x: 1} { const x = 1; return {ngModule: AModule, x}; }\nexport function own(): ModuleWithProviders<AModule> & {ngModule: AModule} { const x = 1; return {ngModule: AModule}; }\nexport function any(): any { const x = 1; return {ngModule: AModule}; }\n@NgModule({ imports: [sat(), two(), own()] }) export class TypedModule {}\n@NgModule({ imports: [and()] }) export class AndModule {}\n@NgModule({ imports: [any()] }) export class AnyModule {}\n"
+      },
+      "errors": [
+        {
+          "code": "NG1010",
+          "at": "6:22+17",
+          "message": "Value at position 0 in the NgModule.imports of OneModule is not a reference Value could not be determined statically",
+          "related": ["6:23+15 Unable to evaluate an invalid expression"]
+        },
+        {
+          "code": "NG1010",
+          "at": "7:22+32",
+          "message": "Value at position 0 in the NgModule.imports of SatisfiesModule is not a reference Value could not be determined statically",
+          "related": [
+            "7:26+27 Unable to evaluate this expression statically",
+            "7:27+25 This syntax is not supported"
+          ]
+        },
+        {
+          "code": "NG1010",
+          "at": "14:22+7",
+          "message": "Value at position 0 in the NgModule.imports of AndModule is not a reference Value could not be determined statically",
+          "related": [
+            "14:23+5 Unable to evaluate function call of complex function. A function must have exactly one return statement",
+            "10:1+108 Function is declared here"
+          ]
+        },
+        {
+          "code": "NG1010",
+          "at": "15:22+7",
+          "message": "Value at position 0 in the NgModule.imports of AnyModule is not a reference Value could not be determined statically",
+          "related": [
+            "15:23+5 Unable to evaluate function call of complex function. A function must have exactly one return statement",
+            "12:1+71 Function is declared here"
+          ]
+        }
+      ]
+    },
+    {
+      "name": "calls_of_functions_of_other_files",
+      "files": {
+        "calls_of_functions_of_other_files.ts": "import { NgModule, Component } from '@angular/core';\nimport { Holder, DepModule, two, over, typed, list } from './dep';\n@NgModule({ imports: [DepModule, Holder.loose()] }) export class M1 {}\n@NgModule({ imports: [two()] }) export class M2 {}\n@NgModule({ imports: [over(1)] }) export class M3 {}\n@NgModule({ imports: [typed()] }) export class M4 {}\n@NgModule({ imports: list() }) export class M5 {}\n@Component({ template: '', imports: [Holder.loose()] }) export class C1 {}\n@Component({ template: '', imports: list() }) export class C2 {}\n@Component({ template: '', imports: [typed()] }) export class C4 {}\n",
+        "dep.ts": "import { NgModule, ModuleWithProviders } from '@angular/core';\n@NgModule({})\nexport class DepModule {}\nexport class Holder {\n  static loose() { const p: any[] = []; return { ngModule: DepModule, providers: p }; }\n}\nexport function two() { const p: any[] = []; return { ngModule: DepModule, providers: p }; }\nexport function over(x: number): any;\nexport function over(x: any): any { return DepModule; }\nexport function typed(): ModuleWithProviders<DepModule> { const p: any[] = []; return { ngModule: DepModule, providers: p }; }\nexport function list() { const x = [DepModule]; return x; }\n"
+      },
+      "errors": [
+        {
+          "file": "calls_of_functions_of_other_files.ts",
+          "code": "NG1010",
+          "at": "3:22+27",
+          "message": "Value at position 1 in the NgModule.imports of M1 is not a reference Value could not be determined statically",
+          "related": [
+            "3:34+14 Unable to evaluate function call of complex function. A function must have exactly one return statement"
+          ]
+        },
+        {
+          "file": "calls_of_functions_of_other_files.ts",
+          "code": "NG1010",
+          "at": "4:22+7",
+          "message": "Value at position 0 in the NgModule.imports of M2 is not a reference Value could not be determined statically",
+          "related": [
+            "4:23+5 Unable to evaluate function call of complex function. A function must have exactly one return statement"
+          ]
+        },
+        {
+          "file": "calls_of_functions_of_other_files.ts",
+          "code": "NG1010",
+          "at": "5:22+9",
+          "message": "Value at position 0 in the NgModule.imports of M3 is not a reference Value could not be determined statically",
+          "related": [
+            "5:23+7 Unable to evaluate this expression statically",
+            "5:23+4 A value for 'over' cannot be determined statically, as it is an external declaration"
+          ]
+        },
+        {
+          "file": "calls_of_functions_of_other_files.ts",
+          "code": "NG1010",
+          "at": "7:22+6",
+          "message": "Expected array when reading the NgModule.imports of M5 Value could not be determined statically",
+          "related": [
+            "7:22+6 Unable to evaluate function call of complex function. A function must have exactly one return statement"
+          ]
+        },
+        {
+          "file": "calls_of_functions_of_other_files.ts",
+          "code": "NG1010",
+          "at": "8:38+14",
+          "message": "'imports' must be an array of components, directives, pipes, or NgModules. Value could not be determined statically",
+          "related": [
+            "8:38+14 Unable to evaluate function call of complex function. A function must have exactly one return statement"
+          ]
+        },
+        {
+          "file": "calls_of_functions_of_other_files.ts",
+          "code": "NG1010",
+          "at": "9:37+6",
+          "message": "'imports' must be an array of components, directives, pipes, or NgModules. Value could not be determined statically",
+          "related": [
+            "9:37+6 Unable to evaluate function call of complex function. A function must have exactly one return statement"
+          ]
+        },
+        {
+          "file": "calls_of_functions_of_other_files.ts",
+          "code": "NG2012",
+          "at": "10:38+7",
+          "message": "Component imports contains a ModuleWithProviders value, likely the result of a 'Module.forRoot()'-style call. These calls are not used to configure components and are not valid in standalone component imports - consider importing them in the application bootstrap instead"
+        }
+      ]
+    },
+    {
+      "name": "nested_calls_of_functions_of_other_files",
+      "files": {
+        "nested_calls_of_functions_of_other_files.ts": "import { NgModule, Component } from '@angular/core';\nimport { DepModule, two } from './dep';\nimport { ext } from './ext';\nconst L = [two()], E = [ext()];\n@Component({ template: '', imports: [L] }) export class C1 {}\n@Component({ template: '', imports: [E] }) export class C2 {}\n@Component({ template: '', imports: L }) export class C3 {}\n@Component({ template: '', imports: E }) export class C4 {}\n@Component({ template: '', imports: [[two()]] }) export class C5 {}\n@Component({ template: '', imports: [[ext()]] }) export class C6 {}\n@Component({ template: '', imports: [DepModule, [ext(), two()]] }) export class C7 {}\n@NgModule({ imports: [L] }) export class M1 {}\n@NgModule({ imports: E }) export class M2 {}\n",
+        "dep.ts": "import { NgModule, ModuleWithProviders } from '@angular/core';\n@NgModule({})\nexport class DepModule {}\nexport function two() { const p: any[] = []; return { ngModule: DepModule, providers: p }; }\n",
+        "ext.d.ts": "export declare function ext(): number;\n"
+      },
+      "errors": [
+        {
+          "file": "nested_calls_of_functions_of_other_files.ts",
+          "code": "NG1010",
+          "at": "5:38+1",
+          "message": "'imports' must be an array of components, directives, pipes, or NgModules. Value is of type '[(not statically analyzable)]'"
+        },
+        {
+          "file": "nested_calls_of_functions_of_other_files.ts",
+          "code": "NG1010",
+          "at": "6:38+1",
+          "message": "'imports' must be an array of components, directives, pipes, or NgModules. Value is of type '[(not statically analyzable)]'"
+        },
+        {
+          "file": "nested_calls_of_functions_of_other_files.ts",
+          "code": "NG1010",
+          "at": "7:37+1",
+          "message": "'imports' must be an array of components, directives, pipes, or NgModules. Value is of type '[(not statically analyzable)]'"
+        },
+        {
+          "file": "nested_calls_of_functions_of_other_files.ts",
+          "code": "NG1010",
+          "at": "8:37+1",
+          "message": "'imports' must be an array of components, directives, pipes, or NgModules. Value is of type '[(not statically analyzable)]'"
+        },
+        {
+          "file": "nested_calls_of_functions_of_other_files.ts",
+          "code": "NG1010",
+          "at": "9:39+5",
+          "message": "'imports' must be an array of components, directives, pipes, or NgModules. Value could not be determined statically",
+          "related": [
+            "9:39+5 Unable to evaluate function call of complex function. A function must have exactly one return statement"
+          ]
+        },
+        {
+          "file": "nested_calls_of_functions_of_other_files.ts",
+          "code": "NG1010",
+          "at": "10:39+5",
+          "message": "'imports' must be an array of components, directives, pipes, or NgModules. Value could not be determined statically",
+          "related": [
+            "10:39+3 A value for 'ext' cannot be determined statically, as it is an external declaration"
+          ]
+        },
+        {
+          "file": "nested_calls_of_functions_of_other_files.ts",
+          "code": "NG1010",
+          "at": "11:50+5",
+          "message": "'imports' must be an array of components, directives, pipes, or NgModules. Value could not be determined statically",
+          "related": [
+            "11:50+3 A value for 'ext' cannot be determined statically, as it is an external declaration"
+          ]
+        },
+        {
+          "file": "nested_calls_of_functions_of_other_files.ts",
+          "code": "NG1010",
+          "at": "11:57+5",
+          "message": "'imports' must be an array of components, directives, pipes, or NgModules. Value could not be determined statically",
+          "related": [
+            "11:57+5 Unable to evaluate function call of complex function. A function must have exactly one return statement"
+          ]
+        },
+        {
+          "file": "nested_calls_of_functions_of_other_files.ts",
+          "code": "NG1010",
+          "at": "12:22+3",
+          "message": "Value at position 0 in the NgModule.imports of M1 is not a reference Value could not be determined statically",
+          "related": [
+            "4:12+5 Unable to evaluate function call of complex function. A function must have exactly one return statement"
+          ]
+        },
+        {
+          "file": "nested_calls_of_functions_of_other_files.ts",
+          "code": "NG1010",
+          "at": "13:22+1",
+          "message": "Value at position 0 in the NgModule.imports of M2 is not a reference Value could not be determined statically",
+          "related": [
+            "4:25+5 Unable to evaluate this expression statically",
+            "4:25+3 A value for 'ext' cannot be determined statically, as it is an external declaration"
+          ]
+        }
+      ]
     }
   ]
 }

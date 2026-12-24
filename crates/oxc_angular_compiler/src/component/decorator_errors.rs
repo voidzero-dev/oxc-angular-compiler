@@ -516,7 +516,7 @@ impl<'a> ReadList<'_, 'a> {
                 {
                     let message = self.message("a reference");
                     if let Some(error) = result.error(call, &message, self.expr.span()) {
-                        return Err(if result.is_external() { self.traced(error) } else { error });
+                        return Err(if result.is_dynamic() { self.traced(error) } else { error });
                     }
                     self.list.has_others = true;
                     if let Some(read) = self.foreign
@@ -681,7 +681,7 @@ pub(super) fn ng_module_errors<'a>(
                 if let Some((call, result)) = read.outside_call(&value, expr)
                     && let Some(error) = result.not_an_array(call, &no_array(), expr.span())
                 {
-                    return Err(if result.is_external() { read.traced(error) } else { error });
+                    return Err(if result.is_dynamic() { read.traced(error) } else { error });
                 }
                 if let Some(entry) = read.foreign_entry(&value).filter(|entry| entry.is_list) {
                     read.read_foreign(entry, None)?;

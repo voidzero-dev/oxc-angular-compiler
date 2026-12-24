@@ -238,6 +238,26 @@ pub enum OutsideCall {
     },
     /// The function, called `name`, has no body, and returns something else.
     External { name: String },
+    /// The function does more than return a value, which it doesn't say is a
+    /// `ModuleWithProviders`.
+    Complex,
+}
+
+/// Whether ngtsc finds an NgModule in the return type of `function`:
+/// `ModuleWithProviders`, or an intersection with `{ngModule: M}`.
+pub(crate) fn has_module_type(function: &Function<'_>, consts: &StringConsts<'_>) -> bool {
+    match function.return_type.as_ref().map(|ty| &ty.type_annotation) {
+        Some(TSType::TSTypeReference(reference)) => {
+            is_module_with_providers(&reference.type_name, consts)
+        }
+        Some(TSType::TSIntersectionType(ty)) => ty.types.iter().any(|ty| {
+            matches!(ty, TSType::TSTypeLiteral(literal) if literal.members.iter().any(|member| {
+                matches!(member, TSSignature::TSPropertySignature(property)
+                    if property.key.is_specific_static_name("ngModule"))
+            }))
+        }),
+        _ => false,
+    }
 }
 
 impl OutsideCall {
@@ -267,7 +287,9 @@ impl OutsideCall {
         };
         let function = consts.scope().first_declaration(name, function);
         let class = (!path.is_empty()).then_some(*first);
+        // The evaluator has the value of a function of this file.
         Self::of(function, class, names.last()?, modules, consts)
+            .filter(|call| !matches!(call, Self::Complex))
     }
 
     /// What a call of `function` gives, `name` or the static method `name` of
@@ -310,23 +332,16 @@ impl OutsideCall {
                 },
             );
         }
-        // ngtsc reads the NgModule of `X & {ngModule: M}` as well.
-        let has_module = |ty: &TSType<'_>| {
-            matches!(ty, TSType::TSTypeLiteral(literal) if literal.members.iter().any(|member| {
-                matches!(member, TSSignature::TSPropertySignature(property)
-                    if property.key.is_specific_static_name("ngModule"))
-            }))
-        };
-        let is_module = modules
-            && function.return_type.as_ref().is_some_and(|ty| match &ty.type_annotation {
-                TSType::TSIntersectionType(ty) => ty.types.iter().any(has_module),
-                _ => false,
-            });
-        (body.is_none() && !is_module).then(|| Self::External { name: name.into() })
+        let is_module = modules && has_module_type(function, consts);
+        (!is_module).then(|| match body {
+            Some(_) => Self::Complex,
+            None => Self::External { name: name.into() },
+        })
     }
 
-    pub(crate) fn is_external(&self) -> bool {
-        matches!(self, Self::External { .. })
+    /// Whether ngtsc has no value for the call.
+    pub(crate) fn is_dynamic(&self) -> bool {
+        matches!(self, Self::External { .. } | Self::Complex)
     }
 
     /// The error of the call where `at` must be an array, for which `message`
@@ -367,7 +382,7 @@ impl OutsideCall {
                 ),
                 r#type.unwrap_or(call.span),
             )),
-            Self::External { .. } => {
+            Self::External { .. } | Self::Complex => {
                 let message = format!("{message} Value could not be determined statically.");
                 Some(FatalError::new(ErrorCode::ValueHasWrongType, message, at))
             }
