@@ -2721,6 +2721,21 @@ fn missing_token<'a>(
                 hints,
             ));
         }
+        // A type with the name of a namespace import is what the module has
+        // as `export =`, of which the import has no name.
+        if path.len() == 1 && consts.scope().import(root).is_some_and(|i| i.imported.is_none()) {
+            let mut hints = vec![(
+                ty.span(),
+                "This type corresponds with a namespace, which cannot be used as injection token.",
+            )];
+            hints.extend(
+                consts
+                    .program()
+                    .and_then(|program| import_clause_span(program, root.as_str()))
+                    .map(|span| (span, "The namespace import occurs here.")),
+            );
+            return Some((INJECT, hints));
+        }
         return None;
     }
     let decls = consts.local_decls()?;
@@ -2735,6 +2750,16 @@ fn missing_token<'a>(
     } else {
         None
     }
+}
+
+/// The import clause (`Def, * as ns`) that binds `local`.
+fn import_clause_span(program: &Program<'_>, local: &str) -> Option<Span> {
+    program.body.iter().find_map(|stmt| {
+        let Statement::ImportDeclaration(import) = stmt else { return None };
+        let specifiers = import.specifiers.as_ref()?;
+        let last = specifiers.iter().find(|spec| spec.local().name == local)?;
+        Some(Span::new(specifiers.first()?.span().start, last.span().end))
+    })
 }
 
 /// The node ngtsc's "The type-only import occurs here." points at for the
