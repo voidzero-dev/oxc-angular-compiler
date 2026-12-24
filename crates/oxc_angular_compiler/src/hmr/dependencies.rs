@@ -19,6 +19,7 @@ use oxc_span::SourceType;
 use oxc_str::Ident;
 use rustc_hash::FxHashSet;
 
+use super::form::HmrForm;
 use crate::output::ast::{
     OutputExpression, RawSourceExpr, ReadVarExpr, RecursiveOutputAstVisitor, WrappedNodeExpr,
 };
@@ -107,6 +108,9 @@ pub struct HmrMetadata<'a> {
     /// HMR update functions cannot contain imports so any locals the generated code
     /// depends on have to be passed in as function parameters.
     pub local_dependencies: Vec<HmrLocalDependency<'a>>,
+
+    /// The form of the code, by default the latest.
+    pub form: HmrForm,
 }
 
 impl<'a> HmrMetadata<'a> {
@@ -122,6 +126,7 @@ impl<'a> HmrMetadata<'a> {
             file_path,
             namespace_dependencies: Vec::new(),
             local_dependencies: Vec::new(),
+            form: HmrForm::default(),
         }
     }
 

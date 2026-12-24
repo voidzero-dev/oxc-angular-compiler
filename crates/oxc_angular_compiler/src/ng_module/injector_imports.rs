@@ -337,7 +337,10 @@ struct LocalRef<'s> {
 /// the file is not known.
 struct LocalGraph<'s, 'c> {
     program: &'s Program<'s>,
+    /// Of the class whose lists are read.
     consts: &'c StringConsts<'s>,
+    /// Whether that class is in a function or namespace, whose names only the evaluator knows.
+    nested: bool,
 }
 
 impl<'s> LocalGraph<'s, '_> {
@@ -347,7 +350,8 @@ impl<'s> LocalGraph<'s, '_> {
     /// not a class of this file.
     fn refs(&self, expr: &'s Expression<'s>) -> Option<Vec<LocalRef<'s>>> {
         let mut out = Vec::new();
-        if self.collect(expr, false, false, &mut Vec::new(), &mut out, 0).is_some() {
+        if !self.nested && self.collect(expr, false, false, &mut Vec::new(), &mut out, 0).is_some()
+        {
             return Some(out);
         }
         out.clear();
@@ -372,7 +376,16 @@ impl<'s> LocalGraph<'s, '_> {
             }
             Value::Forward(target) => self.collect_value(target, is_mwp, true, out),
             Value::Reference { name, kind: RefKind::Class(found) } => {
-                let class = top_level_class(self.program, name)?;
+                let class = if self.nested {
+                    let name =
+                        found.id.as_ref().filter(|id| id.name.as_str() == name)?.name.as_str();
+                    match Evaluator::this_file(self.consts).evaluate_name(name) {
+                        Value::Reference { kind: RefKind::Class(class), .. } => class,
+                        _ => return None,
+                    }
+                } else {
+                    top_level_class(self.program, name)?
+                };
                 std::ptr::eq(class, *found).then(|| out.push(LocalRef { class, is_mwp, forward }))
             }
             _ => None,
@@ -535,6 +548,16 @@ impl<'s> LocalGraph<'s, '_> {
 }
 
 impl<'s> InjectorEntries<'s> {
+    /// Forgets the entries that name more than an import of the file. A nested class may have
+    /// other bindings of the names.
+    #[cfg(feature = "cross_file_elision")]
+    pub(crate) fn retain_imported(&mut self, consts: &StringConsts<'s>) {
+        let evaluator = Evaluator::this_file(consts);
+        for entry in self.imports.entries.iter_mut().chain(&mut self.exports.entries) {
+            entry.take_if(|entry| !evaluator.evaluate(entry.expr).is_import());
+        }
+    }
+
     /// The top-level `imports` entries, in order.
     #[cfg_attr(not(feature = "cross_file_elision"), allow(dead_code))]
     pub(crate) fn imports(&self) -> &[Option<InjectorEntry<'s>>] {
@@ -553,14 +576,15 @@ impl<'s> InjectorEntries<'s> {
     /// out (only directives, components and pipes can be declared), and so
     /// is a component that `imports` or `declarations` also name, as ngtsc
     /// requires of an exported class. Another component stays, as its
-    /// providers may be needed.
+    /// providers may be needed. `nested`: `module` is in a function or namespace.
     pub(crate) fn local_plans(
         &self,
         module: &Class<'s>,
         program: &'s Program<'s>,
         consts: &StringConsts<'s>,
+        nested: bool,
     ) -> InjectorPlans {
-        let graph = LocalGraph { program, consts };
+        let graph = LocalGraph { program, consts, nested };
         let refs = |entry: &Option<InjectorEntry<'s>>| graph.refs(entry.as_ref()?.expr);
         let imports = self
             .imports

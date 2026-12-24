@@ -206,8 +206,6 @@ fn host_important_is_stripped() {
     assert_has(&host("class.a!important", None), r#"i0.ɵɵclassProp("a", ctx.v)"#);
     assert_has(&host("class.a.b!important", None), r#"i0.ɵɵclassProp("a.b", ctx.v)"#);
     assert_has(&host("class.a!importantfoo", None), r#"i0.ɵɵclassProp("a", ctx.v)"#);
-    assert_has(&host("style!important", None), r#"i0.ɵɵstyleMap(ctx.v)"#);
-    assert_has(&host("class!important", None), r#"i0.ɵɵclassMap(ctx.v)"#);
     // `attr.` is not a style binding: the name is kept.
     assert_has(&host("attr.title!important", None), r#"i0.ɵɵattribute("title!important", ctx.v)"#);
 
@@ -220,6 +218,54 @@ fn host_important_is_stripped() {
         assert_has(&host("style.--u.px!important", v), r#"i0.ɵɵstyleProp("--u", ctx.v, "px")"#);
         assert_has(&host("class.a.b!important", v), r#"i0.ɵɵclassProp("a", ctx.v)"#);
     }
+}
+
+/// ngtsc 19.2.17 to 22.3.0 read `[style!x]` as `[style]` and `[class!x]` as `[class.x]`, and drop a
+/// trailing `!important` of any name. 22.3.2 and 22.4.0-next.0 do so after `style.` and `class.`
+/// only (there is no 22.3.1).
+#[test]
+fn host_names_with_a_bang_by_version() {
+    for version in ["19.2.17", "22.3.0-rc.0", "22.3.0"] {
+        let v = Some(version);
+        assert_has(&host("style!important", v), r#"i0.ɵɵstyleMap(ctx.v)"#);
+        assert_has(&host("class!important", v), r#"i0.ɵɵclassMap(ctx.v)"#);
+        assert_has(&host("style!x", v), r#"i0.ɵɵstyleProp("style", ctx.v)"#);
+        assert_has(&host("class!a", v), r#"hostVars: 2"#);
+        assert_has(&host("class!a", v), r#"i0.ɵɵclassProp("a", ctx.v)"#);
+        assert_has(&host("title!important", v), r#"roperty("title", ctx.v)"#);
+        assert_has(&host_binding("class!q", v), r#"i0.ɵɵclassProp("q", ctx.p)"#);
+    }
+    for version in [Some("22.3.2"), Some("22.3.4"), Some("22.4.0-next.0"), None] {
+        for name in ["style!important", "class!important", "style!x", "class!a", "title!important"]
+        {
+            let code = host(name, version);
+            assert_has(&code, "hostVars: 1");
+            assert_has(&code, &format!(r#"i0.ɵɵdomProperty("{name}", ctx.v)"#));
+        }
+        assert_has(&host_binding("class!q", version), r#"i0.ɵɵdomProperty("class!q", ctx.p)"#);
+    }
+
+    // Such a name is tested for an event like any other since then.
+    let errors = |version: &str| {
+        let source = "import {Directive, HostBinding} from '@angular/core';
+@Directive({selector: '[a]', host: {'[class!a:onclick]': 'x'}}) export class A { x: any; }
+@Directive({selector: '[b]'}) export class B { @HostBinding('style!a:onclick') x: any; }";
+        let options = TransformOptions {
+            angular_version: AngularVersion::parse(version),
+            ..Default::default()
+        };
+        let allocator = Allocator::default();
+        let result = transform_angular_file(&allocator, "test.ts", source, Some(&options), None);
+        let first_line = |text: &str| text.lines().next().unwrap().to_string();
+        result.diagnostics.iter().map(|d| first_line(&d.message)).collect::<Vec<_>>()
+    };
+    assert_eq!(errors("22.3.0"), [""; 0]);
+    let error = |name: &str| {
+        format!(
+            "Binding to event property '{name}' is disallowed for security reasons, please use (click)=..."
+        )
+    };
+    assert_eq!(errors("22.3.2"), [error("class!a:onclick"), error("style!a:onclick")]);
 }
 
 #[test]
@@ -315,8 +361,7 @@ fn structural_attr_and_animate_keys_are_dropped() {
 //
 // Templates: `@angular/compiler` 22.3.0 (JIT facade) and ngtsc 22.3.2. Host
 // bindings: the JIT facade of 19.2.25, 21.2.27, 22.2.2 and 22.3.3, and ngtsc
-// 22.3.2 for `@HostBinding`. The `class!class.zz` line is from 22.3.0 only:
-// 22.3.2 and 22.3.3 emit `domProperty("class!class.zz", ctx.v)`.
+// 22.3.2 for `@HostBinding`.
 
 #[test]
 fn template_name_is_split_once() {
@@ -356,8 +401,7 @@ fn host_name_is_split_once() {
     }
     assert_has(&host("class.class.h", None), r#"i0.ɵɵclassProp("class.h", ctx.v)"#);
     assert_has(&host("class.class.a.b", None), r#"i0.ɵɵclassProp("class.a.b", ctx.v)"#);
-    // 22.3.0 JIT facade (22.3.2 and 22.3.3 keep `class!class.zz` as a DOM property).
-    assert_has(&host("class!class.zz", None), r#"i0.ɵɵclassProp("class.zz", ctx.v)"#);
+    assert_has(&host("class!class.zz", Some("22.3.0")), r#"i0.ɵɵclassProp("class.zz", ctx.v)"#);
     assert_has(&host_binding("class.class.hc", None), r#"i0.ɵɵclassProp("class.hc", ctx.p)"#);
     for version in ["19.2.25", "21.2.27", "22.2.2"] {
         let v = Some(version);

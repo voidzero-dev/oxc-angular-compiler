@@ -16,11 +16,11 @@ use oxc_str::Ident;
 use rustc_hash::FxHashMap as HashMap;
 
 use super::evaluator::{
-    Evaluator, FileScope, Prop, RefKind, Value, evaluate_boolean, transform_error,
+    Evaluator, FileScope, NamedBy, Prop, RefKind, Value, evaluate_boolean, transform_error,
 };
 use super::metadata::{
-    ControlCreate, R3DirectiveMetadata, R3DirectiveMetadataBuilder, R3HostDirectiveMetadata,
-    R3HostMetadata, R3InputMetadata, assign_all,
+    ControlCreate, NameInFile, R3DirectiveMetadata, R3DirectiveMetadataBuilder,
+    R3HostDirectiveMetadata, R3HostMetadata, R3InputMetadata, assign_all,
 };
 use super::property_decorators::{try_unwrap_forward_ref, unwrap_expression};
 use crate::ast::expression::AngularExpression;
@@ -204,6 +204,7 @@ pub fn extract_directive_metadata<'a>(
                         });
                         builder = builder.add_host_directive(R3HostDirectiveMetadata {
                             directive,
+                            name_in_file: entry.name_in_file,
                             is_forward_reference: entry.is_forward_reference,
                             has_mapping_keys: entry.has_mapping_keys(),
                             inputs: entry.inputs.unwrap_or_else(|| Vec::new_in(&allocator)),
@@ -366,6 +367,8 @@ pub struct StringConsts<'a> {
     iterator_value_known: bool,
     /// The Angular version compiled for (`None`: the latest).
     pub(crate) angular_version: Option<AngularVersion>,
+    /// Whether the `.d.ts` of the classes is written, not only their JavaScript.
+    writes_dts: bool,
     /// `host:` expressions already run through [`parse_host_metadata`],
     /// keyed by the expression's address and the decorator's name: the
     /// diagnostic pass (`decorator_io_errors`) and the metadata extraction
@@ -455,6 +458,7 @@ impl<'a> StringConsts<'a> {
             iterator_has_value: false,
             iterator_value_known: false,
             angular_version: None,
+            writes_dts: true,
             host_values: std::cell::RefCell::new(HashMap::default()),
             failed_classes: std::rc::Rc::default(),
         }
@@ -480,6 +484,7 @@ impl<'a> StringConsts<'a> {
             iterator_has_value: self.iterator_has_value,
             iterator_value_known: self.iterator_value_known,
             angular_version: self.angular_version,
+            writes_dts: self.writes_dts,
             host_values: std::cell::RefCell::default(),
             failed_classes: std::rc::Rc::clone(&self.failed_classes),
         }
@@ -624,6 +629,12 @@ impl<'a> StringConsts<'a> {
         self
     }
 
+    /// Set whether the `.d.ts` of the classes is written too.
+    pub(crate) fn with_dts(mut self, writes_dts: bool) -> Self {
+        self.writes_dts = writes_dts;
+        self
+    }
+
     /// Set the path of the file.
     pub(crate) fn with_path(mut self, path: &'a str) -> Self {
         self.path = path;
@@ -728,6 +739,7 @@ pub fn collect_string_consts<'a>(
         iterator_has_value: false,
         iterator_value_known: false,
         angular_version: None,
+        writes_dts: true,
         host_values: std::cell::RefCell::new(HashMap::default()),
         failed_classes: std::rc::Rc::default(),
     };
@@ -1093,20 +1105,24 @@ pub(crate) fn parse_decorator_io<'a>(
                             other,
                             span,
                             consts,
-                        )),
+                        )
+                        .traced_part(other, expr, &[&i.to_string()], &evaluator)),
                     };
                     io.input_error = io.input_error.take().or(error);
                 }
                 io.inputs = assigned_to_object(allocator, io.inputs, |i| i.class_property_name);
             }
             other => {
-                io.input_error = Some(io_error(
-                    "inputs",
-                    || "Failed to resolve @Directive.inputs to an array".into(),
-                    &other,
-                    span,
-                    consts,
-                ));
+                io.input_error = Some(
+                    io_error(
+                        "inputs",
+                        || "Failed to resolve @Directive.inputs to an array".into(),
+                        &other,
+                        span,
+                        consts,
+                    )
+                    .traced(&other, expr, &evaluator),
+                );
             }
         }
     }
@@ -1126,7 +1142,8 @@ pub(crate) fn parse_decorator_io<'a>(
                                 let message = || {
                                     format!("Failed to resolve outputs at position {i} to a string")
                                 };
-                                Some(io_error("outputs", message, other, span, consts))
+                                let error = io_error("outputs", message, other, span, consts);
+                                Some(error.traced_part(other, expr, &[&i.to_string()], &evaluator))
                             });
                         }
                     }
@@ -1134,13 +1151,16 @@ pub(crate) fn parse_decorator_io<'a>(
                 io.outputs = assigned_to_object(allocator, io.outputs, |o| o.0);
             }
             other => {
-                io.output_error = Some(io_error(
-                    "outputs",
-                    || "Failed to resolve @Directive.outputs to a string array".into(),
-                    &other,
-                    span,
-                    consts,
-                ));
+                io.output_error = Some(
+                    io_error(
+                        "outputs",
+                        || "Failed to resolve @Directive.outputs to a string array".into(),
+                        &other,
+                        span,
+                        consts,
+                    )
+                    .traced(&other, expr, &evaluator),
+                );
             }
         }
     }
@@ -1169,7 +1189,8 @@ fn parse_input_object<'a>(
     source_text: Option<&'a str>,
     consts: &StringConsts<'a>,
 ) -> Option<FatalError> {
-    let name = match item.prop("name").map(|p| &p.value) {
+    let prop = item.prop("name");
+    let name = match prop.map(|p| &p.value) {
         Some(Value::String(name)) => name.as_str(),
         other => {
             let message = || {
@@ -1178,7 +1199,11 @@ fn parse_input_object<'a>(
                 )
             };
             let value = other.unwrap_or(&Value::Undefined);
-            return Some(io_error("inputs", message, value, span, consts));
+            let error = io_error("inputs", message, value, span, consts);
+            return Some(match prop.and_then(|prop| prop.expr) {
+                Some(expr) => error.traced(value, expr, &Evaluator::new(consts)),
+                None => error,
+            });
         }
     };
     // ngtsc would read an imported alias or `required` flag from its file; oxc
@@ -1362,6 +1387,7 @@ pub fn decorator_io_errors<'a>(
     let evaluator = Evaluator::new(consts);
 
     let class_name = class.id.as_ref().map_or(String::new(), |id| id.name.to_string());
+    let rejects_duplicate_bindings = angular_version.is_none_or(|v| v.rejects_duplicate_bindings());
     // `parseInputFields`' `bindings` map: binding property name to the first
     // member bound to it (its name and node), for DUPLICATE_BINDING_NAME.
     let mut input_bindings = HashMap::<String, (String, Span)>::default();
@@ -1445,7 +1471,9 @@ pub fn decorator_io_errors<'a>(
             }
             // With the member's mapping parsed, `parseInputFields` rejects a
             // second member bound to the same name — before its static check.
-            let binding_name = if let Some(decorator) = decorator {
+            let binding_name = if !rejects_duplicate_bindings {
+                None
+            } else if let Some(decorator) = decorator {
                 let options = decorator_argument(decorator).map(|arg| evaluator.evaluate(arg));
                 Some(match &options {
                     Some(Value::String(alias)) => alias.clone(),
@@ -1622,7 +1650,9 @@ pub fn decorator_io_errors<'a>(
             }
             // Then a second member bound to the same name
             // (DUPLICATE_BINDING_NAME), before the metadata collision check.
-            let binding_name = if let Some(decorator) = decorator {
+            let binding_name = if !rejects_duplicate_bindings {
+                None
+            } else if let Some(decorator) = decorator {
                 let alias = decorator_argument(decorator)
                     .and_then(|arg| match evaluator.evaluate(arg) {
                         Value::String(alias) => Some(alias),
@@ -1697,7 +1727,8 @@ pub fn decorator_io_errors<'a>(
         };
         let subject = format!("@{decorator_name}.exportAs");
         let message = || "exportAs must be a string".to_string();
-        Some(value_error(&subject, message, &value, expr.span(), consts))
+        let error = value_error(&subject, message, &value, expr.span(), consts);
+        Some(error.traced(&value, expr, &evaluator))
     };
 
     io.as_ref()
@@ -1760,13 +1791,16 @@ fn directive_selector_error<'a>(
     };
     let Some(selector) = readable else {
         let value = if matches!(resolved, Value::String(_)) { &Value::Dynamic } else { &resolved };
-        return Some(value_error(
-            &format!("@{decorator_name}.selector"),
-            || "selector must be a string".to_string(),
-            value,
-            expr.span(),
-            consts,
-        ));
+        return Some(
+            value_error(
+                &format!("@{decorator_name}.selector"),
+                || "selector must be a string".to_string(),
+                value,
+                expr.span(),
+                consts,
+            )
+            .traced(&resolved, expr, evaluator),
+        );
     };
     if selector.is_empty() && decorator_name == "Directive" {
         return Some(FatalError::new(
@@ -1794,7 +1828,8 @@ pub fn directive_flag_error<'a>(
         let value = evaluate_boolean(expr, consts).err()?;
         let subject = format!("@{decorator_name}.{name}");
         let message = || format!("{name} flag must be a boolean");
-        Some(value_error(&subject, message, &value, expr.span(), consts).into())
+        let error = value_error(&subject, message, &value, expr.span(), consts);
+        Some(error.traced(&value, expr, &Evaluator::new(consts)).into())
     })
 }
 
@@ -1822,7 +1857,8 @@ pub(crate) fn evaluate_styles<'a>(
     consts: &StringConsts<'a>,
 ) -> Result<std::vec::Vec<String>, FatalError> {
     const SUBJECT: &str = "@Component.styles";
-    match Evaluator::new(consts).evaluate(expr) {
+    let evaluator = Evaluator::new(consts);
+    match evaluator.evaluate(expr) {
         Value::String(style) => Ok(vec![style]),
         Value::Array(entries) => entries
             .into_iter()
@@ -1835,7 +1871,8 @@ pub(crate) fn evaluate_styles<'a>(
                     &entry,
                     expr.span(),
                     consts,
-                )),
+                )
+                .traced_part(&entry, expr, &[&position.to_string()], &evaluator)),
             })
             .collect(),
         value => Err(value_error(
@@ -1844,7 +1881,8 @@ pub(crate) fn evaluate_styles<'a>(
             &value,
             expr.span(),
             consts,
-        )),
+        )
+        .traced(&value, expr, &evaluator)),
     }
 }
 
@@ -2220,10 +2258,25 @@ pub fn first_ctor<'a>(
 ) -> Option<InheritedCtor> {
     let consts = scope.consts;
     let evaluator = Evaluator::new(consts);
+    // In a declaration file, no constructor has a body.
+    let is_declaration_file =
+        consts.program().is_some_and(|program| program.source_type.is_typescript_definition());
+    let find_ctor = |class: &'a Class<'a>| {
+        if is_declaration_file {
+            class.body.body.iter().find_map(|element| match element {
+                ClassElement::MethodDefinition(method) if method.kind.is_constructor() => {
+                    Some(&**method)
+                }
+                _ => None,
+            })
+        } else {
+            crate::util::find_constructor(class)
+        }
+    };
     let mut current = start;
     let mut steps_left = steps;
     let ctor = loop {
-        if let Some(ctor) = crate::util::find_constructor(current) {
+        if let Some(ctor) = find_ctor(current) {
             break ctor;
         }
         steps_left = steps_left.checked_sub(1)?;
@@ -2683,6 +2736,21 @@ fn missing_token<'a>(
                 hints,
             ));
         }
+        // A type with the name of a namespace import is what the module has
+        // as `export =`, of which the import has no name.
+        if path.len() == 1 && consts.scope().import(root).is_some_and(|i| i.imported.is_none()) {
+            let mut hints = vec![(
+                ty.span(),
+                "This type corresponds with a namespace, which cannot be used as injection token.",
+            )];
+            hints.extend(
+                consts
+                    .program()
+                    .and_then(|program| import_clause_span(program, root.as_str()))
+                    .map(|span| (span, "The namespace import occurs here.")),
+            );
+            return Some((INJECT, hints));
+        }
         return None;
     }
     let decls = consts.local_decls()?;
@@ -2697,6 +2765,16 @@ fn missing_token<'a>(
     } else {
         None
     }
+}
+
+/// The import clause (`Def, * as ns`) that binds `local`.
+fn import_clause_span(program: &Program<'_>, local: &str) -> Option<Span> {
+    program.body.iter().find_map(|stmt| {
+        let Statement::ImportDeclaration(import) = stmt else { return None };
+        let specifiers = import.specifiers.as_ref()?;
+        let last = specifiers.iter().find(|spec| spec.local().name == local)?;
+        Some(Span::new(specifiers.first()?.span().start, last.span().end))
+    })
 }
 
 /// The node ngtsc's "The type-only import occurs here." points at for the
@@ -2816,9 +2894,9 @@ fn input_decorator_error<'a>(
             consts.scope(),
         ));
     }
-    let options = super::property_decorators::decorator_argument(decorator)?;
-    let span = options.span();
-    let options = evaluator.evaluate(options);
+    let written = super::property_decorators::decorator_argument(decorator)?;
+    let span = written.span();
+    let options = evaluator.evaluate(written);
     // ngtsc reads imported options (or an imported alias or `required`) from
     // their file; oxc can't, and compiling the input without them would be a
     // different binding.
@@ -2829,11 +2907,10 @@ fn input_decorator_error<'a>(
         return Some(value_error(&subject, String::new, value, span, consts));
     }
     if !matches!(options, Value::Null | Value::String(_) | Value::Object(_)) {
-        return Some(options.wrong_type_error(
-            &format!("{subject} decorator argument must resolve to a string or an object literal"),
-            decorator.span,
-            consts.scope(),
-        ));
+        let message =
+            format!("{subject} decorator argument must resolve to a string or an object literal");
+        let error = options.wrong_type_error(&message, decorator.span, consts.scope());
+        return Some(error.traced(&options, written, evaluator));
     }
     let transform = options.prop("transform")?;
     if let Some(error) = imported_transform_error(&subject, transform, span, consts) {
@@ -2891,7 +2968,10 @@ fn output_decorator_error<'a>(
         value if value.is_unread_import() => {
             Some(value_error("@Output", String::new, &value, argument.span(), consts))
         }
-        value => Some(value.wrong_type_error(MESSAGE, decorator.span, consts.scope())),
+        value => {
+            let error = value.wrong_type_error(MESSAGE, decorator.span, consts.scope());
+            Some(error.traced(&value, argument, evaluator))
+        }
     }
 }
 
@@ -3100,7 +3180,8 @@ fn evaluate_host_metadata_uncached<'a>(
     consts: &StringConsts<'a>,
 ) -> Result<std::vec::Vec<(Ident<'a>, HostValue<'a>)>, FatalError> {
     let subject = format!("@{decorator_name}.host");
-    let host = Evaluator::new(consts).evaluate(expr);
+    let evaluator = Evaluator::new(consts);
+    let host = evaluator.evaluate(expr);
     let Value::Object(props) = &host else {
         return Err(value_error(
             &subject,
@@ -3108,7 +3189,8 @@ fn evaluate_host_metadata_uncached<'a>(
             &host,
             expr.span(),
             consts,
-        ));
+        )
+        .traced(&host, expr, &evaluator));
     };
 
     let alloc = |s: &str| Ident::from(allocator.alloc_str(s));
@@ -3230,7 +3312,6 @@ pub fn host_errors<'k, 'a: 'k>(
     entries: impl Iterator<Item = (&'k str, &'k str)> + Clone,
     angular_version: Option<AngularVersion>,
 ) -> std::vec::Vec<String> {
-    let namespaced = angular_version.is_none_or(|v| v.verifies_namespaced_host_bindings());
     let syntax = TemplateSyntax::of(angular_version);
     // `verifyHostBindings` (compiler.ts) collects every error, in this order,
     // and ngtsc joins their messages with "\n" into one NG5001:
@@ -3282,8 +3363,9 @@ pub fn host_errors<'k, 'a: 'k>(
         errors.extend(host_expression_errors(allocator, expression, kind, syntax));
     }
     if angular_version.is_none_or(|v| v.rejects_template_event_attribute_bindings()) {
-        errors
-            .extend(properties.filter_map(|(prop, _)| host_property_event_error(prop, namespaced)));
+        errors.extend(
+            properties.filter_map(|(prop, _)| host_property_event_error(prop, angular_version)),
+        );
     }
     errors
 }
@@ -3372,11 +3454,22 @@ fn host_property_name_error(prop: &str) -> Option<String> {
 /// `[prop]`): binding a host property or attribute to an event (`[onclick]`,
 /// `[attr.onload]`) is disallowed.
 ///
-/// With `namespaced` (22.3.0-rc.0+), `class.` / `style.` names are skipped, a
-/// name that starts with a colon (`[attr.:foo]`, `[:foo]`) is an error, and the
-/// local name after the last `:` is tested (`[attr.xlink:onclick]`).
-fn host_property_event_error(prop: &str, namespaced: bool) -> Option<String> {
-    if namespaced && ["class.", "style.", "class!", "style!"].iter().any(|p| prop.starts_with(p)) {
+/// From 22.3.0-rc.0, `class.` / `style.` names are skipped (and `class!` / `style!`
+/// ones, before 22.3.2), a name that starts with a colon (`[attr.:foo]`, `[:foo]`)
+/// is an error, and the local name after the last `:` is tested
+/// (`[attr.xlink:onclick]`).
+fn host_property_event_error(
+    prop: &str,
+    angular_version: Option<AngularVersion>,
+) -> Option<String> {
+    let namespaced = angular_version.is_none_or(|v| v.verifies_namespaced_host_bindings());
+    if namespaced && (prop.starts_with("class.") || prop.starts_with("style.")) {
+        return None;
+    }
+    if namespaced
+        && (prop.starts_with("class!") || prop.starts_with("style!"))
+        && angular_version.is_some_and(|v| v.reads_bang_host_bindings())
+    {
         return None;
     }
     let is_attr = prop.starts_with("attr.");
@@ -3410,10 +3503,13 @@ fn host_property_event_error(prop: &str, namespaced: bool) -> Option<String> {
 /// The error ngtsc reports for a `@HostBinding` whose host property name is
 /// `prop` (its argument, or the member name): from 22.3.0-rc.0 it runs
 /// `verifyHostBindings` for each one, with `prop` as its only property.
-pub(crate) fn host_binding_decorator_error(prop: &str) -> Option<String> {
+pub(crate) fn host_binding_decorator_error(
+    prop: &str,
+    angular_version: Option<AngularVersion>,
+) -> Option<String> {
     let errors: std::vec::Vec<String> = host_property_name_error(prop)
         .into_iter()
-        .chain(host_property_event_error(prop, true))
+        .chain(host_property_event_error(prop, angular_version))
         .collect();
     (!errors.is_empty()).then(|| errors.join("\n"))
 }
@@ -3509,6 +3605,9 @@ pub struct HostDirectiveEntry<'a> {
     /// The members read off `name`, for a class that has no name of its own
     /// here: `["X"]` for `obj.X` with an imported `obj`.
     pub members: std::vec::Vec<Ident<'a>>,
+    /// What this file refers to an imported class by, which the compiled
+    /// output of 22.3.2 and later uses. `None` before.
+    pub name_in_file: Option<NameInFile<'a>>,
     /// Written as `forwardRef(() => X)` (ngtsc's synthetic reference).
     pub is_forward_reference: bool,
     /// The `inputs` mappings as (publicName, internalName) pairs, or `None`
@@ -3551,7 +3650,8 @@ pub fn evaluate_host_directives<'a>(
 }
 
 /// The error for the `hostDirectives` of a class: a value that isn't an array,
-/// an entry that isn't a reference to a class, or a mapping that isn't a string.
+/// an entry that isn't a reference to a class, or a mapping that isn't a string,
+/// or a class that the output can't import.
 pub fn host_directives_error<'a>(
     allocator: &'a Allocator,
     class: &'a Class<'a>,
@@ -3559,7 +3659,34 @@ pub fn host_directives_error<'a>(
 ) -> Option<OxcDiagnostic> {
     let (config, decorator_name) = angular_decorator_config(class, consts)?;
     let expr = config_property(config?, "hostDirectives")?;
-    read_host_directives(allocator, expr, decorator_name, consts).err().map(OxcDiagnostic::from)
+    match read_host_directives(allocator, expr, decorator_name, consts) {
+        Ok(entries) => {
+            entries.iter().find_map(|entry| unimportable_host_directive(entry, expr, consts))
+        }
+        Err(error) => Some(error.into()),
+    }
+}
+
+/// NG3004 for the class of `entry`. ngtsc has it at the class, in its file.
+#[cfg(feature = "cross_file_elision")]
+fn unimportable_host_directive(
+    entry: &HostDirectiveEntry<'_>,
+    expr: &Expression<'_>,
+    consts: &StringConsts<'_>,
+) -> Option<OxcDiagnostic> {
+    let Some(HostDirectiveDeclaration::Imported(target)) = &entry.declaration else { return None };
+    let (class, reason) = consts.resolver()?.import_failure(target)?;
+    let span = entry.written.map_or_else(|| expr.span(), GetSpan::span);
+    Some(FatalError::import_failure(&class, reason, span).into())
+}
+
+#[cfg(not(feature = "cross_file_elision"))]
+fn unimportable_host_directive(
+    _: &HostDirectiveEntry<'_>,
+    _: &Expression<'_>,
+    _: &StringConsts<'_>,
+) -> Option<OxcDiagnostic> {
+    None
 }
 
 fn read_host_directives<'a>(
@@ -3569,9 +3696,10 @@ fn read_host_directives<'a>(
     consts: &StringConsts<'a>,
 ) -> Result<std::vec::Vec<HostDirectiveEntry<'a>>, FatalError> {
     let evaluator = Evaluator::with_forward_refs(consts);
-    let error = |message: &str, value: &Value<'a>| {
+    let error = |message: &str, value: &Value<'a>, path: &[&str]| {
         let subject = format!("@{decorator_name}.hostDirectives");
         value_error(&subject, || message.to_string(), value, expr.span(), consts)
+            .traced_part(value, expr, path, &evaluator)
     };
     let array = |expr| match evaluator.evaluate(expr) {
         Value::Array(values) => Ok(values.into_iter().map(|value| (value, None)).collect()),
@@ -3603,14 +3731,15 @@ fn read_host_directives<'a>(
             }
         }
         _ => {
-            elements =
-                array(expr).map_err(|value| error("hostDirectives must be an array", &value))?;
+            elements = array(expr)
+                .map_err(|value| error("hostDirectives must be an array", &value, &[]))?;
         }
     }
 
     elements
         .into_iter()
-        .map(|(value, written)| {
+        .enumerate()
+        .map(|(index, (value, written))| {
             let is_literal = written.is_some_and(|written| {
                 matches!(unwrap_expression(written), Expression::ObjectExpression(_))
             });
@@ -3631,7 +3760,11 @@ fn read_host_directives<'a>(
                     } else {
                         "Host directive must be a reference"
                     };
-                    error(message, class)
+                    let index = index.to_string();
+                    match &value {
+                        Value::Object(_) => error(message, class, &[&index, "directive"]),
+                        _ => error(message, class, &[&index]),
+                    }
                 })?;
             let mappings = |key: &str| {
                 // As in ngtsc, a value that isn't an array names no mappings.
@@ -3646,7 +3779,14 @@ fn read_host_directives<'a>(
                     );
                     let message =
                         || format!("Failed to resolve {subject} at position {at} to a string");
-                    return Err(value_error(&subject, message, &values[at], expr.span(), consts));
+                    let value = &values[at];
+                    return Err(value_error(&subject, message, value, expr.span(), consts)
+                        .traced_part(
+                            value,
+                            expr,
+                            &[&index.to_string(), key, &at.to_string()],
+                            &evaluator,
+                        ));
                 }
                 Ok(Some(host_directive_mappings(allocator, values)))
             };
@@ -3686,6 +3826,7 @@ fn host_directive_class<'a>(
         module: None,
         namespace: None,
         members: std::vec::Vec::new(),
+        name_in_file: None,
         is_forward_reference: false,
         inputs: None,
         outputs: None,
@@ -3695,7 +3836,22 @@ fn host_directive_class<'a>(
     let Value::Reference { name, kind } = value else { return None };
     match kind {
         RefKind::Class(_) | RefKind::Ambient => entry.name = alloc(name),
-        RefKind::Import { local, namespace, target, .. } => {
+        RefKind::Import { local, namespace, named, target, .. } => {
+            if consts.names_namespace_members() {
+                let variable = || named.variable(consts.program()?.source_text);
+                entry.name_in_file = match (local.or_else(variable), named, namespace) {
+                    (Some(name), ..) => Some(NameInFile { namespace: None, name: alloc(name) }),
+                    (None, NamedBy::Member, Some(namespace)) => {
+                        Some(NameInFile { namespace: Some(alloc(namespace)), name: alloc(name) })
+                    }
+                    _ => None,
+                };
+                // The name of its export is for the `.d.ts`.
+                if entry.name_in_file.is_some() && !consts.writes_dts {
+                    entry.name = alloc(name);
+                    return Some(entry);
+                }
+            }
             #[cfg(feature = "cross_file_elision")]
             if let Some(resolver) = consts.resolver()
                 && let Some(program) = consts.program()

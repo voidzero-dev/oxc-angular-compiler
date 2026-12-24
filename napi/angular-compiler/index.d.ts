@@ -278,7 +278,8 @@ export interface ComponentHmrUpdateResult {
    * The update module, or an empty string when there is nothing to send:
    * the class is not a compiled `@Component`, its `templateUrl` is empty or
    * missing from the resources (see `missingTemplateUrl`),
-   * or compiling failed (see `errors`).
+   * compiling failed (see `errors`), or the Angular version can't update
+   * it (19.0.0, and before 19.1.2 a component with a shadow root).
    */
   hmrModule: string
   /** The component ID (path@ClassName). */
@@ -763,6 +764,8 @@ export interface FactoryNapiCompileResult {
  * * `consts_js` - The new template's consts array as JavaScript. When
  *   `template_js` is given, `None` emits `consts: null`, clearing the old
  *   template's consts.
+ * * `angular_version` - The version of `@angular/core` that calls the module
+ *   (default: the latest)
  *
  * # Returns
  *
@@ -774,6 +777,7 @@ export declare function generateHmrModule(
   styles?: Array<string> | undefined | null,
   declarationsJs?: string | undefined | null,
   constsJs?: string | undefined | null,
+  angularVersion?: AngularVersion | undefined | null,
 ): string
 
 /**
@@ -795,7 +799,10 @@ export declare function generateStyleModule(componentId: string, styles: Array<s
 
 /** Result of compiling for HMR. */
 export interface HmrCompileResult {
-  /** The complete HMR update module code. */
+  /**
+   * The complete HMR update module code. Empty when compiling failed (see
+   * `errors`) and when the Angular version can't update the component.
+   */
   hmrModule: string
   /** The component ID (path@ClassName). */
   componentId: string
@@ -1288,7 +1295,11 @@ export interface TransformOptions {
   sourcemap?: boolean
   /** Enable JIT (Just-In-Time) compilation mode. */
   jit?: boolean
-  /** Enable HMR (Hot Module Replacement) support. */
+  /**
+   * Enable HMR (Hot Module Replacement) support. The code is in the form of
+   * `angularVersion`. A component that this version can't update gets none
+   * (19.0.0, and before 19.1.2 a component with a shadow root).
+   */
   hmr?: boolean
   /** Enable advanced optimizations. */
   advancedOptimizations?: boolean
@@ -1429,6 +1440,34 @@ export interface TransformOptions {
    * ngtsc.
    */
   strictStandalone?: boolean
+  /**
+   * The `strictTemplates` Angular compiler option
+   * (`angularCompilerOptions.strictTemplates` in `tsconfig.json`).
+   *
+   * The compiler does not type-check templates. The option only tells
+   * whether ngtsc looks into an `<ng-template>` and the blocks of the control
+   * flow for a class of `deferredImports` that the template uses outside of
+   * `@defer` (NG8012, NG8013). Defaults to `true` since Angular 22 and to
+   * `false` before, as in ngtsc.
+   */
+  strictTemplates?: boolean
+  /**
+   * The `fullTemplateTypeCheck` Angular compiler option, which Angular 22
+   * removed (`angularCompilerOptions.fullTemplateTypeCheck` in
+   * `tsconfig.json`). Without `strictTemplates`, it does the same for these
+   * errors. Defaults to `false`.
+   */
+  fullTemplateTypeCheck?: boolean
+  /**
+   * TypeScript's `declaration` compiler option: whether the `.d.ts` of the
+   * file is written, with `dtsDeclarations`.
+   *
+   * In full mode, `static ngAcceptInputType_x` is `unknown` without it when
+   * the transform function of the input comes from a package: the compiler
+   * doesn't read the typings of the package then. Partial mode always reads
+   * them. Needs `resolveImportedValues`. Defaults to `false`.
+   */
+  declaration?: boolean
   /**
    * The `compileNonExportedClasses` Angular compiler option
    * (`angularCompilerOptions.compileNonExportedClasses` in `tsconfig.json`).
@@ -1626,6 +1665,13 @@ export interface TransformResult {
    * values changed, so an HMR update is enough.
    */
   hmrFingerprint?: string
+  /**
+   * For HMR (`hmr: true`): whether a component of the file has no HMR code,
+   * because the Angular version can't update it or its place in the file
+   * has no room for it. A new template or stylesheet of the file may be for
+   * this component, which takes a reload of the page.
+   */
+  hasComponentWithoutHmr: boolean
   /** Compilation errors. */
   errors: Array<OxcError>
   /** Compilation warnings. */

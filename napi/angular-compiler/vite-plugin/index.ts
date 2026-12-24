@@ -438,6 +438,7 @@ const MEMBER_DECORATOR_REGEX =
 // `export default a` of an import.
 const EXPORT_NAME_REGEX = /\bexport\s*(?:\{|default\s+[\w$]+\s*(?:;|$))/m
 const IMPORT_REGEX = /\b(?:import|from)\b/
+const DERIVED_CLASS_REGEX = /\bclass\b[^{;]*\bextends\b/
 const TEMPLATE_REGEX = /\.html?$/
 const DTS_REGEX = /\.d\.[cm]?ts$/
 // A file the compiler can read a value from: TypeScript or JavaScript, `.d.ts` included.
@@ -766,6 +767,11 @@ export function angular(options: PluginOptions = {}): Plugin[] {
   // inside it. A file can legally have multiple @Component classes — Angular
   // emits per-component HMR updates and we mirror that here.
   const componentsByFile = new Map<string, Set<string>>()
+
+  // The ones of them with a component that has no HMR code
+  // (`TransformResult.hasComponentWithoutHmr`): only a reload shows a new
+  // template or stylesheet of it.
+  const filesWithoutHmr = new Set<string>()
 
   // Files whose last transform reported an error. The page has no module for
   // them, so nothing in it can take an HMR update: an edit of the file, or of
@@ -1494,6 +1500,7 @@ export function angular(options: PluginOptions = {}): Plugin[] {
       forbidOrphanComponents: pluginOptions.forbidOrphanComponents,
       strictInjectionParameters: pluginOptions.strictInjectionParameters,
       strictStandalone: pluginOptions.strictStandalone,
+      ...templateCheckOptions,
       compileNonExportedClasses: pluginOptions.compileNonExportedClasses,
       legacyOptionalChaining: pluginOptions.legacyOptionalChaining,
       enableTemplateSourceLocations: pluginOptions.enableTemplateSourceLocations,
@@ -1769,6 +1776,11 @@ export function angular(options: PluginOptions = {}): Plugin[] {
     if (tsconfig === undefined) return
     const fromTsconfig = readAngularCompilerOptions(tsconfig)
     if (!fromTsconfig) return
+    const boolean = (value: unknown) => (typeof value === 'boolean' ? value : undefined)
+    templateCheckOptions = {
+      strictTemplates: boolean(fromTsconfig.strictTemplates),
+      fullTemplateTypeCheck: boolean(fromTsconfig.fullTemplateTypeCheck),
+    }
     const name = relative(process.cwd(), tsconfig) || tsconfig
     // Tests hand the hook a partial config.
     const logger = config.logger ?? console
@@ -1822,6 +1834,10 @@ export function angular(options: PluginOptions = {}): Plugin[] {
       )
     }
   }
+
+  // The tsconfig options that tell where ngtsc looks for a use of a class of
+  // `deferredImports` outside of `@defer`. They change no output.
+  let templateCheckOptions: Pick<TransformOptions, 'strictTemplates' | 'fullTemplateTypeCheck'> = {}
 
   // Helper: dispatch an HMR update for a specific component (identified
   // by its componentFile + className). Used by both external resource
@@ -1903,9 +1919,13 @@ export function angular(options: PluginOptions = {}): Plugin[] {
       dispatchedOwners.add(owner)
       // Nor has the page a module that was only compiled for a server. What
       // that rendered may be in the page.
-      const isFailed = failedFiles.has(owner)
-      if (isFailed || !componentsByFile.has(owner)) {
-        debugHmr('%s %s, triggering full reload', owner, isFailed ? 'failed' : 'is not loaded')
+      const reason = failedFiles.has(owner)
+        ? 'failed'
+        : !componentsByFile.has(owner)
+          ? 'is not loaded'
+          : filesWithoutHmr.has(owner) && 'has a component without HMR code'
+      if (reason) {
+        debugHmr('%s %s, triggering full reload', owner, reason)
         if (!reloaded) server.ws.send({ type: 'full-reload', path: '*' })
         reloaded = true
         handled = true
@@ -2669,7 +2689,21 @@ export function angular(options: PluginOptions = {}): Plugin[] {
           // `jit`), compiled or not: `main.ts` or `app.config.ts` may import a
           // partial library before any component.
           const importsJitCompiler = loadsJitCompiler && !id.startsWith('\0') && !isDtsFile(id)
-          if (!hasAngularDecorator && !mayNameSignals && !mayMissDecorator && !mayExportTypes) {
+          // With `useDefineForClassFields: false`, a derived class with fields
+          // needs the constructor `tsc` writes, or an Angular class that
+          // extends it here loses its dependencies.
+          const mayInheritConstructor =
+            !hasAngularDecorator &&
+            !mayExportTypes &&
+            !!pluginOptions.jit &&
+            DERIVED_CLASS_REGEX.test(code)
+          if (
+            !hasAngularDecorator &&
+            !mayNameSignals &&
+            !mayMissDecorator &&
+            !mayExportTypes &&
+            !mayInheritConstructor
+          ) {
             // Not compiled any more: it reads no other file through us.
             if (readerScriptDeps.has(id)) recordScriptDeps(id, [])
             failedFiles.delete(id)
@@ -2684,8 +2718,12 @@ export function angular(options: PluginOptions = {}): Plugin[] {
             const result = await transformFile(
               code,
               id,
-              // The JIT transform returns a file without a decorator as it is.
-              { ...transformOptionsFor(id, !!options?.ssr, this as any), jit: false },
+              // The JIT transform only writes the constructors in a file
+              // without a decorator.
+              {
+                ...transformOptionsFor(id, !!options?.ssr, this as any),
+                jit: mayInheritConstructor,
+              },
               emptyResources().resources,
             )
             // Same as for a component below: watch the files the compiler
@@ -3001,6 +3039,8 @@ export function angular(options: PluginOptions = {}): Plugin[] {
             }
 
             componentsByFile.set(id, classNamesInFile)
+            if (result.hasComponentWithoutHmr) filesWithoutHmr.add(id)
+            else filesWithoutHmr.delete(id)
             for (const className of classNamesInFile) {
               debugHmr('registered: %s -> %s', id, className)
             }

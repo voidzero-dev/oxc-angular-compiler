@@ -20,7 +20,8 @@
  *   prebundling.
  * - `useDefineForClassFields: false` in the tsconfig reaches the classes the
  *   transform lowers: built and dev-served, field initializers run after the
- *   parameter properties are assigned.
+ *   parameter properties are assigned. A class without a decorator, in a file
+ *   without one, still passes the dependencies of its base class on.
  */
 import { mkdirSync, mkdtempSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
 import { createRequire } from 'node:module'
@@ -739,6 +740,34 @@ describe('JIT class fields', () => {
     const native = classFieldsApp()
     const defined = await evaluate(native, await buildApp(native))
     expect(defined.values).toEqual([undefined, undefined, undefined])
+  }, 60_000)
+
+  it('keeps the dependencies inherited through a class without a decorator', async () => {
+    const root = classFieldsApp(false)
+    write(
+      join(root, 'src/base.ts'),
+      `import { Injectable } from '@angular/core';
+@Injectable() export class Http { name = 'http'; }
+@Injectable() export class Base { constructor(readonly http: Http) {} }
+`,
+    )
+    write(
+      join(root, 'src/middle.ts'),
+      `import { Base } from './base';
+export class Middle extends Base { names = [this.http?.name]; }
+`,
+    )
+    write(
+      join(root, 'src/main.ts'),
+      `import { Injectable, Injector } from '@angular/core';
+import { Http } from './base';
+import { Middle } from './middle';
+@Injectable() export class Users extends Middle {}
+export const values = Injector.create({ providers: [Http, Users] }).get(Users).names;
+`,
+    )
+    const { values } = await evaluate(root, await buildApp(root))
+    expect(values).toEqual(['http'])
   }, 60_000)
 
   it("runs a dev-served component's initializers after them too", async () => {

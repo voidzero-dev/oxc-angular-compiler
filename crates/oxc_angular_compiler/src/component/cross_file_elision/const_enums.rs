@@ -209,6 +209,15 @@ impl Inner {
         self.resolve_types_from(self.modules.id(&from_file.to_string_lossy()), spec)
     }
 
+    /// Whether the module `file` exports `name`. `None` when that can't be told: one of the
+    /// modules on the way can't be read.
+    pub(super) fn exports_name(&self, file: FileId, name: &str) -> Option<bool> {
+        match self.export_path(file, &[name], 0, &mut Walked::default(), &|_| true) {
+            None => Some(false),
+            Some(is_known) => is_known.then_some(true),
+        }
+    }
+
     /// `at_end` of the binding `path` ends at, when the module `file`
     /// exports `path[0]`: `Some(T::default())` when unsure, `None` when it
     /// doesn't export that name, or `walked` was there already.
@@ -411,19 +420,9 @@ impl Binding {
 }
 
 /// The [`EnumShape`] of `program`. `declaration_file` is whether it is a
-/// `.d.ts` file: without `export {}`, `export ... from`, `export *`,
-/// `export =` or `export default <expr>`, its top-level declarations are
-/// exported even without `export` (TypeScript's `ExportContext`).
+/// `.d.ts` file (see [`crate::util::exports_every_declaration`]).
 fn collect_enum_shape(program: &Program<'_>, declaration_file: bool) -> EnumShape {
-    let export_context = declaration_file
-        && !program.body.iter().any(|stmt| match stmt {
-            Statement::ExportNamedDeclaration(_)
-            | Statement::ExportFromDeclaration(_)
-            | Statement::ExportAllDeclaration(_)
-            | Statement::TSExportAssignment(_) => true,
-            Statement::ExportDefaultDeclaration(export) => export.declaration.is_expression(),
-            _ => false,
-        });
+    let export_context = declaration_file && crate::util::exports_every_declaration(program);
     let mut shape = EnumShape::default();
     let values = &EnumValues { program, scoping: OnceCell::new() };
     let mut walk = Walk { values, next_block: 0, blocks: Vec::new() };

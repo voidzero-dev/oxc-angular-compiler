@@ -35,6 +35,7 @@ use crate::directive::{
     Budget, Evaluator, ForeignRef, ImportValueResolver, RefKind, StaticValue, StringConsts,
     TransformFunction, Value,
 };
+use crate::ng_module::module_with_providers::OutsideCall;
 pub use modules::ModuleCache;
 use modules::{FileFacts, FileSet, Modules};
 
@@ -44,6 +45,8 @@ mod input_transform;
 mod modules;
 mod ng_module_scope;
 mod project_tsconfig;
+
+pub(crate) use ng_module_scope::{ImportedClass, ImportedKind};
 
 pub(crate) use const_enums::PathEnd;
 
@@ -229,6 +232,10 @@ struct ParsedFileResolver {
 }
 
 impl ImportValueResolver for ParsedFileResolver {
+    fn module_call(&self, module: &str, path: &[&str], modules: bool) -> Option<OutsideCall> {
+        self.inner.upgrade()?.module_call(&self.from_file, module, path, modules)
+    }
+
     fn resolve(&self, module: &str, name: &str) -> Option<StaticValue> {
         let value = self.inner.upgrade()?.resolve_export_value(module, name, &self.from_file)?;
         Some(reached_through(value, Some(module)))
@@ -288,6 +295,10 @@ pub(crate) struct CrossFileResolver {
 }
 
 impl ImportValueResolver for CrossFileResolver {
+    fn module_call(&self, module: &str, path: &[&str], modules: bool) -> Option<OutsideCall> {
+        self.inner.module_call(&self.from_file, module, path, modules)
+    }
+
     fn resolve(&self, module: &str, name: &str) -> Option<StaticValue> {
         let value = self.inner.resolve_export_value(module, name, &self.from_file)?;
         Some(reached_through(value, Some(module)))
@@ -322,6 +333,10 @@ impl ImportValueResolver for CrossFileResolver {
 
     fn imported_name(&self, target: &ForeignRef, source: &str) -> Option<ImportedName> {
         self.inner.foreign_name(target, &self.from_file, source)
+    }
+
+    fn import_failure(&self, target: &ForeignRef) -> Option<(String, String)> {
+        self.inner.import_failure(target, &self.from_file)
     }
 
     fn host_directive(

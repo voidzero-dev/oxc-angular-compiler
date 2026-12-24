@@ -3903,3 +3903,47 @@ describe('a template edited while its component fails to compile', () => {
     expect(fixed).not.toContain('Before')
   })
 })
+
+describe('a component without HMR code', () => {
+  it('takes a reload of the page for its template and stylesheet', async () => {
+    const component = join(appDir, 'in-namespace.component.ts')
+    const template = join(appDir, 'in-namespace.component.html')
+    const style = join(appDir, 'in-namespace.component.css')
+    const source = `
+      import { Component } from '@angular/core';
+      export namespace N {
+        @Component({
+          selector: 'app-in-namespace',
+          templateUrl: './in-namespace.component.html',
+          styleUrl: './in-namespace.component.css',
+        })
+        export class InNamespace {}
+      }
+      @Component({ selector: 'app-beside', template: 'beside' })
+      export class Beside {}
+    `
+    writeFileSync(component, source)
+    writeFileSync(template, '<h1>Before</h1>')
+    writeFileSync(style, 'h1 { color: red }')
+
+    const plugin = getAngularPlugin()
+    const server = await setupPluginWithServer(plugin)
+    if (!plugin.transform || typeof plugin.transform === 'function') {
+      throw new Error('Expected plugin transform handler')
+    }
+    const { code } = (await plugin.transform.handler.call(
+      { error() {}, warn() {}, addWatchFile() {} } as any,
+      source,
+      component,
+    )) as { code: string }
+    expect(code).toContain('Beside_HmrLoad')
+    expect(code).not.toContain('InNamespace_HmrLoad')
+
+    for (const file of [template, style]) {
+      server._wsMessages.length = 0
+      writeFileSync(file, file === style ? 'h1 { color: blue }' : '<h1>After</h1>')
+      await callHandleHotUpdate(plugin, createMockHmrContext(file, [], server))
+      expect(server._wsMessages).toEqual([{ type: 'full-reload', path: '*' }])
+    }
+  })
+})

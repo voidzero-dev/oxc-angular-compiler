@@ -326,10 +326,11 @@ export class Y {}
     assert_eq!(code.matches(&expected).count(), 2, "{code}");
 }
 
+/// The JIT `signalInputsTransform` keeps the name of the field, for its `debugName`, since
+/// 22.3.0-next.3. Compared with ngtsc 22.3.0-next.2, 22.3.0-next.3 and 22.3.4.
 #[test]
 fn jit_forced_class() {
-    let code = transform(
-        r"
+    let source = r"
 import { Component, ElementRef, Input, input, model, viewChild, signal } from '@angular/core';
 @Component({ jit: true, selector: 'x', template: '', providers: [{ provide: 'k', useFactory: () => { const fromJit = signal(0); return fromJit; } }] })
 export class X {
@@ -344,8 +345,19 @@ export class X {
 export default class {
   anon = input('a');
 }
-",
-    );
+";
+    let transform_for = |version: &str| {
+        let angular_version = AngularVersion::parse(version);
+        transform_with(source, &TransformOptions { angular_version, ..Default::default() })
+    };
+    for code in [transform(source), transform_for("22.3.0-next.3"), transform_for("22.3.4")] {
+        assert!(code.contains(&format!("name = input('a', {});", spread("name"))), "{code}");
+        assert!(
+            code.contains(&format!("req = input.required<string>({});", spread("req"))),
+            "{code}"
+        );
+    }
+    let code = transform_for("22.3.0-next.2");
     assert_parses(&code);
     // The decorator moves into `__decorate` with its debugName.
     let from_jit = format!("const fromJit = signal(0, {});", spread("fromJit"));

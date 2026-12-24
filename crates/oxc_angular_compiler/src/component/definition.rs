@@ -1223,7 +1223,8 @@ fn generate_host_directives_feature<'a>(
 /// references to the module's export, like ngtsc's `toR3Reference`:
 /// `i1.MyDirective` (also for `import { MyDirective as Alias }`), `i1.default`
 /// for a default import, and `i1["s-dir"]` for a string export name. For local
-/// directives, generates bare variable references like `MyDirective`.
+/// directives, generates bare variable references like `MyDirective`. Since
+/// 22.3.2, a class this file has a name for is referred to by it.
 ///
 /// See: packages/compiler/src/render3/view/compiler.ts:689-692
 pub(crate) fn create_directive_reference<'a>(
@@ -1231,6 +1232,9 @@ pub(crate) fn create_directive_reference<'a>(
     directive: &HostDirectiveMetadata<'a>,
     namespace_registry: &mut NamespaceRegistry<'a>,
 ) -> OutputExpression<'a> {
+    if let Some(name) = directive.name_in_file {
+        return name.to_expression(allocator);
+    }
     let export = directive.export_name.unwrap_or(directive.directive);
     // Imported directive - use namespace.DirectiveName (e.g., i1.ExternalDir).
     // `ns.X` whose namespace import has no module to alias: as written.
@@ -1271,6 +1275,7 @@ fn create_host_directives_arg<'a>(
         .iter()
         .map(|directive| R3HostDirectiveMetadata {
             directive: create_directive_reference(allocator, directive, namespace_registry),
+            name_in_file: None,
             is_forward_reference: directive.is_forward_reference,
             has_mapping_keys: directive.has_mapping_keys,
             inputs: OxcVec::from_iter_in(directive.inputs.iter().copied(), &allocator),

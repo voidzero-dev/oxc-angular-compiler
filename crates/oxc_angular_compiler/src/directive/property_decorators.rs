@@ -1839,8 +1839,23 @@ fn host_binding_name<'a>(
         return Err(FatalError::new(ErrorCode::DecoratorArityWrong, message, decorator.span));
     }
     let message = || "@HostBinding's argument must be a string".to_string();
-    host_string(allocator, evaluate_argument(arg, consts))
-        .map_err(|value| value_error("@HostBinding", message, &value, decorator.span, consts))
+    host_string(allocator, evaluate_argument(arg, consts)).map_err(|value| {
+        let error = value_error("@HostBinding", message, &value, decorator.span, consts);
+        traced_argument(error, &value, arg, consts)
+    })
+}
+
+/// [`FatalError::traced`] for the argument `arg`.
+fn traced_argument<'a>(
+    error: FatalError,
+    value: &Value<'a>,
+    arg: &'a Argument<'a>,
+    consts: &super::StringConsts<'a>,
+) -> FatalError {
+    match arg.as_expression() {
+        Some(expr) => error.traced(value, expr, &Evaluator::new(consts)),
+        None => error,
+    }
 }
 
 /// The arguments of a member decorator, none for a bare `@HostListener`.
@@ -1995,7 +2010,9 @@ pub(crate) fn host_member_error<'a>(
             Ok(name) => name,
             Err(error) => return Some(error),
         };
-        if verify && let Some(error) = super::decorator::host_binding_decorator_error(name.as_str())
+        if verify
+            && let Some(error) =
+                super::decorator::host_binding_decorator_error(name.as_str(), angular_version)
         {
             return Some(FatalError::new(ErrorCode::HostBindingParseError, error, decorator.span));
         }
@@ -2026,20 +2043,33 @@ fn host_listener_config<'a>(
         ));
     }
     let message = || "@HostListener's event name argument must be a string".to_string();
-    let event_name = host_string(allocator, evaluate_argument(event, consts))
-        .map_err(|value| value_error(SUBJECT, message, &value, event.span(), consts))?;
+    let event_name = host_string(allocator, evaluate_argument(event, consts)).map_err(|value| {
+        let error = value_error(SUBJECT, message, &value, event.span(), consts);
+        traced_argument(error, &value, event, consts)
+    })?;
     if let Some(arg) = args.get(1) {
         let Value::Array(items) = evaluate_argument(arg, consts) else {
             let value = evaluate_argument(arg, consts);
             let message = || "@HostListener's second argument must be a string array".to_string();
-            return Err(value_error(SUBJECT, message, &value, arg.span(), consts));
+            let error = value_error(SUBJECT, message, &value, arg.span(), consts);
+            return Err(traced_argument(error, &value, arg, consts));
         };
         for (position, item) in items.into_iter().enumerate() {
             let message = || {
                 format!("Failed to resolve @HostListener.args at position {position} to a string")
             };
-            let item = host_string(allocator, item)
-                .map_err(|value| value_error(SUBJECT, message, &value, arg.span(), consts))?;
+            let item = host_string(allocator, item).map_err(|value| {
+                let error = value_error(SUBJECT, message, &value, arg.span(), consts);
+                match arg.as_expression() {
+                    Some(expr) => error.traced_part(
+                        &value,
+                        expr,
+                        &[&position.to_string()],
+                        &Evaluator::new(consts),
+                    ),
+                    None => error,
+                }
+            })?;
             handler_args.push(item);
         }
     }
@@ -2476,7 +2506,8 @@ fn decorator_query<'a>(
                         item,
                         node.span(),
                         consts,
-                    ));
+                    )
+                    .traced_part(item, node, &[&i.to_string()], evaluator));
                 };
                 selectors.push(Ident::from(allocator.alloc_str(s)));
             }
@@ -2512,7 +2543,8 @@ fn decorator_query<'a>(
                     &other,
                     span,
                     consts,
-                )),
+                )
+                .traced(&other, value, evaluator)),
             };
             match key.as_str() {
                 "read" => config.read = convert_oxc_expression(allocator, value, source_text),

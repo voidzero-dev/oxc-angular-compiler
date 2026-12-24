@@ -2,7 +2,8 @@
 //!
 //! Expected text is what `@angular/compiler-cli` 22.2.4 writes for the same
 //! sources (full and partial JS, and the `.d.ts`), compared with whitespace
-//! removed. Two known differences:
+//! removed; the tests of the names the file has for the classes are about 22.3.2
+//! and later. Two known differences:
 //! - ngtsc writes `forwardRef(() => X)` in partial output, oxc writes
 //!   `forwardRef(() => X)`.
 //! - For a string export name (`export { X as "s-dir" }`) ngtsc writes
@@ -10,7 +11,7 @@
 
 use oxc_allocator::Allocator;
 use oxc_angular_compiler::{
-    CompilationMode, TransformOptions, TransformResult, transform_angular_file,
+    AngularVersion, CompilationMode, TransformOptions, TransformResult, transform_angular_file,
 };
 
 const MODES: [CompilationMode; 2] = [CompilationMode::Full, CompilationMode::Partial];
@@ -18,9 +19,17 @@ const MODES: [CompilationMode; 2] = [CompilationMode::Full, CompilationMode::Par
 const HEADER: &str = "import { Component, Directive, forwardRef, Input, Output, EventEmitter } from '@angular/core';\n";
 
 fn transform(source: &str, mode: CompilationMode) -> TransformResult {
+    transform_for(source, mode, Some("22.2.4"))
+}
+
+fn transform_for(source: &str, mode: CompilationMode, version: Option<&str>) -> TransformResult {
     let allocator = Allocator::default();
     let source = format!("{HEADER}{source}");
-    let options = TransformOptions { compilation_mode: mode, ..Default::default() };
+    let options = TransformOptions {
+        compilation_mode: mode,
+        angular_version: version.map(|version| AngularVersion::parse(version).unwrap()),
+        ..Default::default()
+    };
     let result = transform_angular_file(&allocator, "src/test.ts", &source, Some(&options), None);
     assert!(!result.has_errors(), "{:?}", result.diagnostics);
     result
@@ -519,4 +528,75 @@ const u = Date.now();
         let start = source.find("hostDirectives: ").unwrap() + "hostDirectives: ".len();
         assert_eq!((label.offset() as usize, label.len() as usize), (start, expr.len()), "{expr}");
     }
+}
+
+// ---- names of the file, 22.3.2 ------------------------------------------------
+
+/// Since 22.3.2 (there is no 22.3.1) the JavaScript names a class like the file does; the `.d.ts`
+/// still imports it. Compared with ngtsc 22.3.0, 22.3.2 and 22.3.4.
+#[test]
+fn classes_are_named_as_in_the_file_since_22_3_2() {
+    let source = r"import { H, G as Ren } from './dep';
+import Dflt from './dflt';
+import * as ns from './dep';
+const LOCAL = [H, { directive: Ren }];
+const V = ns.H;
+const W = V;
+@Directive({ selector: 'loc' }) export class Loc {}
+@Component({ selector: 'a', template: '', hostDirectives: LOCAL }) export class A {}
+@Component({ selector: 'b', template: '', hostDirectives: [Dflt, ...LOCAL, V, W, Loc] }) export class B {}
+@Directive({ selector: 'c', hostDirectives: [{ directive: forwardRef(() => Ren) }] }) export class C {}
+@Directive({ selector: 'd', hostDirectives: [Dflt, ns.H, { directive: ns.G, inputs: ['a: b'] }] }) export class D {}";
+    for version in [None, Some("22.3.2"), Some("22.3.4")] {
+        let full = transform_for(source, CompilationMode::Full, version);
+        assert_has(&full.code, "i0.ɵɵHostDirectivesFeature([H, Ren])");
+        assert_has(&full.code, "i0.ɵɵHostDirectivesFeature([Dflt, H, Ren, V, V, Loc])");
+        assert_has(&full.code, "i0.ɵɵHostDirectivesFeature(function() { return [Ren]; })");
+        assert_has(
+            &full.code,
+            r#"i0.ɵɵHostDirectivesFeature([Dflt, ns.H, { directive: ns.G, inputs: ["a", "b"] }])"#,
+        );
+        let partial = transform_for(source, CompilationMode::Partial, version);
+        assert_has(&partial.code, "hostDirectives: [{ directive: H }, { directive: Ren }]");
+        assert_has(&partial.code, "hostDirectives: [{ directive: i0.forwardRef(() => Ren) }]");
+        assert_has(&partial.code, "hostDirectives: [{ directive: Dflt }, { directive: ns.H }, {");
+        for result in [&full, &partial] {
+            assert_imports(&result.code, &[("i0", "@angular/core")]);
+            for import in ["{ H, G as Ren } from './dep'", "Dflt from './dflt'", "* as ns from"] {
+                assert_has(&result.code, &format!("import {import}"));
+            }
+            assert_has(
+                dts(result, "D"),
+                "[{ directive: typeof i2.default; inputs: {}; outputs: {}; }, { directive: typeof i1.H; inputs: {}; outputs: {}; }, { directive: typeof i1.G; inputs: {",
+            );
+            assert_eq!(dts_import(result, "D", "i1"), "./dep");
+        }
+    }
+    let full = transform_for(source, CompilationMode::Full, Some("22.3.0"));
+    assert_has(&full.code, "i0.ɵɵHostDirectivesFeature([i1.H, i1.G])");
+    assert_has(&full.code, "i0.ɵɵHostDirectivesFeature([i2.default, i1.H, i1.G, i1.H, i1.H, Loc])");
+    assert_has(&full.code, "i0.ɵɵHostDirectivesFeature(function() { return [i1.G]; })");
+    let partial = transform_for(source, CompilationMode::Partial, Some("22.3.0"));
+    assert_has(&partial.code, "hostDirectives: [{ directive: i1.H }, { directive: i1.G }]");
+}
+
+/// Without class metadata only the feature names the classes: their imports stay.
+#[test]
+fn imports_of_the_named_classes_stay_without_class_metadata() {
+    let source = "import { Component } from '@angular/core';
+import { H } from './dep';
+import Dflt, { G } from './dflt';
+import * as ns from './ns';
+import { T } from './t';
+@Component({ selector: 'a', template: '', hostDirectives: [H, Dflt, { directive: ns.N }] }) export class A { t?: T; g?: G }";
+    let allocator = Allocator::default();
+    let options = TransformOptions { emit_class_metadata: false, ..Default::default() };
+    let result = transform_angular_file(&allocator, "src/test.ts", source, Some(&options), None);
+    assert!(!result.has_errors(), "{:?}", result.diagnostics);
+    assert_has(&result.code, "i0.ɵɵHostDirectivesFeature([H, Dflt, ns.N])");
+    let code = result.code.replace('"', "'");
+    for import in ["{ H } from './dep'", "Dflt from './dflt'", "* as ns from './ns'"] {
+        assert_has(&code, &format!("import {import}"));
+    }
+    assert!(!result.code.contains("./t"), "{}", result.code);
 }

@@ -26,7 +26,8 @@ no longer exists.
   `injectDtsDeclarations` and turns errors into `ts.Diagnostic`s. Diagnostics are gathered in
   ngtsc's order, and TypeScript's own errors come from the untouched sources. A diagnostic has the
   code, position, text and other places that Oxc's error has. The driver only moves the text that
-  ngtsc chains to a message (`CHAINED_TEXT`), and gives an error without a code the code 0.
+  ngtsc chains to a message (`CHAINED_TEXT`) or has at a class of another file
+  (`RELATED_IN_OTHER_FILE`), and gives an error without a code the code 0.
 
 Upstream also relaxes assertions for its preprocessor in a few files. The harness turns that off
 (`RELAXES_ASSERTIONS` in `src/prepare.ts`), so Oxc is held to what ngtsc does.

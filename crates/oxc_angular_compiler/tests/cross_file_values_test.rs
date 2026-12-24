@@ -7,7 +7,9 @@
 #![cfg(feature = "cross_file_elision")]
 
 use oxc_allocator::Allocator;
-use oxc_angular_compiler::{TransformOptions, TransformResult, transform_angular_file};
+use oxc_angular_compiler::{
+    AngularVersion, TransformOptions, TransformResult, transform_angular_file,
+};
 use tempfile::TempDir;
 
 fn create_test_file(dir: &std::path::Path, name: &str, content: &str) -> std::path::PathBuf {
@@ -587,7 +589,8 @@ import {{ K, arrow, mixed, lists, loop, hf }} from './v';
 }
 
 /// ngtsc refers to a host directive by its export from the file that declares
-/// it, however the metadata reaches the class.
+/// it, however the metadata reaches the class. Since 22.3.2, only when this file
+/// has no name for it. Compared with ngtsc 22.3.0 and 22.3.4.
 #[test]
 fn host_directives_name_the_declaring_file() {
     let dir = TempDir::new().unwrap();
@@ -617,44 +620,133 @@ export function pick() { return im.Tip; }
 export const FWD = forwardRef(() => im.Tip);
 ",
     );
-    for (expr, expected) in [
-        ("[deep.Tip]", "[i1.Tip]"),
-        ("[im.Tip]", "[i1.Tip]"),
-        ("[G.Tip]", "[i1.Tip]"),
-        ("[K]", "[i1.Tip]"),
-        ("[Tip]", "[i1.Tip]"),
-        ("[ReTip]", "[i1.Tip]"),
-        ("[b.deep.Tip, b.K]", "[i1.Tip,i1.Tip]"),
-        ("LIST", r#"[i1.Tip,{directive:i1.Tip,inputs:["tip","t"]}]"#),
-        ("[...LIST]", r#"[i1.Tip,{directive:i1.Tip,inputs:["tip","t"]}]"#),
-        ("[pick()]", "[i1.Tip]"),
-        ("[H.hidden]", "[i1.Shown]"),
-        ("[forwardRef(() => deep.Tip)]", "function(){return[i1.Tip];}"),
-        ("[FWD]", "function(){return[i1.Tip];}"),
+    for (expr, before, expected) in [
+        ("[deep.Tip]", "[i1.Tip]", None),
+        ("[im.Tip]", "[i1.Tip]", None),
+        ("[G.Tip]", "[i1.Tip]", None),
+        ("[K]", "[i1.Tip]", Some("[K]")),
+        ("[Tip]", "[i1.Tip]", Some("[Tip]")),
+        ("[ReTip]", "[i1.Tip]", Some("[ReTip]")),
+        ("[b.deep.Tip, b.K]", "[i1.Tip,i1.Tip]", Some("[i1.Tip,b.K]")),
+        ("[b.Tip, b.ReTip]", "[i1.Tip,i1.Tip]", Some("[b.Tip,b.ReTip]")),
+        ("LIST", r#"[i1.Tip,{directive:i1.Tip,inputs:["tip","t"]}]"#, None),
+        ("[...LIST]", r#"[i1.Tip,{directive:i1.Tip,inputs:["tip","t"]}]"#, None),
+        ("[pick()]", "[i1.Tip]", None),
+        ("[H.hidden]", "[i1.Shown]", None),
+        ("[forwardRef(() => deep.Tip)]", "function(){return[i1.Tip];}", None),
+        ("[FWD]", "function(){return[i1.Tip];}", None),
+        ("[{ directive: K }]", "[i1.Tip]", Some("[K]")),
     ] {
-        for decorator in ["Directive", "Component"] {
-            let result = transform(
-                &dir,
-                &format!(
-                    "import {{ Component, Directive, forwardRef }} from '@angular/core';
+        for (version, expected) in [("22.3.0", before), ("22.3.2", expected.unwrap_or(before))] {
+            for decorator in ["Directive", "Component"] {
+                let result = transform(
+                    &dir,
+                    &format!(
+                        "import {{ Component, Directive, forwardRef }} from '@angular/core';
 import * as b from './barrel';
 import {{ deep, im, G, K, Tip, ReTip, LIST, pick, H, FWD }} from './barrel';
 @{decorator}({{ selector: 'c', template: '', hostDirectives: {expr} }}) export class C {{}}
 "
-                ),
-                &resolve_options(),
-            );
-            assert!(!result.has_errors(), "{expr}: {}", error_messages(&result));
-            let compact: String = result.code.chars().filter(|c| !c.is_whitespace()).collect();
-            assert!(
-                compact.contains(&format!("i0.ɵɵHostDirectivesFeature({expected})")),
-                "{decorator} {expr}: {}",
-                result.code
-            );
-            assert!(result.code.contains("import * as i1 from './defs'"), "{}", result.code);
-            assert!(!result.code.contains("import * as i2"), "{}", result.code);
-            assert!(result.dts_declarations[0].members.contains("directive: typeof i1."));
+                    ),
+                    &TransformOptions {
+                        angular_version: AngularVersion::parse(version),
+                        ..resolve_options()
+                    },
+                );
+                assert!(!result.has_errors(), "{expr}: {}", error_messages(&result));
+                let compact: String = result.code.chars().filter(|c| !c.is_whitespace()).collect();
+                assert!(
+                    compact.contains(&format!("i0.ɵɵHostDirectivesFeature({expected})")),
+                    "{version} {decorator} {expr}: {}",
+                    result.code
+                );
+                assert_eq!(
+                    result.code.contains("import * as i1 from './defs'"),
+                    expected.contains("i1."),
+                    "{}",
+                    result.code
+                );
+                assert!(!result.code.contains("import * as i2"), "{}", result.code);
+                assert!(result.dts_declarations[0].members.contains("directive: typeof i1."));
+            }
         }
+    }
+}
+
+/// NG3004: ngtsc's `assertEmittableInputType` for a function of another file.
+/// The error is at the type there.
+#[test]
+fn types_of_imported_transforms_are_exported() {
+    let dir = TempDir::new().unwrap();
+    let util = "import {Other} from './other';
+interface Internal { foo: boolean; }
+class Klass { foo = 1; }
+interface Listed { foo: boolean; }
+interface Aliased { foo: boolean; }
+export {Listed, Aliased as Renamed};
+export interface Wrap<T> { value: T; }
+export function plain(val: Internal) { return 1; }
+export function inner(val: {value: Internal}) { return 1; }
+export function generic(val: Wrap<Internal>) { return 1; }
+export function listed(val: Listed | Aliased) { return 1; }
+export function other(val: Other) { return 1; }
+export function klass(val: Klass) { return 1; }
+export function typeParam(val: <T>(x: T) => void) { return 1; }
+export function indexed(val: Internal['foo']) { return 1; }
+export function mapped(val: {[K in 'a' | 'b']: K}) { return 1; }
+export function query(val: typeof Klass) { return 1; }
+export function global(val: Partial<Wrap<string>>) { return 1; }
+export function self(this: Internal, val: string) { return 1; }
+export default function(val: Internal) { return 1; }
+";
+    create_test_file(dir.path(), "app/util.ts", util);
+    create_test_file(dir.path(), "app/other.ts", "export interface Other { x: 1 }");
+    for (transform_text, name) in [
+        ("plain", "Internal"),
+        ("inner", "Internal"),
+        ("generic", "Internal"),
+        ("listed", ""),
+        ("other", ""),
+        ("klass", "Klass"),
+        ("typeParam", "T"),
+        ("indexed", "Internal"),
+        ("mapped", "K"),
+        ("query", ""),
+        ("global", ""),
+        ("self", ""),
+        ("def", "Internal"),
+        ("util.plain", "Internal"),
+    ] {
+        let source = format!(
+            "import {{Directive, Input}} from '@angular/core';
+import * as util from './util';
+import def, {{plain, inner, generic, listed, other, klass, typeParam, indexed, mapped, query, global, \
+             self}} from './util';
+@Directive() export class A {{ @Input({{transform: {transform_text}}}) v!: number; }}
+"
+        );
+        let result = transform(&dir, &source, &resolve_options());
+        let errors: Vec<_> = result
+            .diagnostics
+            .iter()
+            .map(|d| {
+                let code = d.code.to_string();
+                let label = &d.labels.as_slice()[0];
+                let start = label.offset() as usize;
+                let text = &source[start..start + label.len() as usize];
+                (code, d.message.to_string(), d.help.as_ref().unwrap().to_string(), text)
+            })
+            .collect();
+        let path = dir.path().join("app").join("util.ts");
+        let path = path.to_string_lossy().replace('\\', "/");
+        let expected = (
+            "NG3004".to_string(),
+            format!("Unable to import type {name}."),
+            format!("The symbol is not exported from {path}."),
+            transform_text,
+        );
+        let expected = if name.is_empty() { vec![] } else { vec![expected] };
+        assert_eq!(errors, expected, "{transform_text}");
     }
 }
 

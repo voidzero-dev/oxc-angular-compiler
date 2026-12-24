@@ -15,6 +15,7 @@ mod decorator_errors;
 #[cfg(feature = "cross_file_elision")]
 mod decorator_metadata;
 mod defer_resolver;
+mod deferred_imports;
 mod definition;
 mod dependency;
 mod hmr_fingerprint;
@@ -56,7 +57,7 @@ pub use metadata::{
     HostDirectiveMetadata, HostMetadata, ImportRef, LegacyControls, LifecycleMetadata, Prerelease,
     TemplateDependency, TemplateDependencyKind, ViewEncapsulation,
 };
-pub use namespace_registry::NamespaceRegistry;
+pub use namespace_registry::{FileNames, NamespaceRegistry};
 pub use transform::{
     CompiledComponent, ComponentHmrUpdate, ComponentHmrUpdateInput, ComponentResourceUrls,
     HmrTemplateCompileOutput, HostMetadataInput, ImportInfo, ImportMap, InlineStyle,

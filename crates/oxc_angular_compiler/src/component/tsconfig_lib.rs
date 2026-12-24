@@ -13,7 +13,8 @@
 //! (`lib.es2025.full.d.ts` for ES2025, `lib.esnext.full.d.ts` for ESNext).
 //! A missing `target` counts as ES2022: the Angular CLI raises any `target`
 //! below ES2022, or none, to ES2022 (`transformCompilerOptions` in
-//! @angular/build 22.3.0).
+//! @angular/build 22.3.0). Only with a `module` of Node.js, which the CLI
+//! doesn't use, it is what TypeScript derives (see [`module_has_iterator`]).
 //!
 //! Also [`isolated_modules`], [`import_helpers`] and
 //! [`use_define_for_class_fields`], which oxc_resolver's tsconfig leaves out.
@@ -54,6 +55,8 @@ type Cache = FxHashMap<PathBuf, Entry>;
 #[derive(Clone, Copy)]
 struct Values {
     iterator: IteratorValue,
+    /// `iterator` with TypeScript 6.
+    iterator_in_typescript_6: IteratorValue,
     isolated_modules: bool,
     import_helpers: bool,
     use_define_for_class_fields: Option<bool>,
@@ -71,10 +74,11 @@ pub(crate) struct IteratorValue {
 
 static CACHE: LazyLock<Mutex<Cache>> = LazyLock::new(Mutex::default);
 
-/// Whether the global `Iterator` has a value under the tsconfig at `path`.
-/// `false` when it can't be read.
-pub(crate) fn iterator_has_value(path: &Path) -> IteratorValue {
-    options_of(path).iterator
+/// Whether the global `Iterator` has a value under the tsconfig at `path`, for
+/// TypeScript 6 or an older version. `false` when it can't be read.
+pub(crate) fn iterator_has_value(path: &Path, typescript_6: bool) -> IteratorValue {
+    let values = options_of(path);
+    if typescript_6 { values.iterator_in_typescript_6 } else { values.iterator }
 }
 
 /// Whether the tsconfig at `path` sets `isolatedModules`. `false` when it
@@ -91,8 +95,8 @@ pub fn import_helpers(path: &Path) -> bool {
 
 /// `useDefineForClassFields` under the tsconfig at `path`: without it, whether
 /// `target` is ES2022 or newer, as in TypeScript. A missing `target` counts as
-/// an older one, as for Vite's TypeScript transform and the Angular CLI (which
-/// then raises it to ES2022). `None` when a config that could set them can't
+/// an older one, whatever `module` is, as for Vite's TypeScript transform and
+/// the Angular CLI (which then raises it to ES2022). `None` when a config that could set them can't
 /// be read.
 pub(crate) fn use_define_for_class_fields(path: &Path) -> Option<bool> {
     options_of(path).use_define_for_class_fields
@@ -107,10 +111,14 @@ fn options_of(path: &Path) -> Values {
     let (options, known, files) = read_options(path);
     let lib = options.lib.flatten();
     let target = options.target.flatten();
-    let has_value = match (&lib, &target) {
+    let has_value = |typescript_6| match (&lib, &target) {
         (Some(libs), _) => libs.iter().any(|lib| ITERATOR_VALUE_LIBS.contains(&lib.as_str())),
         (None, Some(target)) => matches!(target.as_str(), "es2025" | "esnext"),
-        (None, None) => false,
+        (None, None) => options
+            .module
+            .as_ref()
+            .and_then(Option::as_deref)
+            .is_some_and(|module| module_has_iterator(module, typescript_6)),
     };
     let use_define_for_class_fields =
         options.use_define_for_class_fields.flatten().or_else(|| match &target {
@@ -118,7 +126,8 @@ fn options_of(path: &Path) -> Values {
             None => known.then_some(false),
         });
     let values = Values {
-        iterator: IteratorValue { has_value, known },
+        iterator: IteratorValue { has_value: has_value(false), known },
+        iterator_in_typescript_6: IteratorValue { has_value: has_value(true), known },
         isolated_modules: options.isolated_modules.flatten().unwrap_or_default(),
         import_helpers: options.import_helpers.flatten().unwrap_or_default(),
         use_define_for_class_fields,
@@ -136,6 +145,18 @@ fn options_of(path: &Path) -> Values {
     values
 }
 
+/// Whether `Iterator` has a value with `module` and neither `lib` nor `target`.
+/// TypeScript 5 derives the target from it: ESNext for `nodenext`, ES2022 or
+/// ES2023 for `node16` to `node20`, none of which declares one. TypeScript 6
+/// takes ES2025.
+fn module_has_iterator(module: &str, typescript_6: bool) -> bool {
+    match module {
+        "nodenext" => true,
+        "node16" | "node18" | "node20" => typescript_6,
+        _ => false,
+    }
+}
+
 /// Whether `target`, in lower case, is `es2022` to `es20..` or `esnext`.
 fn is_es2022_or_newer(target: &str) -> bool {
     match target.strip_prefix("es") {
@@ -150,12 +171,13 @@ fn is_es2022_or_newer(target: &str) -> bool {
 /// option as unset then, whatever a base config says.
 type Setting<T> = Option<Option<T>>;
 
-/// The `lib` and `target` of a tsconfig, lowercased, and its `isolatedModules`,
-/// `importHelpers` and `useDefineForClassFields`.
+/// The `lib`, `target` and `module` of a tsconfig, lowercased, and its
+/// `isolatedModules`, `importHelpers` and `useDefineForClassFields`.
 #[derive(Default)]
 struct LibOptions {
     lib: Setting<Vec<String>>,
     target: Setting<String>,
+    module: Setting<String>,
     isolated_modules: Setting<bool>,
     import_helpers: Setting<bool>,
     use_define_for_class_fields: Setting<bool>,
@@ -202,6 +224,7 @@ fn read_options(path: &Path) -> (LibOptions, bool, Option<StampedPaths>) {
         options = LibOptions {
             lib: options.lib.or(set.lib),
             target: options.target.or(set.target),
+            module: options.module.or(set.module),
             isolated_modules: options.isolated_modules.or(set.isolated_modules),
             import_helpers: options.import_helpers.or(set.import_helpers),
             use_define_for_class_fields: options
@@ -257,8 +280,8 @@ fn parse_config(text: &str) -> Option<Config> {
         ),
         _ => None,
     });
-    let target =
-        option("target").map(|target| string(target).map(|target| target.to_ascii_lowercase()));
+    let lowercased =
+        |name| option(name).map(|value| string(value).map(|value| value.to_ascii_lowercase()));
     let boolean = |name| {
         option(name).map(|value| match value {
             Expression::BooleanLiteral(value) => Some(value.value),
@@ -267,7 +290,8 @@ fn parse_config(text: &str) -> Option<Config> {
     };
     let options = LibOptions {
         lib,
-        target,
+        target: lowercased("target"),
+        module: lowercased("module"),
         isolated_modules: boolean("isolatedModules"),
         import_helpers: boolean("importHelpers"),
         use_define_for_class_fields: boolean("useDefineForClassFields"),
@@ -353,25 +377,50 @@ mod tests {
             "{ \"extends\": \"./base\", \"compilerOptions\": { \"target\": \"ES2022\" } }",
         );
         let known = |has_value| IteratorValue { has_value, known: true };
-        assert_eq!(iterator_has_value(&child), known(true));
+        assert_eq!(iterator_has_value(&child, true), known(true));
         let es2022 = write(
             "es2022.json",
             "{ \"extends\": \"./base.json\", \"compilerOptions\": { \"lib\": [\"es2022\"] } }",
         );
-        assert_eq!(iterator_has_value(&es2022), known(false));
+        assert_eq!(iterator_has_value(&es2022, true), known(false));
         let target = write("target.json", "{ \"compilerOptions\": { \"target\": \"ESNext\" } }");
-        assert_eq!(iterator_has_value(&target), known(true));
+        assert_eq!(iterator_has_value(&target, true), known(true));
         let none = write("none.json", "{}");
-        assert_eq!(iterator_has_value(&none), known(false));
+        assert_eq!(iterator_has_value(&none, true), known(false));
         // A config that can't be read, or whose `extends` can't be, gives a
         // guess.
         let guess = |has_value| IteratorValue { has_value, known: false };
-        assert_eq!(iterator_has_value(&dir.path().join("missing.json")), guess(false));
+        assert_eq!(iterator_has_value(&dir.path().join("missing.json"), true), guess(false));
         let broken = write(
             "broken.json",
             "{ \"extends\": \"./missing\", \"compilerOptions\": { \"lib\": [\"esnext\"] } }",
         );
-        assert_eq!(iterator_has_value(&broken), guess(true));
+        assert_eq!(iterator_has_value(&broken, true), guess(true));
+    }
+
+    /// Checked with `Iterator` as a value under TypeScript 5.6.3, 5.8.3, 5.9.3
+    /// and 6.0.3.
+    #[test]
+    fn derives_the_target_from_a_module_of_node() {
+        for (options, older, typescript_6) in [
+            ("\"module\": \"Node16\"", false, true),
+            ("\"module\": \"node18\"", false, true),
+            ("\"module\": \"node20\"", false, true),
+            ("\"module\": \"NodeNext\"", true, true),
+            ("\"module\": \"nodenext\", \"target\": \"es2022\"", false, false),
+            ("\"module\": \"nodenext\", \"lib\": [\"es2024\"]", false, false),
+            ("\"module\": \"node16\", \"target\": \"esnext\"", true, true),
+            ("\"module\": \"esnext\"", false, false),
+        ] {
+            let dir = tempfile::TempDir::new().unwrap();
+            let base = dir.path().join("base.json");
+            let path = dir.path().join("tsconfig.json");
+            std::fs::write(&base, format!("{{ \"compilerOptions\": {{ {options} }} }}")).unwrap();
+            std::fs::write(&path, "{ \"extends\": \"./base.json\" }").unwrap();
+            let known = |has_value| IteratorValue { has_value, known: true };
+            assert_eq!(iterator_has_value(&path, false), known(older), "{options}");
+            assert_eq!(iterator_has_value(&path, true), known(typescript_6), "{options}");
+        }
     }
 
     #[test]
@@ -409,6 +458,7 @@ mod tests {
         write("off.json", "{ \"compilerOptions\": { \"useDefineForClassFields\": false } }");
         for (options, expected) in [
             ("", Some(false)),
+            ("\"module\": \"nodenext\"", Some(false)),
             ("\"target\": \"ES2021\"", Some(false)),
             ("\"target\": \"es5\"", Some(false)),
             ("\"target\": \"ES2022\"", Some(true)),
@@ -449,7 +499,7 @@ mod tests {
         };
         let none = child("none.json", "");
         assert!(isolated_modules(&none) && import_helpers(&none));
-        assert!(iterator_has_value(&none).has_value);
+        assert!(iterator_has_value(&none, true).has_value);
         assert_eq!(use_define_for_class_fields(&none), Some(false));
         let null = child(
             "null.json",
@@ -457,7 +507,7 @@ mod tests {
         );
         assert!(!isolated_modules(&null) && !import_helpers(&null));
         // By the `target` of the base.
-        assert!(!iterator_has_value(&null).has_value);
+        assert!(!iterator_has_value(&null, true).has_value);
         assert_eq!(use_define_for_class_fields(&null), Some(true));
     }
 
@@ -496,13 +546,13 @@ mod tests {
         let child = write("tsconfig.json", "{ \"extends\": [\"./a.json\", \"./b.json\"] }");
         write("a.json", "{ \"compilerOptions\": { \"lib\": [\"esnext\"] } }");
         // `b.json` doesn't exist yet: `a.json` gives the lib.
-        assert!(iterator_has_value(&child).has_value);
+        assert!(iterator_has_value(&child, true).has_value);
         write("b.json", "{ \"compilerOptions\": { \"lib\": [\"es2022\"] } }");
-        assert!(!iterator_has_value(&child).has_value);
+        assert!(!iterator_has_value(&child, true).has_value);
         // Same size: a later modification time.
         let b = write("b.json", "{ \"compilerOptions\": { \"lib\": [\"es2025\"] } }");
         let later = std::time::SystemTime::now() + std::time::Duration::from_secs(10);
         std::fs::File::options().write(true).open(&b).unwrap().set_modified(later).unwrap();
-        assert!(iterator_has_value(&child).has_value);
+        assert!(iterator_has_value(&child, true).has_value);
     }
 }

@@ -137,7 +137,8 @@ generateHmrModule(
   templateJs: string,
   styles?: string[],
   declarationsJs?: string,
-  constsJs?: string
+  constsJs?: string,
+  angularVersion?: AngularVersion // default: the latest
 ): string
 ```
 
@@ -186,6 +187,11 @@ payload because the path does not match `location.pathname` — but in
 ([#443](https://github.com/voidzero-dev/oxc-angular-compiler/issues/443)).
 
 `index.html` is not a component template, so it still triggers a full reload.
+
+The code for these updates is in the form of the installed Angular version. A
+component that this version can't update gets none, and each edit of it reloads
+the page: all components with 19.0.0, and before 19.1.2 those with a shadow root
+(`ViewEncapsulation.ShadowDom`).
 
 ### Transform Options
 
@@ -241,6 +247,13 @@ interface TransformOptions {
   strictInjectionParameters?: boolean
   // NG2023 for a component, directive or pipe with `standalone: false`
   strictStandalone?: boolean
+  // Whether NG8012 and NG8013 (a class of `deferredImports` used outside of
+  // `@defer`) look into `<ng-template>` and control flow blocks, as in ngtsc.
+  // Nothing else of a template is type-checked
+  strictTemplates?: boolean // default: true since Angular 22
+  fullTemplateTypeCheck?: boolean // before Angular 22
+  // In full mode, read the typings of packages for the types in dtsDeclarations
+  declaration?: boolean
   // `@defer` loads only the classes of `deferredImports` lazily, none of `imports`
   onlyExplicitDeferDependencyImports?: boolean
   // Name the files of styleUrls and stylesheet `<link>`s in ɵɵExternalStylesFeature
@@ -290,8 +303,9 @@ interface PluginOptions {
   // Project configuration
   // The app's tsconfig (relative to the working directory), also used by
   // Vite to strip TypeScript (its `tsconfig` option, Vite 8.3+), so
-  // `useDefineForClassFields: false` applies. Its angularCompilerOptions are
-  // not applied; see strictInjectionParameters and strictStandalone below.
+  // `useDefineForClassFields: false` applies. Of its angularCompilerOptions,
+  // only strictTemplates and fullTemplateTypeCheck are applied (see above); see
+  // strictInjectionParameters and strictStandalone below.
   // What ngtsc reports for them (NG4002 to NG4005) fails the build.
   // The compiler reads values from other files (decorator metadata, const
   // enum members, base classes) through its `paths`, `baseUrl` and
@@ -622,7 +636,8 @@ The Vite plugin consists of these sub-plugins (all named `@oxc-angular/...`):
 that the event `angular:component-update` announced with this ID and timestamp:
 the compiled template and styles. It is empty when there is none, as when the
 page loads the component. The ID is `<path relative to the root>@<class name>`,
-encoded with `encodeURIComponent`.
+encoded with `encodeURIComponent`. From Angular 19.1.2 on, the URL is relative
+to the one of the component's file (`/src/app/@ng/component?...`).
 
 ## Supported Angular Features
 

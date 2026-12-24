@@ -467,38 +467,63 @@ fn mixins_and_const_aliases() {
     );
 }
 
-/// c12: a base from a package's `.d.ts` is not checked (ngtsc: nothing for a
-/// compiled base with `ɵfac`, NG2006 for one without, which oxc does not
-/// report).
+/// c12: a base in a declaration file, of a package or not, has no factory
+/// without `ɵfac`. What its parameters are is never checked.
 #[test]
 fn declaration_file_bases() {
+    let files = &[
+        ("node_modules/lib/package.json", r#"{"name": "lib", "types": "index.d.ts"}"#),
+        (
+            "node_modules/lib/index.d.ts",
+            "import * as i0 from '@angular/core';
+             declare abstract class Compiled {
+               constructor(x: string);
+               static ɵfac: i0.ɵɵFactoryDeclaration<Compiled, never>;
+               static ɵdir: i0.ɵɵDirectiveDeclaration<Compiled, never, never, {}, {}, never, never, true, never>;
+             }
+             declare abstract class Plain { constructor(x: string); }
+             declare abstract class Overloaded { constructor(); constructor(x: string); }
+             declare class Inherits extends Plain {}
+             declare const Mixed: {new (x: string): Plain};
+             declare class Mixin extends Mixed {}
+             export { Compiled, Plain as Renamed, Overloaded, Inherits, Mixed, Mixin };",
+        ),
+        ("node_modules/untyped/package.json", r#"{"name": "untyped", "main": "index.js"}"#),
+        ("node_modules/untyped/index.js", "export class Plain { constructor(x) {} }"),
+        (
+            "local.d.ts",
+            "export declare abstract class InDts { constructor(x: string); static ɵfac: any; }
+             export declare class Plain { private constructor(x?: string); }",
+        ),
+        ("base.ts", "import {Renamed} from 'lib'; export class Base extends Renamed {}"),
+        (
+            "main.ts",
+            "import {Component, Injectable} from '@angular/core';
+             import {Compiled, Renamed, Overloaded, Inherits, Mixed, Mixin} from 'lib';
+             import {InDts, Plain} from './local';
+             import {Plain as Untyped} from 'untyped';
+             import {Base} from './base';
+             @Component({selector: 'a', template: ''}) export class A extends Compiled {}
+             @Component({selector: 'b', template: ''}) export class B extends Renamed {}
+             @Component({selector: 'c', template: ''}) export class C extends Overloaded {}
+             @Component({selector: 'd', template: ''}) export class D extends InDts {}
+             @Injectable() export class E extends Plain {}
+             @Component({selector: 'f', template: ''}) export class F extends Inherits {}
+             @Component({selector: 'g', template: ''}) export class G extends Mixed {}
+             @Component({selector: 'h', template: ''}) export class H extends Mixin {}
+             @Component({selector: 'i', template: ''}) export class I extends Untyped {}
+             @Component({selector: 'j', template: ''}) export class J extends Base {}",
+        ),
+    ];
+    let no_decorator = "component (NG2006)";
     assert_ng2016(
+        files,
         &[
-            ("node_modules/lib/package.json", r#"{"name": "lib", "types": "index.d.ts"}"#),
-            (
-                "node_modules/lib/index.d.ts",
-                "import * as i0 from '@angular/core';
-                 export declare abstract class Compiled {
-                   constructor(x: string);
-                   static ɵfac: i0.ɵɵFactoryDeclaration<Compiled, never>;
-                   static ɵdir: i0.ɵɵDirectiveDeclaration<Compiled, never, never, {}, {}, never, never, true, never>;
-                 }
-                 export declare abstract class Plain { constructor(x: string); }
-                 export declare abstract class Empty { constructor(); }",
-            ),
-            ("local.d.ts", "export declare abstract class InDts { constructor(x: string); static ɵfac: any; }"),
-            (
-                "main.ts",
-                "import {Component} from '@angular/core';
-                 import {Compiled, Plain, Empty} from 'lib';
-                 import {InDts} from './local';
-                 @Component({selector: 'a', template: ''}) export class A extends Compiled {}
-                 @Component({selector: 'b', template: ''}) export class B extends Plain {}
-                 @Component({selector: 'c', template: ''}) export class C extends Empty {}
-                 @Component({selector: 'd', template: ''}) export class D extends InDts {}",
-            ),
+            (no_decorator, "B", "Plain"),
+            ("injectable (NG2006)", "E", "Plain"),
+            (no_decorator, "F", "Plain"),
+            (no_decorator, "J", "Plain"),
         ],
-        &[],
     );
 }
 

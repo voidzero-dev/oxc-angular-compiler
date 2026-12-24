@@ -7,7 +7,8 @@ use oxc_span::Span;
 use oxc_str::Ident;
 
 use super::dependency::R3DependencyMetadata;
-use crate::directive::R3InputMetadata;
+use crate::directive::{NameInFile, R3InputMetadata};
+use crate::hmr::HmrForm;
 use crate::output::ast::OutputExpression;
 use crate::parser::InterpolationMarkers;
 
@@ -285,9 +286,19 @@ impl AngularVersion {
     }
 
     /// Check if a component without a template is told which fields it can have
-    /// (v21.1.0-rc.0+). Before, ngtsc says "component is missing a template".
+    /// (v21.0.7+ / v21.1.0-rc.0+). Before, ngtsc says "component is missing a
+    /// template".
     pub fn names_template_fields(&self) -> bool {
-        self.cmp_release(&Self::new(21, 1, 0).with_prerelease(Prerelease::Rc(0))).is_ge()
+        self.fixed_since(&[
+            Self::new(21, 0, 7),
+            Self::new(21, 1, 0).with_prerelease(Prerelease::Rc(0)),
+        ])
+    }
+
+    /// Check if two members of a class can't be inputs, or outputs, of the same
+    /// name (`DUPLICATE_BINDING_NAME` in compiler-cli; v22.0.0-next.0+).
+    pub fn rejects_duplicate_bindings(&self) -> bool {
+        self.cmp_release(&Self::new(22, 0, 0).with_prerelease(Prerelease::Next(0))).is_ge()
     }
 
     /// Check if `ɵsetClassMetadata` lists signal members (`input()`,
@@ -333,6 +344,13 @@ impl AngularVersion {
         ])
     }
 
+    /// Check if `extends A` is a use of an import that `deferredImports` names,
+    /// so the import stays (`DeferredSymbolTracker` in compiler-cli): since
+    /// 22.1.2.
+    pub fn tracks_extends_of_deferred_imports(&self) -> bool {
+        self.cmp_release(&Self::new(22, 1, 2)).is_ge()
+    }
+
     /// Check if a constructor parameter's type is written through the file's own
     /// import (`ɵɵinject(Svc)`), not a generated one (`ɵɵinject(i1.Svc)`): since
     /// 22.3.2 (`reusableImport` in compiler-cli's `typeToValue`; there is no
@@ -345,7 +363,41 @@ impl AngularVersion {
     /// referred to as `ns.x`, like an input's `transform: ns.toNumber`: since
     /// 22.3.2 (`Reference.getExpressionIn` in compiler-cli). Before, only an
     /// identifier could, so ngtsc rejected that transform.
+    ///
+    /// The same version began to write the classes of `hostDirectives` as the
+    /// file does (`Dir`, `ns.Dir`), not through a generated import (`i1.Dir`;
+    /// `createHostDirectivesFeatureArg` in compiler).
     pub fn names_namespace_members(&self) -> bool {
+        self.cmp_release(&Self::new(22, 3, 2)).is_ge()
+    }
+
+    /// The form of the HMR code of this version (see [`HmrForm`]), read in the published
+    /// `@angular/compiler`, `@angular/core` and `@angular/build`.
+    pub(crate) fn hmr_form(&self) -> Option<HmrForm> {
+        let next = |minor, n| Self::new(19, minor, 0).with_prerelease(Prerelease::Next(n));
+        let rc_20 = Self::new(20, 0, 0).with_prerelease(Prerelease::Rc(2));
+        Some(if self.fixed_since(&[Self::new(19, 2, 12), rc_20]) {
+            HmrForm::UrlFunction
+        } else if self.fixed_since(&[Self::new(19, 1, 6), next(2, 3)]) {
+            HmrForm::Invalidate
+        } else if self.cmp_release(&Self::new(19, 1, 2)).is_ge() {
+            HmrForm::RelativeUrl
+        } else if self.cmp_release(&Self::new(19, 1, 0)).is_ge() {
+            HmrForm::ResolvedUrl
+        } else if self.fixed_since(&[Self::new(19, 0, 2), next(1, 1)]) {
+            HmrForm::Modules
+        } else if self.cmp_release(&Self::new(19, 0, 1)).is_ge() {
+            HmrForm::Core
+        } else {
+            return None;
+        })
+    }
+
+    /// Check if a generated namespace alias can have the name of a property, a
+    /// label or an export of the file (`i0` in a file with a class field `i0`):
+    /// since 22.3.2 (`getBindingNames` in compiler-cli). Before, any identifier
+    /// of the file made it `i0_1`.
+    pub fn aliases_ignore_property_names(&self) -> bool {
         self.cmp_release(&Self::new(22, 3, 2)).is_ge()
     }
 
@@ -689,9 +741,17 @@ impl AngularVersion {
         ])
     }
 
+    /// Check if a host binding `[style!x]` is a `[style]` binding and `[class!x]` binds the class
+    /// `x`, and if any host property name loses a trailing `!important` (before v22.3.2; there is
+    /// no v22.3.1). Later versions strip `!important` after `style.` and `class.` only.
+    pub fn reads_bang_host_bindings(&self) -> bool {
+        self.cmp_release(&Self::new(22, 3, 2)).is_lt()
+    }
+
     /// Check if the JIT transform writes `transform: undefined` into the
     /// `Input` decorator of an `input()` field, not of a `model()` one (before
-    /// v22.3.0-next.3, checked against the published compilers).
+    /// v22.3.0-next.3, checked against the published compilers). The same
+    /// change keeps the name of the field, which its `debugName` is made of.
     pub fn jit_signal_inputs_have_transform(&self) -> bool {
         self.cmp_release(&Self::new(22, 3, 0).with_prerelease(Prerelease::Next(3))).is_lt()
     }
@@ -823,14 +883,24 @@ impl AngularVersion {
     }
 
     /// Check if `i18n-on*` is an error, as the attribute may be an event handler (v20.3.27+ /
-    /// v21.2.19+ / v22.0.2+ / v22.1.0-next.1+; not in the 19.x line).
+    /// v21.2.19+ / v22.0.1+ / v22.1.0-next.0+; not in the 19.x line).
     pub fn rejects_i18n_event_attributes(&self) -> bool {
         self.fixed_since(&[
             Self::new(20, 3, 27),
             Self::new(21, 2, 19),
-            Self::new(22, 0, 2),
-            Self::new(22, 1, 0).with_prerelease(Prerelease::Next(1)),
+            Self::new(22, 0, 1),
+            Self::new(22, 1, 0).with_prerelease(Prerelease::Next(0)),
         ])
+    }
+
+    /// Check if `on` and `only` count as event handlers for
+    /// [`Self::rejects_i18n_event_attributes`], too (v22.0.1 and v22.1.0-next.0, which test the
+    /// prefix alone).
+    pub fn rejects_i18n_on_and_only(&self) -> bool {
+        let first = |minor, patch, prerelease| Self { major: 22, minor, patch, prerelease };
+        [first(0, 1, None), first(1, 0, Some(Prerelease::Next(0)))]
+            .iter()
+            .any(|version| self.cmp_release(version).is_eq())
     }
 
     /// Check if the attributes of `<ng-content>` are a shared constant (v21.2.16+ /
@@ -1385,7 +1455,7 @@ pub struct ComponentMetadata<'a> {
     /// requires cross-file selector info OXC doesn't have.
     pub deferred_imports: Vec<'a, Ident<'a>>,
 
-    /// Which literal `@Component.deferredImports` is written as, if any.
+    /// Which form `@Component.deferredImports` has, if it is known.
     pub deferred_imports_form: Option<DeferredImportsForm>,
 
     /// Where `@Component.foreignImports` (components of other frameworks) is, unless it is
@@ -1397,14 +1467,21 @@ pub struct ComponentMetadata<'a> {
 
     /// The object form of `@Component.deferredImports` (Angular v22.2+):
     /// each block name with the classes its list names, in source order.
-    /// `deferred_imports` lists them all once. Like ngtsc's local
-    /// compilation, a spread, a computed key or a value other than an array
-    /// literal is left out.
+    /// `deferred_imports` lists those it lazy-loads once.
     pub deferred_imports_by_block: Vec<'a, (Ident<'a>, Vec<'a, Ident<'a>>)>,
 
-    /// The `ns.X` entries of `deferred_imports_by_block`, which a block
-    /// reads eagerly, keyed `ns.X` like `import_refs`.
+    /// The array form of `@Component.deferredImports`: the classes of the list, which each
+    /// `@defer` block loads.
+    pub deferred_import_list: Vec<'a, Ident<'a>>,
+
+    /// The classes of `deferred_imports_by_block` or `deferred_import_list`
+    /// that a block reads eagerly: `ns.X`, keyed so like `import_refs`, and
+    /// the entries of a `const` list.
     pub deferred_import_refs: Vec<'a, ImportRef<'a>>,
+
+    /// The classes of them that only a list of another file names, by the key they have there
+    /// until they are named in this file.
+    pub deferred_foreign_refs: std::vec::Vec<(Ident<'a>, crate::directive::ForeignRef)>,
 
     /// Every class `@Component.deferredImports` names, repeats included: how
     /// many of the source's references to an import it accounts for.
@@ -1496,6 +1573,10 @@ pub struct HostDirectiveMetadata<'a> {
     /// in this file: `["X"]` for `obj.X` with an imported `obj`.
     pub members: Vec<'a, Ident<'a>>,
 
+    /// What this file refers to the class by, for the compiled output. `None`
+    /// before 22.3.2, and for a class that comes from a value of another file.
+    pub name_in_file: Option<NameInFile<'a>>,
+
     /// Input mappings: (publicName, internalName) pairs.
     /// Empty if no inputs are exposed.
     pub inputs: Vec<'a, (Ident<'a>, Ident<'a>)>,
@@ -1522,6 +1603,7 @@ impl<'a> HostDirectiveMetadata<'a> {
             export_name: None,
             namespace: None,
             members: Vec::new_in(&allocator),
+            name_in_file: None,
             inputs: Vec::new_in(&allocator),
             outputs: Vec::new_in(&allocator),
             is_forward_reference: false,
@@ -1806,7 +1888,9 @@ impl<'a> ComponentMetadata<'a> {
             foreign_imports: None,
             deferred_imports_span: None,
             deferred_imports_by_block: Vec::new_in(&allocator),
+            deferred_import_list: Vec::new_in(&allocator),
             deferred_import_refs: Vec::new_in(&allocator),
+            deferred_foreign_refs: std::vec::Vec::new(),
             deferred_import_mentions: Vec::new_in(&allocator),
             imports_provably_empty: false,
             animations: None,

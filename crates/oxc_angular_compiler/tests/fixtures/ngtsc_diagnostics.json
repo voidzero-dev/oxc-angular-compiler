@@ -2909,6 +2909,1053 @@
           ]
         }
       ]
+    },
+    {
+      "name": "reasons_of_dynamic_values",
+      "files": {
+        "reasons_of_dynamic_values.ts": "import {Directive} from '@angular/core';\ndeclare function ext(): any;\ndeclare const dc: string;\ndeclare const obj: {a: string};\nfunction complex() { const x = 1; return x; }\nfunction one() { return complex(); }\nfunction pass(a: any) { return a; }\nexport function shown(a: any) { return a.b.c; }\nconst viaConst = complex();\nconst list = ['a', complex()];\nconst o = {k: complex(), n: {m: [ext()]}};\nclass K { static s = new Date(); static m() { return 1; } }\nenum E { A = 'a' }\nlet sel = new Date();\nconst two = viaConst, three = two;\n@Directive({selector: complex()}) export class D1 {}\n@Directive({selector: viaConst}) export class D2 {}\n@Directive({selector: `a${viaConst}`}) export class D3 {}\n@Directive({selector: `a${K}`}) export class D4 {}\n@Directive({selector: 'a' + (complex() as any)!}) export class D5 {}\n@Directive({selector: 'a' + K}) export class D6 {}\n@Directive({selector: K.s}) export class D7 {}\n@Directive({selector: K.m.x}) export class D8 {}\n@Directive({selector: K.m()}) export class D9 {}\n@Directive({selector: ext()}) export class D10 {}\n@Directive({selector: dc.x}) export class D11 {}\n@Directive({selector: complex.x}) export class D12 {}\n@Directive({selector: 'a'.b}) export class D13 {}\n@Directive({selector: o.k}) export class D14 {}\n@Directive({selector: o['n'].m[0]}) export class D15 {}\n@Directive({selector: list[1]}) export class D16 {}\n@Directive({selector: list[0.5]}) export class D17 {}\n@Directive({selector: list['x']}) export class D18 {}\n@Directive({selector: one()}) export class D19 {}\n@Directive({selector: pass(complex())}) export class D20 {}\n@Directive({selector: shown({b: {}})}) export class D21 {}\n@Directive({selector: shown({b: complex()})}) export class D22 {}\n@Directive({selector: true ? viaConst : 'a'}) export class D23 {}\n@Directive({selector: complex() ? 'b' : 'a'}) export class D24 {}\n@Directive({selector: typeof 'a'}) export class D25 {}\n@Directive({selector: 'a' ?? 'b'}) export class D26 {}\n@Directive({selector: complex() || 'b'}) export class D27 {}\n@Directive({selector: 'a'.concat(K)}) export class D28 {}\n@Directive({selector: K()}) export class D29 {}\n@Directive({selector: E.A.x}) export class D30 {}\n@Directive({selector: sel}) export class D31 {}\n@Directive({selector: (() => 'a')()}) export class D32 {}\n@Directive({selector: {['a' + complex()]: 1}}) export class D33 {}\n@Directive({selector: {...list}}) export class D34 {}\n@Directive({selector: {m() {}}}) export class D35 {}\n@Directive({selector: three}) export class D36 {}\n@Directive({selector: <any>'a'}) export class D37 {}\n@Directive({selector: ('a' satisfies string)}) export class D38 {}\n@Directive({selector: E?.A?.['x']}) export class D41 {}\n"
+      },
+      "errors": [
+        {
+          "code": "NG1010",
+          "at": "16:23+9",
+          "message": "selector must be a string Value could not be determined statically",
+          "related": [
+            "16:23+9 Unable to evaluate function call of complex function. A function must have exactly one return statement",
+            "5:1+45 Function is declared here"
+          ]
+        },
+        {
+          "code": "NG1010",
+          "at": "17:23+8",
+          "message": "selector must be a string Value could not be determined statically",
+          "related": [
+            "9:18+9 Unable to evaluate function call of complex function. A function must have exactly one return statement",
+            "5:1+45 Function is declared here"
+          ]
+        },
+        {
+          "code": "NG1010",
+          "at": "18:23+14",
+          "message": "selector must be a string Value could not be determined statically",
+          "related": [
+            "18:27+8 Unable to evaluate this expression statically",
+            "9:18+9 Unable to evaluate function call of complex function. A function must have exactly one return statement",
+            "5:1+45 Function is declared here"
+          ]
+        },
+        {
+          "code": "NG1010",
+          "at": "19:23+7",
+          "message": "selector must be a string Value could not be determined statically",
+          "related": ["19:27+1 A string value could not be determined statically"]
+        },
+        {
+          "code": "NG1010",
+          "at": "20:23+25",
+          "message": "selector must be a string Value could not be determined statically",
+          "related": [
+            "20:30+16 Unable to evaluate this expression statically",
+            "20:30+9 Unable to evaluate function call of complex function. A function must have exactly one return statement",
+            "5:1+45 Function is declared here"
+          ]
+        },
+        {
+          "code": "NG1010",
+          "at": "21:23+7",
+          "message": "selector must be a string Value could not be determined statically",
+          "related": ["21:29+1 Unable to evaluate an invalid expression"]
+        },
+        {
+          "code": "NG1010",
+          "at": "22:23+3",
+          "message": "selector must be a string Value could not be determined statically",
+          "related": ["12:22+10 This syntax is not supported"]
+        },
+        {
+          "code": "NG1010",
+          "at": "23:23+5",
+          "message": "selector must be a string Value could not be determined statically",
+          "related": ["23:23+5 Unable to evaluate statically"]
+        },
+        {
+          "code": "NG1010",
+          "at": "24:23+5",
+          "message": "selector must be a string Value is of type 'number'"
+        },
+        {
+          "code": "NG1010",
+          "at": "25:23+5",
+          "message": "selector must be a string Value could not be determined statically",
+          "related": ["25:23+5 Unable to evaluate statically"]
+        },
+        {
+          "code": "NG1010",
+          "at": "26:23+4",
+          "message": "selector must be a string Value could not be determined statically",
+          "related": [
+            "3:15+10 A value for 'dc' cannot be determined statically, as it is an external declaration"
+          ]
+        },
+        {
+          "code": "NG1010",
+          "at": "27:23+9",
+          "message": "selector must be a string Value could not be determined statically",
+          "related": [
+            "5:1+45 A value for 'complex' cannot be determined statically, as it is an external declaration"
+          ]
+        },
+        {
+          "code": "NG1010",
+          "at": "28:23+5",
+          "message": "selector must be a string Value could not be determined statically",
+          "related": ["28:23+5 Unable to evaluate statically"]
+        },
+        {
+          "code": "NG1010",
+          "at": "29:23+3",
+          "message": "selector must be a string Value could not be determined statically",
+          "related": [
+            "11:15+9 Unable to evaluate function call of complex function. A function must have exactly one return statement",
+            "5:1+45 Function is declared here"
+          ]
+        },
+        {
+          "code": "NG1010",
+          "at": "30:23+11",
+          "message": "selector must be a string Value could not be determined statically",
+          "related": ["11:34+5 Unable to evaluate statically"]
+        },
+        {
+          "code": "NG1010",
+          "at": "31:23+7",
+          "message": "selector must be a string Value could not be determined statically",
+          "related": [
+            "10:20+9 Unable to evaluate function call of complex function. A function must have exactly one return statement",
+            "5:1+45 Function is declared here"
+          ]
+        },
+        {
+          "code": "NG1010",
+          "at": "32:23+9",
+          "message": "selector must be a string Value could not be determined statically",
+          "related": ["32:23+9 Unable to evaluate an invalid expression"]
+        },
+        {
+          "code": "NG1010",
+          "at": "33:23+9",
+          "message": "selector must be a string Value could not be determined statically",
+          "related": ["33:23+9 Unable to evaluate an invalid expression"]
+        },
+        {
+          "code": "NG1010",
+          "at": "34:23+5",
+          "message": "selector must be a string Value could not be determined statically",
+          "related": [
+            "6:25+9 Unable to evaluate function call of complex function. A function must have exactly one return statement",
+            "5:1+45 Function is declared here"
+          ]
+        },
+        {
+          "code": "NG1010",
+          "at": "35:23+15",
+          "message": "selector must be a string Value could not be determined statically",
+          "related": [
+            "7:32+1 Unable to evaluate this expression statically",
+            "35:28+9 Unable to evaluate function call of complex function. A function must have exactly one return statement",
+            "5:1+45 Function is declared here"
+          ]
+        },
+        {
+          "code": "NG1010",
+          "at": "36:23+14",
+          "message": "selector must be a string Value is of type 'undefined'"
+        },
+        {
+          "code": "NG1010",
+          "at": "37:23+21",
+          "message": "selector must be a string Value could not be determined statically",
+          "related": [
+            "8:40+3 Unable to evaluate this expression statically",
+            "37:33+9 Unable to evaluate function call of complex function. A function must have exactly one return statement",
+            "5:1+45 Function is declared here"
+          ]
+        },
+        {
+          "code": "NG1010",
+          "at": "38:23+21",
+          "message": "selector must be a string Value could not be determined statically",
+          "related": [
+            "38:30+8 Unable to evaluate this expression statically",
+            "9:18+9 Unable to evaluate function call of complex function. A function must have exactly one return statement",
+            "5:1+45 Function is declared here"
+          ]
+        },
+        {
+          "code": "NG1010",
+          "at": "39:23+21",
+          "message": "selector must be a string Value could not be determined statically",
+          "related": [
+            "39:23+9 Unable to evaluate function call of complex function. A function must have exactly one return statement",
+            "5:1+45 Function is declared here"
+          ]
+        },
+        {
+          "code": "NG1010",
+          "at": "40:23+10",
+          "message": "selector must be a string Value could not be determined statically",
+          "related": ["40:23+10 This syntax is not supported"]
+        },
+        {
+          "code": "NG1010",
+          "at": "41:23+10",
+          "message": "selector must be a string Value could not be determined statically",
+          "related": ["41:23+10 This syntax is not supported"]
+        },
+        {
+          "code": "NG1010",
+          "at": "42:23+16",
+          "message": "selector must be a string Value could not be determined statically",
+          "related": [
+            "42:23+9 Unable to evaluate function call of complex function. A function must have exactly one return statement",
+            "5:1+45 Function is declared here"
+          ]
+        },
+        {
+          "code": "NG1010",
+          "at": "43:23+13",
+          "message": "selector must be a string Value could not be determined statically",
+          "related": ["43:23+13 Unable to evaluate statically"]
+        },
+        {
+          "code": "NG1010",
+          "at": "44:23+3",
+          "message": "selector must be a string Value could not be determined statically",
+          "related": ["44:23+1 Unable to evaluate an invalid expression"]
+        },
+        {
+          "code": "NG1010",
+          "at": "45:23+5",
+          "message": "selector must be a string Value could not be determined statically",
+          "related": ["45:23+5 Unable to evaluate statically"]
+        },
+        {
+          "code": "NG1010",
+          "at": "46:23+3",
+          "message": "selector must be a string Value could not be determined statically",
+          "related": ["14:11+10 This syntax is not supported"]
+        },
+        {
+          "code": "NG1010",
+          "at": "47:23+13",
+          "message": "selector must be a string Value could not be determined statically",
+          "related": [
+            "47:23+11 Unable to evaluate this expression statically",
+            "47:24+9 This syntax is not supported"
+          ]
+        },
+        {
+          "code": "NG1010",
+          "at": "48:23+22",
+          "message": "selector must be a string Value could not be determined statically",
+          "related": ["48:24+17 A string value could not be determined statically"]
+        },
+        {
+          "code": "NG1010",
+          "at": "49:23+9",
+          "message": "selector must be a string Value could not be determined statically",
+          "related": ["49:24+7 Unable to evaluate an invalid expression"]
+        },
+        {
+          "code": "NG1010",
+          "at": "50:23+8",
+          "message": "selector must be a string Value could not be determined statically",
+          "related": ["50:23+8 Unable to evaluate statically"]
+        },
+        {
+          "code": "NG1010",
+          "at": "51:23+5",
+          "message": "selector must be a string Value could not be determined statically",
+          "related": [
+            "15:13+8 Unable to evaluate this expression statically",
+            "9:18+9 Unable to evaluate function call of complex function. A function must have exactly one return statement",
+            "5:1+45 Function is declared here"
+          ]
+        },
+        {
+          "code": "NG1010",
+          "at": "52:23+8",
+          "message": "selector must be a string Value could not be determined statically",
+          "related": ["52:23+8 This syntax is not supported"]
+        },
+        {
+          "code": "NG1010",
+          "at": "53:23+22",
+          "message": "selector must be a string Value could not be determined statically",
+          "related": ["53:24+20 This syntax is not supported"]
+        },
+        {
+          "code": "NG1010",
+          "at": "54:23+11",
+          "message": "selector must be a string Value could not be determined statically",
+          "related": ["54:23+11 Unable to evaluate statically"]
+        }
+      ]
+    },
+    {
+      "name": "reasons_in_directives_and_pipes",
+      "files": {
+        "reasons_in_directives_and_pipes.ts": "import {Directive, Pipe, Input, Output, HostBinding, HostListener, ViewChild} from '@angular/core';\nfunction complex() { const x = 1; return x; }\nconst list = ['a', complex()];\nconst inner = [...list];\nconst via = complex();\nconst dirs = [{directive: via}];\n@Directive({selector: 'a', exportAs: complex()}) export class D1 {}\n@Directive({selector: 'a', inputs: complex()}) export class D2 {}\n@Directive({selector: 'a', inputs: list}) export class D3 {}\n@Directive({selector: 'a', inputs: ['x', ...inner]}) export class D4 {}\n@Directive({selector: 'a', outputs: complex()}) export class D5 {}\n@Directive({selector: 'a', outputs: ['x', ...complex()]}) export class D6 {}\n@Directive({selector: 'a', outputs: ['x', complex()]}) export class D7 {}\n@Directive({selector: 'a', host: complex()}) export class D8 {}\n@Directive({selector: 'a', host: {'[a]': complex()}}) export class D9 {}\n@Directive({selector: 'a', hostDirectives: complex()}) export class D10 {}\n@Directive({selector: 'a', hostDirectives: [complex()]}) export class D11 {}\n@Directive({selector: 'a', hostDirectives: dirs}) export class D12 {}\n@Directive({selector: 'a', hostDirectives: [{directive: D1, inputs: ['a', via]}]}) export class D13 {}\n@Directive({selector: 'a', standalone: complex()}) export class D14 {}\n@Directive({selector: 'a'}) export class D15 { @Input(complex()) a; }\n@Directive({selector: 'a'}) export class D16 { @Output(complex()) a; }\n@Directive({selector: 'a'}) export class D17 { @HostBinding(complex()) a; }\n@Directive({selector: 'a'}) export class D18 { @HostListener(complex()) a() {} }\n@Directive({selector: 'a'}) export class D19 { @HostListener('a', complex()) a() {} }\n@Directive({selector: 'a'}) export class D20 { @HostListener('a', ['b', complex()]) a() {} }\n@Directive({selector: 'a'}) export class D21 { @ViewChild(['b', complex()]) a; }\n@Directive({selector: 'a'}) export class D22 { @ViewChild('b', {static: complex()}) a; }\n@Pipe({name: complex()}) export class P1 {}\n@Pipe({name: 'a', pure: complex()}) export class P2 {}\n@Pipe({name: 'a', standalone: complex()}) export class P3 {}\n@Directive({selector: 'a', inputs: [{name: via}]}) export class D23 {}\n@Directive({selector: 'a', inputs: [{name: 'a', transform: via}]}) export class D24 {}\n@Directive({selector: 'a'}) export class D25 { @Input({transform: via}) a; }\n@Directive({selector: 'a'}) export class D26 { @Input({transform: complex()}) a; }\n"
+      },
+      "errors": [
+        {
+          "code": "NG1010",
+          "at": "7:38+9",
+          "message": "exportAs must be a string Value could not be determined statically",
+          "related": [
+            "7:38+9 Unable to evaluate function call of complex function. A function must have exactly one return statement",
+            "2:1+45 Function is declared here"
+          ]
+        },
+        {
+          "code": "NG1010",
+          "at": "8:36+9",
+          "message": "Failed to resolve @Directive.inputs to an array Value could not be determined statically",
+          "related": [
+            "8:36+9 Unable to evaluate function call of complex function. A function must have exactly one return statement",
+            "2:1+45 Function is declared here"
+          ]
+        },
+        {
+          "code": "NG1010",
+          "at": "9:36+4",
+          "message": "@Directive.inputs array can only contain strings or object literals Value could not be determined statically",
+          "related": [
+            "3:20+9 Unable to evaluate function call of complex function. A function must have exactly one return statement",
+            "2:1+45 Function is declared here"
+          ]
+        },
+        {
+          "code": "NG1010",
+          "at": "10:36+15",
+          "message": "@Directive.inputs array can only contain strings or object literals Value could not be determined statically",
+          "related": [
+            "3:20+9 Unable to evaluate function call of complex function. A function must have exactly one return statement",
+            "2:1+45 Function is declared here"
+          ]
+        },
+        {
+          "code": "NG1010",
+          "at": "11:37+9",
+          "message": "Failed to resolve @Directive.outputs to a string array Value could not be determined statically",
+          "related": [
+            "11:37+9 Unable to evaluate function call of complex function. A function must have exactly one return statement",
+            "2:1+45 Function is declared here"
+          ]
+        },
+        {
+          "code": "NG1010",
+          "at": "12:37+19",
+          "message": "Failed to resolve outputs at position 1 to a string Value could not be determined statically",
+          "related": [
+            "12:43+12 Unable to evaluate this expression statically",
+            "12:46+9 Unable to evaluate function call of complex function. A function must have exactly one return statement",
+            "2:1+45 Function is declared here"
+          ]
+        },
+        {
+          "code": "NG1010",
+          "at": "13:37+16",
+          "message": "Failed to resolve outputs at position 1 to a string Value could not be determined statically",
+          "related": [
+            "13:43+9 Unable to evaluate function call of complex function. A function must have exactly one return statement",
+            "2:1+45 Function is declared here"
+          ]
+        },
+        {
+          "code": "NG1010",
+          "at": "14:34+9",
+          "message": "Decorator host metadata must be an object Value could not be determined statically",
+          "related": [
+            "14:34+9 Unable to evaluate function call of complex function. A function must have exactly one return statement",
+            "2:1+45 Function is declared here"
+          ]
+        },
+        {
+          "code": "NG5001",
+          "at": "15:34+18",
+          "message": "Property binding must be string"
+        },
+        {
+          "code": "NG1010",
+          "at": "16:44+9",
+          "message": "hostDirectives must be an array Value could not be determined statically",
+          "related": [
+            "16:44+9 Unable to evaluate function call of complex function. A function must have exactly one return statement",
+            "2:1+45 Function is declared here"
+          ]
+        },
+        {
+          "code": "NG1010",
+          "at": "17:44+11",
+          "message": "Host directive must be a reference Value could not be determined statically",
+          "related": [
+            "17:45+9 Unable to evaluate function call of complex function. A function must have exactly one return statement",
+            "2:1+45 Function is declared here"
+          ]
+        },
+        {
+          "code": "NG1010",
+          "at": "18:44+4",
+          "message": "Host directive must be a reference Value could not be determined statically",
+          "related": [
+            "6:27+3 Unable to evaluate this expression statically",
+            "5:13+9 Unable to evaluate function call of complex function. A function must have exactly one return statement",
+            "2:1+45 Function is declared here"
+          ]
+        },
+        {
+          "code": "NG1010",
+          "at": "19:44+37",
+          "message": "Failed to resolve @Directive.hostDirectives.D1.input at position 1 to a string Value could not be determined statically",
+          "related": [
+            "19:75+3 Unable to evaluate this expression statically",
+            "5:13+9 Unable to evaluate function call of complex function. A function must have exactly one return statement",
+            "2:1+45 Function is declared here"
+          ]
+        },
+        {
+          "code": "NG1010",
+          "at": "20:40+9",
+          "message": "standalone flag must be a boolean Value could not be determined statically",
+          "related": [
+            "20:40+9 Unable to evaluate function call of complex function. A function must have exactly one return statement",
+            "2:1+45 Function is declared here"
+          ]
+        },
+        {
+          "code": "NG1010",
+          "at": "21:48+17",
+          "message": "@Input decorator argument must resolve to a string or an object literal Value could not be determined statically",
+          "related": [
+            "21:55+9 Unable to evaluate function call of complex function. A function must have exactly one return statement",
+            "2:1+45 Function is declared here"
+          ]
+        },
+        {
+          "code": "NG1010",
+          "at": "22:48+18",
+          "message": "@Output decorator argument must resolve to a string Value could not be determined statically",
+          "related": [
+            "22:56+9 Unable to evaluate function call of complex function. A function must have exactly one return statement",
+            "2:1+45 Function is declared here"
+          ]
+        },
+        {
+          "code": "NG1010",
+          "at": "23:48+23",
+          "message": "@HostBinding's argument must be a string Value could not be determined statically",
+          "related": [
+            "23:61+9 Unable to evaluate function call of complex function. A function must have exactly one return statement",
+            "2:1+45 Function is declared here"
+          ]
+        },
+        {
+          "code": "NG1010",
+          "at": "24:62+9",
+          "message": "@HostListener's event name argument must be a string Value could not be determined statically",
+          "related": [
+            "24:62+9 Unable to evaluate function call of complex function. A function must have exactly one return statement",
+            "2:1+45 Function is declared here"
+          ]
+        },
+        {
+          "code": "NG1010",
+          "at": "25:67+9",
+          "message": "@HostListener's second argument must be a string array Value could not be determined statically",
+          "related": [
+            "25:67+9 Unable to evaluate function call of complex function. A function must have exactly one return statement",
+            "2:1+45 Function is declared here"
+          ]
+        },
+        {
+          "code": "NG1010",
+          "at": "26:67+16",
+          "message": "Failed to resolve @HostListener.args at position 1 to a string Value could not be determined statically",
+          "related": [
+            "26:73+9 Unable to evaluate function call of complex function. A function must have exactly one return statement",
+            "2:1+45 Function is declared here"
+          ]
+        },
+        {
+          "code": "NG1010",
+          "at": "27:59+16",
+          "message": "Failed to resolve @ViewChild predicate at position 1 to a string Value could not be determined statically",
+          "related": [
+            "27:65+9 Unable to evaluate function call of complex function. A function must have exactly one return statement",
+            "2:1+45 Function is declared here"
+          ]
+        },
+        {
+          "code": "NG1010",
+          "at": "28:59+3",
+          "message": "@ViewChild options.static must be a boolean Value could not be determined statically",
+          "related": [
+            "28:73+9 Unable to evaluate function call of complex function. A function must have exactly one return statement",
+            "2:1+45 Function is declared here"
+          ]
+        },
+        {
+          "code": "NG1010",
+          "at": "29:14+9",
+          "message": "@Pipe.name must be a string Value could not be determined statically",
+          "related": [
+            "29:14+9 Unable to evaluate function call of complex function. A function must have exactly one return statement",
+            "2:1+45 Function is declared here"
+          ]
+        },
+        {
+          "code": "NG1010",
+          "at": "30:25+9",
+          "message": "@Pipe.pure must be a boolean Value could not be determined statically",
+          "related": [
+            "30:25+9 Unable to evaluate function call of complex function. A function must have exactly one return statement",
+            "2:1+45 Function is declared here"
+          ]
+        },
+        {
+          "code": "NG1010",
+          "at": "31:31+9",
+          "message": "standalone flag must be a boolean Value could not be determined statically",
+          "related": [
+            "31:31+9 Unable to evaluate function call of complex function. A function must have exactly one return statement",
+            "2:1+45 Function is declared here"
+          ]
+        },
+        {
+          "code": "NG1010",
+          "at": "32:36+13",
+          "message": "Value at position 0 of @Directive.inputs array must have a \"name\" property Value could not be determined statically",
+          "related": [
+            "32:44+3 Unable to evaluate this expression statically",
+            "5:13+9 Unable to evaluate function call of complex function. A function must have exactly one return statement",
+            "2:1+45 Function is declared here"
+          ]
+        },
+        {
+          "code": "NG1010",
+          "at": "33:60+3",
+          "message": "Input transform must be a function Value could not be determined statically",
+          "related": [
+            "5:13+9 Unable to evaluate function call of complex function. A function must have exactly one return statement",
+            "2:1+45 Function is declared here"
+          ]
+        },
+        {
+          "code": "NG1010",
+          "at": "34:67+3",
+          "message": "Input transform must be a function Value could not be determined statically",
+          "related": [
+            "5:13+9 Unable to evaluate function call of complex function. A function must have exactly one return statement",
+            "2:1+45 Function is declared here"
+          ]
+        },
+        {
+          "code": "NG1010",
+          "at": "35:67+9",
+          "message": "Input transform must be a function Value could not be determined statically",
+          "related": [
+            "35:67+9 Unable to evaluate function call of complex function. A function must have exactly one return statement",
+            "2:1+45 Function is declared here"
+          ]
+        }
+      ]
+    },
+    {
+      "name": "reasons_in_components_and_modules",
+      "files": {
+        "reasons_in_components_and_modules.ts": "import {Component, NgModule, forwardRef} from '@angular/core';\nfunction complex() { const x = 1; return x; }\nfunction simple(a: any) { return a; }\ndeclare function ext(): any;\nconst list = ['a', complex()];\nconst via = complex();\nconst nested = [[via]];\n@Component({template: complex()}) export class C1 {}\n@Component({template: '', styles: complex()}) export class C2 {}\n@Component({template: '', styles: ['a', complex()]}) export class C3 {}\n@Component({template: '', styleUrls: complex()}) export class C4 {}\n@Component({template: '', styleUrls: [complex()]}) export class C5 {}\n@Component({template: '', styleUrls: list}) export class C6 {}\n@Component({template: '', styleUrl: complex()}) export class C7 {}\n@Component({templateUrl: complex()}) export class C8 {}\n@Component({template: '', encapsulation: complex()}) export class C9 {}\n@Component({template: '', changeDetection: complex()}) export class C10 {}\n@Component({template: '', preserveWhitespaces: complex()}) export class C11 {}\n@Component({template: '', imports: complex()}) export class C12 {}\n@Component({template: '', imports: [complex()]}) export class C13 {}\n@Component({template: '', imports: [via]}) export class C14 {}\n@Component({template: '', imports: nested}) export class C15 {}\n@Component({template: '', imports: [[complex()]]}) export class C16 {}\n@Component({template: '', imports: [...complex()]}) export class C17 {}\n@Component({template: '', imports: [simple(via)]}) export class C18 {}\n@Component({template: '', imports: [forwardRef(() => complex())]}) export class C19 {}\n@Component({template: '', imports: [ext()]}) export class C20 {}\n@Component({template: '', schemas: complex()}) export class C21 {}\n@Component({template: '', schemas: [complex()]}) export class C22 {}\n@Component({template: '', deferredImports: {a: [via], b: complex()}}) export class C23 {}\n@Component({template: '', deferredImports: complex()}) export class C24 {}\n@NgModule({imports: complex()}) export class M1 {}\n@NgModule({imports: [complex()]}) export class M2 {}\n@NgModule({imports: nested}) export class M3 {}\n@NgModule({declarations: [via]}) export class M4 {}\n@NgModule({exports: [...complex()]}) export class M5 {}\n@NgModule({bootstrap: [ext()]}) export class M6 {}\n@NgModule({schemas: complex()}) export class M7 {}\n@NgModule({id: complex()}) export class M8 {}\n"
+      },
+      "errors": [
+        {
+          "code": "NG1010",
+          "at": "8:23+9",
+          "message": "template must be a string Value could not be determined statically",
+          "related": [
+            "8:23+9 Unable to evaluate function call of complex function. A function must have exactly one return statement",
+            "2:1+45 Function is declared here"
+          ]
+        },
+        {
+          "code": "NG1010",
+          "at": "9:35+9",
+          "message": "Failed to resolve @Component.styles to a string or an array of strings Value could not be determined statically",
+          "related": [
+            "9:35+9 Unable to evaluate function call of complex function. A function must have exactly one return statement",
+            "2:1+45 Function is declared here"
+          ]
+        },
+        {
+          "code": "NG1010",
+          "at": "10:35+16",
+          "message": "Failed to resolve styles at position 1 to a string Value could not be determined statically",
+          "related": [
+            "10:41+9 Unable to evaluate function call of complex function. A function must have exactly one return statement",
+            "2:1+45 Function is declared here"
+          ]
+        },
+        {
+          "code": "NG1010",
+          "at": "11:38+9",
+          "message": "styleUrls must be an array of strings Value could not be determined statically",
+          "related": [
+            "11:38+9 Unable to evaluate function call of complex function. A function must have exactly one return statement",
+            "2:1+45 Function is declared here"
+          ]
+        },
+        {
+          "code": "NG1010",
+          "at": "12:39+9",
+          "message": "styleUrl must be a string Value could not be determined statically",
+          "related": [
+            "12:39+9 Unable to evaluate function call of complex function. A function must have exactly one return statement",
+            "2:1+45 Function is declared here"
+          ]
+        },
+        {
+          "code": "NG1010",
+          "at": "13:38+4",
+          "message": "styleUrls must be an array of strings Value is of type '[string, (not statically analyzable)]'"
+        },
+        {
+          "code": "NG1010",
+          "at": "14:37+9",
+          "message": "styleUrl must be a string Value could not be determined statically",
+          "related": [
+            "14:37+9 Unable to evaluate function call of complex function. A function must have exactly one return statement",
+            "2:1+45 Function is declared here"
+          ]
+        },
+        {
+          "code": "NG1010",
+          "at": "15:26+9",
+          "message": "templateUrl must be a string Value could not be determined statically",
+          "related": [
+            "15:26+9 Unable to evaluate function call of complex function. A function must have exactly one return statement",
+            "2:1+45 Function is declared here"
+          ]
+        },
+        {
+          "code": "NG1010",
+          "at": "16:42+9",
+          "message": "encapsulation must be a member of ViewEncapsulation enum from @angular/core Value could not be determined statically",
+          "related": [
+            "16:42+9 Unable to evaluate function call of complex function. A function must have exactly one return statement",
+            "2:1+45 Function is declared here"
+          ]
+        },
+        {
+          "code": "NG1010",
+          "at": "17:44+9",
+          "message": "changeDetection must be a member of ChangeDetectionStrategy enum from @angular/core Value could not be determined statically",
+          "related": [
+            "17:44+9 Unable to evaluate function call of complex function. A function must have exactly one return statement",
+            "2:1+45 Function is declared here"
+          ]
+        },
+        {
+          "code": "NG1010",
+          "at": "18:48+9",
+          "message": "preserveWhitespaces must be a boolean Value could not be determined statically",
+          "related": [
+            "18:48+9 Unable to evaluate function call of complex function. A function must have exactly one return statement",
+            "2:1+45 Function is declared here"
+          ]
+        },
+        {
+          "code": "NG1010",
+          "at": "19:36+9",
+          "message": "'imports' must be an array of components, directives, pipes, or NgModules. Value could not be determined statically",
+          "related": [
+            "19:36+9 Unable to evaluate function call of complex function. A function must have exactly one return statement",
+            "2:1+45 Function is declared here"
+          ]
+        },
+        {
+          "code": "NG1010",
+          "at": "20:37+9",
+          "message": "'imports' must be an array of components, directives, pipes, or NgModules. Value could not be determined statically",
+          "related": [
+            "20:37+9 Unable to evaluate function call of complex function. A function must have exactly one return statement",
+            "2:1+45 Function is declared here"
+          ]
+        },
+        {
+          "code": "NG1010",
+          "at": "21:37+3",
+          "message": "'imports' must be an array of components, directives, pipes, or NgModules. Value could not be determined statically",
+          "related": [
+            "6:13+9 Unable to evaluate function call of complex function. A function must have exactly one return statement",
+            "2:1+45 Function is declared here"
+          ]
+        },
+        {
+          "code": "NG1010",
+          "at": "22:36+6",
+          "message": "'imports' must be an array of components, directives, pipes, or NgModules. Value is of type '[(not statically analyzable)]'"
+        },
+        {
+          "code": "NG1010",
+          "at": "23:38+9",
+          "message": "'imports' must be an array of components, directives, pipes, or NgModules. Value could not be determined statically",
+          "related": [
+            "23:38+9 Unable to evaluate function call of complex function. A function must have exactly one return statement",
+            "2:1+45 Function is declared here"
+          ]
+        },
+        {
+          "code": "NG1010",
+          "at": "24:37+12",
+          "message": "'imports' must be an array of components, directives, pipes, or NgModules. Value could not be determined statically",
+          "related": [
+            "24:40+9 Unable to evaluate function call of complex function. A function must have exactly one return statement",
+            "2:1+45 Function is declared here"
+          ]
+        },
+        {
+          "code": "NG1010",
+          "at": "25:37+11",
+          "message": "'imports' must be an array of components, directives, pipes, or NgModules. Value could not be determined statically",
+          "related": [
+            "25:37+11 Unable to evaluate function call of complex function. A function must have exactly one return statement",
+            "3:1+37 Function is declared here"
+          ]
+        },
+        {
+          "code": "NG1010",
+          "at": "26:37+27",
+          "message": "'imports' must be an array of components, directives, pipes, or NgModules. Value could not be determined statically",
+          "related": [
+            "26:54+9 Unable to evaluate function call of complex function. A function must have exactly one return statement",
+            "2:1+45 Function is declared here"
+          ]
+        },
+        {
+          "code": "NG1010",
+          "at": "27:37+5",
+          "message": "'imports' must be an array of components, directives, pipes, or NgModules. Value could not be determined statically",
+          "related": [
+            "27:37+3 A value for 'ext' cannot be determined statically, as it is an external declaration"
+          ]
+        },
+        {
+          "code": "NG1010",
+          "at": "28:36+9",
+          "message": "Component.schemas must be an array Value could not be determined statically",
+          "related": [
+            "28:36+9 Unable to evaluate function call of complex function. A function must have exactly one return statement",
+            "2:1+45 Function is declared here"
+          ]
+        },
+        {
+          "code": "NG1010",
+          "at": "29:36+11",
+          "message": "Component.schemas must be an array of schemas Value is of type '[(not statically analyzable)]'"
+        },
+        {
+          "code": "NG1010",
+          "at": "30:49+3",
+          "message": "'imports' must be an array of components, directives, pipes, or NgModules. Value could not be determined statically",
+          "related": [
+            "6:13+9 Unable to evaluate function call of complex function. A function must have exactly one return statement",
+            "2:1+45 Function is declared here"
+          ]
+        },
+        {
+          "code": "NG1010",
+          "at": "30:58+9",
+          "message": "'imports' must be an array of components, directives, pipes, or NgModules. Value could not be determined statically",
+          "related": [
+            "30:58+9 Unable to evaluate function call of complex function. A function must have exactly one return statement",
+            "2:1+45 Function is declared here"
+          ]
+        },
+        {
+          "code": "NG1010",
+          "at": "31:44+9",
+          "message": "'deferredImports' must be an object mapping block names to dependency arrays. Value could not be determined statically",
+          "related": [
+            "31:44+9 Unable to evaluate function call of complex function. A function must have exactly one return statement",
+            "2:1+45 Function is declared here"
+          ]
+        },
+        {
+          "code": "NG1010",
+          "at": "32:21+9",
+          "message": "Expected array when reading the NgModule.imports of M1 Value could not be determined statically",
+          "related": [
+            "32:21+9 Unable to evaluate function call of complex function. A function must have exactly one return statement",
+            "2:1+45 Function is declared here"
+          ]
+        },
+        {
+          "code": "NG1010",
+          "at": "33:21+11",
+          "message": "Value at position 0 in the NgModule.imports of M2 is not a reference Value could not be determined statically",
+          "related": [
+            "33:22+9 Unable to evaluate function call of complex function. A function must have exactly one return statement",
+            "2:1+45 Function is declared here"
+          ]
+        },
+        {
+          "code": "NG1010",
+          "at": "34:21+6",
+          "message": "Value at position 0 in the NgModule.imports of M3 is not a reference Value could not be determined statically",
+          "related": [
+            "7:18+3 Unable to evaluate this expression statically",
+            "6:13+9 Unable to evaluate function call of complex function. A function must have exactly one return statement",
+            "2:1+45 Function is declared here"
+          ]
+        },
+        {
+          "code": "NG1010",
+          "at": "35:26+5",
+          "message": "Value at position 0 in the NgModule.declarations of M4 is not a reference Value could not be determined statically",
+          "related": [
+            "35:27+3 Unable to evaluate this expression statically",
+            "6:13+9 Unable to evaluate function call of complex function. A function must have exactly one return statement",
+            "2:1+45 Function is declared here"
+          ]
+        },
+        {
+          "code": "NG1010",
+          "at": "36:21+14",
+          "message": "Value at position 0 in the NgModule.exports of M5 is not a reference Value could not be determined statically",
+          "related": [
+            "36:22+12 Unable to evaluate this expression statically",
+            "36:25+9 Unable to evaluate function call of complex function. A function must have exactly one return statement",
+            "2:1+45 Function is declared here"
+          ]
+        },
+        {
+          "code": "NG1010",
+          "at": "37:23+7",
+          "message": "Value at position 0 in the NgModule.bootstrap of M6 is not a reference Value could not be determined statically",
+          "related": [
+            "37:24+5 Unable to evaluate this expression statically",
+            "37:24+3 A value for 'ext' cannot be determined statically, as it is an external declaration"
+          ]
+        },
+        {
+          "code": "NG1010",
+          "at": "38:21+9",
+          "message": "NgModule.schemas must be an array Value could not be determined statically",
+          "related": [
+            "38:21+9 Unable to evaluate function call of complex function. A function must have exactly one return statement",
+            "2:1+45 Function is declared here"
+          ]
+        }
+      ]
+    },
+    {
+      "name": "spreads_that_are_no_lists_and_functions_that_give_modules",
+      "files": {
+        "spreads_that_are_no_lists_and_functions_that_give_modules.ts": "import { NgModule, ModuleWithProviders } from '@angular/core';\n@NgModule({}) export class AModule {\n  static forRoot(): ModuleWithProviders<AModule> { return { ngModule: AModule, providers: [] }; }\n}\nconst ONE = AModule.forRoot();\n@NgModule({ imports: [...(ONE as any)] }) export class OneModule {}\n@NgModule({ imports: [...([AModule] satisfies any[])] }) export class SatisfiesModule {}\nexport function sat(): ModuleWithProviders<AModule> { return { ngModule: AModule } satisfies ModuleWithProviders<AModule>; }\nexport function two(): ModuleWithProviders<AModule> { const providers: any[] = []; return { ngModule: AModule, providers }; }\nexport function and(): ModuleWithProviders<AModule> & {x: 1} { const x = 1; return {ngModule: AModule, x}; }\nexport function own(): ModuleWithProviders<AModule> & {ngModule: AModule} { const x = 1; return {ngModule: AModule}; }\nexport function any(): any { const x = 1; return {ngModule: AModule}; }\n@NgModule({ imports: [sat(), two(), own()] }) export class TypedModule {}\n@NgModule({ imports: [and()] }) export class AndModule {}\n@NgModule({ imports: [any()] }) export class AnyModule {}\n"
+      },
+      "errors": [
+        {
+          "code": "NG1010",
+          "at": "6:22+17",
+          "message": "Value at position 0 in the NgModule.imports of OneModule is not a reference Value could not be determined statically",
+          "related": ["6:23+15 Unable to evaluate an invalid expression"]
+        },
+        {
+          "code": "NG1010",
+          "at": "7:22+32",
+          "message": "Value at position 0 in the NgModule.imports of SatisfiesModule is not a reference Value could not be determined statically",
+          "related": [
+            "7:26+27 Unable to evaluate this expression statically",
+            "7:27+25 This syntax is not supported"
+          ]
+        },
+        {
+          "code": "NG1010",
+          "at": "14:22+7",
+          "message": "Value at position 0 in the NgModule.imports of AndModule is not a reference Value could not be determined statically",
+          "related": [
+            "14:23+5 Unable to evaluate function call of complex function. A function must have exactly one return statement",
+            "10:1+108 Function is declared here"
+          ]
+        },
+        {
+          "code": "NG1010",
+          "at": "15:22+7",
+          "message": "Value at position 0 in the NgModule.imports of AnyModule is not a reference Value could not be determined statically",
+          "related": [
+            "15:23+5 Unable to evaluate function call of complex function. A function must have exactly one return statement",
+            "12:1+71 Function is declared here"
+          ]
+        }
+      ]
+    },
+    {
+      "name": "calls_of_functions_of_other_files",
+      "files": {
+        "calls_of_functions_of_other_files.ts": "import { NgModule, Component } from '@angular/core';\nimport { Holder, DepModule, two, over, typed, list } from './dep';\n@NgModule({ imports: [DepModule, Holder.loose()] }) export class M1 {}\n@NgModule({ imports: [two()] }) export class M2 {}\n@NgModule({ imports: [over(1)] }) export class M3 {}\n@NgModule({ imports: [typed()] }) export class M4 {}\n@NgModule({ imports: list() }) export class M5 {}\n@Component({ template: '', imports: [Holder.loose()] }) export class C1 {}\n@Component({ template: '', imports: list() }) export class C2 {}\n@Component({ template: '', imports: [typed()] }) export class C4 {}\n",
+        "dep.ts": "import { NgModule, ModuleWithProviders } from '@angular/core';\n@NgModule({})\nexport class DepModule {}\nexport class Holder {\n  static loose() { const p: any[] = []; return { ngModule: DepModule, providers: p }; }\n}\nexport function two() { const p: any[] = []; return { ngModule: DepModule, providers: p }; }\nexport function over(x: number): any;\nexport function over(x: any): any { return DepModule; }\nexport function typed(): ModuleWithProviders<DepModule> { const p: any[] = []; return { ngModule: DepModule, providers: p }; }\nexport function list() { const x = [DepModule]; return x; }\n"
+      },
+      "errors": [
+        {
+          "file": "calls_of_functions_of_other_files.ts",
+          "code": "NG1010",
+          "at": "3:22+27",
+          "message": "Value at position 1 in the NgModule.imports of M1 is not a reference Value could not be determined statically",
+          "related": [
+            "3:34+14 Unable to evaluate function call of complex function. A function must have exactly one return statement"
+          ]
+        },
+        {
+          "file": "calls_of_functions_of_other_files.ts",
+          "code": "NG1010",
+          "at": "4:22+7",
+          "message": "Value at position 0 in the NgModule.imports of M2 is not a reference Value could not be determined statically",
+          "related": [
+            "4:23+5 Unable to evaluate function call of complex function. A function must have exactly one return statement"
+          ]
+        },
+        {
+          "file": "calls_of_functions_of_other_files.ts",
+          "code": "NG1010",
+          "at": "5:22+9",
+          "message": "Value at position 0 in the NgModule.imports of M3 is not a reference Value could not be determined statically",
+          "related": [
+            "5:23+7 Unable to evaluate this expression statically",
+            "5:23+4 A value for 'over' cannot be determined statically, as it is an external declaration"
+          ]
+        },
+        {
+          "file": "calls_of_functions_of_other_files.ts",
+          "code": "NG1010",
+          "at": "7:22+6",
+          "message": "Expected array when reading the NgModule.imports of M5 Value could not be determined statically",
+          "related": [
+            "7:22+6 Unable to evaluate function call of complex function. A function must have exactly one return statement"
+          ]
+        },
+        {
+          "file": "calls_of_functions_of_other_files.ts",
+          "code": "NG1010",
+          "at": "8:38+14",
+          "message": "'imports' must be an array of components, directives, pipes, or NgModules. Value could not be determined statically",
+          "related": [
+            "8:38+14 Unable to evaluate function call of complex function. A function must have exactly one return statement"
+          ]
+        },
+        {
+          "file": "calls_of_functions_of_other_files.ts",
+          "code": "NG1010",
+          "at": "9:37+6",
+          "message": "'imports' must be an array of components, directives, pipes, or NgModules. Value could not be determined statically",
+          "related": [
+            "9:37+6 Unable to evaluate function call of complex function. A function must have exactly one return statement"
+          ]
+        },
+        {
+          "file": "calls_of_functions_of_other_files.ts",
+          "code": "NG2012",
+          "at": "10:38+7",
+          "message": "Component imports contains a ModuleWithProviders value, likely the result of a 'Module.forRoot()'-style call. These calls are not used to configure components and are not valid in standalone component imports - consider importing them in the application bootstrap instead"
+        }
+      ]
+    },
+    {
+      "name": "nested_calls_of_functions_of_other_files",
+      "files": {
+        "nested_calls_of_functions_of_other_files.ts": "import { NgModule, Component } from '@angular/core';\nimport { DepModule, two } from './dep';\nimport { ext } from './ext';\nconst L = [two()], E = [ext()];\n@Component({ template: '', imports: [L] }) export class C1 {}\n@Component({ template: '', imports: [E] }) export class C2 {}\n@Component({ template: '', imports: L }) export class C3 {}\n@Component({ template: '', imports: E }) export class C4 {}\n@Component({ template: '', imports: [[two()]] }) export class C5 {}\n@Component({ template: '', imports: [[ext()]] }) export class C6 {}\n@Component({ template: '', imports: [DepModule, [ext(), two()]] }) export class C7 {}\n@NgModule({ imports: [L] }) export class M1 {}\n@NgModule({ imports: E }) export class M2 {}\n",
+        "dep.ts": "import { NgModule, ModuleWithProviders } from '@angular/core';\n@NgModule({})\nexport class DepModule {}\nexport function two() { const p: any[] = []; return { ngModule: DepModule, providers: p }; }\n",
+        "ext.d.ts": "export declare function ext(): number;\n"
+      },
+      "errors": [
+        {
+          "file": "nested_calls_of_functions_of_other_files.ts",
+          "code": "NG1010",
+          "at": "5:38+1",
+          "message": "'imports' must be an array of components, directives, pipes, or NgModules. Value is of type '[(not statically analyzable)]'"
+        },
+        {
+          "file": "nested_calls_of_functions_of_other_files.ts",
+          "code": "NG1010",
+          "at": "6:38+1",
+          "message": "'imports' must be an array of components, directives, pipes, or NgModules. Value is of type '[(not statically analyzable)]'"
+        },
+        {
+          "file": "nested_calls_of_functions_of_other_files.ts",
+          "code": "NG1010",
+          "at": "7:37+1",
+          "message": "'imports' must be an array of components, directives, pipes, or NgModules. Value is of type '[(not statically analyzable)]'"
+        },
+        {
+          "file": "nested_calls_of_functions_of_other_files.ts",
+          "code": "NG1010",
+          "at": "8:37+1",
+          "message": "'imports' must be an array of components, directives, pipes, or NgModules. Value is of type '[(not statically analyzable)]'"
+        },
+        {
+          "file": "nested_calls_of_functions_of_other_files.ts",
+          "code": "NG1010",
+          "at": "9:39+5",
+          "message": "'imports' must be an array of components, directives, pipes, or NgModules. Value could not be determined statically",
+          "related": [
+            "9:39+5 Unable to evaluate function call of complex function. A function must have exactly one return statement"
+          ]
+        },
+        {
+          "file": "nested_calls_of_functions_of_other_files.ts",
+          "code": "NG1010",
+          "at": "10:39+5",
+          "message": "'imports' must be an array of components, directives, pipes, or NgModules. Value could not be determined statically",
+          "related": [
+            "10:39+3 A value for 'ext' cannot be determined statically, as it is an external declaration"
+          ]
+        },
+        {
+          "file": "nested_calls_of_functions_of_other_files.ts",
+          "code": "NG1010",
+          "at": "11:50+5",
+          "message": "'imports' must be an array of components, directives, pipes, or NgModules. Value could not be determined statically",
+          "related": [
+            "11:50+3 A value for 'ext' cannot be determined statically, as it is an external declaration"
+          ]
+        },
+        {
+          "file": "nested_calls_of_functions_of_other_files.ts",
+          "code": "NG1010",
+          "at": "11:57+5",
+          "message": "'imports' must be an array of components, directives, pipes, or NgModules. Value could not be determined statically",
+          "related": [
+            "11:57+5 Unable to evaluate function call of complex function. A function must have exactly one return statement"
+          ]
+        },
+        {
+          "file": "nested_calls_of_functions_of_other_files.ts",
+          "code": "NG1010",
+          "at": "12:22+3",
+          "message": "Value at position 0 in the NgModule.imports of M1 is not a reference Value could not be determined statically",
+          "related": [
+            "4:12+5 Unable to evaluate function call of complex function. A function must have exactly one return statement"
+          ]
+        },
+        {
+          "file": "nested_calls_of_functions_of_other_files.ts",
+          "code": "NG1010",
+          "at": "13:22+1",
+          "message": "Value at position 0 in the NgModule.imports of M2 is not a reference Value could not be determined statically",
+          "related": [
+            "4:25+5 Unable to evaluate this expression statically",
+            "4:25+3 A value for 'ext' cannot be determined statically, as it is an external declaration"
+          ]
+        }
+      ]
     }
   ]
 }
