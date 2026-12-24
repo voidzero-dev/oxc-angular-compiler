@@ -1094,3 +1094,91 @@ export function f(x: number) {
         assert!(!code.contains("ɵsetClassDebugInfo(") && !code.contains("HmrLoad"), "{code}");
     }
 }
+
+/// The expected errors are those of ngtsc 22.3.4, in its order.
+#[test]
+fn classes_in_a_function_are_checked_against_each_other() {
+    const IMPORTS: &str = "import { Component, NgModule, Directive, forwardRef, Injectable } from '@angular/core';\nclass Outer {}\n";
+    let errors_of = |source: &str| {
+        let allocator = Allocator::default();
+        let source = format!("{IMPORTS}{source}");
+        let result = transform_angular_file(&allocator, "test.ts", &source, None, None);
+        let errors = result.diagnostics.iter().map(|error| {
+            let label = &error.labels[0];
+            let text = &source[label.offset() as usize..(label.offset() + label.len()) as usize];
+            (error.code.to_string(), text.to_string())
+        });
+        errors.collect::<Vec<_>>()
+    };
+    let valid = r"
+it('valid', () => {
+  @Directive({ selector: '[d]' }) class D {}
+  @Component({ selector: 'a-a', template: '<i d></i><late-c/>', imports: [D, forwardRef(() => Late)], hostDirectives: [D] })
+  class A {}
+  @Component({ selector: 'late-c', template: '' }) class Late {}
+  @Component({ selector: 'n-c', template: '<x-c/>', standalone: false }) class NonStandalone {}
+  @Component({ selector: 'x-c', template: '', standalone: false }) class X {}
+  @NgModule({ declarations: [NonStandalone, X], imports: [A], exports: [X, A], bootstrap: [NonStandalone] }) class M {}
+  @NgModule({ imports: [M], exports: [M] }) class M2 {}
+  const list = [M2, D];
+  @Component({ selector: 'u-c', template: '<x-c/><a-a/>', imports: [list] }) class U {}
+  class Plain { constructor(a: Outer) {} }
+  @Injectable({ providedIn: M }) class S {}
+  @Component({ selector: 'p-c', template: '', providers: [S] }) class P1 { constructor(s: S) {} }
+});
+";
+    assert_eq!(errors_of(valid), []);
+    let errors = r"
+it('errors', () => {
+  class Plain { constructor(a: Outer) {} }
+  @Component({ selector: 'n-c', template: '', standalone: false }) class NS {}
+  @NgModule({ declarations: [NS], exports: [NS] }) class Has {}
+  @Component({ selector: 'u-c', template: '', imports: [NS], providers: [Plain] }) class U {}
+  @Component({ selector: 'v-c', template: '', imports: [Plain] }) class V {}
+  @NgModule({ imports: [Plain, NS], exports: [U], declarations: [Has] }) class M {}
+  @NgModule({ imports: [C2] }) class C1 {}
+  @NgModule({ imports: [C1] }) class C2 {}
+  @Directive({ selector: '[d]', hostDirectives: [Plain, NS] }) class D {}
+  @Directive() class NoSel {}
+  @NgModule({ declarations: [NoSel] }) class M3 {}
+  @Component({ selector: 'w-c', template: '', standalone: false }) class Twice {}
+  it('1', () => { @NgModule({ declarations: [Twice] }) class M {} });
+  it('2', () => { @NgModule({ declarations: [Twice] }) class M {} });
+});
+";
+    let expected = [
+        ("NG2011", "NS"),
+        ("NG2005", "Plain"),
+        ("NG2012", "Plain"),
+        ("NG6002", "Plain"),
+        ("NG2011", "NS"),
+        ("NG6001", "Has"),
+        ("NG6004", "U"),
+        ("NG6002", "C2"),
+        ("NG6002", "C1"),
+        ("NG2013", "Plain"),
+        ("NG2014", "NS"),
+        ("NG2015", "NS"),
+        ("NG6008", "NoSel"),
+        ("NG6007", "Twice"),
+    ];
+    assert_eq!(
+        errors_of(errors),
+        expected.map(|(code, text)| (code.to_string(), text.to_string()))
+    );
+}
+
+#[test]
+fn a_component_that_names_only_classes_around_it_keeps_hmr() {
+    let options = TransformOptions { hmr: true, ..TransformOptions::default() };
+    let source = r"
+import { Component, Directive } from '@angular/core';
+export function make() {
+  @Directive({ selector: '[d]' }) class D {}
+  @Component({ selector: 'a-a', template: '<i d></i>', imports: [D] }) class A {}
+  return A;
+}
+";
+    let result = transform_with(source, &options);
+    assert_eq!(result.template_updates.len(), 1, "{}", result.code);
+}

@@ -2446,16 +2446,24 @@ struct NestedScopes<'a> {
     scopes: FxHashMap<oxc_syntax::scope::ScopeId, NestedScope<'a>>,
     /// The scope of each class that has one, by the class's span.
     classes: FxHashMap<Span, oxc_syntax::scope::ScopeId>,
+    /// Those of these classes that read no more than classes around them, which
+    /// the output names as they are.
+    only_classes: FxHashSet<Span>,
 }
 
 impl<'a> NestedScopes<'a> {
-    fn of(&self, site: &crate::util::DeclaredClass<'_, 'a>) -> Option<&NestedScope<'a>> {
-        self.scopes.get(self.classes.get(&site.class.span)?)
+    fn of(&self, class: &oxc_ast::ast::Class<'_>) -> Option<&NestedScope<'a>> {
+        self.scopes.get(self.classes.get(&class.span)?)
+    }
+
+    /// Whether the output of `class` depends on the scope it's in.
+    fn has_local_values(&self, class: &oxc_ast::ast::Class<'_>) -> bool {
+        self.classes.contains_key(&class.span) && !self.only_classes.contains(&class.span)
     }
 }
 
 /// The scopes of the classes of `declared` whose metadata doesn't read just
-/// the file's top-level bindings (see [`names_enclosing_binding`]).
+/// the file's top-level bindings (see [`EnclosingReads`]).
 fn nested_scopes<'a>(
     allocator: &'a Allocator,
     program: &'a oxc_ast::ast::Program<'a>,
@@ -2470,13 +2478,17 @@ fn nested_scopes<'a>(
     let mut bindings = None;
     for site in declared.iter().filter(|site| site.nested) {
         let class = site.class;
-        if !names_enclosing_binding(class, semantic, string_consts, is_partial) {
+        let reads = enclosing_reads(class, semantic, string_consts, is_partial);
+        if reads == EnclosingReads::None {
             continue;
         }
         let Some(scope) = class.scope_id.get().and_then(|id| scoping.scope_parent_id(id)) else {
             continue;
         };
         nested.classes.insert(class.span, scope);
+        if reads == EnclosingReads::Classes {
+            nested.only_classes.insert(class.span);
+        }
         nested.scopes.entry(scope).or_insert_with(|| {
             let bindings = bindings
                 .get_or_insert_with(|| crate::directive::EnclosingBindings::collect(program));
@@ -2489,17 +2501,26 @@ fn nested_scopes<'a>(
     nested
 }
 
-/// Whether the Angular metadata of a class nested in a function or block (its
-/// decorators, an initializer API's arguments, or the constructor's parameter
-/// types) reads a binding that function, block or namespace declares, other
-/// than a class the output names as is: a partial declaration (`is_partial`)
-/// describes the classes of `imports`. Only such a class needs its own [`NestedScope`].
-fn names_enclosing_binding(
+/// Which bindings that a function, block or namespace around a class declares
+/// the class reads in its Angular metadata.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum EnclosingReads {
+    None,
+    /// Only classes the output names as they are.
+    Classes,
+    /// Others too. A partial declaration describes the classes of `imports`.
+    Values,
+}
+
+/// The [`EnclosingReads`] of a class nested in a function or block: of its
+/// decorators, an initializer API's arguments, and the constructor's parameter
+/// types. Only a class that has some needs its own [`NestedScope`].
+fn enclosing_reads(
     class: &oxc_ast::ast::Class<'_>,
     semantic: &oxc_semantic::Semantic<'_>,
     string_consts: &crate::directive::StringConsts<'_>,
     is_partial: bool,
-) -> bool {
+) -> EnclosingReads {
     use oxc_ast_visit::Visit;
     struct LocalReads<'s> {
         scoping: &'s oxc_semantic::Scoping,
@@ -2510,7 +2531,7 @@ fn names_enclosing_binding(
         // no binding for.
         in_namespace: bool,
         is_partial: bool,
-        found: bool,
+        found: EnclosingReads,
     }
     impl<'a> Visit<'a> for LocalReads<'_> {
         fn visit_identifier_reference(&mut self, it: &oxc_ast::ast::IdentifierReference<'a>) {
@@ -2519,7 +2540,9 @@ fn names_enclosing_binding(
                 return;
             };
             let Some(symbol) = reference.symbol_id() else {
-                self.found |= self.in_namespace;
+                if self.in_namespace {
+                    self.found = EnclosingReads::Values;
+                }
                 return;
             };
             if !self.types && reference.is_type() {
@@ -2533,12 +2556,11 @@ fn names_enclosing_binding(
             {
                 return;
             }
-            if self.is_partial
+            let is_value = self.is_partial
                 || !scoping.symbol_flags(symbol).is_class()
-                || scoping.get_root_binding(it.name).is_some()
-            {
-                self.found = true;
-            }
+                || scoping.get_root_binding(it.name).is_some();
+            let read = if is_value { EnclosingReads::Values } else { EnclosingReads::Classes };
+            self.found = self.found.max(read);
         }
         // A static member of a class (`template: Host.tpl`) has to be read.
         fn visit_member_expression(&mut self, it: &oxc_ast::ast::MemberExpression<'a>) {
@@ -2548,7 +2570,7 @@ fn names_enclosing_binding(
                 && self.scoping.symbol_scope_id(symbol) != self.scoping.root_scope_id()
                 && !self.class_span.contains_inclusive(self.scoping.symbol_span(symbol))
             {
-                self.found = true;
+                self.found = EnclosingReads::Values;
             }
             oxc_ast_visit::walk::walk_member_expression(self, it);
         }
@@ -2567,7 +2589,7 @@ fn names_enclosing_binding(
             scoping.scope_ancestors(id).any(|id| scoping.scope_flags(id).is_ts_module_block())
         }),
         is_partial,
-        found: false,
+        found: EnclosingReads::None,
     };
     for decorator in &class.decorators {
         reads.visit_decorator(decorator);
@@ -6003,6 +6025,9 @@ fn transform_angular_file_aot(
         options.compilation_mode.is_partial(),
     );
     let file_scope = (&string_consts, &import_map);
+    let consts_of = |class: &oxc_ast::ast::Class<'_>| {
+        nested_scopes.of(class).map_or(file_scope.0, |scope| &scope.consts)
+    };
     // The classes `compileNonExportedClasses: false` is about.
     let non_exported = if options.compile_non_exported_classes {
         FxHashSet::default()
@@ -6012,7 +6037,7 @@ fn transform_angular_file_aot(
     if !non_exported.is_empty() {
         for site in &declared_classes {
             let class = site.class;
-            let consts = nested_scopes.of(site).map_or(file_scope.0, |scope| &scope.consts);
+            let consts = consts_of(class);
             if is_left_as_written(&non_exported, class, consts, options) {
                 for name in collect_decorator_identifiers(class) {
                     import_elision_mut.preserve(name);
@@ -6051,14 +6076,14 @@ fn transform_angular_file_aot(
         if let Some(update) = &update
             && (class.id.as_ref().is_none_or(|id| id.name != update.class_name)
                 || site.namespace.is_some()
-                || nested_scopes.of(site).is_some()
+                || nested_scopes.has_local_values(class)
                 || ambiguous_names.contains(update.class_name))
         {
             continue;
         }
         let stmt = site.top_level;
         let stmt_start = if site.nested { class.span.start } else { stmt.span().start };
-        let nested_scope = nested_scopes.of(site);
+        let nested_scope = nested_scopes.of(class);
         let (string_consts, import_map) =
             nested_scope.map_or(file_scope, |scope| (&scope.consts, &scope.import_map));
         // A nested `jit: true` class keeps its decorators.
@@ -6478,17 +6503,17 @@ fn transform_angular_file_aot(
                 let mut errors = standalone_import_errors(
                     &local_imports,
                     &declared_classes,
-                    string_consts,
+                    &consts_of,
                     implicit_standalone,
                 );
                 let scopes = module_scopes
-                    .get_or_insert_with(|| ModuleScopes::new(&declared_classes, file_scope.0));
+                    .get_or_insert_with(|| ModuleScopes::new(&declared_classes, &consts_of));
                 let mut only_error = None;
                 match primary {
                     Some(("NgModule", _)) => match scopes.module_errors(
                         class,
                         &declared_classes,
-                        file_scope.0,
+                        &consts_of,
                         implicit_standalone,
                     ) {
                         Ok(found) => errors.extend(found),
@@ -6665,11 +6690,11 @@ fn transform_angular_file_aot(
                                 // Every class the transform compiles, nested
                                 // ones too.
                                 for other in &declared_classes {
+                                    let other = other.class;
                                     let (string_consts, import_map) =
                                         nested_scopes.of(other).map_or(file_scope, |scope| {
                                             (&scope.consts, &scope.import_map)
                                         });
-                                    let other = other.class;
                                     if other.span == class.span {
                                         continue;
                                     }
@@ -6717,7 +6742,7 @@ fn transform_angular_file_aot(
                     let options = match &hmr_options {
                         Some(no_hmr)
                             if !site.takes_statements()
-                                || nested_scope.is_some()
+                                || nested_scopes.has_local_values(class)
                                 || ambiguous_names.contains(class_name.as_str()) =>
                         {
                             no_hmr

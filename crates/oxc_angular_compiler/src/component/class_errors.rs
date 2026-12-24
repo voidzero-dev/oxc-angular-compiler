@@ -596,12 +596,16 @@ pub(super) fn is_standalone_component<'a>(
     )
 }
 
+/// Gives what the names in the metadata of a class of the file resolve to: for
+/// a class nested in a function, from where it is.
+pub type ConstsOf<'s, 'a> = &'s dyn Fn(&Class<'a>) -> &'s StringConsts<'a>;
+
 /// The one NgModule of this file that declares `class`, and whether it exports
 /// it.
 fn declaring_module<'a>(
     class: &'a Class<'a>,
     classes: &[DeclaredClass<'a, 'a>],
-    consts: &StringConsts<'a>,
+    consts_of: ConstsOf<'_, 'a>,
 ) -> Option<(&'a Class<'a>, bool)> {
     fn names<'a>(value: &Value<'a>, class: &'a Class<'a>) -> bool {
         match value {
@@ -612,6 +616,7 @@ fn declaring_module<'a>(
         }
     }
     let mut modules = classes.iter().filter_map(|site| {
+        let consts = consts_of(site.class);
         let module = find_angular_class_decorator(&site.class.decorators, "NgModule", consts)?;
         let config = class_decorator_config(module)?;
         let has_class = |field| {
@@ -629,14 +634,15 @@ pub(super) fn not_standalone_error<'a>(
     import: &LocalImport<'a>,
     kind: &str,
     classes: &[DeclaredClass<'a, 'a>],
-    consts: &StringConsts<'a>,
+    consts_of: ConstsOf<'_, 'a>,
 ) -> Option<OxcDiagnostic> {
     let name = import.class.id.as_ref()?.name;
     let mut message = format!(
         "The {kind} '{name}' appears in 'imports', but is not standalone and cannot be imported \
          directly."
     );
-    let hint = declaring_module(import.class, classes, consts).and_then(|(module, is_exported)| {
+    let module = declaring_module(import.class, classes, consts_of);
+    let hint = module.and_then(|(module, is_exported)| {
         let module = module.id.as_ref()?;
         let name = module.name;
         Some(module.span.label(if is_exported {
@@ -660,14 +666,15 @@ pub(super) fn not_standalone_error<'a>(
 pub fn standalone_import_errors<'a>(
     imports: &LocalImports<'a>,
     classes: &[DeclaredClass<'a, 'a>],
-    consts: &StringConsts<'a>,
+    consts_of: ConstsOf<'_, 'a>,
     implicit_standalone: bool,
 ) -> std::vec::Vec<OxcDiagnostic> {
     let imported = imports.imports.iter().map(|import| (import, false));
     imported
         .chain(imports.deferred.iter().map(|import| (import, true)))
         .filter_map(|(import, is_deferred)| {
-            let kind = match local_kind(import.class, consts, implicit_standalone)? {
+            let class = import.class;
+            let kind = match local_kind(class, consts_of(class), implicit_standalone)? {
                 LocalKind::Declarable { standalone: true, .. } => return None,
                 LocalKind::Declarable { kind, .. } => kind,
                 LocalKind::NgModule if !is_deferred => return None,
@@ -688,7 +695,7 @@ pub fn standalone_import_errors<'a>(
                     return Some(ng_error(code, message).with_label(import.origin));
                 }
             };
-            not_standalone_error(import, kind, classes, consts)
+            not_standalone_error(import, kind, classes, consts_of)
         })
         .collect()
 }

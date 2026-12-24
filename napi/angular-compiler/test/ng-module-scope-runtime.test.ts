@@ -91,7 +91,7 @@ describe('NgModule scope with ngJitMode = false', () => {
       @Directive({ selector: '[d]' }) export class D {}
       const directives = { D };
       export namespace NS {
-        @NgModule({ exports: [directives.D] }) export class M {}
+        @NgModule({ imports: [directives.D], exports: [directives.D] }) export class M {}
         @Component({ selector: 's', template: '<i d></i>', imports: [M] }) export class S {}
         @Component({ selector: 'c', template: '<i d></i>', standalone: false }) export class C {}
         @NgModule({ declarations: [C], imports: [M] }) export class N {}
