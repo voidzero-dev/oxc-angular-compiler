@@ -168,8 +168,8 @@ impl<'p> Registry<'p> {
     /// The errors in what the classes of a source file list: `imports` that are not standalone,
     /// declarations in two NgModules, host directives that are none.
     ///
-    /// They are in the order of ngtsc, class by class. Not among them is what the file alone decides,
-    /// such as `imports` of a component that is not standalone.
+    /// They are in the order of ngtsc, class by class. Those that the file alone decides, such as
+    /// `imports` of a component that is not standalone, come first.
     pub fn diagnostics(&self, file: FileId) -> Vec<Diagnostic> {
         let mut diagnostics = Vec::new();
         for class in self.project().classes(file) {
@@ -180,6 +180,23 @@ impl<'p> Registry<'p> {
 
     fn class_diagnostics(&self, class: ClassId, diagnostics: &mut Vec<Diagnostic>) {
         let record = self.class(class);
+        diagnostics.extend(record.errors.0.iter().map(|error| {
+            Diagnostic {
+                code: error.code,
+                file: class.file,
+                range: error.place.0,
+                message: error.message.to_string(),
+                related: error
+                    .related
+                    .iter()
+                    .map(|(place, message)| RelatedInformation {
+                        file: class.file,
+                        range: place.0,
+                        message: message.to_string(),
+                    })
+                    .collect(),
+            }
+        }));
         if let Some(directive) = record.directive.as_deref() {
             let lists = self.directive_lists(class);
             // The analysis stops at an unreadable host directive.
