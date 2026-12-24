@@ -123,39 +123,6 @@
  2. If 'app-other' is a Web Component then add 'CUSTOM_ELEMENTS_SCHEMA' to the '@NgModule.schemas' of this component to suppress this message.
  3. To allow any property add 'NO_ERRORS_SCHEMA' to the '@NgModule.schemas' of this component. Find more at https://v22.angular.dev/errors/NG8002
 
-### references (angular)
-@@ -1,3 +1,2 @@
--Error NG3004 at /crates/oxc_angular_project/tests/fixtures/references/src/main.ts:1403+11: Unable to import directive Hidden.
--  The symbol is not exported from /crates/oxc_angular_project/tests/fixtures/packages/lib/legacy/index.d.ts (module 'lib/legacy').
--  - Message TS0 at /crates/oxc_angular_project/tests/fixtures/packages/lib/legacy/index.d.ts:175+147: The directive is declared here.
-+Error NG2011 at /crates/oxc_angular_project/tests/fixtures/references/src/main.ts:1246+11: The component 'Panel' appears in 'imports', but is not standalone and cannot be imported directly. It must be imported via an NgModule.
-+Error NG2011 at /crates/oxc_angular_project/tests/fixtures/references/src/main.ts:1259+12: The component 'Panel' appears in 'imports', but is not standalone and cannot be imported directly. It must be imported via an NgModule.
-
-### references (output)
-@@ -1,16 +1,8 @@
--[96msrc/main.ts[0m:[93m38[0m:[93m14[0m - [91merror[0m[90m NG3004: [0mUnable to import directive Hidden.
--  The symbol is not exported from /crates/oxc_angular_project/tests/fixtures/packages/lib/legacy/index.d.ts (module 'lib/legacy').
-+[96msrc/main.ts[0m:[93m35[0m:[93m27[0m - [91merror[0m[90m NG2011: [0mThe component 'Panel' appears in 'imports', but is not standalone and cannot be imported directly. It must be imported via an NgModule.
- 
--[7m38[0m export class PackageUser {}
--[7m  [0m [91m             ~~~~~~~~~~~[0m
-+[7m35[0m   imports: [LegacyModule, LegacyPanel, DefaultPanel, WidgetsModule],
-+[7m  [0m [91m                          ~~~~~~~~~~~[0m
-+[96msrc/main.ts[0m:[93m35[0m:[93m40[0m - [91merror[0m[90m NG2011: [0mThe component 'Panel' appears in 'imports', but is not standalone and cannot be imported directly. It must be imported via an NgModule.
- 
--  [96m../packages/lib/legacy/index.d.ts[0m:[93m6[0m:[93m1[0m
--    [7m6[0m declare class Hidden {
--    [7m [0m [96m~~~~~~~~~~~~~~~~~~~~~~[0m
--    [7m7[0m   value: string;
--    [7m [0m [96m~~~~~~~~~~~~~~~~[0m
--    [7m8[0m   static ɵdir: i0.ɵɵDirectiveDeclaration<Hidden, "[libHidden]", never, { "value": "value"; }, {}, never>;
--    [7m [0m [96m~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~[0m
--    [7m9[0m }
--    [7m [0m [96m~[0m
--    The directive is declared here.
-+[7m35[0m   imports: [LegacyModule, LegacyPanel, DefaultPanel, WidgetsModule],
-+[7m  [0m [91m                                       ~~~~~~~~~~~~[0m
-
 ### resources (angular)
 @@ -1,32 +1,30 @@
  Error NG2027 at /crates/oxc_angular_project/tests/fixtures/resources/src/main.ts:2625+2: A component cannot have both the '@Component.animations' property (legacy animations) and use 'animate.enter' or 'animate.leave' in the template.
@@ -244,22 +211,22 @@
  
 
 ### standalone (angular)
-@@ -1,4 +1 @@
--Error NG8014 at /crates/oxc_angular_project/tests/fixtures/standalone/src/main.ts:364+66: This import contains symbols that are used both inside and outside of the `@Component.deferredImports` fields in the file. This renders all these defer imports useless as this import remains and its module is eagerly loaded. To fix this, make sure that all symbols from the import are *only* used within `@Component.deferredImports` arrays and there are no other references to those symbols present in this file.
--Error NG8014 at /crates/oxc_angular_project/tests/fixtures/standalone/src/main.ts:364+66: This import contains symbols that are used both inside and outside of the `@Component.deferredImports` fields in the file. This renders all these defer imports useless as this import remains and its module is eagerly loaded. To fix this, make sure that all symbols from the import are *only* used within `@Component.deferredImports` arrays and there are no other references to those symbols present in this file.
+@@ -1,4 +1,3 @@
+ Error NG8014 at /crates/oxc_angular_project/tests/fixtures/standalone/src/main.ts:364+66: This import contains symbols that are used both inside and outside of the `@Component.deferredImports` fields in the file. This renders all these defer imports useless as this import remains and its module is eagerly loaded. To fix this, make sure that all symbols from the import are *only* used within `@Component.deferredImports` arrays and there are no other references to those symbols present in this file.
+ Error NG8014 at /crates/oxc_angular_project/tests/fixtures/standalone/src/main.ts:364+66: This import contains symbols that are used both inside and outside of the `@Component.deferredImports` fields in the file. This renders all these defer imports useless as this import remains and its module is eagerly loaded. To fix this, make sure that all symbols from the import are *only* used within `@Component.deferredImports` arrays and there are no other references to those symbols present in this file.
  Error NG8008 at /crates/oxc_angular_project/tests/fixtures/standalone/src/main.ts:2016+9: Required input 'tooltip' from directive Tooltip must be specified.
 -Warning NG8113 at /crates/oxc_angular_project/tests/fixtures/standalone/src/main.ts:1871+4: Chip is not used within the template of Computed
 
 ### standalone (output)
-@@ -1,17 +1,5 @@
--[96msrc/main.ts[0m:[93m8[0m:[93m1[0m - [91merror[0m[90m NG8014: [0mThis import contains symbols that are used both inside and outside of the `@Component.deferredImports` fields in the file. This renders all these defer imports useless as this import remains and its module is eagerly loaded. To fix this, make sure that all symbols from the import are *only* used within `@Component.deferredImports` arrays and there are no other references to those symbols present in this file.
--
--[7m8[0m import { Button, CARD_PARTS, Chip, Panel, text } from './widgets';
--[7m [0m [91m~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~[0m
--[96msrc/main.ts[0m:[93m8[0m:[93m1[0m - [91merror[0m[90m NG8014: [0mThis import contains symbols that are used both inside and outside of the `@Component.deferredImports` fields in the file. This renders all these defer imports useless as this import remains and its module is eagerly loaded. To fix this, make sure that all symbols from the import are *only* used within `@Component.deferredImports` arrays and there are no other references to those symbols present in this file.
--
--[7m8[0m import { Button, CARD_PARTS, Chip, Panel, text } from './widgets';
--[7m [0m [91m~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~[0m
+@@ -1,17 +1,13 @@
+ [96msrc/main.ts[0m:[93m8[0m:[93m1[0m - [91merror[0m[90m NG8014: [0mThis import contains symbols that are used both inside and outside of the `@Component.deferredImports` fields in the file. This renders all these defer imports useless as this import remains and its module is eagerly loaded. To fix this, make sure that all symbols from the import are *only* used within `@Component.deferredImports` arrays and there are no other references to those symbols present in this file.
+ 
+ [7m8[0m import { Button, CARD_PARTS, Chip, Panel, text } from './widgets';
+ [7m [0m [91m~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~[0m
+ [96msrc/main.ts[0m:[93m8[0m:[93m1[0m - [91merror[0m[90m NG8014: [0mThis import contains symbols that are used both inside and outside of the `@Component.deferredImports` fields in the file. This renders all these defer imports useless as this import remains and its module is eagerly loaded. To fix this, make sure that all symbols from the import are *only* used within `@Component.deferredImports` arrays and there are no other references to those symbols present in this file.
+ 
+ [7m8[0m import { Button, CARD_PARTS, Chip, Panel, text } from './widgets';
+ [7m [0m [91m~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~[0m
  [96msrc/main.ts[0m:[93m62[0m:[93m52[0m - [91merror[0m[90m NG8008: [0mRequired input 'tooltip' from directive Tooltip must be specified.
  
  [7m62[0m   template: `<app-later /><my-element [any]="1" /><lib-badge [count]="1" />
@@ -269,43 +236,3 @@
 -
 -[7m57[0m     group(Chip),
 -[7m  [0m [93m          ~~~~[0m
-
-### deferred (angular)
-@@ -1,4 +0,0 @@
--Error NG11101 at /crates/oxc_angular_tcb/tests/golden/projects/deferred/src/blocks.ts:523+18: The 'name' parameter references block 'third' which is missing from '@Component.deferredImports'.
--Error NG11100 at /crates/oxc_angular_tcb/tests/golden/projects/deferred/src/blocks.ts:746+18: @defer block must specify a 'name' parameter (e.g. '@defer (name blockName)') when 'deferredImports' is defined.
--Error NG11102 at /crates/oxc_angular_tcb/tests/golden/projects/deferred/src/main.ts:216+139: The 'name' parameter can only be used when '@Component.deferredImports' is defined.
--Error NG8014 at /crates/oxc_angular_tcb/tests/golden/projects/deferred/src/main.ts:96+30: This import contains symbols that are used both inside and outside of the `@Component.deferredImports` fields in the file. This renders all these defer imports useless as this import remains and its module is eagerly loaded. To fix this, make sure that all symbols from the import are *only* used within `@Component.deferredImports` arrays and there are no other references to those symbols present in this file.
-
-### deferred (exit code)
-@@ -1 +1 @@
--1
-\ No newline at end of file
-+0
-\ No newline at end of file
-
-### deferred (output)
-@@ -1,23 +0,0 @@
--[96msrc/blocks.ts[0m:[93m16[0m:[93m20[0m - [91merror[0m[90m NG11101: [0mThe 'name' parameter references block 'third' which is missing from '@Component.deferredImports'.
--
--[7m16[0m   deferredImports: { first: [Chart] },
--[7m  [0m [91m                   ~~~~~~~~~~~~~~~~~~[0m
--[96msrc/blocks.ts[0m:[93m24[0m:[93m20[0m - [91merror[0m[90m NG11100: [0m@defer block must specify a 'name' parameter (e.g. '@defer (name blockName)') when 'deferredImports' is defined.
--
--[7m24[0m   deferredImports: { first: [Chart] },
--[7m  [0m [91m                   ~~~~~~~~~~~~~~~~~~[0m
--[96msrc/main.ts[0m:[93m8[0m:[93m1[0m - [91merror[0m[90m NG11102: [0mThe 'name' parameter can only be used when '@Component.deferredImports' is defined.
--
--[7m  8[0m @Component({
--[7m   [0m [91m~~~~~~~~~~~~[0m
--[7m  9[0m   selector: 'app-unasked',
--[7m   [0m [91m~~~~~~~~~~~~~~~~~~~~~~~~~~[0m
--[7m...[0m 
--[7m 12[0m })
--[7m   [0m [91m~~[0m
--[7m 13[0m export class Unasked {}
--[7m   [0m [91m~~~~~~~~~~~~~~~~~~~~~~~[0m
--[96msrc/main.ts[0m:[93m4[0m:[93m1[0m - [91merror[0m[90m NG8014: [0mThis import contains symbols that are used both inside and outside of the `@Component.deferredImports` fields in the file. This renders all these defer imports useless as this import remains and its module is eagerly loaded. To fix this, make sure that all symbols from the import are *only* used within `@Component.deferredImports` arrays and there are no other references to those symbols present in this file.
--
--[7m4[0m import { Both } from './both';
--[7m [0m [91m~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~[0m

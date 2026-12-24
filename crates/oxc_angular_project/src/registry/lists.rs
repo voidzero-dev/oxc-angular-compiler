@@ -17,7 +17,7 @@ use super::{HostDirective, Registry, ResolvedBase};
 use crate::diagnostics::{Diagnostic, RelatedInformation};
 use crate::ids::{ClassId, FileId};
 use crate::project::{Project, SymbolKind};
-use crate::record::{BaseClass, DeferredImports, Expression, Root, Value};
+use crate::record::{BaseClass, Constructor, DeferredImports, Expression, Root, Value};
 use crate::reference::{Owner, Reference};
 
 /// The classes of a list.
@@ -61,6 +61,12 @@ pub struct DirectiveLists<'p> {
     pub host_directive_error: Option<Diagnostic>,
     /// The files that were looked into for the `hostDirectives`, sorted.
     pub host_directive_files: Vec<FileId>,
+    /// The classes in `providers` that need a decorator, because their constructor has parameters.
+    pub providers: Vec<Reference<'p>>,
+    /// Those in `viewProviders`.
+    pub view_providers: Vec<Reference<'p>>,
+    /// The files that were looked into for the providers.
+    pub provider_files: Vec<FileId>,
 }
 
 /// The lists of an NgModule.
@@ -74,6 +80,10 @@ pub struct NgModuleLists<'p> {
     pub exports: ClassList<'p>,
     /// `bootstrap`. That of a declaration file is not known.
     pub bootstrap: ClassList<'p>,
+    /// The classes in `providers` that need a decorator, because their constructor has parameters.
+    pub providers: Vec<Reference<'p>>,
+    /// The error if the metadata cannot refer to one of the classes.
+    pub reference_error: Option<Diagnostic>,
 }
 
 impl<'p> NgModuleLists<'p> {
@@ -106,6 +116,17 @@ pub(super) fn directive_lists<'p>(registry: &Registry<'p>, class: ClassId) -> Di
     if let Some(expression) = &directive.host_directives {
         host_directives(registry, class, expression, &mut lists);
     }
+    if !registry.is_in_declaration_file(class) {
+        let files = &mut lists.provider_files;
+        let mut provided = |providers: Option<&'p Expression>| {
+            providers.map(|it| provided_classes(registry, class, it, files)).unwrap_or_default()
+        };
+        lists.providers = provided(directive.providers.as_ref());
+        let component = directive.component.as_deref();
+        lists.view_providers = provided(component.and_then(|it| it.view_providers.as_ref()));
+        files.sort_unstable();
+        files.dedup();
+    }
     let Some(component) = directive.component.as_deref() else { return lists };
     if !directive.is_standalone {
         return lists;
@@ -131,7 +152,7 @@ pub(super) fn directive_lists<'p>(registry: &Registry<'p>, class: ClassId) -> Di
             }
             lists.deferred_imports = Some(list.finish());
         }
-        Some(DeferredImports::ByBlock(blocks)) => {
+        Some(DeferredImports::ByBlock { blocks, .. }) => {
             let mut all = ClassList::default();
             let blocks = blocks.iter().map(|(block, expression)| {
                 let mut list = ComponentImports::new(origin(expression), IMPORTS);
@@ -291,6 +312,18 @@ fn host_directives<'p>(
         }
         value => Err(origin.wrong_type(origin.place.0, &value, "hostDirectives must be an array")),
     };
+    // `toHostDirectiveMetadata`: the error is at the host directive itself.
+    let found = found.and_then(|found: Vec<HostDirective<'p>>| {
+        let mut errors = found.iter().filter_map(|host| {
+            let declared = host.directive.class;
+            let origin = (declared.file, registry.class(declared).place.0.class);
+            registry.reference_error(class, &host.directive, origin)
+        });
+        match errors.next() {
+            Some(error) => Err(error),
+            None => Ok(found),
+        }
+    });
     match found {
         Ok(found) => lists.host_directives = Some(found),
         Err(error) => {
@@ -446,12 +479,81 @@ pub(super) fn ng_module_lists<'p>(registry: &Registry<'p>, class: ClassId) -> Ng
         list.files = evaluator.into_files(class.file);
         list
     };
-    NgModuleLists {
+    let mut lists = NgModuleLists {
         declarations: list(ng_module.declarations.as_ref(), "declarations"),
         imports: list(ng_module.imports.as_ref(), "imports"),
         exports: list(ng_module.exports.as_ref(), "exports"),
         bootstrap: list(ng_module.bootstrap.as_ref(), "bootstrap"),
+        providers: Vec::new(),
+        reference_error: None,
+    };
+    if !registry.is_in_declaration_file(class) && !lists.all().iter().any(|list| list.has_errors) {
+        let fields = [
+            (&lists.bootstrap, &ng_module.bootstrap),
+            (&lists.declarations, &ng_module.declarations),
+            (&lists.imports, &ng_module.imports),
+            (&lists.exports, &ng_module.exports),
+        ];
+        let mut errors = fields.into_iter().flat_map(|(list, expression)| {
+            list.references.iter().filter_map(move |reference| {
+                let place = expression.as_ref()?.place;
+                let origin = Origin { project, file: class.file, place };
+                let range = origin.part(reference.place).unwrap_or(record.place.0.name);
+                registry.reference_error(class, reference, (class.file, range))
+            })
+        });
+        lists.reference_error = errors.next();
+        if let Some(providers) = &ng_module.providers {
+            lists.providers = provided_classes(registry, class, providers, &mut Vec::new());
+        }
     }
+    lists
+}
+
+/// The classes in providers that are created by themselves, but need something injected
+/// (`resolveProvidersRequiringFactory`).
+fn provided_classes<'p>(
+    registry: &Registry<'p>,
+    class: ClassId,
+    providers: &'p Expression,
+    files: &mut Vec<FileId>,
+) -> Vec<Reference<'p>> {
+    let mut evaluator = Evaluator::new(registry.project());
+    let mut classes = Vec::new();
+    let mut rest = match evaluator.evaluate(class.file, &providers.value, Owner::None) {
+        Resolved::List(providers) => providers,
+        _ => Vec::new(),
+    };
+    rest.reverse();
+    while let Some(provider) = rest.pop() {
+        let provided = match provider {
+            Resolved::List(providers) => {
+                rest.extend(providers.into_iter().rev());
+                continue;
+            }
+            Resolved::Object(mut entries) => {
+                let place = entries.iter().rposition(|(name, _)| *name == "useClass");
+                let has_deps = entries.iter().any(|(name, _)| *name == "deps");
+                match place.filter(|_| !has_deps) {
+                    Some(place) => entries.swap_remove(place).1,
+                    None => continue,
+                }
+            }
+            provider => provider,
+        };
+        // Upstream does not know a `forwardRef` here.
+        if let Resolved::Class(provided) = provided
+            && !provided.is_synthetic
+            && !registry.is_in_declaration_file(provided.class)
+        {
+            files.push(provided.class.file);
+            if registry.class(provided.class).constructor == Constructor::WithParameters {
+                classes.push(provided);
+            }
+        }
+    }
+    files.extend(evaluator.into_files(class.file));
+    classes
 }
 
 /// `resolveTypeList`

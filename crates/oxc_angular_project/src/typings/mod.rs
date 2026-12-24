@@ -119,6 +119,7 @@ impl<'a> Definitions<'_, '_, 'a> {
                     template: Local(None),
                     imports: None,
                     deferred_imports: None,
+                    kept_deferred_imports: Local::default(),
                     foreign_imports: None,
                     view_providers: None,
                     schemas: None,

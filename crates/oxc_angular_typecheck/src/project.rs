@@ -11,7 +11,7 @@ use oxc_angular_project::diagnostics::Diagnostic as ProjectDiagnostic;
 use oxc_angular_project::ids::{ClassId, FileId};
 use oxc_angular_project::options::Options;
 use oxc_angular_project::project::Project;
-use oxc_angular_project::registry::Registry;
+use oxc_angular_project::registry::{Registry, TemplateErrors};
 use oxc_angular_project::scope::TypeCheckScopes;
 use oxc_angular_tcb::api::DiagnosticSeverity;
 use oxc_angular_tcb::ngtsc::check_file as tcb;
@@ -42,13 +42,21 @@ impl Config {
     /// The options of the project of this tsconfig. `angular_version` is that of `@angular/core`;
     /// `None` is the newest.
     pub fn project_options(&self, angular_version: Option<AngularVersion>) -> Options {
+        let options = self.compiler_options();
+        let root_dirs = options.root_dirs.clone();
+        // `getRootDirs`
+        let resource_dirs = root_dirs.clone().unwrap_or_else(|| {
+            let is_set = !options.root_dir.is_empty();
+            vec![if is_set { &options.root_dir } else { &self.current_directory }.clone()]
+        });
         Options {
             angular_version,
             preserve_whitespaces: self.angular.preserve_whitespaces == Some(true),
             strict_injection_parameters: self.angular.strict_injection_parameters == Some(true),
             strict_standalone: self.angular.strict_standalone == Some(true),
             enable_selectorless: self.angular.enable_selectorless == Some(true),
-            root_dirs: self.compiler_options().root_dirs.clone().unwrap_or_default(),
+            root_dirs: root_dirs.unwrap_or_default(),
+            resource_dirs,
         }
     }
 }
@@ -130,10 +138,10 @@ pub fn check_sources<'r>(
             (!found.is_empty()).then(|| (file.name.clone(), found))
         }));
         for made in made {
-            let CheckedFile { source, check_file, sources, found, import_errors, bind_errors } =
+            let CheckedFile { source, check_file, sources, found, template_errors, bind_errors } =
                 made;
             let mut errors = ClassErrors::default();
-            errors.imports.extend(import_errors);
+            errors.templates.extend(template_errors);
             if let Some(file) = check_file {
                 let text = texts.get(source);
                 if let Some((_, error)) = &file.error {
@@ -161,8 +169,8 @@ pub fn check_sources<'r>(
 /// What is wrong in the classes of a file besides what the registry knows.
 #[derive(Default)]
 struct ClassErrors {
-    /// Classes that cannot be imported where they are used.
-    imports: FxHashMap<ClassId, ProjectDiagnostic>,
+    /// What the templates have shown of their components.
+    templates: FxHashMap<ClassId, TemplateErrors>,
     /// What [`crate::foreign_component`] finds.
     foreign: FxHashMap<ClassId, Vec<Diagnostic>>,
     /// The error that ends the compilation.
@@ -183,7 +191,8 @@ fn add_class_diagnostics(
     compilation: &mut Compilation,
 ) {
     for class in registry.project().classes(file) {
-        let diagnostics = registry.class_diagnostics(class, errors.imports.remove(&class));
+        let found = errors.templates.remove(&class).unwrap_or_default();
+        let diagnostics = registry.class_diagnostics(class, found);
         let all = &mut compilation.non_template_diagnostics;
         all.extend(diagnostics.into_iter().map(|error| class_diagnostic(error, texts)));
         all.extend(errors.foreign.remove(&class).into_iter().flatten());

@@ -96,8 +96,7 @@ fn read_again(project: &Project, class: ClassId) -> ClassRecord {
 
 /// The template in a file of its own.
 fn read_template_of(project: &Project, file: FileId, url: &str) -> Option<TemplateRecord> {
-    let path = project.host().resolve_resource(url, project.path(file))?;
-    project.template(project.file(&path)).cloned()
+    project.template(project.file(&project.resource(file, url))).cloned()
 }
 
 /// The values of the project as a file sees them.

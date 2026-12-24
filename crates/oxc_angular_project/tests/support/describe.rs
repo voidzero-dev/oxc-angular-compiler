@@ -19,7 +19,7 @@ use oxc_angular_project::record::{
 use oxc_angular_project::reference::{Owner, Reference};
 use oxc_angular_project::registry::{
     ClassList, ComponentScope, Deferral, EmitInto, Emitted, HostDirective, ImportFlags, Registry,
-    ResolvedBase, ScopeData,
+    ResolvedBase, ScopeData, TemplateErrors,
 };
 use oxc_angular_project::scope::{ScopeDirective, TypeCheckScope, TypeCheckScopes};
 use oxc_angular_project::sources::resources::is_template_missing;
@@ -716,7 +716,8 @@ impl<'r> Describer<'r> {
         let diagnostics = self.project().classes(file).flat_map(|class| {
             let error = cannot_import(self.project().class(class))
                 .then(|| self.registry.import_error(class, &|_| true));
-            self.registry.class_diagnostics(class, error.flatten())
+            let found = TemplateErrors { import: error.flatten(), defer_blocks: Vec::new() };
+            self.registry.class_diagnostics(class, found)
         });
         let diagnostics = diagnostics.map(|diagnostic| {
             let related = diagnostic.related.iter().map(|related| {

@@ -120,7 +120,7 @@ fn main() {
                 files().map(|file| file.text.len()).sum::<usize>() / 1000,
                 files().filter(|file| file.has_copied_source).count(),
                 files().map(|file| file.genesis.len()).sum::<usize>(),
-                made.iter().map(|made| made.import_errors.len()).sum::<usize>(),
+                made.iter().map(|made| made.template_errors.len()).sum::<usize>(),
                 made.iter().map(|made| made.bind_errors.len()).sum::<usize>(),
                 files().filter(|file| file.error.is_some()).count(),
             );

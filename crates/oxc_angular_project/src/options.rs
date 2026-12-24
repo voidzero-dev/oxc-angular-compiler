@@ -23,4 +23,7 @@ pub struct Options {
     /// The absolute `rootDirs` of the tsconfig. If it has them, ngtsc writes the import of a file
     /// in one of them relative to these (`LogicalProjectStrategy`).
     pub root_dirs: Vec<String>,
+    /// The absolute directories in which the URL of a resource starts that has a `/` first:
+    /// `rootDirs`, else `rootDir`, else the current directory (`NgCompilerAdapter.rootDirs`).
+    pub resource_dirs: Vec<String>,
 }

@@ -444,7 +444,7 @@ impl<'a> DecoratedClass<'_, '_, '_, 'a> {
         directive.members.outputs = outputs.collect();
         add_members(self.class, &mut directive);
         if is_component {
-            self.component(&mut directive);
+            self.component(&mut directive, analysis);
         } else {
             directive.members.is_structural = is_structural(names, self.scope, self.class);
         }
@@ -609,12 +609,15 @@ impl<'a> DecoratedClass<'_, '_, '_, 'a> {
     }
 
     /// What only a component has (`ComponentDecoratorHandler.analyze`).
-    fn component(&mut self, directive: &mut DirectiveRecord) {
+    fn component(&mut self, directive: &mut DirectiveRecord, analysis: &ClassAnalysis) {
         let is_standalone = directive.is_standalone;
         let preserve_whitespaces =
             self.flag("preserveWhitespaces").unwrap_or(self.reader.options.preserve_whitespaces);
         let imports = self.list("imports");
         let deferred_imports = self.deferred_imports().filter(|_| is_standalone);
+        let kept_deferred_imports = analysis.kept_deferred_imports.iter();
+        let kept_deferred_imports = kept_deferred_imports.map(|import| self.place(*import));
+        let kept_deferred_imports = Local(kept_deferred_imports.collect());
         let foreign_imports = self.foreign_imports().filter(|_| is_standalone);
         let schemas = if !is_standalone {
             None
@@ -652,7 +655,13 @@ impl<'a> DecoratedClass<'_, '_, '_, 'a> {
                 Some(self.read_template(text, preserve_whitespaces))
             }
         };
-        directive.styles = Local(self.styles());
+        let mut styles = self.styles();
+        if let (Some(template), Some(content)) = (self.field("template"), &content) {
+            let place = self.place(template.span());
+            let urls = content.style_urls.iter().cloned();
+            styles.extend(urls.map(|url| StyleSource::Linked { url, place }));
+        }
+        directive.styles = Local(styles.into_boxed_slice());
         let symbols = content.as_ref().and_then(|c| c.local_referenced_symbols.clone());
         let has_animations = content.as_ref().is_some_and(|content| content.has_animations);
         directive.is_poisoned |= self.template_conflicts(
@@ -670,6 +679,7 @@ impl<'a> DecoratedClass<'_, '_, '_, 'a> {
             template: Local(template),
             imports,
             deferred_imports,
+            kept_deferred_imports,
             foreign_imports,
             view_providers: self.providers("viewProviders"),
             schemas,
@@ -749,7 +759,7 @@ impl<'a> DecoratedClass<'_, '_, '_, 'a> {
             let place = place.unwrap_or(evaluated.place);
             (name, Evaluated { value, place })
         });
-        Some(DeferredImports::ByBlock(blocks.collect()))
+        Some(DeferredImports::ByBlock { blocks: blocks.collect(), place: evaluated.place })
     }
 
     /// `extractForeignImportsFromAst`: `foreignImports: [reactImport(Component)]`.
@@ -826,7 +836,7 @@ impl<'a> DecoratedClass<'_, '_, '_, 'a> {
     }
 
     /// The styles of a component: `styles`, `styleUrl` and `styleUrls`.
-    fn styles(&mut self) -> Box<[StyleSource]> {
+    fn styles(&mut self) -> Vec<StyleSource> {
         let mut styles = Vec::new();
         match self.field("styles") {
             Some(Expression::ArrayExpression(array)) => {
@@ -851,7 +861,7 @@ impl<'a> DecoratedClass<'_, '_, '_, 'a> {
                 self.style_urls(expression, &mut styles);
             }
         }
-        styles.into_boxed_slice()
+        styles
     }
 
     fn style_texts(&mut self, expression: &'a Expression<'a>, styles: &mut Vec<StyleSource>) {

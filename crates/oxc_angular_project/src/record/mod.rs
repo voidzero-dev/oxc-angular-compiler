@@ -90,6 +90,8 @@ pub struct TemplateRecord {
     /// Whether an element has `animate.enter` or `animate.leave`. A component with `animations`
     /// cannot use them.
     pub has_animations: bool,
+    /// The stylesheets that it links (`ParsedTemplateWithSource.styleUrls`).
+    pub style_urls: Box<[Name]>,
 }
 
 /// A source file or a declaration file.

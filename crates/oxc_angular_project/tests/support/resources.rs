@@ -116,7 +116,7 @@ impl Text<'_> {
                     styles.push(self.at_start(*text, *start, json!(written)));
                 }
                 StyleSource::Indirect { text, .. } => styles.push(json!(text)),
-                StyleSource::External { url, place } => {
+                StyleSource::External { url, place } | StyleSource::Linked { url, place } => {
                     urls.push(json!([url.as_str(), range(*place)]));
                 }
             }

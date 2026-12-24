@@ -97,41 +97,11 @@
    Value is a reference to 'hostA'.
 -  - Message TS0 at /test.ts:72+5: Reference is declared here.
 
-### defer: ngtsc @defer block @Component.deferredImports error handling should produce an error the same component is referenced in both `deferredImports` and `imports`
-@@ -1 +0,0 @@
--Error NG8014 at /test.ts:70+42: This import contains symbols that are used both inside and outside of the `@Component.deferredImports` fields in the file. This renders all these defer imports useless as this import remains and its module is eagerly loaded. To fix this, make sure that all symbols from the import are *only* used within `@Component.deferredImports` arrays and there are no other references to those symbols present in this file.
-
-### defer: ngtsc @defer block @Component.deferredImports block-specific deferredImports mapping should report exactly one error (no duplicates) when an import is used in deferredImports but also provides eager symbols
-@@ -1 +0,0 @@
--Error NG8014 at /test.ts:66+38: This import contains symbols that are used both inside and outside of the `@Component.deferredImports` fields in the file. This renders all these defer imports useless as this import remains and its module is eagerly loaded. To fix this, make sure that all symbols from the import are *only* used within `@Component.deferredImports` arrays and there are no other references to those symbols present in this file.
-
-### defer: ngtsc @defer block @Component.deferredImports block-specific deferredImports mapping should report error when defer block has no name parameter but deferredImports is an object
-@@ -1 +0,0 @@
--Error NG11100 at /test.ts:193+57: @defer block must specify a 'name' parameter (e.g. '@defer (name blockName)') when 'deferredImports' is defined.
-
-### defer: ngtsc @defer block @Component.deferredImports block-specific deferredImports mapping should report error when name parameter references missing block in deferredImports
-@@ -1 +0,0 @@
--Error NG11101 at /test.ts:193+57: The 'name' parameter references block 'blockB' which is missing from '@Component.deferredImports'.
-
-### defer: ngtsc @defer block @Component.deferredImports block-specific deferredImports mapping should report error when name parameter is used but component has no deferredImports in standard compilation
-@@ -1 +0,0 @@
--Error NG11102 at /test.ts:121+238: The 'name' parameter can only be used when '@Component.deferredImports' is defined.
-
-### defer: ngtsc @defer block @Component.deferredImports block-specific deferredImports mapping should report error when name parameter is used but component has no deferredImports in local compilation
-@@ -1 +0,0 @@
--Error NG11102 at /test.ts:121+238: The 'name' parameter can only be used when '@Component.deferredImports' is defined.
-
-### defer: ngtsc @defer block block-specific deferredImports type checking should report an error when a pipe declared in a keyed block is used in an unnamed defer block
-@@ -1 +0,0 @@
--Error NG11100 at /test.ts:211+46: @defer block must specify a 'name' parameter (e.g. '@defer (name blockName)') when 'deferredImports' is defined.
-
 ### imports: import generation should report an error when using a directive outside of rootDirs
-@@ -1,3 +1,2 @@
+@@ -1,3 +0,0 @@
 -Error NG3004 at /app/module.ts:187+11: Unable to import class ExternalDir.
 -  The file /lib/dir.ts is outside of the configured 'rootDir'.
 -  - Message TS0 at /lib/dir.ts:59+72: The class is declared here.
-+Error NG6008 at /app/module.ts:187+11: Directive ExternalDir is standalone, and cannot be declared in an NgModule. Did you mean to import it instead?
-+Error NG6008 at /app/module.ts:200+11: Component MyComponent is standalone, and cannot be declared in an NgModule. Did you mean to import it instead?
 
 ### authoring_inputs: initializer-based input() API should error if a required input declares an initial value
 @@ -1,5 +1,4 @@
@@ -147,18 +117,6 @@
 @@ -0,0 +1,2 @@
 +Error TS7006 at /test.ts:517+7: Parameter 'untyped' implicitly has an 'any' type.
 +Error TS7006 at /test.ts:538+27: Parameter 'untypedOptional' implicitly has an 'any' type.
-
-### ngtsc: ngtsc behavioral tests should compile Components with a templateUrl in a different rootDir
-@@ -0,0 +1 @@
-+Error NG2008 at /test.ts:127+11: Could not find template file 'test.html'.
-
-### ngtsc: ngtsc behavioral tests should compile Components with an absolute templateUrl in a different rootDir
-@@ -0,0 +1 @@
-+Error NG2008 at /test.ts:127+12: Could not find template file '/test.html'.
-
-### ngtsc: ngtsc behavioral tests should compile components with styleUrls with fallback to .css extension
-@@ -0,0 +1 @@
-+Error NG2008 at /test.ts:126+18: Could not find stylesheet file './dir/style.scss'.
 
 ### ngtsc: ngtsc behavioral tests should report diagnostic on the exact element in the `imports` array
 @@ -1,6 +1,6 @@
@@ -179,10 +137,6 @@
 -  Value is of type '[(not statically analyzable)]'.
 +Error NG1010 at /test.ts:297+67: 'imports' must be an array of components, directives, pipes, or NgModules.
 +  Value could not be determined statically.
-
-### ngtsc: ngtsc behavioral tests empty and missing selectors should not allow directives with no selector that are in NgModules
-@@ -1 +0,0 @@
--Error NG2004 at /main.ts:73+90: Directive BaseDir has no selector, please add it!
 
 ### ngtsc: ngtsc behavioral tests error handling should produce a diangostic if the transform function first parameter has no arguments
 @@ -1,3 +1,2 @@
@@ -283,55 +237,3 @@
 -    To fix this problem please re-export one or both classes directly from this file.
 -  - Message TS0 at /dir.ts:172+3: This directive/pipe is part of the exports of 'Module' and shares the same name as another exported directive/pipe.
 -  - Message TS0 at /dir2.ts:172+3: This directive/pipe is part of the exports of 'Module' and shares the same name as another exported directive/pipe.
-
-### ngtsc: ngtsc behavioral tests undecorated providers should error when an undecorated class, with a non-trivial constructor, is provided directly in a module
-@@ -1,5 +0,0 @@
--Error NG2005 at /test.ts:204+11: The class 'NotAService' cannot be created via dependency injection, as it does not have an Angular decorator. This will result in an error at runtime.
--
--Either add the @Injectable() decorator to 'NotAService', or configure a different provider (such as a provider with 'useFactory').
--
--  - Message TS0 at /test.ts:74+78: 'NotAService' is declared here.
-
-### ngtsc: ngtsc behavioral tests undecorated providers should error when an undecorated class is provided via useClass
-@@ -1,5 +0,0 @@
--Error NG2005 at /test.ts:305+11: The class 'NotAService' cannot be created via dependency injection, as it does not have an Angular decorator. This will result in an error at runtime.
--
--Either add the @Injectable() decorator to 'NotAService', or configure a different provider (such as a provider with 'useFactory').
--
--  - Message TS0 at /test.ts:154+74: 'NotAService' is declared here.
-
-### ngtsc: ngtsc behavioral tests undecorated providers should error when an undecorated class is provided via an array
-@@ -1,5 +0,0 @@
--Error NG2005 at /test.ts:286+11: The class 'NotAService' cannot be created via dependency injection, as it does not have an Angular decorator. This will result in an error at runtime.
--
--Either add the @Injectable() decorator to 'NotAService', or configure a different provider (such as a provider with 'useFactory').
--
--  - Message TS0 at /test.ts:154+74: 'NotAService' is declared here.
-
-### ngtsc: ngtsc behavioral tests undecorated providers should error when an undecorated class is provided to a directive
-@@ -1,5 +0,0 @@
--Error NG2005 at /test.ts:240+11: The class 'NotAService' cannot be created via dependency injection, as it does not have an Angular decorator. This will result in an error at runtime.
--
--Either add the @Injectable() decorator to 'NotAService', or configure a different provider (such as a provider with 'useFactory').
--
--  - Message TS0 at /test.ts:81+74: 'NotAService' is declared here.
-
-### ngtsc: ngtsc behavioral tests undecorated providers should error when an undecorated class is provided to a component
-@@ -1,5 +0,0 @@
--Error NG2005 at /test.ts:265+11: The class 'NotAService' cannot be created via dependency injection, as it does not have an Angular decorator. This will result in an error at runtime.
--
--Either add the @Injectable() decorator to 'NotAService', or configure a different provider (such as a provider with 'useFactory').
--
--  - Message TS0 at /test.ts:81+74: 'NotAService' is declared here.
-
-### ngtsc: ngtsc behavioral tests undecorated providers should error when an undecorated class is provided to a component via viewProviders
-@@ -1,5 +0,0 @@
--Error NG2005 at /test.ts:269+11: The class 'NotAService' cannot be created via dependency injection, as it does not have an Angular decorator. This will result in an error at runtime.
--
--Either add the @Injectable() decorator to 'NotAService', or configure a different provider (such as a provider with 'useFactory').
--
--  - Message TS0 at /test.ts:81+74: 'NotAService' is declared here.
-
-### ngtsc: ngtsc behavioral tests reports a COMPONENT_RESOURCE_NOT_FOUND when style sheet link in a component's template does not exist
-@@ -1 +0,0 @@
--Error NG2008 at /test.ts:172+13: Could not find stylesheet file './non-existent-file.css' linked from the template.

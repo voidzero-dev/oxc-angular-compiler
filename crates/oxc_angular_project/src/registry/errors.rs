@@ -10,10 +10,12 @@
 use oxc_angular_binder::offsets::SourceRange;
 use oxc_angular_binder::property_mapping::{ClassPropertyMapping, InputOrOutput};
 
+use rustc_hash::FxHashSet;
+
 use super::values::Resolved;
 use super::{
-    ComponentScope, Dependency, DependencyKind, EmitInto, HostDirective, ImportFlags, Registry,
-    ResolvedBase,
+    ComponentScope, Dependency, DependencyKind, EmitInto, HostDirective, ImportFlags,
+    NgModuleScope, Registry, ResolvedBase,
 };
 use crate::diagnostics::{Diagnostic, RelatedInformation};
 use crate::ids::{ClassId, FileId};
@@ -28,6 +30,8 @@ const VALUE_HAS_WRONG_TYPE: u32 = 1010;
 const DIRECTIVE_INHERITS_UNDECORATED_CTOR: u32 = 2006;
 const INJECTABLE_INHERITS_INVALID_CONSTRUCTOR: u32 = 2016;
 const SERVICE_CONSTRUCTOR_DI: u32 = 2028;
+const DIRECTIVE_MISSING_SELECTOR: u32 = 2004;
+const UNDECORATED_PROVIDER: u32 = 2005;
 const COMPONENT_IMPORT_NOT_STANDALONE: u32 = 2011;
 pub(super) const COMPONENT_UNKNOWN_IMPORT: u32 = 2012;
 const HOST_DIRECTIVE_INVALID: u32 = 2013;
@@ -45,6 +49,20 @@ const NGMODULE_INVALID_REEXPORT: u32 = 6004;
 const NGMODULE_DECLARATION_NOT_UNIQUE: u32 = 6007;
 const NGMODULE_DECLARATION_IS_STANDALONE: u32 = 6008;
 const NGMODULE_BOOTSTRAP_IS_STANDALONE: u32 = 6009;
+const DEFERRED_DEPENDENCY_IMPORTED_EAGERLY: u32 = 8014;
+const DEFER_BLOCK_MISSING_NAME_PARAMETER: u32 = 11100;
+const DEFER_BLOCK_UNKNOWN_NAME_PARAMETER: u32 = 11101;
+const DEFER_BLOCK_INVALID_NAME_PARAMETER: u32 = 11102;
+
+/// The errors in a component that only its bound template shows.
+#[derive(Clone, Debug, Default)]
+pub struct TemplateErrors {
+    /// Its file cannot import a class that the template uses ([`Registry::import_error`]). ngtsc
+    /// then resolves no more of the component.
+    pub import: Option<Diagnostic>,
+    /// The names of the `@defer` blocks do not fit ([`Registry::defer_block_errors`]).
+    pub defer_blocks: Vec<Diagnostic>,
+}
 
 /// An expression of a decorator, while its value becomes a list.
 #[derive(Clone, Copy)]
@@ -62,7 +80,7 @@ impl Origin<'_> {
     }
 
     /// The place, if it is a part of the expression.
-    fn part(&self, place: Option<(FileId, SourceRange)>) -> Option<SourceRange> {
+    pub fn part(&self, place: Option<(FileId, SourceRange)>) -> Option<SourceRange> {
         let expression = self.place.0;
         let (file, place) = place?;
         let is_part =
@@ -211,7 +229,7 @@ impl<'p> Registry<'p> {
     /// finds that it is in a cycle with one of that file.
     pub fn diagnostics(&self, file: FileId) -> Vec<Diagnostic> {
         let classes = self.project().classes(file);
-        classes.flat_map(|class| self.class_diagnostics(class, None)).collect()
+        classes.flat_map(|class| self.class_diagnostics(class, TemplateErrors::default())).collect()
     }
 
     /// The errors of one class in the order of ngtsc. Each decorator is read by itself: first what
@@ -219,20 +237,11 @@ impl<'p> Registry<'p> {
     /// wrong in what it lists: `imports` that are not standalone, declarations in two NgModules,
     /// host directives that are none.
     ///
-    /// Upstream stops at the first class that a component uses and cannot import, which is only
-    /// known once its template is bound. `import_error` is this error ([`Self::import_error`]), and
-    /// is there instead of the second kind.
-    pub fn class_diagnostics(
-        &self,
-        class: ClassId,
-        import_error: Option<Diagnostic>,
-    ) -> Vec<Diagnostic> {
+    /// `found` is what its template has shown.
+    pub fn class_diagnostics(&self, class: ClassId, found: TemplateErrors) -> Vec<Diagnostic> {
         let mut diagnostics = Vec::new();
         self.add_analysis_diagnostics(class, &mut diagnostics);
-        match import_error {
-            Some(error) => diagnostics.push(error),
-            None => self.add_resolve_diagnostics(class, &mut diagnostics),
-        }
+        self.add_resolve_diagnostics(class, found, &mut diagnostics);
         self.add_injectable_diagnostics(class, &mut diagnostics);
         self.add_ng_module_diagnostics(class, &mut diagnostics);
         diagnostics
@@ -240,20 +249,30 @@ impl<'p> Registry<'p> {
 
     /// Whether ngtsc checks the template and the host bindings of a class if its scope has no
     /// error: it is a component or directive, and nothing that was found so far is wrong with it.
-    /// A component with an [`Self::import_error`] is not checked either.
+    /// A component with [`TemplateErrors`] is not checked either.
     pub fn is_checked(&self, class: ClassId) -> bool {
         if self.own_directive(class).is_none() || self.is_poisoned(class) {
             return false;
         }
         // `TraitCompiler.typeCheck` needs the resolution, which there is none of with an error.
         let mut diagnostics = Vec::new();
-        self.add_resolve_diagnostics(class, &mut diagnostics);
+        self.add_resolve_diagnostics(class, TemplateErrors::default(), &mut diagnostics);
         diagnostics.is_empty()
     }
 
-    /// The error if the compiled file of a component cannot import a directive or pipe that its
-    /// template uses (`assertSuccessfulReferenceEmission`). `is_used` says which of its scope it
-    /// uses.
+    /// Whether ngtsc binds the template of a component to find what it uses. It does so whatever
+    /// else is wrong with the class, unless its analysis has failed, or a declaration that it wants
+    /// to defer has to stay.
+    pub fn is_bound(&self, class: ClassId) -> bool {
+        let component = self.own_directive(class).and_then(|own| own.component.as_deref());
+        component.is_some_and(|component| component.kept_deferred_imports.0.is_empty())
+            && !self.is_poisoned(class)
+            && self.component_scope(class).is_some()
+    }
+
+    /// The error if the compiled file of a component cannot import a class that its template uses
+    /// (`componentDependenciesToDeclarations`). `is_used` says which directives and pipes of its
+    /// scope it uses.
     pub fn import_error(
         &self,
         component: ClassId,
@@ -266,35 +285,115 @@ impl<'p> Registry<'p> {
                 scope.dependencies.iter().collect()
             }
             ComponentScope::Standalone(scope) => {
-                scope.dependencies.iter().chain(&scope.deferred_dependencies).collect()
+                scope.deferred_dependencies.iter().chain(&scope.dependencies).collect()
             }
             ComponentScope::Selectorless(scope) => {
                 scope.dependencies.iter().map(|(_, dependency)| dependency).collect()
             }
         };
-        scope.into_iter().find_map(|dependency| {
+        let is_pipe = |dependency: &&Dependency<'p>| dependency.kind == DependencyKind::Pipe;
+        let (pipes, others): (Vec<_>, Vec<_>) = scope.into_iter().partition(is_pipe);
+        others.into_iter().chain(pipes).find_map(|dependency| {
             let class = dependency.reference.class;
-            if class == component || dependency.kind == DependencyKind::NgModule || !is_used(class)
-            {
+            let is_ng_module = dependency.kind == DependencyKind::NgModule;
+            if class == component || !is_ng_module && !is_used(class) {
                 return None;
             }
             let error = self.emit_class(&dependency.reference, into, ImportFlags::default());
             let reason = error.err()?;
-            let kind = ClassKind::of(self, class)?.name();
-            let ClassRecord { name, place, .. } = self.class(class);
-            Some(Diagnostic {
-                code: IMPORT_GENERATION_FAILURE,
-                is_warning: false,
-                file: component.file,
-                range: self.class(component).place.0.name,
-                message: format!("Unable to import {kind} {name}.\n  {reason}"),
-                related: vec![RelatedInformation {
-                    file: class.file,
-                    range: place.0.class,
-                    message: format!("The {kind} is declared here."),
-                }],
-            })
+            let kind = if is_ng_module { "NgModule" } else { ClassKind::of(self, class)?.name() };
+            let range = self.class(component).place.0.name;
+            Some(self.unable_to_import(class, kind, (component.file, range), &reason))
         })
+    }
+
+    /// `assertSuccessfulReferenceEmit`
+    fn unable_to_import(
+        &self,
+        class: ClassId,
+        kind: &str,
+        (file, range): (FileId, SourceRange),
+        reason: &str,
+    ) -> Diagnostic {
+        let ClassRecord { name, place, .. } = self.class(class);
+        Diagnostic {
+            code: IMPORT_GENERATION_FAILURE,
+            is_warning: false,
+            file,
+            range,
+            message: format!("Unable to import {kind} {name}.\n  {reason}"),
+            related: vec![RelatedInformation {
+                file: class.file,
+                range: place.0.class,
+                message: format!("The {kind} is declared here."),
+            }],
+        }
+    }
+
+    /// The error if the metadata of a class cannot refer to one that it lists (`toR3Reference`): by
+    /// a name that its file has, and by one that a declaration file can have. The error is at
+    /// `origin`.
+    pub(super) fn reference_error(
+        &self,
+        class: ClassId,
+        reference: &Reference<'p>,
+        origin: (FileId, SourceRange),
+    ) -> Option<Diagnostic> {
+        let into = EmitInto::SourceFile(class.file);
+        let in_declaration = ImportFlags {
+            force_new_import: true,
+            allow_type_imports: true,
+            ..ImportFlags::default()
+        };
+        let mut flags = [ImportFlags::default(), in_declaration].into_iter();
+        let reason = flags.find_map(|flags| self.emit_class(reference, into, flags).err())?;
+        Some(self.unable_to_import(reference.class, "class", origin, &reason))
+    }
+
+    /// The errors in the names of the `@defer` blocks of a component (`resolveDeferBlocks`).
+    pub fn defer_block_errors<'n>(
+        &self,
+        class: ClassId,
+        names: impl Iterator<Item = Option<&'n str>>,
+    ) -> Vec<Diagnostic> {
+        let record = self.class(class);
+        let component = record.directive.as_deref().and_then(|own| own.component.as_deref());
+        let field = component.and_then(|component| component.deferred_imports.as_ref());
+        let range = field.map_or(record.place.0.class, |field| field.place().0);
+        let by_block = self.directive_lists(class).deferred_imports_by_block.as_ref();
+        let errors = names.filter_map(|name| {
+            let (code, message) = match (by_block, name) {
+                (Some(_), None) => (
+                    DEFER_BLOCK_MISSING_NAME_PARAMETER,
+                    "@defer block must specify a 'name' parameter (e.g. '@defer (name blockName)') \
+                     when 'deferredImports' is defined."
+                        .to_owned(),
+                ),
+                (Some(blocks), Some(name)) if !blocks.iter().any(|(block, _)| *block == name) => (
+                    DEFER_BLOCK_UNKNOWN_NAME_PARAMETER,
+                    format!(
+                        "The 'name' parameter references block '{name}' which is missing from \
+                         '@Component.deferredImports'."
+                    ),
+                ),
+                (None, Some(_)) => (
+                    DEFER_BLOCK_INVALID_NAME_PARAMETER,
+                    "The 'name' parameter can only be used when '@Component.deferredImports' is \
+                     defined."
+                        .to_owned(),
+                ),
+                _ => return None,
+            };
+            Some(Diagnostic {
+                code,
+                is_warning: false,
+                file: class.file,
+                range,
+                message,
+                related: Vec::new(),
+            })
+        });
+        errors.collect()
     }
 
     /// Those that the file of a class decides.
@@ -377,9 +476,95 @@ impl<'p> Registry<'p> {
         if let Some(bootstrap) = &ng_module.bootstrap {
             self.validate_bootstrap(class, bootstrap, diagnostics);
         }
-        if let Some(scope) = self.ng_module_scope(class) {
-            diagnostics.extend(scope.diagnostics.iter().cloned());
+        let Some(scope) = self.ng_module_scope(class) else { return };
+        if let Some(error) = self.missing_selector(class, scope) {
+            diagnostics.push(error);
+            return;
         }
+        diagnostics.extend(scope.diagnostics.iter().cloned());
+        let providers = ng_module.providers.as_ref();
+        self.validate_providers(class, providers, &lists.providers, diagnostics);
+    }
+
+    /// The error if an NgModule declares a directive without a selector. Upstream throws it.
+    fn missing_selector(&self, class: ClassId, scope: &NgModuleScope<'p>) -> Option<Diagnostic> {
+        if scope.compilation.as_ref()?.is_poisoned {
+            return None;
+        }
+        let declared = &self.ng_module_lists(class).declarations.references;
+        let mut declared = declared.iter().map(|reference| reference.class);
+        let directive = declared.find(|&declared| {
+            self.own_directive(declared).is_some_and(|own| own.selector.is_none())
+        })?;
+        let kind = ClassKind::of(self, directive)?.title();
+        let ClassRecord { name, place, .. } = self.class(directive);
+        Some(Diagnostic {
+            code: DIRECTIVE_MISSING_SELECTOR,
+            is_warning: false,
+            file: directive.file,
+            range: place.0.class,
+            message: format!("{kind} {name} has no selector, please add it!"),
+            related: Vec::new(),
+        })
+    }
+
+    /// The errors for the classes in `providers` that nobody can create
+    /// (`getProviderDiagnostics`).
+    fn validate_providers(
+        &self,
+        class: ClassId,
+        providers: Option<&Expression>,
+        classes: &[Reference<'p>],
+        diagnostics: &mut Vec<Diagnostic>,
+    ) {
+        let Some(providers) = providers else { return };
+        let origin =
+            Origin { project: self.project(), file: class.file, place: providers.place };
+        for provided in classes {
+            if self.is_injectable(provided.class) {
+                continue;
+            }
+            let ClassRecord { name, place, .. } = self.class(provided.class);
+            let message = format!(
+                "The class '{name}' cannot be created via dependency injection, as it does not \
+                 have an Angular decorator. This will result in an error at runtime.\n\n\
+                 Either add the @Injectable() decorator to '{name}', or configure a different \
+                 provider (such as a provider with 'useFactory').\n"
+            );
+            let related = RelatedInformation {
+                file: provided.class.file,
+                range: place.0.class,
+                message: format!("'{name}' is declared here."),
+            };
+            diagnostics.push(Diagnostic {
+                related: vec![related],
+                ..origin.error(UNDECORATED_PROVIDER, origin.of(provided.place), message)
+            });
+        }
+    }
+
+    /// `validateNoImportOverlap`: the first class that a component has in `deferredImports` and
+    /// gets from `imports`.
+    fn import_overlap(&self, class: ClassId, field: &DeferredImports) -> Option<Diagnostic> {
+        let Some(ComponentScope::Standalone(scope)) = self.component_scope(class) else {
+            return None;
+        };
+        if scope.deferred_dependencies.is_empty() {
+            return None;
+        }
+        let eager = scope.dependencies.iter().map(|dependency| dependency.reference.class);
+        let eager = eager.collect::<FxHashSet<_>>();
+        let mut deferred = scope.deferred_dependencies.iter();
+        let deferred = deferred.find(|it| eager.contains(&it.reference.class))?;
+        let origin = Origin { project: self.project(), file: class.file, place: field.place() };
+        let message = format!(
+            "`The `{}`` is imported via both `@Component.imports` and \
+             `@Component.deferredImports`. To fix this, make sure that dependencies are imported \
+             only once.",
+            self.class(deferred.reference.class).name
+        );
+        let range = origin.of(deferred.reference.place);
+        Some(origin.error(DEFERRED_DEPENDENCY_IMPORTED_EAGERLY, range, message))
     }
 
     /// Those that `analyze` of the handlers of directives, components and pipes finds. Of a class
@@ -405,28 +590,52 @@ impl<'p> Registry<'p> {
 
     /// Those that `resolve` of the handlers of directives, components and pipes finds. A class
     /// without metadata has none.
-    fn add_resolve_diagnostics(&self, class: ClassId, diagnostics: &mut Vec<Diagnostic>) {
+    fn add_resolve_diagnostics(
+        &self,
+        class: ClassId,
+        found: TemplateErrors,
+        diagnostics: &mut Vec<Diagnostic>,
+    ) {
         if let Some(directive) = self.own_directive(class) {
-            // Only the handler of components stops at an error of the analysis.
-            if directive.component.is_some() && self.is_poisoned(class) {
-                return;
-            }
             let lists = self.directive_lists(class);
             if let Some(component) = directive.component.as_deref() {
-                if let (Some(list), Some(imports)) = (&lists.imports, &component.imports) {
-                    self.validate_imports(class, imports, &list.references, false, diagnostics);
+                let kept = &component.kept_deferred_imports.0;
+                if !kept.is_empty() {
+                    diagnostics.extend(kept.iter().map(|import| Diagnostic {
+                        code: DEFERRED_DEPENDENCY_IMPORTED_EAGERLY,
+                        is_warning: false,
+                        file: class.file,
+                        range: import.0,
+                        message: KEPT_DEFERRED_IMPORT.to_owned(),
+                        related: Vec::new(),
+                    }));
+                    return;
                 }
-                let expression = match &component.deferred_imports {
-                    Some(DeferredImports::List(expression)) => Some(expression),
-                    Some(DeferredImports::ByBlock(blocks)) => {
-                        blocks.first().map(|(_, first)| first)
-                    }
-                    None => None,
-                };
-                if let (Some(list), Some(imports)) = (&lists.deferred_imports, expression) {
-                    self.validate_imports(class, imports, &list.references, true, diagnostics);
+                // Only the handler of components stops at an error of the analysis.
+                if self.is_poisoned(class) {
+                    return;
+                }
+                if let Some(error) = found.import {
+                    diagnostics.push(error);
+                    return;
+                }
+                let deferred = component.deferred_imports.as_ref();
+                diagnostics.extend(deferred.and_then(|field| self.import_overlap(class, field)));
+                diagnostics.extend(found.defer_blocks);
+                if let (Some(list), Some(imports)) = (&lists.imports, &component.imports) {
+                    let place = imports.place;
+                    self.validate_imports(class, place, &list.references, false, diagnostics);
+                }
+                if let (Some(list), Some(imports)) = (&lists.deferred_imports, deferred) {
+                    let place = imports.place();
+                    self.validate_imports(class, place, &list.references, true, diagnostics);
                 }
             }
+            let providers = directive.providers.as_ref();
+            self.validate_providers(class, providers, &lists.providers, diagnostics);
+            let component = directive.component.as_deref();
+            let providers = component.and_then(|component| component.view_providers.as_ref());
+            self.validate_providers(class, providers, &lists.view_providers, diagnostics);
             diagnostics.extend(self.duplicate_declaration(class));
             let kind = match directive.component {
                 Some(_) => InheritedBy::Component,
@@ -511,12 +720,12 @@ impl<'p> Registry<'p> {
     fn validate_imports(
         &self,
         class: ClassId,
-        imports: &Expression,
+        place: Place,
         references: &[Reference<'p>],
         is_deferred: bool,
         diagnostics: &mut Vec<Diagnostic>,
     ) {
-        let origin = Origin { project: self.project(), file: class.file, place: imports.place };
+        let origin = Origin { project: self.project(), file: class.file, place };
         for reference in references {
             if let Some(is_standalone) = self.is_standalone(reference.class) {
                 if !is_standalone {
@@ -700,6 +909,14 @@ impl<'p> Registry<'p> {
         }
     }
 }
+
+/// The message for a declaration that imports what `deferredImports` names, and more.
+const KEPT_DEFERRED_IMPORT: &str =
+    "This import contains symbols that are used both inside and outside of the \
+     `@Component.deferredImports` fields in the file. This renders all these defer imports useless \
+     as this import remains and its module is eagerly loaded. To fix this, make sure that all \
+     symbols from the import are *only* used within `@Component.deferredImports` arrays and there \
+     are no other references to those symbols present in this file.";
 
 /// The names of the bindings that a host directive exposes, and what they are called
 /// (`validateHostDirectiveMappings`).

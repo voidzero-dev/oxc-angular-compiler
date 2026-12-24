@@ -54,6 +54,7 @@ pub use component_scope::{
     ComponentScope, Deferral, Dependency, DependencyKind, SelectorlessScope, StandaloneScope,
 };
 pub use emitter::{EmitInto, Emitted, ImportFlags};
+pub use errors::TemplateErrors;
 pub use host_directives::{HostDirective, MatchedHostDirective};
 pub use lists::{ClassList, DirectiveLists, NgModuleLists};
 pub use ng_module_scope::{NgModuleScope, ScopeData};
@@ -139,8 +140,10 @@ impl<'p> Registry<'p> {
     /// anything that uses it. The code that resolves the lists has to use the record.
     pub fn ng_module(&self, class: ClassId) -> Option<&'p NgModuleRecord> {
         let ng_module = self.class(class).ng_module.as_deref()?;
-        let is_unreadable = !self.is_in_declaration_file(class)
-            && self.ng_module_lists(class).all().iter().any(|list| list.has_errors);
+        let is_unreadable = !self.is_in_declaration_file(class) && {
+            let lists = self.ng_module_lists(class);
+            lists.reference_error.is_some() || lists.all().iter().any(|list| list.has_errors)
+        };
         (!is_unreadable).then_some(ng_module)
     }
 

@@ -31,24 +31,10 @@ pub trait Host: Send + Sync {
     /// The project then asks [`Self::resolve_module`] again.
     fn files_changed(&self) {}
 
-    /// The file of a `templateUrl`. The Angular CLI and bundlers can map these.
-    fn resolve_resource(&self, url: &str, from: &str) -> Option<String> {
-        let mut parts: Vec<&str> = from.split('/').collect();
-        parts.pop();
-        let url = url.strip_prefix('/').map_or(url, |absolute| {
-            parts = vec![""];
-            absolute
-        });
-        for part in url.split('/') {
-            match part {
-                "." | "" => {}
-                ".." => {
-                    parts.pop();
-                }
-                name => parts.push(name),
-            }
-        }
-        Some(parts.join("/"))
+    /// The file of a `templateUrl` or a style of the file `from`, for a host that maps these
+    /// itself, as bundlers can (`resourceNameToFileName`). `None` to look where Angular does.
+    fn resolve_resource(&self, _url: &str, _from: &str) -> Option<String> {
+        None
     }
 }
 
@@ -83,24 +69,5 @@ impl Host for FileSystemHost {
 
     fn files_changed(&self) {
         self.resolver.clear();
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::{FileSystemHost, Host};
-
-    #[test]
-    fn resolves_the_url_of_a_template() {
-        let host = FileSystemHost::new(None, &[]);
-        for (url, expected) in [
-            ("a.html", "/src/app/a.html"),
-            ("./a.html", "/src/app/a.html"),
-            ("../shared/a.html", "/src/shared/a.html"),
-            ("/a.html", "/a.html"),
-        ] {
-            let resolved = host.resolve_resource(url, "/src/app/a.component.ts");
-            assert_eq!(resolved.as_deref(), Some(expected));
-        }
     }
 }

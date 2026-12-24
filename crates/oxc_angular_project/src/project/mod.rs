@@ -53,6 +53,7 @@ use crate::record::{
     ClassRecord, FileContent, FileRecord, Name, NgContentSelectors, TemplateRecord, TemplateSource,
 };
 use crate::registry::declarations::Declarations;
+use crate::sources::resources::resolve_resource;
 use crate::sources::{complete_class, read_source, read_template};
 use crate::typings::read_typings;
 
@@ -238,11 +239,19 @@ impl Project {
         let component = self.class(class).directive.as_ref()?.component.as_ref()?;
         match &component.template.0 {
             Some(TemplateSource::External { url, .. }) => {
-                let path = self.host.resolve_resource(url, self.path(class.file))?;
-                Some(self.file(&path))
+                Some(self.file(&self.resource(class.file, url)))
             }
             _ => None,
         }
+    }
+
+    /// The path of a template or style that a file names. If there is no such file it is where one
+    /// is looked for first.
+    pub(crate) fn resource(&self, file: FileId, url: &str) -> String {
+        let from = self.path(file);
+        self.host
+            .resolve_resource(url, from)
+            .unwrap_or_else(|| resolve_resource(url, from, &self.options, &*self.host))
     }
 
     /// The `select` of each `<ng-content>` of a component, if it is known.

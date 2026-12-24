@@ -471,7 +471,10 @@ impl File<'_, '_> {
         let deferred_imports = match component["deferredImportsByBlock"].as_array() {
             Some(blocks) => {
                 let block = |block: &Json| (text(&block[0]), self.list(&block[1], None).unwrap());
-                Some(DeferredImports::ByBlock(blocks.iter().map(block).collect()))
+                Some(DeferredImports::ByBlock {
+                    blocks: blocks.iter().map(block).collect(),
+                    place: Place::new(0, 0),
+                })
             }
             None => self.list(&component["deferredImports"], None).map(DeferredImports::List),
         };
@@ -481,6 +484,7 @@ impl File<'_, '_> {
             template: Local(None),
             imports: self.list(&component["imports"], raw_imports).or(nothing),
             deferred_imports,
+            kept_deferred_imports: Local::default(),
             foreign_imports: component.get("foreignImports").map(strings),
             view_providers: None,
             schemas: component.get("schemas").map(schemas),

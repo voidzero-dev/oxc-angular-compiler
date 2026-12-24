@@ -84,15 +84,12 @@ fn error(golden: &Golden, project: &Project, error: &Diagnostic) -> Value {
 
 #[test]
 fn a_class_has_the_errors_of_ngtsc() {
-    /// The warnings of the extended checks, which need the template.
-    const EXTENDED: i64 = -998_014;
     // In `references` a class cannot be imported, for which `golden` has a test.
     let mut report = String::new();
     for name in PROJECTS.into_iter().filter(|name| *name != "references") {
         let (golden, project) = open(name);
         let registry = Registry::new(&project);
         let expected = golden.list("structuralDiagnostics").iter();
-        let expected = expected.filter(|error| error["code"] != EXTENDED);
         let expected: Vec<_> =
             expected.map(|error| without_trace(error.clone()).to_string()).collect();
         let sources = golden.sources().map(|source| project.file(&golden.path(source)));

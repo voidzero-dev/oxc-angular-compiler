@@ -134,6 +134,8 @@ pub struct ComponentRecord {
     pub imports: Option<Expression>,
     /// `deferredImports`.
     pub deferred_imports: Option<DeferredImports>,
+    /// The declarations that import something for `deferredImports` and have to stay.
+    pub kept_deferred_imports: Local<Box<[Place]>>,
     /// The components of another framework in `imports`.
     pub foreign_imports: Option<Box<[Name]>>,
     /// `viewProviders`.
@@ -212,6 +214,13 @@ pub enum StyleSource {
         /// The expression.
         place: Place,
     },
+    /// A file that a `<link>` in the inline template names.
+    Linked {
+        /// Its `href`.
+        url: Name,
+        /// The template.
+        place: Place,
+    },
 }
 
 /// `deferredImports`. An array before Angular 22.3, and an object of arrays, one for each
@@ -220,8 +229,23 @@ pub enum StyleSource {
 pub enum DeferredImports {
     /// The array.
     List(Expression),
-    /// The names of the blocks, with the array of each.
-    ByBlock(Box<[(Name, Expression)]>),
+    /// An object.
+    ByBlock {
+        /// The names of the blocks, with the array of each.
+        blocks: Box<[(Name, Expression)]>,
+        /// The whole object.
+        place: Place,
+    },
+}
+
+impl DeferredImports {
+    /// Where the expression is.
+    pub fn place(&self) -> Place {
+        match self {
+            Self::List(expression) => expression.place,
+            Self::ByBlock { place, .. } => *place,
+        }
+    }
 }
 
 /// The names of animation triggers (`LegacyAnimationTriggerNames`).

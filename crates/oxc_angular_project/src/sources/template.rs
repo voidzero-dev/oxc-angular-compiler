@@ -2,7 +2,7 @@
 //!
 //! Owner: sources. Ported from `@angular/compiler-cli`,
 //! `src/ngtsc/annotations/component/src/{resources,selectorless,animations}.ts`. A template is only
-//! parsed if its text has a `<ng-content>` or an animation, or a selectorless one is possible: type
+//! parsed if its text has a `<ng-content>`, a `<link>` or an animation, or a selectorless one is possible: type
 //! checking parses it again.
 
 use oxc_allocator::Allocator;
@@ -33,7 +33,8 @@ pub fn read(
     allocator: &Allocator,
 ) -> TemplateRecord {
     let may_have_animations = text.contains(ANIMATE);
-    if !options.enable_selectorless && !may_have_animations && !has_ng_content(text) {
+    let has_element = has_ng_content(text) || has_link(text);
+    if !options.enable_selectorless && !may_have_animations && !has_element {
         return TemplateRecord::default();
     }
     let text: &str = allocator.alloc_str(text);
@@ -73,7 +74,8 @@ pub fn read(
     let Symbols { names, has_animations, .. } = symbols;
     let is_selectorless = options.enable_selectorless && !names.is_empty();
     let local_referenced_symbols = is_selectorless.then(|| names.into_boxed_slice());
-    TemplateRecord { ng_content_selectors, local_referenced_symbols, has_animations }
+    let style_urls = template.style_urls.iter().map(|url| Name::from(url.as_str())).collect();
+    TemplateRecord { ng_content_selectors, local_referenced_symbols, has_animations, style_urls }
 }
 
 /// The start of `animate.enter` and `animate.leave`.
@@ -88,6 +90,13 @@ fn has_ng_content(text: &str) -> bool {
     const TAG: &[u8] = b"ng-content";
     let mut windows = text.as_bytes().windows(TAG.len());
     windows.any(|window| window[2] == b'-' && window.eq_ignore_ascii_case(TAG))
+}
+
+/// Whether a text can have a `<link>`.
+fn has_link(text: &str) -> bool {
+    text.split('<').skip(1).any(|text| {
+        text.as_bytes().get(..4).is_some_and(|name| name.eq_ignore_ascii_case(b"link"))
+    })
 }
 
 /// The components, directives and pipes that a template names by their class

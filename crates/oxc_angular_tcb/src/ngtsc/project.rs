@@ -18,7 +18,6 @@ use oxc_angular_compiler::parser::html::{HtmlParser, remove_whitespaces};
 use oxc_angular_compiler::parser::{ParseTemplateOptions, TemplateSyntax};
 use oxc_angular_compiler::transform::HtmlToR3Transform;
 use oxc_angular_compiler::transform::html_to_r3::{RawLiteral, TransformOptions};
-use oxc_angular_project::diagnostics::Diagnostic as ProjectDiagnostic;
 use oxc_angular_project::ids::{ClassId, FileId};
 use oxc_angular_project::inheritance::FlatInput;
 use oxc_angular_project::options::Options;
@@ -28,7 +27,7 @@ use oxc_angular_project::record::{
     HostNodeKind, InputTransform, Root, SymbolRef, TemplateSource, TransformParameter,
 };
 use oxc_angular_project::reference::{Owner, Reference};
-use oxc_angular_project::registry::{ComponentScope, EmitInto, Emitted, ImportFlags, Registry};
+use oxc_angular_project::registry::{EmitInto, Emitted, ImportFlags, Registry, TemplateErrors};
 use oxc_angular_project::scope::{TypeCheckScope, TypeCheckScopes};
 use oxc_span::Span;
 use rayon::prelude::*;
@@ -84,10 +83,9 @@ pub struct CheckedFile<T = ()> {
     pub sources: Vec<BlockSource>,
     /// What was wanted of each block of the check file.
     pub found: Vec<T>,
-    /// Errors that are found on the way, because they need the bound template: a component uses
-    /// a class that its file cannot import ([`Registry::class_diagnostics`] takes it). Such a
-    /// component has no block.
-    pub import_errors: Vec<(ClassId, ProjectDiagnostic)>,
+    /// Errors that are found on the way, because they need the bound template
+    /// ([`Registry::class_diagnostics`] takes them). Such a component has no block.
+    pub template_errors: Vec<(ClassId, TemplateErrors)>,
     /// The classes without a block because of an error that ngtsc stops with.
     pub bind_errors: Vec<(ClassId, BindError)>,
 }
@@ -131,6 +129,8 @@ struct Source<'t> {
 /// A class that gets a block, before the context has it.
 struct Pending<'t, 'r> {
     reference: Reference<'r>,
+    /// Whether it gets a block. Else only its template is of interest.
+    is_checked: bool,
     is_standalone: bool,
     preserve_whitespaces: bool,
     scope: Arc<TypeCheckScope<'r>>,
@@ -213,11 +213,14 @@ impl<'o, 'r> CheckFiles<'o, 'r> {
                     continue;
                 }
             };
-            if let Some(error) = self.import_error(class, &target) {
-                made.import_errors.push((class.reference.class, error));
-                continue;
+            if class.template.is_some() {
+                let found = self.template_errors(class, &target);
+                if found.import.is_some() || !found.defer_blocks.is_empty() {
+                    made.template_errors.push((class.reference.class, found));
+                    continue;
+                }
             }
-            if self.has_defer_errors(class, &target) {
+            if !class.is_checked {
                 continue;
             }
             // Only a class with a block has an identifier.
@@ -272,14 +275,16 @@ impl<'o, 'r> CheckFiles<'o, 'r> {
         (sources, made)
     }
 
-    /// The error if the file of a component cannot import a class that its template uses. Upstream
-    /// finds it when it compiles the component.
-    fn import_error(
+    /// The errors that upstream finds when it compiles a component: its file cannot import a class
+    /// that the template uses, or the names of the `@defer` blocks are wrong.
+    fn template_errors(
         &self,
         class: &Pending<'_, 'r>,
         bound: &R3BoundTarget<'_, '_>,
-    ) -> Option<ProjectDiagnostic> {
-        class.template.as_ref()?;
+    ) -> TemplateErrors {
+        if self.registry.component_scope(class.reference.class).is_none() {
+            return TemplateErrors::default();
+        }
         let scope = &*class.scope;
         let directives = bound.get_used_directives().iter().filter_map(|&id| {
             let directive = &scope.directives[bound.base_directive(id).index()];
@@ -291,34 +296,13 @@ impl<'o, 'r> CheckFiles<'o, 'r> {
             Some(scope.pipes[place as usize].reference.class)
         });
         let used: FxHashSet<_> = directives.chain(pipes).collect();
-        self.registry.import_error(class.reference.class, &|class| used.contains(&class))
-    }
-
-    /// Whether `resolve` of the handler of components finds an error in the names of the `@defer`
-    /// blocks, or a class that is in `imports` and in `deferredImports`. The compiler reports it.
-    fn has_defer_errors(&self, class: &Pending<'_, 'r>, bound: &R3BoundTarget<'_, '_>) -> bool {
-        if class.template.is_none() {
-            return false;
-        }
         let class = class.reference.class;
-        let by_block = self.registry.directive_lists(class).deferred_imports_by_block.as_ref();
-        let has_name_error =
-            bound.get_defer_blocks().iter().any(|block| match (by_block, &block.defined_name) {
-                (Some(blocks), Some(name)) => !blocks.iter().any(|(block, _)| *block == &**name),
-                (Some(_), None) | (None, Some(_)) => true,
-                (None, None) => false,
-            });
-        let Some(ComponentScope::Standalone(scope)) = self.registry.component_scope(class) else {
-            return has_name_error;
-        };
-        // `validateNoImportOverlap`
-        let deferred: FxHashSet<_> = scope
-            .deferred_dependencies
-            .iter()
-            .map(|dependency| dependency.reference.class)
-            .collect();
-        let mut eager = scope.dependencies.iter().map(|dependency| dependency.reference.class);
-        has_name_error || eager.any(|class| deferred.contains(&class))
+        let blocks = bound.get_defer_blocks();
+        let names = blocks.iter().map(|block| block.defined_name.as_deref());
+        TemplateErrors {
+            import: self.registry.import_error(class, &|class| used.contains(&class)),
+            defer_blocks: self.registry.defer_block_errors(class, names),
+        }
     }
 
     /// The classes of a file that are checked (`typeCheck`). Tells the project what decides it.
@@ -344,12 +328,13 @@ impl<'o, 'r> CheckFiles<'o, 'r> {
             records.extend_from_slice(&scope.files);
             templates
                 .extend(own.component.is_some().then(|| project.template_file(class)).flatten());
+            records.extend_from_slice(&lists.provider_files);
             // Components that had errors in their scopes are not type-checked, and neither are those
-            // that `resolve` has not returned anything for.
-            if !self.registry.is_checked(class)
-                || scope.is_poisoned
-                || self.options.failed.is_some_and(|failed| failed.contains(&class))
-            {
+            // that `resolve` has not returned anything for. That binds the template nevertheless.
+            let has_failed = self.options.failed.is_some_and(|failed| failed.contains(&class));
+            let is_checked =
+                !has_failed && !scope.is_poisoned && self.registry.is_checked(class);
+            if !is_checked && (has_failed || !self.registry.is_bound(class)) {
                 continue;
             }
             let source = &*source.get_or_insert_with(|| Source::read(project, file, allocator));
@@ -364,6 +349,7 @@ impl<'o, 'r> CheckFiles<'o, 'r> {
             let (template, mapping) = template.unzip();
             pending.push(Pending {
                 reference: Reference::to(class),
+                is_checked,
                 is_standalone: own.is_standalone,
                 preserve_whitespaces: component.is_some_and(|it| it.preserve_whitespaces),
                 scope,
@@ -394,7 +380,7 @@ impl<T> CheckedFile<T> {
             check_file: None,
             sources: Vec::new(),
             found: Vec::new(),
-            import_errors: Vec::new(),
+            template_errors: Vec::new(),
             bind_errors: Vec::new(),
         }
     }

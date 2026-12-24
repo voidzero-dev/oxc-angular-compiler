@@ -62,6 +62,8 @@ pub struct Config {
     pub removed_options: Vec<Diagnostic>,
     pub(crate) command_line: ParsedCommandLine,
     pub(crate) options: CompilerOptions,
+    /// The directory that relative paths start at.
+    pub(crate) current_directory: String,
     /// Holds the parsed files and what `command_line` points to.
     pub(crate) region: Region,
 }
@@ -119,6 +121,7 @@ impl Config {
             removed_options: Vec::new(),
             command_line,
             options,
+            current_directory: host.current_directory,
             region,
         };
         config.replace_removed_options();
