@@ -1248,11 +1248,23 @@ export function angular(options: PluginOptions = {}): Plugin[] {
     }
   }
 
-  // Component IDs (`filePath@ClassName`) queued for HMR delivery. Populated by
-  // `handleHotUpdate` when an external resource or inline template/style change
-  // is detected, and consumed by the `@ng/component` HTTP endpoint, which reads
-  // it to decide whether to serve the update module or an empty response.
-  const pendingHmrUpdates = new Set<string>()
+  // Component IDs (`filePath@ClassName`) queued for HMR delivery, with the
+  // timestamp the page was told. Populated by `handleHotUpdate` when an external
+  // resource or inline template/style change is detected, and consumed by the
+  // `@ng/component` HTTP endpoint, which reads it to decide whether to serve the
+  // update module or an empty response.
+  const pendingHmrUpdates = new Map<string, number>()
+
+  // The last update of each component that was consumed. Every open page asks for
+  // it, with the timestamp it was told (one that loads the component asks with
+  // the current time).
+  const servedHmrUpdates = new Map<string, { timestamp: number; hmrModule: string }>()
+  let lastTimestamp = 0
+
+  function dropUpdate(componentId: string): void {
+    pendingHmrUpdates.delete(componentId)
+    servedHmrUpdates.delete(componentId)
+  }
 
   // The error of each component whose last update failed. The page keeps the
   // component as it was and shows the error, like that of the Angular CLI.
@@ -1686,9 +1698,11 @@ export function angular(options: PluginOptions = {}): Plugin[] {
     if (!classNames || !classNames.has(className)) return false
 
     const componentId = `${componentFile}@${className}`
-    // The HMR HTTP endpoint reads this set to decide whether to serve
+    // The HMR HTTP endpoint reads this map to decide whether to serve
     // the update module or an empty response.
-    pendingHmrUpdates.add(componentId)
+    const timestamp = Math.max(Date.now(), lastTimestamp + 1)
+    lastTimestamp = timestamp
+    pendingHmrUpdates.set(componentId, timestamp)
     updateErrors.delete(componentId)
 
     // Invalidate the component's module so the next request reads fresh
@@ -1702,7 +1716,7 @@ export function angular(options: PluginOptions = {}): Plugin[] {
     server.ws.send({
       type: 'custom',
       event: 'angular:component-update',
-      data: { id: encodedId, timestamp: Date.now() },
+      data: { id: encodedId, timestamp },
     })
     return true
   }
@@ -1953,7 +1967,7 @@ export function angular(options: PluginOptions = {}): Plugin[] {
       // it has the new template only, for a class that lacks what the
       // template now binds to. The reload brings both.
       for (const className of fileClassNames) {
-        pendingHmrUpdates.delete(`${ctx.file}@${className}`)
+        dropUpdate(`${ctx.file}@${className}`)
       }
       // Of what the page no longer has. The next edit may undo this one before
       // the file compiled again, or after it failed to.
@@ -2169,10 +2183,13 @@ export function angular(options: PluginOptions = {}): Plugin[] {
             // ɵɵreplaceMetadata from being called unnecessarily during
             // initial load, which would re-create views and cause errors
             // with @Required() decorators.
-            if (!pendingHmrUpdates.has(componentId)) {
+            const timestamp = pendingHmrUpdates.get(componentId)
+            if (timestamp === undefined) {
+              const served = servedHmrUpdates.get(componentId)
+              const isServed = String(served?.timestamp) === requestUrl.searchParams.get('t')
               res.setHeader('Content-Type', 'text/javascript')
               res.setHeader('Cache-Control', 'no-cache')
-              res.end('')
+              res.end(isServed ? served!.hmrModule : '')
               return
             }
 
@@ -2182,18 +2199,25 @@ export function angular(options: PluginOptions = {}): Plugin[] {
             // logic below assumes a future save will resolve it. Consume
             // and return empty.
             if (!componentsByFile.get(fileId)?.has(className)) {
-              pendingHmrUpdates.delete(componentId)
+              dropUpdate(componentId)
               res.setHeader('Content-Type', 'text/javascript')
               res.setHeader('Cache-Control', 'no-cache')
               res.end('')
               return
             }
 
+            // Not one of an edit since then: this may be from before it.
+            const consume = (hmrModule: string) => {
+              if (pendingHmrUpdates.get(componentId) !== timestamp) return
+              pendingHmrUpdates.delete(componentId)
+              servedHmrUpdates.set(componentId, { timestamp, hmrModule })
+            }
+
             // Show the errors in the page, which goes on with the component it
             // has, like the Angular CLI's. Consume the pending slot to prevent
             // repeated failed compilations on every subsequent browser request.
             const fail = (errors: ReportedError[]) => {
-              pendingHmrUpdates.delete(componentId)
+              consume('')
               failUpdate(server, componentId, errors)
               res.setHeader('Content-Type', 'text/javascript')
               res.setHeader('Cache-Control', 'no-cache')
@@ -2354,7 +2378,7 @@ export function angular(options: PluginOptions = {}): Plugin[] {
                 // transiently empty (truncate phase of an atomic write on
                 // Linux), the next inotify event's request would find no
                 // pending entry and deliver no HMR.
-                pendingHmrUpdates.delete(componentId)
+                consume(result.hmrModule)
                 clearUpdateError(server, componentId)
                 res.setHeader('Content-Type', 'text/javascript')
                 res.setHeader('Cache-Control', 'no-cache')
@@ -2759,7 +2783,7 @@ export function angular(options: PluginOptions = {}): Plugin[] {
               for (const oldClass of previouslyInFile) {
                 if (classNamesInFile.has(oldClass)) continue
                 const staleKey = `${id}@${oldClass}`
-                pendingHmrUpdates.delete(staleKey)
+                dropUpdate(staleKey)
                 hmrResourceUrls.delete(staleKey)
                 debugHmr('pruned stale cache entries for %s', staleKey)
               }

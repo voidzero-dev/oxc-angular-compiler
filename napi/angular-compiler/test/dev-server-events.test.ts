@@ -130,9 +130,12 @@ async function start(
     code: async (url: string, environment = 'client'): Promise<string> => {
       return (await server.environments[environment]!.transformRequest(url))!.code
     },
-    /** What the page gets for an update of the component `id` (`a.ts@A`). */
-    update: async (id: string): Promise<string> => {
-      const query = `c=${encodeURIComponent(id)}&t=${Date.now()}`
+    /**
+     * What the page gets for an update of the component `id` (`a.ts@A`), or, with the current time,
+     * when it loads the component.
+     */
+    update: async (id: string, timestamp = Date.now()): Promise<string> => {
+      const query = `c=${encodeURIComponent(id)}&t=${timestamp}`
       return (await fetch(`http://127.0.0.1:${port}/@ng/component?${query}`)).text()
     },
     runner: (server.environments.ssr as RunnableDevEnvironment).runner,
@@ -455,6 +458,72 @@ describe('an update that fails', () => {
     // Two tabs.
     expect(await Promise.all([update('a.ts@A'), update('a.ts@A')])).toEqual(['', ''])
     expect(names().filter((name) => name === 'error')).toHaveLength(1)
+  })
+})
+
+describe('an update', () => {
+  const files = {
+    'a.ts': component("templateUrl: './a.html', styleUrl: './a.scss'"),
+    'a.html': 'text-1',
+    'a.scss': '.a { left: 1px }',
+  }
+  /** What the page was told last. */
+  const timestampOf = (messages: HotPayload[]): number =>
+    messages.findLast((message) => message.type === 'custom')!.data.timestamp
+
+  it('is for every page that is open', async () => {
+    const { code, edit, messages, update } = await start(files)
+    await code('/a.ts')
+    // In the same millisecond, too.
+    vi.spyOn(Date, 'now').mockReturnValue(Date.now())
+    cleanups.push(() => vi.restoreAllMocks())
+    for (const [file, content, text] of [
+      ['a.html', 'text-2', 'text-2'],
+      ['a.scss', '.a { left: 2px }', 'left: 2px'],
+    ] as const) {
+      await edit(file, content)
+      const timestamp = timestampOf(messages())
+      const first = await update('a.ts@A', timestamp)
+      expect(first).toContain(text)
+      expect(await update('a.ts@A', timestamp)).toBe(first)
+      // A page that is opened after it has the new code already.
+      expect(await update('a.ts@A', timestamp + 1000)).toBe('')
+    }
+  })
+
+  it('is not lost when the one before it is still compiled', async () => {
+    let started = () => {}
+    let wait: Promise<void> | undefined
+    const { code, edit, messages, update } = await start(
+      files,
+      {},
+      {
+        css: {
+          postcss: {
+            plugins: [
+              {
+                postcssPlugin: 'wait',
+                async Once() {
+                  started()
+                  await wait
+                },
+              },
+            ],
+          },
+        },
+      },
+    )
+    await code('/a.ts')
+    await edit('a.html', 'text-2')
+    let end = () => {}
+    wait = new Promise((resolve) => (end = resolve))
+    const isStarted = new Promise<void>((resolve) => (started = resolve))
+    const first = update('a.ts@A', timestampOf(messages()))
+    await isStarted
+    await edit('a.html', 'text-3')
+    end()
+    expect(await first).toContain('text-2')
+    expect(await update('a.ts@A', timestampOf(messages()))).toContain('text-3')
   })
 })
 
