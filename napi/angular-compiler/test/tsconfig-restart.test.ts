@@ -1,0 +1,337 @@
+/**
+ * The dev server restarts when an option that the output depends on changes in
+ * the app's tsconfig, a config it extends or one it references. Vite's resolver
+ * keeps the `paths` that it has read, so compiling again would not be enough.
+ */
+import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { dirname, join } from 'node:path'
+
+import {
+  build,
+  createLogger,
+  createServer,
+  type HotPayload,
+  type InlineConfig,
+  normalizePath,
+  type Rolldown,
+} from 'vite'
+import { describe, expect, it, onTestFinished, vi } from 'vitest'
+
+import { angular, type PluginOptions } from '../vite-plugin/index.js'
+
+type Json = Record<string, unknown>
+
+const OPTIONS = { target: 'ES2022', module: 'preserve', experimentalDecorators: true }
+const paths = (dir: string) => ({ paths: { '@c/*': [`./${dir}/*`] } })
+
+const APP = {
+  'app/src/app.ts': `import { Component } from '@angular/core'
+import { TEXT } from '@c/text'
+@Component({ selector: 'app-root', template: \`compiled \${TEXT}\` })
+export class App { text = TEXT }`,
+  'app/one/text.ts': `export const TEXT = 'ONE'`,
+  'app/two/text.ts': `export const TEXT = 'TWO'`,
+}
+
+/** Writes `APP` and `files`, JSON as its value, into a new directory. */
+function createProject(files: Record<string, string | Json>) {
+  const dir = realpathSync.native(mkdtempSync(join(tmpdir(), 'oxc-angular-tsconfig-')))
+  onTestFinished(() => rmSync(dir, { recursive: true, force: true, maxRetries: 5 }))
+  const write = (file: string, content: string | Json) => {
+    mkdirSync(dirname(join(dir, file)), { recursive: true })
+    writeFileSync(
+      join(dir, file),
+      typeof content === 'string' ? content : JSON.stringify(content, null, 2),
+    )
+  }
+  for (const [file, content] of Object.entries({ ...APP, ...files })) write(file, content)
+  return { dir, write }
+}
+
+/** Starts a dev server for `app` in a new directory with `files`, JSON as its value. */
+async function start(
+  files: Record<string, string | Json>,
+  options: PluginOptions | ((dir: string) => PluginOptions) = {},
+  config: InlineConfig = {},
+) {
+  const { dir, write } = createProject(files)
+
+  const messages: string[] = []
+  const customLogger = createLogger('silent')
+  customLogger.info = customLogger.warn = (message) => void messages.push(message)
+  const root = join(dir, 'app')
+  const sent: string[] = []
+  const server = await createServer({
+    configFile: false,
+    root,
+    customLogger,
+    resolve: { tsconfigPaths: true },
+    optimizeDeps: { noDiscovery: true, include: [] },
+    ...config,
+    plugins: [
+      config.plugins,
+      {
+        name: 'external-packages',
+        enforce: 'pre',
+        resolveId: (id) => (id.startsWith('@angular/') ? { id, external: true } : null),
+      },
+      {
+        // Before the plugin, so it sees what the plugin lets through.
+        name: 'page',
+        configureServer({ environments: { client } }) {
+          const send = client.hot.send.bind(client.hot) as (payload: HotPayload) => void
+          client.hot.send = (payload: HotPayload | string) => {
+            if (typeof payload === 'string') return
+            sent.push(payload.type)
+            send(payload)
+          }
+        },
+      },
+      angular({
+        workspaceRoot: root,
+        zoneless: true,
+        ...(typeof options === 'function' ? options(dir) : options),
+      }),
+    ],
+    server: { middlewareMode: true, ws: false, watch: null },
+  })
+  onTestFinished(() => server.close())
+  return {
+    dir,
+    server,
+    messages,
+    write,
+    /** Reports the files like the watcher, and says how often the server restarts for that. */
+    async change(files: Record<string, string | Json>, event: 'change' | 'add' = 'change') {
+      // A restart gives the server new methods.
+      const restart = vi.spyOn(server, 'restart').mockClear()
+      sent.length = 0
+      for (const [file, content] of Object.entries(files)) write(file, content)
+      const { watcher } = server
+      for (const file of Object.keys(files)) watcher.emit(event, normalizePath(join(dir, file)))
+      await Promise.all(restart.mock.results.map((result) => result.value))
+      return restart.mock.calls.length
+    },
+    /** What the page was told since the last change. */
+    sent,
+    /** The constant in the template and the module that the class imports it from. */
+    async app() {
+      const code = (await server.transformRequest('/src/app.ts'))!.code
+      return [/compiled (\w+)/.exec(code)?.[1], /"\/(\w+)\/text\.ts"/.exec(code)?.[1]]
+    },
+  }
+}
+
+// Where the `paths` can be, for the app in the directory `dir`.
+const cases: Record<
+  string,
+  { file: string; files: (dir: string) => Record<string, Json>; tsconfig?: string }
+> = {
+  'the tsconfig.json of the root': {
+    file: 'app/tsconfig.json',
+    files: (dir) => ({ 'app/tsconfig.json': { compilerOptions: { ...OPTIONS, ...paths(dir) } } }),
+  },
+  'a base outside of the root': {
+    file: 'tsconfig.base.json',
+    files: (dir) => ({
+      'tsconfig.base.json': { compilerOptions: paths(`app/${dir}`) },
+      'app/tsconfig.json': { extends: '../tsconfig.base', compilerOptions: OPTIONS },
+    }),
+  },
+  'the base of a referenced config': {
+    file: 'app/config/base.json',
+    files: (dir) => ({
+      'app/config/base.json': { compilerOptions: { ...OPTIONS, ...paths(`../${dir}`) } },
+      'app/tsconfig.app.json': { extends: ['./config/base.json'], include: ['src'] },
+      'app/tsconfig.json': { files: [], references: [{ path: './tsconfig.app.json' }] },
+    }),
+  },
+  'the `tsconfig` option': {
+    file: 'app/tsconfig.app.json',
+    files: (dir) => ({
+      'app/tsconfig.json': { compilerOptions: OPTIONS },
+      'app/tsconfig.app.json': { extends: './tsconfig.json', compilerOptions: paths(dir) },
+    }),
+    tsconfig: 'app/tsconfig.app.json',
+  },
+}
+
+describe('a changed tsconfig in the dev server', () => {
+  it.each(Object.entries(cases))(
+    'restarts for `paths` in %s',
+    async (_, { file, files, tsconfig }) => {
+      const app = await start(files('one'), (dir) => ({
+        ...(tsconfig && { tsconfig: join(dir, tsconfig) }),
+      }))
+      expect(await app.app()).toEqual(['ONE', 'one'])
+      expect(await app.change({ [file]: files('two')[file] })).toBe(1)
+      expect(await app.app()).toEqual(['TWO', 'two'])
+      // Vite reloads the page for a tsconfig.json, which the restart does too.
+      expect(app.sent).not.toContain('full-reload')
+      // The new server watches as well.
+      expect(await app.change({ [file]: files('one')[file] })).toBe(1)
+      expect(await app.app()).toEqual(['ONE', 'one'])
+    },
+  )
+
+  it('restarts once for several files, and only for options that matter', async () => {
+    const app = await start({
+      'tsconfig.base.json': { compilerOptions: { ...OPTIONS, ...paths('app/one') } },
+      'app/tsconfig.json': { extends: '../tsconfig.base.json', include: ['src'] },
+    })
+    const base = { compilerOptions: { ...paths('app/one'), ...OPTIONS } }
+
+    // Layout, comments and options that nothing reads.
+    expect(
+      await app.change({ 'tsconfig.base.json': `// a comment\n${JSON.stringify(base)}` }),
+    ).toBe(0)
+    expect(
+      await app.change({
+        'tsconfig.base.json': {
+          compilerOptions: { ...base.compilerOptions, noUnusedLocals: true },
+        },
+      }),
+    ).toBe(0)
+    // Vite reloads the page for any change of this one.
+    expect(await app.change({ 'app/tsconfig.json': { extends: '../tsconfig.base.json' } })).toBe(0)
+    expect(app.sent).toContain('full-reload')
+    // A file that is being written.
+    expect(await app.change({ 'tsconfig.base.json': '{ "compilerOptions": {' })).toBe(0)
+    expect(await app.change({ 'tsconfig.base.json': base })).toBe(0)
+    expect(await app.change({ 'app/package.json': {} })).toBe(0)
+
+    expect(
+      await app.change({
+        'tsconfig.base.json': { compilerOptions: { ...OPTIONS, ...paths('app/two') } },
+        'app/tsconfig.json': {
+          extends: '../tsconfig.base.json',
+          angularCompilerOptions: { preserveWhitespaces: true },
+        },
+      }),
+    ).toBe(1)
+    expect(await app.app()).toEqual(['TWO', 'two'])
+    expect(app.messages.join('\n')).toContain('sets angularCompilerOptions.preserveWhitespaces')
+  })
+
+  it('follows a new `extends`, and a tsconfig.json that was not there', async () => {
+    const app = await start({})
+    const own = { extends: './new.json', compilerOptions: OPTIONS }
+    app.write('app/new.json', { compilerOptions: paths('one') })
+    expect(await app.change({ 'app/tsconfig.json': own }, 'add')).toBe(1)
+    expect(await app.app()).toEqual(['ONE', 'one'])
+    expect(await app.change({ 'app/new.json': { compilerOptions: paths('two') } })).toBe(1)
+    expect(await app.app()).toEqual(['TWO', 'two'])
+  })
+
+  it('reloads the page when the restart fails', async () => {
+    let fails = false
+    const app = await start(
+      { 'app/tsconfig.json': { compilerOptions: { ...OPTIONS, ...paths('one') } } },
+      {},
+      {
+        plugins: [
+          {
+            name: 'fails',
+            config() {
+              if (fails) throw new Error('cannot start')
+            },
+          },
+        ],
+      },
+    )
+    fails = true
+    const changed = { compilerOptions: { ...OPTIONS, ...paths('two') } }
+    expect(await app.change({ 'app/tsconfig.json': changed })).toBe(1)
+    await vi.waitFor(() => expect(app.sent).toContain('full-reload'))
+  })
+
+  it('does not restart the server of Vitest', async () => {
+    const app = await start(
+      { 'app/tsconfig.json': { compilerOptions: { ...OPTIONS, ...paths('one') } } },
+      {},
+      { plugins: [{ name: 'vitest' }] },
+    )
+    const changed = { compilerOptions: { ...OPTIONS, ...paths('two') } }
+    expect(await app.change({ 'app/tsconfig.json': changed })).toBe(0)
+  })
+})
+
+describe('a changed tsconfig in `vite build --watch`', () => {
+  /** Starts a watched build of the app in a new directory. */
+  async function watch(files: Record<string, string | Json>, tsconfig?: string) {
+    const { dir, write } = createProject(files)
+    const root = join(dir, 'app')
+    const messages: string[] = []
+    const customLogger = createLogger('silent')
+    customLogger.warn = (message) => void messages.push(message)
+    const watcher = (await build({
+      configFile: false,
+      root,
+      logLevel: 'silent',
+      customLogger,
+      resolve: { tsconfigPaths: true },
+      plugins: [
+        angular({
+          workspaceRoot: root,
+          zoneless: true,
+          ...(tsconfig && { tsconfig: join(dir, tsconfig) }),
+        }),
+      ],
+      build: {
+        watch: {},
+        minify: false,
+        lib: { entry: 'src/app.ts', formats: ['es'], fileName: () => 'app.js' },
+        rolldownOptions: { external: [/^@angular\//] },
+      },
+    })) as Rolldown.RolldownWatcher
+    onTestFinished(() => watcher.close())
+    return {
+      write,
+      messages,
+      /** Waits for a build with this constant, in the template and in the import. */
+      builds: (text: string) =>
+        vi.waitFor(
+          () => {
+            const code = readFileSync(join(root, 'dist/app.js'), 'utf-8')
+            expect([/compiled (\w+)/.exec(code)?.[1], /text = ['"](\w+)/i.exec(code)?.[1]]).toEqual(
+              [text, text],
+            )
+          },
+          { timeout: 20_000, interval: 50 },
+        ),
+    }
+  }
+
+  it.each(Object.entries(cases))(
+    'builds with the new `paths` of %s',
+    async (_, { file, files, tsconfig }) => {
+      const app = await watch(files('one'), tsconfig)
+      await app.builds('ONE')
+      app.write(file, files('two')[file]!)
+      await app.builds('TWO')
+      app.write(file, files('one')[file]!)
+      await app.builds('ONE')
+    },
+    60_000,
+  )
+
+  it('warns about options that it cannot use', async () => {
+    const config = { compilerOptions: { ...OPTIONS, ...paths('one') } }
+    const app = await watch({ 'app/tsconfig.json': config })
+    await app.builds('ONE')
+    expect(app.messages).toEqual([])
+    app.write('app/tsconfig.json', {
+      compilerOptions: { ...config.compilerOptions, verbatimModuleSyntax: true },
+      angularCompilerOptions: { preserveWhitespaces: true },
+    })
+    await vi.waitFor(
+      () => {
+        const text = app.messages.join('\n')
+        expect(text).toContain('changed an option of the TypeScript transform')
+        expect(text).toContain('sets angularCompilerOptions.preserveWhitespaces')
+      },
+      { timeout: 20_000, interval: 50 },
+    )
+  }, 60_000)
+})

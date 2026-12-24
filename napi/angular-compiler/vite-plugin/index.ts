@@ -8,7 +8,7 @@
  * - Hot Module Replacement (HMR)
  */
 
-import { existsSync, readFileSync, statSync } from 'node:fs'
+import { existsSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs'
 import { readFile, writeFile } from 'node:fs/promises'
 import { ServerResponse } from 'node:http'
 import { createRequire } from 'node:module'
@@ -55,8 +55,8 @@ import { buildOptimizerPlugin } from './angular-build-optimizer-plugin.js'
 import { fileReplacementsPlugin } from './angular-file-replacements-plugin.js'
 import { jitCompilerPlugin, jitPlugin } from './angular-jit-plugin.js'
 import { angularLinkerPlugin } from './angular-linker-plugin.js'
-import { serverEnvironmentPlugin } from './angular-server-plugin.js'
-import { ssrManifestPlugin } from './angular-ssr-manifest-plugin.js'
+import { hasVitestPlugin, serverEnvironmentPlugin } from './angular-server-plugin.js'
+import { createStampFile, ssrManifestPlugin } from './angular-ssr-manifest-plugin.js'
 import { angularOptionErrors } from './utils/angular-options.js'
 import { installedAngularVersion } from './utils/angular-version.js'
 import { isFileSystemCaseSensitive } from './utils/case-sensitive.js'
@@ -84,7 +84,11 @@ import { readsSourcemap } from './utils/sourcemap.js'
 import { styleError } from './utils/style-error.js'
 import { renewStyleImports } from './utils/style-imports.js'
 import { dataUrl, devUrl, rebaseImportedUrls, StyleAssets } from './utils/style-urls.js'
-import { readAngularCompilerOptions } from './utils/tsconfig.js'
+import {
+  readAngularCompilerOptions,
+  readTsconfigState,
+  type TsconfigState,
+} from './utils/tsconfig.js'
 
 /**
  * Plugin options for the Angular Vite plugin.
@@ -1844,6 +1848,154 @@ export function angular(options: PluginOptions = {}): Plugin[] {
     }
   }
 
+  /** `readTsconfigState` of the app's tsconfig, or of the `tsconfig.json` it may get. */
+  function appTsconfigState(): TsconfigState & { has(file: string): boolean } {
+    const root = resolvedConfig?.root ?? workspaceRoot
+    const state = readTsconfigState(appTsconfigPath(resolvedConfig) ?? join(root, 'tsconfig.json'))
+    const files = new Set(state.files.map((file) => normalizePath(file)))
+    return { ...state, has: (file) => files.has(normalizePath(file)) }
+  }
+
+  /**
+   * Restarts the dev server when an option that the output depends on changed in
+   * the app's tsconfig, a config it extends or one it references, as `ng serve`
+   * builds again. Compiling again is not enough: Vite's resolver keeps the
+   * `paths` it has read, and its TypeScript transform keeps the options of all
+   * but a `tsconfig.json`, so a page would mix old and new code.
+   *
+   * Not in Vitest, which owns the server and watches its config itself.
+   */
+  function restartOnTsconfigChange(server: ViteDevServer): void {
+    const { config, watcher, environments } = server
+    if (!environments || hasVitestPlugin(config.plugins)) return
+
+    const read = () => {
+      const state = appTsconfigState()
+      for (const file of state.files) {
+        // Vite watches the root.
+        if (!normalizePath(file).startsWith(`${config.root}/`) && existsSync(file)) {
+          watcher.add(file)
+        }
+      }
+      return state
+    }
+    let state = read()
+
+    // Vite reloads the page for every change of a `tsconfig.json`. The page
+    // loads again after a restart, and before it would still get old modules.
+    let isRestarting = false
+    for (const { hot } of Object.values(environments)) {
+      const send = hot.send.bind(hot) as (...args: unknown[]) => void
+      hot.send = (...args: unknown[]) => {
+        const [payload] = args as [{ type?: string }]
+        if (!isRestarting || payload.type !== 'full-reload') send(...args)
+      }
+    }
+
+    const onChange = (file: string) => {
+      if (!state.has(file)) return
+      const last = state
+      const next = read()
+      if (!next.isValid) return
+      state = next
+      if (
+        next.resolution === last.resolution &&
+        next.transform === last.transform &&
+        next.angular === last.angular
+      ) {
+        return
+      }
+      config.logger.info(
+        `${normalizePath(relative(config.root, file))} changed, restarting server...`,
+        { clear: true, timestamp: true },
+      )
+      isRestarting = true
+      server.restart().then(
+        () => {
+          // This server goes on if the new one did not start (Vite logs why).
+          isRestarting = false
+          if (server.environments !== environments) return
+          for (const { hot } of Object.values(environments)) {
+            hot.send({ type: 'full-reload', path: '*' })
+          }
+        },
+        (error: unknown) => {
+          isRestarting = false
+          config.logger.error(String(error), { timestamp: true })
+        },
+      )
+    }
+    // Before Vite's own listeners, which reload the page.
+    watcher.prependListener('change', onChange)
+    watcher.prependListener('add', onChange)
+  }
+
+  // The tsconfig of `vite build --watch`. Nothing can restart that build from
+  // here, but the resolvers of Vite and Rolldown forget what they know, the
+  // `paths` included, when a watched file is created or deleted. `stamp` is such
+  // a file: a change of it makes one more build.
+  let watchedTsconfig:
+    | {
+        state: ReturnType<typeof appTsconfigState>
+        stamp?: string
+        /** The environments that are watched, each by a watcher of its own. */
+        environments: Set<unknown>
+      }
+    | undefined
+  // Whether the next build has to compare the `angularCompilerOptions` again.
+  let hasNewAngularOptions = false
+
+  /** Called when a build starts. */
+  function watchTsconfig(
+    context:
+      | (Pick<Rolldown.PluginContext, 'addWatchFile' | 'meta' | 'warn'> & { environment?: unknown })
+      | undefined,
+  ): void {
+    if (!context?.meta?.watchMode || resolvedConfig?.command !== 'build') return
+    if (!watchedTsconfig) {
+      watchedTsconfig = { state: appTsconfigState(), environments: new Set() }
+      try {
+        watchedTsconfig.stamp = createStampFile()
+      } catch (error) {
+        context.warn(
+          'could not make a temporary file, so after a change of `paths` in the tsconfig ' +
+            `the build has to be started again: ${String(error)}`,
+        )
+      }
+    }
+    const { state, stamp, environments } = watchedTsconfig
+    environments.add(context.environment)
+    for (const file of state.files) if (existsSync(file)) context.addWatchFile(file)
+    if (stamp !== undefined) context.addWatchFile(stamp)
+    if (hasNewAngularOptions) {
+      checkTsconfigOptions(resolvedConfig)
+      hasNewAngularOptions = false
+    }
+  }
+
+  function onWatchedTsconfigChange(file: string, warn: (message: string) => void): void {
+    if (!watchedTsconfig?.state.has(file)) return
+    const last = watchedTsconfig.state
+    const next = appTsconfigState()
+    if (!next.isValid) return
+    watchedTsconfig.state = next
+    if (next.angular !== last.angular) hasNewAngularOptions = true
+    if (next.transform !== last.transform) {
+      warn(
+        `${relative(process.cwd(), file)} changed an option of the TypeScript transform. ` +
+          'Vite keeps the old value until you start the build again.',
+      )
+    }
+    const { stamp } = watchedTsconfig
+    if (next.resolution === last.resolution || stamp === undefined) return
+    try {
+      if (existsSync(stamp)) rmSync(stamp)
+      else writeFileSync(stamp, '')
+    } catch (error) {
+      warn(`could not change ${stamp}, so imports keep the old \`paths\`: ${String(error)}`)
+    }
+  }
+
   // Helper: dispatch an HMR update for a specific component (identified
   // by its componentFile + className). Used by both external resource
   // and inline template/style branches. Returns true if dispatched.
@@ -2289,6 +2441,15 @@ export function angular(options: PluginOptions = {}): Plugin[] {
           resourceCache.clear()
         }
         isFirstBuild = false
+        watchTsconfig(this)
+      },
+      closeWatcher() {
+        if (!watchedTsconfig) return
+        const { stamp, environments } = watchedTsconfig
+        environments.delete(this.environment)
+        if (environments.size > 0) return
+        watchedTsconfig = undefined
+        if (stamp !== undefined) rmSync(dirname(stamp), { recursive: true, force: true })
       },
       outputOptions(options) {
         outputMinify = options.minify
@@ -2320,6 +2481,7 @@ export function angular(options: PluginOptions = {}): Plugin[] {
       configureServer(server) {
         viteServer = server
         watchedFiles.clear()
+        restartOnTsconfigChange(server)
 
         // No custom file watcher — Vite's chokidar already watches every file
         // it knows about, and `transform()` registers component templates and
@@ -3071,6 +3233,9 @@ export function angular(options: PluginOptions = {}): Plugin[] {
       // Vitest), so the caches must be cleared here too, or a watch re-run
       // reads the old template or stylesheet.
       watchChange(id, change) {
+        if (change?.event !== 'delete') {
+          onWatchedTsconfigChange(id, (message) => this.warn(message))
+        }
         invalidateCachedFile(id)
         if (change?.event !== 'update') renewImports?.()
         // Also the files compiled from the changed one. `handleHotUpdate` only

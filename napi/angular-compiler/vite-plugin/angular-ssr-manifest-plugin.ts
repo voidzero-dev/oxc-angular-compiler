@@ -517,13 +517,14 @@ interface ServerState {
 const stampDirs: string[] = []
 
 /**
- * Makes the file a watched server watches. It lives in a new private dir
- * (mode 0700), so no other user can plant a link there or make it read-only.
+ * Makes a file that a watched build watches, to start another round. It lives
+ * in a new private dir (mode 0700), so no other user can plant a link there or
+ * make it read-only.
  * The dir is in the temp dir, by its real path: rolldown does not watch files
  * in node_modules (Vite's cacheDir), and on macOS it missed changes to a file
  * under the /var symlink of the temp dir.
  */
-function createStampFile(): string {
+export function createStampFile(): string {
   const dir = mkdtempSync(join(realpathSync(tmpdir()), 'oxc-angular-ssr-'))
   if (stampDirs.length === 0) {
     process.once('exit', () =>

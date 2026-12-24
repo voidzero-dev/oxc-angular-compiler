@@ -299,6 +299,12 @@ interface PluginOptions {
   // when it only lists `references` (as ng new's tsconfig.json). Without
   // this option: Vite's `tsconfig`, else tsconfig.json in Vite's root when
   // it exists (Vite's own tsconfig is then left as it is)
+  // The dev server restarts when a value that the output depends on changes in
+  // that tsconfig, a config it extends or one it references: `paths`,
+  // `customConditions`, `target`, `strict`, `angularCompilerOptions`, ...
+  // `vite build --watch` builds again with the new `paths`, but Vite's
+  // TypeScript transform keeps options such as `verbatimModuleSyntax` or
+  // `useDefineForClassFields` until you start the build again (with a warning)
   tsconfig?: string
   workspaceRoot?: string
   // Application's Angular version, used for app code and linked libraries
