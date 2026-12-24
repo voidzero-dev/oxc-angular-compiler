@@ -78,7 +78,7 @@ let appDir: string
 
 beforeAll(() => {
   // realpath: Sass canonicalizes loaded URLs (macOS /var -> /private/var).
-  tempDir = realpathSync(mkdtempSync(join(tmpdir(), 'plugin-fast-paths-test-')))
+  tempDir = realpathSync.native(mkdtempSync(join(tmpdir(), 'plugin-fast-paths-test-')))
   appDir = join(tempDir, 'src', 'app')
   mkdirSync(appDir, { recursive: true })
 })

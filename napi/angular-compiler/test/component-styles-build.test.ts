@@ -13,10 +13,11 @@ import {
 } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
+import { stripVTControlCharacters } from 'node:util'
 import { runInThisContext } from 'node:vm'
 
 import { build, normalizePath, type InlineConfig, type Plugin, type Rolldown } from 'vite'
-import { afterEach, describe, expect, it } from 'vitest'
+import { afterEach, describe, expect, it, vi } from 'vitest'
 
 import { angular, type PluginOptions } from '../vite-plugin/index.js'
 
@@ -30,7 +31,7 @@ afterEach(async () => {
 
 /** Writes `files` into a new project and returns its root. */
 function createProject(files: Record<string, string>): string {
-  const root = realpathSync(mkdtempSync(join(tmpdir(), 'component-styles-')))
+  const root = realpathSync.native(mkdtempSync(join(tmpdir(), 'component-styles-')))
   roots.push(root)
   for (const [file, content] of Object.entries({ 'tsconfig.json': '{}', ...files })) {
     mkdirSync(dirname(join(root, file)), { recursive: true })
@@ -240,7 +241,7 @@ export class A {}
   it('fails the build for an error in an inline style', async () => {
     const root = createProject({ 'main.ts': component("styles: ['.a { color: $nope }']") })
     await expect(buildOutput(config(root, { inlineStylesExtension: 'scss' }))).rejects.toThrow(
-      `Failed to preprocess an inline style: ${join(root, 'main.ts')}\n[sass] Error: Undefined variable.`,
+      `Failed to preprocess an inline style: ${normalizePath(join(root, 'main.ts'))}\n[sass] Error: Undefined variable.`,
     )
   })
 
@@ -255,7 +256,7 @@ export class A {}
     expect(error.message).toContain(`${join(root, 'a.scss')} 1:13`)
     // Sass's message shows its code already.
     expect(error.loc).toBeUndefined()
-    expect(error.frame).toBe(`${join(root, 'main.ts')}:2:40
+    expect(error.frame).toBe(`${normalizePath(join(root, 'main.ts'))}:2:40
 1  |  import { Component } from '@angular/core';
 2  |  @Component({ selector: 'a', template: '{{ a b }}', styleUrl: './a.scss' })
    |                                         ^
@@ -282,10 +283,9 @@ export class A {}
       ['_theme', ['.a[_ngcontent-%COMP%]{color:red}', '.i[_ngcontent-%COMP%]{color:#010203}']],
       ['_inline', ['.a[_ngcontent-%COMP%]{color:red}', '.i[_ngcontent-%COMP%]{color:red}']],
     ] as const) {
-      const rebuilt = ended()
       writeFileSync(join(root, `styles/${file}.scss`), '$c: red;')
-      await rebuilt
-      expect(styles()).toEqual(expected)
+      // Not after the next build: a watcher may report more than the edit.
+      await vi.waitFor(() => expect(styles()).toEqual(expected), { timeout: 20_000, interval: 100 })
     }
   }, 60_000)
 
@@ -483,7 +483,9 @@ describe('errors of a build', () => {
       () => new Error('no error'),
       (e: Error) => e,
     )
-    const message = error.message.replaceAll(normalizePath(root), '<root>')
+    // Colored on a terminal and in CI.
+    const text = stripVTControlCharacters(error.message)
+    const message = text.replaceAll(normalizePath(root), '<root>')
     return message.replace(/\n +at [\s\S]*$/, '').trim()
   }
 
@@ -565,6 +567,21 @@ describe('component styles: url()', () => {
     ])
     for (const file of assets) expect(code).toContain(`/${encodeURI(file)}`)
     expect(code).not.toContain('__OXC')
+  })
+
+  // A second binding of a name is no error for the bundler, which would take the module's.
+  it('does not take a name of the module for the import', async () => {
+    const { code, assets } = await buildUrls({
+      'main.ts': `${component("styleUrl: './a.css'")}
+const __ngStyleAsset0 = 'taken';
+export const _ngStyleAsset = __ngStyleAsset0;
+`,
+      'a.css': '.a { background: url(./a.png) }',
+      'a.png': LARGE,
+    })
+    expect(assets).toHaveLength(1)
+    expect(code).toContain(`/${assets[0]}`)
+    expect(code).not.toContain('url(\\"taken')
   })
 
   it('inlines small files', async () => {

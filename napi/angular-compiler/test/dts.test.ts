@@ -993,7 +993,7 @@ describe('angular() dts plugin (#104)', () => {
     })
 
     it('compares real paths when a map source goes through a symlink', () => {
-      const dir = realpathSync(mkdtempSync(join(tmpdir(), 'dts-link-')))
+      const dir = realpathSync.native(mkdtempSync(join(tmpdir(), 'dts-link-')))
       try {
         mkdirSync(join(dir, 'real/src'), { recursive: true })
         writeFileSync(join(dir, 'real/src/a.ts'), '')
@@ -1074,7 +1074,7 @@ describe('angular() dts plugin (#104)', () => {
     let root: string
 
     beforeEach(() => {
-      root = realpathSync(mkdtempSync(join(tmpdir(), 'oxc-angular-dts-')))
+      root = realpathSync.native(mkdtempSync(join(tmpdir(), 'oxc-angular-dts-')))
     })
     afterEach(() => {
       rmSync(root, { recursive: true, force: true })
@@ -1354,7 +1354,7 @@ describe('angular() dts plugin (#104)', () => {
     describe('object inputOptions', () => {
       let cwd: string
       beforeEach(() => {
-        cwd = realpathSync(mkdtempSync(join(tmpdir(), 'oxc-angular-tsdown-')))
+        cwd = realpathSync.native(mkdtempSync(join(tmpdir(), 'oxc-angular-tsdown-')))
       })
       afterEach(() => {
         rmSync(cwd, { recursive: true, force: true })

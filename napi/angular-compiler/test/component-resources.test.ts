@@ -35,7 +35,7 @@ let tempDir: string
 let appDir: string
 
 beforeAll(() => {
-  tempDir = realpathSync(mkdtempSync(join(tmpdir(), 'component-resources-test-')))
+  tempDir = realpathSync.native(mkdtempSync(join(tmpdir(), 'component-resources-test-')))
   appDir = join(tempDir, 'src', 'app')
   mkdirSync(join(appDir, 'sub'), { recursive: true })
 })

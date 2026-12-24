@@ -10,7 +10,9 @@ import ts from 'typescript'
 import { describe, expect, it } from 'vitest'
 
 const packageDir = join(dirname(fileURLToPath(import.meta.url)), '..')
-const read = (path: string) => readFileSync(join(packageDir, path), 'utf-8')
+// Git may check files out with CRLF on Windows.
+const read = (path: string) =>
+  readFileSync(join(packageDir, path), 'utf-8').replaceAll('\r\n', '\n')
 
 /** The source file of each entry point; `dist` is built from `vite-plugin`. */
 const { exports } = JSON.parse(read('package.json')) as {
