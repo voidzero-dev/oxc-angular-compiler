@@ -363,6 +363,14 @@ impl AngularVersion {
         self.cmp_release(&Self::new(22, 3, 2)).is_ge()
     }
 
+    /// Check if a generated namespace alias can have the name of a property, a
+    /// label or an export of the file (`i0` in a file with a class field `i0`):
+    /// since 22.3.2 (`getBindingNames` in compiler-cli). Before, any identifier
+    /// of the file made it `i0_1`.
+    pub fn aliases_ignore_property_names(&self) -> bool {
+        self.cmp_release(&Self::new(22, 3, 2)).is_ge()
+    }
+
     /// Check if `@Component.animations` can't be used with `animate.enter` and
     /// `animate.leave` (v21.0.0-next.9+).
     pub fn rejects_mixed_animations(&self) -> bool {

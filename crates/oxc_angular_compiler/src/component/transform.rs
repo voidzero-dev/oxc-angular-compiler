@@ -51,7 +51,7 @@ use super::import_elision::{ImportElisionAnalyzer, import_elision_edits};
 use super::metadata::{
     AngularVersion, ComponentMetadata, HostMetadata, ImportRef, TemplateDependency,
 };
-use super::namespace_registry::NamespaceRegistry;
+use super::namespace_registry::{FileNames, NamespaceRegistry};
 use super::scope_errors::{ModuleScopes, provider_errors};
 use super::signal_debug_name;
 use crate::ast::r3::{
@@ -2665,12 +2665,26 @@ fn reads_enclosing(
 /// Collects the identifiers of a file that a generated namespace alias can collide
 /// with (see [`has_alias_prefix`]).
 #[derive(Default)]
-struct FileIdentifiers(rustc_hash::FxHashSet<String>);
+struct FileIdentifiers {
+    /// All of them, and the string names of properties, as TypeScript's parser
+    /// collects them.
+    all: rustc_hash::FxHashSet<String>,
+    /// Those that name or read a binding: `isNonBindingName` is false for them.
+    bindings: rustc_hash::FxHashSet<String>,
+}
 
 impl FileIdentifiers {
+    /// The name of a property, a label, an import or export of another module, ...
     fn add(&mut self, name: &str) {
         if has_alias_prefix(name.as_bytes()) {
-            self.0.insert(name.to_string());
+            self.all.insert(name.to_string());
+        }
+    }
+
+    fn add_binding(&mut self, name: &str) {
+        if has_alias_prefix(name.as_bytes()) {
+            self.all.insert(name.to_string());
+            self.bindings.insert(name.to_string());
         }
     }
 }
@@ -2683,10 +2697,10 @@ fn has_alias_prefix(name: &[u8]) -> bool {
 
 impl<'a> oxc_ast_visit::Visit<'a> for FileIdentifiers {
     fn visit_identifier_reference(&mut self, it: &oxc_ast::ast::IdentifierReference<'a>) {
-        self.add(&it.name);
+        self.add_binding(&it.name);
     }
     fn visit_binding_identifier(&mut self, it: &oxc_ast::ast::BindingIdentifier<'a>) {
-        self.add(&it.name);
+        self.add_binding(&it.name);
     }
     fn visit_identifier_name(&mut self, it: &oxc_ast::ast::IdentifierName<'a>) {
         self.add(&it.name);
@@ -2694,18 +2708,73 @@ impl<'a> oxc_ast_visit::Visit<'a> for FileIdentifiers {
     fn visit_label_identifier(&mut self, it: &oxc_ast::ast::LabelIdentifier<'a>) {
         self.add(&it.name);
     }
+    fn visit_property_key(&mut self, it: &oxc_ast::ast::PropertyKey<'a>) {
+        if let oxc_ast::ast::PropertyKey::StaticStringLiteral(name) = it {
+            self.add(name.value.as_str().unwrap_or_default());
+        }
+        oxc_ast_visit::walk::walk_property_key(self, it);
+    }
+    fn visit_computed_member_expression(
+        &mut self,
+        it: &oxc_ast::ast::ComputedMemberExpression<'a>,
+    ) {
+        if let Expression::StringLiteral(name) = &it.expression {
+            self.add(name.value.as_str().unwrap_or_default());
+        }
+        oxc_ast_visit::walk::walk_computed_member_expression(self, it);
+    }
+    // The nodes below are no property names to `isNonBindingName`.
+    fn visit_ts_index_signature_name(&mut self, it: &oxc_ast::ast::TSIndexSignatureName<'a>) {
+        self.add_binding(&it.name);
+        oxc_ast_visit::walk::walk_ts_index_signature_name(self, it);
+    }
+    fn visit_ts_import_type_qualifier(&mut self, it: &oxc_ast::ast::TSImportTypeQualifier<'a>) {
+        if let oxc_ast::ast::TSImportTypeQualifier::Identifier(name) = it {
+            self.add_binding(&name.name);
+        }
+        oxc_ast_visit::walk::walk_ts_import_type_qualifier(self, it);
+    }
+    fn visit_import_declaration(&mut self, it: &oxc_ast::ast::ImportDeclaration<'a>) {
+        for attribute in it.with_clause.iter().flat_map(|with| &with.with_entries) {
+            if let oxc_ast::ast::ImportAttributeKey::Identifier(name) = &attribute.key {
+                self.add_binding(&name.name);
+            }
+        }
+        oxc_ast_visit::walk::walk_import_declaration(self, it);
+    }
+    fn visit_jsx_identifier(&mut self, it: &oxc_ast::ast::JSXIdentifier<'a>) {
+        self.add(&it.name);
+    }
+    fn visit_jsx_element_name(&mut self, it: &oxc_ast::ast::JSXElementName<'a>) {
+        if let oxc_ast::ast::JSXElementName::Identifier(name) = it {
+            self.add_binding(&name.name);
+        }
+        oxc_ast_visit::walk::walk_jsx_element_name(self, it);
+    }
 }
 
-/// The identifiers the file declares or references (TypeScript's
-/// `SourceFile.identifiers`) that a generated namespace alias can collide with.
-fn file_identifiers(program: &oxc_ast::ast::Program<'_>) -> rustc_hash::FxHashSet<String> {
-    let mut identifiers = FileIdentifiers::default();
+/// The identifiers the file declares or references that a generated namespace
+/// alias can collide with.
+///
+/// One walk collects both sets, and only for a file with a text that looks like
+/// an alias.
+fn file_identifiers(
+    program: &oxc_ast::ast::Program<'_>,
+    angular_version: Option<AngularVersion>,
+) -> FileNames {
+    let mut found = FileIdentifiers::default();
     // An identifier can be written with `\u` escapes.
     let source = program.source_text.as_bytes();
     if source.windows(2).any(|pair| has_alias_prefix(pair) || pair == br"\u") {
-        oxc_ast_visit::Visit::visit_program(&mut identifiers, program);
+        oxc_ast_visit::Visit::visit_program(&mut found, program);
     }
-    identifiers.0
+    let FileIdentifiers { all: identifiers, bindings } = found;
+    let free = if angular_version.is_none_or(|v| v.aliases_ignore_property_names()) {
+        identifiers.difference(&bindings).cloned().collect()
+    } else {
+        rustc_hash::FxHashSet::default()
+    };
+    FileNames { identifiers, free }
 }
 
 /// The local name of the last non-type-only `import * as ns from
@@ -2740,18 +2809,13 @@ fn reused_angular_core_namespace<'a>(
 fn jit_angular_core_namespace<'a>(
     program: &'a oxc_ast::ast::Program<'a>,
     allocator: &'a Allocator,
+    angular_version: Option<AngularVersion>,
 ) -> (Ident<'a>, bool) {
     if let Some(namespace) = reused_angular_core_namespace(program, allocator) {
         return (namespace, true);
     }
 
-    let identifiers = file_identifiers(program);
-    let mut name = JIT_ANGULAR_CORE_NS.to_string();
-    let mut counter = 1;
-    while identifiers.contains(&name) {
-        name = format!("{JIT_ANGULAR_CORE_NS}_{counter}");
-        counter += 1;
-    }
+    let name = file_identifiers(program, angular_version).unique(JIT_ANGULAR_CORE_NS);
     (Ident::from_in(name, &allocator), false)
 }
 
@@ -5148,7 +5212,7 @@ fn transform_angular_file_jit(
 
     // How synthesized `propDecorators` reference `@angular/core` (`i0.Input`).
     let (core_namespace, core_namespace_imported) =
-        jit_angular_core_namespace(&parser_ret.program, allocator);
+        jit_angular_core_namespace(&parser_ret.program, allocator, options.angular_version);
 
     // 3. Walk the AST for every class declaration, nested ones included, like
     // ngtsc's `decoratorDownlevelVisitor`.
@@ -5629,7 +5693,7 @@ fn transform_angular_file_aot(
     // is minted and renamed (`i0` → `i0_1`, ...) until it no longer
     // collides with any identifier in the file — otherwise the emitted
     // `import * as i0` would redeclare a user binding of the same name.
-    let file_used_names = file_identifiers(&parser_ret.program);
+    let file_used_names = file_identifiers(&parser_ret.program, options.angular_version);
     let mut file_namespace_registry = if update.is_some() {
         NamespaceRegistry::for_hmr_update(allocator)
     } else {
@@ -6257,7 +6321,11 @@ fn transform_angular_file_aot(
             {
                 let core_namespace = jit_core_namespace
                     .get_or_insert_with(|| {
-                        jit_angular_core_namespace(&parser_ret.program, allocator)
+                        jit_angular_core_namespace(
+                            &parser_ret.program,
+                            allocator,
+                            options.angular_version,
+                        )
                     })
                     .0;
                 let (is_exported, is_default_export) = match stmt {
@@ -7941,8 +8009,9 @@ fn transform_angular_file_aot(
         } else {
             jit_edits.push(helpers.declarations_edit(helper_uses, source, &parser_ret.program));
         }
-        let (core_namespace, core_namespace_imported) = jit_core_namespace
-            .unwrap_or_else(|| jit_angular_core_namespace(&parser_ret.program, allocator));
+        let (core_namespace, core_namespace_imported) = jit_core_namespace.unwrap_or_else(|| {
+            jit_angular_core_namespace(&parser_ret.program, allocator, options.angular_version)
+        });
         jit_needs_core_ns = !core_namespace_imported
             && jit_classes_need_angular_core_namespace(&jit_classes, core_namespace.as_str());
         // The `@angular/core` import itself is emitted by the namespace

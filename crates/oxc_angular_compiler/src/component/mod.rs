@@ -56,7 +56,7 @@ pub use metadata::{
     HostDirectiveMetadata, HostMetadata, ImportRef, LegacyControls, LifecycleMetadata, Prerelease,
     TemplateDependency, TemplateDependencyKind, ViewEncapsulation,
 };
-pub use namespace_registry::NamespaceRegistry;
+pub use namespace_registry::{FileNames, NamespaceRegistry};
 pub use transform::{
     CompiledComponent, ComponentHmrUpdate, ComponentHmrUpdateInput, ComponentResourceUrls,
     HmrTemplateCompileOutput, HostMetadataInput, ImportInfo, ImportMap, InlineStyle,

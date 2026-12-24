@@ -2,6 +2,40 @@ use oxc_allocator::{Allocator, FromIn};
 use oxc_str::Ident;
 use rustc_hash::{FxHashMap, FxHashSet};
 
+/// The identifiers of a file that a generated namespace alias can collide with.
+///
+/// Reference: `check_unique_identifier_name.ts` in compiler-cli
+#[derive(Debug, Clone, Default)]
+pub struct FileNames {
+    /// All of them, bindings or not (TypeScript's `SourceFile.identifiers`),
+    /// and the aliases already given.
+    pub identifiers: FxHashSet<String>,
+    /// Those that only name a property, a label or an export, which an alias
+    /// can have as well (since 22.3.2; `getBindingNames`).
+    pub free: FxHashSet<String>,
+}
+
+impl FileNames {
+    /// `name`, or `name_1`, `name_2`, ... when the file or an earlier alias
+    /// uses it: the same rule as `createGenerateUniqueIdentifierHelper`'s. Only
+    /// `name` itself can be [`free`](Self::free).
+    pub(crate) fn unique(&mut self, name: &str) -> String {
+        if !self.identifiers.contains(name) || self.free.remove(name) {
+            self.identifiers.insert(name.to_string());
+            return name.to_string();
+        }
+        let mut counter = 1;
+        loop {
+            let candidate = format!("{name}_{counter}");
+            counter += 1;
+            if !self.identifiers.contains(&candidate) {
+                self.identifiers.insert(candidate.clone());
+                return candidate;
+            }
+        }
+    }
+}
+
 /// Registry for assigning namespace aliases to imported modules.
 ///
 /// Angular uses namespace aliases like i0, i1, i2... for imported modules:
@@ -19,10 +53,10 @@ pub struct NamespaceRegistry<'a> {
     /// Module paths whose alias names an import that already exists in the
     /// file — `generate_import_statements` must not re-emit them.
     reused_modules: FxHashSet<Ident<'a>>,
-    /// Every identifier the source file already declares or references. Any
-    /// newly assigned alias is uniquified against this set (and against
-    /// aliases the registry itself assigned earlier).
-    used_names: FxHashSet<String>,
+    /// The identifiers of the source file. Any newly assigned alias is
+    /// uniquified against them (and against aliases the registry itself
+    /// assigned earlier).
+    used_names: FileNames,
     /// What the aliases start with.
     prefix: &'static str,
     /// Counter for next alias index (starts at 1, since i0 is reserved for @angular/core)
@@ -51,11 +85,11 @@ impl<'a> NamespaceRegistry<'a> {
     /// `import * as ns from "@angular/core"` in the file; when provided, the
     /// registry references `@angular/core` through `ns` and does not emit its
     /// own import. Otherwise the `@angular/core` alias is `i0`, uniquified as
-    /// `i0_1`, `i0_2`, ... while `used_names` contains it.
+    /// `i0_1`, `i0_2`, ... while `used_names` has it.
     pub fn with_file_scope(
         allocator: &'a Allocator,
         reused_core_alias: Option<Ident<'a>>,
-        used_names: Option<FxHashSet<String>>,
+        used_names: Option<FileNames>,
     ) -> Self {
         Self::with_prefix(allocator, "i", reused_core_alias, used_names)
     }
@@ -64,7 +98,7 @@ impl<'a> NamespaceRegistry<'a> {
         allocator: &'a Allocator,
         prefix: &'static str,
         reused_core_alias: Option<Ident<'a>>,
-        used_names: Option<FxHashSet<String>>,
+        used_names: Option<FileNames>,
     ) -> Self {
         let mut registry = Self {
             prefix,
@@ -87,23 +121,9 @@ impl<'a> NamespaceRegistry<'a> {
         registry
     }
 
-    /// Returns `name` unchanged when the file does not already use it, else
-    /// `name_1`, `name_2`, ... — the same rule as ngtsc's
-    /// `generateUniqueIdentifier` (`check_unique_identifier_name.ts`).
+    /// See [`FileNames::unique`].
     fn unique_name(&mut self, name: &str) -> Ident<'a> {
-        if !self.used_names.contains(name) {
-            self.used_names.insert(name.to_string());
-            return Ident::from_in(name, self.allocator);
-        }
-        let mut counter = 1;
-        loop {
-            let candidate = format!("{name}_{counter}");
-            counter += 1;
-            if !self.used_names.contains(&candidate) {
-                self.used_names.insert(candidate.clone());
-                return Ident::from_in(candidate, self.allocator);
-            }
-        }
+        Ident::from_in(self.used_names.unique(name), self.allocator)
     }
 
     /// The alias generated `@angular/core` references use (usually `i0`).
@@ -181,8 +201,8 @@ impl<'a> NamespaceRegistry<'a> {
     /// the same alias (which should be true if they were registered in the same order
     /// from the @angular/core starting point).
     pub fn merge_from(&mut self, other: &Self) {
-        for name in &other.used_names {
-            self.used_names.insert(name.clone());
+        for name in &other.used_names.identifiers {
+            self.used_names.identifiers.insert(name.clone());
         }
         for module in &other.reused_modules {
             self.reused_modules.insert(*module);
@@ -356,6 +376,7 @@ import * as i2 from '@bitwarden/common/auth/abstractions/auth.service';
         let allocator = Allocator::default();
         let mut used = FxHashSet::default();
         used.insert("i0".to_string());
+        let used = FileNames { identifiers: used, ..FileNames::default() };
         let registry = NamespaceRegistry::with_file_scope(&allocator, None, Some(used));
 
         assert_eq!(registry.angular_core_ns().as_str(), "i0_1");
@@ -387,6 +408,7 @@ import * as i2 from '@bitwarden/common/auth/abstractions/auth.service';
         let allocator = Allocator::default();
         let mut used = FxHashSet::default();
         used.insert("i1".to_string());
+        let used = FileNames { identifiers: used, ..FileNames::default() };
         let mut registry = NamespaceRegistry::with_file_scope(&allocator, None, Some(used));
 
         // i1 is taken by the file, so the first non-core module gets i1_1;
@@ -395,5 +417,18 @@ import * as i2 from '@bitwarden/common/auth/abstractions/auth.service';
         assert_eq!(router.as_str(), "i1_1");
         let forms = registry.get_or_assign(&Ident::from("@angular/forms"));
         assert_eq!(forms.as_str(), "i2");
+    }
+
+    #[test]
+    fn test_an_alias_can_be_named_like_a_property() {
+        let allocator = Allocator::default();
+        let names = |names: &[&str]| names.iter().map(|name| (*name).to_string()).collect();
+        let used = FileNames { identifiers: names(&["i0", "i1", "i1_1"]), free: names(&["i0"]) };
+        let mut registry = NamespaceRegistry::with_file_scope(&allocator, None, Some(used));
+
+        assert_eq!(registry.angular_core_ns().as_str(), "i0");
+        assert_eq!(registry.get_or_assign(&Ident::from("@angular/router")).as_str(), "i1_2");
+        // An alias is used up.
+        assert_eq!(registry.unique_name("i0").as_str(), "i0_1");
     }
 }
