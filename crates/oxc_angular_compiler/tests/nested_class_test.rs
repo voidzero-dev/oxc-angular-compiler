@@ -712,20 +712,31 @@ export class D { v = input(1); }
 
 #[test]
 fn compiles_a_nested_class_reading_enclosing_bindings_without_hmr() {
-    // An update of the component could not read `sel`.
+    // An update of `A`, `C` or `D` could not read `sel`, `L` or `S`.
     let source = r"
-import { Component } from '@angular/core';
+import { Component, Directive, Injectable } from '@angular/core';
 export function f() {
   const sel = 'local';
+  @Directive({ selector: '[l]' }) class L {}
+  @Injectable() class S {}
   @Component({ selector: sel, template: '' }) class A {}
   @Component({ selector: 'b-b', template: '' }) class B {}
-  return [A, B];
+  @Component({ selector: 'c-c', template: '<b l></b>', imports: [L] }) class C {}
+  @Component({ selector: 'd-d', template: '' }) class D { constructor(s: S) {} }
+  return [A, B, C, D];
 }
 ";
     let result = transform_with(source, &TransformOptions { hmr: true, ..Default::default() });
     let code = &result.code;
     assert!(squash(code).contains("type:A,selectors:[[\"local\"]]"), "{code}");
-    assert!(!code.contains("A_HmrLoad"), "{code}");
+    for name in ["A", "C", "D"] {
+        assert!(!code.contains(&format!("{name}_HmrLoad")), "{code}");
+        let allocator = Allocator::default();
+        let input = ComponentHmrUpdateInput { class_name: name, ..Default::default() };
+        let update =
+            compile_component_hmr_update(&allocator, "test.ts", source, &input, None, None);
+        assert!(update.module.is_none(), "{:?}", update.module);
+    }
     assert!(code.contains("B_HmrLoad"), "{code}");
 }
 
@@ -1283,19 +1294,4 @@ it('errors', () => {
 function f() { @NgModule({ imports: [forwardRef(() => M)] }) class M {} }
 ";
     assert_eq!(errors_of(itself), [("NG6002".to_string(), "M".to_string())]);
-}
-
-#[test]
-fn a_component_that_names_only_classes_around_it_keeps_hmr() {
-    let options = TransformOptions { hmr: true, ..TransformOptions::default() };
-    let source = r"
-import { Component, Directive } from '@angular/core';
-export function make() {
-  @Directive({ selector: '[d]' }) class D {}
-  @Component({ selector: 'a-a', template: '<i d></i>', imports: [D] }) class A {}
-  return A;
-}
-";
-    let result = transform_with(source, &options);
-    assert_eq!(result.template_updates.len(), 1, "{}", result.code);
 }

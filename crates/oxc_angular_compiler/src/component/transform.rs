@@ -2447,9 +2447,6 @@ struct NestedScopes<'a> {
     scopes: FxHashMap<oxc_syntax::scope::ScopeId, NestedScope<'a>>,
     /// The scope of each class that has one, by the class's span.
     classes: FxHashMap<Span, oxc_syntax::scope::ScopeId>,
-    /// Those of these classes that read no more than classes around them, which
-    /// the output names as they are.
-    only_classes: FxHashSet<Span>,
 }
 
 impl<'a> NestedScopes<'a> {
@@ -2468,21 +2465,21 @@ impl<'a> NestedScopes<'a> {
             .map_or(file, |scope| (&scope.consts, scope.import_map.as_ref().unwrap_or(file.1)))
     }
 
-    /// Whether the output of `class` depends on the scope it's in.
+    /// Whether the output of `class` depends on the scope it's in. An HMR update
+    /// of it would throw: it's a module, where a local class has no binding.
     fn has_local_values(&self, class: &oxc_ast::ast::Class<'_>) -> bool {
-        self.classes.contains_key(&class.span) && !self.only_classes.contains(&class.span)
+        self.classes.contains_key(&class.span)
     }
 }
 
 /// The scopes of the classes of `declared` whose metadata doesn't read just
-/// the file's top-level bindings (see [`EnclosingReads`]).
+/// the file's top-level bindings (see [`reads_enclosing`]).
 fn nested_scopes<'a>(
     program: &'a oxc_ast::ast::Program<'a>,
     declared: &[crate::util::DeclaredClass<'a, 'a>],
     semantic: &'a oxc_semantic::Semantic<'a>,
     string_consts: &crate::directive::StringConsts<'a>,
     import_map: &ImportMap<'a>,
-    is_partial: bool,
 ) -> NestedScopes<'a> {
     let mut nested = NestedScopes::default();
     let scoping = semantic.scoping();
@@ -2491,17 +2488,13 @@ fn nested_scopes<'a>(
     let mut seen = FxHashSet::default();
     for site in declared.iter().filter(|site| site.nested) {
         let class = site.class;
-        let reads = enclosing_reads(class, semantic, string_consts, is_partial);
-        if reads == EnclosingReads::None {
+        if !reads_enclosing(class, semantic, string_consts) {
             continue;
         }
         let Some(scope) = class.scope_id.get().and_then(|id| scoping.scope_parent_id(id)) else {
             continue;
         };
         nested.classes.insert(class.span, scope);
-        if reads == EnclosingReads::Classes {
-            nested.only_classes.insert(class.span);
-        }
         if seen.insert(scope) {
             scopes.push((class.span, scope));
         }
@@ -2521,26 +2514,15 @@ fn nested_scopes<'a>(
     nested
 }
 
-/// Which bindings that a function, block or namespace around a class declares
-/// the class reads in its Angular metadata.
-#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
-enum EnclosingReads {
-    None,
-    /// Only classes the output names as they are.
-    Classes,
-    /// Others too. A partial declaration describes the classes of `imports`.
-    Values,
-}
-
-/// The [`EnclosingReads`] of a class nested in a function or block: of its
-/// decorators, an initializer API's arguments, and the constructor's parameter
-/// types. Only a class that has some needs its own [`NestedScope`].
-fn enclosing_reads(
+/// Whether a class nested in a function or block reads a binding of it in its
+/// Angular metadata: in its decorators, an initializer API's arguments, or the
+/// constructor's parameter types. Only one that does needs its own
+/// [`NestedScope`].
+fn reads_enclosing(
     class: &oxc_ast::ast::Class<'_>,
     semantic: &oxc_semantic::Semantic<'_>,
     string_consts: &crate::directive::StringConsts<'_>,
-    is_partial: bool,
-) -> EnclosingReads {
+) -> bool {
     use oxc_ast_visit::Visit;
     struct LocalReads<'s, 'c> {
         scoping: &'s oxc_semantic::Scoping,
@@ -2552,8 +2534,7 @@ fn enclosing_reads(
         // Inside a namespace, whose other bodies can export a name oxc finds
         // no binding for, or that of the file's top level.
         in_namespace: bool,
-        is_partial: bool,
-        found: EnclosingReads,
+        found: bool,
     }
     impl<'a> Visit<'a> for LocalReads<'_, '_> {
         fn visit_identifier_reference(&mut self, it: &oxc_ast::ast::IdentifierReference<'a>) {
@@ -2562,9 +2543,7 @@ fn enclosing_reads(
                 return;
             };
             let Some(symbol) = reference.symbol_id() else {
-                if self.in_namespace {
-                    self.found = EnclosingReads::Values;
-                }
+                self.found |= self.in_namespace;
                 return;
             };
             if !self.types && reference.is_type() {
@@ -2574,7 +2553,7 @@ fn enclosing_reads(
                 && scoping.symbol_scope_id(symbol) == scoping.root_scope_id()
                 && self.string_consts.scope().is_exported_around(self.class_span, &it.name)
             {
-                self.found = EnclosingReads::Values;
+                self.found = true;
                 return;
             }
             // Bindings inside the metadata (`useFactory: (dep) => ...`) are not
@@ -2588,22 +2567,17 @@ fn enclosing_reads(
             {
                 return;
             }
-            let is_value = self.is_partial
-                || !scoping.symbol_flags(symbol).is_class()
-                || scoping.get_root_binding(it.name).is_some();
-            let read = if is_value { EnclosingReads::Values } else { EnclosingReads::Classes };
-            self.found = self.found.max(read);
+            self.found = true;
         }
-        // A static member of a class (`template: Host.tpl`) has to be read.
+        // A static member of the class itself (`template: Host.tpl`) has to be
+        // read.
         fn visit_member_expression(&mut self, it: &oxc_ast::ast::MemberExpression<'a>) {
             if let Expression::Identifier(id) = it.object()
                 && let Some(reference) = id.reference_id.get()
                 && let Some(symbol) = self.scoping.get_reference(reference).symbol_id()
-                && self.scoping.symbol_scope_id(symbol) != self.scoping.root_scope_id()
-                && let span = self.scoping.symbol_span(symbol)
-                && (self.class_name == Some(span) || !self.class_span.contains_inclusive(span))
+                && self.class_name == Some(self.scoping.symbol_span(symbol))
             {
-                self.found = EnclosingReads::Values;
+                self.found = true;
             }
             oxc_ast_visit::walk::walk_member_expression(self, it);
         }
@@ -2623,8 +2597,7 @@ fn enclosing_reads(
         in_namespace: class.scope_id.get().is_some_and(|id| {
             scoping.scope_ancestors(id).any(|id| scoping.scope_flags(id).is_ts_module_block())
         }),
-        is_partial,
-        found: EnclosingReads::None,
+        found: false,
     };
     for decorator in &class.decorators {
         reads.visit_decorator(decorator);
@@ -6074,7 +6047,6 @@ fn transform_angular_file_aot(
         &semantic,
         &string_consts,
         &import_map,
-        options.compilation_mode.is_partial(),
     );
     let file_scope = (&string_consts, &import_map);
     let consts_of = |class: &oxc_ast::ast::Class<'_>| {
