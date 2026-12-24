@@ -6,7 +6,8 @@
 
 use oxc_allocator::Allocator;
 use oxc_angular_compiler::{
-    AngularVersion, ResolvedResources, TransformOptions, TransformResult, transform_angular_file,
+    AngularVersion, CompilationMode, ResolvedResources, TransformOptions, TransformResult,
+    transform_angular_file,
 };
 use tempfile::TempDir;
 
@@ -17,11 +18,16 @@ const LIB: &str = "import {Component, Directive, NgModule, Pipe} from '@angular/
 @NgModule({imports: [A], exports: [A]}) export class M {}
 export class Plain {}
 export const LIST = [A, [B]];
+export const MIXED = [A, 1];
+export const MODULES = [M];
 ";
 
 fn compile(source: &str, options: &TransformOptions) -> TransformResult {
     let dir = TempDir::new().unwrap();
-    for (name, text) in [("a.ts", LIB), ("b.ts", "export {A as Renamed} from './a';\n")] {
+    for (name, text) in [
+        ("a.ts", LIB),
+        ("b.ts", "import {A} from './a';\nexport {A as Renamed};\nexport const MORE = [A];\n"),
+    ] {
         std::fs::write(dir.path().join(name), text).unwrap();
     }
     let path = dir.path().join("app.ts");
@@ -307,6 +313,100 @@ fn a_const_list_gives_its_block_the_classes_eagerly() {
     assert!(result.code.contains("App_Defer_1_DepsFn = () =>[A]"), "{}", result.code);
     assert!(result.code.contains("ɵɵdefer(4,3,App_Defer_1_DepsFn)"), "{}", result.code);
     assert!(result.code.contains("import { A } from './a'") || result.code.contains("import {A}"));
+}
+
+/// The code of a component without errors, without white space.
+fn code(source: &str, options: &TransformOptions) -> String {
+    let result = compile(source, options);
+    assert!(result.diagnostics.is_empty(), "{:?}", result.diagnostics);
+    result.code.split_whitespace().collect()
+}
+
+#[test]
+fn a_list_of_another_file_gives_its_block_the_classes_eagerly() {
+    let template = "@defer (name b) {<a-cmp b-dir/>}";
+    for (import, list) in [
+        ("import {LIST} from './a';", "LIST"),
+        ("import {LIST} from './a';", "[LIST]"),
+        ("import {LIST as L} from './a';", "[...L]"),
+        ("import * as a from './a';", "a.LIST"),
+        ("import {LIST} from './a';\nconst MINE = [LIST];", "MINE"),
+    ] {
+        let source = app(import, &format!("deferredImports: {{b: {list}}}"), template);
+        for compilation_mode in [CompilationMode::Full, CompilationMode::Partial] {
+            let options = TransformOptions { compilation_mode, ..TransformOptions::default() };
+            let code = code(&source, &options);
+            assert!(code.contains("import*asi1from'./a';"), "{code}");
+            assert!(code.contains("()=>[i1.A,i1.B]"), "{code}");
+        }
+    }
+    // A class that the list itself names is lazy.
+    let source = app(
+        "import {MORE} from './b';\nimport {P} from './a';",
+        "deferredImports: {b: [...MORE, P]}",
+        template,
+    );
+    let code = code(&source, &TransformOptions::default());
+    assert!(code.contains("()=>[i1.A,/*@ts-ignore*/import(\"./a\").then((m)=>m.P)]"), "{code}");
+}
+
+#[test]
+fn a_list_before_22_2_gives_each_block_the_classes_eagerly() {
+    let template = "@defer {<a-cmp/>} @defer {<i b-dir></i>}";
+    for (import, list, classes) in [
+        ("import {LIST} from './a';", "LIST", "i1.A,i1.B"),
+        ("import {LIST} from './a';", "[...LIST]", "i1.A,i1.B"),
+        ("import {A} from './a';\nconst MINE = [A];", "MINE", "A"),
+        ("import * as a from './a';", "[a.A, a.B]", "a.A,a.B"),
+    ] {
+        let source = app(import, &format!("deferredImports: {list}"), template);
+        let full = code(&source, &version("21.2.0"));
+        assert!(full.contains(&format!("constApp_Defer_1_DepsFn=()=>[{classes}];")), "{full}");
+        assert!(full.contains("ɵɵdefer(4,3,App_Defer_1_DepsFn)"), "{full}");
+        let partial =
+            TransformOptions { compilation_mode: CompilationMode::Partial, ..version("21.2.0") };
+        let partial = code(&source, &partial);
+        let blocks = format!("deferBlockDependencies:[()=>[{classes}],()=>[{classes}]]");
+        assert!(partial.contains(&blocks), "{partial}");
+    }
+}
+
+#[test]
+fn what_a_list_of_another_file_has_wrong() {
+    for (list, error) in [
+        (
+            "LIST",
+            "NG1010 LIST: 'deferredImports' must be an object mapping block names to dependency \
+             arrays. Value is of type '[A, Array]'.",
+        ),
+        (
+            "{b: MIXED}",
+            "NG1010 MIXED: 'imports' must be an array of components, directives, pipes, or \
+             NgModules. Value is of type '[A, number]'.",
+        ),
+        (
+            "{b: MODULES}",
+            "NG2022 {b: MODULES}: Component deferred imports must be standalone components, \
+             directives or pipes.",
+        ),
+    ] {
+        let source = app(
+            "import {LIST, MIXED, MODULES} from './a';",
+            &format!("deferredImports: {list}"),
+            "@defer (name b) {<a-cmp/>}",
+        );
+        assert_eq!(errors(&source), [error]);
+    }
+}
+
+#[test]
+fn deferred_imports_that_cannot_be_read_have_no_error() {
+    let source = app(
+        "import {BLOCKS} from './missing';",
+        "deferredImports: BLOCKS",
+        "@defer (name b) {<a-cmp/>}",
+    );
+    assert!(errors(&source).is_empty());
 }
 
 #[test]

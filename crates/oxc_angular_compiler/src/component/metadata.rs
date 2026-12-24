@@ -1455,7 +1455,7 @@ pub struct ComponentMetadata<'a> {
     /// requires cross-file selector info OXC doesn't have.
     pub deferred_imports: Vec<'a, Ident<'a>>,
 
-    /// Which literal `@Component.deferredImports` is written as, if any.
+    /// Which form `@Component.deferredImports` has, if it is known.
     pub deferred_imports_form: Option<DeferredImportsForm>,
 
     /// Where `@Component.foreignImports` (components of other frameworks) is, unless it is
@@ -1470,9 +1470,18 @@ pub struct ComponentMetadata<'a> {
     /// `deferred_imports` lists those it lazy-loads once.
     pub deferred_imports_by_block: Vec<'a, (Ident<'a>, Vec<'a, Ident<'a>>)>,
 
-    /// The classes of `deferred_imports_by_block` that a block reads eagerly:
-    /// `ns.X`, keyed so like `import_refs`, and the entries of a `const` list.
+    /// The array form of `@Component.deferredImports`: the classes of the list, which each
+    /// `@defer` block loads.
+    pub deferred_import_list: Vec<'a, Ident<'a>>,
+
+    /// The classes of `deferred_imports_by_block` or `deferred_import_list`
+    /// that a block reads eagerly: `ns.X`, keyed so like `import_refs`, and
+    /// the entries of a `const` list.
     pub deferred_import_refs: Vec<'a, ImportRef<'a>>,
+
+    /// The classes of them that only a list of another file names, by the key they have there
+    /// until they are named in this file.
+    pub deferred_foreign_refs: std::vec::Vec<(Ident<'a>, crate::directive::ForeignRef)>,
 
     /// Every class `@Component.deferredImports` names, repeats included: how
     /// many of the source's references to an import it accounts for.
@@ -1879,7 +1888,9 @@ impl<'a> ComponentMetadata<'a> {
             foreign_imports: None,
             deferred_imports_span: None,
             deferred_imports_by_block: Vec::new_in(&allocator),
+            deferred_import_list: Vec::new_in(&allocator),
             deferred_import_refs: Vec::new_in(&allocator),
+            deferred_foreign_refs: std::vec::Vec::new(),
             deferred_import_mentions: Vec::new_in(&allocator),
             imports_provably_empty: false,
             animations: None,

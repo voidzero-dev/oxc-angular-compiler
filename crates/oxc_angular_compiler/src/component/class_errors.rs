@@ -130,6 +130,8 @@ impl<'a> ImportsCheck<'_, 'a> {
         let needs_blocks = version.is_none_or(|v| v.requires_named_deferred_imports());
         self.message = if needs_blocks { OBJECT } else { ARRAY };
         self.field = Some(expr);
+        // Few components have the field, and its classes can't be told without their files.
+        self.evaluator = Evaluator::with_forward_refs(self.consts);
         match self.evaluator.evaluate(expr) {
             Value::Object(blocks)
                 if version.is_none_or(|v| v.supports_named_deferred_imports()) =>

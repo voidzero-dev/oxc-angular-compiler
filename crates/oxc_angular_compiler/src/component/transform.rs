@@ -7043,6 +7043,16 @@ fn transform_angular_file_aot(
                         implicit_standalone: options.implicit_standalone(),
                     };
 
+                    #[cfg(feature = "cross_file_elision")]
+                    if let Some(analyzer) = &cross_file_analyzer {
+                        name_foreign_deferred(
+                            allocator,
+                            &mut metadata,
+                            (analyzer, path, source),
+                            &mut file_namespace_registry,
+                        );
+                    }
+
                     // 4. Compile the template and generate ɵcmp/ɵfac
                     // Pass the shared pool index to ensure unique constant names
                     // Pass the file-level namespace registry to ensure consistent namespace assignments
@@ -9309,7 +9319,7 @@ fn hmr_parameters<'a>(
     // What the functions of the `@defer` blocks can read. ngtsc takes what they do read, which
     // the next template may change.
     let by_block = metadata.deferred_imports_by_block.iter().flat_map(|(_, classes)| classes);
-    for class in by_block.chain(&metadata.deferred_imports) {
+    for class in by_block.chain(&metadata.deferred_import_list).chain(&metadata.deferred_imports) {
         let import = metadata.deferred_import_refs.iter().find(|import| import.key == *class);
         reads.add(import.and_then(|import| import.namespace).unwrap_or(*class));
     }
@@ -10438,6 +10448,8 @@ fn deferred_imports_diagnostics(
                     ),
                 ));
             }
+            // It can't be read.
+            (None, Some(_)) if metadata.deferred_imports_span.is_some() => {}
             (None | Some(DeferredImportsForm::Array), Some(_)) => {
                 diagnostics.push(error(
                     ErrorCode::DeferBlockInvalidNameParameter,
@@ -10479,6 +10491,73 @@ fn named_defer_block_dependencies<'a>(
             (*span, dependencies)
         })
         .collect()
+}
+
+/// Names the classes that `deferredImports` has from a list of another file by an import for
+/// each, as ngtsc does (`i1.X`).
+#[cfg(feature = "cross_file_elision")]
+fn name_foreign_deferred<'a>(
+    allocator: &'a Allocator,
+    metadata: &mut ComponentMetadata<'a>,
+    (analyzer, path, source): (&super::cross_file_elision::CrossFileAnalyzer, &str, &str),
+    namespaces: &mut NamespaceRegistry<'a>,
+) {
+    use crate::ng_module::module_with_providers::{Answer, NamedClass, Question, Use};
+    for (key, target) in std::mem::take(&mut metadata.deferred_foreign_refs) {
+        let question = Question { namespace: None, name: "", r#use: Use::Class(&target) };
+        let class = match analyzer.read_imported_ref(path.as_ref(), source, &question) {
+            Some(Answer::Classes { mut classes, .. }) => classes.pop(),
+            _ => None,
+        };
+        let import = class.map(|class| {
+            let ident = |name: &str| Ident::from(allocator.alloc_str(name));
+            let (namespace, name) = match class {
+                NamedClass::Local(name) => (None, ident(&name)),
+                NamedClass::Module { specifier, name } => {
+                    (Some(namespaces.get_or_assign(&ident(&specifier))), ident(&name))
+                }
+            };
+            let key = namespace.map_or(name, |namespace| ident(&format!("{namespace}.{name}")));
+            let span = metadata.deferred_imports_span.unwrap_or_default();
+            ImportRef { key, namespace, name, span, is_forward_reference: false }
+        });
+        let lists = metadata.deferred_imports_by_block.iter_mut().map(|(_, classes)| classes);
+        for list in lists.chain([&mut metadata.deferred_import_list]) {
+            let Some(index) = list.iter().position(|other| *other == key) else { continue };
+            match import {
+                Some(import) => list[index] = import.key,
+                None => {
+                    list.remove(index);
+                }
+            }
+        }
+        metadata.deferred_import_refs.extend(import);
+    }
+}
+
+/// `blocks`, what each of the `defer_blocks` loads, with the classes that a `deferredImports`
+/// array doesn't name itself. The other ones a function that all blocks share can load.
+fn with_deferred_list<'a>(
+    metadata: &ComponentMetadata<'a>,
+    defer_blocks: &[(Span, Option<Ident<'a>>)],
+    blocks: Option<DeferBlockDependencies<'a>>,
+) -> Option<DeferBlockDependencies<'a>> {
+    let list = &metadata.deferred_import_list;
+    if list.iter().all(|class| metadata.deferred_imports.contains(class)) {
+        return blocks;
+    }
+    let mut blocks = blocks.unwrap_or_else(|| {
+        let implicit = || metadata.deferred_imports.iter().filter(|class| !list.contains(class));
+        defer_blocks.iter().map(|(span, _)| (*span, implicit().copied().collect())).collect()
+    });
+    for (_, dependencies) in &mut blocks {
+        for class in list {
+            if !dependencies.contains(class) {
+                dependencies.push(*class);
+            }
+        }
+    }
+    Some(blocks)
 }
 
 /// The `@Component.deferredImports` classes that `@defer` loads with a
@@ -10798,6 +10877,8 @@ fn compile_component_full<'a>(
                 can_defer,
             ),
         };
+        let defer_block_dependencies =
+            with_deferred_list(metadata, &defer_blocks, defer_block_dependencies);
         // A `deferredImports` array (before v22.2) gives every block all its
         // classes. Without `deferBlockDependencies`, the linker would leave
         // the blocks no dependency function to load them (#654).
@@ -10971,6 +11052,11 @@ fn compile_component_full<'a>(
             import_selector.filter(|_| has_defer_functions),
             can_defer,
         ),
+    };
+    let defer_block_dependencies = if options.jit || !has_defer_functions {
+        defer_block_dependencies
+    } else {
+        with_deferred_list(metadata, &defer_blocks, defer_block_dependencies)
     };
 
     // Build the deferrable-dependencies resolver from

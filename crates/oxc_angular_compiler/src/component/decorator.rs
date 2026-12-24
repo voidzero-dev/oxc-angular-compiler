@@ -6,7 +6,7 @@
 use oxc_allocator::{Allocator, Vec};
 use oxc_ast::ast::{
     ArrayExpressionElement, Class, ClassElement, Decorator, Expression, IdentifierReference,
-    MethodDefinitionKind, ObjectExpression, ObjectPropertyKind, PropertyKey,
+    MethodDefinitionKind, ObjectExpression, ObjectPropertyKind,
 };
 use oxc_diagnostics::OxcDiagnostic;
 use oxc_span::{GetSpan, Span};
@@ -21,11 +21,11 @@ use super::metadata::{
 use super::transform::ImportMap;
 use crate::diagnostics::{ErrorCode, FatalError, ng_error};
 use crate::directive::{
-    Evaluator, HostKey, HostValue, MemberHostBindings, StringConsts, Value, config_options,
-    config_property, evaluate_boolean, evaluate_core_enum, evaluate_host_directives,
-    extract_control_create, extract_input_metadata_in, extract_output_metadata_in,
-    merge_by_class_property, merge_host_bindings, parse_decorator_io, reflected_method,
-    try_unwrap_forward_ref, value_error,
+    Evaluator, HostKey, HostValue, MemberHostBindings, RefKind, StringConsts, Value,
+    config_options, config_property, evaluate_boolean, evaluate_core_enum,
+    evaluate_host_directives, extract_control_create, extract_input_metadata_in,
+    extract_output_metadata_in, merge_by_class_property, merge_host_bindings, parse_decorator_io,
+    reflected_method, try_unwrap_forward_ref, value_error,
 };
 use crate::factory::ParamDecorators;
 use crate::output::oxc_converter::convert_oxc_expression;
@@ -562,7 +562,7 @@ fn extract_identifier_array<'a>(
 ///
 /// ngtsc lazy-loads the classes that the field itself names as `X` or
 /// `forwardRef(() => X)`, in the array or in the arrays of the object. One it
-/// only finds by evaluating the object, such as `ns.X` or the entries of a
+/// only finds by evaluating the field, such as `ns.X` or the entries of a
 /// `const` list, a block reads eagerly (`() => [i1.X]`).
 fn read_deferred_imports<'a>(
     allocator: &'a Allocator,
@@ -570,119 +570,124 @@ fn read_deferred_imports<'a>(
     consts: &StringConsts<'a>,
     metadata: &mut ComponentMetadata<'a>,
 ) {
-    match expr {
-        Expression::ArrayExpression(_) => {
-            metadata.deferred_imports_form = Some(DeferredImportsForm::Array);
-            metadata.deferred_imports_span = Some(expr.span());
-            for (name, _) in
-                extract_import_entry_classes(allocator, expr, consts).into_iter().flatten()
+    metadata.deferred_imports_span = Some(expr.span());
+    let mut written = std::vec::Vec::new();
+    let mut read_written = |list| {
+        for class in extract_import_entry_classes(allocator, list, consts) {
+            written.extend(class.map(|(name, _)| name));
+        }
+    };
+    if let Expression::ObjectExpression(blocks) = expr {
+        for property in &blocks.properties {
+            if let ObjectPropertyKind::ObjectProperty(property) = property
+                && !property.key.is_computed()
             {
-                metadata.deferred_import_mentions.push(name);
-                push_unique(&mut metadata.deferred_imports, name);
+                read_written(&property.value);
             }
         }
-        _ => {
-            let Some(object) = object_literal(expr, consts) else { return };
-            metadata.deferred_imports_form = Some(DeferredImportsForm::Object);
-            metadata.deferred_imports_span = Some(expr.span());
-            let is_written = matches!(expr, Expression::ObjectExpression(_));
-            read_deferred_blocks(allocator, object, is_written, consts, metadata, 0);
+    } else {
+        read_written(expr);
+    }
+    let mut refs = extract_import_refs(allocator, expr, consts);
+    if let Expression::ObjectExpression(blocks) = expr {
+        for property in &blocks.properties {
+            if let ObjectPropertyKind::ObjectProperty(property) = property {
+                refs.extend(extract_import_refs(allocator, &property.value, consts));
+            }
         }
     }
+    let mut reader =
+        DeferredReader { allocator, metadata, written: &written, refs: &refs, span: expr.span() };
+    match Evaluator::with_forward_refs(consts).evaluate(expr) {
+        Value::Array(values) => {
+            let mut classes = Vec::new_in(&allocator);
+            values.iter().for_each(|value| reader.read(value, &mut classes));
+            metadata.deferred_imports_form = Some(DeferredImportsForm::Array);
+            metadata.deferred_import_list = classes;
+        }
+        Value::Object(blocks) => {
+            for block in blocks {
+                let mut classes = Vec::new_in(&allocator);
+                reader.read(&block.value, &mut classes);
+                let name = Ident::from(allocator.alloc_str(&block.key));
+                // The last property of a name counts.
+                let by_block = &mut reader.metadata.deferred_imports_by_block;
+                by_block.retain(|(other, _)| *other != name);
+                by_block.push((name, classes));
+            }
+            metadata.deferred_imports_form = Some(DeferredImportsForm::Object);
+        }
+        _ => {}
+    }
+    let lazy = &metadata.deferred_imports;
+    metadata
+        .deferred_import_mentions
+        .extend(written.into_iter().filter(|name| lazy.contains(name)));
 }
 
-/// Reads the blocks of the object form of `deferredImports`, or of an object
-/// that it spreads or names, which is not written there (`is_written`).
-fn read_deferred_blocks<'a>(
+/// Reads the classes of a `deferredImports` list.
+struct DeferredReader<'r, 'a> {
     allocator: &'a Allocator,
-    object: &'a ObjectExpression<'a>,
-    is_written: bool,
-    consts: &StringConsts<'a>,
-    metadata: &mut ComponentMetadata<'a>,
-    depth: usize,
-) {
-    // `const A = {...B}; const B = {...A};` never ends.
-    if depth > 16 {
-        return;
-    }
-    for property in &object.properties {
-        let property = match property {
-            ObjectPropertyKind::ObjectProperty(property) => property,
-            ObjectPropertyKind::SpreadProperty(spread) => {
-                if let Some(object) = object_literal(&spread.argument, consts) {
-                    read_deferred_blocks(allocator, object, false, consts, metadata, depth + 1);
-                }
-                continue;
+    metadata: &'r mut ComponentMetadata<'a>,
+    /// What the field names itself.
+    written: &'r [Ident<'a>],
+    /// The identifiers that name its classes.
+    refs: &'r [ImportRef<'a>],
+    /// The field.
+    span: Span,
+}
+
+impl<'a> DeferredReader<'_, 'a> {
+    /// Adds the classes of `value` to `classes`, each by its key.
+    fn read(&mut self, value: &Value<'a>, classes: &mut Vec<'a, Ident<'a>>) {
+        let allocator = self.allocator;
+        let ident = |name: &str| Ident::from(allocator.alloc_str(name));
+        let (key, namespace, name) = match value {
+            Value::Array(values) => {
+                values.iter().for_each(|value| self.read(value, classes));
+                return;
             }
-            ObjectPropertyKind::MethodProperty(_) => continue,
-        };
-        let block = match &property.key {
-            PropertyKey::StaticIdentifier(id) => Some(id.name),
-            _ => property
-                .key
-                .static_name()
-                .and_then(|name| Some(Ident::from(allocator.alloc_str(name.as_str()?)))),
-        };
-        let Some(block) = block else { continue };
-        let mut dependencies = Vec::new_in(&allocator);
-        let mut read_eager = |expr: &'a Expression<'a>, dependencies: &mut Vec<'a, Ident<'a>>| {
-            for import in extract_import_refs(allocator, expr, consts) {
-                push_unique(dependencies, import.key);
-                metadata.deferred_import_refs.push(import);
-            }
-        };
-        match &property.value {
-            Expression::ArrayExpression(array) if is_written && !property.key.is_computed() => {
-                for element in &array.elements {
-                    let element = match element {
-                        ArrayExpressionElement::SpreadElement(spread) => {
-                            read_eager(&spread.argument, &mut dependencies);
-                            continue;
-                        }
-                        element => element.as_expression(),
-                    };
-                    let Some(element) = element else { continue };
-                    match try_unwrap_forward_ref(element, Some(consts)).unwrap_or(element) {
-                        Expression::Identifier(id)
-                            if !matches!(
-                                variable_init(consts, &id.name),
-                                Some(Expression::ArrayExpression(_))
-                            ) =>
-                        {
-                            metadata.deferred_import_mentions.push(id.name);
-                            push_unique(&mut metadata.deferred_imports, id.name);
-                            push_unique(&mut dependencies, id.name);
-                        }
-                        _ => read_eager(element, &mut dependencies),
+            Value::Forward(value) => return self.read(value, classes),
+            Value::Reference { name, kind: RefKind::Class(_) } => (ident(name), None, ident(name)),
+            Value::Reference { name, kind: RefKind::Import { local, namespace, target, .. } } => {
+                match (namespace, local, target) {
+                    (Some(namespace), ..) => {
+                        (ident(&format!("{namespace}.{name}")), Some(ident(namespace)), ident(name))
                     }
+                    (None, Some(local), _) => (ident(local), None, ident(local)),
+                    (None, None, Some(target)) => {
+                        // It gets its name with the import that the output needs for it.
+                        let key = ident(&format!("{}#{}", target.file, target.path.join(".")));
+                        if !classes.contains(&key) {
+                            classes.push(key);
+                            self.metadata.deferred_foreign_refs.push((key, (**target).clone()));
+                        }
+                        return;
+                    }
+                    (None, None, None) => return,
                 }
             }
-            value => read_eager(value, &mut dependencies),
+            _ => return,
+        };
+        push_unique(classes, key);
+        if self.written.contains(&key) {
+            push_unique(&mut self.metadata.deferred_imports, key);
+        } else if !self.metadata.deferred_import_refs.iter().any(|import| import.key == key) {
+            let written = self.refs.iter().find(|import| import.key == key).copied();
+            self.metadata.deferred_import_refs.push(written.unwrap_or(ImportRef {
+                key,
+                namespace,
+                name,
+                span: self.span,
+                is_forward_reference: false,
+            }));
         }
-        // The last property of a name counts.
-        metadata.deferred_imports_by_block.retain(|(name, _)| *name != block);
-        metadata.deferred_imports_by_block.push((block, dependencies));
     }
 }
 
 fn push_unique<'a>(names: &mut Vec<'a, Ident<'a>>, name: Ident<'a>) {
     if !names.contains(&name) {
         names.push(name);
-    }
-}
-
-/// The object literal `expr` is, or that the variable it names is.
-fn object_literal<'a>(
-    expr: &'a Expression<'a>,
-    consts: &StringConsts<'a>,
-) -> Option<&'a ObjectExpression<'a>> {
-    let expr = match expr.get_inner_expression() {
-        Expression::Identifier(id) => variable_init(consts, &id.name)?,
-        expr => expr,
-    };
-    match expr {
-        Expression::ObjectExpression(object) => Some(object),
-        _ => None,
     }
 }
 
