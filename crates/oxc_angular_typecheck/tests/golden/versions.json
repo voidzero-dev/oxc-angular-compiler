@@ -8,6 +8,7 @@
   ["21.0.9","5.9.3"],
   ["21.2.28","5.9.3"],
   ["22.0.8","6.0.3"],
+  ["22.2.2","6.0.3"],
   ["22.2.7","6.0.3"],
   ["22.3.4","6.0.3"]
  ],
@@ -233,7 +234,7 @@
      ]
     },
     {
-     "from": "22.2.7",
+     "from": "22.2.2",
      "to": "22.3.4",
      "diagnostics": [
       {"code":"NG8001","category":"Error","file":"/main.ts","span":[337,17],"message":"'missing-element' is not a known element:\n1. If 'missing-element' is an Angular component, then verify that it is included in the '@Component.imports' of this component.\n2. If 'missing-element' is a Web Component then add 'CUSTOM_ELEMENTS_SCHEMA' to the '@Component.schemas' of this component to suppress this message. Find more at https://next.angular.dev/errors/NG8001"},
@@ -324,7 +325,7 @@
      ]
     },
     {
-     "from": "22.2.7",
+     "from": "22.2.2",
      "to": "22.3.4",
      "diagnostics": [
       {"code":"NG1010","category":"Error","file":"/main.ts","span":[348,18],"message":"'deferredImports' must be an object mapping block names to dependency arrays.\n  Value is of type '[Later, LaterPipe]'."}
@@ -349,7 +350,7 @@
      ]
     },
     {
-     "from": "22.2.7",
+     "from": "22.2.2",
      "to": "22.3.4",
      "diagnostics": [
       {"code":"NG8013","category":"Error","file":"/main.ts","span":[419,13],"message":"Component 'Later' (used as element 'app-later') was imported via `@Component.deferredImports`, but was used outside of a `@defer` block in a template. To fix this, either use the 'app-later' element inside of a `@defer` block or import 'Later' using the `@Component.imports` field."},
@@ -377,7 +378,7 @@
      ]
     },
     {
-     "from": "22.2.7",
+     "from": "22.2.2",
      "to": "22.3.4",
      "diagnostics": [
       {"code":"NG1010","category":"Error","file":"/main.ts","span":[148,7],"message":"'deferredImports' must be an object mapping block names to dependency arrays.\n  Value is of type '[Later]'."},
@@ -404,7 +405,7 @@
      ]
     },
     {
-     "from": "22.2.7",
+     "from": "22.2.2",
      "to": "22.3.4",
      "diagnostics": [
       {"code":"NG1010","category":"Error","file":"/main.ts","span":[363,7],"message":"'deferredImports' must be an object mapping block names to dependency arrays.\n  Value is of type '[Later]'."},
@@ -453,7 +454,7 @@
      ]
     },
     {
-     "from": "22.2.7",
+     "from": "22.2.2",
      "to": "22.2.7",
      "diagnostics": [
       {"code":"NG8011","category":"Warning","file":"/main.ts","span":[430,13],"message":"Node matches the \"b\" slot of the \"Box\" component, but will not be projected into the specific slot because the surrounding @if has more than one node at its root. To project the node in the right slot, you can:\n\n1. Wrap the content of the @if block in an <ng-container/> that matches the \"b\" selector.\n2. Split the content of the @if block across multiple @if blocks such that each one only has a single projectable node at its root.\n3. Remove all content from the @if block, except for the node being projected.\n\nThis check can be disabled using the `extendedDiagnostics.checks.controlFlowPreventingContentProjection = \"suppress\" compiler option.`. Find more at https://next.angular.dev/errors/NG8011"}
@@ -464,6 +465,58 @@
      "to": "22.3.4",
      "diagnostics": [
       {"code":"NG8011","category":"Warning","file":"/main.ts","span":[430,13],"message":"Node matches the \"b\" slot of the \"Box\" component, but will not be projected into the specific slot because the surrounding @if has more than one node at its root. To project the node in the right slot, you can:\n\n1. Wrap the content of the @if block in an <ng-container ngProjectAs=\"b\"> to explicitly target the \"b\" slot. Use this when all nodes in the block should be projected into the same slot.\n2. Split the content of the @if block across multiple @if blocks such that each one only has a single projectable node at its root. Use this when nodes in the block target different slots.\n3. Remove all content from the @if block, except for the node being projected.\n\nThis check can be disabled using the `extendedDiagnostics.checks.controlFlowPreventingContentProjection = \"suppress\" compiler option.`. Find more at https://next.angular.dev/errors/NG8011"}
+     ]
+    }
+   ]
+ },
+ {
+  "name": "content projection of control flow with a declaration, and of boundaries",
+  "changes": ["LetsInContentProjection","BoundariesInContentProjection"],
+  "tsconfig": "{\"compilerOptions\":{\"target\":\"es2022\",\"module\":\"es2022\",\"moduleResolution\":\"bundler\",\"strict\":true,\"noLib\":true,\"experimentalDecorators\":true,\"types\":[]},\"angularCompilerOptions\":{\"strictTemplates\":true},\"files\":[\"lib.d.ts\",\"main.ts\"]}",
+  "files": [
+   ["main.ts","import {\n  AnimationCallbackEvent, Component, CUSTOM_ELEMENTS_SCHEMA, Directive, EventEmitter, HostListener,\n  Input, Output, Pipe, TemplateRef, input, signal,\n} from '@angular/core';\nimport { NgForOf, NgIf } from '@angular/common';\n@Component({ selector: 'app-box', template: '<ng-content select=\"b\"/><ng-content/>' })\nexport class Box {}\n@Component({\n  selector: 'app-main',\n  imports: [Box],\n  template: `<app-box>@if (true) { @let a = 1; <b></b> }</app-box>\n<app-box>@boundary { <b></b><i></i> } @error { <b></b><i></i> }</app-box>`,\n})\nexport class Main {\n  \n}\n"]
+  ],
+  "reports": [
+    {
+     "from": "19.0.7",
+     "to": "20.0.7",
+     "diagnostics": [
+      {"code":"NG8011","category":"Warning","file":"/main.ts","span":[442,3],"message":"Node matches the \"b\" slot of the \"Box\" component, but will not be projected into the specific slot because the surrounding @if has more than one node at its root. To project the node in the right slot, you can:\n\n1. Wrap the content of the @if block in an <ng-container/> that matches the \"b\" selector.\n2. Split the content of the @if block across multiple @if blocks such that each one only has a single projectable node at its root.\n3. Remove all content from the @if block, except for the node being projected.\n\nThis check can be disabled using the `extendedDiagnostics.checks.controlFlowPreventingContentProjection = \"suppress\" compiler option.`"},
+      {"code":"NG5002","category":"Error","file":"/main.ts","span":[471,28],"message":"Unrecognized block @boundary."},
+      {"code":"NG5002","category":"Error","file":"/main.ts","span":[500,25],"message":"@error block can only be used after an @defer block."},
+      {"code":"NG8112","category":"Warning","file":"/main.ts","span":[430,10],"message":"@let a is declared but its value is never read."}
+     ]
+    },
+    {
+     "from": "20.3.36",
+     "to": "22.0.8",
+     "diagnostics": [
+      {"code":"NG5002","category":"Error","file":"/main.ts","span":[535,1],"message":"Unexpected character \"EOF\" (Do you have an unescaped \"{\" in your template? Use \"{{ '{' }}\") to escape it.)"},
+      {"code":"NG5002","category":"Error","file":"/main.ts","span":[535,1],"message":"Invalid ICU message. Missing '}'."},
+      {"code":"NG8113","category":"Warning","file":"/main.ts","span":[379,7],"message":"All imports are unused"}
+     ]
+    },
+    {
+     "from": "22.2.2",
+     "to": "22.2.2",
+     "diagnostics": [
+      {"code":"NG8112","category":"Warning","file":"/main.ts","span":[430,11],"message":"NG8112: @let a is declared but its value is never read. Find more at https://v22.angular.dev/extended-diagnostics/NG8112"}
+     ]
+    },
+    {
+     "from": "22.2.7",
+     "to": "22.2.7",
+     "diagnostics": [
+      {"code":"NG8011","category":"Warning","file":"/main.ts","span":[483,3],"message":"Node matches the \"b\" slot of the \"Box\" component, but will not be projected into the specific slot because the surrounding @boundary has more than one node at its root. To project the node in the right slot, you can:\n\n1. Wrap the content of the @boundary block in an <ng-container/> that matches the \"b\" selector.\n2. Split the content of the @boundary block across multiple @boundary blocks such that each one only has a single projectable node at its root.\n3. Remove all content from the @boundary block, except for the node being projected.\n\nThis check can be disabled using the `extendedDiagnostics.checks.controlFlowPreventingContentProjection = \"suppress\" compiler option.`. Find more at https://next.angular.dev/errors/NG8011"},
+      {"code":"NG8112","category":"Warning","file":"/main.ts","span":[430,11],"message":"NG8112: @let a is declared but its value is never read. Find more at https://v22.angular.dev/extended-diagnostics/NG8112"}
+     ]
+    },
+    {
+     "from": "22.3.4",
+     "to": "22.3.4",
+     "diagnostics": [
+      {"code":"NG8011","category":"Warning","file":"/main.ts","span":[483,3],"message":"Node matches the \"b\" slot of the \"Box\" component, but will not be projected into the specific slot because the surrounding @boundary has more than one node at its root. To project the node in the right slot, you can:\n\n1. Wrap the content of the @boundary block in an <ng-container ngProjectAs=\"b\"> to explicitly target the \"b\" slot. Use this when all nodes in the block should be projected into the same slot.\n2. Split the content of the @boundary block across multiple @boundary blocks such that each one only has a single projectable node at its root. Use this when nodes in the block target different slots.\n3. Remove all content from the @boundary block, except for the node being projected.\n\nThis check can be disabled using the `extendedDiagnostics.checks.controlFlowPreventingContentProjection = \"suppress\" compiler option.`. Find more at https://next.angular.dev/errors/NG8011"},
+      {"code":"NG8112","category":"Warning","file":"/main.ts","span":[430,11],"message":"@let a is declared but its value is never read. Find more at https://v22.angular.dev/extended-diagnostics/NG8112"}
      ]
     }
    ]
@@ -591,7 +644,7 @@
      ]
     },
     {
-     "from": "22.2.7",
+     "from": "22.2.2",
      "to": "22.2.7",
      "diagnostics": [
       {"code":"NG8002","category":"Error","file":"/main.ts","span":[588,24],"message":"Can't bind to 'ngSkipHydration' since it isn't a known property of 'b'. Find more at https://next.angular.dev/errors/NG8002"},
@@ -742,7 +795,7 @@
      ]
     },
     {
-     "from": "22.2.7",
+     "from": "22.2.2",
      "to": "22.2.7",
      "diagnostics": [
       {"code":"NG8115","category":"Warning","file":"/main.ts","span":[299,36],"message":"NG8115: The track function in the @for block should be invoked: f(/* arguments */). Find more at https://v22.angular.dev/extended-diagnostics/NG8115"}
@@ -1140,7 +1193,7 @@
      ]
     },
     {
-     "from": "22.2.7",
+     "from": "22.2.2",
      "to": "22.2.7",
      "diagnostics": [
       {"code":"NG8102","category":"Warning","file":"/main.ts","span":[356,11],"message":"NG8102: The left side of this nullish coalescing operation does not include 'null' or 'undefined' in its type, therefore the '??' operator can be safely removed. Find more at https://v22.angular.dev/extended-diagnostics/NG8102"},
@@ -1224,7 +1277,7 @@
      ]
     },
     {
-     "from": "22.2.7",
+     "from": "22.2.2",
      "to": "22.2.7",
      "diagnostics": [
       {"code":2774,"category":"Error","file":"/main.ts","span":[325,1],"message":"This condition will always return true since this function is always defined. Did you mean to call it instead?"},
@@ -1472,6 +1525,44 @@
    ]
  },
  {
+  "name": "limits of form fields for dates",
+  "changes": ["LimitsOfDateInputs"],
+  "tsconfig": "{\"compilerOptions\":{\"target\":\"es2022\",\"module\":\"es2022\",\"moduleResolution\":\"bundler\",\"strict\":true,\"noLib\":true,\"experimentalDecorators\":true,\"types\":[]},\"angularCompilerOptions\":{\"strictTemplates\":true},\"files\":[\"lib.d.ts\",\"main.ts\"]}",
+  "files": [
+   ["main.ts","import {\n  AnimationCallbackEvent, Component, CUSTOM_ELEMENTS_SCHEMA, Directive, EventEmitter, HostListener,\n  Input, Output, Pipe, TemplateRef, input, signal,\n} from '@angular/core';\nimport { NgForOf, NgIf } from '@angular/common';\nimport { FieldTree, FormField } from '@angular/forms/signals';\n@Component({\n  selector: 'app-main',\n  imports: [FormField],\n  template: `<input type=\"date\" [formField]=\"a\" [min]=\"1\"> <input type=\"number\" [formField]=\"b\" [max]=\"2\">\n<input [type]=\"'time'\" [formField]=\"a\" min=\"3\">`,\n})\nexport class Main {\n  a!: FieldTree<string>; b!: FieldTree<number>;\n}\n"]
+  ],
+  "reports": [
+    {
+     "from": "19.0.7",
+     "to": "21.0.0",
+     "diagnostics": []
+    },
+    {
+     "from": "21.0.9",
+     "to": "21.2.28",
+     "diagnostics": [
+      {"code":"NG8022","category":"Error","file":"/main.ts","span":[405,9],"message":"Binding to '[min]' is not allowed on nodes using the '[formField]' directive"},
+      {"code":"NG8022","category":"Error","file":"/main.ts","span":[453,9],"message":"Binding to '[max]' is not allowed on nodes using the '[formField]' directive"},
+      {"code":"NG8022","category":"Error","file":"/main.ts","span":[503,7],"message":"Setting the 'min' attribute is not allowed on nodes using the '[formField]' directive"}
+     ]
+    },
+    {
+     "from": "22.0.8",
+     "to": "22.2.7",
+     "diagnostics": [
+      {"code":"NG8022","category":"Error","file":"/main.ts","span":[453,9],"message":"Binding to '[max]' is not allowed on nodes using the '[formField]' directive"}
+     ]
+    },
+    {
+     "from": "22.3.4",
+     "to": "22.3.4",
+     "diagnostics": [
+      {"code":"NG8022","category":"Error","file":"/main.ts","span":[453,9],"message":"Binding to '[max]' is not allowed on nodes using the '[formField]' directive. Find more at https://next.angular.dev/errors/NG8022"}
+     ]
+    }
+   ]
+ },
+ {
   "name": "bindings of form fields",
   "changes": ["TwoWayBindingsOfFormFields","FormFieldGuide"],
   "tsconfig": "{\"compilerOptions\":{\"target\":\"es2022\",\"module\":\"es2022\",\"moduleResolution\":\"bundler\",\"strict\":true,\"noLib\":true,\"experimentalDecorators\":true,\"types\":[]},\"angularCompilerOptions\":{\"strictTemplates\":true},\"files\":[\"lib.d.ts\",\"main.ts\"]}",
@@ -1492,7 +1583,7 @@
      ]
     },
     {
-     "from": "22.2.7",
+     "from": "22.2.2",
      "to": "22.2.7",
      "diagnostics": [
       {"code":"NG8022","category":"Error","file":"/main.ts","span":[393,13],"message":"Binding to '[(value)]' is not allowed on nodes using the '[formField]' directive"},
@@ -1603,6 +1694,15 @@
      ]
     },
     {
+     "from": "22.2.2",
+     "to": "22.2.2",
+     "diagnostics": [
+      {"code":"NG8002","category":"Error","file":"/main.ts","span":[419,15],"message":"Can't bind to 'popover' since it isn't a known property of 'b'. Find more at https://next.angular.dev/errors/NG8002"},
+      {"code":"NG8002","category":"Error","file":"/main.ts","span":[448,26],"message":"Can't bind to 'popoverTargetElement' since it isn't a known property of 'button'. Find more at https://next.angular.dev/errors/NG8002"},
+      {"code":"NG8002","category":"Error","file":"/main.ts","span":[539,13],"message":"Can't bind to 'missing' since it isn't a known property of ':svg:circle'. Find more at https://next.angular.dev/errors/NG8002"}
+     ]
+    },
+    {
      "from": "22.2.7",
      "to": "22.2.7",
      "diagnostics": [
@@ -1639,7 +1739,7 @@
      ]
     },
     {
-     "from": "22.2.7",
+     "from": "22.2.2",
      "to": "22.3.4",
      "diagnostics": [
       {"code":"NG8023","category":"Error","file":"/main.ts","span":[435,5],"message":"Multiple components match node with tagname app-a: 'A', 'B'. Find more at https://next.angular.dev/errors/NG8023"}
@@ -1664,7 +1764,7 @@
     },
     {
      "from": "21.2.28",
-     "to": "22.0.8",
+     "to": "22.2.2",
      "diagnostics": [
       {"code":"NG3004","category":"Error","file":"/main.ngtypecheck.ts","span":[0,0],"message":"Unable to import symbol Value.\n  The symbol is not exported from /main.ts."}
      ]
@@ -1712,7 +1812,7 @@
      ]
     },
     {
-     "from": "22.2.7",
+     "from": "22.2.2",
      "to": "22.3.4",
      "diagnostics": [
       {"code":2322,"category":"Error","file":"/main.ts","span":[773,1],"message":"Type 'string' is not assignable to type 'number'."},
@@ -1747,7 +1847,7 @@
      ]
     },
     {
-     "from": "22.2.7",
+     "from": "22.2.2",
      "to": "22.3.4",
      "diagnostics": [
       {"code":"NG8024","category":"Error","file":"/main.ts","span":[568,1],"message":"Input declared in Host.c is exposed under the following conflicting names: \"d\", \"e\". An input can only be exposed under a single name. Find more at https://next.angular.dev/errors/NG8024"}
@@ -1769,7 +1869,7 @@
      "diagnostics": []
     },
     {
-     "from": "22.2.7",
+     "from": "22.2.2",
      "to": "22.3.4",
      "diagnostics": [
       {"code":"NG8030","category":"Error","file":"/main.ts","span":[375,10],"message":"Event 'missingOne' is not emitted by any directive applied to 'b' and it isn't a known native DOM event.\n1. If 'missingOne' is an output of a directive, make sure the directive is applied to the element and check the output's name for typos.\n2. If you're listening to a custom event dispatched by a descendant element, dash-separated event names (e.g. 'my-event') are exempt from this check.\n3. To disable this check entirely, set 'strictUnclaimedEventNames' to false or remove it from the compiler options."}
@@ -1936,7 +2036,7 @@
      ]
     },
     {
-     "from": "22.2.7",
+     "from": "22.2.2",
      "to": "22.3.4",
      "diagnostics": [
       {"code":2322,"category":"Error","file":"/main.ts","span":[442,5],"message":"Type 'string' is not assignable to type 'number'."},
@@ -2046,7 +2146,7 @@
      ]
     },
     {
-     "from": "22.2.7",
+     "from": "22.2.2",
      "to": "22.2.7",
      "diagnostics": [
       {"code":2322,"category":"Error","file":"/main.ts","span":[484,5],"message":"Type 'string' is not assignable to type 'number'."},
@@ -2281,7 +2381,7 @@
      ]
     },
     {
-     "from": "22.2.7",
+     "from": "22.2.2",
      "to": "22.2.7",
      "diagnostics": [
       {"code":2322,"category":"Error","file":"/main.ts","span":[311,9],"message":"Type 'string' is not assignable to type 'number'."},
@@ -2369,7 +2469,7 @@
      ]
     },
     {
-     "from": "22.2.7",
+     "from": "22.2.2",
      "to": "22.2.7",
      "diagnostics": [
       {"code":"NG8107","category":"Warning","file":"/main.ts","span":[330,1],"message":"NG8107: The left side of this optional chain operation does not include 'null' or 'undefined' in its type, therefore the '?.' operator can be replaced with the '.' operator. Find more at https://v22.angular.dev/extended-diagnostics/NG8107"}
@@ -2442,7 +2542,7 @@
      ]
     },
     {
-     "from": "22.2.7",
+     "from": "22.2.2",
      "to": "22.3.4",
      "diagnostics": [
       {"code":"NG8002","category":"Error","file":"/main.ts","span":[302,13],"message":"Binding to event property 'onclick' is disallowed for security reasons, please use (click)=...\nIf 'onclick' is a directive input, make sure the directive is imported by the current module. Find more at https://next.angular.dev/errors/NG8002"},
@@ -2506,7 +2606,7 @@
      ]
     },
     {
-     "from": "22.2.7",
+     "from": "22.2.2",
      "to": "22.2.7",
      "diagnostics": [
       {"code":2322,"category":"Error","file":"/main.ts","span":[391,5],"message":"Type '{ c: { d: number; }; f(): { c: number; }; } | undefined' is not assignable to type 'number'.\n  Type 'undefined' is not assignable to type 'number'."},
@@ -2563,7 +2663,7 @@
     },
     {
      "from": "21.2.28",
-     "to": "22.0.8",
+     "to": "22.2.2",
      "diagnostics": []
     },
     {
@@ -2737,7 +2837,7 @@
      ]
     },
     {
-     "from": "22.2.7",
+     "from": "22.2.2",
      "to": "22.3.4",
      "diagnostics": [
       {"code":2322,"category":"Error","file":"/main.ts","span":[308,1],"message":"Type '3' is not assignable to type 'never'."},
@@ -2861,7 +2961,7 @@
      ]
     },
     {
-     "from": "22.2.7",
+     "from": "22.2.2",
      "to": "22.3.4",
      "diagnostics": [
       {"code":"NG3003","category":"Error","file":"/a.ts","span":[43,105],"message":"One or more import cycles would need to be created to compile this component, which is not supported by the current compiler configuration. Find more at https://next.angular.dev/errors/NG3003","related":[{"code":0,"category":"Message","file":"/b.ts","span":[68,100],"message":"The component 'B' is used in the template but importing it would create a cycle: /a.ts -> /b.ts -> /a.ts"}]},
@@ -2912,7 +3012,7 @@
      ]
     },
     {
-     "from": "22.2.7",
+     "from": "22.2.2",
      "to": "22.2.7",
      "diagnostics": [
       {"code":2322,"category":"Error","file":"/main.ts","span":[560,5],"message":"Type 'string' is not assignable to type 'number'."},
@@ -2954,7 +3054,7 @@
      ]
     },
     {
-     "from": "22.2.7",
+     "from": "22.2.2",
      "to": "22.3.4",
      "diagnostics": [
       {"code":2339,"category":"Error","file":"/main.ts","span":[84,7],"message":"Property 'missing' does not exist on type 'One'."},
@@ -2995,7 +3095,7 @@
      ]
     },
     {
-     "from": "22.2.7",
+     "from": "22.2.2",
      "to": "22.3.4",
      "diagnostics": []
     }
@@ -3186,6 +3286,169 @@
       {"code":2488,"category":"Error","file":"/main.ts","span":[344,5],"message":"Type 'number' must have a '[Symbol.iterator]()' method that returns an iterator."},
       {"code":2367,"category":"Error","file":"/main.ts","span":[416,6],"message":"This comparison appears to be unintentional because the types 'number' and 'string' have no overlap."},
       {"code":2339,"category":"Error","file":"/main.ts","span":[479,7],"message":"Property 'missing' does not exist on type '\"a\" | \"b\"'.\n  Property 'missing' does not exist on type '\"a\"'."}
+     ]
+    }
+   ]
+ },
+ {
+  "name": "places of casts",
+  "changes": ["PlacesInCasts"],
+  "tsconfig": "{\"compilerOptions\":{\"target\":\"es2022\",\"module\":\"es2022\",\"moduleResolution\":\"bundler\",\"strict\":true,\"noLib\":true,\"experimentalDecorators\":true,\"types\":[]},\"angularCompilerOptions\":{\"strictTemplates\":true,\"strictSafeNavigationTypes\":false,\"extendedDiagnostics\":{\"defaultCategory\":\"warning\"}},\"files\":[\"lib.d.ts\",\"main.ts\"]}",
+  "files": [
+   ["main.ts","import {\n  AnimationCallbackEvent, Component, CUSTOM_ELEMENTS_SCHEMA, Directive, EventEmitter, HostListener,\n  Input, Output, Pipe, TemplateRef, input, signal,\n} from '@angular/core';\nimport { NgForOf, NgIf } from '@angular/common';\n\n@Component({\n  selector: 'app-main',\n  imports: [],\n  template: `{{ a?.[0] }} {{ s()?.toFixed() }}`,\n})\nexport class Main {\n  a = [1]; s = signal(1);\n}\n"]
+  ],
+  "reports": [
+    {
+     "from": "19.0.7",
+     "to": "21.0.9",
+     "diagnostics": [
+      {"code":"NG8107","category":"Warning","file":"/main.ts","span":[302,6],"message":"The left side of this optional chain operation does not include 'null' or 'undefined' in its type, therefore the '?.' operator can be safely removed."},
+      {"code":"NG8107","category":"Warning","file":"/main.ts","span":[315,12],"message":"The left side of this optional chain operation does not include 'null' or 'undefined' in its type, therefore the '?.' operator can be replaced with the '.' operator."}
+     ]
+    },
+    {
+     "from": "21.2.28",
+     "to": "21.2.28",
+     "diagnostics": null
+    },
+    {
+     "from": "22.0.8",
+     "to": "22.2.7",
+     "diagnostics": [
+      {"code":"NG8107","category":"Warning","file":"/main.ts","span":[306,1],"message":"NG8107: The left side of this optional chain operation does not include 'null' or 'undefined' in its type, therefore the '?.' operator can be safely removed. Find more at https://v22.angular.dev/extended-diagnostics/NG8107"},
+      {"code":"NG8107","category":"Warning","file":"/main.ts","span":[320,7],"message":"NG8107: The left side of this optional chain operation does not include 'null' or 'undefined' in its type, therefore the '?.' operator can be replaced with the '.' operator. Find more at https://v22.angular.dev/extended-diagnostics/NG8107"}
+     ]
+    },
+    {
+     "from": "22.3.4",
+     "to": "22.3.4",
+     "diagnostics": []
+    }
+   ]
+ },
+ {
+  "name": "templates in namespaces",
+  "changes": ["NgTemplatesInNamespaces"],
+  "tsconfig": "{\"compilerOptions\":{\"target\":\"es2022\",\"module\":\"es2022\",\"moduleResolution\":\"bundler\",\"strict\":true,\"noLib\":true,\"experimentalDecorators\":true,\"types\":[]},\"angularCompilerOptions\":{\"strictTemplates\":true,\"extendedDiagnostics\":{\"defaultCategory\":\"warning\"}},\"files\":[\"lib.d.ts\",\"main.ts\"]}",
+  "files": [
+   ["main.ts","import {\n  AnimationCallbackEvent, Component, CUSTOM_ELEMENTS_SCHEMA, Directive, EventEmitter, HostListener,\n  Input, Output, Pipe, TemplateRef, input, signal,\n} from '@angular/core';\nimport { NgForOf, NgIf } from '@angular/common';\n\n@Directive({ selector: '[needs]' })\nexport class Needs { @Input({ required: true }) needs!: number; @Input({ required: true }) also!: number; }\n\n@Component({\n  selector: 'app-main',\n  imports: [Needs],\n  template: `<svg><ng-template needs [also]=\"s\"></ng-template></svg>`,\n})\nexport class Main {\n  s = signal(1);\n}\n"]
+  ],
+  "reports": [
+    {
+     "from": "19.0.7",
+     "to": "22.0.8",
+     "diagnostics": [
+      {"code":"NG8113","category":"Warning","file":"/main.ts","span":[418,7],"message":"All imports are unused"}
+     ]
+    },
+    {
+     "from": "22.2.2",
+     "to": "22.3.4",
+     "diagnostics": [
+      {"code":2322,"category":"Error","file":"/main.ts","span":[473,10],"message":"Type 'WritableSignal<number>' is not assignable to type 'number'."},
+      {"code":2322,"category":"Error","file":"/main.ts","span":[467,5],"message":"Type 'string' is not assignable to type 'number'."}
+     ]
+    }
+   ]
+ },
+ {
+  "name": "components of other frameworks",
+  "changes": ["ForeignComponents"],
+  "tsconfig": "{\"compilerOptions\":{\"target\":\"es2022\",\"module\":\"es2022\",\"moduleResolution\":\"bundler\",\"strict\":true,\"noLib\":true,\"experimentalDecorators\":true,\"types\":[]},\"angularCompilerOptions\":{\"strictTemplates\":true},\"files\":[\"lib.d.ts\",\"main.ts\"]}",
+  "files": [
+   ["main.ts","import {\n  AnimationCallbackEvent, Component, CUSTOM_ELEMENTS_SCHEMA, Directive, EventEmitter, HostListener,\n  Input, Output, Pipe, TemplateRef, input, signal,\n} from '@angular/core';\nimport { NgForOf, NgIf } from '@angular/common';\ndeclare const Button: unique symbol; declare const foreign: (component: unknown) => unknown;\n@Component({\n  selector: 'app-main',\n  // @ts-ignore\n  foreignImports: [foreign(Button)],\n  imports: [],\n  template: `<Button (a)=\"1\"></Button>`,\n})\nexport class Main {\n  \n}\n"]
+  ],
+  "reports": [
+    {
+     "from": "19.0.7",
+     "to": "22.0.8",
+     "diagnostics": []
+    },
+    {
+     "from": "22.2.2",
+     "to": "22.3.4",
+     "diagnostics": [
+      {"code":"NG8025","category":"Error","file":"/main.ts","span":[444,25],"message":"Foreign components do not support event bindings."}
+     ]
+    }
+   ]
+ },
+ {
+  "name": "classes under strictStandalone",
+  "changes": [],
+  "tsconfig": "{\"compilerOptions\":{\"target\":\"es2022\",\"module\":\"es2022\",\"moduleResolution\":\"bundler\",\"strict\":true,\"noLib\":true,\"experimentalDecorators\":true,\"types\":[]},\"angularCompilerOptions\":{\"strictTemplates\":true,\"strictStandalone\":true},\"files\":[\"lib.d.ts\",\"main.ts\"]}",
+  "files": [
+   ["main.ts","import { Component, NgModule, Pipe } from '@angular/core';\n@Component({ selector: 'app-a', template: '{{ missing }}', standalone: false }) export class A {}\n@Pipe({ name: 'p', standalone: false }) export class P { transform() {} }\n@NgModule({ declarations: [A, P], exports: [A, P] }) export class M {}\n"]
+  ],
+  "reports": [
+    {
+     "from": "19.0.7",
+     "to": "22.0.8",
+     "diagnostics": [
+      {"code":"NG2023","category":"Error","file":"/main.ts","span":[130,5],"message":"Only standalone components/directives are allowed when 'strictStandalone' is enabled."},
+      {"code":"NG2023","category":"Error","file":"/main.ts","span":[188,5],"message":"Only standalone pipes are allowed when 'strictStandalone' is enabled."},
+      {"code":"NG6001","category":"Error","file":"/main.ts","span":[258,1],"message":"The class 'A' is listed in the declarations of the NgModule 'M', but is not a directive, a component, or a pipe. Either remove it from the NgModule's declarations, or add an appropriate Angular decorator.","related":[{"code":0,"category":"Message","file":"/main.ts","span":[152,1],"message":"'A' is declared here."}]},
+      {"code":"NG6001","category":"Error","file":"/main.ts","span":[261,1],"message":"The class 'P' is listed in the declarations of the NgModule 'M', but is not a directive, a component, or a pipe. Either remove it from the NgModule's declarations, or add an appropriate Angular decorator.","related":[{"code":0,"category":"Message","file":"/main.ts","span":[210,1],"message":"'P' is declared here."}]},
+      {"code":"NG6003","category":"Error","file":"/main.ts","span":[275,1],"message":"'A' does not appear to be an NgModule, Component, Directive, or Pipe class.","related":[{"code":0,"category":"Message","file":"/main.ts","span":[152,1],"message":"Is it missing an Angular annotation?"}]},
+      {"code":"NG6003","category":"Error","file":"/main.ts","span":[278,1],"message":"'P' does not appear to be an NgModule, Component, Directive, or Pipe class.","related":[{"code":0,"category":"Message","file":"/main.ts","span":[210,1],"message":"Is it missing an Angular annotation?"}]}
+     ]
+    },
+    {
+     "from": "22.2.2",
+     "to": "22.3.4",
+     "diagnostics": [
+      {"code":"NG2023","category":"Error","file":"/main.ts","span":[130,5],"message":"Only standalone components/directives are allowed when 'strictStandalone' is enabled."},
+      {"code":"NG2023","category":"Error","file":"/main.ts","span":[188,5],"message":"Only standalone pipes are allowed when 'strictStandalone' is enabled."},
+      {"code":2339,"category":"Error","file":"/main.ts","span":[105,7],"message":"Property 'missing' does not exist on type 'A'."}
+     ]
+    }
+   ]
+ },
+ {
+  "name": "constants in declaration files",
+  "changes": ["NamedListsOfModules","BaseClassesInVariables"],
+  "tsconfig": "{\"compilerOptions\":{\"target\":\"es2022\",\"module\":\"es2022\",\"moduleResolution\":\"bundler\",\"strict\":true,\"noLib\":true,\"experimentalDecorators\":true,\"types\":[]},\"angularCompilerOptions\":{\"strictTemplates\":true},\"files\":[\"lib.d.ts\",\"main.ts\",\"base.d.ts\",\"widgets.d.ts\"]}",
+  "files": [
+   ["main.ts","import {\n  AnimationCallbackEvent, Component, CUSTOM_ELEMENTS_SCHEMA, Directive, EventEmitter, HostListener,\n  Input, Output, Pipe, TemplateRef, input, signal,\n} from '@angular/core';\nimport { NgForOf, NgIf } from '@angular/common';\nimport { LibModule, Other, Own } from './widgets';\n@Component({\n  selector: 'app-main',\n  imports: [LibModule, Own, Other],\n  template: `<lib-a></lib-a> <b own [a]=\"s\" [b]=\"s\"></b> <b other [a]=\"s\"></b>`,\n})\nexport class Main {\n  s = 's';\n}\n"],
+   ["base.d.ts","import * as i0 from '@angular/core';\nexport declare class Base {\n  a: number;\n  static ɵdir: i0.ɵɵDirectiveDeclaration<Base, never, never, { \"a\": { \"alias\": \"a\"; \"required\": false; }; }, {}, never, never, true, never>;\n}\nexport declare const Imported: typeof Base;\n"],
+   ["widgets.d.ts","import * as i0 from '@angular/core';\nimport { Base, Imported } from './base';\ndeclare const Local: typeof Base;\nexport declare class Own extends Local {\n  b: number;\n  static ɵdir: i0.ɵɵDirectiveDeclaration<Own, \"[own]\", never, { \"b\": { \"alias\": \"b\"; \"required\": false; }; }, {}, never, never, true, never>;\n}\nexport declare class Other extends Imported {\n  static ɵdir: i0.ɵɵDirectiveDeclaration<Other, \"[other]\", never, {}, {}, never, never, true, never>;\n}\nexport declare class LibA {\n  static ɵcmp: i0.ɵɵComponentDeclaration<LibA, \"lib-a\", never, {}, {}, never, never, true, never>;\n}\nexport declare const LIST: readonly [typeof LibA];\nexport declare class LibModule {\n  static ɵmod: i0.ɵɵNgModuleDeclaration<LibModule, never, never, typeof LIST>;\n}\n"]
+  ],
+  "reports": [
+    {
+     "from": "19.0.7",
+     "to": "21.2.28",
+     "diagnostics": [
+      {"code":2322,"category":"Error","file":"/main.ts","span":[402,1],"message":"Type 'string' is not assignable to type 'number'."},
+      {"code":"NG8001","category":"Error","file":"/main.ts","span":[370,7],"message":"'lib-a' is not a known element:\n1. If 'lib-a' is an Angular component, then verify that it is included in the '@Component.imports' of this component.\n2. If 'lib-a' is a Web Component then add 'CUSTOM_ELEMENTS_SCHEMA' to the '@Component.schemas' of this component to suppress this message."},
+      {"code":"NG8002","category":"Error","file":"/main.ts","span":[393,7],"message":"Can't bind to 'a' since it isn't a known property of 'b'."},
+      {"code":"NG8002","category":"Error","file":"/main.ts","span":[423,7],"message":"Can't bind to 'a' since it isn't a known property of 'b'."}
+     ]
+    },
+    {
+     "from": "22.0.8",
+     "to": "22.0.8",
+     "diagnostics": [
+      {"code":2322,"category":"Error","file":"/main.ts","span":[402,1],"message":"Type 'string' is not assignable to type 'number'."},
+      {"code":"NG8002","category":"Error","file":"/main.ts","span":[393,7],"message":"Can't bind to 'a' since it isn't a known property of 'b'."},
+      {"code":"NG8002","category":"Error","file":"/main.ts","span":[423,7],"message":"Can't bind to 'a' since it isn't a known property of 'b'."}
+     ]
+    },
+    {
+     "from": "22.2.2",
+     "to": "22.2.7",
+     "diagnostics": [
+      {"code":2322,"category":"Error","file":"/main.ts","span":[402,1],"message":"Type 'string' is not assignable to type 'number'."},
+      {"code":"NG8002","category":"Error","file":"/main.ts","span":[393,7],"message":"Can't bind to 'a' since it isn't a known property of 'b'. Find more at https://next.angular.dev/errors/NG8002"},
+      {"code":"NG8002","category":"Error","file":"/main.ts","span":[423,7],"message":"Can't bind to 'a' since it isn't a known property of 'b'. Find more at https://next.angular.dev/errors/NG8002"}
+     ]
+    },
+    {
+     "from": "22.3.4",
+     "to": "22.3.4",
+     "diagnostics": [
+      {"code":2322,"category":"Error","file":"/main.ts","span":[394,1],"message":"Type 'string' is not assignable to type 'number'."},
+      {"code":2322,"category":"Error","file":"/main.ts","span":[402,1],"message":"Type 'string' is not assignable to type 'number'."},
+      {"code":2322,"category":"Error","file":"/main.ts","span":[424,1],"message":"Type 'string' is not assignable to type 'number'."}
      ]
     }
    ]
@@ -3418,7 +3681,7 @@
      ]
     },
     {
-     "from": "22.2.7",
+     "from": "22.2.2",
      "to": "22.2.7",
      "diagnostics": [
       {"code":"NG8002","category":"Error","file":"/main.ts","span":[280,16],"message":"Can't bind to 'style!:onclick' since it isn't a known property of 'app-main'. Find more at https://next.angular.dev/errors/NG8002"},

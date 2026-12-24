@@ -253,7 +253,8 @@ impl ExtendedTemplateChecker {
                 &mut unused_lets,
             );
         };
-        TemplateVisitor { visit, is_in_structural_directive: false }.visit_all(template.nodes);
+        TemplateVisitor { visit, changes: template.changes, is_in_structural_directive: false }
+            .visit_all(template.nodes);
         if let Some(index) = self
             .template_checks
             .iter()

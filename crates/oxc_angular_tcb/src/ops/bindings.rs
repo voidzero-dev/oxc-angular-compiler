@@ -1,7 +1,7 @@
 //! Ported from `@angular/compiler`, `src/typecheck/ops/bindings.ts`.
 
 use oxc_angular_binder::changes::Change;
-use oxc_angular_binder::directive_matching::CssSelector;
+use oxc_angular_binder::directive_matching::{self, CssSelector};
 use oxc_angular_binder::offsets::SourceRange;
 use oxc_angular_binder::t2_api::{DirectiveOwner, ElementOrTemplate, MatchSource};
 use oxc_angular_compiler::AngularExpression;
@@ -159,7 +159,11 @@ pub(crate) fn get_bound_attributes<'t, 'a>(
     };
     // The inputs and attributes of a `*directive` are those of the element that has it.
     let has_only_microsyntax = tcb.config.changes.has(Change::OnlyMicrosyntaxInputs);
-    if !has_only_microsyntax || template.is_none_or(is_explicit_ng_template) {
+    let has_own_bindings = template.is_none_or(|template| {
+        let tag_name = template.tag_name.as_deref();
+        directive_matching::is_explicit_ng_template(tag_name, tcb.config.changes)
+    });
+    if !has_only_microsyntax || has_own_bindings {
         bound_inputs.extend(inputs_of(node).iter().filter_map(|attr| bound(attr, false)));
         bound_inputs.extend(attributes_of(node).iter().filter_map(|attr| text(attr, false)));
     }

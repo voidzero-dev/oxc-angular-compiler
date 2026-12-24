@@ -195,6 +195,19 @@ export class Blocks {}
 export class Box {}`,
     }),
   },
+  {
+    name: 'content projection of control flow with a declaration, and of boundaries',
+    changes: ['LetsInContentProjection', 'BoundariesInContentProjection'],
+    files: main(
+      `<app-box>@if (true) { @let a = 1; <b></b> }</app-box>
+<app-box>@boundary { <b></b><i></i> } @error { <b></b><i></i> }</app-box>`,
+      {
+        imports: 'Box',
+        before: `@Component({ selector: 'app-box', template: '<ng-content select="b"/><ng-content/>' })
+export class Box {}`,
+      },
+    ),
+  },
 
   // Extended diagnostics.
   {
@@ -338,6 +351,19 @@ export class Box {}`,
       before: "import { FieldTree, FormField } from '@angular/forms/signals';",
       body: 'a!: FieldTree<number>; b!: FieldTree<number | null>; c!: FieldTree<boolean>;',
     }),
+  },
+  {
+    name: 'limits of form fields for dates',
+    changes: ['LimitsOfDateInputs'],
+    files: main(
+      `<input type="date" [formField]="a" [min]="1"> <input type="number" [formField]="b" [max]="2">
+<input [type]="'time'" [formField]="a" min="3">`,
+      {
+        imports: 'FormField',
+        before: "import { FieldTree, FormField } from '@angular/forms/signals';",
+        body: 'a!: FieldTree<string>; b!: FieldTree<number>;',
+      },
+    ),
   },
   {
     name: 'bindings of form fields',
@@ -788,6 +814,78 @@ const GROUPS = [group(Later)];
 @switch (none || x) { @case ('a') { <b (click)="x.missing"></b> } }`,
       { imports: 'NgIf', body: "a = 1; s = 's'; n: { b: 1 } | null = null; none = null; x: 'a' | 'b' = 'a';" },
     ),
+  },
+  {
+    name: 'places of casts',
+    changes: ['PlacesInCasts'],
+    options: { angularCompilerOptions: { strictSafeNavigationTypes: false, ...EXTENDED.angularCompilerOptions } },
+    files: main('{{ a?.[0] }} {{ s()?.toFixed() }}', { body: 'a = [1]; s = signal(1);' }),
+  },
+  {
+    name: 'templates in namespaces',
+    changes: ['NgTemplatesInNamespaces'],
+    options: EXTENDED,
+    files: main('<svg><ng-template needs [also]="s"></ng-template></svg>', {
+      imports: 'Needs',
+      before: REQUIRED,
+      body: 's = signal(1);',
+    }),
+  },
+  {
+    name: 'components of other frameworks',
+    changes: ['ForeignComponents'],
+    files: main('<Button (a)="1"></Button>', {
+      before: 'declare const Button: unique symbol; declare const foreign: (component: unknown) => unknown;',
+      metadata: '\n  // @ts-ignore\n  foreignImports: [foreign(Button)],',
+    }),
+  },
+  {
+    name: 'classes under strictStandalone',
+    changes: [],
+    options: { angularCompilerOptions: { strictStandalone: true } },
+    files: {
+      'main.ts': `import { Component, NgModule, Pipe } from '@angular/core';
+@Component({ selector: 'app-a', template: '{{ missing }}', standalone: false }) export class A {}
+@Pipe({ name: 'p', standalone: false }) export class P { transform() {} }
+@NgModule({ declarations: [A, P], exports: [A, P] }) export class M {}
+`,
+    },
+  },
+  {
+    name: 'constants in declaration files',
+    changes: ['NamedListsOfModules', 'BaseClassesInVariables'],
+    files: {
+      'main.ts': component('<lib-a></lib-a> <b own [a]="s" [b]="s"></b> <b other [a]="s"></b>', {
+        imports: 'LibModule, Own, Other',
+        before: "import { LibModule, Other, Own } from './widgets';",
+        body: "s = 's';",
+      }),
+      'base.d.ts': `import * as i0 from '@angular/core';
+export declare class Base {
+  a: number;
+  static ɵdir: i0.ɵɵDirectiveDeclaration<Base, never, never, { "a": { "alias": "a"; "required": false; }; }, {}, never, never, true, never>;
+}
+export declare const Imported: typeof Base;
+`,
+      'widgets.d.ts': `import * as i0 from '@angular/core';
+import { Base, Imported } from './base';
+declare const Local: typeof Base;
+export declare class Own extends Local {
+  b: number;
+  static ɵdir: i0.ɵɵDirectiveDeclaration<Own, "[own]", never, { "b": { "alias": "b"; "required": false; }; }, {}, never, never, true, never>;
+}
+export declare class Other extends Imported {
+  static ɵdir: i0.ɵɵDirectiveDeclaration<Other, "[other]", never, {}, {}, never, never, true, never>;
+}
+export declare class LibA {
+  static ɵcmp: i0.ɵɵComponentDeclaration<LibA, "lib-a", never, {}, {}, never, never, true, never>;
+}
+export declare const LIST: readonly [typeof LibA];
+export declare class LibModule {
+  static ɵmod: i0.ɵɵNgModuleDeclaration<LibModule, never, never, typeof LIST>;
+}
+`,
+    },
   },
   {
     name: 'spans of typeof',

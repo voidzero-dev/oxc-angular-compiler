@@ -663,7 +663,9 @@ impl<'a> DecoratedClass<'_, '_, '_, 'a> {
             let place = self.place(field.span());
             is_core_enum(self.reader.names, self.scope, field).then_some((name, place))
         });
-        let foreign_imports = self.foreign_imports().filter(|_| is_standalone);
+        let foreign_imports = self.foreign_imports().filter(|_| {
+            is_standalone && self.reader.options.changes.has(Change::ForeignComponents)
+        });
         let schemas = if !is_standalone {
             None
         } else if self.field("schemas").is_some() {

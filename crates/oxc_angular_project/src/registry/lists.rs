@@ -9,6 +9,7 @@
 //!
 //! [`Owner::Parent`]: crate::reference::Owner::Parent
 
+use oxc_angular_binder::changes::Change;
 use oxc_angular_binder::offsets::SourceRange;
 
 use super::errors::{
@@ -106,9 +107,21 @@ pub(super) fn base_class<'p>(
     let BaseClass::Extends(value) = &registry.class(class).base else {
         return (ResolvedBase::None, Box::default());
     };
-    let mut evaluator = Evaluator::new(registry.project());
+    let project = registry.project();
+    // A variable of another file. One of the same file is no value in its record.
+    let is_variable = || match value {
+        Value::Reference(referenced) => {
+            let symbol = project.resolve(class.file, &referenced.symbol);
+            symbol.is_some_and(|symbol| matches!(symbol.kind, SymbolKind::Declaration(_)))
+        }
+        _ => false,
+    };
+    let is_dynamic = registry.is_in_declaration_file(class)
+        && !project.options().changes.has(Change::BaseClassesInVariables)
+        && is_variable();
+    let mut evaluator = Evaluator::new(project);
     let base = match evaluator.evaluate(class.file, value, Owner::None) {
-        Resolved::Class(base) => ResolvedBase::Class(base),
+        Resolved::Class(base) if !is_dynamic => ResolvedBase::Class(base),
         _ => ResolvedBase::Dynamic,
     };
     (base, evaluator.into_files(class.file).into())

@@ -33,7 +33,8 @@ struct Case {
 struct Reported {
     from: String,
     to: String,
-    diagnostics: Vec<Expected>,
+    /// Nothing if they crash.
+    diagnostics: Option<Vec<Expected>>,
 }
 
 impl File {
@@ -76,7 +77,8 @@ fn versions() {
             {
                 reported = reports.next().unwrap();
             }
-            let expected: String = reported.diagnostics.iter().map(Expected::lines).collect();
+            let Some(diagnostics) = &reported.diagnostics else { continue };
+            let expected: String = diagnostics.iter().map(Expected::lines).collect();
             let actual = file.report(case, version, None);
             report.compare_text(&format!("{} ({version})", case.name), &expected, &actual);
         }

@@ -33,6 +33,8 @@ pub enum SymbolQuery {
         span: SourceRange,
         /// What is special about it.
         kind: ExpressionKind,
+        /// Whether its place is that of what a cast or `!` is about, and not where that starts.
+        looks_in_casts: bool,
     },
     /// A variable of the template, by its span.
     Variable(SourceRange),
@@ -51,6 +53,8 @@ pub enum ExpressionKind {
         name_span: SourceRange,
         /// Whether it is found by the name alone, not with the reads after it.
         is_exact: bool,
+        /// Whether the block has it as `a?.b`.
+        is_native: bool,
     },
     /// Anything else.
     Other,
@@ -134,7 +138,7 @@ fn start_of(node: P<Node>, file: P<SourceFile>) -> u32 {
 }
 
 /// `getTcbPositionForNode`.
-fn tcb_position(node: P<Node>, file: P<SourceFile>) -> u32 {
+fn tcb_position(node: P<Node>, file: P<SourceFile>, looks_in_casts: bool) -> u32 {
     let inner = match node.kind() {
         Kind::PropertyAccessExpression => {
             return node.name().map_or(0, |name| start_of(name, file));
@@ -143,11 +147,12 @@ fn tcb_position(node: P<Node>, file: P<SourceFile>) -> u32 {
             let argument = node.as_element_access_expression().argument_expression;
             return start_of(argument, file);
         }
-        Kind::CallExpression | Kind::AsExpression | Kind::NonNullExpression => node.expression(),
+        Kind::CallExpression => node.expression(),
+        Kind::AsExpression | Kind::NonNullExpression if looks_in_casts => node.expression(),
         // `TypeReference` and `QualifiedName` are not nodes that a symbol is asked for.
         _ => None,
     };
-    inner.map_or_else(|| start_of(node, file), |inner| tcb_position(inner, file))
+    inner.map_or_else(|| start_of(node, file), |inner| tcb_position(inner, file, looks_in_casts))
 }
 
 impl Block {
@@ -210,7 +215,9 @@ impl Block {
     /// `getSymbol`.
     fn symbol(&self, query: SymbolQuery) -> Option<SymbolLocation> {
         match query {
-            SymbolQuery::Expression { span, kind } => self.expression(span, kind),
+            SymbolQuery::Expression { span, kind, looks_in_casts } => {
+                self.expression(span, kind, looks_in_casts)
+            }
             SymbolQuery::Variable(span) => {
                 let node = self.first(span, |node| node.kind() == Kind::VariableDeclaration)?;
                 let is_for_of = node
@@ -228,16 +235,24 @@ impl Block {
 
     /// `localVarLocation`.
     fn local_variable(&self, declaration: P<Node>) -> Option<SymbolLocation> {
-        let position = tcb_position(declaration.name()?, self.file);
+        let position = start_of(declaration.name()?, self.file);
         Some(SymbolLocation { position, type_range: None })
     }
 
     /// `getSymbolOfTemplateExpression`.
-    fn expression(&self, span: SourceRange, kind: ExpressionKind) -> Option<SymbolLocation> {
+    fn expression(
+        &self,
+        span: SourceRange,
+        kind: ExpressionKind,
+        looks_in_casts: bool,
+    ) -> Option<SymbolLocation> {
         let mut node = None;
         // Property reads in templates usually map to a `PropertyAccessExpression`
         // (e.g. `ctx.foo`) so try looking for one first.
-        if kind != ExpressionKind::Other {
+        if !matches!(
+            kind,
+            ExpressionKind::Other | ExpressionKind::SafePropertyRead { is_native: false, .. }
+        ) {
             node = self.first(span, |node| node.kind() == Kind::PropertyAccessExpression);
         }
         // Otherwise fall back to searching for any AST node.
@@ -248,7 +263,7 @@ impl Block {
         // In that form, the full source span does not always map to a single node,
         // so fall back to resolving from the property name span.
         if node.is_none()
-            && let ExpressionKind::SafePropertyRead { name_span, is_exact } = kind
+            && let ExpressionKind::SafePropertyRead { name_span, is_exact, is_native: true } = kind
         {
             node = self.first(name_span, |_| true).map(|name| {
                 let mut node = name;
@@ -278,7 +293,7 @@ impl Block {
             _ => node,
         };
         Some(SymbolLocation {
-            position: tcb_position(target, self.file),
+            position: tcb_position(target, self.file, looks_in_casts),
             type_range: Some((start_of(node, self.file), node.end().source_offset()?)),
         })
     }
@@ -451,6 +466,7 @@ impl Candidate {
                 SymbolQuery::Expression {
                     span,
                     kind: ExpressionKind::SafePropertyRead { name_span, .. },
+                    ..
                 } => (span, Some(name_span)),
                 SymbolQuery::Expression { span, .. }
                 | SymbolQuery::Variable(span)

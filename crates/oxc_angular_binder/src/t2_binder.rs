@@ -673,7 +673,7 @@ impl<'t, 'a> DirectiveBinder<'t, 'a> {
         let mut matched_directives = Vec::new();
 
         if let Some(DirectiveMatcher::Selector(matcher)) = self.directive_matcher {
-            if let Some(name) = self.css_selector.assign(node) {
+            if let Some(name) = self.css_selector.assign(node, self.changes) {
                 self.fail(BindError::UnsupportedName(name.to_string()));
             }
             matcher.match_selector(&self.css_selector, |_, results| {

@@ -15,6 +15,7 @@ use oxc_angular_compiler::parser::html::split_ns_name;
 pub use oxc_angular_compiler::pipeline::selector::CssSelector;
 use rustc_hash::FxHashMap;
 
+use crate::changes::{Change, Changes};
 use crate::t2_api::ElementOrTemplate;
 
 /// JavaScript's `toLowerCase`, without a copy if there is nothing to change.
@@ -65,6 +66,16 @@ pub(crate) fn is_ng_template(tag_name: &str) -> bool {
     split_ns_name(tag_name).1 == "ng-template"
 }
 
+/// Whether the attributes of a tag are what the directives of a template are found by. If not, it
+/// is the tag of an element with a structural directive.
+pub fn is_explicit_ng_template(tag_name: Option<&str>, changes: Changes) -> bool {
+    let is_there = |name| {
+        name == "ng-template"
+            || changes.has(Change::NgTemplatesInNamespaces) && is_ng_template(name)
+    };
+    tag_name.is_some_and(is_there)
+}
+
 /// The number that a key of an object stands for if it is an array index. JavaScript lists these
 /// keys before the others, in the order of the numbers.
 fn array_index(key: &str) -> Option<u32> {
@@ -79,7 +90,11 @@ impl<'n> NodeSelector<'n> {
     ///
     /// Returns the first name that upstream throws `Unsupported format` for, because it starts with
     /// a colon and has no second one. The selector has such a name as it is.
-    pub(crate) fn assign(&mut self, node: ElementOrTemplate<'n, '_>) -> Option<&'n str> {
+    pub(crate) fn assign(
+        &mut self,
+        node: ElementOrTemplate<'n, '_>,
+        changes: Changes,
+    ) -> Option<&'n str> {
         self.class_names.clear();
         self.attrs.clear();
         let element_name = match node {
@@ -88,7 +103,7 @@ impl<'n> NodeSelector<'n> {
                 node.name.as_str()
             }
             ElementOrTemplate::Template(node) => {
-                if node.tag_name.as_deref().is_some_and(is_ng_template) {
+                if is_explicit_ng_template(node.tag_name.as_deref(), changes) {
                     self.collect_attributes(&node.attributes, &node.inputs, &node.outputs);
                 } else {
                     for attribute in &node.template_attrs {
@@ -435,8 +450,11 @@ impl<T> SelectorlessMatcher<T> {
 /// Upstream throws for names such as `[:foo]`. There is no need to handle that here, because a
 /// template that has one cannot be bound: see
 /// [`BindError::UnsupportedName`](crate::t2_binder::BindError::UnsupportedName).
-pub fn create_css_selector_from_node<'t>(node: ElementOrTemplate<'t, '_>) -> NodeSelector<'t> {
+pub fn create_css_selector_from_node<'t>(
+    node: ElementOrTemplate<'t, '_>,
+    changes: Changes,
+) -> NodeSelector<'t> {
     let mut selector = NodeSelector::default();
-    selector.assign(node);
+    selector.assign(node, changes);
     selector
 }

@@ -466,7 +466,10 @@ impl<'t, 'a> TcbExprTranslator<'_, 't, 'a> {
         self.print_wrapped(&ast.receiver, out);
         out.push_str(access);
         out.push_str(&ast.name);
-        push_span(out, self.offsets.absolute_span(ast.name_span));
+        // It had no span after `(a as any)` at first.
+        if access != " as any)." || self.config.changes.has(Change::OperandsAsText) {
+            push_span(out, self.offsets.absolute_span(ast.name_span));
+        }
         out.push_str(end);
         self.span(ast.source_span)
     }

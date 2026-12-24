@@ -1,13 +1,12 @@
 //! Ensures Signals are invoked when used in template interpolations.
 
 use oxc_angular_binder::changes::{Change, Changes};
+use oxc_angular_binder::directive_matching::is_explicit_ng_template;
 use oxc_angular_binder::t2_api::{DirectiveId, DirectiveOwner};
 use oxc_angular_compiler::ast::expression::{AbsoluteSourceSpan, AngularExpression, BindingType};
 use oxc_angular_compiler::ast::r3::R3TemplateAttr;
 
-use crate::extended::api::{
-    Attribute, TemplateContext, VisitedNode, as_property_read, is_ng_template,
-};
+use crate::extended::api::{Attribute, TemplateContext, VisitedNode, as_property_read};
 use crate::probe::{Candidate, Question};
 
 /// `ast instanceof PrefixNot ? ast.expression : ast`.
@@ -53,7 +52,9 @@ pub fn visit_node<'a>(ctx: &mut TemplateContext<'_, '_, 'a>, visited: VisitedNod
                 check_bound_attribute(ctx, directives, attribute);
             }
         }
-        VisitedNode::Template(node) if node.tag_name.as_deref().is_some_and(is_ng_template) => {
+        VisitedNode::Template(node)
+            if is_explicit_ng_template(node.tag_name.as_deref(), ctx.template.changes) =>
+        {
             let directives = bound.get_directives_of_node(DirectiveOwner::Template(node));
             let inputs = node.inputs.iter().map(|node| Attribute { node, is_template_attr: false });
             let template_attrs = node.template_attrs.iter().filter_map(|attr| match attr {

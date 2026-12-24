@@ -98,14 +98,19 @@ impl TcbNativeFieldOp<'_, '_> {
     }
 
     /// Bindings that aren't supported on signal form fields.
-    fn is_unsupported_binding_field(&self, name: &str, has_dynamic_type: bool) -> bool {
+    fn is_unsupported_binding_field(
+        &self,
+        name: &str,
+        has_dynamic_type: bool,
+        changes: Changes,
+    ) -> bool {
         let is_possibly_date_or_time = has_dynamic_type
             || matches!(
                 self.input_type,
                 Some("date" | "time" | "month" | "week" | "datetime-local")
             );
         match name {
-            "min" | "max" => !is_possibly_date_or_time,
+            "min" | "max" if changes.has(Change::LimitsOfDateInputs) => !is_possibly_date_or_time,
             "value" => self.input_type != Some("radio"),
             "checked" | "maxlength" | "minlength" => true,
             _ => FORM_CONTROL_INPUT_FIELDS.contains(&name),
@@ -154,8 +159,9 @@ impl<'t, 'a> TcbOp<'t, 'a> for TcbNativeFieldOp<'t, 'a> {
         let field_binding = field_binding(tcb, node)?;
 
         let has_dynamic_type = self.has_dynamic_type();
+        let changes = tcb.config.changes;
         check_unsupported_field_bindings(node, tcb, |name| {
-            self.is_unsupported_binding_field(name, has_dynamic_type)
+            self.is_unsupported_binding_field(name, has_dynamic_type, changes)
         });
 
         let expected_type =

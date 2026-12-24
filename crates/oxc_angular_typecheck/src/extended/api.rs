@@ -4,6 +4,7 @@
 //! `CombinedRecursiveAstVisitor` (`compiler/src/combined_visitor.ts`).
 
 use oxc_angular_binder::changes::{Change, Changes};
+use oxc_angular_binder::directive_matching::is_explicit_ng_template;
 use oxc_angular_binder::offsets::{OffsetMap, SourceRange};
 use oxc_angular_binder::t2_api::TemplateEntity;
 use oxc_angular_binder::t2_binder::R3BoundTarget;
@@ -15,7 +16,6 @@ use oxc_angular_compiler::ast::r3::{
     R3Directive, R3Element, R3ForLoopBlock, R3IcuPlaceholder, R3IfBlock, R3LetDeclaration, R3Node,
     R3SwitchBlock, R3Template, R3TemplateAttr, R3TextAttribute,
 };
-use oxc_angular_compiler::parser::html::split_ns_name;
 use oxc_span::Span;
 
 use crate::check_file::{FindingPlace, RelatedMessage, TemplateFinding};
@@ -44,11 +44,6 @@ pub struct CheckedTemplate<'t, 'a> {
     /// The file that has the template: the source file, or the text of an indirect or external
     /// template.
     pub file: &'t SourceText,
-}
-
-/// `isNgTemplate`.
-pub fn is_ng_template(tag_name: &str) -> bool {
-    split_ns_name(tag_name).1 == "ng-template"
 }
 
 /// An attribute, and where it is.
@@ -138,12 +133,18 @@ impl<'t, 'a> CheckedTemplate<'t, 'a> {
             (_, AngularExpression::SafePropertyRead(read)) => {
                 let name_span = self.offsets.absolute_span(read.name_span);
                 let is_exact = self.changes.has(Change::SafeNavigationChains);
-                let kind = ExpressionKind::SafePropertyRead { name_span, is_exact };
+                let is_native = self.changes.has(Change::NativeSafeNavigation);
+                let kind = ExpressionKind::SafePropertyRead { name_span, is_exact, is_native };
                 (read.source_span, kind)
             }
             _ => (node.source_span(), ExpressionKind::Other),
         };
-        Some(SymbolQuery::Expression { span: self.offsets.absolute_span(span), kind })
+        let looks_in_casts = self.changes.has(Change::PlacesInCasts);
+        Some(SymbolQuery::Expression {
+            span: self.offsets.absolute_span(span),
+            kind,
+            looks_in_casts,
+        })
     }
 
     /// `getSymbolOfNode(...)` if its kind is `Variable` or `LetDeclaration`.
@@ -268,6 +269,8 @@ pub fn sorted_by_source<T>(
 /// `TemplateVisitor`: calls `visit` for each node of a template, before those in it.
 pub struct TemplateVisitor<F> {
     pub visit: F,
+    /// The changes that the version of Angular has.
+    pub changes: Changes,
     /// Whether it is in the attributes of a structural directive, such as `*ngIf`.
     pub is_in_structural_directive: bool,
 }
@@ -374,7 +377,8 @@ impl<'t, 'a: 't, F: FnMut(VisitedNode<'t, 'a>, bool)> TemplateVisitor<F> {
 
     fn template(&mut self, node: &'t R3Template<'a>) {
         self.found(VisitedNode::Template(node));
-        let (inputs, outputs) = if node.tag_name.as_deref().is_some_and(is_ng_template) {
+        let is_explicit = is_explicit_ng_template(node.tag_name.as_deref(), self.changes);
+        let (inputs, outputs) = if is_explicit {
             (&node.inputs[..], &node.outputs[..])
         } else {
             // Only visit input/outputs if this isn't an inline template node generated for a
@@ -386,7 +390,7 @@ impl<'t, 'a: 't, F: FnMut(VisitedNode<'t, 'a>, bool)> TemplateVisitor<F> {
         self.directives(&node.directives);
         // `templateAttrs` aren't transferred over to the inner element so we always have to visit
         // them.
-        self.is_in_structural_directive = !node.tag_name.as_deref().is_some_and(is_ng_template);
+        self.is_in_structural_directive = !is_explicit;
         for attr in &node.template_attrs {
             match attr {
                 R3TemplateAttr::Text(node) => self

@@ -157,11 +157,15 @@ changes! {
     NoFieldDirective: release(21, 0, 9), release(21, 1, 0);
     /// The value of a number input can be `null` (30f091475).
     NullInNumberInputs: rc(21, 2, 0);
+    /// `min` and `max` can be bound on inputs for dates (1f30aacbe).
+    LimitsOfDateInputs: next(22, 0, 11);
     /// The value of a text input can be a number too (41b1410cb).
     NumbersInTextInputs: next(22, 0, 5);
 
     // Expressions.
 
+    /// The place of `a as any` in a block is that of `a`, and not where it starts (921814034).
+    PlacesInCasts: next(22, 0, 7);
     /// The spans of `typeof a` and `void a` are not those of `a` (3a56c1367).
     SpansOfTypeofAndVoid: release(21, 0, 7), rc(21, 1, 0);
     /// The parser keeps parentheses (d4cfeb0a8).
@@ -205,8 +209,20 @@ changes! {
     UnclaimedEventNames: rc(22, 2, 0);
     /// There is `strictUnknownElements`.
     UnknownElementTypes: next(22, 3, 0);
+    /// An `<ng-template>` in `<svg>` or `<math>` has the directives that its attributes match
+    /// (a9d6b2fff).
+    NgTemplatesInNamespaces: release(22, 2, 2), next(22, 3, 1);
+    /// `foreignImports` (88b0e420c).
+    ForeignComponents: next(22, 1, 0);
     /// There is `strictNgTemplateTypes` (e4f67442b).
     NgTemplateTypes: rc(22, 3, 0);
+
+    // Declaration files.
+
+    /// The lists of the type of an NgModule can be `typeof LIST` (06b004ec5).
+    NamedListsOfModules: rc(22, 0, 2);
+    /// `declare const Base: typeof A; class B extends Base` has the metadata of `A` (a614bd23c).
+    BaseClassesInVariables: next(22, 3, 0);
 
     // Blocks of host bindings and events.
 
@@ -256,6 +272,10 @@ changes! {
     CategoriesOfExternalTemplates: release(20, 0, 7), release(20, 1, 0);
     /// The value that is written to a variable is checked for more of them (6ea13efc2).
     WritesInWrittenValues: next(22, 3, 0);
+    /// NG8011 does not count `@let` declarations (439d495aa).
+    LetsInContentProjection: release(22, 2, 2), next(22, 3, 1);
+    /// NG8011 is also about `@boundary` (d9bd68258).
+    BoundariesInContentProjection: release(22, 2, 3), next(22, 3, 2);
     /// `@defer (when a)` is about functions that are not called, as an `if` is (f90e5565e).
     ConditionsOfDeferTriggers: release(21, 1, 6), release(21, 2, 0);
     /// `@for (a of b && c; …)` is about `(b && c)!`, and not about `b && c!`. The operand has a

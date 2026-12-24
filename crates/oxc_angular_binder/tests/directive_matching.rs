@@ -4,6 +4,7 @@
 use std::fmt::Write;
 
 use oxc_allocator::Allocator;
+use oxc_angular_binder::changes::Changes;
 use oxc_angular_binder::directive_matching::{
     NodeSelector, SelectorMatcher, SelectorlessMatcher, create_css_selector_from_node,
 };
@@ -79,7 +80,7 @@ fn matches_like_upstream() {
             visit(nodes, &mut |node| {
                 let mut ids = String::new();
                 let is_match = matcher.match_selector(
-                    &create_css_selector_from_node(node),
+                    &create_css_selector_from_node(node, Changes::NEWEST),
                     |selector, &index| {
                         write!(ids, " {index}.{}", names(index, selector)).unwrap();
                     },

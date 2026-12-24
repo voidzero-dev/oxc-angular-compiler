@@ -1,5 +1,6 @@
 //! Ported from `@angular/compiler`, `src/typecheck/ops/content_projection.ts`.
 
+use oxc_angular_binder::changes::{Change, Changes};
 use oxc_angular_binder::directive_matching::{
     CssSelector, SelectorMatcher, create_css_selector_from_node,
 };
@@ -35,8 +36,12 @@ impl<'t, 'a> TcbOp<'t, 'a> for TcbControlFlowContentProjectionOp<'t, 'a> {
     const OPTIONAL: bool = false;
 
     fn execute(self, tcb: &mut Context<'_, 't, 'a>, _scope: Scope) -> Option<TcbIdentifier> {
-        let control_flow_to_check =
-            find_potential_control_flow_nodes(self.children, tcb.host_preserve_whitespaces);
+        let changes = tcb.config.changes;
+        let control_flow_to_check = find_potential_control_flow_nodes(
+            self.children,
+            tcb.host_preserve_whitespaces,
+            changes,
+        );
         if control_flow_to_check.is_empty() {
             return None;
         }
@@ -63,7 +68,7 @@ impl<'t, 'a> TcbOp<'t, 'a> for TcbControlFlowContentProjectionOp<'t, 'a> {
                     R3Node::Template(node) => ElementOrTemplate::Template(node),
                     _ => continue,
                 };
-                let selector = create_css_selector_from_node(child);
+                let selector = create_css_selector_from_node(child, changes);
                 matcher.match_selector(&selector, |_, original_selector| {
                     tcb.oob_recorder.control_flow_preventing_content_projection(
                         tcb.id,
@@ -85,10 +90,11 @@ impl<'t, 'a> TcbOp<'t, 'a> for TcbControlFlowContentProjectionOp<'t, 'a> {
 fn find_potential_control_flow_nodes<'t, 'a>(
     children: &'t [R3Node<'a>],
     preserves_whitespaces: bool,
+    changes: Changes,
 ) -> Vec<(ControlFlowNode<'t, 'a>, &'t [R3Node<'a>])> {
     let mut result = Vec::new();
     let mut check = |node, children: &'t [R3Node<'a>]| {
-        if should_check(children, preserves_whitespaces) {
+        if should_check(children, preserves_whitespaces, changes) {
             result.push((node, children));
         }
     };
@@ -113,7 +119,7 @@ fn find_potential_control_flow_nodes<'t, 'a>(
             }
             // `@error` blocks aren't checked, because they don't copy the
             // tag name and attributes of their root node for content projection.
-            R3Node::BoundaryBlock(child) => {
+            R3Node::BoundaryBlock(child) if changes.has(Change::BoundariesInContentProjection) => {
                 check(ControlFlowNode::BoundaryBlock(child), &child.children);
             }
             _ => {}
@@ -122,12 +128,13 @@ fn find_potential_control_flow_nodes<'t, 'a>(
     result
 }
 
-fn should_check(children: &[R3Node<'_>], preserves_whitespaces: bool) -> bool {
+fn should_check(children: &[R3Node<'_>], preserves_whitespaces: bool, changes: Changes) -> bool {
     // Check the number of root nodes while skipping empty text where relevant.
     let mut root_nodes = children.iter().filter(|child| match child {
         // `@let` declarations don't render anything so they don't affect content projection. And
         // upstream has no comments here.
-        R3Node::LetDeclaration(_) | R3Node::Comment(_) => false,
+        R3Node::LetDeclaration(_) => !changes.has(Change::LetsInContentProjection),
+        R3Node::Comment(_) => false,
         // Normally `preserveWhitespaces` would have been accounted for during parsing, however
         // in `ngtsc/annotations/component/src/resources.ts#parseExtractedTemplate` we enable
         // `preserveWhitespaces` to preserve the accuracy of source maps diagnostics. This means

@@ -45,7 +45,7 @@ function writeCase(test, directory) {
   }
 }
 
-/** Prints what the packages of `ANGULAR_PACKAGES` report for each case. */
+/** Prints what the packages of `ANGULAR_PACKAGES` report for each case, or `null` if they crash. */
 async function printReports() {
   const { fromCompare, ts } = require('../../../oxc_angular_tcb/tools/oracle/upstream.cjs')
   const { Describer } = require('./describe.cjs')
@@ -61,6 +61,7 @@ async function printReports() {
       const config = ng.readConfiguration(path.join(directory, 'tsconfig.json'), { noEmit: true })
       const { diagnostics } = config.errors.length > 0 ? config : ng.performCompilation(config)
       const all = config.errors.length > 0 ? config.errors : diagnostics
+      if (all.some(({ code }) => code === ng.UNKNOWN_ERROR_CODE)) return null
       return all.map((diagnostic) => compact(describer.diagnostic(diagnostic)))
     } finally {
       fs.rmSync(directory, { recursive: true, force: true })
@@ -99,7 +100,8 @@ function print(golden) {
               {
                 from: JSON.stringify(from),
                 to: JSON.stringify(to),
-                diagnostics: list(diagnostics.map((it) => JSON.stringify(it)), '      '),
+                diagnostics:
+                  diagnostics && list(diagnostics.map((it) => JSON.stringify(it)), '      '),
               },
               '     ',
             ),

@@ -11,31 +11,36 @@
 //! reference. The registry finds the classes, see [`crate::registry::lists`].
 
 use oxc_allocator::Allocator;
-use oxc_ast::ast::{Class, PropertyKey, TSLiteral, TSSignature, TSTupleElement, TSType};
+use oxc_angular_binder::changes::{Change, Changes};
+use oxc_ast::ast::{
+    Class, Expression as Node, PropertyKey, TSLiteral, TSSignature, TSTupleElement, TSType,
+};
+use oxc_span::GetSpan;
 
 use crate::options::Options;
 use crate::parsed::ParsedFile;
 use crate::record::{
-    ClassRecord, ComponentRecord, DirectiveRecord, Expression, FileRecord, InputRecord, Local,
-    Name, NgContentSelectors, NgModuleRecord, OutputRecord, PipeRecord, Value,
+    BaseClass, ClassRecord, ComponentRecord, DirectiveRecord, Expression, FileRecord, InputRecord,
+    Local, Name, NgContentSelectors, NgModuleRecord, OutputRecord, PipeRecord, Value,
 };
 use crate::sources::declarations::read_names;
 use crate::sources::members::read_type_check_members;
-use crate::sources::names::{Names, ScopeId, StaticNode, static_members};
+use crate::sources::names::{Bound, Meaning, Names, ScopeId, StaticNode, static_members};
 use crate::sources::values::Interpreter;
 
 /// Reads a declaration file.
 pub fn read_typings(
     path: &str,
     text: &str,
-    _options: &Options,
+    options: &Options,
     allocator: &Allocator,
 ) -> FileRecord {
     let Some(file) = ParsedFile::parse(path, text, allocator) else {
         return FileRecord { is_declaration_file: true, ..FileRecord::default() };
     };
     let names = Names::new(&file, true);
-    let reader = Definitions { file: &file, names: &names, values: Interpreter::new(&names, None) };
+    let values = Interpreter::new(&names, None);
+    let reader = Definitions { file: &file, names: &names, values, changes: options.changes };
     read_names(&names, |class, record| reader.read(class, record))
 }
 
@@ -45,10 +50,19 @@ struct Definitions<'n, 'f, 'a> {
     file: &'n ParsedFile<'a>,
     names: &'n Names<'f, 'a>,
     values: Interpreter<'n, 'f, 'a>,
+    changes: Changes,
 }
 
 impl<'a> Definitions<'_, '_, 'a> {
     fn read(&self, class: &'a Class<'a>, record: &mut ClassRecord) {
+        if let Some(heritage) = &class.heritage
+            && !self.changes.has(Change::BaseClassesInVariables)
+            && let Node::Identifier(id) = &heritage.expression
+            && let Meaning::Bound(_, Bound::Variable { .. }) =
+                self.names.value(self.scope(class), &id.name)
+        {
+            record.base = BaseClass::Extends(Value::Dynamic(self.file.place(id.span)));
+        }
         let members = static_members(class);
         let find = |names: &[&str]| members.iter().find(|(name, _)| names.contains(name));
         // `hasInjectableFields`
@@ -76,7 +90,14 @@ impl<'a> Definitions<'_, '_, 'a> {
                         value: Value::Array(Box::default()),
                         place: self.file.place(never.span),
                     },
-                    ty => self.values.evaluate_type(ty, scope),
+                    TSType::TSTupleType(_) => self.values.evaluate_type(ty, scope),
+                    ty if self.changes.has(Change::NamedListsOfModules) => {
+                        self.values.evaluate_type(ty, scope)
+                    }
+                    ty => Expression {
+                        value: Value::Array(Box::default()),
+                        place: self.file.place(ty.span()),
+                    },
                 })
             };
             record.ng_module = Some(Box::new(NgModuleRecord {
