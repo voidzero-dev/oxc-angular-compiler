@@ -66,10 +66,3 @@
 +  The last overload gave the following error.
      Object literal may only specify known properties, and 'initialValue' does not exist in type 'InputOptionsWithTransform<unknown, unknown>'.
 +  - Error TS2771 at /node_modules/@angular/core/types/core.d.ts:7996+105: The last overload is declared here.
-
-### ngtsc: ngtsc behavioral tests unwrapping ModuleWithProviders functions should extract the generic type if it is provided as qualified type name
-@@ -0,0 +1,4 @@
-+Error NG1010 at /test.ts:123+24: Value at position 0 in the NgModule.imports of TestModule is not a reference
-+  Value could not be determined statically.
-+  - Message TS0 at /test.ts:124+20: Unable to evaluate this expression statically.
-+  - Message TS0 at /test.ts:124+12: Unknown reference.
