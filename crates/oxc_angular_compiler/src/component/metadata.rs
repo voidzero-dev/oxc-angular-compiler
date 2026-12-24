@@ -699,6 +699,13 @@ impl AngularVersion {
         ])
     }
 
+    /// Check if a host binding `[style!x]` is a `[style]` binding and `[class!x]` binds the class
+    /// `x`, and if any host property name loses a trailing `!important` (before v22.3.2; there is
+    /// no v22.3.1). Later versions strip `!important` after `style.` and `class.` only.
+    pub fn reads_bang_host_bindings(&self) -> bool {
+        self.cmp_release(&Self::new(22, 3, 2)).is_lt()
+    }
+
     /// Check if the JIT transform writes `transform: undefined` into the
     /// `Input` decorator of an `input()` field, not of a `model()` one (before
     /// v22.3.0-next.3, checked against the published compilers).

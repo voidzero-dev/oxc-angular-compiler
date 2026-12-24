@@ -3235,7 +3235,6 @@ pub fn host_errors<'k, 'a: 'k>(
     entries: impl Iterator<Item = (&'k str, &'k str)> + Clone,
     angular_version: Option<AngularVersion>,
 ) -> std::vec::Vec<String> {
-    let namespaced = angular_version.is_none_or(|v| v.verifies_namespaced_host_bindings());
     let syntax = TemplateSyntax::of(angular_version);
     // `verifyHostBindings` (compiler.ts) collects every error, in this order,
     // and ngtsc joins their messages with "\n" into one NG5001:
@@ -3287,8 +3286,9 @@ pub fn host_errors<'k, 'a: 'k>(
         errors.extend(host_expression_errors(allocator, expression, kind, syntax));
     }
     if angular_version.is_none_or(|v| v.rejects_template_event_attribute_bindings()) {
-        errors
-            .extend(properties.filter_map(|(prop, _)| host_property_event_error(prop, namespaced)));
+        errors.extend(
+            properties.filter_map(|(prop, _)| host_property_event_error(prop, angular_version)),
+        );
     }
     errors
 }
@@ -3377,11 +3377,22 @@ fn host_property_name_error(prop: &str) -> Option<String> {
 /// `[prop]`): binding a host property or attribute to an event (`[onclick]`,
 /// `[attr.onload]`) is disallowed.
 ///
-/// With `namespaced` (22.3.0-rc.0+), `class.` / `style.` names are skipped, a
-/// name that starts with a colon (`[attr.:foo]`, `[:foo]`) is an error, and the
-/// local name after the last `:` is tested (`[attr.xlink:onclick]`).
-fn host_property_event_error(prop: &str, namespaced: bool) -> Option<String> {
-    if namespaced && ["class.", "style.", "class!", "style!"].iter().any(|p| prop.starts_with(p)) {
+/// From 22.3.0-rc.0, `class.` / `style.` names are skipped (and `class!` / `style!`
+/// ones, before 22.3.2), a name that starts with a colon (`[attr.:foo]`, `[:foo]`)
+/// is an error, and the local name after the last `:` is tested
+/// (`[attr.xlink:onclick]`).
+fn host_property_event_error(
+    prop: &str,
+    angular_version: Option<AngularVersion>,
+) -> Option<String> {
+    let namespaced = angular_version.is_none_or(|v| v.verifies_namespaced_host_bindings());
+    if namespaced && (prop.starts_with("class.") || prop.starts_with("style.")) {
+        return None;
+    }
+    if namespaced
+        && (prop.starts_with("class!") || prop.starts_with("style!"))
+        && angular_version.is_some_and(|v| v.reads_bang_host_bindings())
+    {
         return None;
     }
     let is_attr = prop.starts_with("attr.");
@@ -3415,10 +3426,13 @@ fn host_property_event_error(prop: &str, namespaced: bool) -> Option<String> {
 /// The error ngtsc reports for a `@HostBinding` whose host property name is
 /// `prop` (its argument, or the member name): from 22.3.0-rc.0 it runs
 /// `verifyHostBindings` for each one, with `prop` as its only property.
-pub(crate) fn host_binding_decorator_error(prop: &str) -> Option<String> {
+pub(crate) fn host_binding_decorator_error(
+    prop: &str,
+    angular_version: Option<AngularVersion>,
+) -> Option<String> {
     let errors: std::vec::Vec<String> = host_property_name_error(prop)
         .into_iter()
-        .chain(host_property_event_error(prop, true))
+        .chain(host_property_event_error(prop, angular_version))
         .collect();
     (!errors.is_empty()).then(|| errors.join("\n"))
 }
