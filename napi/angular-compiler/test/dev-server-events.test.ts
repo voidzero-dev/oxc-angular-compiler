@@ -487,7 +487,7 @@ describe('an update that fails', () => {
       err: { message: expect.stringContaining(message), plugin: '@oxc-angular/vite', stack: '' },
     })
     if (loc) {
-      expect(error).toMatchObject({ err: { loc: { ...loc, file: normalizePath(path(file)) } } })
+      expect(error).toMatchObject({ err: { loc: { ...loc, file: path(file) } } })
     }
 
     expect(await edit(file, fixed)).toContain(UPDATE)

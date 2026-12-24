@@ -95,7 +95,7 @@ describe('an error', () => {
     })
     const error = await code('/a.ts').catch((e) => e)
     expect(error.message).toMatch(/^NG5002: Parser Error: .*\n\.\/a\.html:2:3$/)
-    expect(error.id).toBe(join(root, 'app/a.html'))
+    expect(error.id).toBe(normalizePath(join(root, 'app/a.html')))
     expect(error.loc).toMatchObject({ line: 2, column: 2 })
     expect(error.frame).toBe('1  |  <b>\n2  |    {{ a b }}</b>\n   |    ^')
   })
