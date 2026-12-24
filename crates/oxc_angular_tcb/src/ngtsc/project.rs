@@ -710,10 +710,9 @@ impl<'r> ReferenceEmitter<'r> for ProjectEmitter<'r> {
                     let reference = Reference { owner, ..Reference::to(class) };
                     return self.emit_class(&reference, into, flags);
                 }
-                // The registry has no way to say the owner for these.
                 _ => {}
             }
         }
-        self.0.emit_type(file, name, into)
+        self.0.emit_type_from(file, name, owner, into, import_flags(flags))
     }
 }

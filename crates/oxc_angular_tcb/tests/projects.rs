@@ -1,6 +1,6 @@
 //! Compares the check files that are made from the files of a project with those of ngtsc.
 //!
-//! The projects are the fixtures of `oxc_angular_project`. Others need recordings of
+//! The projects are the fixtures of `oxc_angular_project` and `golden/projects`. Others need recordings of
 //! `main.cjs contexts project` in `$ORACLE_GOLDEN/contexts` and their directories in
 //! `$ORACLE_PROJECTS`, by the same names.
 
@@ -21,6 +21,10 @@ use crate::contexts::{DOC_PAGE_BASE_URL, describe_genesis, expected_genesis};
 use crate::support::compare::Comparison;
 use crate::support::golden;
 
+/// The directories in `tests/golden/projects`.
+const PROJECTS: [&str; 1] = ["transforms"];
+
+/// Those of `oxc_angular_project`.
 const FIXTURES: [&str; 10] = [
     "errors",
     "inheritance",
@@ -54,9 +58,13 @@ fn projects() -> Vec<Recorded> {
         None => {
             let goldens = crates.join("oxc_angular_tcb/tests/golden/contexts");
             let fixtures = crates.join("oxc_angular_project/tests/fixtures");
-            let of =
-                |name: &str| (format!("project_{name}"), fixtures.clone(), fixtures.join(name));
-            (goldens, FIXTURES.iter().map(|name| of(name)).collect::<Vec<_>>())
+            let own = crates.join("oxc_angular_tcb/tests/golden/projects");
+            let of = |root: &Path, name: &str| {
+                (format!("project_{name}"), root.to_path_buf(), root.join(name))
+            };
+            let fixtures = FIXTURES.iter().map(|name| of(&fixtures, name));
+            let own = PROJECTS.iter().map(|name| of(&own, name));
+            (goldens, fixtures.chain(own).collect::<Vec<_>>())
         }
         Some(goldens) => {
             let projects = std::env::var_os("ORACLE_PROJECTS").map(PathBuf::from);
