@@ -77,21 +77,23 @@ pub fn file_line_and_column(text: &str, offset: u32) -> (usize, usize) {
     line_and_column(&text[skip..], u32::try_from(end - skip).unwrap_or(u32::MAX))
 }
 
-/// Whether the top-level declarations of the declaration file `program` are
-/// exported even without `export` (TypeScript's `ExportContext`): without
-/// `export {}`, `export ... from`, `export *`, `export =` or
+/// Whether `program` exports its top-level declarations even without `export`
+/// (TypeScript's `ExportContext`): a declaration file that is a module does,
+/// without `export {}`, `export ... from`, `export *`, `export =` or
 /// `export default <expr>`.
 #[cfg(feature = "cross_file_elision")]
 pub(crate) fn exports_every_declaration(program: &oxc_ast::ast::Program<'_>) -> bool {
     use oxc_ast::ast::Statement;
-    !program.body.iter().any(|stmt| match stmt {
-        Statement::ExportNamedDeclaration(_)
-        | Statement::ExportFromDeclaration(_)
-        | Statement::ExportAllDeclaration(_)
-        | Statement::TSExportAssignment(_) => true,
-        Statement::ExportDefaultDeclaration(export) => export.declaration.is_expression(),
-        _ => false,
-    })
+    program.source_type.is_typescript_definition()
+        && !program.source_type.is_script()
+        && !program.body.iter().any(|stmt| match stmt {
+            Statement::ExportNamedDeclaration(_)
+            | Statement::ExportFromDeclaration(_)
+            | Statement::ExportAllDeclaration(_)
+            | Statement::TSExportAssignment(_) => true,
+            Statement::ExportDefaultDeclaration(export) => export.declaration.is_expression(),
+            _ => false,
+        })
 }
 
 /// The class's constructor implementation: the one with a body. Overload

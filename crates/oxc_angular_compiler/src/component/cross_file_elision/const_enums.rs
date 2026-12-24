@@ -27,7 +27,6 @@ use oxc_ast::ast::{
     TSNamespaceDeclarationBody, TSSignature,
 };
 use oxc_semantic::{Scoping, SemanticBuilder};
-use oxc_span::SourceType;
 use rustc_hash::{FxHashMap, FxHashSet};
 
 use super::modules::{FileId, Searched};
@@ -399,11 +398,6 @@ pub(crate) fn can_be_called(members: &[TSSignature<'_>]) -> bool {
     members.iter().any(|member| matches!(member, TSSignature::TSCallSignatureDeclaration(_)))
 }
 
-/// The [`EnumShape`] of `program`, a file of `source_type`.
-pub(super) fn enum_shape_of(program: &Program<'_>, source_type: SourceType) -> EnumShape {
-    collect_enum_shape(program, source_type.is_typescript_definition())
-}
-
 /// The scoping of a file with its enum members evaluated, built for the
 /// first `const enum`: few files have one.
 struct EnumValues<'p, 'a> {
@@ -502,10 +496,10 @@ impl Binding {
     }
 }
 
-/// The [`EnumShape`] of `program`. `declaration_file` is whether it is a
-/// `.d.ts` file (see [`crate::util::exports_every_declaration`]).
-fn collect_enum_shape(program: &Program<'_>, declaration_file: bool) -> EnumShape {
-    let export_context = declaration_file && crate::util::exports_every_declaration(program);
+/// The [`EnumShape`] of `program`.
+pub(super) fn collect_enum_shape(program: &Program<'_>) -> EnumShape {
+    let declaration_file = program.source_type.is_typescript_definition();
+    let export_context = crate::util::exports_every_declaration(program);
     let mut shape = EnumShape::default();
     let values = &EnumValues { program, scoping: OnceCell::new() };
     let mut walk = Walk { values, next_block: 0, blocks: Vec::new() };

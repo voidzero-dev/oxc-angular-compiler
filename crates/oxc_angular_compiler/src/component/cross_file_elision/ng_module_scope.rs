@@ -839,8 +839,7 @@ impl Inner {
             .map(|parsed| parsed.with(|_, p, _| p.source_text == source));
         if current != Some(true) {
             let parsed = Rc::new(self.parse_file(&key, source));
-            let bindings =
-                Arc::new(parsed.with(|_, program, _| collect_file_exports(program, false)));
+            let bindings = Arc::new(parsed.with(|_, program, _| collect_file_exports(program)));
             self.parsed.borrow_mut().insert(key.clone(), parsed);
             *self.scope.compiled.borrow_mut() = Some(Compiled {
                 file: self.modules.id(&key),
@@ -1717,8 +1716,8 @@ impl Inner {
 
 /// The exports and top-level bindings of `program`. Type-only ones are left
 /// out: no scope names an interface.
-pub(super) fn collect_file_exports(program: &Program<'_>, declaration_file: bool) -> FileExports {
-    let exports_all = declaration_file && crate::util::exports_every_declaration(program);
+pub(super) fn collect_file_exports(program: &Program<'_>) -> FileExports {
+    let exports_all = crate::util::exports_every_declaration(program);
     let mut exports = FileExports::default();
     let export = |exports: &mut FileExports, name: &str, how: Export| {
         if !exports.named.contains_key(name) {

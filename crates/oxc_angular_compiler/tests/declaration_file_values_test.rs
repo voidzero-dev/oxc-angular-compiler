@@ -367,13 +367,20 @@ fn a_declaration_file_outside_a_package_is_a_dependency() {
 }
 
 /// `declare const` without `export` is an export of a declaration file that has
-/// no `export {}`.
+/// no `export {}` or `export default` of a value.
 #[test]
 fn a_declaration_file_exports_what_it_declares() {
     let dir = consts();
-    for (rest, expected) in
-        [("", None), ("export {};", Some(format!("selector must be a string {UNKNOWN}")))]
-    {
+    let unknown = || Some(format!("selector must be a string {UNKNOWN}"));
+    for (rest, expected) in [
+        ("", None),
+        ("export default class Q {}", None),
+        ("export default function f(): void;", None),
+        ("export default interface I {}", None),
+        ("export {};", unknown()),
+        ("export default A1;", unknown()),
+        ("export * from './star';", unknown()),
+    ] {
         let types =
             format!("declare const A1: \"a1-a\";\nexport declare const B1: \"b\";\n{rest}\n");
         write(&dir, "node_modules/all/index.d.ts", &types);

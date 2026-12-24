@@ -27,7 +27,7 @@ use oxc_resolver::{Resolution, ResolveError, ResolveOptions, Resolver, TsConfig}
 use oxc_span::SourceType;
 use rustc_hash::FxHashMap;
 
-use super::const_enums::{EnumShape, enum_shape_of};
+use super::const_enums::{EnumShape, collect_enum_shape};
 use super::ng_module_scope::{
     ExportNames, FileExports, ReadBindings, ReadDeclaration, collect_file_exports, in_node_modules,
 };
@@ -93,11 +93,8 @@ impl FileFacts {
             let program = &parsed.program;
             Self {
                 exports: exports_of(program),
-                bindings: collect_file_exports(
-                    program,
-                    super::is_declaration_file(Path::new(file)),
-                ),
-                shape: (!parsed.fatal_error).then(|| enum_shape_of(program, source_type)),
+                bindings: collect_file_exports(program),
+                shape: (!parsed.fatal_error).then(|| collect_enum_shape(program)),
             }
         })?);
         let mut known = lock();

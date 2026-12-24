@@ -3936,10 +3936,9 @@ impl TransformFunction {
                     (Self::Valid, Ok(Some(ty))) => {
                         let mut check = UnexportedType::new(consts.scope(), def.span());
                         check.exported_by = ExportedBy::Module {
-                            exports_all: consts.program().is_some_and(|program| {
-                                program.source_type.is_typescript_definition()
-                                    && crate::util::exports_every_declaration(program)
-                            }),
+                            exports_all: consts
+                                .program()
+                                .is_some_and(crate::util::exports_every_declaration),
                         };
                         check.visit_ts_type(ty);
                         let found = check.found.map(|(name, _)| name.to_string());

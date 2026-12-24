@@ -39,6 +39,7 @@ use crate::directive::{
     StringConsts, TransformFunction, Value,
 };
 use crate::ng_module::module_with_providers::OutsideCall;
+use crate::util::exports_every_declaration;
 use crate::util::read_text::read_text;
 pub use modules::ModuleCache;
 use modules::{FileFacts, FileSet, Modules};
@@ -144,29 +145,13 @@ fn dts_lookup(target: &Path) -> Option<(PathBuf, String)> {
 /// What `program` exports, by name (`*:<source>` for an `export *`).
 fn exports_of(program: &Program<'_>) -> FxHashMap<String, ExportInfo> {
     let mut exports = FxHashMap::default();
-    if exports_all_declarations(program) {
+    if exports_every_declaration(program) {
         for declaration in program.body.iter().filter_map(Statement::as_declaration) {
             Inner::analyze_declaration(declaration, &mut exports, true);
         }
     }
     Inner::analyze_program(program, &mut exports);
     exports
-}
-
-/// Whether `program` exports what it declares without `export` too: a `.d.ts`
-/// file does, unless it has an `export {}`, `export *` or `export default`.
-fn exports_all_declarations(program: &Program<'_>) -> bool {
-    program.source_type.is_typescript_definition()
-        && !program.body.iter().any(|stmt| {
-            matches!(
-                stmt,
-                Statement::ExportNamedDeclaration(_)
-                    | Statement::ExportFromDeclaration(_)
-                    | Statement::ExportAllDeclaration(_)
-                    | Statement::ExportDefaultDeclaration(_)
-                    | Statement::TSExportAssignment(_)
-            )
-        })
 }
 
 /// Bounds a re-export chain (`export { X } from ...`, `export *`) followed
@@ -672,10 +657,9 @@ enum DeclaredLookup {
     Found(Option<(ClassUse, (String, String))>),
 }
 
-/// Whether `path` is a TypeScript declaration file.
+/// Whether `path` is a TypeScript declaration file: `a.d.ts`, `a.d.css.ts`.
 fn is_declaration_file(path: &Path) -> bool {
-    let path = path.as_os_str().as_encoded_bytes();
-    [b".d.ts".as_slice(), b".d.mts", b".d.cts"].iter().any(|ext| path.ends_with(ext))
+    SourceType::from_path(path).is_ok_and(SourceType::is_typescript_definition)
 }
 
 impl CrossFileAnalyzer {
