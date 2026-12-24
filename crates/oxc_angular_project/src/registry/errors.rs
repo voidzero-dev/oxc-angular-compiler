@@ -10,12 +10,12 @@
 use oxc_angular_binder::offsets::SourceRange;
 use oxc_angular_binder::property_mapping::{ClassPropertyMapping, InputOrOutput};
 
-use rustc_hash::FxHashSet;
+use rustc_hash::{FxHashMap, FxHashSet};
 
 use super::explained;
 use super::values::Resolved;
 use super::{
-    ComponentScope, Dependency, DependencyKind, EmitInto, HostDirective, ImportFlags,
+    ComponentScope, Dependency, DependencyKind, EmitInto, HostDirective, ImportFlags, NeededImport,
     NgModuleScope, Registry, ResolvedBase,
 };
 use crate::diagnostics::{Diagnostic, RelatedInformation};
@@ -47,6 +47,7 @@ const IMPORT_GENERATION_FAILURE: u32 = 3004;
 const NGMODULE_INVALID_IMPORT: u32 = 6002;
 const NGMODULE_INVALID_EXPORT: u32 = 6003;
 const NGMODULE_INVALID_REEXPORT: u32 = 6004;
+const NGMODULE_REEXPORT_NAME_COLLISION: u32 = 6006;
 const NGMODULE_DECLARATION_NOT_UNIQUE: u32 = 6007;
 const NGMODULE_DECLARATION_IS_STANDALONE: u32 = 6008;
 const NGMODULE_BOOTSTRAP_IS_STANDALONE: u32 = 6009;
@@ -63,6 +64,8 @@ pub struct TemplateErrors {
     pub import: Option<Diagnostic>,
     /// The names of the `@defer` blocks do not fit ([`Registry::defer_block_errors`]).
     pub defer_blocks: Vec<Diagnostic>,
+    /// No error yet: the imports that can be in a cycle ([`Registry::import_cycles`]).
+    pub needed_imports: Vec<NeededImport>,
 }
 
 /// An expression of a decorator, while its value becomes a list.
@@ -161,7 +164,7 @@ pub(super) enum ClassKind {
 
 impl ClassKind {
     /// `None` if the class is neither.
-    fn of(registry: &Registry<'_>, class: ClassId) -> Option<Self> {
+    pub fn of(registry: &Registry<'_>, class: ClassId) -> Option<Self> {
         if let Some(directive) = registry.own_directive(class) {
             let is_component = directive.component.is_some();
             return Some(if is_component { Self::Component } else { Self::Directive });
@@ -178,7 +181,7 @@ impl ClassKind {
         }
     }
 
-    fn name(self) -> &'static str {
+    pub fn name(self) -> &'static str {
         match self {
             Self::Component => "component",
             Self::Directive => "directive",
@@ -995,6 +998,48 @@ impl<'p> ScopeErrors<'_, 'p> {
             message: format!("NgModule \"{}\" field contains a cycle", kind.name()),
             related: Vec::new(),
         });
+    }
+
+    /// `getReexports`, for the errors: the file of the NgModule gets an export for each class that
+    /// it does not export already, with a name that is made of those of the NgModule and the class.
+    pub fn colliding_reexports(&mut self, exported: &[Dependency<'p>]) {
+        let project = self.registry.project();
+        let mut known: FxHashMap<&str, ClassId> = FxHashMap::default();
+        for Dependency { reference, .. } in exported {
+            let class = reference.class;
+            let name = self.registry.class(class).name.as_str();
+            // What an absolute specifier leads to can be imported with that.
+            if class.file == self.class.file
+                || reference.owner != Owner::None
+                || project.exports(self.class.file).name_of(class.file, name).is_some()
+            {
+                continue;
+            }
+            let other = *known.entry(name).or_insert(class);
+            if other == class {
+                continue;
+            }
+            let ng_module = &self.registry.class(self.class).name;
+            let message = format!(
+                "This directive/pipe is part of the exports of '{ng_module}' and shares the same name as another exported directive/pipe."
+            );
+            self.diagnostics.push(Diagnostic {
+                code: NGMODULE_REEXPORT_NAME_COLLISION,
+                is_warning: false,
+                file: self.class.file,
+                range: self.registry.class(self.class).place.0.name,
+                message: format!(
+                    "There was a name collision between two classes named '{name}', which are both part of the exports of '{ng_module}'.
+
+    Angular generates re-exports of an NgModule's exported directives/pipes from the module's source file in certain cases, using the declared name of the class. If two classes of the same name are exported, this automatic naming does not work.
+
+    To fix this problem please re-export one or both classes directly from this file."
+                ),
+                related: [other, class]
+                    .map(|class| self.registry.name_place(class, message.clone()))
+                    .into(),
+            });
+        }
     }
 
     /// `invalidTransitiveNgModuleRef`

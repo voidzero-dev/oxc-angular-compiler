@@ -12,7 +12,7 @@ use std::sync::Arc;
 use oxc_allocator::Allocator;
 use oxc_angular_binder::changes::Changes;
 use oxc_angular_binder::offsets::{OffsetMap, SourceRange};
-use oxc_angular_binder::t2_api::{HostTarget, MatchSource, Target};
+use oxc_angular_binder::t2_api::{DirectiveId, HostTarget, MatchSource, Target};
 use oxc_angular_binder::t2_binder::{BindError, R3BoundTarget, R3TargetBinder};
 use oxc_angular_compiler::ast::r3::{R3HostElement, R3Node};
 use oxc_angular_compiler::parser::html::{HtmlParser, remove_whitespaces};
@@ -216,8 +216,11 @@ impl<'o, 'r> CheckFiles<'o, 'r> {
             };
             if class.template.is_some() {
                 let found = self.template_errors(class, &target);
-                if found.import.is_some() || !found.defer_blocks.is_empty() {
+                let has_failed = found.import.is_some() || !found.defer_blocks.is_empty();
+                if has_failed || !found.needed_imports.is_empty() {
                     made.template_errors.push((class.reference.class, found));
+                }
+                if has_failed {
                     continue;
                 }
             }
@@ -287,22 +290,34 @@ impl<'o, 'r> CheckFiles<'o, 'r> {
             return TemplateErrors::default();
         }
         let scope = &*class.scope;
-        let directives = bound.get_used_directives().iter().filter_map(|&id| {
-            let directive = &scope.directives[bound.base_directive(id).index()];
-            let is_selected = directive.match_source == MatchSource::Selector;
-            is_selected.then_some(directive.reference.class)
-        });
-        let pipes = bound.get_used_pipes().iter().filter_map(|name| {
-            let place = *scope.pipes_by_name.get(&**name)?;
-            Some(scope.pipes[place as usize].reference.class)
-        });
-        let used: FxHashSet<_> = directives.chain(pipes).collect();
+        let classes = |directives: &[DirectiveId], pipes: &[&str]| -> FxHashSet<ClassId> {
+            let directives = directives.iter().filter_map(|&id| {
+                let directive = &scope.directives[bound.base_directive(id).index()];
+                let is_selected = directive.match_source == MatchSource::Selector;
+                is_selected.then_some(directive.reference.class)
+            });
+            let pipes = pipes.iter().filter_map(|name| {
+                let place = *scope.pipes_by_name.get(&**name)?;
+                Some(scope.pipes[place as usize].reference.class)
+            });
+            directives.chain(pipes).collect()
+        };
+        let used = classes(bound.get_used_directives(), bound.get_used_pipes());
         let class = class.reference.class;
+        let import = self.registry.import_error(class, &|class| used.contains(&class));
+        let mut needed_imports = Vec::new();
+        if self.registry.project().options().is_partial && import.is_none() {
+            let (directives, pipes) =
+                (bound.get_eagerly_used_directives(), bound.get_eagerly_used_pipes());
+            let used = classes(directives, pipes);
+            needed_imports = self.registry.needed_imports(class, &|class| used.contains(&class));
+        }
         let blocks = bound.get_defer_blocks();
         let names = blocks.iter().map(|block| block.defined_name.as_deref());
         TemplateErrors {
-            import: self.registry.import_error(class, &|class| used.contains(&class)),
+            import,
             defer_blocks: self.registry.defer_block_errors(class, names),
+            needed_imports,
         }
     }
 

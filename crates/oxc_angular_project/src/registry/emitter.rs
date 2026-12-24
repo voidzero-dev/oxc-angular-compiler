@@ -219,24 +219,28 @@ impl<'p> Registry<'p> {
         specifier: &'p str,
         from: FileId,
     ) -> Result<Emitted<'p>, String> {
+        let module = self
+            .owning_module(specifier, from)
+            .ok_or_else(|| format!("The module '{specifier}' could not be found."))?;
+        let name = self.exported_name(target, module).ok_or_else(|| {
+            let path = self.project().path(module);
+            format!("The symbol is not exported from {path} (module '{specifier}').")
+        })?;
+        Ok(Emitted::Imported { module: Cow::Borrowed(specifier), name })
+    }
+
+    /// The file that a specifier of an [`Owner::Module`] leads to.
+    pub(super) fn owning_module(&self, specifier: &str, from: FileId) -> Option<FileId> {
         let project = self.project();
         let known = project.record(from).and_then(|record| {
             record.modules.iter().position(|module| module.as_str() == specifier)
         });
-        let module = if let Some(place) = known.and_then(|place| u32::try_from(place).ok()) {
-            project.module(from, place)
-        } else {
-            // The specifier of a class that was completed with values of another file.
-            let path = project.host().resolve_module(specifier, project.path(from));
-            path.map(|path| project.file(&path))
-        };
-        let module =
-            module.ok_or_else(|| format!("The module '{specifier}' could not be found."))?;
-        let name = self.exported_name(target, module).ok_or_else(|| {
-            let path = project.path(module);
-            format!("The symbol is not exported from {path} (module '{specifier}').")
-        })?;
-        Ok(Emitted::Imported { module: Cow::Borrowed(specifier), name })
+        if let Some(place) = known.and_then(|place| u32::try_from(place).ok()) {
+            return project.module(from, place);
+        }
+        // The specifier of a class that was completed with values of another file.
+        let path = project.host().resolve_module(specifier, project.path(from));
+        path.map(|path| project.file(&path))
     }
 
     /// The name by which a file exports something (`findExportedNameOfNode`).

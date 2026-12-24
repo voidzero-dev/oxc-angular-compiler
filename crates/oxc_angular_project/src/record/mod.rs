@@ -126,6 +126,17 @@ impl FileRecord {
         index.map(|index| &self.declarations[index])
     }
 
+    /// Whether it exports something of a module, as its place in `modules`.
+    pub fn exports_from(&self, module: u32) -> bool {
+        let is_from = |export: &Export| match &export.target {
+            ExportTarget::Local(_) => false,
+            ExportTarget::From { module: from, .. } | ExportTarget::Namespace { module: from } => {
+                *from == module
+            }
+        };
+        self.star_exports.contains(&module) || self.exports.iter().any(is_from)
+    }
+
     /// The class of a name at the top level, as its place in `classes`.
     pub fn class_named(&self, name: &str) -> Option<u32> {
         match self.declaration(name)?.kind {

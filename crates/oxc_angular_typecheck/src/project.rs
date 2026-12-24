@@ -11,7 +11,7 @@ use oxc_angular_project::diagnostics::Diagnostic as ProjectDiagnostic;
 use oxc_angular_project::ids::{ClassId, FileId};
 use oxc_angular_project::options::Options;
 use oxc_angular_project::project::Project;
-use oxc_angular_project::registry::{Registry, TemplateErrors};
+use oxc_angular_project::registry::{NeededImport, Registry, TemplateErrors};
 use oxc_angular_project::scope::TypeCheckScopes;
 use oxc_angular_tcb::api::DiagnosticSeverity;
 use oxc_angular_tcb::ngtsc::check_file as tcb;
@@ -55,6 +55,9 @@ impl Config {
             preserve_whitespaces: self.angular.preserve_whitespaces == Some(true),
             strict_injection_parameters: self.angular.strict_injection_parameters == Some(true),
             strict_standalone: self.angular.strict_standalone == Some(true),
+            is_partial: self.angular.compilation_mode.as_deref() == Some("partial"),
+            generates_deep_reexports: self.angular.generate_deep_reexports == Some(true)
+                && !self.angular.has_flat_module(),
             enable_selectorless: self.angular.enable_selectorless == Some(true)
                 && angular_version.is_some_and(|version| version.supports_selectorless()),
             root_dirs: root_dirs.unwrap_or_default(),
@@ -130,6 +133,10 @@ pub struct Checks {
     made: FxHashMap<FileId, Made>,
     /// The source of each of [`Compilation::check_files`].
     sources: Vec<FileId>,
+    /// The components of a library that need imports, see [`Registry::import_cycles`].
+    needed_imports: FxHashMap<FileId, Vec<(ClassId, Vec<NeededImport>)>>,
+    /// Those that cannot be compiled because of that, with the error. They are not checked.
+    cyclic: FxHashMap<ClassId, ProjectDiagnostic>,
 }
 
 /// What is different in the type-check files after [`Checks::update`].
@@ -178,7 +185,14 @@ impl Checks {
                 self.sources.drain(..).zip(compilation.check_files.drain(..)).collect();
             let mut changes = CheckFileChanges::default();
             let mut changed = FxHashSet::default();
-            for new in make(registry, scopes, options, extended, affected, &texts) {
+            let mut made = make(registry, scopes, options, extended, affected, &texts);
+            if project.options().is_partial {
+                let (files, failed) = self.find_cycles(registry, &made);
+                made.retain(|new| !files.contains(&new.source));
+                let options = CheckOptions { failed: Some(&failed), ..options };
+                made.extend(make(registry, scopes, options, extended, &files, &texts));
+            }
+            for new in made {
                 let NewFile { source, made, check_file, validation } = new;
                 self.made.insert(source, made);
                 let path = project.path(source);
@@ -225,6 +239,39 @@ impl Checks {
         })
     }
 
+    /// Finds the components that would make a cycle of imports. These are not checked, so some files
+    /// have to be made again: those of `made` that have such a component, and those where another
+    /// component is one than before.
+    fn find_cycles(
+        &mut self,
+        registry: &Registry<'_>,
+        made: &[NewFile],
+    ) -> (Vec<FileId>, FxHashSet<ClassId>) {
+        let project = registry.project();
+        for new in made {
+            let components = new.made.template_errors.iter();
+            let components = components.filter(|(_, found)| !found.needed_imports.is_empty());
+            let components =
+                components.map(|(class, found)| (*class, found.needed_imports.clone())).collect();
+            self.needed_imports.insert(new.source, components);
+        }
+        let components = project.sources().iter().filter_map(|file| self.needed_imports.get(file));
+        let components = components.flatten().map(|(class, needed)| (*class, needed.as_slice()));
+        let cyclic: FxHashMap<_, _> = registry.import_cycles(components).into_iter().collect();
+        let of = |cyclic: &FxHashMap<ClassId, ProjectDiagnostic>, file: FileId| -> Vec<ClassId> {
+            project.classes(file).filter(|class| cyclic.contains_key(class)).collect()
+        };
+        let is_new: FxHashSet<FileId> = made.iter().map(|new| new.source).collect();
+        let files = project.sources().iter().copied().filter(|&file| {
+            let now = of(&cyclic, file);
+            if is_new.contains(&file) { !now.is_empty() } else { now != of(&self.cyclic, file) }
+        });
+        let files = files.collect();
+        let failed = cyclic.keys().copied().collect();
+        self.cyclic = cyclic;
+        (files, failed)
+    }
+
     /// The errors in the decorators of all classes.
     fn class_diagnostics(&self, registry: &Registry<'_>, texts: &Texts<'_>) -> Vec<Diagnostic> {
         let project = registry.project();
@@ -235,7 +282,10 @@ impl Checks {
             for class in project.classes(file) {
                 let mut templates = made.template_errors.iter();
                 let found = templates.find(|(owner, _)| *owner == class);
-                let found = found.map_or_default(|(_, found)| found.clone());
+                let mut found = found.map_or_default(|(_, found)| found.clone());
+                if let Some(error) = self.cyclic.get(&class) {
+                    found.import = Some(error.clone());
+                }
                 let diagnostics = registry.class_diagnostics(class, found);
                 all.extend(diagnostics.into_iter().map(|error| class_diagnostic(error, texts)));
                 all.extend(made.foreign.get(&class).into_iter().flatten().cloned());

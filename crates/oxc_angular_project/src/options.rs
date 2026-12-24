@@ -21,6 +21,12 @@ pub struct Options {
     pub strict_injection_parameters: bool,
     /// `strictStandalone`
     pub strict_standalone: bool,
+    /// `compilationMode: 'partial'`: the files of NgModules cannot set what a component uses, so a
+    /// cycle of imports is an error.
+    pub is_partial: bool,
+    /// `generateDeepReexports` without an entry point: the file of an NgModule exports what the
+    /// NgModule exports.
+    pub generates_deep_reexports: bool,
     /// `_enableSelectorless`.
     pub enable_selectorless: bool,
     /// The absolute `rootDirs` of the tsconfig. If it has them, ngtsc writes the import of a file

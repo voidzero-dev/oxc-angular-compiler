@@ -16,6 +16,7 @@
 //! | [`component_scope`]    | `scope/src/standalone.ts`, `scope/src/selectorless_scope.ts`, `scope/src/component_scope.ts` |
 //! | [`declarations`]       | `scope/src/local.ts` (`declarationToModule`, `duplicateDeclarations`) |
 //! | [`emitter`]            | `imports/src/emitter.ts`                                          |
+//! | `cycles`               | `cycles/src/analyzer.ts`, `cycles/src/imports.ts`                 |
 //! | `errors`               | `scope/src/util.ts`, `annotations/common/src/diagnostics.ts`      |
 //! | `values`               | `partial_evaluator/src/interpreter.ts`                            |
 //!
@@ -42,6 +43,7 @@ use crate::slots::Slots;
 use crate::sources::resources::is_template_missing;
 
 pub mod component_scope;
+mod cycles;
 pub mod declarations;
 pub mod emitter;
 mod errors;
@@ -54,6 +56,7 @@ mod values;
 pub use component_scope::{
     ComponentScope, Deferral, Dependency, DependencyKind, SelectorlessScope, StandaloneScope,
 };
+pub use cycles::NeededImport;
 pub use emitter::{EmitInto, Emitted, ImportFlags};
 pub use errors::TemplateErrors;
 pub use host_directives::{HostDirective, MatchedHostDirective};

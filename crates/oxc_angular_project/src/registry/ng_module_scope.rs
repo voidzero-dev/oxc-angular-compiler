@@ -425,6 +425,11 @@ fn make_local<'p>(
         }
     }
 
+    let exported = exported.finish(is_poisoned);
+    if registry.project().options().generates_deep_reexports {
+        errors.colliding_reexports(&exported.dependencies);
+    }
+
     let lists = [&lists.declarations, &lists.imports, &lists.exports];
     for list in lists {
         files.extend_from_slice(&list.files);
@@ -435,7 +440,7 @@ fn make_local<'p>(
     files.dedup();
     NgModuleScope {
         compilation: Some(compilation.finish(is_poisoned)),
-        exported: exported.finish(is_poisoned),
+        exported,
         schemas: &ng_module.schemas,
         diagnostics: errors.diagnostics,
         files,
