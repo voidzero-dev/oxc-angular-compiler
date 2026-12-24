@@ -877,6 +877,31 @@ describe('a file that a component imports', () => {
     expect(await edit('a.html', 'template-2')).not.toContain('full-reload')
   })
 
+  it.each(['a.ts', 'value.ts'])(
+    'reloads the page when one that `import.meta.glob` finds is created or deleted: in %s',
+    async (file) => {
+      const glob = "export const all = import.meta.glob('./data/*.json');"
+      const { code, create, remove } = await start({
+        'main.ts': "import './a';",
+        'a.ts': component("template: ''", "export * from './value';"),
+        'value.ts': '',
+        'data/a.json': '1',
+        [file]: file === 'a.ts' ? component("template: ''", glob) : glob,
+      })
+      const load = async () => {
+        for (const module of ['/main.ts', '/a.ts', '/value.ts']) await code(module)
+        return code(`/${file}`)
+      }
+      expect(await load()).toContain('./data/a.json')
+
+      expect(await create('data/b.json', '2')).toContain('full-reload')
+      expect(await load()).toContain('./data/b.json')
+      expect(await remove('data/b.json')).toContain('full-reload')
+      expect(await load()).not.toContain('./data/b.json')
+      expect(await create('other/b.json', '2')).toEqual([])
+    },
+  )
+
   it('reloads the page for a component whose text another one shows', async () => {
     const { code, edit } = await start({
       'main.ts': "import './a'; import './source';",

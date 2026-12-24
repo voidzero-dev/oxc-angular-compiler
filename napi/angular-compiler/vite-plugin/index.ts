@@ -3163,6 +3163,30 @@ export function angular(options: PluginOptions = {}): Plugin[] {
   }
 
   /**
+   * Reloads the page when a file that an `import.meta.glob` finds is created or
+   * deleted, and Vite would end at a component, see `endsAtComponent`. Vite adds
+   * the module with the glob in a hook of its own, so this one is after that.
+   */
+  function globPlugin(): Plugin {
+    return {
+      name: '@oxc-angular/vite-glob',
+      apply: 'serve',
+      hotUpdate: {
+        order: 'post',
+        handler({ type, file, modules, server }) {
+          if (type === 'update' || this.environment.name !== 'client') return
+          const ends = (mod: EnvironmentModuleNode) =>
+            mod.file !== file && (componentsByFile.has(mod.id ?? '') || endsAtComponent(mod))
+          if (pluginOptions.liveReload && modules.some(ends)) {
+            debugHmr('%s of %s, which a glob finds: triggering full reload', type, file)
+            server.ws.send({ type: 'full-reload', path: '*' })
+          }
+        },
+      },
+    }
+  }
+
+  /**
    * Augment library `.d.ts` files with Angular's Ivy type declarations.
    *
    * Vite/Rolldown don't emit declarations themselves: a separate generator
@@ -3394,6 +3418,7 @@ export function angular(options: PluginOptions = {}): Plugin[] {
     replacementsPlugin,
     angularPlugin(),
     fileEventsPlugin(),
+    globPlugin(),
     dtsPlugin(),
     angularLinkerPlugin({
       angularVersion: angularVersionFor,
