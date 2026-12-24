@@ -1580,12 +1580,18 @@ pub(crate) enum Value<'a> {
 // Only `to_static` (feature-gated) builds these; without the feature the enum
 // is just the resolver's return type.
 #[cfg_attr(not(feature = "cross_file_elision"), allow(dead_code))]
-pub(crate) enum StaticValue {
+pub enum StaticValue {
+    /// `null`.
     Null,
+    /// `undefined`.
     Undefined,
+    /// A boolean.
     Bool(bool),
+    /// A number.
     Number(f64),
+    /// A string.
     String(String),
+    /// An array.
     Array(Vec<StaticValue>),
     /// Object literal properties. Later duplicates win, like [`Value::prop`].
     Object(Vec<(String, StaticValue)>),
@@ -1594,8 +1600,11 @@ pub(crate) enum StaticValue {
     /// rejects enums — `styles: [Enum.A]` is a `Value is of type 'Enum'`
     /// error, not a string — rejects them from an import too.
     Enum {
+        /// The enum's name.
         name: String,
+        /// The member's value.
         value: Box<StaticValue>,
+        /// The member's name, for an enum of `@angular/core`.
         core_member: Option<&'static str>,
     },
     /// A class, function or module: read or called in its own file.
@@ -4305,7 +4314,7 @@ fn literal(value: Value<'_>) -> Value<'_> {
 }
 
 /// `String(value)` for a primitive.
-fn to_js_string(value: &Value<'_>) -> String {
+pub(crate) fn to_js_string(value: &Value<'_>) -> String {
     match value {
         Value::Null => "null".into(),
         Value::Undefined => "undefined".into(),
@@ -4399,7 +4408,7 @@ fn to_int32(n: f64) -> i32 {
     (n.trunc().rem_euclid(4_294_967_296.0) as u32) as i32
 }
 
-fn unary<'a>(operator: UnaryOperator, value: &Value<'a>) -> Value<'a> {
+pub(crate) fn unary<'a>(operator: UnaryOperator, value: &Value<'a>) -> Value<'a> {
     let value = match value {
         // An enum member is an object at runtime.
         Value::Enum { .. } => &Value::Dynamic,
@@ -4416,7 +4425,11 @@ fn unary<'a>(operator: UnaryOperator, value: &Value<'a>) -> Value<'a> {
 }
 
 /// A binary operator on two primitives.
-fn binary<'a>(operator: BinaryOperator, left: &Value<'a>, right: &Value<'a>) -> Value<'a> {
+pub(crate) fn binary<'a>(
+    operator: BinaryOperator,
+    left: &Value<'a>,
+    right: &Value<'a>,
+) -> Value<'a> {
     let (l, r) = (to_number(left), to_number(right));
     let shift = || to_int32(r) as u32 & 31;
     match operator {

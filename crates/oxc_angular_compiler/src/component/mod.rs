@@ -25,6 +25,8 @@ mod inherited_constructor;
 pub(crate) mod lib_type_names;
 mod merged_namespaces;
 mod metadata;
+#[cfg(feature = "cross_file_elision")]
+pub mod metadata_reader;
 mod namespace_registry;
 mod scope_errors;
 pub(crate) mod signal_debug_name;

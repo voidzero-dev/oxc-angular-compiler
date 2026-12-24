@@ -54,24 +54,29 @@ pub use decorator::{
     extract_directive_metadata, find_directive_decorator_span, injectable_param_token_error,
     param_decorator_errors, param_token_error,
 };
+#[cfg(feature = "cross_file_elision")]
+pub(crate) use decorator::{class_bindings, first_ctor, first_ctor_of_alias};
 pub(crate) use decorator::{
     class_decorator_config, config_options, config_property, extract_control_create,
     merge_by_class_property, merged_namespace_scopes, parse_decorator_io, reflected_method,
     value_error,
 };
-#[cfg(feature = "cross_file_elision")]
-pub(crate) use decorator::{first_ctor, first_ctor_of_alias};
 pub use definition::{DirectiveDefinitions, generate_directive_definitions};
 pub(crate) use dts_type::{quote as ts_string_literal, quote_literal as quote_string_literal};
+#[cfg(not(feature = "cross_file_elision"))]
+pub(crate) use evaluator::ForeignRef;
 #[cfg(feature = "cross_file_elision")]
 pub(crate) use evaluator::{
-    Budget, ImportValueResolver, StaticValue, TransformFunction, imported_transform_type,
-    is_es_global,
+    Budget, ImportValueResolver, TransformFunction, binary as binary_operation,
+    imported_transform_type, is_es_global, to_js_string as primitive_to_string,
+    unary as unary_operation,
 };
 pub(crate) use evaluator::{
-    Evaluator, FileScope, ForeignRef, RefKind, Value, evaluate_boolean, evaluate_core_enum,
+    Evaluator, FileScope, RefKind, Value, evaluate_boolean, evaluate_core_enum,
     input_transform_types, returns_only, value_node_span,
 };
+#[cfg(feature = "cross_file_elision")]
+pub use evaluator::{ForeignRef, StaticValue};
 pub use metadata::{
     ControlCreate, QueryPredicate, R3DirectiveMetadata, R3DirectiveMetadataBuilder,
     R3HostDirectiveMetadata, R3HostMetadata, R3InputMetadata, R3QueryMetadata,
@@ -80,6 +85,8 @@ pub(crate) use metadata::{
     MemberHostBindings, has_animate_leave_host_binding, merge_host_bindings, strip_host_key,
     template_uses_animate_leave, template_uses_animations,
 };
+#[cfg(feature = "cross_file_elision")]
+pub(crate) use property_decorators::extract_content_queries_in;
 pub(crate) use property_decorators::{
     IO_ACCESS, QUERY_ACCESS, initializer_api_access_error, literal_alias, member_access_level,
     member_name, signal_query_call_error,

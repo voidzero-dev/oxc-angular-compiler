@@ -343,7 +343,7 @@ pub struct StringConsts<'a> {
     /// ngtsc's program-wide checker (`None`: imports stay opaque references).
     /// `Rc`-shared so it can borrow the analyzer that produced it.
     #[cfg(feature = "cross_file_elision")]
-    resolver: Option<std::rc::Rc<dyn super::evaluator::ImportValueResolver>>,
+    resolver: Option<std::rc::Rc<dyn super::evaluator::ImportValueResolver + 'a>>,
     /// The constructor parameter types, as written (`k.KeyCodes` is
     /// `["k", "KeyCodes"]`), whose import the cross-file analysis followed
     /// to a `const enum` (see [`Self::is_imported_const_enum`]).
@@ -420,7 +420,7 @@ impl<'a> StringConsts<'a> {
 
     /// The import value resolver attached to these consts, if any.
     #[cfg(feature = "cross_file_elision")]
-    pub(crate) fn resolver(&self) -> Option<&dyn super::evaluator::ImportValueResolver> {
+    pub(crate) fn resolver(&self) -> Option<&(dyn super::evaluator::ImportValueResolver + 'a)> {
         self.resolver.as_deref()
     }
 
@@ -428,7 +428,7 @@ impl<'a> StringConsts<'a> {
     #[cfg(feature = "cross_file_elision")]
     pub(crate) fn with_resolver(
         mut self,
-        resolver: std::rc::Rc<dyn super::evaluator::ImportValueResolver>,
+        resolver: std::rc::Rc<dyn super::evaluator::ImportValueResolver + 'a>,
     ) -> Self {
         self.resolver = Some(resolver);
         self
@@ -1271,6 +1271,32 @@ pub fn declared_bindings<'a>(
         .iter()
         .map(|input| (input.class_property_name, input.binding_property_name, input.required));
     Some((inputs.collect(), outputs.into_iter().collect()))
+}
+
+/// The inputs and outputs that a directive or component declares itself. What
+/// cannot be read is left out: see [`decorator_io_errors`].
+#[cfg(feature = "cross_file_elision")]
+pub fn class_bindings<'a>(
+    allocator: &'a Allocator,
+    class: &'a Class<'a>,
+    config: Option<&'a ObjectExpression<'a>>,
+    source_text: &'a str,
+    consts: &StringConsts<'a>,
+) -> (Vec<'a, R3InputMetadata<'a>>, Vec<'a, (Ident<'a>, Ident<'a>)>) {
+    let source_text = Some(source_text);
+    let inputs = super::extract_input_metadata_in(allocator, class, source_text, Some(consts));
+    let outputs = super::extract_output_metadata_in(allocator, class, Some(consts));
+    let (from_inputs, from_outputs) = match config {
+        Some(config) => {
+            let io = parse_decorator_io(allocator, config, class, source_text, consts);
+            (io.inputs, io.outputs)
+        }
+        None => (Vec::new_in(&allocator), Vec::new_in(&allocator)),
+    };
+    (
+        merge_by_class_property(from_inputs, inputs, |input| input.class_property_name),
+        merge_by_class_property(from_outputs, outputs, |output| output.0),
+    )
 }
 
 /// ngtsc's `{...fromMeta, ...fromFields}` keyed by class property name: a member
