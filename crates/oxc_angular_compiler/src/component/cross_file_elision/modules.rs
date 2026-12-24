@@ -198,7 +198,17 @@ impl Modules {
             condition_names: custom_conditions.clone(),
             ..Default::default()
         };
-        let resolver = Resolver::new(options.clone());
+        // `./x.js` names `x.ts` where that exists (TypeScript's
+        // `tryAddingExtensions`). `resolve_dts` does it by itself.
+        let extension_alias = [
+            (".js", [".ts", ".tsx", ".js", ".jsx"].as_slice()),
+            (".jsx", &[".tsx", ".ts", ".jsx", ".js"]),
+            (".mjs", &[".mts", ".mjs"]),
+            (".cjs", &[".cts", ".cjs"]),
+        ]
+        .map(|(from, to)| (from.into(), to.iter().map(ToString::to_string).collect()))
+        .into();
+        let resolver = Resolver::new(ResolveOptions { extension_alias, ..options.clone() });
         // `resolve_dts` adds `types` to these, as `moduleResolution:
         // "bundler"` does for an `import`. No tsconfig either, so it shares
         // `resolver`'s cache.

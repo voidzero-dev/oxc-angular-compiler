@@ -819,3 +819,81 @@ import Size from './size';
         assert!(define_call(&result.code, "A").contains(r#"selectors:[["b-1"]]"#), "{source}");
     }
 }
+
+/// A specifier with the extension of the JavaScript file TypeScript writes
+/// (`./v.js`, which `moduleResolution: "nodenext"` asks for) names the
+/// TypeScript file, like `tryAddingExtensions` in TypeScript.
+#[test]
+fn a_specifier_of_the_javascript_file_names_its_source() {
+    let v = "export const S = 'a-b';";
+    let other = "export const S = 'x-x';";
+    let barrel = "export * from './v.js';";
+    let named = "export { S } from './v.js';";
+    for (specifier, files, read) in [
+        ("./v.js", &[("v.ts", v)][..], &["v.ts"][..]),
+        ("./v.js", &[("v.tsx", v)], &["v.tsx"]),
+        ("./v.js", &[("v.ts", v), ("v.tsx", other), ("v.js", other)], &["v.ts"]),
+        ("./v.js", &[("v.js", v)], &["v.js"]),
+        ("./v.js", &[("v.js/index.ts", v)], &["v.js/index.ts"]),
+        ("./v.js", &[("v.js.ts", v)], &["v.js.ts"]),
+        ("./v.jsx", &[("v.tsx", v), ("v.ts", other)], &["v.tsx"]),
+        ("./v.jsx", &[("v.ts", v), ("v.jsx", other)], &["v.ts"]),
+        ("./v.mjs", &[("v.mts", v), ("v.mjs", other)], &["v.mts"]),
+        ("./v.mjs", &[("v.mjs", v), ("v.ts", other)], &["v.mjs"]),
+        ("./v.cjs", &[("v.cts", v), ("v.ts", other)], &["v.cts"]),
+        ("./v.service.js", &[("v.service.ts", v)], &["v.service.ts"]),
+        ("./b.js", &[("b.ts", barrel), ("v.ts", v)], &["b.ts", "v.ts"]),
+        ("./b.js", &[("b.ts", named), ("v.ts", v)], &["b.ts", "v.ts"]),
+    ] {
+        let dir = TempDir::new().unwrap();
+        for (name, content) in files {
+            create_test_file(&dir.path().join("app"), name, content);
+        }
+        let result = transform(
+            &dir,
+            &format!(
+                "import {{ Component }} from '@angular/core';
+import {{ S }} from '{specifier}';
+@Component({{ selector: S, template: '' }}) export class A {{}}
+"
+            ),
+            &resolve_options(),
+        );
+        assert!(!result.has_errors(), "{specifier} {files:?}: {}", error_messages(&result));
+        let call = define_call(&result.code, "A");
+        assert!(call.contains(r#"selectors:[["a-b"]]"#), "{specifier} {files:?}: {call}");
+        // The files a dev server has to watch: the sources, by their names.
+        let dependencies: Vec<_> = result
+            .dependencies
+            .iter()
+            .map(|file| {
+                let app = std::fs::canonicalize(dir.path().join("app")).unwrap();
+                let file = std::fs::canonicalize(file).unwrap();
+                file.strip_prefix(app).unwrap().to_str().unwrap().replace('\\', "/")
+            })
+            .collect();
+        assert_eq!(dependencies, *read, "{specifier} {files:?}");
+    }
+}
+
+/// The same through an alias of the tsconfig's `paths`.
+#[test]
+fn an_alias_of_the_javascript_file_names_its_source() {
+    let dir = TempDir::new().unwrap();
+    create_test_file(dir.path(), "lib/v.ts", "export const S = 'a-b';");
+    let tsconfig = create_test_file(
+        dir.path(),
+        "tsconfig.json",
+        r#"{ "compilerOptions": { "paths": { "@lib/*": ["./lib/*"] } } }"#,
+    );
+    let result = transform(
+        &dir,
+        "import { Component } from '@angular/core';
+import { S } from '@lib/v.js';
+@Component({ selector: S, template: '' }) export class A {}
+",
+        &TransformOptions { tsconfig_path: Some(tsconfig), ..resolve_options() },
+    );
+    assert!(!result.has_errors(), "{}", error_messages(&result));
+    assert!(define_call(&result.code, "A").contains(r#"selectors:[["a-b"]]"#));
+}

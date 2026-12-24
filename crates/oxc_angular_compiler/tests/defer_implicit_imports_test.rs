@@ -3198,3 +3198,25 @@ export class Parent {{}}
         assert_lazy(&result.code, module, member);
     }
 }
+
+/// `./lazy.js` names `lazy.ts`.
+#[test]
+fn class_imported_by_the_javascript_file_name_is_lazy_loaded() {
+    let dir = TempDir::new().unwrap();
+    lazy_cmp(&dir);
+    let result = transform(
+        &dir,
+        r#"
+import { Component } from '@angular/core';
+import { LazyCmp } from './lazy.js';
+
+@Component({
+    selector: 'app-parent',
+    imports: [LazyCmp],
+    template: '@defer { <app-lazy/> }',
+})
+export class Parent {}
+"#,
+    );
+    assert_lazy(&result.code, "./lazy.js", "LazyCmp");
+}
