@@ -63,6 +63,68 @@ describe('TypeCheckProcess', () => {
     expect(await checker.check()).toBe(result)
   })
 
+  it('follows files that come and go, and the tsconfig', async () => {
+    const project = createProject()
+    const { path, tsconfig } = project
+    const checker = closed(new TypeCheckProcess({ tsconfig, angularVersion }))
+    /** Says that these files changed, and returns what is found and where. */
+    const follow = async (...files: string[]) => {
+      checker.update({ changed: files.map(path) })
+      const { diagnostics } = await checker.check()
+      return diagnostics.map(({ code, location }) => [code, location?.file.slice(path('').length)])
+    }
+    expect(await follow()).toEqual([])
+    const { pid } = checker
+
+    // The files that the import and `templateUrl` lead to are not there yet.
+    project.write(
+      'src/late.ts',
+      `import { Component } from '@angular/core'
+      import { name } from './name'
+      @Component({ selector: 'app-late', templateUrl: './late.html' })
+      export class Late {
+        name: string = name
+      }`,
+    )
+    expect(await follow('src/late.ts')).toEqual([['TS2307', 'src/late.ts']])
+    project.write('src/name.ts', 'export const name = 1')
+    expect(await follow('src/name.ts')).toEqual([['TS2322', 'src/late.ts']])
+    project.write('src/name.ts', "export const name = ''")
+    expect(await follow('src/name.ts')).toEqual([['NG2008', 'src/late.ts']])
+    project.write('src/late.html', '{{ missing }}')
+    expect(await follow('src/late.html')).toEqual([['TS2339', 'src/late.html']])
+    project.remove('src/late.html')
+    expect(await follow('src/late.html')).toEqual([['NG2008', 'src/late.ts']])
+    project.remove('src/late.ts')
+    expect(await follow('src/late.ts')).toEqual([])
+
+    project.write('src/a.ts', 'export function f(a) {}\n')
+    expect(await follow('src/a.ts')).toEqual([['TS7006', 'src/a.ts']])
+    project.edit('tsconfig.json', '"strict": true', '"strict": true, "noImplicitAny": false')
+    expect(await follow('tsconfig.json')).toEqual([])
+    expect(checker.pid).toBe(pid)
+  })
+
+  it('checks like the version of Angular that is installed for the project', async () => {
+    const project = createProject({
+      'app/tsconfig.json': `{
+        "extends": "../tsconfig.json",
+        "angularCompilerOptions": { "strictTemplates": true },
+        "compilerOptions": { "paths": { "@angular/core": ["../node_modules/@angular/core"] } },
+        "include": ["../src"]
+      }`,
+      'app/node_modules/@angular/core/package.json': '{ "version": "21.0.0" }',
+      'src/app.html': '<app-user [name]="user() ?? \'\'" />',
+    })
+    const codes = async (tsconfig: string) => {
+      const checker = closed(new TypeCheckProcess({ tsconfig: project.path(tsconfig) }))
+      return (await checker.check()).diagnostics.map(({ code }) => code)
+    }
+    expect(await codes('tsconfig.json')).toEqual([])
+    // Not a check of 22.3 any more.
+    expect(await codes('app/tsconfig.json')).toEqual(['NG8102'])
+  })
+
   it('starts another process after a crash, with the texts in memory', async () => {
     const { path, tsconfig } = createProject()
     const checker = closed(new TypeCheckProcess({ tsconfig, angularVersion }))
@@ -120,6 +182,18 @@ describe('TypeCheckProcess', () => {
     change(2, 'crash')
     await expect(checker.check()).rejects.toThrow(TypeCheckCrash)
     expect(checker.pid).toBeUndefined()
+  })
+
+  it('replaces a process that uses much more memory than at first', async () => {
+    const { change, check } = fake('a')
+    const { pid } = await check()
+    change(1, 'grow')
+    expect(await check()).toEqual({ pid, texts: 'a,grow' })
+    await vi.waitFor(() => expect(isAlive(pid)).toBe(false), 2000)
+    change(2, 'b')
+    const after = await check()
+    expect(after.texts).toBe('a,grow,b')
+    expect(after.pid).not.toBe(pid)
   })
 
   it('says when memory ran out', async () => {

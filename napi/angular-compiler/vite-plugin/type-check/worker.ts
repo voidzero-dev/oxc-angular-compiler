@@ -1,11 +1,11 @@
-import { TypeChecker } from '#binding'
-
-import { withInstalledAngularVersion } from './options.ts'
 /**
  * The process that type checks a project: `../utils/type-check-process.ts` forks this script and
  * talks to it with the messages of `./protocol.ts`. An error in the type checker only ends this
  * process.
  */
+import { TypeChecker } from '#binding'
+
+import { withInstalledAngularVersion } from './options.ts'
 import type { TypeCheckRequest, TypeCheckResponse } from './protocol.js'
 
 let checker: TypeChecker | undefined
@@ -14,7 +14,8 @@ process.on('message', async (request: TypeCheckRequest) => {
   if (request.type === 'close') return end()
   const { id } = request
   try {
-    respond({ id, result: await handle(request) })
+    const result = await handle(request)
+    respond({ id, result, memory: result && process.memoryUsage.rss() })
   } catch (error) {
     respond({ id, error: error instanceof Error ? error.message : String(error) })
   }

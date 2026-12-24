@@ -27,12 +27,19 @@ interface Worker {
   requests: Map<number, { resolve(result?: TypeCheckResult): void; reject(error: Error): void }>
   /** The end of what it wrote to stderr. */
   stderr: string
-  /** Whether it has finished a check. */
-  hasChecked: boolean
+  /** How many bytes it used after the first check that it has finished, and after the last one. */
+  memory: { first: number; last: number } | undefined
 }
 
 /** How much of what a crashed process wrote ends up in the error. */
 const MAX_STDERR = 4096
+
+/**
+ * By how many bytes a process may grow before the next check gets a new one. The type checker frees
+ * what a change replaces, but for about a megabyte with each change of the imports in a project
+ * that has files outside of its `rootDir`.
+ */
+const MAX_GROWTH = 1.5 * 2 ** 30
 
 /**
  * Type checks a project in a process of its own, and again after changes.
@@ -85,11 +92,7 @@ export class TypeCheckProcess {
    * the result for the files before the change.
    */
   update(changes: TypeCheckChanges): void {
-    for (const path of [changes.changed, changes.added, changes.removed].flatMap(
-      (it) => it ?? [],
-    )) {
-      this.#files.delete(path)
-    }
+    for (const path of changes.changed ?? []) this.#files.delete(path)
     for (const [path, text] of Object.entries(changes.files ?? {})) this.#files.set(path, text)
     // A process that is not there yet finds everything as it is then.
     if (this.#worker) this.#changes.push(changes)
@@ -114,10 +117,12 @@ export class TypeCheckProcess {
   /** Ends the process. A check that runs is rejected. */
   close(): void {
     this.#isClosed = true
-    const worker = this.#worker
-    if (!worker) return
+    if (this.#worker) this.#stop(this.#worker)
+  }
+
+  /** Ends a process at once, also during a check. */
+  #stop(worker: Worker) {
     this.#end(worker, new Error('The type checker was closed.'))
-    // It ends at once, also during a check.
     if (worker.process.connected)
       worker.process.send({ id: -1, type: 'close' } satisfies TypeCheckRequest)
     else worker.process.kill('SIGKILL')
@@ -129,10 +134,11 @@ export class TypeCheckProcess {
       for (;;) {
         const revision = this.#revision
         const worker = (this.#worker ??= this.#start())
-        const { hasChecked } = worker
+        const hasChecked = worker.memory !== undefined
         try {
           const result = await this.#request(worker)
-          worker.hasChecked = true
+          const { first, last } = worker.memory!
+          if (last - first > MAX_GROWTH) this.#stop(worker)
           if (revision === this.#revision) return result
         } catch (error) {
           // What led to the crash may be gone with the process, if it was not its first check.
@@ -167,12 +173,16 @@ export class TypeCheckProcess {
       opened: Promise.resolve(),
       requests: new Map(),
       stderr: '',
-      hasChecked: false,
+      memory: undefined,
     }
     child.stderr!.setEncoding('utf8').on('data', (text: string) => {
       worker.stderr = (worker.stderr + text).slice(-MAX_STDERR)
     })
     child.on('message', (response: TypeCheckResponse) => {
+      if ('memory' in response && response.memory !== undefined) {
+        const { memory } = response
+        worker.memory = { first: worker.memory?.first ?? memory, last: memory }
+      }
       const request = worker.requests.get(response.id)
       worker.requests.delete(response.id)
       if (worker.requests.size === 0) setReferenced(child, false)

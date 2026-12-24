@@ -24,5 +24,9 @@ process.on('message', async (request) => {
     }
     if (command === 'error') return process.send({ id, error: 'something went wrong' })
   }
-  process.send({ id, result: { text: `${process.pid} ${Object.values(files).join()}` } })
+  process.send({
+    id,
+    result: { text: `${process.pid} ${Object.values(files).join()}` },
+    memory: commands.includes('grow') ? 2 ** 31 : 2 ** 28,
+  })
 })

@@ -8,7 +8,10 @@ export type TypeCheckRequest = { id: number } & (
   | { type: 'close' }
 )
 
-/** An answer to the request with this `id`. `result` is only there for a `check`. */
+/**
+ * An answer to the request with this `id`. `result` is only there for a `check`, and `memory`, the
+ * bytes that the process uses, too.
+ */
 export type TypeCheckResponse =
-  | { id: number; result?: TypeCheckResult }
+  | { id: number; result?: TypeCheckResult; memory?: number }
   | { id: number; error: string }
