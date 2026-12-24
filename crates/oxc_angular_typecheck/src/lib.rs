@@ -19,6 +19,7 @@ pub mod compile;
 pub mod config;
 pub mod diagnostic;
 pub mod driver;
+pub mod entry_point;
 pub mod errors;
 pub mod extended;
 pub mod foreign_component;

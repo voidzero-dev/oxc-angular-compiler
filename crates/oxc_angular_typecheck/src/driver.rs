@@ -25,6 +25,7 @@ use tsrs_core::{CompilerOptions, Tristate};
 use crate::compile::{Compilation, Stages};
 use crate::config::{Config, NgCompilerOptions};
 use crate::diagnostic::Diagnostic;
+use crate::entry_point::ReferenceGraph;
 use crate::extended::ExtendedTemplateChecker;
 use crate::format::{FormatHost, exit_code};
 use crate::host::ProgramHost;
@@ -231,6 +232,9 @@ fn make_check_files(
         failed: None,
     };
     check_sources(&registry, &scopes, options, extended, project.sources(), compilation);
+    if let Some((_, graph)) = &mut compilation.entry_point {
+        *graph = ReferenceGraph::new(&registry);
+    }
 }
 
 /// `PerformCompilationResult`: everything that `ngc --noEmit` says about a project.

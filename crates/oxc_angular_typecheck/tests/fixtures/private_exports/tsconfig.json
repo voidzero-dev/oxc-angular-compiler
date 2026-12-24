@@ -1,0 +1,5 @@
+{
+  "extends": "../../../../oxc_angular_project/tests/fixtures/tsconfig.base.json",
+  "angularCompilerOptions": { "flatModuleOutFile": "flat.js" },
+  "files": ["src/index.ts", "src/other.ts"]
+}

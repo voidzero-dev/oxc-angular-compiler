@@ -10,6 +10,7 @@ use crate::check_file::CheckFile;
 use crate::checker::TemplateDiagnostics;
 use crate::config::{Config, NgCompilerOptions, verify_options};
 use crate::diagnostic::{Category, Diagnostic, Source};
+use crate::entry_point::{ReferenceGraph, check_for_private_exports, find_flat_index_entry_point};
 use crate::errors::{DOC_PAGE_BASE_URL, UNKNOWN_ERROR_CODE, add_message_text_details};
 use crate::session::Session;
 
@@ -19,8 +20,12 @@ pub struct Compilation {
     /// What is wrong with the options of ngtsc: that of [`verify_options`], and
     /// `constructionDiagnostics` of others.
     pub construction_diagnostics: Vec<Diagnostic>,
-    /// `getNonTemplateDiagnostics`: the errors in decorators, scopes and private exports.
+    /// `getNonTemplateDiagnostics`: the errors in decorators and scopes.
     pub non_template_diagnostics: Vec<Diagnostic>,
+    /// The entry point of a library, and what its classes make visible (`exportReferenceGraph`),
+    /// which is empty at first.
+    /// Only a program says what the entry point exports.
+    pub entry_point: Option<(String, ReferenceGraph)>,
     /// The type-check files.
     pub check_files: Vec<CheckFile>,
     /// What the rules of `ngtsc/validation` found, by the path of the source file; see
@@ -35,9 +40,13 @@ pub struct Compilation {
 impl Compilation {
     /// A compilation that nothing is known of but its configuration.
     pub fn new(config: &Config) -> Self {
+        let entry_point = config.angular.has_flat_module();
+        let entry_point =
+            entry_point.then(|| find_flat_index_entry_point(config.file_names())).flatten();
         Self {
             construction_diagnostics: verify_options(config),
             non_template_diagnostics: Vec::new(),
+            entry_point: entry_point.map(|file| (file.to_string(), ReferenceGraph::default())),
             check_files: Vec::new(),
             validation: FxHashMap::default(),
             fatal_error: None,
@@ -124,6 +133,9 @@ impl<'s> Stages<'s> {
     pub fn angular(&self) -> Vec<Diagnostic> {
         let compilation = self.compilation;
         let mut diagnostics = compilation.non_template_diagnostics.clone();
+        if let Some((entry_point, graph)) = &compilation.entry_point {
+            diagnostics.extend(check_for_private_exports(self.session, entry_point, graph));
+        }
         // If a fatal diagnostic is raised, do not repeat the same diagnostics by running the
         // extended template checking code.
         if let Some(error) = &compilation.fatal_error {

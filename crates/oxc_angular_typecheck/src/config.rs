@@ -21,6 +21,7 @@ use tsrs_vfs::{FS, bundled};
 use crate::diagnostic::{
     Category, Diagnostic, MessageChain, message_of, ng_error_code, sort_and_deduplicate,
 };
+use crate::entry_point::find_flat_index_entry_point;
 use crate::errors::code;
 use crate::extended;
 use crate::overlay::{Overlay, OverlayFs};
@@ -608,6 +609,11 @@ impl NgCompilerOptions {
         self.strict_templates != Some(false)
     }
 
+    /// Whether the project is a library with one file for all that it exports.
+    pub fn has_flat_module(&self) -> bool {
+        self.flat_module_out_file.as_deref().is_some_and(|file| !file.is_empty())
+    }
+
     /// The configured category of an extended diagnostic, by the name of its check.
     pub fn extended_diagnostic_category(&self, name: &str) -> Option<&str> {
         let options = self.extended_diagnostics.as_ref()?;
@@ -722,9 +728,7 @@ pub fn verify_options(config: &Config) -> Vec<Diagnostic> {
         diagnostics.push(Diagnostic::global(ng_error_code(code), Category::Error, message));
     };
 
-    if options.flat_module_out_file.as_deref().is_some_and(|file| !file.is_empty())
-        && !has_flat_index_entry_point(config.file_names())
-    {
+    if options.has_flat_module() && find_flat_index_entry_point(config.file_names()).is_none() {
         error(
             code::CONFIG_FLAT_MODULE_NO_INDEX,
             "Angular compiler option \"flatModuleOutFile\" requires one and only one .ts file in the \"files\" field.".to_string(),
@@ -797,15 +801,4 @@ Allowed diagnostic categories are:
         );
     }
     diagnostics
-}
-
-/// `findFlatIndexEntryPoint` (`ngtsc/entry_point/src/logic.ts`): either there is one file, or one
-/// of them is an `index.ts`.
-#[expect(clippy::case_sensitive_file_extension_comparisons, reason = "upstream does the same")]
-fn has_flat_index_entry_point(root_files: &[String]) -> bool {
-    let is_non_declaration_ts_path = |file: &&String| {
-        (file.ends_with(".ts") || file.ends_with(".tsx")) && !file.ends_with(".d.ts")
-    };
-    let files: Vec<&String> = root_files.iter().filter(is_non_declaration_ts_path).collect();
-    files.len() == 1 || files.iter().any(|file| file.ends_with("/index.ts"))
 }

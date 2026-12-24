@@ -79,23 +79,6 @@
 -Error NG3003 at /cyclic.ts:59+193: One or more import cycles would need to be created to compile this component, which is not supported by the current compiler configuration. Find more at https://v22.angular.dev/errors/NG3003
 -  - Message TS0 at /test.ts:119+185: The component 'CyclicComponent' is used in the template but importing it would create a cycle: /cyclic.ts -> /test.ts -> /cyclic.ts
 
-### ngtsc: ngtsc behavioral tests flat module indices should report an error when a visible directive is not exported
-@@ -1 +0,0 @@
--Error NG3001 at /test.ts:206+4: Unsupported private class Dir. This class is visible to consumers via Module -> Dir, but is not exported from the top-level library entrypoint.
-
-### ngtsc: ngtsc behavioral tests flat module indices should report an error when a visible host directive is not exported
-@@ -1 +0,0 @@
--Error NG3001 at /test.ts:96+8: Unsupported private class HostDir. This class is visible to consumers via Dir -> HostDir, but is not exported from the top-level library entrypoint.
-
-### ngtsc: ngtsc behavioral tests flat module indices should report an error when a deeply visible directive is not exported
-@@ -1,2 +0,0 @@
--Error NG3001 at /test.ts:381+10: Unsupported private class DirModule. This class is visible to consumers via Module -> DirModule, but is not exported from the top-level library entrypoint.
--Error NG3001 at /test.ts:206+4: Unsupported private class Dir. This class is visible to consumers via Module -> DirModule -> Dir, but is not exported from the top-level library entrypoint.
-
-### ngtsc: ngtsc behavioral tests flat module indices should report an error when a deeply visible module is not exported
-@@ -1 +0,0 @@
--Error NG3001 at /test.ts:336+10: Unsupported private class DirModule. This class is visible to consumers via Module -> DirModule, but is not exported from the top-level library entrypoint.
-
 ### ngtsc: ngtsc behavioral tests aliasing re-exports should error when two directives with the same declared name are exported from the same NgModule
 @@ -1,7 +0,0 @@
 -Error NG6006 at /module.ts:266+6: There was a name collision between two classes named 'Dir', which are both part of the exports of 'Module'.

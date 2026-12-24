@@ -16,6 +16,7 @@ pub const UNKNOWN_ERROR_CODE: i32 = 500;
 ///
 /// The sign says whether there is a guide; see [`has_guide`].
 pub mod code {
+    pub const SYMBOL_NOT_EXPORTED: u32 = 3001;
     pub const CONFIG_FLAT_MODULE_NO_INDEX: u32 = 4001;
     pub const CONFIG_EXTENDED_DIAGNOSTICS_IMPLIES_STRICT_TEMPLATES: u32 = 4003;
     pub const CONFIG_EXTENDED_DIAGNOSTICS_UNKNOWN_CATEGORY_LABEL: u32 = 4004;
