@@ -109,14 +109,12 @@ pub fn flatten<'p>(registry: &Registry<'p>, class: ClassId) -> Option<FlatDirect
             }
             ResolvedBase::Class(_) | ResolvedBase::Dynamic => None,
         };
-        match base {
-            Some(base) => chain.push(base),
+        let Some(base) = base else {
             // Missing metadata for the base class means it's effectively dynamic.
-            None => {
-                is_dynamic = true;
-                break;
-            }
-        }
+            is_dynamic = true;
+            break;
+        };
+        chain.push(base);
     }
     files.sort_unstable();
     files.dedup();

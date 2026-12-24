@@ -21,6 +21,7 @@ use oxc_ast::ast::{
     ObjectPropertyKind, PropertyKey,
 };
 use oxc_span::{GetSpan, Span};
+use oxc_str::JSStr;
 use rustc_hash::FxHashMap;
 
 use super::declarations::{parameter_type, transform_parameter};
@@ -563,14 +564,7 @@ impl<'a> DecoratedClass<'_, '_, '_, 'a> {
                 _ => match self.reader.values.function(&function.symbol, self.scope) {
                     // That there are more signatures is an error, which the compiler has found.
                     Some((function, scope)) => transform_parameter(names, function, 1, scope),
-                    None => {
-                        let Root::Global(name) = &function.symbol.root else { return None };
-                        let text = library_function_parameter(name)?;
-                        TransformParameter::Typed(TypeText {
-                            text: text.into(),
-                            ..TypeText::default()
-                        })
-                    }
+                    None => library_parameter(&function.symbol.root)?,
                 },
             },
             _ => return None,
@@ -606,16 +600,16 @@ impl<'a> DecoratedClass<'_, '_, '_, 'a> {
             AnimationTriggerNames { includes_dynamic_animations, static_trigger_names }
         });
         let template = self.template();
+        // Else nothing of a file is part of the metadata.
+        let needs_file = self.reader.options.enable_selectorless || animations.is_some();
+        self.is_pending |= needs_file
+            && self.reader.others.is_none()
+            && matches!(template, Some(TemplateSource::External { .. }));
         let content = match &template {
             None => Some(TemplateRecord::default()),
             Some(TemplateSource::External { url, .. }) => match &self.reader.others {
                 Some(others) => (others.template)(url),
-                None => {
-                    // Else nothing of it is part of the metadata.
-                    self.is_pending |=
-                        self.reader.options.enable_selectorless || animations.is_some();
-                    None
-                }
+                None => None,
             },
             Some(TemplateSource::Inline { .. }) => {
                 // The literal without its escapes.
@@ -880,12 +874,19 @@ impl<'a> DecoratedClass<'_, '_, '_, 'a> {
     }
 }
 
+/// The parameter of a function of TypeScript's library, such as `Number`.
+fn library_parameter(function: &Root) -> Option<TransformParameter> {
+    let Root::Global(name) = function else { return None };
+    let text = library_function_parameter(name)?;
+    Some(TransformParameter::Typed(TypeText { text: text.into(), ..TypeText::default() }))
+}
+
 /// The value of a string literal, or of a template literal without expressions.
 fn literal<'a>(expression: &'a Expression<'a>) -> Option<&'a str> {
     match expression {
         Expression::StringLiteral(literal) => literal.value.as_str(),
         Expression::TemplateLiteral(template) => match template.quasis.as_slice() {
-            [quasi] => quasi.value.cooked.and_then(|text| text.as_str()),
+            [quasi] => quasi.value.cooked.and_then(JSStr::as_str),
             _ => None,
         },
         _ => None,

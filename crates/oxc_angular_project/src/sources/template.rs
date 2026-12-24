@@ -36,7 +36,7 @@ pub fn read(
     if !options.enable_selectorless && !may_have_animations && !has_ng_content(text) {
         return TemplateRecord::default();
     }
-    let text = &*allocator.alloc_str(text);
+    let text: &str = allocator.alloc_str(text);
     let parse_options = ParseTemplateOptions {
         preserve_whitespaces: preserves_whitespaces,
         enable_block_syntax: true,
@@ -108,13 +108,20 @@ impl Symbols {
         }
     }
 
-    fn directives<'a>(&mut self, directives: &[R3Directive<'a>]) {
-        directives.iter().for_each(|directive| self.visit_directive(directive));
+    fn directives(&mut self, directives: &[R3Directive<'_>]) {
+        for directive in directives {
+            self.track(&directive.name);
+            self.bindings(&directive.inputs, &directive.outputs);
+        }
     }
 
-    fn bindings<'a>(&mut self, inputs: &[R3BoundAttribute<'a>], outputs: &[R3BoundEvent<'a>]) {
-        inputs.iter().for_each(|input| self.expression(&input.value));
-        outputs.iter().for_each(|output| self.expression(&output.handler));
+    fn bindings(&mut self, inputs: &[R3BoundAttribute<'_>], outputs: &[R3BoundEvent<'_>]) {
+        for input in inputs {
+            self.expression(&input.value);
+        }
+        for output in outputs {
+            self.expression(&output.handler);
+        }
     }
 
     fn triggers(&mut self, triggers: &R3DeferredBlockTriggers<'_>) {
@@ -216,8 +223,7 @@ impl<'a> R3Visitor<'a> for Symbols {
     }
 
     fn visit_directive(&mut self, directive: &R3Directive<'a>) {
-        self.track(&directive.name);
-        self.bindings(&directive.inputs, &directive.outputs);
+        self.directives(std::slice::from_ref(directive));
     }
 
     fn visit_icu(&mut self, icu: &R3Icu<'a>) {

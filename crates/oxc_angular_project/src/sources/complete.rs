@@ -413,7 +413,7 @@ impl ProjectValues<'_> {
             },
             Value::Reference(referenced) => match &referenced.symbol.root {
                 Root::Foreign { file, name, specifier } => {
-                    let names = [name].into_iter().chain(&referenced.symbol.path);
+                    let names = std::iter::once(name).chain(&referenced.symbol.path);
                     let reference = Rc::new(ForeignRef {
                         file: self.project.path(*file).to_owned(),
                         path: names.map(ToString::to_string).collect(),

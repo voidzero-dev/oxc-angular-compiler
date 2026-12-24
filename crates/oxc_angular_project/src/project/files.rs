@@ -16,6 +16,9 @@ use crate::slots::Slots;
 /// How many parts the table of the paths has, each with a lock.
 const PARTS: usize = 16;
 
+/// A class with what other files decide; `None` if it is what its file has.
+pub(super) type CompletedClass = OnceLock<Option<Box<ClassRecord>>>;
+
 /// What is known of a file. All but the path is empty until it is asked for.
 #[derive(Default)]
 pub(super) struct FileSlot {
@@ -26,7 +29,7 @@ pub(super) struct FileSlot {
     /// All exports by their name, with what they are.
     pub exports: OnceLock<ExportMap>,
     /// The classes that are complete only with the values of other files.
-    pub completed: OnceLock<Box<[OnceLock<Option<Box<ClassRecord>>>]>>,
+    pub completed: OnceLock<Box<[CompletedClass]>>,
     /// What the check file of this file was made from.
     pub dependencies: OnceLock<Dependencies>,
 }

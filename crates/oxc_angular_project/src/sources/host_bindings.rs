@@ -9,6 +9,7 @@ use oxc_ast::ast::{
     MethodDefinitionKind, ObjectPropertyKind, PropertyKey,
 };
 use oxc_span::{GetSpan, Span};
+use oxc_str::JSStr;
 
 use super::members::core_decorator;
 use super::names::{Names, ScopeId};
@@ -153,7 +154,7 @@ fn value(value: &Expression<'_>) -> HostNode {
     match value {
         Expression::StringLiteral(literal) => string(literal.value.as_str(), literal.span),
         Expression::TemplateLiteral(template) => match template.quasis.as_slice() {
-            [quasi] => string(quasi.value.cooked.and_then(|text| text.as_str()), template.span),
+            [quasi] => string(quasi.value.cooked.and_then(JSStr::as_str), template.span),
             _ => other(template.span),
         },
         Expression::Identifier(id) => identifier(&id.name, id.span),

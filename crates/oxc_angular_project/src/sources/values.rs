@@ -17,11 +17,12 @@ use oxc_angular_compiler::component::metadata_reader::{
 use oxc_ast::ast::{
     Argument, ArrayExpression, ArrayExpressionElement, BindingPattern, CallExpression,
     ChainElement, Expression, Function, FunctionBody, LogicalOperator, ObjectExpression,
-    ObjectPropertyKind, PropertyKey, Statement, TSEnumDeclaration, TSEnumMemberName, TSLiteral,
-    TSModuleReference, TSSignature, TSTupleElement, TSType, TSTypeName, TSTypeOperatorOperator,
-    TSTypeQueryExprName, TemplateLiteral, VariableDeclarator,
+    ObjectPropertyKind, PropertyKey, ReturnStatement, Statement, TSEnumDeclaration,
+    TSEnumMemberName, TSLiteral, TSModuleReference, TSSignature, TSTupleElement, TSType,
+    TSTypeName, TSTypeOperatorOperator, TSTypeQueryExprName, TemplateLiteral, VariableDeclarator,
 };
 use oxc_span::{GetSpan, Span};
+use oxc_str::JSStr;
 use rustc_hash::FxHashMap;
 
 use super::names::{Bound, CORE, Meaning, Names, ScopeId, StaticNode, add_names, static_members};
@@ -45,6 +46,9 @@ pub trait OtherValues {
     fn call(&self, symbol: &SymbolRef, arguments: &[Value]) -> Option<Value>;
 }
 
+/// Function expressions with their scope, by their place.
+type Functions<'a> = FxHashMap<(u32, u32), (&'a Expression<'a>, ScopeId)>;
+
 /// Evaluates expressions of a file (`StaticInterpreter`).
 pub struct Interpreter<'n, 'f, 'a> {
     names: &'n Names<'f, 'a>,
@@ -53,7 +57,7 @@ pub struct Interpreter<'n, 'f, 'a> {
     /// Where the variables start that are being evaluated.
     path: RefCell<Vec<u32>>,
     /// The function expressions that were evaluated, by their place. Their value is dynamic.
-    functions: RefCell<FxHashMap<(u32, u32), (&'a Expression<'a>, ScopeId)>>,
+    functions: RefCell<Functions<'a>>,
 }
 
 /// Where an expression is evaluated (`Context`).
@@ -281,7 +285,7 @@ impl<'n, 'f, 'a> Interpreter<'n, 'f, 'a> {
     fn template(&self, template: &'a TemplateLiteral<'a>, context: Context<'_, 'a>) -> Value {
         let mut text = String::new();
         for (index, quasi) in template.quasis.iter().enumerate() {
-            let Some(cooked) = quasi.value.cooked.and_then(|cooked| cooked.as_str()) else {
+            let Some(cooked) = quasi.value.cooked.and_then(JSStr::as_str) else {
                 return UNKNOWN;
             };
             text.push_str(cooked);
@@ -438,7 +442,7 @@ impl<'n, 'f, 'a> Interpreter<'n, 'f, 'a> {
             }
             Bound::Class(class) => Value::reference(Root::Class(class), context.container),
             Bound::Enum(declaration) => Value::Object(self.enumeration(declaration, context)),
-            Bound::Function { .. } | Bound::Namespace(_) => self.reference_to(name, context),
+            Bound::Function { .. } | Bound::Namespace(_) => Self::reference_to(name, context),
             Bound::Alias(import) => {
                 let TSModuleReference::QualifiedName(entity) = &import.module_reference else {
                     return UNKNOWN;
@@ -450,7 +454,7 @@ impl<'n, 'f, 'a> Interpreter<'n, 'f, 'a> {
         }
     }
 
-    fn reference_to(&self, name: &str, context: Context<'_, 'a>) -> Value {
+    fn reference_to(name: &str, context: Context<'_, 'a>) -> Value {
         let name = Name::from(name);
         let is_top_level = context.scope == ScopeId::FILE;
         let root = if is_top_level { Root::Declaration(name) } else { Root::Global(name) };
@@ -521,7 +525,7 @@ impl<'n, 'f, 'a> Interpreter<'n, 'f, 'a> {
                 let annotation = declarator.type_annotation.as_ref();
                 let value = annotation.map(|ty| self.visit_type(&ty.type_annotation, context));
                 match value {
-                    None | Some(Value::Dynamic(_)) => self.reference_to(id.name.as_str(), context),
+                    None | Some(Value::Dynamic(_)) => Self::reference_to(id.name.as_str(), context),
                     Some(value) => value,
                 }
             }
@@ -565,7 +569,7 @@ impl<'n, 'f, 'a> Interpreter<'n, 'f, 'a> {
             BindingPattern::ArrayPattern(array) => {
                 array.elements.iter().enumerate().find_map(|(index, element)| {
                     let element = element.as_binding_pattern().filter(|e| binds(e, name))?;
-                    let value = self.indexed(value.clone(), index, context);
+                    let value = self.indexed(value.clone(), index);
                     self.destructured(element, name, value, context)
                 })
             }
@@ -678,7 +682,7 @@ impl<'n, 'f, 'a> Interpreter<'n, 'f, 'a> {
             Value::Number(index) => match object {
                 Value::Array(_) if index.fract() != 0.0 => UNKNOWN,
                 Value::Array(_) if !(0.0..1e9).contains(&index) => Value::Undefined,
-                Value::Array(_) => self.indexed(object, index as usize, context),
+                Value::Array(_) => self.indexed(object, index as usize),
                 object => self.member(object, &number_to_string(index), context),
             },
             value if is_open(&value) => Value::Pending,
@@ -686,7 +690,7 @@ impl<'n, 'f, 'a> Interpreter<'n, 'f, 'a> {
         }
     }
 
-    fn indexed(&self, object: Value, index: usize, context: Context<'_, 'a>) -> Value {
+    fn indexed(&self, object: Value, index: usize) -> Value {
         match object {
             Value::Array(values) => {
                 let is_spread = |value: &Value| matches!(value, Value::Spread(_));
@@ -697,7 +701,7 @@ impl<'n, 'f, 'a> Interpreter<'n, 'f, 'a> {
             }
             object if is_open(&object) => match self.closed(object) {
                 object if is_open(&object) => Value::Pending,
-                object => self.indexed(object, index, context),
+                object => self.indexed(object, index),
             },
             _ => UNKNOWN,
         }
@@ -900,7 +904,7 @@ impl<'n, 'f, 'a> Interpreter<'n, 'f, 'a> {
         context: Context<'_, 'a>,
     ) -> Value {
         let returned = function.body.as_deref().and_then(returned);
-        let value = match returned {
+        let value = match returned.map(|returned| returned.argument.as_ref()) {
             Some(Some(expression)) => {
                 let mut parameters = FxHashMap::default();
                 for (index, parameter) in function.params.items.iter().enumerate() {
@@ -1114,8 +1118,7 @@ impl<'n, 'f, 'a> Interpreter<'n, 'f, 'a> {
                 let root = &referenced.symbol.root;
                 let is_class = match root {
                     Root::Class(_) => referenced.symbol.path.is_empty(),
-                    Root::Import(_) | Root::Foreign { .. } => true,
-                    Root::Global(_) => true,
+                    Root::Import(_) | Root::Foreign { .. } | Root::Global(_) => true,
                     Root::Declaration(_) | Root::TypeParameter(_) => false,
                 };
                 is_class.then_some(Value::Reference(referenced))
@@ -1300,12 +1303,10 @@ fn binds(pattern: &BindingPattern<'_>, name: &str) -> bool {
     pattern.any_binding_identifiers(&mut |id| id.name == name)
 }
 
-/// The expression that a body returns, if it does nothing else.
-fn returned<'a>(body: &'a FunctionBody<'a>) -> Option<Option<&'a Expression<'a>>> {
+/// The `return` of a body, if it has nothing else.
+fn returned<'a>(body: &'a FunctionBody<'a>) -> Option<&'a ReturnStatement<'a>> {
     match body.statements.as_slice() {
-        [Statement::ReturnStatement(returned)] if body.directives.is_empty() => {
-            Some(returned.argument.as_ref())
-        }
+        [Statement::ReturnStatement(returned)] if body.directives.is_empty() => Some(returned),
         _ => None,
     }
 }
@@ -1315,9 +1316,11 @@ fn expand_forward_ref<'a>(argument: &'a Expression<'a>) -> Option<&'a Expression
     match unwrap_expression(argument) {
         Expression::ArrowFunctionExpression(function) => match function.get_expression() {
             Some(expression) => Some(expression),
-            None => returned(function.get_function_body()?)?,
+            None => returned(function.get_function_body()?)?.argument.as_ref(),
         },
-        Expression::FunctionExpression(function) => returned(function.body.as_deref()?)?,
+        Expression::FunctionExpression(function) => {
+            returned(function.body.as_deref()?)?.argument.as_ref()
+        }
         _ => None,
     }
 }

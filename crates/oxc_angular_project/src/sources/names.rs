@@ -132,6 +132,9 @@ pub struct Names<'f, 'a> {
 
 impl<'f, 'a> Names<'f, 'a> {
     /// Looks for the classes and imports of a file.
+    ///
+    /// # Panics
+    /// If the file has more than 4 GB. The parser takes no text of that length.
     pub fn new(file: &'f ParsedFile<'a>, is_declaration_file: bool) -> Self {
         let mut collector = Collector::default();
         collector.visit_program(file.program);

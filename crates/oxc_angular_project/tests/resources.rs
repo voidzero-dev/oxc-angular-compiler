@@ -106,7 +106,8 @@ fn a_class_has_the_errors_of_ngtsc() {
         let before = report.len();
         report.extend(differences);
         if report.len() == before && actual != expected {
-            report += &format!("{name}: they have another order\n");
+            report.push_str(name);
+            report.push_str(": they have another order\n");
         }
     }
     assert!(report.is_empty(), "\n{report}");

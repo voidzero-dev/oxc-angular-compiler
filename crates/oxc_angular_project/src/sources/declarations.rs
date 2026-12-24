@@ -75,8 +75,8 @@ pub fn read_names<'a>(
         is_module: exports.is_module,
         modules: names.modules.clone().into_boxed_slice(),
         imports: names.imports.clone().into_boxed_slice(),
-        exports: exports.exports.into_boxed_slice(),
-        star_exports: exports.star_exports.into_boxed_slice(),
+        exports: exports.named.into_boxed_slice(),
+        star_exports: exports.stars.into_boxed_slice(),
         declarations: declarations.into_boxed_slice(),
         classes,
     }
@@ -92,8 +92,9 @@ fn dynamic() -> Value {
 struct Exports<'a> {
     /// Whether the file has an import or export (`externalModuleIndicator`).
     is_module: bool,
-    exports: Vec<Export>,
-    star_exports: Vec<u32>,
+    named: Vec<Export>,
+    /// The modules of each `export *`.
+    stars: Vec<u32>,
     /// The names of the file that are exported.
     locals: FxHashSet<&'a str>,
     /// `export default expression` or `export = expression`, by the name of its declaration. Not
@@ -164,8 +165,8 @@ impl<'a> Exports<'a> {
                         Some(name) => {
                             self.add(export_name(name), ExportTarget::Namespace { module });
                         }
-                        None if !self.star_exports.contains(&module) => {
-                            self.star_exports.push(module);
+                        None if !self.stars.contains(&module) => {
+                            self.stars.push(module);
                         }
                         None => {}
                     }
@@ -196,7 +197,7 @@ impl<'a> Exports<'a> {
     }
 
     fn add(&mut self, name: Name, target: ExportTarget) {
-        self.exports.push(Export { name, target });
+        self.named.push(Export { name, target });
     }
 
     fn read_default(&mut self, declaration: &'a ExportDefaultDeclarationKind<'a>) {
@@ -211,15 +212,12 @@ impl<'a> Exports<'a> {
                 return;
             }
         };
-        let target = match name {
-            Some(id) => {
-                self.locals.insert(id.name.as_str());
-                Name::from(id.name.as_str())
-            }
-            None => {
-                self.expression = Some(("default", None));
-                Name::from("default")
-            }
+        let target = if let Some(id) = name {
+            self.locals.insert(id.name.as_str());
+            Name::from(id.name.as_str())
+        } else {
+            self.expression = Some(("default", None));
+            Name::from("default")
         };
         self.add(Name::from("default"), ExportTarget::Local(target));
     }
@@ -233,7 +231,7 @@ impl<'a> Exports<'a> {
             name
         };
         // The overloads of a default export are one export.
-        if !self.exports.iter().any(|export| export.name == name) {
+        if !self.named.iter().any(|export| export.name == name) {
             self.add(Name::from(name), ExportTarget::Local(Name::from(target)));
         }
     }

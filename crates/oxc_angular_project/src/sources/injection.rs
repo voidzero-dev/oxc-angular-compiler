@@ -178,10 +178,10 @@ fn declaration_place(
     let allocator = Allocator::default();
     let parsed = ParsedFile::parse(path, &text, &allocator)?;
     // `Shape` is at the top level. Else it is a member of a namespace: `Space.Shape`.
-    let top = type_declaration(&parsed.program, &[name]);
+    let top = type_declaration(parsed.program, &[name]);
     let members = || {
         let path: Vec<_> = first.into_iter().chain(&symbol.path).map(Name::as_str).collect();
-        (0..path.len()).find_map(|start| type_declaration(&parsed.program, &path[start..]))
+        (0..path.len()).find_map(|start| type_declaration(parsed.program, &path[start..]))
     };
     top.or_else(members).map(|span| parsed.place(span))
 }
