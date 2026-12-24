@@ -33,6 +33,7 @@ use super::ng_module_scope::{
 };
 use super::{CrossFileAnalyzer, ExportInfo, dts_lookup, exports_of, path_text, real_path};
 use crate::util::file_stamp::FileStamp;
+use crate::util::read_text::read_text;
 
 /// The facts of the files (package and project files alike) any analyzer
 /// has read, by the path the resolver gives (a real path), with the
@@ -79,7 +80,7 @@ impl FileFacts {
             known.cleared
         };
         // Read without the lock: another thread may read the same file too.
-        let Ok(source) = std::fs::read_to_string(file) else {
+        let Ok(source) = read_text(file) else {
             lock().files.remove(file);
             return None;
         };

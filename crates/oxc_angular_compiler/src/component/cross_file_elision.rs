@@ -35,6 +35,7 @@ use crate::directive::{
     Budget, Evaluator, ForeignRef, ImportValueResolver, RefKind, StaticValue, StringConsts,
     TransformFunction, Value,
 };
+use crate::util::read_text::read_text;
 pub use modules::ModuleCache;
 use modules::{FileFacts, FileSet, Modules};
 
@@ -1303,7 +1304,7 @@ impl Inner {
         if let Some(file) = self.parsed.borrow().get(file_path) {
             return Some(Rc::clone(file));
         }
-        let source = std::fs::read_to_string(file_path).ok()?;
+        let source = read_text(file_path).ok()?;
         if !crate::parser::source_fits(&source) {
             return None;
         }

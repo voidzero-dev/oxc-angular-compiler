@@ -897,3 +897,34 @@ import { S } from '@lib/v.js';
     assert!(!result.has_errors(), "{}", error_messages(&result));
     assert!(define_call(&result.code, "A").contains(r#"selectors:[["a-b"]]"#));
 }
+
+/// A file is read like TypeScript reads one: a byte that is no UTF-8 is
+/// U+FFFD, so a comment with an umlaut in a file saved as Windows-1252 hides
+/// nothing, and a byte order mark tells UTF-16.
+#[test]
+fn a_file_that_is_not_utf_8_is_read() {
+    let utf_16 = "\u{feff}// größe\nexport const TEXT = 'aé';\n".encode_utf16();
+    let little: Vec<u8> = utf_16.clone().flat_map(u16::to_le_bytes).collect();
+    let big: Vec<u8> = utf_16.flat_map(u16::to_be_bytes).collect();
+    for (bytes, text) in [
+        (b"// gr\xf6\xdfe\nexport const TEXT = 'a\xe9';\n".as_slice(), r"a\uFFFD"),
+        ("\u{feff}export const TEXT = 'aé';".as_bytes(), r"a\u00E9"),
+        (&little, r"a\u00E9"),
+        (&big, r"a\u00E9"),
+    ] {
+        let dir = TempDir::new().unwrap();
+        let file = create_test_file(dir.path(), "app/size.ts", "");
+        std::fs::write(&file, bytes).unwrap();
+        let result = transform(
+            &dir,
+            "import { Component } from '@angular/core';
+import { TEXT } from './size';
+@Component({ selector: 'a-a', template: TEXT }) export class A {}
+",
+            &resolve_options(),
+        );
+        assert!(!result.has_errors(), "{text}: {}", error_messages(&result));
+        let call = define_call(&result.code, "A");
+        assert!(call.contains(&format!("ɵɵtext(0,\"{text}\")")), "{text}: {call}");
+    }
+}
