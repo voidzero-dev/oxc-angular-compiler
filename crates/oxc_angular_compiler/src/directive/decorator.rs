@@ -2795,6 +2795,13 @@ fn first_declaration(stmts: &[Statement<'_>], path: &[Ident<'_>]) -> Option<Span
     })
 }
 
+/// The first declaration of a type of a file, with the names of the namespaces that it is in before
+/// its own: ngtsc's "The type is declared here." for a type of another file.
+pub fn type_declaration(program: &Program<'_>, path: &[&str]) -> Option<Span> {
+    let path: std::vec::Vec<Ident<'_>> = path.iter().map(|name| Ident::from(*name)).collect();
+    first_declaration(&program.body, &path)
+}
+
 /// [`first_declaration`] inside a namespace body.
 fn namespace_declaration(
     body: &oxc_ast::ast::TSNamespaceDeclarationBody<'_>,

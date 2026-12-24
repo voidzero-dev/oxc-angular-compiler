@@ -31,7 +31,7 @@ use crate::directive::{
     parse_decorator_queries, primitive_to_string, selector_syntax_error, unary_operation,
 };
 
-pub use crate::directive::{ForeignRef, StaticValue};
+pub use crate::directive::{ForeignRef, StaticValue, type_declaration};
 
 /// Gives the values that other files export.
 pub trait OtherFiles {
@@ -135,6 +135,9 @@ pub struct ClassAnalysis {
     pub fields: DirectiveFields,
 }
 
+/// The code of a parameter of a constructor without a token.
+const PARAM_MISSING_TOKEN: u32 = 2003;
+
 impl ClassAnalysis {
     /// Adds an error. One without a code can stand for a value of another file.
     fn add(&mut self, error: &OxcDiagnostic, has_unknown: bool) {
@@ -154,7 +157,13 @@ impl ClassAnalysis {
         });
         let mut labels = labels.collect::<Vec<_>>().into_iter();
         let (span, _) = labels.next().unwrap_or_default();
-        let message = chained(&error.message);
+        let mut message = chained(&error.message);
+        // The chain of an error in a constructor is written as help.
+        if code == Some(PARAM_MISSING_TOKEN)
+            && let Some(help) = &error.help
+        {
+            message = format!("{message}\n  {help}");
+        }
         self.errors.push(ClassError { code, span, message, related: labels.collect() });
     }
 }

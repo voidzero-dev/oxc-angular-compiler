@@ -52,7 +52,7 @@ pub(crate) use decorator::{
 pub use decorator::{
     StrictScope, StringConsts, collect_string_consts, decorator_io_errors,
     extract_directive_metadata, find_directive_decorator_span, injectable_param_token_error,
-    param_decorator_errors, param_token_error,
+    param_decorator_errors, param_token_error, type_declaration,
 };
 #[cfg(feature = "cross_file_elision")]
 pub(crate) use decorator::{class_bindings, first_ctor, first_ctor_of_alias};
