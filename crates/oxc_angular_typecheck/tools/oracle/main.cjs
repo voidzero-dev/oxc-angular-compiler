@@ -7,6 +7,7 @@
  *     node crates/oxc_angular_typecheck/tools/oracle/main.cjs fixtures
  *     node crates/oxc_angular_typecheck/tools/oracle/main.cjs installed [--out <directory>]
  *     node crates/oxc_angular_typecheck/tools/oracle/main.cjs reports [<name> ...] --out <directory>
+ *     node crates/oxc_angular_typecheck/tools/oracle/main.cjs replay <recording> ... --out <directory>
  *     node crates/oxc_angular_typecheck/tools/oracle/main.cjs versions <directory> ...
  *     node crates/oxc_angular_typecheck/tools/oracle/main.cjs project <tsconfig> --out <file> [options]
  *
@@ -16,12 +17,13 @@
  * projects for which the installed `@angular/compiler-cli` finds something else than the sources of
  * the submodule. `project` records any project, as `ngc --noEmit` sees it.
  *
- * Three of them run any version of Angular, from a directory that has it installed with its
+ * Four of them run any version of Angular, from a directory that has it installed with its
  * TypeScript (`npm install @angular/core@19 @angular/compiler-cli@19 typescript@5.8 ...`).
  * `versions` records what each of the versions in the directories reports for the projects of
  * `versions/cases.cjs`, as `tests/golden/versions.json`. For the others the directory is in the
  * variable `ANGULAR_PACKAGES`: `installed` then records all projects of the tests, and `reports`
  * what Angular's own specs report, for which `ANGULAR_SOURCES` is a checkout of the version.
+ * `replay` records what the version reports for the projects in the `reports.json` of others.
  * `tests/reports.rs` compares what they write. Options:
  *
  *     --out <path>  the file, for the others the directory
@@ -48,6 +50,7 @@ const { recordConfigs } = require('./configs.cjs')
 const { writeCases, writeTypings } = require('./golden.cjs')
 const { recordFixtures, recordInstalled, recordProject } = require('./project.cjs')
 const { CaseRecorder } = require('./record.cjs')
+const { replay } = require('./replay.cjs')
 const { ReportRecorder, version } = require('./reports.cjs')
 const { printReports, recordVersions } = require('./versions.cjs')
 
@@ -214,6 +217,17 @@ async function recordReports(names, out) {
   writeTypings(path.join(out, 'typings.json'), typings)
 }
 
+/** Records what an installed version reports for the projects in the recordings of others. */
+async function recordReplays(recordings, out) {
+  const typings = prepareRunfiles()
+  const cases = []
+  for (const recording of recordings) {
+    cases.push(...(await replay(recording, typings, path.join(CACHE, 'sources'))))
+  }
+  writeCases(path.join(out, 'reports.json'), version(), cases, typings)
+  writeTypings(path.join(out, 'typings.json'), typings)
+}
+
 async function recordSpecs(names, out) {
   const typings = prepareRunfiles()
   const recorder = new CaseRecorder(path.join(CACHE, 'sources'))
@@ -247,6 +261,8 @@ const [command, ...names] = positionals
 const directory = path.resolve(values.out ?? GOLDEN)
 if (command === 'specs') void recordSpecs(names, directory)
 else if (command === 'reports' && values.out !== undefined) void recordReports(names, directory)
+else if (command === 'replay' && names.length > 0 && values.out !== undefined)
+  void recordReplays(names, directory)
 else if (command === 'configs') {
   const cases = recordConfigs(new CaseRecorder(path.join(CACHE, 'sources')))
   writeCases(path.join(directory, 'configs.json'), {}, cases, new Map())
@@ -265,5 +281,5 @@ else if (command === 'configs') {
   recordProject(new CaseRecorder(path.join(CACHE, 'sources')), names[0], values)
 } else
   throw new Error(
-    'Expected `specs`, `configs`, `fixtures`, `installed`, `reports --out <directory>`, `versions <directory> ...` or `project <tsconfig> --out <file>`; see main.cjs',
+    'Expected `specs`, `configs`, `fixtures`, `installed`, `reports --out <directory>`, `replay <recording> ... --out <directory>`, `versions <directory> ...` or `project <tsconfig> --out <file>`; see main.cjs',
   )
