@@ -9,9 +9,16 @@
 //!
 //! [`Owner::Parent`]: crate::reference::Owner::Parent
 
-use super::{HostDirective, Registry};
+use oxc_angular_binder::offsets::SourceRange;
+
+use super::errors::{COMPONENT_UNKNOWN_IMPORT, NGMODULE_INVALID_DECLARATION, Origin};
+use super::values::{Evaluator, ModulesWithProviders, Resolved};
+use super::{HostDirective, Registry, ResolvedBase};
+use crate::diagnostics::{Diagnostic, RelatedInformation};
 use crate::ids::{ClassId, FileId};
-use crate::reference::Reference;
+use crate::project::{Project, SymbolKind};
+use crate::record::{BaseClass, DeferredImports, Expression, Root, Value};
+use crate::reference::{Owner, Reference};
 
 /// The classes of a list.
 #[derive(Clone, Debug, Default)]
@@ -25,6 +32,8 @@ pub struct ClassList<'p> {
     /// declaration file an NgModule is poisoned if this is so for its `exports`; the other two
     /// lists only lack the class.
     pub has_errors: bool,
+    /// The errors of a list in a source file. An NgModule has the first one.
+    pub errors: Vec<Diagnostic>,
     /// The files that were looked into, sorted.
     pub files: Vec<FileId>,
 }
@@ -48,6 +57,10 @@ pub struct DirectiveLists<'p> {
     /// [`Registry::own_directive`]. In a declaration file the directive is poisoned, unless
     /// none of its host directives is found: then it has none, and this is `false`.
     pub has_host_directive_errors: bool,
+    /// The error in the `hostDirectives` of a source file, if there is one.
+    pub host_directive_error: Option<Diagnostic>,
+    /// The files that were looked into for the `hostDirectives`, sorted.
+    pub host_directive_files: Vec<FileId>,
 }
 
 /// The lists of an NgModule.
@@ -59,18 +72,461 @@ pub struct NgModuleLists<'p> {
     pub imports: ClassList<'p>,
     /// `exports`.
     pub exports: ClassList<'p>,
+    /// `bootstrap`. That of a declaration file is not known.
+    pub bootstrap: ClassList<'p>,
+}
+
+impl<'p> NgModuleLists<'p> {
+    /// The lists in the order in which upstream reads them.
+    pub fn all(&self) -> [&ClassList<'p>; 4] {
+        [&self.declarations, &self.imports, &self.exports, &self.bootstrap]
+    }
+}
+
+/// The base class of a class (`readBaseClass`).
+pub(super) fn base_class<'p>(
+    registry: &Registry<'p>,
+    class: ClassId,
+) -> (ResolvedBase<'p>, Box<[FileId]>) {
+    let BaseClass::Extends(value) = &registry.class(class).base else {
+        return (ResolvedBase::None, Box::default());
+    };
+    let mut evaluator = Evaluator::new(registry.project());
+    let base = match evaluator.evaluate(class.file, value, Owner::None) {
+        Resolved::Class(base) => ResolvedBase::Class(base),
+        _ => ResolvedBase::Dynamic,
+    };
+    (base, evaluator.into_files(class.file).into())
 }
 
 /// Resolves the lists of a directive or component.
-///
-/// Not ported yet: there are none.
-pub(super) fn directive_lists<'p>(_registry: &Registry<'p>, _class: ClassId) -> DirectiveLists<'p> {
-    DirectiveLists::default()
+pub(super) fn directive_lists<'p>(registry: &Registry<'p>, class: ClassId) -> DirectiveLists<'p> {
+    let mut lists = DirectiveLists::default();
+    let Some(directive) = registry.class(class).directive.as_deref() else { return lists };
+    if let Some(expression) = &directive.host_directives {
+        host_directives(registry, class, expression, &mut lists);
+    }
+    let Some(component) = directive.component.as_deref() else { return lists };
+    if !directive.is_standalone {
+        return lists;
+    }
+    let project = registry.project();
+    let origin =
+        |expression: &Expression| Origin { project, file: class.file, place: expression.place };
+    lists.imports = component.imports.as_ref().map(|expression| {
+        let mut list = ComponentImports::new(origin(expression), IMPORTS);
+        list.add(&expression.value);
+        list.finish()
+    });
+    match &component.deferred_imports {
+        None => {}
+        Some(DeferredImports::List(expression)) => {
+            let mut list = ComponentImports::new(origin(expression), DEFERRED_IMPORTS);
+            // Until 22.3 it was an array, and nothing else since then.
+            let version = registry.project().options().angular_version;
+            if version.is_some_and(|version| (version.major, version.minor) < (22, 3)) {
+                list.add(&expression.value);
+            } else {
+                list.reject(&expression.value);
+            }
+            lists.deferred_imports = Some(list.finish());
+        }
+        Some(DeferredImports::ByBlock(blocks)) => {
+            let mut all = ClassList::default();
+            let blocks = blocks.iter().map(|(block, expression)| {
+                let mut list = ComponentImports::new(origin(expression), IMPORTS);
+                list.add(&expression.value);
+                let mut list = list.finish();
+                let places = list.references.drain(..).map(|reference| {
+                    let known =
+                        all.references.iter().position(|known| known.class == reference.class);
+                    let place = known.unwrap_or(all.references.len());
+                    if place == all.references.len() {
+                        all.references.push(reference);
+                    }
+                    u32::try_from(place).expect("a list has fewer than 2^32 classes")
+                });
+                let places = places.collect();
+                all.has_errors |= list.has_errors;
+                all.errors.append(&mut list.errors);
+                merge_files(&mut all.files, &list.files);
+                (block.as_str(), places)
+            });
+            lists.deferred_imports_by_block = Some(blocks.collect());
+            lists.deferred_imports = Some(all);
+        }
+    }
+    lists
+}
+
+/// Adds files to a sorted list.
+pub(crate) fn merge_files(files: &mut Vec<FileId>, more: &[FileId]) {
+    if files.is_empty() {
+        files.extend_from_slice(more);
+        return;
+    }
+    let known = files.len();
+    for file in more {
+        if files[..known].binary_search(file).is_err() {
+            files.push(*file);
+        }
+    }
+    if files.len() > known {
+        files.sort_unstable();
+        files.dedup();
+    }
+}
+
+const IMPORTS: &str = "'imports' must be an array of components, directives, pipes, or NgModules.";
+const DEFERRED_IMPORTS: &str =
+    "'deferredImports' must be an object mapping block names to dependency arrays.";
+
+/// The `imports` or `deferredImports` of a component
+/// (`validateAndFlattenComponentImports`).
+struct ComponentImports<'p> {
+    origin: Origin<'p>,
+    message: &'static str,
+    evaluator: Evaluator<'p>,
+    list: ClassList<'p>,
+}
+
+impl<'p> ComponentImports<'p> {
+    fn new(origin: Origin<'p>, message: &'static str) -> Self {
+        let mut evaluator = Evaluator::new(origin.project);
+        evaluator.modules_with_providers = ModulesWithProviders::Known;
+        Self { origin, message, evaluator, list: ClassList::default() }
+    }
+
+    fn finish(mut self) -> ClassList<'p> {
+        self.list.has_errors = !self.list.errors.is_empty();
+        self.list.files = self.evaluator.into_files(self.origin.file);
+        self.list
+    }
+
+    /// Adds the classes of the expression.
+    fn add(&mut self, value: &'p Value) {
+        match self.evaluator.evaluate(self.origin.file, value, Owner::None) {
+            Resolved::List(values) => self.flatten(values),
+            value => self.wrong_type(self.origin.place.0, &value),
+        }
+    }
+
+    /// Reports the expression, whatever its value is.
+    fn reject(&mut self, value: &'p Value) {
+        let value = self.evaluator.evaluate(self.origin.file, value, Owner::None);
+        self.wrong_type(self.origin.place.0, &value);
+    }
+
+    fn wrong_type(&mut self, range: SourceRange, value: &Resolved<'p>) {
+        self.list.errors.push(self.origin.wrong_type(range, value, self.message));
+    }
+
+    fn flatten(&mut self, values: Vec<Resolved<'p>>) {
+        for value in values {
+            match value {
+                Resolved::List(values) => self.flatten(values),
+                Resolved::Class(class) => self.list.references.push(class),
+                Resolved::ModuleWithProviders(_, call) => self.reject_module(call),
+                Resolved::Object(entries)
+                    if entries.iter().any(|(name, _)| *name == "ngModule") =>
+                {
+                    self.reject_module(None);
+                }
+                Resolved::Dynamic(place) => {
+                    let range = self.origin.of(place);
+                    self.wrong_type(range, &value);
+                }
+                value => self.wrong_type(self.origin.place.0, &value),
+            }
+        }
+    }
+
+    fn reject_module(&mut self, call: Option<(FileId, SourceRange)>) {
+        let message = "Component imports contains a ModuleWithProviders value, likely the result \
+            of a 'Module.forRoot()'-style call. These calls are not used to configure components \
+            and are not valid in standalone component imports - consider importing them in the \
+            application bootstrap instead.";
+        let range = self.origin.of(call);
+        let error = self.origin.error(COMPONENT_UNKNOWN_IMPORT, range, message.to_owned());
+        self.list.errors.push(error);
+    }
+}
+
+/// Resolves the `hostDirectives` (`extractHostDirectives`, `readHostDirectivesType`).
+fn host_directives<'p>(
+    registry: &Registry<'p>,
+    class: ClassId,
+    expression: &'p Expression,
+    lists: &mut DirectiveLists<'p>,
+) {
+    let project = registry.project();
+    if registry.is_in_declaration_file(class) {
+        let Value::Array(values) = &expression.value else { return };
+        let mut files = vec![class.file];
+        let mut visit = |file| files.push(file);
+        let mut is_incomplete = false;
+        let mut found = Vec::with_capacity(values.len());
+        for value in values {
+            match typed_host_directive(project, class.file, value, &mut visit) {
+                Some(host_directive) => found.push(host_directive),
+                None => is_incomplete = true,
+            }
+        }
+        files.sort_unstable();
+        files.dedup();
+        lists.host_directive_files = files;
+        if !found.is_empty() {
+            lists.host_directives = Some(found);
+            lists.has_host_directive_errors = is_incomplete;
+        }
+        return;
+    }
+    let origin = Origin { project, file: class.file, place: expression.place };
+    let mut evaluator = Evaluator::new(project);
+    let value = evaluator.evaluate(class.file, &expression.value, Owner::None);
+    lists.host_directive_files = evaluator.into_files(class.file);
+    let found = match value {
+        Resolved::List(values) => {
+            values.into_iter().map(|value| host_directive(&origin, value)).collect()
+        }
+        value => Err(origin.wrong_type(origin.place.0, &value, "hostDirectives must be an array")),
+    };
+    match found {
+        Ok(found) => lists.host_directives = Some(found),
+        Err(error) => {
+            lists.has_host_directive_errors = true;
+            lists.host_directive_error = Some(error);
+        }
+    }
+}
+
+/// An entry of `hostDirectives`.
+fn host_directive<'p>(
+    origin: &Origin<'p>,
+    value: Resolved<'p>,
+) -> Result<HostDirective<'p>, Diagnostic> {
+    let wrong_type =
+        |value: &_, message: &str| Err(origin.wrong_type(origin.place.0, value, message));
+    let (directive, entries) = match value {
+        Resolved::Object(mut entries) => {
+            let place = entries.iter().rposition(|(name, _)| *name == "directive");
+            let directive = place.map(|place| entries.swap_remove(place).1);
+            (directive.unwrap_or(Resolved::Other("undefined")), entries)
+        }
+        value => (value, Vec::new()),
+    };
+    let directive = match directive {
+        Resolved::Class(directive) => directive,
+        value @ Resolved::Declaration { .. } => {
+            return wrong_type(&value, "Host directive reference must be a class");
+        }
+        value => return wrong_type(&value, "Host directive must be a reference"),
+    };
+    // `parseHostDirectivesMapping`
+    let mapping = |field: &str, kind: &str| {
+        let Some((_, Resolved::List(values))) = entries.iter().rfind(|(name, _)| *name == field)
+        else {
+            return Ok(None);
+        };
+        let mut mapping: Vec<(&'p str, &'p str)> = Vec::with_capacity(values.len());
+        for (at, value) in values.iter().enumerate() {
+            let Resolved::String(text) = value else {
+                let name = &origin.project.incomplete_class(directive.class).name;
+                let name = format!("@Directive.hostDirectives.{name}.{kind}");
+                let message = format!("Failed to resolve {name} at position {at} to a string");
+                return Err(origin.wrong_type(origin.place.0, value, &message));
+            };
+            add_binding(&mut mapping, binding(text));
+        }
+        Ok(Some(mapping))
+    };
+    let (inputs, outputs) = (mapping("inputs", "input")?, mapping("outputs", "output")?);
+    Ok(HostDirective { is_forward_reference: directive.is_synthetic, directive, inputs, outputs })
+}
+
+/// An entry of the host directives of a declaration file. `None` if the class is not found.
+fn typed_host_directive<'p>(
+    project: &'p Project,
+    file: FileId,
+    value: &'p Value,
+    visit: &mut dyn FnMut(FileId),
+) -> Option<HostDirective<'p>> {
+    let Value::Object(entries) = value else { return None };
+    let entry =
+        |field: &str| entries.iter().rfind(|(name, _)| name == field).map(|(_, value)| value);
+    let Some(Value::Reference(directive)) = entry("directive") else { return None };
+    let (symbol, []) = project.resolve_with(file, &directive.symbol, visit)? else { return None };
+    let SymbolKind::Class(class) = symbol.kind else { return None };
+    // `extraReferenceFromTypeQuery`: a name that is imported by itself is known by the module of the
+    // directive, whatever it is imported from.
+    let is_by_itself =
+        directive.symbol.path.is_empty() && matches!(directive.symbol.root, Root::Import(_));
+    let owner = match symbol.owner {
+        owner @ Owner::Module { .. } if !is_by_itself => owner,
+        _ => Owner::Parent,
+    };
+    let mapping = |field: &str| {
+        let mut mapping = Vec::new();
+        match entry(field) {
+            Some(Value::Object(entries)) => {
+                for (name, value) in entries {
+                    if let Value::String(alias) = value {
+                        add_binding(&mut mapping, (name.as_str(), alias.as_str()));
+                    }
+                }
+            }
+            Some(Value::Array(values)) => {
+                for value in values {
+                    if let Value::String(text) = value {
+                        add_binding(&mut mapping, binding(text));
+                    }
+                }
+            }
+            _ => {}
+        }
+        Some(mapping)
+    };
+    Some(HostDirective {
+        directive: Reference { owner, ..Reference::to(class) },
+        is_forward_reference: false,
+        inputs: mapping("inputs"),
+        outputs: mapping("outputs"),
+    })
+}
+
+/// The name of a binding and its alias in `name: alias` or `name` (`parseMappingString`).
+fn binding(text: &str) -> (&str, &str) {
+    let mut parts = text.split(':').map(str::trim);
+    let name = parts.next().unwrap_or(text);
+    (name, parts.next().unwrap_or(name))
+}
+
+/// Adds a binding like a property of an object: one that is there keeps its place.
+fn add_binding<'p>(mapping: &mut Vec<(&'p str, &'p str)>, (name, alias): (&'p str, &'p str)) {
+    match mapping.iter_mut().find(|(known, _)| *known == name) {
+        Some((_, known)) => *known = alias,
+        None => mapping.push((name, alias)),
+    }
 }
 
 /// Resolves the lists of an NgModule.
-///
-/// Not ported yet: they are empty.
-pub(super) fn ng_module_lists<'p>(_registry: &Registry<'p>, _class: ClassId) -> NgModuleLists<'p> {
-    NgModuleLists::default()
+pub(super) fn ng_module_lists<'p>(registry: &Registry<'p>, class: ClassId) -> NgModuleLists<'p> {
+    let record = registry.class(class);
+    let Some(ng_module) = record.ng_module.as_deref() else { return NgModuleLists::default() };
+    let project = registry.project();
+    let list = |expression: Option<&'p Expression>, name: &str| {
+        let Some(expression) = expression else { return ClassList::default() };
+        if registry.is_in_declaration_file(class) {
+            return typed_list(project, class.file, &expression.value);
+        }
+        let origin = Origin { project, file: class.file, place: expression.place };
+        let mut evaluator = Evaluator::new(project);
+        if matches!(name, "imports" | "exports") {
+            evaluator.modules_with_providers = ModulesWithProviders::Known;
+        }
+        let value = evaluator.evaluate(class.file, &expression.value, Owner::None);
+        let mut list = ClassList::default();
+        let of = format!("the NgModule.{name} of {}", record.name);
+        let result = match value {
+            Resolved::List(values) => type_list(&origin, &of, 0, values, &mut list.references),
+            value => {
+                let message = format!("Expected array when reading {of}");
+                Err(Box::new(origin.wrong_type(origin.place.0, &value, &message)))
+            }
+        };
+        list.errors.extend(result.err().map(|error| *error));
+        if name == "declarations" && list.errors.is_empty() {
+            for reference in &list.references {
+                if registry.is_in_declaration_file(reference.class) {
+                    list.errors.push(foreign_declaration(&origin, reference));
+                }
+            }
+        }
+        list.has_errors = !list.errors.is_empty();
+        list.files = evaluator.into_files(class.file);
+        list
+    };
+    NgModuleLists {
+        declarations: list(ng_module.declarations.as_ref(), "declarations"),
+        imports: list(ng_module.imports.as_ref(), "imports"),
+        exports: list(ng_module.exports.as_ref(), "exports"),
+        bootstrap: list(ng_module.bootstrap.as_ref(), "bootstrap"),
+    }
+}
+
+/// `resolveTypeList`
+fn type_list<'p>(
+    origin: &Origin<'p>,
+    of: &str,
+    mut place: usize,
+    values: Vec<Resolved<'p>>,
+    references: &mut Vec<Reference<'p>>,
+) -> Result<(), Box<Diagnostic>> {
+    for value in values {
+        let value = match value {
+            Resolved::ModuleWithProviders(ng_module, _) => *ng_module,
+            Resolved::Object(mut entries) => {
+                match entries.iter().rposition(|(name, _)| *name == "ngModule") {
+                    Some(place) => entries.swap_remove(place).1,
+                    None => Resolved::Object(entries),
+                }
+            }
+            value => value,
+        };
+        match value {
+            Resolved::List(values) => {
+                let known = references.len();
+                type_list(origin, of, place, values, references)?;
+                place += references.len() - known;
+            }
+            Resolved::Class(class) => {
+                references.push(class);
+                place += 1;
+            }
+            value => {
+                let is_reference = matches!(value, Resolved::Declaration { .. });
+                let what = if is_reference { "a class" } else { "a reference" };
+                let message = format!("Value at position {place} in {of} is not {what}");
+                return Err(Box::new(origin.wrong_type(origin.place.0, &value, &message)));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// A declaration that is not of a source file.
+fn foreign_declaration(origin: &Origin<'_>, reference: &Reference<'_>) -> Diagnostic {
+    let class = origin.project.incomplete_class(reference.class);
+    let name = &class.name;
+    let message = format!(
+        "Cannot declare '{name}' in an NgModule as it's not a part of the current compilation."
+    );
+    Diagnostic {
+        related: vec![RelatedInformation {
+            file: reference.class.file,
+            range: class.place.0.name,
+            message: format!("'{name}' is declared here."),
+        }],
+        ..origin.error(NGMODULE_INVALID_DECLARATION, origin.of(reference.place), message)
+    }
+}
+
+/// A list of an NgModule in a declaration file (`extractReferencesFromResolvedValue`). It is not
+/// flattened.
+fn typed_list<'p>(project: &'p Project, file: FileId, value: &'p Value) -> ClassList<'p> {
+    let mut evaluator = Evaluator::new(project);
+    evaluator.modules_with_providers = ModulesWithProviders::Type;
+    let mut list = ClassList::default();
+    let values = match evaluator.evaluate(file, value, Owner::Parent) {
+        Resolved::List(values) => values,
+        value => vec![value],
+    };
+    for value in values {
+        match value {
+            Resolved::Class(class) => list.references.push(class),
+            _ => list.has_errors = true,
+        }
+    }
+    list.files = evaluator.into_files(file);
+    list
 }

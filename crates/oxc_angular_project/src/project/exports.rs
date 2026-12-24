@@ -3,19 +3,34 @@
 //! Owner: graph. Ported from `@angular/compiler-cli`, `src/ngtsc/reflection/src/typescript.ts`
 //! (`getExportsOfModule`, `getDeclarationOfIdentifier`), where TypeScript's checker answers this,
 //! and the module context of `partial_evaluator/src/interpreter.ts` (`joinModuleContext`).
+//!
+//! # How the exports of a file are found
+//!
+//! ```text
+//! index.ts    export { A as B } from './a'      the own exports come first,
+//!             export * from './b'               then those of each `export *` in order;
+//!             export * from './c'               the first one with a name has it
+//! ```
+//!
+//! The map of a file is made from those of the files it re-exports, each of which is made once.
+//! Files that re-export all of each other are the exception: what TypeScript finds in such a cycle
+//! depends on where it starts. A map that was made in one is therefore only used for its own file
+//! ([`ExportMap::is_in_cycle`]).
 
 use rustc_hash::FxHashMap;
 
 use super::Project;
 use crate::ids::{ClassId, FileId};
-use crate::record::{Declaration, Name, StaticMember, SymbolRef};
+use crate::record::{
+    Declaration, DeclarationKind, ExportTarget, FileRecord, Name, Root, StaticMember, SymbolRef,
+};
 use crate::reference::Owner;
 
+/// The name of the export of a file with `export = X`.
+const EXPORT_EQUALS: &str = "export=";
+
 /// The exports of a file by their name, also those of its `export * from`.
-///
-/// The map has no order. What upstream takes from the order of the exports (the name that it
-/// imports a class by, if the file exports it under several names) is in [`ExportedSymbol`].
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct ExportMap {
     /// What each name is.
     pub by_name: FxHashMap<Name, ExportedSymbol>,
@@ -23,6 +38,10 @@ pub struct ExportMap {
     /// (`AbsoluteModuleStrategy.enumerateExportsOfModule`): its own name if it is exported by it,
     /// and otherwise the last.
     pub names: FxHashMap<(FileId, Name), Name>,
+    /// The names in the order of upstream's map: those of the file, then those of each `export *`.
+    order: Vec<Name>,
+    /// Whether the file is reached again by its `export * from`.
+    is_in_cycle: bool,
 }
 
 /// What an export is, after all re-exports.
@@ -65,19 +84,319 @@ pub enum SymbolKind<'p> {
     Global(&'p str),
 }
 
+impl ExportMap {
+    /// The name by which to import a declaration of a file, if this one exports it.
+    pub fn name_of(&self, file: FileId, name: &str) -> Option<&str> {
+        self.names.get(&(file, Name::from(name))).map(Name::as_str)
+    }
+
+    /// Adds an export unless the name is taken.
+    fn add(&mut self, name: &Name, symbol: ExportedSymbol) {
+        if self.by_name.contains_key(name) {
+            return;
+        }
+        if let ExportedSymbol::Declaration { file, name: declared } = &symbol {
+            let known = self.names.entry((*file, declared.clone())).or_insert_with(|| name.clone());
+            if known != declared {
+                *known = name.clone();
+            }
+        }
+        self.by_name.insert(name.clone(), symbol);
+        self.order.push(name.clone());
+    }
+
+    /// Adds the exports of an `export * from`.
+    fn add_all(&mut self, other: &Self) {
+        for name in
+            other.order.iter().filter(|name| !matches!(name.as_str(), "default" | EXPORT_EQUALS))
+        {
+            self.add(name, other.by_name[name].clone());
+        }
+    }
+
+    /// Whether the map is the same wherever TypeScript starts.
+    fn is_complete(&self) -> bool {
+        !self.is_in_cycle
+    }
+}
+
 impl Project {
     /// The exports of a file.
-    ///
-    /// Not ported yet: there are none.
     pub fn exports(&self, file: FileId) -> &ExportMap {
-        super::publish(&self.files.slot(file).exports, ExportMap::default)
+        super::publish(&self.files.slot(file).exports, || {
+            self.find_exports(file, &mut Vec::new()).0
+        })
+    }
+
+    /// Makes the map of a file. `path` has the files that ask for it, each re-exporting the next.
+    /// Also returns the first place in `path` that the file leads back to by `export *`.
+    fn find_exports(&self, file: FileId, path: &mut Vec<FileId>) -> (ExportMap, usize) {
+        let mut map = ExportMap::default();
+        let own_place = path.len();
+        let mut leads_to = usize::MAX;
+        let Some(record) = self.record(file) else { return (map, leads_to) };
+        path.push(file);
+        for export in &record.exports {
+            if let Some((module, _)) = re_exported(record, &export.target)
+                && let Some(target) = self.module(file, module)
+            {
+                self.prepare_exports(target, path);
+            }
+            if let Some(symbol) = self.follow(file, record, &export.target, &mut Vec::new()) {
+                map.add(&export.name, symbol);
+            }
+        }
+        for &module in &record.star_exports {
+            let Some(target) = self.module(file, module) else { continue };
+            if let Some(known) = self.complete_exports(target) {
+                map.add_all(known);
+            } else if let Some(place) = path.iter().position(|known| *known == target) {
+                leads_to = leads_to.min(place);
+            } else {
+                let (found, place) = self.find_exports(target, path);
+                map.add_all(&found);
+                leads_to = leads_to.min(place);
+                if place == usize::MAX {
+                    super::publish(&self.files.slot(target).exports, || found);
+                }
+            }
+        }
+        path.pop();
+        map.is_in_cycle = leads_to != usize::MAX;
+        // What leads back to this file or to one after it does not matter to those before.
+        (map, if leads_to >= own_place { usize::MAX } else { leads_to })
+    }
+
+    /// Makes the map of a file that another one re-exports a name of, so that names are looked up in
+    /// it, unless that file is being made.
+    fn prepare_exports(&self, file: FileId, path: &mut Vec<FileId>) {
+        if self.files.slot(file).exports.get().is_none() && !path.contains(&file) {
+            let (map, _) = self.find_exports(file, path);
+            if map.is_complete() {
+                super::publish(&self.files.slot(file).exports, || map);
+            }
+        }
+    }
+
+    /// The files that an `export` of a file leads to, as far as that was asked for.
+    pub(super) fn re_exports(&self, file: FileId) -> Vec<FileId> {
+        let (Some(record), Some(modules)) =
+            (self.record(file), self.files.slot(file).modules.get())
+        else {
+            return Vec::new();
+        };
+        let own = record.exports.iter().filter_map(|export| re_exported(record, &export.target));
+        let all = own.map(|(module, _)| module).chain(record.star_exports.iter().copied());
+        all.filter_map(|module| *modules.get(module as usize)?.get()?).collect()
+    }
+
+    /// The map of a file, if there is one already and it can be used for another file.
+    fn complete_exports(&self, file: FileId) -> Option<&ExportMap> {
+        self.files.slot(file).exports.get().filter(|map| map.is_complete())
+    }
+
+    /// What an export of a file is. `trail` has the exports that lead to it.
+    fn follow(
+        &self,
+        file: FileId,
+        record: &FileRecord,
+        target: &ExportTarget,
+        trail: &mut Vec<(FileId, Name)>,
+    ) -> Option<ExportedSymbol> {
+        if let Some((module, name)) = re_exported(record, target) {
+            let target = self.module(file, module)?;
+            return match name {
+                Some(name) => self.find_export(target, name, trail),
+                None => Some(ExportedSymbol::Namespace(target)),
+            };
+        }
+        match target {
+            ExportTarget::Local(name) if record.declaration(name).is_some() => {
+                Some(ExportedSymbol::Declaration { file, name: name.clone() })
+            }
+            _ => None,
+        }
+    }
+
+    /// The export of a file with a name.
+    fn find_export(
+        &self,
+        file: FileId,
+        name: &Name,
+        trail: &mut Vec<(FileId, Name)>,
+    ) -> Option<ExportedSymbol> {
+        if let Some(known) = self.complete_exports(file) {
+            return known.get(name).cloned();
+        }
+        if trail.iter().any(|(known, of)| *known == file && of == name) {
+            return None;
+        }
+        trail.push((file, name.clone()));
+        let record = self.record(file)?;
+        if let Some(export) = record.exports.iter().find(|export| export.name == *name) {
+            return self.follow(file, record, &export.target, trail);
+        }
+        if name == "default" {
+            return None;
+        }
+        let modules = record.star_exports.iter();
+        let mut targets = modules.filter_map(|&module| self.module(file, module));
+        targets.find_map(|target| self.find_export(target, name, trail))
     }
 
     /// What a name in a file is. `None` if it leads nowhere: a module that is not found, or has no
     /// such export.
-    ///
-    /// Not ported yet: every name leads nowhere.
-    pub fn resolve<'p>(&'p self, _file: FileId, _symbol: &'p SymbolRef) -> Option<Symbol<'p>> {
-        None
+    pub fn resolve<'p>(&'p self, file: FileId, symbol: &'p SymbolRef) -> Option<Symbol<'p>> {
+        let (symbol, rest) = self.resolve_with(file, symbol, &mut |_| {})?;
+        rest.is_empty().then_some(symbol)
     }
+
+    /// The class that a name in a file is. `visit` gets the files whose record decides that.
+    pub(crate) fn resolve_class(
+        &self,
+        file: FileId,
+        symbol: &SymbolRef,
+        visit: &mut dyn FnMut(FileId),
+    ) -> Option<ClassId> {
+        match self.resolve_with(file, symbol, visit)? {
+            (Symbol { kind: SymbolKind::Class(class), .. }, []) => Some(class),
+            _ => None,
+        }
+    }
+
+    /// Like [`Self::resolve`], but a member that is only known by its value is left to the caller:
+    /// it gets the members after the last one that is a [`Symbol`]. `visit` gets the files whose
+    /// record decides the answer; that of a file with re-exports stands for those it leads to, see
+    /// [`Self::update`].
+    pub(crate) fn resolve_with<'p>(
+        &'p self,
+        file: FileId,
+        symbol: &'p SymbolRef,
+        visit: &mut dyn FnMut(FileId),
+    ) -> Option<(Symbol<'p>, &'p [Name])> {
+        let mut path = &*symbol.path;
+        let own = |kind| Symbol { file, kind, owner: Owner::None };
+        let mut at = match &symbol.root {
+            Root::Class(index) => own(SymbolKind::Class(ClassId { file, index: *index })),
+            Root::Declaration(name) => own(self.declared(file, name)?),
+            Root::Global(name) => Symbol { owner: Owner::Ambient, ..own(SymbolKind::Global(name)) },
+            Root::TypeParameter(_) => return None,
+            Root::Foreign { file: target, name, specifier } => {
+                visit(*target);
+                let owner = specifier
+                    .as_deref()
+                    .map_or(Owner::None, |specifier| Owner::Module { specifier, from: file });
+                Symbol { file: *target, kind: self.declared(*target, name)?, owner }
+            }
+            Root::Import(index) => {
+                let record = self.record(file)?;
+                let binding = record.imports.get(*index as usize)?;
+                let target = self.module(file, binding.module)?;
+                visit(target);
+                let specifier = record.modules[binding.module as usize].as_str();
+                let owner = if specifier.starts_with('.') {
+                    Owner::None
+                } else {
+                    Owner::Module { specifier, from: file }
+                };
+                let module = Symbol { file: target, kind: SymbolKind::Module, owner };
+                match &binding.imported {
+                    Some(name) => self.exported(module, name, visit)?,
+                    None => module,
+                }
+            }
+        };
+        while let Some((name, rest)) = path.split_first() {
+            at = match at.kind {
+                SymbolKind::Module => self.exported(at, name, visit)?,
+                SymbolKind::Class(class) => {
+                    let statics = &self.class(class).statics;
+                    let Some((_, member)) = statics.iter().find(|(known, _)| known == name) else {
+                        break;
+                    };
+                    Symbol { kind: SymbolKind::Member(class, member), ..at }
+                }
+                SymbolKind::Declaration(Declaration {
+                    kind: DeclarationKind::Namespace(members),
+                    ..
+                }) => Symbol { kind: member(at.file, members, name)?, ..at },
+                _ => break,
+            };
+            path = rest;
+        }
+        Some((at, path))
+    }
+
+    /// An export of a module, by its name.
+    fn exported<'p>(
+        &'p self,
+        module: Symbol<'p>,
+        name: &'p Name,
+        visit: &mut dyn FnMut(FileId),
+    ) -> Option<Symbol<'p>> {
+        let exports = self.exports(module.file);
+        let (file, kind) = match exports.get(name)? {
+            ExportedSymbol::Namespace(file) => (*file, SymbolKind::Module),
+            ExportedSymbol::Declaration { file, name: declared } => {
+                let kind = self.declared(*file, declared)?;
+                match kind {
+                    // A member of `export = X`.
+                    SymbolKind::Declaration(Declaration {
+                        kind: DeclarationKind::Namespace(members),
+                        ..
+                    }) if name != "default" && !exports.by_name.contains_key(name) => {
+                        (*file, member(*file, members, name)?)
+                    }
+                    kind => (*file, kind),
+                }
+            }
+        };
+        visit(file);
+        Some(Symbol { file, kind, owner: module.owner })
+    }
+
+    /// Something that a file declares at its top level.
+    pub(crate) fn declared(&self, file: FileId, name: &str) -> Option<SymbolKind<'_>> {
+        Some(kind_of(file, self.record(file)?.declaration(name)?))
+    }
+}
+
+impl ExportMap {
+    /// An export by its name. A file with `export = X` has that as its default export, and what X has
+    /// as the others.
+    fn get(&self, name: &str) -> Option<&ExportedSymbol> {
+        self.by_name.get(name).or_else(|| self.by_name.get(EXPORT_EQUALS))
+    }
+}
+
+/// The module that an export of a file is re-exported from, and its name there; `None` for all of
+/// the module.
+fn re_exported<'r>(
+    record: &'r FileRecord,
+    target: &'r ExportTarget,
+) -> Option<(u32, Option<&'r Name>)> {
+    match target {
+        ExportTarget::From { module, name } => Some((*module, Some(name))),
+        ExportTarget::Namespace { module } => Some((*module, None)),
+        ExportTarget::Local(name) => {
+            if record.declaration(name).is_some() {
+                return None;
+            }
+            let binding = record.imports.iter().find(|binding| binding.local == *name)?;
+            Some((binding.module, binding.imported.as_ref()))
+        }
+    }
+}
+
+fn kind_of(file: FileId, declaration: &Declaration) -> SymbolKind<'_> {
+    match declaration.kind {
+        DeclarationKind::Class(index) => SymbolKind::Class(ClassId { file, index }),
+        _ => SymbolKind::Declaration(declaration),
+    }
+}
+
+/// A member of a namespace.
+fn member<'p>(file: FileId, members: &'p [Declaration], name: &str) -> Option<SymbolKind<'p>> {
+    let place = members.binary_search_by(|known| known.name.as_str().cmp(name)).ok()?;
+    Some(kind_of(file, &members[place]))
 }

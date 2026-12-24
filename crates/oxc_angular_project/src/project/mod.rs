@@ -38,8 +38,10 @@ use std::sync::OnceLock;
 
 use oxc_allocator::Allocator;
 use rayon::prelude::*;
+use rustc_hash::FxHashMap;
 
 use files::Files;
+use update::Changes;
 
 pub use exports::{ExportMap, ExportedSymbol, Symbol, SymbolKind};
 pub use update::{Dependencies, Update};
@@ -50,6 +52,7 @@ use crate::options::Options;
 use crate::record::{
     ClassRecord, FileContent, FileRecord, Name, NgContentSelectors, TemplateRecord, TemplateSource,
 };
+use crate::registry::declarations::Declarations;
 use crate::sources::{complete_class, read_source, read_template};
 use crate::typings::read_typings;
 
@@ -59,13 +62,24 @@ pub struct Project {
     options: Options,
     /// The source files, in the order of the caller.
     sources: Vec<FileId>,
+    /// The places of the source files in `sources`.
+    source_places: FxHashMap<FileId, usize>,
     files: Files,
+    /// Which NgModules declare the classes. A registry makes it, and [`Self::update`] compares it.
+    declarations: OnceLock<Declarations>,
 }
 
 impl Project {
     /// A project without files.
     pub fn new(host: Box<dyn Host>, options: Options) -> Self {
-        Self { host, options, sources: Vec::new(), files: Files::default() }
+        Self {
+            host,
+            options,
+            sources: Vec::new(),
+            source_places: FxHashMap::default(),
+            files: Files::default(),
+            declarations: OnceLock::new(),
+        }
     }
 
     /// Reads the source files of a project, in parallel.
@@ -81,8 +95,13 @@ impl Project {
 
     /// Changes which files are the source files, after files were added or removed. Reads those
     /// that were not read yet, in parallel.
-    pub fn set_sources(&mut self, sources: &[String]) {
+    ///
+    /// Returns the source files whose check file has to be made again, in addition to those of
+    /// [`Self::update`]: an NgModule in a file that was added can declare a class of another one.
+    pub fn set_sources(&mut self, sources: &[String]) -> Vec<FileId> {
+        let declarations = self.declarations.take();
         self.sources = sources.iter().map(|path| self.file(path)).collect();
+        self.source_places = self.sources.iter().copied().zip(0..).collect();
         let project = &*self;
         project.sources.par_iter().with_min_len(8).for_each_init(
             Allocator::default,
@@ -92,6 +111,9 @@ impl Project {
                 allocator.reset();
             },
         );
+        let mut changes = Changes::default();
+        self.compare_declarations(declarations, &mut changes);
+        self.take_affected(&changes)
     }
 
     /// Adds a file with a record that is known, or replaces its record. This does not make it a
@@ -118,6 +140,11 @@ impl Project {
     /// The source files.
     pub fn sources(&self) -> &[FileId] {
         &self.sources
+    }
+
+    /// The place of a file in [`Self::sources`]; the highest one for another file.
+    pub(crate) fn source_place(&self, file: FileId) -> usize {
+        self.source_places.get(&file).copied().unwrap_or(usize::MAX)
     }
 
     /// The id of a path. This does not read the file, and there may be none.
@@ -193,11 +220,13 @@ impl Project {
         let resolved = &self.files.slot(file).modules;
         let resolved =
             resolved.get_or_init(|| record.modules.iter().map(|_| OnceLock::new()).collect());
-        *resolved.get(module as usize)?.get_or_init(|| {
-            let specifier = &record.modules[module as usize];
-            let path = self.host.resolve_module(specifier, self.path(file))?;
-            Some(self.file(&path))
-        })
+        let resolved = resolved.get(module as usize)?;
+        *resolved.get_or_init(|| self.find_module(file, &record.modules[module as usize]))
+    }
+
+    fn find_module(&self, file: FileId, specifier: &str) -> Option<FileId> {
+        let path = self.host.resolve_module(specifier, self.path(file))?;
+        Some(self.file(&path))
     }
 
     /// The file of the template of a component, if it has one of its own.
@@ -220,6 +249,10 @@ impl Project {
                 Some(&self.template(self.template_file(class)?)?.ng_content_selectors)
             }
         }
+    }
+
+    pub(crate) fn declarations_slot(&self) -> &OnceLock<Declarations> {
+        &self.declarations
     }
 
     /// What a file is, read when it is first asked for.

@@ -9,8 +9,12 @@
 
 use oxc_angular_binder::dom_element_schema::SchemaMetadata;
 
+use rustc_hash::FxHashSet;
+
 use super::Registry;
+use super::lists::merge_files;
 use crate::ids::{ClassId, FileId};
+use crate::record::{ComponentRecord, FileRecord, Root, SymbolRef};
 use crate::reference::Reference;
 
 /// What the template of a component can use (`ComponentScope`).
@@ -90,8 +94,155 @@ pub enum Deferral<'p> {
 }
 
 /// Finds the scope of a component or directive.
+pub(super) fn resolve<'p>(registry: &Registry<'p>, class: ClassId) -> Option<ComponentScope<'p>> {
+    let directive = registry.own_directive(class)?;
+    if let Some(ng_module) = registry.declaring_ng_module(class) {
+        return Some(ComponentScope::NgModule(ng_module));
+    }
+    let component = directive.component.as_deref()?;
+    if !directive.is_standalone || registry.is_in_declaration_file(class) {
+        return None;
+    }
+    Some(if component.is_selectorless {
+        ComponentScope::Selectorless(selectorless(registry, class, component)?)
+    } else {
+        ComponentScope::Standalone(standalone(registry, class, component))
+    })
+}
+
+/// `StandaloneComponentScopeReader.getScopeForComponent`
+fn standalone<'p>(
+    registry: &Registry<'p>,
+    class: ClassId,
+    component: &'p ComponentRecord,
+) -> StandaloneScope<'p> {
+    let lists = registry.directive_lists(class);
+    let mut files = vec![class.file];
+    let mut is_poisoned = registry.is_poisoned(class);
+    // A standalone component always has itself in scope.
+    let mut dependencies = Vec::new();
+    dependencies.extend(registry.dependency(Reference::to(class)));
+    let mut seen = FxHashSet::from_iter([class]);
+    if let Some(imports) = &lists.imports {
+        merge_files(&mut files, &imports.files);
+        for reference in &imports.references {
+            if !seen.insert(reference.class) {
+                continue;
+            }
+            merge_files(&mut files, &[reference.class.file]);
+            if let Some(dependency) = registry.dependency(reference.clone()) {
+                is_poisoned |= registry.is_poisoned(reference.class)
+                    || registry.is_standalone(reference.class) != Some(true);
+                dependencies.push(dependency);
+                continue;
+            }
+            let Some(scope) = registry.ng_module_scope(reference.class) else {
+                // It is no component, directive, pipe or NgModule, which is an error.
+                is_poisoned = true;
+                continue;
+            };
+            dependencies.push(Dependency {
+                reference: reference.clone(),
+                kind: DependencyKind::NgModule,
+                deferral: Deferral::None,
+            });
+            merge_files(&mut files, &scope.files);
+            is_poisoned |= scope.exported.is_poisoned;
+            for dependency in &scope.exported.dependencies {
+                if seen.insert(dependency.reference.class) {
+                    dependencies.push(dependency.known_through(reference.owner));
+                }
+            }
+        }
+    }
+
+    let mut deferred_dependencies = Vec::new();
+    if let Some(imports) = &lists.deferred_imports {
+        merge_files(&mut files, &imports.files);
+        for (place, reference) in imports.references.iter().enumerate() {
+            merge_files(&mut files, &[reference.class.file]);
+            let Some(dependency) = registry.dependency(reference.clone()) else { continue };
+            is_poisoned |= registry.is_poisoned(reference.class)
+                || registry.is_standalone(reference.class) != Some(true);
+            let deferral = match &lists.deferred_imports_by_block {
+                None => Deferral::AnyBlock,
+                Some(blocks) => {
+                    let has_it = |places: &[u32]| places.iter().any(|&of| of as usize == place);
+                    let blocks = blocks.iter().filter(|(_, places)| has_it(places));
+                    Deferral::Blocks(blocks.map(|(name, _)| *name).collect())
+                }
+            };
+            deferred_dependencies.push(Dependency { deferral, ..dependency });
+        }
+    }
+    StandaloneScope {
+        dependencies,
+        deferred_dependencies,
+        schemas: component.schemas.as_deref().unwrap_or_default(),
+        is_poisoned,
+        files,
+    }
+}
+
+/// `SelectorlessComponentScopeReader.getScopeForComponent`
+fn selectorless<'p>(
+    registry: &Registry<'p>,
+    class: ClassId,
+    component: &'p ComponentRecord,
+) -> Option<SelectorlessScope<'p>> {
+    let project = registry.project();
+    let mut files = vec![class.file];
+    let mut is_poisoned = registry.is_poisoned(class);
+    let mut dependencies = Vec::new();
+    let mut seen = FxHashSet::default();
+    let used = component.local_referenced_symbols.as_deref().unwrap_or_default();
+    for (name, root) in names(project.record(class.file)?) {
+        if !used.iter().any(|used| used == name) || !seen.insert(name) {
+            continue;
+        }
+        let mut visited = Vec::new();
+        let symbol = SymbolRef::new(root);
+        let found = project.resolve_class(class.file, &symbol, &mut |file| visited.push(file));
+        visited.sort_unstable();
+        merge_files(&mut files, &visited);
+        let Some(found) = found else { continue };
+        if let Some(dependency) = registry.dependency(Reference::to(found)) {
+            is_poisoned |=
+                dependency.kind == DependencyKind::Directive && registry.is_poisoned(found);
+            dependencies.push((name, dependency));
+        }
+    }
+    let schemas = component.schemas.as_deref().unwrap_or_default();
+    Some(SelectorlessScope { dependencies, schemas, is_poisoned, files })
+}
+
+/// The names that a class of a file can use (`getAvailableIdentifiers`): its imports, where a
+/// default import comes after the other names of its declaration, and the classes at the top level.
 ///
-/// Not ported yet: there is none.
-pub(super) fn resolve<'p>(_registry: &Registry<'p>, _class: ClassId) -> Option<ComponentScope<'p>> {
-    None
+/// Upstream takes the statements of the file in the order of the text, and before them those of the
+/// blocks that the class is in. The record does not have where an import is, so here the imports
+/// come before the classes, as they do in a file; and it does not have the block that a class is
+/// in, so a class in a function finds no other one of that function.
+fn names(record: &FileRecord) -> impl Iterator<Item = (&str, Root)> {
+    let imports = record.imports.iter().enumerate();
+    let (defaults, named): (Vec<_>, Vec<_>) = imports
+        .filter(|(_, import)| !import.is_type_only && import.imported.is_some())
+        .partition(|(_, import)| import.imported.as_deref() == Some("default"));
+    let mut imports = named;
+    for default in defaults {
+        // A stable place: before the first name of a later module.
+        let place = imports.partition_point(|(_, import)| import.module <= default.1.module);
+        imports.insert(place, default);
+    }
+    let imports = imports.into_iter().map(|(place, import)| {
+        (
+            import.local.as_str(),
+            Root::Import(u32::try_from(place).expect("fewer than 2^32 imports")),
+        )
+    });
+    let classes = record.classes.iter().enumerate().filter(|(_, class)| class.is_top_level);
+    let classes = classes.map(|(place, class)| {
+        (class.name.as_str(), Root::Class(u32::try_from(place).expect("fewer than 2^32 classes")))
+    });
+    imports.chain(classes)
 }

@@ -6,10 +6,13 @@
 use std::sync::OnceLock;
 
 use oxc_allocator::Allocator;
-use rustc_hash::FxHashSet;
+use rayon::prelude::*;
+use rustc_hash::{FxHashMap, FxHashSet};
 
-use super::Project;
-use crate::ids::FileId;
+use super::{FileKind, Project};
+use crate::ids::{ClassId, FileId};
+use crate::registry::Registry;
+use crate::registry::declarations::Declarations;
 
 /// The files that the check file of a source file is made from.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -26,8 +29,19 @@ pub struct Update {
     /// The files whose record is another one now.
     pub changed_records: Vec<FileId>,
     /// The source files whose check file has to be made again, in the order of
-    /// [`Project::sources`]. Files whose check file was never made are not among them.
+    /// [`Project::sources`]: those that changed, and those with [`Dependencies`] that mean something
+    /// else now.
     pub affected: Vec<FileId>,
+}
+
+/// The files that changed, while an update finds out what that means.
+#[derive(Default)]
+pub(super) struct Changes {
+    /// The files that were read again.
+    changed: FxHashSet<FileId>,
+    /// The files whose record means something else to other files: it is another one, or a name in
+    /// it leads elsewhere.
+    altered: FxHashSet<FileId>,
 }
 
 impl Project {
@@ -44,59 +58,174 @@ impl Project {
     /// Everything else stays: an edit costs the parse of one file, one comparison of records and a
     /// pass over the dependencies of the source files, whatever the size of the project. The added
     /// files are not source files yet: see [`Self::set_sources`].
+    ///
+    /// # What is compared
+    ///
+    /// The dependencies of a check file name the files whose records it was made from. That a
+    /// record is the same is not enough, if what it says is only half of an answer:
+    ///
+    /// - an import can lead to another file, once files were added or removed;
+    /// - a name that a file re-exports can be something else, though only the file that has the
+    ///   `export *` to it has changed;
+    /// - a class can be computed with the constant of another file
+    ///   ([`ClassRecord::is_pending`](crate::record::ClassRecord::is_pending));
+    /// - another NgModule can declare a class, or the list of one can have an error now, which is
+    ///   not said by any file that the class leads to.
+    ///
+    /// Each of these was computed before and is computed again here, and a file for which it
+    /// is different counts as one whose record changed.
     pub fn update(&mut self, paths: &[&str]) -> Update {
         let mut update = Update::default();
-        let mut changed = FxHashSet::default();
+        let mut changes = Changes::default();
         let mut has_other_files = false;
         let mut allocator = Allocator::default();
         for path in paths {
             let file = self.file(path);
-            changed.insert(file);
+            changes.changed.insert(file);
             let content = self.read(file, &allocator);
             allocator.reset();
             let slot = self.files.slot_mut(file);
             let known = slot.content.take();
             let was_there = matches!(known, Some(Some(_)));
-            has_other_files |= was_there != content.is_some();
-            if known.is_some_and(|known| known != content) {
-                update.changed_records.push(file);
+            let decides_modules =
+                FileKind::of(path) != FileKind::Template || path.ends_with("/package.json");
+            has_other_files |= was_there != content.is_some() && decides_modules;
+            if known.as_ref() != Some(&content) {
+                slot.modules = OnceLock::new();
+                // Nobody has asked for a file that was not read.
+                if known.is_some() && changes.altered.insert(file) {
+                    update.changed_records.push(file);
+                }
             }
             slot.content = OnceLock::from(content);
-            slot.modules = OnceLock::new();
+            // The positions in it are other ones.
+            slot.completed = OnceLock::new();
         }
-        let changed_records: FxHashSet<_> = update.changed_records.iter().copied().collect();
-
-        for file in self.files.all() {
-            let slot = self.files.slot_mut(file);
-            if !changed_records.is_empty() {
-                // Of the records, only the declaration files and what they import stay as they are.
-                slot.exports = OnceLock::new();
-                slot.completed = OnceLock::new();
-            }
-            if has_other_files {
-                slot.modules = OnceLock::new();
-            }
+        if has_other_files {
+            self.host.files_changed();
+            self.resolve_again(&mut changes);
         }
-
-        // Not ported yet: with an added or removed file, the files whose specifiers lead to another
-        // file now, and with a changed NgModule, the components that it declares now or declared
-        // before. No check file depended on a module that was not there.
-        for &file in &self.sources {
-            let slot = self.files.slot(file);
-            let is_affected = changed.contains(&file)
-                || slot.dependencies.get().is_some_and(|dependencies| {
-                    dependencies.templates.iter().any(|file| changed.contains(file))
-                        || dependencies.records.iter().any(|file| changed_records.contains(file))
-                });
-            if is_affected {
-                update.affected.push(file);
-            }
+        if !changes.altered.is_empty() {
+            self.export_again(&mut changes);
+            self.complete_again(&mut changes);
+            let declarations = self.declarations.take();
+            self.compare_declarations(declarations, &mut changes);
         }
-        for &file in &update.affected {
-            self.files.slot_mut(file).dependencies = OnceLock::new();
-        }
+        update.affected = self.take_affected(&changes);
         update
     }
+
+    /// Resolves all specifiers again that were resolved before.
+    fn resolve_again(&mut self, changes: &mut Changes) {
+        let project = &*self;
+        let files: Vec<_> = self.files.all().collect();
+        let found = files.par_iter().with_min_len(64).filter_map(|&file| {
+            let known = project.files.slot(file).modules.get()?;
+            let record = project.record(file)?;
+            let mut is_other = false;
+            let modules = known.iter().zip(&record.modules).map(|(known, specifier)| {
+                let Some(known) = known.get() else { return OnceLock::new() };
+                let found = project.find_module(file, specifier);
+                is_other |= found != *known;
+                OnceLock::from(found)
+            });
+            let modules: Box<[_]> = modules.collect();
+            is_other.then_some((file, modules))
+        });
+        for (file, modules) in found.collect::<Vec<_>>() {
+            self.files.slot_mut(file).modules = OnceLock::from(modules);
+            changes.altered.insert(file);
+        }
+    }
+
+    /// Makes the exports of all files again that re-export something of one that changed.
+    fn export_again(&mut self, changes: &mut Changes) {
+        let known = self.files.all().filter(|&file| self.files.slot(file).exports.get().is_some());
+        let known: Vec<_> = known.map(|file| (file, self.re_exports(file))).collect();
+        let reached = reaching(&changes.altered, known.iter().map(|(file, to)| (*file, &**to)));
+        let mut old = Vec::new();
+        for file in reached {
+            let exports = self.files.slot_mut(file).exports.take();
+            old.extend(exports.filter(|_| !changes.altered.contains(&file)).map(|old| (file, old)));
+        }
+        changes.altered.extend(
+            old.into_iter().filter(|(file, old)| self.exports(*file) != old).map(|(file, _)| file),
+        );
+    }
+
+    /// Completes the classes again that were completed with values of a file that changed.
+    fn complete_again(&mut self, changes: &mut Changes) {
+        if self.files.all().all(|file| self.files.slot(file).completed.get().is_none()) {
+            return;
+        }
+        let imported = self.files.all().map(|file| {
+            let modules = self.files.slot(file).modules.get().into_iter().flatten();
+            (file, modules.filter_map(|module| *module.get()?).collect::<Vec<_>>())
+        });
+        let imported: Vec<_> = imported.collect();
+        let reached = reaching(&changes.altered, imported.iter().map(|(file, to)| (*file, &**to)));
+        for file in reached {
+            let Some(old) = self.files.slot_mut(file).completed.take() else { continue };
+            let is_same = (0..).zip(&old).all(|(index, old)| {
+                old.get().is_none_or(|old| **old == *self.class(ClassId { file, index }))
+            });
+            if !is_same {
+                changes.altered.insert(file);
+            }
+        }
+    }
+
+    /// Finds the classes that another NgModule declares now, and those whose lists have an error now
+    /// or have none any more. `known` is what was known of that before, if somebody asked.
+    pub(super) fn compare_declarations(&self, known: Option<Declarations>, changes: &mut Changes) {
+        let Some(known) = known else { return };
+        let registry = Registry::new(self);
+        registry.declarations().differences(&known, &mut |class| {
+            changes.altered.insert(class.file);
+        });
+    }
+
+    /// The source files whose check file has to be made again. Their dependencies are forgotten.
+    pub(super) fn take_affected(&mut self, changes: &Changes) -> Vec<FileId> {
+        let Changes { changed, altered } = changes;
+        let is_affected = |file: &FileId| {
+            let dependencies = self.files.slot(*file).dependencies.get();
+            changed.contains(file)
+                || dependencies.is_some_and(|dependencies| {
+                    dependencies.templates.iter().any(|file| changed.contains(file))
+                        || dependencies.records.iter().any(|file| altered.contains(file))
+                })
+        };
+        let affected: Vec<_> = self.sources.iter().copied().filter(is_affected).collect();
+        for &file in &affected {
+            self.files.slot_mut(file).dependencies = OnceLock::new();
+        }
+        affected
+    }
+}
+
+/// The files that lead to one of `targets`, with these. `edges` has the files that each file leads
+/// to by itself.
+fn reaching<'e>(
+    targets: &FxHashSet<FileId>,
+    edges: impl Iterator<Item = (FileId, &'e [FileId])>,
+) -> FxHashSet<FileId> {
+    let mut sources: FxHashMap<FileId, Vec<FileId>> = FxHashMap::default();
+    for (file, to) in edges {
+        for &to in to {
+            sources.entry(to).or_default().push(file);
+        }
+    }
+    let mut reached = targets.clone();
+    let mut queue: Vec<_> = targets.iter().copied().collect();
+    while let Some(file) = queue.pop() {
+        for &source in sources.get(&file).into_iter().flatten() {
+            if reached.insert(source) {
+                queue.push(source);
+            }
+        }
+    }
+    reached
 }
 
 #[cfg(test)]

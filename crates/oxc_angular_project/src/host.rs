@@ -18,6 +18,11 @@ pub trait Host: Send + Sync {
     /// The project asks once for each specifier of a file, and only when it needs the answer.
     fn resolve_module(&self, specifier: &str, from: &str) -> Option<String>;
 
+    /// Files were added or removed: what was found out about the file system may be wrong now.
+    ///
+    /// The project then asks [`Self::resolve_module`] again.
+    fn files_changed(&self) {}
+
     /// The file of a `templateUrl`. The Angular CLI and bundlers can map these.
     fn resolve_resource(&self, url: &str, from: &str) -> Option<String> {
         let mut parts: Vec<&str> = from.split('/').collect();

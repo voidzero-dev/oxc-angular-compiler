@@ -16,20 +16,26 @@
 //! // Each `DirectiveId` of an answer is a place in `scope.metas` and `scope.directives`.
 //! ```
 
+use std::collections::hash_map::Entry;
 use std::sync::{Arc, OnceLock};
 
-use oxc_angular_binder::directive_matching::SelectorlessMatcher;
+use oxc_angular_binder::directive_matching::{SelectorMatcher, SelectorlessMatcher};
 use oxc_angular_binder::dom_element_schema::SchemaMetadata;
 use oxc_angular_binder::property_mapping::{Binding, ClassPropertyMapping};
-use oxc_angular_binder::t2_api::{DirectiveId, DirectiveMeta, ForeignComponentMeta, MatchSource};
+use oxc_angular_binder::t2_api::{
+    DirectiveId, DirectiveMeta, ForeignComponentMeta, LegacyAnimationTriggerNames, MatchSource,
+};
 use oxc_angular_binder::t2_binder::DirectiveMatcher;
 use rustc_hash::FxHashMap;
 
 use crate::ids::{ClassId, FileId};
 use crate::inheritance::{FlatDirective, FlatInput};
 use crate::project::publish;
+use crate::record::Name;
 use crate::reference::Reference;
-use crate::registry::{ComponentScope, Deferral, Dependency, Registry};
+use crate::registry::{
+    ComponentScope, Deferral, Dependency, DependencyKind, Registry, SelectorlessScope,
+};
 use crate::slots::Slots;
 
 /// The scope of a component or directive (`TypeCheckScope`).
@@ -137,12 +143,234 @@ impl<'r> TypeCheckScopes<'r> {
         Arc::clone(publish(slot, || Arc::new(self.make(class))))
     }
 
-    /// Makes the scope of a class.
-    ///
-    /// Not ported yet: it is empty. For an NgModule it must not depend on the class; see
-    /// [`TypeCheckScope::directives_on_host`].
-    #[expect(clippy::unused_self, reason = "the registry has what it is made of")]
-    fn make(&self, _class: ClassId) -> TypeCheckScope<'r> {
-        TypeCheckScope::default()
+    /// Makes the scope of a class. For an NgModule it does not depend on which of its classes that
+    /// is; see [`TypeCheckScope::directives_on_host`].
+    fn make(&self, class: ClassId) -> TypeCheckScope<'r> {
+        let registry = self.registry;
+        let mut scope = ScopeBuilder::new(registry, class);
+        match registry.component_scope(class) {
+            None => scope.add_host(class),
+            Some(&ComponentScope::NgModule(ng_module)) => {
+                scope.add_host(self.first_declared(ng_module).unwrap_or(class));
+                scope.add_ng_module(ng_module);
+            }
+            Some(ComponentScope::Standalone(standalone)) => {
+                scope.add_host(class);
+                let deferred = &standalone.deferred_dependencies;
+                scope.add_dependencies(standalone.dependencies.iter().chain(deferred));
+                scope.scope.schemas = standalone.schemas;
+                scope.scope.is_poisoned = standalone.is_poisoned;
+                scope.scope.files.extend_from_slice(&standalone.files);
+            }
+            Some(ComponentScope::Selectorless(selectorless)) => {
+                scope.add_host(class);
+                scope.add_names(selectorless);
+                scope.scope.schemas = selectorless.schemas;
+                scope.scope.is_poisoned = selectorless.is_poisoned;
+                scope.scope.files.extend_from_slice(&selectorless.files);
+            }
+        }
+        scope.finish()
     }
+
+    /// The directive or component of an NgModule that upstream asks for first.
+    fn first_declared(&self, ng_module: ClassId) -> Option<ClassId> {
+        let registry = self.registry;
+        let declarations = &registry.ng_module_lists(ng_module).declarations.references;
+        let classes = declarations.iter().map(|reference| reference.class);
+        let classes = classes.filter(|&class| {
+            registry.own_directive(class).is_some()
+                && registry.declaring_ng_module(class) == Some(ng_module)
+        });
+        classes.min_by_key(|class| (registry.project().source_place(class.file), class.index))
+    }
+}
+
+/// A scope while it is made (`TypeCheckScopeRegistry.getTypeCheckScope`).
+struct ScopeBuilder<'r> {
+    registry: &'r Registry<'r>,
+    /// The class whose scope it is.
+    class: ClassId,
+    scope: TypeCheckScope<'r>,
+}
+
+impl<'r> ScopeBuilder<'r> {
+    fn new(registry: &'r Registry<'r>, class: ClassId) -> Self {
+        Self { registry, class, scope: TypeCheckScope::default() }
+    }
+
+    /// Adds the class itself with its host directives.
+    fn add_host(&mut self, class: ClassId) {
+        self.scope.directives_on_host = self.add_directive(Reference::to(class), &Deferral::None);
+        self.scope.files.push(class.file);
+    }
+
+    /// What an NgModule declares and imports.
+    fn add_ng_module(&mut self, ng_module: ClassId) {
+        let Some(ng_module) = self.registry.ng_module_scope(ng_module) else { return };
+        let Some(compilation) = &ng_module.compilation else { return };
+        self.add_dependencies(compilation.dependencies.iter());
+        self.scope.schemas = ng_module.schemas;
+        self.scope.is_poisoned = compilation.is_poisoned || ng_module.exported.is_poisoned;
+        self.scope.files.extend_from_slice(&ng_module.files);
+    }
+
+    /// Adds the directives and pipes of a scope (`getSelectorMatcher`).
+    fn add_dependencies(&mut self, dependencies: impl Iterator<Item = &'r Dependency<'r>>) {
+        let mut matcher = SelectorMatcher::new();
+        for dependency in dependencies {
+            let class = dependency.reference.class;
+            match dependency.kind {
+                DependencyKind::Directive => {
+                    self.scope.in_scope.push(dependency);
+                    let own = self.registry.own_directive(class);
+                    if own.is_none_or(|own| own.selector.is_none()) {
+                        continue;
+                    }
+                    let reference = self.registry.by_itself(&dependency.reference);
+                    if let Some(group) = self.add_directive(reference, &dependency.deferral) {
+                        let selector = Arc::clone(self.registry.selector(class));
+                        matcher.add_selectables(selector, group.clone());
+                        self.scope.groups.push((None, group));
+                    }
+                }
+                DependencyKind::Pipe => {
+                    let pipe = self.registry.pipe(class);
+                    if let Some(name) = pipe.and_then(|pipe| pipe.name.as_deref()) {
+                        self.add_pipe(name, dependency);
+                    }
+                }
+                DependencyKind::NgModule => {}
+            }
+        }
+        self.scope.matcher = Some(DirectiveMatcher::Selector(matcher));
+    }
+
+    /// Adds the names that a selectorless template can use (`getSelectorlessMatcher`).
+    fn add_names(&mut self, selectorless: &'r SelectorlessScope<'r>) {
+        let mut names = Vec::new();
+        for (name, dependency) in &selectorless.dependencies {
+            match dependency.kind {
+                DependencyKind::Directive => {
+                    self.scope.in_scope.push(dependency);
+                    let reference = self.registry.by_itself(&dependency.reference);
+                    if let Some(group) = self.add_directive(reference, &dependency.deferral) {
+                        // The binder has the directive before its host directives.
+                        let mut directives = group.clone();
+                        directives.rotate_right(1);
+                        names.push(((*name).to_owned(), directives));
+                        self.scope.groups.push((Some(name), group));
+                    }
+                }
+                DependencyKind::Pipe => self.add_pipe(name, dependency),
+                DependencyKind::NgModule => {}
+            }
+        }
+        self.scope.matcher = Some(DirectiveMatcher::Selectorless(SelectorlessMatcher::new(names)));
+    }
+
+    /// Adds a pipe. Of two with a name, the last one is used.
+    fn add_pipe(&mut self, name: &'r str, dependency: &'r Dependency<'r>) {
+        let pipe =
+            ScopePipe { name, reference: &dependency.reference, deferral: &dependency.deferral };
+        match self.scope.pipes_by_name.entry(name) {
+            Entry::Occupied(place) => self.scope.pipes[*place.get() as usize] = pipe,
+            Entry::Vacant(place) => {
+                place.insert(to_u32(self.scope.pipes.len()));
+                self.scope.pipes.push(pipe);
+            }
+        }
+    }
+
+    /// Adds a directive after its host directives (`combineWithHostDirectives`). `None` if the class
+    /// is no directive.
+    fn add_directive(
+        &mut self,
+        reference: Reference<'r>,
+        deferral: &'r Deferral<'r>,
+    ) -> Option<Vec<DirectiveId>> {
+        let registry = self.registry;
+        let directive = registry.directive(reference.class)?;
+        let host_directives = registry.host_directives(reference.class);
+        let mut group = Vec::with_capacity(host_directives.len() + 1);
+        for host_directive in host_directives {
+            let class = host_directive.directive.class;
+            let Some(directive) = registry.directive(class) else { continue };
+            group.push(self.add(ScopeDirective {
+                reference: host_directive.directive.known_through(reference.owner),
+                directive,
+                inputs: &host_directive.inputs,
+                outputs: &host_directive.outputs,
+                deferral: &Deferral::None,
+                match_source: MatchSource::HostDirective,
+            }));
+        }
+        group.push(self.add(ScopeDirective {
+            reference,
+            directive,
+            inputs: &directive.inputs,
+            outputs: &directive.outputs,
+            deferral,
+            match_source: MatchSource::Selector,
+        }));
+        Some(group)
+    }
+
+    fn add(&mut self, directive: ScopeDirective<'r>) -> DirectiveId {
+        let id = DirectiveId(to_u32(self.scope.directives.len()));
+        self.scope.metas.push(self.meta(&directive));
+        let files = self.registry.directive_files(directive.directive.class);
+        self.scope.files.extend_from_slice(files);
+        self.scope.directives.push(directive);
+        id
+    }
+
+    /// A directive as the binder has it.
+    fn meta(&self, directive: &ScopeDirective<'r>) -> DirectiveMeta<'r> {
+        let meta = directive.directive;
+        let own = meta.own;
+        let component = own.component.as_deref();
+        let names = |names: &'r [Name]| names.iter().map(Name::as_str).collect::<Vec<_>>();
+        let triggers = component.and_then(|component| component.animation_trigger_names.as_ref());
+        let content = self.registry.project().ng_content_selectors(meta.class);
+        DirectiveMeta {
+            name: &meta.record.name,
+            ref_key: self.registry.class_key(meta.class),
+            selector: own.selector.as_deref(),
+            is_component: component.is_some(),
+            inputs: ClassPropertyMapping::new(directive.inputs.iter().map(FlatInput::binding)),
+            outputs: directive.outputs.clone(),
+            export_as: own.export_as.as_deref().map(names),
+            is_structural: meta.is_structural,
+            ng_content_selectors: content.map(names),
+            preserve_whitespaces: component.is_some_and(|component| component.preserve_whitespaces),
+            animation_trigger_names: triggers.map(|triggers| LegacyAnimationTriggerNames {
+                includes_dynamic_animations: triggers.includes_dynamic_animations,
+                static_trigger_names: names(&triggers.static_trigger_names),
+            }),
+            match_source: directive.match_source,
+        }
+    }
+
+    fn finish(mut self) -> TypeCheckScope<'r> {
+        if self.scope.matcher.is_some() {
+            let component = self.registry.own_directive(self.class);
+            let component = component.and_then(|directive| directive.component.as_deref());
+            let foreign = component.and_then(|component| component.foreign_imports.as_deref());
+            self.scope.foreign_matcher = foreign.map(|names| {
+                let names = names.iter().map(|name| {
+                    (name.to_string(), vec![ForeignComponentMeta { name: name.as_str() }])
+                });
+                SelectorlessMatcher::new(names)
+            });
+        }
+        self.scope.files.sort_unstable();
+        self.scope.files.dedup();
+        self.scope
+    }
+}
+
+/// A place in a list of a scope.
+fn to_u32(place: usize) -> u32 {
+    u32::try_from(place).expect("a scope has fewer than 2^32 directives")
 }

@@ -40,10 +40,11 @@ pub struct Reference<'p> {
     pub owner: Owner<'p>,
     /// The identifiers that name it, with their files, in the order in which the evaluator found
     /// them: that of the class, then those of the constants that led to it. The code that is
-    /// written into a file can use the first one of the file (`getIdentityIn`).
+    /// written into a file can use the first one of the file (`getIdentityIn`). In the file that
+    /// declares the class that is its own name, which is not among them.
     pub identifiers: Vec<(FileId, &'p str)>,
-    /// Whether no expression names the class: it is the NgModule of a `ModuleWithProviders`, or was
-    /// in a `forwardRef`. It has no identifiers then.
+    /// Whether the expression does not have the class at the time when it is evaluated: it is the
+    /// NgModule of a `ModuleWithProviders`, or was in a `forwardRef`.
     pub is_synthetic: bool,
     /// The expression in the list that has the reference, for errors.
     pub place: Option<(FileId, SourceRange)>,

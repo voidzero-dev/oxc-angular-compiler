@@ -14,7 +14,10 @@
 //! | [`host_directives`]    | `metadata/src/host_directives_resolver.ts`                        |
 //! | [`ng_module_scope`]    | `scope/src/local.ts`, `scope/src/dependency.ts`                   |
 //! | [`component_scope`]    | `scope/src/standalone.ts`, `scope/src/selectorless_scope.ts`, `scope/src/component_scope.ts` |
+//! | [`declarations`]       | `scope/src/local.ts` (`declarationToModule`, `duplicateDeclarations`) |
 //! | [`emitter`]            | `imports/src/emitter.ts`                                          |
+//! | `errors`               | `scope/src/util.ts`, `annotations/common/src/diagnostics.ts`      |
+//! | `values`               | `partial_evaluator/src/interpreter.ts`                            |
 //!
 //! # Cycles
 //!
@@ -27,19 +30,24 @@ use std::sync::{Arc, OnceLock};
 
 use oxc_angular_compiler::pipeline::selector::CssSelector;
 
-use crate::diagnostics::Diagnostic;
 use crate::ids::{ClassId, FileId};
 use crate::inheritance::{FlatDirective, flatten};
-use crate::project::{Project, publish};
-use crate::record::{BaseClass, ClassRecord, DirectiveRecord, NgModuleRecord, PipeRecord};
+use crate::project::{Project, SymbolKind, publish};
+use crate::record::{
+    ClassRecord, DeclarationKind, DirectiveRecord, InputTransform, NgContentSelectors,
+    NgModuleRecord, PipeRecord, TransformParameter, TypeText,
+};
 use crate::reference::Reference;
 use crate::slots::Slots;
 
 pub mod component_scope;
+pub mod declarations;
 pub mod emitter;
+mod errors;
 pub mod host_directives;
 pub mod lists;
 pub mod ng_module_scope;
+mod values;
 
 pub use component_scope::{
     ComponentScope, Deferral, Dependency, DependencyKind, SelectorlessScope, StandaloneScope,
@@ -72,10 +80,11 @@ pub struct Registry<'p> {
 struct ClassSlot<'p> {
     key: OnceLock<Box<str>>,
     selector: OnceLock<Arc<[CssSelector]>>,
-    base: OnceLock<ResolvedBase<'p>>,
+    base: OnceLock<(ResolvedBase<'p>, Box<[FileId]>)>,
     directive_lists: OnceLock<Box<DirectiveLists<'p>>>,
     ng_module_lists: OnceLock<Box<NgModuleLists<'p>>>,
     directive: OnceLock<Option<Box<FlatDirective<'p>>>>,
+    directive_files: OnceLock<Box<[FileId]>>,
     host_directives: OnceLock<Vec<MatchedHostDirective<'p>>>,
     ng_module_scope: OnceLock<Option<Box<NgModuleScope<'p>>>>,
     component_scope: OnceLock<Option<Box<ComponentScope<'p>>>>,
@@ -129,14 +138,25 @@ impl<'p> Registry<'p> {
     /// anything that uses it. The code that resolves the lists has to use the record.
     pub fn ng_module(&self, class: ClassId) -> Option<&'p NgModuleRecord> {
         let ng_module = self.class(class).ng_module.as_deref()?;
-        let is_unreadable = !self.is_in_declaration_file(class) && {
-            let lists = self.ng_module_lists(class);
-            [&lists.declarations, &lists.imports, &lists.exports].iter().any(|l| l.has_errors)
-        };
+        let is_unreadable = !self.is_in_declaration_file(class)
+            && self.ng_module_lists(class).all().iter().any(|list| list.has_errors);
         (!is_unreadable).then_some(ng_module)
     }
 
-    fn is_in_declaration_file(&self, class: ClassId) -> bool {
+    /// Whether a directive or component has an error in its own decorator, or in a list of it. A
+    /// template that can use it is not checked.
+    pub fn is_poisoned(&self, class: ClassId) -> bool {
+        self.own_directive(class).is_some_and(|directive| {
+            let lists = self.directive_lists(class);
+            directive.is_poisoned
+                || lists.has_host_directive_errors
+                || [&lists.imports, &lists.deferred_imports]
+                    .iter()
+                    .any(|list| list.as_ref().is_some_and(|list| list.has_errors))
+        })
+    }
+
+    pub(crate) fn is_in_declaration_file(&self, class: ClassId) -> bool {
         self.project.record(class.file).is_some_and(|file| file.is_declaration_file)
     }
 
@@ -144,6 +164,57 @@ impl<'p> Registry<'p> {
     /// (`TypeCheckScopeRegistry.getTypeCheckDirectiveMetadata`).
     pub fn directive(&self, class: ClassId) -> Option<&FlatDirective<'p>> {
         publish(&self.slot(class).directive, || flatten(self, class).map(Box::new)).as_deref()
+    }
+
+    /// The files that decide what a check file has of a directive: those of its base classes, of the
+    /// types in the bounds of its type parameters and in the transforms of its inputs, and that of
+    /// its template, for the `<ng-content>`s. Sorted.
+    pub fn directive_files(&self, class: ClassId) -> &[FileId] {
+        publish(&self.slot(class).directive_files, || {
+            let mut files = vec![class.file];
+            if let Some(directive) = self.directive(class) {
+                files.extend_from_slice(&directive.files);
+                self.add_type_files(directive, &mut files);
+                if directive.own.ng_content_selectors == Some(NgContentSelectors::InTemplateFile) {
+                    files.extend(self.project.template_file(class));
+                }
+            }
+            files.sort_unstable();
+            files.dedup();
+            files.into()
+        })
+    }
+
+    fn add_type_files(&self, directive: &FlatDirective<'p>, files: &mut Vec<FileId>) {
+        let mut add = |file: FileId, text: &'p TypeText| {
+            for (_, name) in text.names() {
+                self.project.resolve_with(file, name, &mut |file| files.push(file));
+            }
+        };
+        for parameter in &directive.record.type_parameters {
+            let bounds = parameter.constraint.iter().chain(&parameter.default);
+            bounds.for_each(|bound| add(directive.class.file, bound));
+        }
+        let mut functions = Vec::new();
+        for input in &directive.inputs {
+            match input.record.transform.as_deref() {
+                None | Some(InputTransform::Unknown) => {}
+                Some(InputTransform::Type(text)) => add(input.file, text),
+                Some(InputTransform::Function(function)) => functions.push((input.file, function)),
+            }
+        }
+        for (file, function) in functions {
+            let found = self.project.resolve_with(file, function, &mut |file| files.push(file));
+            if let Some((symbol, [])) = found
+                && let SymbolKind::Declaration(declaration) = symbol.kind
+                && let DeclarationKind::Function(function) = &declaration.kind
+                && let TransformParameter::Typed(text) = &function.transform
+            {
+                for (_, name) in text.names() {
+                    self.project.resolve_with(symbol.file, name, &mut |file| files.push(file));
+                }
+            }
+        }
     }
 
     /// The key of a class: `<file>#<offset of its name>`. A check file has it for each class, and
@@ -166,13 +237,18 @@ impl<'p> Registry<'p> {
     }
 
     /// The base class of a class.
-    ///
-    /// Not ported yet: a class that extends something has a dynamic base class.
     pub fn base_class(&self, class: ClassId) -> &ResolvedBase<'p> {
-        publish(&self.slot(class).base, || match &self.class(class).base {
-            BaseClass::None => ResolvedBase::None,
-            BaseClass::Extends(_) => ResolvedBase::Dynamic,
-        })
+        &self.base(class).0
+    }
+
+    /// The files whose records decide what the base class of a class is, sorted. That of the base
+    /// class is one of them.
+    pub fn base_class_files(&self, class: ClassId) -> &[FileId] {
+        &self.base(class).1
+    }
+
+    fn base(&self, class: ClassId) -> &(ResolvedBase<'p>, Box<[FileId]>) {
+        publish(&self.slot(class).base, || lists::base_class(self, class))
     }
 
     /// What the lists in the decorator of a directive or component have.
@@ -198,10 +274,7 @@ impl<'p> Registry<'p> {
     /// The scope of an NgModule (`LocalModuleScopeRegistry.getScopeOfModule`,
     /// `MetadataDtsModuleScopeResolver.resolve`). `None` if the class is no NgModule.
     pub fn ng_module_scope(&self, class: ClassId) -> Option<&NgModuleScope<'p>> {
-        publish(&self.slot(class).ng_module_scope, || {
-            ng_module_scope::resolve(self, class).map(Box::new)
-        })
-        .as_deref()
+        ng_module_scope::find(self, class)
     }
 
     /// The scope of the template of a component (`ComponentScopeReader.getScopeForComponent`), or of
@@ -212,13 +285,5 @@ impl<'p> Registry<'p> {
             component_scope::resolve(self, class).map(Box::new)
         })
         .as_deref()
-    }
-
-    /// The errors in what the classes of a source file list: `imports` that are not standalone,
-    /// declarations in two NgModules, host directives that are none.
-    ///
-    /// Not ported yet: there are none.
-    pub fn diagnostics(&self, _file: FileId) -> Vec<Diagnostic> {
-        Vec::new()
     }
 }

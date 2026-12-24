@@ -8,8 +8,9 @@ use std::borrow::Cow;
 
 use super::Registry;
 use crate::ids::{ClassId, FileId};
-use crate::record::SymbolRef;
-use crate::reference::Reference;
+use crate::project::SymbolKind;
+use crate::record::{Root, SymbolRef};
+use crate::reference::{Owner, Reference};
 
 /// The file that the code is written into.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -60,21 +61,65 @@ pub enum Emitted<'p> {
     },
 }
 
+/// Something to refer to: a class, or something else at the top level of a file.
+struct Target<'p> {
+    file: FileId,
+    name: &'p str,
+    owner: Owner<'p>,
+    /// Whether other files can name it.
+    is_top_level: bool,
+}
+
+impl EmitInto {
+    fn file(self) -> FileId {
+        match self {
+            Self::CheckFile(file) | Self::SourceFile(file) => file,
+        }
+    }
+}
+
 impl<'p> Registry<'p> {
     /// Refers to a class. Upstream tries `LocalIdentifierStrategy`, `AbsoluteModuleStrategy`, and
     /// `RelativePathStrategy` or, with `rootDirs`, `LogicalProjectStrategy`.
     ///
     /// # Errors
     /// Why there is no way, in upstream's words: `The symbol is not exported from ...`.
-    ///
-    /// Not ported yet: there never is one.
     pub fn emit_class(
         &self,
-        _reference: &Reference<'p>,
-        _into: EmitInto,
-        _flags: ImportFlags,
+        reference: &Reference<'p>,
+        into: EmitInto,
+        flags: ImportFlags,
     ) -> Result<Emitted<'p>, String> {
-        Err(String::new())
+        let class = self.class(reference.class);
+        if let EmitInto::SourceFile(context) = into
+            && let Some(name) = self.local_name(reference, context, flags)
+        {
+            return Ok(Emitted::Local(name));
+        }
+        let target = Target {
+            file: reference.class.file,
+            name: &class.name,
+            owner: reference.owner,
+            is_top_level: class.is_top_level,
+        };
+        self.emit(&target, into, flags)
+    }
+
+    /// The name that a file has for a class (`LocalIdentifierStrategy`). A check file has none.
+    fn local_name(
+        &self,
+        reference: &Reference<'p>,
+        context: FileId,
+        flags: ImportFlags,
+    ) -> Option<&'p str> {
+        if reference.class.file == context {
+            return Some(&self.class(reference.class).name);
+        }
+        if flags.force_new_import {
+            return None;
+        }
+        let mut identifiers = reference.identifiers.iter();
+        identifiers.find(|(file, _)| *file == context).map(|(_, name)| *name)
     }
 
     /// Refers to a name in a type that `file` has. Use it to write a
@@ -84,15 +129,103 @@ impl<'p> Registry<'p> {
     ///
     /// # Errors
     /// Like [`Self::emit_class`]. Upstream then does not write the type at all.
-    ///
-    /// Not ported yet: there never is a way.
     pub fn emit_type(
         &self,
-        _file: FileId,
-        _name: &'p SymbolRef,
-        _into: EmitInto,
+        file: FileId,
+        name: &'p SymbolRef,
+        into: EmitInto,
     ) -> Result<Emitted<'p>, String> {
-        Err(String::new())
+        if let Root::TypeParameter(name) = &name.root {
+            return Ok(Emitted::Local(name));
+        }
+        let unknown = || "Unable to resolve a type reference.".to_owned();
+        let symbol = self.project().resolve(file, name).ok_or_else(unknown)?;
+        let (name, is_top_level) = match symbol.kind {
+            SymbolKind::Class(class) => {
+                let class = self.class(class);
+                (class.name.as_str(), class.is_top_level)
+            }
+            SymbolKind::Declaration(declaration) => (declaration.name.as_str(), true),
+            SymbolKind::Member(..) | SymbolKind::Module | SymbolKind::Global(_) => {
+                return Err(unknown());
+            }
+        };
+        if let EmitInto::SourceFile(context) = into
+            && context == symbol.file
+        {
+            return Ok(Emitted::Local(name));
+        }
+        let target = Target { file: symbol.file, name, owner: symbol.owner, is_top_level };
+        self.emit(&target, into, ImportFlags::TYPE)
+    }
+
+    fn emit(
+        &self,
+        target: &Target<'p>,
+        into: EmitInto,
+        flags: ImportFlags,
+    ) -> Result<Emitted<'p>, String> {
+        if let Owner::Module { specifier, from } = target.owner {
+            return self.emit_absolute(target, specifier, from);
+        }
+        let project = self.project();
+        let context = into.file();
+        let (origin, path) = (project.path(context), project.path(target.file));
+        let root_dirs = &project.options().root_dirs;
+        let mut module = None;
+        if !root_dirs.is_empty() {
+            match logical_path(root_dirs, path) {
+                None if !flags.allow_relative_dts_imports || !is_declaration_file(path) => {
+                    return Err(format!("The file {path} is outside of the configured 'rootDir'."));
+                }
+                None => {}
+                Some(target_path) => {
+                    // Upstream has an assertion that a source file is in one of them.
+                    let origin = logical_path(root_dirs, origin).unwrap_or(origin);
+                    if origin == target_path && matches!(into, EmitInto::SourceFile(_)) {
+                        return Err(format!("Unable to write a reference to {}.", target.name));
+                    }
+                    module = Some(relative_import(origin, target_path));
+                }
+            }
+        }
+        let name = self.exported_name(target, target.file);
+        let name = name.ok_or_else(|| format!("The symbol is not exported from {path}."))?;
+        let module = module.unwrap_or_else(|| relative_import(origin, path));
+        Ok(Emitted::Imported { module: Cow::Owned(module), name })
+    }
+
+    /// Refers to something by an absolute specifier that a file has (`AbsoluteModuleStrategy`).
+    fn emit_absolute(
+        &self,
+        target: &Target<'p>,
+        specifier: &'p str,
+        from: FileId,
+    ) -> Result<Emitted<'p>, String> {
+        let project = self.project();
+        let known = project.record(from).and_then(|record| {
+            record.modules.iter().position(|module| module.as_str() == specifier)
+        });
+        let module = if let Some(place) = known.and_then(|place| u32::try_from(place).ok()) {
+            project.module(from, place)
+        } else {
+            // The specifier of a class that was completed with values of another file.
+            let path = project.host().resolve_module(specifier, project.path(from));
+            path.map(|path| project.file(&path))
+        };
+        let module =
+            module.ok_or_else(|| format!("The module '{specifier}' could not be found."))?;
+        let name = self.exported_name(target, module).ok_or_else(|| {
+            let path = project.path(module);
+            format!("The symbol is not exported from {path} (module '{specifier}').")
+        })?;
+        Ok(Emitted::Imported { module: Cow::Borrowed(specifier), name })
+    }
+
+    /// The name by which a file exports something (`findExportedNameOfNode`).
+    fn exported_name(&self, target: &Target<'p>, file: FileId) -> Option<&'p str> {
+        let exports = target.is_top_level.then(|| self.project().exports(file))?;
+        exports.name_of(target.file, target.name)
     }
 
     /// Whether the bounds of the type parameters of a class can be written into a file
@@ -105,5 +238,76 @@ impl<'p> Registry<'p> {
                     && bound.names().all(|(_, name)| self.emit_type(class.file, name, into).is_ok())
             })
         })
+    }
+}
+
+/// Whether a path is that of a declaration file.
+fn is_declaration_file(path: &str) -> bool {
+    [".d.ts", ".d.mts", ".d.cts"].iter().any(|extension| path.ends_with(extension))
+}
+
+/// The path of a file from the longest of the `rootDirs` that it is in, without its extension
+/// (`LogicalFileSystem.logicalPathOfFile`).
+fn logical_path<'a>(root_dirs: &[String], path: &'a str) -> Option<&'a str> {
+    let inside = root_dirs.iter().filter_map(|root| {
+        let logical = path.strip_prefix(root.trim_end_matches('/'))?;
+        logical.starts_with('/').then_some(logical)
+    });
+    // There are no special `node_modules` directories in it.
+    inside
+        .filter(|logical| !logical.contains("/node_modules/"))
+        .min_by_key(|logical| logical.len())
+        .map(strip_extension)
+}
+
+/// `stripExtension`. Like upstream it does not know `.mts` and `.cts`.
+fn strip_extension(path: &str) -> &str {
+    let extensions = [".d.ts", ".ts", ".tsx", ".js"];
+    extensions.iter().find_map(|extension| path.strip_suffix(extension)).unwrap_or(path)
+}
+
+/// The specifier for a file from another one (`toRelativeImport`).
+fn relative_import(from: &str, to: &str) -> String {
+    let directory = from.rsplit_once('/').map_or("", |(directory, _)| directory);
+    let to = strip_extension(to);
+    let from: Vec<_> = directory.split('/').collect();
+    let to: Vec<_> = to.split('/').collect();
+    let same = from.iter().zip(&to[..to.len() - 1]).take_while(|(from, to)| from == to).count();
+    let mut specifier = match from.len() - same {
+        0 => "./".to_owned(),
+        up => "../".repeat(up),
+    };
+    specifier.push_str(&to[same..].join("/"));
+    specifier
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{logical_path, relative_import};
+
+    #[test]
+    fn writes_the_specifier_of_a_file() {
+        for (from, to, expected) in [
+            ("/src/a.ts", "/src/b.ts", "./b"),
+            ("/src/a.ts", "/src/b/c.d.ts", "./b/c"),
+            ("/src/x/y/a.ts", "/src/b.component.ts", "../../b.component"),
+            ("/src/x/a.ts", "/lib/b.d.ts", "../../lib/b"),
+            ("/a.ts", "/b.tsx", "./b"),
+        ] {
+            assert_eq!(relative_import(from, to), expected);
+        }
+    }
+
+    #[test]
+    fn finds_the_longest_root_directory() {
+        let roots = ["/src".to_owned(), "/src/generated/".to_owned(), "/dist".to_owned()];
+        for (path, expected) in [
+            ("/src/app/a.ts", Some("/app/a")),
+            ("/src/generated/app/a.ts", Some("/app/a")),
+            ("/source/a.ts", None),
+            ("/dist/node_modules/x/a.d.ts", None),
+        ] {
+            assert_eq!(logical_path(&roots, path), expected, "{path}");
+        }
     }
 }
