@@ -49,7 +49,7 @@ export function isServerEnvironment(name: string, { consumer }: EnvironmentOptio
   return (consumer ?? (name === 'client' ? 'client' : 'server')) === 'server'
 }
 
-function hasVitestPlugin(plugins: unknown): boolean {
+export function hasVitestPlugin(plugins: unknown): boolean {
   if (Array.isArray(plugins)) return plugins.some(hasVitestPlugin)
   const name = (plugins as { name?: unknown } | null | undefined)?.name
   return typeof name === 'string' && /^vitest(?::|$)/.test(name)

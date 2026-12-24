@@ -103,7 +103,7 @@ export async function detectCriticalCss(fromFile: string): Promise<CriticalCssSu
  * from NODE_PATH (which pnpm sets for its scripts), where @angular/ssr's own
  * `import 'beasties/runtime'` does not look.
  */
-function findPackageJson(name: string, fromDir: string): string | undefined {
+export function findPackageJson(name: string, fromDir: string): string | undefined {
   for (let dir = fromDir; ; dir = dirname(dir)) {
     if (basename(dir) !== 'node_modules') {
       const path = join(dir, 'node_modules', name, 'package.json')
@@ -390,7 +390,7 @@ function outDirFileName(href: string, base: string): string | undefined {
  * `&quot;`, `&apos;`. Other named references stay as written; a CSP nonce is
  * base64 and holds none.
  */
-function decodeAttributeValue(value: string): string {
+export function decodeAttributeValue(value: string): string {
   if (!value.includes('&')) return value
   return value.replace(
     /&(?:#[xX]([0-9a-fA-F]+);?|#([0-9]+);?|(amp|lt|gt|quot|apos);)/g,

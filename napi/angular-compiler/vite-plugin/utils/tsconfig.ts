@@ -73,6 +73,106 @@ function readOptions(
   return { ...inherited, ...own }
 }
 
+// The `compilerOptions` that change what is built: those that the resolvers of
+// Vite and Rolldown read (oxc_resolver), with those that only the compiler
+// reads (`lib` and the ones after it), and those of their TypeScript transforms.
+// The values are compared as written; the paths in some are relative to the
+// file.
+const RESOLVER_OPTIONS = [
+  'baseUrl',
+  'paths',
+  'rootDirs',
+  'customConditions',
+  'moduleSuffixes',
+  'allowJs',
+  'lib',
+  'module',
+  'isolatedModules',
+  'importHelpers',
+]
+const TRANSFORM_OPTIONS = [
+  'target',
+  'useDefineForClassFields',
+  'experimentalDecorators',
+  'emitDecoratorMetadata',
+  'strict',
+  'strictNullChecks',
+  'verbatimModuleSyntax',
+  'preserveValueImports',
+  'importsNotUsedAsValues',
+  'rewriteRelativeImportExtensions',
+  'jsx',
+  'jsxFactory',
+  'jsxFragmentFactory',
+  'jsxImportSource',
+]
+
+/** What the output depends on in an app's tsconfig, to notice a change. */
+export interface TsconfigState {
+  /** The tsconfig, the configs it extends and references, and theirs; also missing ones. */
+  files: string[]
+  /**
+   * False when one of them cannot be parsed, such as a file that is being
+   * written. The texts below say nothing then.
+   */
+  isValid: boolean
+  /** Another text when what `RESOLVER_OPTIONS` are for may differ, `extends` and `references` too. */
+  resolution: string
+  /** Another text when the TypeScript transform may differ. */
+  transform: string
+  /** Another text when an `angularCompilerOptions` value differs. */
+  angular: string
+}
+
+export function readTsconfigState(tsconfigPath: string): TsconfigState {
+  const files = new Set<string>()
+  const resolution: unknown[] = []
+  const transform: unknown[] = []
+  const matches: unknown[] = []
+  let isValid = true
+  let hasReferences = false
+  const visit = (file: string, isProject: boolean) => {
+    if (files.has(file)) return
+    files.add(file)
+    const config = readJsonc(file)
+    if (!isObject(config)) {
+      if (isFile(file)) isValid = false
+      return
+    }
+    const options = isObject(config.compilerOptions) ? config.compilerOptions : {}
+    const pick = (names: string[]) =>
+      names.filter((name) => options[name] !== undefined).map((name) => [name, options[name]])
+    resolution.push([file, config.extends, config.references, pick(RESOLVER_OPTIONS)])
+    const transformOptions = pick(TRANSFORM_OPTIONS)
+    if (transformOptions.length > 0) transform.push([file, transformOptions])
+    matches.push([config.files, config.include, config.exclude])
+    for (const base of tscExtendsPaths(file, config) ?? []) visit(base, false)
+    // Only a project's own references count, not those of a config it extends.
+    if (!isProject || !Array.isArray(config.references)) return
+    for (const reference of config.references) {
+      if (!isObject(reference) || typeof reference.path !== 'string') continue
+      hasReferences = true
+      visit(configFile(resolve(dirname(file), reference.path)), true)
+    }
+  }
+  const file = configFile(resolve(tsconfigPath))
+  visit(file, true)
+  // Which files a config is for: all of them, without references.
+  if (hasReferences) resolution.push(matches)
+  return {
+    files: [...files],
+    isValid,
+    resolution: JSON.stringify(resolution),
+    transform: JSON.stringify(transform),
+    angular: JSON.stringify(readAngularCompilerOptions(file) ?? {}),
+  }
+}
+
+/** The config that a project path stands for (`resolveConfigFileProjectName`). */
+function configFile(path: string): string {
+  return path.endsWith('.json') ? path : join(path, 'tsconfig.json')
+}
+
 /** The string values of a config's `extends`. */
 function extendsValues(config: Record<string, unknown>): string[] {
   return typeof config.extends === 'string'

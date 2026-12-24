@@ -330,6 +330,12 @@ interface PluginOptions {
   // when it only lists `references` (as ng new's tsconfig.json). Without
   // this option: Vite's `tsconfig`, else tsconfig.json in Vite's root when
   // it exists (Vite's own tsconfig is then left as it is)
+  // The dev server restarts when a value that the output depends on changes in
+  // that tsconfig, a config it extends or one it references: `paths`,
+  // `customConditions`, `target`, `strict`, `angularCompilerOptions`, ...
+  // `vite build --watch` builds again with the new `paths`, but Vite's
+  // TypeScript transform keeps options such as `verbatimModuleSyntax` or
+  // `useDefineForClassFields` until you start the build again (with a warning)
   tsconfig?: string
   // Default: the working directory, or the `cwd` of a build without Vite
   workspaceRoot?: string
@@ -374,6 +380,11 @@ interface PluginOptions {
   // critical CSS of each server-rendered page (default: true, like the
   // Angular CLI's production builds; see below)
   inlineCriticalCss?: boolean
+  // What a build prerenders, like the Angular CLI's `outputMode`: see
+  // "Prerendering" below (default: the `RenderMode.Prerender` routes)
+  outputMode?: 'server' | 'static'
+  // false: render `RenderMode.Prerender` routes on request (default: true)
+  prerender?: boolean
 
   // Template hook, applied during both the initial build and HMR
   templateTransform?: (content: string, filePath: string) => string
@@ -455,6 +466,87 @@ packages that depend on it to their `resolve.noExternal`: loaded by Node.js, the
 would lack the linker, `ngServerMode` and the other defines. Other dependencies
 stay external, unless you set `ssr.noExternal`. An entry of `ssr.external` wins.
 In Vitest, the plugin sets neither: use `test.server.deps.inline` there.
+
+### `src/server.ts` in the dev server
+
+Like `ng serve`, `vite` renders the pages of the app with its server: the
+`reqHandler` that `src/server.ts` exports (see `createNodeRequestHandler` and
+`createRequestHandler` of `@angular/ssr`) answers each request that Vite does not
+answer itself, API routes included. The pages have Vite's client and hot
+updates, and an edit of the server, the app or `index.html` is in the next page.
+Routes with `RenderMode.Prerender` are rendered on request.
+
+```typescript
+// vite.config.ts
+export default defineConfig({
+  plugins: [angular()],
+  environments: {
+    ssr: { build: { rolldownOptions: { input: { server: 'src/server.ts' } } } },
+  },
+})
+```
+
+- The server entry is the `rolldownOptions.input` (or `build.ssr`) of a server
+  environment. An entry that does not name `reqHandler` is not loaded, and the
+  client renders the pages. To keep it so with a `reqHandler`, set the input for
+  builds only (`command === 'build'` in the config).
+- `@angular/ssr` answers the hosts of `server.allowedHosts` and of the dev server.
+- A server in middleware mode, or a plugin that answers the page requests itself,
+  works as without this. It can load `src/server.ts` too, for example with
+  `server.ssrLoadModule('/src/server.ts')`, and call its `reqHandler`.
+- Not in Vitest: a test of `src/server.ts` has to set the manifests itself.
+
+### Prerendering
+
+Like `ng build` with an `outputMode`, a build of the server prerenders the
+routes that the app's server routes give `RenderMode.Prerender`. It loads the
+built server in a worker thread, calls each `getPrerenderParams`, renders the
+routes and writes each page to `<route>/index.html` in the output directory of
+the client. The server serves these pages too, and has the routes of the app, so
+it does not look for them on its first request.
+
+- `outputMode: 'server'` does this for any app with `AngularAppEngine` or
+  `AngularNodeAppEngine`. Without the option, only an app that uses
+  `RenderMode.Prerender` in its own code is prerendered.
+- `outputMode: 'static'` is for a site without a server: redirects get a page,
+  and a route with `RenderMode.Server` fails the build. The server is still
+  built, since it renders the pages; do not deploy it.
+- The client's own page is also written as `index.csr.html`, the CLI's name for
+  it, since the page of `/` takes the place of `index.html`. A static site needs
+  it for its client-rendered routes, as the fallback page of the host. With
+  `withAppShell()` a server gives the app shell for those routes, and it is the
+  `index.html` of a static site that does not prerender `/`.
+- As with the CLI, an error in a route fails the build (one of the router only
+  since Angular 22.2; before, the page is left out, with a warning),
+  `PrerenderFallback` says what the server does with other parameters of a
+  route, and other URLs that only a `**` prerender route matches are a 404. The
+  app can `fetch` its API routes when `src/server.ts` exports `reqHandler`, and
+  the files of the client build.
+- The client must be built first: `vite build --app` with `client` before the
+  server in `environments`, or `vite build` and then `vite build --ssr` with the
+  same `environments.client.build.outDir`.
+- The pages render in worker threads: one for every 20 routes, up to one less
+  than the number of cores. `NG_BUILD_MAX_WORKERS` sets another limit.
+
+The server renders these routes on request, and other URLs of a `**` route with
+them, when nothing was prerendered: with `prerender: false`, in watch mode, and,
+with a warning, when Node.js cannot load the server (for example one for an edge
+runtime) or there is no client build. With `outputMode` set, the last two fail
+the build instead.
+
+Unlike the CLI, the plugin does not build a server per locale, and it writes no
+`prerendered-routes.json`.
+
+### Event replay and incremental hydration
+
+Like the Angular CLI, the plugin puts the event dispatch contract of the
+installed `@angular/core` at the start of the `<body>` of the page the server
+renders. This small inline script records events until the app hydrates:
+`withEventReplay()`, `@defer (hydrate on interaction)` and
+`@defer (hydrate on hover)` do not work without it. `@angular/ssr` removes it
+from the page when the app uses neither. It gets the page's `ngCspNonce` as
+`nonce`. `index.csr.html`, which has nothing to hydrate, does not have it, and
+neither has a page whose `index.html` has no `<body>` tag.
 
 ### Critical CSS in SSR
 

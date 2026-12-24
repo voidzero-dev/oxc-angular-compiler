@@ -1,0 +1,290 @@
+/**
+ * `src/server.ts` in the dev server, with a small stand-in for `@angular/ssr`:
+ * `vite` renders pages with its `reqHandler`, as `ng serve` does
+ * (@angular/build src/tools/vite/middlewares/ssr-middleware.ts).
+ */
+import { readFileSync, writeFileSync } from 'node:fs'
+import { createServer as createHttpServer } from 'node:http'
+import type { AddressInfo } from 'node:net'
+import { join } from 'node:path'
+
+import { createLogger, createServer, type InlineConfig, normalizePath, type Plugin } from 'vite'
+import { describe, expect, it, onTestFinished, vi } from 'vitest'
+
+import { ssrManifestPlugin } from '../vite-plugin/angular-ssr-manifest-plugin.js'
+import { angular } from '../vite-plugin/index.js'
+import { app, PAGE, project } from './fixtures/angular-ssr.js'
+
+// The builds and servers of one test can take seconds on a busy machine.
+vi.setConfig({ testTimeout: 60_000 })
+
+/** src/server.ts as `ng new --ssr` writes it, without express. */
+const SERVER = `
+  import { AngularNodeAppEngine, createNodeRequestHandler, writeResponseToNodeResponse, createWebRequestFromNodeRequest } from '@angular/ssr/node'
+  const engine = new AngularNodeAppEngine()
+  export const reqHandler = createNodeRequestHandler((req, res, next) => {
+    if (req.url.startsWith('/api/')) return res.end('api ' + req.url)
+    if (req.url === '/hosts') return res.end(JSON.stringify(AngularNodeAppEngine.hosts))
+    engine.handle(createWebRequestFromNodeRequest(req))
+      .then((response) => (response ? writeResponseToNodeResponse(response, res) : next()))
+      .catch(next)
+  })
+`
+
+/** main.server.ts whose pages are the page of the server with their path in the root. */
+const MAIN = app(
+  `{ route: '/', renderMode: RenderMode.Prerender },
+   { route: '/created', renderMode: RenderMode.Server, status: 201 },
+   { route: '/client', renderMode: RenderMode.Client },
+   { route: '/broken', renderMode: RenderMode.Server },
+   { route: '/app/sub', renderMode: RenderMode.Prerender }`,
+  `async render(path, request, page) {
+    if (path === '/broken') throw new Error('cannot render')
+    return (await page()).replace('<app-root>', '<app-root>server ' + path)
+  }`,
+)
+
+const FILES = { 'src/server.ts': SERVER, 'src/main.server.ts': MAIN }
+
+async function start(root: string, { plugins, server, ...config }: InlineConfig = {}) {
+  const warnings: string[] = []
+  const customLogger = createLogger('silent')
+  customLogger.warn = customLogger.warnOnce = (message) => void warnings.push(message)
+  const vite = await createServer({
+    configFile: false,
+    root,
+    customLogger,
+    plugins: plugins ?? [ssrManifestPlugin({})],
+    environments: {
+      ssr: { build: { rolldownOptions: { input: { server: 'src/server.ts' } } } },
+    },
+    optimizeDeps: { noDiscovery: true, include: [] },
+    server: { port: 0, host: 'localhost', watch: null, ...server },
+    ...config,
+  })
+  onTestFinished(() => vite.close())
+  if (!vite.httpServer) return { vite, warnings, url: '' }
+  await vite.listen()
+  const { port } = vite.httpServer.address() as AddressInfo
+  return { vite, warnings, url: `http://localhost:${port}` }
+}
+
+async function get(url: string, init?: RequestInit) {
+  const response = await fetch(url, init)
+  return { status: response.status, headers: response.headers, text: await response.text() }
+}
+
+describe('src/server.ts in the dev server', () => {
+  it('renders the pages, with what Vite and its plugins add to them', async () => {
+    const root = project({ ...FILES, 'other.html': '<html><body>other page</body></html>' })
+    const seen: unknown[] = []
+    const { url, warnings } = await start(root, {
+      plugins: [
+        ssrManifestPlugin({}),
+        {
+          name: 'html',
+          transformIndexHtml(html, { path, originalUrl, server }) {
+            seen.push([path, originalUrl, !!server])
+            return html.replace('</head>', '<meta name="plugin"></head>')
+          },
+        },
+      ],
+      server: { headers: { 'x-dev': 'yes' } },
+    })
+
+    // A prerender route is rendered on request, as in `ng serve`.
+    const home = await get(url)
+    expect(home.status).toBe(200)
+    expect(home.headers.get('x-dev')).toBe('yes')
+    expect(home.text).toContain('<app-root>server /</app-root>')
+    expect(home.text).toContain('<script type="module" src="/@vite/client"></script>')
+    expect(home.text).toContain('<meta name="plugin">')
+    expect(home.text).toContain('id="ng-event-dispatch-contract">contract()</script>')
+    expect(home.text).toContain('src="/main.js"')
+
+    const created = await get(`${url}/created?a=1`)
+    expect(created.status).toBe(201)
+    expect(created.text).toContain('<app-root>server /created</app-root>')
+    // The paths that Vite gives for its own page.
+    expect(seen).toEqual([
+      ['/index.html', '/', true],
+      ['/index.html', '/created?a=1', true],
+    ])
+
+    const client = await get(`${url}/client`)
+    expect(client.text).toContain('<body class="b" ngcm=""><app-root></app-root>')
+    expect(client.text).toContain('/@vite/client')
+
+    // The routes of the server, whatever the request accepts.
+    expect((await get(`${url}/api/a?b=1`)).text).toBe('api /api/a?b=1')
+    expect((await get(`${url}/api/a`, { method: 'POST' })).text).toBe('api /api/a')
+
+    // What the server does not answer is not the page of the client.
+    expect((await get(`${url}/unknown`)).status).toBe(404)
+    // Vite serves its own files.
+    expect((await get(`${url}/main.js`)).text).toContain('document.title = "client"')
+    expect((await get(`${url}/other.html`)).text).toContain('other page')
+    expect((await get(`${url}/other`)).text).toContain('other page')
+
+    const broken = await get(`${url}/broken`)
+    expect(broken.status).toBe(500)
+    expect(broken.text).toContain('cannot render')
+    expect(warnings).toEqual([])
+  })
+
+  it('renders with the changed files', async () => {
+    const root = project(FILES)
+    const { url, vite } = await start(root)
+    const change = (file: string, from: string, to: string) => {
+      const path = join(root, file)
+      writeFileSync(path, readFileSync(path, 'utf-8').replace(from, to))
+      vite.watcher.emit('change', normalizePath(path))
+    }
+    const expectPage = (text: string) =>
+      vi.waitFor(async () => expect((await get(url)).text).toContain(text), 10_000)
+
+    await expectPage('<app-root>server /')
+    change('index.html', 'class="b"', 'class="changed"')
+    await expectPage('class="changed"')
+    change('src/main.server.ts', "'<app-root>server '", "'<app-root>new '")
+    await expectPage('<app-root>new /')
+    const { text } = await get(url)
+    expect(text.match(/@vite\/client/g)).toHaveLength(1)
+
+    change('src/server.ts', "'api '", "'new api '")
+    await vi.waitFor(
+      async () => expect((await get(`${url}/api/a`)).text).toBe('new api /api/a'),
+      10_000,
+    )
+  })
+
+  it('renders after a restart, and leaves nothing behind when it closes', async () => {
+    const globals = () => Object.keys(globalThis).filter((name) => name.startsWith('__oxc_'))
+    const root = project(FILES)
+    const { url, vite } = await start(root)
+    expect((await get(url)).text).toContain('/@vite/client')
+    expect(globals()).toHaveLength(1)
+    await vite.restart()
+    const { text } = await get(url)
+    expect(text).toContain('<app-root>server /')
+    expect(text.match(/@vite\/client/g)).toHaveLength(1)
+    expect(globals()).toHaveLength(1)
+    await vite.close()
+    expect(globals()).toEqual([])
+  })
+
+  it('renders with a web request handler', async () => {
+    const root = project({
+      'src/main.server.ts': MAIN,
+      'src/server.ts': `
+        import { AngularAppEngine, createRequestHandler } from '@angular/ssr'
+        const engine = new AngularAppEngine()
+        export const reqHandler = createRequestHandler((request) => engine.handle(request))
+      `,
+    })
+    const { url } = await start(root)
+    const created = await get(`${url}/created`)
+    expect(created.status).toBe(201)
+    expect(created.text).toContain('<app-root>server /created</app-root>')
+    expect(created.text).toContain('/@vite/client')
+    expect((await get(`${url}/unknown`)).status).toBe(404)
+  })
+
+  it('serves the app at the base', async () => {
+    const root = project({ ...FILES, 'index.html': PAGE.replace('href="/"', 'href="/app/"') })
+    const { url } = await start(root, { base: '/app/' })
+    const page = await get(`${url}/app/sub`)
+    expect(page.text).toContain('<app-root>server /app/sub</app-root>')
+    expect(page.text).toContain('src="/app/@vite/client"')
+    // As in `ng serve`: without the base, like the other middleware of Vite.
+    expect((await get(`${url}/app/api/a`)).text).toBe('api /api/a')
+  })
+
+  it('allows the hosts of the dev server', async () => {
+    const root = project(FILES)
+    const hosts = async (server: InlineConfig['server']) => {
+      const { url } = await start(root, { server })
+      return JSON.parse((await get(`${url}/hosts`)).text)
+    }
+    expect(await hosts({ allowedHosts: ['a.test', '.b.test'] })).toEqual([
+      'a.test',
+      '*.b.test',
+      'localhost',
+    ])
+    expect(await hosts({ allowedHosts: true })).toBe(true)
+  })
+
+  it('leaves the pages to the client without a `reqHandler`', async () => {
+    // Loading a server that does not say that it handles requests could start it.
+    const starts = project({
+      'src/main.server.ts': MAIN,
+      'src/server.ts': `globalThis.__started = true`,
+    })
+    const page = await start(starts)
+    expect((await get(`${page.url}/any`)).text).toContain('<app-root></app-root>')
+    expect('__started' in globalThis).toBe(false)
+    expect(page.warnings).toEqual([])
+
+    const unknown = project({
+      'src/main.server.ts': MAIN,
+      'src/server.ts': `export const reqHandler = () => {}`,
+    })
+    const { url, warnings } = await start(unknown)
+    for (let i = 0; i < 2; i++) {
+      const { status, text } = await get(`${url}/any`)
+      expect(status).toBe(200)
+      expect(text).toContain('<app-root></app-root>')
+    }
+    expect(warnings).toEqual([expect.stringContaining("The 'reqHandler' export of src/server.ts")])
+
+    // No server at all.
+    const client = await start(project({}), { environments: {} })
+    expect((await get(`${client.url}/any`)).text).toContain('<app-root></app-root>')
+  })
+
+  it('leaves the requests to a server or plugin that renders itself', async () => {
+    const root = project(FILES)
+
+    // A plugin, before or after this one.
+    const own: Plugin = {
+      name: 'own-ssr',
+      configureServer: (server) => () => {
+        server.middlewares.use((req, res) => res.end(`own ${req.originalUrl}`))
+      },
+    }
+    for (const plugins of [
+      [own, ssrManifestPlugin({})],
+      [ssrManifestPlugin({}), own],
+    ]) {
+      const { url } = await start(root, { plugins })
+      expect((await get(`${url}/created`)).text).toBe('own /created')
+    }
+
+    // Middleware mode, with the handler of src/server.ts.
+    const http = createHttpServer()
+    const { vite } = await start(root, {
+      appType: 'custom',
+      plugins: [angular({ zoneless: true, workspaceRoot: root })],
+      server: { middlewareMode: true, ws: false },
+    })
+    http.on('request', (req, res) => {
+      vite.middlewares(req, res, async () => {
+        if (req.url === '/own') return res.end('own')
+        const { reqHandler } = await vite.ssrLoadModule('/src/server.ts')
+        reqHandler(req, res, () => {
+          res.statusCode = 404
+          res.end('own 404')
+        })
+      })
+    })
+    await new Promise<void>((resolve) => http.listen(0, 'localhost', resolve))
+    onTestFinished(() => void http.close())
+    const url = `http://localhost:${(http.address() as AddressInfo).port}`
+    expect((await get(`${url}/own`)).text).toBe('own')
+    expect((await get(`${url}/unknown`)).text).toBe('own 404')
+    const page = await get(`${url}/created`)
+    expect(page.status).toBe(201)
+    expect(page.text).toContain('<app-root>server /created</app-root>')
+    expect(page.text).toContain('/@vite/client')
+  })
+})
