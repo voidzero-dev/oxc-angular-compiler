@@ -558,80 +558,131 @@ fn extract_identifier_array<'a>(
 }
 
 /// Read `@Component.deferredImports`: an array of classes, or (Angular
-/// v22.2+) an object mapping each block name to an array of classes, as
-/// ngtsc's local compilation reads it (`deferredImports` in its component
-/// `handler.ts`): a spread, a computed key or a value other than an array
-/// literal is left out. Each class is `X` or `forwardRef(() => X)`, or in
-/// the object form also `ns.X`.
+/// v22.2+) an object mapping each block name to an array of classes.
+///
+/// ngtsc lazy-loads the classes that the field itself names as `X` or
+/// `forwardRef(() => X)`, in the array or in the arrays of the object. One it
+/// only finds by evaluating the object, such as `ns.X` or the entries of a
+/// `const` list, a block reads eagerly (`() => [i1.X]`).
 fn read_deferred_imports<'a>(
     allocator: &'a Allocator,
     expr: &'a Expression<'a>,
     consts: &StringConsts<'a>,
     metadata: &mut ComponentMetadata<'a>,
 ) {
-    let classes = |expr: &'a Expression<'a>| {
-        let mut classes = Vec::new_in(&allocator);
-        for (name, _) in extract_import_entry_classes(allocator, expr, consts).into_iter().flatten()
-        {
-            classes.push(name);
-        }
-        classes
-    };
     match expr {
         Expression::ArrayExpression(_) => {
             metadata.deferred_imports_form = Some(DeferredImportsForm::Array);
             metadata.deferred_imports_span = Some(expr.span());
-            metadata.deferred_import_mentions = classes(expr);
-            for name in &metadata.deferred_import_mentions {
-                if !metadata.deferred_imports.contains(name) {
-                    metadata.deferred_imports.push(*name);
-                }
+            for (name, _) in
+                extract_import_entry_classes(allocator, expr, consts).into_iter().flatten()
+            {
+                metadata.deferred_import_mentions.push(name);
+                push_unique(&mut metadata.deferred_imports, name);
             }
         }
-        Expression::ObjectExpression(object) => {
+        _ => {
+            let Some(object) = object_literal(expr, consts) else { return };
             metadata.deferred_imports_form = Some(DeferredImportsForm::Object);
             metadata.deferred_imports_span = Some(expr.span());
-            for property in &object.properties {
-                let ObjectPropertyKind::ObjectProperty(property) = property else { continue };
-                let block = match &property.key {
-                    _ if property.key.is_computed() => continue,
-                    PropertyKey::StaticIdentifier(id) => id.name,
-                    PropertyKey::StaticStringLiteral(literal)
-                    | PropertyKey::StringLiteral(literal) => match literal.value.as_str() {
-                        Some(name) => Ident::from(name),
-                        None => continue,
-                    },
-                    _ => continue,
-                };
-                let Expression::ArrayExpression(array) = &property.value else { continue };
-                let mut dependencies = Vec::new_in(&allocator);
-                for element in &array.elements {
-                    let Some(element) = element.as_expression() else { continue };
-                    match try_unwrap_forward_ref(element, Some(consts)).unwrap_or(element) {
-                        Expression::Identifier(id) => {
-                            metadata.deferred_import_mentions.push(id.name);
-                            dependencies.push(id.name);
-                        }
-                        // `ns.Cmp`: ngtsc can't lazy-load a namespace member,
-                        // and the block reads it eagerly (`() => [i1.Cmp]`).
-                        Expression::StaticMemberExpression(_) => {
-                            for import in extract_import_refs(allocator, element, consts) {
-                                dependencies.push(import.key);
-                                metadata.deferred_import_refs.push(import);
-                            }
-                        }
-                        _ => {}
-                    }
-                }
-                for name in &dependencies {
-                    if !metadata.deferred_imports.contains(name) {
-                        metadata.deferred_imports.push(*name);
-                    }
-                }
-                metadata.deferred_imports_by_block.push((block, dependencies));
-            }
+            let is_written = matches!(expr, Expression::ObjectExpression(_));
+            read_deferred_blocks(allocator, object, is_written, consts, metadata, 0);
         }
-        _ => {}
+    }
+}
+
+/// Reads the blocks of the object form of `deferredImports`, or of an object
+/// that it spreads or names, which is not written there (`is_written`).
+fn read_deferred_blocks<'a>(
+    allocator: &'a Allocator,
+    object: &'a ObjectExpression<'a>,
+    is_written: bool,
+    consts: &StringConsts<'a>,
+    metadata: &mut ComponentMetadata<'a>,
+    depth: usize,
+) {
+    // `const A = {...B}; const B = {...A};` never ends.
+    if depth > 16 {
+        return;
+    }
+    for property in &object.properties {
+        let property = match property {
+            ObjectPropertyKind::ObjectProperty(property) => property,
+            ObjectPropertyKind::SpreadProperty(spread) => {
+                if let Some(object) = object_literal(&spread.argument, consts) {
+                    read_deferred_blocks(allocator, object, false, consts, metadata, depth + 1);
+                }
+                continue;
+            }
+            ObjectPropertyKind::MethodProperty(_) => continue,
+        };
+        let block = match &property.key {
+            PropertyKey::StaticIdentifier(id) => Some(id.name),
+            _ => property
+                .key
+                .static_name()
+                .and_then(|name| Some(Ident::from(&*allocator.alloc_str(name.as_str()?)))),
+        };
+        let Some(block) = block else { continue };
+        let mut dependencies = Vec::new_in(&allocator);
+        let mut read_eager = |expr: &'a Expression<'a>, dependencies: &mut Vec<'a, Ident<'a>>| {
+            for import in extract_import_refs(allocator, expr, consts) {
+                push_unique(dependencies, import.key);
+                metadata.deferred_import_refs.push(import);
+            }
+        };
+        match &property.value {
+            Expression::ArrayExpression(array) if is_written && !property.key.is_computed() => {
+                for element in &array.elements {
+                    let element = match element {
+                        ArrayExpressionElement::SpreadElement(spread) => {
+                            read_eager(&spread.argument, &mut dependencies);
+                            continue;
+                        }
+                        element => element.as_expression(),
+                    };
+                    let Some(element) = element else { continue };
+                    match try_unwrap_forward_ref(element, Some(consts)).unwrap_or(element) {
+                        Expression::Identifier(id)
+                            if !matches!(
+                                variable_init(consts, &id.name),
+                                Some(Expression::ArrayExpression(_))
+                            ) =>
+                        {
+                            metadata.deferred_import_mentions.push(id.name);
+                            push_unique(&mut metadata.deferred_imports, id.name);
+                            push_unique(&mut dependencies, id.name);
+                        }
+                        _ => read_eager(element, &mut dependencies),
+                    }
+                }
+            }
+            value => read_eager(value, &mut dependencies),
+        }
+        // The last property of a name counts.
+        metadata.deferred_imports_by_block.retain(|(name, _)| *name != block);
+        metadata.deferred_imports_by_block.push((block, dependencies));
+    }
+}
+
+fn push_unique<'a>(names: &mut Vec<'a, Ident<'a>>, name: Ident<'a>) {
+    if !names.contains(&name) {
+        names.push(name);
+    }
+}
+
+/// The object literal `expr` is, or that the variable it names is.
+fn object_literal<'a>(
+    expr: &'a Expression<'a>,
+    consts: &StringConsts<'a>,
+) -> Option<&'a ObjectExpression<'a>> {
+    let expr = match expr.get_inner_expression() {
+        Expression::Identifier(id) => variable_init(consts, &id.name)?,
+        expr => expr,
+    };
+    match expr {
+        Expression::ObjectExpression(object) => Some(object),
+        _ => None,
     }
 }
 

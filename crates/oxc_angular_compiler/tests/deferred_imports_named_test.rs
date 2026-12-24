@@ -237,13 +237,12 @@ fn unknown_block_name_is_an_error() {
         ["The 'name' parameter references block 'nope' which is missing from \
           '@Component.deferredImports'."]
     );
-    // Like ngtsc's local compilation, a spread or a value other than an
-    // array literal gives no block.
+    // The blocks are those of the evaluated object.
     for config in
         ["deferredImports: { ...{ blk: [A] } }", "deferredImports: { blk: [A].concat([]) }"]
     {
         let source = component(config, "@defer (name blk) { <cmp-a /> }");
-        assert_eq!(errors(&source, None).len(), 1, "{config}");
+        assert_eq!(errors(&source, None), Vec::<String>::new(), "{config}");
     }
 }
 

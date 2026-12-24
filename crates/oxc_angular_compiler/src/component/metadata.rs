@@ -1460,13 +1460,11 @@ pub struct ComponentMetadata<'a> {
 
     /// The object form of `@Component.deferredImports` (Angular v22.2+):
     /// each block name with the classes its list names, in source order.
-    /// `deferred_imports` lists them all once. Like ngtsc's local
-    /// compilation, a spread, a computed key or a value other than an array
-    /// literal is left out.
+    /// `deferred_imports` lists those it lazy-loads once.
     pub deferred_imports_by_block: Vec<'a, (Ident<'a>, Vec<'a, Ident<'a>>)>,
 
-    /// The `ns.X` entries of `deferred_imports_by_block`, which a block
-    /// reads eagerly, keyed `ns.X` like `import_refs`.
+    /// The classes of `deferred_imports_by_block` that a block reads eagerly:
+    /// `ns.X`, keyed so like `import_refs`, and the entries of a `const` list.
     pub deferred_import_refs: Vec<'a, ImportRef<'a>>,
 
     /// Every class `@Component.deferredImports` names, repeats included: how
