@@ -32,6 +32,9 @@ function compilerOptions(options) {
   return result
 }
 
+/** `NG8001` for an error of ngtsc. Before 22, it also has an error with the code -99. */
+const codeOf = (code) => (/^-99\d/.test(code) ? `NG${String(code).slice(3)}` : code)
+
 class Describer {
   /** @param {(file: string) => string} relative makes a path independent of this machine */
   constructor(relative = (file) => file) {
@@ -41,7 +44,7 @@ class Describer {
   diagnostic(diagnostic) {
     const { file, start, length, code, category, messageText, relatedInformation } = diagnostic
     return {
-      code: code < 0 ? `NG${ts.formatDiagnostic(diagnostic, HOST).match(/TS-99(\d+)/)[1]}` : code,
+      code: codeOf(code),
       category: ts.DiagnosticCategory[category],
       file: file && this.relative(file.fileName),
       span: file && start !== undefined ? [start, length] : null,
@@ -66,12 +69,6 @@ class Describer {
       url: mapping.type === 'external' ? this.relative(mapping.templateUrl) : null,
     }
   }
-}
-
-const HOST = {
-  getCurrentDirectory: () => '/',
-  getCanonicalFileName: (file) => file,
-  getNewLine: () => '\n',
 }
 
 module.exports = { compilerOptions, Describer, nodeSpan }

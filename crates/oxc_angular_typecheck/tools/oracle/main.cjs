@@ -32,15 +32,18 @@ const { runSpecs } = require('../../../oxc_angular_tcb/tools/oracle/jasmine.cjs'
 const {
   fromCompare,
   PACKAGES,
-  REPO,
   ts,
 } = require('../../../oxc_angular_tcb/tools/oracle/upstream.cjs')
 const { recordConfigs } = require('./configs.cjs')
 const { writeCases, writeTypings } = require('./golden.cjs')
 const { recordFixtures, recordInstalled, recordProject } = require('./project.cjs')
 const { CaseRecorder } = require('./record.cjs')
+const { ReportRecorder, version } = require('./reports.cjs')
 
-const CACHE = path.join(os.tmpdir(), 'oxc-angular-typecheck-oracle')
+const CACHE = path.join(
+  os.tmpdir(),
+  `oxc-angular-typecheck-oracle${process.env.ANGULAR_PACKAGES ? `-${version().angular}` : ''}`,
+)
 const GOLDEN = path.resolve(__dirname, '../../tests/golden')
 
 const TYPECHECK = 'compiler-cli/src/ngtsc/typecheck'
@@ -56,9 +59,7 @@ const SPECS = {
   ],
   extended: fs
     .readdirSync(path.join(PACKAGES, TYPECHECK, CHECKS))
-    .map((name) => `${TYPECHECK}/${CHECKS}/${name}/${name}_spec.ts`)
-    // `uninvoked_track_function` has no spec.
-    .filter((file) => fs.existsSync(path.join(PACKAGES, file))),
+    .map((name) => `${TYPECHECK}/${CHECKS}/${name}/${name}_spec.ts`),
   template_typecheck: [
     `${NGTSC}/template_typecheck_spec.ts`,
     `${NGTSC}/extended_template_diagnostics_spec.ts`,
@@ -86,6 +87,10 @@ const SPECS = {
 }
 /** Of these, only the files and what is reported are recorded. */
 const REPORTS = ['structure', 'ngtsc']
+/** The specs that compile projects, which are those that `reports` runs. */
+const COMPILING = ['template_typecheck', 'authoring', 'structure', 'ngtsc']
+/** Not every check and every version has each of the specs. */
+const isThere = (file) => fs.existsSync(path.join(PACKAGES, file))
 
 /** The text of typings without comments, which are most of it. */
 function withoutComments(file, text) {
@@ -133,10 +138,10 @@ function prepareRunfiles() {
   fs.mkdirSync(path.join(main, 'node_modules/tslib'), { recursive: true })
 
   // Upstream's fake `@angular/common`, written as declarations.
-  const sources = path.join(REPO, 'crates/oxc_angular_compiler/angular/packages/compiler-cli')
-  const from = path.join(sources, 'src/ngtsc/testing/fake_common')
+  const from = path.join(PACKAGES, 'compiler-cli/src/ngtsc/testing/fake_common')
   const to = path.join(main, 'packages/compiler-cli/src/ngtsc/testing/fake_common/npm_package')
-  for (const entry of ['', 'http']) {
+  const entries = ['', 'http'].filter((entry) => fs.existsSync(path.join(from, entry, 'index.ts')))
+  for (const entry of entries) {
     const file = path.join(from, entry, 'index.ts')
     const { outputText } = ts.transpileDeclaration(fs.readFileSync(file, 'utf8'), {
       fileName: file,
@@ -147,7 +152,10 @@ function prepareRunfiles() {
   }
   const manifest = JSON.parse(fs.readFileSync(path.join(from, 'package.json'), 'utf8'))
   const exports = Object.fromEntries(
-    ['', '/http'].map((dir) => [`.${dir}`, { types: `.${dir}/index.d.ts` }]),
+    entries.map((entry) => {
+      const name = path.posix.join('.', entry)
+      return [name === '.' ? name : `./${name}`, { types: `./${path.posix.join(entry, 'index.d.ts')}` }]
+    }),
   )
   write(
     path.join(to, 'package.json'),
@@ -158,33 +166,51 @@ function prepareRunfiles() {
   return typings
 }
 
+/** Runs the files of specs, and returns how many specs pass. */
+async function runFiles(recorder, files) {
+  let passed = 0
+  for (const file of files) {
+    const spec = path.basename(file).replace(/[._]spec\.ts$/, '')
+    const results = await runSpecs(
+      () => {
+        const { it } = globalThis
+        globalThis.it = (title, body) =>
+          it(title, async () => {
+            await body()
+            recorder.finish()
+          })
+        recorder.load(file)
+      },
+      (title) => recorder.start(`${spec}: ${title}`),
+    )
+    passed += results.passed
+    for (const { title, error } of results.failed) {
+      process.exitCode = 1
+      console.error(`FAILED ${spec}: ${title}\n${error.stack}`)
+    }
+  }
+  return passed
+}
+
+/** Records what the specs of any version report, in a file, and its typings in another. */
+async function recordReports(names, out) {
+  const typings = prepareRunfiles()
+  const recorder = new ReportRecorder(path.join(CACHE, 'sources'), path.join(CACHE, 'runfiles'))
+  const groups = COMPILING.filter((name) => names.length === 0 || names.includes(name))
+  const files = groups.flatMap((name) => SPECS[name]).filter(isThere)
+  console.log(`${await runFiles(recorder, files)} specs pass`)
+  writeCases(path.join(out, 'reports.json'), version(), recorder.cases, typings)
+  writeTypings(path.join(out, 'typings.json'), typings)
+}
+
 async function recordSpecs(names, out) {
   const typings = prepareRunfiles()
   const recorder = new CaseRecorder(path.join(CACHE, 'sources'))
-  for (const [name, files] of Object.entries(SPECS)) {
+  for (const [name, specs] of Object.entries(SPECS)) {
     if (names.length > 0 && !names.includes(name)) continue
+    const files = specs.filter(isThere)
     recorder.cases = []
-    let passed = 0
-    for (const file of files) {
-      const spec = path.basename(file).replace(/[._]spec\.ts$/, '')
-      const results = await runSpecs(
-        () => {
-          const { it } = globalThis
-          globalThis.it = (title, body) =>
-            it(title, async () => {
-              await body()
-              recorder.finish()
-            })
-          recorder.load(file)
-        },
-        (title) => recorder.start(`${spec}: ${title}`),
-      )
-      passed += results.passed
-      for (const { title, error } of results.failed) {
-        process.exitCode = 1
-        console.error(`FAILED ${spec}: ${title}\n${error.stack}`)
-      }
-    }
+    const passed = await runFiles(recorder, files)
     console.log(`${name}: ${passed} specs pass`)
     const cases = REPORTS.includes(name)
       ? recorder.cases.map((record) => ({ ...record, shims: [], sources: [], structural: null }))
@@ -209,6 +235,7 @@ globalThis.ngDevMode = false
 const [command, ...names] = positionals
 const directory = path.resolve(values.out ?? GOLDEN)
 if (command === 'specs') void recordSpecs(names, directory)
+else if (command === 'reports' && values.out !== undefined) void recordReports(names, directory)
 else if (command === 'configs') {
   const cases = recordConfigs(new CaseRecorder(path.join(CACHE, 'sources')))
   writeCases(path.join(directory, 'configs.json'), {}, cases, new Map())

@@ -60,8 +60,8 @@ function writeCases(file, header, cases, typings) {
       compact({
         ...rest,
         files: table(files ?? Object.entries(disk)),
-        shims: table(shims),
-        sources: sources.map(({ classes, ...source }) => ({
+        shims: table(shims ?? []),
+        sources: (sources ?? []).map(({ classes, ...source }) => ({
           ...source,
           classes: classes.map(({ binding, node: _node, ...described }) => ({
             ...described,
