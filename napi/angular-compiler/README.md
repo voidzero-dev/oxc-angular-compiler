@@ -342,6 +342,11 @@ interface PluginOptions {
   // critical CSS of each server-rendered page (default: true, like the
   // Angular CLI's production builds; see below)
   inlineCriticalCss?: boolean
+  // What a build prerenders, like the Angular CLI's `outputMode`: see
+  // "Prerendering" below (default: the `RenderMode.Prerender` routes)
+  outputMode?: 'server' | 'static'
+  // false: render `RenderMode.Prerender` routes on request (default: true)
+  prerender?: boolean
 
   // Template hook, applied during both the initial build and HMR
   templateTransform?: (content: string, filePath: string) => string
@@ -411,6 +416,45 @@ packages that depend on it to their `resolve.noExternal`: loaded by Node.js, the
 would lack the linker, `ngServerMode` and the other defines. Other dependencies
 stay external, unless you set `ssr.noExternal`. An entry of `ssr.external` wins.
 In Vitest, the plugin sets neither: use `test.server.deps.inline` there.
+
+### Prerendering
+
+Like `ng build` with an `outputMode`, a build of the server prerenders the
+routes that the app's server routes give `RenderMode.Prerender`. It loads the
+built server in a worker thread, calls each `getPrerenderParams`, renders the
+routes and writes each page to `<route>/index.html` in the output directory of
+the client. The server serves these pages too, and has the routes of the app, so
+it does not look for them on its first request.
+
+- `outputMode: 'server'` does this for any app with `AngularAppEngine` or
+  `AngularNodeAppEngine`. Without the option, only an app that uses
+  `RenderMode.Prerender` in its own code is prerendered.
+- `outputMode: 'static'` is for a site without a server: redirects get a page,
+  and a route with `RenderMode.Server` fails the build. The server is still
+  built, since it renders the pages; do not deploy it.
+- The client's own page is also written as `index.csr.html`, the CLI's name for
+  it, since the page of `/` takes the place of `index.html`. A static site needs
+  it for its client-rendered routes, as the fallback page of the host. With
+  `withAppShell()` it is the app shell.
+- As with the CLI, an error in a route fails the build, `PrerenderFallback`
+  says what the server does with other parameters of a route, and other URLs
+  that only a `**` prerender route matches are a 404. The app can `fetch` its
+  API routes when `src/server.ts` exports `reqHandler`, and the files of the
+  client build.
+- The client must be built first: `vite build --app` with `client` before the
+  server in `environments`, or `vite build` and then `vite build --ssr` with the
+  same `environments.client.build.outDir`.
+- The pages render in worker threads: one for every 20 routes, up to one less
+  than the number of cores. `NG_BUILD_MAX_WORKERS` sets another limit.
+
+The server renders these routes on request, and other URLs of a `**` route with
+them, when nothing was prerendered: with `prerender: false`, in watch mode, and,
+with a warning, when Node.js cannot load the server (for example one for an edge
+runtime) or there is no client build. With `outputMode` set, the last two fail
+the build instead.
+
+Unlike the CLI, the plugin does not build a server per locale, and it writes no
+`prerendered-routes.json`.
 
 ### Event replay and incremental hydration
 

@@ -390,7 +390,7 @@ function outDirFileName(href: string, base: string): string | undefined {
  * `&quot;`, `&apos;`. Other named references stay as written; a CSP nonce is
  * base64 and holds none.
  */
-function decodeAttributeValue(value: string): string {
+export function decodeAttributeValue(value: string): string {
   if (!value.includes('&')) return value
   return value.replace(
     /&(?:#[xX]([0-9a-fA-F]+);?|#([0-9]+);?|(amp|lt|gt|quot|apos);)/g,

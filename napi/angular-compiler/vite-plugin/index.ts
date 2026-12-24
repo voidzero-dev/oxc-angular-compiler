@@ -205,6 +205,27 @@ export interface PluginOptions {
   inlineCriticalCss?: boolean
 
   /**
+   * How a build with a server treats the routes of the app's server routes (`ServerRoute[]`), as
+   * the Angular CLI's `outputMode`:
+   *
+   * - `'server'`: the pages of `RenderMode.Prerender` routes are rendered at build time, into the
+   *   directory of the client build, and the server serves them.
+   * - `'static'`: for a site without a server. Redirects get a page too, and a route with
+   *   `RenderMode.Server` fails the build.
+   *
+   * Not set (the default), the plugin does as for `'server'` when the app has a
+   * `RenderMode.Prerender`, and only warns when it cannot prerender (see the README): the server then
+   * renders these routes on request. In watch mode it always does.
+   */
+  outputMode?: 'server' | 'static'
+
+  /**
+   * Set to `false` to render `RenderMode.Prerender` routes on request instead of at build time
+   * (default: `true`). Ignored when `outputMode` is set, as in the Angular CLI.
+   */
+  prerender?: boolean
+
+  /**
    * Angular version to target.
    *
    * Controls which runtime instructions are emitted. For example, Angular 19
@@ -3459,6 +3480,8 @@ export function angular(options: PluginOptions = {}): Plugin[] {
     ssrManifestPlugin({
       ssrEntry: options.ssrEntry,
       inlineCriticalCss: options.inlineCriticalCss,
+      outputMode: options.outputMode,
+      prerender: options.prerender,
     }),
     asyncDownlevelPlugin({
       zoneless: options.zoneless,

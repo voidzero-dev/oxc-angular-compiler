@@ -12,6 +12,7 @@
  * 3. Provides the client's built index.html as a server asset for SSR rendering
  * 4. Gives @angular/ssr the client's CSS for critical CSS inlining (see critical-css.ts)
  * 5. Adds the event dispatch contract to the server's page, for event replay (see contractCode)
+ * 6. Prerenders the `RenderMode.Prerender` routes of a build (see angular-ssr-prerender.ts)
  *
  * @see https://github.com/voidzero-dev/oxc-angular-compiler/issues/60
  */
@@ -26,10 +27,22 @@ import type { Plugin, ResolvedConfig, Rolldown, ViteBuilder } from 'vite'
 import { normalizePath } from 'vite'
 
 import {
+  addPrerendered,
+  isPrerenderedPage,
+  type OutputMode,
+  PRERENDER_HOOK,
+  prerender,
+  PRERENDERED,
+  type PrerenderResult,
+  ServerLoadError,
+  writePages,
+} from './angular-ssr-prerender.js'
+import {
   ASSETS_KEEP_MEDIA,
   type CriticalCssSupport,
   type CssFile,
   cssForLinkMedia,
+  decodeAttributeValue,
   detectCriticalCss,
   findNonce,
   findPackageJson,
@@ -38,7 +51,7 @@ import {
   PLANS_KEEP_MEDIA,
   rebaseCssUrls,
 } from './critical-css.js'
-import { bodyStartTag } from './html-body-tag.js'
+import { bodyStartTag, forEachStartTag } from './html-body-tag.js'
 
 /**
  * Unsafe characters that need escaping in template literals.
@@ -254,6 +267,39 @@ export function ngcmOffset(page: string): number {
   return !tag || tag.hasNgcm ? -1 : tag.attrsEnd
 }
 
+/** The attribute that index.csr.html adds to its `<body>` (see ngcmOffset). */
+const NGCM = ' ngcm=""'
+
+/** index.csr.html of the page. */
+function csrPage(page: string): string {
+  const html = pageText(page)
+  const at = ngcmOffset(html)
+  return at < 0 ? html : html.slice(0, at) + NGCM + html.slice(at)
+}
+
+/** The page of a csrPage. */
+function withoutNgcm(html: string): string {
+  const end = bodyStartTag(html)?.attrsEnd ?? 0
+  return html.slice(0, end).endsWith(NGCM)
+    ? html.slice(0, end - NGCM.length) + html.slice(end)
+    : html
+}
+
+/** The path of the page's `<base href>`, as @angular/ssr reads it. */
+function documentBase(page: string): string {
+  let href = ''
+  forEachStartTag(pageText(page), (tag) => {
+    if (tag.name !== 'base' || !tag.attrs.has('href')) return false
+    href = decodeAttributeValue(tag.attrs.get('href')!)
+    return true
+  })
+  try {
+    return new URL(href, 'http://localhost').pathname
+  } catch {
+    return '/'
+  }
+}
+
 /**
  * What index.server.html adds to the page, as an array literal of one line: the
  * offset in the text of the page (-1 to add nothing), the text and its size.
@@ -315,22 +361,25 @@ const __oxc_pageWith = (at, added, size) => ({
 });
 
 const __oxc_ngcmAt = ${page.ngcmAt};
-const __oxc_indexCsrHtml = __oxc_pageWith(__oxc_ngcmAt, ' ngcm=""', __oxc_ngcmAt < 0 ? 0 : 8);
+const __oxc_indexCsrHtml = __oxc_pageWith(__oxc_ngcmAt, '${NGCM}', __oxc_ngcmAt < 0 ? 0 : ${NGCM.length});
 const __oxc_indexHtml = __oxc_pageWith(...${page.contract});
 
-__oxc_setAppManifest({
+const __oxc_prerendered = typeof ${PRERENDERED} === 'function' ? ${PRERENDERED}() : undefined;
+const __oxc_appManifest = {
   bootstrap: () => import(${quoted(ssrEntryImport)}).then(m => m.default),
   ...${page.criticalCss.fields},
   baseHref: ${quoted(baseHref)},
   locale: undefined,
-  routes: undefined,
+  routes: __oxc_prerendered?.routes,
   entryPointToBrowserMapping: undefined,
   assets: ${mapAndObject(`{
     'index.csr.html': __oxc_indexCsrHtml,
     'index.server.html': __oxc_indexHtml,
     ...${page.criticalCss.assets},
+    ...__oxc_prerendered?.assets,
   }`)},
-});
+};
+__oxc_setAppManifest(__oxc_appManifest);
 `
 }
 
@@ -347,6 +396,10 @@ export function generateAppEngineManifestCode(options: { basePath: string }): st
     basePath = basePath.slice(0, -1)
   }
 
+  // A prerender route without a page (an unknown URL that `**` matches) is a 404
+  // in a prerendered server, as in the CLI's. A server that was not prerendered
+  // renders its prerender routes on request, as `ng serve` does: @angular/ssr
+  // would answer none of them.
   return `
 import {
   ɵsetAngularAppEngineManifest as __oxc_setEngineManifest,
@@ -361,11 +414,21 @@ __oxc_setEngineManifest({
   supportedLocales: { '': '' },
   entryPoints: ${mapAndObject(`{
     '': () => Promise.resolve({
-      ɵgetOrCreateAngularServerApp: __oxc_getOrCreateAngularServerApp,
+      ɵgetOrCreateAngularServerApp: (options) =>
+        __oxc_getOrCreateAngularServerApp(
+          __oxc_prerendered ? options : { ...options, allowStaticRouteRender: true },
+        ),
       ɵdestroyAngularServerApp: __oxc_destroyAngularServerApp,
       ɵextractRoutesAndCreateRouteTree: __oxc_extractRoutesAndCreateRouteTree,
     }),
   }`)},
+});
+
+globalThis.${PRERENDER_HOOK}?.({
+  manifest: __oxc_appManifest,
+  getOrCreateAngularServerApp: __oxc_getOrCreateAngularServerApp,
+  destroyAngularServerApp: __oxc_destroyAngularServerApp,
+  extractRoutesAndCreateRouteTree: __oxc_extractRoutesAndCreateRouteTree,
 });
 `
 }
@@ -378,6 +441,13 @@ export interface SsrManifestPluginOptions {
    * rendered page (default: true, as the Angular CLI's production builds).
    */
   inlineCriticalCss?: boolean
+  /**
+   * What the build prerenders, as the Angular CLI's `outputMode` (default: the
+   * `RenderMode.Prerender` routes of the app's server routes, as `server`).
+   */
+  outputMode?: OutputMode
+  /** Set to false to render the prerender routes on request (default: true). */
+  prerender?: boolean
 }
 
 // In `vite build --app --watch`, the server's manifest holds free identifiers
@@ -392,6 +462,9 @@ const PAGE_PREFIX = '__oxc_angular_index_html'
 const MANIFEST_QUERY = '?oxc-angular-ssr-manifest'
 const MANIFEST_FILTER = /\?oxc-angular-ssr-manifest$/
 
+// `renderMode: RenderMode.Prerender` in the server routes of an app.
+const PRERENDER_MODE = /\bPrerender\b/
+
 const MINIMAL_PAGE = '<!DOCTYPE html><html><head></head><body><app-root></app-root></body></html>'
 
 type Environment = NonNullable<Rolldown.PluginContext['environment']>
@@ -403,6 +476,16 @@ interface ClientRound {
   resolve: () => void
   /** The round ended with an error, so it built no page. */
   failed?: boolean
+}
+
+/** What the build of a server environment needs to know to prerender its routes. */
+interface ServerBuild {
+  /** The entry and the manifest module it imports, once load made the manifests. */
+  manifest?: { entry: string; id: string }
+  /** Whether indexHtmlContent is the page of a client build, not a fallback. */
+  clientPage: boolean
+  /** Whether a module of the app names `RenderMode.Prerender`. */
+  prerenderRoutes: boolean
 }
 
 /** What a watched server environment embedded, to know when it must rebuild. */
@@ -479,6 +562,32 @@ async function readEventDispatchContract(fromFiles: string[]): Promise<string> {
   throw new Error('@angular/core not found')
 }
 
+/**
+ * The chunk with the manifest module, and the entry chunk to load it through:
+ * the one of the file that imports the manifest, else one that imports the chunk.
+ */
+function serverChunks(
+  bundle: Rolldown.OutputBundle,
+  manifest: { entry: string; id: string },
+): { entry?: string; manifestChunk?: string } {
+  const chunks = Object.values(bundle).filter((output) => output.type === 'chunk')
+  const manifestChunk = chunks.find((chunk) => chunk.moduleIds.includes(manifest.id))?.fileName
+  if (!manifestChunk) return {}
+  const loads = (fileName: string, seen = new Set<string>()): boolean => {
+    if (fileName === manifestChunk) return true
+    if (seen.has(fileName)) return false
+    seen.add(fileName)
+    const chunk = bundle[fileName]
+    return chunk?.type === 'chunk' && chunk.imports.some((name) => loads(name, seen))
+  }
+  const entries = chunks.filter((chunk) => chunk.isEntry)
+  const entry =
+    entries.find(
+      ({ facadeModuleId }) => facadeModuleId && normalizePath(facadeModuleId) === manifest.entry,
+    ) ?? entries.find((chunk) => loads(chunk.fileName))
+  return { entry: entry?.fileName, manifestChunk }
+}
+
 /** What a server embeds from a client round, to compare rounds. */
 function clientKey(page: string, css: readonly CssFile[]): string {
   return JSON.stringify([page, css])
@@ -517,6 +626,11 @@ function isAppClient(environment: Environment): boolean {
   )
 }
 
+function clientOutDir(config: EnvironmentConfig): string | undefined {
+  const outDir = config.environments?.client?.build?.outDir
+  return outDir && resolve(config.root, outDir)
+}
+
 /**
  * The page to embed when the client built none in this run: the client
  * outDir's index.html from an earlier run, the source index.html, or a
@@ -529,20 +643,27 @@ async function fallbackPage(
   builder: boolean,
   advice: string,
   css?: { base: string },
-): Promise<{ page: string; warning?: string; css: CssFile[] }> {
+): Promise<{ page: string; warning?: string; css: CssFile[]; built?: boolean }> {
   // A client built by an earlier run. buildStart runs before Vite empties outDir.
-  const clientOutDir = config.environments?.client?.build?.outDir
-  const builtPath = clientOutDir && resolve(config.root, clientOutDir, 'index.html')
+  const clientDir = clientOutDir(config)
+  const builtPath = clientDir && join(clientDir, 'index.html')
   if (builtPath) {
     let page: string | undefined
     try {
       page = await readFile(builtPath, 'utf-8')
+      // An earlier server build prerendered `/` into it, and moved the client's page.
+      if (isPrerenderedPage(page)) {
+        page = withoutNgcm(await readFile(join(clientDir, 'index.csr.html'), 'utf-8'))
+        // That is an app shell, so the client's page is gone.
+        if (isPrerenderedPage(page)) page = undefined
+      }
     } catch {
       // Not built yet.
     }
     if (page !== undefined) {
       return {
         page,
+        built: true,
         warning: builder
           ? `${builtPath} comes from an earlier client build and may be stale.` + advice
           : undefined,
@@ -606,6 +727,8 @@ export function ssrManifestPlugin(options: SsrManifestPluginOptions): Plugin {
   let clientIndexHtml: Rolldown.OutputAsset | undefined
   // The CSS files of that client bundle.
   let clientIndexCss: CssFile[] = []
+  // What each server environment that is not watched may prerender.
+  const serverBuilds = new Map<string, ServerBuild>()
   // The fallback warning of each server environment, emitted once it injects the manifest.
   const fallbackWarnings = new Map<string | undefined, string>()
 
@@ -849,6 +972,9 @@ export function ssrManifestPlugin(options: SsrManifestPluginOptions): Plugin {
         const clientFirst = names.indexOf('client') < names.indexOf(name)
         const advice = builder && !clientFirst ? ' List `client` first in `environments`.' : ''
 
+        const serverBuild: ServerBuild = { clientPage: false, prerenderRoutes: false }
+        serverBuilds.set(name, serverBuild)
+
         // Like the Angular CLI, serve the built browser page, which loads the
         // hashed bundles, not the source one (@angular/build
         // src/utils/index-file/index-html-generator.ts builds index.csr.html and
@@ -856,6 +982,7 @@ export function ssrManifestPlugin(options: SsrManifestPluginOptions): Plugin {
         if (clientIndexHtml) {
           indexHtmlContent = sourceText(clientIndexHtml.source)
           indexCss = clientIndexCss
+          serverBuild.clientPage = true
           return
         }
 
@@ -867,6 +994,9 @@ export function ssrManifestPlugin(options: SsrManifestPluginOptions): Plugin {
         )
         indexHtmlContent = fallback.page
         indexCss = fallback.css
+        // In `vite build --app` that page is stale, and the client build that
+        // comes later would remove the prerendered files.
+        serverBuild.clientPage = !!fallback.built && !builder
         if (fallback.warning) fallbackWarnings.set(name, fallback.warning)
       },
     },
@@ -876,10 +1006,15 @@ export function ssrManifestPlugin(options: SsrManifestPluginOptions): Plugin {
       // the build over to JavaScript. The same for `resolveId` and `load`.
       filter: {
         id: { exclude: [/node_modules/, /^\0/] },
-        code: ['AngularNodeAppEngine', 'AngularAppEngine'],
+        code: ['AngularNodeAppEngine', 'AngularAppEngine', PRERENDER_MODE],
       },
       handler(code, id) {
         if (this.environment?.config.consumer !== 'server') return
+
+        if (PRERENDER_MODE.test(code)) {
+          const serverBuild = serverBuilds.get(this.environment.name)
+          if (serverBuild) serverBuild.prerenderRoutes = true
+        }
 
         // Inject manifest setup into files that use AngularNodeAppEngine or AngularAppEngine
         // These are the SSR entry points that need the manifest before constructing the engine.
@@ -949,6 +1084,8 @@ export function ssrManifestPlugin(options: SsrManifestPluginOptions): Plugin {
             criticalCss: { fields: CSS_FIELDS_TOKEN, assets: CSS_ASSETS_TOKEN },
           })
         } else {
+          const serverBuild = serverBuilds.get(this.environment.name)
+          if (serverBuild) serverBuild.manifest = { entry, id }
           const page = indexHtmlContent || ''
           const warn = (message: string) => this.warn(message)
           appManifest = generateAppManifestCode({
@@ -971,6 +1108,73 @@ export function ssrManifestPlugin(options: SsrManifestPluginOptions): Plugin {
         })
 
         return appManifest + engineManifest
+      },
+    },
+
+    writeBundle: {
+      async handler(output, bundle) {
+        const environment = this.environment
+        const serverBuild = environment && serverBuilds.get(environment.name)
+        if (!serverBuild?.manifest || isWatch(environment, this.meta)) return
+        const { outputMode } = options
+        if (!outputMode && (options.prerender === false || !serverBuild.prerenderRoutes)) return
+
+        // Without `outputMode`, a server that cannot be prerendered still
+        // answers: it renders its prerender routes on request.
+        const giveUp = (reason: string): void => {
+          if (outputMode) this.error(`cannot prerender the routes of the app: ${reason}`)
+          this.warn(
+            'the server renders the prerender routes of the app on request, and the build writes ' +
+              `no pages for them (set \`prerender: false\` if that is intended): ${reason}`,
+          )
+        }
+        const clientDir = clientOutDir(environment.config)
+        if (!serverBuild.clientPage || !clientDir) {
+          return giveUp(
+            `it found no page of a client build${clientDir ? ` in ${clientDir}` : ''}. Build the ` +
+              'client first (`vite build --app`, with `client` first in `environments`), or set ' +
+              '`environments.client.build.outDir`.',
+          )
+        }
+        if (output.format !== 'es') {
+          return giveUp(`the server is built as \`${output.format}\`, not as an ES module.`)
+        }
+        const { entry, manifestChunk } = serverChunks(bundle, serverBuild.manifest)
+        if (!manifestChunk) return
+
+        const dir = resolve(environment.config.root, output.dir ?? '')
+        const page = indexHtmlContent!
+        let result: PrerenderResult
+        try {
+          result = await prerender({
+            outputMode: outputMode ?? 'server',
+            entry: join(dir, entry ?? manifestChunk),
+            manifestChunk: join(dir, manifestChunk),
+            clientDir,
+            documentBase: documentBase(page),
+            baseHref: resolvedConfig.base || '/',
+            sourcemap: !!output.sourcemap,
+          })
+        } catch (error) {
+          if (!(error instanceof ServerLoadError)) throw error
+          return giveUp(
+            `Node.js cannot load ${join(dir, entry ?? manifestChunk)}. ${error.message}`,
+          )
+        }
+        if (result.errors.length) this.error(result.errors.join('\n\n'))
+
+        await addPrerendered(join(dir, manifestChunk), result)
+        const { pages } = result
+        if (!pages.length) return
+        // Like the CLI, the client's page is index.csr.html, since a prerendered
+        // `/` takes the place of index.html. An app shell has its place.
+        if (!pages.some(({ file }) => file === 'index.csr.html')) {
+          await writePages(clientDir, [{ file: 'index.csr.html', content: csrPage(page) }])
+        }
+        await writePages(clientDir, pages)
+        resolvedConfig.logger.info(
+          `Prerendered ${pages.length} static route${pages.length === 1 ? '' : 's'}.`,
+        )
       },
     },
 
