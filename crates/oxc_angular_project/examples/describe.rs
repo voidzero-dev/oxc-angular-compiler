@@ -28,6 +28,7 @@ use support::compare::{Comparer, Comparison, Files};
 use support::describe::Describer;
 use support::golden::Golden;
 use support::records;
+use support::resources;
 
 #[path = "../tests/support/mod.rs"]
 mod support;
@@ -87,6 +88,10 @@ fn compare(comparer: &Comparer<'_>) -> Vec<(&'static str, Comparison)> {
         ("directives of sources", comparer.directives(Files::Sources)),
         ("pipes of sources", comparer.pipes(Files::Sources)),
         ("NgModules of sources", comparer.ng_modules(Files::Sources)),
+        (
+            "hosts, templates and styles of sources",
+            resources::compare(comparer.golden, comparer.project),
+        ),
         ("declarations of declaration files", comparer.declarations(Files::Declarations)),
         ("directives of declaration files", comparer.directives(Files::Declarations)),
         ("pipes of declaration files", comparer.pipes(Files::Declarations)),
