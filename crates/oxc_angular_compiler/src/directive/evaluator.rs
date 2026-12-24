@@ -1480,6 +1480,34 @@ impl<'a> FnDef<'a> {
     }
 }
 
+/// What a file refers to a value of another file by, when it isn't the local
+/// name of an import (`Reference.getExpressionIn`).
+///
+/// It is small because every step of the recursive evaluator holds values.
+#[derive(Clone, Copy)]
+pub(crate) enum NamedBy {
+    /// Nothing: `OBJ.x`, or `ns.x` before 22.3.2.
+    Nothing,
+    /// `ns.x` itself (since 22.3.2).
+    Member,
+    /// The first variable that holds it: where the file reads it, and the
+    /// length of its name (see [`Self::variable`]).
+    Variable(u32, u16),
+}
+
+impl NamedBy {
+    fn read(id: &IdentifierReference<'_>) -> Self {
+        u16::try_from(id.span.size())
+            .map_or(Self::Nothing, |len| Self::Variable(id.span.start, len))
+    }
+
+    /// The name of the variable, as `source` has it.
+    pub(crate) fn variable(self, source: &str) -> Option<&str> {
+        let Self::Variable(start, len) = self else { return None };
+        Span::sized(start, u32::from(len)).source_text(source).into()
+    }
+}
+
 /// What a declaration reference resolves to.
 #[derive(Clone)]
 pub(crate) enum RefKind<'a> {
@@ -1500,10 +1528,8 @@ pub(crate) enum RefKind<'a> {
         /// `ns` of the `import * as ns` it is read off; the reference's name
         /// is then the export name `x`.
         namespace: Option<&'a str>,
-        /// For a namespace member, whether ngtsc has an expression in this
-        /// file to refer to it by (`getExpressionIn`): a variable that holds
-        /// it, or, since 22.3.2, `ns.x` itself.
-        nameable: bool,
+        /// What this file refers to it by when it has no `local`.
+        named: NamedBy,
         /// The class, function or module it is, when the resolver found it.
         target: Option<std::rc::Rc<ForeignRef>>,
     },
@@ -1740,7 +1766,7 @@ fn foreign_value<'a>(name: &str, target: Option<std::rc::Rc<ForeignRef>>) -> Val
             namespace_member: false,
             local: None,
             namespace: None,
-            nameable: false,
+            named: NamedBy::Nothing,
             target,
         },
     }
@@ -1899,7 +1925,7 @@ impl<'a> Value<'a> {
                         namespace_member,
                         local: None,
                         namespace: None,
-                        nameable: false,
+                        named: NamedBy::Nothing,
                         target: None,
                     },
                 }
@@ -1908,10 +1934,13 @@ impl<'a> Value<'a> {
         }
     }
 
-    /// This value read by an expression that names it in this file.
-    fn with_name_in_file(mut self) -> Self {
-        if let Value::Reference { kind: RefKind::Import { nameable, .. }, .. } = &mut self {
-            *nameable = true;
+    /// This value read by an expression that names it in this file. The first
+    /// identifier counts, and before `ns.x`.
+    fn with_name_in_file(mut self, by: NamedBy) -> Self {
+        if let Value::Reference { kind: RefKind::Import { named, .. }, .. } = &mut self
+            && !matches!(named, NamedBy::Variable(..))
+        {
+            *named = by;
         }
         self
     }
@@ -2503,7 +2532,7 @@ impl<'s, 'a> Evaluator<'s, 'a> {
             Expression::StringLiteral(s) => self.string(s.value),
             Expression::TemplateLiteral(tpl) => self.template(tpl, depth, frame),
             Expression::Identifier(id) => {
-                self.identifier(id.name.as_str(), depth, frame).with_name_in_file()
+                self.identifier(id.name.as_str(), depth, frame).with_name_in_file(NamedBy::read(id))
             }
             Expression::ParenthesizedExpression(e) => self.eval(&e.expression, depth, frame),
             Expression::TSAsExpression(e) => self.eval(&e.expression, depth, frame),
@@ -2663,7 +2692,7 @@ impl<'s, 'a> Evaluator<'s, 'a> {
             (Expression::Identifier(id), Value::Module { local, .. }) if id.name == *local)
             && self.consts.names_namespace_members();
         let value = self.member(object, Key::Str(m.property.name.as_str()), depth);
-        if named { value.with_name_in_file() } else { value }
+        if named { value.with_name_in_file(NamedBy::Member) } else { value }
     }
 
     #[inline(never)]
@@ -2867,7 +2896,7 @@ impl<'s, 'a> Evaluator<'s, 'a> {
                             namespace_member: false,
                             local: Some(name),
                             namespace: None,
-                            nameable: false,
+                            named: NamedBy::Nothing,
                             target,
                         },
                     }
@@ -3193,7 +3222,7 @@ impl<'s, 'a> Evaluator<'s, 'a> {
                             namespace_member: false,
                             local: None,
                             namespace: None,
-                            nameable: false,
+                            named: NamedBy::Nothing,
                             target: None,
                         }
                     } else {
@@ -3500,7 +3529,7 @@ impl<'s, 'a> Evaluator<'s, 'a> {
                         namespace_member: true,
                         local: None,
                         namespace: Some(local),
-                        nameable: false,
+                        named: NamedBy::Nothing,
                         target,
                     },
                 }
@@ -3720,7 +3749,7 @@ pub(crate) fn transform_error<'a>(
         // assumed to be a function, not a value computed from it (`!FLAG`,
         // `make()`), which the caller reports as imported. `ns.f` and `OBJ.f`
         // are functions ngtsc can't name in the compiled file.
-        Value::Reference { kind: RefKind::Import { local, nameable, target, .. }, .. } => {
+        Value::Reference { kind: RefKind::Import { local, named, target, .. }, .. } => {
             #[cfg(feature = "cross_file_elision")]
             let error = target
                 .as_ref()
@@ -3735,7 +3764,7 @@ pub(crate) fn transform_error<'a>(
                 return wrong_type(message, node());
             }
             return clash().or_else(|| {
-                if local.is_none() && !nameable {
+                if local.is_none() && matches!(named, NamedBy::Nothing) {
                     return wrong_type("Input transform function could not be referenced", node());
                 }
                 error.and_then(|(message, _)| wrong_type(message, node()))

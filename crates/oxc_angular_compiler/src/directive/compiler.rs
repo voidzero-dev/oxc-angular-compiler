@@ -1603,6 +1603,7 @@ mod tests {
         let mut host_directives = Vec::new_in(&&allocator);
         host_directives.push(R3HostDirectiveMetadata {
             directive: directive_expr,
+            name_in_file: None,
             is_forward_reference: false,
             has_mapping_keys: true,
             inputs: host_directive_inputs,
@@ -1671,6 +1672,7 @@ mod tests {
         let mut host_directives = Vec::new_in(&&allocator);
         host_directives.push(R3HostDirectiveMetadata {
             directive: directive_expr,
+            name_in_file: None,
             is_forward_reference: false,
             has_mapping_keys: true,
             inputs: Vec::new_in(&&allocator),

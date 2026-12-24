@@ -12,7 +12,7 @@ use rustc_hash::FxHashMap;
 
 use crate::factory::R3DependencyMetadata;
 use crate::output::ast::{
-    LiteralExpr, LiteralMapEntry, LiteralMapExpr, LiteralValue, OutputExpression,
+    LiteralExpr, LiteralMapEntry, LiteralMapExpr, LiteralValue, OutputAstBuilder, OutputExpression,
 };
 
 /// Metadata for an individual input on a directive.
@@ -447,6 +447,33 @@ fn array_index(key: &str) -> Option<u32> {
     key.parse::<u32>().ok().filter(|&n| n != u32::MAX)
 }
 
+/// The expression by which a file refers to a class of another file: `X`, the
+/// local name of an import or a variable that holds the class, or `ns.X` read
+/// off `import * as ns`.
+///
+/// Reference: `Reference.getExpressionIn` in compiler-cli
+#[derive(Debug, Clone, Copy)]
+pub struct NameInFile<'a> {
+    /// The `ns` of `ns.X`.
+    pub namespace: Option<Ident<'a>>,
+    /// The `X`.
+    pub name: Ident<'a>,
+}
+
+impl<'a> NameInFile<'a> {
+    /// The expression itself: `X` or `ns.X`.
+    pub fn to_expression(self, allocator: &'a Allocator) -> OutputExpression<'a> {
+        match self.namespace {
+            Some(namespace) => OutputAstBuilder::export_read(
+                allocator,
+                OutputAstBuilder::variable(allocator, namespace),
+                self.name,
+            ),
+            None => OutputAstBuilder::variable(allocator, self.name),
+        }
+    }
+}
+
 /// Host directive metadata.
 ///
 /// Corresponds to Angular's `R3HostDirectiveMetadata` interface.
@@ -454,6 +481,10 @@ fn array_index(key: &str) -> Option<u32> {
 pub struct R3HostDirectiveMetadata<'a> {
     /// An expression representing the host directive class.
     pub directive: OutputExpression<'a>,
+
+    /// What the file refers to the class by, for the compiled output: it is
+    /// used instead of `directive`, which the `.d.ts` is written with.
+    pub name_in_file: Option<NameInFile<'a>>,
 
     /// Whether the expression is a forward reference.
     pub is_forward_reference: bool,

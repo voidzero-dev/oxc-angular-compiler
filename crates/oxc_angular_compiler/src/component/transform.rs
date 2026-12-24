@@ -1280,7 +1280,8 @@ fn dts_module_ref<'a>(
 /// like ngtsc's `toR3Reference`: `i1.Foo` for `import { Foo as Bar }` and for
 /// `ns.Foo` (`import * as ns`), `i1.default` for a default import,
 /// `i1["s-dir"]` for a string export name. This ensures the compiled output
-/// works correctly even after import elision.
+/// works correctly even after import elision. Since 22.3.2, one the file has a
+/// name for is written by it ([`crate::directive::NameInFile`]).
 fn resolve_host_directive_namespaces<'a>(
     allocator: &'a Allocator,
     host_directives: &mut oxc_allocator::Vec<'a, crate::R3HostDirectiveMetadata<'a>>,
@@ -1288,6 +1289,10 @@ fn resolve_host_directive_namespaces<'a>(
     namespace_registry: &mut NamespaceRegistry<'a>,
 ) {
     for hd in host_directives.iter_mut() {
+        if let Some(name) = hd.name_in_file {
+            hd.directive = name.to_expression(allocator);
+            continue;
+        }
         let Some((module, export, members)) = host_directive_source(&hd.directive, import_map)
         else {
             continue;
@@ -5737,6 +5742,7 @@ fn transform_angular_file_aot(
             .with_iterator_value(iterator_value);
     let string_consts = string_consts
         .with_angular_version(options.angular_version)
+        .with_dts(update.is_none())
         .with_path(allocator.alloc_str(path))
         .with_failed_classes(std::rc::Rc::clone(&failed));
 
@@ -14151,7 +14157,8 @@ export class AppModule {}
 
     #[test]
     fn test_resolved_imports_in_transform_options() {
-        // Test that resolved_imports in TransformOptions is used for host directive resolution
+        // Test that resolved_imports in TransformOptions is used for host directive resolution,
+        // where the class is read through a generated import: before 22.3.2.
         let allocator = Allocator::default();
         let source = r#"
 import { Component } from '@angular/core';
@@ -14171,8 +14178,11 @@ export class TestComponent {}
             "../a11y/aria-disable.directive".to_string(),
         );
 
-        let mut options = TransformOptions::default();
-        options.resolved_imports = Some(resolved_imports);
+        let options = TransformOptions {
+            resolved_imports: Some(resolved_imports),
+            angular_version: Some(AngularVersion::new(22, 3, 0)),
+            ..TransformOptions::default()
+        };
 
         let result =
             transform_angular_file(&allocator, "test.component.ts", source, Some(&options), None);
@@ -14884,8 +14894,13 @@ export class TestNgModule {}
         // Regression test for https://github.com/voidzero-dev/oxc-angular-compiler/issues/68
         // hostDirectives references must use namespace-prefixed references (e.g., i1.BrnTooltipTrigger)
         // instead of bare variable references (e.g., BrnTooltipTrigger), because the original
-        // named import may be elided and replaced by a namespace import.
+        // named import may be elided and replaced by a namespace import. Since 22.3.2 ngtsc keeps
+        // the named import and reads the class through it.
         let allocator = Allocator::default();
+        let options = TransformOptions {
+            angular_version: Some(AngularVersion::new(22, 3, 0)),
+            ..TransformOptions::default()
+        };
         let source = r#"
 import { Directive } from '@angular/core';
 import { BrnTooltipTrigger } from '@spartan-ng/brain/tooltip';
@@ -14897,7 +14912,13 @@ import { BrnTooltipTrigger } from '@spartan-ng/brain/tooltip';
 export class UnityTooltipTrigger {}
 "#;
 
-        let result = transform_angular_file(&allocator, "tooltip.directive.ts", source, None, None);
+        let result = transform_angular_file(
+            &allocator,
+            "tooltip.directive.ts",
+            source,
+            Some(&options),
+            None,
+        );
 
         assert!(!result.has_errors(), "Transform should not have errors: {:?}", result.diagnostics);
 

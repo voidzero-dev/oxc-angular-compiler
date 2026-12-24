@@ -7,7 +7,9 @@
 #![cfg(feature = "cross_file_elision")]
 
 use oxc_allocator::Allocator;
-use oxc_angular_compiler::{TransformOptions, TransformResult, transform_angular_file};
+use oxc_angular_compiler::{
+    AngularVersion, TransformOptions, TransformResult, transform_angular_file,
+};
 use tempfile::TempDir;
 
 fn create_test_file(dir: &std::path::Path, name: &str, content: &str) -> std::path::PathBuf {
@@ -587,7 +589,8 @@ import {{ K, arrow, mixed, lists, loop, hf }} from './v';
 }
 
 /// ngtsc refers to a host directive by its export from the file that declares
-/// it, however the metadata reaches the class.
+/// it, however the metadata reaches the class. Since 22.3.2, only when this file
+/// has no name for it. Compared with ngtsc 22.3.0 and 22.3.4.
 #[test]
 fn host_directives_name_the_declaring_file() {
     let dir = TempDir::new().unwrap();
@@ -617,43 +620,55 @@ export function pick() { return im.Tip; }
 export const FWD = forwardRef(() => im.Tip);
 ",
     );
-    for (expr, expected) in [
-        ("[deep.Tip]", "[i1.Tip]"),
-        ("[im.Tip]", "[i1.Tip]"),
-        ("[G.Tip]", "[i1.Tip]"),
-        ("[K]", "[i1.Tip]"),
-        ("[Tip]", "[i1.Tip]"),
-        ("[ReTip]", "[i1.Tip]"),
-        ("[b.deep.Tip, b.K]", "[i1.Tip,i1.Tip]"),
-        ("LIST", r#"[i1.Tip,{directive:i1.Tip,inputs:["tip","t"]}]"#),
-        ("[...LIST]", r#"[i1.Tip,{directive:i1.Tip,inputs:["tip","t"]}]"#),
-        ("[pick()]", "[i1.Tip]"),
-        ("[H.hidden]", "[i1.Shown]"),
-        ("[forwardRef(() => deep.Tip)]", "function(){return[i1.Tip];}"),
-        ("[FWD]", "function(){return[i1.Tip];}"),
+    for (expr, before, expected) in [
+        ("[deep.Tip]", "[i1.Tip]", None),
+        ("[im.Tip]", "[i1.Tip]", None),
+        ("[G.Tip]", "[i1.Tip]", None),
+        ("[K]", "[i1.Tip]", Some("[K]")),
+        ("[Tip]", "[i1.Tip]", Some("[Tip]")),
+        ("[ReTip]", "[i1.Tip]", Some("[ReTip]")),
+        ("[b.deep.Tip, b.K]", "[i1.Tip,i1.Tip]", Some("[i1.Tip,b.K]")),
+        ("[b.Tip, b.ReTip]", "[i1.Tip,i1.Tip]", Some("[b.Tip,b.ReTip]")),
+        ("LIST", r#"[i1.Tip,{directive:i1.Tip,inputs:["tip","t"]}]"#, None),
+        ("[...LIST]", r#"[i1.Tip,{directive:i1.Tip,inputs:["tip","t"]}]"#, None),
+        ("[pick()]", "[i1.Tip]", None),
+        ("[H.hidden]", "[i1.Shown]", None),
+        ("[forwardRef(() => deep.Tip)]", "function(){return[i1.Tip];}", None),
+        ("[FWD]", "function(){return[i1.Tip];}", None),
+        ("[{ directive: K }]", "[i1.Tip]", Some("[K]")),
     ] {
-        for decorator in ["Directive", "Component"] {
-            let result = transform(
-                &dir,
-                &format!(
-                    "import {{ Component, Directive, forwardRef }} from '@angular/core';
+        for (version, expected) in [("22.3.0", before), ("22.3.2", expected.unwrap_or(before))] {
+            for decorator in ["Directive", "Component"] {
+                let result = transform(
+                    &dir,
+                    &format!(
+                        "import {{ Component, Directive, forwardRef }} from '@angular/core';
 import * as b from './barrel';
 import {{ deep, im, G, K, Tip, ReTip, LIST, pick, H, FWD }} from './barrel';
 @{decorator}({{ selector: 'c', template: '', hostDirectives: {expr} }}) export class C {{}}
 "
-                ),
-                &resolve_options(),
-            );
-            assert!(!result.has_errors(), "{expr}: {}", error_messages(&result));
-            let compact: String = result.code.chars().filter(|c| !c.is_whitespace()).collect();
-            assert!(
-                compact.contains(&format!("i0.ɵɵHostDirectivesFeature({expected})")),
-                "{decorator} {expr}: {}",
-                result.code
-            );
-            assert!(result.code.contains("import * as i1 from './defs'"), "{}", result.code);
-            assert!(!result.code.contains("import * as i2"), "{}", result.code);
-            assert!(result.dts_declarations[0].members.contains("directive: typeof i1."));
+                    ),
+                    &TransformOptions {
+                        angular_version: AngularVersion::parse(version),
+                        ..resolve_options()
+                    },
+                );
+                assert!(!result.has_errors(), "{expr}: {}", error_messages(&result));
+                let compact: String = result.code.chars().filter(|c| !c.is_whitespace()).collect();
+                assert!(
+                    compact.contains(&format!("i0.ɵɵHostDirectivesFeature({expected})")),
+                    "{version} {decorator} {expr}: {}",
+                    result.code
+                );
+                assert_eq!(
+                    result.code.contains("import * as i1 from './defs'"),
+                    expected.contains("i1."),
+                    "{}",
+                    result.code
+                );
+                assert!(!result.code.contains("import * as i2"), "{}", result.code);
+                assert!(result.dts_declarations[0].members.contains("directive: typeof i1."));
+            }
         }
     }
 }

@@ -73,7 +73,7 @@ pub(crate) use evaluator::{
     input_transform_types, returns_only, value_node_span,
 };
 pub use metadata::{
-    ControlCreate, QueryPredicate, R3DirectiveMetadata, R3DirectiveMetadataBuilder,
+    ControlCreate, NameInFile, QueryPredicate, R3DirectiveMetadata, R3DirectiveMetadataBuilder,
     R3HostDirectiveMetadata, R3HostMetadata, R3InputMetadata, R3QueryMetadata,
 };
 pub(crate) use metadata::{

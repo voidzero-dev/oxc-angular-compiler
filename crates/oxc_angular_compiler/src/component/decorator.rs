@@ -1083,6 +1083,7 @@ fn extract_host_directives<'a>(
         let has_mapping_keys = entry.has_mapping_keys();
         let mut meta = HostDirectiveMetadata::new(allocator, entry.name);
         meta.members.extend(entry.members);
+        meta.name_in_file = entry.name_in_file;
         if let Some(module) = entry.module {
             meta.source_module = Some(module);
         } else if let Some(namespace) = entry.namespace {

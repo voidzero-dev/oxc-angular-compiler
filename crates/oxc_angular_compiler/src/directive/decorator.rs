@@ -16,11 +16,11 @@ use oxc_str::Ident;
 use rustc_hash::FxHashMap as HashMap;
 
 use super::evaluator::{
-    Evaluator, FileScope, Prop, RefKind, Value, evaluate_boolean, transform_error,
+    Evaluator, FileScope, NamedBy, Prop, RefKind, Value, evaluate_boolean, transform_error,
 };
 use super::metadata::{
-    ControlCreate, R3DirectiveMetadata, R3DirectiveMetadataBuilder, R3HostDirectiveMetadata,
-    R3HostMetadata, R3InputMetadata, assign_all,
+    ControlCreate, NameInFile, R3DirectiveMetadata, R3DirectiveMetadataBuilder,
+    R3HostDirectiveMetadata, R3HostMetadata, R3InputMetadata, assign_all,
 };
 use super::property_decorators::{try_unwrap_forward_ref, unwrap_expression};
 use crate::ast::expression::AngularExpression;
@@ -204,6 +204,7 @@ pub fn extract_directive_metadata<'a>(
                         });
                         builder = builder.add_host_directive(R3HostDirectiveMetadata {
                             directive,
+                            name_in_file: entry.name_in_file,
                             is_forward_reference: entry.is_forward_reference,
                             has_mapping_keys: entry.has_mapping_keys(),
                             inputs: entry.inputs.unwrap_or_else(|| Vec::new_in(&allocator)),
@@ -366,6 +367,8 @@ pub struct StringConsts<'a> {
     iterator_value_known: bool,
     /// The Angular version compiled for (`None`: the latest).
     pub(crate) angular_version: Option<AngularVersion>,
+    /// Whether the `.d.ts` of the classes is written, not only their JavaScript.
+    writes_dts: bool,
     /// `host:` expressions already run through [`parse_host_metadata`],
     /// keyed by the expression's address and the decorator's name: the
     /// diagnostic pass (`decorator_io_errors`) and the metadata extraction
@@ -455,6 +458,7 @@ impl<'a> StringConsts<'a> {
             iterator_has_value: false,
             iterator_value_known: false,
             angular_version: None,
+            writes_dts: true,
             host_values: std::cell::RefCell::new(HashMap::default()),
             failed_classes: std::rc::Rc::default(),
         }
@@ -480,6 +484,7 @@ impl<'a> StringConsts<'a> {
             iterator_has_value: self.iterator_has_value,
             iterator_value_known: self.iterator_value_known,
             angular_version: self.angular_version,
+            writes_dts: self.writes_dts,
             host_values: std::cell::RefCell::default(),
             failed_classes: std::rc::Rc::clone(&self.failed_classes),
         }
@@ -624,6 +629,12 @@ impl<'a> StringConsts<'a> {
         self
     }
 
+    /// Set whether the `.d.ts` of the classes is written too.
+    pub(crate) fn with_dts(mut self, writes_dts: bool) -> Self {
+        self.writes_dts = writes_dts;
+        self
+    }
+
     /// Set the path of the file.
     pub(crate) fn with_path(mut self, path: &'a str) -> Self {
         self.path = path;
@@ -728,6 +739,7 @@ pub fn collect_string_consts<'a>(
         iterator_has_value: false,
         iterator_value_known: false,
         angular_version: None,
+        writes_dts: true,
         host_values: std::cell::RefCell::new(HashMap::default()),
         failed_classes: std::rc::Rc::default(),
     };
@@ -3528,6 +3540,9 @@ pub struct HostDirectiveEntry<'a> {
     /// The members read off `name`, for a class that has no name of its own
     /// here: `["X"]` for `obj.X` with an imported `obj`.
     pub members: std::vec::Vec<Ident<'a>>,
+    /// What this file refers to an imported class by, which the compiled
+    /// output of 22.3.2 and later uses. `None` before.
+    pub name_in_file: Option<NameInFile<'a>>,
     /// Written as `forwardRef(() => X)` (ngtsc's synthetic reference).
     pub is_forward_reference: bool,
     /// The `inputs` mappings as (publicName, internalName) pairs, or `None`
@@ -3705,6 +3720,7 @@ fn host_directive_class<'a>(
         module: None,
         namespace: None,
         members: std::vec::Vec::new(),
+        name_in_file: None,
         is_forward_reference: false,
         inputs: None,
         outputs: None,
@@ -3714,7 +3730,22 @@ fn host_directive_class<'a>(
     let Value::Reference { name, kind } = value else { return None };
     match kind {
         RefKind::Class(_) | RefKind::Ambient => entry.name = alloc(name),
-        RefKind::Import { local, namespace, target, .. } => {
+        RefKind::Import { local, namespace, named, target, .. } => {
+            if consts.names_namespace_members() {
+                let variable = || named.variable(consts.program()?.source_text);
+                entry.name_in_file = match (local.or_else(variable), named, namespace) {
+                    (Some(name), ..) => Some(NameInFile { namespace: None, name: alloc(name) }),
+                    (None, NamedBy::Member, Some(namespace)) => {
+                        Some(NameInFile { namespace: Some(alloc(namespace)), name: alloc(name) })
+                    }
+                    _ => None,
+                };
+                // The name of its export is for the `.d.ts`.
+                if entry.name_in_file.is_some() && !consts.writes_dts {
+                    entry.name = alloc(name);
+                    return Some(entry);
+                }
+            }
             #[cfg(feature = "cross_file_elision")]
             if let Some(resolver) = consts.resolver()
                 && let Some(program) = consts.program()

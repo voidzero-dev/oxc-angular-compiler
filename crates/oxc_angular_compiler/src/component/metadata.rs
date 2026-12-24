@@ -7,7 +7,7 @@ use oxc_span::Span;
 use oxc_str::Ident;
 
 use super::dependency::R3DependencyMetadata;
-use crate::directive::R3InputMetadata;
+use crate::directive::{NameInFile, R3InputMetadata};
 use crate::output::ast::OutputExpression;
 use crate::parser::InterpolationMarkers;
 
@@ -355,6 +355,10 @@ impl AngularVersion {
     /// referred to as `ns.x`, like an input's `transform: ns.toNumber`: since
     /// 22.3.2 (`Reference.getExpressionIn` in compiler-cli). Before, only an
     /// identifier could, so ngtsc rejected that transform.
+    ///
+    /// The same version began to write the classes of `hostDirectives` as the
+    /// file does (`Dir`, `ns.Dir`), not through a generated import (`i1.Dir`;
+    /// `createHostDirectivesFeatureArg` in compiler).
     pub fn names_namespace_members(&self) -> bool {
         self.cmp_release(&Self::new(22, 3, 2)).is_ge()
     }
@@ -1524,6 +1528,10 @@ pub struct HostDirectiveMetadata<'a> {
     /// in this file: `["X"]` for `obj.X` with an imported `obj`.
     pub members: Vec<'a, Ident<'a>>,
 
+    /// What this file refers to the class by, for the compiled output. `None`
+    /// before 22.3.2, and for a class that comes from a value of another file.
+    pub name_in_file: Option<NameInFile<'a>>,
+
     /// Input mappings: (publicName, internalName) pairs.
     /// Empty if no inputs are exposed.
     pub inputs: Vec<'a, (Ident<'a>, Ident<'a>)>,
@@ -1550,6 +1558,7 @@ impl<'a> HostDirectiveMetadata<'a> {
             export_name: None,
             namespace: None,
             members: Vec::new_in(&allocator),
+            name_in_file: None,
             inputs: Vec::new_in(&allocator),
             outputs: Vec::new_in(&allocator),
             is_forward_reference: false,
