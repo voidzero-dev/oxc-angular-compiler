@@ -2575,6 +2575,7 @@ fn reads_enclosing(
         string_consts: &'s crate::directive::StringConsts<'c>,
         class_span: Span,
         class_name: Option<Span>,
+        is_ng_module: bool,
         // Reading a constructor parameter type: the DI token.
         types: bool,
         // Inside a namespace, whose other bodies can export a name oxc finds
@@ -2609,7 +2610,7 @@ fn reads_enclosing(
             if scoping.symbol_scope_id(symbol) == scoping.root_scope_id()
                 || (self.class_span.contains_inclusive(span)
                     && !(self.class_name == Some(span)
-                        && scoping.get_root_binding(it.name).is_some()))
+                        && (self.is_ng_module || scoping.get_root_binding(it.name).is_some())))
             {
                 return;
             }
@@ -2639,6 +2640,12 @@ fn reads_enclosing(
         string_consts,
         class_span: class.span,
         class_name: class.id.as_ref().map(|id| id.span),
+        is_ng_module: crate::directive::find_angular_class_decorator(
+            &class.decorators,
+            "NgModule",
+            string_consts,
+        )
+        .is_some(),
         types: false,
         in_namespace: class.scope_id.get().is_some_and(|id| {
             scoping.scope_ancestors(id).any(|id| scoping.scope_flags(id).is_ts_module_block())

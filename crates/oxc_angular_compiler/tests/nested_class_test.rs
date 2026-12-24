@@ -1294,4 +1294,18 @@ it('errors', () => {
 function f() { @NgModule({ imports: [forwardRef(() => M)] }) class M {} }
 ";
     assert_eq!(errors_of(itself), [("NG6002".to_string(), "M".to_string())]);
+    // A module of a name the file has once.
+    let itself = r"
+function f() {
+  @NgModule({ imports: [A] }) class A {}
+  @NgModule({ imports: [forwardRef(() => B)] }) class B {}
+  @NgModule({ exports: [C] }) class C {}
+}
+namespace NS { @NgModule({ imports: [forwardRef(() => D)] }) export class D {} }
+";
+    let expected = [("NG6002", "A"), ("NG6002", "B"), ("NG6003", "C"), ("NG6002", "D")];
+    assert_eq!(
+        errors_of(itself),
+        expected.map(|(code, text)| (code.to_string(), text.to_string()))
+    );
 }
