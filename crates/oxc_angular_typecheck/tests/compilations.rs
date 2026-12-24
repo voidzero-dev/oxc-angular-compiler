@@ -5,9 +5,7 @@ use std::sync::Arc;
 use oxc_angular_typecheck::check_file::TemplateMapping;
 use oxc_angular_typecheck::compile::{Compilation, Stages, gather_diagnostics};
 use oxc_angular_typecheck::extended::ExtendedTemplateChecker;
-use oxc_angular_typecheck::format::{
-    FormatHost, exit_code, format_diagnostics_with_color_and_context,
-};
+use oxc_angular_typecheck::format::{FormatHost, exit_code};
 use oxc_angular_typecheck::source_text::SourceText;
 use rustc_hash::FxHashMap;
 
@@ -78,7 +76,7 @@ fn compare_compilations(name: &str) {
         };
 
         let output = cases::with_documentation(&case.output);
-        let printed = format_diagnostics_with_color_and_context(&actual, &host);
+        let printed = cases::printed(&actual, &host);
         let same = report.compare_text(
             &format!("{} (exit code)", case.name),
             &case.exit_code.unwrap_or_default().to_string(),

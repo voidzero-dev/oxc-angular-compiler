@@ -72,6 +72,22 @@ impl FileSystemHost {
     }
 }
 
+/// A path of the file system as TypeScript writes it. On Windows: with `/` as separator, and without
+/// the `\\?\` that `canonicalize` begins it with.
+pub fn typescript_path(path: &str) -> Cow<'_, str> {
+    if !cfg!(windows) {
+        return Cow::Borrowed(path);
+    }
+    let path = path.replace('\\', "/");
+    Cow::Owned(match path.strip_prefix("//?/") {
+        Some(verbatim) => match verbatim.strip_prefix("UNC/") {
+            Some(share) => format!("//{share}"),
+            None => verbatim.to_owned(),
+        },
+        None => path,
+    })
+}
+
 impl Host for FileSystemHost {
     fn read(&self, path: &str) -> Option<Cow<'_, str>> {
         std::fs::read_to_string(path).ok().map(Cow::Owned)
@@ -82,7 +98,8 @@ impl Host for FileSystemHost {
     }
 
     fn resolve_module(&self, specifier: &str, from: &str) -> Option<String> {
-        self.resolver.resolve(specifier, from)
+        let path = self.resolver.resolve(specifier, from)?;
+        Some(typescript_path(&path).into_owned())
     }
 
     fn files_changed(&self) {

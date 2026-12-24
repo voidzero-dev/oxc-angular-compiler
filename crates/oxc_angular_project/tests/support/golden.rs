@@ -4,7 +4,7 @@ use std::borrow::Cow;
 use std::fs;
 use std::path::Path;
 
-use oxc_angular_project::host::Host;
+use oxc_angular_project::host::{Host, typescript_path};
 use rustc_hash::FxHashMap;
 use serde_json::{Map, Value};
 
@@ -22,7 +22,8 @@ impl Golden {
             .unwrap_or_else(|error| panic!("cannot read {}: {error}", file.display()));
         let parts = serde_json::from_str(&text).expect("the oracle writes JSON");
         let root = root.canonicalize().expect("the project is there");
-        Self { root: format!("{}/", root.display()).replace('\\', "/"), parts }
+        let root = root.to_str().expect("the path is valid UTF-8");
+        Self { root: format!("{}/", typescript_path(root)), parts }
     }
 
     /// A part whose entries have a name: a file or class.
@@ -77,7 +78,7 @@ impl Host for GoldenHost {
 
     fn resolve_module(&self, specifier: &str, from: &str) -> Option<String> {
         // The records that are made from a recording import some files by their path.
-        if specifier.starts_with('/') {
+        if Path::new(specifier).is_absolute() {
             return Some(specifier.to_owned());
         }
         let known = self.modules.get(&(from.to_owned(), specifier.to_owned()));

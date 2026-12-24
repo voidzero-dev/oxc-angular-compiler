@@ -7,7 +7,7 @@
 use std::fmt::Write;
 use std::path::{Path, PathBuf};
 
-use oxc_angular_project::host::FileSystemHost;
+use oxc_angular_project::host::{FileSystemHost, typescript_path};
 use oxc_angular_project::ids::FileId;
 use oxc_angular_project::options::Options;
 use oxc_angular_project::project::Project;
@@ -83,7 +83,7 @@ fn projects() -> Vec<Recorded> {
     let projects = projects.into_iter().map(|(name, root, directory)| {
         let root = root.canonicalize().unwrap_or_else(|e| panic!("{}: {e}", root.display()));
         Recorded {
-            root: format!("{}/", root.display()).replace('\\', "/"),
+            root: format!("{}/", typescript_path(root.to_str().unwrap())),
             tsconfig: directory.join("tsconfig.json"),
             golden: goldens.join(&name),
             name,

@@ -4,21 +4,20 @@
 use std::path::Path;
 
 use oxc_angular_compiler::AngularVersion;
+use oxc_angular_project::host::typescript_path;
 use oxc_angular_typecheck::Overlay;
 use oxc_angular_typecheck::compile::{Stage, gather_diagnostics};
 use oxc_angular_typecheck::driver::{
     DriverOptions, NgProgram, perform_compilation, read_configuration,
 };
-use oxc_angular_typecheck::format::{
-    FormatHost, exit_code, format_diagnostics_with_color_and_context,
-};
+use oxc_angular_typecheck::format::{FormatHost, exit_code};
 
 use crate::cases::{self, Case, Expected, File, Report};
 
 /// The root of the repository, which the recording has no name for.
 fn repository() -> String {
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..").canonicalize().unwrap();
-    root.to_str().unwrap().trim_start_matches(r"\\?\").replace('\\', "/")
+    typescript_path(root.to_str().unwrap()).into_owned()
 }
 
 /// What is expected of a stage.
@@ -65,7 +64,7 @@ fn fixtures() {
             &case.exit_code.unwrap_or_default().to_string(),
             &exit_code(&gathered).to_string(),
         );
-        let printed = normalize(format_diagnostics_with_color_and_context(&gathered, &host));
+        let printed = normalize(cases::printed(&gathered, &host));
         let output = cases::with_documentation(&case.output);
         report.compare_text(&format!("{} (output)", case.name), &output, &printed);
         last = Some(program);
