@@ -13,7 +13,7 @@ use oxc_diagnostics::OxcDiagnostic;
 use oxc_span::{GetSpan, Span};
 
 use super::class_errors::{
-    LocalImport, is_certain, outside_call, reference_origin, schemas_error, source_elements,
+    LocalImport, Trail, outside_call, reference_origin, schemas_error, source_elements,
     written_elements,
 };
 use crate::diagnostics::{ErrorCode, FatalError, ng_error, ng_warning};
@@ -203,7 +203,8 @@ pub(super) fn pipe_error<'a>(
         let value = Evaluator::new(consts).evaluate(name);
         if value.as_str().is_none() {
             let message = || "@Pipe.name must be a string".to_string();
-            return Some(value_error("@Pipe.name", message, &value, name.span(), consts));
+            let error = value_error("@Pipe.name", message, &value, name.span(), consts);
+            return Some(error.traced(&value, name, &Evaluator::new(consts)));
         }
     }
     [("pure", "@Pipe.pure must be a boolean"), ("standalone", "standalone flag must be a boolean")]
@@ -212,7 +213,8 @@ pub(super) fn pipe_error<'a>(
             let expr = config_property(config, field)?;
             let value = evaluate_boolean(expr, consts).err()?;
             let subject = format!("@Pipe.{field}");
-            Some(value_error(&subject, || message.to_string(), &value, expr.span(), consts))
+            let error = value_error(&subject, || message.to_string(), &value, expr.span(), consts);
+            Some(error.traced(&value, expr, &Evaluator::new(consts)))
         })
 }
 
@@ -457,6 +459,8 @@ struct ReadList<'c, 'a> {
     foreign: Option<ReadForeign<'c, 'a>>,
     /// The entries read so far.
     index: usize,
+    /// Where the value that is read is in the one of `expr`.
+    trail: Trail,
     list: ModuleList<'a>,
 }
 
@@ -478,6 +482,7 @@ impl<'a> ReadList<'_, 'a> {
             })
             .map(|source| source_elements(source, self.evaluator, self.consts))
             .filter(|sources| sources.len() == values.len());
+        let depth = self.trail.indices.len();
         for (index, value) in values.iter().enumerate() {
             let mut written = written.as_ref().and_then(|written| written[index]);
             let source = sources.as_ref().and_then(|sources| sources[index]);
@@ -493,6 +498,8 @@ impl<'a> ReadList<'_, 'a> {
             if let Value::Forward(class) = value {
                 value = class;
             }
+            self.trail.indices.truncate(depth);
+            self.trail.indices.push(index);
             match value {
                 Value::Array(values) => {
                     self.read(values, written, source)?;
@@ -509,7 +516,7 @@ impl<'a> ReadList<'_, 'a> {
                 {
                     let message = self.message("a reference");
                     if let Some(error) = result.error(call, &message, self.expr.span()) {
-                        return Err(error);
+                        return Err(if result.is_external() { self.traced(error) } else { error });
                     }
                     self.list.has_others = true;
                     if let Some(read) = self.foreign
@@ -519,7 +526,7 @@ impl<'a> ReadList<'_, 'a> {
                         continue;
                     }
                 }
-                value if !is_certain(value, source, self.consts) => {
+                value if !self.trail.is_certain(value, self.expr, self.evaluator) => {
                     self.list.has_others |= !is_from_angular(value, self.consts);
                     if let Some(entry) = self.foreign_entry(value) {
                         self.read_foreign(entry, written)?;
@@ -530,10 +537,14 @@ impl<'a> ReadList<'_, 'a> {
                     let node = value_node_span(value, self.expr.span(), self.consts.scope());
                     return Err(self.error(value, "a class", node));
                 }
-                value => return Err(self.error(value, "a reference", self.expr.span())),
+                value => {
+                    let error = self.error(value, "a reference", self.expr.span());
+                    return Err(if value.is_dynamic() { self.traced(error) } else { error });
+                }
             }
             self.index += 1;
         }
+        self.trail.indices.truncate(depth);
         Ok(())
     }
 
@@ -566,6 +577,12 @@ impl<'a> ReadList<'_, 'a> {
         }
         self.index += entry.count;
         Ok(())
+    }
+
+    /// `error` with why ngtsc can't tell the entry that is read.
+    #[cold]
+    fn traced(&self, error: FatalError) -> FatalError {
+        self.trail.traced(error, self.expr, self.evaluator)
     }
 
     fn error(&self, value: &Value<'a>, expected: &str, span: Span) -> FatalError {
@@ -648,21 +665,23 @@ pub(super) fn ng_module_errors<'a>(
             class_name,
             foreign,
             index: 0,
+            trail: Trail::default(),
             list,
         };
         let no_array =
             || format!("Expected array when reading the NgModule.{name} of {class_name}");
         match evaluator.evaluate(expr) {
             Value::Array(values) => read.read(&values, Some(expr), Some(expr))?,
-            value if is_certain(&value, Some(expr), consts) => {
-                return Err(value.wrong_type_error(&no_array(), expr.span(), consts.scope()));
+            value if read.trail.is_certain(&value, expr, &evaluator) => {
+                let error = value.wrong_type_error(&no_array(), expr.span(), consts.scope());
+                return Err(error.traced(&value, expr, &evaluator));
             }
             value => {
                 read.list.has_others = true;
                 if let Some((call, result)) = read.outside_call(&value, expr)
                     && let Some(error) = result.not_an_array(call, &no_array(), expr.span())
                 {
-                    return Err(error);
+                    return Err(if result.is_external() { read.traced(error) } else { error });
                 }
                 if let Some(entry) = read.foreign_entry(&value).filter(|entry| entry.is_list) {
                     read.read_foreign(entry, None)?;

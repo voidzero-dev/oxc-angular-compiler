@@ -36,7 +36,7 @@ use oxc_ast::ast::{
     TSTypeParameterDeclaration,
 };
 use oxc_ast_visit::Visit;
-use oxc_span::{GetSpan, Span};
+use oxc_span::Span;
 use oxc_syntax::operator::LogicalOperator;
 
 use crate::diagnostics::{ErrorCode, FatalError};
@@ -236,11 +236,40 @@ pub enum OutsideCall {
         /// The type, when it is in this file.
         r#type: Option<Span>,
     },
-    /// The function has no body, and returns something else.
-    External,
+    /// The function, called `name`, has no body, and returns something else.
+    External { name: String },
 }
 
 impl OutsideCall {
+    /// What `call` gives, of a function that this file doesn't show or whose
+    /// body ngtsc can't read. `modules`: where a `ModuleWithProviders` can be.
+    pub(crate) fn read<'a>(
+        call: &'a CallExpression<'a>,
+        modules: bool,
+        consts: &StringConsts<'a>,
+    ) -> Option<Self> {
+        let names = member_names(&call.callee)?;
+        let (first, path) = names.split_first()?;
+        if let Some(import) = consts.scope().import(first) {
+            let path = match import.imported {
+                Some(imported) => std::iter::once(imported).chain(path.iter().copied()).collect(),
+                None => path.to_vec(),
+            };
+            #[cfg(not(feature = "cross_file_elision"))]
+            let result = (path, None).1;
+            #[cfg(feature = "cross_file_elision")]
+            let result = consts.resolver()?.module_call(import.module, &path, modules);
+            return result;
+        }
+        let callee = Evaluator::this_file(consts).evaluate(&call.callee);
+        let Value::Reference { name, kind: RefKind::Function(function, _) } = &callee else {
+            return None;
+        };
+        let function = consts.scope().first_declaration(name, function);
+        let class = (!path.is_empty()).then_some(*first);
+        Self::of(function, class, names.last()?, modules, consts)
+    }
+
     /// What a call of `function` gives, `name` or the static method `name` of
     /// `class`, when that is one of these. `modules`: where ngtsc has the
     /// NgModule from the return type.
@@ -284,7 +313,11 @@ impl OutsideCall {
         // One of `{ngModule: typeof M}`.
         let is_intersection = matches!(&function.return_type, Some(ty)
             if matches!(&ty.type_annotation, TSType::TSIntersectionType(_)));
-        (body.is_none() && !is_intersection).then(|| Self::External)
+        (body.is_none() && !is_intersection).then(|| Self::External { name: name.into() })
+    }
+
+    pub(crate) fn is_external(&self) -> bool {
+        matches!(self, Self::External { .. })
     }
 
     /// The error of the call where `at` must be an array, for which `message`
@@ -325,11 +358,24 @@ impl OutsideCall {
                 ),
                 r#type.unwrap_or(call.span),
             )),
-            Self::External => {
+            Self::External { .. } => {
                 let message = format!("{message} Value could not be determined statically.");
                 Some(FatalError::new(ErrorCode::ValueHasWrongType, message, at))
             }
         }
+    }
+}
+
+/// The names of `a.b.c`.
+fn member_names<'a>(expr: &'a Expression<'a>) -> Option<Vec<&'a str>> {
+    match evaluated(expr) {
+        Expression::Identifier(id) => Some(vec![id.name.as_str()]),
+        Expression::StaticMemberExpression(member) => {
+            let mut names = member_names(&member.object)?;
+            names.push(member.property.name.as_str());
+            Some(names)
+        }
+        _ => None,
     }
 }
 

@@ -224,7 +224,7 @@ pub(crate) struct FatalError {
     /// program where oxc reads one file.
     code: Option<ErrorCode>,
     message: String,
-    span: Span,
+    pub(crate) span: Span,
     /// ngtsc's `relatedInformation`: other nodes of this file that explain it.
     related: Vec<(Span, String)>,
 }

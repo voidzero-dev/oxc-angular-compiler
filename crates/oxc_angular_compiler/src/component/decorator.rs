@@ -907,7 +907,11 @@ pub fn component_errors<'a>(
     let property = |name: &str| config_property(config, name);
     let wrong_type = |expr: &'a Expression<'a>, name: &str, message: &str, value: &Value<'a>| {
         let subject = format!("@Component.{name}");
-        value_error(&subject, || message.to_string(), value, expr.span(), consts)
+        value_error(&subject, || message.to_string(), value, expr.span(), consts).traced(
+            value,
+            expr,
+            &Evaluator::new(consts),
+        )
     };
     let mut is_shadow_dom = false;
     for (name, of) in
@@ -1060,10 +1064,11 @@ fn custom_element_selector_error(selector: &str) -> Option<&'static str> {
 /// first entry of an array literal that isn't a string, or any other value that
 /// isn't an array of strings.
 fn style_urls_error<'a>(expr: &'a Expression<'a>, consts: &StringConsts<'a>) -> Option<FatalError> {
+    let evaluator = Evaluator::new(consts);
     let error = |expr: &'a Expression<'a>, message: &str, value: &Value<'a>| {
         value_error("@Component.styleUrls", || message.to_string(), value, expr.span(), consts)
+            .traced(value, expr, &evaluator)
     };
-    let evaluator = Evaluator::new(consts);
     let Expression::ArrayExpression(array) = expr else {
         let value = evaluator.evaluate(expr);
         let is_string_array = matches!(

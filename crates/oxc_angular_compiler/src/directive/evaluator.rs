@@ -38,6 +38,9 @@ use oxc_syntax::operator::{BinaryOperator, LogicalOperator, UnaryOperator};
 use oxc_syntax::scope::{ScopeFlags, ScopeId};
 use rustc_hash::{FxHashMap as HashMap, FxHashSet as HashSet};
 
+mod trace;
+pub(crate) use trace::Tracer;
+
 use super::enclosing::{
     EnclosingBindings, LocalBinding, LocalDeclaration, LocalScope, enclosing_scopes,
 };
@@ -3364,9 +3367,8 @@ impl<'s, 'a> Evaluator<'s, 'a> {
         self.apply(function, result, &args, &origins, &functions, depth)
     }
 
-    /// What `function`, whose body returns `result`, returns for `args`. For
-    /// each argument, `origins` has where it was written, and `functions` the
-    /// function expression it is.
+    /// What `function`, whose body returns `result`, returns for `args` (see
+    /// [`Self::bound`]).
     fn apply(
         &self,
         function: &'a Function<'a>,
@@ -3376,6 +3378,21 @@ impl<'s, 'a> Evaluator<'s, 'a> {
         functions: &[Option<Value<'a>>],
         depth: u16,
     ) -> Value<'a> {
+        let frame = self.bound(function, args, origins, functions, depth);
+        result.map_or(Value::Undefined, |e| self.eval(e, depth, &frame))
+    }
+
+    /// The frame of the body of `function` called with `args`. For each
+    /// argument, `origins` has where it was written, and `functions` the
+    /// function expression it is.
+    fn bound(
+        &self,
+        function: &'a Function<'a>,
+        args: &[Value<'a>],
+        origins: &[Option<&'a Expression<'a>>],
+        functions: &[Option<Value<'a>>],
+        depth: u16,
+    ) -> Frame<'a> {
         // ngtsc counts a `this` parameter as the first one.
         let offset = usize::from(function.this_param.is_some());
         // Its body sees the declarations where it's written.
@@ -3409,7 +3426,7 @@ impl<'s, 'a> Evaluator<'s, 'a> {
                 Binding { value: Value::Array(rest_args), origin: None, elements: Some(elements) };
             bind(&mut scope, &rest.rest.argument, binding);
         }
-        result.map_or(Value::Undefined, |e| self.eval(e, depth, &scope))
+        scope
     }
 
     /// The member `keys[0]` of `value`, then `keys[1]` of that, and so on.
@@ -3735,7 +3752,13 @@ pub(crate) fn transform_error<'a>(
 ) -> Option<FatalError> {
     let scope = consts.scope();
     let value = &transform.value;
-    let wrong_type = |message: &str, span: Span| Some(value.wrong_type_error(message, span, scope));
+    let wrong_type = |message: &str, span: Span| {
+        let error = value.wrong_type_error(message, span, scope);
+        Some(match transform.expr {
+            Some(expr) => error.traced(value, expr, &Evaluator::new(consts)),
+            None => error,
+        })
+    };
     let expr_span = transform.expr.map_or(container, GetSpan::span);
     // ngtsc's `value.node`: where the reference is declared, or the expression
     // that isn't analyzable. For a declaration in another file, the nearest
@@ -4030,11 +4053,6 @@ fn returned<'a>(
     let body = function.body.as_ref().filter(|_| overloads == 0)?;
     let [Statement::ReturnStatement(ret)] = body.statements.as_slice() else { return None };
     body.directives.is_empty().then_some(ret.argument.as_ref())
-}
-
-/// Whether the body of `function` is just a `return`.
-pub(crate) fn returns_only(function: &Function<'_>) -> bool {
-    returned(function, 0).is_some()
 }
 
 /// An arrow or function expression written in place, which ngtsc can analyze

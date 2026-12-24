@@ -159,7 +159,7 @@ impl Inner {
                 match self.outside_call(&holder.decl, Some(&method), modules, depth + 1)? {
                     OutsideCall::Module { .. } => Some(OutsideCall::Module { is_typed: false }),
                     call @ OutsideCall::MissingGeneric { .. } => Some(call),
-                    OutsideCall::External => None,
+                    OutsideCall::External { .. } => None,
                 }
             }
         }

@@ -1105,20 +1105,24 @@ pub(crate) fn parse_decorator_io<'a>(
                             other,
                             span,
                             consts,
-                        )),
+                        )
+                        .traced_part(other, expr, &[&i.to_string()], &evaluator)),
                     };
                     io.input_error = io.input_error.take().or(error);
                 }
                 io.inputs = assigned_to_object(allocator, io.inputs, |i| i.class_property_name);
             }
             other => {
-                io.input_error = Some(io_error(
-                    "inputs",
-                    || "Failed to resolve @Directive.inputs to an array".into(),
-                    &other,
-                    span,
-                    consts,
-                ));
+                io.input_error = Some(
+                    io_error(
+                        "inputs",
+                        || "Failed to resolve @Directive.inputs to an array".into(),
+                        &other,
+                        span,
+                        consts,
+                    )
+                    .traced(&other, expr, &evaluator),
+                );
             }
         }
     }
@@ -1138,7 +1142,8 @@ pub(crate) fn parse_decorator_io<'a>(
                                 let message = || {
                                     format!("Failed to resolve outputs at position {i} to a string")
                                 };
-                                Some(io_error("outputs", message, other, span, consts))
+                                let error = io_error("outputs", message, other, span, consts);
+                                Some(error.traced_part(other, expr, &[&i.to_string()], &evaluator))
                             });
                         }
                     }
@@ -1146,13 +1151,16 @@ pub(crate) fn parse_decorator_io<'a>(
                 io.outputs = assigned_to_object(allocator, io.outputs, |o| o.0);
             }
             other => {
-                io.output_error = Some(io_error(
-                    "outputs",
-                    || "Failed to resolve @Directive.outputs to a string array".into(),
-                    &other,
-                    span,
-                    consts,
-                ));
+                io.output_error = Some(
+                    io_error(
+                        "outputs",
+                        || "Failed to resolve @Directive.outputs to a string array".into(),
+                        &other,
+                        span,
+                        consts,
+                    )
+                    .traced(&other, expr, &evaluator),
+                );
             }
         }
     }
@@ -1181,7 +1189,8 @@ fn parse_input_object<'a>(
     source_text: Option<&'a str>,
     consts: &StringConsts<'a>,
 ) -> Option<FatalError> {
-    let name = match item.prop("name").map(|p| &p.value) {
+    let prop = item.prop("name");
+    let name = match prop.map(|p| &p.value) {
         Some(Value::String(name)) => name.as_str(),
         other => {
             let message = || {
@@ -1190,7 +1199,11 @@ fn parse_input_object<'a>(
                 )
             };
             let value = other.unwrap_or(&Value::Undefined);
-            return Some(io_error("inputs", message, value, span, consts));
+            let error = io_error("inputs", message, value, span, consts);
+            return Some(match prop.and_then(|prop| prop.expr) {
+                Some(expr) => error.traced(value, expr, &Evaluator::new(consts)),
+                None => error,
+            });
         }
     };
     // ngtsc would read an imported alias or `required` flag from its file; oxc
@@ -1714,7 +1727,8 @@ pub fn decorator_io_errors<'a>(
         };
         let subject = format!("@{decorator_name}.exportAs");
         let message = || "exportAs must be a string".to_string();
-        Some(value_error(&subject, message, &value, expr.span(), consts))
+        let error = value_error(&subject, message, &value, expr.span(), consts);
+        Some(error.traced(&value, expr, &evaluator))
     };
 
     io.as_ref()
@@ -1777,13 +1791,16 @@ fn directive_selector_error<'a>(
     };
     let Some(selector) = readable else {
         let value = if matches!(resolved, Value::String(_)) { &Value::Dynamic } else { &resolved };
-        return Some(value_error(
-            &format!("@{decorator_name}.selector"),
-            || "selector must be a string".to_string(),
-            value,
-            expr.span(),
-            consts,
-        ));
+        return Some(
+            value_error(
+                &format!("@{decorator_name}.selector"),
+                || "selector must be a string".to_string(),
+                value,
+                expr.span(),
+                consts,
+            )
+            .traced(&resolved, expr, evaluator),
+        );
     };
     if selector.is_empty() && decorator_name == "Directive" {
         return Some(FatalError::new(
@@ -1811,7 +1828,8 @@ pub fn directive_flag_error<'a>(
         let value = evaluate_boolean(expr, consts).err()?;
         let subject = format!("@{decorator_name}.{name}");
         let message = || format!("{name} flag must be a boolean");
-        Some(value_error(&subject, message, &value, expr.span(), consts).into())
+        let error = value_error(&subject, message, &value, expr.span(), consts);
+        Some(error.traced(&value, expr, &Evaluator::new(consts)).into())
     })
 }
 
@@ -1839,7 +1857,8 @@ pub(crate) fn evaluate_styles<'a>(
     consts: &StringConsts<'a>,
 ) -> Result<std::vec::Vec<String>, FatalError> {
     const SUBJECT: &str = "@Component.styles";
-    match Evaluator::new(consts).evaluate(expr) {
+    let evaluator = Evaluator::new(consts);
+    match evaluator.evaluate(expr) {
         Value::String(style) => Ok(vec![style]),
         Value::Array(entries) => entries
             .into_iter()
@@ -1852,7 +1871,8 @@ pub(crate) fn evaluate_styles<'a>(
                     &entry,
                     expr.span(),
                     consts,
-                )),
+                )
+                .traced_part(&entry, expr, &[&position.to_string()], &evaluator)),
             })
             .collect(),
         value => Err(value_error(
@@ -1861,7 +1881,8 @@ pub(crate) fn evaluate_styles<'a>(
             &value,
             expr.span(),
             consts,
-        )),
+        )
+        .traced(&value, expr, &evaluator)),
     }
 }
 
@@ -2833,9 +2854,9 @@ fn input_decorator_error<'a>(
             consts.scope(),
         ));
     }
-    let options = super::property_decorators::decorator_argument(decorator)?;
-    let span = options.span();
-    let options = evaluator.evaluate(options);
+    let written = super::property_decorators::decorator_argument(decorator)?;
+    let span = written.span();
+    let options = evaluator.evaluate(written);
     // ngtsc reads imported options (or an imported alias or `required`) from
     // their file; oxc can't, and compiling the input without them would be a
     // different binding.
@@ -2846,11 +2867,10 @@ fn input_decorator_error<'a>(
         return Some(value_error(&subject, String::new, value, span, consts));
     }
     if !matches!(options, Value::Null | Value::String(_) | Value::Object(_)) {
-        return Some(options.wrong_type_error(
-            &format!("{subject} decorator argument must resolve to a string or an object literal"),
-            decorator.span,
-            consts.scope(),
-        ));
+        let message =
+            format!("{subject} decorator argument must resolve to a string or an object literal");
+        let error = options.wrong_type_error(&message, decorator.span, consts.scope());
+        return Some(error.traced(&options, written, evaluator));
     }
     let transform = options.prop("transform")?;
     if let Some(error) = imported_transform_error(&subject, transform, span, consts) {
@@ -2908,7 +2928,10 @@ fn output_decorator_error<'a>(
         value if value.is_unread_import() => {
             Some(value_error("@Output", String::new, &value, argument.span(), consts))
         }
-        value => Some(value.wrong_type_error(MESSAGE, decorator.span, consts.scope())),
+        value => {
+            let error = value.wrong_type_error(MESSAGE, decorator.span, consts.scope());
+            Some(error.traced(&value, argument, evaluator))
+        }
     }
 }
 
@@ -3117,7 +3140,8 @@ fn evaluate_host_metadata_uncached<'a>(
     consts: &StringConsts<'a>,
 ) -> Result<std::vec::Vec<(Ident<'a>, HostValue<'a>)>, FatalError> {
     let subject = format!("@{decorator_name}.host");
-    let host = Evaluator::new(consts).evaluate(expr);
+    let evaluator = Evaluator::new(consts);
+    let host = evaluator.evaluate(expr);
     let Value::Object(props) = &host else {
         return Err(value_error(
             &subject,
@@ -3125,7 +3149,8 @@ fn evaluate_host_metadata_uncached<'a>(
             &host,
             expr.span(),
             consts,
-        ));
+        )
+        .traced(&host, expr, &evaluator));
     };
 
     let alloc = |s: &str| Ident::from(allocator.alloc_str(s));
@@ -3603,9 +3628,10 @@ fn read_host_directives<'a>(
     consts: &StringConsts<'a>,
 ) -> Result<std::vec::Vec<HostDirectiveEntry<'a>>, FatalError> {
     let evaluator = Evaluator::with_forward_refs(consts);
-    let error = |message: &str, value: &Value<'a>| {
+    let error = |message: &str, value: &Value<'a>, path: &[&str]| {
         let subject = format!("@{decorator_name}.hostDirectives");
         value_error(&subject, || message.to_string(), value, expr.span(), consts)
+            .traced_part(value, expr, path, &evaluator)
     };
     let array = |expr| match evaluator.evaluate(expr) {
         Value::Array(values) => Ok(values.into_iter().map(|value| (value, None)).collect()),
@@ -3637,14 +3663,15 @@ fn read_host_directives<'a>(
             }
         }
         _ => {
-            elements =
-                array(expr).map_err(|value| error("hostDirectives must be an array", &value))?;
+            elements = array(expr)
+                .map_err(|value| error("hostDirectives must be an array", &value, &[]))?;
         }
     }
 
     elements
         .into_iter()
-        .map(|(value, written)| {
+        .enumerate()
+        .map(|(index, (value, written))| {
             let is_literal = written.is_some_and(|written| {
                 matches!(unwrap_expression(written), Expression::ObjectExpression(_))
             });
@@ -3665,7 +3692,11 @@ fn read_host_directives<'a>(
                     } else {
                         "Host directive must be a reference"
                     };
-                    error(message, class)
+                    let index = index.to_string();
+                    match &value {
+                        Value::Object(_) => error(message, class, &[&index, "directive"]),
+                        _ => error(message, class, &[&index]),
+                    }
                 })?;
             let mappings = |key: &str| {
                 // As in ngtsc, a value that isn't an array names no mappings.
@@ -3680,7 +3711,14 @@ fn read_host_directives<'a>(
                     );
                     let message =
                         || format!("Failed to resolve {subject} at position {at} to a string");
-                    return Err(value_error(&subject, message, &values[at], expr.span(), consts));
+                    let value = &values[at];
+                    return Err(value_error(&subject, message, value, expr.span(), consts)
+                        .traced_part(
+                            value,
+                            expr,
+                            &[&index.to_string(), key, &at.to_string()],
+                            &evaluator,
+                        ));
                 }
                 Ok(Some(host_directive_mappings(allocator, values)))
             };

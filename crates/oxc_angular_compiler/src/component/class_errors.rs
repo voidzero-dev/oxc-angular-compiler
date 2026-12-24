@@ -8,7 +8,7 @@
 
 use oxc_ast::ast::{
     ArrayExpressionElement, CallExpression, Class, ClassElement, Expression, ObjectExpression,
-    ObjectPropertyKind, TSType,
+    ObjectPropertyKind,
 };
 use oxc_diagnostics::OxcDiagnostic;
 use oxc_span::{GetSpan, Span};
@@ -16,9 +16,9 @@ use oxc_span::{GetSpan, Span};
 use super::metadata::AngularVersion;
 use crate::diagnostics::{ErrorCode, FatalError, ng_error};
 use crate::directive::{
-    Evaluator, RefKind, StringConsts, Value, angular_class_decorator, class_decorator_config,
-    config_property, evaluate_boolean, find_angular_class_decorator, forward_ref_target,
-    returns_only,
+    Evaluator, RefKind, StringConsts, Tracer, Value, angular_class_decorator,
+    class_decorator_config, config_property, evaluate_boolean, find_angular_class_decorator,
+    forward_ref_target,
 };
 use crate::ng_module::module_with_providers::OutsideCall;
 use crate::util::DeclaredClass;
@@ -75,27 +75,46 @@ struct ImportsCheck<'c, 'a> {
     named: Option<std::vec::Vec<NamedImport<'a>>>,
     /// The field that is read, where ngtsc's `validateStandaloneImports` reports a class the
     /// field does not write.
-    field: Span,
+    field: Option<&'a Expression<'a>>,
+    /// Where the value that is read is in what the field has.
+    trail: Trail,
 }
 
 impl<'a> ImportsCheck<'_, 'a> {
     fn wrong_type(&mut self, value: &Value<'a>, span: Span) {
         let error = value.wrong_type_error(self.message, span, self.consts.scope());
+        self.fail(if value.is_dynamic() { self.traced(error) } else { error });
+    }
+
+    fn is_certain(&self, value: &Value<'a>) -> bool {
+        self.field.is_some_and(|field| self.trail.is_certain(value, field, &self.evaluator))
+    }
+
+    fn fail(&mut self, error: FatalError) {
         self.errors.push(error.into());
     }
 
+    /// `error` with why ngtsc can't tell the value that is read.
+    #[cold]
+    fn traced(&self, error: FatalError) -> FatalError {
+        match self.field {
+            Some(field) => self.trail.traced(error, field, &self.evaluator),
+            None => error,
+        }
+    }
+
     fn check(&mut self, expr: &'a Expression<'a>) {
-        self.field = expr.span();
+        self.field = Some(expr);
         match self.evaluator.evaluate(expr) {
             Value::Array(values) => self.check_array(&values, expr.into(), Some(expr), Some(expr)),
-            value if is_certain(&value, Some(expr), self.consts) => {
+            value if self.is_certain(&value) => {
                 self.wrong_type(&value, expr.span());
             }
             value => {
                 if let Some((call, result)) = outside_call(&value, expr, true, self.consts)
                     && let Some(error) = result.not_an_array(call, self.message, expr.span())
                 {
-                    self.errors.push(error.into());
+                    self.fail(if result.is_external() { self.traced(error) } else { error });
                 }
             }
         }
@@ -110,7 +129,7 @@ impl<'a> ImportsCheck<'_, 'a> {
             "'deferredImports' must be an object mapping block names to dependency arrays.";
         let needs_blocks = version.is_none_or(|v| v.requires_named_deferred_imports());
         self.message = if needs_blocks { OBJECT } else { ARRAY };
-        self.field = expr.span();
+        self.field = Some(expr);
         match self.evaluator.evaluate(expr) {
             Value::Object(blocks)
                 if version.is_none_or(|v| v.supports_named_deferred_imports()) =>
@@ -122,6 +141,7 @@ impl<'a> ImportsCheck<'_, 'a> {
                         continue;
                     }
                     let written = block_dependencies(expr, &block.key).unwrap_or(expr);
+                    self.trail.block = Some(block.key.clone());
                     match &block.value {
                         Value::Array(values) => {
                             let first = self.named.as_ref().map_or(0, std::vec::Vec::len);
@@ -131,17 +151,18 @@ impl<'a> ImportsCheck<'_, 'a> {
                                 named.block = Some(block.key.clone());
                             }
                         }
-                        value if is_certain(value, Some(written), self.consts) => {
+                        value if self.is_certain(value) => {
                             self.wrong_type(value, written.span());
                         }
                         _ => {}
                     }
                 }
+                self.trail.block = None;
             }
             Value::Array(values) if !needs_blocks => {
                 self.check_array(&values, expr.into(), Some(expr), Some(expr));
             }
-            value if is_certain(&value, Some(expr), self.consts) => {
+            value if self.is_certain(&value) => {
                 self.wrong_type(&value, expr.span());
             }
             _ => {}
@@ -204,6 +225,7 @@ impl<'a> ImportsCheck<'_, 'a> {
                 Value::Forward(class) => class,
                 value => value,
             };
+            self.trail.indices.push(index);
             match value {
                 Value::Array(values) => {
                     let list = element.filter(|_| !is_flat).unwrap_or(container);
@@ -216,10 +238,10 @@ impl<'a> ImportsCheck<'_, 'a> {
                             outside_call(value, source, true, self.consts) =>
                 {
                     let span = element.map_or(container.span, |element| element.span);
-                    if is_v19 && matches!(result, OutsideCall::External) {
+                    if is_v19 && matches!(result, OutsideCall::External { .. }) {
                         self.wrong_type(&whole(values), span);
                     } else if let Some(error) = result.error(call, self.message, span) {
-                        self.errors.push(error.into());
+                        self.fail(if result.is_external() { self.traced(error) } else { error });
                     } else {
                         // ngtsc knows the call when the type of the function tells.
                         let is_known = matches!(result, OutsideCall::Module { is_typed: true });
@@ -238,7 +260,8 @@ impl<'a> ImportsCheck<'_, 'a> {
                     match kind {
                         RefKind::Import { .. } => {}
                         RefKind::Class(class) => {
-                            let origin = origin.unwrap_or(self.field);
+                            let field = self.field.map_or(container.span, GetSpan::span);
+                            let origin = origin.unwrap_or(field);
                             self.classes.push(LocalImport { class, origin });
                         }
                         _ => self.wrong_type(value, origin.unwrap_or(container.span)),
@@ -247,7 +270,7 @@ impl<'a> ImportsCheck<'_, 'a> {
                 value if value.prop("ngModule").is_some() => {
                     self.errors.push(module_with_providers_error(container.span));
                 }
-                value if !is_certain(value, source, self.consts) => {}
+                value if !self.is_certain(value) => {}
                 // ngtsc knows where a dynamic value is written.
                 value => match (element, written.filter(|_| value.is_dynamic() && !is_v19)) {
                     (_, Some(written)) => self.wrong_type(value, written.span()),
@@ -257,6 +280,7 @@ impl<'a> ImportsCheck<'_, 'a> {
                     }
                 },
             }
+            self.trail.indices.pop();
         }
     }
 }
@@ -284,35 +308,7 @@ pub(super) fn outside_call<'a>(
         return None;
     }
     let Expression::CallExpression(call) = self::source(source, consts) else { return None };
-    let names = member_names(&call.callee)?;
-    let (first, path) = names.split_first()?;
-    if let Some(import) = consts.scope().import(first) {
-        let path = match import.imported {
-            Some(imported) => std::iter::once(imported).chain(path.iter().copied()).collect(),
-            None => path.to_vec(),
-        };
-        return Some((call, consts.resolver()?.module_call(import.module, &path, modules)?));
-    }
-    let callee = Evaluator::this_file(consts).evaluate(&call.callee);
-    let Value::Reference { name, kind: RefKind::Function(function, _) } = &callee else {
-        return None;
-    };
-    let function = consts.scope().first_declaration(name, function);
-    let class = (!path.is_empty()).then_some(*first);
-    Some((call, OutsideCall::of(function, class, names.last()?, modules, consts)?))
-}
-
-/// The names of `a.b.c`.
-fn member_names<'a>(expr: &'a Expression<'a>) -> Option<std::vec::Vec<&'a str>> {
-    match unwrapped(expr) {
-        Expression::Identifier(id) => Some(vec![id.name.as_str()]),
-        Expression::StaticMemberExpression(member) => {
-            let mut names = member_names(&member.object)?;
-            names.push(member.property.name.as_str());
-            Some(names)
-        }
-        _ => None,
-    }
+    Some((call, OutsideCall::read(call, modules, consts)?))
 }
 
 /// How each value of the array `expr` is written in it: `None` for one that
@@ -457,57 +453,6 @@ fn member_source<'a>(
     }
 }
 
-/// Whether ngtsc has no value for `written`, whatever the other files are: it
-/// is, or is a member or a call of, an expression ngtsc doesn't evaluate.
-fn never_evaluates<'a>(
-    written: &'a Expression<'a>,
-    consts: &StringConsts<'a>,
-    limit: &mut u32,
-) -> bool {
-    if *limit == 0 {
-        return false;
-    }
-    match source_within(written, consts, limit) {
-        Expression::NewExpression(_)
-        | Expression::ArrowFunctionExpression(_)
-        | Expression::FunctionExpression(_)
-        | Expression::ClassExpression(_)
-        | Expression::TSSatisfiesExpression(_)
-        | Expression::TSTypeAssertion(_)
-        | Expression::RegExpLiteral(_)
-        | Expression::TaggedTemplateExpression(_) => true,
-        Expression::ObjectExpression(object) => {
-            object.properties.iter().any(|p| matches!(p, ObjectPropertyKind::MethodProperty(_)))
-        }
-        Expression::StaticMemberExpression(member) => {
-            never_evaluates(&member.object, consts, limit)
-        }
-        Expression::ComputedMemberExpression(member) => {
-            never_evaluates(&member.object, consts, limit)
-        }
-        Expression::CallExpression(call) => {
-            calls_complex_function(call, consts) || never_evaluates(&call.callee, consts, limit)
-        }
-        _ => false,
-    }
-}
-
-/// Whether `call` calls a function of this file that does more than return a
-/// value. ngtsc has none for it, unless the function's return type is a
-/// `ModuleWithProviders` (`createModuleWithProvidersResolver`).
-fn calls_complex_function<'a>(call: &'a CallExpression<'a>, consts: &StringConsts<'a>) -> bool {
-    let Value::Reference { kind: RefKind::Function(function, overloads), .. } =
-        Evaluator::this_file(consts).evaluate(&call.callee)
-    else {
-        return false;
-    };
-    let is_overloaded = overloads > 0 && function.body.is_some();
-    let return_type = function.return_type.as_ref().map(|t| &t.type_annotation);
-    !is_overloaded
-        && !returns_only(function)
-        && !matches!(return_type, Some(TSType::TSTypeReference(_) | TSType::TSIntersectionType(_)))
-}
-
 /// The value `deferredImports` is written with for the block `name`.
 fn block_dependencies<'a>(expr: &'a Expression<'a>, name: &str) -> Option<&'a Expression<'a>> {
     let Expression::ObjectExpression(blocks) = expr else { return None };
@@ -519,19 +464,54 @@ fn block_dependencies<'a>(expr: &'a Expression<'a>, name: &str) -> Option<&'a Ex
     })
 }
 
-/// Whether ngtsc has the same `value` for `written`, whatever the other files
-/// are. The evaluator gives a dynamic value to what it can't read here, which
-/// ngtsc may; only what ngtsc [never evaluates](never_evaluates) is one there too.
-pub(super) fn is_certain<'a>(
-    value: &Value<'a>,
-    written: Option<&'a Expression<'a>>,
-    consts: &StringConsts<'a>,
-) -> bool {
-    if value.is_import() {
-        return false;
+/// Where a value is in a list of classes: in the block `block` of
+/// `deferredImports`, and at the first index in the array, at the second one in
+/// the array there, and so on.
+#[derive(Default)]
+pub(super) struct Trail {
+    pub block: Option<String>,
+    pub indices: std::vec::Vec<usize>,
+}
+
+impl Trail {
+    /// Whether ngtsc has the same `value` here in `list`, whatever the other
+    /// files are. The evaluator gives a dynamic value to what it can't read,
+    /// which ngtsc may; only what ngtsc can't read either is one there too.
+    pub fn is_certain<'a>(
+        &self,
+        value: &Value<'a>,
+        list: &'a Expression<'a>,
+        evaluator: &Evaluator<'_, 'a>,
+    ) -> bool {
+        match value {
+            Value::Dynamic | Value::Function(_) | Value::Forward(_) => {
+                self.with_keys(|keys| tracer(evaluator).is_certain(list, keys))
+            }
+            value => !value.is_dynamic() && !value.is_import(),
+        }
     }
-    !value.is_dynamic()
-        || written.is_some_and(|written| never_evaluates(written, consts, &mut { SOURCE_LIMIT }))
+
+    /// `error` with why ngtsc can't tell the value here in `list`.
+    #[cold]
+    pub fn traced<'a>(
+        &self,
+        error: FatalError,
+        list: &'a Expression<'a>,
+        evaluator: &Evaluator<'_, 'a>,
+    ) -> FatalError {
+        let trace = self.with_keys(|keys| tracer(evaluator).trace(list, keys, error.span));
+        error.with_related(trace)
+    }
+
+    fn with_keys<T>(&self, read: impl FnOnce(&[&str]) -> T) -> T {
+        let indices: std::vec::Vec<_> = self.indices.iter().map(ToString::to_string).collect();
+        let keys = self.block.iter().chain(&indices).map(String::as_str);
+        read(&keys.collect::<std::vec::Vec<_>>())
+    }
+}
+
+fn tracer<'e, 's, 'a>(evaluator: &'e Evaluator<'s, 'a>) -> Tracer<'e, 's, 'a> {
+    Tracer { evaluator, modules: true }
 }
 
 /// ngtsc's `Reference.getOriginForDiagnostics`: the identifier in `expr` that
@@ -568,7 +548,8 @@ pub fn component_import_errors<'a>(
         errors: std::vec::Vec::new(),
         classes: std::vec::Vec::new(),
         named: deferred.map(|_| std::vec::Vec::new()),
-        field: config.span,
+        field: None,
+        trail: Trail::default(),
     };
     if let Some(imports) = config_property(config, "imports") {
         check.check(imports);
@@ -609,8 +590,10 @@ pub fn schemas_error<'a>(
 ) -> Option<FatalError> {
     let evaluator = Evaluator::this_file(consts);
     let value = evaluator.evaluate(expr);
+    let whole = &value;
     let error = |message: &str, value: &Value<'a>| {
-        Some(value.wrong_type_error(message, expr.span(), consts.scope()))
+        let error = value.wrong_type_error(message, expr.span(), consts.scope());
+        Some(if std::ptr::eq(value, whole) { error.traced(value, expr, &evaluator) } else { error })
     };
     let is_angular = |local: Option<&str>| {
         local
@@ -622,13 +605,12 @@ pub fn schemas_error<'a>(
             Value::Reference { kind: RefKind::Import { local, namespace, .. }, .. } => {
                 is_angular(local.or(*namespace))
             }
-            value => is_certain(value, Some(expr), consts),
+            value => Trail::default().is_certain(value, expr, &evaluator),
         };
         return is_known
             .then(|| error(&format!("{context}.schemas must be an array"), &value))
             .flatten();
     };
-    let mut sources = None;
     for (index, schema) in schemas.iter().enumerate() {
         match schema {
             Value::Reference { name, kind: RefKind::Import { local, namespace, .. } } => {
@@ -642,11 +624,9 @@ pub fn schemas_error<'a>(
                 }
             }
             schema
-                if schema.is_dynamic() && {
-                    let sources =
-                        sources.get_or_insert_with(|| source_elements(expr, &evaluator, consts));
-                    !is_certain(schema, sources.get(index).copied().flatten(), consts)
-                } =>
+                if schema.is_dynamic()
+                    && !(Trail { indices: vec![index], ..Trail::default() })
+                        .is_certain(schema, expr, &evaluator) =>
             {
                 return None;
             }
