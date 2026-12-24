@@ -2258,10 +2258,25 @@ pub fn first_ctor<'a>(
 ) -> Option<InheritedCtor> {
     let consts = scope.consts;
     let evaluator = Evaluator::new(consts);
+    // In a declaration file, no constructor has a body.
+    let is_declaration_file =
+        consts.program().is_some_and(|program| program.source_type.is_typescript_definition());
+    let find_ctor = |class: &'a Class<'a>| {
+        if is_declaration_file {
+            class.body.body.iter().find_map(|element| match element {
+                ClassElement::MethodDefinition(method) if method.kind.is_constructor() => {
+                    Some(&**method)
+                }
+                _ => None,
+            })
+        } else {
+            crate::util::find_constructor(class)
+        }
+    };
     let mut current = start;
     let mut steps_left = steps;
     let ctor = loop {
-        if let Some(ctor) = crate::util::find_constructor(current) {
+        if let Some(ctor) = find_ctor(current) {
             break ctor;
         }
         steps_left = steps_left.checked_sub(1)?;
