@@ -15,6 +15,11 @@ pub trait Host: Send + Sync {
     /// The text of a file; `None` if there is no such file. The project does not keep it.
     fn read(&self, path: &str) -> Option<Cow<'_, str>>;
 
+    /// Whether there is a file. The project only asks for stylesheets, whose texts it does not need.
+    fn exists(&self, path: &str) -> bool {
+        self.read(path).is_some()
+    }
+
     /// The file that the import of `specifier` in the file `from` leads to, as TypeScript resolves
     /// it for types: a source file, or the declaration file of a package.
     ///
@@ -66,6 +71,10 @@ impl FileSystemHost {
 impl Host for FileSystemHost {
     fn read(&self, path: &str) -> Option<Cow<'_, str>> {
         std::fs::read_to_string(path).ok().map(Cow::Owned)
+    }
+
+    fn exists(&self, path: &str) -> bool {
+        Path::new(path).is_file()
     }
 
     fn resolve_module(&self, specifier: &str, from: &str) -> Option<String> {

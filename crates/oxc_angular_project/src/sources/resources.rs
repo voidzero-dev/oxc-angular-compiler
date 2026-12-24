@@ -23,7 +23,6 @@ pub fn is_template_missing(project: &Project, class: ClassId) -> bool {
 }
 
 /// The errors for the files of a component that are not there: its template, and then its styles.
-/// Reads the styles.
 pub fn missing_resources(project: &Project, class: ClassId) -> Vec<Diagnostic> {
     let Some(directive) = project.class(class).directive.as_deref() else { return Vec::new() };
     let Some(component) = directive.component.as_deref() else { return Vec::new() };
@@ -44,7 +43,7 @@ pub fn missing_resources(project: &Project, class: ClassId) -> Vec<Diagnostic> {
     for style in &directive.styles.0 {
         if let StyleSource::External { url, place } = style {
             let path = host.resolve_resource(url, project.path(class.file));
-            if path.is_none_or(|path| host.read(&path).is_none()) {
+            if path.is_none_or(|path| !host.exists(&path)) {
                 errors.push(error("stylesheet", url, place.0));
             }
         }
