@@ -99,15 +99,17 @@ Compiles an Angular template string to JavaScript.
 
 Returns: `Promise<TemplateCompileResult>`
 
-### `transformAngularFile(source, filename, options?)`
+### `transformAngularFile(source, filename, options?, resolvedResources?, moduleCache?)`
 
 Transforms an Angular TypeScript file, compiling any component templates.
 
-| Parameter  | Type               | Description                  |
-| ---------- | ------------------ | ---------------------------- |
-| `source`   | `string`           | The TypeScript source code   |
-| `filename` | `string`           | Path to the source file      |
-| `options`  | `TransformOptions` | Optional compilation options |
+| Parameter           | Type                | Description                                          |
+| ------------------- | ------------------- | ---------------------------------------------------- |
+| `source`            | `string`            | The TypeScript source code                           |
+| `filename`          | `string`            | Path to the source file                              |
+| `options`           | `TransformOptions`  | Optional compilation options                         |
+| `resolvedResources` | `ResolvedResources` | Contents of its `templateUrl` and `styleUrl` files   |
+| `moduleCache`       | `ModuleCache`       | Speeds up `resolveImportedValues` for a set of files |
 
 Returns: `Promise<TransformResult>`
 
@@ -115,27 +117,27 @@ Returns: `Promise<TransformResult>`
 
 ```typescript
 interface TransformOptions {
-  // Angular version (19, 20, 21)
-  angularVersion?: {
-    major: number
-    minor: number
-    patch: number
-  }
+  // Version of the Angular runtime that the output is for (default: the latest)
+  angularVersion?: AngularVersion // { major, minor, patch, prerelease? }
 
   // Enable Hot Module Replacement
   hmr?: boolean
 
-  // Enable cross-file type elision
-  crossFileElision?: boolean
+  // Evaluate decorator metadata imported from other files, and leave out imports
+  // and exports of their types (as ngtsc does)
+  resolveImportedValues?: boolean
+  // The directory of the file, to resolve its imports from
+  baseDir?: string
+  tsconfigPath?: string
 
   // i18n configuration (note the capital N, as the N-API bindings generate it)
   i18NUseExternalIds?: boolean
-
-  // Style encapsulation mode
-  // 'emulated' | 'none' | 'shadow-dom'
-  encapsulation?: string
 }
 ```
+
+These are the most common ones. The
+[README of the package](napi/angular-compiler/README.md#transform-options) lists
+all of them, and the options of the Vite plugin.
 
 ## Architecture
 
@@ -183,7 +185,7 @@ Pre-built binaries are available for:
 ### Requirements
 
 - Node.js 20.19.0+ or 22.12.0+
-- Vite 6.0.0+ (for Vite plugin)
+- Vite 8.0.0+ (for Vite plugin)
 
 ## Development
 
