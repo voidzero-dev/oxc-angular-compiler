@@ -397,6 +397,44 @@ pub fn apply_edits_with_sourcemap(
     apply_edits_with_map_files(code, edits, filename, &MapFiles::default())
 }
 
+/// A source with its edits applied, which can tell where a position of the result comes from.
+pub(crate) struct EditedSource {
+    pub code: String,
+    /// The source map, for the `filename` it was asked with.
+    pub map: Option<String>,
+    edits: Vec<Edit>,
+}
+
+impl EditedSource {
+    pub fn new(source: &str, edits: Vec<Edit>, sourcemap_for: Option<&str>) -> Self {
+        let edits = resolve_edits(source, edits);
+        let code = apply_resolved_edits(source, &edits);
+        let map = sourcemap_for.map(|filename| {
+            generate_sourcemap_from_edits(source, &code, &edits, filename, &MapFiles::default())
+        });
+        Self { code, map, edits }
+    }
+
+    /// The offset in the source of `offset` in [`Self::code`]: for one in the text of an edit,
+    /// where that edit starts.
+    pub fn source_offset(&self, offset: u32) -> u32 {
+        // The ends of the last edit before `offset`, in the code and in the source.
+        let (mut code_end, mut source_end) = (0, 0);
+        for edit in &self.edits {
+            let edit_start = code_end + (edit.start - source_end);
+            if offset < edit_start {
+                break;
+            }
+            let len = u32::try_from(edit.replacement.len()).unwrap_or(u32::MAX);
+            (code_end, source_end) = (edit_start.saturating_add(len), edit.end);
+            if offset < code_end {
+                return edit.start;
+            }
+        }
+        source_end + (offset - code_end)
+    }
+}
+
 /// [`apply_edits_with_sourcemap`] with marks that point into `files`, too.
 pub fn apply_edits_with_map_files(
     code: &str,
@@ -685,6 +723,19 @@ mod tests {
 
     /// Edits at one position: the highest priority first, then the last one added. An edit inside
     /// a replaced range has nothing to apply to.
+    #[test]
+    fn test_edited_source_offsets() {
+        let edits = vec![
+            Edit::insert(0, "++".to_string()),
+            Edit::delete(2, 4),
+            Edit::replace(6, 7, "xyz".to_string()),
+        ];
+        let edited = EditedSource::new("0123456789", edits, None);
+        assert_eq!(edited.code, "++0145xyz789");
+        let offsets: Vec<_> = (0..=12).map(|offset| edited.source_offset(offset)).collect();
+        assert_eq!(offsets, [0, 0, 0, 1, 4, 5, 6, 6, 6, 7, 8, 9, 10]);
+    }
+
     #[test]
     fn test_apply_edits_order_and_nesting() {
         let edits = vec![

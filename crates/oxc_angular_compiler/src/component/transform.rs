@@ -14,7 +14,7 @@ use oxc_ast::ast::{
     Declaration, ExportDefaultDeclarationKind, Expression, ImportDeclarationSpecifier,
     ImportOrExportKind, ModuleExportName, ObjectPropertyKind, Program, PropertyKey, Statement,
 };
-use oxc_diagnostics::OxcDiagnostic;
+use oxc_diagnostics::{LabeledSpan, OxcDiagnostic};
 use oxc_parser::Parser;
 use oxc_span::{GetSpan, SourceType, Span};
 use oxc_str::Ident;
@@ -25,7 +25,9 @@ use crate::util::lone_surrogate::{Piece, js_str_to_str, pieces};
 use indexmap::IndexMap;
 use rustc_hash::{FxHashMap, FxHashSet};
 
-use crate::optimizer::{Edit, apply_edits, apply_edits_with_map_files, apply_edits_with_sourcemap};
+use crate::optimizer::{
+    Edit, EditedSource, apply_edits, apply_edits_with_map_files, apply_edits_with_sourcemap,
+};
 
 use super::class_errors::{
     LocalImports, is_standalone_component, is_standalone_declarable, standalone_import_errors,
@@ -3595,6 +3597,9 @@ struct JitCompilerOptions {
 ///
 /// Without `use_define`, class fields become assignments (see
 /// [`TransformOptions::use_define_for_class_fields`]).
+///
+/// `diagnostics` takes what the transformer can't compile (`export let` in a
+/// `namespace`), at its place in `code`. Its output is wrong then.
 #[allow(clippy::too_many_arguments)]
 fn strip_typescript(
     allocator: &Allocator,
@@ -3604,6 +3609,7 @@ fn strip_typescript(
     namespace_param_placeholder: Option<&str>,
     imported_enum_reads: Option<&super::ambient_enum_reads::ImportedEnumReads>,
     compiler_options: &JitCompilerOptions,
+    diagnostics: &mut std::vec::Vec<OxcDiagnostic>,
 ) -> (String, Option<String>) {
     let JitCompilerOptions { use_define, verbatim_module_syntax } = *compiler_options;
     let source_type = SourceType::from_path(path).unwrap_or_default();
@@ -3764,7 +3770,7 @@ fn strip_typescript(
 
     let transformer =
         oxc_transformer::Transformer::new(allocator, Path::new(path), &transform_options);
-    transformer.build_with_scoping(scoping, &mut program);
+    diagnostics.extend(transformer.build_with_scoping(scoping, &mut program).diagnostics);
 
     if let Some(placeholder) = namespace_param_placeholder {
         let mut renamer = NamespaceParamRenamer { placeholder, params: std::vec::Vec::new() };
@@ -5327,20 +5333,15 @@ fn transform_angular_file_jit(
     edits.extend(class_edits.into_iter().flatten());
 
     // Apply all edits
-    if options.sourcemap {
-        let (code, map) = apply_edits_with_sourcemap(source, edits, path);
-        result.code = code;
-        result.map = map;
-    } else {
-        result.code = apply_edits(source, edits);
-    }
+    let edited = EditedSource::new(source, edits, options.sourcemap.then_some(path));
 
     // 5. Strip TypeScript syntax from JIT output. The printer moves code
     // around, so chain its map onto the edit map.
+    let mut transformer_diagnostics = std::vec::Vec::new();
     let (code, codegen_map) = strip_typescript(
         allocator,
         path,
-        &result.code,
+        &edited.code,
         options.sourcemap,
         namespace_param_placeholder.as_deref(),
         imported_enum_reads.as_ref(),
@@ -5353,11 +5354,24 @@ fn transform_angular_file_jit(
             #[cfg(not(feature = "cross_file_elision"))]
             verbatim_module_syntax: false,
         },
+        &mut transformer_diagnostics,
     );
-    if let (Some(edit_map), Some(codegen_map)) = (&result.map, &codegen_map) {
-        result.map = Some(compose_sourcemaps(codegen_map, edit_map));
-    }
+    result.map = match (&edited.map, &codegen_map) {
+        (Some(edit_map), Some(codegen_map)) => Some(compose_sourcemaps(codegen_map, edit_map)),
+        _ => edited.map.clone(),
+    };
     result.code = code;
+    // Vite's transform of AOT output fails the build with these.
+    for mut diagnostic in transformer_diagnostics {
+        for label in &mut diagnostic.labels {
+            let span = label.span();
+            let start = edited.source_offset(span.start);
+            let end = edited.source_offset(span.end).max(start);
+            let text = label.label().map(str::to_string);
+            *label = LabeledSpan::new_with_span(text, Span::new(start, end));
+        }
+        result.diagnostics.push(diagnostic.with_severity(oxc_diagnostics::Severity::Error));
+    }
 
     // The printer above writes the resource specifiers as raw text; the Angular
     // CLI's TypeScript printer escapes text outside ASCII in them.
