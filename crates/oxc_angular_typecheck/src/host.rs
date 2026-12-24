@@ -39,6 +39,10 @@ impl Host for ProgramHost {
         self.overlay.read(path).map(Cow::Owned)
     }
 
+    fn exists(&self, path: &str) -> bool {
+        self.overlay.exists(path)
+    }
+
     fn resolve_module(&self, specifier: &str, from: &str) -> Option<String> {
         let guard = self.program.0.read().unwrap_or_else(PoisonError::into_inner);
         let program = (*guard)?;

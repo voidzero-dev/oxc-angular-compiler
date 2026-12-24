@@ -98,29 +98,17 @@ fn compare_compilations(name: &str) {
 fn own_compilations() {
     let mut report = Report::default();
     let mut rules = Report::default();
-    for name in ["template_typecheck", "authoring"] {
+    for name in ["template_typecheck", "authoring", "structure", "ngtsc"] {
         let file = cases::read(&format!("{name}.json"));
         let mut programs = Programs::new();
         for case in file.cases.iter().filter(|case| case.exit_code.is_some()) {
             let config = case.config(&file, &mut programs);
-            let mut compilation = Compilation::new(&config);
-            let extended =
-                ExtendedTemplateChecker::new(&config.angular, config.compiler_options().into());
-            let project = cases::ProjectConfig::new(&config);
-            let angular = config.angular.clone();
-            let removed_options = config.removed_options.clone();
-            let session = programs.open(config);
-            cases::make_check_files(session, session.host(), &project, &extended, &mut compilation);
-            session.set_check_files(&compilation.check_files);
-            let validation: Vec<_> = session
-                .source_files()
-                .filter_map(|file| compilation.validation.get(file))
-                .flatten()
-                .cloned()
-                .collect();
+            let program = programs.compile(config);
+            let validation = &program.compilation().validation;
+            let validation = program.session().source_files().filter_map(|it| validation.get(it));
+            let validation: Vec<_> = validation.flatten().cloned().collect();
             rules.compare(&case.name, &case.validation, validation);
-            let actual = Stages::new(session, &angular, &removed_options, &compilation).gather();
-            report.compare(&case.name, &case.all, actual);
+            report.compare(&case.name, &case.all, program.stages().gather());
         }
     }
     rules.finish("validation");

@@ -1,0 +1,89 @@
+//! Checks the projects in the tests of `oxc_angular_project` and `oxc_angular_tcb`, from their
+//! tsconfigs to what `ngc` prints.
+
+use std::path::Path;
+
+use oxc_angular_typecheck::Overlay;
+use oxc_angular_typecheck::compile::{Stage, gather_diagnostics};
+use oxc_angular_typecheck::driver::{NgProgram, perform_compilation, read_configuration};
+use oxc_angular_typecheck::format::{
+    FormatHost, exit_code, format_diagnostics_with_color_and_context,
+};
+
+use crate::cases::{self, Case, Expected, Report};
+
+/// The root of the repository, which the recording has no name for.
+fn repository() -> String {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..").canonicalize().unwrap();
+    root.to_str().unwrap().trim_start_matches(r"\\?\").replace('\\', "/")
+}
+
+/// What is expected of a stage.
+fn expected(case: &Case, stage: &str) -> String {
+    let found = case.stages.get(stage).cloned().unwrap_or_else(|| serde_json::json!([]));
+    let found: Vec<Expected> = serde_json::from_value(found).unwrap();
+    cases::with_documentation(&found.iter().map(Expected::lines).collect::<String>())
+}
+
+#[test]
+fn fixtures() {
+    let file = cases::read("fixtures.json");
+    let repository = repository();
+    let overlay = Overlay::on_disk();
+    let mut report = Report::default();
+    let mut last = None;
+    for case in &file.cases {
+        let project = format!("{repository}/{}", case.directory);
+        let normalize =
+            |text: String| text.replace("bundled:///libs/", "lib/").replace(&repository, "");
+        let config = read_configuration(&project, "/", &overlay);
+        assert!(config.errors.is_empty(), "{}: {:?}", case.name, config.errors);
+        let host = FormatHost::new(&config);
+        let program = match last.take() {
+            Some(program) => NgProgram::reconfigure(program, config),
+            None => NgProgram::open(config, &overlay, cases::one_checker()),
+        };
+        let stages = program.stages();
+        let names = ["options", "syntactic", "semantic", "angular"];
+        let found = names.iter().zip(Stage::ALL).map(|(name, stage)| (name, stages.run(stage)));
+        let found: Vec<_> = found.collect();
+        for (stage, found) in &found {
+            let actual = normalize(found.iter().map(cases::lines).collect());
+            report.compare_text(
+                &format!("{} ({stage})", case.name),
+                &expected(case, stage),
+                &actual,
+            );
+        }
+
+        let gathered = gather_diagnostics(found.into_iter().map(|(_, found)| found));
+        report.compare_text(
+            &format!("{} (exit code)", case.name),
+            &case.exit_code.unwrap_or_default().to_string(),
+            &exit_code(&gathered).to_string(),
+        );
+        let printed = normalize(format_diagnostics_with_color_and_context(&gathered, &host));
+        let output = cases::with_documentation(&case.output);
+        report.compare_text(&format!("{} (output)", case.name), &output, &printed);
+        last = Some(program);
+    }
+    report.finish("fixtures");
+}
+
+/// The path of a project can be that of its directory, and it can be relative.
+#[test]
+fn finds_the_project() {
+    let overlay = Overlay::in_memory();
+    overlay.set("/project/tsconfig.json", r#"{ "compilerOptions": { "lib": ["es2022"] } }"#);
+    overlay.set("/project/main.ts", "export const main: string = 1;\n");
+    for (project, directory) in [("project", "/"), ("tsconfig.json", "/project"), (".", "/project")]
+    {
+        let compiled = perform_compilation(project, directory, &overlay, cases::one_checker());
+        let found: String = compiled.diagnostics.iter().map(cases::lines).collect();
+        let expected = "Error TS2322 at /project/main.ts:13+4: Type 'number' is not assignable to type 'string'.\n";
+        assert_eq!((found.as_str(), compiled.exit_code()), (expected, 1), "{project}");
+    }
+    let compiled = perform_compilation("nowhere.json", "/", &overlay, cases::one_checker());
+    let found: String = compiled.diagnostics.iter().map(cases::lines).collect();
+    assert_eq!(found, "Error TS5083 at : Cannot read file '/nowhere.json'.\n");
+}

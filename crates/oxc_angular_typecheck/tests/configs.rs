@@ -1,13 +1,10 @@
 //! What is reported for tsconfigs, and how it is printed.
 
-use std::sync::Arc;
-
-use oxc_angular_typecheck::compile::{Compilation, Stages};
-use oxc_angular_typecheck::extended::ExtendedTemplateChecker;
+use oxc_angular_typecheck::driver::NgProgram;
 use oxc_angular_typecheck::format::{
     FormatHost, exit_code, format_diagnostics_with_color_and_context,
 };
-use oxc_angular_typecheck::{Config, Overlay, Session};
+use oxc_angular_typecheck::{Config, Overlay};
 
 use crate::cases::{self, Report};
 
@@ -16,7 +13,7 @@ fn configs() {
     let file = cases::read("configs.json");
     let mut report = Report::default();
     let overlay = Overlay::in_memory();
-    let mut session: Option<Session> = None;
+    let mut program = None;
     let mut old: &[(String, usize)] = &[];
     for case in &file.cases {
         for (name, _) in old {
@@ -36,23 +33,11 @@ fn configs() {
                 &config.file_names().join("\n"),
             );
             let host = FormatHost::new(&config);
-            let mut compilation = Compilation::new(&config);
-            let extended =
-                ExtendedTemplateChecker::new(&config.angular, config.compiler_options().into());
-            let project = cases::ProjectConfig::new(&config);
-            let angular = config.angular.clone();
-            let removed_options = config.removed_options.clone();
-            let session = match &mut session {
-                Some(session) => {
-                    session.reconfigure(config);
-                    session
-                }
-                session => session.insert(Session::open(config, Arc::clone(&overlay), Some(1))),
+            let compiled = match program.take() {
+                Some(program) => NgProgram::reconfigure(program, config),
+                None => NgProgram::open(config, &overlay, cases::one_checker()),
             };
-            cases::make_check_files(session, session.host(), &project, &extended, &mut compilation);
-            session.set_check_files(&compilation.check_files);
-            let stages = Stages::new(session, &angular, &removed_options, &compilation);
-            (stages.gather(), host)
+            (program.insert(compiled).stages().gather(), host)
         } else {
             (config.errors, FormatHost::without_options(&case.directory))
         };

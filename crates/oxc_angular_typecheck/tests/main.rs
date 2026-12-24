@@ -4,6 +4,7 @@
 mod cases;
 mod compilations;
 mod configs;
+mod driver;
 mod projects;
 mod robustness;
 mod sessions;

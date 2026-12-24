@@ -6,25 +6,23 @@
 //!   cargo test --release -p oxc_angular_typecheck --test main -- --ignored --nocapture projects
 //! ```
 //!
-//! With `UPDATES=<count>`, some files are changed one after another, for the times and the memory.
-//! With `OWN_CHECK_FILES=1`, the type-check files are made from the project, and are not those of
-//! ngtsc.
+//! Everything is made from the files of the project. With `--copy`, or if no source has inline
+//! code, the texts of the type-check files are compared too. With `RECORDED_CHECK_FILES=1`, the
+//! type-check files and what is known of the templates are those of the recording. Then
+//! `UPDATES=<count>` changes some files one after another, for the times and the memory.
 
 #![expect(clippy::print_stdout, reason = "the counts and times are for who runs it")]
 
-use std::borrow::Cow;
 use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::time::Instant;
 
-use oxc_angular_project::host::Host;
-use oxc_angular_typecheck::compile::{Compilation, Stages};
+use oxc_angular_typecheck::compile::{Compilation, Stage, Stages};
+use oxc_angular_typecheck::driver::{DriverOptions, NgProgram, read_configuration};
 use oxc_angular_typecheck::extended::ExtendedTemplateChecker;
-use oxc_angular_typecheck::host::ProgramHost;
-use oxc_angular_typecheck::{Changes, Config, Diagnostic, Overlay, Session};
+use oxc_angular_typecheck::{Changes, CheckFile, Config, Diagnostic, Overlay, Session};
 use rustc_hash::FxHashMap;
 use serde_json::Value;
-use tsrs_core::{CompilerOptions, Tristate};
 
 use crate::cases::{self, Case, Expected, File};
 use crate::sessions::resident_memory;
@@ -132,24 +130,93 @@ fn regex_lib(text: &str) -> String {
         .join(" ")
 }
 
-/// The oracle does not look at styles either: a project can have a build that makes them.
-struct WithStyles(ProgramHost);
-
-impl Host for WithStyles {
-    fn read(&self, path: &str) -> Option<Cow<'_, str>> {
-        let is_style = [".css", ".scss"].iter().any(|extension| path.ends_with(extension));
-        if is_style { Some(Cow::Borrowed("")) } else { self.0.read(path) }
+/// Prints which type-check files have another text, and returns how many.
+fn compare_check_files(case: &Case, file: &File, actual: &[CheckFile]) -> usize {
+    let mut actual: BTreeMap<&str, &str> =
+        actual.iter().map(|file| (file.path.as_str(), file.text.as_str())).collect();
+    let (mut same, mut differences) = (0, 0);
+    for &(ref name, text) in &case.shims {
+        match actual.remove(name.as_str()) {
+            Some(text_of_ours) if text_of_ours == file.texts[text] => same += 1,
+            Some(text_of_ours) => {
+                differences += 1;
+                let diff = similar::TextDiff::from_lines(file.texts[text].as_str(), text_of_ours);
+                println!("check files: {name}:\n{}", diff.unified_diff().context_radius(2));
+            }
+            None => {
+                differences += 1;
+                println!("check files: missing: {name}");
+            }
+        }
     }
-
-    fn resolve_module(&self, specifier: &str, from: &str) -> Option<String> {
-        self.0.resolve_module(specifier, from)
+    for name in actual.keys() {
+        println!("check files: extra: {name}");
     }
+    println!("check files: {} of ngtsc, {same} the same", case.shims.len());
+    differences + actual.len()
+}
+
+/// The steps with the type-check files of the recording. Returns what each stage finds.
+fn with_recorded_check_files(
+    case: &Case,
+    file: &File,
+    config: Config,
+    overlay: &Arc<Overlay>,
+    time: &mut dyn FnMut(&str),
+) -> [Vec<Diagnostic>; 4] {
+    let mut compilation = Compilation::new(&config);
+    let extended = ExtendedTemplateChecker::new(&config.angular, config.compiler_options().into());
+    compilation.check_files = case.check_files(file);
+    case.check_templates(file, &mut compilation.check_files, &extended);
+    time("bind and check the templates");
+    let angular = config.angular.clone();
+    let removed_options = config.removed_options.clone();
+    let is_inline = |file: &cases::Source| file.has_inlines && !case.copies;
+    let mut session = Session::open(config, Arc::clone(overlay), None);
+    time("open the program");
+    let has_inlines = case.sources.iter().any(is_inline);
+    if !has_inlines {
+        session.set_check_files(&compilation.check_files);
+        time("add the check files");
+    }
+    let stages = Stages::new(&session, &angular, &removed_options, &compilation);
+    let [options, syntactic, semantic] = [stages.options(), stages.syntactic(), stages.semantic()];
+    time("check the sources");
+    if has_inlines {
+        session.set_check_files(&compilation.check_files);
+        time("add the check files");
+    }
+    let templates = Stages::new(&session, &angular, &removed_options, &compilation).angular();
+    time("check the templates");
+
+    let updates = std::env::var("UPDATES").map_or(0, |count| count.parse().unwrap());
+    for index in 0..updates {
+        // A source and its type-check file change, as they do when someone writes in an editor.
+        let file = &compilation.check_files[index * 7 % compilation.check_files.len()];
+        let source = format!("{}\n// {index}\n", overlay.read(&file.source.name).unwrap());
+        overlay.set(&file.source.name, source);
+        let text = format!("{}\n// {index}\n", file.text);
+        let stats = session.update(Changes {
+            changed: &[&file.source.name],
+            check_files: &[(&file.path, &text)],
+            ..Changes::default()
+        });
+        time(&format!("update {index} {stats:?}"));
+        let stages = Stages::new(&session, &angular, &removed_options, &compilation);
+        let found = stages.semantic().len() + stages.angular().len();
+        println!("{found} diagnostics, {} MB", resident_memory());
+        time("check everything again");
+    }
+    drop(session);
+    time("give the memory back");
+    [options, syntactic, semantic, templates]
 }
 
 #[test]
 #[ignore = "needs projects outside of the repository"]
 fn projects() {
     let projects = std::env::var("ORACLE_PROJECTS").expect("the projects to compare");
+    let is_recorded = std::env::var_os("RECORDED_CHECK_FILES").is_some();
     let mut differences = 0;
     for project in projects.split(',') {
         let (tsconfig, recording) = project.split_once('=').expect("<tsconfig>=<recording>");
@@ -161,83 +228,34 @@ fn projects() {
             lap = Instant::now();
         };
         let overlay = Overlay::on_disk();
-        // `ngc --noEmit`
-        let options = CompilerOptions { no_emit: Tristate::True, ..CompilerOptions::default() };
-        let config = Config::read(tsconfig, "/", Some(&options), &overlay);
+        let config = read_configuration(tsconfig, "/", &overlay);
         assert!(config.errors.is_empty(), "{:?}", config.errors);
         let root = config.base_path();
         let file = read(recording, &root);
         time("read the recording");
         let case: &Case = &file.cases[0];
         let Value::Object(stages) = &case.stages else { panic!("no stages") };
-        let expected = |stage: &str| -> Vec<Expected> {
-            stages.get(stage).map_or_default(|it| serde_json::from_value(it.clone()).unwrap())
-        };
 
-        let mut compilation = Compilation::new(&config);
-        let extended =
-            ExtendedTemplateChecker::new(&config.angular, config.compiler_options().into());
-        let is_own = std::env::var_os("OWN_CHECK_FILES").is_some();
-        let project_config = cases::ProjectConfig::new(&config);
-        if !is_own {
-            compilation.check_files = case.check_files(&file);
-            case.check_templates(&file, &mut compilation.check_files, &extended);
-            time("bind and check the templates");
+        let found = if is_recorded {
+            with_recorded_check_files(case, &file, config, &overlay, &mut time)
+        } else {
+            // The oracle does not look at styles either.
+            let options = DriverOptions { allow_missing_styles: true, ..DriverOptions::default() };
+            let program = NgProgram::open(config, &overlay, options);
+            println!("{:?}", program.times());
+            time("make the program");
+            let found = Stage::ALL.map(|stage| program.stages().run(stage));
+            time("check it");
+            if case.copies || !case.sources.iter().any(|source| source.has_inlines) {
+                differences += compare_check_files(case, &file, &program.compilation().check_files);
+            }
+            found
+        };
+        for (stage, actual) in ["options", "syntactic", "semantic", "angular"].iter().zip(found) {
+            let expected: Vec<Expected> =
+                stages.get(*stage).map_or_default(|it| serde_json::from_value(it.clone()).unwrap());
+            differences += compare(stage, &root, &expected, &actual);
         }
-        let angular = config.angular.clone();
-        let removed_options = config.removed_options.clone();
-        let is_inline = |file: &cases::Source| file.has_inlines && !case.copies;
-        let mut session = Session::open(config, Arc::clone(&overlay), None);
-        time("open the program");
-        if is_own {
-            let host = WithStyles(session.host());
-            cases::make_check_files(&session, host, &project_config, &extended, &mut compilation);
-            time("make the check files");
-        }
-        let has_inlines = !is_own && case.sources.iter().any(is_inline);
-        if !has_inlines {
-            session.set_check_files(&compilation.check_files);
-            time("add the check files");
-        }
-        let stages = Stages::new(&session, &angular, &removed_options, &compilation);
-        let [options, syntactic, semantic] =
-            [stages.options(), stages.syntactic(), stages.semantic()];
-        time("check the sources");
-        if has_inlines {
-            session.set_check_files(&compilation.check_files);
-            time("add the check files");
-        }
-        let stages = Stages::new(&session, &angular, &removed_options, &compilation);
-        let templates = stages.angular();
-        time("check the templates");
-        for (stage, actual) in [
-            ("options", options),
-            ("syntactic", syntactic),
-            ("semantic", semantic),
-            ("angular", templates),
-        ] {
-            differences += compare(stage, &root, &expected(stage), &actual);
-        }
-        let updates = std::env::var("UPDATES").map_or(0, |count| count.parse().unwrap());
-        for index in 0..updates {
-            // A source and its type-check file change, as they do when someone writes in an editor.
-            let file = &compilation.check_files[index * 7 % compilation.check_files.len()];
-            let source = format!("{}\n// {index}\n", overlay.read(&file.source.name).unwrap());
-            overlay.set(&file.source.name, source);
-            let text = format!("{}\n// {index}\n", file.text);
-            let stats = session.update(Changes {
-                changed: &[&file.source.name],
-                check_files: &[(&file.path, &text)],
-                ..Changes::default()
-            });
-            time(&format!("update {index} {stats:?}"));
-            let stages = Stages::new(&session, &angular, &removed_options, &compilation);
-            let found = stages.semantic().len() + stages.angular().len();
-            println!("{found} diagnostics, {} MB", resident_memory());
-            time("check everything again");
-        }
-        drop(session);
-        time("give the memory back");
         println!("all: {:?}", started.elapsed());
     }
     assert_eq!(differences, 0, "differences");

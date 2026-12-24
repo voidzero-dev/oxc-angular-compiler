@@ -46,6 +46,24 @@ impl Compilation {
     }
 }
 
+/// A stage of ngc, which reports what it finds before the next one begins.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Stage {
+    /// What is wrong with the options.
+    Options,
+    /// The syntax of the sources.
+    Syntactic,
+    /// The types of the sources.
+    Semantic,
+    /// The classes of Angular and their templates.
+    Angular,
+}
+
+impl Stage {
+    /// All stages in their order.
+    pub const ALL: [Self; 4] = [Self::Options, Self::Syntactic, Self::Semantic, Self::Angular];
+}
+
 /// The diagnostics of each stage of ngc, whether or not a stage before it has errors.
 ///
 /// Each stage is a function here, since a later one costs time.
@@ -66,6 +84,16 @@ impl<'s> Stages<'s> {
         compilation: &'s Compilation,
     ) -> Self {
         Self { session, angular, removed_options, compilation }
+    }
+
+    /// What a stage finds.
+    pub fn run(&self, stage: Stage) -> Vec<Diagnostic> {
+        match stage {
+            Stage::Options => self.options(),
+            Stage::Syntactic => self.syntactic(),
+            Stage::Semantic => self.semantic(),
+            Stage::Angular => self.angular(),
+        }
     }
 
     /// `getTsOptionDiagnostics` and `getNgOptionDiagnostics`.
@@ -144,9 +172,7 @@ impl<'s> Stages<'s> {
 
     /// `defaultGatherDiagnostics` on all stages.
     pub fn gather(&self) -> Vec<Diagnostic> {
-        let stages: [fn(&Self) -> Vec<Diagnostic>; 4] =
-            [Self::options, Self::syntactic, Self::semantic, Self::angular];
-        gather_diagnostics(stages.into_iter().map(|stage| stage(self)))
+        gather_diagnostics(Stage::ALL.into_iter().map(|stage| self.run(stage)))
     }
 }
 

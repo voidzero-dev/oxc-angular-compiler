@@ -7,7 +7,8 @@
 //! [`Session`] is the program, [`checker`] maps the diagnostics back, [`extended`],
 //! [`template_semantics`] and [`validation`] are ngtsc's own checks, and [`compile`] puts it all
 //! together as ngc does. The blocks come from `oxc_angular_tcb` as [`CheckFile`]s, which [`project`]
-//! makes from the files of the program.
+//! makes from the files of the program. [`driver`] goes the whole way, from the path of a tsconfig to
+//! all diagnostics.
 //!
 //! Nothing of tsrs runs before the first [`config::Config`] is read: no thread is started and no
 //! memory is reserved.
@@ -17,6 +18,7 @@ pub mod checker;
 pub mod compile;
 pub mod config;
 pub mod diagnostic;
+pub mod driver;
 pub mod errors;
 pub mod extended;
 pub mod foreign_component;

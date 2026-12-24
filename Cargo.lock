@@ -1234,6 +1234,7 @@ dependencies = [
 name = "oxc_angular_typecheck"
 version = "0.0.0"
 dependencies = [
+ "mimalloc-safe",
  "oxc_allocator",
  "oxc_angular_binder",
  "oxc_angular_compiler",

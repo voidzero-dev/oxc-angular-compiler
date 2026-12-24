@@ -362,22 +362,13 @@ fn odd_templates() {
     for (name, template) in &templates {
         let result = catch_unwind(AssertUnwindSafe(|| {
             let config = case.config(&file, &mut programs);
-            let project = cases::ProjectConfig::new(&config);
-            let mut compilation = Compilation::new(&config);
-            let extended =
-                ExtendedTemplateChecker::new(&config.angular, config.compiler_options().into());
-            let angular = config.angular.clone();
             let source = format!(
                 "import {{Component}} from '@angular/core';\n\
                  @Component({{template: `{template}`}})\n\
                  export class TestCmp {{ value: any; }}\n"
             );
             programs.overlay().set("/test.ts", source);
-            let session = programs.open(config);
-            let host = session.host();
-            cases::make_check_files(session, host, &project, &extended, &mut compilation);
-            session.set_check_files(&compilation.check_files);
-            let found = Stages::new(session, &angular, &[], &compilation).gather();
+            let found = programs.compile(config).stages().gather();
             let host = FormatHost::without_options("/");
             let _ = format_diagnostics_with_color_and_context(&found, &host);
         }));
@@ -482,7 +473,6 @@ fn random_edits() {
                 let mut random = Random(seed.wrapping_mul(1_000_003) + index as u64);
                 let result = catch_unwind(AssertUnwindSafe(|| {
                     let config = case.config(&file, &mut programs);
-                    let project = cases::ProjectConfig::new(&config);
                     let mut compilation = Compilation::new(&config);
                     let extended = ExtendedTemplateChecker::new(
                         &config.angular,
@@ -509,19 +499,13 @@ fn random_edits() {
                         let text = &mut compilation.check_files[index].text;
                         *text = edit(text, &mut random);
                     }
-                    let session = programs.open(config);
-                    if is_own {
-                        let host = session.host();
-                        cases::make_check_files(
-                            session,
-                            host,
-                            &project,
-                            &extended,
-                            &mut compilation,
-                        );
-                    }
-                    session.set_check_files(&compilation.check_files);
-                    let stages = Stages::new(session, &angular, &[], &compilation);
+                    let stages = if is_own {
+                        programs.compile(config).stages()
+                    } else {
+                        let session = programs.open(config);
+                        session.set_check_files(&compilation.check_files);
+                        Stages::new(session, &angular, &[], &compilation)
+                    };
                     let mut diagnostics = stages.options();
                     diagnostics.extend(stages.syntactic());
                     diagnostics.extend(stages.semantic());

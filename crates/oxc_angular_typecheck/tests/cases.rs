@@ -6,27 +6,18 @@ use std::sync::{Arc, OnceLock};
 
 use oxc_allocator::Allocator;
 use oxc_angular_binder::offsets::{OffsetMap, SourceRange};
-use oxc_angular_project::host::Host;
-use oxc_angular_project::options::Options;
-use oxc_angular_project::project::Project;
-use oxc_angular_project::registry::Registry;
-use oxc_angular_project::scope::TypeCheckScopes;
-use oxc_angular_tcb::api::TypeCheckingConfig;
-use oxc_angular_tcb::ngtsc::context::InliningMode;
-use oxc_angular_tcb::ngtsc::project::CheckOptions;
 use oxc_angular_typecheck::check_file::{
     CheckFile, CheckedClass, FindingPlace, ParseError, RelatedMessage, TemplateFinding,
     TemplateMapping,
 };
-use oxc_angular_typecheck::compile::Compilation;
 use oxc_angular_typecheck::diagnostic::{
     Category, Diagnostic, Location, MessageChain, RelatedInformation, code_text, ng_error_code,
 };
+use oxc_angular_typecheck::driver::{DriverOptions, NgProgram};
 use oxc_angular_typecheck::errors::DOC_PAGE_BASE_URL;
 use oxc_angular_typecheck::extended::{CheckedTemplate, ExtendedTemplateChecker};
-use oxc_angular_typecheck::project::check_sources;
 use oxc_angular_typecheck::source_text::SourceText;
-use oxc_angular_typecheck::{Config, Overlay, Session, on_workers, template_semantics};
+use oxc_angular_typecheck::{Config, Overlay, Session, template_semantics};
 use rustc_hash::FxHashMap;
 use serde::Deserialize;
 use serde_json::Value;
@@ -477,44 +468,9 @@ pub fn lines(diagnostic: &Diagnostic) -> String {
     out
 }
 
-/// Makes the type-check files from the files of the program, and not from a recording.
-pub fn make_check_files(
-    session: &Session,
-    host: impl Host + 'static,
-    config: &ProjectConfig,
-    extended: &ExtendedTemplateChecker,
-    compilation: &mut Compilation,
-) {
-    let sources: Vec<String> = session.source_files().map(str::to_string).collect();
-    let project = on_workers(|| Project::open(Box::new(host), config.options.clone(), &sources));
-    let registry = Registry::new(&project);
-    let scopes = TypeCheckScopes::new(&registry);
-    let options = CheckOptions {
-        config: &config.type_checking,
-        inlining: InliningMode::CopySourceToTcb,
-        type_check_host_bindings: config.type_check_host_bindings,
-        doc_page_base_url: DOC_PAGE_BASE_URL,
-        failed: None,
-    };
-    let files = project.sources();
-    check_sources(&registry, &scopes, options, extended, files, compilation);
-}
-
-/// What [`make_check_files`] needs of a [`Config`], which the session takes.
-pub struct ProjectConfig {
-    options: Options,
-    type_checking: TypeCheckingConfig,
-    type_check_host_bindings: bool,
-}
-
-impl ProjectConfig {
-    pub fn new(config: &Config) -> Self {
-        Self {
-            options: config.project_options(None),
-            type_checking: config.angular.type_checking_config(false),
-            type_check_host_bindings: config.angular.type_check_host_bindings != Some(false),
-        }
-    }
+/// Small programs are checked faster by one checker.
+pub fn one_checker() -> DriverOptions {
+    DriverOptions { checkers: Some(1), ..DriverOptions::default() }
 }
 
 /// Makes the programs of cases one after another. They share the libraries.
@@ -523,6 +479,7 @@ pub struct Programs {
     /// The files of the last case.
     files: Vec<String>,
     session: Option<Session>,
+    compiled: Option<NgProgram>,
 }
 
 impl Programs {
@@ -531,7 +488,7 @@ impl Programs {
         for (name, text) in typings() {
             overlay.set(name, text.as_str());
         }
-        Self { overlay, files: Vec::new(), session: None }
+        Self { overlay, files: Vec::new(), session: None, compiled: None }
     }
 
     /// The program of a configuration that [`Case::config`] has read.
@@ -543,6 +500,16 @@ impl Programs {
         self.session.as_mut().unwrap()
     }
 
+    /// The program of a configuration with everything that is made of its files, where nothing
+    /// comes from a recording.
+    pub fn compile(&mut self, config: Config) -> &NgProgram {
+        let compiled = match self.compiled.take() {
+            Some(compiled) => compiled.reconfigure(config),
+            None => NgProgram::open(config, &self.overlay, one_checker()),
+        };
+        self.compiled.insert(compiled)
+    }
+
     /// Where the files are.
     pub fn overlay(&self) -> &Arc<Overlay> {
         &self.overlay
@@ -550,7 +517,7 @@ impl Programs {
 
     /// Makes a new session for the next program, after a panic in the last one.
     pub fn give_up(&mut self) {
-        std::mem::forget(self.session.take());
+        std::mem::forget((self.session.take(), self.compiled.take()));
     }
 }
 
