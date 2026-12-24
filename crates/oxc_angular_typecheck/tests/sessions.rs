@@ -4,7 +4,7 @@ use std::sync::Arc;
 
 use oxc_angular_project::host::Host;
 use oxc_angular_typecheck::diagnostic::code_text;
-use oxc_angular_typecheck::{Changes, Config, Diagnostic, Overlay, Session, UpdateStats};
+use oxc_angular_typecheck::{Config, Diagnostic, Overlay, ProgramChanges, Session, UpdateStats};
 
 const TSCONFIG: &str = r#"{
   "compilerOptions": { "strict": true, "lib": ["es2022"], "noEmit": true },
@@ -59,7 +59,8 @@ fn follows_changes() {
 
     // A text that keeps its imports is replaced in place.
     overlay.set("/src/model.ts", "export interface User { name: string; age: string }\n");
-    let stats = session.update(Changes { changed: &["/src/model.ts"], ..Changes::default() });
+    let stats =
+        session.update(ProgramChanges { changed: &["/src/model.ts"], ..ProgramChanges::default() });
     assert_eq!(stats, UpdateStats { replaced: 1, rebuilt: false });
     assert_eq!(all(&session), [""; 0]);
 
@@ -68,8 +69,11 @@ fn follows_changes() {
     overlay
         .set("/src/app.ts", "import {other} from './other';\nexport const app: string = other;\n");
     let names = Config::read("/tsconfig.json", "/", None, &overlay).file_names().to_vec();
-    let changes =
-        Changes { changed: &["/src/app.ts"], file_names: Some(&names), ..Changes::default() };
+    let changes = ProgramChanges {
+        changed: &["/src/app.ts"],
+        file_names: Some(&names),
+        ..ProgramChanges::default()
+    };
     assert!(session.update(changes).rebuilt);
     assert_eq!(all(&session), ["/src/app.ts:44+3 TS2322"]);
     assert_eq!(all(&session), all(&open(&overlay)));
@@ -80,20 +84,29 @@ fn follows_changes() {
     // A file that is gone.
     overlay.remove("/src/other.ts");
     let names = Config::read("/tsconfig.json", "/", None, &overlay).file_names().to_vec();
-    assert!(session.update(Changes { file_names: Some(&names), ..Changes::default() }).rebuilt);
+    assert!(
+        session
+            .update(ProgramChanges { file_names: Some(&names), ..ProgramChanges::default() })
+            .rebuilt
+    );
     assert_eq!(all(&session), ["/src/app.ts:20+9 TS2307"]);
     assert_eq!(host.resolve_module("./other", "/src/app.ts"), None);
 
     // Type-check files are in the program, and are none of its files.
     let check_file = "import * as i0 from './user';\nconst a: number = i0.user.age;\n";
-    let changes =
-        Changes { check_files: &[("/src/user.ngtypecheck.ts", check_file)], ..Changes::default() };
+    let changes = ProgramChanges {
+        check_files: &[("/src/user.ngtypecheck.ts", check_file)],
+        ..ProgramChanges::default()
+    };
     assert!(session.update(changes).rebuilt);
     assert_eq!(all(&session), ["/src/app.ts:20+9 TS2307"]);
     assert!(session.source_files().all(|name| !name.ends_with(".ngtypecheck.ts")));
     // The same text again is no change.
     assert_eq!(session.update(changes), UpdateStats::default());
-    let gone = Changes { removed_check_files: &["/src/user.ngtypecheck.ts"], ..Changes::default() };
+    let gone = ProgramChanges {
+        removed_check_files: &["/src/user.ngtypecheck.ts"],
+        ..ProgramChanges::default()
+    };
     assert!(session.update(gone).rebuilt);
 
     // Another tsconfig.
@@ -131,7 +144,8 @@ fn gives_memory_back() {
                 "/src/app.ts",
                 format!("{import}import {{user}} from './user';\nexport const app: string = user.age + {index};\n"),
             );
-            session.update(Changes { changed: &["/src/app.ts"], ..Changes::default() });
+            session
+                .update(ProgramChanges { changed: &["/src/app.ts"], ..ProgramChanges::default() });
             assert_eq!(all(&session).len(), 2);
         }
         resident_memory()

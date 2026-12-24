@@ -42,6 +42,24 @@ pub struct DriverOptions {
     pub angular_version: Option<AngularVersion>,
     /// Takes a stylesheet that is not there as an empty one, for a project whose build makes them.
     pub allow_missing_styles: bool,
+    /// Options of TypeScript that win over those of the tsconfig when [`NgProgram::update`] reads it
+    /// again. The [`Config`] that is given to [`NgProgram::open`] has to be read with them too.
+    pub command_line: CompilerOptions,
+}
+
+/// What happened to files since a program was made.
+///
+/// Paths are absolute, with `/` as separator. It does no harm to name a file that has not changed or
+/// that is no part of the project: a watcher of files does not know either.
+#[derive(Clone, Debug, Default)]
+pub struct Changes {
+    /// Files that were changed, added or removed on the disk. A directory stands for all files in it.
+    pub files: Vec<String>,
+    /// New texts in memory, which hide the files on the disk; `None` shows that again. An editor or
+    /// a dev server has texts that are not written yet.
+    pub texts: Vec<(String, Option<Arc<str>>)>,
+    /// Whether there are other changes that nobody knows of, as when a watcher has lost events.
+    pub is_incomplete: bool,
 }
 
 /// How long each step took.
@@ -86,6 +104,12 @@ impl Host for ProjectHost {
 
 /// `NgtscProgram`: a project with all that has to be there before something can be reported.
 pub struct NgProgram {
+    /// The path of the tsconfig, and the directory that `ngc` runs in.
+    configuration: (String, String),
+    /// What is wrong with the tsconfig, if anything. The rest is then that of the last one that was
+    /// right.
+    config_errors: Vec<Diagnostic>,
+    format_host: FormatHost,
     session: Session,
     project: Project,
     options: DriverOptions,
@@ -97,6 +121,9 @@ pub struct NgProgram {
 
 /// What the steps after [`Session::open`] need of a [`Config`], which the session takes.
 struct Parts {
+    configuration: (String, String),
+    config_errors: Vec<Diagnostic>,
+    format_host: FormatHost,
     angular: NgCompilerOptions,
     removed_options: Vec<Diagnostic>,
     project: ProjectOptions,
@@ -110,6 +137,9 @@ impl Parts {
         let angular = config.angular.clone();
         let extended = ExtendedTemplateChecker::new(&angular, config.compiler_options().into());
         Self {
+            configuration: (config.project.clone(), config.current_directory.clone()),
+            config_errors: config.errors.clone(),
+            format_host: FormatHost::new(config),
             project: config.project_options(),
             extended,
             removed_options: config.removed_options.clone(),
@@ -128,6 +158,32 @@ impl NgProgram {
         let started = Instant::now();
         let session = Session::open(config, Arc::clone(overlay), options.checkers);
         Self::analyze(session, parts, options, started.elapsed())
+    }
+
+    /// The program after changes. All that it reports is what a new one would report.
+    ///
+    /// The tsconfig is read again if it may have changed. If there is something wrong with it, that
+    /// is all that is reported ([`Self::compile`]) until it is right again.
+    #[must_use]
+    pub fn update(mut self, changes: &Changes) -> Self {
+        let overlay = Arc::clone(self.session.overlay());
+        for (path, text) in &changes.texts {
+            match text {
+                Some(text) => overlay.set(path, Arc::clone(text)),
+                None => overlay.remove(path),
+            };
+        }
+        let texts = changes.texts.iter().map(|(path, _)| path);
+        self.session.forget_files(changes.files.iter().chain(texts).map(String::as_str));
+        let (project, current_directory) = &self.configuration;
+        let options =
+            CompilerOptions { no_emit: Tristate::True, ..self.options.command_line.clone() };
+        let mut config = Config::read(project, current_directory, Some(&options), &overlay);
+        if !config.errors.is_empty() {
+            self.config_errors = std::mem::take(&mut config.errors);
+            return self;
+        }
+        self.reconfigure(config)
     }
 
     /// The program of another tsconfig, or of the same one after a change. A file is not parsed
@@ -149,7 +205,16 @@ impl NgProgram {
         options: DriverOptions,
         program: Duration,
     ) -> Self {
-        let Parts { angular, removed_options, project, extended, mut compilation } = parts;
+        let Parts {
+            configuration,
+            config_errors,
+            format_host,
+            angular,
+            removed_options,
+            project,
+            extended,
+            mut compilation,
+        } = parts;
         let mut times = Times { program, ..Times::default() };
         let mut started = Instant::now();
         let mut lap = || std::mem::replace(&mut started, Instant::now()).elapsed();
@@ -167,10 +232,36 @@ impl NgProgram {
 
         session.set_check_files(&compilation.check_files);
         times.check_program = lap();
-        Self { session, project, options, angular, removed_options, compilation, times }
+        Self {
+            configuration,
+            config_errors,
+            format_host,
+            session,
+            project,
+            options,
+            angular,
+            removed_options,
+            compilation,
+            times,
+        }
     }
 
-    /// What each stage of `ngc` reports.
+    /// What is wrong with the tsconfig. `ngc` stops here if there is anything.
+    pub fn config_errors(&self) -> &[Diagnostic] {
+        &self.config_errors
+    }
+
+    /// Everything that `ngc --noEmit` says about the project.
+    pub fn compile(&self) -> Compiled {
+        if !self.config_errors.is_empty() {
+            let format_host = FormatHost::without_options(self.configuration.1.as_str());
+            return Compiled { diagnostics: self.config_errors.clone(), format_host };
+        }
+        let format_host = self.format_host.clone();
+        Compiled { diagnostics: self.stages().gather(), format_host }
+    }
+
+    /// What each stage of `ngc` reports, if the tsconfig has [no errors](Self::config_errors).
     pub fn stages(&self) -> Stages<'_> {
         Stages::new(&self.session, &self.angular, &self.removed_options, &self.compilation)
     }
@@ -256,7 +347,5 @@ pub fn perform_compilation(
         let format_host = FormatHost::without_options(current_directory);
         return Compiled { diagnostics: std::mem::take(&mut config.errors), format_host };
     }
-    let format_host = FormatHost::new(&config);
-    let program = NgProgram::open(config, files, options);
-    Compiled { diagnostics: program.stages().gather(), format_host }
+    NgProgram::open(config, files, options).compile()
 }

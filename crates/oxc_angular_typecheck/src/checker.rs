@@ -10,7 +10,7 @@ use tsrs_core::P;
 use crate::check_file::{CheckFile, ClassesById, TemplateFinding};
 use crate::diagnostic::{Diagnostic, message_of, related_of};
 use crate::probe::decide;
-use crate::session::{Changes, Session, UpdateStats};
+use crate::session::{ProgramChanges, Session, UpdateStats};
 use crate::tcb_util::get_source_location;
 use crate::template_diagnostic::{
     finding_diagnostic, get_template_diagnostics, make_template_diagnostic,
@@ -130,7 +130,11 @@ impl Session {
             })
             .map(|file| file.source.name.as_str())
             .collect();
-        self.update(Changes { changed: &changed, check_files: &check_files, ..Changes::default() })
+        self.update(ProgramChanges {
+            changed: &changed,
+            check_files: &check_files,
+            ..ProgramChanges::default()
+        })
     }
 
     /// `getDiagnosticsForFile`, and what the checks of templates found: everything about the

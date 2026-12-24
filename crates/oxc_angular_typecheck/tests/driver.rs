@@ -117,5 +117,8 @@ fn finds_the_project() {
     }
     let compiled = perform_compilation("nowhere.json", "/", &overlay, cases::one_checker());
     let found: String = compiled.diagnostics.iter().map(cases::lines).collect();
-    assert_eq!(found, "Error TS5083 at : Cannot read file '/nowhere.json'.\n");
+    assert_eq!(
+        found,
+        "Error TS500 at : Error: ENOENT: no such file or directory, lstat '/nowhere.json'\n"
+    );
 }

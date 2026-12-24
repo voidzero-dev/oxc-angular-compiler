@@ -20,7 +20,7 @@ use std::time::Instant;
 use oxc_angular_typecheck::compile::{Compilation, Stage, Stages};
 use oxc_angular_typecheck::driver::{DriverOptions, NgProgram, read_configuration};
 use oxc_angular_typecheck::extended::ExtendedTemplateChecker;
-use oxc_angular_typecheck::{Changes, CheckFile, Config, Diagnostic, Overlay, Session};
+use oxc_angular_typecheck::{CheckFile, Config, Diagnostic, Overlay, ProgramChanges, Session};
 use rustc_hash::FxHashMap;
 use serde_json::Value;
 
@@ -196,10 +196,10 @@ fn with_recorded_check_files(
         let source = format!("{}\n// {index}\n", overlay.read(&file.source.name).unwrap());
         overlay.set(&file.source.name, source);
         let text = format!("{}\n// {index}\n", file.text);
-        let stats = session.update(Changes {
+        let stats = session.update(ProgramChanges {
             changed: &[&file.source.name],
             check_files: &[(&file.path, &text)],
-            ..Changes::default()
+            ..ProgramChanges::default()
         });
         time(&format!("update {index} {stats:?}"));
         let stages = Stages::new(&session, &angular, &removed_options, &compilation);

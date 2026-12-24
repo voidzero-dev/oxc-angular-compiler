@@ -1,0 +1,187 @@
+/** The type checker of the binding. */
+import { describe, expect, it, vi } from 'vitest'
+
+import { TypeChecker, typeCheckProject } from '../index.js'
+import { createProject } from './type-check-project.js'
+
+vi.setConfig({ testTimeout: 60_000 })
+
+const angularVersion = { major: 22, minor: 3, patch: 3 }
+
+describe('TypeChecker', () => {
+  it('finds nothing in a project without errors', async () => {
+    const { tsconfig } = createProject()
+    const result = await new TypeChecker({ tsconfig, angularVersion }).check({ text: 'color' })
+    expect(result).toEqual({
+      diagnostics: [],
+      text: '',
+      isConfigured: true,
+      errorCount: 0,
+      warningCount: 0,
+      exitCode: 0,
+    })
+  })
+
+  it('returns diagnostics as data', async () => {
+    const project = createProject()
+    // The position counts UTF-16 units: the emoji is two, and four bytes.
+    project.write('src/app.html', '<h1>\u{1f600}</h1>\n<p>é</p><app-user [name]="count" />\n')
+    const { diagnostics, errorCount, warningCount, exitCode, text } = await new TypeChecker({
+      tsconfig: project.root,
+      angularVersion,
+    }).check()
+    expect(diagnostics).toEqual([
+      {
+        code: 'TS2322',
+        category: 'error',
+        message: "Type 'number' is not assignable to type 'string'.",
+        details: [],
+        location: { file: project.path('src/app.html'), start: 31, end: 35, line: 2, column: 20 },
+        relatedInformation: [
+          {
+            message: 'Error occurs in the template of component App.',
+            location: expect.objectContaining({ file: project.path('src/app.ts'), line: 8 }),
+          },
+        ],
+      },
+    ])
+    expect({ errorCount, warningCount, exitCode, text }).toEqual({
+      errorCount: 1,
+      warningCount: 0,
+      exitCode: 1,
+      text: '',
+    })
+  })
+
+  it('returns the messages that explain a message', async () => {
+    const project = createProject({
+      'src/a.ts': 'const f: (a: string) => void = (a: number) => {}\nexport { f }\n',
+    })
+    const { tsconfig } = project
+    const { diagnostics } = await new TypeChecker({ tsconfig, angularVersion }).check()
+    expect(diagnostics).toHaveLength(1)
+    expect(diagnostics[0].message.split('\n')).toEqual([
+      "Type '(a: number) => void' is not assignable to type '(a: string) => void'.",
+      "  Types of parameters 'a' and 'a' are incompatible.",
+      "    Type 'string' is not assignable to type 'number'.",
+    ])
+    expect(diagnostics[0].details).toEqual([
+      {
+        text: "Types of parameters 'a' and 'a' are incompatible.",
+        details: [{ text: "Type 'string' is not assignable to type 'number'.", details: [] }],
+      },
+    ])
+  })
+
+  it('returns the text of ngc, with and without colors', async () => {
+    const { tsconfig } = createProject({ 'src/a.ts': 'export const a: string = 1\n' })
+    const checker = new TypeChecker({ tsconfig, angularVersion })
+    const color = await checker.check({ diagnostics: false, text: 'color' })
+    expect(color.diagnostics).toEqual([])
+    expect(color.text).toBe(
+      "\x1b[96msrc/a.ts\x1b[0m:\x1b[93m1\x1b[0m:\x1b[93m14\x1b[0m - \x1b[91merror\x1b[0m\x1b[90m TS2322: \x1b[0mType 'number' is not assignable to type 'string'.\n\n" +
+        '\x1b[7m1\x1b[0m export const a: string = 1\n\x1b[7m \x1b[0m \x1b[91m             ~\x1b[0m\n',
+    )
+    const plain = await checker.check({ text: 'plain' })
+    expect(plain.text).toBe(
+      "src/a.ts:1:14 - error TS2322: Type 'number' is not assignable to type 'string'.\n\n" +
+        '1 export const a: string = 1\n               ~\n',
+    )
+  })
+
+  it('checks again after changes', async () => {
+    const project = createProject()
+    const { path, tsconfig } = project
+    const checker = new TypeChecker({ tsconfig, angularVersion })
+    const codes = async () => {
+      const { diagnostics } = await checker.check()
+      return diagnostics.map(({ code, location }) => `${code} ${location?.file}`)
+    }
+    expect(await codes()).toEqual([])
+
+    project.edit('src/app.html', 'user()', 'count')
+    checker.update({ changed: [path('src/app.html')] })
+    expect(await codes()).toEqual([`TS2322 ${path('src/app.html')}`])
+
+    // A text that is not on the disk yet, and a new file.
+    checker.update({ files: { [path('src/app.html')]: '<app-user [name]="user()" />' } })
+    project.write('src/new.ts', 'export const a: string = 1\n')
+    checker.update({ added: [path('src/new.ts')] })
+    expect(await codes()).toEqual([`TS2322 ${path('src/new.ts')}`])
+
+    // The file on the disk counts again.
+    project.remove('src/new.ts')
+    checker.update({ removed: [path('src/new.ts')], changed: [path('src/app.html')] })
+    expect(await codes()).toEqual([`TS2322 ${path('src/app.html')}`])
+
+    project.edit('tsconfig.json', '"strict": true', '"strict": tru')
+    checker.update({ changed: [tsconfig] })
+    expect(await checker.check()).toMatchObject({ isConfigured: false, exitCode: 1 })
+
+    project.edit('tsconfig.json', '"strict": tru', '"strict": true')
+    project.edit('src/app.html', 'count', 'user()')
+    checker.update({ changed: [tsconfig, path('src/app.html')] })
+    expect(await codes()).toEqual([])
+  })
+
+  it('sees a change with the check that is called after it', async () => {
+    const { path, tsconfig } = createProject()
+    const checker = new TypeChecker({ tsconfig, angularVersion })
+    const before = checker.check()
+    checker.update({ files: { [path('src/app.html')]: '<app-user [name]="count" />' } })
+    const after = checker.check()
+    expect((await after).errorCount).toBe(1)
+    await before
+  })
+
+  it('starts with texts that are not on the disk', async () => {
+    const { path, tsconfig } = createProject()
+    const files = { [path('src/app.html')]: '<app-user [name]="count" />' }
+    const { errorCount } = await new TypeChecker({ tsconfig, angularVersion, files }).check()
+    expect(errorCount).toBe(1)
+  })
+
+  it('takes options of the command line, which win over those of the tsconfig', async () => {
+    const project = createProject({ 'src/a.ts': 'export function f(a) {}\n' })
+    project.edit(
+      'tsconfig.json',
+      '"include"',
+      '"angularCompilerOptions": { "strict": true }, "include"',
+    )
+    const check = (...args: string[]) =>
+      new TypeChecker({ args, currentDirectory: project.root, angularVersion }).check()
+    expect((await check()).diagnostics.map(({ code }) => code)).toEqual(['TS7006'])
+    expect((await check('--strict', 'false')).diagnostics).toEqual([])
+    expect(await check('--strictt')).toMatchObject({
+      isConfigured: false,
+      exitCode: 1,
+      diagnostics: [{ code: 'TS5025', category: 'error' }],
+    })
+  })
+
+  it('checks like the version of Angular', async () => {
+    const { tsconfig } = createProject({
+      'src/app.html': '<app-user [name]="user() ?? \'\'" />',
+    })
+    const check = async (major: number, minor: number) => {
+      const angularVersion = { major, minor, patch: 0 }
+      const { diagnostics } = await new TypeChecker({ tsconfig, angularVersion }).check()
+      return diagnostics.map(({ code, category }) => `${code} ${category}`)
+    }
+    expect(await check(22, 3)).toEqual([])
+    expect(await check(21, 0)).toEqual(['NG8102 warning'])
+  })
+})
+
+describe('typeCheckProject', () => {
+  it('returns the path of the tsconfig', () => {
+    const { root: currentDirectory, tsconfig, path } = createProject()
+    const project = (options: object) => typeCheckProject({ currentDirectory, ...options })
+    expect(project({})).toBe(tsconfig)
+    expect(project({ tsconfig: '.' })).toBe(tsconfig)
+    expect(project({ args: ['-p', 'src'] })).toBe(path('src/tsconfig.json'))
+    expect(project({ args: ['-p', 'src'], tsconfig: 'tsconfig.app.json' })).toBe(
+      path('tsconfig.app.json'),
+    )
+  })
+})

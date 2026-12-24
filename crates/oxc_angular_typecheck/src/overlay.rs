@@ -225,24 +225,37 @@ impl FS for OverlayFs {
             || self.0.base.is_some_and(|base| base.directory_exists(path))
     }
     fn get_accessible_entries(&self, path: &str) -> Entries {
-        if let Some(base) = self.0.base {
-            // What is only in memory is a root file by its name, never found by an `include` pattern.
-            return base.get_accessible_entries(path);
-        }
         let key = self.0.key(path);
         let trimmed = if key.len() > tspath::get_root_length(&key) {
             key.trim_end_matches('/')
         } else {
             &key
         };
-        match read(&self.0.files).directories.get(trimmed) {
-            Some(directory) => Entries {
+        let files = read(&self.0.files);
+        let own = files.directories.get(trimmed);
+        let Some(base) = self.0.base else {
+            return own.map_or_else(Entries::default, |directory| Entries {
                 files: directory.files.iter().cloned().collect(),
                 directories: directory.directories.iter().cloned().collect(),
                 symlinks: Some(rustc_hash::FxHashSet::default()),
-            },
-            None => Entries::default(),
+            });
+        };
+        let mut entries = base.get_accessible_entries(path);
+        if let Some(own) = own {
+            // A file that the disk does not have yet.
+            for (known, own) in
+                [(&mut entries.files, &own.files), (&mut entries.directories, &own.directories)]
+            {
+                let before = known.len();
+                let names: rustc_hash::FxHashSet<String> =
+                    known.iter().map(|name| self.0.key(name)).collect();
+                known.extend(own.iter().filter(|name| !names.contains(&self.0.key(name))).cloned());
+                if known.len() > before {
+                    known.sort_unstable();
+                }
+            }
         }
+        entries
     }
     fn stat(&self, path: &str) -> Option<FileInfo> {
         {
@@ -271,6 +284,27 @@ mod tests {
     use tsrs_vfs::FS;
 
     use super::{Overlay, OverlayFs};
+
+    #[test]
+    fn adds_files_to_directories_of_the_disk() {
+        let overlay = Overlay::on_disk();
+        let fs = OverlayFs(std::sync::Arc::clone(&overlay));
+        let directory = env!("CARGO_MANIFEST_DIR").replace('\\', "/");
+        let list = || fs.get_accessible_entries(&directory);
+        let before = list();
+        overlay.set(&format!("{directory}/Cargo.toml"), "");
+        overlay.set(&format!("{directory}/abc.ts"), "");
+        overlay.set(&format!("{directory}/drafts/a/b.ts"), "");
+        let after = list();
+        let added: Vec<_> = after.files.iter().filter(|it| !before.files.contains(it)).collect();
+        assert_eq!(
+            (added, after.files.len()),
+            (vec![&"abc.ts".to_string()], before.files.len() + 1)
+        );
+        assert_eq!(after.directories.len(), before.directories.len() + 1);
+        assert!(after.directories.is_sorted());
+        assert_eq!(fs.get_accessible_entries(&format!("{directory}/drafts/a")).files, ["b.ts"]);
+    }
 
     #[test]
     fn knows_its_directories() {

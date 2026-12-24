@@ -20,6 +20,7 @@ use tsrs_module::ResolutionHost;
 use tsrs_tsoptions::{CompilerOptionsValue, ParseConfigHost, ParsedCommandLine};
 use tsrs_vfs::{FS, bundled};
 
+use crate::compile::unknown_error;
 use crate::diagnostic::{
     Category, Diagnostic, MessageChain, message_of, ng_error_code, sort_and_deduplicate,
 };
@@ -29,9 +30,37 @@ use crate::extended;
 use crate::overlay::{Overlay, OverlayFs};
 
 /// Reads the tsconfig and the files that it extends.
-struct ConfigHost {
+pub(crate) struct ConfigHost {
     fs: Arc<dyn FS>,
     current_directory: String,
+}
+
+impl ConfigHost {
+    pub(crate) fn new(fs: Arc<dyn FS>, current_directory: &str) -> Self {
+        // tsrs panics on relative paths, so none may get past this.
+        let current_directory = tspath::get_normalized_absolute_path(
+            &tspath::normalize_slashes(current_directory),
+            "/",
+        );
+        Self { fs, current_directory }
+    }
+
+    pub(crate) fn absolute_path(&self, path: &str) -> String {
+        tspath::get_normalized_absolute_path(
+            &tspath::normalize_slashes(path),
+            &self.current_directory,
+        )
+    }
+
+    /// `calcProjectFileAndBasePath`: the path of the tsconfig, for the absolute path of itself or
+    /// of its directory.
+    pub(crate) fn project_file(&self, project: &str) -> String {
+        if self.fs.directory_exists(project) {
+            tspath::combine_paths(project, &["tsconfig.json"])
+        } else {
+            project.to_string()
+        }
+    }
 }
 
 impl ParseConfigHost for ConfigHost {
@@ -85,23 +114,18 @@ impl Config {
         files: &Arc<Overlay>,
     ) -> Self {
         let fs: Arc<dyn FS> = Arc::new(bundled::wrap_fs(OverlayFs(Arc::clone(files))));
-        // `calcProjectFileAndBasePath`. tsrs panics on relative paths, so none may get past this.
-        let current_directory = tspath::get_normalized_absolute_path(
-            &tspath::normalize_slashes(current_directory),
-            "/",
-        );
-        let mut project = tspath::get_normalized_absolute_path(
-            &tspath::normalize_slashes(project),
-            &current_directory,
-        );
-        if fs.directory_exists(&project) {
-            project = tspath::combine_paths(&project, &["tsconfig.json"]);
-        }
+        let host = ConfigHost::new(fs, current_directory);
+        let given_project = host.absolute_path(project);
+        let project = host.project_file(&given_project);
         let base_path = tspath::get_directory_path(&project);
-        let host = ConfigHost { fs, current_directory };
 
         let region = Region::new(64 << 10);
-        let result = {
+        let result = if project == given_project && !host.fs.file_exists(&project) {
+            // Upstream asks whether it is a directory, which throws. ngc also prints the stack.
+            Err(unknown_error(format!(
+                "Error: ENOENT: no such file or directory, lstat '{project}'"
+            )))
+        } else {
             let _scope = region.enter();
             // As the command line of tsrs does: the matching of `include` runs on the pool.
             tsrs_compiler::worker_pool()
@@ -127,11 +151,10 @@ impl Config {
         // `readConfiguration` gives TypeScript the options of `angularCompilerOptions` as if they
         // were of the command line. Those that take a word or a path are no use to it like that.
         for (name, value) in &flags {
-            // The only option that ngc itself has on the command line of a type check.
-            if name == "noEmit" && existing_options.is_some_and(|it| !it.no_emit.is_unknown()) {
-                continue;
-            }
             tsrs_tsoptions::parse_compiler_options(name, value, &mut options);
+        }
+        if let Some(existing_options) = existing_options {
+            assign_options(&mut options, existing_options);
         }
         let mut config = Self {
             project,
@@ -360,9 +383,25 @@ fn resolve_against_base_url(options: &mut CompilerOptions, base_url: &str) {
     options.paths_base_path = base_url.to_string();
 }
 
+/// `Object.assign(options, source)`, where an option that has its default value is one that is not
+/// there.
+fn assign_options(options: &mut CompilerOptions, source: &CompilerOptions) {
+    fn assign<T: Clone + Default + PartialEq>(option: &mut T, source: &T) {
+        if *source != T::default() {
+            option.clone_from(source);
+        }
+    }
+    macro_rules! assign_all {
+        ($($field:ident: $name:literal,)*) => {
+            $(assign(&mut options.$field, &source.$field);)*
+        };
+    }
+    tsrs_tsoptions::for_each_compiler_options_field!(assign_all);
+}
+
 /// ngc gives TypeScript no source file for the tsconfig, so an error in it has no place. Only an
 /// error in the syntax of the JSON has one; see [`read_config_file`].
-fn without_place(error: &TsDiagnostic) -> Diagnostic {
+pub(crate) fn without_place(error: &TsDiagnostic) -> Diagnostic {
     Diagnostic::global(error.code(), error.category().into(), message_of(error))
 }
 
@@ -395,9 +434,10 @@ fn read_config(
 fn read_config_file(path: &str, host: &ConfigHost) -> Result<CompilerOptionsValue, Diagnostic> {
     let Some(text) = host.fs.read_file(path) else {
         return Err(Diagnostic::global(
-            5083,
+            5012,
             Category::Error,
-            format!("Cannot read file '{path}'."),
+            // The second part is the message of Node.
+            format!("Cannot read file '{path}': ENOENT: no such file or directory, open '{path}'."),
         ));
     };
     let key = tspath::to_path(path, "", host.fs.use_case_sensitive_file_names());

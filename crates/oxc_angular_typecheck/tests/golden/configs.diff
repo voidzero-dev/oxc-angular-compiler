@@ -1,15 +1,3 @@
-### no tsconfig (exit code)
-@@ -1 +1 @@
--2
-\ No newline at end of file
-+1
-\ No newline at end of file
-
-### no tsconfig
-@@ -1 +1 @@
--Error TS500 at : Error: ENOENT: no such file or directory, lstat '/project/tsconfig.json'
-+Error TS5083 at : Cannot read file '/project/tsconfig.json'.
-
 ### a file that is missing
 @@ -1,6 +1,3 @@
 -Error TS6053 at : File '/project/missing.ngtypecheck.ts' not found.

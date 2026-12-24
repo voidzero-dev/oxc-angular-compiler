@@ -28,6 +28,22 @@ export declare class ModuleCache {
   clear(): void
 }
 
+/**
+ * Type checks a project, and again after changes, as `ngc --noEmit` does.
+ *
+ * Use one per process, and a process for nothing else: an error in the type checker ends the
+ * process, and it keeps memory and threads until the process ends. Nothing of that happens before
+ * the first check.
+ */
+export declare class TypeChecker {
+  /** Remembers what to check. Nothing is read before the first check. */
+  constructor(options?: TypeCheckOptions | undefined | null)
+  /** Says what changed. The next check sees it; one that is running does not. */
+  update(changes: TypeCheckChanges): void
+  /** Checks the project on another thread. Checks run one after the other. */
+  check(output?: TypeCheckOutput | undefined | null): Promise<TypeCheckResult>
+}
+
 /** Angular version for version-conditional behavior. */
 export interface AngularVersion {
   /** Major version number (e.g., 19 for Angular 19.0.0). */
@@ -1663,6 +1679,125 @@ export interface TransformResult {
    * be read back from the member text (`<ns>.ɵɵ…Declaration`).
    */
   dtsDeclarations: Array<DtsDeclaration>
+}
+
+/**
+ * What changed since the last check. All paths are absolute.
+ *
+ * A file in `changed`, `added` or `removed` is as it is on the disk from now on, also if it had a
+ * text in memory before. It does no harm to name one that has not changed.
+ */
+export interface TypeCheckChanges {
+  /** Files with a new content: sources, templates, styles, tsconfigs. */
+  changed?: Array<string>
+  /** Files that were not there. */
+  added?: Array<string>
+  /** Files that are not there any longer. */
+  removed?: Array<string>
+  /** Texts to use instead of those on the disk. */
+  files?: Record<string, string>
+}
+
+/** An error or a warning. */
+export interface TypeCheckDiagnostic {
+  /** The code as `ngc` prints it: `TS2322`, `NG8001`. */
+  code: string
+  category: 'warning' | 'error' | 'suggestion' | 'message'
+  /** The message, with a line for each message that explains it. */
+  message: string
+  /** The messages that explain it, which are in `message` too. */
+  details: Array<TypeCheckMessage>
+  /** Where it is; an error of the configuration is nowhere. */
+  location?: TypeCheckLocation
+  relatedInformation: Array<TypeCheckRelatedInformation>
+}
+
+/** A place in a file. */
+export interface TypeCheckLocation {
+  /**
+   * The path of the source file, or of the template if it is a file of its own. For a template
+   * that is neither in the decorator nor a file, it is as `ngc` prints it:
+   * `/app/main.ts (App template)`.
+   */
+  file: string
+  /** Where it starts, in UTF-16 units, as an index of a JavaScript string. */
+  start: number
+  /** Where it ends. */
+  end: number
+  /** The line of `start`. The first one is 1. */
+  line: number
+  /** The column of `start` in UTF-16 units. The first one is 1. */
+  column: number
+}
+
+/** A message of a diagnostic, and the messages that explain it. */
+export interface TypeCheckMessage {
+  text: string
+  details: Array<TypeCheckMessage>
+}
+
+/** What to type check, and how. */
+export interface TypeCheckOptions {
+  /**
+   * The path of the tsconfig, or of its directory. Default: that of `--project` in `args`, or
+   * `tsconfig.json` in the current directory.
+   */
+  tsconfig?: string
+  /**
+   * Arguments as `ngc` takes them, such as `['--strict', 'false']`. Options of TypeScript in
+   * them win over those of the tsconfig.
+   */
+  args?: Array<string>
+  /** The directory that relative paths start at. Default: that of the process. */
+  currentDirectory?: string
+  /**
+   * Check as this version of Angular does. Default: the newest. `_angularCoreVersion` in the
+   * `angularCompilerOptions` of the tsconfig wins over it.
+   */
+  angularVersion?: AngularVersion
+  /**
+   * How many type checkers work at the same time. Default: that of `--checkers` in `args`, or
+   * 4 (on a machine with fewer cores, as many as there are).
+   */
+  checkers?: number
+  /** Texts to use instead of those on the disk, by the absolute path of the file. */
+  files?: Record<string, string>
+}
+
+/** What a check returns. */
+export interface TypeCheckOutput {
+  /** Whether to return the diagnostics as data. Default: `true`. */
+  diagnostics?: boolean
+  /**
+   * Whether to return the text that `ngc` prints: `'color'` as `ngc` does it, `'plain'` without
+   * the colors. Default: no text.
+   */
+  text?: 'color' | 'plain'
+}
+
+/** The path of the tsconfig that is checked with these options. There may be no such file. */
+export declare function typeCheckProject(options: TypeCheckOptions): string
+
+/** Another place that explains a diagnostic. */
+export interface TypeCheckRelatedInformation {
+  message: string
+  location?: TypeCheckLocation
+}
+
+/** What is wrong with a project. */
+export interface TypeCheckResult {
+  /** In the order in which `ngc` prints them. Empty if they were not asked for. */
+  diagnostics: Array<TypeCheckDiagnostic>
+  /** The text that `ngc` prints. Empty if there is nothing to report, or it was not asked for. */
+  text: string
+  /** Whether the arguments and the tsconfig could be read. If not, nothing else was checked. */
+  isConfigured: boolean
+  /** How many errors there are. */
+  errorCount: number
+  /** How many warnings there are. */
+  warningCount: number
+  /** The exit code of `ngc`: 0 without errors, 1 with errors, 2 if the compiler itself failed. */
+  exitCode: number
 }
 
 export interface Comment {
