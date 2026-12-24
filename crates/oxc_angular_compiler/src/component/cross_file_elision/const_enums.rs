@@ -209,6 +209,15 @@ impl Inner {
         self.resolve_types_from(self.modules.id(&from_file.to_string_lossy()), spec)
     }
 
+    /// Whether the module `file` exports `name`. `None` when that can't be told: one of the
+    /// modules on the way can't be read.
+    pub(super) fn exports_name(&self, file: FileId, name: &str) -> Option<bool> {
+        match self.export_path(file, &[name], 0, &mut Walked::default(), &|_| true) {
+            None => Some(false),
+            Some(is_known) => is_known.then_some(true),
+        }
+    }
+
     /// `at_end` of the binding `path` ends at, when the module `file`
     /// exports `path[0]`: `Some(T::default())` when unsure, `None` when it
     /// doesn't export that name, or `walked` was there already.

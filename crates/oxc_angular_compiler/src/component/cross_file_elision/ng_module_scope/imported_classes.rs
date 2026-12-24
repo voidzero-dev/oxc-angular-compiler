@@ -4,7 +4,7 @@
 use oxc_ast::ast::PropertyDefinition;
 
 use super::*;
-use crate::component::cross_file_elision::is_declaration_file;
+use crate::component::cross_file_elision::{is_declaration_file, real_path};
 use crate::component::decorator_errors::{
     ForeignEntry, ForeignFault, ForeignFaultKind, ForeignFile, ListEntry,
 };
@@ -78,7 +78,7 @@ impl CrossFileAnalyzer {
             ListEntry::Call(call) => refs.push(call_ref(call, &file)?),
         }
         let mut entry = ForeignEntry { count: 0, is_list: false, faults: Vec::new() };
-        let list = ModuleField { name: list, implicit_standalone };
+        let list = ModuleField { name: list, implicit_standalone, file: &file };
         self.inner.collect_faults(&refs, None, list, true, &mut entry, 0)?;
         Some(entry)
     }
@@ -170,7 +170,7 @@ impl Inner {
         &self,
         refs: &[RawRef],
         owner: Option<&str>,
-        list: ModuleField,
+        list: ModuleField<'_>,
         is_direct: bool,
         entry: &mut ForeignEntry,
         depth: u16,
@@ -201,9 +201,9 @@ impl Inner {
                     Undeclared::Undecorated => ForeignFaultKind::Undecorated(if !is_declaration {
                         ForeignFile::Source
                     } else if class.decl.file.contains("node_modules") {
-                        ForeignFile::Library(class.owner)
+                        ForeignFile::Library(class.owner.clone())
                     } else {
-                        ForeignFile::Dependency(class.owner)
+                        ForeignFile::Dependency(class.owner.clone())
                     }),
                     Undeclared::Compiled => {
                         self.exports_no_module(&class).filter(|is_poisoned| *is_poisoned)?;
@@ -212,13 +212,70 @@ impl Inner {
                 }),
             };
             entry.count += 1;
-            if let Some(kind) = kind {
-                // ngtsc finds no identifier for the NgModule of `A.forRoot()`.
-                let is_direct = is_direct && raw.method.is_none();
-                entry.faults.push(ForeignFault { name: class.decl.name, kind, is_direct });
+            // ngtsc finds no identifier for the NgModule of `A.forRoot()`.
+            let is_direct = is_direct && raw.method.is_none();
+            let unimportable =
+                self.unimportable(&class, list.file, is_direct).map(ForeignFaultKind::Unimportable);
+            for kind in [kind, unimportable].into_iter().flatten() {
+                let name = class.decl.name.clone();
+                entry.faults.push(ForeignFault { name, kind, is_direct });
             }
         }
         Some(())
+    }
+
+    /// Why `file` can't import `class`, which the output has to name through a new import: a
+    /// package that doesn't export it, or a relative path that leaves the `rootDirs` of the
+    /// tsconfig (ngtsc's `AbsoluteModuleStrategy` and `LogicalProjectStrategy`). `is_direct`:
+    /// `file` imports it.
+    fn unimportable(&self, class: &ClassRef, file: &str, is_direct: bool) -> Option<String> {
+        let Some(module) = &class.owner else {
+            let roots = self.modules.tsconfig()?.compiler_options.root_dirs.as_deref()?;
+            let path = self.modules.real_path(&class.decl.file);
+            let is_inside = |root: &Path| {
+                // No path in a `node_modules` directory below it is.
+                Path::new(&path).strip_prefix(root).is_ok_and(|inner| {
+                    inner.components().all(|part| part.as_os_str() != "node_modules")
+                })
+            };
+            if class.decl.file == file
+                || roots.is_empty()
+                || roots
+                    .iter()
+                    .any(|root| is_inside(root) || is_inside(Path::new(&real_path(root))))
+            {
+                return None;
+            }
+            let path = path.replace('\\', "/");
+            return Some(format!("The file {path} is outside of the configured 'rootDir'."));
+        };
+        // The module is one that `file` names: another file can resolve it to another package.
+        if is_direct || !self.file_exports(file)?.import_specs.contains(module) {
+            return None;
+        }
+        let entry = self.resolve_types(file, module)?;
+        if self.find_export(&entry, &class.decl.name).as_ref() == Some(&class.decl)
+            || self.export_name(&entry, &class.decl).is_some()
+            || !self.exports_are_known(&entry)
+        {
+            return None;
+        }
+        let entry = self.modules.real_path(&entry).replace('\\', "/");
+        Some(format!("The symbol is not exported from {entry} (module '{module}')."))
+    }
+
+    /// Whether every name `file` exports could be followed to its declaration.
+    fn exports_are_known(&self, file: &str) -> bool {
+        let mut names = Vec::new();
+        self.all_export_names(file, &mut FxHashSet::default(), &mut names, 0);
+        let id = self.modules.id(file);
+        // No module exports this one: it looks for an `export *` that leads nowhere.
+        self.exports_name(id, "*") == Some(false)
+            && names.iter().all(|name| {
+                self.find_export(file, name).is_some()
+                    || self.exports_name(id, name) == Some(true)
+                    || self.namespace_export(file, name, 0, &mut FxHashSet::default()).is_some()
+            })
     }
 
     /// Whether `exports` of the NgModule `class` of a declaration file has a
@@ -400,9 +457,11 @@ enum Undeclared {
 
 /// A list of an NgModule.
 #[derive(Clone, Copy)]
-struct ModuleField {
+struct ModuleField<'f> {
     name: &'static str,
     implicit_standalone: bool,
+    /// The file of the NgModule.
+    file: &'f str,
 }
 
 /// What ngtsc has against a class that Angular compiles in `list`, as far as the class alone tells.
@@ -410,7 +469,7 @@ struct ModuleField {
 /// of the error.
 fn fault_of(
     declared: &Declared,
-    list: ModuleField,
+    list: ModuleField<'_>,
     is_declaration: bool,
 ) -> Option<ForeignFaultKind> {
     if list.name == "declarations" && is_declaration {

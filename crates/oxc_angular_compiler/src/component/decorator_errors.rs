@@ -366,6 +366,8 @@ pub(super) struct ModuleList<'a> {
     /// Whether the list has something this file doesn't show, except what comes
     /// from Angular's own packages.
     pub(super) has_others: bool,
+    /// The error for the first class that the output can't import.
+    unimportable: Option<FatalError>,
 }
 
 pub(super) enum ModuleEntry<'a> {
@@ -418,6 +420,8 @@ pub(crate) enum ForeignFaultKind {
     Poisoned,
     /// It is a class without an Angular decorator.
     Undecorated(ForeignFile),
+    /// It is a class that the output can't import, for this reason.
+    Unimportable(String),
 }
 
 /// The kind of the file of a class, as ngtsc's advice about it tells them apart. A declaration
@@ -456,6 +460,8 @@ struct ReadList<'c, 'a> {
     expr: &'a Expression<'a>,
     name: &'static str,
     class_name: &'a str,
+    /// The name of the NgModule there.
+    class_span: Span,
     foreign: Option<ReadForeign<'c, 'a>>,
     /// The entries read so far.
     index: usize,
@@ -589,11 +595,22 @@ impl<'a> ReadList<'_, 'a> {
     ) -> Result<(), FatalError> {
         let origin = written.and_then(|written| reference_origin(written, self.consts));
         for fault in entry.faults {
-            let origin = origin.filter(|_| fault.is_direct).unwrap_or_else(|| self.expr.span());
-            if let ForeignFaultKind::NoClass = fault.kind {
-                return Err(self.no_class_error(&fault.name, origin));
+            let direct = origin.filter(|_| fault.is_direct);
+            let origin = direct.unwrap_or_else(|| self.expr.span());
+            match fault.kind {
+                ForeignFaultKind::NoClass => {
+                    return Err(self.no_class_error(&fault.name, origin));
+                }
+                ForeignFaultKind::Unimportable(reason) => {
+                    let message = format!("Unable to import class {}.", fault.name);
+                    let origin = direct.unwrap_or(self.class_span);
+                    self.list.unimportable.get_or_insert_with(|| {
+                        FatalError::new(ErrorCode::ImportGenerationFailure, message, origin)
+                            .with_help(reason)
+                    });
+                }
+                _ => self.list.entries.push(ModuleEntry::Fault(fault, origin)),
             }
-            self.list.entries.push(ModuleEntry::Fault(fault, origin));
         }
         self.index += entry.count;
         Ok(())
@@ -683,6 +700,7 @@ pub(super) fn ng_module_errors<'a>(
             expr,
             name,
             class_name,
+            class_span: class.id.as_ref().map_or(class.span, |id| id.span),
             foreign,
             index: 0,
             trail: Trail::default(),
@@ -727,6 +745,12 @@ pub(super) fn ng_module_errors<'a>(
     lists.imports = read("imports").map_err(one)?;
     lists.exports = read("exports").map_err(one)?;
     lists.bootstrap = read("bootstrap").map_err(one)?;
+    let ModuleLists { bootstrap, declarations, imports, exports } = &mut lists;
+    for list in [bootstrap, declarations, imports, exports] {
+        if let Some(error) = list.unimportable.take() {
+            return Err(vec![error]);
+        }
+    }
     for bootstrap in lists.bootstrap.classes() {
         if let Some(id) = &bootstrap.class.id
             && is_standalone(bootstrap.class)

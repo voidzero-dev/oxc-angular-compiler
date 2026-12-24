@@ -1727,12 +1727,9 @@ export const i1 = 'user';
     #[test]
     fn a_library_class_is_named_through_its_entry_point() {
         // `@ws/lib` is a workspace library behind a tsconfig path. ngtsc
-        // names `InnerModule` through it, and fails ("Unable to import class
-        // InnerModule") when the entry point doesn't export it: the list
-        // stays as written then.
-        for (exports, expected) in
-            [("LIST, Dir, InnerModule", "i1.InnerModule"), ("LIST, Dir", "...LIST")]
-        {
+        // names `InnerModule` through it, and has an error when the entry
+        // point doesn't export it.
+        for (exports, is_exported) in [("LIST, Dir, InnerModule", true), ("LIST, Dir", false)] {
             let dir = TempDir::new().unwrap();
             write(
                 &dir,
@@ -1758,12 +1755,17 @@ import { LIST } from '@ws/lib';
 ";
             let path = write(&dir, "src/app.ts", source);
             let options = TransformOptions { tsconfig_path: Some(tsconfig), ..cross_file() };
-            assert_module_imports(
-                path.to_str().unwrap(),
-                source,
-                &[("M", Some(expected))],
-                &options,
-            );
+            let path = path.to_str().unwrap();
+            if is_exported {
+                let expected = &[("M", Some("i1.InnerModule"))];
+                assert_module_imports(path, source, expected, &options);
+                continue;
+            }
+            let allocator = Allocator::default();
+            let result = transform_angular_file(&allocator, path, source, Some(&options), None);
+            let errors: Vec<_> =
+                result.diagnostics.iter().map(|e| e.message.lines().next()).collect();
+            assert_eq!(errors, [Some("Unable to import class InnerModule.")]);
         }
     }
 

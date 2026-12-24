@@ -373,7 +373,9 @@ impl Scope {
     ) {
         let error = match kind {
             // These left the NgModule without metadata.
-            ForeignFaultKind::NoClass | ForeignFaultKind::Compiled => return,
+            ForeignFaultKind::NoClass
+            | ForeignFaultKind::Compiled
+            | ForeignFaultKind::Unimportable(_) => return,
             ForeignFaultKind::Standalone(kind) => standalone_declaration(kind, name, origin),
             ForeignFaultKind::NotStandalone(kind) => {
                 // ngtsc knows the NgModule that declares it only in the same program.
