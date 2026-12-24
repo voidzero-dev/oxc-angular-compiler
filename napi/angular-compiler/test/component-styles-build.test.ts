@@ -73,8 +73,13 @@ function componentStyles(output: Awaited<ReturnType<typeof buildOutput>>): strin
 }
 
 /** Starts `vite build --watch` in `root`. */
-async function watchBuild(root: string, options: PluginOptions = {}, css?: InlineConfig['css']) {
-  const inline = { ...config(root, { minifyComponentStyles: true, ...options }), css }
+async function watchBuild(
+  root: string,
+  options: PluginOptions = {},
+  css?: InlineConfig['css'],
+  worker?: InlineConfig['worker'],
+) {
+  const inline = { ...config(root, { minifyComponentStyles: true, ...options }), css, worker }
   const watcher = (await build({
     ...inline,
     build: { ...inline.build, write: true, outDir: join(root, 'out'), watch: {} },
@@ -320,6 +325,32 @@ export class A {}
     const [file] = readdirSync(join(root, 'out/assets'))
     expect(readFileSync(join(root, 'out/assets', file!), 'utf-8')).toContain('text-1')
   }, 60_000)
+
+  // Vite bundles a worker on its own, in a build that does not watch.
+  it('rebuilds in watch mode when a template used in a web worker is edited', async () => {
+    const root = createProject({
+      'main.ts': "new Worker(new URL('./worker.ts', import.meta.url), { type: 'module' })",
+      'worker.ts': component('').replace("template: ''", "templateUrl: './a.html'"),
+      'a.html': 'text-1',
+    })
+    const { rolldownOptions } = config(root).build!
+    const { ended } = await watchBuild(root, {}, undefined, {
+      format: 'es',
+      plugins: () => config(root).plugins!,
+      rolldownOptions: { external: rolldownOptions!.external },
+    })
+    const worker = () => {
+      const file = readdirSync(join(root, 'out/assets')).find((name) => name.startsWith('worker'))
+      return readFileSync(join(root, 'out/assets', file!), 'utf-8')
+    }
+    await ended()
+    expect(worker()).toContain('text-1')
+
+    const rebuilt = ended()
+    writeFileSync(join(root, 'a.html'), 'text-2')
+    await rebuilt
+    expect(worker()).toContain('text-2')
+  }, 20_000)
 
   it('finds a partial that was missing when the stylesheet is saved', async () => {
     // Like the Angular CLI, which only watches the file with the error.

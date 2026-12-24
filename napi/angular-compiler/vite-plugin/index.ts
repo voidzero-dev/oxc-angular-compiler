@@ -1083,7 +1083,8 @@ export function angular(options: PluginOptions = {}): Plugin[] {
   // Have the bundler of a build watch `files`. The compiler can read thousands
   // of files for each one it compiles, and a call of `addWatchFile` goes to
   // Rolldown: not worth it when Vite builds once, which looks at none of them.
-  // (Another tool may want them all the same, as the bundle's `watchFiles`.)
+  // (Another tool may want them all the same, as the bundle's `watchFiles`. Vite
+  // does in `vite build --watch`, for a web worker: it bundles that once each time.)
   function addWatchFiles(
     context: Pick<Rolldown.PluginContext, 'addWatchFile'> & {
       environment?: object
@@ -1091,7 +1092,8 @@ export function angular(options: PluginOptions = {}): Plugin[] {
     },
     files: Iterable<string>,
   ): void {
-    if (context.environment && context.meta?.watchMode === false) return
+    const isWatched = context.meta?.watchMode !== false || resolvedConfig?.build?.watch
+    if (context.environment && !isWatched) return
     for (const file of files) context.addWatchFile(file)
   }
 
