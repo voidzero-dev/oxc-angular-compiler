@@ -80,7 +80,10 @@ export function jitPlugin({
       async handler(id: string) {
         const template = templates.get(id)
         if (template !== undefined) return checkTemplate(this, id, template)
-        const [, origin, name = ''] = JIT_STYLE_REGEX.exec(id) ?? []
+        const style = JIT_STYLE_REGEX.exec(id)
+        // A file that the app itself imports with `?raw`.
+        if (!style) return
+        const [, origin, name = ''] = style
         const inline = inlineStyles.get(name)
         if (origin === 'inline' && !inline) return
         const stylePath = inline ? `${inline.file}.${inlineStylesExtension}` : name

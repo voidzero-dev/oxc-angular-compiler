@@ -489,6 +489,14 @@ describe('JIT build', () => {
     expect(typeof exports.app).toBe('function')
   }, 60_000)
 
+  it('leaves a file that the app imports with `?raw` to Vite', async () => {
+    const root = partialLibraryApp()
+    write(join(root, 'src/note.txt'), 'a note')
+    write(join(root, 'src/main.ts'), "export { default as app } from './note.txt?raw';\n")
+
+    expect((await evaluate(root, await buildApp(root))).app).toBe('a note')
+  }, 60_000)
+
   it('keeps a pragma that shares its line with code', async () => {
     const root = partialLibraryApp()
     write(join(root, 'src/main.ts'), "export { view } from './view';\n")
@@ -632,6 +640,25 @@ describe('JIT dev server', () => {
       )
       const virtual = await environment.transformRequest('\0virtual:@oxc-angular/jit-compiler')
       expect(virtual!.code).toMatch(/^import "[^"]*\/\.vite\/deps\/@angular_compiler\.js\?v=\w+";/)
+    } finally {
+      await server.close()
+    }
+  }, 60_000)
+
+  it('leaves a file that the app imports with `?raw` to Vite', async () => {
+    const root = partialLibraryApp()
+    write(join(root, 'src/note.txt'), 'a note')
+    const server = await createServer({
+      root,
+      configFile: false,
+      logLevel: 'silent',
+      cacheDir: join(root, '.vite'),
+      server: { middlewareMode: true, ws: false },
+      plugins: [angular({ jit: true, liveReload: false })],
+    })
+    try {
+      const note = await server.environments.client.transformRequest('/src/note.txt?raw')
+      expect(note!.code).toContain('export default "a note"')
     } finally {
       await server.close()
     }
