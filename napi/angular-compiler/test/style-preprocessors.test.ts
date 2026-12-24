@@ -27,7 +27,7 @@ const watchProcess: Plugin = {
 
 beforeEach(() => {
   ranProcess = false
-  root = realpathSync(mkdtempSync(join(tmpdir(), 'style-preprocessors-')))
+  root = realpathSync.native(mkdtempSync(join(tmpdir(), 'style-preprocessors-')))
   const files = {
     'tsconfig.json': '{}',
     'main.ts': `import { Component } from '@angular/core';

@@ -25,7 +25,7 @@ async function start(
   options: PluginOptions = {},
   config: InlineConfig = {},
 ) {
-  const root = realpathSync(mkdtempSync(join(tmpdir(), 'component-styles-dev-')))
+  const root = realpathSync.native(mkdtempSync(join(tmpdir(), 'component-styles-dev-')))
   cleanups.push(() => rmSync(root, { recursive: true, force: true }))
   for (const [file, content] of Object.entries(files)) {
     mkdirSync(dirname(join(root, file)), { recursive: true })

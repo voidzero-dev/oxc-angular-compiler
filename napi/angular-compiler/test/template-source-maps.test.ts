@@ -76,7 +76,7 @@ const write = (file: string, content: string) => {
 }
 
 beforeAll(() => {
-  root = realpathSync(mkdtempSync(join(tmpdir(), 'template-source-maps-')))
+  root = realpathSync.native(mkdtempSync(join(tmpdir(), 'template-source-maps-')))
   for (const [file, content] of Object.entries(FILES)) write(file, content)
   symlinkSync(resolve(import.meta.dirname, '../node_modules'), join(root, 'node_modules'), 'dir')
 })

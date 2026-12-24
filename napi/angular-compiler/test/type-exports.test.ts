@@ -55,7 +55,7 @@ console.log(typed, renamed, Enum.A, value, packageValue);
 }
 
 function config(jit: boolean): InlineConfig & { root: string } {
-  const root = realpathSync(mkdtempSync(join(tmpdir(), 'type-exports-')))
+  const root = realpathSync.native(mkdtempSync(join(tmpdir(), 'type-exports-')))
   cleanups.push(() => rmSync(root, { recursive: true, force: true }))
   for (const [file, content] of Object.entries(files)) {
     mkdirSync(dirname(join(root, file)), { recursive: true })

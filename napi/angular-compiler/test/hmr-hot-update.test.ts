@@ -11,7 +11,7 @@
  * HMR updates for global stylesheets and prevented PostCSS/Tailwind from
  * processing changes.
  */
-import { mkdirSync, mkdtempSync, renameSync, rmSync, writeFileSync } from 'node:fs'
+import { mkdirSync, mkdtempSync, realpathSync, renameSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 
@@ -39,7 +39,7 @@ const COMPONENT_SOURCE = `
 `
 
 beforeAll(() => {
-  tempDir = mkdtempSync(join(tmpdir(), 'hmr-test-'))
+  tempDir = realpathSync.native(mkdtempSync(join(tmpdir(), 'hmr-test-')))
   appDir = join(tempDir, 'src', 'app')
   mkdirSync(appDir, { recursive: true })
 
@@ -57,7 +57,10 @@ afterAll(() => {
 })
 
 function getAngularPlugin(options: Parameters<typeof angular>[0] = { liveReload: true }) {
-  const plugin = angular(options).find((candidate) => candidate.name === '@oxc-angular/vite')
+  // The ids of components are lowercase on a disk that ignores case. Here they are the same on all.
+  const plugin = angular({ caseSensitiveFileNames: true, ...options }).find(
+    (candidate) => candidate.name === '@oxc-angular/vite',
+  )
 
   if (!plugin) {
     throw new Error('Failed to find @oxc-angular/vite plugin')
@@ -199,7 +202,7 @@ async function setupPluginWithServer(plugin: Plugin) {
  * Transform a component that references external template + style files,
  * populating resourceToComponent and componentIds.
  */
-async function transformComponent(plugin: Plugin) {
+async function transformComponent(plugin: Plugin, id = componentPath) {
   if (!plugin.transform || typeof plugin.transform === 'function') {
     throw new Error('Expected plugin transform handler')
   }
@@ -214,7 +217,7 @@ async function transformComponent(plugin: Plugin) {
       },
     } as any,
     COMPONENT_SOURCE,
-    componentPath,
+    id,
   )
   return watched
 }
@@ -713,9 +716,9 @@ describe('pendingHmrUpdates race condition', () => {
   it('triggers full reload for a class change while a template update is pending', async () => {
     const plugin = getAngularPlugin()
     const mockServer = await setupPluginWithServer(plugin)
-    await transformComponent(plugin)
     const component = normalizePath(componentPath)
     const template = normalizePath(templatePath)
+    await transformComponent(plugin, component)
     const save = (file: string) =>
       callHandleHotUpdate(plugin, createMockHmrContext(file, [{ id: file }], mockServer))
     const updates = () => mockServer._wsMessages.map((m: any) => m.event ?? m.type)
@@ -733,7 +736,7 @@ describe('pendingHmrUpdates race condition', () => {
 
       // The reload compiles the new template, so no update is left to serve.
       const middleware = (mockServer.middlewares.use as ReturnType<typeof vi.fn>).mock.calls[0]![0]
-      expect(await invokeAngularMiddleware(middleware, `${componentPath}@AppComponent`)).toBe('')
+      expect(await invokeAngularMiddleware(middleware, `${component}@AppComponent`)).toBe('')
     } finally {
       writeFileSync(componentPath, COMPONENT_SOURCE)
     }
@@ -2466,6 +2469,38 @@ describe('@ng/component endpoint resolves the styles per class', () => {
 
     const body = await invokeAngularMiddleware(getMiddleware(mockServer), id)
     expect(body).toContain('function RootComponent_UpdateMetadata(RootComponent')
+    expect(body).toContain('two')
+  })
+
+  // ngtsc's `getCanonicalFileName`, as on macOS and Windows.
+  it('knows a component by its lowercase path if the disk ignores case', async () => {
+    const plugin = getAngularPlugin({
+      liveReload: true,
+      rootDirs: [appDir],
+      caseSensitiveFileNames: false,
+    })
+    const mockServer = await setupPluginWithRealConfig(plugin)
+
+    const htmlPath = normalizePath(join(appDir, 'Ps-Case.component.html'))
+    const casePath = normalizePath(join(appDir, 'Ps-Case.component.ts'))
+    writeFileSync(htmlPath, '<p>one</p>')
+    const source = `
+      import { Component } from '@angular/core';
+      @Component({ selector: 'app-ps-case', templateUrl: './Ps-Case.component.html' })
+      export class CaseComponent {}
+    `
+    writeFileSync(casePath, source)
+    const transformed = await transformSource(plugin, source, casePath)
+    const id = 'ps-case.component.ts@CaseComponent'
+    expect(transformed?.code).toContain(`"${encodeURIComponent(id)}"`)
+
+    writeFileSync(htmlPath, '<p>two</p>')
+    const ctx = createMockHmrContext(htmlPath, [{ id: htmlPath }], mockServer)
+    await callHandleHotUpdate(plugin, ctx)
+    expectDispatched(mockServer, id)
+
+    const body = await invokeAngularMiddleware(getMiddleware(mockServer), id)
+    expect(body).toContain('function CaseComponent_UpdateMetadata(CaseComponent')
     expect(body).toContain('two')
   })
 

@@ -37,7 +37,7 @@ const componentSource = (selector: string, styleUrl: string) => `
 beforeAll(() => {
   // realpath: Sass canonicalizes loaded URLs (macOS /var -> /private/var),
   // and watcher events use canonical paths too.
-  tempDir = realpathSync(mkdtempSync(join(tmpdir(), 'style-deps-hmr-test-')))
+  tempDir = realpathSync.native(mkdtempSync(join(tmpdir(), 'style-deps-hmr-test-')))
   appDir = join(tempDir, 'src', 'app')
   mkdirSync(appDir, { recursive: true })
 
@@ -57,7 +57,8 @@ afterAll(() => {
 })
 
 function getAngularPlugin() {
-  const plugin = angular({ liveReload: true }).find(
+  // The ids of components are lowercase on a disk that ignores case. Here they are the same on all.
+  const plugin = angular({ liveReload: true, caseSensitiveFileNames: true }).find(
     (candidate) => candidate.name === '@oxc-angular/vite',
   )
 
