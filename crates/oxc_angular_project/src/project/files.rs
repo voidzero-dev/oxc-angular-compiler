@@ -64,6 +64,13 @@ impl Files {
         id
     }
 
+    /// The id of a path, if it has one.
+    pub fn find(&self, path: &str) -> Option<FileId> {
+        let hash = FxBuildHasher.hash_one(path);
+        let ids = &self.ids[(hash >> 48) as usize % PARTS];
+        ids.read().unwrap_or_else(PoisonError::into_inner).get(path).copied()
+    }
+
     /// The path of a file.
     pub fn path(&self, file: FileId) -> &str {
         self.paths.get(file.0).get().expect("an id is given with its path")
