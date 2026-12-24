@@ -1004,6 +1004,21 @@ export function angular(options: PluginOptions = {}): Plugin[] {
     }
   }
 
+  // Have the bundler of a build watch `files`. The compiler can read thousands
+  // of files for each one it compiles, and a call of `addWatchFile` goes to
+  // Rolldown: not worth it when Vite builds once, which looks at none of them.
+  // (Another tool may want them all the same, as the bundle's `watchFiles`.)
+  function addWatchFiles(
+    context: Pick<Rolldown.PluginContext, 'addWatchFile'> & {
+      environment?: object
+      meta?: { watchMode: boolean }
+    },
+    files: Iterable<string>,
+  ): void {
+    if (context.environment && context.meta?.watchMode === false) return
+    for (const file of files) context.addWatchFile(file)
+  }
+
   function transformFile(
     code: string,
     id: string,
@@ -2437,7 +2452,7 @@ export function angular(options: PluginOptions = {}): Plugin[] {
               isAbsolute(dep) ? dep : resolve(fileDir, dep),
             )
             if (!watchMode) {
-              for (const dep of readDeps) this.addWatchFile(dep)
+              addWatchFiles(this, readDeps)
             } else if (viteServer) {
               recordScriptDeps(id, readDeps.map(normalizePath))
               for (const dep of readDeps) watchFile(dep)
@@ -2662,15 +2677,13 @@ export function angular(options: PluginOptions = {}): Plugin[] {
           // A partial of a stylesheet is no dependency of the compiler. Its
           // owners' CSS is dropped by `watchChange`, once it is watched.
           if (!watchMode) {
-            for (const dep of allDeps) this.addWatchFile(dep)
+            addWatchFiles(this, allDeps)
             // `dependencies` has every stylesheet, without the script files the
             // compiler read, which can be thousands.
             for (const dep of dependencies) {
-              for (const partial of styleDepsCache.get(normalizePath(dep)) ?? []) {
-                this.addWatchFile(partial)
-              }
+              addWatchFiles(this, styleDepsCache.get(normalizePath(dep)) ?? [])
             }
-            for (const dep of inlineStyleDeps ?? []) this.addWatchFile(dep)
+            addWatchFiles(this, inlineStyleDeps ?? [])
           }
 
           // Report errors and warnings

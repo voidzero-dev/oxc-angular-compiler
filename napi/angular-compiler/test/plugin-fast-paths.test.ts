@@ -145,7 +145,7 @@ async function setupPlugin(
   return mockServer
 }
 
-async function transform(plugin: Plugin, source: string, path: string) {
+async function transform(plugin: Plugin, source: string, path: string, context: object = {}) {
   if (!plugin.transform || typeof plugin.transform === 'function') {
     throw new Error('Expected plugin transform handler')
   }
@@ -165,6 +165,7 @@ async function transform(plugin: Plugin, source: string, path: string) {
       addWatchFile(file: string) {
         watched.push(normalizePath(file))
       },
+      ...context,
     } as any,
     source,
     // Vite hands the plugin forward-slash module ids, also on Windows.
@@ -536,6 +537,28 @@ describe('files the compiler read from other modules', () => {
     expect(code).toContain('v = 1 /* E.A */')
     expect(code).not.toContain("'./e'")
     expect(watched).toContain(normalizePath(join(dir, 'e.ts')))
+  })
+
+  it('are not handed to the bundler when Vite builds once', async () => {
+    const dir = join(appDir, 'enum-build-once')
+    mkdirSync(dir, { recursive: true })
+    const enumPath = join(dir, 'e.ts')
+    writeFileSync(enumPath, enumFile)
+    const plugin = getAngularPlugin()
+    await setupPlugin(plugin, 'build')
+    const watchedWith = async (context: object) => {
+      const path = join(dir, 'enum.component.ts')
+      return (await transform(plugin, component, path, context)).watched
+    }
+
+    expect(await watchedWith({ environment: {}, meta: { watchMode: false } })).toEqual([])
+    // `vite build --watch`, and Rolldown without Vite
+    for (const context of [
+      { environment: {}, meta: { watchMode: true } },
+      { meta: { watchMode: false } },
+    ]) {
+      expect(await watchedWith(context)).toContain(normalizePath(enumPath))
+    }
   })
 
   describe('are looked up once for the files compiled together', () => {
