@@ -9,6 +9,7 @@ use tsrs_core::P;
 
 use crate::check_file::{CheckFile, ClassesById, TemplateFinding};
 use crate::diagnostic::{Diagnostic, message_of, related_of};
+use crate::kept::Found;
 use crate::probe::decide;
 use crate::session::{ProgramChanges, Session, UpdateStats};
 use crate::tcb_util::get_source_location;
@@ -130,6 +131,8 @@ impl Session {
             })
             .map(|file| file.source.name.as_str())
             .collect();
+        // What else is in them than their text is not compared.
+        self.forget_check_files(files.iter().map(|file| file.path.as_str()));
         self.update(ProgramChanges {
             changed: &changed,
             check_files: &check_files,
@@ -143,6 +146,48 @@ impl Session {
     /// The files have to be in the program: see [`set_check_files`](Self::set_check_files). Each
     /// type checker answers all questions about a file right after it has checked it.
     pub fn template_diagnostics(&self, files: &[CheckFile]) -> Vec<TemplateDiagnostics> {
+        self.find_template_diagnostics(&files.iter().collect::<Vec<_>>())
+    }
+
+    /// The same, but what is known since an earlier program is not asked again. The files have to be
+    /// those that the session was given last: that something else than the text of one is different
+    /// is only noticed when it is given to the session.
+    pub(crate) fn known_template_diagnostics(
+        &self,
+        files: &[CheckFile],
+    ) -> Vec<TemplateDiagnostics> {
+        let unknown: Vec<&CheckFile> = {
+            let kept = self.kept();
+            // A block in the source has the source checked too, which other files see.
+            let is_known = |file: &&CheckFile| {
+                file.inline_source.is_none() && kept.templates.contains_key(&self.path(&file.path))
+            };
+            files.iter().filter(|file| !is_known(file)).collect()
+        };
+        let mut found = self.find_template_diagnostics(&unknown).into_iter();
+        let mut unknown = unknown.into_iter().peekable();
+        let mut kept = self.kept();
+        let all = files.iter().map(|file| {
+            let path = self.path(&file.path);
+            let is_unknown = |other: &&CheckFile| std::ptr::eq(*other, file);
+            let Some(found) = unknown.next_if(is_unknown).and_then(|_| found.next()) else {
+                let known = kept.templates.get(&path);
+                return known.map_or_default(|(_, found)| found.result.clone());
+            };
+            let node = self.file(&file.path);
+            if file.inline_source.is_none()
+                && node.is_some_and(|node| !kept.is_never_kept(self.program, node))
+            {
+                let source = self.path(&file.source.name);
+                let found = Found::new(&path, found.clone(), |name| self.path(name));
+                kept.templates.insert(path, (source, found));
+            }
+            found
+        });
+        all.collect()
+    }
+
+    fn find_template_diagnostics(&self, files: &[&CheckFile]) -> Vec<TemplateDiagnostics> {
         // What to ask: for each file, the source if it has blocks, and the type-check file.
         // The type-check file comes last, so the questions wait for it.
         let mut asked = Vec::new();
@@ -162,7 +207,7 @@ impl Session {
             let Some(&(index, is_check_file)) = owners.get(&node.addr()) else {
                 return FoundInFile::default();
             };
-            let file = &files[index];
+            let file = files[index];
             let mut diagnostics = self.semantic_diagnostics_of(context, checker, node);
             if is_check_file && file.copied_source && !diagnostics.is_empty() {
                 let ranges = generated_code_ranges(node);
@@ -189,7 +234,7 @@ impl Session {
         let mut results: Vec<TemplateDiagnostics> =
             files.iter().map(|_| TemplateDiagnostics::default()).collect();
         for ((index, ..), found) in asked.into_iter().zip(found) {
-            let (file, result) = (&files[index], &mut results[index]);
+            let (file, result) = (files[index], &mut results[index]);
             result.type_checks.extend(found.diagnostics);
             let classes = ClassesById::new(&file.classes);
             let report = |findings: Vec<TemplateFinding>| {

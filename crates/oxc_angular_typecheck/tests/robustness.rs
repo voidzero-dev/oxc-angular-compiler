@@ -5,11 +5,12 @@ use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::Arc;
 
 use oxc_angular_typecheck::compile::{Compilation, Stages};
+use oxc_angular_typecheck::driver::read_configuration;
 use oxc_angular_typecheck::extended::ExtendedTemplateChecker;
 use oxc_angular_typecheck::format::{
     FormatHost, error_summary_text, format_diagnostics, format_diagnostics_with_color_and_context,
 };
-use oxc_angular_typecheck::{Config, Diagnostic, Overlay, Session};
+use oxc_angular_typecheck::{Changes, Config, Diagnostic, NgProgram, Overlay, Session};
 use serde_json::{Value, json};
 use tsrs_tsoptions::OPTIONS_DECLARATIONS;
 
@@ -526,4 +527,62 @@ fn random_edits() {
     }
     println!("{runs} programs with {found} diagnostics");
     assert!(panics.is_empty(), "panics: {panics:#?}");
+}
+
+/// Projects that are larger than most, opened and changed.
+#[test]
+fn large_projects() {
+    let overlay = Overlay::in_memory();
+    overlay.set(
+        "/node_modules/@angular/core/index.d.ts",
+        "export declare const Component: any;\nexport declare const Directive: any;\n",
+    );
+    overlay.set("/node_modules/@angular/core/package.json", r#"{ "types": "index.d.ts" }"#);
+    let tsconfig = r#"{ "compilerOptions": { "strict": true, "types": [], "lib": ["es2022", "dom"],
+        "moduleResolution": "bundler", "module": "es2022" }, "include": ["src"] }"#;
+    overlay.set("/tsconfig.json", tsconfig);
+    let component = |name: &str, template: &str| {
+        format!(
+            "import {{ Component }} from '@angular/core';\n\
+             @Component({{ selector: 'x-{name}', template: `{template}` }})\n\
+             export class {name} {{ value: string = ''; }}\n"
+        )
+    };
+    // Few of the files have a component, and each imports the next one: the last one the first.
+    let count = 5000;
+    for index in 0..count {
+        let next = (index + 1) % count;
+        let text = format!(
+            "import {{ f{next} }} from './f{next}';\n\
+             export function f{index}(): number {{ return f{next}() + {index}; }}\n"
+        );
+        overlay.set(&format!("/src/f{index}.ts"), text);
+    }
+    let elements = "<b [title]=\"value\" (click)=\"value = ''\">{{ value }}</b>\n".repeat(10_000);
+    overlay.set("/src/elements.ts", component("Elements", &elements));
+    overlay.set("/src/small.ts", component("Small", "{{ value }}"));
+    let statements = "export const text: string = 'a line of a file that nobody has written';\n";
+    let long: String =
+        (0..20_000).map(|index| statements.replace("text", &format!("t{index}"))).collect();
+    overlay.set("/src/long.ts", long.as_str());
+
+    let options = cases::one_checker();
+    let config = read_configuration("/tsconfig.json", "/", &overlay);
+    let mut program = NgProgram::open(config, &overlay, options);
+    let codes = |program: &NgProgram| -> Vec<i32> {
+        program.stages().gather().iter().map(|diagnostic| diagnostic.code).collect()
+    };
+    assert_eq!(codes(&program), Vec::<i32>::new());
+    let edits = [
+        ("/src/elements.ts", component("Elements", &elements.replace("{{ value }}", "{{ x }}"))),
+        ("/src/small.ts", component("Small", "{{ missing }}")),
+        ("/src/long.ts", long + "export const last: number = t0;\n"),
+        ("/src/f0.ts", "export function f0(): string { return ''; }\n".to_string()),
+    ];
+    // Templates are only checked if there is no other error.
+    for ((path, text), count) in edits.into_iter().zip([10_000, 10_001, 1, 2]) {
+        let texts = vec![(path.to_string(), Some(Arc::from(text)))];
+        program = program.update(&Changes { texts, ..Changes::default() });
+        assert_eq!(codes(&program).len(), count, "{path}");
+    }
 }

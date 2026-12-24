@@ -17,6 +17,8 @@ use tsrs_vfs::{Entries, FS, FileInfo, FileMode, osvfs};
 struct File {
     text: Arc<str>,
     version: u64,
+    /// See [`Overlay::set_generated`].
+    is_generated: bool,
 }
 
 #[derive(Default)]
@@ -45,7 +47,7 @@ pub struct Overlay {
 }
 
 /// The directory that a path is in, and its name there; `None` for a root.
-fn split(path: &str) -> Option<(&str, &str)> {
+pub(crate) fn split(path: &str) -> Option<(&str, &str)> {
     let (directory, name) = path.trim_end_matches('/').rsplit_once('/')?;
     if name.is_empty() {
         return None;
@@ -79,6 +81,14 @@ impl Overlay {
         tspath::get_canonical_file_name(path, self.case_sensitive)
     }
 
+    fn find<'f>(&self, files: &'f Files, path: &str) -> Option<&'f File> {
+        if self.case_sensitive {
+            files.by_path.get(path)
+        } else {
+            files.by_path.get(&self.key(path))
+        }
+    }
+
     /// Adds or replaces a file. Returns whether its text changed.
     pub fn set(&self, path: &str, text: impl Into<Arc<str>> + AsRef<str>) -> bool {
         self.insert(path, text, true)
@@ -93,14 +103,18 @@ impl Overlay {
     fn insert(&self, path: &str, text: impl Into<Arc<str>> + AsRef<str>, is_listed: bool) -> bool {
         let mut files = write(&self.files);
         let key = self.key(path);
-        let known = files.by_path.get(&key);
-        if known.is_some_and(|file| *file.text == *text.as_ref()) {
+        let known = files.by_path.get_mut(&key);
+        let was_listed = known.as_ref().is_some_and(|file| !file.is_generated);
+        if let Some(file) = known
+            && *file.text == *text.as_ref()
+            && was_listed == is_listed
+        {
             return false;
         }
-        let is_new = known.is_none() && is_listed;
+        let is_new = !was_listed && is_listed;
         files.version += 1;
         let version = files.version;
-        files.by_path.insert(key, File { text: text.into(), version });
+        files.by_path.insert(key, File { text: text.into(), version, is_generated: !is_listed });
         if is_new && let Some((directory, name)) = split(path) {
             let is_new = !files.directories.contains_key(&self.key(directory));
             files
@@ -156,7 +170,7 @@ impl Overlay {
 
     /// The text of an in-memory file.
     pub fn text(&self, path: &str) -> Option<Arc<str>> {
-        read(&self.files).by_path.get(&self.key(path)).map(|file| Arc::clone(&file.text))
+        self.find(&read(&self.files), path).map(|file| Arc::clone(&file.text))
     }
 
     /// The text of a file, in memory or on the disk.
@@ -167,9 +181,14 @@ impl Overlay {
         }
     }
 
+    /// Whether a file was added by [`Self::set_generated`].
+    pub(crate) fn is_generated(&self, path: &str) -> bool {
+        self.find(&read(&self.files), path).is_some_and(|file| file.is_generated)
+    }
+
     /// Whether there is a file, in memory or on the disk.
     pub fn exists(&self, path: &str) -> bool {
-        read(&self.files).by_path.contains_key(&self.key(path))
+        self.find(&read(&self.files), path).is_some()
             || self.base.is_some_and(|base| base.file_exists(path))
     }
 
@@ -260,7 +279,7 @@ impl FS for OverlayFs {
     fn stat(&self, path: &str) -> Option<FileInfo> {
         {
             let files = read(&self.0.files);
-            if let Some(file) = files.by_path.get(&self.0.key(path)) {
+            if let Some(file) = self.0.find(&files, path) {
                 return Some(FileInfo {
                     name: path.to_string(),
                     size: i64::try_from(file.text.len()).unwrap_or(i64::MAX),

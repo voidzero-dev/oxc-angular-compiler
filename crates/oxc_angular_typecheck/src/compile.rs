@@ -152,7 +152,7 @@ impl<'s> Stages<'s> {
     /// `getTemplateDiagnostics` and `runAdditionalChecks`.
     fn templates(&self, diagnostics: &mut Vec<Diagnostic>) {
         let compilation = self.compilation;
-        let mut templates = self.session.template_diagnostics(&compilation.check_files);
+        let mut templates = self.session.known_template_diagnostics(&compilation.check_files);
         let check_files: FxHashMap<&str, usize> = compilation
             .check_files
             .iter()
