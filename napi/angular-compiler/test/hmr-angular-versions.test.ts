@@ -179,7 +179,7 @@ describe('the HMR code by Angular version', () => {
     ['19.1.1', 'ShadowDom', 'full-reload'],
     ['19.1.2', 'ShadowDom', 'angular:component-update'],
   ])('of %s for %s: an edit is a %s', async (version, encapsulation, event) => {
-    const { transform, edit } = await serve(version)
+    const { transform, edit, get } = await serve(version)
     const files = Object.fromEntries(
       ['x.ts', 'x.html', 'x.css'].map((name) => [name, join(root, 'src', name)]),
     )
@@ -199,19 +199,26 @@ describe('the HMR code by Angular version', () => {
     expect(code.includes('X_HmrLoad')).toBe(isUpdate)
     expect(code.includes('Y_HmrLoad')).toBe(version !== '19.0.0')
 
-    const events = async (file: string) =>
-      (await edit(files[file])).map((message) => message.event ?? message.type)
-    expect(await events('x.html')).toEqual(isUpdate ? [event, event] : [event])
-    expect(await events('x.css')).toEqual(isUpdate ? [event, event] : [event])
+    // The classes that an edit updates, or the reload. The page loads each update.
+    const updated = async (file: string, text: string) => {
+      writeFileSync(files[file], text)
+      const sent: string[] = []
+      for (const { type, event, data } of [...(await edit(files[file]))]) {
+        sent.push(event === undefined ? type : decodeURIComponent(data.id).split('@')[1])
+        if (data) expect(await get(`/@ng/component?c=${data.id}&t=${data.timestamp}`)).not.toBe('')
+      }
+      return sent
+    }
+    expect(await updated('x.html', '<b>two</b>')).toEqual(isUpdate ? ['X'] : [event])
+    expect(await updated('x.css', 'b { color: blue }')).toEqual(isUpdate ? ['X'] : [event])
+    // Nothing tells whether it is what a component without HMR code has.
+    expect(await updated('x.html', '<b>two</b>')).toEqual(isUpdate ? [] : [event])
     // An edit of `Y` alone, and one of `X` alone.
-    writeFileSync(files['x.ts'], source.replace("template: 'y'", "template: 'z'"))
-    expect(await events('x.ts')).toEqual(
-      version === '19.0.0'
-        ? ['full-reload']
-        : Array(isUpdate ? 2 : 1).fill('angular:component-update'),
+    const edited = source.replace("template: 'y'", "template: 'z'")
+    expect(await updated('x.ts', edited)).toEqual(version === '19.0.0' ? [event] : ['Y'])
+    expect(await updated('x.ts', edited.replace('left: 0', 'left: 1px'))).toEqual(
+      isUpdate ? ['X'] : [event],
     )
-    writeFileSync(files['x.ts'], source.replace('left: 0', 'left: 1px'))
-    expect(await events('x.ts')).toEqual(isUpdate ? [event, event] : [event])
   })
 
   it('is that of `generateHmrModule` with a version', () => {

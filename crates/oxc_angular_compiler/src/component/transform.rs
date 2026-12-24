@@ -16,6 +16,7 @@ use oxc_ast::ast::{
 };
 use oxc_diagnostics::{LabeledSpan, OxcDiagnostic, Severity};
 use oxc_parser::Parser;
+use oxc_sourcemap::{SourceMap, Token};
 use oxc_span::{GetSpan, SourceType, Span};
 use oxc_str::Ident;
 
@@ -702,12 +703,12 @@ pub struct TransformResult {
     /// longer reads it and uses [`Self::hmr_fingerprint`] instead.
     pub component_decorators: IndexMap<String, String>,
 
-    /// For HMR: the fingerprint of the source with the inline `template` /
-    /// `styles` values of the compiled components left out (see
+    /// For HMR: the fingerprint of the source with the templates and styles of
+    /// the compiled components left out (see
     /// [`super::component_hmr_fingerprint`]). A build tool compares it with
     /// the fingerprint of the edited file, taken for the same class names:
-    /// when they are equal, only those values changed and an HMR update is
-    /// enough. `None` unless `hmr` is on.
+    /// when they are equal, only those changed and HMR updates are enough.
+    /// `None` unless `hmr` is on.
     pub hmr_fingerprint: Option<String>,
 
     /// For HMR: whether a component of the file has no HMR code, because the
@@ -715,6 +716,9 @@ pub struct TransformResult {
     /// place in the file has no room for it. A new template or stylesheet of
     /// the file may be for this component, which takes a reload of the page.
     pub has_component_without_hmr: bool,
+
+    /// The compiled components, in source order. Empty unless `hmr` is on.
+    pub hmr_components: Vec<HmrComponent>,
 
     /// Compilation diagnostics (errors and warnings).
     pub diagnostics: Vec<OxcDiagnostic>,
@@ -1614,10 +1618,10 @@ impl JitSelfAlias {
     /// The alias for `class`, when it has a decorator that isn't Angular's and
     /// reads itself. Angular's return the class they get, so without another
     /// one `A` is the same class everywhere.
-    fn new(
+    fn new<'s>(
         class: &oxc_ast::ast::Class<'_>,
         program: &Program<'_>,
-        scoping: &oxc_semantic::Scoping,
+        scoping: impl FnOnce() -> &'s oxc_semantic::Scoping,
         string_consts: &crate::directive::StringConsts<'_>,
         names: &mut JitKeyTemps,
     ) -> Option<Self> {
@@ -1652,6 +1656,8 @@ impl JitSelfAlias {
             return None;
         }
         let id = class.id.as_ref()?;
+        // It gives the class its symbol.
+        let scoping = scoping();
         let mut reads =
             SelfReads { scoping, class: id.symbol_id.get()?, spans: std::vec::Vec::new() };
         oxc_ast_visit::Visit::visit_class_body(&mut reads, &class.body);
@@ -1665,8 +1671,9 @@ impl JitSelfAlias {
 struct JitDecoratorScope<'s> {
     /// The file's bindings, to tell a decorator or initializer API that a
     /// local declaration shadows from the import: ngtsc resolves them through
-    /// the type checker. `None` where only top-level classes are read.
-    scoping: Option<&'s oxc_semantic::Scoping>,
+    /// the type checker. `None` for a top-level class, where the file's imports
+    /// and top-level declarations tell.
+    bindings: Option<&'s dyn FileBindings>,
     /// The edits of the classes lowered inside the class's member and
     /// constructor parameter decorators. They go with the decorator text the
     /// class moves.
@@ -1674,6 +1681,31 @@ struct JitDecoratorScope<'s> {
     angular_version: Option<AngularVersion>,
     /// With `emitDecoratorMetadata`.
     metadata: Option<&'s dyn TypeMetadata>,
+}
+
+/// The bindings of a file. Few files need them in JIT mode, so the first use
+/// makes them.
+trait FileBindings {
+    fn scoping(&self) -> &oxc_semantic::Scoping;
+}
+
+struct LazyBindings<'p, 'a> {
+    program: &'p Program<'a>,
+    source: &'p str,
+    semantic: std::cell::OnceCell<oxc_semantic::Semantic<'p>>,
+}
+
+impl FileBindings for LazyBindings<'_, '_> {
+    fn scoping(&self) -> &oxc_semantic::Scoping {
+        let build = || {
+            oxc_semantic::SemanticBuilder::new()
+                // For the type of an enum (see `decorator_metadata`).
+                .with_enum_eval(self.source.contains("enum"))
+                .build(self.program)
+                .semantic
+        };
+        self.semantic.get_or_init(build).scoping()
+    }
 }
 
 /// The arguments of a `__metadata` call: a key and a type.
@@ -1697,7 +1729,7 @@ impl JitDecoratorScope<'_> {
     /// Whether `expr`'s leading name (`Input` in `Input()`, `ng` in
     /// `ng.Input()`) is bound by a local declaration, not by an import.
     fn binds_locally(&self, expr: &Expression<'_>) -> bool {
-        let Some(scoping) = self.scoping else { return false };
+        let Some(bindings) = self.bindings else { return false };
         let mut expr = expr;
         let id = loop {
             match expr {
@@ -1707,6 +1739,7 @@ impl JitDecoratorScope<'_> {
                 _ => return false,
             }
         };
+        let scoping = bindings.scoping();
         id.reference_id
             .get()
             .and_then(|reference| scoping.get_reference(reference).symbol_id())
@@ -1745,8 +1778,8 @@ impl JitDecoratorScope<'_> {
                 }
             }
         }
-        let Some(scoping) = self.scoping else { return false };
-        let mut reads = Reads { scoping, span: expr.span(), found: false };
+        let Some(bindings) = self.bindings else { return false };
+        let mut reads = Reads { scoping: bindings.scoping(), span: expr.span(), found: false };
         oxc_ast_visit::Visit::visit_expression(&mut reads, expr);
         reads.found
     }
@@ -1991,7 +2024,7 @@ fn extract_jit_ctor_params(
     for (index, param) in crate::util::ctor_params(&ctor.value.params).enumerate() {
         let type_name = param
             .type_annotation
-            .map(|ann| jit_param_type(&ann.type_annotation, class, consts, scope.scoping));
+            .map(|ann| jit_param_type(&ann.type_annotation, class, consts, scope.bindings));
 
         // Angular's decorators go into ctorParameters, by their written name.
         // The gate is the `@angular/core` import alone, like ngtsc's
@@ -3187,7 +3220,7 @@ fn jit_param_type<'a>(
     type_annotation: &oxc_ast::ast::TSType<'a>,
     class: &oxc_ast::ast::Class<'a>,
     consts: &crate::directive::StringConsts<'_>,
-    scoping: Option<&oxc_semantic::Scoping>,
+    bindings: Option<&dyn FileBindings>,
 ) -> String {
     use oxc_ast::ast::{TSLiteral, TSType};
     let name = match type_annotation {
@@ -3208,11 +3241,12 @@ fn jit_param_type<'a>(
             let mut non_null =
                 union.types.iter().filter(|t| !matches!(t, TSType::TSNullKeyword(_)));
             return match (non_null.next(), non_null.next()) {
-                (Some(only), None) => jit_param_type(only, class, consts, scoping),
+                (Some(only), None) => jit_param_type(only, class, consts, bindings),
                 _ => "undefined".to_string(),
             };
         }
         TSType::TSTypeReference(type_ref) => {
+            let scoping = bindings.map(FileBindings::scoping);
             if type_ref_has_no_value(type_ref, class, consts, scoping) {
                 "undefined"
             } else {
@@ -3763,7 +3797,7 @@ struct JitCompilerOptions {
 /// This runs as a post-pass after JIT text-edits, converting TypeScript → JavaScript.
 /// It handles abstract members, type annotations, parameter properties, etc.
 ///
-/// With `sourcemap`, also returns the printer's map (JSON) from the output back
+/// With `sourcemap`, also returns the printer's map from the output back
 /// to `code`. Returns no map when `code` is returned as is.
 ///
 /// `namespace_param_placeholder` names the namespace exports that go through
@@ -3776,16 +3810,16 @@ struct JitCompilerOptions {
 /// `diagnostics` takes what the transformer can't compile (`export let` in a
 /// `namespace`), at its place in `code`. Its output is wrong then.
 #[allow(clippy::too_many_arguments)]
-fn strip_typescript(
-    allocator: &Allocator,
+fn strip_typescript<'a>(
+    allocator: &'a Allocator,
     path: &str,
-    code: &str,
+    code: &'a str,
     sourcemap: bool,
     namespace_param_placeholder: Option<&str>,
     imported_enum_reads: Option<&super::ambient_enum_reads::ImportedEnumReads>,
     compiler_options: &JitCompilerOptions,
     diagnostics: &mut std::vec::Vec<OxcDiagnostic>,
-) -> (String, Option<String>) {
+) -> (String, Option<SourceMap<'a>>) {
     let JitCompilerOptions { use_define, verbatim_module_syntax } = *compiler_options;
     let source_type = SourceType::from_path(path).unwrap_or_default();
     let parser_ret = Parser::new(allocator, code, source_type).parse();
@@ -3961,7 +3995,7 @@ fn strip_typescript(
         .with_source_text(code)
         .build(&program);
 
-    (codegen_ret.code, codegen_ret.map.map(|map| map.to_json_string()))
+    (codegen_ret.code, codegen_ret.map)
 }
 
 /// Rewrites reads of a `declare const enum` that TypeScript inlines but
@@ -4181,12 +4215,13 @@ impl<'a> oxc_ast_visit::VisitMut<'a> for NamespaceParamRenamer<'_, 'a> {
 /// next to `class N` still leaves the class.
 fn namespace_name_is_shadowed(
     scoping: &oxc_semantic::Scoping,
-    namespace: JitNamespace<'_>,
+    namespace: &oxc_ast::ast::TSNamespaceDeclaration<'_>,
 ) -> bool {
     use oxc_semantic::SymbolFlags;
     let Some(symbol) = namespace
         .scope_id
-        .and_then(|scope_id| scoping.find_binding(scope_id, Ident::from(namespace.name)))
+        .get()
+        .and_then(|scope_id| scoping.find_binding(scope_id, namespace.id.name))
     else {
         return false;
     };
@@ -4195,7 +4230,7 @@ fn namespace_name_is_shadowed(
             && flags.intersects(SymbolFlags::Value | SymbolFlags::Import)
     };
     let declarations = scoping.symbol_redeclarations(symbol);
-    Some(symbol) != namespace.symbol_id
+    Some(symbol) != namespace.id.symbol_id.get()
         && if declarations.is_empty() {
             is_runtime(scoping.symbol_flags(symbol))
         } else {
@@ -4203,28 +4238,58 @@ fn namespace_name_is_shadowed(
         }
 }
 
-/// A name no identifier of `source` uses, for a placeholder in the JIT output.
-fn jit_placeholder_name(source: &str) -> String {
+/// `base`, or `base` with a number, that `source` doesn't contain: for a
+/// placeholder in the JIT output.
+fn jit_placeholder_name(source: &str, base: &str) -> String {
     (0u32..)
-        .map(|n| if n == 0 { "__ngNamespace".to_string() } else { format!("__ngNamespace_{n}") })
+        .map(|n| if n == 0 { base.to_string() } else { format!("{base}_{n}") })
         .find(|name| !source.contains(name.as_str()))
         .expect("a free name")
 }
 
-/// Chain `outer` (final code -> `intermediate`) onto `inner`
-/// (`intermediate` -> original source). The result keeps `inner`'s
-/// sources and sourcesContent. Falls back to `inner` if a map does not parse.
-///
-/// Both maps count lines in `intermediate` the same way, as a JS engine does,
-/// so their positions line up as they are.
-fn compose_sourcemaps(outer: &str, inner: &str) -> String {
-    let (Ok(outer_map), Ok(inner_map)) = (
-        oxc_sourcemap::SourceMap::from_json_string(outer),
-        oxc_sourcemap::SourceMap::from_json_string(inner),
-    ) else {
-        return inner.to_string();
-    };
-    outer_map.compose(inner_map).to_json_string()
+/// Where the declarations of the JIT helpers go: a short statement that takes
+/// their place until the code is printed. They are the same in every file, so
+/// they are not parsed, transformed and printed with each.
+struct JitHelpersPlaceholder {
+    /// `var __ngHelpers;`, with a name that is nowhere in the source.
+    statement: String,
+    declarations: String,
+}
+
+impl JitHelpersPlaceholder {
+    fn new(source: &str, declarations: String) -> Self {
+        let name = jit_placeholder_name(source, "__ngHelpers");
+        Self { statement: format!("var {name};"), declarations }
+    }
+
+    /// Put the declarations in the place of the statement in `code`, and move
+    /// the lines below it in `map`, the source map of `code`. The declarations
+    /// come from no place in the source.
+    #[expect(clippy::cast_possible_truncation, reason = "a source is under 4 GiB")]
+    fn replace(&self, code: &mut String, map: Option<&mut SourceMap<'_>>) {
+        let Some(start) = code.find(&self.statement) else { return };
+        if let Some(map) = map {
+            let line = crate::util::line_and_column(code, start as u32).0 as u32 - 1;
+            let added = self.declarations.matches('\n').count() as u32;
+            let mut parts = std::mem::take(map).into_parts();
+            for token in &mut parts.tokens {
+                *token = match token.get_dst_line().cmp(&line) {
+                    std::cmp::Ordering::Less => continue,
+                    std::cmp::Ordering::Equal => Token::unmapped(line, token.get_dst_col()),
+                    std::cmp::Ordering::Greater => Token::new(
+                        token.get_dst_line() + added,
+                        token.get_dst_col(),
+                        token.get_src_line(),
+                        token.get_src_col(),
+                        token.get_source_id(),
+                        token.get_name_id(),
+                    ),
+                };
+            }
+            *map = SourceMap::from_parts(parts);
+        }
+        code.replace_range(start..start + self.statement.len(), &self.declarations);
+    }
 }
 
 /// TypeScript's `__decorate`, without `importHelpers`.
@@ -4323,10 +4388,8 @@ impl JitHelperNames {
         }
     }
 
-    /// Declares the helpers where TypeScript does without `importHelpers`: at
-    /// the top of the file, below its directives, or the comments that have an
-    /// empty line below them.
-    fn declarations_edit(&self, uses: JitHelperUses, source: &str, program: &Program<'_>) -> Edit {
+    /// The declarations of the helpers, without `importHelpers`.
+    fn declarations(&self, uses: JitHelperUses) -> String {
         let mut text =
             format!("var {} = (this && this.__decorate){DECORATE_HELPER}", self.decorate);
         if uses.param {
@@ -4336,15 +4399,22 @@ impl JitHelperNames {
             let _ =
                 write!(text, "var {} = (this && this.__metadata){METADATA_HELPER}", self.metadata);
         }
+        text.truncate(text.trim_end().len());
+        text
+    }
+
+    /// Adds `declarations` where TypeScript does: at the top of the file, below
+    /// its directives, or the comments that have an empty line below them.
+    fn declarations_edit(declarations: &str, source: &str, program: &Program<'_>) -> Edit {
         let last_directive = program.directives.last().map(|directive| directive.span.end);
         let above = last_directive
             .or_else(|| detached_comments_end(source, program))
             .or_else(|| Some(program.hashbang.as_ref()?.span.end));
         if let Some(end) = above {
-            Edit::insert(end, format!("\n{}", text.trim_end()))
+            Edit::insert(end, format!("\n{declarations}"))
         } else {
             let bom = if source.starts_with('\u{FEFF}') { '\u{FEFF}'.len_utf8() } else { 0 };
-            Edit::insert(bom as u32, text)
+            Edit::insert(bom as u32, format!("{declarations}\n"))
         }
         .with_priority(20)
     }
@@ -5071,15 +5141,7 @@ struct JitClassSite<'a> {
     is_default_export: bool,
     /// The innermost namespace the class is exported from, where `export`
     /// can't become `export { X }`.
-    namespace: Option<JitNamespace<'a>>,
-}
-
-/// A namespace's name, its body's scope and its own symbol.
-#[derive(Clone, Copy)]
-struct JitNamespace<'a> {
-    name: &'a str,
-    scope_id: Option<oxc_semantic::ScopeId>,
-    symbol_id: Option<oxc_semantic::SymbolId>,
+    namespace: Option<&'a oxc_ast::ast::TSNamespaceDeclaration<'a>>,
 }
 
 /// Every class declaration of a file, nested ones included, in source order.
@@ -5095,7 +5157,7 @@ struct JitClassCollector<'a> {
     classes: std::vec::Vec<JitClassSite<'a>>,
     /// Set by the `export` statement around the next class.
     export: Option<(u32, bool)>,
-    namespaces: std::vec::Vec<JitNamespace<'a>>,
+    namespaces: std::vec::Vec<&'a oxc_ast::ast::TSNamespaceDeclaration<'a>>,
 }
 
 impl<'a> oxc_ast_visit::Visit<'a> for JitClassCollector<'a> {
@@ -5120,11 +5182,7 @@ impl<'a> oxc_ast_visit::Visit<'a> for JitClassCollector<'a> {
         if it.declare {
             return;
         }
-        self.namespaces.push(JitNamespace {
-            name: it.id.name.as_str(),
-            scope_id: it.scope_id.get(),
-            symbol_id: it.id.symbol_id.get(),
-        });
+        self.namespaces.push(self.alloc(it));
         oxc_ast_visit::walk::walk_ts_namespace_declaration(self, it);
         self.namespaces.pop();
     }
@@ -5216,13 +5274,9 @@ fn transform_angular_file_jit(
     // errors are dropped, as in the AOT path. ngtsc's source-file rules
     // (UNSUPPORTED_INITIALIZER_API_USAGE) are part of its type check, which a
     // JIT build doesn't run.
-    let semantic = oxc_semantic::SemanticBuilder::new()
-        // For the type of an enum (see `decorator_metadata`).
-        .with_enum_eval(source.contains("enum"))
-        .build(&parser_ret.program)
-        .semantic;
+    let bindings =
+        LazyBindings { program: &parser_ret.program, source, semantic: std::cell::OnceCell::new() };
     let scope = JitDecoratorScope {
-        scoping: Some(semantic.scoping()),
         nested: &[],
         angular_version: options.angular_version,
         ..Default::default()
@@ -5257,13 +5311,15 @@ fn transform_angular_file_jit(
     };
 
     #[cfg(feature = "cross_file_elision")]
-    let decorator_metadata = DecoratorMetadata::new(
-        semantic.scoping(),
-        &string_consts,
-        cross_file_analyzer.as_ref(),
-        path,
-        strict_by_default(options),
-    );
+    let decorator_metadata = cross_file_analyzer.as_ref().and_then(|analyzer| {
+        DecoratorMetadata::new(
+            bindings.scoping(),
+            &string_consts,
+            Some(analyzer),
+            path,
+            strict_by_default(options),
+        )
+    });
     #[cfg(feature = "cross_file_elision")]
     let scope = JitDecoratorScope {
         metadata: decorator_metadata.as_ref().map(|types| types as &dyn TypeMetadata),
@@ -5277,7 +5333,8 @@ fn transform_angular_file_jit(
         super::ambient_enum_reads::collect_imported_reads(
             &parser_ret.program,
             &declared_classes,
-            semantic.scoping(),
+            None,
+            bindings.scoping(),
             analyzer,
             path,
         )
@@ -5314,6 +5371,16 @@ fn transform_angular_file_jit(
 
     for site in collector.classes {
         let class = site.class;
+        // A nested class starts after the statement it is in.
+        let is_nested = parser_ret
+            .program
+            .body
+            .binary_search_by_key(&site.stmt_start, |stmt| stmt.span().start)
+            .is_err();
+        let scope = JitDecoratorScope {
+            bindings: is_nested.then_some(&bindings as &dyn FileBindings),
+            ..scope
+        };
         let angular = find_angular_decorator(class, &import_map, &string_consts, scope);
         // A class exported from a namespace becomes `let X = class X` with an
         // `NS.X = X`. When the body declares a value named `NS` too
@@ -5321,12 +5388,12 @@ fn transform_angular_file_jit(
         // its renamed parameter instead (`N_1.N = N`). The placeholder becomes
         // that parameter once `strip_typescript` lowers the namespace.
         let namespace = match site.namespace {
-            Some(namespace) if namespace_name_is_shadowed(semantic.scoping(), namespace) => Some(
+            Some(namespace) if namespace_name_is_shadowed(bindings.scoping(), namespace) => Some(
                 namespace_param_placeholder
-                    .get_or_insert_with(|| jit_placeholder_name(source))
+                    .get_or_insert_with(|| jit_placeholder_name(source, "__ngNamespace"))
                     .clone(),
             ),
-            Some(namespace) => Some(namespace.name.to_string()),
+            Some(namespace) => Some(namespace.id.name.to_string()),
             None => None,
         };
 
@@ -5397,7 +5464,7 @@ fn transform_angular_file_jit(
         info.self_alias = JitSelfAlias::new(
             class,
             &parser_ret.program,
-            semantic.scoping(),
+            || bindings.scoping(),
             &string_consts,
             &mut key_temps,
         );
@@ -5445,11 +5512,19 @@ fn transform_angular_file_jit(
     // `__param` lowers a parameter decorator that isn't Angular's.
     let helpers = JitHelperNames::new(&parser_ret.program);
     let helper_uses = JitHelperUses::of(&jit_classes);
-    if imports_helpers(options, path) {
+    let helpers_placeholder = if imports_helpers(options, path) {
         additional_imports.push_str(&helpers.tslib_import(helper_uses));
+        None
     } else {
-        edits.push(helpers.declarations_edit(helper_uses, source, &parser_ret.program));
-    }
+        let declarations = helpers.declarations(helper_uses);
+        let placeholder = JitHelpersPlaceholder::new(source, declarations);
+        edits.push(JitHelperNames::declarations_edit(
+            &placeholder.statement,
+            source,
+            &parser_ret.program,
+        ));
+        Some(placeholder)
+    };
     if !core_namespace_imported
         && jit_classes_need_angular_core_namespace(&jit_classes, core_namespace.as_str())
     {
@@ -5523,7 +5598,7 @@ fn transform_angular_file_jit(
     edits.extend(class_edits.into_iter().flatten());
 
     // Apply all edits
-    let edited = EditedSource::new(source, edits, options.sourcemap.then_some(path));
+    let mut edited = EditedSource::new(source, edits, options.sourcemap.then_some(path));
 
     // 5. Strip TypeScript syntax from JIT output. The printer moves code
     // around, so chain its map onto the edit map.
@@ -5546,11 +5621,17 @@ fn transform_angular_file_jit(
         },
         &mut transformer_diagnostics,
     );
-    result.map = match (&edited.map, &codegen_map) {
-        (Some(edit_map), Some(codegen_map)) => Some(compose_sourcemaps(codegen_map, edit_map)),
-        _ => edited.map.clone(),
+    // Both maps count lines in the edited source the same way, as a JS engine
+    // does, so their positions line up as they are.
+    let mut map = match (edited.map.take(), codegen_map) {
+        (Some(edit_map), Some(codegen_map)) => Some(codegen_map.compose(edit_map)),
+        (edit_map, _) => edit_map,
     };
     result.code = code;
+    if let Some(placeholder) = &helpers_placeholder {
+        placeholder.replace(&mut result.code, map.as_mut());
+    }
+    result.map = map.map(|map| map.to_json_string());
     // Vite's transform of AOT output fails the build with these.
     for mut diagnostic in transformer_diagnostics {
         for label in &mut diagnostic.labels {
@@ -5689,6 +5770,16 @@ fn transform_angular_file_aot(
     // them.
     let declared_classes = crate::util::declared_classes(&parser_ret.program);
 
+    // The class an HMR update is of.
+    #[cfg(feature = "cross_file_elision")]
+    let update_class = update.as_ref().and_then(|update| {
+        let mut found = declared_classes
+            .iter()
+            .map(|site| site.class)
+            .filter(|class| class.id.as_ref().is_some_and(|id| id.name == update.class_name));
+        found.next().filter(|_| found.next().is_none())
+    });
+
     // Run import elision analysis on the original program.
     // This identifies type-only imports that can be removed.
     // Must run BEFORE transformation to capture correct type vs value references.
@@ -5812,9 +5903,9 @@ fn transform_angular_file_aot(
     let lines = LineIndex::of_file(source);
     let mut inline_style_cmps: Vec<InlineStyleCmp<'_>> = Vec::new();
 
-    // The components compiled for HMR, whose inline template and styles the
-    // HMR fingerprint leaves out.
-    let mut hmr_compiled_classes: Vec<String> = Vec::new();
+    // The components compiled for HMR, whose templates and styles the HMR
+    // fingerprint leaves out.
+    let mut hmr_components: Vec<HmrComponent> = Vec::new();
 
     // One analyzer serves both cross-file features: the type-only scan for
     // import elision and, when resolve_imported_values is on, the resolver the
@@ -5967,6 +6058,8 @@ fn transform_angular_file_aot(
     if verbatim_module_syntax {
         import_elision_mut.keep_type_uses();
     } else if let Some(analyzer) = &cross_file_analyzer
+        // An update has no imports to keep. The next step reads the others.
+        && (update.is_none() || import_elision_mut.keeps_ctor_types())
         && let Some(strict_null_checks) =
             analyzer.emits_decorator_metadata(strict_by_default(options))
     {
@@ -6040,6 +6133,7 @@ fn transform_angular_file_aot(
             let mut reads = super::ambient_enum_reads::collect_imported_reads(
                 &parser_ret.program,
                 &declared_classes,
+                update_class,
                 semantic.scoping(),
                 analyzer,
                 path,
@@ -6247,16 +6341,20 @@ fn transform_angular_file_aot(
     if let Some(update) = &mut update {
         // Those of the file are not the update's.
         result.diagnostics.clear();
-        let fingerprint = super::hmr_fingerprint::hmr_fingerprint_of_classes(
+        let mut fingerprint = super::hmr_fingerprint::hmr_fingerprint_of_classes(
             &declared_classes,
             source,
             &string_consts,
             |name| update.compiled_class_names.contains(&name),
-        )
-        .fingerprint;
+        );
         update.same_source =
-            update.source_fingerprint.is_none_or(|expected| expected == fingerprint);
-        update.result.fingerprint = Some(fingerprint);
+            update.source_fingerprint.is_none_or(|expected| expected == fingerprint.fingerprint);
+        update.result.component_fingerprint = fingerprint
+            .components
+            .iter()
+            .position(|name| name == update.class_name)
+            .map(|index| fingerprint.component_fingerprints.swap_remove(index));
+        update.result.fingerprint = Some(fingerprint.fingerprint);
     }
     for site in &declared_classes {
         let class = site.class;
@@ -6461,7 +6559,7 @@ fn transform_angular_file_aot(
                 info.self_alias = JitSelfAlias::new(
                     class,
                     &parser_ret.program,
-                    semantic.scoping(),
+                    || semantic.scoping(),
                     string_consts,
                     &mut jit_key_temps,
                 );
@@ -7141,7 +7239,21 @@ fn transform_angular_file_aot(
                                             .to_string(),
                                     );
                                 }
-                                hmr_compiled_classes.push(class_name);
+                                let style_urls = metadata.style_urls.iter();
+                                hmr_components.push(HmrComponent {
+                                    class_name,
+                                    fingerprint: String::new(),
+                                    template_url: metadata
+                                        .template_url
+                                        .as_ref()
+                                        .map(ToString::to_string),
+                                    style_urls: style_urls
+                                        .map(ToString::to_string)
+                                        .chain(
+                                            compilation_result.template_style_urls.iter().cloned(),
+                                        )
+                                        .collect(),
+                                });
                             }
 
                             // Track the decorator span to remove
@@ -8208,7 +8320,11 @@ fn transform_angular_file_aot(
         if imports_helpers(options, path) {
             additional_imports.push_str(&helpers.tslib_import(helper_uses));
         } else {
-            jit_edits.push(helpers.declarations_edit(helper_uses, source, &parser_ret.program));
+            jit_edits.push(JitHelperNames::declarations_edit(
+                &helpers.declarations(helper_uses),
+                source,
+                &parser_ret.program,
+            ));
         }
         let (core_namespace, core_namespace_imported) = jit_core_namespace.unwrap_or_else(|| {
             jit_angular_core_namespace(&parser_ret.program, allocator, options.angular_version)
@@ -8442,15 +8558,38 @@ fn transform_angular_file_aot(
                 &declared_classes,
                 source,
                 &string_consts,
-                |name| hmr_compiled_classes.iter().any(|compiled| compiled == name),
+                |name| hmr_components.iter().any(|compiled| compiled.class_name == name),
             )
         } else {
             super::component_hmr_fingerprint(allocator, path, source, &[])
         };
+        for component in &mut hmr_components {
+            let index =
+                fingerprint.components.iter().position(|name| *name == component.class_name);
+            component.fingerprint =
+                index.map(|at| fingerprint.component_fingerprints[at].clone()).unwrap_or_default();
+        }
+        result.hmr_components = hmr_components;
         result.hmr_fingerprint = Some(fingerprint.fingerprint);
     }
 
     result
+}
+
+/// What a compiled component has that an HMR update can change.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct HmrComponent {
+    /// The class name.
+    pub class_name: String,
+    /// The hash of its templates and styles, as written (see
+    /// [`super::ComponentHmrFingerprint::component_fingerprints`]). Only a
+    /// component with another one than before needs an update.
+    pub fingerprint: String,
+    /// Its `templateUrl`, as written.
+    pub template_url: Option<String>,
+    /// Its `styleUrl` / `styleUrls` entries, then the `href` of each stylesheet
+    /// `<link>` in its template, as written.
+    pub style_urls: Vec<String>,
 }
 
 /// Result of full component compilation including ɵcmp/ɵfac.
@@ -8944,6 +9083,10 @@ pub struct ComponentResourceUrls {
     pub template_urls: Vec<String>,
     /// Each component's `styleUrl` / `styleUrls` entries, as written.
     pub style_urls: Vec<String>,
+    /// Each component's `styles` (only from [`extract_component_resources`]):
+    /// the ones the transform lists in [`TransformResult::unprocessed_styles`],
+    /// without those of a template's `<style>` elements.
+    pub inline_styles: Vec<String>,
     /// The files read to resolve an imported URL binding (only with
     /// `resolve_imported_values`), like [`TransformResult::dependencies`].
     pub value_dependencies: Vec<String>,
@@ -8971,6 +9114,22 @@ pub fn extract_component_resource_urls(
     source: &str,
     options: Option<&TransformOptions>,
 ) -> ComponentResourceUrls {
+    extract_component_resources(allocator, path, source, options, false)
+}
+
+/// [`extract_component_resource_urls`], and with `with_styles` also the inline
+/// styles.
+///
+/// That is for a build tool that expects to change them: it can process them
+/// before the first compile and pass them as
+/// [`TransformOptions::processed_styles`].
+pub fn extract_component_resources(
+    allocator: &Allocator,
+    path: &str,
+    source: &str,
+    options: Option<&TransformOptions>,
+    with_styles: bool,
+) -> ComponentResourceUrls {
     let default_options = TransformOptions::default();
     let options = options.unwrap_or(&default_options);
     if !source_fits(source) {
@@ -8995,6 +9154,7 @@ pub fn extract_component_resource_urls(
             allocator,
             declared.class,
             &string_consts,
+            with_styles.then_some(&mut urls.inline_styles),
         ) else {
             continue;
         };
@@ -9018,9 +9178,9 @@ pub struct ComponentHmrUpdateInput<'s> {
     pub class_name: &'s str,
     /// The `hmr_fingerprint` of the source the running component was compiled
     /// from (see [`TransformResult::hmr_fingerprint`]). When given and this
-    /// source has another fingerprint, it differs outside the inline
-    /// `template` / `styles` values, so styles that come out empty are not
-    /// trusted to clear the live ones.
+    /// source has another fingerprint, it differs outside the templates and
+    /// styles, so styles that come out empty are not trusted to clear the live
+    /// ones.
     pub source_fingerprint: Option<&'s str>,
     /// The class names that fingerprint was taken for (the file's compiled
     /// components). Defaults to `class_name` alone.
@@ -9075,6 +9235,10 @@ pub struct ComponentHmrUpdate {
     /// [`super::component_hmr_fingerprint`] computes it. `None` when the
     /// source did not parse.
     pub fingerprint: Option<String>,
+
+    /// The [`HmrComponent::fingerprint`] of the class. `None` when the class is
+    /// not one of `compiled_class_names`, too.
+    pub component_fingerprint: Option<String>,
 
     /// Errors (and other diagnostics) of the parse and the compile.
     pub diagnostics: Vec<OxcDiagnostic>,

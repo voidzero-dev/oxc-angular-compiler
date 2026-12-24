@@ -55,7 +55,7 @@ use elide_metadata::is_metadata_call;
 use mark_top_level_pure::{is_markable_call, is_side_effect_free_constructor};
 use purity::has_pure_comment;
 
-use crate::output::source_map::{EmittedCode, MapFiles, Mark, MarkTokens};
+use crate::output::source_map::{EmittedCode, MapFiles, Mark, MarkTokens, SourcePositions};
 use crate::util::{is_line_break, plain_run};
 
 /// The pure annotation string.
@@ -398,20 +398,19 @@ pub fn apply_edits_with_sourcemap(
 }
 
 /// A source with its edits applied, which can tell where a position of the result comes from.
-pub(crate) struct EditedSource {
+pub(crate) struct EditedSource<'s> {
     pub code: String,
     /// The source map, for the `filename` it was asked with.
-    pub map: Option<String>,
+    pub map: Option<oxc_sourcemap::SourceMap<'s>>,
     edits: Vec<Edit>,
 }
 
-impl EditedSource {
-    pub fn new(source: &str, edits: Vec<Edit>, sourcemap_for: Option<&str>) -> Self {
+impl<'s> EditedSource<'s> {
+    pub fn new(source: &'s str, edits: Vec<Edit>, sourcemap_for: Option<&'s str>) -> Self {
         let edits = resolve_edits(source, edits);
         let code = apply_resolved_edits(source, &edits);
-        let map = sourcemap_for.map(|filename| {
-            generate_sourcemap_from_edits(source, &code, &edits, filename, &MapFiles::default())
-        });
+        let map = sourcemap_for
+            .map(|filename| generate_sourcemap_from_edits(source, &code, &edits, filename, None));
         Self { code, map, edits }
     }
 
@@ -444,25 +443,25 @@ pub fn apply_edits_with_map_files(
 ) -> (String, Option<String>) {
     let edits = resolve_edits(code, edits);
     let output = apply_resolved_edits(code, &edits);
-    let map = generate_sourcemap_from_edits(code, &output, &edits, filename, files);
-    (output, Some(map))
+    let map = generate_sourcemap_from_edits(code, &output, &edits, filename, Some(files));
+    (output, Some(map.to_json_string()))
 }
 
 /// Generate the source map of `output`, which is `source` with `edits` applied. The edits are
 /// resolved ([`resolve_edits`]): in source order, none inside another.
-fn generate_sourcemap_from_edits(
-    source: &str,
+fn generate_sourcemap_from_edits<'s>(
+    source: &'s str,
     output: &str,
     edits: &[Edit],
-    filename: &str,
-    files: &MapFiles,
-) -> String {
+    filename: &'s str,
+    files: Option<&'s MapFiles>,
+) -> oxc_sourcemap::SourceMap<'s> {
     let mut builder = oxc_sourcemap::SourceMapBuilder::default();
     builder.set_source_and_content(filename, source);
-    let mark_positions = edits
-        .iter()
-        .any(|edit| !edit.marks.is_empty())
-        .then(|| files.register(&mut builder, source));
+    let mark_positions = edits.iter().any(|edit| !edit.marks.is_empty()).then(|| match files {
+        Some(files) => files.register(&mut builder, source),
+        None => SourcePositions::of(source),
+    });
 
     // Both positions only move forward, so both cursors scan their string at most once.
     let mut src_cursor = LineColCursor::new(source);
@@ -515,7 +514,7 @@ fn generate_sourcemap_from_edits(
     }
     tokens.finish(&mut builder);
 
-    builder.into_sourcemap().to_json_string()
+    builder.into_sourcemap()
 }
 
 /// Computes line and column (UTF-16 code units) for byte offsets in a string.

@@ -90,8 +90,10 @@ transformAngularFile(
 ```
 
 With `resolveImportedValues`, a `ModuleCache` keeps what the compiler finds out
-about the imports of a file for the next ones. It does not look at the disk
-again: call its `clear()` when a file changes.
+about the imports of a file for the next ones, and for `compileComponentHmrUpdate`.
+It does not look at the disk again: call its `evict(path)` when the content of a
+script changes, and its `clear()` when a file is created or deleted, or for a
+`package.json`.
 
 #### Errors
 
@@ -108,12 +110,14 @@ like syntax errors.
 ```typescript
 // Extract templateUrl and styleUrls. Pass the options the file is transformed
 // with (`resolveImportedValues`, `baseDir`, `tsconfigPath`) so the URLs are
-// evaluated the same way, imported constants included.
+// evaluated the same way, imported constants included. `withStyles` also gives
+// the inline styles, to process before the first transform of the file.
 extractComponentUrls(
   source: string,
   filename: string,
   options?: TransformOptions,
-  moduleCache?: ModuleCache
+  moduleCache?: ModuleCache,
+  withStyles?: boolean
 ): Promise<ComponentUrls>
 ```
 
@@ -145,21 +149,30 @@ generateHmrModule(
 ##### HMR + reload behavior matrix
 
 The Vite plugin's `handleHotUpdate` hook dispatches every file change
-into one of these branches, mirroring Angular CLI's official behavior
-(`@angular/build` esbuild dev server):
+into one of these branches. It decides like Angular CLI's dev server
+(`@angular/build`), with the differences below:
 
-| File                                                                 | Change                                    | Action                                    |
-| -------------------------------------------------------------------- | ----------------------------------------- | ----------------------------------------- |
-| External `.html` (templateUrl)                                       | any                                       | `angular:component-update` HMR, no reload |
-| External `.css/.scss/.sass/.less` (styleUrl)                         | any                                       | `angular:component-update` HMR, no reload |
-| Component `.ts`                                                      | inline template only                      | `angular:component-update` HMR, no reload |
-| Component `.ts`                                                      | inline `styles: [...]` only               | `angular:component-update` HMR, no reload |
-| Component `.ts`                                                      | both inline template and styles           | `angular:component-update` HMR, no reload |
-| Component `.ts`                                                      | class body / imports / decorator metadata | full reload                               |
-| Non-component `.ts` (utils, services, constants, lazy `*.routes.ts`) | any                                       | full reload                               |
-| Other file a component imports (`.json`, `.js`, `?raw`, a library)   | any                                       | full reload                               |
-| Global stylesheet (no `styleUrl` owner)                              | any                                       | Vite default style HMR                    |
-| Anything in `node_modules/` or `*.spec.ts`                           | any                                       | ignore                                    |
+| File                                                                 | Change                                                                                  | Action                                    |
+| -------------------------------------------------------------------- | --------------------------------------------------------------------------------------- | ----------------------------------------- |
+| External `.html` (templateUrl)                                       | any                                                                                     | `angular:component-update` HMR, no reload |
+| External `.css/.scss/.sass/.less` (styleUrl)                         | any                                                                                     | `angular:component-update` HMR, no reload |
+| Component `.ts`                                                      | `template`, `templateUrl`, `styles`, `styleUrl` or `styleUrls` edited, added or removed | `angular:component-update` HMR, no reload |
+| Component `.ts`                                                      | class body, imports, other decorator metadata                                           | full reload                               |
+| Non-component `.ts` (utils, services, constants, lazy `*.routes.ts`) | any                                                                                     | full reload                               |
+| Other file a component imports (`.json`, `.js`, `?raw`, a library)   | any                                                                                     | full reload                               |
+| Global stylesheet (no `styleUrl` owner)                              | any                                                                                     | Vite default style HMR                    |
+| Anything in `node_modules/` or `*.spec.ts`                           | any                                                                                     | ignore                                    |
+
+An update creates the views of its component again, so what is in them loses its
+state. Only the components that an edit changes something of are updated: none if
+a file is saved as it was, one if only its template is edited in a file with
+several components, and all that have a shared template or stylesheet. A file that
+the inline styles of a component import (a Sass partial) updates all components
+of the component's file.
+
+Angular CLI reloads the page for a change of `styleUrls`, and for one of a
+component whose decorator has a spread or a method, or that has a second
+decorator.
 
 A template, stylesheet or script of the page that is created or deleted counts
 as an edit of it. Module runners of server environments (SSR) take no component

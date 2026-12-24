@@ -883,8 +883,8 @@ impl CrossFileAnalyzer {
             let file = self.inner.parsed_file(&path)?;
             file.with(|_, _, consts| describe(file.scoping(), consts, Path::new(&path)))
         };
-        // What a package declares stays the same for all files of a build.
         if ng_module_scope::in_node_modules(&path) {
+            let read = || self.inner.read_of_package(read);
             return modules.runtime_type_of(declaration.file, &declaration.path, read);
         }
         read()
@@ -1305,7 +1305,6 @@ impl Inner {
         name: String,
         evaluate: impl FnOnce() -> Option<StaticValue>,
     ) -> Option<StaticValue> {
-        // What a package declares stays the same for all files of a build.
         let package = ng_module_scope::in_node_modules(file_path);
         let package = package.then(|| self.modules.id(file_path));
         if let Some(known) = package.and_then(|file| self.modules.value_of(file, &name)) {
@@ -1318,7 +1317,13 @@ impl Inner {
         if !self.evaluating_values.borrow_mut().insert(key.clone()) {
             return None; // const cycle back to this export
         }
-        let value = evaluate();
+        let (value, package) = match package {
+            Some(file) => {
+                let (value, is_fixed) = self.read_of_package(evaluate);
+                (value, is_fixed.then_some(file))
+            }
+            None => (evaluate(), None),
+        };
         self.evaluating_values.borrow_mut().remove(&key);
         match package {
             Some(file) => self.modules.add_value(file, &key.1, value.as_ref()),
@@ -1327,6 +1332,17 @@ impl Inner {
             }
         }
         value
+    }
+
+    /// What `read` gives of a package, and whether that is the same for all
+    /// files of a build: whether it took no file of the workspace, to which
+    /// the `paths` of the tsconfig can lead from a package, too.
+    fn read_of_package<T>(&self, read: impl FnOnce() -> T) -> (T, bool) {
+        let (found, values, files) = self.recorded(read);
+        let is_fixed = values.is_empty() && self.modules.workspace_paths(&files).is_empty();
+        self.value_dependencies.borrow_mut().extend(values);
+        self.resolved_files.borrow_mut().extend(&files);
+        (found, is_fixed)
     }
 
     /// See [`ImportValueResolver::lacks`].
@@ -1384,6 +1400,7 @@ impl Inner {
             })
         };
         if ng_module_scope::in_node_modules(&target.file) {
+            let read = || self.read_of_package(read);
             return self.modules.function_of(self.modules.id(&target.file), &target.path, read);
         }
         read()

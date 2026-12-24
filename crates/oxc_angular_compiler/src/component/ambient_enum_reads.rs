@@ -30,14 +30,14 @@
 //! leaves out the comment.
 
 use oxc_allocator::TakeIn;
-#[cfg(feature = "cross_file_elision")]
-use oxc_ast::ast::ImportDeclarationSpecifier;
 use oxc_ast::ast::{
     BinaryExpression, BinaryOperator, CallExpression, ComputedMemberExpression, Declaration,
     ExportDefaultDeclarationKind, Expression, IdentifierReference, NewExpression,
     PrivateFieldExpression, Program, Statement, StaticMemberExpression, TSEnumDeclaration,
     TSNamespaceDeclarationBody, TaggedTemplateExpression, UnaryOperator,
 };
+#[cfg(feature = "cross_file_elision")]
+use oxc_ast::ast::{Class, ClassElement, ImportDeclarationSpecifier};
 use oxc_ast_visit::Visit;
 use oxc_semantic::Scoping;
 use oxc_span::{GetSpan, Span};
@@ -935,10 +935,14 @@ struct Found {
 /// imports, with `analyzer` resolving them from `path`, and the imports
 /// to drop (see [`ImportedEnumReads::dropped_imports`]): TypeScript elides
 /// them, and oxc's JIT output keeps imports otherwise.
+///
+/// Only the reads that the definitions of the class `only` can print, for an
+/// HMR update of it. It has no imports to drop.
 #[cfg(feature = "cross_file_elision")]
-pub(crate) fn collect_imported_reads(
-    program: &Program<'_>,
-    classes: &[crate::util::DeclaredClass<'_, '_>],
+pub(crate) fn collect_imported_reads<'a>(
+    program: &Program<'a>,
+    classes: &[crate::util::DeclaredClass<'_, 'a>],
+    only: Option<&Class<'a>>,
     scoping: &Scoping,
     analyzer: &super::CrossFileAnalyzer,
     path: &str,
@@ -972,7 +976,9 @@ pub(crate) fn collect_imported_reads(
     let mut result = ImportedEnumReads::default();
     // The reads that get inlined, by their heads, and the exports left out.
     let mut inlined: FxHashSet<ReferenceId> = FxHashSet::default();
-    drop_valueless_exports(program, &imports, analyzer, from, &mut result, &mut inlined);
+    if only.is_none() {
+        drop_valueless_exports(program, &imports, analyzer, from, &mut result, &mut inlined);
+    }
     if imports.is_empty() {
         return result;
     }
@@ -1003,11 +1009,14 @@ pub(crate) fn collect_imported_reads(
             false
         },
     };
-    visitor.visit_program(program);
+    match only {
+        Some(class) => visit_printed(&mut visitor, class),
+        None => visitor.visit_program(program),
+    }
     // A chain that is called (`U.x()`, `new U.x()`, `` U.x`t` ``) is no
     // enum member read: a member's value can't be called. Its file is not
     // read for it. (`D.N.toFixed()` still reads `D.N`, found on its own.)
-    let callees = if found.is_empty() { FxHashSet::default() } else { callee_spans(program) };
+    let callees = if found.is_empty() { FxHashSet::default() } else { callee_spans(program, only) };
 
     let mut inlined_locals: FxHashSet<String> = FxHashSet::default();
     let mut members_of: FxHashMap<(String, Vec<String>), Option<EnumMembers>> =
@@ -1046,6 +1055,10 @@ pub(crate) fn collect_imported_reads(
             name.extend(path.iter().cloned());
             result.reads.insert(name, value.clone());
         }
+    }
+
+    if only.is_some() {
+        return result;
     }
 
     // An import with no value use left: dropped when every value use was an
@@ -1139,7 +1152,7 @@ fn drop_valueless_exports(
 /// The spans of the callees of the calls, `new` expressions and tagged
 /// templates in `program`, without their parentheses.
 #[cfg(feature = "cross_file_elision")]
-fn callee_spans(program: &Program<'_>) -> FxHashSet<Span> {
+fn callee_spans<'a>(program: &Program<'a>, only: Option<&Class<'a>>) -> FxHashSet<Span> {
     #[derive(Default)]
     struct Callees(FxHashSet<Span>);
     impl<'a> Visit<'a> for Callees {
@@ -1160,8 +1173,29 @@ fn callee_spans(program: &Program<'_>) -> FxHashSet<Span> {
         }
     }
     let mut callees = Callees::default();
-    callees.visit_program(program);
+    match only {
+        Some(class) => visit_printed(&mut callees, class),
+        None => callees.visit_program(program),
+    }
     callees.0
+}
+
+/// Visits what the definitions of `class` can print of it: its decorators, and
+/// the initializers of its fields (`viewChild(TOKEN)`), but no method bodies.
+#[cfg(feature = "cross_file_elision")]
+fn visit_printed<'a>(visitor: &mut impl Visit<'a>, class: &Class<'a>) {
+    visitor.visit_decorators(&class.decorators);
+    for element in &class.body.body {
+        match element {
+            ClassElement::MethodDefinition(method) => {
+                visitor.visit_decorators(&method.decorators);
+                for param in &method.value.params.items {
+                    visitor.visit_decorators(&param.decorators);
+                }
+            }
+            _ => visitor.visit_class_element(element),
+        }
+    }
 }
 
 /// What the constructor parameter types that name an import end at.

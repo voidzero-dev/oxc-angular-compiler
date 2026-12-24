@@ -164,12 +164,42 @@ pub(super) struct ReadDeclaration {
     read: FileSet,
 }
 
+impl ReadDeclaration {
+    /// Whether it was read with one of the files `changed` (see [`is_read_with`]).
+    pub(super) fn reads(&self, changed: &FileSet, names: &[&str]) -> bool {
+        is_read_with(&self.read, &self.values, changed, names)
+    }
+}
+
 /// The [`DirectiveBindings`] of a directive, with the files read for them.
 #[derive(Debug)]
 pub(super) struct ReadBindings {
     bindings: Arc<DirectiveBindings>,
     values: FxHashSet<String>,
     read: FileSet,
+}
+
+impl ReadBindings {
+    /// Whether they were read with one of the files `changed` (see [`is_read_with`]).
+    pub(super) fn reads(&self, changed: &FileSet, names: &[&str]) -> bool {
+        is_read_with(&self.read, &self.values, changed, names)
+    }
+}
+
+/// Whether one of the files `changed`, which have one of these `names`, is among those `read`, or
+/// those read for `values`, of which only the paths are known.
+fn is_read_with(
+    read: &FileSet,
+    values: &FxHashSet<String>,
+    changed: &FileSet,
+    names: &[&str],
+) -> bool {
+    read.intersects(changed)
+        || values.iter().any(|file| {
+            // Without the `?query` of the specifier
+            let file = file.split_once('?').map_or(&**file, |(path, _)| path);
+            names.iter().any(|name| super::modules::is_named(file, name))
+        })
 }
 
 /// What a component brings into an NgModule's injector through its
@@ -304,6 +334,13 @@ pub(super) struct ExportNames {
     names: FxHashMap<Decl, String>,
     /// The files looked at.
     read: FileSet,
+}
+
+impl ExportNames {
+    /// Whether one of the files `changed` was looked at.
+    pub(super) fn reads(&self, changed: &FileSet) -> bool {
+        self.read.intersects(changed)
+    }
 }
 
 /// Memoized reads of [`Inner`]'s scope queries.
@@ -1197,7 +1234,7 @@ impl Inner {
     }
 
     /// What `find` gives, and the files read for it.
-    fn recorded<T>(&self, find: impl FnOnce() -> T) -> (T, FxHashSet<String>, FileSet) {
+    pub(super) fn recorded<T>(&self, find: impl FnOnce() -> T) -> (T, FxHashSet<String>, FileSet) {
         // Of this one only: a value read before is known without its files.
         let values = self.value_dependencies.take();
         let read = self.resolved_files.take();

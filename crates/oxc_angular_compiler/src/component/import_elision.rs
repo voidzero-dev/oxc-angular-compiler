@@ -470,6 +470,12 @@ impl<'a> ImportElisionAnalyzer<'a> {
         }
     }
 
+    /// Whether [`Self::release_const_enum_ctor_types`] has something to do.
+    #[cfg(feature = "cross_file_elision")]
+    pub(crate) fn keeps_ctor_types(&self) -> bool {
+        !self.kept_for_ctor_types.is_empty()
+    }
+
     /// Remove again the default imports kept only for a ctor param type
     /// that is an imported `const enum`: the metadata writes `type: undefined`
     /// for it (see [`crate::directive::StringConsts::is_imported_const_enum`]),

@@ -16,8 +16,8 @@ export declare const __napiBindingTarget: 'native' | 'wasm32-wasi' | 'wasm32-was
  * compiled file imports, directly or not. Files compiled with the same
  * `ModuleCache` share that work; without one, each does it again.
  *
- * It is believed as it is: call `clear` when a file changes, appears or goes
- * away.
+ * It is believed as it is: call `evict` when the content of a file changes,
+ * and `clear` when one appears or goes away.
  */
 export declare class ModuleCache {
   constructor()
@@ -26,6 +26,13 @@ export declare class ModuleCache {
    * was known before.
    */
   clear(): void
+  /**
+   * Forget what the script at the absolute `path` held, whose content
+   * changed, and what was found out with it. Where imports lead stays
+   * known: for a `package.json`, as for a file that appeared or went away,
+   * call `clear`.
+   */
+  evict(path: string): void
 }
 
 /** Angular version for version-conditional behavior. */
@@ -102,6 +109,9 @@ export declare function compileClassMetadata(
  *
  * Resources the class needs but `resolvedResources` lacks come back in
  * `missingTemplateUrl` / `missingStyleUrls`: read them and call again.
+ *
+ * With the `moduleCache` of the transform, what that found out about the
+ * imports of the file is known already.
  */
 export declare function compileComponentHmrUpdate(
   source: string,
@@ -110,6 +120,7 @@ export declare function compileComponentHmrUpdate(
   options?: TransformOptions | undefined | null,
   resolvedResources?: ResolvedResources | undefined | null,
   hmrOptions?: ComponentHmrUpdateOptions | undefined | null,
+  moduleCache?: ModuleCache | undefined | null,
 ): Promise<ComponentHmrUpdateResult>
 
 /**
@@ -126,6 +137,7 @@ export declare function compileComponentHmrUpdateSync(
   options?: TransformOptions | undefined | null,
   resolvedResources?: ResolvedResources | undefined | null,
   hmrOptions?: ComponentHmrUpdateOptions | undefined | null,
+  moduleCache?: ModuleCache | undefined | null,
 ): ComponentHmrUpdateResult
 
 /**
@@ -226,13 +238,13 @@ export interface ComponentExtractionResult {
  *
  * Only `classNames` (the components `transformAngularFile` compiled) are
  * read, through Angular's `@Component` found by its `@angular/core` import.
- * A `template` / `styles` value is left out only when it is one string,
- * template literal or (for `styles`) array literal. A source with syntax
- * errors leaves nothing out.
+ * Their `template`, `templateUrl`, `styles`, `styleUrl` and `styleUrls` are
+ * left out, whether they are there or not. A source with syntax errors leaves
+ * nothing out.
  *
  * The result equals `TransformResult.hmrFingerprint` for the same source
  * and class names, so a build tool can compare the two to decide between an
- * HMR update (equal: only those values changed) and a full reload.
+ * HMR update (equal: only those fields changed) and a full reload.
  *
  * # Errors
  *
@@ -248,12 +260,17 @@ export declare function componentHmrFingerprint(
 /** The HMR fingerprint of a component file. */
 export interface ComponentHmrFingerprint {
   /**
-   * Hash of the source with the inline `template` / `styles` values of the
-   * named components left out (their quotes or brackets are kept).
+   * Hash of the source with the templates and styles of the named components
+   * left out.
    */
   fingerprint: string
   /** The named classes whose `@Component({...})` was read, in source order. */
   components: Array<string>
+  /**
+   * For each of `components`, the hash of its templates and styles, as
+   * written.
+   */
+  componentFingerprints: Array<string>
 }
 
 /** What `compileComponentHmrUpdate` needs besides the source and options. */
@@ -318,6 +335,8 @@ export interface ComponentHmrUpdateResult {
    * parse.
    */
   fingerprint?: string
+  /** The `HmrComponent.fingerprint` of the class in this source. */
+  componentFingerprint?: string
   /** Parse and compile errors (and other diagnostics). */
   errors: Array<OxcError>
 }
@@ -350,6 +369,8 @@ export interface ComponentUrls {
   templateUrls: Array<string>
   /** Style URLs from styleUrl and styleUrls properties. */
   styleUrls: Array<string>
+  /** The styles from styles properties, when asked for. */
+  inlineStyles: Array<string>
 }
 
 /**
@@ -556,12 +577,18 @@ export declare function extractComponentMetadataSync(
  *
  * Runs on a worker thread. Pass the `TransformOptions` the file will be
  * transformed with, so the URLs are read the same way, and the `ModuleCache`.
+ *
+ * `withStyles` also gives the `styles` of the components (`inlineStyles`). A
+ * build tool that changes them can pass them processed to the first transform,
+ * as `ResolvedResources.processedStyles`, instead of transforming the file
+ * again for its `unprocessedStyles`.
  */
 export declare function extractComponentUrls(
   source: string,
   filename: string,
   options?: TransformOptions | undefined | null,
   moduleCache?: ModuleCache | undefined | null,
+  withStyles?: boolean | undefined | null,
 ): Promise<ComponentUrls>
 
 /** Extracted component metadata from a `@Component` decorator. */
@@ -819,6 +846,25 @@ export interface HmrCompileResult {
   templateStyleUrls: Array<string>
   /** Compilation errors. */
   errors: Array<OxcError>
+}
+
+/** What a compiled component has that an HMR update can change. */
+export interface HmrComponent {
+  /** The class name. */
+  className: string
+  /**
+   * The hash of its templates and styles, as written
+   * (`ComponentHmrFingerprint.componentFingerprints`). After an edit, only a
+   * component with another one needs an update.
+   */
+  fingerprint: string
+  /** Its `templateUrl`, as written. */
+  templateUrl?: string
+  /**
+   * Its `styleUrl` / `styleUrls` entries, then the `href` of each stylesheet
+   * `<link>` in its template, as written.
+   */
+  styleUrls: Array<string>
 }
 
 /**
@@ -1660,11 +1706,11 @@ export interface TransformResult {
    */
   componentDecorators: Record<string, string>
   /**
-   * For HMR (`hmr: true`): the fingerprint of the source with the inline
-   * `template` / `styles` values of the compiled components left out.
+   * For HMR (`hmr: true`): the fingerprint of the source with the templates
+   * and styles of the compiled components left out.
    * Compare it with `componentHmrFingerprint(newSource, filename,
    * compiledClassNames).fingerprint` after an edit: equal means only those
-   * values changed, so an HMR update is enough.
+   * changed, so HMR updates are enough.
    */
   hmrFingerprint?: string
   /**
@@ -1674,6 +1720,8 @@ export interface TransformResult {
    * this component, which takes a reload of the page.
    */
   hasComponentWithoutHmr: boolean
+  /** For HMR (`hmr: true`): the compiled components, in source order. */
+  hmrComponents: Array<HmrComponent>
   /** Compilation errors. */
   errors: Array<OxcError>
   /** Compilation warnings. */

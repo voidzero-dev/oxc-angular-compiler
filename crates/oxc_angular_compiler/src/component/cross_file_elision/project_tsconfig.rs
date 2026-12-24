@@ -24,9 +24,9 @@
 //! TypeScript, a tsconfig still loads when something it `extends` or
 //! references is missing or broken. It is kept when the missing or broken
 //! file has a path (a reference to a deleted `tsconfig.spec.json`): that
-//! path is stamped, so the tsconfig is read again once the file appears. It
-//! is not kept when no stamp would see the file appear (an `extends` of a
-//! package that is not installed).
+//! path is stamped, so the tsconfig is read again once the file appears. So
+//! is each directory a package it `extends` could be installed in. It is not
+//! kept when no stamp would see the file appear.
 
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, LazyLock, Mutex, PoisonError};
@@ -150,8 +150,7 @@ fn collect_files(tsconfig: &Arc<TsConfig>, files: &mut Vec<(PathBuf, Option<File
             match &diagnostic.error {
                 // A missing `extends` path or reference: oxc_resolver reads
                 // `<path>`, `<path>/tsconfig.json` (a directory) or
-                // `<path>.json`, so each is stamped. A bare `extends`
-                // package names no path.
+                // `<path>.json`, so each is stamped.
                 ResolveError::TsconfigNotFound(path) if path.is_absolute() => {
                     let mut with_json = path.clone().into_os_string();
                     with_json.push(".json");
@@ -163,6 +162,14 @@ fn collect_files(tsconfig: &Arc<TsConfig>, files: &mut Vec<(PathBuf, Option<File
                 // references itself: the file is stamped.
                 ResolveError::TsconfigLoadFailed { path, .. }
                 | ResolveError::TsconfigSelfReference(path) => missing.push(path.clone()),
+                // An `extends` of a package that is not installed: each
+                // directory it could be in is stamped.
+                ResolveError::TsconfigNotFound(specifier) => {
+                    match places_to_install(specifier, &diagnostic.path) {
+                        Some(places) => missing.extend(places),
+                        None => complete = false,
+                    }
+                }
                 _ => complete = false,
             }
         }
@@ -181,6 +188,25 @@ fn collect_files(tsconfig: &Arc<TsConfig>, files: &mut Vec<(PathBuf, Option<File
         pending.extend(tsconfig.references_resolved.iter().cloned());
     }
     complete
+}
+
+/// Where the package of `specifier`, which the tsconfig at `from` extends,
+/// can be installed. `None` when it is there, when `specifier` names none, or
+/// when it names the package `from` is in, whose `exports` can change.
+fn places_to_install(specifier: &Path, from: &Path) -> Option<Vec<PathBuf>> {
+    let mut parts = specifier.to_str()?.split('/');
+    let name = parts.next()?;
+    let package = match name.as_bytes().first()? {
+        b'#' => return None,
+        b'@' => format!("{name}/{}", parts.next()?),
+        _ => name.to_string(),
+    };
+    let own = Resolver::default().resolve(from.parent()?, from.to_str()?).ok()?;
+    if own.package_json().is_some_and(|json| json.name() == Some(package.as_str())) {
+        return None;
+    }
+    let places = from.ancestors().skip(1).map(|dir| dir.join("node_modules").join(&package));
+    places.map(|place| (!place.exists()).then_some(place)).collect()
 }
 
 #[cfg(test)]
@@ -254,16 +280,51 @@ mod tests {
         assert!(Arc::ptr_eq(&next, &load(&tsconfig).unwrap()));
     }
 
-    /// An `extends` of a package that is not installed names no file a
-    /// stamp could watch: the tsconfig is read again each time.
+    /// An `extends` of a package that is not installed keeps the tsconfig
+    /// cached, too: it is read again once the package is there. One that has
+    /// no such file could get it anywhere: that is read again each time.
     #[test]
-    fn missing_extends_package_is_not_cached() {
+    fn missing_extends_package_stays_cached_until_it_is_installed() {
         let dir = tempfile::TempDir::new().unwrap();
         let root = std::fs::canonicalize(dir.path()).unwrap();
-        let tsconfig = root.join("tsconfig.json");
-        std::fs::write(&tsconfig, r#"{ "extends": "@tsconfig/not-installed/tsconfig.json" }"#)
+        std::fs::create_dir(root.join("app")).unwrap();
+        for package in ["@org/config", "config"] {
+            let tsconfig = root.join("app/tsconfig.json");
+            std::fs::write(&tsconfig, format!(r#"{{ "extends": "{package}/base.json" }}"#))
+                .unwrap();
+            let first = load(&tsconfig).unwrap();
+            assert!(Arc::ptr_eq(&first, &load(&tsconfig).unwrap()), "read again");
+
+            let installed = root.join("node_modules").join(package);
+            std::fs::create_dir_all(&installed).unwrap();
+            assert!(!Arc::ptr_eq(&first, &load(&tsconfig).unwrap()));
+            assert!(!CACHE.lock().unwrap_or_else(PoisonError::into_inner).contains_key(&tsconfig));
+
+            std::fs::write(
+                installed.join("base.json"),
+                r#"{ "compilerOptions": { "strict": true } }"#,
+            )
             .unwrap();
-        assert!(load(&tsconfig).is_some());
-        assert!(!CACHE.lock().unwrap_or_else(PoisonError::into_inner).contains_key(&tsconfig));
+            let next = load(&tsconfig).unwrap();
+            assert_eq!(next.tsconfig.diagnostics(), []);
+            assert!(Arc::ptr_eq(&next, &load(&tsconfig).unwrap()));
+        }
+    }
+
+    /// A package can name its own files by its `exports`, which can change
+    /// without a directory to stamp.
+    #[test]
+    fn extends_of_its_own_package_is_not_cached() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let root = std::fs::canonicalize(dir.path()).unwrap();
+        std::fs::write(root.join("package.json"), r#"{ "name": "@org/app" }"#).unwrap();
+        let tsconfig = root.join("tsconfig.json");
+        std::fs::write(&tsconfig, r#"{ "extends": "@org/app/base.json" }"#).unwrap();
+        std::fs::write(root.join("base.json"), "{}").unwrap();
+        assert_eq!(load(&tsconfig).unwrap().tsconfig.diagnostics().len(), 1);
+
+        let exports = r#"{ "name": "@org/app", "exports": { "./base.json": "./base.json" } }"#;
+        std::fs::write(root.join("package.json"), exports).unwrap();
+        assert_eq!(load(&tsconfig).unwrap().tsconfig.diagnostics(), []);
     }
 }

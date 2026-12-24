@@ -982,3 +982,214 @@ import { A } from './a';
     expect(await edit('global.css', '.g { top: 1px }')).toEqual(['update'])
   })
 })
+
+// `ɵɵreplaceMetadata` creates the views of the component again, whether it changed or not, and what
+// is in them loses its state.
+describe('an edit of some of the components of a file', () => {
+  const A = "template: 'a-1', styles: ['.a { top: 1px }']"
+  const B = "templateUrl: './b.html', styleUrl: './b.scss'"
+  const C = "templateUrl: './b.html', styleUrl: './c.scss'"
+  const source = (a = A, b = B, c = C) => `import { Component } from '@angular/core';
+@Component({ selector: 'a-c', ${a} })
+export class A {}
+@Component({ selector: 'b-c', ${b} })
+export class B {}
+@Component({ selector: 'c-c', ${c} })
+export class C {}
+`
+  const files = {
+    'a.ts': source(),
+    'b.html': 'b-1',
+    'b.scss': '@use "./partial"; .b { left: partial.$left }',
+    'c.scss': '@use "./partial"; .c { left: 1px }',
+    '_partial.scss': '$left: 1px;',
+    'd.ts': component("templateUrl: './b.html'"),
+    'other.html': 'other-1',
+    'other.scss': '@use "./partial"; .other { left: partial.$left }',
+  }
+
+  /**
+   * Edits files, and returns the components that the page is told to update. Without Vite's own
+   * update of a template, which no page imports.
+   */
+  async function open(
+    options: PluginOptions = { inlineStylesExtension: 'scss' },
+    of: Record<string, string> = files,
+  ) {
+    const started = await start(of, options)
+    await started.code('/a.ts')
+    const told = (names: string[]) => {
+      const messages = started.messages()
+      return names
+        .map((name, index) => {
+          const message = messages[index]!
+          if (message.type !== 'custom') return name
+          return decodeURIComponent(message.data.id).replace(/^(?:.*\/)?(?:a\.ts@)?/, '')
+        })
+        .filter((name) => name !== 'update')
+    }
+    return {
+      ...started,
+      edit: async (file: string, content: string) => told(await started.edit(file, content)),
+      create: async (file: string, content: string) => told(await started.create(file, content)),
+      update: (className: string) => started.update(`a.ts@${className}`),
+    }
+  }
+
+  it('updates only those', async () => {
+    const { edit, update } = await open()
+    const edits: [file: string, content: string, changed: string[]][] = [
+      ['a.ts', source(A.replace('a-1', 'a-2')), ['A']],
+      ['a.ts', source(A.replace('a-1', 'a-2').replace('1px', '2px')), ['A']],
+      ['a.ts', source(), ['A']],
+      // Of all of them, a comment and the order
+      ['a.ts', source(`${A} /* ${'c'} */,`, B.split(', ').reverse().join(', ')), []],
+      ['b.html', 'b-2', ['B', 'C']],
+      ['b.scss', '.b { left: 2px }', ['B']],
+      ['c.scss', '.c { left: 2px }', ['C']],
+    ]
+    for (const [file, content, changed] of edits) {
+      expect(await edit(file, content), content).toEqual(changed)
+      for (const className of changed) expect(await update(className)).not.toBe('')
+      expect(await edit(file, content), 'saved again').toEqual([])
+    }
+  })
+
+  it('updates no component that a partial changes nothing of', async () => {
+    const { edit, update } = await open()
+    expect(await edit('_partial.scss', '$left: 2px;')).toEqual(['B'])
+    expect(await update('B')).toContain('left: 2px')
+    expect(await edit('_partial.scss', '$left: 2px; $other: 1px')).toEqual([])
+    expect(await edit('_partial.scss', '$left: 1px;')).toEqual(['B'])
+  })
+
+  it('updates all of them for a partial of an inline style', async () => {
+    const { code, edit, update } = await open()
+    const inline = source(A.replace("['", '[\'@use "./partial"; '))
+    expect(await edit('a.ts', inline)).toEqual(['A'])
+    expect(await update('A')).toContain('top: 1px')
+    expect(await edit('_partial.scss', '$left: 1px; // edited')).toEqual(['A', 'B', 'C'])
+
+    await code('/a.ts')
+    expect(await edit('_partial.scss', '$left: 1px;')).toEqual(['A', 'B', 'C'])
+  })
+
+  it('updates what still waits for an update, or failed to', async () => {
+    const saved = (a: string, b: string) => source(a, `template: '${b}'`)
+    const { edit, update } = await open(undefined, { ...files, 'a.ts': saved(A, 'b-1') })
+    const a = A.replace('a-1', 'a-2')
+    expect(await edit('a.ts', saved(a, 'b-1'))).toEqual(['A'])
+    expect(await edit('a.ts', saved(a, 'b-2'))).toEqual(['A', 'B'])
+    expect(await update('B')).toContain('b-2')
+    // The page has not asked for A yet, and has what is saved now.
+    expect(await edit('a.ts', saved(A, 'b-2'))).toEqual(['A'])
+    expect(await update('A')).toContain('a-1')
+    expect(await edit('a.ts', saved(A, 'b-2'))).toEqual([])
+
+    expect(await edit('a.ts', saved(A.replace('a-1', '<b></p>'), 'b-2'))).toEqual(['A'])
+    expect(await update('A')).toBe('')
+    expect(await edit('a.ts', saved(A, 'b-2'))).toEqual(['A'])
+    expect(await update('A')).toContain('a-1')
+    expect(await edit('a.ts', saved(A, 'b-2'))).toEqual([])
+  })
+
+  it('updates what one of two pages has from before it', async () => {
+    const { code, edit, update } = await open()
+    const [before, after] = [source(), source(A.replace('a-1', 'a-2'))]
+    expect(await edit('a.ts', after)).toEqual(['A'])
+    expect(await code('/a.ts')).toContain('a-2')
+    expect(await edit('a.ts', after)).toEqual(['A'])
+    expect(await update('A')).toContain('a-2')
+    expect(await edit('a.ts', after)).toEqual([])
+    expect(await edit('a.ts', before)).toEqual(['A'])
+  })
+
+  it.each([
+    ['a stylesheet is added', source(`${A}, styleUrl: './other.scss'`), ['A'], '.other', 'a-1'],
+    ['the styles are removed', source("template: 'a-1'"), ['A'], 'a-1', undefined],
+    ['the styles are added', source(A, `${B}, styles: '.n {top: 0}'`), ['B'], '.n', 'b-1'],
+    ['the template is replaced by a file', source("templateUrl: './other.html'"), ['A'], 'other-1'],
+    ['a file is replaced by the template', source(A, "template: 'b-2'"), ['B'], 'b-2'],
+    ['one file is replaced by another', source(A, B, C.replace('b.html', 'other.html')), ['C']],
+  ])('updates it when %s', async (_, edited, changed, ...texts) => {
+    const { edit, update } = await open()
+    expect(await edit('a.ts', edited)).toEqual(changed)
+    const updated = await update(changed[0]!)
+    expect(updated).not.toBe('')
+    for (const text of texts) if (text) expect(updated).toContain(text)
+    if (texts.includes(undefined)) expect(updated).not.toContain('styles:')
+    // What is not edited is as it was.
+    expect(await edit('a.ts', edited)).toEqual([])
+    expect(await edit('a.ts', source())).toEqual(changed)
+    expect(await update(changed[0]!)).not.toBe('')
+  })
+
+  it('knows the files of a component after it', async () => {
+    const { code, edit, update } = await open({})
+    // A gets files that no component had, B has none any more, and C has another template.
+    const edited = source(
+      "templateUrl: './other.html', styleUrl: './other.scss'",
+      "template: 'b-2'",
+      C.replace('b.html', 'other.html'),
+    )
+    expect(await edit('a.ts', edited)).toEqual(['A', 'B', 'C'])
+    for (const className of ['A', 'B', 'C']) expect(await update(className)).not.toBe('')
+
+    expect(await edit('other.html', 'other-2')).toEqual(['A', 'C'])
+    expect(await update('A')).toContain('other-2')
+    expect(await update('C')).toContain('other-2')
+    expect(await edit('other.html', 'other-2')).toEqual([])
+    expect(await edit('_partial.scss', '$left: 2px;')).toEqual(['A'])
+    expect(await update('A')).toContain('left: 2px')
+    expect(await edit('other.scss', '.other { left: 3px }')).toEqual(['A'])
+    expect(await update('A')).toContain('left: 3px')
+
+    // Nothing has these any more, and they are no reason to load the page again.
+    expect(await edit('b.html', 'b-2')).toEqual([])
+    expect(await edit('b.scss', '.b { left: 3px }')).toEqual([])
+    expect(await code('/a.ts')).toContain('other-2')
+  })
+
+  it('leaves the file to the other components that have it', async () => {
+    const { code, edit, update } = await open()
+    await code('/d.ts')
+    const inline = "template: 'inline'"
+    expect(await edit('a.ts', source(A, inline))).toEqual(['B'])
+    expect(await update('B')).toContain('inline')
+    expect(await edit('b.html', 'b-2')).toEqual(['C', 'd.ts@A'])
+    expect(await edit('a.ts', source(A, inline, inline))).toEqual(['C'])
+    expect(await update('C')).toContain('inline')
+    expect(await edit('b.html', 'b-3')).toEqual(['d.ts@A'])
+  })
+
+  it('updates it when a file it was given is created', async () => {
+    const { create, edit, messages, update } = await open()
+    for (const [url, created, text] of [
+      ["templateUrl: './new.html'", 'new.html', 'new-1'],
+      ["template: '', styleUrl: './new.css'", 'new.css', '.new-1 { top: 0 }'],
+    ] as const) {
+      expect(await edit('a.ts', source(url))).toEqual(['A'])
+      expect(await update('A')).toBe('')
+      expect(messages().at(-1)).toMatchObject({ type: 'error' })
+      const told = await create(created, text)
+      expect(told).toContain('A')
+      expect(told).not.toContain('full-reload')
+      expect(await update('A')).toContain('new-1')
+    }
+  })
+
+  it('updates it when it reads other declarations', async () => {
+    const { code, edit, update } = await open()
+    const constant = (a: string) => source(a).replace('@Comp', "const T = 'a-2', U = 'a-3';\n@Comp")
+    expect(await edit('a.ts', constant(A))).toEqual(['full-reload'])
+    await code('/a.ts')
+    for (const [value, text] of [
+      ['T', 'a-2'],
+      ["T + '!'", 'a-2!'],
+      ['U', 'a-3'],
+    ]) {
+      expect(await edit('a.ts', constant(`template: ${value}`))).toEqual(['A'])
+      expect(await update('A')).toContain(text)
+    }
+  })
+})
