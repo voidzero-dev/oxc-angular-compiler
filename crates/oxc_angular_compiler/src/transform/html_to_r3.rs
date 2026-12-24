@@ -5245,7 +5245,11 @@ impl<'a> HtmlToR3Transform<'a> {
             self.binding_parser.interpolation();
 
         let source: &'a str = self.source_text;
-        let mut template = Utf16Cursor::new(source.get(span.start as usize..).unwrap_or_default());
+        let source = source.get(span.start as usize..).unwrap_or_default();
+        // Both cursors only move on, from one expression to the next.
+        let mut template = Utf16Cursor::new(source);
+        let mut error_ends = Utf16Cursor::new(source);
+        let input_len = lone_surrogate::utf16_len(input);
         let mut strings = Vec::new_in(&self.allocator);
         let mut expressions = Vec::new_in(&self.allocator);
         let mut count = 0;
@@ -5306,7 +5310,7 @@ impl<'a> HtmlToR3Transform<'a> {
                 + lone_surrogate::utf16_len(start_marker);
             let start = template.byte_offset(offset);
             let error_input = at.is_none().then(|| {
-                let end = template.byte_offset(offset + lone_surrogate::utf16_len(input));
+                let end = error_ends.byte_offset(offset + input_len);
                 (input, end - start)
             });
             let parse_result = self.binding_parser.parse_interpolation_part(
@@ -5333,7 +5337,7 @@ impl<'a> HtmlToR3Transform<'a> {
         strings.push(Ident::from_in(&input[pos..], self.allocator));
 
         // Create the Interpolation expression
-        let length = template.byte_offset(lone_surrogate::utf16_len(input));
+        let length = template.byte_offset(input_len);
         let parse_span = ParseSpan::new(0, length);
         let source_span = AbsoluteSourceSpan { start: span.start, end: span.start + length };
         let interpolation = Interpolation { span: parse_span, source_span, strings, expressions };
