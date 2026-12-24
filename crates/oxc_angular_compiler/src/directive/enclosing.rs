@@ -65,6 +65,17 @@ pub struct EnclosingBindings<'a> {
     nodes: std::vec::Vec<Span>,
 }
 
+/// `scope` and the functions and blocks around it, up to the namespace body or
+/// file they're in, innermost first.
+pub(crate) fn enclosing_scopes(
+    scope: ScopeId,
+    scoping: &Scoping,
+) -> impl Iterator<Item = ScopeId> + '_ {
+    scoping.scope_ancestors(scope).take_while(|&id| {
+        id != scoping.root_scope_id() && !scoping.scope_flags(id).is_ts_module_block()
+    })
+}
+
 impl<'a> EnclosingBindings<'a> {
     pub(crate) fn collect(program: &'a Program<'a>) -> Self {
         let mut bindings = Self::default();
@@ -72,39 +83,23 @@ impl<'a> EnclosingBindings<'a> {
         bindings
     }
 
-    /// The functions and blocks around `class`, up to the namespace body or
-    /// file it's in, outermost first.
-    pub(crate) fn scopes_around(
-        &self,
-        class: &Class<'_>,
-        scoping: &'a Scoping,
-    ) -> std::vec::Vec<LocalScope<'a>> {
-        let Some(scope) = class.scope_id.get().and_then(|id| scoping.scope_parent_id(id)) else {
-            return std::vec::Vec::new();
-        };
-        let mut scopes: std::vec::Vec<_> = scoping
-            .scope_ancestors(scope)
-            .take_while(|&id| {
-                id != scoping.root_scope_id() && !scoping.scope_flags(id).is_ts_module_block()
-            })
-            .filter_map(|id| {
-                let bindings: std::vec::Vec<_> = scoping
-                    .iter_bindings_in(id)
-                    .flat_map(|symbol| {
-                        let name = scoping.symbol_name(symbol);
-                        self.declarations.get(&symbol).into_iter().flatten().map(
-                            move |&(declaration, span)| LocalBinding { name, declaration, span },
-                        )
-                    })
-                    .collect();
-                (!bindings.is_empty()).then(|| LocalScope {
-                    span: self.scopes.get(&id).copied().unwrap_or_default(),
-                    bindings,
-                })
+    /// The function or block `id`, unless it declares nothing.
+    pub(crate) fn scope(&self, id: ScopeId, scoping: &'a Scoping) -> Option<LocalScope<'a>> {
+        let bindings: std::vec::Vec<_> = scoping
+            .iter_bindings_in(id)
+            .flat_map(|symbol| {
+                let name = scoping.symbol_name(symbol);
+                self.declarations
+                    .get(&symbol)
+                    .into_iter()
+                    .flatten()
+                    .map(move |&(declaration, span)| LocalBinding { name, declaration, span })
             })
             .collect();
-        scopes.reverse();
-        scopes
+        (!bindings.is_empty()).then(|| LocalScope {
+            span: self.scopes.get(&id).copied().unwrap_or_default(),
+            bindings,
+        })
     }
 
     fn declare(

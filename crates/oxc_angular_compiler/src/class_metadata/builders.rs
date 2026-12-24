@@ -1285,6 +1285,9 @@ pub(crate) struct LocalDecls<'a> {
     /// [`declares_only_types`]). A `const enum` merged with one of them is a
     /// TypeScript error, so [`Self::is_const_enum`] keeps today's output.
     instantiated_namespaces: FxHashSet<&'a str>,
+    /// For the declarations around a nested class, the file's: they count for
+    /// the names that nothing in between declares (see [`Self::declaring`]).
+    file: Option<std::rc::Rc<LocalDecls<'a>>>,
 }
 
 impl<'a> LocalDecls<'a> {
@@ -1334,6 +1337,26 @@ impl<'a> LocalDecls<'a> {
         }
     }
 
+    /// The declarations of the `file`, to [`Self::shadow`] with those around a
+    /// class.
+    pub(crate) fn inside(file: std::rc::Rc<LocalDecls<'a>>) -> Self {
+        LocalDecls { file: Some(file), ..LocalDecls::default() }
+    }
+
+    /// The declarations that say what `name` is: these, or the file's.
+    fn declaring(&self, name: &str) -> &Self {
+        match &self.file {
+            Some(file)
+                if !self.type_decls.contains(name)
+                    && !self.value_decls.contains(name)
+                    && !self.namespaces.contains_key(name) =>
+            {
+                file
+            }
+            _ => self,
+        }
+    }
+
     /// Adds the declarations of a scope inside this one, whose names hide
     /// this one's.
     pub(crate) fn shadow(&mut self, inner: LocalDecls<'a>) {
@@ -1356,7 +1379,7 @@ impl<'a> LocalDecls<'a> {
 
     /// [`Self::shadow`] with the declarations of the namespace `name`.
     pub(crate) fn enter_namespace(&mut self, name: &str) {
-        if let Some(namespace) = self.namespaces.get(name).cloned() {
+        if let Some(namespace) = self.declaring(name).namespaces.get(name).cloned() {
             self.shadow(namespace);
         }
     }
@@ -1671,13 +1694,16 @@ impl<'a> LocalDecls<'a> {
             // `class I` resolves to a symbol whose valueDeclaration is the
             // namespace or class → a value upstream.
             Some((name, [])) => {
-                self.type_decls.contains(name.as_str())
-                    && !self.namespaces.contains_key(name.as_str())
-                    && !self.value_decls.contains(name.as_str())
+                let decls = self.declaring(name);
+                decls.type_decls.contains(name.as_str())
+                    && !decls.namespaces.contains_key(name.as_str())
+                    && !decls.value_decls.contains(name.as_str())
             }
-            Some((name, rest)) => {
-                self.namespaces.get(name.as_str()).is_some_and(|nested| nested.is_type_only(rest))
-            }
+            Some((name, rest)) => self
+                .declaring(name)
+                .namespaces
+                .get(name.as_str())
+                .is_some_and(|nested| nested.is_type_only(rest)),
         }
     }
 
@@ -1695,14 +1721,16 @@ impl<'a> LocalDecls<'a> {
             None => false,
             Some((name, [])) => {
                 let name = name.as_str();
-                self.const_enums.contains(name)
-                    && !self.instantiated_namespaces.contains(name)
-                    && !self.type_decls.contains(name)
-                    && !self.global_names.contains(name)
+                let decls = self.declaring(name);
+                decls.const_enums.contains(name)
+                    && !decls.instantiated_namespaces.contains(name)
+                    && !decls.type_decls.contains(name)
+                    && !decls.global_names.contains(name)
             }
             Some((name, rest)) => {
-                !self.global_names.contains(name.as_str())
-                    && self
+                let decls = self.declaring(name);
+                !decls.global_names.contains(name.as_str())
+                    && decls
                         .namespaces
                         .get(name.as_str())
                         .is_some_and(|nested| nested.is_const_enum(rest))
@@ -1721,7 +1749,7 @@ impl<'a> LocalDecls<'a> {
     pub(crate) fn is_type_only_token(&self, path: &[Ident<'_>], class: &Class<'_>) -> bool {
         let Some(root) = path.first() else { return false };
         class.id.as_ref().is_none_or(|id| id.name.as_str() != root.as_str())
-            && !self.global_names.contains(root.as_str())
+            && !self.declaring(root).global_names.contains(root.as_str())
             && !self.merges_a_value(path)
             && self.is_type_only(path)
     }
@@ -1732,8 +1760,9 @@ impl<'a> LocalDecls<'a> {
     /// type. For `NS.Name` only the member counts: a value in `namespace NS`
     /// leaves `NS.Timeout` a lib interface.
     pub(crate) fn declares_global_value(&self, path: &[&str]) -> bool {
+        let file = self.file.as_deref().unwrap_or(self);
         let (Some((name, namespaces)), Some(mut decls)) =
-            (path.split_last(), self.global_decls.as_deref())
+            (path.split_last(), file.global_decls.as_deref())
         else {
             return false;
         };
@@ -1750,8 +1779,9 @@ impl<'a> LocalDecls<'a> {
     fn merges_a_value(&self, path: &[Ident<'_>]) -> bool {
         match path {
             [name, rest @ ..] if !rest.is_empty() => {
-                self.value_decls.contains(name.as_str())
-                    || self.namespaces.get(name.as_str()).is_some_and(|ns| ns.merges_a_value(rest))
+                let decls = self.declaring(name);
+                decls.value_decls.contains(name.as_str())
+                    || decls.namespaces.get(name.as_str()).is_some_and(|ns| ns.merges_a_value(rest))
             }
             _ => false,
         }

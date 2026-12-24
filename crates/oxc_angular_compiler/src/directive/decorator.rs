@@ -325,16 +325,19 @@ pub fn extract_control_create<'a>(class: &Class<'a>) -> Option<ControlCreate<'a>
 /// `inputs:`, `outputs:` and `queries:` the way ngtsc's partial evaluator does.
 #[derive(Default)]
 pub struct StringConsts<'a> {
-    strings: HashMap<&'a str, Ident<'a>>,
+    strings: std::rc::Rc<HashMap<&'a str, Ident<'a>>>,
     program: Option<&'a Program<'a>>,
     /// The file's path, for the messages of the expression parser.
     path: &'a str,
     /// The lines of the file, for the messages of the expression parser.
-    lines: std::cell::OnceCell<LineIndex<'a>>,
+    lines: std::rc::Rc<std::cell::OnceCell<LineIndex<'a>>>,
     /// Built on first use: most files have no decorator metadata to evaluate.
     scope: std::cell::OnceCell<FileScope<'a>>,
     /// The file's type and value declarations, built on first use and shared
     /// by every class of the file (see [`Self::local_decls`]).
+    file_decls:
+        std::rc::Rc<std::cell::OnceCell<std::rc::Rc<crate::class_metadata::LocalDecls<'a>>>>,
+    /// The same for nested classes, with what is declared around them.
     local_decls: std::cell::OnceCell<crate::class_metadata::LocalDecls<'a>>,
     /// Reads the value an imported binding has in its exporting file, like
     /// ngtsc's program-wide checker (`None`: imports stay opaque references).
@@ -344,17 +347,17 @@ pub struct StringConsts<'a> {
     /// The constructor parameter types, as written (`k.KeyCodes` is
     /// `["k", "KeyCodes"]`), whose import the cross-file analysis followed
     /// to a `const enum` (see [`Self::is_imported_const_enum`]).
-    imported_const_enums: rustc_hash::FxHashSet<std::vec::Vec<Ident<'a>>>,
+    imported_const_enums: std::rc::Rc<rustc_hash::FxHashSet<std::vec::Vec<Ident<'a>>>>,
     /// The constructor parameter types, as written, whose import the
     /// cross-file analysis followed to an interface or type alias (see
     /// [`Self::is_imported_no_value`]).
-    imported_no_values: rustc_hash::FxHashSet<std::vec::Vec<Ident<'a>>>,
+    imported_no_values: std::rc::Rc<rustc_hash::FxHashSet<std::vec::Vec<Ident<'a>>>>,
     /// The constructor parameter types, as written, that are written through
     /// the file's own import (see [`Self::reuses_import`]).
-    reused_imports: rustc_hash::FxHashSet<std::vec::Vec<Ident<'a>>>,
+    reused_imports: std::rc::Rc<rustc_hash::FxHashSet<std::vec::Vec<Ident<'a>>>>,
     /// The names of [`Self::reused_imports`] that mean something else in a
     /// class, by the class's start.
-    hidden_imports: rustc_hash::FxHashSet<(u32, Ident<'a>)>,
+    hidden_imports: std::rc::Rc<rustc_hash::FxHashSet<(u32, Ident<'a>)>>,
     /// Whether the project's lib gives the global `Iterator` a value (see
     /// [`Self::iterator_has_value`]).
     iterator_has_value: bool,
@@ -398,6 +401,23 @@ impl<'a> StringConsts<'a> {
         self.strings.get(name)
     }
 
+    /// The string `name` stands for where the class these consts are for is
+    /// declared: the value of a variable around it, or of the file's `const`.
+    fn string_of(&self, allocator: &'a Allocator, name: &'a str) -> Option<Ident<'a>> {
+        if let Some(scope) = self.scope.get() {
+            if scope.is_home_variable(name) {
+                return match Evaluator::new(self).evaluate_name(name) {
+                    Value::String(value) => Some(Ident::from(allocator.alloc_str(&value))),
+                    _ => None,
+                };
+            }
+            if scope.hidden().contains(name) {
+                return None;
+            }
+        }
+        self.get(name).copied()
+    }
+
     /// The import value resolver attached to these consts, if any.
     #[cfg(feature = "cross_file_elision")]
     pub(crate) fn resolver(&self) -> Option<&dyn super::evaluator::ImportValueResolver> {
@@ -419,18 +439,19 @@ impl<'a> StringConsts<'a> {
     /// [`super::angular_param_decorator`]).
     pub(crate) fn declarations_of(program: &'a Program<'a>) -> Self {
         Self {
-            strings: HashMap::default(),
+            strings: std::rc::Rc::default(),
             program: Some(program),
             path: "",
-            lines: std::cell::OnceCell::new(),
+            lines: std::rc::Rc::default(),
             scope: std::cell::OnceCell::new(),
+            file_decls: std::rc::Rc::default(),
             local_decls: std::cell::OnceCell::new(),
             #[cfg(feature = "cross_file_elision")]
             resolver: None,
-            imported_const_enums: rustc_hash::FxHashSet::default(),
-            imported_no_values: rustc_hash::FxHashSet::default(),
-            reused_imports: rustc_hash::FxHashSet::default(),
-            hidden_imports: rustc_hash::FxHashSet::default(),
+            imported_const_enums: std::rc::Rc::default(),
+            imported_no_values: std::rc::Rc::default(),
+            reused_imports: std::rc::Rc::default(),
+            hidden_imports: std::rc::Rc::default(),
             iterator_has_value: false,
             iterator_value_known: false,
             angular_version: None,
@@ -439,53 +460,29 @@ impl<'a> StringConsts<'a> {
         }
     }
 
-    /// These consts for `class`, which is nested in functions, blocks or
-    /// namespaces: their names hide the file's.
-    pub(crate) fn nested(
-        &self,
-        allocator: &'a Allocator,
-        class: &Class<'_>,
-        bindings: &super::EnclosingBindings<'a>,
-        scoping: &'a oxc_semantic::Scoping,
-    ) -> Self {
-        let mut scope = self.program.map(FileScope::collect).unwrap_or_default();
-        scope.nest(class.span, bindings.scopes_around(class, scoping));
-        let decls = self
-            .program
-            .map(|program| crate::class_metadata::LocalDecls::collect(&program.body))
-            .map(|decls| scope.home_decls(decls));
-        let mut strings = self.strings.clone();
-        strings.retain(|name, _| !scope.shadows(name));
-        let mut nested = Self {
-            strings,
+    /// These consts for the classes whose names resolve from `scope`, which is
+    /// in functions, blocks or namespaces of the file.
+    pub(crate) fn nested(&self, scope: FileScope<'a>) -> Self {
+        Self {
+            strings: std::rc::Rc::clone(&self.strings),
             program: self.program,
             path: self.path,
-            lines: std::cell::OnceCell::new(),
+            lines: std::rc::Rc::clone(&self.lines),
             scope: scope.into(),
-            local_decls: decls.map(Into::into).unwrap_or_default(),
+            file_decls: std::rc::Rc::clone(&self.file_decls),
+            local_decls: std::cell::OnceCell::new(),
             #[cfg(feature = "cross_file_elision")]
             resolver: self.resolver.clone(),
-            imported_const_enums: self.imported_const_enums.clone(),
-            imported_no_values: self.imported_no_values.clone(),
-            reused_imports: self.reused_imports.clone(),
-            hidden_imports: self.hidden_imports.clone(),
+            imported_const_enums: std::rc::Rc::clone(&self.imported_const_enums),
+            imported_no_values: std::rc::Rc::clone(&self.imported_no_values),
+            reused_imports: std::rc::Rc::clone(&self.reused_imports),
+            hidden_imports: std::rc::Rc::clone(&self.hidden_imports),
             iterator_has_value: self.iterator_has_value,
             iterator_value_known: self.iterator_value_known,
             angular_version: self.angular_version,
             host_values: std::cell::RefCell::default(),
             failed_classes: std::rc::Rc::clone(&self.failed_classes),
-        };
-        let evaluator = Evaluator::new(&nested);
-        let strings: std::vec::Vec<_> = nested
-            .scope()
-            .home_variables()
-            .filter_map(|name| match evaluator.evaluate_name(name) {
-                Value::String(value) => Some((name, Ident::from(allocator.alloc_str(&value)))),
-                _ => None,
-            })
-            .collect();
-        nested.strings.extend(strings);
-        nested
+        }
     }
 
     fn lines(&self) -> &LineIndex<'a> {
@@ -502,10 +499,15 @@ impl<'a> StringConsts<'a> {
     /// type-only name from a value (`None` without the program).
     pub(crate) fn local_decls(&self) -> Option<&crate::class_metadata::LocalDecls<'a>> {
         let program = self.program?;
-        Some(
-            self.local_decls
-                .get_or_init(|| crate::class_metadata::LocalDecls::collect(&program.body)),
-        )
+        let file = self.file_decls.get_or_init(|| {
+            std::rc::Rc::new(crate::class_metadata::LocalDecls::collect(&program.body))
+        });
+        Some(match self.scope.get().filter(|scope| scope.is_nested()) {
+            Some(scope) => {
+                self.local_decls.get_or_init(|| scope.home_decls(std::rc::Rc::clone(file)))
+            }
+            None => file,
+        })
     }
 
     /// Record the imported `const enum` types (see
@@ -515,7 +517,7 @@ impl<'a> StringConsts<'a> {
         mut self,
         paths: rustc_hash::FxHashSet<std::vec::Vec<Ident<'a>>>,
     ) -> Self {
-        self.imported_const_enums = paths;
+        self.imported_const_enums = paths.into();
         self
     }
 
@@ -543,7 +545,7 @@ impl<'a> StringConsts<'a> {
         mut self,
         paths: rustc_hash::FxHashSet<std::vec::Vec<Ident<'a>>>,
     ) -> Self {
-        self.imported_no_values = paths;
+        self.imported_no_values = paths.into();
         self
     }
 
@@ -565,8 +567,8 @@ impl<'a> StringConsts<'a> {
         paths: rustc_hash::FxHashSet<std::vec::Vec<Ident<'a>>>,
         hidden: rustc_hash::FxHashSet<(u32, Ident<'a>)>,
     ) -> Self {
-        self.reused_imports = paths;
-        self.hidden_imports = hidden;
+        self.reused_imports = paths.into();
+        self.hidden_imports = hidden.into();
         self
     }
 
@@ -710,18 +712,19 @@ pub fn collect_string_consts<'a>(
     }
 
     let mut map = StringConsts {
-        strings: HashMap::default(),
+        strings: std::rc::Rc::default(),
         program: Some(program),
         path: "",
-        lines: std::cell::OnceCell::new(),
+        lines: std::rc::Rc::default(),
         scope: std::cell::OnceCell::new(),
+        file_decls: std::rc::Rc::default(),
         local_decls: std::cell::OnceCell::new(),
         #[cfg(feature = "cross_file_elision")]
         resolver: None,
-        imported_const_enums: rustc_hash::FxHashSet::default(),
-        imported_no_values: rustc_hash::FxHashSet::default(),
-        reused_imports: rustc_hash::FxHashSet::default(),
-        hidden_imports: rustc_hash::FxHashSet::default(),
+        imported_const_enums: std::rc::Rc::default(),
+        imported_no_values: std::rc::Rc::default(),
+        reused_imports: std::rc::Rc::default(),
+        hidden_imports: std::rc::Rc::default(),
         iterator_has_value: false,
         iterator_value_known: false,
         angular_version: None,
@@ -735,7 +738,7 @@ pub fn collect_string_consts<'a>(
                 return false;
             }
             if let Some(value) = extract_string_value(allocator, init, &map) {
-                map.strings.insert(name, value);
+                std::rc::Rc::make_mut(&mut map.strings).insert(name, value);
                 false
             } else {
                 true
@@ -798,7 +801,7 @@ pub(crate) fn extract_string_value<'a>(
     consts: &StringConsts<'a>,
 ) -> Option<Ident<'a>> {
     match expr {
-        Expression::Identifier(id) => consts.get(id.name.as_str()).cloned(),
+        Expression::Identifier(id) => consts.string_of(allocator, id.name.as_str()),
         Expression::TemplateLiteral(tpl) => resolve_template_literal(allocator, tpl, consts),
         _ => literal_string_from_expression(expr),
     }

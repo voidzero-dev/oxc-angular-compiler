@@ -2436,8 +2436,9 @@ fn collect_decorator_identifiers<'a>(
 /// What the names in a nested class's metadata resolve to.
 struct NestedScope<'a> {
     consts: crate::directive::StringConsts<'a>,
-    /// The file's imports that nothing around the class shadows.
-    import_map: ImportMap<'a>,
+    /// The file's imports without those that something around the class
+    /// shadows, if any are.
+    import_map: Option<ImportMap<'a>>,
 }
 
 /// The [`NestedScope`]s of a file's classes, by the scope each is declared in.
@@ -2456,6 +2457,17 @@ impl<'a> NestedScopes<'a> {
         self.scopes.get(self.classes.get(&class.span)?)
     }
 
+    /// The consts and imports for `class`, those of the `file` unless it has a
+    /// scope of its own.
+    fn names<'s>(
+        &'s self,
+        class: &oxc_ast::ast::Class<'_>,
+        file: (&'s crate::directive::StringConsts<'a>, &'s ImportMap<'a>),
+    ) -> (&'s crate::directive::StringConsts<'a>, &'s ImportMap<'a>) {
+        self.of(class)
+            .map_or(file, |scope| (&scope.consts, scope.import_map.as_ref().unwrap_or(file.1)))
+    }
+
     /// Whether the output of `class` depends on the scope it's in.
     fn has_local_values(&self, class: &oxc_ast::ast::Class<'_>) -> bool {
         self.classes.contains_key(&class.span) && !self.only_classes.contains(&class.span)
@@ -2465,7 +2477,6 @@ impl<'a> NestedScopes<'a> {
 /// The scopes of the classes of `declared` whose metadata doesn't read just
 /// the file's top-level bindings (see [`EnclosingReads`]).
 fn nested_scopes<'a>(
-    allocator: &'a Allocator,
     program: &'a oxc_ast::ast::Program<'a>,
     declared: &[crate::util::DeclaredClass<'a, 'a>],
     semantic: &'a oxc_semantic::Semantic<'a>,
@@ -2475,7 +2486,9 @@ fn nested_scopes<'a>(
 ) -> NestedScopes<'a> {
     let mut nested = NestedScopes::default();
     let scoping = semantic.scoping();
-    let mut bindings = None;
+    // Each scope a class is declared in, by the first class there.
+    let mut scopes = Vec::new();
+    let mut seen = FxHashSet::default();
     for site in declared.iter().filter(|site| site.nested) {
         let class = site.class;
         let reads = enclosing_reads(class, semantic, string_consts, is_partial);
@@ -2489,15 +2502,22 @@ fn nested_scopes<'a>(
         if reads == EnclosingReads::Classes {
             nested.only_classes.insert(class.span);
         }
-        nested.scopes.entry(scope).or_insert_with(|| {
-            let bindings = bindings
-                .get_or_insert_with(|| crate::directive::EnclosingBindings::collect(program));
-            let consts = string_consts.nested(allocator, class, bindings, scoping);
-            let mut import_map = import_map.clone();
-            import_map.retain(|name, _| !consts.scope().shadows(name));
-            NestedScope { consts, import_map }
-        });
+        if seen.insert(scope) {
+            scopes.push((class.span, scope));
+        }
     }
+    if scopes.is_empty() {
+        return nested;
+    }
+    let views = crate::directive::FileScope::nested(program, &scopes, scoping);
+    nested.scopes.extend(scopes.into_iter().zip(views).map(|((_, id), scope)| {
+        let import_map = (!scope.hidden().is_empty()).then(|| {
+            let mut import_map = import_map.clone();
+            import_map.retain(|name, _| !scope.hidden().contains(name.as_str()));
+            import_map
+        });
+        (id, NestedScope { consts: string_consts.nested(scope), import_map })
+    }));
     nested
 }
 
@@ -6034,7 +6054,6 @@ fn transform_angular_file_aot(
     // A class whose metadata names a binding of the functions, blocks and
     // namespaces it's nested in resolves its names from there.
     let nested_scopes = nested_scopes(
-        allocator,
         &parser_ret.program,
         &declared_classes,
         &semantic,
@@ -6101,9 +6120,7 @@ fn transform_angular_file_aot(
         }
         let stmt = site.top_level;
         let stmt_start = if site.nested { class.span.start } else { stmt.span().start };
-        let nested_scope = nested_scopes.of(class);
-        let (string_consts, import_map) =
-            nested_scope.map_or(file_scope, |scope| (&scope.consts, &scope.import_map));
+        let (string_consts, import_map) = nested_scopes.names(class, file_scope);
         // A nested `jit: true` class keeps its decorators.
         let keeps_decorators =
             site.nested && find_jit_forced_decorator(class, string_consts).is_some();
@@ -6710,9 +6727,7 @@ fn transform_angular_file_aot(
                                 for other in &declared_classes {
                                     let other = other.class;
                                     let (string_consts, import_map) =
-                                        nested_scopes.of(other).map_or(file_scope, |scope| {
-                                            (&scope.consts, &scope.import_map)
-                                        });
+                                        nested_scopes.names(other, file_scope);
                                     if other.span == class.span {
                                         continue;
                                     }

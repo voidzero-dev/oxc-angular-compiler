@@ -306,6 +306,20 @@ pub fn shapes() -> Vec<Shape> {
             }
             text
         }),
+        transform("classes-in-functions", |n| {
+            let mut text = String::from("import { Component, NgModule } from '@angular/core';\n");
+            for i in 0..n {
+                writeln!(
+                    text,
+                    "export function f{i}() {{\n  class Service {{}}\n  const selector = 'c{i}';\n  \
+                     @Component({{ selector, template: '' }})\n  class C {{ constructor(private s: \
+                     Service) {{}} }}\n  @NgModule({{ declarations: [C], exports: [C] }})\n  class \
+                     M {{}}\n  return M;\n}}"
+                )
+                .expect("a String takes it");
+            }
+            text
+        }),
         transform("code-around-one-component", |n| {
             let code = lines(n, |i| {
                 format!(

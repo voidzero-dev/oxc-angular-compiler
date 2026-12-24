@@ -363,6 +363,45 @@ export function f() {
 }
 
 #[test]
+fn names_of_one_function_are_not_seen_in_another() {
+    // Both classes have a scope of their own. What `one` declares hides the
+    // file's `PREFIX` and `Service` in it, and in what is nested in it, only.
+    let code = transform(
+        r"
+import { Component } from '@angular/core';
+import { Service } from './service';
+const PREFIX = 'file';
+export function one() {
+  const PREFIX = 'one';
+  class Service {}
+  const nested = () => {
+    const name = 'inner';
+    @Component({ selector: `${PREFIX}-${name}`, template: '' })
+    class Inner { constructor(service: Service) {} }
+    return Inner;
+  };
+  return nested;
+}
+export function two() {
+  const name = 'two';
+  @Component({ selector: `${PREFIX}-${name}`, template: '' })
+  class Other { constructor(service: Service) {} }
+  return Other;
+}
+",
+    );
+    assert_contains_all(
+        &code,
+        &[
+            "type: Inner,selectors: [[\"one-inner\"]]",
+            "new (__ngFactoryType__ || Inner)(i0.ɵɵdirectiveInject(Service))",
+            "type: Other,selectors: [[\"file-two\"]]",
+            "new (__ngFactoryType__ || Other)(i0.ɵɵdirectiveInject(i1.Service))",
+        ],
+    );
+}
+
+#[test]
 fn compiles_a_nested_class_with_lists_of_the_function() {
     let code = transform(
         r"

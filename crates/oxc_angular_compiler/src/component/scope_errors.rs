@@ -32,6 +32,8 @@ pub(super) struct ModuleScopes<'a> {
     /// The NgModules that declare a class, by its span: their indices, and where
     /// each names it.
     declared_in: FxHashMap<Span, std::vec::Vec<(usize, Span)>>,
+    /// Whether the scopes of `modules` are computed.
+    is_computed: bool,
 }
 
 struct Module<'a> {
@@ -71,6 +73,7 @@ impl<'a> ModuleScopes<'a> {
             modules: std::vec::Vec::new(),
             indices: FxHashMap::default(),
             declared_in: FxHashMap::default(),
+            is_computed: false,
         };
         for site in classes {
             let class = site.class;
@@ -145,7 +148,9 @@ impl<'a> ModuleScopes<'a> {
         };
         // ngtsc computes the scopes on demand, for one class after the other: the
         // order decides which NgModule of a cycle has the error.
-        for site in classes {
+        let uncomputed = if self.is_computed { &[] } else { classes };
+        self.is_computed = true;
+        for site in uncomputed {
             let class = site.class;
             let module = match self.declared_in.get(&class.span) {
                 _ if self.indices.contains_key(&class.span) => self.indices[&class.span],
