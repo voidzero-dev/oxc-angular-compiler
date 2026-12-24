@@ -8856,8 +8856,11 @@ fn iterator_has_value(
     options: &TransformOptions,
     path: &str,
 ) -> super::tsconfig_lib::IteratorValue {
-    read_tsconfig(options, path, super::tsconfig_lib::iterator_has_value)
-        .unwrap_or(super::tsconfig_lib::IteratorValue { has_value: false, known: false })
+    let typescript_6 = strict_by_default(options);
+    read_tsconfig(options, path, |tsconfig| {
+        super::tsconfig_lib::iterator_has_value(tsconfig, typescript_6)
+    })
+    .unwrap_or(super::tsconfig_lib::IteratorValue { has_value: false, known: false })
 }
 
 /// `read` of the tsconfig of the project that compiles `path`, where oxc
@@ -8866,7 +8869,7 @@ fn iterator_has_value(
 fn read_tsconfig<T>(
     options: &TransformOptions,
     path: &str,
-    read: fn(&std::path::Path) -> T,
+    read: impl Fn(&std::path::Path) -> T,
 ) -> Option<T> {
     let tsconfig = options
         .tsconfig_path
