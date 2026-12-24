@@ -679,7 +679,19 @@ impl<'r> Describer<'r> {
                     let record = self.project().record(*file);
                     match record.and_then(|record| record.class_named(name)) {
                         Some(index) => self.key(ClassId { file: *file, index }),
-                        None => format!("{}#{name}", self.relative(*file)),
+                        None => {
+                            // What has no name is called by its kind.
+                            let declaration = record.and_then(|record| record.declaration(name));
+                            let is_function = declaration.is_some_and(|declaration| {
+                                matches!(declaration.kind, DeclarationKind::Function(_))
+                            });
+                            let name = match name.as_str() {
+                                "default" if is_function => "FunctionDeclaration",
+                                "default" => "ExportAssignment",
+                                name => name,
+                            };
+                            format!("{}#{name}", self.relative(*file))
+                        }
                     }
                 }
                 ExportedSymbol::Namespace(file) => self.relative(*file).to_owned(),

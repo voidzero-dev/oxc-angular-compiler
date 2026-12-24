@@ -1,11 +1,13 @@
 import { Component, Directive, NgModule, Pipe } from '@angular/core';
 
 import { FirstModule } from './first';
-import { Hidden, Shown } from './names';
+import lists, { Hidden, Shown } from './names';
 import { SecondModule } from './second';
 
 @Component({ selector: 'app-names', imports: [Shown, Hidden], template: '<i appShown appHidden></i>' })
 export class Names {}
+@Component({ selector: 'app-default', imports: [lists.shown], template: '<i appShown></i>' })
+export class Default {}
 
 @Directive({ selector: '[appAlone]', inputs: ['value'] })
 export class Alone {
