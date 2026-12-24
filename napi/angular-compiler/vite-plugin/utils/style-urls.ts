@@ -15,9 +15,12 @@ export interface StyleAssetHost {
   warn?(message: string): void
 }
 
-/** A comment, a `url()` (its text in one of three groups), or a string. */
+/**
+ * A comment, a `url()` (its text in one of three groups), a string, the start of an `image-set()`
+ * (in a fourth group), or another parenthesis.
+ */
 const CSS_URL_REGEX =
-  /\/\*[\s\S]*?\*\/|(?<![\w-]|@import\s*)url\(\s*(?:"((?:\\.|[^"\\])*)"|'((?:\\.|[^'\\])*)'|((?:\\.|[^'"()\\\s])+))\s*\)|"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'/gi
+  /\/\*[\s\S]*?\*\/|(?<![\w-]|@import\s*)url\(\s*(?:"((?:\\.|[^"\\])*)"|'((?:\\.|[^'\\])*)'|((?:\\.|[^'"()\\\s])+))\s*\)|"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|(?<![\w-])((?:-webkit-)?image-set)\(|[()]/gi
 
 /** A URL that is not relative to the stylesheet: `/a.png`, `#id`, `data:…`, `//host/a.png`. */
 const NOT_RELATIVE_REGEX = /^(?:[/#]|[a-z][a-z\d+.-]*:|$)/i
@@ -121,14 +124,26 @@ export class StyleAssets {
   }
 }
 
-/** The `url()`s of `css` that are relative to its stylesheet, with their `text` unescaped. */
+/**
+ * The `url()`s of `css` that are relative to its stylesheet, with their `text` unescaped, and the
+ * strings that stand for one, in an `image-set()`. Vite finds the files of those in its own CSS,
+ * and Lightning CSS writes a `url()` there as a string.
+ */
 function relativeUrls(css: string): { text: string; index: number; length: number }[] {
-  if (!/url\(/i.test(css)) return []
-  return [...css.matchAll(CSS_URL_REGEX)].flatMap((match) => {
-    const text = match[1] ?? match[2] ?? match[3]
-    if (text === undefined || NOT_RELATIVE_REGEX.test(text)) return []
-    return { text: text.replace(/\\(\W)/g, '$1'), index: match.index, length: match[0].length }
-  })
+  if (!/url\(|image-set\(/i.test(css)) return []
+  const urls: ReturnType<typeof relativeUrls> = []
+  // The functions around a match: whether each is an `image-set()`.
+  const functions: boolean[] = []
+  for (const match of css.matchAll(CSS_URL_REGEX)) {
+    const [all, doubleQuoted, singleQuoted, unquoted, name] = match
+    if (all.endsWith('(')) functions.push(name !== undefined)
+    else if (all === ')') functions.pop()
+    let text = doubleQuoted ?? singleQuoted ?? unquoted
+    if (text === undefined && functions.at(-1) && /^["']/.test(all)) text = all.slice(1, -1)
+    if (text === undefined || NOT_RELATIVE_REGEX.test(text)) continue
+    urls.push({ text: text.replace(/\\(\W)/g, '$1'), index: match.index, length: all.length })
+  }
+  return urls
 }
 
 /** Stylesheets that a CSS `@import` can add to a stylesheet that a preprocessor compiled. */
@@ -246,6 +261,10 @@ interface LightningUrl {
 interface LightningRule {
   value?: { loc?: { source_index: number } }
 }
+interface LightningImage {
+  type: string
+  value?: { options?: { image: { type: string; value: LightningUrl } }[] }
+}
 
 /**
  * `rebaseImportedUrls` for `css.transformer: 'lightningcss'`: a visitor gets every rule with the
@@ -274,6 +293,14 @@ async function rebaseLightningUrls(
       if (value?.loc) file = sources[value.loc.source_index] ?? entry
     },
     Url: rebase,
+    // Its `url()`s are not visited by themselves.
+    Image(image: LightningImage) {
+      if (image.type !== 'image-set') return undefined
+      for (const { image: option } of image.value?.options ?? []) {
+        if (option.type === 'url') option.value = rebase(option.value)
+      }
+      return image
+    },
   }
   // Two visitors of one kind of node cannot be put together here.
   if (typeof own === 'function' || Object.keys(visitor).some((kind) => own && kind in own)) {

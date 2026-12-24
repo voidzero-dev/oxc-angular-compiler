@@ -524,6 +524,45 @@ describe('component styles: url()', () => {
     }
   })
 
+  // Also of the strings in it, as in Vite's own CSS. esbuild (the Angular CLI) leaves those as they are.
+  it.each(['postcss', 'lightningcss'] as const)(
+    'finds the files of an image-set() with css.transformer %s',
+    async (transformer) => {
+      const files: Record<string, string> = {
+        'main.ts': component("styleUrls: ['./a.scss']"),
+        'a.scss': `@import './theme/theme.css';
+.a { background: image-set(url(./a.png) 1x, "b.png" type("image/png") 2x) }
+.b::before { content: "a.png"; background: image-set(linear-gradient(red, blue) 1x, './c.png' 2x) }
+@media (min-width: 1px) { .c { background: url(./own.png) } }`,
+        'theme/theme.css': `@import "./deep/deep.css";
+.t { background: image-set(url(theme.png) 1x, "./both.png" 2x) } .u { background: url("./both.png") }`,
+        'theme/deep/deep.css':
+          '@media print { .d { background: url(deep.png) } } @font-face { font-family: f; src: url(f.woff) }',
+        // Not the ones to use.
+        'both.png': `wrong${LARGE}`,
+        'deep.png': `wrong${LARGE}`,
+      }
+      const used = [
+        'a.png',
+        'b.png',
+        'c.png',
+        'own.png',
+        'theme/both.png',
+        'theme/theme.png',
+        'theme/deep/deep.png',
+        'theme/deep/f.woff',
+      ]
+      for (const file of used) files[file] = `${file}${LARGE}`
+      const inline = config(createProject(files))
+      const output = await buildOutput({ ...inline, css: { transformer } })
+      const emitted = output.filter((file) => file.type === 'asset').map((file) => file.source)
+      expect(emitted.map((source) => String(source).replace(LARGE, '')).sort()).toEqual(used.sort())
+      const { code } = output.find((file) => file.type === 'chunk')!
+      expect(code).toMatch(/content: ?\\?"a\.png/)
+      expect(code).not.toMatch(/image-set\([^)]*["(](?:\.\/)?[abc]\.png/)
+    },
+  )
+
   it('keeps a visitor of css.lightningcss', async () => {
     const files = {
       'main.ts': component("styleUrl: './a.scss'"),
