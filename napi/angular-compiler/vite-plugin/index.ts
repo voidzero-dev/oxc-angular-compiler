@@ -85,6 +85,7 @@ import {
   type DtsClassDeclaration,
 } from './utils/dts.js'
 import { identitySourceMap, prependJitCompilerImport } from './utils/jit-compiler-import.js'
+import { pluginsPerBuild } from './utils/plugins-per-build.js'
 import { readModifiedFile } from './utils/read-file.js'
 import { RolldownStyles } from './utils/rolldown-styles.js'
 import { readsSourcemap } from './utils/sourcemap.js'
@@ -727,10 +728,36 @@ interface VitestPluginHooks {
   configureVitest?: (context: VitestPluginContextLike) => void
 }
 
+/** What the builds of one `angular()` call share: nothing that is of one of them. */
+interface SharedState {
+  /**
+   * By their CSS plugin of Vite: each environment of an app build has its own config, and with
+   * `builder.sharedPlugins`, they share that plugin.
+   */
+  styleConfigs: WeakMap<object, ResolvedConfig>
+  /** What compiles the styles of builds outside Vite, by their root. */
+  rolldownStyles: Map<string, RolldownStyles>
+  /** What was warned of, by folder: the formats of tsdown are builds of one library. */
+  warnings: Set<string>
+  /** The folders of builds that emit declarations, see `fileReplacementsPlugin`. */
+  declarationDirs: Set<string>
+}
+
 /**
  * Create the Angular Vite plugin.
  */
 export function angular(options: PluginOptions = {}): Plugin[] {
+  const shared: SharedState = {
+    styleConfigs: new WeakMap(),
+    rolldownStyles: new Map(),
+    warnings: new Set(),
+    declarationDirs: new Set(),
+  }
+  return pluginsPerBuild(() => pluginsOfBuild(options, shared))
+}
+
+/** The plugins of `angular(options)` for one build or server, with all it knows of the project. */
+function pluginsOfBuild(options: PluginOptions, shared: SharedState): Plugin[] {
   let workspaceRoot = options.workspaceRoot ?? process.cwd()
   // This instance only collects declarations in tsdown's cjs declaration
   // pass, for its `.d.cts` (see `dtsPlugin`).
@@ -806,7 +833,7 @@ export function angular(options: PluginOptions = {}): Plugin[] {
   // keeps the originals (tsdown `dts`).
   const replacementsPlugin =
     options.fileReplacements && !tsdownCjsDtsPass
-      ? fileReplacementsPlugin(fileReplacements)
+      ? fileReplacementsPlugin(fileReplacements, shared)
       : undefined
 
   // The `caseSensitiveFileNames` option, else checked once on first use.
@@ -830,13 +857,11 @@ export function angular(options: PluginOptions = {}): Plugin[] {
   let resolvedConfig: ResolvedConfig
   // A build outside Vite (plain Rolldown, tsdown), which calls no hook of Vite.
   let rolldownBuild: RolldownBuild | undefined
-  // By their CSS plugin of Vite: each environment of an app build has its own
-  // config, and with `builder.sharedPlugins`, they share the plugin.
-  const styleConfigs = new WeakMap<object, ResolvedConfig>()
+  const { styleConfigs } = shared
   // Those that the compiler leaves to TypeScript.
   const nativeDecorators = new NativeDecorators()
   // What compiles the styles of `rolldownBuild`.
-  const rolldownStyles = new RolldownStyles()
+  let rolldownStyles = new RolldownStyles()
   // The next `buildStart` is the first of a server, a build, or a build that watches.
   let isFirstBuild = true
   // `vite preview` serves a finished build and compiles nothing.
@@ -1699,6 +1724,7 @@ export function angular(options: PluginOptions = {}): Plugin[] {
 
   function minifyOptionsFor(context?: {
     environment?: { config?: { build?: ResolvedConfig['build'] } }
+    outputOptions?: Rolldown.OutputOptions
   }): Pick<TransformOptions, 'minifyComponentStyles' | 'componentStyleTargets'> {
     const build =
       context?.environment?.config?.build ?? (resolvedConfig ?? rolldownStyles.config)?.build
@@ -1710,7 +1736,9 @@ export function angular(options: PluginOptions = {}): Plugin[] {
       option === 'auto' && isLibrary ? true : option,
       !watchMode,
       inlineBuild,
-      outputMinify,
+      // Each output of a bundle is a build of its own, which may run at the same time. The context
+      // of Rolldown has the options of the right one, but not in its types.
+      context?.outputOptions ? context.outputOptions.minify : outputMinify,
       build,
     )
     return {
@@ -2047,6 +2075,8 @@ export function angular(options: PluginOptions = {}): Plugin[] {
       rootDirs = undefined
       addFileReplacements()
     }
+    rolldownStyles = shared.rolldownStyles.get(workspaceRoot) ?? rolldownStyles
+    shared.rolldownStyles.set(workspaceRoot, rolldownStyles)
     pluginOptions.angularVersion = angularVersionFor(workspaceRoot) ?? angularVersionFor(cwd)
     // What strips TypeScript, as in Vite (see `config`).
     if (options.tsconfig && !tsconfig) {
@@ -2060,12 +2090,12 @@ export function angular(options: PluginOptions = {}): Plugin[] {
     logger?: { warn: (message: string) => void; error: (message: string) => void }
   }
 
-  // The checks outside Vite. The builds of tsdown's formats share the plugin: once.
-  const rolldownWarnings = new Set<string>()
+  // The checks outside Vite. Once for a library, not in each build of a format of tsdown.
   function checkRolldownBuild(plugin: Rolldown.PluginContext): void {
     const warn = (message: string) => {
-      if (rolldownWarnings.has(message)) return
-      rolldownWarnings.add(message)
+      const key = `${workspaceRoot}\0${message}`
+      if (shared.warnings.has(key)) return
+      shared.warnings.add(key)
       plugin.warn(message)
     }
     const config: CheckedConfig = { command: 'build', logger: { warn, error: warn } }
@@ -3179,14 +3209,7 @@ export function angular(options: PluginOptions = {}): Plugin[] {
             return
           }
 
-          // Library builds: evict any declarations this module contributed on a
-          // previous (watch) pass before re-deriving them below. Done ahead of
-          // the decorator early-return so a class that just lost its decorator
-          // doesn't keep stale Ivy metadata in the regenerated `.d.ts`.
-          if (pluginOptions.compilationMode === 'partial') {
-            collectedDtsDeclarations.delete(id)
-            transformedTsIds.add(id)
-          }
+          if (pluginOptions.compilationMode === 'partial') transformedTsIds.add(id)
 
           // Quick check for Angular decorators - avoids parsing files without them
           // OXC handles @Component, @Directive, @NgModule, @Injectable, @Pipe, @Service.
@@ -3202,6 +3225,8 @@ export function angular(options: PluginOptions = {}): Plugin[] {
             code.includes('@Service') ||
             (code.includes('@angular/core') &&
               /\b(?:Component|Directive|NgModule|Injectable|Pipe|Service)\b/.test(code))
+          // A class that just lost its decorator (in watch mode) keeps no Ivy metadata.
+          if (!hasAngularDecorator) collectedDtsDeclarations.delete(id)
           if (viteServer && options?.ssr) {
             if (hasAngularDecorator && /\bComponent\b/.test(code)) serverComponents.add(id)
             else serverComponents.delete(id)
@@ -3579,6 +3604,7 @@ export function angular(options: PluginOptions = {}): Plugin[] {
 
           // Library builds: stash the Ivy `.d.ts` member declarations for this
           // file so `dtsPlugin` can splice them into the emitted declarations.
+          // In one step: another output of the bundle may be reading them.
           if (pluginOptions.compilationMode === 'partial' && result.dtsDeclarations.length > 0) {
             collectedDtsDeclarations.set(
               id,
@@ -3588,6 +3614,8 @@ export function angular(options: PluginOptions = {}): Plugin[] {
                 namespaceImports: decl.namespaceImports,
               })),
             )
+          } else {
+            collectedDtsDeclarations.delete(id)
           }
 
           // Track component IDs for HMR — one entry per @Component class. Only of

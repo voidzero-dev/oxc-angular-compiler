@@ -710,6 +710,11 @@ There, the plugin has no Vite config to read:
   `tsconfig.json`, unless the plugin or Rolldown has a `tsconfig`. A relative
   `tsconfig` of the plugin is relative to that `cwd`. The plugin gives it to
   Rolldown, too, unless Rolldown has its own.
+- One `angular()` can be for several builds, also at the same time: the root
+  config of a tsdown workspace, a list of configs, several formats. Each build
+  has its own `cwd`, and so its own `tsconfig.json`, aliases and Angular
+  version. A `workspaceRoot` or `tsconfig` given to `angular()` is for all of
+  them. The same holds for Vite servers and the `test.projects` of Vitest.
 - A library declares the version of `@angular/core` it is built with, as ngtsc
   does, since the linker of an app reads defaults from it. The build warns when
   it does not find one.
