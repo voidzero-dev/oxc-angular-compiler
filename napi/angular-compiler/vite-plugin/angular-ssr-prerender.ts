@@ -450,11 +450,13 @@ export async function prerender(options: PrerenderOptions): Promise<PrerenderRes
         ? -1
         : pages.findIndex(({ file }) => file === routeFile(posix.join('/', appShellRoute), '/'))
     if (shell >= 0) {
-      // The app shell is not a page of its own: it is what client-rendered routes
-      // get, and the page of a static site that does not prerender `/`.
-      const index = pages.some(({ file }) => file === 'index.html')
-      const file = outputMode === 'static' && !index ? 'index.html' : 'index.csr.html'
-      pages[shell] = { file, asset: file, content: pages[shell].content }
+      // The app shell is not a page of its own: it is what a server gives for
+      // client-rendered routes, or the `index.html` of a static site. The CLI
+      // writes it there with the page of `/` too, and the last one stays; the
+      // page of `/` is what its comment there wants.
+      const [{ content }] = pages.splice(shell, 1)
+      const file = outputMode === 'static' ? 'index.html' : 'index.csr.html'
+      if (!pages.some((page) => page.file === file)) pages.push({ file, asset: file, content })
     }
     return { errors: [], routes, pages }
   } finally {

@@ -464,7 +464,8 @@ it does not look for them on its first request.
 - The client's own page is also written as `index.csr.html`, the CLI's name for
   it, since the page of `/` takes the place of `index.html`. A static site needs
   it for its client-rendered routes, as the fallback page of the host. With
-  `withAppShell()` it is the app shell.
+  `withAppShell()` a server gives the app shell for those routes, and it is the
+  `index.html` of a static site that does not prerender `/`.
 - As with the CLI, an error in a route fails the build, `PrerenderFallback`
   says what the server does with other parameters of a route, and other URLs
   that only a `**` prerender route matches are a 404. The app can `fetch` its

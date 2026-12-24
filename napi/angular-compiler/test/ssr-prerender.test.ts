@@ -297,6 +297,19 @@ describe('prerendering', () => {
     await build(site, { outputMode: 'static' })
     expect(read(site, 'browser/index.html')).toBe(rendered('/shell'))
     expect(read(site, 'browser/index.csr.html')).toContain('ngcm=""')
+
+    // Two pages for `index.html`: that of `/` is the one.
+    const home = project({
+      'src/main.server.ts': files['src/main.server.ts'].replace(
+        '{ route:',
+        `{ route: '/', renderMode: RenderMode.Prerender }, { route:`,
+      ),
+    })
+    const messages = await build(home, { outputMode: 'static' })
+    expect(messages).toEqual(['Prerendered 1 static route.'])
+    expect(html(home)).toEqual(['index.csr.html', 'index.html'])
+    expect(read(home, 'browser/index.html')).toBe(rendered('/'))
+    expect(read(home, 'browser/index.csr.html')).toContain('ngcm=""')
   })
 
   it('serves the app while it renders, and the files of the client', async () => {
