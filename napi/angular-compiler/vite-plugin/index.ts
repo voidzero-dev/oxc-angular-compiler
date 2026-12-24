@@ -517,6 +517,11 @@ function isModuleForFile(mod: ModuleNode, normalizedFile: string): boolean {
   return !!mod.id && normalizePath(mod.id) === normalizedFile
 }
 
+function cssPluginOf(config: ResolvedConfig): object | undefined {
+  // Tests hand the hooks a partial config.
+  return config.plugins?.find((plugin) => plugin.name === 'vite:css')
+}
+
 /**
  * Whether `mod` is the `.ts` file `file` of the project, and code imports it: the page shows
  * something of it. Not if only a stylesheet does, which Tailwind makes of the class names in it. Vite
@@ -719,8 +724,11 @@ export function angular(options: PluginOptions = {}): Plugin[] {
   }
 
   let resolvedConfig: ResolvedConfig
-  // All of them: each environment of an app build has its own.
-  const resolvedConfigs: ResolvedConfig[] = []
+  // By their CSS plugin of Vite: each environment of an app build has its own
+  // config, and with `builder.sharedPlugins`, they share the plugin.
+  const styleConfigs = new WeakMap<object, ResolvedConfig>()
+  // The next `buildStart` is the first of a server, a build, or a build that watches.
+  let isFirstBuild = true
   // `vite preview` serves a finished build and compiles nothing.
   let previewOnly = false
   let viteServer: ViteDevServer | undefined
@@ -1102,9 +1110,8 @@ export function angular(options: PluginOptions = {}): Plugin[] {
   ): ResolvedConfig {
     // Tests hand the hooks a partial environment and config.
     const config = environment?.getTopLevelConfig?.() ?? resolvedConfig
-    const cssPlugin = config.plugins?.find((plugin) => plugin.name === 'vite:css')
-    const madeFor = (other: ResolvedConfig) => other.plugins?.includes(cssPlugin!)
-    return (cssPlugin && resolvedConfigs.find(madeFor)) ?? config
+    const cssPlugin = cssPluginOf(config)
+    return (cssPlugin && styleConfigs.get(cssPlugin)) ?? config
   }
 
   // Preprocess a component stylesheet (SCSS, Less, PostCSS, ...), reusing the
@@ -2115,17 +2122,26 @@ export function angular(options: PluginOptions = {}): Plugin[] {
       },
       configResolved(config) {
         resolvedConfig = config
-        resolvedConfigs.push(config)
+        isFirstBuild = true
+        const cssPlugin = cssPluginOf(config)
+        if (cssPlugin && !styleConfigs.has(cssPlugin)) styleConfigs.set(cssPlugin, config)
         if (config.command === 'serve' || config.build?.watch) {
           renewImports = renewStyleImports(config)
         }
         pluginOptions.angularVersion = angularVersionFor(config.root ?? workspaceRoot)
         checkTsconfigOptions(config)
       },
-      // Files may have changed since the last build of this plugin object.
+      // Files may have changed since the last build of this plugin object. In a
+      // build that `vite build --watch` repeats, `watchChange` drops the ones
+      // that did, and the others need not be read and preprocessed again.
       buildStart() {
         clearModuleCache()
         renewImports?.()
+        if (isFirstBuild || !this.meta?.watchMode) {
+          startStyleCycle()
+          resourceCache.clear()
+        }
+        isFirstBuild = false
       },
       outputOptions(options) {
         outputMinify = options.minify

@@ -73,8 +73,8 @@ function componentStyles(output: Awaited<ReturnType<typeof buildOutput>>): strin
 }
 
 /** Starts `vite build --watch` in `root`. */
-async function watchBuild(root: string, options: PluginOptions = {}) {
-  const inline = config(root, { minifyComponentStyles: true, ...options })
+async function watchBuild(root: string, options: PluginOptions = {}, css?: InlineConfig['css']) {
+  const inline = { ...config(root, { minifyComponentStyles: true, ...options }), css }
   const watcher = (await build({
     ...inline,
     build: { ...inline.build, write: true, outDir: join(root, 'out'), watch: {} },
@@ -320,6 +320,60 @@ export class A {}
     await rebuilt
     expect(styles()).toEqual(['.b[_ngcontent-%COMP%]{color:red}'])
   }, 60_000)
+
+  it('compiles only what changed in watch mode', async () => {
+    const root = createProject({
+      'main.ts': component("styleUrl: './a.css'"),
+      'a.css': '.a { color: red }',
+    })
+    const compiled: string[] = []
+    const { ended, styles } = await watchBuild(
+      root,
+      {},
+      {
+        postcss: {
+          plugins: [
+            {
+              postcssPlugin: 'compiled',
+              Once: (css) => void compiled.push(css.toString()),
+            },
+          ],
+        },
+      },
+    )
+    await ended()
+    const rebuilt = ended()
+    writeFileSync(join(root, 'main.ts'), `${component("styleUrl: './a.css'")}console.log(1)`)
+    await rebuilt
+    expect(styles()).toEqual(['.a[_ngcontent-%COMP%]{color:red}'])
+    expect(compiled).toEqual(['.a { color: red }'])
+  }, 60_000)
+
+  // As in a script that builds more than once, or a test harness.
+  it('reads the files again in a second build with the same plugin', async () => {
+    const root = createProject({
+      'main.ts': component('').replace(
+        "template: ''",
+        "templateUrl: './a.html', styleUrl: './a.scss', styles: ['@use \"./partial\"; .i { left: partial.$left }']",
+      ),
+      'a.html': 'text-1',
+      'a.scss': '@use "./partial"; .a { left: partial.$left }',
+      '_partial.scss': '$left: 1px;',
+    })
+    const inline = config(root, { inlineStylesExtension: 'scss' })
+    const expectOutput = async (text: string, left: string) => {
+      const output = await buildOutput(inline)
+      expect(output[0]!.type === 'chunk' && output[0]!.code).toContain(text)
+      const styles = componentStyles(output)
+      expect(styles).toHaveLength(2)
+      for (const style of styles) expect(style).toContain(`left:${left}`)
+    }
+    await expectOutput('text-1', '1px')
+    writeFileSync(join(root, 'a.html'), 'text-2')
+    await expectOutput('text-2', '1px')
+    writeFileSync(join(root, '_partial.scss'), '$left: 2px;')
+    await expectOutput('text-2', '2px')
+  })
 
   it('compiles styles in JIT mode', async () => {
     const root = createProject({
