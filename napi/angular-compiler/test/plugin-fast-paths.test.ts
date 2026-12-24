@@ -614,6 +614,15 @@ describe('files the compiler read from other modules', () => {
       })
     })
 
+    it('until the end of a build that Vite runs once', async () => {
+      const { compile, edit } = await setup('idle-build', 'build')
+      expect(await compile()).toContain('v = 1 /* E.A */')
+      edit(22)
+      // Longer than the dev server keeps them
+      await new Promise((resolve) => setTimeout(resolve, 600))
+      expect(await compile()).toContain('v = 1 /* E.A */')
+    })
+
     it('until the next build starts', async () => {
       const { plugin, compile, edit } = await setup('build-start', 'build')
       expect(await compile()).toContain('v = 1 /* E.A */')

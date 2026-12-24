@@ -1051,7 +1051,8 @@ export function angular(options: PluginOptions = {}): Plugin[] {
   // imports and checks what they lead to again. It does not look at the disk
   // for what it knows, so it is cleared on every file event and once nothing
   // has been compiled for a moment (an event may be late or, for a file
-  // nobody watches, never come).
+  // nobody watches, never come). Not in a build that Vite runs once, where
+  // the next `buildStart` does that.
   const moduleCache = new ModuleCache()
   let moduleCacheClears = 0
   let compiling = 0
@@ -1062,22 +1063,32 @@ export function angular(options: PluginOptions = {}): Plugin[] {
     moduleCache.clear()
   }
 
-  // Run a compiler call with the shared module cache. When a file changes
-  // meanwhile, run it again without: the result may hold what was known of
-  // the file before.
-  async function withModuleCache<T>(call: (modules?: ModuleCache) => Promise<T>): Promise<T> {
-    const clears = moduleCacheClears
+  // Keep what `moduleCache` knows while `work` runs.
+  async function keepModuleCache<T>(work: () => Promise<T>): Promise<T> {
     compiling++
     clearTimeout(idleTimer)
     try {
-      const result = await call(moduleCache)
-      return clears === moduleCacheClears ? result : await call()
+      return await work()
     } finally {
-      if (--compiling === 0) {
+      if (
+        --compiling === 0 &&
+        (resolvedConfig?.command !== 'build' || resolvedConfig.build?.watch)
+      ) {
         idleTimer = setTimeout(clearModuleCache, MODULE_CACHE_IDLE_MS)
         idleTimer.unref?.()
       }
     }
+  }
+
+  // Run a compiler call with the shared module cache. When a file changes
+  // meanwhile, run it again without: the result may hold what was known of
+  // the file before.
+  function withModuleCache<T>(call: (modules?: ModuleCache) => Promise<T>): Promise<T> {
+    return keepModuleCache(async () => {
+      const clears = moduleCacheClears
+      const result = await call(moduleCache)
+      return clears === moduleCacheClears ? result : await call()
+    })
   }
 
   // Have the bundler of a build watch `files`. The compiler can read thousands
@@ -1163,7 +1174,9 @@ export function angular(options: PluginOptions = {}): Plugin[] {
     const cached = compiledStyles.get(key)
     if (cached && cached.source === source) return cached
     const cycle = styleCycle
-    const { code, deps } = await preprocessCSS(source, stylePath, config)
+    // The component is compiled next. Sass can take a second for one file, and
+    // may be all that is left to do.
+    const { code, deps } = await keepModuleCache(() => preprocessCSS(source, stylePath, config))
     const compiled: CompiledStyle = {
       source,
       code: deps ? await rebaseImportedUrls(code, source, stylePath, deps, config) : code,
