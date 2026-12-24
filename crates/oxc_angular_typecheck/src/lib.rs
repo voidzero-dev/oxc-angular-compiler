@@ -39,5 +39,6 @@ pub mod validation;
 pub use check_file::CheckFile;
 pub use config::Config;
 pub use diagnostic::Diagnostic;
+pub use driver::{Changes, NgProgram};
 pub use overlay::Overlay;
-pub use session::{Changes, Session, Settings, UpdateStats, configure, on_workers};
+pub use session::{ProgramChanges, Session, Settings, UpdateStats, configure, on_workers};

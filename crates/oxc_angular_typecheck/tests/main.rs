@@ -12,3 +12,4 @@ mod sessions;
 #[path = "../../oxc_angular_binder/tests/support/mod.rs"]
 mod support;
 mod template_diagnostics;
+mod updates;

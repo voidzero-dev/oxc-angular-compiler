@@ -184,7 +184,7 @@ impl CompilerHost for Host {
 
 /// What changed since the last program.
 #[derive(Clone, Copy, Debug, Default)]
-pub struct Changes<'c> {
+pub struct ProgramChanges<'c> {
     /// Files of the program with a new text, on the disk or in the [`Overlay`], by path.
     pub changed: &'c [&'c str],
     /// New type-check files, or new texts of those that there are: path and text.
@@ -302,6 +302,12 @@ impl Session {
         drop(old);
     }
 
+    /// Has files read again by the next program, whatever their times say: two edits can have the
+    /// same.
+    pub fn forget_files<'f>(&self, names: impl IntoIterator<Item = &'f str>) {
+        names.into_iter().for_each(|name| self.cache.evict(&self.path(name)));
+    }
+
     /// The program. Not to be kept: the next change frees it.
     pub fn program(&self) -> &Program {
         self.program
@@ -365,11 +371,11 @@ impl Session {
     ///
     /// If only texts changed and no import did, the files are replaced one after another in the
     /// program. Otherwise the program is made again, with every unchanged file as it was parsed.
-    pub fn update(&mut self, changes: Changes<'_>) -> UpdateStats {
+    pub fn update(&mut self, changes: ProgramChanges<'_>) -> UpdateStats {
         with_large_stack(|| self.update_here(changes))
     }
 
-    fn update_here(&mut self, changes: Changes<'_>) -> UpdateStats {
+    fn update_here(&mut self, changes: ProgramChanges<'_>) -> UpdateStats {
         lock(&self.texts).clear();
         let mut rebuild = false;
         let mut changed: Vec<&str> = changes.changed.to_vec();
