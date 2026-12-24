@@ -17,7 +17,9 @@ use tsrs_checker::{Checker, SignatureKind, Type, TypeFlags};
 use tsrs_core::P;
 
 use crate::check_file::TemplateFinding;
-use crate::tcb_util::{get_source_location, get_type_check_id, read_span_comment};
+use crate::tcb_util::{
+    get_source_location, get_type_check_id, parse_span_comment, read_span_comment,
+};
 
 /// The node of a template whose symbol is asked for (`getSymbolOfNode`).
 ///
@@ -143,27 +145,53 @@ fn tcb_position(node: P<Node>, file: P<SourceFile>) -> u32 {
 impl Block {
     /// Walks over a block once. `spans` are those that are asked for.
     fn new(block: P<Node>, file: P<SourceFile>, spans: &[(u32, u32)]) -> Self {
+        let mut nodes: FxHashMap<_, Vec<P<Node>>> =
+            spans.iter().map(|&span| (span, Vec::new())).collect();
+        // Most nodes are far from the comments with those spans.
+        let start = block.pos().source_offset().unwrap_or(0) as usize;
+        let end = block.end().source_offset().unwrap_or(0) as usize;
+        let text = file.text().get(start..end).unwrap_or_default();
+        let mut comments = Vec::new();
+        for (index, _) in text.match_indices("/*") {
+            let comment = &text[index + 2..];
+            // Two numbers of 32 bits and a comma.
+            let Some(end) = comment.bytes().take(22).position(|byte| byte == b'*') else {
+                continue;
+            };
+            if parse_span_comment(&comment[..end])
+                .is_some_and(|span| nodes.contains_key(&(span.start, span.end)))
+            {
+                comments.push((start + index) as u32);
+            }
+        }
+        block.for_each_child(&mut |child| {
+            visit(child, file, &comments, &mut nodes);
+            false
+        });
+        return Self { file, nodes };
+
         fn visit(
             node: P<Node>,
             file: P<SourceFile>,
+            comments: &[u32],
             nodes: &mut FxHashMap<(u32, u32), Vec<P<Node>>>,
         ) {
-            if let Some(SourceRange { start, end }) = read_span_comment(node, file)
-                && let Some(nodes) = nodes.get_mut(&(start, end))
-            {
+            let start = node.pos().source_offset().unwrap_or(0);
+            let next = comments.partition_point(|&comment| comment < start);
+            let Some(&next) = comments.get(next) else { return };
+            let nodes_of_span = read_span_comment(node, file)
+                .and_then(|SourceRange { start, end }| nodes.get_mut(&(start, end)));
+            if let Some(nodes) = nodes_of_span {
                 nodes.push(node);
+            } else if node.end().source_offset().is_some_and(|end| end <= next) {
+                // Behind the last node in it are the same comments.
+                return;
             }
             node.for_each_child(&mut |child| {
-                visit(child, file, nodes);
+                visit(child, file, comments, nodes);
                 false
             });
         }
-        let mut nodes = spans.iter().map(|&span| (span, Vec::new())).collect();
-        block.for_each_child(&mut |child| {
-            visit(child, file, &mut nodes);
-            false
-        });
-        Self { file, nodes }
     }
 
     /// `findFirstMatchingNode`.

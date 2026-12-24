@@ -36,7 +36,7 @@ pub fn trailing_comments(node: P<Node>, file: P<SourceFile>) -> impl Iterator<It
 }
 
 /// Matches a comment with `/^(\d+),(\d+)$/`.
-fn parse_span_comment(comment: &str) -> Option<SourceRange> {
+pub fn parse_span_comment(comment: &str) -> Option<SourceRange> {
     let (start, end) = comment.split_once(',')?;
     let number = |text: &str| {
         text.bytes().all(|byte| byte.is_ascii_digit()).then(|| text.parse().ok()).flatten()
