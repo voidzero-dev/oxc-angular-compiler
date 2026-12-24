@@ -436,6 +436,7 @@ const DTS_REGEX = /\.d\.[cm]?ts$/
 // A file the compiler can read a value from: TypeScript or JavaScript, `.d.ts` included.
 const SCRIPT_REGEX = /\.[cm]?[jt]sx?$/
 const ANGULAR_COMPONENT_PREFIX = '@ng/component'
+const COMPONENT_MODULE_REGEX = /@ng\/component/
 // How long after the last compiled file the module cache is kept.
 const MODULE_CACHE_IDLE_MS = 250
 
@@ -2078,17 +2079,25 @@ export function angular(options: PluginOptions = {}): Plugin[] {
       // Safety net: resolve @ng/component virtual modules in SSR context.
       // The browser serves these via HTTP middleware, but Vite's module runner
       // (used by Nitro/SSR) resolves through plugin hooks instead.
-      resolveId(source, _importer, options) {
-        if (options?.ssr && source.includes(ANGULAR_COMPONENT_PREFIX)) {
-          // Return as virtual module (with \0 prefix per Vite convention)
-          return `\0${source}`
-        }
+      resolveId: {
+        // The bundler tests the filter itself: it does not call into JavaScript
+        // for each import of the build.
+        filter: { id: COMPONENT_MODULE_REGEX },
+        handler(source, _importer, options) {
+          if (options?.ssr && source.includes(ANGULAR_COMPONENT_PREFIX)) {
+            // Return as virtual module (with \0 prefix per Vite convention)
+            return `\0${source}`
+          }
+        },
       },
-      load(id, options) {
-        if (options?.ssr && id.startsWith('\0') && id.includes(ANGULAR_COMPONENT_PREFIX)) {
-          // Return empty module — SSR doesn't need HMR update modules
-          return 'export default undefined;'
-        }
+      load: {
+        filter: { id: COMPONENT_MODULE_REGEX },
+        handler(id, options) {
+          if (options?.ssr && id.startsWith('\0') && id.includes(ANGULAR_COMPONENT_PREFIX)) {
+            // Return empty module — SSR doesn't need HMR update modules
+            return 'export default undefined;'
+          }
+        },
       },
       configureServer(server) {
         viteServer = server

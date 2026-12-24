@@ -30,6 +30,8 @@
  *   readers, and the watcher event invalidates the readers. What the compiler
  *   found out about them is shared by the files compiled together, until one
  *   changes or nothing is compiled any more.
+ * - The hooks that run for each import or module have a filter, which the
+ *   bundler tests without a call into JavaScript.
  */
 import { EventEmitter } from 'node:events'
 import { mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from 'node:fs'
@@ -37,7 +39,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 
 import type { HmrContext, ModuleNode, Plugin, ServerOptions } from 'vite'
-import { normalizePath, resolveConfig } from 'vite'
+import { createServer, normalizePath, resolveConfig } from 'vite'
 import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest'
 
 import { angular } from '../vite-plugin/index.js'
@@ -931,6 +933,40 @@ describe('files the compiler read from other modules', () => {
       expect(invalidatedIds(server)).toEqual(expect.arrayContaining([ownerPath, readerPath]))
       expect(server._wsMessages).toContainEqual(expect.objectContaining({ type: 'full-reload' }))
     })
+  })
+})
+
+describe('the hooks that run for each import or module', () => {
+  it('have a filter, so that the bundler does not call them for each', () => {
+    const unfiltered = angular({ workspaceRoot: tempDir }).flatMap((plugin) =>
+      (['resolveId', 'load', 'transform'] as const)
+        .filter((name) => {
+          const hook = plugin[name]
+          return hook && !(typeof hook === 'object' && 'filter' in hook && hook.filter)
+        })
+        .map((name) => `${plugin.name} ${name}`),
+    )
+    expect(unfiltered).toEqual([])
+  })
+
+  it('still get the update modules of components in a server environment', async () => {
+    const server = await createServer({
+      configFile: false,
+      root: tempDir,
+      logLevel: 'silent',
+      server: { middlewareMode: true, ws: false },
+      optimizeDeps: { noDiscovery: true },
+      plugins: [angular({ workspaceRoot: tempDir })],
+    })
+    try {
+      const { pluginContainer } = server.environments.ssr
+      const id = '/@ng/component?c=src%2Fapp.component.ts%40AppComponent&t=1'
+      const resolved = await pluginContainer.resolveId(id)
+      expect(resolved?.id).toBe(`\0${id}`)
+      expect(await pluginContainer.load(resolved!.id)).toBe('export default undefined;')
+    } finally {
+      await server.close()
+    }
   })
 })
 

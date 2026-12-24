@@ -404,7 +404,7 @@ describe('SSR Manifest Generation (Issue #60)', () => {
       const plugin = ssrManifestPlugin({})
       ;(plugin.configResolved as Function)({ root: '/app', base: '/' })
       const transform = (consumer: 'client' | 'server') =>
-        (plugin.transform as Function).call(
+        (plugin.transform as any).handler.call(
           { environment: { config: { consumer } } },
           'const engine = new AngularNodeAppEngine();',
           '/app/src/server.ts',
@@ -660,7 +660,7 @@ describe('SSR Manifest Generation (Issue #60)', () => {
       const plugin = ssrManifestPlugin({})
       ;(plugin.configResolved as Function)({ root: '/app', base: '/' })
       const transform = (code: string) =>
-        (plugin.transform as Function).call(
+        (plugin.transform as any).handler.call(
           { environment: { config: { consumer: 'server' } } },
           code,
           '/app/.nitro/vite/services/ssr/index.mjs',
@@ -674,7 +674,7 @@ describe('SSR Manifest Generation (Issue #60)', () => {
         entry,
       )
       const bundled =
-        (await (plugin.load as Function).call(ctx, id)) + 'new AngularNodeAppEngine();'
+        (await (plugin.load as any).handler.call(ctx, id)) + 'new AngularNodeAppEngine();'
       expect(transform(bundled)).toBeUndefined()
 
       // Nor into code that already imports them.
@@ -687,7 +687,7 @@ describe('SSR Manifest Generation (Issue #60)', () => {
       ;(plugin.configResolved as Function)({ root: '/app', base: '/' })
       await (plugin.buildStart as any).handler.call({})
       expect(
-        (plugin.transform as Function).call(
+        (plugin.transform as any).handler.call(
           {},
           'const engine = new AngularNodeAppEngine();',
           '/app/src/server.ts',
@@ -797,14 +797,14 @@ describe('SSR Manifest Generation (Issue #60)', () => {
           const codes: (string | undefined)[] = []
           for (const [i, code] of modules.entries()) {
             const id = join(root, `src/server${i}.ts`)
-            const result = plugin.transform.call(ctx, code, id)
+            const result = plugin.transform.handler.call(ctx, code, id)
             if (!result) {
               codes.push(undefined)
               continue
             }
             const [, specifier] = result.code.match(/import "(.+)";\n$/)
             const manifest = plugin.resolveId.handler.call(ctx, specifier, id)
-            codes.push(await plugin.load.call(ctx, manifest.id))
+            codes.push(await plugin.load.handler.call(ctx, manifest.id))
           }
           return codes
         },
