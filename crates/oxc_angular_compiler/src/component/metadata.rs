@@ -974,9 +974,13 @@ impl AngularVersion {
     /// Check if this version's constant pool has a key for `void a`. Before, Angular throws for
     /// one in an array or object literal of a template (`[a, void 1]`).
     ///
-    /// First in 22.3.0-rc.0 (`GenericKeyFn` of the published `@angular/compiler` packages).
+    /// First in 22.2.6 and 22.3.0-rc.0 (`GenericKeyFn` of the published `@angular/compiler`
+    /// packages); not in 22.2.5, 22.3.0-next.4 or the last release of an older line.
     pub fn pools_void_expressions(&self) -> bool {
-        self.fixed_since(&[Self::new(22, 3, 0).with_prerelease(Prerelease::Rc(0))])
+        self.fixed_since(&[
+            Self::new(22, 2, 6),
+            Self::new(22, 3, 0).with_prerelease(Prerelease::Rc(0)),
+        ])
     }
 
     /// Check if this version reports a `[]` / `()` host key ("Property name
