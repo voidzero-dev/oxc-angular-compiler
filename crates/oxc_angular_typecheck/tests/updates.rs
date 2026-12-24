@@ -10,6 +10,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
+use std::hash::BuildHasher as _;
 use std::path::Path;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -18,6 +19,7 @@ use oxc_angular_typecheck::check_file::TemplateMapping;
 use oxc_angular_typecheck::compile::Stage;
 use oxc_angular_typecheck::driver::{DriverOptions, read_configuration};
 use oxc_angular_typecheck::{Changes, NgProgram, Overlay};
+use rustc_hash::{FxBuildHasher, FxHashMap};
 
 use crate::cases;
 
@@ -28,12 +30,24 @@ pub fn describe(program: &NgProgram) -> String {
         program.config_errors().iter().for_each(|it| out.push_str(&cases::lines(it)));
         return out;
     }
+    // The texts of the files are printed as well, around the place of a diagnostic.
+    let hasher = FxBuildHasher;
+    let mut texts: FxHashMap<*const u8, u64> = FxHashMap::default();
     for stage in Stage::ALL {
         writeln!(out, "## {stage:?}").unwrap();
-        for diagnostic in program.stages().run(stage) {
+        let found = program.stages().run(stage);
+        for diagnostic in &found {
             write!(out, "{:?} {:?} ", diagnostic.source, diagnostic.type_check_id).unwrap();
-            out.push_str(&cases::lines(&diagnostic));
+            let related = diagnostic.related.iter().filter_map(|it| it.location.as_ref());
+            for location in diagnostic.location.iter().chain(related) {
+                let text = &location.file.text;
+                let hash = texts.entry(text.as_ptr()).or_insert_with(|| hasher.hash_one(text));
+                write!(out, "{hash:x} ").unwrap();
+            }
+            out.push_str(&cases::lines(diagnostic));
         }
+        // The addresses are only different for as long as the diagnostics live.
+        texts.clear();
     }
     for file in &program.compilation().check_files {
         write!(out, "## {}\n{}", file.path, file.text).unwrap();
@@ -1016,6 +1030,35 @@ fn follows_errors_of_options() {
     let more = "/project/other/more.ts";
     assert_eq!(change(more, Some("// @ts-nocheck\nexport {};\n")), [2322, 6059]);
     assert_eq!(change(more, Some("export {};\n")), [2322, 6059, 6059]);
+}
+
+/// Such an error points to an import, and to the others that lead to the same file.
+#[test]
+fn follows_reasons_of_files() {
+    let options = r#""rootDir": "in", "strict": true, "types": [], "lib": ["es2022"]"#;
+    let tsconfig = format!(r#"{{ "compilerOptions": {{ {options} }}, "include": ["in"] }}"#);
+    let import = "import { a } from '../out/a';";
+    let body = "\nexport const b: string = a;\n";
+    let first = format!("{import}{body}");
+    let files = [
+        ("tsconfig.json", tsconfig.as_str()),
+        ("out/a.ts", "export const a = '';\n"),
+        ("in/first.ts", &first),
+        ("in/second.ts", &first),
+    ];
+    let mut watched = Watched::new("reasons", &files);
+    let mut follow = |step: &str, text: String| {
+        watched.write("in/first.ts", text);
+        watched.follow(step, &["in/first.ts"])
+    };
+    let error = &["TS6059"];
+    expect_codes(&follow("on the line", format!("{import} // Why?{body}")), error, &[]);
+    expect_codes(&follow("after it", format!("{import}{body}\n\n{body}")), error, &[]);
+    expect_codes(&follow("before it", format!("// \u{1f600}\n{import}{body}")), error, &[]);
+    expect_codes(&follow("a hidden one", format!("// @ts-ignore\n{import}{body}")), &[], &[]);
+    expect_codes(&follow("a hidden one", format!("// @ts-ignore\n{import}\n{body}")), &[], &[]);
+    expect_codes(&follow("not hidden", format!("{import} // @ts-ignore\n{body}")), error, &[]);
+    expect_codes(&follow("again", format!("{import} // @ts-ignore\n\n{body}")), error, &[]);
 }
 
 /// The watcher knows a file by its own path, and the program by that of a symbolic link.

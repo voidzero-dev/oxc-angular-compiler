@@ -15,7 +15,8 @@
 //! 6. for errors of an interface with more than one declaration, how the checkers of the TypeScript
 //!    compiler would share the files, for which [`Kept::is_never_kept`] says no;
 //! 7. for errors that say why a file is in the program, all files that lead to it. These errors are
-//!    found without a type checker, and compared.
+//!    found without a type checker, for all files at once, and kept as long as files are only
+//!    replaced.
 //!
 //! What a diagnostic says is decided by the same, but it can also point to another file. That is
 //! only right for as long as the text there is the same, so it knows these files.
@@ -25,7 +26,7 @@
 //! the order in which it is asked.
 
 use std::hash::{Hash, Hasher};
-use std::sync::OnceLock;
+use std::sync::{Arc, OnceLock};
 
 use rustc_hash::{FxHashMap, FxHashSet, FxHasher};
 use tsrs_ast::{
@@ -34,12 +35,14 @@ use tsrs_ast::{
 };
 use tsrs_checker::Program as _;
 use tsrs_compiler::Program;
-use tsrs_core::P;
 use tsrs_core::tspath::Path;
+use tsrs_core::{P, TextPos};
 
 use crate::checker::TemplateDiagnostics;
-use crate::diagnostic::Diagnostic;
+use crate::diagnostic::{Diagnostic, Location};
+use crate::own_errors::are_apart;
 use crate::shape::{Shown, is_same_shape};
+use crate::source_text::SourceText;
 
 /// What was found in a file.
 #[derive(Debug)]
@@ -67,6 +70,23 @@ impl Findings for FxHashMap<String, Vec<Diagnostic>> {
     }
 }
 
+/// Those that can stay when a text changes.
+pub trait FindingsMut {
+    fn for_each(&mut self, change: impl FnMut(&mut Diagnostic));
+}
+
+impl FindingsMut for Vec<Diagnostic> {
+    fn for_each(&mut self, change: impl FnMut(&mut Diagnostic)) {
+        self.iter_mut().for_each(change);
+    }
+}
+
+impl FindingsMut for FxHashMap<String, Vec<Diagnostic>> {
+    fn for_each(&mut self, change: impl FnMut(&mut Diagnostic)) {
+        self.values_mut().flatten().for_each(change);
+    }
+}
+
 impl Findings for TemplateDiagnostics {
     fn diagnostics(&self) -> impl Iterator<Item = &Diagnostic> {
         self.type_checks.iter().chain(&self.semantics).chain(&self.extended)
@@ -88,6 +108,26 @@ impl<T: Findings> Found<T> {
         names.dedup();
         let places = names.into_iter().map(path).filter(|path| Some(path) != own).collect();
         Self { result, places }
+    }
+}
+
+impl<T: FindingsMut> Found<T> {
+    /// Gives the places the texts that their files have now.
+    fn renew_texts(&mut self, new_text: impl Fn(&Path) -> Option<Arc<SourceText>>) {
+        let texts: FxHashMap<String, Arc<SourceText>> =
+            self.places.iter().filter_map(new_text).map(|text| (text.name.clone(), text)).collect();
+        if texts.is_empty() {
+            return;
+        }
+        let renew = |location: &mut Location| {
+            if let Some(text) = texts.get(&location.file.name) {
+                location.file = Arc::clone(text);
+            }
+        };
+        self.result.for_each(|diagnostic| {
+            let related = diagnostic.related.iter_mut().filter_map(|it| it.location.as_mut());
+            diagnostic.location.iter_mut().chain(related).for_each(renew);
+        });
     }
 }
 
@@ -381,6 +421,27 @@ impl Before {
     }
 }
 
+/// Whether the text up to the last import or reference is the same in two versions of a file that
+/// have the same ones, so that they are at the same places.
+fn has_same_references(old: P<SourceFile>, new: P<SourceFile>) -> bool {
+    let end = |file: P<SourceFile>| {
+        let nodes = file.imports().iter().chain(file.module_augmentations.get());
+        let references = [
+            file.referenced_files.get(),
+            file.type_reference_directives.get(),
+            file.lib_reference_directives.get(),
+        ];
+        nodes
+            .map(|node| node.loc().end())
+            .chain(references.into_iter().flatten().map(|reference| reference.text_range.end()))
+            .filter_map(TextPos::source_offset)
+            .max()
+            .map_or(0, |end| end as usize)
+    };
+    let end_of_both = end(old);
+    end_of_both == end(new) && old.text().get(..end_of_both) == new.text().get(..end_of_both)
+}
+
 /// What is different in a newer program.
 struct Differences<'p> {
     /// The files with another text or an import that leads elsewhere, and those that are new or
@@ -390,6 +451,10 @@ struct Differences<'p> {
     altered: FxHashSet<&'p Path>,
     /// Whether two files have changed places.
     is_reordered: bool,
+    /// The changed files in which an import or a reference can be at another place.
+    moved: FxHashSet<&'p Path>,
+    /// Whether one of these has comments such as `@ts-ignore`.
+    has_directives: bool,
 }
 
 impl<'p> Differences<'p> {
@@ -399,6 +464,8 @@ impl<'p> Differences<'p> {
             changed: FxHashSet::default(),
             altered: FxHashSet::default(),
             is_reordered: false,
+            moved: FxHashSet::default(),
+            has_directives: false,
         };
         let Some(resolutions) = &before.resolutions else {
             before.files.iter().zip(files).for_each(|(&old, &file)| new.compare(old, file));
@@ -441,6 +508,11 @@ impl<'p> Differences<'p> {
     fn compare(&mut self, old: P<SourceFile>, new: P<SourceFile>) {
         if old != new {
             self.changed.insert(new.get().path());
+            if !has_same_references(old, new) {
+                self.moved.insert(new.get().path());
+                self.has_directives |=
+                    [old, new].iter().any(|it| !it.comment_directives.get().is_empty());
+            }
             if !is_same_shape(old, new) {
                 self.altered.insert(new.get().path());
             }
@@ -455,10 +527,10 @@ pub struct Kept {
     pub options: Option<Found<Vec<Diagnostic>>>,
     /// What [`Session::misplaced_check_files`](crate::Session::misplaced_check_files) finds.
     pub misplaced: Option<Found<FxHashMap<String, Vec<Diagnostic>>>>,
-    /// `getSemanticDiagnostics` by the path of the file.
+    /// By the name of a file, the errors in it that say why another one is in the program.
+    pub inclusion: Option<Found<FxHashMap<String, Vec<Diagnostic>>>>,
+    /// What [`own_errors`](crate::own_errors) finds, by the path of the file.
     pub semantic: FxHashMap<Path, Found<Vec<Diagnostic>>>,
-    /// Those of them that say why a file is in the program, if there are any.
-    pub inclusion: FxHashMap<Path, Vec<Diagnostic>>,
     /// By the path of the type-check file, with that of its source.
     pub templates: FxHashMap<Path, (Path, Found<TemplateDiagnostics>)>,
     /// Those of the current program.
@@ -476,6 +548,8 @@ impl Kept {
     /// tsrs reports what is wrong with the bases of an interface where the TypeScript compiler would,
     /// which checks each of its declarations once for each of its four checkers. Which file has which
     /// checker can change with every edit.
+    ///
+    /// And in JavaScript the errors that say why a file is in the program are not apart.
     pub fn is_never_kept(&mut self, program: &'static Program, file: P<SourceFile>) -> bool {
         let names = self
             .augmented_interfaces
@@ -488,18 +562,19 @@ impl Kept {
                 is_shared |= is_global || names.contains(name);
             });
         }
+        let names = self.inclusion.as_ref().map(|found| &found.result);
         is_shared
+            || !are_apart(file) && names.is_some_and(|names| names.contains_key(file.file_name()))
     }
 
     /// Forgets what is not known to be true for a newer program. `graph` is that of the newer one,
-    /// and only made if a file means something else to others. `inclusion` finds what
-    /// [`Self::inclusion`] has.
+    /// and only made if a file means something else to others.
     pub fn update(
         &mut self,
         before: &Before,
         program: &'static Program,
         graph: &mut OnceLock<FileGraph>,
-        inclusion: impl Fn(P<SourceFile>) -> Vec<Diagnostic>,
+        text: impl Fn(P<SourceFile>) -> Arc<SourceText>,
     ) {
         self.augmented_interfaces = None;
         if self.is_empty() {
@@ -508,12 +583,27 @@ impl Kept {
             graph.take();
             return;
         }
-        let Differences { changed, altered, is_reordered } = Differences::of(before, program);
+        let Differences { changed, altered, is_reordered, moved, has_directives } =
+            Differences::of(before, program);
         let has_changed_places = |places: &[Path]| places.iter().any(|path| changed.contains(path));
-        // They say why files are in the program, which is the same if files were only replaced.
-        let is_other = |places: &[Path]| before.resolutions.is_some() || has_changed_places(places);
-        self.options.take_if(|found| is_other(&found.places));
-        self.misplaced.take_if(|found| is_other(&found.places));
+        // They say why files are in the program, which is the same if files were only replaced, and
+        // point to imports and references. A comment can hide one, whose place is not known then.
+        if before.resolutions.is_some() || has_directives {
+            self.options = None;
+            self.misplaced = None;
+            self.inclusion = None;
+        } else {
+            let is_other = |places: &[Path]| places.iter().any(|path| moved.contains(path));
+            self.options.take_if(|found| is_other(&found.places));
+            self.misplaced.take_if(|found| is_other(&found.places));
+            self.inclusion.take_if(|found| is_other(&found.places));
+            let new_text = |path: &Path| {
+                changed.contains(path).then(|| program.get_source_file_by_path(path).map(&text))?
+            };
+            self.options.iter_mut().for_each(|found| found.renew_texts(new_text));
+            self.misplaced.iter_mut().for_each(|found| found.renew_texts(new_text));
+            self.inclusion.iter_mut().for_each(|found| found.renew_texts(new_text));
+        }
         if let Some(graph) = graph.get_mut() {
             graph.forget(changed.iter().copied());
         }
@@ -532,7 +622,6 @@ impl Kept {
             // What they declare can also be made of what they see.
             if old != new || new.iter().any(|path| reached.contains(path)) {
                 self.semantic.clear();
-                self.inclusion.clear();
                 self.templates.clear();
                 return;
             }
@@ -554,15 +643,6 @@ impl Kept {
                 || is_reordered && found.is_any();
             !is_other
         });
-        if before.resolutions.is_some() {
-            let known = &self.inclusion;
-            self.semantic.retain(|path, _| {
-                let new = program.get_source_file_by_path(path).map(&inclusion);
-                new.is_some_and(|new| new == known.get(path).map_or(&[][..], Vec::as_slice))
-            });
-        }
-        let semantic = &self.semantic;
-        self.inclusion.retain(|path, _| semantic.contains_key(path));
     }
 }
 

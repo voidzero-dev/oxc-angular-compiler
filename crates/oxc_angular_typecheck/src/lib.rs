@@ -29,6 +29,7 @@ pub mod host;
 mod inclusion;
 mod kept;
 pub mod overlay;
+mod own_errors;
 pub mod probe;
 pub mod project;
 mod seen;
