@@ -814,6 +814,19 @@ export function angular(options: PluginOptions = {}): Plugin[] {
   const scriptDepReaders = new Map<string, Set<string>>()
   const readerScriptDeps = new Map<string, Set<string>>()
 
+  // `normalizePath` of the files the compiler read. They are thousands for each
+  // compiled file, mostly the same: each is normalized once, and what is
+  // recorded of the files has one string for it.
+  const normalizedPaths = new Map<string, string>()
+  function normalizeDep(file: string): string {
+    let normalized = normalizedPaths.get(file)
+    if (normalized === undefined) {
+      normalized = normalizePath(file)
+      normalizedPaths.set(file, normalized)
+    }
+    return normalized
+  }
+
   // Replace what `reader` was last recorded to read with `deps` (normalized).
   function recordScriptDeps(reader: string, deps: Iterable<string>): void {
     const fresh = new Set<string>()
@@ -2454,8 +2467,8 @@ export function angular(options: PluginOptions = {}): Plugin[] {
             if (!watchMode) {
               addWatchFiles(this, readDeps)
             } else if (viteServer) {
-              recordScriptDeps(id, readDeps.map(normalizePath))
-              for (const dep of readDeps) watchFile(dep)
+              recordScriptDeps(id, readDeps.map(normalizeDep))
+              for (const dep of readDeps) watchFile(dep, normalizeDep(dep))
               addScriptDepEdges(id, (file) => this.addWatchFile(file))
             }
             const error = combineErrors(
@@ -2593,7 +2606,7 @@ export function angular(options: PluginOptions = {}): Plugin[] {
             // templates may join it, see below), unless `server.hmr` is
             // false; `handleHotUpdate` invalidates this file when one of
             // them changes.
-            const normalizedDeps = allDeps.map(normalizePath)
+            const normalizedDeps = allDeps.map(normalizeDep)
             recordScriptDeps(id, normalizedDeps)
             addScriptDepEdges(id, (file) => this.addWatchFile(file))
 
