@@ -1070,8 +1070,8 @@ pub struct TransformResult {
     /// ngtsc loads these like `styleUrls`, relative to the component file, but
     /// they are only known once the template is parsed. A build tool can read
     /// them, add them to `resolvedResources.styles` and transform again. Each
-    /// one also has a COMPONENT_RESOURCE_NOT_FOUND entry in `errors` (one per
-    /// component that links it).
+    /// one also has an error NG2008 ("Could not find stylesheet file") in
+    /// `errors` (one per component that links it).
     pub missing_link_urls: Vec<String>,
 
     /// The inline styles that `resolvedResources.processedStyles` does not
@@ -1277,8 +1277,7 @@ impl Task for CompileTemplateTask {
 
 /// Compile an Angular template to JavaScript (async).
 ///
-/// This is the async version of `compileTemplateSync`. Use this when
-/// compiling templates in a non-blocking context.
+/// Runs on a worker thread.
 #[napi]
 pub fn compile_template(
     template: String,
@@ -1967,10 +1966,8 @@ impl Task for ExtractComponentUrlsTask {
 
 /// Extract templateUrl and styleUrls from all @Component decorators in a file (async).
 ///
-/// This is the async version of `extractComponentUrlsSync`. Use this when
-/// extracting URLs in a non-blocking context. Pass the `TransformOptions` the
-/// file will be transformed with, so the URLs are read the same way, and the
-/// `ModuleCache`.
+/// Runs on a worker thread. Pass the `TransformOptions` the file will be
+/// transformed with, so the URLs are read the same way, and the `ModuleCache`.
 #[napi]
 pub fn extract_component_urls(
     source: String,
@@ -3471,8 +3468,7 @@ impl Task for CompileClassMetadataTask {
 
 /// Compile class metadata for an Angular decorated class (async).
 ///
-/// This is the async version of `compileClassMetadataSync`. Use this when
-/// compiling class metadata in a non-blocking context.
+/// Runs on a worker thread.
 #[napi]
 pub fn compile_class_metadata(
     source: String,
@@ -4055,9 +4051,9 @@ pub struct OptimizeResult {
 /// # Example
 ///
 /// ```typescript
-/// import { optimizeAngularPackageSync } from '@oxc-angular/vite';
+/// import { optimizeAngularPackage } from '@oxc-angular/vite/api';
 ///
-/// const result = optimizeAngularPackageSync(
+/// const result = await optimizeAngularPackage(
 ///   `let MyComponent = class MyComponent {};
 ///    MyComponent.ɵcmp = ɵɵdefineComponent({...});`,
 ///   'component.js',
@@ -4114,8 +4110,7 @@ impl Task for OptimizeAngularPackageTask {
 
 /// Optimize an Angular package file for better tree-shaking (async).
 ///
-/// This is the async version of `optimizeAngularPackageSync`. Use this when
-/// optimizing packages in a non-blocking context.
+/// Runs on a worker thread.
 #[napi]
 pub fn optimize_angular_package(
     code: String,
