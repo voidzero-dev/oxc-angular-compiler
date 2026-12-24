@@ -144,7 +144,7 @@ impl Config {
         };
         let mut flags = Vec::new();
         let (command_line, angular, errors) = match result {
-            Ok((mut command_line, angular)) => {
+            Ok((mut command_line, angular, parsing)) => {
                 flags.extend(angular.iter().filter_map(|(name, value)| {
                     let is_flag = matches!(value, CompilerOptionsValue::Bool(_));
                     let is_paths =
@@ -153,7 +153,8 @@ impl Config {
                 }));
                 let angular = NgCompilerOptions::from_json(&angular);
                 let errors = std::mem::take(&mut command_line.errors);
-                let errors = errors.iter().map(|error| without_place(error)).collect();
+                let mut errors = errors.iter().map(|error| without_place(error)).collect();
+                parsing.apply(&mut errors);
                 (command_line, angular, errors)
             }
             // No program is made after this, so what is left out does not matter.
@@ -522,10 +523,11 @@ fn read_config(
     base_path: &str,
     existing_options: Option<&CompilerOptions>,
     host: &ConfigHost,
-) -> Result<(ParsedCommandLine, Object), Diagnostic> {
+) -> Result<(ParsedCommandLine, Object, OwnParsing), Diagnostic> {
     let config = read_config_file(project, host)?;
+    let mut parsing = OwnParsing::default();
     let angular = config.as_object().map_or_default(|config| {
-        read_angular_compiler_options(project, config, host, &mut Vec::new())
+        read_angular_compiler_options(project, config, host, &mut Vec::new(), &mut parsing)
     });
     let mut command_line = tsrs_tsoptions::parse_json_config_file_content(
         config,
@@ -539,18 +541,61 @@ fn read_config(
     // ngc does not pass `references` to the program: an import of a referenced project leads to
     // whatever file is there.
     command_line.parsed_config.project_references = Vec::new();
-    Ok((command_line, angular))
+    Ok((command_line, angular, parsing))
+}
+
+/// What TypeScript 5 and 6 say about a tsconfig and those that it extends, and 7 does not.
+#[derive(Default)]
+struct OwnParsing {
+    /// How many of the files have `"extends": ""`.
+    empty_extends: usize,
+    /// How many of the files have the target `ES3`, which 7 does not know.
+    es3_targets: usize,
+    /// Whether that is the target in the end.
+    is_es3: bool,
+}
+
+impl OwnParsing {
+    /// Puts it into the errors of TypeScript 7.
+    fn apply(&self, errors: &mut Vec<Diagnostic>) {
+        for error in &mut *errors {
+            // The host of ngc fails to read a file that is not there.
+            let path = error.message.text.split('\'').nth(1);
+            if let (5083, Some(path)) = (error.code, path) {
+                *error = cannot_read_file(path);
+            }
+        }
+        let mut es3_targets = self.es3_targets;
+        errors.retain(|error| {
+            let is_target =
+                error.code == 6046 && error.message.text.contains("'--target'") && es3_targets > 0;
+            es3_targets -= usize::from(is_target);
+            !is_target
+        });
+        if self.is_es3 {
+            errors.push(Diagnostic::global(
+                5108,
+                Category::Error,
+                "Option 'target=ES3' has been removed. Please remove it from your configuration.",
+            ));
+        }
+        let empty = "Compiler option 'extends' cannot be given an empty string.";
+        let empty = Diagnostic::global(18051, Category::Error, empty);
+        errors.splice(..0, std::iter::repeat_n(empty, self.empty_extends));
+    }
+}
+
+fn cannot_read_file(path: &str) -> Diagnostic {
+    // The second part is the message of Node.
+    let text =
+        format!("Cannot read file '{path}': ENOENT: no such file or directory, open '{path}'.");
+    Diagnostic::global(5012, Category::Error, text)
 }
 
 /// `ts.readConfigFile`.
 fn read_config_file(path: &str, host: &ConfigHost) -> Result<CompilerOptionsValue, Diagnostic> {
     let Some(text) = host.fs.read_file(path) else {
-        return Err(Diagnostic::global(
-            5012,
-            Category::Error,
-            // The second part is the message of Node.
-            format!("Cannot read file '{path}': ENOENT: no such file or directory, open '{path}'."),
-        ));
+        return Err(cannot_read_file(path));
     };
     let key = tspath::to_path(path, "", host.fs.use_case_sensitive_file_names());
     let (config, errors) = tsrs_tsoptions::parse_config_file_text_to_json(path, key, &text);
@@ -581,6 +626,7 @@ fn read_angular_compiler_options(
     config: &Object,
     host: &ConfigHost,
     parents: &mut Vec<Path>,
+    parsing: &mut OwnParsing,
 ) -> Object {
     let own = config
         .get("angularCompilerOptions")
@@ -588,7 +634,11 @@ fn read_angular_compiler_options(
         .and_then(CompilerOptionsValue::as_object);
 
     let extends: Vec<&str> = match config.get("extends") {
-        Some(CompilerOptionsValue::String(path)) if !path.is_empty() => vec![path],
+        Some(CompilerOptionsValue::String(path)) if path.is_empty() => {
+            parsing.empty_extends += 1;
+            Vec::new()
+        }
+        Some(CompilerOptionsValue::String(path)) => vec![path],
         Some(CompilerOptionsValue::Array(paths)) => {
             paths.iter().filter_map(CompilerOptionsValue::as_str).collect()
         }
@@ -608,9 +658,15 @@ fn read_angular_compiler_options(
         let Some(path) = get_extended_config_path(config_file, extended, host) else { continue };
         let Ok(config) = read_config_file(&path, host) else { continue };
         let Some(config) = config.as_object() else { continue };
-        merged.extend(read_angular_compiler_options(&path, config, host, parents));
+        merged.extend(read_angular_compiler_options(&path, config, host, parents, parsing));
     }
     parents.pop();
+    let target = config.get("compilerOptions").and_then(CompilerOptionsValue::as_object);
+    let target = target.and_then(|options| options.get("target"));
+    if let Some(target) = target.and_then(CompilerOptionsValue::as_str) {
+        parsing.is_es3 = target.eq_ignore_ascii_case("es3");
+        parsing.es3_targets += usize::from(parsing.is_es3);
+    }
     if let Some(own) = own {
         merged.extend(own.iter().map(|(name, value)| (name.clone(), value.clone())));
     }

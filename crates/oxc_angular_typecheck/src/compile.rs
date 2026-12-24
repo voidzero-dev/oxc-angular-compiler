@@ -73,6 +73,21 @@ impl Stage {
     pub const ALL: [Self; 4] = [Self::Options, Self::Syntactic, Self::Semantic, Self::Angular];
 }
 
+/// ngtsc adds a type-check file to the root files for each of them, also for one that is missing.
+fn missing_shim(error: &Diagnostic) -> Option<Diagnostic> {
+    const ROOT: &str = "Root file specified for compilation";
+    let chain = &error.message;
+    let is_root = chain.next.iter().flat_map(|why| &why.next).any(|why| why.text == ROOT);
+    if error.code != 6053 || !is_root {
+        return None;
+    }
+    let path = chain.text.split('\'').nth(1)?;
+    let stem = path.strip_suffix(".ts").filter(|stem| !stem.ends_with(".d"))?;
+    let mut error = error.clone();
+    error.message.text = chain.text.replace(path, &format!("{stem}.ngtypecheck.ts"));
+    Some(error)
+}
+
 /// The diagnostics of each stage of ngc, whether or not a stage before it has errors.
 ///
 /// Each stage is a function here, since a later one costs time.
@@ -108,6 +123,8 @@ impl<'s> Stages<'s> {
     /// `getTsOptionDiagnostics` and `getNgOptionDiagnostics`.
     pub fn options(&self) -> Vec<Diagnostic> {
         let mut diagnostics = self.session.options_diagnostics();
+        let shims: Vec<_> = diagnostics.iter().filter_map(missing_shim).collect();
+        diagnostics.extend(shims);
         diagnostics.extend_from_slice(self.removed_options);
         crate::diagnostic::sort_and_deduplicate(&mut diagnostics);
         diagnostics.extend_from_slice(&self.compilation.construction_diagnostics);
