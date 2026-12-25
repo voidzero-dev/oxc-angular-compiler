@@ -10574,9 +10574,9 @@ struct DeferrableMarks<'a> {
     possible: std::vec::Vec<Ident<'a>>,
 }
 
-/// The [`DeferrableMarks`] of another component of the file; none for any other class. Its
-/// template is parsed, as `compile_component_full` does, only when it may
-/// hold a `@defer` block. One that fails to parse fails to compile too.
+/// The [`DeferrableMarks`] of another component of the file; none for any other class, or when
+/// only `deferredImports` can be deferred. Its template is parsed, as `compile_component_full`
+/// does, only when it may hold a `@defer` block. One that fails to parse fails to compile too.
 #[cfg(feature = "cross_file_elision")]
 #[expect(clippy::too_many_arguments)]
 fn component_deferrable_marks<'a>(
@@ -10590,7 +10590,9 @@ fn component_deferrable_marks<'a>(
     resolved_resources: Option<&ResolvedResources>,
     import_selector: ImportSelector<'_>,
 ) -> DeferrableMarks<'a> {
-    if find_jit_forced_decorator(class, string_consts).is_some() {
+    if options.only_explicit_defer_dependency_imports
+        || find_jit_forced_decorator(class, string_consts).is_some()
+    {
         return DeferrableMarks::default();
     }
     let Some(metadata) = extract_component_metadata(

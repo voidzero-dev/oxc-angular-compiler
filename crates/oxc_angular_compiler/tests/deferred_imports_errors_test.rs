@@ -145,6 +145,24 @@ fn an_import_that_stays_is_the_only_error() {
     assert_eq!(errors(&source), [stays(import)]);
 }
 
+/// The use in the `imports` of a component before can be deferred too, unless only
+/// `deferredImports` is.
+#[test]
+fn an_import_that_an_earlier_component_defers_stays_with_the_option() {
+    let import = "import {A, B} from './a';";
+    let source = format!(
+        "import {{Component}} from '@angular/core';\n{import}
+@Component({{template: '@defer {{<a-cmp/>}}', imports: [A]}}) export class First {{}}
+@Component({{template: '@defer (name b) {{<i b-dir></i>}}', deferredImports: {{b: [B]}}}})
+export class Second {{}}
+"
+    );
+    assert_eq!(errors(&source), Vec::<String>::new());
+    let options =
+        TransformOptions { only_explicit_defer_dependency_imports: true, ..Default::default() };
+    assert_eq!(errors_with(&source, &options), [stays(import)]);
+}
+
 #[test]
 fn extends_uses_an_import_since_22_1_2() {
     let import = "import {A} from './a';";
