@@ -549,7 +549,8 @@ impl NgProgram {
         // templates then.
         let additions = changes.additions.iter();
         let additions = additions.map(|(path, text)| (path.as_str(), text.as_str()));
-        let is_complete = |path: &str| session.file(path).is_some_and(|it| it.diagnostics().is_empty());
+        let is_complete =
+            |path: &str| session.file(path).is_some_and(|it| it.diagnostics().is_empty());
         let additions: Vec<_> = additions.filter(|(path, _)| is_complete(path)).collect();
         session.update_held(ProgramChanges {
             check_files: &changed,

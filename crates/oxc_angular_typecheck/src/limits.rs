@@ -117,7 +117,8 @@ mod tests {
 
     #[test]
     fn knows_the_limits_of_the_memory() {
-        let status = "Name:\tnode\nVmPeak:\t 2097152 kB\nVmSize:\t 1048576 kB\nVmData:\t 524288 kB\n";
+        let status =
+            "Name:\tnode\nVmPeak:\t 2097152 kB\nVmSize:\t 1048576 kB\nVmData:\t 524288 kB\n";
         let lacks = |data: &str, space: &str| {
             let limits = format!(
                 "Limit                     Soft Limit           Hard Limit           Units     \n\

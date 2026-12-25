@@ -14,7 +14,9 @@ use tsrs_diagnostics::{self as messages, Message};
 
 use oxc_angular_tcb::ngtsc::shim::{replaces_source, shim_for};
 
-use crate::diagnostic::{Category, Diagnostic, Location, MessageChain, SourceTexts, from_tsrs, message_of};
+use crate::diagnostic::{
+    Category, Diagnostic, Location, MessageChain, SourceTexts, from_tsrs, message_of,
+};
 use crate::session::Session;
 
 /// The errors that say that a file should not be there. The first argument is its name.
@@ -49,7 +51,11 @@ impl Session {
     fn unreadable_root_files(&self) -> impl Iterator<Item = Diagnostic> {
         let program = self.program;
         let is_unreadable = |name: &&String| {
-            program.is_missing_path(&self.path(name)) && program.host().fs().file_exists(name)
+            let fs = program.host().fs();
+            program.is_missing_path(&self.path(name))
+                && fs.file_exists(name)
+                // Not one with another extension.
+                && fs.read_file(name).is_none()
         };
         self.root_files().iter().filter(is_unreadable).map(|name| {
             let mut message = explanation(&messages::FILE_0_NOT_FOUND, &[name]);

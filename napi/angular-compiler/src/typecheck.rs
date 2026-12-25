@@ -10,7 +10,6 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use napi::{Task, bindgen_prelude::AsyncTask};
 use napi_derive::napi;
 
-use oxc_angular_typecheck::{Overlay, limits};
 use oxc_angular_typecheck::command_line::CommandLine;
 use oxc_angular_typecheck::config::Config;
 use oxc_angular_typecheck::diagnostic::{Category, Diagnostic, Location, MessageChain, code_text};
@@ -18,6 +17,7 @@ use oxc_angular_typecheck::driver::{Changes, Compiled, DriverOptions, NgProgram}
 use oxc_angular_typecheck::format::{
     FormatHost, exit_code, format_diagnostics_with_color_and_context,
 };
+use oxc_angular_typecheck::{Overlay, limits};
 
 use crate::AngularVersion;
 

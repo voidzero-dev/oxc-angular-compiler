@@ -1169,7 +1169,8 @@ export class Main {{}}
         ],
     );
     let missing = "'missing' does not exist on type 'Main'";
-    let (type_of_a, type_of_c) = ("on type '{ a: number; }'", "on type '{ a: number; c: number; }'");
+    let (type_of_a, type_of_c) =
+        ("on type '{ a: number; }'", "on type '{ a: number; c: number; }'");
     let mut edit = |step: &str, path: &str, text: String, there: &[&str], gone: &[&str]| {
         watched.write(path, text);
         expect_codes(&watched.follow(step, &[path]), there, gone);
