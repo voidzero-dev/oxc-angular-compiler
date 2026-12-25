@@ -471,17 +471,30 @@ export class A {}
     await expectOutput('text-2', '2px')
   })
 
-  it('compiles styles in JIT mode', async () => {
+  // The compiler imports the resources of a `jit: true` class in both modes.
+  it.each([
+    ['in JIT mode', { jit: true }, ''],
+    ['of a component with `jit: true`', {}, 'jit: true, '],
+    [
+      'of a `jit: true` component of a library',
+      { compilationMode: 'partial' as const },
+      'jit: true, ',
+    ],
+  ])('compiles styles %s', async (_, options, metadata) => {
+    const styles = `styleUrl: './a.scss', styles: ['.i { .j { content: "\`\${x}" } }']`
     const root = createProject({
       ...partial,
-      'main.ts': component("styleUrl: './a.scss', styles: ['.i { .j { content: \"`${x}\" } }']"),
+      'main.ts': component(metadata + styles).replace("template: ''", "templateUrl: './a.html'"),
+      'a.html': '<p>text of a file</p>',
       'a.scss': '@use "./styles/theme"; .a { .b { color: theme.$c; } }',
     })
-    const inline = config(root, { jit: true, inlineStylesExtension: 'scss' })
+    const inline = config(root, { ...options, inlineStylesExtension: 'scss' })
     const output = await buildOutput({ ...inline, build: { ...inline.build, minify: false } })
     const { code } = output.find((file) => file.type === 'chunk')!
     expect(code).toContain(JSON.stringify('.a .b {\n  color: rgb(1, 2, 3);\n}'))
     expect(code).toContain(JSON.stringify('.i .j {\n  content: "`${x}";\n}'))
+    expect(code).toContain('<p>text of a file</p>')
+    expect(code).not.toContain('"angular:jit:')
   })
 
   it.each([

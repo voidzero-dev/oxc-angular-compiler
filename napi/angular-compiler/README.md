@@ -818,7 +818,8 @@ The Vite plugin consists of these sub-plugins (all named `@oxc-angular/...`):
 - **`vite-dts`** - Augments library `.d.ts` with Ivy type declarations (partial mode)
 - **`vite-file-replacements`** - Applies `fileReplacements`
 - **`vite-linker`** - Links partially compiled libraries
-- **`vite-jit`**, **`vite-jit-compiler`** - Serve templates, styles and the runtime compiler in JIT mode
+- **`vite-jit`** - Serves the templates and styles of classes for JIT, `jit: true` ones too
+- **`vite-jit-compiler`** - Serves the runtime compiler in JIT mode
 - **`vite-server`** - Sets up server environments (SSR)
 - **`vite-optimizer`** - Applies the Angular build optimizer to production builds
 - **`vite-csp-nonce`** - Gives the tags of `index.html` the nonce of its `ngCspNonce`

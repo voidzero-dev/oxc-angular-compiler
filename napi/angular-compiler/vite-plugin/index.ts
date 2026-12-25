@@ -4199,12 +4199,11 @@ function pluginsOfBuild(options: PluginOptions, shared: SharedState): Plugin[] {
       jit: pluginOptions.jit,
       exclude: options.linkerExclude,
     }),
-    pluginOptions.jit &&
-      jitPlugin({
-        inlineStylesExtension: pluginOptions.inlineStylesExtension,
-        loadStyle: loadJitStyle,
-        checkTemplate: checkJitTemplate,
-      }),
+    jitPlugin({
+      inlineStylesExtension: pluginOptions.inlineStylesExtension,
+      loadStyle: loadJitStyle,
+      checkTemplate: checkJitTemplate,
+    }),
     loadsJitCompiler && jitCompilerPlugin(() => workspaceRoot),
     serverEnvironmentPlugin({ partial: pluginOptions.compilationMode === 'partial' }),
     // The app that uses a library optimizes it, and sets `ngDevMode` and the like, as with

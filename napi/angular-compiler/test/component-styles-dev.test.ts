@@ -155,15 +155,18 @@ describe('inline styles', () => {
   })
 })
 
-describe('JIT mode', () => {
-  it('compiles styles, and again after an edit', async () => {
+describe('JIT', () => {
+  it.each([
+    ['in JIT mode', { jit: true }, ''],
+    ['of a component with `jit: true`', {}, 'jit: true, '],
+  ])('compiles styles %s, and again after an edit', async (_, options, metadata) => {
     const { code, edit, load } = await start(
       {
-        'app/a.ts': component("styleUrl: './a.scss', styles: ['.i { .j { top: 0 } }']"),
+        'app/a.ts': component(`${metadata}styleUrl: './a.scss', styles: ['.i { .j { top: 0 } }']`),
         'app/a.scss': '@use "./partial"; .a { .b { color: partial.$c } }',
         'app/_partial.scss': '$c: red;',
       },
-      { jit: true, inlineStylesExtension: 'scss' },
+      { ...options, inlineStylesExtension: 'scss' },
     )
     const styleModules = async () => {
       const imports = (await code('/a.ts')).matchAll(/from "(\/@id\/[^"]*angular:jit:[^"]*)"/g)
