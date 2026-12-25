@@ -180,6 +180,7 @@ fn host_directive_with_forward_ref_wraps_directive() {
     let allocator = Allocator::default();
     let hd = R3HostDirectiveMetadata {
         directive: read_var(&allocator, "FwdHostDir"),
+        name_in_file: None,
         is_forward_reference: true,
         has_mapping_keys: false,
         inputs: Vec::new_in(&&allocator),
@@ -230,6 +231,7 @@ fn host_directive_with_forward_ref_wraps_directive() {
             let mut v = Vec::new_in(&&allocator);
             v.push(R3HostDirectiveMetadata {
                 directive: read_var(&allocator, "FwdHostDir"),
+                name_in_file: None,
                 is_forward_reference: true,
                 has_mapping_keys: false,
                 inputs: Vec::new_in(&&allocator),

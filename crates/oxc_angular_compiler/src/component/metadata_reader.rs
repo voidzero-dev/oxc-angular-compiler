@@ -428,30 +428,33 @@ impl<'a> FileReader<'a> {
         let implicit_standalone =
             self.options.angular_version.is_none_or(|it| it.supports_implicit_standalone());
         let mut module_errors = Vec::new();
-        let fatal = match name {
-            "Component" | "Directive" => directive_argument_error(decorator),
-            "Pipe" => pipe_error(decorator, consts),
+        let fatal: Vec<_> = match name {
+            "Component" | "Directive" => directive_argument_error(decorator).into_iter().collect(),
+            "Pipe" => pipe_error(decorator, consts).into_iter().collect(),
             _ => {
                 let is_standalone =
                     |class| is_standalone_component(class, consts, implicit_standalone);
-                match ng_module_errors(class, decorator, consts, is_standalone) {
+                // The index reads the entries of the lists that other files have.
+                match ng_module_errors(class, decorator, consts, is_standalone, None) {
                     Ok((errors, _)) => {
                         module_errors = errors;
-                        None
+                        Vec::new()
                     }
-                    Err(error) => Some(error),
+                    Err(errors) => errors,
                 }
             }
         };
-        if let Some(error) = fatal {
-            let error = OxcDiagnostic::from(error);
-            let lists: &[&str] = &["declarations", "imports", "exports"];
-            if name == "NgModule" && is_in(config, lists, &error) {
-                // The index has it. ngtsc reads no more of the class, but that takes nothing away
-                // from a class that has no metadata.
-                analysis.has_metadata = true;
-            } else {
-                analysis.add(&error, self.has_unknown.get());
+        if !fatal.is_empty() {
+            for error in fatal {
+                let error = OxcDiagnostic::from(error);
+                let lists: &[&str] = &["declarations", "imports", "exports"];
+                if name == "NgModule" && is_in(config, lists, &error) {
+                    // The index has it. ngtsc reads no more of the class, but that takes nothing
+                    // away from a class that has no metadata.
+                    analysis.has_metadata = true;
+                } else {
+                    analysis.add(&error, self.has_unknown.get());
+                }
             }
             return analysis;
         }
@@ -703,7 +706,7 @@ fn has_other_uses(
     scoping: &Scoping,
     angular_version: Option<AngularVersion>,
 ) -> bool {
-    let in_extends = angular_version.is_none_or(|it| it.counts_extended_classes_as_used());
+    let in_extends = angular_version.is_none_or(|it| it.tracks_extends_of_deferred_imports());
     imported_values(import).any(|(symbol, _)| {
         if !deferred.iter().any(|name| name.symbol == symbol) {
             return true;

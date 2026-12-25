@@ -19,9 +19,12 @@
 //!                          ctor param type ends (imported types)
 //! ```
 //!
-//! A base oxc can't follow (an unresolvable module, a `.d.ts` or package
-//! file, a namespace member, a dynamic `extends`) gives no error. The files
-//! read are dependencies of the result.
+//! A base oxc can't follow (an unresolvable module, a package without
+//! declarations, a namespace member, a dynamic `extends`) gives no error. The
+//! files read are dependencies of the result.
+//!
+//! A base in a declaration file is NG2006 when it has no `ɵfac`. It is never
+//! NG2016: the file doesn't say what `@Inject()` the parameters have.
 
 use std::cell::{Cell, RefCell};
 use std::path::Path;
@@ -66,11 +69,9 @@ impl CrossFileAnalyzer {
         strict: Option<IteratorValue>,
     ) -> Option<InheritedCtor> {
         let inner = &self.inner;
-        // For a compiled base ngtsc reports NG2006 when it has no `ɵfac`,
-        // which oxc does not. A package shipped as source is not followed
-        // either. A package module is not read at all (its typings can be
-        // large).
-        let skipped = |file: &str| is_declaration_file(Path::new(file)) || in_node_modules(file);
+        // A package without declarations has no types, so no classes for
+        // ngtsc. One shipped as source is not followed either.
+        let skipped = |file: &str| in_node_modules(file) && !is_declaration_file(Path::new(file));
         let module = inner.resolve_types(&from_file.to_string_lossy(), &base.module)?;
         if skipped(&module) {
             return None;
@@ -79,7 +80,9 @@ impl CrossFileAnalyzer {
         if skipped(&file) {
             return None;
         }
-        inner.value_dependencies.borrow_mut().insert(file.clone());
+        if !in_node_modules(&file) {
+            inner.value_dependencies.borrow_mut().insert(file.clone());
+        }
         let key = (file, name);
         if let Some(ctor) = inner.ctor.ctors.borrow().get(&key) {
             return ctor.clone();
@@ -112,7 +115,11 @@ impl CrossFileAnalyzer {
             exported_ctor(allocator, program, name, scope, &imported, steps)
         })?;
         match strict {
-            Some(iterator) if ctor.kind == CtorKind::Decorated && !is_imported.get() => {
+            Some(iterator)
+                if ctor.kind == CtorKind::Decorated
+                    && !is_imported.get()
+                    && !is_declaration_file(Path::new(file)) =>
+            {
                 self.checked_ctor(file, name, steps, iterator)
             }
             _ => Some(ctor),

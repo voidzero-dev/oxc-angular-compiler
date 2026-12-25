@@ -222,6 +222,19 @@ async function transformComponent(plugin: Plugin, id = componentPath) {
   return watched
 }
 
+/** Saves the file of components with an edit. Only the components it changes are updated. */
+async function editComponents(
+  plugin: Plugin,
+  server: ReturnType<typeof createMockServer>,
+  path: string,
+  source: string,
+  [from, to]: [from: string, to: string],
+) {
+  expect(source).toContain(from)
+  writeFileSync(path, source.replace(from, to))
+  await callHandleHotUpdate(plugin, createMockHmrContext(path, [{ id: path }], server))
+}
+
 /** The update defines the component again without styles, which clears the live ones. */
 function expectNoStyles(body: string) {
   expect(body).toMatch(/\.ɵcmp = \/\*@__PURE__\*\/ ɵhmr0\.ɵɵdefineComponent\(/)
@@ -283,6 +296,7 @@ describe('pendingHmrUpdates race condition', () => {
     const mockServer = await setupPluginWithServer(plugin)
     await transformComponent(plugin)
 
+    writeFileSync(templatePath, '<h1>Hello!</h1>')
     // Trigger handleHotUpdate for the template → adds componentFile to pendingHmrUpdates
     const componentHtmlFile = normalizePath(templatePath)
     const ctx = createMockHmrContext(componentHtmlFile, [{ id: componentHtmlFile }], mockServer)
@@ -318,7 +332,7 @@ describe('pendingHmrUpdates race condition', () => {
     expect(thirdBody, 'expected pending entry to be consumed after successful HMR').toBe('')
   })
 
-  it('dispatches an HMR event per component when a multi-component .ts file changes (inline template edit)', async () => {
+  it('dispatches an HMR event for the component of a multi-component .ts file whose template changes', async () => {
     const plugin = getAngularPlugin()
     const mockServer = await setupPluginWithServer(plugin)
 
@@ -342,23 +356,21 @@ describe('pendingHmrUpdates race condition', () => {
       multiComponentPath,
     )
 
-    // Edit only FirstComponent's template — stripped form should match the
-    // cached stripped form, so the HMR (not full-reload) branch fires.
+    // Edit only FirstComponent's template: the rest of the file is as it was,
+    // so the HMR (not full-reload) branch fires.
     const editedSource = originalSource.replace('<div>First</div>', '<div>First Edited</div>')
     writeFileSync(multiComponentPath, editedSource)
 
     const ctx = createMockHmrContext(multiComponentPath, [{ id: multiComponentPath }], mockServer)
     await callHandleHotUpdate(plugin, ctx)
 
-    // Both components in the file should receive an HMR event (we
-    // conservatively dispatch all components when the strip-equality check
-    // passes — per-component diffing is a future optimization).
+    // Only that component receives an HMR event: an update creates the views
+    // of a component again, and what is in them loses its state.
     const updateMsgs = mockServer._wsMessages.filter(
       (m: any) => m.event === 'angular:component-update',
     )
     const componentIds = updateMsgs.map((m: any) => decodeURIComponent(m.data.id))
-    expect(componentIds).toContain(`${multiComponentPath}@FirstComponent`)
-    expect(componentIds).toContain(`${multiComponentPath}@SecondComponent`)
+    expect(componentIds).toEqual([`${multiComponentPath}@FirstComponent`])
 
     // The plugin must NOT have dispatched a full reload.
     const fullReload = mockServer._wsMessages.find((m: any) => m.type === 'full-reload')
@@ -389,7 +401,8 @@ describe('pendingHmrUpdates race condition', () => {
     )
 
     // Trigger a hot update so both components are queued in pendingHmrUpdates.
-    writeFileSync(multiComponentPath, source.replace('<p>A</p>', '<p>A!</p>'))
+    const edited = source.replace('<p>A</p>', '<p>A!</p>').replace('<p>B</p>', '<p>B!</p>')
+    writeFileSync(multiComponentPath, edited)
     const ctx = createMockHmrContext(multiComponentPath, [{ id: multiComponentPath }], mockServer)
     await callHandleHotUpdate(plugin, ctx)
 
@@ -477,7 +490,7 @@ describe('pendingHmrUpdates race condition', () => {
     expect(parseSync('hmr.js', body).errors).toEqual([])
   })
 
-  it("dispatches HMR for both components when only one component's inline styles change", async () => {
+  it('dispatches HMR for the component whose inline styles change', async () => {
     const plugin = getAngularPlugin()
     const mockServer = await setupPluginWithServer(plugin)
 
@@ -500,8 +513,7 @@ describe('pendingHmrUpdates race condition', () => {
       multiStylesPath,
     )
 
-    // Edit only YComponent's styles. Stripping wipes BOTH components' styles
-    // (and templates), so old and new stripped forms must still match.
+    // Edit only YComponent's styles.
     writeFileSync(multiStylesPath, source.replace('.y { color: blue }', '.y { color: green }'))
 
     const ctx = createMockHmrContext(multiStylesPath, [{ id: multiStylesPath }], mockServer)
@@ -510,14 +522,13 @@ describe('pendingHmrUpdates race condition', () => {
     const componentIds = mockServer._wsMessages
       .filter((m: any) => m.event === 'angular:component-update')
       .map((m: any) => decodeURIComponent(m.data.id))
-    expect(componentIds).toContain(`${multiStylesPath}@XComponent`)
-    expect(componentIds).toContain(`${multiStylesPath}@YComponent`)
+    expect(componentIds).toEqual([`${multiStylesPath}@YComponent`])
 
     const fullReload = mockServer._wsMessages.find((m: any) => m.type === 'full-reload')
     expect(fullReload, 'expected no full-reload for inline styles change').toBeUndefined()
   })
 
-  it('external templateUrl HMR fans out to every component in a multi-component file', async () => {
+  it('dispatches HMR for the component of a multi-component file whose template file changes', async () => {
     const plugin = getAngularPlugin()
     const mockServer = await setupPluginWithServer(plugin)
 
@@ -547,10 +558,7 @@ describe('pendingHmrUpdates race condition', () => {
       multiUrlPath,
     )
 
-    // Edit just first.component.html. resourceToComponent maps it to
-    // multi-url.component.ts; dispatchAllComponentsInFile must fan out to
-    // BOTH FirstComponent and SecondComponent (over-dispatch is safe —
-    // Angular's runtime no-ops replaceMetadata when nothing changed).
+    // Edit just first.component.html, which only FirstComponent has.
     writeFileSync(firstHtmlPath, '<p>First edited</p>')
     const ctx = createMockHmrContext(
       normalizePath(firstHtmlPath),
@@ -562,8 +570,7 @@ describe('pendingHmrUpdates race condition', () => {
     const componentIds = mockServer._wsMessages
       .filter((m: any) => m.event === 'angular:component-update')
       .map((m: any) => decodeURIComponent(m.data.id))
-    expect(componentIds).toContain(`${multiUrlPath}@FirstComponent`)
-    expect(componentIds).toContain(`${multiUrlPath}@SecondComponent`)
+    expect(componentIds).toEqual([`${multiUrlPath}@FirstComponent`])
   })
 
   it('consumes a stale pending slot when the requested className is no longer in the file', async () => {
@@ -723,6 +730,7 @@ describe('pendingHmrUpdates race condition', () => {
       callHandleHotUpdate(plugin, createMockHmrContext(file, [{ id: file }], mockServer))
     const updates = () => mockServer._wsMessages.map((m: any) => m.event ?? m.type)
     try {
+      writeFileSync(templatePath, '<h1>Hello!</h1>')
       await save(template)
       expect(updates()).toEqual(['angular:component-update'])
 
@@ -739,6 +747,7 @@ describe('pendingHmrUpdates race condition', () => {
       expect(await invokeAngularMiddleware(middleware, `${component}@AppComponent`)).toBe('')
     } finally {
       writeFileSync(componentPath, COMPONENT_SOURCE)
+      writeFileSync(templatePath, '<h1>Hello</h1>')
     }
   })
 
@@ -878,6 +887,7 @@ describe('pendingHmrUpdates race condition', () => {
     const mockServer = await setupPluginWithServer(plugin)
     await transformComponent(plugin)
 
+    writeFileSync(templatePath, '<h1>Hello!</h1>')
     const componentHtmlFile = normalizePath(templatePath)
     const ctx = createMockHmrContext(componentHtmlFile, [{ id: componentHtmlFile }], mockServer)
     await callHandleHotUpdate(plugin, ctx)
@@ -904,6 +914,7 @@ describe('pendingHmrUpdates race condition', () => {
       expect(afterErrorBody, 'expected pending entry to be consumed after error').toBe('')
     } finally {
       renameSync(hiddenPath, componentPath)
+      writeFileSync(templatePath, '<h1>Hello</h1>')
     }
   })
 
@@ -958,6 +969,7 @@ describe('handleHotUpdate - Issue #185', () => {
     const mockServer = await setupPluginWithServer(plugin)
     await transformComponent(plugin)
 
+    writeFileSync(stylePath, 'h1 { color: blue; }')
     // The component's CSS file IS in resourceToComponent
     const componentCssFile = normalizePath(stylePath)
     const mockModules = [{ id: componentCssFile }]
@@ -971,6 +983,7 @@ describe('handleHotUpdate - Issue #185', () => {
     expect(mockServer._wsMessages).toContainEqual(
       expect.objectContaining({ type: 'custom', event: 'angular:component-update' }),
     )
+    writeFileSync(stylePath, 'h1 { color: red; }')
   })
 
   it('should dispatch angular:component-update for component template HTML files', async () => {
@@ -978,6 +991,7 @@ describe('handleHotUpdate - Issue #185', () => {
     const mockServer = await setupPluginWithServer(plugin)
     await transformComponent(plugin)
 
+    writeFileSync(templatePath, '<h1>Hello!</h1>')
     // The component's HTML template IS in resourceToComponent.
     // `_clientModule` mirrors Vite's mixed module node: `isSelfAccepting` is
     // a prototype getter there, so the flag lands on the client node.
@@ -997,6 +1011,7 @@ describe('handleHotUpdate - Issue #185', () => {
     expect(mockServer._wsMessages).toContainEqual(
       expect.objectContaining({ type: 'custom', event: 'angular:component-update' }),
     )
+    writeFileSync(templatePath, '<h1>Hello</h1>')
   })
 
   it('should not mark a postfixed variant of the template as self-accepting', async () => {
@@ -1275,6 +1290,7 @@ describe('handleHotUpdate for a templateUrl shared across component files - Issu
     await transformSharedComponent(plugin, alphaSource, alphaPath)
     await transformSharedComponent(plugin, betaSource, betaPath)
 
+    writeFileSync(sharedHtmlPath, '<p>Shared, edited</p>')
     const normalizedShared = normalizePath(sharedHtmlPath)
     const { module: templateModule, clientModule } = createMockTemplateModule(normalizedShared)
     const ctx = createMockHmrContext(normalizedShared, [templateModule], mockServer)
@@ -1664,9 +1680,16 @@ describe('@ng/component endpoint resolves the template per class', () => {
       mockServer,
     )
     await callHandleHotUpdate(plugin, ctx)
+    expect(
+      mockServer._wsMessages.map((message) => decodeURIComponent(message.data.id)),
+      'the owners of the shared template only',
+    ).toEqual([`${fileAPath}@SharedAComponent`, `${fileBPath}@SharedBComponent`])
+    writeFileSync(ownHtmlPath, '<p>PC_OWN_MARKER edited</p>')
+    const ownHtml = normalizePath(ownHtmlPath)
+    await callHandleHotUpdate(plugin, createMockHmrContext(ownHtml, [{ id: ownHtml }], mockServer))
 
-    // OwnComponent was queued by the intra-file fan-out; its served module
-    // must still be compiled from its OWN template, not the shared one.
+    // The module of OwnComponent must be compiled from its OWN template, not
+    // the shared one.
     const body = await invokeAngularMiddleware(
       getMiddleware(mockServer),
       `${fileAPath}@OwnComponent`,
@@ -2118,6 +2141,7 @@ describe('@ng/component endpoint resolves the styles per class', () => {
       mockServer,
     )
     await callHandleHotUpdate(plugin, ctx)
+    await editComponents(plugin, mockServer, barePath, source, ['<p>bare</p>', '<p>bare!</p>'])
 
     // BareComponent declares no styles at all: it must get NONE, not the
     // file-level union of its sibling's scoped CSS.
@@ -2350,6 +2374,10 @@ describe('@ng/component endpoint resolves the styles per class', () => {
       mockServer,
     )
     await callHandleHotUpdate(plugin, ctx)
+    await editComponents(plugin, mockServer, emptyUrlsPath, source, [
+      '<p>empty</p>',
+      '<p>empty!</p>',
+    ])
 
     const body = await invokeAngularMiddleware(
       getMiddleware(mockServer),
@@ -2394,6 +2422,10 @@ describe('@ng/component endpoint resolves the styles per class', () => {
       mockServer,
     )
     await callHandleHotUpdate(plugin, ctx)
+    await editComponents(plugin, mockServer, emptyInlinePath, source, [
+      '<p>empty</p>',
+      '<p>empty!</p>',
+    ])
 
     const body = await invokeAngularMiddleware(
       getMiddleware(mockServer),
@@ -2433,6 +2465,7 @@ describe('@ng/component endpoint resolves the styles per class', () => {
     writeFileSync(sibCssPath, '.PS_POSIX_SIB_MARKER { color: green; }')
     const ctx = createMockHmrContext(sibCssPath, [{ id: sibCssPath }], mockServer)
     await callHandleHotUpdate(plugin, ctx)
+    await editComponents(plugin, mockServer, posixPath, source, ['<p>posix</p>', '<p>posix!</p>'])
     expectDispatched(mockServer, `${posixPath}@PosixComponent`)
 
     const body = await invokeAngularMiddleware(
@@ -2755,6 +2788,10 @@ describe('@ng/component endpoint resolves the styles per class', () => {
       mockServer,
     )
     await callHandleHotUpdate(plugin, ctx)
+    await editComponents(plugin, mockServer, spreadPath, source, [
+      '<p>spread</p>',
+      '<p>spread!</p>',
+    ])
 
     const body = await invokeAngularMiddleware(
       getMiddleware(mockServer),
@@ -2796,7 +2833,7 @@ describe('@ng/component endpoint resolves the styles per class', () => {
     writeFileSync(spreadArrPath, source)
     await transformSource(plugin, source, spreadArrPath)
 
-    // Edit the SIBLING's stylesheet; the fan-out queues both classes.
+    // Edit the SIBLING's stylesheet, and then the class itself.
     writeFileSync(sibCssPath, '.PS_SPREADARR_SIB_MARKER { color: green; }')
     const ctx = createMockHmrContext(
       normalizePath(sibCssPath),
@@ -2804,6 +2841,7 @@ describe('@ng/component endpoint resolves the styles per class', () => {
       mockServer,
     )
     await callHandleHotUpdate(plugin, ctx)
+    await editComponents(plugin, mockServer, spreadArrPath, source, ['<p>own</p>', '<p>own!</p>'])
 
     const body = await invokeAngularMiddleware(
       getMiddleware(mockServer),
@@ -2851,6 +2889,7 @@ describe('@ng/component endpoint resolves the styles per class', () => {
       mockServer,
     )
     await callHandleHotUpdate(plugin, ctx)
+    await editComponents(plugin, mockServer, escPath, source, ['<p>esc</p>', '<p>esc!</p>'])
 
     const body = await invokeAngularMiddleware(getMiddleware(mockServer), `${escPath}@EscComponent`)
     expect(body).not.toBe('')
@@ -2898,6 +2937,7 @@ describe('@ng/component endpoint resolves the styles per class', () => {
       mockServer,
     )
     await callHandleHotUpdate(plugin, ctx)
+    await editComponents(plugin, mockServer, cmtPath, source, ['<p>cmt</p>', '<p>cmt!</p>'])
 
     const body = await invokeAngularMiddleware(
       getMiddleware(mockServer),
@@ -3901,5 +3941,49 @@ describe('a template edited while its component fails to compile', () => {
     const fixed = (await transform(source))?.code
     expect(fixed).toContain('After')
     expect(fixed).not.toContain('Before')
+  })
+})
+
+describe('a component without HMR code', () => {
+  it('takes a reload of the page for its template and stylesheet', async () => {
+    const component = join(appDir, 'in-namespace.component.ts')
+    const template = join(appDir, 'in-namespace.component.html')
+    const style = join(appDir, 'in-namespace.component.css')
+    const source = `
+      import { Component } from '@angular/core';
+      export namespace N {
+        @Component({
+          selector: 'app-in-namespace',
+          templateUrl: './in-namespace.component.html',
+          styleUrl: './in-namespace.component.css',
+        })
+        export class InNamespace {}
+      }
+      @Component({ selector: 'app-beside', template: 'beside' })
+      export class Beside {}
+    `
+    writeFileSync(component, source)
+    writeFileSync(template, '<h1>Before</h1>')
+    writeFileSync(style, 'h1 { color: red }')
+
+    const plugin = getAngularPlugin()
+    const server = await setupPluginWithServer(plugin)
+    if (!plugin.transform || typeof plugin.transform === 'function') {
+      throw new Error('Expected plugin transform handler')
+    }
+    const { code } = (await plugin.transform.handler.call(
+      { error() {}, warn() {}, addWatchFile() {} } as any,
+      source,
+      component,
+    )) as { code: string }
+    expect(code).toContain('Beside_HmrLoad')
+    expect(code).not.toContain('InNamespace_HmrLoad')
+
+    for (const file of [template, style]) {
+      server._wsMessages.length = 0
+      writeFileSync(file, file === style ? 'h1 { color: blue }' : '<h1>After</h1>')
+      await callHandleHotUpdate(plugin, createMockHmrContext(file, [], server))
+      expect(server._wsMessages).toEqual([{ type: 'full-reload', path: '*' }])
+    }
   })
 })

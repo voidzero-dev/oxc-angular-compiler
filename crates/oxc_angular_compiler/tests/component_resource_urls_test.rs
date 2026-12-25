@@ -6,7 +6,8 @@
 use oxc_allocator::Allocator;
 use oxc_angular_compiler::{
     ComponentResourceUrls, ResolvedResources, TransformOptions, TransformResult,
-    compile_template_for_hmr, extract_component_resource_urls, transform_angular_file,
+    compile_template_for_hmr, extract_component_resource_urls, extract_component_resources,
+    transform_angular_file,
 };
 
 fn extract(path: &str, source: &str, options: &TransformOptions) -> ComponentResourceUrls {
@@ -341,4 +342,53 @@ export class B {}
         assert_eq!(urls.template_urls, Vec::<String>::new());
         assert_eq!(urls.style_urls, Vec::<String>::new());
     }
+}
+
+/// A build tool that processes the styles before the first compile finds the ones that the
+/// transform would list, written the same way.
+#[test]
+fn reads_the_inline_styles_that_the_transform_lists() {
+    let source = r"
+import { Component, Directive } from '@angular/core';
+const GAP = '1px';
+const SHARED = [`.s { top: ${GAP} }`, '.t { left: 0 }'];
+@Component({ selector: 'a', template: '', styles: '.a { color: red }' })
+export class A {}
+@Component({ selector: 'b', template: '', styles: [...SHARED, `.b { content: '\\e001' }`, '  '] })
+export class B {}
+@Component({ selector: 'c', template: '', styles: ['.old {}'], 'styles': ['.new {}'] })
+export class C {}
+@Component({ selector: 'd', template: '', styles: ['.d {}', unknown()] })
+export class D {}
+@Directive({ selector: 'e', styles: ['.e {}'] })
+export class E {}
+function f() {
+  @Component({ selector: 'g', template: '', styles: ['.g {}'] })
+  class G {}
+}
+";
+    let options =
+        TransformOptions { processed_styles: Some(Vec::new()), ..TransformOptions::default() };
+    let path = "/app/a.component.ts";
+    let listed: Vec<String> = transform(path, source, &options, &ResolvedResources::default())
+        .unprocessed_styles
+        .into_iter()
+        .map(|style| style.source)
+        .collect();
+    assert_eq!(
+        listed,
+        [
+            ".a { color: red }",
+            ".s { top: 1px }",
+            ".t { left: 0 }",
+            ".b { content: '\\e001' }",
+            ".new {}",
+            ".g {}"
+        ]
+    );
+
+    let allocator = Allocator::default();
+    let read = extract_component_resources(&allocator, path, source, Some(&options), true);
+    assert_eq!(read.inline_styles, listed);
+    assert!(extract(path, source, &options).inline_styles.is_empty());
 }

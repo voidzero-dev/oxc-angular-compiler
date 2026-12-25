@@ -296,7 +296,9 @@ export class Svc { constructor(it: Iterator<number>) {} }
     const { plugin } = await resolvedPlugin(root, { strictInjectionParameters: true })
     const { errors } = await transform(plugin, join(root, 'src/app/app.ts'), APP)
 
-    expect(errors.join('\n')).toContain('which is imported from another module')
+    expect(errors.join('\n')).toContain(
+      'selector must be a string Value could not be determined statically.',
+    )
     expect(errors.join('\n')).not.toContain('inherits its constructor')
   })
 })

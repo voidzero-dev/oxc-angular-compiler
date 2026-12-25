@@ -126,20 +126,26 @@ describe('NgModule scope read across files, with ngJitMode = false', () => {
   })
 
   it('keeps a list with an entry it cannot read as written, next to a read one', () => {
+    // ngtsc has an error for a function of a file it reads with more than a `return` (NG1010).
+    // `plain.mjs` is missing when the file is compiled.
     const { dir, code } = build({
-      dep: `${DEP}
-        export function other() { const module = OtherModule; return module; }`,
+      dep: DEP,
       app: `
         import { Component, Directive, NgModule } from '@angular/core';
         import * as dep from './dep';
+        import { other } from './plain.mjs';
         @Component({ selector: 'c', template: '<i d o l></i>', standalone: false }) export class C {}
-        @NgModule({ declarations: [C, Later], imports: [...dep.DEP_LIST, dep.other()] })
+        @NgModule({ declarations: [C, Later], imports: [...dep.DEP_LIST, other()] })
         export class M {}
         @Directive({ selector: '[l]', standalone: false }) export class Later {}
       `,
     })
+    writeFileSync(
+      join(dir, 'plain.mjs'),
+      `import { OtherModule } from './dep.mjs'; export function other() { return OtherModule; }`,
+    )
     expect(code.app.replace(/\s+/g, '')).toContain(
-      'ɵɵsetNgModuleScope(M,{declarations:()=>[C,Later],imports:[...dep.DEP_LIST,dep.other()]})',
+      'ɵɵsetNgModuleScope(M,{declarations:()=>[C,Later],imports:[...dep.DEP_LIST,other()]})',
     )
     expect(directiveNames(dir, 'app')).toBe('C,D,Later,O')
   })

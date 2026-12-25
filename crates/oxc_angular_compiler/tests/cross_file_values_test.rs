@@ -2,12 +2,14 @@
 //! (#518): decorator metadata that references values exported from other
 //! files (`inputs: INPUTS`, `@Input(OPTS)`) must evaluate like ngtsc's
 //! program-wide checker instead of erroring with "imported from another
-//! module". Unresolvable imports keep that diagnostic.
+//! module". What can't be resolved gives ngtsc's error.
 
 #![cfg(feature = "cross_file_elision")]
 
 use oxc_allocator::Allocator;
-use oxc_angular_compiler::{TransformOptions, TransformResult, transform_angular_file};
+use oxc_angular_compiler::{
+    AngularVersion, TransformOptions, TransformResult, transform_angular_file,
+};
 use tempfile::TempDir;
 
 fn create_test_file(dir: &std::path::Path, name: &str, content: &str) -> std::path::PathBuf {
@@ -40,6 +42,10 @@ fn resolve_options() -> TransformOptions {
 fn error_messages(result: &TransformResult) -> String {
     result.diagnostics.iter().map(|d| d.to_string()).collect::<Vec<_>>().join("\n")
 }
+
+/// ngtsc's error for `inputs` that no declaration is found for.
+const UNKNOWN_INPUTS: &str =
+    "Failed to resolve @Directive.inputs to an array Value could not be determined statically.";
 
 #[test]
 fn imported_inputs_array_evaluates() {
@@ -158,7 +164,7 @@ export class A {}
 }
 
 #[test]
-fn unresolvable_import_keeps_diagnostic() {
+fn an_unresolvable_import_is_not_statically_known() {
     let dir = TempDir::new().unwrap();
     // `./other` doesn't exist, so the import stays opaque.
     create_test_file(
@@ -177,11 +183,11 @@ export class A {}
     );
     assert!(result.has_errors());
     let errors = error_messages(&result);
-    assert!(errors.contains("'INPUTS', which is imported from another module"), "{errors}");
+    assert!(errors.contains(UNKNOWN_INPUTS), "{errors}");
 }
 
 #[test]
-fn missing_export_keeps_diagnostic() {
+fn a_missing_export_is_not_statically_known() {
     let dir = TempDir::new().unwrap();
     create_test_file(dir.path(), "app/meta.ts", "export const OTHER = ['x'];");
     let result = transform(
@@ -194,11 +200,7 @@ export class A {}
         &resolve_options(),
     );
     assert!(result.has_errors());
-    assert!(
-        error_messages(&result).contains("'INPUTS', which is imported from another module"),
-        "{}",
-        error_messages(&result)
-    );
+    assert!(error_messages(&result).contains(UNKNOWN_INPUTS), "{}", error_messages(&result));
 }
 
 #[test]
@@ -223,7 +225,7 @@ export class A {}
 }
 
 #[test]
-fn package_import_is_not_resolved() {
+fn a_missing_package_is_not_statically_known() {
     let dir = TempDir::new().unwrap();
     let result = transform(
         &dir,
@@ -235,11 +237,7 @@ export class A {}
         &resolve_options(),
     );
     assert!(result.has_errors());
-    assert!(
-        error_messages(&result).contains("'INPUTS', which is imported from another module"),
-        "{}",
-        error_messages(&result)
-    );
+    assert!(error_messages(&result).contains(UNKNOWN_INPUTS), "{}", error_messages(&result));
 }
 
 // `styles` in `@Component` resolves through the same imported bindings.
@@ -587,7 +585,8 @@ import {{ K, arrow, mixed, lists, loop, hf }} from './v';
 }
 
 /// ngtsc refers to a host directive by its export from the file that declares
-/// it, however the metadata reaches the class.
+/// it, however the metadata reaches the class. Since 22.3.2, only when this file
+/// has no name for it. Compared with ngtsc 22.3.0 and 22.3.4.
 #[test]
 fn host_directives_name_the_declaring_file() {
     let dir = TempDir::new().unwrap();
@@ -617,44 +616,136 @@ export function pick() { return im.Tip; }
 export const FWD = forwardRef(() => im.Tip);
 ",
     );
-    for (expr, expected) in [
-        ("[deep.Tip]", "[i1.Tip]"),
-        ("[im.Tip]", "[i1.Tip]"),
-        ("[G.Tip]", "[i1.Tip]"),
-        ("[K]", "[i1.Tip]"),
-        ("[Tip]", "[i1.Tip]"),
-        ("[ReTip]", "[i1.Tip]"),
-        ("[b.deep.Tip, b.K]", "[i1.Tip,i1.Tip]"),
-        ("LIST", r#"[i1.Tip,{directive:i1.Tip,inputs:["tip","t"]}]"#),
-        ("[...LIST]", r#"[i1.Tip,{directive:i1.Tip,inputs:["tip","t"]}]"#),
-        ("[pick()]", "[i1.Tip]"),
-        ("[H.hidden]", "[i1.Shown]"),
-        ("[forwardRef(() => deep.Tip)]", "function(){return[i1.Tip];}"),
-        ("[FWD]", "function(){return[i1.Tip];}"),
+    for (expr, before, expected) in [
+        ("[deep.Tip]", "[i1.Tip]", None),
+        ("[im.Tip]", "[i1.Tip]", None),
+        ("[G.Tip]", "[i1.Tip]", None),
+        ("[K]", "[i1.Tip]", Some("[K]")),
+        ("[Tip]", "[i1.Tip]", Some("[Tip]")),
+        ("[ReTip]", "[i1.Tip]", Some("[ReTip]")),
+        ("[b.deep.Tip, b.K]", "[i1.Tip,i1.Tip]", Some("[i1.Tip,b.K]")),
+        ("[b.Tip, b.ReTip]", "[i1.Tip,i1.Tip]", Some("[b.Tip,b.ReTip]")),
+        ("LIST", r#"[i1.Tip,{directive:i1.Tip,inputs:["tip","t"]}]"#, None),
+        ("[...LIST]", r#"[i1.Tip,{directive:i1.Tip,inputs:["tip","t"]}]"#, None),
+        ("[pick()]", "[i1.Tip]", None),
+        ("[H.hidden]", "[i1.Shown]", None),
+        ("[forwardRef(() => deep.Tip)]", "function(){return[i1.Tip];}", None),
+        ("[FWD]", "function(){return[i1.Tip];}", None),
+        ("[{ directive: K }]", "[i1.Tip]", Some("[K]")),
     ] {
-        for decorator in ["Directive", "Component"] {
-            let result = transform(
-                &dir,
-                &format!(
-                    "import {{ Component, Directive, forwardRef }} from '@angular/core';
+        for (version, expected) in [("22.3.0", before), ("22.3.2", expected.unwrap_or(before))] {
+            for decorator in ["Directive", "Component"] {
+                let result = transform(
+                    &dir,
+                    &format!(
+                        "import {{ Component, Directive, forwardRef }} from '@angular/core';
 import * as b from './barrel';
 import {{ deep, im, G, K, Tip, ReTip, LIST, pick, H, FWD }} from './barrel';
 @{decorator}({{ selector: 'c', template: '', hostDirectives: {expr} }}) export class C {{}}
 "
-                ),
-                &resolve_options(),
-            );
-            assert!(!result.has_errors(), "{expr}: {}", error_messages(&result));
-            let compact: String = result.code.chars().filter(|c| !c.is_whitespace()).collect();
-            assert!(
-                compact.contains(&format!("i0.ɵɵHostDirectivesFeature({expected})")),
-                "{decorator} {expr}: {}",
-                result.code
-            );
-            assert!(result.code.contains("import * as i1 from './defs'"), "{}", result.code);
-            assert!(!result.code.contains("import * as i2"), "{}", result.code);
-            assert!(result.dts_declarations[0].members.contains("directive: typeof i1."));
+                    ),
+                    &TransformOptions {
+                        angular_version: AngularVersion::parse(version),
+                        ..resolve_options()
+                    },
+                );
+                assert!(!result.has_errors(), "{expr}: {}", error_messages(&result));
+                let compact: String = result.code.chars().filter(|c| !c.is_whitespace()).collect();
+                assert!(
+                    compact.contains(&format!("i0.ɵɵHostDirectivesFeature({expected})")),
+                    "{version} {decorator} {expr}: {}",
+                    result.code
+                );
+                assert_eq!(
+                    result.code.contains("import * as i1 from './defs'"),
+                    expected.contains("i1."),
+                    "{}",
+                    result.code
+                );
+                assert!(!result.code.contains("import * as i2"), "{}", result.code);
+                assert!(result.dts_declarations[0].members.contains("directive: typeof i1."));
+            }
         }
+    }
+}
+
+/// NG3004: ngtsc's `assertEmittableInputType` for a function of another file.
+/// The error is at the type there.
+#[test]
+fn types_of_imported_transforms_are_exported() {
+    let dir = TempDir::new().unwrap();
+    let util = "import {Other} from './other';
+interface Internal { foo: boolean; }
+class Klass { foo = 1; }
+interface Listed { foo: boolean; }
+interface Aliased { foo: boolean; }
+export {Listed, Aliased as Renamed};
+export interface Wrap<T> { value: T; }
+export function plain(val: Internal) { return 1; }
+export function inner(val: {value: Internal}) { return 1; }
+export function generic(val: Wrap<Internal>) { return 1; }
+export function listed(val: Listed | Aliased) { return 1; }
+export function other(val: Other) { return 1; }
+export function klass(val: Klass) { return 1; }
+export function typeParam(val: <T>(x: T) => void) { return 1; }
+export function indexed(val: Internal['foo']) { return 1; }
+export function mapped(val: {[K in 'a' | 'b']: K}) { return 1; }
+export function query(val: typeof Klass) { return 1; }
+export function global(val: Partial<Wrap<string>>) { return 1; }
+export function self(this: Internal, val: string) { return 1; }
+export default function(val: Internal) { return 1; }
+";
+    create_test_file(dir.path(), "app/util.ts", util);
+    create_test_file(dir.path(), "app/other.ts", "export interface Other { x: 1 }");
+    for (transform_text, name) in [
+        ("plain", "Internal"),
+        ("inner", "Internal"),
+        ("generic", "Internal"),
+        ("listed", ""),
+        ("other", ""),
+        ("klass", "Klass"),
+        ("typeParam", "T"),
+        ("indexed", "Internal"),
+        ("mapped", "K"),
+        ("query", ""),
+        ("global", ""),
+        ("self", ""),
+        ("def", "Internal"),
+        ("util.plain", "Internal"),
+    ] {
+        let source = format!(
+            "import {{Directive, Input}} from '@angular/core';
+import * as util from './util';
+import def, {{plain, inner, generic, listed, other, klass, typeParam, indexed, mapped, query, global, \
+             self}} from './util';
+@Directive() export class A {{ @Input({{transform: {transform_text}}}) v!: number; }}
+"
+        );
+        let result = transform(&dir, &source, &resolve_options());
+        let errors: Vec<_> = result
+            .diagnostics
+            .iter()
+            .map(|d| {
+                let code = d.code.to_string();
+                let label = &d.labels.as_slice()[0];
+                let start = label.offset() as usize;
+                let text = &source[start..start + label.len() as usize];
+                // Where the temporary directory is a link (macOS), the path starts differently.
+                let help = d.help.as_ref().unwrap();
+                let folder = dir.path().file_name().unwrap().to_str().unwrap();
+                let file = help.split_once(folder).map(|(_, file)| file.to_string());
+                assert!(help.starts_with("The symbol is not exported from "), "{help}");
+                (code, d.message.to_string(), file.unwrap_or_default(), text)
+            })
+            .collect();
+        let expected = (
+            "NG3004".to_string(),
+            format!("Unable to import type {name}."),
+            "/app/util.ts.".to_string(),
+            transform_text,
+        );
+        let expected = if name.is_empty() { vec![] } else { vec![expected] };
+        assert_eq!(errors, expected, "{transform_text}");
     }
 }
 
@@ -758,5 +849,173 @@ import {{ generic, untyped }} from './tr';
         );
         let errors = error_messages(&transform(&dir, &source, &resolve_options()));
         assert_eq!(errors, message, "{transform_text}");
+    }
+}
+
+/// A type shares its name with a value (`export const X` and `export type X`),
+/// and is no other value of it, whichever comes first.
+#[test]
+fn a_type_does_not_hide_the_value_it_shares_its_name_with() {
+    let size = "export const Size = { Small: 'app-s' } as const;";
+    let size_type = "export type Size = (typeof Size)[keyof typeof Size];";
+    let size_interface = "export interface Size { a: 1 }";
+    for (first, second) in [
+        (size, size_type),
+        (size_type, size),
+        (size, size_interface),
+        (size_interface, size),
+        ("export class Size { static Small = 'no'; static readonly B = 1; }", size_interface),
+    ] {
+        let dir = TempDir::new().unwrap();
+        create_test_file(dir.path(), "app/size.ts", &format!("{first}\n{second}\n"));
+        create_test_file(dir.path(), "app/barrel.ts", "export * from './size';");
+        for module in ["./size", "./barrel"] {
+            let is_class = first.starts_with("export class");
+            let (selector, expected) =
+                if is_class { ("`b-${Size.B}`", "b-1") } else { ("Size.Small", "app-s") };
+            let result = transform(
+                &dir,
+                &format!(
+                    "import {{ Component }} from '@angular/core';
+import {{ Size }} from '{module}';
+@Component({{ selector: {selector}, template: '' }}) export class A {{}}
+"
+                ),
+                &resolve_options(),
+            );
+            assert!(!result.has_errors(), "{first} {second}: {}", error_messages(&result));
+            let call = define_call(&result.code, "A");
+            assert!(call.contains(&format!(r#"selectors:[["{expected}"]]"#)), "{call}");
+        }
+    }
+}
+
+/// The same for `export default`.
+#[test]
+fn a_default_interface_does_not_hide_the_default_class() {
+    let class = "export default class Size { static readonly B = 1; }";
+    let interface = "export default interface Size { a: 1 }";
+    for source in [format!("{class}\n{interface}\n"), format!("{interface}\n{class}\n")] {
+        let dir = TempDir::new().unwrap();
+        create_test_file(dir.path(), "app/size.ts", &source);
+        let result = transform(
+            &dir,
+            "import { Component } from '@angular/core';
+import Size from './size';
+@Component({ selector: `b-${Size.B}`, template: '' }) export class A {}
+",
+            &resolve_options(),
+        );
+        assert!(!result.has_errors(), "{source}: {}", error_messages(&result));
+        assert!(define_call(&result.code, "A").contains(r#"selectors:[["b-1"]]"#), "{source}");
+    }
+}
+
+/// A specifier with the extension of the JavaScript file TypeScript writes
+/// (`./v.js`, which `moduleResolution: "nodenext"` asks for) names the
+/// TypeScript file, like `tryAddingExtensions` in TypeScript.
+#[test]
+fn a_specifier_of_the_javascript_file_names_its_source() {
+    let v = "export const S = 'a-b';";
+    let other = "export const S = 'x-x';";
+    let barrel = "export * from './v.js';";
+    let named = "export { S } from './v.js';";
+    for (specifier, files, read) in [
+        ("./v.js", &[("v.ts", v)][..], &["v.ts"][..]),
+        ("./v.js", &[("v.tsx", v)], &["v.tsx"]),
+        ("./v.js", &[("v.ts", v), ("v.tsx", other), ("v.js", other)], &["v.ts"]),
+        ("./v.js", &[("v.js", v)], &["v.js"]),
+        ("./v.js", &[("v.js/index.ts", v)], &["v.js/index.ts"]),
+        ("./v.js", &[("v.js.ts", v)], &["v.js.ts"]),
+        ("./v.jsx", &[("v.tsx", v), ("v.ts", other)], &["v.tsx"]),
+        ("./v.jsx", &[("v.ts", v), ("v.jsx", other)], &["v.ts"]),
+        ("./v.mjs", &[("v.mts", v), ("v.mjs", other)], &["v.mts"]),
+        ("./v.mjs", &[("v.mjs", v), ("v.ts", other)], &["v.mjs"]),
+        ("./v.cjs", &[("v.cts", v), ("v.ts", other)], &["v.cts"]),
+        ("./v.service.js", &[("v.service.ts", v)], &["v.service.ts"]),
+        ("./b.js", &[("b.ts", barrel), ("v.ts", v)], &["b.ts", "v.ts"]),
+        ("./b.js", &[("b.ts", named), ("v.ts", v)], &["b.ts", "v.ts"]),
+    ] {
+        let dir = TempDir::new().unwrap();
+        for (name, content) in files {
+            create_test_file(&dir.path().join("app"), name, content);
+        }
+        let result = transform(
+            &dir,
+            &format!(
+                "import {{ Component }} from '@angular/core';
+import {{ S }} from '{specifier}';
+@Component({{ selector: S, template: '' }}) export class A {{}}
+"
+            ),
+            &resolve_options(),
+        );
+        assert!(!result.has_errors(), "{specifier} {files:?}: {}", error_messages(&result));
+        let call = define_call(&result.code, "A");
+        assert!(call.contains(r#"selectors:[["a-b"]]"#), "{specifier} {files:?}: {call}");
+        // The files a dev server has to watch: the sources, by their names.
+        let dependencies: Vec<_> = result
+            .dependencies
+            .iter()
+            .map(|file| {
+                let app = std::fs::canonicalize(dir.path().join("app")).unwrap();
+                let file = std::fs::canonicalize(file).unwrap();
+                file.strip_prefix(app).unwrap().to_str().unwrap().replace('\\', "/")
+            })
+            .collect();
+        assert_eq!(dependencies, *read, "{specifier} {files:?}");
+    }
+}
+
+/// The same through an alias of the tsconfig's `paths`.
+#[test]
+fn an_alias_of_the_javascript_file_names_its_source() {
+    let dir = TempDir::new().unwrap();
+    create_test_file(dir.path(), "lib/v.ts", "export const S = 'a-b';");
+    let tsconfig = create_test_file(
+        dir.path(),
+        "tsconfig.json",
+        r#"{ "compilerOptions": { "paths": { "@lib/*": ["./lib/*"] } } }"#,
+    );
+    let result = transform(
+        &dir,
+        "import { Component } from '@angular/core';
+import { S } from '@lib/v.js';
+@Component({ selector: S, template: '' }) export class A {}
+",
+        &TransformOptions { tsconfig_path: Some(tsconfig), ..resolve_options() },
+    );
+    assert!(!result.has_errors(), "{}", error_messages(&result));
+    assert!(define_call(&result.code, "A").contains(r#"selectors:[["a-b"]]"#));
+}
+
+/// A file is read like TypeScript reads one: a byte that is no UTF-8 is
+/// U+FFFD, so a comment with an umlaut in a file saved as Windows-1252 hides
+/// nothing, and a byte order mark tells UTF-16.
+#[test]
+fn a_file_that_is_not_utf_8_is_read() {
+    let utf_16 = "\u{feff}// größe\nexport const TEXT = 'aé';\n".encode_utf16();
+    let little: Vec<u8> = utf_16.clone().flat_map(u16::to_le_bytes).collect();
+    let big: Vec<u8> = utf_16.flat_map(u16::to_be_bytes).collect();
+    for (bytes, text) in [
+        (b"// gr\xf6\xdfe\nexport const TEXT = 'a\xe9';\n".as_slice(), r"a\uFFFD"),
+        ("\u{feff}export const TEXT = 'aé';".as_bytes(), r"a\u00E9"),
+        (&little, r"a\u00E9"),
+        (&big, r"a\u00E9"),
+    ] {
+        let dir = TempDir::new().unwrap();
+        let file = create_test_file(dir.path(), "app/size.ts", "");
+        std::fs::write(&file, bytes).unwrap();
+        let result = transform(
+            &dir,
+            "import { Component } from '@angular/core';
+import { TEXT } from './size';
+@Component({ selector: 'a-a', template: TEXT }) export class A {}
+",
+            &resolve_options(),
+        );
+        assert!(!result.has_errors(), "{text}: {}", error_messages(&result));
+        let call = define_call(&result.code, "A");
+        assert!(call.contains(&format!("ɵɵtext(0,\"{text}\")")), "{text}: {call}");
     }
 }

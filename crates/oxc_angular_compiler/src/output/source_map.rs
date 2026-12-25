@@ -296,12 +296,12 @@ impl MapFiles {
         builder: &mut SourceMapBuilder<'s>,
         edited: &'s str,
     ) -> SourcePositions<'s> {
-        let mut sources = vec![(0, 0, LineIndex::of_text(edited))];
+        let mut positions = SourcePositions::of(edited);
         for file in &self.files {
             let id = builder.set_source_and_content(&file.name, &file.content);
-            sources.push((file.start, id, LineIndex::of_text(&file.content)));
+            positions.sources.push((file.start, id, LineIndex::of_text(&file.content)));
         }
-        SourcePositions { sources, edited_end: offset_of(edited.len()) }
+        positions
     }
 }
 
@@ -313,7 +313,15 @@ pub(crate) struct SourcePositions<'s> {
     edited_end: u32,
 }
 
-impl SourcePositions<'_> {
+impl<'s> SourcePositions<'s> {
+    /// The positions of the edited file only, source 0 of its map.
+    pub(crate) fn of(edited: &'s str) -> Self {
+        Self {
+            sources: vec![(0, 0, LineIndex::of_text(edited))],
+            edited_end: offset_of(edited.len()),
+        }
+    }
+
     /// The source id, and the line and column in it.
     pub(crate) fn find(&self, mut position: u32) -> (u32, (u32, u32)) {
         if position & HOST_BINDING != 0 {

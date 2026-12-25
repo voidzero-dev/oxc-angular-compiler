@@ -29,7 +29,7 @@ use oxc_angular_compiler::parser::{
 };
 use oxc_angular_compiler::{
     AngularVersion as RustAngularVersion, ChangeDetectionStrategy as RustChangeDetectionStrategy,
-    CompilationMode, HmrTemplateFields, HmrUpdateModuleOptions,
+    CompilationMode, HmrForm, HmrTemplateFields, HmrUpdateModuleOptions,
     HostMetadataInput as RustHostMetadataInput, LineIndex, Prerelease as RustPrerelease,
     TransformOptions as RustTransformOptions, ViewEncapsulation as RustViewEncapsulation,
     build_ctor_params_metadata_in as core_build_ctor_params_metadata,
@@ -43,7 +43,7 @@ use oxc_angular_compiler::{
 use oxc_diagnostics::{
     GraphicalReportHandler, GraphicalTheme, LabeledSpan, NamedSource, OxcDiagnostic,
 };
-use oxc_napi::OxcError;
+use oxc_napi::{OxcError, Severity};
 use oxc_span::Span;
 
 use one_of::OneOf;
@@ -301,7 +301,9 @@ pub struct TransformOptions {
     /// Enable JIT (Just-In-Time) compilation mode.
     pub jit: Option<bool>,
 
-    /// Enable HMR (Hot Module Replacement) support.
+    /// Enable HMR (Hot Module Replacement) support. The code is in the form of
+    /// `angularVersion`. A component that this version can't update gets none
+    /// (19.0.0, and before 19.1.2 a component with a shadow root).
     pub hmr: Option<bool>,
 
     /// Enable advanced optimizations.
@@ -433,6 +435,31 @@ pub struct TransformOptions {
     /// ngtsc.
     pub strict_standalone: Option<bool>,
 
+    /// The `strictTemplates` Angular compiler option
+    /// (`angularCompilerOptions.strictTemplates` in `tsconfig.json`).
+    ///
+    /// The compiler does not type-check templates. The option only tells
+    /// whether ngtsc looks into an `<ng-template>` and the blocks of the control
+    /// flow for a class of `deferredImports` that the template uses outside of
+    /// `@defer` (NG8012, NG8013). Defaults to `true` since Angular 22 and to
+    /// `false` before, as in ngtsc.
+    pub strict_templates: Option<bool>,
+
+    /// The `fullTemplateTypeCheck` Angular compiler option, which Angular 22
+    /// removed (`angularCompilerOptions.fullTemplateTypeCheck` in
+    /// `tsconfig.json`). Without `strictTemplates`, it does the same for these
+    /// errors. Defaults to `false`.
+    pub full_template_type_check: Option<bool>,
+
+    /// TypeScript's `declaration` compiler option: whether the `.d.ts` of the
+    /// file is written, with `dtsDeclarations`.
+    ///
+    /// In full mode, `static ngAcceptInputType_x` is `unknown` without it when
+    /// the transform function of the input comes from a package: the compiler
+    /// doesn't read the typings of the package then. Partial mode always reads
+    /// them. Needs `resolveImportedValues`. Defaults to `false`.
+    pub declaration: Option<bool>,
+
     /// The `compileNonExportedClasses` Angular compiler option
     /// (`angularCompilerOptions.compileNonExportedClasses` in `tsconfig.json`).
     ///
@@ -464,6 +491,18 @@ pub struct TransformOptions {
     /// `crossFileElision` or `resolveImportedValues`; without it there, whether
     /// its `target` is ES2022 or newer), else `true`.
     pub use_define_for_class_fields: Option<bool>,
+
+    /// TypeScript's `experimentalDecorators` compiler option.
+    ///
+    /// When `false`, the decorators of other packages are those of JavaScript,
+    /// which take other arguments than `__decorate` passes. As in ngtsc,
+    /// TypeScript has to lower them: a file of JIT mode with such a decorator
+    /// is TypeScript, not JavaScript, and it and a class with `jit: true` keep
+    /// the decorators, except those of Angular on members and constructor
+    /// parameters. AOT output keeps them in any case. Defaults to the value in
+    /// the tsconfig (`tsconfigPath`, with `crossFileElision` or
+    /// `resolveImportedValues`), else `true`.
+    pub experimental_decorators: Option<bool>,
 
     // Component metadata fields for full compilation testing
     // These mirror Angular's @Component decorator options.
@@ -511,9 +550,11 @@ pub struct TransformOptions {
     /// program-wide checker does.
     ///
     /// When true, exported `const` initializers resolve through re-exports and
-    /// `export *` chains. Unresolvable values keep the
-    /// "cannot evaluate values from other files" diagnostic, and read files
-    /// appear in `TransformResult.dependencies`.
+    /// `export *` chains, and so does what a declaration file (`.d.ts`, of a
+    /// package too) declares: `declare const X = 'a'`, `declare const X: 'a'`,
+    /// enums. A value that can't be read gives ngtsc's error (`NG1010`). Without
+    /// this option, metadata that needs a value of another file is an error. Read
+    /// files outside `node_modules` appear in `TransformResult.dependencies`.
     ///
     /// Uses `baseDir`/`tsconfigPath` for module resolution.
     pub resolve_imported_values: Option<bool>,
@@ -624,9 +665,13 @@ impl From<TransformOptions> for RustTransformOptions {
             use_case_sensitive_file_names: options.use_case_sensitive_file_names.unwrap_or(true),
             strict_injection_parameters: options.strict_injection_parameters.unwrap_or(false),
             strict_standalone: options.strict_standalone.unwrap_or(false),
+            strict_templates: options.strict_templates,
+            full_template_type_check: options.full_template_type_check.unwrap_or(false),
+            declaration: options.declaration.unwrap_or(false),
             compile_non_exported_classes: options.compile_non_exported_classes.unwrap_or(true),
             import_helpers: options.import_helpers,
             use_define_for_class_fields: options.use_define_for_class_fields,
+            experimental_decorators: options.experimental_decorators,
             // Component metadata overrides
             selector: options.selector,
             standalone: options.standalone,
@@ -1046,12 +1091,21 @@ pub struct TransformResult {
     #[napi(ts_type = "Record<string, string>")]
     pub component_decorators: IndexMap<String, String>,
 
-    /// For HMR (`hmr: true`): the fingerprint of the source with the inline
-    /// `template` / `styles` values of the compiled components left out.
+    /// For HMR (`hmr: true`): the fingerprint of the source with the templates
+    /// and styles of the compiled components left out.
     /// Compare it with `componentHmrFingerprint(newSource, filename,
     /// compiledClassNames).fingerprint` after an edit: equal means only those
-    /// values changed, so an HMR update is enough.
+    /// changed, so HMR updates are enough.
     pub hmr_fingerprint: Option<String>,
+
+    /// For HMR (`hmr: true`): whether a component of the file has no HMR code,
+    /// because the Angular version can't update it, it is a partial declaration,
+    /// or its place in the file has no room for it. A new template or stylesheet
+    /// of the file may be for this component, which takes a reload of the page.
+    pub has_component_without_hmr: bool,
+
+    /// For HMR (`hmr: true`): the compiled components, in source order.
+    pub hmr_components: Vec<HmrComponent>,
 
     /// Compilation errors.
     pub errors: Vec<OxcError>,
@@ -1310,6 +1364,8 @@ pub fn compile_template(
 /// * `consts_js` - The new template's consts array as JavaScript. When
 ///   `template_js` is given, `None` emits `consts: null`, clearing the old
 ///   template's consts.
+/// * `angular_version` - The version of `@angular/core` that calls the module
+///   (default: the latest)
 ///
 /// # Returns
 ///
@@ -1321,6 +1377,7 @@ pub fn generate_hmr_module(
     styles: Option<Vec<String>>,
     declarations_js: Option<String>,
     consts_js: Option<String>,
+    angular_version: Option<AngularVersion>,
 ) -> String {
     generate_hmr_update_module_from_js(
         &component_id,
@@ -1328,6 +1385,7 @@ pub fn generate_hmr_module(
         styles.as_deref(),
         declarations_js.as_deref(),
         consts_js.as_deref(),
+        HmrForm::of(angular_version.map(Into::into)).unwrap_or_default(),
     )
 }
 
@@ -1455,20 +1513,25 @@ pub fn compile_for_hmr_sync(
                 };
 
             // Generate the HMR module from everything the new template decided
-            let hmr_module = generate_hmr_update_module(&HmrUpdateModuleOptions {
-                component_id: &component_id,
-                class_name: &component_name,
-                template: Some(HmrTemplateFields {
-                    template_js: &template_js,
-                    decls: output.decls,
-                    vars: output.vars,
-                    consts_js: output.consts_js.as_deref(),
-                    ng_content_selectors_js: output.ng_content_selectors_js.as_deref(),
-                    animations_feature: output.animations_feature,
-                }),
-                styles: encapsulated_styles.as_deref(),
-                emulated_encapsulation: emulate,
-                declarations_js,
+            let encapsulation = opts.encapsulation.unwrap_or_default();
+            let form = HmrForm::of_component(opts.angular_version, encapsulation);
+            let hmr_module = form.map_or_else(String::new, |form| {
+                generate_hmr_update_module(&HmrUpdateModuleOptions {
+                    component_id: &component_id,
+                    class_name: &component_name,
+                    template: Some(HmrTemplateFields {
+                        template_js: &template_js,
+                        decls: output.decls,
+                        vars: output.vars,
+                        consts_js: output.consts_js.as_deref(),
+                        ng_content_selectors_js: output.ng_content_selectors_js.as_deref(),
+                        animations_feature: output.animations_feature,
+                    }),
+                    styles: encapsulated_styles.as_deref(),
+                    emulated_encapsulation: emulate,
+                    declarations_js,
+                    form,
+                })
             });
 
             HmrCompileResult {
@@ -1496,7 +1559,8 @@ pub fn compile_for_hmr_sync(
 #[derive(Default)]
 #[napi(object)]
 pub struct HmrCompileResult {
-    /// The complete HMR update module code.
+    /// The complete HMR update module code. Empty when compiling failed (see
+    /// `errors`) and when the Angular version can't update the component.
     pub hmr_module: String,
 
     /// The component ID (path@ClassName).
@@ -1590,7 +1654,8 @@ pub struct ComponentHmrUpdateResult {
     /// The update module, or an empty string when there is nothing to send:
     /// the class is not a compiled `@Component`, its `templateUrl` is empty or
     /// missing from the resources (see `missingTemplateUrl`),
-    /// or compiling failed (see `errors`).
+    /// compiling failed (see `errors`), or the Angular version can't update
+    /// it (19.0.0, and before 19.1.2 a component with a shadow root).
     pub hmr_module: String,
 
     /// The component ID (path@ClassName).
@@ -1629,6 +1694,9 @@ pub struct ComponentHmrUpdateResult {
     /// parse.
     pub fingerprint: Option<String>,
 
+    /// The `HmrComponent.fingerprint` of the class in this source.
+    pub component_fingerprint: Option<String>,
+
     /// Parse and compile errors (and other diagnostics).
     pub errors: Vec<OxcError>,
 }
@@ -1638,7 +1706,7 @@ pub struct CompileComponentHmrUpdateTask {
     source: String,
     filename: String,
     class_name: String,
-    options: Option<TransformOptions>,
+    options: RustTransformOptions,
     resolved_resources: Option<ResolvedResources>,
     hmr_options: Option<ComponentHmrUpdateOptions>,
 }
@@ -1651,8 +1719,7 @@ impl Task for CompileComponentHmrUpdateTask {
     fn compute(&mut self) -> napi::Result<Self::Output> {
         use oxc_angular_compiler::{ComponentHmrUpdateInput, compile_component_hmr_update};
 
-        let mut rust_options: RustTransformOptions = self.options.take().unwrap_or_default().into();
-        let rust_resources = convert_resources(self.resolved_resources.take(), &mut rust_options);
+        let rust_resources = convert_resources(self.resolved_resources.take(), &mut self.options);
         let hmr_options = self.hmr_options.take().unwrap_or_default();
         let compiled_class_names: Option<Vec<&str>> = hmr_options
             .compiled_class_names
@@ -1670,7 +1737,7 @@ impl Task for CompileComponentHmrUpdateTask {
                 &self.filename,
                 &self.source,
                 &input,
-                Some(&rust_options),
+                Some(&self.options),
                 rust_resources.as_ref(),
             )
         })
@@ -1697,6 +1764,7 @@ impl Task for CompileComponentHmrUpdateTask {
             missing_style_urls: update.missing_style_urls,
             unprocessed_styles: js_inline_styles(update.unprocessed_styles),
             fingerprint: update.fingerprint,
+            component_fingerprint: update.component_fingerprint,
             errors: js_errors(&self.filename, Source::File(&self.source), update.diagnostics),
         })
     }
@@ -1722,6 +1790,9 @@ impl Task for CompileComponentHmrUpdateTask {
 ///
 /// Resources the class needs but `resolvedResources` lacks come back in
 /// `missingTemplateUrl` / `missingStyleUrls`: read them and call again.
+///
+/// With the `moduleCache` of the transform, what that found out about the
+/// imports of the file is known already.
 #[napi]
 pub fn compile_component_hmr_update(
     source: String,
@@ -1730,7 +1801,9 @@ pub fn compile_component_hmr_update(
     options: Option<TransformOptions>,
     resolved_resources: Option<ResolvedResources>,
     hmr_options: Option<ComponentHmrUpdateOptions>,
+    module_cache: Option<&ModuleCache>,
 ) -> AsyncTask<CompileComponentHmrUpdateTask> {
+    let options = ModuleCache::compiler_options(options, module_cache);
     AsyncTask::new(CompileComponentHmrUpdateTask {
         source,
         filename,
@@ -1754,7 +1827,9 @@ pub fn compile_component_hmr_update_sync(
     options: Option<TransformOptions>,
     resolved_resources: Option<ResolvedResources>,
     hmr_options: Option<ComponentHmrUpdateOptions>,
+    module_cache: Option<&ModuleCache>,
 ) -> napi::Result<ComponentHmrUpdateResult> {
+    let options = ModuleCache::compiler_options(options, module_cache);
     CompileComponentHmrUpdateTask {
         source,
         filename,
@@ -1902,6 +1977,8 @@ pub struct ComponentUrls {
     pub template_urls: Vec<String>,
     /// Style URLs from styleUrl and styleUrls properties.
     pub style_urls: Vec<String>,
+    /// The styles from styles properties, when asked for.
+    pub inline_styles: Vec<String>,
 }
 
 /// Extract templateUrl and styleUrls from all @Component decorators in a file.
@@ -1917,6 +1994,7 @@ pub struct ComponentUrls {
 ///   decorator-evaluation ones matter (`resolveImportedValues`, `baseDir`,
 ///   `tsconfigPath`, `resolvedImports`): with them, a URL held in a `const`
 ///   imported from another file is found as the transform will look it up.
+/// * `with_styles` - Whether to read the `styles` of the components too
 ///
 /// # Returns
 ///
@@ -1925,15 +2003,21 @@ pub fn extract_component_urls_sync(
     source: &str,
     filename: &str,
     options: &RustTransformOptions,
+    with_styles: bool,
 ) -> ComponentUrls {
     let allocator = Allocator::default();
-    let urls = oxc_angular_compiler::extract_component_resource_urls(
+    let urls = oxc_angular_compiler::extract_component_resources(
         &allocator,
         filename,
         source,
         Some(options),
+        with_styles,
     );
-    ComponentUrls { template_urls: urls.template_urls, style_urls: urls.style_urls }
+    ComponentUrls {
+        template_urls: urls.template_urls,
+        style_urls: urls.style_urls,
+        inline_styles: urls.inline_styles,
+    }
 }
 
 /// Async task for extracting component URLs.
@@ -1941,6 +2025,7 @@ pub struct ExtractComponentUrlsTask {
     source: Utf16String,
     filename: String,
     options: RustTransformOptions,
+    with_styles: bool,
 }
 
 #[napi]
@@ -1950,7 +2035,9 @@ impl Task for ExtractComponentUrlsTask {
 
     fn compute(&mut self) -> napi::Result<Self::Output> {
         let source = utf8_text(&self.source);
-        Ok(compile_guarded(|| extract_component_urls_sync(&source, &self.filename, &self.options))?)
+        Ok(compile_guarded(|| {
+            extract_component_urls_sync(&source, &self.filename, &self.options, self.with_styles)
+        })?)
     }
 
     fn resolve(&mut self, _: napi::Env, result: Self::Output) -> napi::Result<Self::JsValue> {
@@ -1962,38 +2049,65 @@ impl Task for ExtractComponentUrlsTask {
 ///
 /// Runs on a worker thread. Pass the `TransformOptions` the file will be
 /// transformed with, so the URLs are read the same way, and the `ModuleCache`.
+///
+/// `withStyles` also gives the `styles` of the components (`inlineStyles`). A
+/// build tool that changes them can pass them processed to the first transform,
+/// as `ResolvedResources.processedStyles`, instead of transforming the file
+/// again for its `unprocessedStyles`.
 #[napi]
 pub fn extract_component_urls(
     source: Utf16String,
     filename: String,
     options: Option<TransformOptions>,
     module_cache: Option<&ModuleCache>,
+    with_styles: Option<bool>,
 ) -> AsyncTask<ExtractComponentUrlsTask> {
     let options = ModuleCache::compiler_options(options, module_cache);
-    AsyncTask::new(ExtractComponentUrlsTask { source, filename, options })
+    let with_styles = with_styles.unwrap_or(false);
+    AsyncTask::new(ExtractComponentUrlsTask { source, filename, options, with_styles })
 }
 
 /// The HMR fingerprint of a component file.
 #[napi(object)]
 pub struct ComponentHmrFingerprint {
-    /// Hash of the source with the inline `template` / `styles` values of the
-    /// named components left out (their quotes or brackets are kept).
+    /// Hash of the source with the templates and styles of the named components
+    /// left out.
     pub fingerprint: String,
     /// The named classes whose `@Component({...})` was read, in source order.
     pub components: Vec<String>,
+    /// For each of `components`, the hash of its templates and styles, as
+    /// written.
+    pub component_fingerprints: Vec<String>,
+}
+
+/// What a compiled component has that an HMR update can change.
+#[derive(Default)]
+#[napi(object)]
+pub struct HmrComponent {
+    /// The class name.
+    pub class_name: String,
+    /// The hash of its templates and styles, as written
+    /// (`ComponentHmrFingerprint.componentFingerprints`). After an edit, only a
+    /// component with another one needs an update.
+    pub fingerprint: String,
+    /// Its `templateUrl`, as written.
+    pub template_url: Option<String>,
+    /// Its `styleUrl` / `styleUrls` entries, then the `href` of each stylesheet
+    /// `<link>` in its template, as written.
+    pub style_urls: Vec<String>,
 }
 
 /// Take the HMR fingerprint of a component file, from one parse.
 ///
 /// Only `classNames` (the components `transformAngularFile` compiled) are
 /// read, through Angular's `@Component` found by its `@angular/core` import.
-/// A `template` / `styles` value is left out only when it is one string,
-/// template literal or (for `styles`) array literal. A source with syntax
-/// errors leaves nothing out.
+/// Their `template`, `templateUrl`, `styles`, `styleUrl` and `styleUrls` are
+/// left out, whether they are there or not. A source with syntax errors leaves
+/// nothing out.
 ///
 /// The result equals `TransformResult.hmrFingerprint` for the same source
 /// and class names, so a build tool can compare the two to decide between an
-/// HMR update (equal: only those values changed) and a full reload.
+/// HMR update (equal: only those fields changed) and a full reload.
 ///
 /// # Errors
 ///
@@ -2014,7 +2128,11 @@ pub fn component_hmr_fingerprint(
             &class_names,
         )
     })?;
-    Ok(ComponentHmrFingerprint { fingerprint: result.fingerprint, components: result.components })
+    Ok(ComponentHmrFingerprint {
+        fingerprint: result.fingerprint,
+        components: result.components,
+        component_fingerprints: result.component_fingerprints,
+    })
 }
 
 /// Top-level declarations extracted from a TypeScript file for HMR.
@@ -2305,8 +2423,8 @@ fn js_inline_styles(styles: Vec<oxc_angular_compiler::InlineStyle>) -> Vec<Inlin
 /// compiled file imports, directly or not. Files compiled with the same
 /// `ModuleCache` share that work; without one, each does it again.
 ///
-/// It is believed as it is: call `clear` when a file changes, appears or goes
-/// away.
+/// It is believed as it is: call `evict` when the content of a file changes,
+/// and `clear` when one appears or goes away.
 #[napi]
 #[derive(Default)]
 pub struct ModuleCache {
@@ -2327,6 +2445,17 @@ impl ModuleCache {
     pub fn clear(&self) {
         #[cfg(feature = "cross_file_elision")]
         self.modules.clear();
+    }
+
+    /// Forget what the script at the absolute `path` held, whose content
+    /// changed, and what was found out with it. Where imports lead stays
+    /// known: for a `package.json`, as for a file that appeared or went away,
+    /// call `clear`.
+    #[napi]
+    #[cfg_attr(not(feature = "cross_file_elision"), expect(unused_variables))]
+    pub fn evict(&self, path: String) {
+        #[cfg(feature = "cross_file_elision")]
+        self.modules.evict(std::path::Path::new(&path));
     }
 
     /// `options` for the compiler, with `cache` when there is one.
@@ -2387,11 +2516,11 @@ impl Task for TransformAngularFileTask {
             result
         });
 
-        // Convert diagnostics to errors (for simplicity, all diagnostics become
-        // errors — a warning-severity diagnostic would be promoted, and
-        // `warnings` stays empty, so the vite plugin's `result.warnings` arm is
-        // unreachable today)
-        let errors = js_errors(&self.filename, Source::File(&source), result.diagnostics);
+        // A warning does not fail a build, as with ngtsc.
+        let (errors, warnings) =
+            js_errors(&self.filename, Source::File(&source), result.diagnostics)
+                .into_iter()
+                .partition(|error| matches!(error.severity, Severity::Error));
 
         Ok(TransformResult {
             code: result.code,
@@ -2401,8 +2530,19 @@ impl Task for TransformAngularFileTask {
             style_updates: result.style_updates,
             component_decorators: result.component_decorators,
             hmr_fingerprint: result.hmr_fingerprint,
+            has_component_without_hmr: result.has_component_without_hmr,
+            hmr_components: result
+                .hmr_components
+                .into_iter()
+                .map(|component| HmrComponent {
+                    class_name: component.class_name,
+                    fingerprint: component.fingerprint,
+                    template_url: component.template_url,
+                    style_urls: component.style_urls,
+                })
+                .collect(),
             errors,
-            warnings: vec![],
+            warnings,
             missing_link_urls: result.missing_link_urls,
             unprocessed_styles: js_inline_styles(result.unprocessed_styles),
             dts_declarations: result

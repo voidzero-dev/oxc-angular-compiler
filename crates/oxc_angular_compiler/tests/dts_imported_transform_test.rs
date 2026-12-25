@@ -20,7 +20,6 @@ import {PkgType} from 'pkg';
 import Dflt from '../types';
 export interface Opts { a: 1 }
 export type Local = Opts | null;
-interface Hidden { b: 1 }
 export enum E { A }
 export function toNum(v: string | number | null): number { return Number(v); }
 export function toOpts(v: Opts | Array<Local>) { return v; }
@@ -31,7 +30,6 @@ export function toElement(v: ElementRef<HTMLElement> | Sig<Baz>) { return v; }
 export function toEnum(v: E) { return v; }
 export function toPkg(v: PkgType) { return v; }
 export function toNested(this: void, v: 'x' | "y", w?: Opts) { return v; }
-export function toHidden(v: Hidden) { return v; }
 "#,
     ),
     ("src/types.ts", "export * from './types2';\nexport default class DfltClass {}\n"),
@@ -52,6 +50,18 @@ export declare function fromPkgInner(v: I2): PkgType;
 /// The type and the namespace imports `transform`, written in `src/a.ts`,
 /// gives its input.
 fn accept_type(transform: &str, mode: CompilationMode, resolve: bool) -> (String, Vec<String>) {
+    accept_type_with(transform, &options(mode, resolve))
+}
+
+fn options(mode: CompilationMode, resolve: bool) -> TransformOptions {
+    TransformOptions {
+        compilation_mode: mode,
+        resolve_imported_values: resolve,
+        ..TransformOptions::default()
+    }
+}
+
+fn accept_type_with(transform: &str, options: &TransformOptions) -> (String, Vec<String>) {
     let dir = TempDir::new().unwrap();
     for (name, content) in FILES {
         let path = dir.path().join(name);
@@ -60,21 +70,16 @@ fn accept_type(transform: &str, mode: CompilationMode, resolve: bool) -> (String
     }
     let source = format!(
         "import {{Directive, Input, booleanAttribute}} from '@angular/core';
-import {{toNum, toOpts as opts, toBar, toLocal, toDefault, toElement, toEnum, toPkg, toNested, toHidden}} from './lib/index';
+import {{toNum, toOpts as opts, toBar, toLocal, toDefault, toElement, toEnum, toPkg, toNested}} from './lib/index';
 import * as fns from './lib/fns';
 import {{fromPkg, fromPkgInner}} from 'pkg';
 @Directive({{selector: '[a]'}}) export class A {{ @Input({{transform: {transform}}}) a: any; }}
 "
     );
     let path = dir.path().join("src/a.ts");
-    let options = TransformOptions {
-        compilation_mode: mode,
-        resolve_imported_values: resolve,
-        ..TransformOptions::default()
-    };
     let allocator = Allocator::default();
     let result =
-        transform_angular_file(&allocator, path.to_str().unwrap(), &source, Some(&options), None);
+        transform_angular_file(&allocator, path.to_str().unwrap(), &source, Some(options), None);
     assert!(!result.has_errors(), "{:?}", result.diagnostics);
     let declaration = &result.dts_declarations[0];
     let (_, ty) = declaration.members.split_once("ngAcceptInputType_a: ").unwrap();
@@ -104,8 +109,6 @@ fn imported_transforms_are_typed() {
         ("fromPkg", "string | i1.PkgType", &["i1 pkg"]),
         ("fromPkgInner", "i1.Inner", &["i1 pkg"]),
         ("booleanAttribute", "unknown", &[]),
-        // An error in ngtsc, which can't write the type
-        ("toHidden", "unknown", &[]),
     ] {
         let expected = (ty.to_string(), imports.iter().map(ToString::to_string).collect());
         assert_eq!(accept_type(transform, CompilationMode::Partial, true), expected, "{transform}");
@@ -113,11 +116,15 @@ fn imported_transforms_are_typed() {
 }
 
 /// An application has no use for its declarations, so the typings of packages
-/// aren't read for them. Without `resolve_imported_values` no other file is,
+/// aren't read for them, unless `declaration` says that they are written. Without `resolve_imported_values` no other file is,
 /// as in ngtsc's local compilation.
 #[test]
 fn files_that_are_not_read_give_unknown() {
     let unknown = ("unknown".to_string(), Vec::new());
+    let from_pkg = ("string | i1.PkgType".to_string(), vec!["i1 pkg".to_string()]);
+    let declaration =
+        TransformOptions { declaration: true, ..options(CompilationMode::Full, true) };
+    assert_eq!(accept_type_with("fromPkg", &declaration), from_pkg);
     assert_eq!(accept_type("fromPkg", CompilationMode::Full, true), unknown);
     assert_eq!(accept_type("opts", CompilationMode::Partial, false).0, "unknown");
     assert_eq!(accept_type("toNum", CompilationMode::Partial, false), unknown);

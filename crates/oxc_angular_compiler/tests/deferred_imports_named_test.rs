@@ -163,7 +163,7 @@ fn string_keys_and_forward_refs_are_read() {
 }
 
 #[test]
-fn import_used_elsewhere_in_the_file_stays() {
+fn import_used_elsewhere_in_the_file_is_an_error() {
     let source = "import { Component } from '@angular/core';\n\
                   import { A, X } from './a';\n\
                   console.log(X);\n\
@@ -174,11 +174,12 @@ fn import_used_elsewhere_in_the_file_stays() {
                   @Component({ selector: 'two', deferredImports: { blk: [B] }, \
                   template: '@defer (name blk) { <cmp-b /> }' })\n\
                   export class Two {}\n";
-    let code = compile(source, CompilationMode::Full, None);
-    // Only `X` keeps `./a`; `providers` keeps `B`.
-    assert!(code.contains("import { X } from \"./a\";"), "{code}");
-    assert!(code.contains("import { B } from './b';"), "{code}");
-    assert!(compact(&code).contains(LAZY_A) && compact(&code).contains(LAZY_B), "{code}");
+    // `X` keeps `./a`, and `providers` keeps `B`: NG8014 for both, once for each entry.
+    let errors = errors(source, None);
+    assert_eq!(errors.len(), 2, "{errors:?}");
+    for error in errors {
+        assert!(error.starts_with("This import contains symbols that are used both inside"));
+    }
 }
 
 #[test]
@@ -237,13 +238,12 @@ fn unknown_block_name_is_an_error() {
         ["The 'name' parameter references block 'nope' which is missing from \
           '@Component.deferredImports'."]
     );
-    // Like ngtsc's local compilation, a spread or a value other than an
-    // array literal gives no block.
+    // The blocks are those of the evaluated object.
     for config in
         ["deferredImports: { ...{ blk: [A] } }", "deferredImports: { blk: [A].concat([]) }"]
     {
         let source = component(config, "@defer (name blk) { <cmp-a /> }");
-        assert_eq!(errors(&source, None).len(), 1, "{config}");
+        assert_eq!(errors(&source, None), Vec::<String>::new(), "{config}");
     }
 }
 
@@ -258,15 +258,17 @@ fn name_without_deferred_imports_is_an_error() {
 
 #[test]
 fn bad_names_are_parse_errors() {
+    // ngtsc first reports that such a block has no name, and not the parse error then.
+    let unnamed = "@defer block must specify a 'name' parameter";
     for (template, error) in [
         ("@defer (name blk; name blk) {}", "Cannot specify multiple name parameters"),
-        ("@defer (name \"blk\") {}", "Block names cannot be quoted in @defer blocks"),
-        ("@defer (name 1x) {}", "Invalid block name \"1x\""),
-        ("@defer (name) {}", "Unrecognized trigger"),
+        ("@defer (name \"blk\") {}", unnamed),
+        ("@defer (name 1x) {}", unnamed),
+        ("@defer (name) {}", unnamed),
     ] {
         let source = component("deferredImports: { blk: [A] }", template);
         let errors = errors(&source, None);
-        assert!(errors.iter().any(|e| e.contains(error)), "{template}: {errors:?}");
+        assert!(matches!(&errors[..], [e] if e.contains(error)), "{template}: {errors:?}");
     }
 }
 

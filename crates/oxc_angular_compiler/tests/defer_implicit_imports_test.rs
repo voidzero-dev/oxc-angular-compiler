@@ -31,12 +31,15 @@ fn before_named_deferred_imports() -> TransformOptions {
 }
 
 fn transform_with(dir: &TempDir, source: &str, options: &TransformOptions) -> TransformResult {
-    let path = create_test_file(dir.path(), "app/parent.component.ts", source);
-    let allocator = Allocator::default();
-    let result =
-        transform_angular_file(&allocator, path.to_str().unwrap(), source, Some(options), None);
+    let result = try_transform(dir, source, options);
     assert!(!result.has_errors(), "Should not have errors: {:?}", result.diagnostics);
     result
+}
+
+fn try_transform(dir: &TempDir, source: &str, options: &TransformOptions) -> TransformResult {
+    let path = create_test_file(dir.path(), "app/parent.component.ts", source);
+    let allocator = Allocator::default();
+    transform_angular_file(&allocator, path.to_str().unwrap(), source, Some(options), None)
 }
 
 fn transform(dir: &TempDir, source: &str) -> TransformResult {
@@ -519,7 +522,7 @@ export class Parent {}
     let code = &transform_with(&dir, source, &partial_options()).code;
     assert!(
         compact(code).contains(
-            "dependencies:[{kind:\"directive\",type:LazyCmp,selector:\"*\"},{kind:\"directive\",type:more.OtherCmp,selector:\"*\"}]"
+            "dependencies:[{kind:\"component\",type:LazyCmp,selector:\"app-lazy\"},{kind:\"component\",type:more.OtherCmp,selector:\"app-other\"}]"
         ),
         "{code}"
     );
@@ -556,8 +559,9 @@ export class Parent {{}}
         );
         let code = &transform_with(&dir, &source, &partial_options()).code;
         assert!(
-            compact(code)
-                .contains("dependencies:[{kind:\"directive\",type:more.OtherCmp,selector:\"*\"}]"),
+            compact(code).contains(
+                "dependencies:[{kind:\"component\",type:more.OtherCmp,selector:\"app-other\"}]"
+            ),
             "{code}"
         );
         assert_lazy(code, "./lazy", "LazyCmp");
@@ -1046,42 +1050,133 @@ fn jit_sibling_ctor_parameter_keeps_import_eager_when_declared_last() {
     assert_eager(code, "./lazy");
 }
 
+/// A component can inject a class that it defers. Since 22.3.2 the type of the parameter is written
+/// through the file's own import, which then stays, but only with the names that types need: the
+/// other classes of the declaration load with `import()` alone. Compared with ngtsc 22.3.0, 22.3.2
+/// and 22.3.4.
 #[test]
-fn default_import_in_sibling_ctor_metadata_stays_eager() {
+fn deferred_component_that_is_injected_is_lazy_loaded() {
     let dir = TempDir::new().unwrap();
     create_test_file(
         dir.path(),
         "app/lazy.ts",
-        r#"
-import { Component } from '@angular/core';
-
-@Component({ selector: 'app-lazy', template: 'lazy' })
-export default class LazyCmp {}
-"#,
+        "import { Component, Injectable } from '@angular/core';
+@Component({ selector: 'app-lazy', template: '' }) export class LazyCmp {}
+@Component({ selector: 'app-b', template: '' }) export class LazyB {}
+@Component({ selector: 'app-c', template: '' }) export default class LazyC {}
+@Injectable() export class Svc {}
+",
     );
-    let result = transform(
-        &dir,
-        r#"
-import { Component, Injectable } from '@angular/core';
-import LazyCmp from './lazy';
+    let plain = |code: &str| {
+        compact(code).replace("/*@ts-ignore*/", "").replace("(m)=>", "m=>").replace('"', "'")
+    };
+    let compile = |version: Option<&str>, imports: &str, component: &str| {
+        let options = TransformOptions {
+            angular_version: version.map(|version| AngularVersion::parse(version).unwrap()),
+            ..options()
+        };
+        let source = format!(
+            "import {{ Component, Injectable, Optional }} from '@angular/core';\n{imports}\n{component}"
+        );
+        plain(&transform_with(&dir, &source, &options).code)
+    };
+    let has = |code: &str, expected: &[&str]| {
+        for expected in expected {
+            assert!(code.contains(&plain(expected)), "expected {expected} in\n{code}");
+        }
+    };
 
-@Injectable()
-export class Svc {
-    constructor(lazy: LazyCmp) {}
+    let one =
+        "@Component({ selector: 'a', imports: [LazyCmp], template: '@defer { <app-lazy/> }' })
+export class A { constructor(s: LazyCmp) {} }";
+    let both = "@Component({ selector: 'a', imports: [LazyCmp, LazyB], template: '@defer { <app-lazy/><app-b/> }' })
+export class A { constructor(@Optional() s: LazyCmp | null) {} }";
+    let load = "() => [import('./lazy').then((m) => m.LazyCmp)]";
+    let load_both =
+        "() => [import('./lazy').then((m) => m.LazyCmp), import('./lazy').then((m) => m.LazyB)]";
+    for version in ["22.3.2", "22.3.4"] {
+        let code = compile(Some(version), "import { LazyCmp } from './lazy';", one);
+        has(
+            &code,
+            &[
+                "import { LazyCmp } from './lazy';",
+                &format!("const A_Defer_1_DepsFn = {load};"),
+                &format!("i0.ɵsetClassMetadataAsync(A, {load}, (LazyCmp) =>"),
+                "i0.ɵɵdirectiveInject(LazyCmp)",
+            ],
+        );
+        // The class a service of the file injects.
+        let service = format!(
+            "@Injectable() export class S {{ constructor(s: LazyCmp) {{}} }}\n{}",
+            both.replace("@Optional() s: LazyCmp | null", "")
+        );
+        for component in [both, &service] {
+            let code =
+                compile(Some(version), "import { LazyCmp, LazyB } from './lazy';", component);
+            has(
+                &code,
+                &[
+                    "import { LazyCmp } from './lazy';",
+                    &format!("const A_Defer_1_DepsFn = {load_both};"),
+                    &format!("i0.ɵsetClassMetadataAsync(A, {load_both}, (LazyCmp, LazyB) =>"),
+                ],
+            );
+        }
+    }
+    let code = compile(Some("22.3.0"), "import { LazyCmp } from './lazy';", one);
+    has(
+        &code,
+        &[
+            "import * as i1 from './lazy';",
+            &format!("const A_Defer_1_DepsFn = {load};"),
+            "i0.ɵɵdirectiveInject(i1.LazyCmp)",
+        ],
+    );
+    assert!(!code.contains("import{LazyCmp}"), "{code}");
+
+    // An import that a type names and `@defer` does not load keeps its declaration eager.
+    for version in ["22.3.0", "22.3.4"] {
+        let code = compile(
+            Some(version),
+            "import { Svc, LazyB } from './lazy';",
+            "@Component({ selector: 'a', imports: [LazyB], template: '@defer { <app-b/> }' })
+export class A { constructor(s: Svc) {} }",
+        );
+        has(&code, &["const A_Defer_1_DepsFn = () => [LazyB];"]);
+    }
 }
 
-@Component({
-    selector: 'app-parent',
-    imports: [LazyCmp],
-    template: '@defer { <app-lazy/> }',
-})
-export class Parent {}
-"#,
+/// A default import has always been written by its own name. Before 22.3.2 ngtsc defers it and
+/// removes the import, which the factory reads: it stays eager here.
+#[test]
+fn deferred_default_import_that_is_injected() {
+    let dir = TempDir::new().unwrap();
+    create_test_file(
+        dir.path(),
+        "app/lazy.ts",
+        "import { Component } from '@angular/core';
+@Component({ selector: 'app-lazy', template: '' }) export default class LazyCmp {}
+",
     );
-    let code = &result.code;
-    assert!(compact(code).contains("{type:LazyCmp}"), "{code}");
-    assert!(code.contains("import LazyCmp from"), "{code}");
-    assert_eager(code, "./lazy");
+    let source = "import { Component, Injectable } from '@angular/core';
+import LazyCmp from './lazy';
+@Injectable() export class Svc { constructor(lazy: LazyCmp) {} }
+@Component({ selector: 'app-parent', imports: [LazyCmp], template: '@defer { <app-lazy/> }' })
+export class Parent {}
+";
+    let compile = |version: Option<AngularVersion>| {
+        let options = TransformOptions { angular_version: version, ..options() };
+        transform_with(&dir, source, &options).code
+    };
+    for version in [None, Some(AngularVersion::new(22, 3, 2))] {
+        let code = compile(version);
+        assert!(code.contains("import LazyCmp from './lazy'"), "{code}");
+        assert!(compact(&code).contains("ɵɵinject(LazyCmp)"), "{code}");
+        assert_lazy(&code, "./lazy", "default");
+    }
+    let code = compile(Some(AngularVersion::new(22, 3, 0)));
+    assert!(code.contains("import LazyCmp from './lazy'"), "{code}");
+    assert_eager(&code, "./lazy");
 }
 
 #[test]
@@ -1219,13 +1314,12 @@ export class Parent {}
 }
 
 #[test]
-fn sibling_specifier_in_deferred_imports_keeps_the_declaration_eager() {
-    // The explicit entry is a reference ngc's `canDefer` counts, so the
-    // declaration stays for `LazyCmp`; only `EagerCmp`, which `@defer` loads,
-    // leaves it.
+fn sibling_specifier_in_deferred_imports_is_an_error() {
+    // `imports` uses `LazyCmp`, so ngtsc can't remove the declaration for
+    // `EagerCmp` (NG8014).
     let dir = TempDir::new().unwrap();
     two_cmps(&dir);
-    let result = transform_with(
+    let result = try_transform(
         &dir,
         r#"
 import { Component } from '@angular/core';
@@ -1241,11 +1335,11 @@ export class Parent {}
 "#,
         &before_named_deferred_imports(),
     );
-    let code = &result.code;
-    assert!(code.contains("import { LazyCmp } from"), "{code}");
-    assert!(code.contains("import(\"./cmps\").then((m) =>m.EagerCmp)"), "{code}");
-    assert!(compact(code).contains("ɵɵgetComponentDepsFactory(Parent,[LazyCmp])"), "{code}");
-    assert!(!code.contains("m.LazyCmp"), "{code}");
+    let messages: Vec<_> = result.diagnostics.iter().map(|error| error.message.as_ref()).collect();
+    assert!(
+        matches!(messages[..], [message] if message.starts_with("This import contains symbols")),
+        "{messages:?}"
+    );
 }
 
 #[test]
@@ -2219,7 +2313,7 @@ export class Parent {}
         ),
         "Output:\n{code}"
     );
-    assert!(compact.contains("dependencies:[{kind:\"directive\",type:OtherCmp"), "Output:\n{code}");
+    assert!(compact.contains("dependencies:[{kind:\"component\",type:OtherCmp"), "Output:\n{code}");
 }
 
 // --- Classes nested in a function count with the file's other components ---
@@ -3157,4 +3251,66 @@ export class Parent {}
         assert!(!compact.contains("ɵsetClassMetadataAsync"), "{code}");
         assert_eq!(compact.contains("dependencies:"), dependencies, "{code}");
     }
+}
+
+/// An interface that shares the name of the class (declaration merging) does
+/// not hide it, whichever comes first.
+#[test]
+fn class_merged_with_an_interface_is_lazy_loaded() {
+    let class = "@Component({ selector: 'app-lazy', template: 'lazy' })\nexport class LazyCmp {}";
+    let interface = "export interface LazyCmp { a: 1 }";
+    let default_class = class.replace("export class", "export default class");
+    let default_interface = interface.replace("export interface", "export default interface");
+    for (first, second, import, module, member) in [
+        (class, interface, "{ LazyCmp }", "./lazy", "LazyCmp"),
+        (interface, class, "{ LazyCmp }", "./lazy", "LazyCmp"),
+        (class, interface, "{ LazyCmp }", "./barrel", "LazyCmp"),
+        (&default_class, &default_interface, "LazyCmp", "./lazy", "default"),
+        (&default_interface, &default_class, "LazyCmp", "./lazy", "default"),
+    ] {
+        let dir = TempDir::new().unwrap();
+        create_test_file(
+            dir.path(),
+            "app/lazy.ts",
+            &format!("import {{ Component }} from '@angular/core';\n{first}\n{second}\n"),
+        );
+        create_test_file(dir.path(), "app/barrel.ts", "export { LazyCmp } from './lazy';");
+        let result = transform(
+            &dir,
+            &format!(
+                "import {{ Component }} from '@angular/core';
+import {import} from '{module}';
+@Component({{
+    selector: 'app-parent',
+    imports: [LazyCmp],
+    template: '@defer {{ <app-lazy/> }}',
+}})
+export class Parent {{}}
+"
+            ),
+        );
+        assert_lazy(&result.code, module, member);
+    }
+}
+
+/// `./lazy.js` names `lazy.ts`.
+#[test]
+fn class_imported_by_the_javascript_file_name_is_lazy_loaded() {
+    let dir = TempDir::new().unwrap();
+    lazy_cmp(&dir);
+    let result = transform(
+        &dir,
+        r#"
+import { Component } from '@angular/core';
+import { LazyCmp } from './lazy.js';
+
+@Component({
+    selector: 'app-parent',
+    imports: [LazyCmp],
+    template: '@defer { <app-lazy/> }',
+})
+export class Parent {}
+"#,
+    );
+    assert_lazy(&result.code, "./lazy.js", "LazyCmp");
 }

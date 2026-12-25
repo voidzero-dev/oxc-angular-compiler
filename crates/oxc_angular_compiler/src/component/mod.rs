@@ -15,6 +15,7 @@ mod decorator_errors;
 #[cfg(feature = "cross_file_elision")]
 mod decorator_metadata;
 mod defer_resolver;
+mod deferred_imports;
 mod definition;
 mod dependency;
 mod hmr_fingerprint;
@@ -28,6 +29,7 @@ mod metadata;
 #[cfg(feature = "cross_file_elision")]
 pub mod metadata_reader;
 mod namespace_registry;
+mod partial_scope;
 mod scope_errors;
 pub(crate) mod signal_debug_name;
 mod source_locations;
@@ -58,15 +60,15 @@ pub use metadata::{
     HostDirectiveMetadata, HostMetadata, ImportRef, LegacyControls, LifecycleMetadata, Prerelease,
     TemplateDependency, TemplateDependencyKind, ViewEncapsulation,
 };
-pub use namespace_registry::NamespaceRegistry;
+pub use namespace_registry::{FileNames, NamespaceRegistry};
 pub use transform::{
     CompiledComponent, ComponentHmrUpdate, ComponentHmrUpdateInput, ComponentResourceUrls,
-    HmrTemplateCompileOutput, HostMetadataInput, ImportInfo, ImportMap, InlineStyle,
+    HmrComponent, HmrTemplateCompileOutput, HostMetadataInput, ImportInfo, ImportMap, InlineStyle,
     LinkerHostBindingOutput, LinkerTemplateOutput, LinkerTemplateSyntax, ProcessedStyle,
     ResolvedResources, TemplateCompileOutput, TransformOptions, TransformResult, build_import_map,
     compile_component_hmr_update, compile_component_template, compile_for_hmr,
     compile_host_bindings_for_linker, compile_template_for_hmr, compile_template_for_linker,
     compile_template_to_js, compile_template_to_js_with_options, extract_component_resource_urls,
-    transform_angular_file,
+    extract_component_resources, transform_angular_file,
 };
 pub(crate) use transform::{names_lib_type_token, type_name_binds_nested};

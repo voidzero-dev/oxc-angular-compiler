@@ -21,6 +21,15 @@ export class M_Factory {}
 ";
 
 fn compile(source: &str, version: Option<(u32, u32, u32)>, partial: bool) -> String {
+    compile_with(source, &[], version, partial)
+}
+
+fn compile_with(
+    source: &str,
+    files: &[(&str, &str)],
+    version: Option<(u32, u32, u32)>,
+    partial: bool,
+) -> String {
     let dir = TempDir::new().unwrap();
     let core = dir.path().join("node_modules/@angular/core");
     std::fs::create_dir_all(&core).unwrap();
@@ -28,6 +37,9 @@ fn compile(source: &str, version: Option<(u32, u32, u32)>, partial: bool) -> Str
     std::fs::write(core.join("index.d.ts"), "export declare class ElementRef {}").unwrap();
     std::fs::write(dir.path().join("s.ts"), SERVICES).unwrap();
     std::fs::write(dir.path().join("s2.ts"), "export class Svc {}").unwrap();
+    for (name, content) in files {
+        std::fs::write(dir.path().join(name), content).unwrap();
+    }
     let path = dir.path().join("a.ts");
     std::fs::write(&path, source).unwrap();
     let options = TransformOptions {
@@ -159,4 +171,49 @@ import { Missing } from './missing';
     );
     check(&code, &["(i0.ɵɵinject(i1.TypeOnly),i0.ɵɵinject(i2.Missing))"]);
     assert!(!code.contains("import{TypeOnly") && !code.contains("import{Missing"), "{code}");
+}
+
+/// The class of an `export default` is a value of its module like any other, named or not,
+/// and with an interface of its name.
+#[test]
+fn an_import_of_a_default_class_is_reused() {
+    let source = "import { Injectable } from '@angular/core';
+import { Dx, An, Mx, Fx } from './barrel';
+import { default as Dy } from './named';
+import Dz from './named';
+import Anon from './unnamed';
+@Injectable() export class A {
+  constructor(a: Dx, b: Dy, c: Dz, d: An, e: Mx, f: Fx, g: Anon) {}
+}";
+    let files = [
+        ("named.ts", "export default class Named {}"),
+        ("unnamed.ts", "export default class {}"),
+        ("merged.ts", "export default interface M { a: 1 }\nexport default class M {}"),
+        ("function.ts", "export default function F() {}\nexport default interface F { a: 1 }"),
+        (
+            "barrel.ts",
+            "export { default as Dx } from './named';
+export { default as An } from './unnamed';
+export { default as Mx } from './merged';
+export { default as Fx } from './function';",
+        ),
+    ];
+    let code = compile_with(source, &files, Some((22, 3, 2)), false);
+    check(
+        &code,
+        &[
+            "import{Dx,An,Mx,Fx}from\"./barrel\";import{defaultasDy}from\"./named\";importDzfrom\"./named\";importAnonfrom\"./unnamed\";",
+            "(i0.ɵɵinject(Dx),i0.ɵɵinject(Dy),i0.ɵɵinject(Dz),i0.ɵɵinject(An),i0.ɵɵinject(Mx),i0.ɵɵinject(Fx),i0.ɵɵinject(Anon))",
+            "()=>[{type:Dx},{type:Dy},{type:Dz},{type:An},{type:Mx},{type:Fx},{type:Anon}],",
+        ],
+    );
+    let code = compile_with(source, &files, Some((22, 3, 0)), false);
+    check(
+        &code,
+        &[
+            "(i0.ɵɵinject(i1.Dx),i0.ɵɵinject(i2.default),i0.ɵɵinject(Dz),i0.ɵɵinject(i1.An),i0.ɵɵinject(i1.Mx),i0.ɵɵinject(i1.Fx),i0.ɵɵinject(Anon))",
+            "import*asi1from\"./barrel\";import*asi2from\"./named\";",
+        ],
+    );
+    assert!(!code.contains("import{Dx"), "{code}");
 }

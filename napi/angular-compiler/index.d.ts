@@ -16,8 +16,8 @@ export declare const __napiBindingTarget: 'native' | 'wasm32-wasi' | 'wasm32-was
  * compiled file imports, directly or not. Files compiled with the same
  * `ModuleCache` share that work; without one, each does it again.
  *
- * It is believed as it is: call `clear` when a file changes, appears or goes
- * away.
+ * It is believed as it is: call `evict` when the content of a file changes,
+ * and `clear` when one appears or goes away.
  */
 export declare class ModuleCache {
   constructor()
@@ -26,6 +26,13 @@ export declare class ModuleCache {
    * was known before.
    */
   clear(): void
+  /**
+   * Forget what the script at the absolute `path` held, whose content
+   * changed, and what was found out with it. Where imports lead stays
+   * known: for a `package.json`, as for a file that appeared or went away,
+   * call `clear`.
+   */
+  evict(path: string): void
 }
 
 /**
@@ -118,6 +125,9 @@ export declare function compileClassMetadata(
  *
  * Resources the class needs but `resolvedResources` lacks come back in
  * `missingTemplateUrl` / `missingStyleUrls`: read them and call again.
+ *
+ * With the `moduleCache` of the transform, what that found out about the
+ * imports of the file is known already.
  */
 export declare function compileComponentHmrUpdate(
   source: string,
@@ -126,6 +136,7 @@ export declare function compileComponentHmrUpdate(
   options?: TransformOptions | undefined | null,
   resolvedResources?: ResolvedResources | undefined | null,
   hmrOptions?: ComponentHmrUpdateOptions | undefined | null,
+  moduleCache?: ModuleCache | undefined | null,
 ): Promise<ComponentHmrUpdateResult>
 
 /**
@@ -142,6 +153,7 @@ export declare function compileComponentHmrUpdateSync(
   options?: TransformOptions | undefined | null,
   resolvedResources?: ResolvedResources | undefined | null,
   hmrOptions?: ComponentHmrUpdateOptions | undefined | null,
+  moduleCache?: ModuleCache | undefined | null,
 ): ComponentHmrUpdateResult
 
 /**
@@ -242,13 +254,13 @@ export interface ComponentExtractionResult {
  *
  * Only `classNames` (the components `transformAngularFile` compiled) are
  * read, through Angular's `@Component` found by its `@angular/core` import.
- * A `template` / `styles` value is left out only when it is one string,
- * template literal or (for `styles`) array literal. A source with syntax
- * errors leaves nothing out.
+ * Their `template`, `templateUrl`, `styles`, `styleUrl` and `styleUrls` are
+ * left out, whether they are there or not. A source with syntax errors leaves
+ * nothing out.
  *
  * The result equals `TransformResult.hmrFingerprint` for the same source
  * and class names, so a build tool can compare the two to decide between an
- * HMR update (equal: only those values changed) and a full reload.
+ * HMR update (equal: only those fields changed) and a full reload.
  *
  * # Errors
  *
@@ -264,12 +276,17 @@ export declare function componentHmrFingerprint(
 /** The HMR fingerprint of a component file. */
 export interface ComponentHmrFingerprint {
   /**
-   * Hash of the source with the inline `template` / `styles` values of the
-   * named components left out (their quotes or brackets are kept).
+   * Hash of the source with the templates and styles of the named components
+   * left out.
    */
   fingerprint: string
   /** The named classes whose `@Component({...})` was read, in source order. */
   components: Array<string>
+  /**
+   * For each of `components`, the hash of its templates and styles, as
+   * written.
+   */
+  componentFingerprints: Array<string>
 }
 
 /** What `compileComponentHmrUpdate` needs besides the source and options. */
@@ -294,7 +311,8 @@ export interface ComponentHmrUpdateResult {
    * The update module, or an empty string when there is nothing to send:
    * the class is not a compiled `@Component`, its `templateUrl` is empty or
    * missing from the resources (see `missingTemplateUrl`),
-   * or compiling failed (see `errors`).
+   * compiling failed (see `errors`), or the Angular version can't update
+   * it (19.0.0, and before 19.1.2 a component with a shadow root).
    */
   hmrModule: string
   /** The component ID (path@ClassName). */
@@ -333,6 +351,8 @@ export interface ComponentHmrUpdateResult {
    * parse.
    */
   fingerprint?: string
+  /** The `HmrComponent.fingerprint` of the class in this source. */
+  componentFingerprint?: string
   /** Parse and compile errors (and other diagnostics). */
   errors: Array<OxcError>
 }
@@ -365,6 +385,8 @@ export interface ComponentUrls {
   templateUrls: Array<string>
   /** Style URLs from styleUrl and styleUrls properties. */
   styleUrls: Array<string>
+  /** The styles from styles properties, when asked for. */
+  inlineStyles: Array<string>
 }
 
 /**
@@ -571,12 +593,18 @@ export declare function extractComponentMetadataSync(
  *
  * Runs on a worker thread. Pass the `TransformOptions` the file will be
  * transformed with, so the URLs are read the same way, and the `ModuleCache`.
+ *
+ * `withStyles` also gives the `styles` of the components (`inlineStyles`). A
+ * build tool that changes them can pass them processed to the first transform,
+ * as `ResolvedResources.processedStyles`, instead of transforming the file
+ * again for its `unprocessedStyles`.
  */
 export declare function extractComponentUrls(
   source: string,
   filename: string,
   options?: TransformOptions | undefined | null,
   moduleCache?: ModuleCache | undefined | null,
+  withStyles?: boolean | undefined | null,
 ): Promise<ComponentUrls>
 
 /** Extracted component metadata from a `@Component` decorator. */
@@ -779,6 +807,8 @@ export interface FactoryNapiCompileResult {
  * * `consts_js` - The new template's consts array as JavaScript. When
  *   `template_js` is given, `None` emits `consts: null`, clearing the old
  *   template's consts.
+ * * `angular_version` - The version of `@angular/core` that calls the module
+ *   (default: the latest)
  *
  * # Returns
  *
@@ -790,6 +820,7 @@ export declare function generateHmrModule(
   styles?: Array<string> | undefined | null,
   declarationsJs?: string | undefined | null,
   constsJs?: string | undefined | null,
+  angularVersion?: AngularVersion | undefined | null,
 ): string
 
 /**
@@ -811,7 +842,10 @@ export declare function generateStyleModule(componentId: string, styles: Array<s
 
 /** Result of compiling for HMR. */
 export interface HmrCompileResult {
-  /** The complete HMR update module code. */
+  /**
+   * The complete HMR update module code. Empty when compiling failed (see
+   * `errors`) and when the Angular version can't update the component.
+   */
   hmrModule: string
   /** The component ID (path@ClassName). */
   componentId: string
@@ -828,6 +862,25 @@ export interface HmrCompileResult {
   templateStyleUrls: Array<string>
   /** Compilation errors. */
   errors: Array<OxcError>
+}
+
+/** What a compiled component has that an HMR update can change. */
+export interface HmrComponent {
+  /** The class name. */
+  className: string
+  /**
+   * The hash of its templates and styles, as written
+   * (`ComponentHmrFingerprint.componentFingerprints`). After an edit, only a
+   * component with another one needs an update.
+   */
+  fingerprint: string
+  /** Its `templateUrl`, as written. */
+  templateUrl?: string
+  /**
+   * Its `styleUrl` / `styleUrls` entries, then the `href` of each stylesheet
+   * `<link>` in its template, as written.
+   */
+  styleUrls: Array<string>
 }
 
 /**
@@ -1304,7 +1357,11 @@ export interface TransformOptions {
   sourcemap?: boolean
   /** Enable JIT (Just-In-Time) compilation mode. */
   jit?: boolean
-  /** Enable HMR (Hot Module Replacement) support. */
+  /**
+   * Enable HMR (Hot Module Replacement) support. The code is in the form of
+   * `angularVersion`. A component that this version can't update gets none
+   * (19.0.0, and before 19.1.2 a component with a shadow root).
+   */
   hmr?: boolean
   /** Enable advanced optimizations. */
   advancedOptimizations?: boolean
@@ -1446,6 +1503,34 @@ export interface TransformOptions {
    */
   strictStandalone?: boolean
   /**
+   * The `strictTemplates` Angular compiler option
+   * (`angularCompilerOptions.strictTemplates` in `tsconfig.json`).
+   *
+   * The compiler does not type-check templates. The option only tells
+   * whether ngtsc looks into an `<ng-template>` and the blocks of the control
+   * flow for a class of `deferredImports` that the template uses outside of
+   * `@defer` (NG8012, NG8013). Defaults to `true` since Angular 22 and to
+   * `false` before, as in ngtsc.
+   */
+  strictTemplates?: boolean
+  /**
+   * The `fullTemplateTypeCheck` Angular compiler option, which Angular 22
+   * removed (`angularCompilerOptions.fullTemplateTypeCheck` in
+   * `tsconfig.json`). Without `strictTemplates`, it does the same for these
+   * errors. Defaults to `false`.
+   */
+  fullTemplateTypeCheck?: boolean
+  /**
+   * TypeScript's `declaration` compiler option: whether the `.d.ts` of the
+   * file is written, with `dtsDeclarations`.
+   *
+   * In full mode, `static ngAcceptInputType_x` is `unknown` without it when
+   * the transform function of the input comes from a package: the compiler
+   * doesn't read the typings of the package then. Partial mode always reads
+   * them. Needs `resolveImportedValues`. Defaults to `false`.
+   */
+  declaration?: boolean
+  /**
    * The `compileNonExportedClasses` Angular compiler option
    * (`angularCompilerOptions.compileNonExportedClasses` in `tsconfig.json`).
    *
@@ -1480,6 +1565,19 @@ export interface TransformOptions {
    * its `target` is ES2022 or newer), else `true`.
    */
   useDefineForClassFields?: boolean
+  /**
+   * TypeScript's `experimentalDecorators` compiler option.
+   *
+   * When `false`, the decorators of other packages are those of JavaScript,
+   * which take other arguments than `__decorate` passes. As in ngtsc,
+   * TypeScript has to lower them: a file of JIT mode with such a decorator
+   * is TypeScript, not JavaScript, and it and a class with `jit: true` keep
+   * the decorators, except those of Angular on members and constructor
+   * parameters. AOT output keeps them in any case. Defaults to the value in
+   * the tsconfig (`tsconfigPath`, with `crossFileElision` or
+   * `resolveImportedValues`), else `true`.
+   */
+  experimentalDecorators?: boolean
   /** Has no effect: the selector comes from the decorator. */
   selector?: string
   /**
@@ -1526,9 +1624,11 @@ export interface TransformOptions {
    * program-wide checker does.
    *
    * When true, exported `const` initializers resolve through re-exports and
-   * `export *` chains. Unresolvable values keep the
-   * "cannot evaluate values from other files" diagnostic, and read files
-   * appear in `TransformResult.dependencies`.
+   * `export *` chains, and so does what a declaration file (`.d.ts`, of a
+   * package too) declares: `declare const X = 'a'`, `declare const X: 'a'`,
+   * enums. A value that can't be read gives ngtsc's error (`NG1010`). Without
+   * this option, metadata that needs a value of another file is an error. Read
+   * files outside `node_modules` appear in `TransformResult.dependencies`.
    *
    * Uses `baseDir`/`tsconfigPath` for module resolution.
    */
@@ -1635,13 +1735,22 @@ export interface TransformResult {
    */
   componentDecorators: Record<string, string>
   /**
-   * For HMR (`hmr: true`): the fingerprint of the source with the inline
-   * `template` / `styles` values of the compiled components left out.
+   * For HMR (`hmr: true`): the fingerprint of the source with the templates
+   * and styles of the compiled components left out.
    * Compare it with `componentHmrFingerprint(newSource, filename,
    * compiledClassNames).fingerprint` after an edit: equal means only those
-   * values changed, so an HMR update is enough.
+   * changed, so HMR updates are enough.
    */
   hmrFingerprint?: string
+  /**
+   * For HMR (`hmr: true`): whether a component of the file has no HMR code,
+   * because the Angular version can't update it, it is a partial declaration,
+   * or its place in the file has no room for it. A new template or stylesheet
+   * of the file may be for this component, which takes a reload of the page.
+   */
+  hasComponentWithoutHmr: boolean
+  /** For HMR (`hmr: true`): the compiled components, in source order. */
+  hmrComponents: Array<HmrComponent>
   /** Compilation errors. */
   errors: Array<OxcError>
   /** Compilation warnings. */

@@ -9,6 +9,7 @@
 
 use std::cell::Cell;
 use std::rc::Rc;
+use std::sync::Arc;
 
 use oxc_allocator::Allocator;
 use oxc_angular_compiler::component::metadata_reader::{ForeignRef, OtherFiles, StaticValue};
@@ -645,7 +646,7 @@ impl ProjectValues<'_> {
             Value::Reference(referenced) => match &referenced.symbol.root {
                 Root::Foreign { file, name, specifier } => {
                     let names = std::iter::once(name).chain(&referenced.symbol.path);
-                    let reference = Rc::new(ForeignRef {
+                    let reference = Arc::new(ForeignRef {
                         file: self.project.path(*file).to_owned(),
                         path: names.map(ToString::to_string).collect(),
                         owner: specifier.as_deref().map(str::to_owned),

@@ -47,14 +47,17 @@ const OPTIMIZER_PLUGIN = '@oxc-angular/async-downlevel'
  * that optimizer's output alone, unless native async is left in it).
  *
  * Helpers are imported from `@oxc-project/runtime`, which Vite and Rolldown
- * resolve themselves. Server transforms are left native.
+ * resolve themselves. Server transforms are left native, and so is the build of a
+ * library (`partial`): the one of the app that uses it knows whether it runs zone.js.
  */
 export function asyncDownlevelPlugin({
   zoneless,
   sourcemap,
+  partial,
 }: {
   zoneless: boolean | undefined
   sourcemap: boolean
+  partial: boolean
 }): Plugin {
   // Decided in `config`, then again in `configResolved` from the final root,
   // which every hook then uses.
@@ -135,6 +138,7 @@ export function asyncDownlevelPlugin({
 
   return {
     name: '@oxc-angular/vite-downlevel-async',
+    apply: partial ? 'serve' : undefined,
     // After TypeScript is stripped, and after Vitest hoists `vi.mock()`: downleveled
     // earlier, an async mock factory becomes an eager `_asyncToGenerator(...)` call
     // that the hoisting would move above the helper's import. A plugin-level

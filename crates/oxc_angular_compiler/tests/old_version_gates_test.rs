@@ -528,30 +528,111 @@ fn signal_members_in_class_metadata_since_20_3_5() {
     }
 }
 
+/// The errors of a file, with the `Find more at ...` links left out.
+fn errors(source: &str, version: &str) -> Vec<String> {
+    let allocator = Allocator::default();
+    let options =
+        TransformOptions { angular_version: AngularVersion::parse(version), ..Default::default() };
+    let result = transform_angular_file(&allocator, "/x/c.ts", source, Some(&options), None);
+    let message = |error: &str| error.split(" Find more at ").next().unwrap().to_string();
+    result.diagnostics.iter().map(|d| message(&d.message)).collect()
+}
+
 /// Compared with @angular/compiler-cli@19.0.0, 20.3.0, 21.0.0 and 22.3.3; the text changed
-/// between 21.1.0-next.4 and 21.1.0-rc.0, and in 21.0.7.
+/// between 21.0.6 and 21.0.7, and between 21.1.0-next.4 and 21.1.0-rc.0.
 #[test]
 fn text_for_a_missing_template() {
-    for (version, message) in [
-        ("19.0.0", "component is missing a template"),
-        ("21.0.6", "component is missing a template"),
-        ("21.0.7", "@Component is missing a template. Add either a `template` or `templateUrl`"),
-        ("21.1.0-next.4", "component is missing a template"),
-        (
-            "21.1.0-rc.0",
-            "@Component is missing a template. Add either a `template` or `templateUrl`",
-        ),
-    ] {
-        let allocator = Allocator::default();
-        let options = TransformOptions {
-            angular_version: AngularVersion::parse(version),
-            ..Default::default()
-        };
-        let source = "import { Component } from '@angular/core';
+    let source = "import { Component } from '@angular/core';
 @Component({ selector: 'a' }) export class A {}";
-        let result = transform_angular_file(&allocator, "/x/c.ts", source, Some(&options), None);
-        let errors: Vec<_> = result.diagnostics.iter().map(|d| d.message.to_string()).collect();
-        assert_eq!(errors, [message], "{version}");
+    for version in ["19.0.0", "21.0.6", "21.1.0-next.4"] {
+        assert_eq!(errors(source, version), ["component is missing a template"], "{version}");
+    }
+    for version in ["21.0.7", "21.0.9", "21.1.0-rc.0", "22.3.4"] {
+        assert_eq!(
+            errors(source, version),
+            ["@Component is missing a template. Add either a `template` or `templateUrl`"],
+            "{version}"
+        );
+    }
+}
+
+/// Two members with one binding name are an error since 22.0.0-next.0. Before, both are listed.
+/// Compared with @angular/compiler-cli@19.0.0, 20.3.36, 21.2.28, 22.0.0-next.0 and 22.3.4.
+#[test]
+fn members_with_the_same_binding_name_before_22() {
+    let source = "import { Component, Directive, EventEmitter, Input, Output, input, model, output } from '@angular/core';
+@Directive({ selector: '[a]' }) export class A { modelValue = model<any>(); @Output() modelValueChange = new EventEmitter<any>(); @Input() a = 1; @Input('a') b = 2; }
+@Directive({ selector: '[b]' }) export class B { a = input(1); b = input(2, { alias: 'a' }); @Output('x') c = new EventEmitter(); d = output({ alias: 'x' }); }
+@Component({ selector: 'd', template: '' }) export class D { @Output() m = new EventEmitter(); @Output('m') n = new EventEmitter(); }";
+    for version in ["19.0.0", "20.3.36", "21.2.28"] {
+        let code = definitions(source, version);
+        assert_has(
+            &code,
+            r#"inputs:{modelValue:[1,"modelValue"],a:"a",b:[0,"a","b"]},outputs:{modelValue:"modelValueChange",modelValueChange:"modelValueChange"}"#,
+        );
+        assert_has(&code, r#"inputs:{a:[1,"a"],b:[1,"a","b"]},outputs:{c:"x",d:"x"}"#);
+        assert_has(&code, r#"outputs:{m:"m",n:"m"}"#);
+    }
+    for version in ["22.0.0-next.0", "22.0.0", "22.3.4"] {
+        assert_eq!(
+            errors(source, version),
+            [
+                "Input 'a' is bound to both 'a' and 'b'.",
+                "Input 'a' is bound to both 'a' and 'b'.",
+                "Output 'm' is bound to both 'm' and 'n'.",
+            ],
+            "{version}"
+        );
+    }
+
+    // The checks after it still run.
+    let source = "import { Directive, EventEmitter, Input, Output, model } from '@angular/core';
+@Directive({ selector: '[a]' }) export class A { @Input() a = 1; @Input('a') static b = 2; }
+@Directive({ selector: '[b]', outputs: ['valueChange'] }) export class B { value = model(1); valueChange = model(2); }";
+    assert_eq!(
+        errors(source, "21.2.28"),
+        [
+            "Input \"b\" is incorrectly declared as static member of \"A\".",
+            "Output \"valueChange\" is unexpectedly declared in @Directive as well.",
+        ]
+    );
+}
+
+/// `i18n-on*` is an error since 20.3.27, 21.2.19, 22.0.1 and 22.1.0-next.0. 22.0.1 and
+/// 22.1.0-next.0 take `on` and `only` for event handlers, too. Compared with
+/// @angular/compiler-cli of each version here.
+#[test]
+fn i18n_of_an_event_attribute_by_version() {
+    let source = |name: &str| {
+        format!(
+            "import {{ Component }} from '@angular/core';
+@Component({{ selector: 'a', template: '<b {name}=\"x\" i18n-{name}></b>' }}) export class A {{}}"
+        )
+    };
+    let rejected = |name: &str, version: &str| {
+        let errors = errors(&source(name), version);
+        if errors.is_empty() {
+            return false;
+        }
+        let text = format!("Translating attribute '{name}' is disallowed for security reasons.");
+        assert_eq!(errors, [text], "{version}");
+        true
+    };
+    for version in ["19.2.25", "20.3.26", "21.2.18", "22.0.0"] {
+        for name in ["onclick", "one", "ONCE", "on", "only"] {
+            assert!(!rejected(name, version), "{name} {version}");
+        }
+    }
+    for version in
+        ["20.3.27", "21.2.19", "22.0.1", "22.0.2", "22.1.0-next.0", "22.1.0-next.1", "22.3.4"]
+    {
+        for name in ["onclick", "one", "ONCE"] {
+            assert!(rejected(name, version), "{name} {version}");
+        }
+        for name in ["on", "only"] {
+            let by_prefix = matches!(version, "22.0.1" | "22.1.0-next.0");
+            assert_eq!(rejected(name, version), by_prefix, "{name} {version}");
+        }
     }
 }
 

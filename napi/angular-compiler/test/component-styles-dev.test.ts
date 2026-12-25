@@ -201,6 +201,16 @@ describe('url()', () => {
     expect(await update('app/c/a.ts@A')).toContain(urls[0])
   })
 
+  // The dev server does not serve such a file.
+  it('has the file when there is a `#` in its path', async () => {
+    const { code } = await start({
+      'app/a.ts': component(`styleUrl: './c#/a.css'`),
+      'app/c#/a.css': '.a { background: url("./a.svg#id") }',
+      'app/c#/a.svg': '<svg/>',
+    })
+    expect(await code('/a.ts')).toContain('data:image/svg+xml;base64,PHN2Zy8+#id')
+  })
+
   it('is relative to the imported stylesheet that has it', async () => {
     const { code, edit, update } = await start(
       {

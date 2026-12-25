@@ -54,6 +54,7 @@ use rustc_hash::{FxHashMap, FxHashSet};
 use crate::optimizer::Edit;
 
 /// Analyzer for determining which imports are type-only and can be elided.
+#[derive(Default)]
 pub struct ImportElisionAnalyzer<'a> {
     /// Set of import specifier local names that should be removed (type-only).
     type_only_specifiers: FxHashSet<Ident<'a>>,
@@ -64,6 +65,9 @@ pub struct ImportElisionAnalyzer<'a> {
     /// doesn't (see [`Self::preserve`] and the post-passes in
     /// [`Self::analyze`]), so `@defer` can't remove them.
     kept_by_output: FxHashSet<Ident<'a>>,
+    /// Imports the compiled output writes the type of a constructor parameter
+    /// with (`ɵɵinject(Foo)`, `type: Foo`).
+    ctor_types: FxHashSet<Ident<'a>>,
     /// Default imports the source only names in types, kept because a ctor
     /// param `type:` names them (see [`Self::release_const_enum_ctor_types`]).
     #[cfg(feature = "cross_file_elision")]
@@ -366,7 +370,6 @@ impl<'a> ImportElisionAnalyzer<'a> {
         for name in &computed_key_idents {
             type_only_specifiers.remove(name);
         }
-        let mut kept_by_output = computed_key_idents;
 
         // Post-pass: a default import used as a bare ctor-param type reference
         // is emitted by its local name, in the factory (`ɵɵinject(Foo)`) and in
@@ -384,12 +387,12 @@ impl<'a> ImportElisionAnalyzer<'a> {
                 kept_for_ctor_types.insert(*name);
             }
         }
-        kept_by_output.extend(ctor_type_names);
 
         Self {
             type_only_specifiers,
             value_reference_counts,
-            kept_by_output,
+            kept_by_output: computed_key_idents,
+            ctor_types: ctor_type_names,
             #[cfg(feature = "cross_file_elision")]
             kept_for_ctor_types,
             declaration_specifiers,
@@ -468,6 +471,12 @@ impl<'a> ImportElisionAnalyzer<'a> {
         }
     }
 
+    /// Whether [`Self::release_const_enum_ctor_types`] has something to do.
+    #[cfg(feature = "cross_file_elision")]
+    pub(crate) fn keeps_ctor_types(&self) -> bool {
+        !self.kept_for_ctor_types.is_empty()
+    }
+
     /// Remove again the default imports kept only for a ctor param type
     /// that is an imported `const enum`: the metadata writes `type: undefined`
     /// for it (see [`crate::directive::StringConsts::is_imported_const_enum`]),
@@ -491,7 +500,7 @@ impl<'a> ImportElisionAnalyzer<'a> {
                 return true;
             }
             self.type_only_specifiers.insert(*name);
-            self.kept_by_output.remove(name);
+            self.ctor_types.remove(name);
             false
         });
     }
@@ -511,7 +520,8 @@ impl<'a> ImportElisionAnalyzer<'a> {
             return;
         }
         for name in Self::collect_ctor_type_uses(program, &imports, true, consts, emit_metadata) {
-            self.preserve(name.as_str());
+            self.type_only_specifiers.remove(&name);
+            self.ctor_types.insert(name);
         }
     }
 
@@ -964,6 +974,12 @@ impl<'a> ImportElisionAnalyzer<'a> {
         self.kept_by_output.contains(&Ident::from(name))
     }
 
+    /// Whether the compiled output writes the type of a constructor parameter
+    /// with the import `name`.
+    pub(crate) fn is_ctor_type(&self, name: &str) -> bool {
+        self.ctor_types.contains(&Ident::from(name))
+    }
+
     /// The local names of every non-`type` specifier in the import
     /// declaration that binds `name`, `name` included (empty if none does).
     pub(crate) fn declaration_specifiers(&self, name: &str) -> &[Ident<'a>] {
@@ -974,9 +990,10 @@ impl<'a> ImportElisionAnalyzer<'a> {
 
     /// Remove `name`'s import: the compiled output no longer references it,
     /// such as a component that `@defer` now loads with a dynamic `import()`.
-    /// A name the output still needs (see [`Self::is_kept_by_output`]) stays.
+    /// A name the output still needs (see [`Self::is_kept_by_output`] and
+    /// [`Self::is_ctor_type`]) stays.
     pub(crate) fn elide(&mut self, name: Ident<'a>) {
-        if !self.kept_by_output.contains(&name) {
+        if !self.kept_by_output.contains(&name) && !self.ctor_types.contains(&name) {
             self.type_only_specifiers.insert(name);
         }
     }
@@ -987,6 +1004,7 @@ impl<'a> ImportElisionAnalyzer<'a> {
     #[cfg(feature = "cross_file_elision")]
     pub(crate) fn force_elide(&mut self, name: Ident<'a>) {
         self.kept_by_output.remove(&name);
+        self.ctor_types.remove(&name);
         self.type_only_specifiers.insert(name);
     }
 

@@ -65,6 +65,10 @@ fn assert_same_as_literal(decorator: &str, preamble: &str, host: &str, literal: 
     );
 }
 
+/// For what no value is known, there are notes that say why. They are tested
+/// in `ngtsc_diagnostics_test.rs`.
+const DYNAMIC: &str = "Value could not be determined statically.";
+
 /// Compiling `host` reports exactly `message`, on the host expression.
 #[track_caller]
 fn assert_error(preamble: &str, host: &str, message: &str) {
@@ -78,6 +82,7 @@ fn assert_error(preamble: &str, host: &str, message: &str) {
         let labels: Vec<&str> = diagnostic
             .labels
             .iter()
+            .take(if message.ends_with(DYNAMIC) { 1 } else { usize::MAX })
             .map(|l| &source[l.offset() as usize..(l.offset() + l.len()) as usize])
             .collect();
         // A reference to a declaration of the file comes with that declaration.
@@ -452,7 +457,7 @@ fn dynamic_value_of_a_plain_attribute_out_of_scope() {
     );
 }
 
-/// ngtsc reads another file to evaluate an import. One file at a time, that is an error
+/// ngtsc reads another file to evaluate an import. Without a look at it, that is an error
 /// that says so. A plain attribute set to the import itself (`SHARED`, `ns.SHARED`) is one
 /// too: with no readable value in the other file, ngtsc rejects it in full and local
 /// compilation mode alike ("found unparseable value"), unlike a value computed from it
@@ -462,7 +467,7 @@ fn host_that_depends_on_an_import() {
     let imported = |subject: &str| {
         format!(
             "{subject} depends on 'SHARED', which is imported from another module. \
-             OXC compiles one file at a time and cannot evaluate values from other files."
+             OXC reads the values of other files only with `resolveImportedValues`."
         )
     };
     let preamble =

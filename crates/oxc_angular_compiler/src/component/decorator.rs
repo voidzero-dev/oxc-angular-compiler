@@ -6,7 +6,7 @@
 use oxc_allocator::{Allocator, Vec};
 use oxc_ast::ast::{
     ArrayExpressionElement, Class, ClassElement, Decorator, Expression, IdentifierReference,
-    MethodDefinitionKind, ObjectExpression, ObjectPropertyKind, PropertyKey,
+    MethodDefinitionKind, ObjectExpression, ObjectPropertyKind,
 };
 use oxc_diagnostics::OxcDiagnostic;
 use oxc_span::{GetSpan, Span};
@@ -21,11 +21,11 @@ use super::metadata::{
 use super::transform::ImportMap;
 use crate::diagnostics::{ErrorCode, FatalError, ng_error};
 use crate::directive::{
-    Evaluator, HostKey, HostValue, MemberHostBindings, StringConsts, Value, config_options,
-    config_property, evaluate_boolean, evaluate_core_enum, evaluate_host_directives,
-    extract_control_create, extract_input_metadata_in, extract_output_metadata_in,
-    merge_by_class_property, merge_host_bindings, parse_decorator_io, reflected_method,
-    try_unwrap_forward_ref, value_error,
+    Evaluator, HostKey, HostValue, MemberHostBindings, RefKind, StringConsts, Value,
+    config_options, config_property, evaluate_boolean, evaluate_core_enum,
+    evaluate_host_directives, extract_control_create, extract_input_metadata_in,
+    extract_output_metadata_in, merge_by_class_property, merge_host_bindings, parse_decorator_io,
+    reflected_method, try_unwrap_forward_ref, value_error,
 };
 use crate::factory::ParamDecorators;
 use crate::output::oxc_converter::convert_oxc_expression;
@@ -420,18 +420,22 @@ fn component_config<'a>(
 /// as [`extract_component_metadata`] reads them, and `None` exactly when it
 /// gives `None`. Only those properties are evaluated, so the import value
 /// resolver in `consts` (if any) reads another file only when one of them
-/// names an imported binding — never for `host`, `styles`, inputs or deps.
+/// names an imported binding — never for `host`, inputs or deps, and for
+/// `styles` only when `inline_styles` is there to take them.
 pub fn extract_component_resource_urls_of<'a>(
     allocator: &'a Allocator,
     class: &'a Class<'a>,
     consts: &StringConsts<'a>,
+    inline_styles: Option<&mut std::vec::Vec<String>>,
 ) -> Option<(Option<Ident<'a>>, Vec<'a, Ident<'a>>)> {
     class.id.as_ref()?;
     let config_obj = component_config(class, consts)?;
     let mut template_url = None;
     let mut style_urls = Vec::new_in(&allocator);
+    let mut styles = None;
     for (name, prop) in config_options(config_obj) {
         match name {
+            "styles" => styles = Some(&prop.value),
             "templateUrl" => {
                 template_url =
                     crate::directive::evaluate_string_value(allocator, &prop.value, consts);
@@ -446,6 +450,11 @@ pub fn extract_component_resource_urls_of<'a>(
             }
             _ => {}
         }
+    }
+    if let (Some(inline_styles), Some(styles)) = (inline_styles, styles)
+        && let Ok(styles) = crate::directive::evaluate_styles(styles, consts)
+    {
+        inline_styles.extend(styles.into_iter().filter(|style| !style.trim().is_empty()));
     }
     Some((template_url, style_urls))
 }
@@ -558,80 +567,140 @@ fn extract_identifier_array<'a>(
 }
 
 /// Read `@Component.deferredImports`: an array of classes, or (Angular
-/// v22.2+) an object mapping each block name to an array of classes, as
-/// ngtsc's local compilation reads it (`deferredImports` in its component
-/// `handler.ts`): a spread, a computed key or a value other than an array
-/// literal is left out. Each class is `X` or `forwardRef(() => X)`, or in
-/// the object form also `ns.X`.
+/// v22.2+) an object mapping each block name to an array of classes.
+///
+/// ngtsc lazy-loads the classes that the field itself names as `X` or
+/// `forwardRef(() => X)`, in the array or in the arrays of the object. One it
+/// only finds by evaluating the field, such as `ns.X` or the entries of a
+/// `const` list, a block reads eagerly (`() => [i1.X]`).
 fn read_deferred_imports<'a>(
     allocator: &'a Allocator,
     expr: &'a Expression<'a>,
     consts: &StringConsts<'a>,
     metadata: &mut ComponentMetadata<'a>,
 ) {
-    let classes = |expr: &'a Expression<'a>| {
-        let mut classes = Vec::new_in(&allocator);
-        for (name, _) in extract_import_entry_classes(allocator, expr, consts).into_iter().flatten()
-        {
-            classes.push(name);
+    metadata.deferred_imports_span = Some(expr.span());
+    let mut written = std::vec::Vec::new();
+    let mut read_written = |list| {
+        for class in extract_import_entry_classes(allocator, list, consts) {
+            written.extend(class.map(|(name, _)| name));
         }
-        classes
     };
-    match expr {
-        Expression::ArrayExpression(_) => {
-            metadata.deferred_imports_form = Some(DeferredImportsForm::Array);
-            metadata.deferred_imports_span = Some(expr.span());
-            metadata.deferred_import_mentions = classes(expr);
-            for name in &metadata.deferred_import_mentions {
-                if !metadata.deferred_imports.contains(name) {
-                    metadata.deferred_imports.push(*name);
-                }
+    if let Expression::ObjectExpression(blocks) = expr {
+        for property in &blocks.properties {
+            if let ObjectPropertyKind::ObjectProperty(property) = property
+                && !property.key.is_computed()
+            {
+                read_written(&property.value);
             }
         }
-        Expression::ObjectExpression(object) => {
-            metadata.deferred_imports_form = Some(DeferredImportsForm::Object);
-            metadata.deferred_imports_span = Some(expr.span());
-            for property in &object.properties {
-                let ObjectPropertyKind::ObjectProperty(property) = property else { continue };
-                let block = match &property.key {
-                    _ if property.key.is_computed() => continue,
-                    PropertyKey::StaticIdentifier(id) => id.name,
-                    PropertyKey::StaticStringLiteral(literal)
-                    | PropertyKey::StringLiteral(literal) => match literal.value.as_str() {
-                        Some(name) => Ident::from(name),
-                        None => continue,
-                    },
-                    _ => continue,
-                };
-                let Expression::ArrayExpression(array) = &property.value else { continue };
-                let mut dependencies = Vec::new_in(&allocator);
-                for element in &array.elements {
-                    let Some(element) = element.as_expression() else { continue };
-                    match try_unwrap_forward_ref(element, Some(consts)).unwrap_or(element) {
-                        Expression::Identifier(id) => {
-                            metadata.deferred_import_mentions.push(id.name);
-                            dependencies.push(id.name);
-                        }
-                        // `ns.Cmp`: ngtsc can't lazy-load a namespace member,
-                        // and the block reads it eagerly (`() => [i1.Cmp]`).
-                        Expression::StaticMemberExpression(_) => {
-                            for import in extract_import_refs(allocator, element, consts) {
-                                dependencies.push(import.key);
-                                metadata.deferred_import_refs.push(import);
-                            }
-                        }
-                        _ => {}
-                    }
-                }
-                for name in &dependencies {
-                    if !metadata.deferred_imports.contains(name) {
-                        metadata.deferred_imports.push(*name);
-                    }
-                }
-                metadata.deferred_imports_by_block.push((block, dependencies));
+    } else {
+        read_written(expr);
+    }
+    let mut refs = extract_import_refs(allocator, expr, consts);
+    if let Expression::ObjectExpression(blocks) = expr {
+        for property in &blocks.properties {
+            if let ObjectPropertyKind::ObjectProperty(property) = property {
+                refs.extend(extract_import_refs(allocator, &property.value, consts));
             }
+        }
+    }
+    let mut reader =
+        DeferredReader { allocator, metadata, written: &written, refs: &refs, span: expr.span() };
+    match Evaluator::with_forward_refs(consts).evaluate(expr) {
+        Value::Array(values) => {
+            let mut classes = Vec::new_in(&allocator);
+            for value in &values {
+                reader.read(value, &mut classes);
+            }
+            metadata.deferred_imports_form = Some(DeferredImportsForm::Array);
+            metadata.deferred_import_list = classes;
+        }
+        Value::Object(blocks) => {
+            for block in blocks {
+                let mut classes = Vec::new_in(&allocator);
+                reader.read(&block.value, &mut classes);
+                let name = Ident::from(allocator.alloc_str(&block.key));
+                // The last property of a name counts.
+                let by_block = &mut reader.metadata.deferred_imports_by_block;
+                by_block.retain(|(other, _)| *other != name);
+                by_block.push((name, classes));
+            }
+            metadata.deferred_imports_form = Some(DeferredImportsForm::Object);
         }
         _ => {}
+    }
+    let lazy = &metadata.deferred_imports;
+    metadata
+        .deferred_import_mentions
+        .extend(written.into_iter().filter(|name| lazy.contains(name)));
+}
+
+/// Reads the classes of a `deferredImports` list.
+struct DeferredReader<'r, 'a> {
+    allocator: &'a Allocator,
+    metadata: &'r mut ComponentMetadata<'a>,
+    /// What the field names itself.
+    written: &'r [Ident<'a>],
+    /// The identifiers that name its classes.
+    refs: &'r [ImportRef<'a>],
+    /// The field.
+    span: Span,
+}
+
+impl<'a> DeferredReader<'_, 'a> {
+    /// Adds the classes of `value` to `classes`, each by its key.
+    fn read(&mut self, value: &Value<'a>, classes: &mut Vec<'a, Ident<'a>>) {
+        let allocator = self.allocator;
+        let ident = |name: &str| Ident::from(allocator.alloc_str(name));
+        let (key, namespace, name) = match value {
+            Value::Array(values) => {
+                for value in values {
+                    self.read(value, classes);
+                }
+                return;
+            }
+            Value::Forward(value) => return self.read(value, classes),
+            Value::Reference { name, kind: RefKind::Class(_) } => (ident(name), None, ident(name)),
+            Value::Reference { name, kind: RefKind::Import { local, namespace, target, .. } } => {
+                match (namespace, local, target) {
+                    (Some(namespace), ..) => {
+                        (ident(&format!("{namespace}.{name}")), Some(ident(namespace)), ident(name))
+                    }
+                    (None, Some(local), _) => (ident(local), None, ident(local)),
+                    (None, None, Some(target)) => {
+                        // It gets its name with the import that the output needs for it.
+                        let key = ident(&format!("{}#{}", target.file, target.path.join(".")));
+                        if !classes.contains(&key) {
+                            classes.push(key);
+                            self.metadata.deferred_foreign_refs.push((key, (**target).clone()));
+                        }
+                        return;
+                    }
+                    (None, None, None) => return,
+                }
+            }
+            _ => return,
+        };
+        push_unique(classes, key);
+        if self.written.contains(&key) {
+            push_unique(&mut self.metadata.deferred_imports, key);
+        } else if !self.metadata.deferred_import_refs.iter().any(|import| import.key == key) {
+            let written = self.refs.iter().find(|import| import.key == key).copied();
+            self.metadata.deferred_import_refs.push(written.unwrap_or(ImportRef {
+                key,
+                namespace,
+                name,
+                span: self.span,
+                is_forward_reference: false,
+            }));
+        }
+    }
+}
+
+fn push_unique<'a>(names: &mut Vec<'a, Ident<'a>>, name: Ident<'a>) {
+    if !names.contains(&name) {
+        names.push(name);
     }
 }
 
@@ -856,7 +925,11 @@ pub fn component_errors<'a>(
     let property = |name: &str| config_property(config, name);
     let wrong_type = |expr: &'a Expression<'a>, name: &str, message: &str, value: &Value<'a>| {
         let subject = format!("@Component.{name}");
-        value_error(&subject, || message.to_string(), value, expr.span(), consts)
+        value_error(&subject, || message.to_string(), value, expr.span(), consts).traced(
+            value,
+            expr,
+            &Evaluator::new(consts),
+        )
     };
     let mut is_shadow_dom = false;
     for (name, of) in
@@ -1013,10 +1086,11 @@ fn custom_element_selector_error(selector: &str) -> Option<&'static str> {
 /// first entry of an array literal that isn't a string, or any other value that
 /// isn't an array of strings.
 fn style_urls_error<'a>(expr: &'a Expression<'a>, consts: &StringConsts<'a>) -> Option<FatalError> {
+    let evaluator = Evaluator::new(consts);
     let error = |expr: &'a Expression<'a>, message: &str, value: &Value<'a>| {
         value_error("@Component.styleUrls", || message.to_string(), value, expr.span(), consts)
+            .traced(value, expr, &evaluator)
     };
-    let evaluator = Evaluator::new(consts);
     let Expression::ArrayExpression(array) = expr else {
         let value = evaluator.evaluate(expr);
         let is_string_array = matches!(
@@ -1087,6 +1161,7 @@ fn extract_host_directives<'a>(
         let has_mapping_keys = entry.has_mapping_keys();
         let mut meta = HostDirectiveMetadata::new(allocator, entry.name);
         meta.members.extend(entry.members);
+        meta.name_in_file = entry.name_in_file;
         if let Some(module) = entry.module {
             meta.source_module = Some(module);
         } else if let Some(namespace) = entry.namespace {

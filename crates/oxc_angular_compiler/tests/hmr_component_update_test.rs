@@ -4,9 +4,9 @@
 
 use oxc_allocator::Allocator;
 use oxc_angular_compiler::{
-    ComponentHmrUpdate, ComponentHmrUpdateInput, ResolvedResources, TransformOptions,
-    compile_component_hmr_update, compile_template_for_hmr, component_hmr_fingerprint,
-    transform_angular_file,
+    AngularVersion, ComponentHmrUpdate, ComponentHmrUpdateInput, HmrForm, HmrUpdateModuleOptions,
+    ResolvedResources, TransformOptions, compile_component_hmr_update, compile_template_for_hmr,
+    component_hmr_fingerprint, generate_hmr_update_module, transform_angular_file,
 };
 
 const PATH: &str = "/app/src/x.component.ts";
@@ -374,6 +374,155 @@ fn passes_the_modules_and_names_the_definition_reads() {
     assert!(!module.contains("i0."), "{module}");
 }
 
+fn at(version: &str) -> TransformOptions {
+    hmr(TransformOptions {
+        angular_version: Some(AngularVersion::parse(version).unwrap()),
+        ..TransformOptions::default()
+    })
+}
+
+const HMR_SOURCE: &str = "import { Component } from '@angular/core';\n\
+                          import { Dep } from './dep';\n\
+                          const k = 1;\n\
+                          @Component({ template: 'x', providers: [{ provide: 'k', useValue: k }] })\n\
+                          export class X { constructor(dep: Dep) {} }\n";
+
+/// The two sides of each change of the form, compared with the ngtsc of the version. Each form was
+/// also run on the `@angular/core` of its versions.
+#[test]
+fn hmr_code_has_the_form_of_the_version() {
+    let id = "%2Fapp%2Fsrc%2Fx.component.ts%40X";
+    let url = |path| format!("(\"{path}?c={id}&t=\"+encodeURIComponent(t))");
+    let absolute = url("/@ng/component");
+    let resolved = format!("newURL({absolute},import.meta.url).href");
+    let relative = format!("newURL({},import.meta.url).href", url("./@ng/component"));
+    let by_id = "newURL((((\"./@ng/component?c=\"+id)+\"&t=\")+encodeURIComponent(t)),import.meta.url).href";
+    let function = "i0.ɵɵgetReplaceMetadataURL(id,t,import.meta.url)";
+    for (versions, url, has_modules, has_id) in [
+        (&["19.0.1", "19.1.0-next.0"][..], &*absolute, false, false),
+        (&["19.0.2", "19.0.7", "19.1.0-next.1", "19.1.0-rc.0"], &absolute, true, false),
+        (&["19.1.0", "19.1.1"], &resolved, true, false),
+        (&["19.1.2", "19.1.5", "19.2.0-next.0", "19.2.0-next.2"], &relative, true, false),
+        (
+            &["19.1.6", "19.1.8", "19.2.0-next.3", "19.2.11", "20.0.0-next.0", "20.0.0-rc.1"],
+            by_id,
+            true,
+            true,
+        ),
+        (&["19.2.12", "19.2.17", "20.0.0-rc.2", "20.0.0", "22.3.4"], function, true, true),
+    ] {
+        for version in versions {
+            let options = at(version);
+            let code = squash(&transform(HMR_SOURCE, &options, None));
+            let start =
+                code.find("(()=>{functionX_HmrLoad").or(code.find("(()=>{constid=")).unwrap();
+            let arguments = match (has_modules, has_id) {
+                (false, _) => "i0,[k,Component,i1]",
+                (true, false) => "[i0,i1],[k,Component]",
+                (true, true) => "[i0,i1],[k,Component],import.meta,id",
+            };
+            let (declaration, id) = if has_id {
+                (format!("constid=\"{id}\";"), "id".to_string())
+            } else {
+                (String::new(), format!("\"{id}\""))
+            };
+            let dev = "((typeofngDevMode===\"undefined\")||ngDevMode)&&";
+            let mut expected = format!(
+                "(()=>{{{declaration}functionX_HmrLoad(t){{import(/*@vite-ignore*/{url})\
+                 .then((m)=>(m.default&&i0.ɵɵreplaceMetadata(X,m.default,{arguments})));}}\
+                 ({dev}X_HmrLoad(Date.now()));\
+                 ({dev}(import.meta.hot&&import.meta.hot.accept(()=>{{}})));\
+                 ({dev}(import.meta.hot&&import.meta.hot.on(\"angular:component-update\",\
+                 (d)=>((d.id==={id})&&X_HmrLoad(d.timestamp)))));"
+            );
+            if has_id {
+                expected.push_str(&format!(
+                    "({dev}(import.meta.hot&&import.meta.hot.on(\"angular:invalidate\",\
+                     (d)=>((d.id==={id})&&location.reload()))));"
+                ));
+            }
+            expected.push_str("})();");
+            assert_eq!(&code[start..], expected, "{version}");
+
+            let module = squash(update(HMR_SOURCE, &options, None).module.as_deref().unwrap());
+            let (header, core) = if has_modules {
+                (
+                    "(X,ɵɵnamespaces,k,Component){\
+                     constɵhmr0=ɵɵnamespaces[0];constɵhmr1=ɵɵnamespaces[1];",
+                    "ɵhmr0",
+                )
+            } else {
+                // ngtsc doesn't pass `i1`, and reads it in the factory all the same.
+                ("(X,__ngCore__,k,Component,ɵhmr1){", "__ngCore__")
+            };
+            assert!(module.contains(&format!("X_UpdateMetadata{header}")), "{version}: {module}");
+            for read in ["ɵɵdirectiveInject(ɵhmr1.Dep)", "ɵɵdefineComponent(", "ɵɵtext(0,"] {
+                assert!(module.contains(&format!("{core}.{read}")), "{version}: {module}");
+            }
+            assert!(!module.contains("i0.") && !module.contains("i1."), "{version}: {module}");
+        }
+    }
+}
+
+/// `ɵɵreplaceMetadata` of 19.0.0 calls a method that doesn't exist, and that of 19.0.1 to 19.1.1
+/// attaches a second shadow root. Without the code, the development server reloads the page.
+#[test]
+fn a_component_that_the_version_cannot_update_has_no_hmr_code() {
+    let shadow = |name| {
+        format!(
+            "import {{ Component, ViewEncapsulation }} from '@angular/core';\n\
+             @Component({{ template: 'x', encapsulation: ViewEncapsulation.{name} }})\n\
+             export class X {{}}\n"
+        )
+    };
+    for (source, version, has_code) in [
+        (HMR_SOURCE, "19.0.0", false),
+        (HMR_SOURCE, "19.0.0-rc.3", false),
+        (HMR_SOURCE, "19.0.1", true),
+        (&shadow("ShadowDom"), "19.0.1", false),
+        (&shadow("ShadowDom"), "19.1.1", false),
+        (&shadow("ShadowDom"), "19.1.2", true),
+        (&shadow("ShadowDom"), "20.0.0", true),
+        (&shadow("None"), "19.1.1", true),
+        (&shadow("Emulated"), "19.1.1", true),
+    ] {
+        let options = at(version);
+        let allocator = Allocator::default();
+        let result = transform_angular_file(&allocator, PATH, source, Some(&options), None);
+        assert!(result.diagnostics.is_empty(), "{:?}", result.diagnostics);
+        assert_eq!(result.code.contains("HmrLoad"), has_code, "{version}: {}", result.code);
+        assert_eq!(result.template_updates.is_empty(), !has_code, "{version}");
+        if !has_code {
+            let off = TransformOptions { hmr: false, ..options.clone() };
+            assert_eq!(result.code, transform(source, &off, None), "{version}");
+        }
+        assert_eq!(update(source, &options, None).module.is_some(), has_code, "{version}");
+    }
+}
+
+/// The module of a template alone reads only `@angular/core`.
+#[test]
+fn a_template_update_has_the_form_of_the_version() {
+    for (version, start) in [
+        ("19.0.1", "X_UpdateMetadata(X, i0) {\n  X.ɵcmp = {"),
+        (
+            "19.0.2",
+            "X_UpdateMetadata(X, ɵɵnamespaces) {\n  const i0 = ɵɵnamespaces[0];\n  X.ɵcmp = {",
+        ),
+    ] {
+        let module = generate_hmr_update_module(&HmrUpdateModuleOptions {
+            component_id: "x.ts@X",
+            class_name: "X",
+            template: None,
+            styles: Some(&[]),
+            emulated_encapsulation: true,
+            declarations_js: None,
+            form: HmrForm::of(AngularVersion::parse(version)).unwrap(),
+        });
+        assert!(module.contains(start), "{version}: {module}");
+    }
+}
+
 /// The component runs an older source, whose initializer may pass something else.
 #[test]
 fn reads_no_names_of_another_source() {
@@ -556,4 +705,57 @@ fn runs_the_animations_feature_for_animate_leave() {
     });
     let module = update(&source, &options, None).module.unwrap();
     assert!(!module.contains("AnimationsFeature"), "{module}");
+}
+
+/// Another file's `const enum` is no value at runtime. An update looks for
+/// reads of one only in what its definitions print of the class.
+#[test]
+#[cfg(feature = "cross_file_elision")]
+fn inlines_the_const_enum_reads_that_the_definitions_print() {
+    let source = "import { Component, Inject, ViewChild, viewChild } from '@angular/core';\n\
+                  import { E } from './e';\n\
+                  import * as all from './e';\n\
+                  const unread = E.B;\n\
+                  class Other { v = E.B; }\n\
+                  @Component({ selector: 'x-cmp', template: '', providers: [\n\
+                    { provide: 'a', useFactory: () => { return E.A; } },\n\
+                    { provide: 'b', useValue: all.E.B },\n\
+                  ] })\n\
+                  export class X {\n\
+                    signal = viewChild('c', { read: E.A as any });\n\
+                    @ViewChild('c', { read: all.E.B }) field = E.B;\n\
+                    constructor(@Inject(E.A) a: any) {}\n\
+                    method() { return E.B; }\n\
+                  }\n";
+    let dir = tempfile::TempDir::new().unwrap();
+    std::fs::write(dir.path().join("e.ts"), "export const enum E { A = 11, B = 22 }\n").unwrap();
+    let path = dir.path().join("x.component.ts");
+    let path = path.to_str().unwrap();
+    let options = hmr(TransformOptions {
+        resolve_imported_values: true,
+        emit_class_metadata: true,
+        ..Default::default()
+    });
+    let allocator = Allocator::default();
+    let transformed = transform_angular_file(&allocator, path, source, Some(&options), None);
+    let code = squash(&transformed.code);
+    let input = ComponentHmrUpdateInput { class_name: "X", ..Default::default() };
+    let update =
+        compile_component_hmr_update(&allocator, path, source, &input, Some(&options), None);
+    let module = squash(&update.module.unwrap()).replace("ɵhmr0.", "i0.");
+
+    let part = |start: &str, end: &str| {
+        let (_, rest) = module.split_once(start).unwrap_or_else(|| panic!("{start}: {module}"));
+        rest.split_once(end).unwrap_or_else(|| panic!("{end}: {module}")).0
+    };
+    for (part, read) in [
+        (part("X.ɵfac=", ";X.ɵcmp="), "ɵɵdirectiveInject(11)"),
+        (part("X.ɵcmp=", ",encapsulation:"), "useFactory:()=>{return11;}"),
+        (part("X.ɵcmp=", ",encapsulation:"), "ɵɵviewQuery(_c0,5,22"),
+        (part("X.ɵcmp=", ",encapsulation:"), "ɵɵviewQuerySignal(ctx.signal,_c0,5,11"),
+        (part("i0.ɵsetClassMetadata(X", "));})();"), "useValue:22"),
+    ] {
+        assert!(part.contains(read), "{read}: {part}");
+        assert!(code.contains(part), "{part}\nis not in\n{code}");
+    }
 }

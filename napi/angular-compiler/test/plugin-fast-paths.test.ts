@@ -13,6 +13,8 @@
  *   `preserveWhitespaces`, like the full transform.
  * - The first update of a component compiles once: `transform` hands the
  *   endpoint the template and stylesheet URLs it read.
+ * - A component file is compiled once when its inline styles are expected to
+ *   change in preprocessing: they are read and preprocessed first.
  * - One stylesheet edit is preprocessed once per HMR cycle, not once by
  *   `handleHotUpdate`, once by the endpoint, and once by the next transform.
  * - With Vite's `server.hmr: false` (set by Vitest), `transform` emits no HMR
@@ -128,6 +130,7 @@ async function setupPlugin(
   plugin: Plugin,
   command: 'serve' | 'build' = 'serve',
   serverHmr?: ServerOptions['hmr'],
+  css?: InlineConfig['css'],
 ) {
   const mockServer = createMockServer()
   await callPluginHook(plugin.config, {}, { command, mode: 'development' })
@@ -138,6 +141,7 @@ async function setupPlugin(
       root: tempDir,
       logLevel: 'silent',
       ...(serverHmr !== undefined && { server: { hmr: serverHmr } }),
+      css,
     },
     command,
   )
@@ -612,6 +616,15 @@ describe('files the compiler read from other modules', () => {
         timeout: 5000,
         interval: 400,
       })
+    })
+
+    it('until the end of a build that Vite runs once', async () => {
+      const { compile, edit } = await setup('idle-build', 'build')
+      expect(await compile()).toContain('v = 1 /* E.A */')
+      edit(22)
+      // Longer than the dev server keeps them
+      await new Promise((resolve) => setTimeout(resolve, 600))
+      expect(await compile()).toContain('v = 1 /* E.A */')
     })
 
     it('until the next build starts', async () => {
@@ -1200,6 +1213,7 @@ describe('@ng/component endpoint template options', () => {
     const server = await setupPlugin(plugin)
     const { code } = await transform(plugin, source, componentPath)
 
+    writeFileSync(templatePath, `${TEMPLATE}<i>c</i>`)
     await hotUpdate(plugin, templatePath, server)
     const body = await requestUpdateModule(server, `${componentPath}@WsComponent`)
     return { code, body }
@@ -1339,5 +1353,184 @@ describe('first HMR update of a component', () => {
     expect(body).toContain('FIRST_STYLE')
     expect(body).toContain('FIRST_LINK')
     expect(spies.compileComponentHmrUpdate).toHaveBeenCalledTimes(1)
+  })
+})
+
+describe('what an HMR update reads of other files', () => {
+  async function setup(name: string, files: Record<string, string>) {
+    const dir = join(appDir, `update-reads-${name}`)
+    mkdirSync(join(dir, 'e'), { recursive: true })
+    const write = (file: string, content: string) => writeFileSync(join(dir, file), content)
+    for (const [file, content] of Object.entries(files)) write(file, content)
+    write('read.component.html', '<p>0</p>')
+    const componentPath = join(dir, 'read.component.ts')
+    const source = `
+      import { Component } from '@angular/core';
+      import { E } from './e';
+      @Component({
+        selector: 'app-read',
+        templateUrl: './read.component.html',
+        providers: [{ provide: 'e', useValue: E.A }],
+      })
+      export class ReadComponent {}
+    `
+    writeFileSync(componentPath, source)
+
+    const plugin = getAngularPlugin()
+    const server = await setupPlugin(plugin)
+    const compile = async () => (await transform(plugin, source, componentPath)).code
+    let edits = 0
+    return {
+      write,
+      compile,
+      report: (file: string, event: 'create' | 'update' | 'delete') =>
+        callPluginHook(plugin.watchChange, normalizePath(join(dir, file)), { event }),
+      /** The update after an edit of the template. */
+      update: async () => {
+        write('read.component.html', `<p>${++edits}</p>`)
+        await hotUpdate(plugin, join(dir, 'read.component.html'), server)
+        const body = await requestUpdateModule(server, `${componentPath}@ReadComponent`)
+        expect(body).toContain(`${edits}`)
+        return body
+      },
+    }
+  }
+
+  const enumOf = (value: number) => `export const enum E { A = ${value} }\n`
+  const read = (value: number) => `useValue:${value}}`
+
+  it('is what the page was compiled with, until an event for one', async () => {
+    const { write, compile, report, update } = await setup('change', {
+      'e.ts': "export { E } from './e/value'\n",
+      'e/value.ts': enumOf(11),
+    })
+    expect(await compile()).toContain(read(11))
+
+    write('e/value.ts', enumOf(22))
+    // Longer than the files of a page load are apart
+    await new Promise((resolve) => setTimeout(resolve, 600))
+    expect(await update()).toContain(read(11))
+    await report('e/value.ts', 'update')
+    expect(await update()).toContain(read(22))
+
+    // The next page load looks at the files again.
+    write('e/value.ts', enumOf(33))
+    await vi.waitFor(async () => expect(await compile()).toContain(read(33)), {
+      timeout: 5000,
+      interval: 400,
+    })
+    expect(await update()).toContain(read(33))
+  })
+
+  it('is of the files that are there after one is created or deleted', async () => {
+    const { write, compile, report, update } = await setup('create', { 'e/index.ts': enumOf(11) })
+    expect(await compile()).toContain(read(11))
+
+    write('e.ts', enumOf(22))
+    await report('e.ts', 'create')
+    expect(await update()).toContain(read(22))
+    rmSync(join(appDir, 'update-reads-create', 'e.ts'))
+    await report('e.ts', 'delete')
+    expect(await update()).toContain(read(11))
+  })
+})
+
+describe('inline styles that preprocessing changes', () => {
+  const component = (name: string, styles: string, template = '<p>a</p>') => `
+import { Component } from '@angular/core';
+const COLOR = 'red';
+@Component({ selector: 'a-${name}', template: '${template}', styles: ${styles} })
+export class ${name} {}
+`
+
+  it('compiles a file with styles of another language once', async () => {
+    const plugin = getAngularPlugin({ inlineStylesExtension: 'scss' })
+    await setupPlugin(plugin, 'build')
+    const source = component(
+      'Nested',
+      "[`.a { .b { color: ${COLOR} } }`, '$c: 1px; .c { top: $c }']",
+      '<style>.t { .u { top: 0 } }</style>',
+    )
+    const path = join(appDir, 'nested-styles.component.ts')
+    const once = await transform(plugin, source, path)
+    expect(once.errors).toEqual([])
+    expect(once.code).toContain('.a[_ngcontent-%COMP%] .b[_ngcontent-%COMP%]')
+    // The styles of its template are only known once it is compiled.
+    expect(spies.transformAngularFile).toHaveBeenCalledTimes(2)
+
+    spies.transformAngularFile.mockClear()
+    const withoutTemplateStyle = source.replace(/<style>.*<\/style>/, '')
+    const first = await transform(plugin, withoutTemplateStyle, path)
+    expect(spies.transformAngularFile).toHaveBeenCalledTimes(1)
+
+    // The same as when the compiler lists the styles.
+    spies.extractComponentUrls.mockResolvedValueOnce({
+      templateUrls: [],
+      styleUrls: [],
+      inlineStyles: [],
+    })
+    const second = await transform(plugin, withoutTemplateStyle, path)
+    expect(spies.transformAngularFile).toHaveBeenCalledTimes(3)
+    expect(first.code).toBe(second.code)
+  })
+
+  it('reads the styles first once a file had some that changed', async () => {
+    const plugin = getAngularPlugin()
+    const prefix = {
+      postcssPlugin: 'prefix',
+      Once(root: any) {
+        root.walkDecls('user-select', (decl: any) => {
+          decl.cloneBefore({ prop: '-webkit-user-select' })
+        })
+      },
+    }
+    await setupPlugin(plugin, 'build', undefined, { postcss: { plugins: [prefix] } })
+    const run = async (name: string, styles: string) => {
+      spies.transformAngularFile.mockClear()
+      spies.extractComponentUrls.mockClear()
+      const { code } = await transform(
+        plugin,
+        component(name, styles),
+        join(appDir, `${name}.component.ts`),
+      )
+      return {
+        prefixed: code.includes('-webkit-user-select'),
+        reads: spies.extractComponentUrls.mock.calls.length,
+        compiles: spies.transformAngularFile.mock.calls.length,
+      }
+    }
+    // Files whose styles stay the same don't pay for the others.
+    expect(await run('Same', "'.a { color: red }'")).toEqual({
+      prefixed: false,
+      reads: 0,
+      compiles: 1,
+    })
+    expect(await run('First', "'.a { user-select: none }'")).toEqual({
+      prefixed: true,
+      reads: 0,
+      compiles: 2,
+    })
+    expect(await run('Second', "['.b { user-select: none }']")).toEqual({
+      prefixed: true,
+      reads: 1,
+      compiles: 1,
+    })
+    expect(await run('Third', "'.a { color: red }'")).toEqual({
+      prefixed: false,
+      reads: 1,
+      compiles: 1,
+    })
+  })
+
+  it('reports a style with an error once', async () => {
+    const plugin = getAngularPlugin({ inlineStylesExtension: 'scss' })
+    await setupPlugin(plugin, 'build')
+    const { errors } = await transform(
+      plugin,
+      component('Broken', "'.a { color: $nope }'"),
+      join(appDir, 'broken-styles.component.ts'),
+    )
+    expect(errors).toHaveLength(1)
+    expect(errors[0]!.match(/Undefined variable/g)).toHaveLength(1)
   })
 })

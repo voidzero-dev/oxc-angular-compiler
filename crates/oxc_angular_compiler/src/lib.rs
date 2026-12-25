@@ -78,13 +78,13 @@ pub use util::lone_surrogate::encode_utf16;
 pub use component::{
     AngularVersion, ChangeDetectionStrategy, CompiledComponent, ComponentHmrFingerprint,
     ComponentHmrUpdate, ComponentHmrUpdateInput, ComponentMetadata, ComponentResourceUrls,
-    HmrTemplateCompileOutput, HostMetadata, HostMetadataInput, ImportInfo, ImportMap, InlineStyle,
-    NamespaceRegistry, Prerelease, ProcessedStyle, ResolvedResources, TemplateCompileOutput,
-    TransformOptions, TransformResult, ViewEncapsulation, build_import_map,
+    HmrComponent, HmrTemplateCompileOutput, HostMetadata, HostMetadataInput, ImportInfo, ImportMap,
+    InlineStyle, NamespaceRegistry, Prerelease, ProcessedStyle, ResolvedResources,
+    TemplateCompileOutput, TransformOptions, TransformResult, ViewEncapsulation, build_import_map,
     compile_component_hmr_update, compile_component_template, compile_for_hmr,
     compile_template_for_hmr, compile_template_to_js, compile_template_to_js_with_options,
     component_hmr_fingerprint, extract_component_metadata, extract_component_resource_urls,
-    transform_angular_file,
+    extract_component_resources, transform_angular_file,
 };
 
 // Re-export cross-file elision types when feature is enabled
@@ -93,8 +93,8 @@ pub use component::{CrossFileAnalyzer, ModuleCache, TypesResolver};
 
 // Re-export HMR types
 pub use hmr::{
-    HmrDefinition, HmrDependencies, HmrLocalDependency, HmrMetadata, HmrNamespaceDependency,
-    HmrTemplateFields, HmrUpdateModuleOptions, compile_hmr_initializer,
+    HmrDefinition, HmrDependencies, HmrForm, HmrLocalDependency, HmrMetadata,
+    HmrNamespaceDependency, HmrTemplateFields, HmrUpdateModuleOptions, compile_hmr_initializer,
     compile_hmr_update_callback, extract_hmr_dependencies, generate_hmr_update_module,
     generate_hmr_update_module_from_js, generate_style_update_module,
 };

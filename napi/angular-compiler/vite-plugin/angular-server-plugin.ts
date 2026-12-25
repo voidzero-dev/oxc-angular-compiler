@@ -12,7 +12,8 @@ import type { EnvironmentOptions, Plugin } from 'vite'
  *   compiled, and the defines do not reach an external package. The CLI bundles all packages. Here
  *   others stay external, as Vite cannot run CommonJS modules itself.
  *
- * A library (`partial`) leaves its packages to the app that uses it.
+ * A library (`partial`) leaves its packages to the app that uses it, and its build `ngServerMode`,
+ * too.
  *
  * Not for tests: Vitest runs all of them in such environments, those of client code as well, and
  * `resolve.noExternal` is its `server.deps.inline`, too.
@@ -23,6 +24,7 @@ export function serverEnvironmentPlugin({ partial }: { partial: boolean }): Plug
 
   return {
     name: '@oxc-angular/vite-server',
+    apply: partial ? 'serve' : undefined,
     config({ root = '', plugins }) {
       isTest = hasVitestPlugin(plugins)
       let found: string[] | undefined
@@ -47,7 +49,7 @@ export function isServerEnvironment(name: string, { consumer }: EnvironmentOptio
   return (consumer ?? (name === 'client' ? 'client' : 'server')) === 'server'
 }
 
-function hasVitestPlugin(plugins: unknown): boolean {
+export function hasVitestPlugin(plugins: unknown): boolean {
   if (Array.isArray(plugins)) return plugins.some(hasVitestPlugin)
   const name = (plugins as { name?: unknown } | null | undefined)?.name
   return typeof name === 'string' && /^vitest(?::|$)/.test(name)

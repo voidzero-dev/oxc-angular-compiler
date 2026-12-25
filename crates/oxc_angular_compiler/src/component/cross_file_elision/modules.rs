@@ -29,10 +29,13 @@ use rustc_hash::FxHashMap;
 
 use super::const_enums::{EnumShape, enum_shape_of};
 use super::ng_module_scope::{
-    ExportNames, FileExports, ReadDeclaration, collect_file_exports, in_node_modules,
+    ExportNames, FileExports, ReadBindings, ReadDeclaration, collect_file_exports, in_node_modules,
 };
 use super::{CrossFileAnalyzer, ExportInfo, dts_lookup, exports_of, path_text, real_path};
+use crate::component::AngularVersion;
+use crate::directive::{StaticValue, TransformFunction};
 use crate::util::file_stamp::FileStamp;
+use crate::util::read_text::read_text;
 
 /// The facts of the files (package and project files alike) any analyzer
 /// has read, by the path the resolver gives (a real path), with the
@@ -43,8 +46,8 @@ static FILE_FACTS: LazyLock<Mutex<StampedFacts>> = LazyLock::new(Mutex::default)
 #[derive(Default)]
 struct StampedFacts {
     files: FxHashMap<String, (FileStamp, Arc<FileFacts>)>,
-    /// How often [`ModuleCache::clear`] forgot them. What was read before the
-    /// last time is not kept.
+    /// How often a [`ModuleCache`] forgot some of them. What was read before
+    /// the last time is not kept.
     cleared: u64,
 }
 
@@ -79,7 +82,7 @@ impl FileFacts {
             known.cleared
         };
         // Read without the lock: another thread may read the same file too.
-        let Ok(source) = std::fs::read_to_string(file) else {
+        let Ok(source) = read_text(file) else {
             lock().files.remove(file);
             return None;
         };
@@ -90,7 +93,10 @@ impl FileFacts {
             let program = &parsed.program;
             Self {
                 exports: exports_of(program),
-                bindings: collect_file_exports(program),
+                bindings: collect_file_exports(
+                    program,
+                    super::is_declaration_file(Path::new(file)),
+                ),
                 shape: (!parsed.fatal_error).then(|| enum_shape_of(program, source_type)),
             }
         })?);
@@ -120,6 +126,62 @@ struct File {
     export_names: OnceLock<Arc<ExportNames>>,
     /// Its classes and `const` lists that were looked at.
     declarations: Found<Arc<ReadDeclaration>>,
+    /// The inputs and outputs of its directives that were looked at.
+    bindings_of: Found<Arc<ReadBindings>>,
+    /// The values it declares that were read, `None` for unknown ones, by
+    /// their names: `X`, or `K.x` for a static member. These and the next two
+    /// only for a file of a package, and what was read without one of the
+    /// workspace: no edit changes them.
+    values: Found<Option<StaticValue>>,
+    /// Its functions that an input's `transform` names, by the same names.
+    functions: Found<Option<TransformFunction>>,
+    /// What its types are at runtime (see
+    /// `CrossFileAnalyzer::described_type`), by their names: `NS.Alias`.
+    runtime_types: Found<Option<String>>,
+}
+
+impl File {
+    /// Forgets what was found out with the content of the files `changed`,
+    /// which have one of these `names`. This is the file `id`.
+    fn evict(&mut self, id: FileId, changed: &FileSet, names: &[&str]) {
+        let declarations = self.declarations.get_mut().unwrap_or_else(PoisonError::into_inner);
+        let bindings = self.bindings_of.get_mut().unwrap_or_else(PoisonError::into_inner);
+        if changed.contains(id) {
+            self.facts.take();
+            self.loads.take();
+            self.export_names.take();
+            declarations.clear();
+            bindings.clear();
+            return;
+        }
+        if self.export_names.get().is_some_and(|names| names.reads(changed)) {
+            self.export_names.take();
+        }
+        declarations.retain(|_, declaration| !declaration.reads(changed, names));
+        bindings.retain(|_, bindings| !bindings.reads(changed, names));
+    }
+}
+
+/// The last part of `path`.
+fn file_name(path: &str) -> &str {
+    path.rsplit(std::path::is_separator).next().unwrap_or(path)
+}
+
+/// A hash of the last part of `path`, the same in any case.
+fn name_hash(path: &str) -> u32 {
+    let name = path.as_bytes().rsplit(|byte| matches!(byte, b'/' | b'\\')).next();
+    name.unwrap_or_default().iter().fold(0, |hash: u32, byte| {
+        (hash.rotate_left(5) ^ u32::from(byte.to_ascii_lowercase())).wrapping_mul(0x9e37_79b9)
+    })
+}
+
+/// Whether the last part of `path` is `name`, in any case.
+pub(super) fn is_named(path: &str, name: &str) -> bool {
+    let path = path.as_bytes();
+    path.len().checked_sub(name.len()).is_some_and(|start| {
+        path[start..].eq_ignore_ascii_case(name.as_bytes())
+            && (start == 0 || std::path::is_separator(path[start - 1].into()))
+    })
 }
 
 /// A map read far more often than it is written to.
@@ -138,11 +200,19 @@ struct Dir {
 
 /// The value `found` has for `spec`, or `find()`, which it then has.
 fn find_once<T: Clone>(found: &Found<T>, spec: &str, find: impl FnOnce() -> T) -> T {
+    find_and_keep(found, spec, || (find(), true))
+}
+
+/// [`find_once`] with a `find()` that also says whether `found` may keep the
+/// value.
+fn find_and_keep<T: Clone>(found: &Found<T>, spec: &str, find: impl FnOnce() -> (T, bool)) -> T {
     if let Some(known) = found.read().unwrap_or_else(PoisonError::into_inner).get(spec) {
         return known.clone();
     }
-    let value = find();
-    found.write().unwrap_or_else(PoisonError::into_inner).insert(spec.into(), value.clone());
+    let (value, keep) = find();
+    if keep {
+        found.write().unwrap_or_else(PoisonError::into_inner).insert(spec.into(), value.clone());
+    }
     value
 }
 
@@ -155,8 +225,12 @@ pub(super) struct Source {
     pub(super) unreplaced: PathBuf,
 }
 
-/// Where modules lead under one tsconfig and set of `fileReplacements`.
+/// Where modules lead under one tsconfig and set of `fileReplacements`, for one
+/// Angular version.
 pub(super) struct Modules {
+    /// The Angular version the values of the files are evaluated for, `None`
+    /// for the newest one.
+    angular_version: Option<AngularVersion>,
     /// The tsconfig of the compiled file, loaded once per process (see
     /// [`super::project_tsconfig`]); `None` without one, or when it can't be
     /// read.
@@ -177,12 +251,18 @@ pub(super) struct Modules {
     dirs: RwLock<FxHashMap<Box<OsStr>, Arc<Dir>>>,
     ids: RwLock<FxHashMap<Box<str>, FileId>>,
     files: RwLock<Vec<Arc<File>>>,
+    /// The [`name_hash`] of each of `files`.
+    names: RwLock<Vec<u32>>,
+    /// Those of `files` that something is known of that was found out with the
+    /// content of others: `export_names`, `declarations` or `bindings_of`.
+    derived: Mutex<FileSet>,
 }
 
 impl Modules {
     pub(super) fn new(
         tsconfig: Option<Arc<TsConfig>>,
         replacements: FxHashMap<PathBuf, PathBuf>,
+        angular_version: Option<AngularVersion>,
     ) -> Self {
         // The tsconfig's `customConditions`, which TypeScript adds to the
         // conditions of a package's `exports`.
@@ -198,7 +278,17 @@ impl Modules {
             condition_names: custom_conditions.clone(),
             ..Default::default()
         };
-        let resolver = Resolver::new(options.clone());
+        // `./x.js` names `x.ts` where that exists (TypeScript's
+        // `tryAddingExtensions`). `resolve_dts` does it by itself.
+        let extension_alias = [
+            (".js", [".ts", ".tsx", ".js", ".jsx"].as_slice()),
+            (".jsx", &[".tsx", ".ts", ".jsx", ".js"]),
+            (".mjs", &[".mts", ".mjs"]),
+            (".cjs", &[".cts", ".cjs"]),
+        ]
+        .map(|(from, to)| (from.into(), to.iter().map(ToString::to_string).collect()))
+        .into();
+        let resolver = Resolver::new(ResolveOptions { extension_alias, ..options.clone() });
         // `resolve_dts` adds `types` to these, as `moduleResolution:
         // "bundler"` does for an `import`. No tsconfig either, so it shares
         // `resolver`'s cache.
@@ -207,6 +297,7 @@ impl Modules {
         let dts_resolver =
             resolver.clone_with_options(ResolveOptions { condition_names, ..options });
         Self {
+            angular_version,
             tsconfig,
             replacements,
             resolver,
@@ -215,7 +306,13 @@ impl Modules {
             dirs: RwLock::default(),
             ids: RwLock::default(),
             files: RwLock::default(),
+            names: RwLock::default(),
+            derived: Mutex::default(),
         }
+    }
+
+    pub(super) fn angular_version(&self) -> Option<AngularVersion> {
+        self.angular_version
     }
 
     pub(super) fn tsconfig(&self) -> Option<&Arc<TsConfig>> {
@@ -224,7 +321,7 @@ impl Modules {
 
     /// The same, with nothing resolved or read yet.
     pub(super) fn emptied(&self) -> Self {
-        Self::new(self.tsconfig.clone(), self.replacements.clone())
+        Self::new(self.tsconfig.clone(), self.replacements.clone(), self.angular_version)
     }
 
     /// `path`, or the file that replaces it (see
@@ -361,12 +458,17 @@ impl Modules {
             loads: OnceLock::new(),
             export_names: OnceLock::new(),
             declarations: Found::default(),
+            bindings_of: Found::default(),
+            values: Found::default(),
+            functions: Found::default(),
+            runtime_types: Found::default(),
         });
         let mut ids = self.ids.write().unwrap_or_else(PoisonError::into_inner);
         // Another thread may have added it.
         *ids.entry(path.into()).or_insert_with(|| {
             let mut files = self.files.write().unwrap_or_else(PoisonError::into_inner);
             files.push(file);
+            self.names.write().unwrap_or_else(PoisonError::into_inner).push(name_hash(path));
             FileId(u32::try_from(files.len() - 1).expect("fewer than 2^32 files"))
         })
     }
@@ -450,6 +552,7 @@ impl Modules {
         let read = || {
             // An analyzer of its own records the files looked at.
             let analyzer = CrossFileAnalyzer::over(Arc::clone(self));
+            self.derived.lock().unwrap_or_else(PoisonError::into_inner).insert(id);
             Arc::new(analyzer.inner.export_names_on_disk(&file.path))
         };
         Arc::clone(file.export_names.get_or_init(read))
@@ -463,6 +566,21 @@ impl Modules {
         known.get(name).cloned()
     }
 
+    /// The bindings of the directive `name` of `file`, once [`Self::add_bindings`] was given them.
+    pub(super) fn bindings_of(&self, file: FileId, name: &str) -> Option<Arc<ReadBindings>> {
+        let file = self.file(file);
+        let known = file.bindings_of.read().unwrap_or_else(PoisonError::into_inner);
+        known.get(name).cloned()
+    }
+
+    /// Keep `bindings`, of the directive `name` of `file` as it is on disk.
+    pub(super) fn add_bindings(&self, file: FileId, name: &str, bindings: &Arc<ReadBindings>) {
+        self.derived.lock().unwrap_or_else(PoisonError::into_inner).insert(file);
+        let file = self.file(file);
+        let mut known = file.bindings_of.write().unwrap_or_else(PoisonError::into_inner);
+        known.insert(name.into(), Arc::clone(bindings));
+    }
+
     /// Keep `declaration`, `name` of `file` as it is on disk.
     pub(super) fn add_declaration(
         &self,
@@ -470,9 +588,46 @@ impl Modules {
         name: &str,
         declaration: &Arc<ReadDeclaration>,
     ) {
+        self.derived.lock().unwrap_or_else(PoisonError::into_inner).insert(file);
         let file = self.file(file);
         let mut known = file.declarations.write().unwrap_or_else(PoisonError::into_inner);
         known.insert(name.into(), Arc::clone(declaration));
+    }
+
+    /// The value `name` has in `file`, once [`Self::add_value`] was given it.
+    pub(super) fn value_of(&self, file: FileId, name: &str) -> Option<Option<StaticValue>> {
+        let file = self.file(file);
+        let known = file.values.read().unwrap_or_else(PoisonError::into_inner);
+        known.get(name).cloned()
+    }
+
+    /// Keep `value`, of `name` in `file` as it is on disk.
+    pub(super) fn add_value(&self, file: FileId, name: &str, value: Option<&StaticValue>) {
+        let file = self.file(file);
+        let mut known = file.values.write().unwrap_or_else(PoisonError::into_inner);
+        known.insert(name.into(), value.cloned());
+    }
+
+    /// What the function `path` of `file` is to an input's `transform`, from
+    /// `read()` the first time, or as long as that says not to keep it.
+    pub(super) fn function_of(
+        &self,
+        file: FileId,
+        path: &[String],
+        read: impl FnOnce() -> (Option<TransformFunction>, bool),
+    ) -> Option<TransformFunction> {
+        find_and_keep(&self.file(file).functions, &path.join("."), read)
+    }
+
+    /// What the type `path` of `file` is at runtime, from `read()` like
+    /// [`Self::function_of`].
+    pub(super) fn runtime_type_of(
+        &self,
+        file: FileId,
+        path: &[String],
+        read: impl FnOnce() -> (Option<String>, bool),
+    ) -> Option<String> {
+        find_and_keep(&self.file(file).runtime_types, &path.join("."), read)
     }
 
     /// [`real_path`] of `path`.
@@ -486,6 +641,43 @@ impl Modules {
             let real = real_path(Path::new(&*file.path));
             if *real == *file.path { id } else { self.id(&real) }
         })
+    }
+
+    /// The files that are the one with this [`real_path`]: that path, or one
+    /// through a link or in another case.
+    fn files_at(&self, real: &str) -> FileSet {
+        // A link to a file has another name only in `fileReplacements`: other
+        // paths come from the resolver, which reads those.
+        let mut ids: Vec<FileId> = {
+            let hash = name_hash(real);
+            let names = self.names.read().unwrap_or_else(PoisonError::into_inner);
+            let ids = (0..).map(FileId).zip(&*names);
+            ids.filter(|(_, name)| **name == hash).map(|(id, _)| id).collect()
+        };
+        ids.extend(self.replacements.values().map(|path| self.id(&path_text(path))));
+        let mut found = FileSet::default();
+        for id in ids {
+            let file = self.file(id);
+            if *file.path == *real || *self.file(self.real(id, &file)).path == *real {
+                found.insert(id);
+            }
+        }
+        found
+    }
+
+    /// Forgets what is known of the content of the files `changed`. Where
+    /// modules lead does not depend on it.
+    fn evict(&mut self, changed: &FileSet, names: &[&str]) {
+        let files = self.files.get_mut().unwrap_or_else(PoisonError::into_inner);
+        let mut stale = self.derived.lock().unwrap_or_else(PoisonError::into_inner).clone();
+        stale.extend(changed);
+        for id in stale.iter() {
+            match Arc::get_mut(&mut files[id.0 as usize]) {
+                Some(file) => file.evict(id, changed, names),
+                // Only a user of the modules has one, and there is none.
+                None => debug_assert!(false, "a file is in use"),
+            }
+        }
     }
 
     /// The paths of `files`, without those of packages, which are no files
@@ -509,9 +701,10 @@ pub(super) struct Loading {
 ///
 /// Without one, each compiled file resolves its modules and checks the files
 /// they lead to again. With one, what one file looked up is known to the
-/// next, on any thread. It is believed until [`Self::clear`], so the caller
-/// has to call that when a file changes, appears or goes away (a tsconfig is
-/// the exception: it is checked for each file).
+/// next, on any thread. It is believed, so the caller has to call
+/// [`Self::evict`] when the content of a file changes, and [`Self::clear`]
+/// when a file appears or goes away (a tsconfig is the exception: it is
+/// checked for each file).
 #[derive(Clone, Default)]
 pub struct ModuleCache(Arc<Mutex<Vec<CachedModules>>>);
 
@@ -533,12 +726,45 @@ impl ModuleCache {
         known.cleared += 1;
     }
 
-    /// The modules under `tsconfig` and `replacements`, from `new()` the
-    /// first time. A build has one of these for each of its projects.
+    /// Forget what the file at the absolute `path`, a script whose content
+    /// changed, held, and what was found out with it: of the files that
+    /// re-export it, of the NgModules and lists that name its classes or read
+    /// its values. Where modules lead stays known.
+    ///
+    /// The same as [`Self::clear`] while a file is being compiled, for a file
+    /// of a package, whose readers are not all known, and for one at a path
+    /// with a link in it, which may be what changed.
+    pub fn evict(&self, path: &Path) {
+        let real = real_path(path);
+        if Path::new(&real) != path || in_node_modules(&real) {
+            return self.clear();
+        }
+        let mut all = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut paths = vec![real.clone()];
+        all.retain_mut(|cached| {
+            let changed = cached.modules.files_at(&real);
+            let others = changed.iter().map(|id| cached.modules.path(id));
+            paths.extend(others.filter(|path| *path != real));
+            let names: Vec<_> = paths.iter().map(|path| file_name(path)).collect();
+            // A file being compiled keeps what it uses.
+            let modules = Arc::get_mut(&mut cached.modules);
+            modules.map(|modules| modules.evict(&changed, &names)).is_some()
+        });
+        let mut known = FILE_FACTS.lock().unwrap_or_else(PoisonError::into_inner);
+        for path in &paths {
+            known.files.remove(path);
+        }
+        known.cleared += 1;
+    }
+
+    /// The modules under `tsconfig` and `replacements` for `angular_version`,
+    /// from `new()` the first time. A build has one of these for each of its
+    /// projects.
     pub(super) fn modules(
         &self,
         tsconfig: Option<&Arc<TsConfig>>,
         replacements: Option<&HashMap<PathBuf, PathBuf>>,
+        angular_version: Option<AngularVersion>,
         new: impl FnOnce() -> Modules,
     ) -> Arc<Modules> {
         let mut all = self.0.lock().unwrap_or_else(PoisonError::into_inner);
@@ -549,7 +775,9 @@ impl ModuleCache {
                 (None, None) => true,
                 _ => false,
             };
-            same_tsconfig && cached.replacements.as_ref() == replacements
+            same_tsconfig
+                && cached.replacements.as_ref() == replacements
+                && cached.modules.angular_version == angular_version
         });
         if let Some(known) = known {
             return Arc::clone(&known.modules);
@@ -570,7 +798,7 @@ impl std::fmt::Debug for ModuleCache {
 }
 
 /// A set of files, one bit for each.
-#[derive(Debug, Default)]
+#[derive(Debug, Clone, Default)]
 pub(super) struct FileSet(Vec<u64>);
 
 impl FileSet {
@@ -587,6 +815,10 @@ impl FileSet {
 
     pub(super) fn contains(&self, file: FileId) -> bool {
         self.0.get((file.0 / 64) as usize).is_some_and(|word| word & (1 << (file.0 % 64)) != 0)
+    }
+
+    pub(super) fn intersects(&self, other: &Self) -> bool {
+        self.0.iter().zip(&other.0).any(|(word, other)| word & other != 0)
     }
 
     pub(super) fn extend(&mut self, other: &Self) {
@@ -641,5 +873,63 @@ mod tests {
         ModuleCache::default().clear();
         let after = FileFacts::read(path).unwrap();
         assert!(!Arc::ptr_eq(&before, &after), "read again");
+    }
+
+    fn modules_of(cache: &ModuleCache) -> Arc<Modules> {
+        cache.modules(None, None, None, || Modules::new(None, FxHashMap::default(), None))
+    }
+
+    fn facts_of<const N: usize>(cache: &ModuleCache, paths: [&Path; N]) -> [Arc<FileFacts>; N] {
+        let modules = modules_of(cache);
+        paths.map(|path| modules.facts(modules.id(path.to_str().unwrap())).unwrap())
+    }
+
+    /// The files `names` in a new directory, by the paths an event has.
+    fn write<const N: usize>(names: [&str; N]) -> (tempfile::TempDir, [PathBuf; N]) {
+        let dir = tempfile::TempDir::new().unwrap();
+        let root = PathBuf::from(real_path(dir.path()));
+        let paths = names.map(|name| {
+            let path = root.join(name);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(&path, "export const a = 1;").unwrap();
+            path
+        });
+        (dir, paths)
+    }
+
+    #[test]
+    fn an_edit_forgets_the_facts_of_the_file_only() {
+        let (_dir, [a, b]) = write(["a.ts", "b.ts"]);
+        let cache = ModuleCache::default();
+        let before = facts_of(&cache, [&a, &b]);
+        cache.evict(&a);
+        let after = facts_of(&cache, [&a, &b]);
+        assert!(!Arc::ptr_eq(&before[0], &after[0]), "read again");
+        assert!(Arc::ptr_eq(&before[1], &after[1]), "still known");
+
+        // A file being compiled goes on with what it has, and the next one starts anew.
+        let in_use = modules_of(&cache);
+        cache.evict(&a);
+        assert!(!Arc::ptr_eq(&in_use, &modules_of(&cache)));
+        assert!(!Arc::ptr_eq(&after[0], &facts_of(&cache, [&a])[0]));
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn an_edit_of_a_file_that_is_read_through_a_link() {
+        let (_dir, [a, _]) = write(["real/a.ts", "real/b.ts"]);
+        let link = a.parent().unwrap().with_file_name("link");
+        std::os::unix::fs::symlink(a.parent().unwrap(), &link).unwrap();
+        let [linked_a, linked_b] = [link.join("a.ts"), link.join("b.ts")];
+        let cache = ModuleCache::default();
+        let before = facts_of(&cache, [&linked_a, &linked_b]);
+        cache.evict(&a);
+        let after = facts_of(&cache, [&linked_a, &linked_b]);
+        assert!(!Arc::ptr_eq(&before[0], &after[0]), "read again");
+        assert!(Arc::ptr_eq(&before[1], &after[1]), "still known");
+
+        // The link itself may have changed.
+        cache.evict(&linked_a);
+        assert!(!Arc::ptr_eq(&after[1], &facts_of(&cache, [&linked_b])[0]));
     }
 }

@@ -6,13 +6,15 @@
 //! `@Component` and `@Directive` have their own checks.
 
 use oxc_ast::ast::{
-    Argument, Class, ClassElement, Decorator, Expression, MethodDefinitionKind, ObjectExpression,
+    Argument, CallExpression, Class, ClassElement, Decorator, Expression, MethodDefinitionKind,
+    ObjectExpression,
 };
 use oxc_diagnostics::OxcDiagnostic;
 use oxc_span::{GetSpan, Span};
 
 use super::class_errors::{
-    LocalImport, is_certain, reference_origin, schemas_error, source_elements, written_elements,
+    LocalImport, Trail, outside_call, reference_origin, schemas_error, source_elements,
+    spread_sources, written_elements,
 };
 use crate::diagnostics::{ErrorCode, FatalError, ng_error, ng_warning};
 use crate::directive::{
@@ -21,6 +23,7 @@ use crate::directive::{
     decorator_written_name, evaluate_boolean, member_name, unwrap_expression, value_error,
     value_node_span,
 };
+use crate::ng_module::module_with_providers::OutsideCall;
 use crate::pipe::pipe_has_no_metadata;
 
 /// The decorator that decides what ngtsc compiles `class` to, with its name:
@@ -201,7 +204,8 @@ pub(super) fn pipe_error<'a>(
         let value = Evaluator::new(consts).evaluate(name);
         if value.as_str().is_none() {
             let message = || "@Pipe.name must be a string".to_string();
-            return Some(value_error("@Pipe.name", message, &value, name.span(), consts));
+            let error = value_error("@Pipe.name", message, &value, name.span(), consts);
+            return Some(error.traced(&value, name, &Evaluator::new(consts)));
         }
     }
     [("pure", "@Pipe.pure must be a boolean"), ("standalone", "standalone flag must be a boolean")]
@@ -210,7 +214,8 @@ pub(super) fn pipe_error<'a>(
             let expr = config_property(config, field)?;
             let value = evaluate_boolean(expr, consts).err()?;
             let subject = format!("@Pipe.{field}");
-            Some(value_error(&subject, || message.to_string(), &value, expr.span(), consts))
+            let error = value_error(&subject, || message.to_string(), &value, expr.span(), consts);
+            Some(error.traced(&value, expr, &Evaluator::new(consts)))
         })
 }
 
@@ -364,14 +369,95 @@ pub(super) fn find_service_decorator<'a>(
         .find(|d| angular_core_decorator(d, Some(consts), &["Service"]).is_some())
 }
 
-/// The classes of this file in a list of an NgModule.
+/// The classes in a list of an NgModule.
 #[derive(Default)]
 pub(super) struct ModuleList<'a> {
-    pub(super) classes: std::vec::Vec<LocalImport<'a>>,
+    pub(super) entries: std::vec::Vec<ModuleEntry<'a>>,
     /// Whether the list has something this file doesn't show, except what comes
     /// from Angular's own packages.
     pub(super) has_others: bool,
+    /// The error for the first class that the output can't import.
+    unimportable: Option<FatalError>,
 }
+
+pub(super) enum ModuleEntry<'a> {
+    /// A class of this file.
+    Class(LocalImport<'a>),
+    /// One of another file that ngtsc doesn't take there, and where the list names it.
+    Fault(ForeignFault, Span),
+}
+
+impl<'a> ModuleList<'a> {
+    /// The classes of this file.
+    pub(super) fn classes(&self) -> impl Iterator<Item = &LocalImport<'a>> {
+        self.entries.iter().filter_map(|entry| match entry {
+            ModuleEntry::Class(class) => Some(class),
+            ModuleEntry::Fault(..) => None,
+        })
+    }
+}
+
+/// What the cross-file analysis reads for an entry of an NgModule's list that is imported.
+pub(crate) struct ForeignEntry {
+    /// How many entries it stands for: those of a list that it names.
+    pub(crate) count: usize,
+    /// Whether it is a list, and not a class or `ModuleWithProviders`.
+    pub(crate) is_list: bool,
+    pub(crate) faults: std::vec::Vec<ForeignFault>,
+}
+
+/// A declaration of another file that ngtsc doesn't take in an NgModule's list.
+pub(crate) struct ForeignFault {
+    /// Its name there.
+    pub(crate) name: String,
+    pub(crate) kind: ForeignFaultKind,
+    /// Whether the entry is this declaration, and not a list that has it.
+    pub(crate) is_direct: bool,
+}
+
+#[cfg_attr(not(feature = "cross_file_elision"), expect(dead_code))]
+pub(crate) enum ForeignFaultKind {
+    /// It is no class.
+    NoClass,
+    /// It is a class of a declaration file, which no NgModule can declare.
+    Compiled,
+    /// It is an NgModule, in `declarations`.
+    NgModule,
+    /// It is a standalone component, directive or pipe, in `declarations`.
+    Standalone(&'static str),
+    /// It is a standalone component or directive, in `bootstrap`.
+    StandaloneBootstrap,
+    /// It is one of a declaration file that isn't standalone, in `imports`.
+    NotStandalone(&'static str),
+    /// It is an NgModule of a declaration file that exports what is no class.
+    Poisoned,
+    /// It is a class without an Angular decorator.
+    Undecorated(ForeignFile),
+    /// It is a class that the output can't import, for this reason.
+    Unimportable(String),
+}
+
+/// The kind of the file of a class, as ngtsc's advice about it tells them apart. A declaration
+/// file comes with the package it is imported from.
+#[cfg_attr(not(feature = "cross_file_elision"), expect(dead_code))]
+pub(crate) enum ForeignFile {
+    Source,
+    Library(Option<String>),
+    Dependency(Option<String>),
+}
+
+/// An entry of an NgModule's list that another file has.
+#[cfg_attr(not(feature = "cross_file_elision"), expect(dead_code))]
+#[derive(Clone, Copy)]
+pub(crate) enum ListEntry<'v, 'a> {
+    Value(&'v Value<'a>),
+    /// `X.forRoot()`.
+    Call(&'a Expression<'a>),
+}
+
+/// Reads an entry of the list `name` of an NgModule that is imported. `None` when it can't.
+pub(super) type ReadForeign<'s, 'a> =
+    &'s dyn Fn(ListEntry<'_, 'a>, &'static str) -> Option<ForeignEntry>;
 
 /// The lists of an `@NgModule`, for the checks of its scope.
 #[derive(Default)]
@@ -389,8 +475,13 @@ struct ReadList<'c, 'a> {
     expr: &'a Expression<'a>,
     name: &'static str,
     class_name: &'a str,
+    /// The name of the NgModule there.
+    class_span: Span,
+    foreign: Option<ReadForeign<'c, 'a>>,
     /// The entries read so far.
     index: usize,
+    /// Where the value that is read is in the one of `expr`.
+    trail: Trail,
     list: ModuleList<'a>,
 }
 
@@ -405,9 +496,15 @@ impl<'a> ReadList<'_, 'a> {
             .map(|written| written_elements(written, self.evaluator))
             .filter(|written| written.len() == values.len());
         let sources = source
-            .filter(|_| values.iter().any(|value| value.is_dynamic() || value.is_array()))
+            .filter(|_| {
+                values.iter().any(|value| {
+                    value.is_dynamic() || value.is_array() || value.is_computed_import()
+                })
+            })
             .map(|source| source_elements(source, self.evaluator, self.consts))
             .filter(|sources| sources.len() == values.len());
+        let array = source;
+        let depth = self.trail.indices.len();
         for (index, value) in values.iter().enumerate() {
             let mut written = written.as_ref().and_then(|written| written[index]);
             let source = sources.as_ref().and_then(|sources| sources[index]);
@@ -423,6 +520,8 @@ impl<'a> ReadList<'_, 'a> {
             if let Value::Forward(class) = value {
                 value = class;
             }
+            self.trail.indices.truncate(depth);
+            self.trail.indices.push(index);
             match value {
                 Value::Array(values) => {
                     self.read(values, written, source)?;
@@ -431,28 +530,131 @@ impl<'a> ReadList<'_, 'a> {
                 Value::Reference { kind: RefKind::Class(class), .. } => {
                     let origin = written.and_then(|e| reference_origin(e, self.consts));
                     let origin = origin.unwrap_or_else(|| self.expr.span());
-                    self.list.classes.push(LocalImport { class, origin });
+                    self.list.entries.push(ModuleEntry::Class(LocalImport { class, origin }));
                 }
-                value if !is_certain(value, source, self.consts) => {
+                value
+                    if let Some(source) = source
+                        && let Some((call, result)) = self.outside_call(value, source) =>
+                {
+                    let message = self.message("a reference");
+                    if let Some(error) = result.error(call, &message, self.expr.span()) {
+                        return Err(if result.is_dynamic() { self.traced(error) } else { error });
+                    }
+                    self.list.has_others = true;
+                    if let Some(read) = self.foreign
+                        && let Some(entry) = read(ListEntry::Call(source), self.name)
+                    {
+                        self.read_foreign(entry, None)?;
+                        continue;
+                    }
+                }
+                value if !self.trail.is_certain(value, self.expr, self.evaluator) => {
                     self.list.has_others |= !is_from_angular(value, self.consts);
+                    let entry = self
+                        .foreign_entry(value)
+                        .or_else(|| self.foreign_list(value, array, (index, values.len())));
+                    if let Some(entry) = entry {
+                        self.read_foreign(entry, written)?;
+                        continue;
+                    }
+                    if self.trail.is_dynamic_call(value, self.expr, self.evaluator) {
+                        let error = self.error(&Value::Dynamic, "a reference", self.expr.span());
+                        return Err(self.traced(error));
+                    }
                 }
                 Value::Reference { .. } => {
                     let node = value_node_span(value, self.expr.span(), self.consts.scope());
                     return Err(self.error(value, "a class", node));
                 }
-                value => return Err(self.error(value, "a reference", self.expr.span())),
+                value => {
+                    let error = self.error(value, "a reference", self.expr.span());
+                    return Err(if value.is_dynamic() { self.traced(error) } else { error });
+                }
             }
             self.index += 1;
         }
+        self.trail.indices.truncate(depth);
         Ok(())
     }
 
+    /// See [`outside_call`].
+    fn outside_call(
+        &self,
+        value: &Value<'a>,
+        source: &'a Expression<'a>,
+    ) -> Option<(&'a CallExpression<'a>, OutsideCall)> {
+        outside_call(value, source, matches!(self.name, "imports" | "exports"), self.consts)
+    }
+
+    fn foreign_entry(&self, value: &Value<'a>) -> Option<ForeignEntry> {
+        if value.is_import() { self.foreign?(ListEntry::Value(value), self.name) } else { None }
+    }
+
+    /// The entries that `...LIST` adds as the value `index` of `count` of the array that `array`
+    /// gives.
+    fn foreign_list(
+        &self,
+        value: &Value<'a>,
+        array: Option<&'a Expression<'a>>,
+        (index, count): (usize, usize),
+    ) -> Option<ForeignEntry> {
+        if !value.is_computed_import() || self.foreign.is_none() {
+            return None;
+        }
+        let sources = spread_sources(array?, self.evaluator, self.consts);
+        let spread = sources.get(index).filter(|_| sources.len() == count).copied().flatten()?;
+        self.foreign_entry(&self.evaluator.evaluate(spread)).filter(|entry| entry.is_list)
+    }
+
+    /// Adds `entry`, which is `written` here.
+    fn read_foreign(
+        &mut self,
+        entry: ForeignEntry,
+        written: Option<&'a Expression<'a>>,
+    ) -> Result<(), FatalError> {
+        let origin = written.and_then(|written| reference_origin(written, self.consts));
+        for fault in entry.faults {
+            let direct = origin.filter(|_| fault.is_direct);
+            let origin = direct.unwrap_or_else(|| self.expr.span());
+            match fault.kind {
+                ForeignFaultKind::NoClass => {
+                    return Err(self.no_class_error(&fault.name, origin));
+                }
+                ForeignFaultKind::Unimportable(reason) => {
+                    let origin = direct.unwrap_or(self.class_span);
+                    self.list.unimportable.get_or_insert_with(|| {
+                        FatalError::import_failure(&fault.name, reason, origin)
+                    });
+                }
+                _ => self.list.entries.push(ModuleEntry::Fault(fault, origin)),
+            }
+        }
+        self.index += entry.count;
+        Ok(())
+    }
+
+    /// `error` with why ngtsc can't tell the entry that is read.
+    #[cold]
+    fn traced(&self, error: FatalError) -> FatalError {
+        self.trail.traced(error, self.expr, self.evaluator)
+    }
+
     fn error(&self, value: &Value<'a>, expected: &str, span: Span) -> FatalError {
+        value.wrong_type_error(&self.message(expected), span, self.consts.scope())
+    }
+
+    /// The same for `name`, which another file declares. ngtsc reports it there.
+    fn no_class_error(&self, name: &str, span: Span) -> FatalError {
+        let message = self.message("a class");
+        let message = format!("{message} Value is a reference to '{name}'.");
+        FatalError::new(ErrorCode::ValueHasWrongType, message, span)
+    }
+
+    fn message(&self, expected: &str) -> String {
         let Self { index, name, class_name, .. } = self;
-        let message = format!(
+        format!(
             "Value at position {index} in the NgModule.{name} of {class_name} is not {expected}"
-        );
-        value.wrong_type_error(&message, span, self.consts.scope())
+        )
     }
 }
 
@@ -469,28 +671,35 @@ fn is_from_angular(value: &Value<'_>, consts: &StringConsts<'_>) -> bool {
 
 /// The errors of an `@NgModule` and its fields
 /// (`NgModuleDecoratorHandler.analyze`), up to its constructor, with the
-/// classes its lists name. An error that ngtsc throws is an `Err`.
+/// classes its lists name. `foreign` reads their imported entries. The errors
+/// that leave ngtsc without metadata of the NgModule are an `Err`.
 pub(super) fn ng_module_errors<'a>(
     class: &'a Class<'a>,
     decorator: &'a Decorator<'a>,
     consts: &StringConsts<'a>,
     is_standalone: impl Fn(&'a Class<'a>) -> bool,
-) -> Result<(std::vec::Vec<OxcDiagnostic>, ModuleLists<'a>), FatalError> {
+    foreign: Option<ReadForeign<'_, 'a>>,
+) -> Result<(std::vec::Vec<OxcDiagnostic>, ModuleLists<'a>), std::vec::Vec<FatalError>> {
+    let one = |error: FatalError| vec![error];
     let config: Option<&'a ObjectExpression<'a>> = match arguments(decorator) {
         Some([]) => None,
-        Some([argument]) => Some(class_decorator_config(decorator).ok_or_else(|| {
-            FatalError::new(
-                ErrorCode::DecoratorArgNotLiteral,
-                "@NgModule argument must be an object literal",
-                unwrapped_span(argument),
-            )
-        })?),
+        Some([argument]) => Some(
+            class_decorator_config(decorator)
+                .ok_or_else(|| {
+                    FatalError::new(
+                        ErrorCode::DecoratorArgNotLiteral,
+                        "@NgModule argument must be an object literal",
+                        unwrapped_span(argument),
+                    )
+                })
+                .map_err(one)?,
+        ),
         _ => {
-            return Err(FatalError::new(
+            return Err(vec![FatalError::new(
                 ErrorCode::DecoratorArityWrong,
                 "Incorrect number of arguments to @NgModule decorator",
                 decorator.span,
-            ));
+            )]);
         }
     };
     let mut errors = std::vec::Vec::new();
@@ -502,40 +711,89 @@ pub(super) fn ng_module_errors<'a>(
     let read = |name: &'static str| -> Result<ModuleList<'a>, FatalError> {
         let list = ModuleList::default();
         let Some(expr) = config_property(config, name) else { return Ok(list) };
-        let mut read =
-            ReadList { consts, evaluator: &evaluator, expr, name, class_name, index: 0, list };
+        let mut read = ReadList {
+            consts,
+            evaluator: &evaluator,
+            expr,
+            name,
+            class_name,
+            class_span: class.id.as_ref().map_or(class.span, |id| id.span),
+            foreign,
+            index: 0,
+            trail: Trail { modules: matches!(name, "imports" | "exports"), ..Trail::default() },
+            list,
+        };
+        let no_array =
+            || format!("Expected array when reading the NgModule.{name} of {class_name}");
         match evaluator.evaluate(expr) {
             Value::Array(values) => read.read(&values, Some(expr), Some(expr))?,
-            value if is_certain(&value, Some(expr), consts) => {
-                let message =
-                    format!("Expected array when reading the NgModule.{name} of {class_name}");
-                return Err(value.wrong_type_error(&message, expr.span(), consts.scope()));
+            value if read.trail.is_certain(&value, expr, &evaluator) => {
+                let error = value.wrong_type_error(&no_array(), expr.span(), consts.scope());
+                return Err(error.traced(&value, expr, &evaluator));
             }
-            _ => read.list.has_others = true,
+            value => {
+                read.list.has_others = true;
+                if let Some((call, result)) = read.outside_call(&value, expr)
+                    && let Some(error) = result.not_an_array(call, &no_array(), expr.span())
+                {
+                    return Err(if result.is_dynamic() { read.traced(error) } else { error });
+                }
+                if let Some(entry) = read.foreign_entry(&value).filter(|entry| entry.is_list) {
+                    read.read_foreign(entry, None)?;
+                } else if read.trail.is_dynamic_call(&value, expr, &evaluator) {
+                    let scope = consts.scope();
+                    let error = Value::Dynamic.wrong_type_error(&no_array(), expr.span(), scope);
+                    return Err(read.traced(error));
+                }
+            }
         }
         Ok(read.list)
     };
-    lists.declarations = read("declarations")?;
-    lists.imports = read("imports")?;
-    lists.exports = read("exports")?;
-    lists.bootstrap = read("bootstrap")?;
-    for bootstrap in &lists.bootstrap.classes {
-        if let Some(id) = &bootstrap.class.id
-            && is_standalone(bootstrap.class)
-        {
-            let message = format!(
-                "The `{}` class is a standalone component, which can not be used in the \
-                 `@NgModule.bootstrap` array. Use the `bootstrapApplication` function for \
-                 bootstrap instead.",
-                id.name
-            );
-            let hint = "The 'bootstrap' array is present on this NgModule.";
-            errors.push(
-                ng_error(ErrorCode::NgmoduleBootstrapIsStandalone, message)
-                    .with_label(bootstrap.origin)
-                    .and_label(class_node_span(class, consts).label(hint)),
-            );
+    lists.declarations = read("declarations").map_err(one)?;
+    let compiled = lists.declarations.entries.iter().filter_map(|entry| {
+        let ModuleEntry::Fault(fault, origin) = entry else { return None };
+        let ForeignFaultKind::Compiled = fault.kind else { return None };
+        let message = format!(
+            "Cannot declare '{}' in an NgModule as it's not a part of the current compilation.",
+            fault.name
+        );
+        Some(FatalError::new(ErrorCode::NgmoduleInvalidDeclaration, message, *origin))
+    });
+    let compiled: std::vec::Vec<_> = compiled.collect();
+    if !compiled.is_empty() {
+        return Err(compiled);
+    }
+    lists.imports = read("imports").map_err(one)?;
+    lists.exports = read("exports").map_err(one)?;
+    lists.bootstrap = read("bootstrap").map_err(one)?;
+    let ModuleLists { bootstrap, declarations, imports, exports } = &mut lists;
+    for list in [bootstrap, declarations, imports, exports] {
+        if let Some(error) = list.unimportable.take() {
+            return Err(vec![error]);
         }
+    }
+    for bootstrap in &lists.bootstrap.entries {
+        let (name, origin) = match bootstrap {
+            ModuleEntry::Class(local) => match &local.class.id {
+                Some(id) if is_standalone(local.class) => (id.name.as_str(), local.origin),
+                _ => continue,
+            },
+            ModuleEntry::Fault(fault, origin) => match fault.kind {
+                ForeignFaultKind::StandaloneBootstrap => (fault.name.as_str(), *origin),
+                _ => continue,
+            },
+        };
+        let message = format!(
+            "The `{name}` class is a standalone component, which can not be used in the \
+             `@NgModule.bootstrap` array. Use the `bootstrapApplication` function for bootstrap \
+             instead."
+        );
+        let hint = "The 'bootstrap' array is present on this NgModule.";
+        errors.push(
+            ng_error(ErrorCode::NgmoduleBootstrapIsStandalone, message)
+                .with_label(origin)
+                .and_label(class_node_span(class, consts).label(hint)),
+        );
     }
     if let Some(schemas) = config_property(config, "schemas") {
         errors.extend(schemas_error(schemas, "NgModule", consts).map(OxcDiagnostic::from));

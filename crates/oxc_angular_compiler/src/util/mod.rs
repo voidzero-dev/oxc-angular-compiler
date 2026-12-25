@@ -8,6 +8,8 @@ pub(crate) mod legacy_animation;
 mod line_index;
 pub(crate) mod lone_surrogate;
 mod parse_util;
+#[cfg(feature = "cross_file_elision")]
+pub(crate) mod read_text;
 mod type_extract;
 
 pub use deferred_time::*;
@@ -73,6 +75,23 @@ pub fn file_line_and_column(text: &str, offset: u32) -> (usize, usize) {
     // An offset inside the BOM (only 0 is a char boundary there) is at line 1, column 1.
     let skip = if text.starts_with('\u{FEFF}') { 3.min(end) } else { 0 };
     line_and_column(&text[skip..], u32::try_from(end - skip).unwrap_or(u32::MAX))
+}
+
+/// Whether the top-level declarations of the declaration file `program` are
+/// exported even without `export` (TypeScript's `ExportContext`): without
+/// `export {}`, `export ... from`, `export *`, `export =` or
+/// `export default <expr>`.
+#[cfg(feature = "cross_file_elision")]
+pub(crate) fn exports_every_declaration(program: &oxc_ast::ast::Program<'_>) -> bool {
+    use oxc_ast::ast::Statement;
+    !program.body.iter().any(|stmt| match stmt {
+        Statement::ExportNamedDeclaration(_)
+        | Statement::ExportFromDeclaration(_)
+        | Statement::ExportAllDeclaration(_)
+        | Statement::TSExportAssignment(_) => true,
+        Statement::ExportDefaultDeclaration(export) => export.declaration.is_expression(),
+        _ => false,
+    })
 }
 
 /// The class's constructor implementation: the one with a body. Overload

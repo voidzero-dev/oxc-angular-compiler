@@ -24,7 +24,7 @@ impl TypesResolver {
     /// read or parsed is not used.
     pub fn new(tsconfig: Option<&Path>, file: &Path) -> Self {
         let tsconfig = tsconfig.and_then(|path| project_tsconfig::tsconfig_for(path, file));
-        let modules = Modules::new(tsconfig, FxHashMap::default());
+        let modules = Modules::new(tsconfig, FxHashMap::default(), None);
         Self { modules: RwLock::new(Arc::new(modules)) }
     }
 

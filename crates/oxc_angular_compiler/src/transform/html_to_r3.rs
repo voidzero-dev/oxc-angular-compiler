@@ -1073,10 +1073,11 @@ impl<'a> HtmlToR3Transform<'a> {
             .is_some_and(|name| is_trusted_types_sink_at(name, attr, self.angular_version));
         // Angular's `isPossibleEventHandler`.
         let is_event_handler = || {
-            attr.len() > 2
+            attr.len() >= 2
                 && attr.as_bytes()[..2].eq_ignore_ascii_case(b"on")
-                && !attr.eq_ignore_ascii_case("only")
                 && self.angular_version.is_none_or(|v| v.rejects_i18n_event_attributes())
+                && ((attr.len() > 2 && !attr.eq_ignore_ascii_case("only"))
+                    || self.angular_version.is_some_and(|v| v.rejects_i18n_on_and_only()))
         };
         !is_sink && !is_event_handler()
     }

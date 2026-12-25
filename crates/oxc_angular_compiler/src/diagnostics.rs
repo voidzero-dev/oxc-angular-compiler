@@ -224,21 +224,23 @@ pub(crate) struct FatalError {
     /// program where oxc reads one file.
     code: Option<ErrorCode>,
     message: String,
-    span: Span,
+    pub(crate) span: Span,
     /// ngtsc's `relatedInformation`: other nodes of this file that explain it.
     related: Vec<(Span, String)>,
+    /// The message below `message` in ngtsc's `ts.DiagnosticMessageChain`.
+    help: Option<String>,
 }
 
 impl FatalError {
     #[cold]
     pub(crate) fn new(code: ErrorCode, message: impl Into<String>, span: Span) -> Self {
-        Self { code: Some(code), message: message.into(), span, related: Vec::new() }
+        Self { code: Some(code), message: message.into(), span, related: Vec::new(), help: None }
     }
 
     /// An error that ngtsc does not have.
     #[cold]
     pub(crate) fn without_code(message: impl Into<String>, span: Span) -> Self {
-        Self { code: None, message: message.into(), span, related: Vec::new() }
+        Self { code: None, message: message.into(), span, related: Vec::new(), help: None }
     }
 
     pub(crate) fn with_related(
@@ -248,6 +250,17 @@ impl FatalError {
         self.related.extend(related);
         self
     }
+
+    /// NG3004 for a `class` that the output can't import, for `reason`.
+    pub(crate) fn import_failure(class: &str, reason: String, span: Span) -> Self {
+        let message = format!("Unable to import class {class}.");
+        Self::new(ErrorCode::ImportGenerationFailure, message, span).with_help(reason)
+    }
+
+    pub(crate) fn with_help(mut self, help: String) -> Self {
+        self.help = Some(help);
+        self
+    }
 }
 
 impl From<FatalError> for OxcDiagnostic {
@@ -255,6 +268,10 @@ impl From<FatalError> for OxcDiagnostic {
         let diagnostic = match error.code {
             Some(code) => ng_error(code, error.message),
             None => OxcDiagnostic::error(error.message),
+        };
+        let diagnostic = match error.help {
+            Some(help) => diagnostic.with_help(help),
+            None => diagnostic,
         };
         error
             .related
@@ -274,6 +291,10 @@ impl From<FatalError> for OxcDiagnostic {
 /// `@angular/compiler-cli` have the same version: its check for a development
 /// build compares the version with `0.0.0-PLACEHOLDER`, which publishing
 /// replaces with the release's own version. That is not repeated here.
+///
+/// Neither is that ngtsc prints no link before 22.1.3 and 22.2.0-next.3: its
+/// `ngErrorCode` turned the code of a diagnostic, which starts with `-99`
+/// already, into -99, for which it has no guide. The guide helps there, too.
 pub fn add_guide_links(diagnostics: &mut [OxcDiagnostic], version: Option<AngularVersion>) {
     for diagnostic in diagnostics {
         let Some(code) = diagnostic.code.number.as_deref().and_then(ErrorCode::from_str) else {
