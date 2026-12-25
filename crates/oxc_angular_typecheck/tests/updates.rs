@@ -380,6 +380,11 @@ fn change_source(random: &mut Random, text: &str, other: &str) -> Option<String>
             Some(if random.percent(50) { format!("{new}{text}") } else { format!("{text}{new}") })
         }
         13 => swap(random, &["'./", "'../", "'./missing/"]),
+        14 if random.percent(50) => {
+            let (_, start) = find(random, text, "templateUrl: '")?;
+            let end = start + text[start..].find('\'')?;
+            Some(replaced(text, start, end, random.word(&["./missing.html", "./other.html"])))
+        }
         14 => swap(random, &["standalone: true", "standalone: false", "selector: 'x'"]),
         15 => swap(random, &["true", "false", "1", "''", "null"]),
         16 => {
@@ -1064,6 +1069,70 @@ fn follows_imports_while_they_are_typed() {
         watched.write("src/main.ts", text(finished));
         let found = watched.follow(&format!("{import} (finished)"), &["src/main.ts"]);
         assert_eq!(found.matches("TS2322").count(), 2, "{import}\n{found}");
+    }
+}
+
+/// What the users of a component see of its template file: whether it is there, and its slots.
+#[test]
+fn follows_another_template_file() {
+    let child = |url: &str| {
+        format!(
+            "import {{ Component }} from '@angular/core';
+@Component({{ selector: 'app-child', templateUrl: {url} }})
+export class Child {{}}
+"
+        )
+    };
+    let app = "import { Component } from '@angular/core';
+import { Child } from './child';
+@Component({
+  selector: 'app-main',
+  imports: [Child],
+  template: '<app-child>@if (true) { <b></b><i></i> }</app-child>{{ missing }}',
+})
+export class Main {}
+";
+    let mut watched = Watched::new(
+        "templates",
+        &[
+            ("tsconfig.json", &tsconfig_with_packages()),
+            ("src/child.ts", &child("'./a.html'")),
+            ("src/main.ts", app),
+            ("src/a.html", ""),
+            ("src/b.html", "<ng-content select=\"b\" />"),
+            ("src/names.ts", "export const URL = './b.html';\n"),
+        ],
+    );
+    let mut name = |step: &str, url: &str, there: &[&str], gone: &[&str]| {
+        watched.write("src/child.ts", child(url));
+        expect_codes(&watched.follow(step, &["src/child.ts"]), there, gone);
+    };
+    name("a file with slots", "'./b.html'", &["TS2339", "NG8011"], &["NG2008"]);
+    name("one without slots", "'./a.html'", &["TS2339"], &["NG2008", "NG8011"]);
+    // Whatever uses a component with an error is not checked.
+    name("a file that is missing", "'./c.html'", &["NG2008"], &["TS2339", "NG8011"]);
+    name("the file again", "'./a.html'", &["TS2339"], &["NG2008", "NG8011"]);
+    name("a file that is missing again", "'./c.html'", &["NG2008"], &["TS2339", "NG8011"]);
+
+    watched.write("src/c.html", "<ng-content select=\"i\" />");
+    let found = watched.follow("the file is made", &["src/c.html"]);
+    expect_codes(&found, &["TS2339", "NG8011"], &["NG2008"]);
+    watched.remove("src/c.html");
+    let found = watched.follow("and is gone", &["src/c.html"]);
+    expect_codes(&found, &["NG2008"], &["TS2339", "NG8011"]);
+
+    // The name can be a value of another file.
+    let import = "import { URL } from './names';\n";
+    watched.write("src/child.ts", format!("{import}{}", child("URL")));
+    let found = watched.follow("a name from another file", &["src/child.ts"]);
+    expect_codes(&found, &["TS2339", "NG8011"], &["NG2008"]);
+    for (step, url, there, gone) in [
+        ("another name there", "./a.html", "TS2339", "NG8011"),
+        ("one of a missing file there", "./c.html", "NG2008", "TS2339"),
+        ("the first name there", "./b.html", "NG8011", "NG2008"),
+    ] {
+        watched.write("src/names.ts", format!("export const URL = '{url}';\n"));
+        expect_codes(&watched.follow(step, &["src/names.ts"]), &[there], &[gone]);
     }
 }
 

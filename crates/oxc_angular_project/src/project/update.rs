@@ -11,6 +11,7 @@ use rustc_hash::{FxHashMap, FxHashSet};
 
 use super::{FileKind, Project};
 use crate::ids::{ClassId, FileId};
+use crate::record::{ClassRecord, FileContent, TemplateSource};
 use crate::registry::Registry;
 use crate::registry::declarations::Declarations;
 
@@ -118,7 +119,11 @@ impl Project {
             let decides_modules =
                 FileKind::of(path) != FileKind::Template || path.ends_with("/package.json");
             has_other_files |= was_there != Some(content.is_some()) && decides_modules;
-            if known.as_ref() != Some(&content) {
+            let is_same = known.as_ref().is_some_and(|known| {
+                *known == content
+                    && template_urls(known.as_ref()).eq(template_urls(content.as_ref()))
+            });
+            if !is_same {
                 slot.modules = OnceLock::new();
                 // Nobody has asked for a file that was not read.
                 if known.is_some() && changes.altered.insert(file) {
@@ -235,7 +240,10 @@ impl Project {
             changes.completed.insert(file);
             let is_same = (0..).zip(&old).all(|(index, old)| {
                 let new = || self.completed_class(ClassId { file, index });
-                old.get().is_none_or(|old| old.as_deref() == new())
+                old.get().is_none_or(|old| {
+                    let (old, new) = (old.as_deref(), new());
+                    old == new && old.and_then(template_url) == new.and_then(template_url)
+                })
             });
             if !is_same {
                 changes.altered.insert(file);
@@ -296,6 +304,25 @@ impl Project {
         }
         affected
     }
+}
+
+/// The `templateUrl` of a component. A record leaves it out of the comparison, like all that only a
+/// component itself uses. But what uses the component depends on whether the file is there, and on
+/// the `<ng-content>`s in it.
+fn template_url(class: &ClassRecord) -> Option<&str> {
+    match &class.directive.as_ref()?.component.as_ref()?.template.0 {
+        Some(TemplateSource::External { url, .. }) => Some(url),
+        _ => None,
+    }
+}
+
+/// That of each class of a file.
+fn template_urls(content: Option<&FileContent>) -> impl Iterator<Item = Option<&str>> {
+    let classes = match content {
+        Some(FileContent::Module(module)) => &*module.classes,
+        _ => &[],
+    };
+    classes.iter().map(template_url)
 }
 
 /// The files that lead to one of `targets`, with these. `edges` has the files that each file leads
