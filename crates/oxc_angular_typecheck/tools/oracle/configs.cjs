@@ -486,6 +486,24 @@ export const after: Map<string, string> = 1;
     },
     ...MAIN,
   },
+  'wrong options in files that are extended': {
+    'tsconfig.json': { extends: ['./a.json', './b.json'], files: ['main.ts'] },
+    'a.json': `{
+  // Ä comment
+  "extends": "",
+  "compilerOptions": {
+    "nope": true, "strictt": 1,
+    "strict": "yes", "target": "es4",
+    "lib": ["dom", "es4"],
+    "charSet": "a"
+  }
+}`,
+    'b.json': `{ "compilerOptions": {
+  "charset": 1, "keyofStringsOnly": "a", "importsNotUsedAsValues": "all",
+  "deduplicatePackages": true, "target": "es2026", "module": "", "lib": ["es2026", "", "dom"]
+} }`,
+    ...MAIN,
+  },
   'options of TypeScript 7': options({ deduplicatePackages: true, stableTypeOrdering: true }),
   'values of TypeScript 7': options({ target: 'es2026', lib: ['dom', 'es2026', 'es2026.math'] }),
 

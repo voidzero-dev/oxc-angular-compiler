@@ -306,6 +306,23 @@ export const own = [index, deep];
     files: { 'main.ts': 'export const main: string = 1;\n' },
   })),
   {
+    name: 'options of later versions in a file that is extended',
+    changes: [],
+    hasTypeScript: true,
+    isPrinted: true,
+    roots: { extends: './base.json', files: ['main.ts'] },
+    files: {
+      'base.json': `{
+  "compilerOptions": {
+    "libReplacement": true, "stableTypeOrdering": true,
+    "module": "node20",
+    "lib": ["es2023", "es2024", "es2025"]
+  }
+}`,
+      'main.ts': 'export const main: string = 1;\n',
+    },
+  },
+  {
     name: 'values without all properties of what is expected in a template',
     changes: [],
     files: {

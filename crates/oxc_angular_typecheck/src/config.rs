@@ -24,7 +24,8 @@ use tsrs_vfs::{FS, bundled};
 
 use crate::compile::unknown_error;
 use crate::diagnostic::{
-    Category, Diagnostic, MessageChain, message_of, ng_error_code, sort_and_deduplicate,
+    Category, Diagnostic, MessageChain, SourceTexts, from_tsrs, message_of, ng_error_code,
+    sort_and_deduplicate,
 };
 use crate::entry_point::find_flat_index_entry_point;
 use crate::errors::{code, doc_page_base_url};
@@ -32,7 +33,8 @@ use crate::extended;
 use crate::library::{InstalledTypeScript, TypeScriptVersion};
 use crate::namespace_imports::Interop;
 use crate::overlay::{Overlay, OverlayFs};
-use crate::own_parsing::OwnParsing;
+use crate::own_parsing::{ExtendedFile, OwnParsing};
+use crate::source_text::SourceText;
 
 /// Reads the tsconfig and the files that it extends.
 pub(crate) struct ConfigHost {
@@ -690,10 +692,11 @@ pub(crate) fn without_place(error: &TsDiagnostic) -> Diagnostic {
     Diagnostic::global(error.code(), error.category().into(), message_of(error))
 }
 
-/// Takes the errors out of what [`read_config`] returns.
+/// Takes the errors out of what [`read_config`] returns. Those in a file that the tsconfig extends
+/// have a place.
 fn errors_of(command_line: &mut ParsedCommandLine, parsing: &mut OwnParsing) -> Vec<Diagnostic> {
     let errors = std::mem::take(&mut command_line.errors);
-    let mut errors = errors.iter().map(|error| without_place(error)).collect();
+    let mut errors = errors.iter().map(|error| from_tsrs(error, &ConfigTexts)).collect();
     parsing.apply(&mut errors);
     errors
 }
@@ -707,7 +710,7 @@ fn read_config(
     let config = read_config_file(project, host)?;
     let mut parsing = OwnParsing::default();
     let angular = config.as_object().map_or_default(|config| {
-        read_angular_compiler_options(project, config, host, &mut Vec::new(), &mut parsing)
+        read_angular_compiler_options(project, config, None, host, &mut Vec::new(), &mut parsing)
     });
     let mut command_line = tsrs_tsoptions::parse_json_config_file_content(
         config,
@@ -745,20 +748,17 @@ fn read_config_file(path: &str, host: &ConfigHost) -> Result<CompilerOptionsValu
     let key = tspath::to_path(path, "", host.fs.use_case_sensitive_file_names());
     let (config, errors) = tsrs_tsoptions::parse_config_file_text_to_json(path, key, &text);
     match errors.first() {
-        Some(error) => Err(crate::diagnostic::from_tsrs(error, &OneFile { path, text: &text })),
+        Some(error) => Err(from_tsrs(error, &ConfigTexts)),
         None => Ok(config),
     }
 }
 
-/// The text of the tsconfig, for an error of its syntax.
-struct OneFile<'t> {
-    path: &'t str,
-    text: &'t str,
-}
+/// The texts of tsconfigs, for the errors in them.
+struct ConfigTexts;
 
-impl crate::diagnostic::SourceTexts for OneFile<'_> {
-    fn source_text(&self, _: P<tsrs_ast::SourceFile>) -> Arc<crate::source_text::SourceText> {
-        Arc::new(crate::source_text::SourceText::new(self.path, self.text))
+impl SourceTexts for ConfigTexts {
+    fn source_text(&self, file: P<tsrs_ast::SourceFile>) -> Arc<SourceText> {
+        Arc::new(SourceText::new(file.get().file_name(), file.get().text()))
     }
 }
 
@@ -769,6 +769,7 @@ impl crate::diagnostic::SourceTexts for OneFile<'_> {
 fn read_angular_compiler_options(
     config_file: &str,
     config: &Object,
+    file: Option<&ExtendedFile>,
     host: &ConfigHost,
     parents: &mut Vec<Path>,
     parsing: &mut OwnParsing,
@@ -780,7 +781,7 @@ fn read_angular_compiler_options(
 
     let extends: Vec<&str> = match config.get("extends") {
         Some(CompilerOptionsValue::String(path)) if path.is_empty() => {
-            parsing.empty_extends += 1;
+            parsing.has_empty_extends |= file.is_none();
             Vec::new()
         }
         Some(CompilerOptionsValue::String(path)) => vec![path],
@@ -799,7 +800,7 @@ fn read_angular_compiler_options(
     parents.push(path);
     let options = config.get("compilerOptions").and_then(CompilerOptionsValue::as_object);
     if let Some(options) = options {
-        parsing.read(options);
+        parsing.read(options, file);
     }
     let mut merged = Object::default();
     // Recursively merge extended configurations from base to leaf (left-to-right).
@@ -807,7 +808,12 @@ fn read_angular_compiler_options(
         let Some(path) = get_extended_config_path(config_file, extended, host) else { continue };
         let Ok(config) = read_config_file(&path, host) else { continue };
         let Some(config) = config.as_object() else { continue };
-        merged.extend(read_angular_compiler_options(&path, config, host, parents, parsing));
+        let key = tspath::to_path(&path, "", host.fs.use_case_sensitive_file_names());
+        let text = host.fs.read_file(&path).unwrap_or_default();
+        let file = ExtendedFile::new(&path, key, &text);
+        let options =
+            read_angular_compiler_options(&path, config, Some(&file), host, parents, parsing);
+        merged.extend(options);
     }
     parents.pop();
     if let Some(options) = options {

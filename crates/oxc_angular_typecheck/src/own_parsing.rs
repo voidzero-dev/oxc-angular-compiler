@@ -1,18 +1,26 @@
 //! What TypeScript 5 and 6 say about the options of a tsconfig, where TypeScript 7 says something else:
 //! about those that they no longer have, and those that they do not have yet.
 
-use tsrs_core::get_spelling_suggestion_for_strings;
-use tsrs_tsoptions::CompilerOptionsValue;
+use std::sync::Arc;
+
+use tsrs_ast::{Node, is_array_literal_expression, is_object_literal_expression};
+use tsrs_core::tspath::Path;
+use tsrs_core::{P, get_spelling_suggestion_for_strings};
+use tsrs_scanner::skip_trivia;
+use tsrs_tsoptions::{
+    CompilerOptionsValue, for_each_property_assignment, new_tsconfig_source_file_from_file_path,
+};
 
 use crate::config::{Object, cannot_read_file};
-use crate::diagnostic::{Category, Diagnostic, MessageChain};
+use crate::diagnostic::{Category, Diagnostic, Location, MessageChain};
 use crate::library::TypeScriptVersion;
+use crate::source_text::SourceText;
 
 /// What TypeScript 5 and 6 say about a tsconfig and those that it extends, and 7 does not.
 #[derive(Default)]
 pub struct OwnParsing {
-    /// How many of the files have `"extends": ""`.
-    pub empty_extends: usize,
+    /// Whether the tsconfig has `"extends": ""`. 7 reports it in those that are extended.
+    pub has_empty_extends: bool,
     /// How many of the files have the target `ES3`, which 7 does not know.
     es3_targets: usize,
     /// Whether that is the target in the end.
@@ -27,7 +35,50 @@ pub struct OwnParsing {
     used: Vec<&'static str>,
     /// Each of [`NEW_OPTIONS`] and each value of a [`WordOption`] in one of the files, with the first
     /// version that knows it.
-    newer: Vec<(Newer, TypeScriptVersion)>,
+    newer: Vec<(Newer, TypeScriptVersion, Option<Location>)>,
+}
+
+/// A tsconfig that another one extends. The errors in it have a place, as ngc only reads the first
+/// one as something without places.
+pub struct ExtendedFile {
+    root: Option<P<Node>>,
+    text: Arc<SourceText>,
+}
+
+impl ExtendedFile {
+    pub fn new(name: &str, path: Path, text: &str) -> Self {
+        let file = new_tsconfig_source_file_from_file_path(name, path, text);
+        let statements = file.source_file.as_node().statements();
+        let root = statements.first().and_then(|statement| statement.expression());
+        Self { root, text: Arc::new(SourceText::new(name, text)) }
+    }
+
+    fn option(&self, name: &str) -> Option<P<Node>> {
+        let property = |object: Option<P<Node>>, name| {
+            let object = object.filter(|&node| is_object_literal_expression(node))?;
+            for_each_property_assignment(Some(object), name, Some, None)
+        };
+        property(property(self.root, "compilerOptions")?.initializer(), name)
+    }
+
+    fn place(&self, node: P<Node>) -> Option<Location> {
+        let start = skip_trivia(&self.text.text, node.pos().source_offset()?);
+        let end = node.end().source_offset()?;
+        Some(Location::new(&self.text, self.text.utf16(start), self.text.utf16(end)))
+    }
+
+    fn name_of_option(&self, name: &str) -> Option<Location> {
+        self.place(self.option(name)?.name()?)
+    }
+
+    /// The place of a value in a list, or of the only value.
+    fn value_of_option(&self, name: &str, index: usize) -> Option<Location> {
+        let value = self.option(name)?.initializer()?;
+        if !is_array_literal_expression(value) {
+            return self.place(value);
+        }
+        self.place(*value.elements().get(index)?)
+    }
 }
 
 /// What another version of TypeScript may not know.
@@ -38,22 +89,30 @@ enum Newer {
 
 impl OwnParsing {
     /// Reads the options of a file before those of the files that it extends.
-    pub fn read(&mut self, options: &Object) {
+    pub fn read(&mut self, options: &Object, file: Option<&ExtendedFile>) {
         for (name, value) in options {
             if let Some(option) = RemovedOption::named(name) {
-                self.removed.push((option.name, option.is_used(value).err()));
+                let error = option.is_used(value).err().map(|error| Diagnostic {
+                    location: file.and_then(|file| file.value_of_option(name, 0)),
+                    ..error
+                });
+                self.removed.push((option.name, error));
             }
             if let Some(&(name, since)) = NEW_OPTIONS.iter().find(|(new, _)| new == name) {
-                self.newer.push((Newer::Option(name), since));
+                let place = file.and_then(|file| file.name_of_option(name));
+                self.newer.push((Newer::Option(name), since, place));
             }
             if let Some(option) = WordOption::ALL.into_iter().find(|it| it.name() == name) {
                 let values = match value {
                     CompilerOptionsValue::Array(values) if option == WordOption::Lib => values,
                     value => std::slice::from_ref(value),
                 };
-                self.newer.extend(values.iter().filter_map(|value| {
-                    let value = value.as_str()?.to_lowercase();
-                    Some((Newer::ValueOf(option), option.since(&value)))
+                self.newer.extend(values.iter().enumerate().filter_map(|(index, value)| {
+                    let since = option.since(&value.as_str()?.to_lowercase());
+                    // All versions know most of them.
+                    let file = file.filter(|_| since > (5, 5));
+                    let place = file.and_then(|file| file.value_of_option(name, index));
+                    Some((Newer::ValueOf(option), since, place))
                 }));
             }
         }
@@ -82,13 +141,16 @@ impl OwnParsing {
     /// does not know all of them.
     pub fn follow(&self, version: TypeScriptVersion, errors: &mut Vec<Diagnostic>) {
         name_known_values(version, errors);
-        let unknown = self.newer.iter().filter(|(_, since)| version < *since);
-        errors.extend(unknown.map(|(newer, _)| match newer {
-            Newer::Option(name) => {
-                let text = format!("Unknown compiler option '{name}'.");
-                Diagnostic::global(5023, Category::Error, text)
-            }
-            Newer::ValueOf(option) => option.unknown_value(version),
+        let unknown = self.newer.iter().filter(|(_, since, _)| version < *since);
+        errors.extend(unknown.map(|(newer, _, location)| {
+            let error = match newer {
+                Newer::Option(name) => {
+                    let text = format!("Unknown compiler option '{name}'.");
+                    Diagnostic::global(5023, Category::Error, text)
+                }
+                Newer::ValueOf(option) => option.unknown_value(version),
+            };
+            Diagnostic { location: location.clone(), ..error }
         }));
     }
 
@@ -112,7 +174,9 @@ impl OwnParsing {
                 let names = names.chain(REMOVED_OPTIONS.iter().map(|option| option.name));
                 if let Some(meant) = get_spelling_suggestion_for_strings(name, names) {
                     let text = format!("Unknown compiler option '{name}'. Did you mean '{meant}'?");
-                    *error = Diagnostic::global(5025, Category::Error, text);
+                    let location = error.location.take();
+                    *error =
+                        Diagnostic { location, ..Diagnostic::global(5025, Category::Error, text) };
                 }
                 return true;
             };
@@ -152,7 +216,7 @@ impl OwnParsing {
         }
         let empty = "Compiler option 'extends' cannot be given an empty string.";
         let empty = Diagnostic::global(18051, Category::Error, empty);
-        errors.splice(..0, std::iter::repeat_n(empty, self.empty_extends));
+        errors.splice(..0, self.has_empty_extends.then_some(empty));
     }
 }
 
@@ -164,7 +228,8 @@ pub fn name_known_values(version: TypeScriptVersion, errors: &mut [Diagnostic]) 
             && let Some(option) = option.strip_prefix("--")
             && let Some(option) = WordOption::ALL.into_iter().find(|it| it.name() == option)
         {
-            *error = option.unknown_value(version);
+            let location = error.location.take();
+            *error = Diagnostic { location, ..option.unknown_value(version) };
         }
     }
 }
