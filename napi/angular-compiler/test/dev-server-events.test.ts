@@ -610,7 +610,10 @@ describe('an update', () => {
       const first = await update('a.ts@A', timestamp)
       expect(first).toContain(text)
       expect(await update('a.ts@A', timestamp)).toBe(first)
+      // A page that has the module from before it, and asks when it runs that.
+      expect(await update('a.ts@A', timestamp + 1000)).toBe(first)
       // A page that is opened after it has the new code already.
+      expect(await code('/a.ts')).toContain(text)
       expect(await update('a.ts@A', timestamp + 1000)).toBe('')
     }
   })

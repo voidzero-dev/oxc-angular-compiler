@@ -557,6 +557,8 @@ interface LiveComponent {
   inlineStyles: (InlineStyle & { css: string | undefined })[]
   /** The timestamp of the last update that was sent before a page loaded it. */
   loadedAfter?: number
+  /** The timestamp of the last one before the compile of that began. */
+  compiledAfter?: number
 }
 
 const findStyle = <T extends InlineStyle>(styles: T[], { source, templateUrl }: InlineStyle) =>
@@ -1767,7 +1769,8 @@ function pluginsOfBuild(options: PluginOptions, shared: SharedState): Plugin[] {
         return known && known.css !== style.css ? { ...style, css: undefined } : style
       })
     }
-    liveComponents.set(componentId, { ...loaded, loadedAfter: lastTimestamp })
+    const { compiledAfter } = { ...live, ...loaded }
+    liveComponents.set(componentId, { ...loaded, compiledAfter, loadedAfter: lastTimestamp })
   }
 
   // Angular Ivy `.d.ts` static member declarations collected across the build,
@@ -3049,8 +3052,16 @@ function pluginsOfBuild(options: PluginOptions, shared: SharedState): Plugin[] {
             const timestamp = pendingHmrUpdates.get(componentId)
             if (timestamp === undefined) {
               const served = servedHmrUpdates.get(componentId)
-              const isServed = String(served?.timestamp) === requestUrl.searchParams.get('t')
-              send(isServed ? served!.hmrModule : '')
+              if (!served) {
+                send('')
+                return
+              }
+              // Another page got it. A page that loads the component asks with
+              // the current time: it needs the update, too, if the component was
+              // not compiled since then.
+              const { compiledAfter = 0 } = liveComponents.get(componentId) ?? {}
+              const isTold = String(served.timestamp) === requestUrl.searchParams.get('t')
+              send(isTold || compiledAfter < served.timestamp ? served.hmrModule : '')
               return
             }
 
@@ -3298,6 +3309,7 @@ function pluginsOfBuild(options: PluginOptions, shared: SharedState): Plugin[] {
             return
           }
           const startedAt = performance.now()
+          const compiledAfter = lastTimestamp
 
           if (pluginOptions.compilationMode === 'partial') transformedTsIds.add(id)
 
@@ -3769,6 +3781,7 @@ function pluginsOfBuild(options: PluginOptions, shared: SharedState): Plugin[] {
                   fingerprint: component.fingerprint,
                   resources: resourceTexts(id, urls, plainResources(resources)),
                   inlineStyles: plainResources(resources).processedStyles ?? [],
+                  compiledAfter,
                 })
               }
             }

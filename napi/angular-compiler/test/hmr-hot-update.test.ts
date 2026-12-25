@@ -328,7 +328,9 @@ describe('pendingHmrUpdates race condition', () => {
     const secondBody = await invokeAngularMiddleware(middleware, componentId)
     expect(secondBody, 'expected HMR module to be returned on second request').toContain('Hello')
 
-    // Third request — pending entry must have been consumed by the second request
+    // Third request, of a page that loads the new code: the pending entry must
+    // have been consumed by the second request
+    await transformComponent(plugin)
     const thirdBody = await invokeAngularMiddleware(middleware, componentId)
     expect(thirdBody, 'expected pending entry to be consumed after successful HMR').toBe('')
   })
