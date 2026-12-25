@@ -1637,8 +1637,11 @@ describe('while a component is compiled', () => {
       await failed
       if (how === 'reported') writeFileSync(project.path('b.css'), '.b { top: 2px }')
       expect(await project.code('/a.ts')).toContain('top: 2px')
+      // The plugin reports it, too, if it is not reported soon. `report` forgets what was sent.
+      const messages = project.names()
       if (how === 'reported') await project.report('add', 'b.css')
-      await vi.waitFor(() => expect(project.names()).toContain('full-reload'), 10_000)
+      const all = () => [...messages, ...project.names()]
+      await vi.waitFor(() => expect(all()).toContain('full-reload'), 10_000)
     })
 
     it('is found by the update of a component', async () => {
@@ -1657,6 +1660,21 @@ describe('while a component is compiled', () => {
       expect(await update('a.ts@A')).toContain('top: 2px')
       expect(names().at(-1)).toBe('update')
     })
+  })
+
+  // The watcher is told to watch the file for the component that has it, and never reports it then.
+  it('a file that is created and not reported is found when another component has it', async () => {
+    const { code, names, path } = await start({
+      'a.ts': component("template: '', styleUrl: './b.css'"),
+      'c.ts': component("template: '<b></b>', styleUrl: './b.css'"),
+    })
+    await expect(code('/a.ts')).rejects.toThrow('b.css')
+    // The watcher has time to find it, and does not.
+    await new Promise((resolve) => setTimeout(resolve, 300))
+    writeFileSync(path('b.css'), '.b { top: 2px }')
+    expect(await code('/c.ts')).toContain('top: 2px')
+    await vi.waitFor(() => expect(names()).toContain('full-reload'), 10_000)
+    expect(await code('/a.ts')).toContain('top: 2px')
   })
 
   it('a partial that is missing for a moment and reported as edited is found', async () => {

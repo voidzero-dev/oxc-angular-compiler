@@ -154,7 +154,13 @@ export class FileChanges {
     server: ViteDevServer,
   ): void {
     this.#running.delete(compilation)
-    if (hasFailed) this.#checkMissing(server)
+    // A component that has the file makes the watcher watch it, which may not report it then.
+    const isThere = () =>
+      [...this.#missing].some((file) => {
+        const readers = this.#readersOf(file)
+        return [...modules].some((module) => readers.has(module))
+      })
+    if (hasFailed || isThere()) this.#checkMissing(server)
     if (this.#changes.size === 0 && !this.#creation) return
     const { startedAt } = compilation
     for (const [file, change] of this.#changes) {
