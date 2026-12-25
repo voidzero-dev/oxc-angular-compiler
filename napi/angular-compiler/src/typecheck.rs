@@ -10,7 +10,7 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use napi::{Task, bindgen_prelude::AsyncTask};
 use napi_derive::napi;
 
-use oxc_angular_typecheck::Overlay;
+use oxc_angular_typecheck::{Overlay, limits};
 use oxc_angular_typecheck::command_line::CommandLine;
 use oxc_angular_typecheck::config::Config;
 use oxc_angular_typecheck::diagnostic::{Category, Diagnostic, Location, MessageChain, code_text};
@@ -279,6 +279,7 @@ impl Settings {
     /// `readCommandLineAndConfiguration` and the first program, or what is wrong with the
     /// arguments or the tsconfig.
     fn open(&self, files: &Arc<Overlay>) -> Result<NgProgram, Vec<Diagnostic>> {
+        check_limits(self.checkers, &self.arguments).map_err(|error| vec![error])?;
         let current_directory = self.current_directory.as_str();
         let CommandLine { project, options: command_line, errors } =
             CommandLine::parse(&self.arguments, current_directory, files);
@@ -395,6 +396,14 @@ fn add_texts(changes: &mut Changes, files: Option<HashMap<String, String>>) {
     changes.texts.extend(texts.map(|(path, text)| (with_slashes(path), Some(text.into()))));
 }
 
+/// Whether the system gives the type checker what it needs. The arguments cannot be read before.
+fn check_limits(checkers: Option<usize>, arguments: &[String]) -> Result<(), Diagnostic> {
+    let is_option = |argument: &&String| argument.eq_ignore_ascii_case("--checkers");
+    let mut rest = arguments.iter().skip_while(|argument| !is_option(argument)).skip(1);
+    let checkers = checkers.or_else(|| rest.next()?.parse().ok());
+    limits::check_limits(checkers.map(|count| count.max(1)))
+}
+
 /// The path as TypeScript writes it.
 fn with_slashes(path: String) -> String {
     if cfg!(windows) { path.replace('\\', "/") } else { path }
@@ -408,9 +417,15 @@ fn current_directory() -> String {
 #[napi]
 pub fn type_check_project(options: TypeCheckOptions) -> String {
     let directory = options.current_directory.map_or_else(current_directory, with_slashes);
+    let checkers = options.checkers.map(|count| count as usize);
+    let arguments = options.args.unwrap_or_default();
+    if check_limits(checkers, &arguments).is_err() {
+        // Nothing can be read. The check says why.
+        return format!("{directory}/tsconfig.json");
+    }
     let arguments = match options.tsconfig {
         Some(tsconfig) => vec!["--project".to_string(), tsconfig],
-        None => options.args.unwrap_or_default(),
+        None => arguments,
     };
     let files = Overlay::on_disk();
     CommandLine::parse(&arguments, &directory, &files).tsconfig(&files)

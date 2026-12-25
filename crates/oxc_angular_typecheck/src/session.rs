@@ -68,7 +68,7 @@ pub fn configure(settings: Settings) -> Settings {
 }
 
 /// The stack of a checker's thread in tsrs.
-const STACK_SIZE: usize = 512 << 20;
+pub(crate) const STACK_SIZE: usize = 512 << 20;
 
 /// Runs something on a thread with as much stack as tsrs gives to its checkers.
 ///

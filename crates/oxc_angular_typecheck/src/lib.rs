@@ -31,6 +31,7 @@ pub mod host;
 mod inclusion;
 mod kept;
 mod library;
+pub mod limits;
 mod missing_heads;
 pub mod overlay;
 mod own_errors;

@@ -26,8 +26,11 @@ interface Output {
   stderr: string
 }
 
-function start(script: string, args: string[], options: SpawnOptions) {
-  const child = spawn(process.execPath, [script, ...args], { stdio: 'pipe', ...options })
+function start(
+  args: string[],
+  { command = process.execPath, ...options }: SpawnOptions & { command?: string } = {},
+) {
+  const child = spawn(command, args, { stdio: 'pipe', ...options })
   const output: Output = { code: null, stdout: '', stderr: '' }
   child.stdout!.setEncoding('utf8').on('data', (text: string) => (output.stdout += text))
   child.stderr!.setEncoding('utf8').on('data', (text: string) => (output.stderr += text))
@@ -39,7 +42,7 @@ function start(script: string, args: string[], options: SpawnOptions) {
 }
 
 const run = (script: string, args: string[], options: SpawnOptions = {}) =>
-  start(script, args, options).ended
+  start([script, ...args], options).ended
 
 describe('oxc-ngc', () => {
   it('prints what ngc prints', async () => {
@@ -119,9 +122,29 @@ describe('oxc-ngc', () => {
     expect(existsSync(project.path('src/app.js'))).toBe(false)
   })
 
+  // The type checker ends the process if it does not get the memory that it reserves.
+  it.runIf(process.platform === 'linux')('fails if it cannot have enough memory', async () => {
+    const limited = (option: string, size: number) => {
+      const script = `ulimit ${option} ${size} && exec "$0" "$@"`
+      const { root } = createProject()
+      const args = ['-c', script, process.execPath, OXC_NGC, '-p', root]
+      return start(args, { command: 'sh' }).ended
+    }
+    for (const [option, size, what] of [
+      ['-v', 20_000_000, 'address space'],
+      ['-d', 1_000_000, 'data'],
+    ] as const) {
+      const { code, stdout, stderr } = await limited(option, size)
+      expect(stripVTControlCharacters(stderr)).toMatch(
+        new RegExp(`error TS500: Error: the type check needs [\\d.]+ GiB of ${what},.*ulimit ${option}`),
+      )
+      expect({ code, stdout }).toEqual({ code: 2, stdout: '' })
+    }
+  })
+
   it('watches the directory of the tsconfig', async () => {
     const project = createProject()
-    const { child, output } = start(OXC_NGC, ['--watch', '-p', project.root], {})
+    const { child, output } = start([OXC_NGC, '--watch', '-p', project.root])
     onTestFinished(() => void child.kill())
     /** What is printed next, up to where the check is done, without colors. */
     const next = async (end = 'Watching for file changes.') => {
