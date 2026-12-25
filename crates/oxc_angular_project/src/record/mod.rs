@@ -37,8 +37,8 @@ pub use class::{
 pub use directive::{
     AnimationTriggerNames, ComponentRecord, DeferredImports, DirectiveRecord, GuardKind,
     HostBindingMember, HostBindings, HostListenerMember, HostLiteralBinding, HostNode,
-    HostNodeKind, InheritedMembers, InputRecord, InputTransform, NgContentSelectors, OutputRecord,
-    StyleSource, TemplateGuard, TemplateSource, TransformFunction,
+    HostNodeKind, InheritedMembers, InputRecord, InputTransform, KeptImport, NgContentSelectors,
+    OutputRecord, StyleSource, TemplateGuard, TemplateSource, TransformFunction,
 };
 pub use types::{FunctionRecord, TransformParameter, TypeHole, TypeParameter, TypeText};
 pub use value::{Expression, Referenced, Root, SymbolRef, Value};

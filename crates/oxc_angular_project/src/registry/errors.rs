@@ -10,6 +10,7 @@
 use oxc_angular_binder::changes::Change;
 use oxc_angular_binder::offsets::SourceRange;
 use oxc_angular_binder::property_mapping::{ClassPropertyMapping, InputOrOutput};
+use oxc_angular_compiler::component::metadata_reader::KEPT_DEFERRED_IMPORT;
 use oxc_angular_compiler::parser::MAX_CALL_STACK_ERROR;
 use rustc_hash::{FxHashMap, FxHashSet};
 
@@ -23,7 +24,10 @@ use crate::diagnostics::{Diagnostic, RelatedInformation, UNKNOWN_ERROR_CODE};
 use crate::ids::{ClassId, FileId};
 use crate::inheritance::FlatDirective;
 use crate::project::Project;
-use crate::record::{ClassError, ClassRecord, Constructor, DeferredImports, Expression, Place};
+use crate::record::{
+    ClassError, ClassRecord, ComponentRecord, Constructor, DeferredImports, Expression, KeptImport,
+    Place,
+};
 use crate::reference::{Owner, Reference};
 use crate::sources::resources::{is_template_missing, missing_resources};
 
@@ -65,8 +69,23 @@ pub struct TemplateErrors {
     pub import: Option<Diagnostic>,
     /// The names of the `@defer` blocks do not fit ([`Registry::defer_block_errors`]).
     pub defer_blocks: Vec<Diagnostic>,
+    /// The names in the `imports` of earlier components that these only need in `@defer` blocks, if
+    /// it depends on them whether the component has an error ([`Registry::entries_to_defer`]).
+    pub deferred_entries: Vec<SourceRange>,
     /// No error yet: the imports that can be in a cycle ([`Registry::import_cycles`]).
     pub needed_imports: Vec<NeededImport>,
+}
+
+/// The declarations that a component wants to defer and that have to stay
+/// (`getNonRemovableDeferredImports`).
+fn kept_imports<'c>(
+    component: &'c ComponentRecord,
+    found: &'c TemplateErrors,
+) -> impl Iterator<Item = &'c KeptImport> {
+    component.kept_deferred_imports.0.iter().filter(|import| {
+        let is_deferred = |entry: &Place| found.deferred_entries.contains(&entry.0);
+        import.entries.is_empty() || !import.entries.iter().all(is_deferred)
+    })
 }
 
 /// An expression of a decorator, while its value becomes a list.
@@ -262,8 +281,8 @@ impl<'p> Registry<'p> {
 
     /// Whether ngtsc checks the template and the host bindings of a class if its scope has no
     /// error: it is a component or directive, and nothing that was found so far is wrong with it.
-    /// A component with [`TemplateErrors`] is not checked either.
-    pub fn is_checked(&self, class: ClassId) -> bool {
+    /// A component with [`TemplateErrors`] is not checked either. `found` is what is known of them.
+    pub fn is_checked(&self, class: ClassId, found: TemplateErrors) -> bool {
         if self.own_directive(class).is_none() {
             return false;
         }
@@ -276,18 +295,52 @@ impl<'p> Registry<'p> {
         }
         // `TraitCompiler.typeCheck` needs the resolution, which there is none of with an error.
         let mut diagnostics = Vec::new();
-        self.add_resolve_diagnostics(class, TemplateErrors::default(), &mut diagnostics);
+        self.add_resolve_diagnostics(class, found, &mut diagnostics);
         diagnostics.is_empty()
     }
 
     /// Whether ngtsc binds the template of a component to find what it uses. It does so whatever
     /// else is wrong with the class, unless its analysis has failed, or a declaration that it wants
     /// to defer has to stay.
-    pub fn is_bound(&self, class: ClassId) -> bool {
+    pub fn is_bound(&self, class: ClassId, found: &TemplateErrors) -> bool {
         let component = self.own_directive(class).and_then(|own| own.component.as_deref());
-        component.is_some_and(|component| component.kept_deferred_imports.0.is_empty())
+        component.is_some_and(|component| kept_imports(component, found).next().is_none())
             && !self.is_poisoned(class)
             && self.component_scope(class).is_some()
+    }
+
+    /// The names in the `imports` of earlier components of its file that a component is waiting
+    /// for: if these need all of the classes only in `@defer` blocks, the declarations with its
+    /// `deferredImports` can go. Hardly any component has some.
+    pub fn entries_to_defer(&self, class: ClassId) -> Vec<SourceRange> {
+        let options = self.project().options();
+        let component = self.own_directive(class).and_then(|own| own.component.as_deref());
+        let Some(component) = component else { return Vec::new() };
+        if options.is_local || options.only_explicit_defers {
+            return Vec::new();
+        }
+        let entries = component.kept_deferred_imports.0.iter().flat_map(|kept| &kept.entries);
+        entries.map(|entry| entry.0).collect()
+    }
+
+    /// Those of `entries` that are names in the `imports` of a component for which only its
+    /// `@defer` blocks need the class (`registerDeferrableCandidate`), as `is_deferred` says.
+    pub fn deferred_entries(
+        &self,
+        component: ClassId,
+        entries: &[SourceRange],
+        is_deferred: &dyn Fn(ClassId) -> bool,
+    ) -> Vec<SourceRange> {
+        let Some(imports) = &self.directive_lists(component).imports else { return Vec::new() };
+        let references = imports.references.iter().filter_map(|reference| {
+            let (file, place) = reference.place?;
+            let is_deferred = file == component.file
+                && entries.contains(&place)
+                && self.is_standalone(reference.class) == Some(true)
+                && is_deferred(reference.class);
+            is_deferred.then_some(place)
+        });
+        references.collect()
     }
 
     /// The error if the compiled file of a component cannot import a class that its template uses
@@ -658,16 +711,16 @@ impl<'p> Registry<'p> {
         if let Some(directive) = self.own_directive(class) {
             let lists = self.directive_lists(class);
             if let Some(component) = directive.component.as_deref() {
-                let kept = &component.kept_deferred_imports.0;
-                if !kept.is_empty() {
-                    diagnostics.extend(kept.iter().map(|import| Diagnostic {
-                        code: DEFERRED_DEPENDENCY_IMPORTED_EAGERLY,
-                        is_warning: false,
-                        file: class.file,
-                        range: import.0,
-                        message: KEPT_DEFERRED_IMPORT.to_owned(),
-                        related: Vec::new(),
-                    }));
+                let before = diagnostics.len();
+                diagnostics.extend(kept_imports(component, &found).map(|import| Diagnostic {
+                    code: DEFERRED_DEPENDENCY_IMPORTED_EAGERLY,
+                    is_warning: false,
+                    file: class.file,
+                    range: import.place.0,
+                    message: KEPT_DEFERRED_IMPORT.to_owned(),
+                    related: Vec::new(),
+                }));
+                if diagnostics.len() > before {
                     return;
                 }
                 // Only the handler of components stops at an error of the analysis.
@@ -1011,13 +1064,6 @@ impl<'p> Registry<'p> {
         }
     }
 }
-
-/// The message for a declaration that imports what `deferredImports` names, and more.
-const KEPT_DEFERRED_IMPORT: &str = "This import contains symbols that are used both inside and outside of the \
-     `@Component.deferredImports` fields in the file. This renders all these defer imports useless \
-     as this import remains and its module is eagerly loaded. To fix this, make sure that all \
-     symbols from the import are *only* used within `@Component.deferredImports` arrays and there \
-     are no other references to those symbols present in this file.";
 
 /// The names of the bindings that a host directive exposes, and what they are called
 /// (`validateHostDirectiveMappings`).

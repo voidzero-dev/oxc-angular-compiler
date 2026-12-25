@@ -122,6 +122,7 @@ fn an_import_the_file_also_uses_eagerly_is_an_error() {
         "export {A};",
         "interface X extends A {}",
         "class X {constructor(a: A) {}}",
+        "let a = {A};",
     ] {
         let source = format!("{}{used}\n", app(import, config, template));
         assert_eq!(errors(&source), Vec::<String>::new(), "{used}");
@@ -135,6 +136,16 @@ fn every_name_of_the_import_has_to_be_deferred() {
     assert_eq!(errors(&source), [stays(import)]);
     let source = app(import, "deferredImports: {b: [A], c: [B]}", "@defer (name b) {<a-cmp/>}");
     assert_eq!(errors(&source), Vec::<String>::new());
+}
+
+/// ngtsc knows a block by an identifier or a string.
+#[test]
+fn a_block_can_have_a_name_in_quotes() {
+    let import = "import {A} from './a';";
+    let template = "@defer (name b) {<a-cmp/>}";
+    let used = |blocks: &str| app(import, &format!("deferredImports: {blocks}"), template) + "A;\n";
+    assert_eq!(errors(&used("{'b': [A]}")), [stays(import)]);
+    assert_eq!(errors(&used("{['b']: [A]}")), Vec::<String>::new());
 }
 
 #[test]

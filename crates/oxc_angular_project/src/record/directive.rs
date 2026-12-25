@@ -139,6 +139,17 @@ pub enum GuardKind {
     Binding,
 }
 
+/// A declaration that imports something for `deferredImports` and that other code needs too.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct KeptImport {
+    /// The declaration.
+    pub place: Place,
+    /// The names in the `imports` of earlier components of the file that are all there is of such
+    /// code. It can go if the templates of these need the classes only in `@defer` blocks. Empty if
+    /// there is more.
+    pub entries: Box<[Place]>,
+}
+
 /// What only a component has.
 #[derive(Clone, Debug, PartialEq)]
 pub struct ComponentRecord {
@@ -148,8 +159,8 @@ pub struct ComponentRecord {
     pub imports: Option<Expression>,
     /// `deferredImports`.
     pub deferred_imports: Option<DeferredImports>,
-    /// The declarations that import something for `deferredImports` and have to stay.
-    pub kept_deferred_imports: Local<Box<[Place]>>,
+    /// The declarations that import something for `deferredImports` and that other code needs too.
+    pub kept_deferred_imports: Local<Box<[KeptImport]>>,
     /// The components of another framework in `imports`.
     pub foreign_imports: Option<Box<[Name]>>,
     /// `encapsulation` or `changeDetection`, the first that has a value of `@angular/core`. It is an

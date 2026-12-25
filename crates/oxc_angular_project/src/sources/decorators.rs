@@ -37,10 +37,10 @@ use super::values::{Interpreter, OtherValues, is_open, is_pending, unwrap_expres
 use crate::options::Options;
 use crate::record::{
     AnimationTriggerNames, BaseClass, ClassError, ClassRecord, ComponentRecord, DeferredImports,
-    DirectiveRecord, Expression as Evaluated, InjectableRecord, InputRecord, InputTransform, Local,
-    Name, NgContentSelectors, NgModuleRecord, OutputRecord, PipeRecord, Place, RelatedError, Root,
-    StyleSource, TemplateRecord, TemplateSource, TransformFunction, TransformParameter, TypeText,
-    Value,
+    DirectiveRecord, Expression as Evaluated, InjectableRecord, InputRecord, InputTransform,
+    KeptImport, Local, Name, NgContentSelectors, NgModuleRecord, OutputRecord, PipeRecord, Place,
+    RelatedError, Root, StyleSource, TemplateRecord, TemplateSource, TransformFunction,
+    TransformParameter, TypeText, Value,
 };
 
 /// The `transform` of the inputs by name, each with its position in the list.
@@ -671,7 +671,10 @@ impl<'a> DecoratedClass<'_, '_, '_, 'a> {
         let imports = self.list("imports");
         let deferred_imports = self.deferred_imports().filter(|_| is_standalone);
         let kept_deferred_imports = analysis.kept_deferred_imports.iter();
-        let kept_deferred_imports = kept_deferred_imports.map(|import| self.place(*import));
+        let kept_deferred_imports = kept_deferred_imports.map(|kept| KeptImport {
+            place: self.place(kept.import),
+            entries: kept.entries.iter().map(|entry| self.place(*entry)).collect(),
+        });
         let kept_deferred_imports = Local(kept_deferred_imports.collect());
         let core_enum = ["encapsulation", "changeDetection"].into_iter().find_map(|name| {
             let field = self.field(name)?;

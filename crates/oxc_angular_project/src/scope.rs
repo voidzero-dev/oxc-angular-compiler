@@ -40,6 +40,7 @@ use crate::record::Name;
 use crate::reference::Reference;
 use crate::registry::{
     ComponentScope, Deferral, Dependency, DependencyKind, Registry, SelectorlessScope,
+    TemplateErrors,
 };
 use crate::slots::Slots;
 
@@ -219,7 +220,7 @@ impl<'r> ScopeBuilder<'r> {
             // These also decide whether the class has an error.
             self.scope.files.extend_from_slice(registry.directive_files(class));
             self.scope.files.extend_from_slice(registry.base_class_files(class));
-            if registry.is_checked(class) {
+            if registry.is_checked(class, TemplateErrors::default()) {
                 first = Some(class);
                 break;
             }

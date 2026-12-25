@@ -148,35 +148,70 @@ fn a_crash_of_ngtsc() {
     assert_eq!(compiled.exit_code(), 1);
 }
 
-/// ngc runs out of stack and prints only that. Here the class has the error, with the code that ngc
-/// has for it, and the others are checked. TypeScript finds most of these circles itself.
-#[test]
-fn a_value_that_needs_itself() {
+/// What is found in some files, with an `@angular/core` that has only what they import. ngc prints
+/// it with the exit code 1.
+fn errors_of(files: &[(&str, &str)]) -> String {
     let overlay = Overlay::in_memory();
     overlay.set(
         "/tsconfig.json",
-        r#"{ "files": ["main.ts"], "compilerOptions": { "lib": ["es2022"], "experimentalDecorators": true } }"#,
+        r#"{ "include": ["*.ts"], "compilerOptions": { "lib": ["es2022"], "experimentalDecorators": true } }"#,
     );
     overlay.set(
         "/node_modules/@angular/core/index.d.ts",
         "export declare function Component(options: object): (type: Function) => void;\n",
     );
-    overlay.set(
-        "/main.ts",
-        "// @ts-nocheck
+    for (name, text) in files {
+        overlay.set(&format!("/{name}"), *text);
+    }
+    let compiled = perform_compilation("/", "/", &overlay, cases::one_checker());
+    let found: String = compiled.diagnostics.iter().map(cases::lines).collect();
+    assert_eq!(compiled.exit_code(), i32::from(!found.is_empty()), "{found}");
+    found
+}
+
+/// ngc runs out of stack and prints only that. Here the class has the error, with the code that ngc
+/// has for it, and the others are checked. TypeScript finds most of these circles itself.
+#[test]
+fn a_value_that_needs_itself() {
+    let main = "// @ts-nocheck
 import { Component } from '@angular/core';
 const own: string = own + 'x';
 @Component({ selector: own, template: '' }) export class A {}
-@Component({ selector: 1, template: '' }) export class B {}\n",
-    );
-    let compiled = perform_compilation("/", "/", &overlay, cases::one_checker());
-    let found: String = compiled.diagnostics.iter().map(cases::lines).collect();
+@Component({ selector: 1, template: '' }) export class B {}\n";
     assert_eq!(
-        found,
+        errors_of(&[("main.ts", main)]),
         "Error TS500 at /main.ts:112+3: RangeError: Maximum call stack size exceeded\n\
          Error NG1010 at /main.ts:174+1: selector must be a string\n  Value is of type 'number'.\n"
     );
-    assert_eq!(compiled.exit_code(), 1);
+}
+
+/// Only the `@defer` blocks of a component can need what it `imports`. ngtsc then no longer counts
+/// the use, for the components after it.
+#[test]
+fn a_component_defers_what_a_later_one_defers_explicitly() {
+    let classes = "import { Component } from '@angular/core';
+@Component({ selector: 'a-a', template: '' }) export class A {}
+@Component({ selector: 'b-b', template: '' }) export class B {}\n";
+    let imports = "import { Component } from '@angular/core';\nimport { A, B } from './classes';\n";
+    let first = |template: &str| {
+        format!("@Component({{ template: '{template}', imports: [A] }}) export class First {{}}\n")
+    };
+    let second = "@Component({ template: '@defer (name b) {<b-b/>}', deferredImports: { b: [B] } })
+export class Second {}\n";
+    let deferred = first("@defer {<a-a/>}");
+    for (text, is_kept) in [
+        (format!("{deferred}{second}"), false),
+        (format!("{second}{deferred}"), true),
+        (format!("{}{second}", first("@defer {<a-a/>} <a-a/>")), true),
+        (format!("{}{second}", first("@defer {} @loading {<a-a/>}")), true),
+        (format!("{deferred}{second}export const other = [A];\n"), true),
+    ] {
+        let main = format!("{imports}{text}");
+        let found = errors_of(&[("classes.ts", classes), ("main.ts", &main)]);
+        let found: Vec<_> = found.lines().map(|line| &line[..line.len().min(60)]).collect();
+        let kept = "Error NG8014 at /main.ts:43+33: This import contains symbols";
+        assert_eq!(found, Vec::from_iter(is_kept.then_some(kept)), "{text}");
+    }
 }
 
 /// `module: nodenext` implies `resolveJsonModule` since TypeScript 5.9.

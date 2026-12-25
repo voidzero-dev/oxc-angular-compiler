@@ -16,6 +16,7 @@ mod decorator_errors;
 mod decorator_metadata;
 mod defer_resolver;
 mod deferred_imports;
+mod deferred_symbols;
 mod definition;
 mod dependency;
 mod hmr_fingerprint;

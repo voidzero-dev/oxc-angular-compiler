@@ -69,6 +69,7 @@ impl Config {
             enable_selectorless: self.angular.enable_selectorless == Some(true)
                 && angular_version.is_some_and(|version| version.supports_selectorless()),
             checks_host_bindings: self.angular.checks_host_bindings(),
+            only_explicit_defers: self.angular.only_explicit_defer_dependency_imports == Some(true),
             root_dirs: root_dirs.unwrap_or_default(),
             needs_extensions: matches!(
                 options.get_module_resolution_kind(),

@@ -144,6 +144,8 @@ struct Pending<'t, 'r> {
     source: BlockSource,
     host: Option<R3HostElement<'t>>,
     host_offsets: Option<Rc<OffsetMap>>,
+    /// See [`Registry::entries_to_defer`].
+    entries_to_defer: Vec<(FileId, SourceRange)>,
 }
 
 impl<'o, 'r> CheckFiles<'o, 'r> {
@@ -210,8 +212,14 @@ impl<'o, 'r> CheckFiles<'o, 'r> {
             .collect();
         let no_offsets = OffsetMap::default();
         let mut bound = Vec::with_capacity(classes.len());
+        // Few files have a component that waits for others.
+        let awaited: Vec<_> = classes.iter().flat_map(|(_, it)| &it.entries_to_defer).collect();
+        let mut deferred_entries = Vec::new();
         for (at, class) in &classes {
             let made: &mut CheckedFile<T> = &mut made[*at];
+            if !class.entries_to_defer.iter().all(|entry| deferred_entries.contains(entry)) {
+                continue;
+            }
             let target = match class.bind(self.options.config.changes) {
                 Ok(target) => target,
                 Err(error) => {
@@ -220,9 +228,17 @@ impl<'o, 'r> CheckFiles<'o, 'r> {
                 }
             };
             if class.template.is_some() {
-                let found = self.template_errors(class, &target);
+                let mut found = self.template_errors(class, &target);
                 let has_failed = found.import.is_some() || !found.defer_blocks.is_empty();
-                if has_failed || !found.needed_imports.is_empty() {
+                if !awaited.is_empty() && !has_failed {
+                    deferred_entries.extend(self.deferred_entries(class, &target, &awaited));
+                }
+                let entries = class.entries_to_defer.iter().map(|(_, entry)| *entry);
+                found.deferred_entries = entries.collect();
+                if has_failed
+                    || !found.needed_imports.is_empty()
+                    || !found.deferred_entries.is_empty()
+                {
                     made.template_errors.push((class.reference.class, found));
                 }
                 if has_failed {
@@ -297,27 +313,15 @@ impl<'o, 'r> CheckFiles<'o, 'r> {
         if self.registry.component_scope(class.reference.class).is_none() {
             return TemplateErrors::default();
         }
-        let scope = &*class.scope;
-        let classes = |directives: &[DirectiveId], pipes: &[&str]| -> FxHashSet<ClassId> {
-            let directives = directives.iter().filter_map(|&id| {
-                let directive = &scope.directives[bound.base_directive(id).index()];
-                let is_selected = directive.match_source == MatchSource::Selector;
-                is_selected.then_some(directive.reference.class)
-            });
-            let pipes = pipes.iter().filter_map(|name| {
-                let place = *scope.pipes_by_name.get(&**name)?;
-                Some(scope.pipes[place as usize].reference.class)
-            });
-            directives.chain(pipes).collect()
-        };
-        let used = classes(bound.get_used_directives(), bound.get_used_pipes());
+        let used = class.classes(bound, bound.get_used_directives(), bound.get_used_pipes());
+        let pending = class;
         let class = class.reference.class;
         let import = self.registry.import_error(class, &|class| used.contains(&class));
         let mut needed_imports = Vec::new();
         if self.registry.project().options().is_partial && import.is_none() {
             let (directives, pipes) =
                 (bound.get_eagerly_used_directives(), bound.get_eagerly_used_pipes());
-            let used = classes(directives, pipes);
+            let used = pending.classes(bound, directives, pipes);
             needed_imports = self.registry.needed_imports(class, &|class| used.contains(&class));
         }
         let blocks = bound.get_defer_blocks();
@@ -326,7 +330,28 @@ impl<'o, 'r> CheckFiles<'o, 'r> {
             import,
             defer_blocks: self.registry.defer_block_errors(class, names),
             needed_imports,
+            deferred_entries: Vec::new(),
         }
+    }
+
+    /// Those of the names in the `imports` of a component that `awaited` has and that only its
+    /// `@defer` blocks need.
+    fn deferred_entries(
+        &self,
+        class: &Pending<'_, 'r>,
+        bound: &R3BoundTarget<'_, '_>,
+        awaited: &[&(FileId, SourceRange)],
+    ) -> Vec<(FileId, SourceRange)> {
+        let component = class.reference.class;
+        let awaited = awaited.iter().filter(|(file, _)| *file == component.file);
+        let awaited: Vec<_> = awaited.map(|(_, entry)| *entry).collect();
+        let used = class.classes(bound, bound.get_used_directives(), bound.get_used_pipes());
+        let (directives, pipes) =
+            (bound.get_eagerly_used_directives(), bound.get_eagerly_used_pipes());
+        let eager = class.classes(bound, directives, pipes);
+        let is_deferred = |class| used.contains(&class) && !eager.contains(&class);
+        let entries = self.registry.deferred_entries(component, &awaited, &is_deferred);
+        entries.into_iter().map(|entry| (component.file, entry)).collect()
     }
 
     /// The classes of a file that are checked (`typeCheck`). Tells the project what decides it.
@@ -356,8 +381,15 @@ impl<'o, 'r> CheckFiles<'o, 'r> {
             // Components that had errors in their scopes are not type-checked, and neither are those
             // that `resolve` has not returned anything for. That binds the template nevertheless.
             let has_failed = self.options.failed.is_some_and(|failed| failed.contains(&class));
-            let is_checked = !has_failed && !scope.is_poisoned && self.registry.is_checked(class);
-            if !is_checked && (has_failed || !self.registry.is_bound(class)) {
+            // As if earlier components of the file have them only in `@defer` blocks.
+            let deferred_entries = self.registry.entries_to_defer(class);
+            let entries = deferred_entries.iter().map(|&entry| (file, entry));
+            let entries_to_defer = entries.collect();
+            let found = TemplateErrors { deferred_entries, ..TemplateErrors::default() };
+            let is_bound = !has_failed && self.registry.is_bound(class, &found);
+            let is_checked =
+                !has_failed && !scope.is_poisoned && self.registry.is_checked(class, found);
+            if !is_checked && !is_bound {
                 continue;
             }
             let source = &*source.get_or_insert_with(|| Source::read(project, file, allocator));
@@ -388,6 +420,7 @@ impl<'o, 'r> CheckFiles<'o, 'r> {
                 template,
                 host_offsets: host.is_some().then(|| source.offsets()),
                 host,
+                entries_to_defer,
             });
         }
         for files in [&mut templates, &mut records] {
@@ -454,6 +487,27 @@ impl<T> CheckedFile<T> {
 }
 
 impl<'t> Pending<'t, '_> {
+    /// The classes of directives and pipes that its template uses, as `bound` has them. A
+    /// selectorless one names its directives.
+    fn classes(
+        &self,
+        bound: &R3BoundTarget<'_, '_>,
+        directives: &[DirectiveId],
+        pipes: &[&str],
+    ) -> FxHashSet<ClassId> {
+        let scope = &*self.scope;
+        let directives = directives.iter().filter_map(|&id| {
+            let directive = &scope.directives[bound.base_directive(id).index()];
+            let is_selected = directive.match_source == MatchSource::Selector;
+            is_selected.then_some(directive.reference.class)
+        });
+        let pipes = pipes.iter().filter_map(|name| {
+            let place = *scope.pipes_by_name.get(&**name)?;
+            Some(scope.pipes[place as usize].reference.class)
+        });
+        directives.chain(pipes).collect()
+    }
+
     fn bind(&self, changes: Changes) -> Result<R3BoundTarget<'_, 't>, BindError> {
         let binder = R3TargetBinder {
             directives: &self.scope.metas,

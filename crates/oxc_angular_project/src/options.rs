@@ -35,6 +35,8 @@ pub struct Options {
     pub enable_selectorless: bool,
     /// `typeCheckHostBindings`: the type check looks at directives too, not only at components.
     pub checks_host_bindings: bool,
+    /// `onlyExplicitDeferDependencyImports`: `@defer` does not load what `imports` names.
+    pub only_explicit_defers: bool,
     /// The absolute `rootDirs` of the tsconfig. If it has them, ngtsc writes the import of a file
     /// in one of them relative to these (`LogicalProjectStrategy`).
     pub root_dirs: Vec<String>,
