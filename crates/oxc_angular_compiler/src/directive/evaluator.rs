@@ -2794,6 +2794,15 @@ impl<'s, 'a> Evaluator<'s, 'a> {
         self.consts.resolver().filter(|_| self.reads_imports)
     }
 
+    /// Whether a value that is unknown now stays unknown (see
+    /// [`ImportValueResolver::is_final`]).
+    fn reads_all(&self) -> bool {
+        #[cfg(feature = "cross_file_elision")]
+        return self.resolver().is_none_or(|resolver| resolver.is_final());
+        #[cfg(not(feature = "cross_file_elision"))]
+        true
+    }
+
     /// An evaluator with ngtsc's forward-ref resolver: `forwardRef(() => X)`
     /// is a [`Value::Forward`] when `X` is a reference.
     pub(crate) fn with_forward_refs(consts: &'s super::StringConsts<'a>) -> Self {
@@ -3204,13 +3213,14 @@ impl<'s, 'a> Evaluator<'s, 'a> {
         // ngtsc evaluates both operands, and either being dynamic makes the
         // result dynamic. An import only matters when it's the left operand
         // (which picks the result) or the operand picked: `'a' || NAME` is
-        // `'a'` whatever `NAME` is.
+        // `'a'` whatever `NAME` is, unless that is read later: it can be dynamic.
         let left = self.eval(&l.left, depth, frame);
         let right = self.eval(&l.right, depth, frame);
         match (left, right) {
             // A reference (a global included) is truthy: `window && f` is `f`.
             (Value::Dynamic, _) | (_, Value::Dynamic) => Value::Dynamic,
             (left, _) if left.is_unread_import() => left.computed(),
+            (_, right) if right.is_unread_import() && !self.reads_all() => right.computed(),
             (left, right) => match (l.operator, left.truthy()) {
                 (LogicalOperator::And, true) | (LogicalOperator::Or, false) => right,
                 _ => left,
