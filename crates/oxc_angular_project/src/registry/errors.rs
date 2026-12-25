@@ -246,9 +246,7 @@ impl<'p> Registry<'p> {
             return diagnostics;
         }
         self.add_analysis_diagnostics(class, &mut diagnostics);
-        if !options.is_local {
-            self.add_resolve_diagnostics(class, found, &mut diagnostics);
-        }
+        self.add_resolve_diagnostics(class, found, &mut diagnostics);
         self.add_injectable_diagnostics(class, &mut diagnostics);
         self.add_ng_module_diagnostics(class, &mut diagnostics);
         diagnostics
@@ -633,6 +631,7 @@ impl<'p> Registry<'p> {
         found: TemplateErrors,
         diagnostics: &mut Vec<Diagnostic>,
     ) {
+        let is_local = self.project().options().is_local;
         if let Some(directive) = self.own_directive(class) {
             let lists = self.directive_lists(class);
             if let Some(component) = directive.component.as_deref() {
@@ -652,6 +651,10 @@ impl<'p> Registry<'p> {
                 if self.is_poisoned(class) {
                     return;
                 }
+                if is_local {
+                    diagnostics.extend(found.defer_blocks);
+                    return;
+                }
                 if let Some(error) = found.import {
                     diagnostics.push(error);
                     return;
@@ -667,6 +670,9 @@ impl<'p> Registry<'p> {
                     let place = imports.place();
                     self.validate_imports(class, place, &list.references, true, diagnostics);
                 }
+            }
+            if is_local {
+                return;
             }
             let providers = directive.providers.as_ref();
             self.validate_providers(class, providers, &lists.providers, diagnostics);
@@ -685,7 +691,7 @@ impl<'p> Registry<'p> {
                 self.validate_host_directives(class, origin, hosts, diagnostics);
             }
         }
-        if self.pipe(class).is_some() {
+        if !is_local && self.pipe(class).is_some() {
             diagnostics.extend(self.duplicate_declaration(class));
         }
     }
