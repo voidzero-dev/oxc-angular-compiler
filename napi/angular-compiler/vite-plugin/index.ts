@@ -52,6 +52,7 @@ import {
 
 import { asyncDownlevelPlugin } from './angular-async-downlevel-plugin.js'
 import { buildOptimizerPlugin } from './angular-build-optimizer-plugin.js'
+import { cspNoncePlugin } from './angular-csp-nonce-plugin.js'
 import { fileReplacementsPlugin } from './angular-file-replacements-plugin.js'
 import { jitCompilerPlugin, jitPlugin } from './angular-jit-plugin.js'
 import { angularLinkerPlugin } from './angular-linker-plugin.js'
@@ -84,13 +85,15 @@ import {
   realPathOrSelf,
   type DtsClassDeclaration,
 } from './utils/dts.js'
+import { FileChanges } from './utils/file-changes.js'
 import { identitySourceMap, prependJitCompilerImport } from './utils/jit-compiler-import.js'
+import { pluginsPerBuild } from './utils/plugins-per-build.js'
 import { readModifiedFile } from './utils/read-file.js'
 import { RolldownStyles } from './utils/rolldown-styles.js'
 import { readsSourcemap } from './utils/sourcemap.js'
 import { styleError } from './utils/style-error.js'
 import { renewStyleImports } from './utils/style-imports.js'
-import { dataUrl, devUrl, rebaseImportedUrls, StyleAssets } from './utils/style-urls.js'
+import { devUrl, INLINED, rebaseImportedUrls, StyleAssets } from './utils/style-urls.js'
 import {
   readAngularCompilerOptions,
   readTsconfigState,
@@ -158,7 +161,7 @@ export interface PluginOptions {
    * Unless it is zoneless, `async`/`await`, async generators and `for await` in
    * application code and its dependencies are downleveled to generators, as the
    * Angular CLI does, so zone.js can track them (`fakeAsync`/`tick()`, change
-   * detection after an `await`). Server (SSR) transforms keep them native.
+   * detection after an `await`, and what a page of the server waits for).
    *
    * Default: zoneless unless `zone.js` is installed in a `node_modules` above the
    * Vite root.
@@ -521,6 +524,22 @@ interface PlainResources {
   processedStyles?: ProcessedStyle[]
 }
 
+/** Inline styles that are compiled. */
+interface InlineStyles {
+  processed: ProcessedStyle[]
+  /** Whether that changed one. */
+  changed: boolean
+  /** The files they are built from. */
+  deps: Set<string>
+}
+
+/**
+ * What an update is compiled with for a template file that is empty, and compiles to the same: for
+ * one without any text, the compiler returns no update, since the file may be being saved.
+ * `readModifiedFile` waits for that.
+ */
+const EMPTY_TEMPLATE = '<!---->'
+
 /** The templates and stylesheets of a component, as it names them. */
 interface ResourceUrls {
   templateUrls: string[]
@@ -534,7 +553,16 @@ interface LiveComponent {
   fingerprint: string | undefined
   /** The text of each template, and the CSS of each stylesheet, by the path. */
   resources: Map<string, string | undefined>
+  /** The CSS of its inline styles, or of all in its file. Unset when the pages can have another. */
+  inlineStyles: (InlineStyle & { css: string | undefined })[]
+  /** The timestamp of the last update that was sent before what a page loaded was compiled. */
+  compiledAfter?: number
+  /** Of one that was sent while that was compiled: the page may have what was before the edit. */
+  outdatedBy?: number
 }
+
+const findStyle = <T extends InlineStyle>(styles: T[], { source, templateUrl }: InlineStyle) =>
+  styles.find((style) => style.source === source && style.templateUrl === templateUrl)
 
 /** A build outside Vite: what its plugin hooks tell that Vite has in its config. */
 interface RolldownBuild {
@@ -727,10 +755,36 @@ interface VitestPluginHooks {
   configureVitest?: (context: VitestPluginContextLike) => void
 }
 
+/** What the builds of one `angular()` call share: nothing that is of one of them. */
+interface SharedState {
+  /**
+   * By their CSS plugin of Vite: each environment of an app build has its own config, and with
+   * `builder.sharedPlugins`, they share that plugin.
+   */
+  styleConfigs: WeakMap<object, ResolvedConfig>
+  /** What compiles the styles of builds outside Vite, by their root. */
+  rolldownStyles: Map<string, RolldownStyles>
+  /** What was warned of, by folder: the formats of tsdown are builds of one library. */
+  warnings: Set<string>
+  /** The folders of builds that emit declarations, see `fileReplacementsPlugin`. */
+  declarationDirs: Set<string>
+}
+
 /**
  * Create the Angular Vite plugin.
  */
 export function angular(options: PluginOptions = {}): Plugin[] {
+  const shared: SharedState = {
+    styleConfigs: new WeakMap(),
+    rolldownStyles: new Map(),
+    warnings: new Set(),
+    declarationDirs: new Set(),
+  }
+  return pluginsPerBuild(() => pluginsOfBuild(options, shared))
+}
+
+/** The plugins of `angular(options)` for one build or server, with all it knows of the project. */
+function pluginsOfBuild(options: PluginOptions, shared: SharedState): Plugin[] {
   let workspaceRoot = options.workspaceRoot ?? process.cwd()
   // This instance only collects declarations in tsdown's cjs declaration
   // pass, for its `.d.cts` (see `dtsPlugin`).
@@ -806,7 +860,7 @@ export function angular(options: PluginOptions = {}): Plugin[] {
   // keeps the originals (tsdown `dts`).
   const replacementsPlugin =
     options.fileReplacements && !tsdownCjsDtsPass
-      ? fileReplacementsPlugin(fileReplacements)
+      ? fileReplacementsPlugin(fileReplacements, shared)
       : undefined
 
   // The `caseSensitiveFileNames` option, else checked once on first use.
@@ -830,13 +884,11 @@ export function angular(options: PluginOptions = {}): Plugin[] {
   let resolvedConfig: ResolvedConfig
   // A build outside Vite (plain Rolldown, tsdown), which calls no hook of Vite.
   let rolldownBuild: RolldownBuild | undefined
-  // By their CSS plugin of Vite: each environment of an app build has its own
-  // config, and with `builder.sharedPlugins`, they share the plugin.
-  const styleConfigs = new WeakMap<object, ResolvedConfig>()
+  const { styleConfigs } = shared
   // Those that the compiler leaves to TypeScript.
   const nativeDecorators = new NativeDecorators()
   // What compiles the styles of `rolldownBuild`.
-  const rolldownStyles = new RolldownStyles()
+  let rolldownStyles = new RolldownStyles()
   // The next `buildStart` is the first of a server, a build, or a build that watches.
   let isFirstBuild = true
   // `vite preview` serves a finished build and compiles nothing.
@@ -880,13 +932,6 @@ export function angular(options: PluginOptions = {}): Plugin[] {
   // one it is compiled from, may fix the error and reloads the page.
   const failedFiles = new Set<string>()
 
-  // Reverse mapping: resource file path → component file path. Single-valued:
-  // the last transform to reference a resource owns the slot. Multiple
-  // components in the SAME file are covered by `componentsUsing`; a resource
-  // shared across component FILES is covered by the multi-valued owner maps
-  // (`templateComponentOwners`, `styleComponentOwners`).
-  const resourceToComponent = new Map<string, string>()
-
   // Cache for resolved resources
   const resourceCache = new Map<string, string>()
 
@@ -912,10 +957,10 @@ export function angular(options: PluginOptions = {}): Plugin[] {
   const directTemplateUrls = new Set<string>()
 
   // Direct component owners of each compiled style (normalized style path →
-  // component files referencing it as a styleUrl). Unlike
-  // `resourceToComponent`, this is multi-valued: a style shared by several
+  // component files referencing it as a styleUrl). A style shared by several
   // components must dispatch HMR to every one of them when the style or one of
-  // its preprocessor deps changes.
+  // its preprocessor deps changes. Of the components in one file,
+  // `componentsUsing` tells which have it.
   const styleComponentOwners = new Map<string, Set<string>>()
 
   // Direct component owners of each external template (normalized template
@@ -925,11 +970,10 @@ export function angular(options: PluginOptions = {}): Plugin[] {
   const templateComponentOwners = new Map<string, Set<string>>()
 
   // The resources (normalized) each component file was last registered for in
-  // the three maps above, to find its old entries by.
+  // the two maps above, to find its old entries by.
   const componentResources = new Map<string, Set<string>>()
 
   function ownResource(resource: string, owner: string): void {
-    resourceToComponent.set(resource, owner)
     let resources = componentResources.get(owner)
     if (!resources) componentResources.set(owner, (resources = new Set()))
     resources.add(resource)
@@ -985,20 +1029,11 @@ export function angular(options: PluginOptions = {}): Plugin[] {
       fresh.add(normalizedDep)
     }
     for (const oldDep of readerScriptDeps.get(reader) ?? []) {
-      if (fresh.has(oldDep)) continue
-      const readers = scriptDepReaders.get(oldDep)
-      if (readers) {
-        readers.delete(reader)
-        if (readers.size === 0) scriptDepReaders.delete(oldDep)
-      }
+      if (!fresh.has(oldDep)) removeOwner(scriptDepReaders, oldDep, reader)
     }
     if (fresh.size === 0) readerScriptDeps.delete(reader)
     else readerScriptDeps.set(reader, fresh)
-    for (const dep of fresh) {
-      let readers = scriptDepReaders.get(dep)
-      if (!readers) scriptDepReaders.set(dep, (readers = new Set()))
-      readers.add(reader)
-    }
+    for (const dep of fresh) addOwner(scriptDepReaders, dep, reader)
   }
 
   // The files that are compiled from `file`: the readers of a script file, and
@@ -1013,6 +1048,8 @@ export function angular(options: PluginOptions = {}): Plugin[] {
       ...styles.flatMap((style) => [...(styleComponentOwners.get(style) ?? [])]),
     ])
   }
+
+  const fileChanges = new FileChanges(readersOf)
 
   // Drop the cached transform of the modules `ids`, so the next request (after
   // the reload `handleHotUpdate` or Vite sends) compiles them again. For the
@@ -1108,12 +1145,7 @@ export function angular(options: PluginOptions = {}): Plugin[] {
 
     // Drop this style from its previously registered deps' owner sets.
     for (const oldDep of styleDepsCache.get(normalizedStylePath) ?? []) {
-      if (oldDep === normalizedStylePath) continue
-      const owners = styleDepOwners.get(oldDep)
-      if (owners) {
-        owners.delete(normalizedStylePath)
-        if (owners.size === 0) styleDepOwners.delete(oldDep)
-      }
+      removeOwner(styleDepOwners, oldDep, normalizedStylePath)
     }
 
     styleDepsCache.set(normalizedStylePath, fresh)
@@ -1123,11 +1155,13 @@ export function angular(options: PluginOptions = {}): Plugin[] {
     // normalized ctx.file paths) match on Windows, where path.resolve keeps
     // backslashes.
     for (const dep of fresh) {
-      if (dep === normalizedStylePath) continue
-      let owners = styleDepOwners.get(dep)
-      if (!owners) styleDepOwners.set(dep, (owners = new Set()))
-      owners.add(normalizedStylePath)
+      if (dep !== normalizedStylePath) addOwner(styleDepOwners, dep, normalizedStylePath)
     }
+  }
+
+  function addStyleDep(stylePath: string, dep: string): void {
+    const known = styleDepsCache.get(normalizePath(stylePath)) ?? []
+    if (!known.includes(normalizePath(dep))) registerStyleDeps(stylePath, [...known, dep])
   }
 
   // `preprocessCSS` output for each component stylesheet (normalized path),
@@ -1279,6 +1313,18 @@ export function angular(options: PluginOptions = {}): Plugin[] {
     return watchMode ? readModifiedFile(file) : readFile(file, 'utf-8')
   }
 
+  // The text of a template or stylesheet, for a component.
+  async function readResource(file: string): Promise<string> {
+    try {
+      const text = await readSource(file)
+      fileChanges.missing.delete(file)
+      return text
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === 'ENOENT') fileChanges.missing.add(file)
+      throw error
+    }
+  }
+
   /**
    * The config for `preprocessCSS` in `environment`: the one that its CSS plugin of Vite was made
    * for, the first that has the plugin (with `builder.sharedPlugins`, all do). For any other, Vite
@@ -1363,7 +1409,7 @@ export function angular(options: PluginOptions = {}): Plugin[] {
               : // The linker reads the styles of a library as string literals. And
                 // outside Vite, there is no module for the URL of a file.
                 isLibrary || !resolvedConfig
-                ? dataUrl
+                ? () => INLINED
                 : undefined,
           warn: watchMode ? undefined : (message) => plugin?.warn(message),
         },
@@ -1372,15 +1418,15 @@ export function angular(options: PluginOptions = {}): Plugin[] {
     }
   }
 
-  /** The CSS of `stylePath` for the compiler. */
+  /** The CSS of `stylePath` for the compiler, and the files of its `url()`s, see `StyleAssets`. */
   async function finishStyle(
     css: string,
     stylePath: string,
     { minify, assets }: StyleContext,
-  ): Promise<string> {
+  ): Promise<{ css: string; files: Iterable<string> }> {
     // Before its URLs become data URLs, which the minifier would have to read.
     const minified = minify?.(css) ?? css
-    return assets ? assets.rewrite(minified, stylePath) : minified
+    return assets ? assets.rewrite(minified, stylePath) : { css: minified, files: [] }
   }
 
   /**
@@ -1392,22 +1438,22 @@ export function angular(options: PluginOptions = {}): Plugin[] {
     id: string,
     styles: InlineStyle[],
     context: StyleContext,
-  ): Promise<{ processed: ProcessedStyle[]; changed: boolean; deps: Set<string> }> {
+  ): Promise<InlineStyles> {
     const processed: ProcessedStyle[] = []
     const deps = new Set<string>()
     let changed = false
     for (const { source, templateUrl } of styles) {
       // The same style can be in several components.
-      if (processed.some((done) => done.source === source && done.templateUrl === templateUrl)) {
-        continue
-      }
+      if (findStyle(processed, { source, templateUrl })) continue
       const file = templateUrl ? resourcePath(dirname(id), templateUrl) : id
       const stylePath = `${file}.${templateUrl ? 'css' : pluginOptions.inlineStylesExtension}`
       let css = ''
       try {
         const compiled = await compileStyle(stylePath, source, context.config)
         for (const dep of compiled.deps ?? []) deps.add(dep)
-        css = await finishStyle(compiled.code, stylePath, context)
+        const finished = await finishStyle(compiled.code, stylePath, context)
+        for (const file of finished.files) deps.add(file)
+        css = finished.css
       } catch (e) {
         const error = styleError(e, stylePath, file)
         if (error.loc) deps.add(error.loc.file)
@@ -1429,10 +1475,24 @@ export function angular(options: PluginOptions = {}): Plugin[] {
     pluginOptions.inlineStylesExtension !== 'css' || changedInlineStyleFiles * 5 > inlineStyleFiles
 
   /**
+   * The inline styles `sources` of the component file `id` for its first compile, or nothing when
+   * one has an error: that is reported if the compiler lists the style after that, not for a class
+   * that it doesn't compile.
+   */
+  async function expectedInlineStyles(id: string, sources: string[], context: StyleContext) {
+    if (sources.length === 0) return undefined
+    const errors: ReportedError[] = []
+    const styles = sources.map((source) => ({ source }))
+    const inline = await processInlineStyles(id, styles, { ...context, errors })
+    return errors.length === 0 ? inline : undefined
+  }
+
+  /**
    * The name the preprocessor dependencies of the inline styles of a component
    * file are registered under, in place of a stylesheet's path.
    */
-  const inlineStylesKey = (id: string) => `${normalizePath(id)}?inline-styles`
+  const inlineStylesKey = (id: string) => `${normalizePath(id)}${INLINE_STYLES}`
+  const INLINE_STYLES = '?inline-styles'
 
   // Dispatch HMR to the component file `owner` when one of `deps`, the
   // preprocessor dependencies of its inline styles, changes.
@@ -1441,6 +1501,14 @@ export function angular(options: PluginOptions = {}): Plugin[] {
     ownResource(key, owner)
     addOwner(styleComponentOwners, key, owner)
     for (const dep of deps) watchFile(dep)
+  }
+
+  // The same for what an update of a component found, which may not be all: the
+  // dependencies that are known stay.
+  function addInlineStyleDeps(owner: string, deps: Iterable<string>): void {
+    const key = inlineStylesKey(owner)
+    registerStyleDeps(key, new Set([...(styleDepsCache.get(key) ?? []), ...deps]))
+    ownInlineStyles(owner, deps)
   }
 
   // Re-read and re-preprocess a style file so its dependency registration in
@@ -1462,19 +1530,60 @@ export function angular(options: PluginOptions = {}): Plugin[] {
       return
     }
     if (!content.trim()) return content
+    // Whatever compiles the component next reports the error.
+    return (await compileComponentStyle(stylePath, content, styleContextFor(''))).css
+  }
+
+  // The same for `stylePath`, a normalized path or `inlineStylesKey`, that a
+  // changed file is a dependency of. If that switched a nested `@use`/`@import`,
+  // the newly loaded file must be tracked, too. Returns whether the CSS of a
+  // component is another one now, or has an error.
+  async function refreshStyle(
+    stylePath: string,
+  ): Promise<(live: LiveComponent | undefined) => boolean> {
+    resourceCache.delete(stylePath)
+    if (stylePath.endsWith(INLINE_STYLES)) {
+      return refreshInlineStyles(stylePath.slice(0, -INLINE_STYLES.length))
+    }
+    const css = await refreshStyleDeps(stylePath)
+    return (live) => css === undefined || live?.resources.get(stylePath) !== css
+  }
+
+  // The same for the inline styles that the pages have of the components in
+  // `file`.
+  async function refreshInlineStyles(
+    file: string,
+  ): Promise<(live: LiveComponent | undefined) => boolean> {
+    const styles = [...(componentsByFile.get(file) ?? [])].flatMap(
+      (className) => liveComponents.get(`${file}@${className}`)?.inlineStyles ?? [],
+    )
+    const context = styleContextFor('')
+    const { processed, deps } = await processInlineStyles(file, styles, context)
+    addInlineStyleDeps(file, deps)
+    if (context.errors.length > 0) return () => true
+    return (live) =>
+      !live || live.inlineStyles.some((style) => findStyle(processed, style)?.css !== style.css)
+  }
+
+  // Compile the stylesheet of a component for an update, and register what it
+  // is built from: an edit can add files, which may lie outside the dev-server
+  // root, and so can the creation of one that was missing.
+  async function compileComponentStyle(
+    stylePath: string,
+    source: string,
+    context: StyleContext,
+  ): Promise<{ css: string } | { css?: undefined; error: ReportedError }> {
     try {
-      const processed = await compileStyle(stylePath, content)
-      registerStyleDeps(stylePath, processed.deps)
-      // A style edited via HMR can pick up new deps (possibly outside the
-      // dev-server root); register them with the watcher so their edits reach
-      // `handleHotUpdate`.
-      if (watchMode && viteServer && processed.deps) {
-        for (const dep of processed.deps) watchFile(dep)
-      }
-      return await finishStyle(processed.code, stylePath, styleContextFor(''))
+      const processed = resolvedConfig && (await compileStyle(stylePath, source))
+      const { css, files } = await finishStyle(processed?.code ?? source, stylePath, context)
+      const deps = [...(processed?.deps ?? []), ...files]
+      registerStyleDeps(stylePath, deps)
+      if (watchMode && viteServer) for (const dep of deps) watchFile(dep)
+      return { css }
     } catch (e) {
-      // Whatever compiles the component next reports the error.
-      registerFailedStyle(stylePath, styleError(e, stylePath))
+      const error = styleError(e, stylePath)
+      registerFailedStyle(stylePath, error)
+      return { error }
     }
   }
 
@@ -1509,18 +1618,18 @@ export function angular(options: PluginOptions = {}): Plugin[] {
 
   /**
    * Registers the resources that an update found in the source of a component, the way
-   * `transform` registers its dependencies: owner maps for `handleHotUpdate`, the watcher, and
-   * the preprocessor deps of a stylesheet. An edit can add, replace and remove a `templateUrl`,
-   * a `styleUrl` and a stylesheet `<link>`, and the endpoint is all that runs for it.
+   * `transform` registers its dependencies: owner maps for `handleHotUpdate`, and the watcher.
+   * An edit can add, replace and remove a `templateUrl`, a `styleUrl` and a stylesheet `<link>`,
+   * and the endpoint is all that runs for it.
    *
    * An update that failed may not have found them all: nothing is removed.
    */
-  async function updateResourceUrls(
+  function updateResourceUrls(
     file: string,
     className: string,
     urls: ResourceUrls,
     hasFailed: boolean,
-  ): Promise<void> {
+  ): void {
     const componentId = `${file}@${className}`
     const known = hmrResourceUrls.get(componentId) ?? { templateUrls: [], styleUrls: [] }
     const merge = (before: string[], now: string[]) =>
@@ -1547,7 +1656,6 @@ export function angular(options: PluginOptions = {}): Plugin[] {
       ownResource(normalizedStylePath, file)
       addOwner(styleComponentOwners, normalizedStylePath, file)
       watchFile(stylePath)
-      await refreshStyleDeps(stylePath)
     }
     if (hasFailed) return
 
@@ -1565,7 +1673,6 @@ export function angular(options: PluginOptions = {}): Plugin[] {
       if (!styles.has(path)) removeOwner(styleComponentOwners, path, file)
       if (templates.has(path) || styles.has(path)) continue
       componentResources.get(file)?.delete(path)
-      if (resourceToComponent.get(path) === file) resourceToComponent.delete(path)
       // Vite has the template as an import of the component until that is transformed again, and
       // would reload the page for it.
       for (const mod of viteServer.moduleGraph?.getModulesByFile(path) ?? []) {
@@ -1662,18 +1769,26 @@ export function angular(options: PluginOptions = {}): Plugin[] {
     ])
   }
 
-  // A page loads a component. Another one can still have it from before an edit
-  // that is not dispatched yet.
-  function loadComponent(componentId: string, loaded: LiveComponent): void {
+  // A page has `added` of a component from now on. Another one can still have
+  // it from before an edit that is not dispatched yet.
+  function addLiveComponent(componentId: string, added: LiveComponent): void {
     const live = liveComponents.get(componentId)
     if (live) {
-      if (live.fingerprint !== loaded.fingerprint) loaded.fingerprint = undefined
-      for (const [path, text] of loaded.resources) {
-        if (live.resources.get(path) !== text) loaded.resources.set(path, undefined)
+      if (live.fingerprint !== added.fingerprint) added.fingerprint = undefined
+      for (const [path, text] of added.resources) {
+        if (live.resources.get(path) !== text) added.resources.set(path, undefined)
       }
+      added.inlineStyles = added.inlineStyles.map((style) => {
+        const known = findStyle(live.inlineStyles, style)
+        return known && known.css !== style.css ? { ...style, css: undefined } : style
+      })
     }
-    liveComponents.set(componentId, loaded)
+    liveComponents.set(componentId, { ...live, ...added })
   }
+
+  // The timestamp of the last update of a component that the pages were told of.
+  const updateOf = (componentId: string): number =>
+    pendingHmrUpdates.get(componentId) ?? servedHmrUpdates.get(componentId)?.timestamp ?? 0
 
   // Angular Ivy `.d.ts` static member declarations collected across the build,
   // keyed by module id. Populated during `transform` in `compilationMode:
@@ -1699,6 +1814,7 @@ export function angular(options: PluginOptions = {}): Plugin[] {
 
   function minifyOptionsFor(context?: {
     environment?: { config?: { build?: ResolvedConfig['build'] } }
+    outputOptions?: Rolldown.OutputOptions
   }): Pick<TransformOptions, 'minifyComponentStyles' | 'componentStyleTargets'> {
     const build =
       context?.environment?.config?.build ?? (resolvedConfig ?? rolldownStyles.config)?.build
@@ -1710,7 +1826,9 @@ export function angular(options: PluginOptions = {}): Plugin[] {
       option === 'auto' && isLibrary ? true : option,
       !watchMode,
       inlineBuild,
-      outputMinify,
+      // Each output of a bundle is a build of its own, which may run at the same time. The context
+      // of Rolldown has the options of the right one, but not in its types.
+      context?.outputOptions ? context.outputOptions.minify : outputMinify,
       build,
     )
     return {
@@ -1816,7 +1934,7 @@ export function angular(options: PluginOptions = {}): Plugin[] {
       let content = resourceCache.get(normalizedTemplatePath)
       if (!content) {
         try {
-          content = await readSource(templatePath)
+          content = await readResource(templatePath)
           if (options.templateTransform) {
             content = options.templateTransform(content, templatePath)
           }
@@ -1864,7 +1982,7 @@ export function angular(options: PluginOptions = {}): Plugin[] {
     let content = resourceCache.get(normalizedStylePath)
     if (!content) {
       try {
-        content = await readSource(stylePath)
+        content = await readResource(stylePath)
         // Preprocess styles (SCSS, Less, etc.)
         if (context.config) {
           try {
@@ -1887,17 +2005,17 @@ export function angular(options: PluginOptions = {}): Plugin[] {
       }
     }
 
+    const { css, files } = await finishStyle(content, stylePath, context)
+    styles[styleUrl] = [css]
+    // The output is another one when one of these changes, as when a partial does.
+    for (const file of files) addStyleDep(stylePath, file)
+
     // Watch each transitive dep (it may resolve outside the dev-server
-    // root, e.g. a shared monorepo package), but never register it in
-    // `resourceToComponent`: that map is single-owner per resource, and a
-    // transitive dep would clobber the direct styleUrl/templateUrl mapping
-    // of another component.
+    // root, e.g. a shared monorepo package). It is found by `styleDepOwners`.
     for (const dep of styleDepsCache.get(normalizedStylePath) ?? []) {
       if (dep === normalizedStylePath) continue
       if (watchMode && viteServer) watchFile(dep)
     }
-
-    styles[styleUrl] = [await finishStyle(content, stylePath, context)]
     return true
   }
 
@@ -1958,12 +2076,12 @@ export function angular(options: PluginOptions = {}): Plugin[] {
     }
     if (rolldownBuild) await rolldownStyles.load(workspaceRoot)
     const context = styleContextFor(source, plugin, true)
-    let css = source
+    let compiled = source
     if (context.config) {
       try {
-        const compiled = await compileStyle(stylePath, source, context.config)
-        for (const dep of compiled.deps ?? []) plugin.addWatchFile(dep)
-        css = compiled.code
+        const { code, deps } = await compileStyle(stylePath, source, context.config)
+        for (const dep of deps ?? []) plugin.addWatchFile(dep)
+        compiled = code
       } catch (e) {
         const error = styleError(e, stylePath, inline?.file)
         if (error.loc) plugin.addWatchFile(error.loc.file)
@@ -1971,9 +2089,14 @@ export function angular(options: PluginOptions = {}): Plugin[] {
         plugin.error(combineErrors([error], errorModule(''))!)
       }
     }
-    css = (await context.assets?.rewrite(css, stylePath)) ?? css
     const { minifyComponentStyles, componentStyleTargets } = minifyOptionsFor(plugin)
-    if (minifyComponentStyles) css = minifyComponentStyle(css, componentStyleTargets)
+    const { css, files } = await finishStyle(compiled, stylePath, {
+      ...context,
+      minify: minifyComponentStyles
+        ? (code) => minifyComponentStyle(code, componentStyleTargets)
+        : undefined,
+    })
+    for (const file of files) plugin.addWatchFile(file)
     const code = `export default ${JSON.stringify(css)};`
     return context.assets?.apply(code) ?? code
   }
@@ -2047,6 +2170,8 @@ export function angular(options: PluginOptions = {}): Plugin[] {
       rootDirs = undefined
       addFileReplacements()
     }
+    rolldownStyles = shared.rolldownStyles.get(workspaceRoot) ?? rolldownStyles
+    shared.rolldownStyles.set(workspaceRoot, rolldownStyles)
     pluginOptions.angularVersion = angularVersionFor(workspaceRoot) ?? angularVersionFor(cwd)
     // What strips TypeScript, as in Vite (see `config`).
     if (options.tsconfig && !tsconfig) {
@@ -2060,12 +2185,12 @@ export function angular(options: PluginOptions = {}): Plugin[] {
     logger?: { warn: (message: string) => void; error: (message: string) => void }
   }
 
-  // The checks outside Vite. The builds of tsdown's formats share the plugin: once.
-  const rolldownWarnings = new Set<string>()
+  // The checks outside Vite. Once for a library, not in each build of a format of tsdown.
   function checkRolldownBuild(plugin: Rolldown.PluginContext): void {
     const warn = (message: string) => {
-      if (rolldownWarnings.has(message)) return
-      rolldownWarnings.add(message)
+      const key = `${workspaceRoot}\0${message}`
+      if (shared.warnings.has(key)) return
+      shared.warnings.add(key)
       plugin.warn(message)
     }
     const config: CheckedConfig = { command: 'build', logger: { warn, error: warn } }
@@ -2263,7 +2388,13 @@ export function angular(options: PluginOptions = {}): Plugin[] {
       | (Pick<Rolldown.PluginContext, 'addWatchFile' | 'meta' | 'warn'> & { environment?: unknown })
       | undefined,
   ): void {
-    if (!context?.meta?.watchMode || resolvedConfig?.command !== 'build') return
+    if (!context?.meta?.watchMode) return
+    if (rolldownBuild) {
+      // Each build of Rolldown reads it again, but Rolldown does not watch the ones that it extends.
+      for (const file of appTsconfigState().files) if (existsSync(file)) context.addWatchFile(file)
+      return
+    }
+    if (resolvedConfig?.command !== 'build') return
     if (!watchedTsconfig) {
       watchedTsconfig = { state: appTsconfigState(), environments: new Set() }
       try {
@@ -2388,6 +2519,7 @@ export function angular(options: PluginOptions = {}): Plugin[] {
    */
   async function updateResourceOwners(file: string, server: ViteDevServer): Promise<boolean> {
     const normalizedFile = normalizePath(file)
+    const startedAt = performance.now()
     // It may be empty for a moment. Sass reads what a stylesheet imports itself,
     // so wait for that before anything is compiled with it.
     const content =
@@ -2404,7 +2536,17 @@ export function angular(options: PluginOptions = {}): Plugin[] {
     const updates = new Map<string, Map<string, boolean>>()
     // Update the components in one owner file that have `resource`, unless it
     // has the `text` that they have. No text: it is not known.
-    const dispatchOwner = (owner: string, resource: string, text: string | undefined): boolean => {
+    const dispatchOwner = (owner: string, resource: string, text: string | undefined): boolean =>
+      dispatchChanged(
+        owner,
+        resource,
+        (live) => text === undefined || live?.resources.get(resource) !== text,
+      )
+    const dispatchChanged = (
+      owner: string,
+      resource: string,
+      isChanged: (live: LiveComponent | undefined) => boolean,
+    ): boolean => {
       // Nor has the page a module that was only compiled for a server. What
       // that rendered may be in the page.
       const reason = failedFiles.has(owner)
@@ -2424,8 +2566,7 @@ export function angular(options: PluginOptions = {}): Plugin[] {
       if (!changes) updates.set(owner, (changes = new Map()))
       for (const className of componentsUsing(owner, resource)) {
         const live = liveComponents.get(`${owner}@${className}`)
-        const isChanged = text === undefined || live?.resources.get(resource) !== text
-        changes.set(className, isChanged || changes.get(className) === true)
+        changes.set(className, changes.get(className) === true || isChanged(live))
       }
       handled = true
       return true
@@ -2436,17 +2577,11 @@ export function angular(options: PluginOptions = {}): Plugin[] {
       // Snapshot the owners: refreshStyleDeps mutates the owner sets via
       // registerStyleDeps, and a re-added style would otherwise be
       // visited again during live Set iteration.
-      for (const stylePath of Array.from(styleDepOwners.get(normalizedFile)!)) {
-        resourceCache.delete(stylePath)
-        // Rebuild the owning style's dependency registration: its dep
-        // list includes the edited partial transitively, and if that
-        // partial switched a nested `@use`/`@import`, the newly loaded
-        // file must be tracked here too.
-        const css = await refreshStyleDeps(stylePath)
-        // A style shared by several components updates every one of
-        // them (resourceToComponent is single-valued).
-        for (const owner of styleComponentOwners.get(normalizePath(stylePath)) ?? []) {
-          if (dispatchOwner(owner, normalizePath(stylePath), css)) {
+      const styles = Array.from(styleDepOwners.get(normalizedFile)!)
+      const refreshed = await Promise.all(styles.map(refreshStyle))
+      for (const [index, stylePath] of styles.entries()) {
+        for (const owner of styleComponentOwners.get(stylePath) ?? []) {
+          if (dispatchChanged(owner, stylePath, refreshed[index]!)) {
             debugHmr('style dep HMR: %s -> %s -> %s', normalizedFile, stylePath, owner)
           }
         }
@@ -2454,57 +2589,32 @@ export function angular(options: PluginOptions = {}): Plugin[] {
     }
     // A changed file can be BOTH a shared dep of one component's style
     // and another component's direct templateUrl/styleUrl — process both
-    // roles before returning (no early return above). Direct styles and
-    // templates are also reachable via their owner maps alone: once the
-    // last resourceToComponent owner switches resources, its prune
-    // removes the single-valued entry while the remaining shared owners
-    // stay.
-    if (
-      resourceToComponent.has(normalizedFile) ||
-      styleComponentOwners.has(normalizedFile) ||
-      templateComponentOwners.has(normalizedFile)
-    ) {
-      // The two decorator roles are independent, not alternatives: one
-      // file can be a styleUrl of one component and a templateUrl of
-      // another, so both owner sets are dispatched (issue #450).
-      const isDirectStyle = directStyleUrls.has(normalizedFile)
-      const isDirectTemplate = directTemplateUrls.has(normalizedFile)
-      // Stylesheets that only appear as transitive deps of other styles
-      // (never used as a direct styleUrl or templateUrl) were already
-      // handled by the shared-dep branch; skip them here to avoid a
-      // duplicate update.
-      if (!(handled && !isDirectStyle && !isDirectTemplate)) {
-        resourceCache.delete(normalizedFile)
-        if (isDirectStyle) {
-          // Refresh dependency registration only for actual styles —
-          // never run HTML templates through the CSS preprocessor
-          // pipeline.
-          const css = await refreshStyleDeps(file)
-          // A style shared by several components updates every one of
-          // them (resourceToComponent is single-valued).
-          for (const owner of styleComponentOwners.get(normalizedFile) ?? []) {
-            if (dispatchOwner(owner, normalizedFile, css)) {
-              debugHmr('external resource HMR: %s -> %s', normalizedFile, owner)
-            }
-          }
+    // roles before returning (no early return above). The two decorator roles
+    // are independent, not alternatives: one file can be a styleUrl of one
+    // component and a templateUrl of another, so both owner sets are
+    // dispatched (issue #450).
+    if (styleComponentOwners.has(normalizedFile)) {
+      const css = await refreshStyleDeps(file)
+      for (const owner of styleComponentOwners.get(normalizedFile) ?? []) {
+        if (dispatchOwner(owner, normalizedFile, css)) {
+          debugHmr('external resource HMR: %s -> %s', normalizedFile, owner)
         }
-        if (isDirectTemplate) {
-          // A template shared by several component files updates every
-          // one of them (resourceToComponent is single-valued).
-          let text = content
-          if (text !== undefined && options.templateTransform) {
-            try {
-              text = options.templateTransform(text, resolve(file))
-            } catch {
-              // The update of the components reports it.
-              text = undefined
-            }
-          }
-          for (const owner of templateComponentOwners.get(normalizedFile) ?? []) {
-            if (dispatchOwner(owner, normalizedFile, text)) {
-              debugHmr('external resource HMR: %s -> %s', normalizedFile, owner)
-            }
-          }
+      }
+    }
+    const templateOwners = templateComponentOwners.get(normalizedFile)
+    if (templateOwners) {
+      let text = content
+      if (text !== undefined && options.templateTransform) {
+        try {
+          text = options.templateTransform(text, resolve(file))
+        } catch {
+          // The update of the components reports it.
+          text = undefined
+        }
+      }
+      for (const owner of templateOwners) {
+        if (dispatchOwner(owner, normalizedFile, text)) {
+          debugHmr('external resource HMR: %s -> %s', normalizedFile, owner)
         }
       }
     }
@@ -2512,6 +2622,8 @@ export function angular(options: PluginOptions = {}): Plugin[] {
       const classNames = [...componentsByFile.get(owner)!].filter((name) => changes.has(name))
       dispatchChangedComponents(server, owner, classNames, (_, name) => changes.get(name)!)
     }
+    // A stylesheet can import others than before.
+    for (const reader of readersOf(file)) fileChanges.addReader(reader, startedAt, server)
     return handled
   }
 
@@ -2858,11 +2970,11 @@ export function angular(options: PluginOptions = {}): Plugin[] {
         viteServer = server
         watchedFiles.clear()
         restartOnTsconfigChange(server)
+        server.watcher.prependListener('change', (file) => fileChanges.forget(normalizePath(file)))
 
         // No custom file watcher — Vite's chokidar already watches every file
-        // it knows about, and `transform()` registers component templates and
-        // styles in `resourceToComponent` so they end up in Vite's module
-        // graph. All FS-event dispatch happens in `handleHotUpdate` below.
+        // it knows about, and `transform()` has it watch component templates and
+        // styles. All FS-event dispatch happens in `handleHotUpdate` below.
         //
         // Earlier versions of this plugin used `node:fs.watch(file, …)` per
         // resource and called `server.watcher.unwatch(file)` to suppress
@@ -2897,6 +3009,12 @@ export function angular(options: PluginOptions = {}): Plugin[] {
             if (!req.url?.includes(ANGULAR_COMPONENT_PREFIX)) {
               next()
               return
+            }
+            const startedAt = performance.now()
+            const send = (hmrModule: string) => {
+              res.setHeader('Content-Type', 'text/javascript')
+              res.setHeader('Cache-Control', 'no-cache')
+              res.end(hmrModule)
             }
 
             const requestUrl = new URL(req.url, 'http://localhost')
@@ -2939,10 +3057,17 @@ export function angular(options: PluginOptions = {}): Plugin[] {
             const timestamp = pendingHmrUpdates.get(componentId)
             if (timestamp === undefined) {
               const served = servedHmrUpdates.get(componentId)
-              const isServed = String(served?.timestamp) === requestUrl.searchParams.get('t')
-              res.setHeader('Content-Type', 'text/javascript')
-              res.setHeader('Cache-Control', 'no-cache')
-              res.end(isServed ? served!.hmrModule : '')
+              if (!served) {
+                send('')
+                return
+              }
+              // Another page got it. A page that loads the component asks with
+              // the current time: it needs the update, too, if it can have what
+              // was compiled before that.
+              const isTold = String(served.timestamp) === requestUrl.searchParams.get('t')
+              const { compiledAfter = 0, outdatedBy } = liveComponents.get(componentId) ?? {}
+              const isStale = compiledAfter < served.timestamp || outdatedBy === served.timestamp
+              send(isTold || isStale ? served.hmrModule : '')
               return
             }
 
@@ -2953,29 +3078,38 @@ export function angular(options: PluginOptions = {}): Plugin[] {
             // and return empty.
             if (!componentsByFile.get(fileId)?.has(className)) {
               dropUpdate(componentId)
-              res.setHeader('Content-Type', 'text/javascript')
-              res.setHeader('Cache-Control', 'no-cache')
-              res.end('')
+              send('')
               return
             }
+
+            // The page has the result of an edit since then: it must not get
+            // this one, which is from before that, on top of it.
+            const isOutdated = () => (servedHmrUpdates.get(componentId)?.timestamp ?? 0) > timestamp
 
             // Not one of an edit since then: this may be from before it.
             const consume = (hmrModule: string, live?: LiveComponent) => {
               if (pendingHmrUpdates.get(componentId) !== timestamp) return
               pendingHmrUpdates.delete(componentId)
               servedHmrUpdates.set(componentId, { timestamp, hmrModule })
-              if (live) liveComponents.set(componentId, live)
+              if (!live) return
+              const known = liveComponents.get(componentId)
+              if (known?.outdatedBy === timestamp) addLiveComponent(componentId, live)
+              // Else all pages have it, or the same from a load since the edit.
+              else liveComponents.set(componentId, { ...known, ...live })
             }
 
             // Show the errors in the page, which goes on with the component it
             // has, like the Angular CLI's. Consume the pending slot to prevent
             // repeated failed compilations on every subsequent browser request.
             const fail = (errors: ReportedError[]) => {
+              if (isOutdated()) {
+                send('')
+                return
+              }
               consume('')
               failUpdate(server, componentId, errors)
-              res.setHeader('Content-Type', 'text/javascript')
-              res.setHeader('Cache-Control', 'no-cache')
-              res.end('')
+              fileChanges.addFailure(fileId, startedAt, server)
+              send('')
             }
 
             try {
@@ -2987,8 +3121,7 @@ export function angular(options: PluginOptions = {}): Plugin[] {
               // message names, the Angular version and the file path behind
               // error locations match), same metadata evaluation (imported
               // values included), same style finishing. A class the transform
-              // did not compile, or whose template file is empty (the truncate
-              // phase of an atomic write), gets no module.
+              // did not compile gets no module.
               //
               // The compiler cannot read files, so it names the resources it
               // was not given: the class's `templateUrl` and `styleUrls`, then
@@ -3015,7 +3148,7 @@ export function angular(options: PluginOptions = {}): Plugin[] {
               const attempted = new Set<string>()
               const readTemplate = async (url: string) => {
                 const templatePath = resourcePath(dir, url)
-                let content = await readSource(templatePath)
+                let content = await readResource(templatePath)
                 if (options.templateTransform) {
                   content = options.templateTransform(content, templatePath)
                 }
@@ -3025,20 +3158,13 @@ export function angular(options: PluginOptions = {}): Plugin[] {
                 const stylePath = resourcePath(dir, url)
                 let content: string
                 try {
-                  content = await readSource(stylePath)
+                  content = await readResource(stylePath)
                 } catch {
                   return
                 }
-                try {
-                  if (resolvedConfig) {
-                    content = (await compileStyle(stylePath, content)).code
-                  }
-                  content = await finishStyle(content, stylePath, styleContext)
-                } catch (e) {
-                  errors.push(styleError(e, stylePath))
-                  content = ''
-                }
-                resources.styles[url] = [content]
+                const compiled = await compileComponentStyle(stylePath, content, styleContext)
+                if (compiled.css === undefined) errors.push(compiled.error)
+                resources.styles[url] = [compiled.css ?? '']
               }
               const known = hmrResourceUrls.get(componentId)
               if (known) {
@@ -3049,6 +3175,7 @@ export function angular(options: PluginOptions = {}): Plugin[] {
               }
 
               const compiledClassNames = [...(componentsByFile.get(fileId) ?? [])]
+              const transformOptions = transformOptionsFor(fileId, false)
               const compile = () =>
                 withModuleCache(
                   (modules) =>
@@ -3056,8 +3183,16 @@ export function angular(options: PluginOptions = {}): Plugin[] {
                       source,
                       fileId,
                       className,
-                      transformOptionsFor(fileId, false),
-                      resources as unknown as ResolvedResources,
+                      transformOptions,
+                      {
+                        ...resources,
+                        templates: Object.fromEntries(
+                          Object.entries(resources.templates).map(([url, text]) => [
+                            url,
+                            text || EMPTY_TEMPLATE,
+                          ]),
+                        ),
+                      } as unknown as ResolvedResources,
                       {
                         sourceFingerprint: componentFingerprintCache.get(fileId),
                         compiledClassNames,
@@ -3067,18 +3202,29 @@ export function angular(options: PluginOptions = {}): Plugin[] {
                   true,
                 )
               // The class's inline styles, new ones or with a changed import.
-              const compileInlineStyles = async (inline: InlineStyle[]) => {
-                if (inline.length === 0) return false
-                const { processed, changed, deps } = await processInlineStyles(
-                  fileId,
-                  inline,
-                  styleContext,
-                )
+              const addInlineStyles = ({ processed, deps }: InlineStyles) => {
                 resources.processedStyles!.push(...processed)
-                const key = inlineStylesKey(fileId)
-                registerStyleDeps(key, new Set([...(styleDepsCache.get(key) ?? []), ...deps]))
-                ownInlineStyles(fileId, deps)
-                return changed
+                addInlineStyleDeps(fileId, deps)
+              }
+              // As in `transform`. Of several classes, the styles are not known
+              // to be of this one.
+              if (
+                styleContext.config &&
+                source.includes('styles') &&
+                expectsChangedInlineStyles() &&
+                compiledClassNames.length === 1
+              ) {
+                const { inlineStyles } = await withModuleCache((modules) =>
+                  extractComponentUrls(source, fileId, transformOptions, modules, true),
+                )
+                const expected = await expectedInlineStyles(fileId, inlineStyles, styleContext)
+                if (expected) addInlineStyles(expected)
+              }
+              const compileInlineStyles = async (styles: InlineStyle[]) => {
+                if (styles.length === 0) return false
+                const inline = await processInlineStyles(fileId, styles, styleContext)
+                addInlineStyles(inline)
+                return inline.changed
               }
               let result = await compile()
               for (;;) {
@@ -3121,8 +3267,9 @@ export function angular(options: PluginOptions = {}): Plugin[] {
                 styleUrls: [...result.styleUrls, ...result.templateStyleUrls],
               }
               if (isLatest && (hasFailed || result.hmrModule)) {
-                await updateResourceUrls(fileId, className, urls, hasFailed)
+                updateResourceUrls(fileId, className, urls, hasFailed)
               }
+              fileChanges.addReader(fileId, startedAt, server)
               // A failed compile must not be served as an (empty) update
               // module — that would call `ɵɵreplaceMetadata` with no
               // callback and throw inside the listener.
@@ -3131,20 +3278,14 @@ export function angular(options: PluginOptions = {}): Plugin[] {
                 return
               }
 
-              if (result.hmrModule) {
-                // Only consume the pending slot once we have real content to
-                // serve. If we deleted unconditionally and the file was
-                // transiently empty (truncate phase of an atomic write on
-                // Linux), the next inotify event's request would find no
-                // pending entry and deliver no HMR.
+              if (result.hmrModule && !isOutdated()) {
                 consume(result.hmrModule, {
                   fingerprint: result.componentFingerprint ?? undefined,
                   resources: resourceTexts(fileId, urls, resources),
+                  inlineStyles: resources.processedStyles ?? [],
                 })
                 clearUpdateError(server, componentId)
-                res.setHeader('Content-Type', 'text/javascript')
-                res.setHeader('Cache-Control', 'no-cache')
-                res.end(result.hmrModule)
+                send(result.hmrModule)
                 return
               }
             } catch (e) {
@@ -3152,15 +3293,10 @@ export function angular(options: PluginOptions = {}): Plugin[] {
               return
             }
 
-            // Template content was empty or null for longer than `readSource`
-            // waits — either the file is in a transient state during a multi-step
-            // write (truncate phase), or the template was legitimately removed.
-            // In both cases, preserve the pending entry: a transient empty
-            // resolves on the next watcher event; a permanent removal is
-            // bounded — the next successful save will consume the entry.
-            res.setHeader('Content-Type', 'text/javascript')
-            res.setHeader('Cache-Control', 'no-cache')
-            res.end('')
+            // The file does not have the class, for longer than `readSource` waits
+            // for a file that is being saved. The next event of the file decides:
+            // the pending entry is for an update that this one may not have.
+            send('')
           }
 
           server.middlewares.use(angularComponentMiddleware)
@@ -3178,15 +3314,10 @@ export function angular(options: PluginOptions = {}): Plugin[] {
           if (NODE_MODULES_REGEX.test(id) || isDtsFile(id)) {
             return
           }
+          const startedAt = performance.now()
+          const compiledAfter = lastTimestamp
 
-          // Library builds: evict any declarations this module contributed on a
-          // previous (watch) pass before re-deriving them below. Done ahead of
-          // the decorator early-return so a class that just lost its decorator
-          // doesn't keep stale Ivy metadata in the regenerated `.d.ts`.
-          if (pluginOptions.compilationMode === 'partial') {
-            collectedDtsDeclarations.delete(id)
-            transformedTsIds.add(id)
-          }
+          if (pluginOptions.compilationMode === 'partial') transformedTsIds.add(id)
 
           // Quick check for Angular decorators - avoids parsing files without them
           // OXC handles @Component, @Directive, @NgModule, @Injectable, @Pipe, @Service.
@@ -3202,6 +3333,8 @@ export function angular(options: PluginOptions = {}): Plugin[] {
             code.includes('@Service') ||
             (code.includes('@angular/core') &&
               /\b(?:Component|Directive|NgModule|Injectable|Pipe|Service)\b/.test(code))
+          // A class that just lost its decorator (in watch mode) keeps no Ivy metadata.
+          if (!hasAngularDecorator) collectedDtsDeclarations.delete(id)
           if (viteServer && options?.ssr) {
             if (hasAngularDecorator && /\bComponent\b/.test(code)) serverComponents.add(id)
             else serverComponents.delete(id)
@@ -3291,6 +3424,7 @@ export function angular(options: PluginOptions = {}): Plugin[] {
               recordScriptDeps(id, readDeps.map(normalizeDep))
               for (const dep of readDeps) watchFile(dep, normalizeDep(dep))
               addScriptDepEdges(id, (file) => this.addWatchFile(file))
+              fileChanges.addReader(id, startedAt, viteServer)
             }
             const error = combineErrors(
               result.errors.map((e) => reportedDiagnostic(e, id)),
@@ -3298,6 +3432,7 @@ export function angular(options: PluginOptions = {}): Plugin[] {
             )
             if (error) {
               failedFiles.add(id)
+              if (viteServer) fileChanges.addFailure(id, startedAt, viteServer)
               this.error(error)
             }
             failedFiles.delete(id)
@@ -3356,21 +3491,12 @@ export function angular(options: PluginOptions = {}): Plugin[] {
               : emptyResources()
 
           const inlineStyleDeps = new Set<string>()
-          if (inlineStyles.length > 0) {
-            const errors: ReportedError[] = []
-            const inline = await processInlineStyles(
-              id,
-              inlineStyles.map((source) => ({ source })),
-              { ...styleContext, errors },
-            )
-            // An error is reported if the compiler lists the style below: not
-            // for a class that it doesn't compile.
-            if (errors.length === 0) {
-              for (const dep of inline.deps) inlineStyleDeps.add(dep)
-              plainResources(resources).processedStyles = inline.processed
-              inlineStyleFiles++
-              if (inline.changed) changedInlineStyleFiles++
-            }
+          const expected = await expectedInlineStyles(id, inlineStyles, styleContext)
+          if (expected) {
+            for (const dep of expected.deps) inlineStyleDeps.add(dep)
+            plainResources(resources).processedStyles = expected.processed
+            inlineStyleFiles++
+            if (expected.changed) changedInlineStyleFiles++
           }
 
           let result = await transformFile(code, id, transformOptions, resources)
@@ -3431,6 +3557,11 @@ export function angular(options: PluginOptions = {}): Plugin[] {
           if (stylesChanged) {
             result = await transformFile(code, id, transformOptions, resources)
           }
+          if (styleContext.errors.length > 0) {
+            // As in `registerFailedStyle`: the error may be fixed in a partial.
+            const known = styleDepsCache.get(inlineStylesKey(id)) ?? []
+            for (const dep of known) inlineStyleDeps.add(dep)
+          }
           registerStyleDeps(inlineStylesKey(id), inlineStyleDeps)
 
           // Resource deps (templates/styles) plus files the compiler read to
@@ -3452,8 +3583,8 @@ export function angular(options: PluginOptions = {}): Plugin[] {
           )
 
           // Track dependencies for resource cache invalidation and HMR.
-          // `handleHotUpdate` below dispatches based on `resourceToComponent`
-          // membership. Preprocessor deps can resolve outside the root
+          // `handleHotUpdate` below dispatches based on `templateComponentOwners`
+          // and `styleComponentOwners`. Preprocessor deps can resolve outside the root
           // (shared monorepo packages, configured include paths), so they are
           // registered with the watcher explicitly below.
           //
@@ -3482,7 +3613,6 @@ export function angular(options: PluginOptions = {}): Plugin[] {
             for (const resource of oldResources ?? []) {
               if (newDeps.has(resource)) continue
               oldResources!.delete(resource)
-              if (resourceToComponent.get(resource) === id) resourceToComponent.delete(resource)
               removeOwner(styleComponentOwners, resource, id)
               removeOwner(templateComponentOwners, resource, id)
             }
@@ -3540,6 +3670,7 @@ export function angular(options: PluginOptions = {}): Plugin[] {
                 }
               }
             }
+            fileChanges.addReader(id, startedAt, viteServer)
           }
 
           // A build (`vite build --watch`) has no `handleHotUpdate`: the
@@ -3569,6 +3700,7 @@ export function angular(options: PluginOptions = {}): Plugin[] {
           )
           if (error) {
             failedFiles.add(id)
+            if (viteServer) fileChanges.addFailure(id, startedAt, viteServer)
             watchForMissing(dependencies, this)
             this.error(error)
           }
@@ -3579,6 +3711,7 @@ export function angular(options: PluginOptions = {}): Plugin[] {
 
           // Library builds: stash the Ivy `.d.ts` member declarations for this
           // file so `dtsPlugin` can splice them into the emitted declarations.
+          // In one step: another output of the bundle may be reading them.
           if (pluginOptions.compilationMode === 'partial' && result.dtsDeclarations.length > 0) {
             collectedDtsDeclarations.set(
               id,
@@ -3588,6 +3721,8 @@ export function angular(options: PluginOptions = {}): Plugin[] {
                 namespaceImports: decl.namespaceImports,
               })),
             )
+          } else {
+            collectedDtsDeclarations.delete(id)
           }
 
           // Track component IDs for HMR — one entry per @Component class. Only of
@@ -3648,9 +3783,13 @@ export function angular(options: PluginOptions = {}): Plugin[] {
                   styleUrls: component.styleUrls,
                 }
                 hmrResourceUrls.set(componentId, urls)
-                loadComponent(componentId, {
+                const update = updateOf(componentId)
+                addLiveComponent(componentId, {
                   fingerprint: component.fingerprint,
                   resources: resourceTexts(id, urls, plainResources(resources)),
+                  inlineStyles: plainResources(resources).processedStyles ?? [],
+                  compiledAfter,
+                  ...(update > compiledAfter && { outdatedBy: update }),
                 })
               }
             }
@@ -3660,10 +3799,17 @@ export function angular(options: PluginOptions = {}): Plugin[] {
             // it from its own parse when `hmr` is on; otherwise (`server.hmr`
             // is off) no class was compiled for HMR and nothing is left out. A
             // build has no updates to check, so it is spared the parse.
+            //
+            // Only the class names travel between saves, not the decorators:
+            // the new source is read through its own `@angular/core` imports,
+            // and a change that could find a different decorator (an import) is
+            // outside the left-out values, so it already makes the two
+            // fingerprints differ.
             if (watchMode) {
               componentFingerprintCache.set(
                 id,
-                result.hmrFingerprint ?? fingerprintOf(code, id, classNamesInFile),
+                result.hmrFingerprint ??
+                  componentHmrFingerprint(code, id, [...classNamesInFile]).fingerprint,
               )
             }
           }
@@ -3732,9 +3878,12 @@ export function angular(options: PluginOptions = {}): Plugin[] {
         const servers = serversWith(readers, ctx.server)
         for (const server of servers) reloadServer(server, [file, ...readers])
 
+        const isCompiled = readers.length > 0 || pluginOptions.jit || ANGULAR_TS_REGEX.test(file)
+        await fileChanges.add(file, readers, isCompiled)
         const modules = pluginOptions.liveReload
           ? await updatePage(ctx)
           : modulesWithoutReload(ctx.file, ctx.modules)
+        fileChanges.reportDropped(file, ctx.server)
         // Vite does it for the modules that are left.
         const isComplete = modules.length > 0 && modules.length === ctx.modules.length
         if (!isComplete) {
@@ -3776,6 +3925,7 @@ export function angular(options: PluginOptions = {}): Plugin[] {
       async hotUpdate({ type, file, modules, server }) {
         // Once, not in each environment.
         if (type === 'update' || this.environment.name !== 'client') return
+        if (type === 'create') fileChanges.addCreated(file)
         // Any file may be the one that an error is about, as for Vite when an
         // import could not be resolved.
         const failedUpdates = type === 'create' ? [...updateErrors.keys()] : []
@@ -4092,12 +4242,11 @@ export function angular(options: PluginOptions = {}): Plugin[] {
       jit: pluginOptions.jit,
       exclude: options.linkerExclude,
     }),
-    pluginOptions.jit &&
-      jitPlugin({
-        inlineStylesExtension: pluginOptions.inlineStylesExtension,
-        loadStyle: loadJitStyle,
-        checkTemplate: checkJitTemplate,
-      }),
+    jitPlugin({
+      inlineStylesExtension: pluginOptions.inlineStylesExtension,
+      loadStyle: loadJitStyle,
+      checkTemplate: checkJitTemplate,
+    }),
     loadsJitCompiler && jitCompilerPlugin(() => workspaceRoot),
     serverEnvironmentPlugin({ partial: pluginOptions.compilationMode === 'partial' }),
     // The app that uses a library optimizes it, and sets `ngDevMode` and the like, as with
@@ -4108,11 +4257,13 @@ export function angular(options: PluginOptions = {}): Plugin[] {
         sourcemap: pluginOptions.sourceMap,
         thirdPartySourcemaps: pluginOptions.vendorSourceMap,
       }),
+    cspNoncePlugin(),
     ssrManifestPlugin({
       ssrEntry: options.ssrEntry,
       inlineCriticalCss: options.inlineCriticalCss,
       outputMode: options.outputMode,
       prerender: options.prerender,
+      zoneless: options.zoneless,
     }),
     asyncDownlevelPlugin({
       zoneless: options.zoneless,
@@ -4120,25 +4271,6 @@ export function angular(options: PluginOptions = {}): Plugin[] {
       partial: pluginOptions.compilationMode === 'partial',
     }),
   ].filter(Boolean) as Plugin[]
-}
-
-/**
- * The HMR fingerprint of `code` for the components the transform compiled in
- * it (`classNames`): see `componentHmrFingerprint`. If the fingerprints of the
- * old and new source are equal, the diff is contained within those components'
- * templates and styles and we can dispatch HMR instead of a full reload.
- *
- * Only the class names travel between saves, not the decorators: the new
- * source is read through its own `@angular/core` imports, and a change that
- * could find a different decorator (an import) is outside the left-out values,
- * so it already makes the two fingerprints differ.
- */
-function fingerprintOf(
-  code: string,
-  fileId: string,
-  classNames: ReadonlySet<string> | undefined,
-): string {
-  return componentHmrFingerprint(code, fileId, classNames ? [...classNames] : []).fingerprint
 }
 
 /** The tsdown plugin hooks `dtsPlugin` uses (Vite and Rolldown ignore them). */

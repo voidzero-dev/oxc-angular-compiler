@@ -1,8 +1,6 @@
 //! What the entries of a component's `imports` and `deferredImports` are, wherever they are
 //! declared, as ngtsc's metadata readers tell it.
 
-use oxc_ast::ast::PropertyDefinition;
-
 use super::*;
 use crate::component::cross_file_elision::{is_declaration_file, real_path};
 use crate::component::decorator_errors::{
@@ -23,8 +21,7 @@ pub(crate) struct ImportedClass {
 pub(crate) enum ImportedKind {
     Directive {
         is_component: bool,
-        /// `None` when it has none, or none that can be read.
-        selector: Option<String>,
+        selector: DirectiveSelector,
         /// `None` when it can't be read.
         standalone: Option<bool>,
     },
@@ -55,7 +52,8 @@ impl CrossFileAnalyzer {
         let mut refs = Vec::new();
         let mut classes = Vec::new();
         if value_refs(entry, &file, 0, &mut refs, false, false).is_some() {
-            self.inner.collect_imported(&refs, None, implicit_standalone, &mut classes, 0);
+            let read = &mut FxHashSet::default();
+            self.inner.collect_imported(&refs, None, implicit_standalone, &mut classes, read, 0);
         }
         classes
     }
@@ -121,7 +119,7 @@ impl Inner {
     ) -> Option<(String, String)> {
         let class = self.foreign_class(target)?;
         let file = self.modules.real_path(&from_file.to_string_lossy());
-        let reason = self.unimportable(&class, &file, false)?;
+        let reason = self.unimportable(&class, &file)?;
         Some((class.decl.name, reason))
     }
 
@@ -177,13 +175,14 @@ impl Inner {
         }
     }
 
-    /// Adds what `refs` are to `entry`. `None` when that can't be told.
+    /// Adds what `refs` are to `entry`. `None` when that can't be told. `is_named`: the entry is
+    /// another name for the class that they name.
     fn collect_faults(
         &self,
         refs: &[RawRef],
         owner: Option<&str>,
         list: ModuleField<'_>,
-        is_direct: bool,
+        is_named: bool,
         entry: &mut ForeignEntry,
         depth: u16,
     ) -> Option<()> {
@@ -193,14 +192,12 @@ impl Inner {
         for raw in refs {
             let class = self.resolve_ref(raw, owner, 0)?;
             let declared = self.declared(&class.decl);
-            if let Some(Declared::List { refs: items, .. } | Declared::TypeList(items)) =
-                declared.as_deref()
-            {
-                // `const X = A.forRoot()` is such a list too, as is `const X = A`.
+            // ngtsc finds no identifier for the NgModule of `A.forRoot()`.
+            let is_named = is_named && raw.method.is_none();
+            if let Some((items, is_array)) = declared.as_deref().and_then(Declared::list) {
                 let owner = class.owner.as_deref();
-                entry.is_list |= is_direct
-                    && matches!(declared.as_deref(), Some(Declared::List { is_array: true, .. }));
-                self.collect_faults(items, owner, list, false, entry, depth + 1)?;
+                entry.is_list |= depth == 0 && is_array;
+                self.collect_faults(items, owner, list, is_named && !is_array, entry, depth + 1)?;
                 continue;
             }
             let is_declaration = is_declaration_file(Path::new(&class.decl.file));
@@ -233,60 +230,72 @@ impl Inner {
                     || !self.refers_to_file(&class.decl.file, list.file)
             });
             entry.count += 1;
-            // ngtsc finds no identifier for the NgModule of `A.forRoot()`.
-            let is_direct = is_direct && raw.method.is_none();
+            // The module that the file imports it from exports it.
+            let is_imported = depth == 0 && is_named && class.owner.is_some();
             let unimportable =
-                self.unimportable(&class, list.file, is_direct).map(ForeignFaultKind::Unimportable);
+                if is_imported { None } else { self.unimportable(&class, list.file) };
+            let unimportable = unimportable.map(ForeignFaultKind::Unimportable);
             for kind in [kind, unimportable].into_iter().flatten() {
                 let name = class.decl.name.clone();
-                entry.faults.push(ForeignFault { name, kind, is_direct });
+                entry.faults.push(ForeignFault { name, kind, is_named });
             }
         }
         Some(())
     }
 
-    /// Why `file` can't import `class`, which the output has to name through a new import: a
-    /// package that doesn't export it, or a relative path that leaves the `rootDirs` of the
-    /// tsconfig (ngtsc's `AbsoluteModuleStrategy` and `LogicalProjectStrategy`). `is_direct`:
-    /// `file` imports it.
-    fn unimportable(&self, class: &ClassRef, file: &str, is_direct: bool) -> Option<String> {
+    /// ngtsc's reason why `file` can't import `class`, which the output has to name through a new
+    /// import: a package that doesn't export it (`AbsoluteModuleStrategy`), or a relative path to a
+    /// file that doesn't, or that is outside of the `rootDirs` of the tsconfig
+    /// (`LogicalProjectStrategy`). `None` as well when that can't be told.
+    pub(super) fn unimportable(&self, class: &ClassRef, file: &str) -> Option<String> {
+        let decl = &class.decl;
         // ngtsc has another error for a class without a name.
-        if class.decl.name == "default" {
+        if decl.name == "default" || decl.file == file {
             return None;
         }
         let Some(module) = &class.owner else {
-            let roots = self.modules.tsconfig()?.compiler_options.root_dirs.as_deref()?;
-            let path = self.modules.real_path(&class.decl.file);
-            let is_inside = |root: &Path| {
-                // No path in a `node_modules` directory below it is.
-                Path::new(&path).strip_prefix(root).is_ok_and(|inner| {
-                    inner.components().all(|part| part.as_os_str() != "node_modules")
-                })
-            };
-            if class.decl.file == file
-                || roots.is_empty()
-                || roots
-                    .iter()
-                    .any(|root| is_inside(root) || is_inside(Path::new(&real_path(root))))
-            {
+            if self.is_outside_root_dirs(&decl.file) {
+                let path = self.diagnostic_path(&decl.file);
+                return Some(format!("The file {path} is outside of the configured 'rootDir'."));
+            }
+            if self.export_name(&decl.file, decl).is_some() || !self.exports_are_known(&decl.file) {
                 return None;
             }
-            let path = path.replace('\\', "/");
-            return Some(format!("The file {path} is outside of the configured 'rootDir'."));
+            let path = self.diagnostic_path(&decl.file);
+            return Some(format!("The symbol is not exported from {path}."));
         };
         // The module is one that `file` names: another file can resolve it to another package.
-        if is_direct || !self.file_exports(file)?.import_specs.contains(module) {
+        if !self.file_exports(file)?.import_specs.contains(module) {
             return None;
         }
         let entry = self.resolve_types(file, module)?;
-        if self.find_export(&entry, &class.decl.name).as_ref() == Some(&class.decl)
-            || self.export_name(&entry, &class.decl).is_some()
-            || !self.exports_are_known(&entry)
-        {
+        if self.export_name(&entry, decl).is_some() || !self.exports_are_known(&entry) {
             return None;
         }
-        let entry = self.modules.real_path(&entry).replace('\\', "/");
+        let entry = self.diagnostic_path(&entry);
         Some(format!("The symbol is not exported from {entry} (module '{module}')."))
+    }
+
+    fn is_outside_root_dirs(&self, file: &str) -> bool {
+        let roots = self.modules.tsconfig();
+        let Some(roots) = roots.and_then(|config| config.compiler_options.root_dirs.as_deref())
+        else {
+            return false;
+        };
+        let path = self.modules.real_path(file);
+        let is_inside = |root: &Path| {
+            // No path in a `node_modules` directory below it is.
+            Path::new(&path).strip_prefix(root).is_ok_and(|inner| {
+                inner.components().all(|part| part.as_os_str() != "node_modules")
+            })
+        };
+        !roots.is_empty()
+            && !roots.iter().any(|root| is_inside(root) || is_inside(Path::new(&real_path(root))))
+    }
+
+    /// `file` as TypeScript writes it.
+    fn diagnostic_path(&self, file: &str) -> String {
+        self.modules.real_path(file).replace('\\', "/")
     }
 
     /// Whether `from` imports `target`, also for types only, directly or through other files.
@@ -301,7 +310,8 @@ impl Inner {
                 continue;
             }
             let Some(exports) = self.file_exports(&file) else { continue };
-            let specs = exports.import_specs.iter().chain(&exports.loads);
+            let loads = exports.loads.iter().map(|load| &load.spec);
+            let specs = exports.import_specs.iter().chain(loads);
             pending.extend(specs.filter_map(|spec| self.resolve_types(&file, spec)));
         }
         false
@@ -331,13 +341,10 @@ impl Inner {
         }
         let file = &class.decl.file;
         let callees = self.parsed_file(file)?.with(|_, program, consts| {
-            let field = static_field(find_class(program, &class.decl.name)?, "ɵmod")?;
-            let TSType::TSTypeReference(ty) = &field.type_annotation.as_ref()?.type_annotation
-            else {
-                return None;
-            };
-            let [_, _, _, TSType::TSTupleType(exports)] =
-                ty.type_arguments.as_ref()?.params.as_slice()
+            let class = find_class(program, &class.decl.name)?;
+            let mut types = class.body.body.iter().filter_map(declaration_type);
+            let (_, [_, _, _, TSType::TSTupleType(exports)]) =
+                types.find(|(field, _)| *field == "ɵmod")?
             else {
                 return None;
             };
@@ -406,17 +413,22 @@ impl Inner {
         let is_typescript = path
             .extension()
             .is_some_and(|extension| ["ts", "tsx", "mts", "cts"].iter().any(|ts| extension == *ts));
-        if !is_typescript || decl.name == "default" {
+        if !is_typescript {
             return None;
         }
         self.parsed_file(&decl.file)?.with(|_, program, consts| {
+            if decl.name == "default" {
+                return has_nameless_default_class(program).then_some(Undeclared::NoClass);
+            }
             let Some(class) = find_class(program, &decl.name) else {
                 return is_opaque_value(program, &decl.name).then_some(Undeclared::NoClass);
             };
             if is_declaration_file(path) {
-                let is_compiled = ["ɵcmp", "ɵdir", "ɵpipe", "ɵmod"]
-                    .iter()
-                    .any(|field| static_field(class, field).is_some());
+                let is_compiled = class.body.body.iter().any(|element| {
+                    static_field(element).is_some_and(|(field, _)| {
+                        ["ɵcmp", "ɵdir", "ɵpipe", "ɵmod"].contains(&field)
+                    })
+                });
                 return Some(if is_compiled {
                     Undeclared::Compiled
                 } else {
@@ -430,12 +442,15 @@ impl Inner {
         })
     }
 
+    /// Adds what `refs` name to `classes`. A list that is in `read` has been read: another time, it
+    /// has the same classes, and it can lead back to itself.
     fn collect_imported(
         &self,
         refs: &[RawRef],
         owner: Option<&str>,
         implicit_standalone: bool,
         classes: &mut Vec<ImportedClass>,
+        read: &mut FxHashSet<Decl>,
         depth: u16,
     ) {
         if depth > MAX_EXPORT_CHAIN {
@@ -448,21 +463,18 @@ impl Inner {
                 continue;
             };
             let declared = self.declared(&class.decl);
-            if let Some(Declared::List { refs: items, .. } | Declared::TypeList(items)) =
-                declared.as_deref()
-            {
-                let owner = class.owner.as_deref();
-                self.collect_imported(items, owner, implicit_standalone, classes, depth + 1);
+            if let Some((items, _)) = declared.as_deref().and_then(Declared::list) {
+                if read.insert(class.decl) {
+                    let (owner, depth) = (class.owner.as_deref(), depth + 1);
+                    self.collect_imported(items, owner, implicit_standalone, classes, read, depth);
+                }
                 continue;
             }
             let kind = match declared.as_deref() {
                 Some(Declared::Directive { is_component, selector, standalone, .. }) => {
                     ImportedKind::Directive {
                         is_component: *is_component,
-                        selector: match selector {
-                            DirectiveSelector::Is(selector) => Some(selector.clone()),
-                            DirectiveSelector::Missing | DirectiveSelector::Unknown => None,
-                        },
+                        selector: selector.clone(),
                         standalone: standalone.known(implicit_standalone),
                     }
                 }
@@ -493,9 +505,18 @@ impl Inner {
     }
 }
 
+/// Whether `program` has an `export default class {}`, which ngtsc takes for no class.
+fn has_nameless_default_class(program: &Program<'_>) -> bool {
+    program.body.iter().any(|statement| {
+        matches!(statement, Statement::ExportDefaultDeclaration(decl)
+            if matches!(&decl.declaration, ExportDefaultDeclarationKind::ClassDeclaration(class)
+                if class.id.is_none()))
+    })
+}
+
 /// A declaration that has no scope to read.
 enum Undeclared {
-    /// A variable with neither a value nor a type that tells one.
+    /// A class without a name, or a variable with neither a value nor a type that tells one.
     NoClass,
     /// A class without an Angular decorator, or a field of a compiled one.
     Undecorated,
@@ -576,17 +597,4 @@ fn call_ref(call: &Expression<'_>, file: &str) -> Option<RawRef> {
     let Expression::StaticMemberExpression(member) = evaluated(&call.callee) else { return None };
     let class = value_ref(evaluated(&member.object), file)?;
     Some(RawRef { method: Some(member.property.name.to_string()), ..class })
-}
-
-/// The static field `name` of a declaration file's `class`.
-fn static_field<'p, 'a>(class: &'p Class<'a>, name: &str) -> Option<&'p PropertyDefinition<'a>> {
-    class.body.body.iter().find_map(|element| match element {
-        ClassElement::PropertyDefinition(property)
-            if property.r#static
-                && matches!(&property.key, PropertyKey::StaticIdentifier(key) if key.name == name) =>
-        {
-            Some(&**property)
-        }
-        _ => None,
-    })
 }

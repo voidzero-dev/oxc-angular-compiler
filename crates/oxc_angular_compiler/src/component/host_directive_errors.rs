@@ -8,13 +8,15 @@ use oxc_allocator::Allocator;
 use oxc_ast::ast::{Class, Expression};
 use oxc_diagnostics::OxcDiagnostic;
 use oxc_span::GetSpan;
+use rustc_hash::FxHashSet;
 
 use super::class_errors::{LocalKind, local_kind, reference_origin};
 use crate::diagnostics::{ErrorCode, ng_error};
 use crate::directive::{
-    Evaluator, HostDirectiveDeclaration, RefKind, StringConsts, Value, declared_bindings,
-    evaluate_host_directives,
+    Evaluator, HostDirectiveDeclaration, RefKind, StringConsts, Value, angular_decorator_config,
+    config_property, declared_bindings, evaluate_host_directives,
 };
+use crate::parser::MAX_CALL_STACK_ERROR;
 
 /// What the checks read a file with.
 #[derive(Clone, Copy)]
@@ -131,6 +133,64 @@ impl Binding {
     }
 }
 
+/// Follows the base classes and the host directives of a directive, and theirs, as ngtsc does to
+/// match them: it doesn't end when they lead back to a class.
+#[derive(Default)]
+pub struct HostDirectiveWalk {
+    /// The classes that lead to the one that is read, the first one first.
+    path: std::vec::Vec<*const ()>,
+    read: FxHashSet<*const ()>,
+}
+
+impl HostDirectiveWalk {
+    /// How many classes are followed: each takes a part of the stack.
+    const MAX_PATH: usize = 100;
+
+    /// Whether `class`, of the file that `consts` are of, leads to a class that leads to itself.
+    pub fn is_circular<'a>(&mut self, class: &'a Class<'a>, consts: &StringConsts<'a>) -> bool {
+        let id = std::ptr::from_ref(class).cast();
+        if self.path.contains(&id) {
+            return true;
+        }
+        if self.path.len() == Self::MAX_PATH || !self.read.insert(id) {
+            return false;
+        }
+        let Some((config, _)) = angular_decorator_config(class, consts) else { return false };
+        let host_directives = config.and_then(|config| config_property(config, "hostDirectives"));
+        if host_directives.is_none() && class.heritage.is_none() {
+            return false;
+        }
+        self.path.push(id);
+        let evaluator = Evaluator::with_forward_refs(consts);
+        let is_circular = class.heritage.as_ref().is_some_and(|heritage| {
+            self.reference_is_circular(&evaluator.evaluate(&heritage.expression), consts)
+        }) || host_directives.is_some_and(|expr| {
+            let Value::Array(entries) = evaluator.evaluate(expr) else { return false };
+            entries.iter().any(|entry| {
+                let class = match entry {
+                    Value::Object(_) => entry.prop("directive").map(|prop| &prop.value),
+                    entry => Some(entry),
+                };
+                class.is_some_and(|class| self.reference_is_circular(class, consts))
+            })
+        });
+        self.path.pop();
+        is_circular
+    }
+
+    fn reference_is_circular<'a>(&mut self, class: &Value<'a>, consts: &StringConsts<'a>) -> bool {
+        match class {
+            Value::Forward(class) => self.reference_is_circular(class, consts),
+            Value::Reference { kind: RefKind::Class(class), .. } => self.is_circular(class, consts),
+            #[cfg(feature = "cross_file_elision")]
+            Value::Reference { kind: RefKind::Import { target: Some(target), .. }, .. } => {
+                consts.resolver().is_some_and(|resolver| resolver.is_circular_host(target, self))
+            }
+            _ => false,
+        }
+    }
+}
+
 /// The errors of the `hostDirectives` array `expr`.
 pub(super) fn host_directive_errors<'a>(
     expr: &'a Expression<'a>,
@@ -160,6 +220,27 @@ pub(super) fn host_directive_errors<'a>(
             );
             continue;
         };
+        let mut walk = HostDirectiveWalk::default();
+        let is_circular = match &entry.declaration {
+            Some(HostDirectiveDeclaration::Local(class)) => walk.is_circular(class, file.consts),
+            #[cfg(feature = "cross_file_elision")]
+            Some(HostDirectiveDeclaration::Imported(target)) => file
+                .consts
+                .resolver()
+                .is_some_and(|resolver| resolver.is_circular_host(target, &mut walk)),
+            None => false,
+        };
+        if is_circular {
+            // Before v21, ngtsc fails only for the component that uses the directive.
+            let is_error = file.consts.angular_version().is_none_or(|version| version.major >= 21);
+            let error = if is_error { OxcDiagnostic::error::<&str> } else { OxcDiagnostic::warn };
+            errors.push(
+                error(MAX_CALL_STACK_ERROR)
+                    .with_help(format!("The host directives of '{name}' lead back to themselves."))
+                    .with_label(origin),
+            );
+            continue;
+        }
         if !is_standalone {
             report(
                 ErrorCode::HostDirectiveNotStandalone,

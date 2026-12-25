@@ -27,12 +27,12 @@ use oxc_ast::ast::{
     TSNamespaceDeclarationBody, TSSignature,
 };
 use oxc_semantic::{Scoping, SemanticBuilder};
-use oxc_span::SourceType;
 use rustc_hash::{FxHashMap, FxHashSet};
 
 use super::modules::{FileId, Searched};
 use super::{CrossFileAnalyzer, Inner, MAX_EXPORT_CHAIN};
 use crate::component::ambient_enum_reads::{EnumMembers, enum_members};
+use crate::component::value_types::may_be_class;
 
 /// Names in one scope: a file's top level, or the exported members of the
 /// namespaces of one name.
@@ -55,6 +55,8 @@ struct Binding {
     /// A value declares the name: a class, function, variable, plain enum,
     /// `import X = require(...)` or a namespace holding more than types.
     value_decl: bool,
+    /// The type of the value may have a construct signature.
+    may_be_class: bool,
     /// A plain enum, a type alias or an interface that can be called declares
     /// the name (see [`ExportedType::declared`]).
     described: bool,
@@ -110,6 +112,10 @@ pub(crate) struct ExportedType {
     /// Where a plain enum, a type alias or an interface that can be called is
     /// declared: the declaration says what such a type is at runtime.
     pub(crate) declared: Option<TypeDeclaration>,
+    /// Whether it is a type merged with a value that is no class: TypeScript
+    /// then describes the type (`interface X` and `const X = new
+    /// InjectionToken<X>('x')`).
+    pub(crate) is_type_first: bool,
 }
 
 /// A type that a file declares.
@@ -167,7 +173,7 @@ pub(super) struct EnumShape {
     /// is an `export type *`.
     stars: Vec<(String, bool)>,
     /// `export =`: the module's exports can't be read.
-    opaque: bool,
+    pub(super) opaque: bool,
     /// The exports written with `type` (`export type { X }`): the module has
     /// no value under that name, whatever the name ends at.
     type_only_exports: FxHashSet<String>,
@@ -245,6 +251,7 @@ impl CrossFileAnalyzer {
                     file: end.file,
                     path: path().map(ToString::to_string).collect(),
                 }),
+                is_type_first: binding.type_decl && !binding.may_be_class,
             }
         };
         let end = self.inner.export_path(file, path, 0, &mut walked, &at_end).unwrap_or_default();
@@ -399,11 +406,6 @@ pub(crate) fn can_be_called(members: &[TSSignature<'_>]) -> bool {
     members.iter().any(|member| matches!(member, TSSignature::TSCallSignatureDeclaration(_)))
 }
 
-/// The [`EnumShape`] of `program`, a file of `source_type`.
-pub(super) fn enum_shape_of(program: &Program<'_>, source_type: SourceType) -> EnumShape {
-    collect_enum_shape(program, source_type.is_typescript_definition())
-}
-
 /// The scoping of a file with its enum members evaluated, built for the
 /// first `const enum`: few files have one.
 struct EnumValues<'p, 'a> {
@@ -482,6 +484,7 @@ impl Binding {
         self.enum_members.extend(other.enum_members);
         self.type_decl |= other.type_decl;
         self.value_decl |= other.value_decl;
+        self.may_be_class |= other.may_be_class;
         self.described |= other.described;
         self.value_from_aliases |= other.value_from_aliases;
         self.local_only &= other.local_only;
@@ -502,10 +505,10 @@ impl Binding {
     }
 }
 
-/// The [`EnumShape`] of `program`. `declaration_file` is whether it is a
-/// `.d.ts` file (see [`crate::util::exports_every_declaration`]).
-fn collect_enum_shape(program: &Program<'_>, declaration_file: bool) -> EnumShape {
-    let export_context = declaration_file && crate::util::exports_every_declaration(program);
+/// The [`EnumShape`] of `program`.
+pub(super) fn collect_enum_shape(program: &Program<'_>) -> EnumShape {
+    let declaration_file = program.source_type.is_typescript_definition();
+    let export_context = crate::util::exports_every_declaration(program);
     let mut shape = EnumShape::default();
     let values = &EnumValues { program, scoping: OnceCell::new() };
     let mut walk = Walk { values, next_block: 0, blocks: Vec::new() };
@@ -582,7 +585,7 @@ fn collect_enum_shape(program: &Program<'_>, declaration_file: bool) -> EnumShap
                         Export::Local(id.name.into_string())
                     }
                     ExportDefaultDeclarationKind::ClassDeclaration(class) => {
-                        default_value(&mut shape, class.id.as_ref());
+                        default_value(&mut shape, class.id.as_ref()).may_be_class = true;
                         continue;
                     }
                     ExportDefaultDeclarationKind::FunctionDeclaration(function) => {
@@ -618,10 +621,15 @@ const UNNAMED_DEFAULT: &str = "*default*";
 
 /// Export the class or function `id` as `default`, also where an
 /// `export default interface` came first: TypeScript merges them.
-fn default_value(shape: &mut EnumShape, id: Option<&BindingIdentifier<'_>>) {
+fn default_value<'s>(
+    shape: &'s mut EnumShape,
+    id: Option<&BindingIdentifier<'_>>,
+) -> &'s mut Binding {
     let name = id.map_or(UNNAMED_DEFAULT, |id| id.name.as_str());
-    shape.locals.entry(name.to_string()).or_default().value_decl = true;
     shape.exports.insert("default".to_string(), Export::Local(name.to_string()));
+    let binding = shape.locals.entry(name.to_string()).or_default();
+    binding.value_decl = true;
+    binding
 }
 
 fn add_export(shape: &mut EnumShape, name: &str, how: Export) {
@@ -687,7 +695,9 @@ fn declare_in(
         }
         Declaration::ClassDeclaration(class) => {
             if let Some(id) = &class.id {
-                bind(scope, names, &id.name).value_decl = true;
+                let binding = bind(scope, names, &id.name);
+                binding.value_decl = true;
+                binding.may_be_class = true;
             }
         }
         Declaration::FunctionDeclaration(func) => {
@@ -698,7 +708,9 @@ fn declare_in(
         Declaration::VariableDeclaration(vars) => {
             for var in &vars.declarations {
                 for id in var.id.get_binding_identifiers() {
-                    bind(scope, names, &id.name).value_decl = true;
+                    let binding = bind(scope, names, &id.name);
+                    binding.value_decl = true;
+                    binding.may_be_class |= may_be_class(var);
                 }
             }
         }
@@ -721,6 +733,7 @@ fn declare_in(
                 binding.alias_blocks.clone_from(&walk.blocks);
             } else {
                 binding.value_decl = true;
+                binding.may_be_class = true;
             }
         }
         Declaration::TSExternalModuleDeclaration(_) | Declaration::TSGlobalDeclaration(_) => {}

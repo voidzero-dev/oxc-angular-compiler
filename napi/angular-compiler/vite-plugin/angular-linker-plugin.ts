@@ -1,5 +1,5 @@
 import { createHash } from 'node:crypto'
-import { existsSync, readFileSync } from 'node:fs'
+import { existsSync } from 'node:fs'
 import { homedir } from 'node:os'
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path'
 
@@ -7,6 +7,7 @@ import { linkAngularPackage, type AngularVersion, type LinkResult } from '#bindi
 import type { DevEnvironment, EnvironmentModuleNode, Plugin, ViteDevServer } from 'vite'
 
 import { describeDiagnostic } from './utils/diagnostic.js'
+import { readPackageJson } from './utils/package-json.js'
 import { readsSourcemap } from './utils/sourcemap.js'
 
 /**
@@ -99,14 +100,10 @@ function createPackageNameResolver(): {
     name = null
     const pkgPath = join(dir, 'package.json')
     if (existsSync(pkgPath)) {
-      try {
-        const raw = readFileSync(pkgPath, 'utf-8')
-        const value: unknown = JSON.parse(raw.charCodeAt(0) === 0xfeff ? raw.slice(1) : raw).name
-        if (typeof value === 'string' && value !== '') {
-          name = value
-        }
-      } catch {
-        // Not readable or not JSON: look further up.
+      // Not readable or not JSON: look further up.
+      const value = readPackageJson(pkgPath)?.name
+      if (typeof value === 'string' && value !== '') {
+        name = value
       }
     }
     cache.set(dir, name)

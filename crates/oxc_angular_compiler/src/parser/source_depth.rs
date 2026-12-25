@@ -25,7 +25,10 @@ const OPERATOR: u32 = 1;
 /// a `>` can end them: `[a < 0, a < 1, a > 0, a > 1]` nests 2 levels deep there, too, and
 /// `[a < 0, a < 1]` is flat.
 pub(super) fn nests_at_most(source: &str, limit: usize) -> bool {
-    quick_depth(source.as_bytes()) <= limit || depth(source.as_bytes()) <= limit
+    // A level takes a byte at least, so most files need no look at their text.
+    source.len() <= limit
+        || quick_depth(source.as_bytes()) <= limit
+        || depth(source.as_bytes()) <= limit
 }
 
 /// [`depth`] or more, for a hundredth of what a compilation takes (`depth` takes 10 times as
@@ -65,7 +68,7 @@ fn quick_depth(source: &[u8]) -> usize {
         brackets = opened.saturating_sub((u32::from(close) + u32::from(parens)) * LEVEL);
         chains = if ends > 0 { units } else { chains + units };
     };
-    let (blocks, rest) = source.as_chunks::<64>();
+    let (blocks, rest) = source.as_chunks::<128>();
     blocks.iter().for_each(|block| read(block));
     read(rest);
     // An `else {` nests no deeper than its bracket, which ends before the next `else`.
@@ -403,6 +406,7 @@ mod tests {
     fn depth(source: &str) -> usize {
         let depth = super::depth(source.as_bytes());
         assert!(depth <= quick_depth(source.as_bytes()), "{depth}: {source}");
+        assert!(depth <= source.len(), "{depth}: {source}");
         depth
     }
 
@@ -556,6 +560,7 @@ mod tests {
     fn a_long_source_is_quickly_seen_not_to_nest() {
         let source = "if (a) {\n  b = c(d => [d ? e.f : g]);\n} else {\n  h();\n}\n".repeat(5000);
         let depth = quick_depth(source.as_bytes());
-        assert!((3..30).contains(&depth), "{depth}");
+        // Far from the limit, so that the slow count is not needed.
+        assert!((3..crate::parser::MAX_SOURCE_DEPTH / 100).contains(&depth), "{depth}");
     }
 }

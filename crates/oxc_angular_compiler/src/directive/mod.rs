@@ -70,8 +70,8 @@ pub(crate) use dts_type::{quote as ts_string_literal, quote_literal as quote_str
 pub(crate) use evaluator::ForeignRef;
 #[cfg(feature = "cross_file_elision")]
 pub(crate) use evaluator::{
-    Budget, DeclarationKind, ImportValueResolver, TransformFunction, binary as binary_operation,
-    es_global_function_param, imported_transform_type, is_es_global,
+    Budget, DeclarationKind, ImportValueResolver, MAX_DEPTH, TransformFunction,
+    binary as binary_operation, es_global_function_param, imported_transform_type, is_es_global,
     to_js_string as primitive_to_string, unary as unary_operation,
 };
 pub(crate) use evaluator::{

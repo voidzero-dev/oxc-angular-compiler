@@ -23,12 +23,13 @@
 //! them), and only through Angular's own `@Component`, found by its
 //! `@angular/core` import like the transform finds it.
 
-use std::hash::{DefaultHasher, Hasher};
+use std::hash::Hasher;
 
 use oxc_allocator::Allocator;
 use oxc_ast::ast::{Class, ObjectPropertyKind, PropertyKey};
 use oxc_parser::Parser;
 use oxc_span::{GetSpan, SourceType, Span};
+use rustc_hash::FxHasher;
 
 use super::decorator::find_component_decorator;
 use crate::directive::{StringConsts, collect_string_consts};
@@ -195,27 +196,18 @@ fn hot_field(property: &ObjectPropertyKind<'_>) -> Option<(&'static str, Span)> 
     Some((name, property.value.span()))
 }
 
-/// Two independently seeded 64-bit SipHashes plus the length. Both
-/// fingerprints of a comparison come from the same build, so the std
-/// hasher's fixed keys are enough; it is not meant to resist an attacker.
+/// The hash and the length of some text. Both fingerprints of a comparison come
+/// from the same build, so any hash is enough; it is not meant to resist an
+/// attacker.
+#[derive(Default)]
 struct Hash {
-    first: DefaultHasher,
-    second: DefaultHasher,
+    hasher: FxHasher,
     length: usize,
-}
-
-impl Default for Hash {
-    fn default() -> Self {
-        let mut second = DefaultHasher::new();
-        second.write_u64(0x9e37_79b9_7f4a_7c15);
-        Self { first: DefaultHasher::new(), second, length: 0 }
-    }
 }
 
 impl Hash {
     fn write(&mut self, bytes: &[u8]) {
-        self.first.write(bytes);
-        self.second.write(bytes);
+        self.hasher.write(bytes);
         self.length += bytes.len();
     }
 
@@ -225,6 +217,6 @@ impl Hash {
     }
 
     fn finish(&self) -> String {
-        format!("{:016x}{:016x}-{:x}", self.first.finish(), self.second.finish(), self.length)
+        format!("{:016x}-{:x}", self.hasher.finish(), self.length)
     }
 }

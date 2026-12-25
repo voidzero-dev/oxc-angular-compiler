@@ -518,6 +518,24 @@ impl AngularVersion {
         self.is_at_least(21, 0, 1)
     }
 
+    /// Check if ngtsc's `signalMetadataTransform` gives the options of a signal
+    /// the `debugName` as a property for dev mode only (v21.0.1+). Before, it
+    /// wrote them twice: `...(ngDevMode ? [{ debugName: "x", …o }] : [{ …o }])`.
+    pub fn spreads_debug_name(&self) -> bool {
+        self.is_at_least(21, 0, 1)
+    }
+
+    /// Check if ngtsc's `signalMetadataTransform` adds no argument in
+    /// production to a signal without options: `...(ngDevMode ? [{ … }] : [])`.
+    /// v21.0.1, v21.0.2 and v21.1.0-next.0 gave it an empty object.
+    pub fn adds_no_empty_signal_options(&self) -> bool {
+        !self.spreads_debug_name()
+            || self.fixed_since(&[
+                Self::new(21, 0, 3),
+                Self::new(21, 1, 0).with_prerelease(Prerelease::Next(1)),
+            ])
+    }
+
     /// Check if ngtsc's `signalMetadataTransform` also names a required query
     /// (`viewChild.required('x')`; v22.0.6+ / v22.1.0-next.5+). Before, it
     /// took the locator for the options of the call and left it alone.
@@ -2076,6 +2094,18 @@ pub struct ScopeClass {
     pub import: Option<String>,
 }
 
+impl ScopeClass {
+    /// What ngtsc's messages call it.
+    pub(crate) fn kind_name(&self) -> &'static str {
+        match &self.kind {
+            Some(ScopeKind::Directive { is_component: true, .. }) => "component",
+            Some(ScopeKind::Pipe { .. }) => "pipe",
+            Some(ScopeKind::NgModule) => "NgModule",
+            _ => "directive",
+        }
+    }
+}
+
 /// The scope of a component: every class once, in ngtsc's order, without the component itself.
 #[derive(Debug, Clone, Default)]
 pub struct ComponentScope {
@@ -2096,7 +2126,8 @@ pub struct ScopeClassUse {
     pub unnamed: Option<String>,
     /// Whether the file declares it after the component.
     pub is_declared_later: bool,
-    /// Whether it may not exist yet when the file runs: its file loads this one.
+    /// Whether a class that takes an import of its own may not exist yet when the file runs: its
+    /// file loads this one.
     pub loads_back: bool,
     pub bindings: std::sync::Arc<DirectiveBindings>,
 }
@@ -2128,6 +2159,9 @@ pub trait ComponentScopes {
 
     /// What the declaration of a component whose class ends at `end` says of `class`.
     fn class_use(&self, class: &ScopeClass, end: u32) -> ScopeClassUse;
+
+    /// Whether an import of the file that declares `class` closes a cycle of ngtsc's import graph.
+    fn creates_cycle(&self, class: &ScopeClass) -> bool;
 }
 
 #[cfg(test)]

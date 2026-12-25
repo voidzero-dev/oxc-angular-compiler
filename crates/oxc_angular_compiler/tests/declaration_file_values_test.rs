@@ -369,13 +369,20 @@ fn a_declaration_file_outside_a_package_is_a_dependency() {
 }
 
 /// `declare const` without `export` is an export of a declaration file that has
-/// no `export {}`.
+/// no `export {}` or `export default` of a value.
 #[test]
 fn a_declaration_file_exports_what_it_declares() {
     let dir = consts();
-    for (rest, expected) in
-        [("", None), ("export {};", Some(format!("selector must be a string {UNKNOWN}")))]
-    {
+    let unknown = || Some(format!("selector must be a string {UNKNOWN}"));
+    for (rest, expected) in [
+        ("", None),
+        ("export default class Q {}", None),
+        ("export default function f(): void;", None),
+        ("export default interface I {}", None),
+        ("export {};", unknown()),
+        ("export default A1;", unknown()),
+        ("export * from './star';", unknown()),
+    ] {
         let types =
             format!("declare const A1: \"a1-a\";\nexport declare const B1: \"b\";\n{rest}\n");
         write(&dir, "node_modules/all/index.d.ts", &types);
@@ -386,5 +393,23 @@ fn a_declaration_file_exports_what_it_declares() {
              @Component({selector: A1 + B1, template: ''}) export class A {}",
         );
         assert_eq!(errors(&result), expected.into_iter().collect::<Vec<_>>(), "{rest}");
+    }
+}
+
+/// ngtsc can't tell what a module with `export =`, or of JSON, doesn't export.
+#[test]
+fn a_module_that_is_one_value_has_no_known_exports() {
+    let dir = consts();
+    let types = "declare namespace N { const Z: \"z-z\"; }\nexport = N;\n";
+    write(&dir, "node_modules/one/index.d.ts", types);
+    write(&dir, "src/value.json", r#"{"sel": "j-j"}"#);
+    write(&dir, "src/list.json", r#"["sel"]"#);
+    for module in ["one", "./value.json", "./list.json"] {
+        let source = format!(
+            "import * as one from '{module}';\n\
+             @Component({{selector: one.Z, template: ''}}) export class A {{}}"
+        );
+        let expected = [format!("selector must be a string {UNKNOWN}")];
+        assert_eq!(errors(&transform(&dir, None, &source)), expected, "{module}");
     }
 }

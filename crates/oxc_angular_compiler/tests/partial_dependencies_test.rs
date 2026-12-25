@@ -658,3 +658,82 @@ import { MISSING } from './missing';
     let list = r#"[{kind:"directive",type:i1.Other,selector:"[other]"},{kind:"directive",type:MISSING,selector:"*"}]"#;
     check(&result.code, &[("C", list, "")]);
 }
+
+/// The messages for a component of `src/app.ts` and its NgModule, which imports the one of
+/// `src/b.ts` through `src/bm.ts`; `imports` is what `src/b.ts` and `src/c.ts` begin with.
+#[cfg(feature = "cross_file_elision")]
+fn cycle_errors(template: &str, imports: [&str; 2]) -> Vec<String> {
+    let dir = TempDir::new().unwrap();
+    std::fs::create_dir(dir.path().join("src")).unwrap();
+    let write = |name: &str, text: String| {
+        std::fs::write(dir.path().join("src").join(name), text).unwrap();
+    };
+    write(
+        "b.ts",
+        format!(
+            "{}
+import {{ Component, Pipe }} from '@angular/core';
+@Component({{ selector: 'b-b', template: '', standalone: false }}) export class B {{}}
+@Pipe({{ name: 'p', standalone: false }}) export class P {{ transform(v: any) {{ return v; }} }}
+",
+            imports[0]
+        ),
+    );
+    write("c.ts", format!("{}\nexport const c = 1;\n", imports[1]));
+    // It loads nothing, and ngtsc's graph has no declaration files.
+    write("d.d.ts", "export * from './app';\nexport declare const d: 1;\n".to_string());
+    write(
+        "bm.ts",
+        "import { NgModule } from '@angular/core';
+import { B, P } from './b';
+@NgModule({ declarations: [B, P], exports: [B, P] }) export class BM {}
+"
+        .to_string(),
+    );
+    let source = format!(
+        "import {{ Component, NgModule }} from '@angular/core';
+import {{ BM }} from './bm';
+@Component({{ selector: 'a-a', template: '{template}', standalone: false }}) export class A {{}}
+@NgModule({{ declarations: [A], imports: [BM] }}) export class AM {{}}
+"
+    );
+    let result = transform_in(&dir, &source, None);
+    result.diagnostics.iter().map(ToString::to_string).collect()
+}
+
+/// NG3003 of a build that can't set the scope of a component from its NgModule.
+#[cfg(feature = "cross_file_elision")]
+#[test]
+fn an_import_that_would_close_a_cycle_is_an_error() {
+    let message = "One or more import cycles would need to be created to compile this component, \
+                   which is not supported by the current compiler configuration.";
+    let cycles = [
+        ("<b-b/>", ["import { A } from './app';", ""]),
+        ("{{ 1 | p }}", ["import './app';", ""]),
+        ("<b-b/>", ["import './c';", "export * from './app';"]),
+        // ngtsc's graph has these, though they load nothing.
+        ("<b-b/>", ["export type { A } from './app';", ""]),
+        ("<b-b/>", ["export type * from './c';", "export { type A } from './app';"]),
+        ("@defer { <b-b/> } @placeholder { <b-b/> }", ["import './app';", ""]),
+    ];
+    for (template, imports) in cycles {
+        let errors = cycle_errors(template, imports);
+        let [error] = &errors[..] else { panic!("{template} {imports:?}: {errors:?}") };
+        assert!(error.starts_with(message), "{error}");
+    }
+    let none = [
+        ("<b-b/>", ["import type { A } from './app';", ""]),
+        ("<b-b/>", ["import { type A } from './app';", ""]),
+        ("<b-b/>", ["import {} from './app';", ""]),
+        ("<b-b/>", ["import './c';", ""]),
+        ("<b-b/>", ["import { d } from './d';", ""]),
+        ("<b-b/>", ["export * from './d';", ""]),
+        ("<b-b/>", ["import './c';", "import { d } from './d';"]),
+        // Nothing is imported.
+        ("<i></i>", ["import './app';", ""]),
+        ("@defer { <b-b/> }", ["import './app';", ""]),
+    ];
+    for (template, imports) in none {
+        assert!(cycle_errors(template, imports).is_empty(), "{template} {imports:?}");
+    }
+}

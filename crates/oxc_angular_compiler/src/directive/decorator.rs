@@ -379,6 +379,8 @@ pub struct StringConsts<'a> {
     /// The classes of the file whose decorators have an error (see
     /// [`FailedClasses`]).
     failed_classes: std::rc::Rc<FailedClasses>,
+    /// See [`Self::take_circular`].
+    circular: std::rc::Rc<std::cell::RefCell<std::vec::Vec<Span>>>,
 }
 
 /// The classes of a file whose decorators ngtsc can't analyze, by their spans.
@@ -469,6 +471,21 @@ impl<'a> StringConsts<'a> {
             writes_dts: true,
             host_values: std::cell::RefCell::new(HashMap::default()),
             failed_classes: std::rc::Rc::default(),
+            circular: std::rc::Rc::default(),
+        }
+    }
+
+    /// Where the expressions of the file are that were evaluated and whose value needs itself (see
+    /// [`Evaluator::is_circular`]).
+    pub(crate) fn take_circular(&self) -> std::vec::Vec<Span> {
+        self.circular.take()
+    }
+
+    #[cold]
+    pub(super) fn found_circular(&self, span: Span) {
+        let mut circular = self.circular.borrow_mut();
+        if !circular.contains(&span) {
+            circular.push(span);
         }
     }
 
@@ -495,6 +512,7 @@ impl<'a> StringConsts<'a> {
             writes_dts: self.writes_dts,
             host_values: std::cell::RefCell::default(),
             failed_classes: std::rc::Rc::clone(&self.failed_classes),
+            circular: std::rc::Rc::clone(&self.circular),
         }
     }
 
@@ -770,6 +788,7 @@ pub fn collect_string_consts<'a>(
         writes_dts: true,
         host_values: std::cell::RefCell::new(HashMap::default()),
         failed_classes: std::rc::Rc::default(),
+        circular: std::rc::Rc::default(),
     };
     loop {
         let before = map.strings.len();
@@ -2228,6 +2247,10 @@ pub fn inherited_ctor_errors<'a>(
         return errors;
     }
     let Some(ctor) = inherited() else { return errors };
+    if ctor.kind == CtorKind::Circular {
+        errors.push(ctor.circular_error(id.span));
+        return errors;
+    }
     let (name, base_name) = (id.name.as_str(), &ctor.class_name);
     for kind in kinds {
         let (code, message) = match ctor.kind {
@@ -2285,6 +2308,19 @@ pub struct InheritedCtor {
     pub kind: CtorKind,
 }
 
+impl InheritedCtor {
+    /// TypeScript's TS2506 for the bases of the class at `span`, which lead back to
+    /// [`Self::class_name`]: ngtsc follows them forever.
+    #[cold]
+    pub fn circular_error(&self, span: Span) -> OxcDiagnostic {
+        OxcDiagnostic::error(format!(
+            "'{}' is referenced directly or indirectly in its own base expression.",
+            self.class_name
+        ))
+        .with_label(span)
+    }
+}
+
 /// What ngtsc's checks need of an inherited constructor.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CtorKind {
@@ -2297,6 +2333,8 @@ pub enum CtorKind {
     /// Like `Decorated`, and a parameter has no DI token: ngtsc's
     /// `InjectableClassRegistry` holds the class with `ctorDeps: 'invalid'`.
     Invalid,
+    /// There is none: the class extends itself, directly or through others.
+    Circular,
 }
 
 /// The file the walk of [`inherited_ctor`] is in.
@@ -2352,9 +2390,13 @@ pub fn first_ctor<'a>(
         if let Some(ctor) = find_ctor(current) {
             break ctor;
         }
-        steps_left = steps_left.checked_sub(1)?;
+        let base = |class| base_class(class, &evaluator, consts, scope.full.map(|(_, s)| s));
+        let Some(steps) = steps_left.checked_sub(1) else {
+            return circular_base(current, &base);
+        };
+        steps_left = steps;
         // `readBaseClass`: anything but a class stops the walk.
-        match base_class(current, &evaluator, consts, scope.full.map(|(_, scope)| scope))? {
+        match base(current)? {
             BaseClass::Local(base) => current = base,
             BaseClass::Imported { module, path } => {
                 return imported(ImportedBase { module, path, steps_left });
@@ -2374,6 +2416,22 @@ pub fn first_ctor<'a>(
         CtorKind::Decorated
     };
     Some(InheritedCtor { class_name: current.id.as_ref()?.name.to_string(), kind })
+}
+
+/// The class that the bases of `start` in its file lead to twice.
+#[cold]
+fn circular_base<'a>(
+    start: &'a Class<'a>,
+    base: &dyn Fn(&'a Class<'a>) -> Option<BaseClass<'a>>,
+) -> Option<InheritedCtor> {
+    let mut seen = rustc_hash::FxHashSet::default();
+    let mut current = start;
+    while seen.insert(std::ptr::from_ref(current)) {
+        let Some(BaseClass::Local(base)) = base(current) else { return None };
+        current = base;
+    }
+    let class_name = current.id.as_ref()?.name.to_string();
+    Some(InheritedCtor { class_name, kind: CtorKind::Circular })
 }
 
 /// Whether ngtsc has the constructor of `class` in its
@@ -3806,7 +3864,7 @@ fn import_failure(
     consts: &StringConsts<'_>,
 ) -> Option<FatalError> {
     let (class, reason) = consts.resolver()?.import_failure(target)?;
-    Some(FatalError::import_failure(&class, reason, span))
+    Some(FatalError::import_failure("class", &class, &reason, span))
 }
 
 fn read_host_directives<'a>(
@@ -3873,8 +3931,10 @@ fn read_host_directives<'a>(
                 Value::Forward(class) => (&**class, true),
                 class => (class, false),
             };
-            let mut entry =
-                host_directive_class(allocator, class, written, consts).ok_or_else(|| {
+            let mut entry = Some(class)
+                .filter(|class| !class.is_nameless_import())
+                .and_then(|class| host_directive_class(allocator, class, written, consts))
+                .ok_or_else(|| {
                     // A class in a list of a package that doesn't export the class.
                     #[cfg(feature = "cross_file_elision")]
                     if let Value::Reference {

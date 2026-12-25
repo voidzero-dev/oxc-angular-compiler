@@ -97,6 +97,12 @@ It does not look at the disk again: call its `evict(path)` when the content of a
 script changes, and its `clear()` when a file is created or deleted, or for a
 `package.json`.
 
+It follows the `import` and `export` declarations of ES modules. Three kinds of constants
+that Angular's compiler reads are an error (NG1010) where it needs the value: one that a
+module gets from `import x = require('./y')`, the object that `import * as x` gets from
+a file with `export =`, and a global one (`declare const` in a `.d.ts` file that is not
+imported), which only the whole program has.
+
 #### Errors
 
 Compile errors are in the `errors` of a result (`OxcError[]`), not thrown. The
@@ -106,6 +112,25 @@ Compile errors are in the `errors` of a result (`OxcError[]`), not thrown. The
 An error that Angular's compiler has a code for carries it: `code.name` is
 `NG2008` for a template or stylesheet that is not found. It is `null` for others,
 like syntax errors.
+
+A constant, function or alias that needs its own value, like
+`const LIST = [A, ...LIST]`, ends Angular's compiler with a `RangeError`. Here the
+decorator that reads it has that error (`RangeError: Maximum call stack size
+exceeded`), or in JIT mode a warning if the value is of the same file.
+`extractComponentUrls` has no place for it and gives no URL. A function that calls
+itself more than about 150 levels deep has the error too: Angular's compiler gets to
+about 1,000.
+
+Each file is compiled on its own. These errors of Angular's compiler are missing when
+what a decorator lists comes from another file:
+
+- NG2011 (a class in the `imports` of a component is not standalone) and NG2012 (it is
+  none that can be imported). The first one tells which NgModule declares the class, and
+  any file of the program can be that one;
+- NG6002 and NG6003 for an NgModule that imports or exports itself through other files;
+- the `RangeError` above for a list in `schemas`, `providers`, `viewProviders` or
+  `animations`, and for one inside of the list that a component `imports`
+  (`imports: [LIST]`, but not `imports: LIST`).
 
 #### Component Metadata Extraction
 
@@ -169,8 +194,8 @@ An update creates the views of its component again, so what is in them loses its
 state. Only the components that an edit changes something of are updated: none if
 a file is saved as it was, one if only its template is edited in a file with
 several components, and all that have a shared template or stylesheet. A file that
-the inline styles of a component import (a Sass partial) updates all components
-of the component's file.
+the inline styles of a component import (a Sass partial) can update all
+components of the component's file.
 
 Angular CLI reloads the page for a change of `styleUrls`, and for one of a
 component whose decorator has a spread or a method, or that has a second
@@ -470,13 +495,21 @@ would lack the linker, `ngServerMode` and the other defines. Other dependencies
 stay external, unless you set `ssr.noExternal`. An entry of `ssr.external` wins.
 In Vitest, the plugin sets neither: use `test.server.deps.inline` there.
 
+The file with the `AngularAppEngine`, `AngularNodeAppEngine` or `CommonEngine` of
+`@angular/ssr` first loads what the CLI's `polyfills.server.mjs` has: `zone.js/node`
+(`zone.js` when Rolldown's `platform` is not `node`), unless the app is
+[zoneless](#zonejs-and-asyncawait), and `@angular/platform-server/init`, which defines
+the DOM types, such as `HTMLElement`. An app with `$localize` imports
+`@angular/localize/init` itself, in `src/server.ts` as in `src/main.ts`.
+
 ### `src/server.ts` in the dev server
 
 Like `ng serve`, `vite` renders the pages of the app with its server: the
 `reqHandler` that `src/server.ts` exports (see `createNodeRequestHandler` and
 `createRequestHandler` of `@angular/ssr`) answers each request that Vite does not
-answer itself, API routes included. The pages have Vite's client and hot
-updates, and an edit of the server, the app or `index.html` is in the next page.
+answer itself, API routes included, also outside Vite's `base`: only `/` is
+redirected to it. The pages have Vite's client and hot updates, and an edit of
+the server, the app or `index.html` is in the next page.
 Routes with `RenderMode.Prerender` are rendered on request.
 
 ```typescript
@@ -494,6 +527,7 @@ export default defineConfig({
   client renders the pages. To keep it so with a `reqHandler`, set the input for
   builds only (`command === 'build'` in the config).
 - `@angular/ssr` answers the hosts of `server.allowedHosts` and of the dev server.
+- `OPTIONS` requests reach the server too, unless the config sets `server.cors`.
 - A server in middleware mode, or a plugin that answers the page requests itself,
   works as without this. It can load `src/server.ts` too, for example with
   `server.ssrLoadModule('/src/server.ts')`, and call its `reqHandler`.
@@ -551,6 +585,14 @@ from the page when the app uses neither. It gets the page's `ngCspNonce` as
 `nonce`. `index.csr.html`, which has nothing to hydrate, does not have it, and
 neither has a page whose `index.html` has no `<body>` tag.
 
+### Content Security Policy
+
+With `ngCspNonce` on an element of `index.html` (usually the app root), the page
+gets its value as the `nonce` of each `<script>` and `<style>`, and of links to
+stylesheets and module preloads, like in the Angular CLI: also of the tags that
+Vite adds, and in dev. A tag that has a `nonce` keeps it. With Vite's
+`html.cspNonce`, Vite does that with its own value.
+
 ### Critical CSS in SSR
 
 Like the Angular CLI, the SSR manifest gives `@angular/ssr` the CSS files of
@@ -602,9 +644,8 @@ CLI does for apps with `zone.js` in their polyfills, so `fakeAsync` with
 `tick()`/`flushMicrotasks()` drives code that awaits, and change detection runs
 after an `await`. The helpers are imported from `@oxc-project/runtime`, which
 Vite resolves. A dependency file that cannot be parsed is left as it is, with a
-warning. Server (SSR) transforms are left as they are. Vitest's `node`
-environment transforms as SSR, so run zone.js specs in `jsdom`, `happy-dom` or
-the browser.
+warning. The same on the server, where a page waits for what the app does after
+an `await`; packages that Node.js loads itself (external ones) stay as they are.
 
 Without `zoneless`, an app is taken to be zoneless when no `node_modules` above
 the Vite root contains `zone.js`. Set `zoneless: true` to keep `async` native in a
@@ -654,6 +695,17 @@ of the NgModule then gives the component its directives and pipes when it runs
 file is not tree-shakable there: an application keeps the component, and what
 its NgModule imports, also when it uses neither. Standalone components, or an
 NgModule in the file of its components, avoid that.
+
+The partial declaration of a component whose NgModule is in a function
+(`function f() { @NgModule({…}) class M {} … }`) lists no directives or pipes, unless
+the component is standalone: the library has to have the NgModule at the top level of
+the file.
+
+For the same reason, NG3003 (the template uses a class whose file imports the
+component's file, so that its import would close a cycle) is an error only when
+the NgModule is in the same file as the component. The cycle has to be in the
+imports as they are written: Angular's compiler also counts the ones that it
+adds itself to files it has compiled before.
 
 What `imports` names has to be readable from its source or declaration file.
 Oxc warns about an entry that it can't read, and lists it as one directive.
@@ -712,6 +764,11 @@ There, the plugin has no Vite config to read:
   `tsconfig.json`, unless the plugin or Rolldown has a `tsconfig`. A relative
   `tsconfig` of the plugin is relative to that `cwd`. The plugin gives it to
   Rolldown, too, unless Rolldown has its own.
+- One `angular()` can be for several builds, also at the same time: the root
+  config of a tsdown workspace, a list of configs, several formats. Each build
+  has its own `cwd`, and so its own `tsconfig.json`, aliases and Angular
+  version. A `workspaceRoot` or `tsconfig` given to `angular()` is for all of
+  them. The same holds for Vite servers and the `test.projects` of Vitest.
 - A library declares the version of `@angular/core` it is built with, as ngtsc
   does, since the linker of an app reads defaults from it. The build warns when
   it does not find one.
@@ -910,9 +967,11 @@ The Vite plugin consists of these sub-plugins (all named `@oxc-angular/...`):
 - **`vite-dts`** - Augments library `.d.ts` with Ivy type declarations (partial mode)
 - **`vite-file-replacements`** - Applies `fileReplacements`
 - **`vite-linker`** - Links partially compiled libraries
-- **`vite-jit`**, **`vite-jit-compiler`** - Serve templates, styles and the runtime compiler in JIT mode
+- **`vite-jit`** - Serves the templates and styles of classes for JIT, `jit: true` ones too
+- **`vite-jit-compiler`** - Serves the runtime compiler in JIT mode
 - **`vite-server`** - Sets up server environments (SSR)
 - **`vite-optimizer`** - Applies the Angular build optimizer to production builds
+- **`vite-csp-nonce`** - Gives the tags of `index.html` the nonce of its `ngCspNonce`
 - **`vite-ssr-manifest`** - Provides the manifests of `@angular/ssr`
 - **`vite-downlevel-async`** - Downlevels `async` for zone.js
 
@@ -935,6 +994,9 @@ to the one of the component's file (`/src/app/@ng/component?...`).
 - Template references and variables
 - Content projection (ng-content)
 - Structural directives
+
+A class that `imports` lists under two names (`import {A, A as B}`) is loaded with the
+component, not with the `@defer` block that uses it.
 
 ### Components
 

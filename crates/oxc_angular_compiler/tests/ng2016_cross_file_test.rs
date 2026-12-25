@@ -733,7 +733,7 @@ fn anonymous_default_class_bases() {
 }
 
 /// Files that import each other: a base file importing the derived file
-/// (c40), and an `extends` cycle across files, which ends with no error.
+/// (c40), and an `extends` cycle across files, which TypeScript reports (TS2506).
 #[test]
 fn import_cycles_terminate() {
     assert_ng2016(
@@ -755,19 +755,18 @@ fn import_cycles_terminate() {
         ],
         &[("component", "D", "Base")],
     );
-    assert_ng2016(
-        &[
-            ("a.ts", "import {B} from './b';\nexport abstract class A extends B {}"),
-            ("b.ts", "import {A} from './a';\nexport abstract class B extends A {}"),
-            (
-                "main.ts",
-                "import {Component} from '@angular/core';
+    let (found, other) = ng2016(&[
+        ("a.ts", "import {B} from './b';\nexport abstract class A extends B {}"),
+        ("b.ts", "import {A} from './a';\nexport abstract class B extends A {}"),
+        (
+            "main.ts",
+            "import {Component} from '@angular/core';
                  import {A} from './a';
                  @Component({selector: 'c', template: ''}) export class C extends A {}",
-            ),
-        ],
-        &[],
-    );
+        ),
+    ]);
+    assert!(found.is_empty(), "{found:?}");
+    assert_eq!(other, ["'A' is referenced directly or indirectly in its own base expression."]);
 }
 
 /// Bases oxc cannot follow give no error: an unresolvable module, a missing

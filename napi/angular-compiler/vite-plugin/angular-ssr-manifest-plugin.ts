@@ -21,12 +21,15 @@
 import { randomBytes } from 'node:crypto'
 import { mkdtempSync, realpathSync, rmSync, writeFileSync } from 'node:fs'
 import { readFile, writeFile } from 'node:fs/promises'
+import { createRequire } from 'node:module'
 import { tmpdir } from 'node:os'
 import { basename, dirname, join, relative, resolve } from 'node:path'
 
 import type { Plugin, ResolvedConfig, Rolldown, ViteBuilder, ViteDevServer } from 'vite'
 import { isRunnableDevEnvironment, normalizePath } from 'vite'
 
+import { usesZoneJs } from './angular-async-downlevel-plugin.js'
+import { escapeAttribute } from './angular-csp-nonce-plugin.js'
 import { hasVitestPlugin } from './angular-server-plugin.js'
 import { devAllowedHosts, devManifestCode, ssrMiddleware } from './angular-ssr-dev.js'
 import {
@@ -48,7 +51,6 @@ import {
   decodeAttributeValue,
   detectCriticalCss,
   findNonce,
-  findPackageJson,
   linkedCssFiles,
   linkedCssMedia,
   PLANS_KEEP_MEDIA,
@@ -56,6 +58,9 @@ import {
 } from './critical-css.js'
 import { bodyStartTag, forEachStartTag } from './html-body-tag.js'
 import { installedAngularVersion } from './utils/angular-version.js'
+import { identitySourceMap, prependImport } from './utils/jit-compiler-import.js'
+import { findPackageJson } from './utils/package-json.js'
+import { readsSourcemap } from './utils/sourcemap.js'
 
 /**
  * Unsafe characters that need escaping in template literals.
@@ -328,11 +333,6 @@ function contractCode(page: string, contract: string | undefined): string {
   return `[${tag.end}, ${guardedJson(script)}, ${Buffer.byteLength(script, 'utf-8')}]`
 }
 
-/** An attribute value as parse5 writes it between double quotes. */
-function escapeAttribute(value: string): string {
-  return value.replaceAll('&', '&amp;').replaceAll('\u00a0', '&nbsp;').replaceAll('"', '&quot;')
-}
-
 /** The app manifest for the page. */
 function appManifestCode(ssrEntryImport: string, baseHref: string, page: PageCode): string {
   // Like the Angular CLI in server output mode, ship the page as both assets.
@@ -456,6 +456,8 @@ export interface SsrManifestPluginOptions {
   outputMode?: OutputMode
   /** Set to false to render the prerender routes on request (default: true). */
   prerender?: boolean
+  /** Whether the app runs without zone.js (default: whether zone.js is not installed). */
+  zoneless?: boolean
 }
 
 // In `vite build --app --watch`, the server's manifest holds free identifiers
@@ -468,12 +470,39 @@ const PAGE_PREFIX = '__oxc_angular_index_html'
 // which resolves to `<entry path>?oxc-angular-ssr-manifest`. Neither looks like a
 // bare import, so `external` rules for bare imports do not catch them.
 const MANIFEST_QUERY = '?oxc-angular-ssr-manifest'
-const MANIFEST_FILTER = /\?oxc-angular-ssr-manifest$/
+// The same for the module with what the server needs before it runs any code of the app.
+const POLYFILLS_QUERY = '?oxc-angular-ssr-polyfills'
+const MODULE_FILTER = /\?oxc-angular-ssr-(?:manifest|polyfills)$/
+
+// The classes of @angular/ssr that render pages. The `CommonEngine` takes no manifests.
+const APP_ENGINE = /\bAngular(?:Node)?AppEngine\b/
+const COMMON_ENGINE = /\bCommonEngine\b/
 
 // `renderMode: RenderMode.Prerender` in the server routes of an app.
 const PRERENDER_MODE = /\bPrerender\b/
 
 const MINIMAL_PAGE = '<!DOCTYPE html><html><head></head><body><app-root></app-root></body></html>'
+
+/**
+ * What the CLI's `polyfills.server.mjs` loads: zone.js, for an app that uses it, and the DOM types
+ * (`HTMLElement`), which `@angular/platform-server` itself sets no sooner than for the first page.
+ */
+function serverPolyfills(zoneJs: boolean, platform: string): string[] {
+  return [
+    ...(zoneJs ? [platform === 'node' ? 'zone.js/node' : 'zone.js'] : []),
+    '@angular/platform-server/init',
+  ]
+}
+
+/** Whether Node.js finds the package of `source` from `importer`. */
+function isInstalled(source: string, importer: string): boolean {
+  try {
+    createRequire(importer).resolve(source)
+  } catch (error) {
+    return (error as NodeJS.ErrnoException).code !== 'MODULE_NOT_FOUND'
+  }
+  return true
+}
 
 type Environment = NonNullable<Rolldown.PluginContext['environment']>
 type EnvironmentConfig = Environment['config']
@@ -730,6 +759,8 @@ export function ssrManifestPlugin(options: SsrManifestPluginOptions): Plugin {
   let resolvedConfig: ResolvedConfig
   let ssrEntryPath: string
   let devServer: ViteDevServer | undefined
+  /** Whether the config sets `server.cors`. */
+  let hasOwnCors = false
   // The global variable with the dev server, for the module of the manifests.
   // That runs in the module runner of a server environment, in this process.
   const DEV_SERVER = `__oxc_angular_dev_server_${nonce}`
@@ -835,6 +866,14 @@ export function ssrManifestPlugin(options: SsrManifestPluginOptions): Plugin {
     // build sees the client's index.html.
     sharedDuringBuild: true,
 
+    config: {
+      // After the plugins that set it.
+      order: 'post',
+      handler({ server }) {
+        hasOwnCors = server?.cors !== undefined
+      },
+    },
+
     configResolved(config) {
       resolvedConfig = config
 
@@ -854,8 +893,7 @@ export function ssrManifestPlugin(options: SsrManifestPluginOptions): Plugin {
         globals[DEV_SERVER] = server
         // A server in middleware mode does the rendering itself.
         if (server.config.server.middlewareMode) return
-        const middleware = ssrMiddleware(server)
-        if (middleware) return () => void server.middlewares.use(middleware)
+        return ssrMiddleware(server, hasOwnCors)
       },
     },
 
@@ -1044,7 +1082,7 @@ export function ssrManifestPlugin(options: SsrManifestPluginOptions): Plugin {
       // the build over to JavaScript. The same for `resolveId` and `load`.
       filter: {
         id: { exclude: [/node_modules/, /^\0/] },
-        code: ['AngularNodeAppEngine', 'AngularAppEngine', PRERENDER_MODE],
+        code: [APP_ENGINE, COMMON_ENGINE, PRERENDER_MODE],
       },
       handler(code, id) {
         if (this.environment?.config.consumer !== 'server') return
@@ -1061,10 +1099,16 @@ export function ssrManifestPlugin(options: SsrManifestPluginOptions): Plugin {
         if (
           !id.includes('node_modules') &&
           !id.startsWith('\0') &&
-          (code.includes('AngularNodeAppEngine') || code.includes('AngularAppEngine')) &&
+          (APP_ENGINE.test(code) || COMMON_ENGINE.test(code)) &&
           !code.includes('ɵsetAngularAppManifest') &&
-          !code.includes(MANIFEST_QUERY)
+          !code.includes(POLYFILLS_QUERY)
         ) {
+          const map = readsSourcemap(this) ? identitySourceMap(code, id) : null
+          const importOf = (query: string) =>
+            `import ${JSON.stringify(`./${basename(id)}${query}`)};`
+          const entry = prependImport(importOf(POLYFILLS_QUERY), code, map)
+          if (!APP_ENGINE.test(code)) return entry
+
           // Only warn about the page when a manifest embeds it, once per build.
           const warning = fallbackWarnings.get(this.environment.name)
           if (warning) {
@@ -1075,8 +1119,8 @@ export function ssrManifestPlugin(options: SsrManifestPluginOptions): Plugin {
           return {
             // ESM evaluates this last dependency after the user's imports (including
             // @angular/compiler), but before the entry constructs its app engine.
-            code: `${code}\nimport ${JSON.stringify('./' + basename(id) + MANIFEST_QUERY)};\n`,
-            map: null,
+            code: `${entry.code}\n${importOf(MANIFEST_QUERY)}\n`,
+            map: entry.map,
           }
         }
       },
@@ -1084,22 +1128,39 @@ export function ssrManifestPlugin(options: SsrManifestPluginOptions): Plugin {
 
     resolveId: {
       // Before Vite's resolver, which marks the modules of a `"sideEffects": false`
-      // package as free of side effects. This one exports nothing, so it would go.
+      // package as free of side effects. These export nothing, so they would go.
       order: 'pre',
-      filter: { id: MANIFEST_FILTER },
+      filter: { id: MODULE_FILTER },
       handler(source, importer) {
         if (!importer || this.environment?.config.consumer !== 'server') return
-        if (source.endsWith(MANIFEST_QUERY)) {
-          const entry = resolve(dirname(importer), source.slice(0, -MANIFEST_QUERY.length))
-          return { id: normalizePath(entry) + MANIFEST_QUERY, moduleSideEffects: true }
-        }
+        const query = MODULE_FILTER.exec(source)?.[0]
+        if (!query) return
+        const entry = resolve(dirname(importer), source.slice(0, -query.length))
+        return { id: normalizePath(entry) + query, moduleSideEffects: true }
       },
     },
 
     load: {
-      filter: { id: MANIFEST_FILTER },
+      filter: { id: MODULE_FILTER },
       async handler(id) {
-        if (!id.endsWith(MANIFEST_QUERY) || this.environment?.config.consumer !== 'server') return
+        if (this.environment?.config.consumer !== 'server') return
+        if (id.endsWith(POLYFILLS_QUERY)) {
+          const entry = id.slice(0, -POLYFILLS_QUERY.length)
+          const { root, ssr } = resolvedConfig
+          const { name, config } = this.environment
+          const platform =
+            config.build.rolldownOptions.platform ??
+            (name === 'ssr' && ssr?.target === 'webworker' ? 'browser' : 'node')
+          let code = ''
+          for (const file of serverPolyfills(usesZoneJs(options.zoneless, root), platform)) {
+            const resolved = await this.resolve(file, entry)
+            // An `external` option may name a package that is not installed.
+            if (!resolved || (resolved.external && !isInstalled(file, entry))) continue
+            code += `import '${file}';\n`
+          }
+          return code
+        }
+        if (!id.endsWith(MANIFEST_QUERY)) return
         const baseHref = resolvedConfig.base || '/'
         const entry = id.slice(0, -MANIFEST_QUERY.length)
 
@@ -1186,7 +1247,14 @@ export function ssrManifestPlugin(options: SsrManifestPluginOptions): Plugin {
         const serverBuild = environment && serverBuilds.get(environment.name)
         if (!serverBuild?.manifest || isWatch(environment, this.meta)) return
         const { outputMode } = options
-        if (!outputMode && (options.prerender === false || !serverBuild.prerenderRoutes)) return
+        // The CLI says so for each app with a server, also without such routes.
+        const logPages = ({ length }: { length: number }) =>
+          resolvedConfig.logger.info(
+            `Prerendered ${length} static route${length === 1 ? '' : 's'}.`,
+          )
+        if (!outputMode && (options.prerender === false || !serverBuild.prerenderRoutes)) {
+          return logPages([])
+        }
 
         // Without `outputMode`, a server that cannot be prerendered still
         // answers: it renders its prerender routes on request.
@@ -1241,17 +1309,14 @@ export function ssrManifestPlugin(options: SsrManifestPluginOptions): Plugin {
 
         await addPrerendered(join(dir, manifestChunk), result)
         const { pages } = result
+        logPages(pages)
         if (!pages.length && !outputMode) return
         // Like the CLI, the client's page is index.csr.html, since a prerendered
         // `/` takes the place of index.html. An app shell has its place.
         if (!pages.some(({ file }) => file === 'index.csr.html')) {
           await writePages(clientDir, [{ file: 'index.csr.html', content: csrPage(page) }])
         }
-        if (!pages.length) return
         await writePages(clientDir, pages)
-        resolvedConfig.logger.info(
-          `Prerendered ${pages.length} static route${pages.length === 1 ? '' : 's'}.`,
-        )
       },
     },
 

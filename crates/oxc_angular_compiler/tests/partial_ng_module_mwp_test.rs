@@ -256,6 +256,38 @@ export function make() {
     assert!(code.contains("type:AppModule,imports:[DepModule]}"), "{code}");
 }
 
+/// What a call is given doesn't matter for its module, as for ngtsc: it can be a parameter of the
+/// function around the class.
+#[test]
+fn a_call_in_a_function_can_be_given_a_local() {
+    let code = partial(
+        r"
+import { NgModule, ModuleWithProviders } from '@angular/core';
+@NgModule({})
+export class DepModule {}
+export class Holder {
+  static forRoot(r?: any): ModuleWithProviders<DepModule> {
+    return { ngModule: DepModule, providers: [{ provide: 'r', useValue: r }] };
+  }
+}
+export function mk(r: any): ModuleWithProviders<DepModule> {
+  return { ngModule: DepModule, providers: r };
+}
+export function make(r: any) {
+  const local = Holder;
+  @NgModule({
+    imports: [Holder.forRoot(r), Holder.forRoot({ a: [r] }), [mk(() => r), [mk(r)]]],
+    exports: [local.forRoot(r)],
+  })
+  class AppModule {}
+  return AppModule;
+}
+",
+    );
+    let lists = "imports:[DepModule,DepModule,DepModule,DepModule],exports:[local]}";
+    assert!(code.contains(&format!("type:AppModule,{lists}")), "{code}");
+}
+
 #[test]
 fn an_imported_holder_needs_cross_file_analysis() {
     // Without `resolve_imported_values`, oxc can't read another file.
@@ -1191,8 +1223,7 @@ export class AppModule {}
     #[test]
     fn a_class_is_named_by_its_export_from_its_own_file() {
         // ngtsc names `Inner` by its export `Public` of `./dep`, even
-        // through a barrel. A class that isn't exported can't be named
-        // (ngtsc error -993004): that list stays as written.
+        // through a barrel. A class that isn't exported can't be named.
         let dir = TempDir::new().unwrap();
         write(
             &dir,
@@ -1214,14 +1245,12 @@ export const HIDDEN_MODS = [Hidden];
             "app.ts",
             r"
 import { NgModule } from '@angular/core';
-import { DEP_MODS, HIDDEN_MODS } from './dep';
+import { DEP_MODS } from './dep';
 import * as b from './barrel';
 @NgModule({ imports: [...DEP_MODS] })
 export class AppModule {}
 @NgModule({ imports: [b.Public, ...b.DEP_MODS] })
 export class BarrelModule {}
-@NgModule({ imports: [...HIDDEN_MODS] })
-export class HiddenModule {}
 ",
             CompilationMode::Partial,
         );
@@ -1229,7 +1258,29 @@ export class HiddenModule {}
         assert!(!code.contains("import*asi2"), "{code}");
         assert!(code.contains("type:AppModule,imports:[i1.Public]}"), "{code}");
         assert!(code.contains("type:BarrelModule,imports:[i1.Public,i1.Public]}"), "{code}");
-        assert!(code.contains("type:HiddenModule,imports:[HIDDEN_MODS]}"), "{code}");
+
+        let source = "import { NgModule } from '@angular/core';
+import { HIDDEN_MODS } from './dep';
+@NgModule({ imports: [...HIDDEN_MODS] })
+export class HiddenModule {}
+";
+        let path = write(&dir, "hidden.ts", source);
+        let options = TransformOptions {
+            compilation_mode: CompilationMode::Partial,
+            resolve_imported_values: true,
+            ..Default::default()
+        };
+        let allocator = Allocator::default();
+        let result = transform_angular_file(
+            &allocator,
+            path.to_str().unwrap(),
+            source,
+            Some(&options),
+            None,
+        );
+        let [error] = &result.diagnostics[..] else { panic!("{:?}", result.diagnostics) };
+        assert_eq!(error.code.number.as_deref(), Some("NG3004"));
+        assert!(error.message.starts_with("Unable to import class Hidden."), "{error}");
     }
 
     #[test]

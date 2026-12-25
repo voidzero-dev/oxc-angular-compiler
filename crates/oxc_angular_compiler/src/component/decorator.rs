@@ -11,6 +11,7 @@ use oxc_ast::ast::{
 use oxc_diagnostics::OxcDiagnostic;
 use oxc_span::{GetSpan, Span};
 use oxc_str::Ident;
+use rustc_hash::FxHashSet;
 
 use super::class_errors::{LocalImports, component_import_errors, schemas_error};
 use super::dependency::R3DependencyMetadata;
@@ -239,6 +240,10 @@ pub fn extract_component_metadata<'a>(
                 // Handles both identifier references and complex array expressions
                 metadata.animations = convert_oxc_expression(allocator, &prop.value, source_text);
                 metadata.animations_span = Some(prop.value.span());
+                // For a value that needs itself: nothing else here evaluates them, but ngtsc does.
+                if consts.scope().names_value(&prop.value) {
+                    Evaluator::this_file(consts).without_forward_refs().evaluate(&prop.value);
+                }
             }
             "schemas" => {
                 // Extract schemas identifiers (e.g., [CUSTOM_ELEMENTS_SCHEMA, NO_ERRORS_SCHEMA])
@@ -653,7 +658,7 @@ impl<'a> DeferredReader<'_, 'a> {
     fn read(&mut self, value: &Value<'a>, classes: &mut Vec<'a, Ident<'a>>) {
         let allocator = self.allocator;
         let ident = |name: &str| Ident::from(allocator.alloc_str(name));
-        let (key, namespace, name) = match value {
+        let (value_name, kind) = match value {
             Value::Array(values) => {
                 for value in values {
                     self.read(value, classes);
@@ -661,26 +666,24 @@ impl<'a> DeferredReader<'_, 'a> {
                 return;
             }
             Value::Forward(value) => return self.read(value, classes),
-            Value::Reference { name, kind: RefKind::Class(_) } => (ident(name), None, ident(name)),
-            Value::Reference { name, kind: RefKind::Import { local, namespace, target, .. } } => {
-                match (namespace, local, target) {
-                    (Some(namespace), ..) => {
-                        (ident(&format!("{namespace}.{name}")), Some(ident(namespace)), ident(name))
-                    }
-                    (None, Some(local), _) => (ident(local), None, ident(local)),
-                    (None, None, Some(target)) => {
-                        // It gets its name with the import that the output needs for it.
-                        let key = ident(&format!("{}#{}", target.file, target.path.join(".")));
-                        if !classes.contains(&key) {
-                            classes.push(key);
-                            self.metadata.deferred_foreign_refs.push((key, (**target).clone()));
-                        }
-                        return;
-                    }
-                    (None, None, None) => return,
-                }
-            }
+            Value::Reference { name, kind } => (name, kind),
             _ => return,
+        };
+        let Some(key) = deferred_key(value) else { return };
+        let key = ident(&key);
+        let (namespace, name) = match kind {
+            RefKind::Import { namespace: Some(namespace), .. } => {
+                (Some(ident(namespace)), ident(value_name))
+            }
+            RefKind::Import { local: None, target: Some(target), .. } => {
+                // It gets its name with the import that the output needs for it.
+                if !classes.contains(&key) {
+                    classes.push(key);
+                    self.metadata.deferred_foreign_refs.push((key, (**target).clone()));
+                }
+                return;
+            }
+            _ => (None, key),
         };
         push_unique(classes, key);
         if self.written.contains(&key) {
@@ -695,6 +698,21 @@ impl<'a> DeferredReader<'_, 'a> {
                 is_forward_reference: false,
             }));
         }
+    }
+}
+
+/// What the metadata of a component calls the class `value` of its `deferredImports`: the name the
+/// file has for it, or its file and its name there.
+pub(super) fn deferred_key(value: &Value<'_>) -> Option<String> {
+    let Value::Reference { name, kind } = value else { return None };
+    match kind {
+        RefKind::Class(_) => Some(name.clone()),
+        RefKind::Import { namespace: Some(namespace), .. } => Some(format!("{namespace}.{name}")),
+        RefKind::Import { local: Some(local), .. } => Some((*local).to_string()),
+        RefKind::Import { target: Some(target), .. } => {
+            Some(format!("{}#{}", target.file, target.path.join(".")))
+        }
+        _ => None,
     }
 }
 
@@ -739,7 +757,7 @@ fn extract_import_refs<'a>(
     consts: &StringConsts<'a>,
 ) -> Vec<'a, ImportRef<'a>> {
     let mut refs = Vec::new_in(&allocator);
-    collect_import_refs(allocator, expr, consts, &mut refs, 0);
+    collect_import_refs(allocator, expr, consts, &mut refs, &mut FxHashSet::default(), 0);
     refs
 }
 
@@ -748,12 +766,9 @@ fn collect_import_refs<'a>(
     expr: &'a Expression<'a>,
     consts: &StringConsts<'a>,
     refs: &mut Vec<'a, ImportRef<'a>>,
+    read: &mut FxHashSet<Span>,
     depth: usize,
 ) {
-    // `const A = [...B]; const B = [...A];` never ends.
-    if depth > 16 {
-        return;
-    }
     let unwrapped = try_unwrap_forward_ref(expr, Some(consts));
     let is_forward_reference = unwrapped.is_some();
     // The evaluator reads through these.
@@ -767,7 +782,9 @@ fn collect_import_refs<'a>(
         };
     }
     match expr {
-        Expression::ArrayExpression(arr) => {
+        // Another time, it has the same classes. And `const A = [...B]; const B = [...A];` never
+        // ends.
+        Expression::ArrayExpression(arr) if depth < 1_000 && read.insert(arr.span) => {
             for element in &arr.elements {
                 let element = match element {
                     ArrayExpressionElement::SpreadElement(spread) => &spread.argument,
@@ -776,12 +793,12 @@ fn collect_import_refs<'a>(
                         None => continue,
                     },
                 };
-                collect_import_refs(allocator, element, consts, refs, depth + 1);
+                collect_import_refs(allocator, element, consts, refs, read, depth + 1);
             }
         }
         Expression::Identifier(id) => match variable_init(consts, &id.name) {
             Some(init @ Expression::ArrayExpression(_)) => {
-                collect_import_refs(allocator, init, consts, refs, depth + 1);
+                collect_import_refs(allocator, init, consts, refs, read, depth + 1);
             }
             _ => refs.push(ImportRef {
                 key: id.name,
@@ -815,7 +832,7 @@ fn collect_import_refs<'a>(
 fn variable_init<'a>(consts: &StringConsts<'a>, name: &str) -> Option<&'a Expression<'a>> {
     let mut name = name;
     // `const A = B; const B = A;` never ends.
-    for _ in 0..16 {
+    for _ in 0..1_000 {
         // A variable of a function or block around the class comes first.
         match consts.scope().initializer(name)?.get_inner_expression() {
             Expression::Identifier(id) => name = id.name.as_str(),

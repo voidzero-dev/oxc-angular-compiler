@@ -37,6 +37,8 @@ pub use source_locations::cook_literal;
 mod transform;
 #[cfg(feature = "cross_file_elision")]
 pub(crate) mod tsconfig_lib;
+#[cfg(feature = "cross_file_elision")]
+mod value_types;
 
 #[cfg(feature = "cross_file_elision")]
 pub use cross_file_elision::{CrossFileAnalyzer, ModuleCache, TypesResolver};
@@ -52,7 +54,9 @@ pub use dependency::{
 };
 pub use hmr_fingerprint::{ComponentHmrFingerprint, component_hmr_fingerprint};
 #[cfg(feature = "cross_file_elision")]
-pub(crate) use host_directive_errors::{FileInfo, HostDirective, host_directive};
+pub(crate) use host_directive_errors::{
+    FileInfo, HostDirective, HostDirectiveWalk, host_directive,
+};
 pub use import_elision::ImportElisionAnalyzer;
 pub(crate) use metadata::ImportedName;
 pub use metadata::{

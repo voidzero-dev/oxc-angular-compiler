@@ -9,7 +9,7 @@
 //! can't be seen into and are treated as opaque references; anything computed
 //! from one stays a reference to that import (see [`Value::is_import`]).
 
-use std::cell::{Cell, RefCell};
+use std::cell::{Cell, OnceCell, RefCell};
 use std::ops::Deref;
 use std::rc::Rc;
 
@@ -127,6 +127,8 @@ pub(crate) struct Declarations<'a> {
     /// Namespaces and `import x = ...` aliases: declared in the file, but not
     /// read by the evaluator (their values are dynamic).
     unread: HashSet<&'a str>,
+    /// [`Self::has_values`], once it is known.
+    has_values: OnceCell<bool>,
     /// The bodies of the file's namespaces (`namespace NS { ... }`, nested
     /// ones included), which ngtsc reads through `typeof NS.X`, and the
     /// functions and blocks around its nested classes.
@@ -542,6 +544,34 @@ impl<'a> FileScope<'a> {
         false
     }
 
+    /// Whether `expr`, written in the metadata, names a variable, function or enum of the file, or
+    /// a member of a class of it.
+    pub(crate) fn names_value(&self, expr: &Expression<'a>) -> bool {
+        struct Names<'s, 'a>(&'s FileScope<'a>, bool);
+        impl<'a> Visit<'a> for Names<'_, 'a> {
+            fn visit_identifier_reference(&mut self, id: &IdentifierReference<'a>) {
+                let declared = self.0.declarations(self.0.home_block(&id.name));
+                let name = id.name.as_str();
+                self.1 |= declared.variables.contains_key(name)
+                    || declared.functions.contains_key(name)
+                    || declared.enums.contains_key(name)
+                    || declared.aliases.contains_key(name);
+            }
+
+            fn visit_static_member_expression(&mut self, member: &StaticMemberExpression<'a>) {
+                self.1 |= matches!(&member.object, Expression::Identifier(id)
+                    if self.0.declarations(self.0.home_block(&id.name))
+                        .classes.contains_key(id.name.as_str()));
+                walk::walk_static_member_expression(self, member);
+            }
+        }
+        let mut names = Names(self, false);
+        if self.has_values() {
+            names.visit_expression(expr);
+        }
+        names.1
+    }
+
     /// [`Self::own_initializer`] of the variable `name` refers to where the
     /// metadata is written.
     pub(crate) fn initializer(&self, name: &str) -> Option<&'a Expression<'a>> {
@@ -561,6 +591,21 @@ impl<'a> FileScope<'a> {
 }
 
 impl<'a> Declarations<'a> {
+    /// Whether the file declares more than classes without static members.
+    fn has_values(&self) -> bool {
+        *self.has_values.get_or_init(|| {
+            !(self.variables.is_empty()
+                && self.functions.is_empty()
+                && self.enums.is_empty()
+                && self.aliases.is_empty()
+                && self.blocks.is_empty())
+                || self
+                    .classes
+                    .values()
+                    .any(|class| class.body.body.iter().any(ClassElement::r#static))
+        })
+    }
+
     fn collect(program: &'a Program<'a>) -> Self {
         let mut scope = Self::default();
         for stmt in &program.body {
@@ -1033,6 +1078,31 @@ impl<'a> Declarations<'a> {
             id = *self.member_namespaces.get(&(id, *part))?;
         }
         Some(id)
+    }
+
+    /// Whether the import-equals alias `reference`, written in `block`, leads back to itself through
+    /// others: `import A = B; import B = A.C;`.
+    #[cold]
+    fn is_circular_alias(&self, block: Option<usize>, reference: &TSModuleReference<'_>) -> bool {
+        let mut seen = HashSet::default();
+        let mut next = Some((block, reference));
+        while let Some((block, reference)) = next {
+            if !seen.insert(std::ptr::from_ref(reference)) {
+                return true;
+            }
+            let head = match reference {
+                TSModuleReference::IdentifierReference(id) => Some(id.name.as_str()),
+                TSModuleReference::QualifiedName(q) => {
+                    qualified_parts(q).and_then(|parts| parts.first().copied())
+                }
+                TSModuleReference::ExternalModuleReference(_) => None,
+            };
+            next = head.and_then(|head| {
+                let block = block.and_then(|from| self.declaring_block(from, head));
+                Some((block, *self.declarations(block).aliases.get(head)?))
+            });
+        }
+        false
     }
 
     /// The declarations of the block `block`, or of the top level for `None`.
@@ -1719,6 +1789,8 @@ pub enum StaticValue {
     Global(String),
     /// A part the reader's file can't evaluate.
     Unknown,
+    /// A value that needs itself (see [`Evaluator::is_circular`]): never a part of another one.
+    Circular,
 }
 
 /// A class, function or static method, or a module, of another file.
@@ -1844,6 +1916,8 @@ impl StaticValue {
             Self::Dynamic => Value::Dynamic,
             Self::Global(name) => Value::Reference { name: name.clone(), kind: RefKind::Global },
             Self::Unknown => foreign_value(name, None),
+            // [`Evaluator::foreign`] has told the evaluator.
+            Self::Circular => Value::Dynamic,
         }
     }
 }
@@ -1943,6 +2017,18 @@ pub(crate) trait ImportValueResolver {
         None
     }
 
+    /// [`HostDirectiveWalk::is_circular`] for the class `target`.
+    ///
+    /// [`HostDirectiveWalk::is_circular`]: crate::component::HostDirectiveWalk::is_circular
+    fn is_circular_host(
+        &self,
+        target: &ForeignRef,
+        walk: &mut crate::component::HostDirectiveWalk,
+    ) -> bool {
+        let _ = (target, walk);
+        false
+    }
+
     /// What the class or function `target` is to an input `transform`. `None`
     /// when it can't be read.
     fn transform_function(&self, target: &ForeignRef) -> Option<TransformFunction> {
@@ -1965,13 +2051,12 @@ pub(crate) trait ImportValueResolver {
         None
     }
 
-    /// Every value `module` exports, like `ResolvedModule.getExports()`: the
-    /// only way `{ ...ns }` (`import * as ns`) can be evaluated, since
-    /// [`Self::resolve`] answers per-name lookups. `None` for an export whose
-    /// value can't be read statically (what ngtsc keeps as a `DynamicValue` in
-    /// the object), and for the whole module when its exports can't be
-    /// enumerated.
-    fn exports(&self, module: &str) -> Option<Vec<(String, Option<StaticValue>)>> {
+    /// Every value the module `module` (see [`Self::module`]) exports, like
+    /// `ResolvedModule.getExports()`: the only way `{ ...ns }` (`import * as
+    /// ns`) can be evaluated, since [`Self::resolve`] answers per-name lookups.
+    /// `None` for an export whose value can't be read statically (what ngtsc
+    /// keeps as a `DynamicValue` in the object).
+    fn exports(&self, module: &ForeignRef) -> Option<Vec<(String, Option<StaticValue>)>> {
         let _ = module;
         None
     }
@@ -2134,6 +2219,7 @@ impl<'a> Value<'a> {
                     .join(", ")
             ),
             Value::Module { .. } => "(module)".into(),
+            Value::Forward(value) => value.describe_to(depth),
             _ if self.is_foreign_module() => "(module)".into(),
             _ if self.is_dynamic() => "(not statically analyzable)".into(),
             Value::Reference { name, .. } => {
@@ -2141,15 +2227,14 @@ impl<'a> Value<'a> {
             }
             Value::Enum { name, .. } => name.clone(),
             Value::Builtin(_) => "Function".into(),
-            Value::Dynamic | Value::Forward(_) | Value::Function(_) => {
-                "(not statically analyzable)".into()
-            }
+            Value::Dynamic | Value::Function(_) => "(not statically analyzable)".into(),
         }
     }
 
     /// The chained line ngtsc's `createValueHasWrongTypeError` adds after a message.
     pub(crate) fn wrong_type_suffix(&self) -> String {
         match self {
+            Value::Forward(value) => value.wrong_type_suffix(),
             Value::Function(_) => " Value could not be determined statically.".into(),
             _ if self.is_dynamic() => " Value could not be determined statically.".into(),
             Value::Reference { name, .. } if !self.is_foreign_module() => {
@@ -2169,6 +2254,16 @@ impl<'a> Value<'a> {
             Value::Reference { kind: RefKind::Import { target, .. }, .. } => target.as_deref(),
             _ => None,
         }
+    }
+
+    /// Whether this is a class or function of another file that has no name there.
+    pub(crate) fn is_nameless_import(&self) -> bool {
+        #[cfg(feature = "cross_file_elision")]
+        return self
+            .foreign()
+            .is_some_and(|target| !target.path.is_empty() && target.declared_name().is_none());
+        #[cfg(not(feature = "cross_file_elision"))]
+        false
     }
 
     /// Whether the value is another module as an object of its exports.
@@ -2267,6 +2362,7 @@ impl<'a> Value<'a> {
             Value::Builtin(Builtin::ArraySlice(items) | Builtin::ArrayConcat(items)) => {
                 items.iter().fold(1u32, |sum, item| sum.saturating_add(item.weight()))
             }
+            Value::String(text) => u32::try_from(text.len() / 16).map_or(u32::MAX, |size| size + 1),
             _ => 1,
         }
     }
@@ -2434,10 +2530,11 @@ const MAX_ALIASES: u16 = 64;
 /// Bounds expression nesting (including calls), to keep deeply nested values
 /// off the end of the stack; a debug build uses about 2 KiB per level. Chains of
 /// consts don't nest (see [`Evaluator::evaluate_dependencies`]).
-const MAX_DEPTH: u16 = 500;
+pub const MAX_DEPTH: u16 = 500;
 
 /// Bounds the total work of one evaluator: values that grow exponentially
-/// (`const B = [...A, ...A]`, recursive calls) become dynamic instead of hanging.
+/// (`const B = [...A, ...A]`, `const B = A + A`, recursive calls) become dynamic
+/// instead of hanging or taking all memory.
 const FUEL: u32 = 1 << 22;
 
 /// Parameter bindings of the function being evaluated, or the members of the
@@ -2460,9 +2557,26 @@ impl Frame<'_> {
     }
 }
 
+/// Counts one of [`Evaluator::entered`] while it lives.
+struct Entered<'e>(&'e Cell<u16>);
+
+impl Drop for Entered<'_> {
+    fn drop(&mut self) {
+        self.0.update(|entered| entered - 1);
+    }
+}
+
 /// A variable or enum the evaluator caches: the namespace block that declares
 /// it (`None`: the top level) and its name.
 type Slot<'a> = (Option<usize>, &'a str);
+
+/// The value of a [`Slot`].
+struct Stored<'a> {
+    value: Value<'a>,
+    weight: u32,
+    /// Whether it needs itself (see [`Evaluator::is_circular`]).
+    is_circular: bool,
+}
 
 /// A name bound in a [`Frame`].
 #[derive(Clone)]
@@ -2489,10 +2603,10 @@ enum Key<'k> {
     Num(f64),
 }
 
-/// How much an evaluator has left for what it calls in another file.
+/// How much an evaluator has left for what it calls in another file. How deep
+/// it is counts anew there: the [`ImportValueResolver`] bounds the stack.
 #[cfg(feature = "cross_file_elision")]
 pub struct Budget {
-    depth: u16,
     fuel: Cell<u32>,
 }
 
@@ -2503,8 +2617,12 @@ pub(crate) struct Evaluator<'s, 'a> {
     /// of consts that each reference the previous one several times stays
     /// linear. `None` while one is being evaluated, which makes a circular
     /// reference dynamic (ngtsc overflows its stack on those).
-    variables: RefCell<HashMap<Slot<'a>, Option<(Value<'a>, u32)>>>,
+    variables: RefCell<HashMap<Slot<'a>, Option<Stored<'a>>>>,
     fuel: Cell<u32>,
+    /// See [`Self::is_circular`].
+    circular: Cell<bool>,
+    /// How many functions, static members and aliases are being evaluated, each in the one before.
+    entered: Cell<u16>,
     /// Whether `forwardRef(() => X)` is `X` (see [`Value::Forward`]).
     forward_refs: bool,
     /// Whether other files are read (see [`Evaluator::this_file`]).
@@ -2518,6 +2636,8 @@ impl<'s, 'a> Evaluator<'s, 'a> {
             consts,
             variables: RefCell::default(),
             fuel: Cell::new(FUEL),
+            circular: Cell::new(false),
+            entered: Cell::new(0),
             forward_refs: false,
             #[cfg(feature = "cross_file_elision")]
             reads_imports: true,
@@ -2534,6 +2654,11 @@ impl<'s, 'a> Evaluator<'s, 'a> {
             reads_imports: false,
             ..Self::new(consts)
         }
+    }
+
+    /// This evaluator without ngtsc's forward-ref resolver.
+    pub(crate) fn without_forward_refs(self) -> Self {
+        Self { forward_refs: false, ..self }
     }
 
     #[cfg(feature = "cross_file_elision")]
@@ -2554,12 +2679,71 @@ impl<'s, 'a> Evaluator<'s, 'a> {
     }
 
     pub(crate) fn evaluate(&self, expr: &'a Expression<'a>) -> Value<'a> {
-        self.eval(expr, 0, &self.home())
+        self.circular.set(false);
+        let value = self.eval(expr, 0, &self.home());
+        if self.circular.get() {
+            self.consts.found_circular(expr.span());
+        }
+        value
+    }
+
+    /// Whether what was evaluated last needs its own value, as in `const A = [...A]`, however many
+    /// variables, functions, static members or files are in between. ngtsc overflows its stack
+    /// there, and the circular part is a dynamic value here.
+    ///
+    /// The same goes for functions that call each other more than [`MAX_DEPTH`] deep, which mostly
+    /// never end.
+    #[cfg(feature = "cross_file_elision")]
+    pub(crate) fn is_circular(&self) -> bool {
+        self.circular.get()
+    }
+
+    /// The value of something that can't be told since it needs itself. Nothing more is evaluated:
+    /// each part of it can need itself several times.
+    #[cold]
+    fn never_ends(&self) -> Value<'a> {
+        self.circular.set(true);
+        self.fuel.set(0);
+        Value::Dynamic
+    }
+
+    /// The value of something that is nested more than [`MAX_DEPTH`] deep: as code is written, or
+    /// because it is evaluated in itself.
+    #[cold]
+    fn too_deep(&self) -> Value<'a> {
+        if self.entered.get() > 1 { self.never_ends() } else { Value::Dynamic }
+    }
+
+    /// For what is evaluated while the result lives: it is written elsewhere, and only its depth
+    /// tells that it needs itself.
+    fn enter(&self) -> Entered<'_> {
+        self.entered.update(|entered| entered + 1);
+        Entered(&self.entered)
+    }
+
+    /// `value`, read from another file.
+    #[cfg(feature = "cross_file_elision")]
+    fn foreign(&self, value: Option<StaticValue>) -> Option<StaticValue> {
+        if matches!(value, Some(StaticValue::Circular)) {
+            self.never_ends();
+        }
+        value
+    }
+
+    /// `value`, which this has evaluated last, for a reader in another file (see
+    /// [`Value::as_static`]).
+    #[cfg(feature = "cross_file_elision")]
+    pub(crate) fn to_static(&self, value: &Value<'a>, file: &str) -> Option<StaticValue> {
+        if self.is_circular() {
+            return Some(StaticValue::Circular);
+        }
+        value.as_static(file, self.consts)
     }
 
     /// The value `name` resolves to where the metadata is read. Used by
     /// cross-file value resolution to read an export by its name.
     pub(crate) fn evaluate_name(&self, name: &'a str) -> Value<'a> {
+        self.circular.set(false);
         self.identifier(name, 0, &self.home())
     }
 
@@ -2682,6 +2866,11 @@ impl<'s, 'a> Evaluator<'s, 'a> {
         }
     }
 
+    /// `value`, a copy of one that can be read again, for what it takes of the fuel.
+    fn copy(&self, value: Value<'a>) -> Value<'a> {
+        if self.spend(value.weight()) { value } else { Value::Dynamic }
+    }
+
     /// Use up `amount` of the fuel; `false` once it has run out.
     fn spend(&self, amount: u32) -> bool {
         let left = self.fuel.get();
@@ -2692,7 +2881,10 @@ impl<'s, 'a> Evaluator<'s, 'a> {
     /// Evaluates `expr`. Each kind of expression has its own function, so this
     /// one's stack frame (paid on every level of nesting) stays small.
     fn eval(&self, expr: &'a Expression<'a>, depth: u16, frame: &Frame<'a>) -> Value<'a> {
-        if depth > MAX_DEPTH || !self.spend(1) {
+        if depth > MAX_DEPTH {
+            return self.too_deep();
+        }
+        if !self.spend(1) {
             return Value::Dynamic;
         }
         let depth = depth + 1;
@@ -2785,7 +2977,7 @@ impl<'s, 'a> Evaluator<'s, 'a> {
                         (Expression::Identifier(id), None) if p.shorthand => {
                             let name = id.name.as_str();
                             match frame.bindings.get(name) {
-                                Some(binding) => binding.value.clone(),
+                                Some(binding) => self.copy(binding.value.clone()),
                                 None => match self.slot(frame.block, name) {
                                     Some(slot) => self.stored(slot, depth),
                                     // An import has no value declaration for
@@ -2828,19 +3020,20 @@ impl<'s, 'a> Evaluator<'s, 'a> {
                         Value::Object(inner) if self.spend(inner.len() as u32) => {
                             props.extend(inner);
                         }
+                        value if value.is_unread_import() => return value.computed(),
                         // `{ ...ns }` (`import * as ns`): ngtsc merges every
                         // export of the `ResolvedModule` into the object's map
                         // (interpreter.ts's `visitObjectLiteralExpression`).
                         // The resolver enumerates them; an export it can't
                         // read stands for ngtsc's `DynamicValue`.
                         #[cfg(feature = "cross_file_elision")]
-                        Value::Module { specifier, .. } => match self.module_exports(specifier) {
+                        value => match self.module_exports(&value) {
                             Some(exports) if self.spend(exports.len() as u32) => {
                                 props.extend(exports);
                             }
                             _ => return Value::Dynamic,
                         },
-                        value if value.is_unread_import() => return value.computed(),
+                        #[cfg(not(feature = "cross_file_elision"))]
                         _ => return Value::Dynamic,
                     }
                 }
@@ -2921,17 +3114,39 @@ impl<'s, 'a> Evaluator<'s, 'a> {
 
     #[inline(never)]
     fn binary_expr(&self, b: &'a BinaryExpression<'a>, depth: u16, frame: &Frame<'a>) -> Value<'a> {
-        if matches!(b.operator, BinaryOperator::In | BinaryOperator::Instanceof) {
+        let is_known = |b: &BinaryExpression<'a>| {
+            !matches!(b.operator, BinaryOperator::In | BinaryOperator::Instanceof)
+        };
+        if !is_known(b) {
             return Value::Dynamic;
         }
-        // Operands must be primitives (an enum member counts as its value).
-        let left = literal(self.eval(&b.left, depth, frame));
-        let right = literal(self.eval(&b.right, depth, frame));
-        match (left, right) {
-            (Value::Dynamic, _) | (_, Value::Dynamic) => Value::Dynamic,
-            (value, _) | (_, value) if value.is_unread_import() => value.computed(),
-            (left, right) => binary(b.operator, &left, &right),
+        // `a + b + c` is `(a + b) + c`: as deep as there are operands, such as the lines of a
+        // template.
+        let mut operations = std::vec::Vec::new();
+        let mut first = b;
+        while let Expression::BinaryExpression(left) = &first.left
+            && is_known(left)
+        {
+            operations.push(first);
+            first = left;
         }
+        // Operands must be primitives (an enum member counts as its value).
+        let mut left = literal(self.eval(&first.left, depth, frame));
+        let mut operation = Some(first);
+        while let Some(b) = operation {
+            let right = literal(self.eval(&b.right, depth, frame));
+            left = match (left, right) {
+                (Value::Dynamic, _) | (_, Value::Dynamic) => Value::Dynamic,
+                (value, _) | (_, value) if value.is_unread_import() => value.computed(),
+                (Value::String(mut text), right) if b.operator == BinaryOperator::Addition => {
+                    text.push_str(&to_js_string(&right));
+                    Value::String(text)
+                }
+                (left, right) => binary(b.operator, &left, &right),
+            };
+            operation = operations.pop();
+        }
+        left
     }
 
     #[inline(never)]
@@ -2977,17 +3192,27 @@ impl<'s, 'a> Evaluator<'s, 'a> {
         }
     }
 
-    /// The exports of `import * as ns from 'module'` as object properties, for
-    /// `{ ...ns }` (see [`Evaluator::object`]). `None` when no resolver is
-    /// attached or the module's exports can't be enumerated.
+    /// The exports of the module `value` as object properties, for `{ ...ns }`
+    /// (see [`Evaluator::object`]): of `import * as ns from 'module'`, or a
+    /// namespace that another file exports. `None` when it is none, no resolver
+    /// is attached or the module can't be read.
     #[cfg(feature = "cross_file_elision")]
-    fn module_exports(&self, module: &str) -> Option<std::vec::Vec<Prop<'a>>> {
-        let exports = self.resolver()?.exports(module)?;
+    fn module_exports(&self, value: &Value<'a>) -> Option<std::vec::Vec<Prop<'a>>> {
+        let resolver = self.resolver()?;
+        let exports = match value {
+            Value::Module { specifier, .. } => resolver.exports(&resolver.module(specifier)?)?,
+            Value::Reference { kind: RefKind::Import { target: Some(module), .. }, .. }
+                if module.path.is_empty() =>
+            {
+                resolver.exports(module)?
+            }
+            _ => return None,
+        };
         Some(
             exports
                 .into_iter()
                 .map(|(key, value)| Prop {
-                    value: value.map_or(Value::Dynamic, |value| value.to_value(&key)),
+                    value: self.foreign(value).map_or(Value::Dynamic, |value| value.to_value(&key)),
                     key,
                     expr: None,
                     origin: None,
@@ -3033,7 +3258,7 @@ impl<'s, 'a> Evaluator<'s, 'a> {
                 // analyzable through the parameter's name (ngtsc wraps it in
                 // a dynamic value for that identifier).
                 Value::Function(_) => Value::Dynamic,
-                value => value.clone(),
+                value => self.copy(value.clone()),
             };
         }
         let scope = self.consts.scope();
@@ -3058,10 +3283,11 @@ impl<'s, 'a> Evaluator<'s, 'a> {
                     let target = match self
                         .resolver()
                         .filter(|_| core_enum(import.module, imported).is_none())
-                        .and_then(|resolver| resolver.resolve(import.module, imported))
-                    {
+                        .and_then(|resolver| {
+                            self.foreign(resolver.resolve(import.module, imported))
+                        }) {
                         Some(StaticValue::Reference(target)) => Some(target),
-                        Some(value) => return value.to_value(name),
+                        Some(value) => return self.copy(value.to_value(name)),
                         None => None,
                     };
                     let declared = if imported == "default" { name } else { imported };
@@ -3142,7 +3368,10 @@ impl<'s, 'a> Evaluator<'s, 'a> {
         reference: &'a TSModuleReference<'a>,
         depth: u16,
     ) -> Value<'a> {
-        if depth > MAX_DEPTH || !self.spend(1) {
+        if depth > MAX_DEPTH {
+            return self.too_deep();
+        }
+        if !self.spend(1) {
             return Value::Dynamic;
         }
         let depth = depth + 1;
@@ -3154,7 +3383,8 @@ impl<'s, 'a> Evaluator<'s, 'a> {
                     Some(ns) if scope.instantiated.contains(&ns) => {
                         scope.namespace_reference(scope.namespace_names[ns], ns)
                     }
-                    _ => Value::Dynamic,
+                    Some(_) => Value::Dynamic,
+                    None => self.unknown_alias(block, reference),
                 };
             }
             TSModuleReference::QualifiedName(q) => qualified_parts(q),
@@ -3162,18 +3392,37 @@ impl<'s, 'a> Evaluator<'s, 'a> {
         };
         match parts.and_then(|parts| scope.qualified(block, &parts)) {
             Some(Qualified::Declared(b, member)) => {
+                let _entered = self.enter();
                 self.declared(Some(b), member, depth).unwrap_or(Value::Dynamic)
             }
             Some(Qualified::Namespace(name, id)) => scope.namespace_reference(name, id),
-            _ => Value::Dynamic,
+            Some(_) => Value::Dynamic,
+            None => self.unknown_alias(block, reference),
         }
+    }
+
+    /// The value of an alias that names nothing this file declares, or itself.
+    #[cold]
+    fn unknown_alias(
+        &self,
+        block: Option<usize>,
+        reference: &'a TSModuleReference<'a>,
+    ) -> Value<'a> {
+        if self.consts.scope().is_circular_alias(block, reference) {
+            self.circular.set(true);
+        }
+        Value::Dynamic
     }
 
     /// A variable's or enum's value, evaluated once.
     fn stored(&self, slot: Slot<'a>, depth: u16) -> Value<'a> {
         if let Some(cached) = self.variables.borrow().get(&slot) {
+            let is_circular = cached.as_ref().is_none_or(|stored| stored.is_circular);
+            if is_circular {
+                self.circular.set(true);
+            }
             return match cached {
-                Some((value, weight)) if self.spend(*weight) => value.clone(),
+                Some(stored) if self.spend(stored.weight) => stored.value.clone(),
                 _ => Value::Dynamic,
             };
         }
@@ -3203,7 +3452,12 @@ impl<'s, 'a> Evaluator<'s, 'a> {
         while let Some((slot, ready)) = stack.pop() {
             if ready {
                 if slot != root && pending(&slot) {
+                    // Nothing may need it, so it doesn't make anything else circular.
+                    let (is_circular, fuel) = (self.circular.get(), self.fuel.get());
                     self.evaluate_top_level(slot, depth);
+                    if self.circular.replace(is_circular) != is_circular {
+                        self.fuel.set(fuel);
+                    }
                 }
                 continue;
             }
@@ -3229,13 +3483,16 @@ impl<'s, 'a> Evaluator<'s, 'a> {
     fn evaluate_top_level(&self, slot: Slot<'a>, depth: u16) -> Value<'a> {
         let scope = self.consts.scope().declarations(slot.0);
         self.variables.borrow_mut().insert(slot, None);
+        let around = self.circular.replace(false);
         let value = match (scope.variables.get(slot.1), scope.enums.get(slot.1)) {
             (Some(variable), _) => self.variable(slot, variable, depth),
             (_, Some(e)) => self.enumeration(e, depth, slot.0),
             _ => Value::Dynamic,
         };
-        let weight = value.weight();
-        self.variables.borrow_mut().insert(slot, Some((value.clone(), weight)));
+        let is_circular = self.circular.get();
+        self.circular.set(around || is_circular);
+        let stored = Stored { value: value.clone(), weight: value.weight(), is_circular };
+        self.variables.borrow_mut().insert(slot, Some(stored));
         value
     }
 
@@ -3337,7 +3594,10 @@ impl<'s, 'a> Evaluator<'s, 'a> {
     /// ngtsc's `visitType`, for `declare const X: T` written in `block`
     /// (`None`: at the top level).
     fn eval_type(&self, ty: &'a TSType<'a>, depth: u16, block: Option<usize>) -> Value<'a> {
-        if depth > MAX_DEPTH || !self.spend(1) {
+        if depth > MAX_DEPTH {
+            return self.too_deep();
+        }
+        if !self.spend(1) {
             return Value::Dynamic;
         }
         let depth = depth + 1;
@@ -3556,10 +3816,11 @@ impl<'s, 'a> Evaluator<'s, 'a> {
                     .iter()
                     .map(|arg| StaticValue::to_static(arg, None, self.consts))
                     .collect();
-                let budget = Budget { depth, fuel: Cell::new(self.fuel.get()) };
+                let budget = Budget { fuel: Cell::new(self.fuel.get()) };
                 let value = resolver.call(&target, &args, &budget);
                 self.fuel.set(budget.fuel.get());
-                return value
+                return self
+                    .foreign(value)
                     .map_or_else(|| foreign_value(&name, None), |value| value.to_value(&name));
             }
             callee if callee.is_unread_import() => return callee.computed(),
@@ -3606,6 +3867,7 @@ impl<'s, 'a> Evaluator<'s, 'a> {
         functions: &[Option<Value<'a>>],
         depth: u16,
     ) -> Value<'a> {
+        let _entered = self.enter();
         let frame = self.bound(function, args, origins, functions, depth);
         result.map_or(Value::Undefined, |e| self.eval(e, depth, &frame))
     }
@@ -3683,8 +3945,7 @@ impl<'s, 'a> Evaluator<'s, 'a> {
         let Some(result) = returned(function, *overloads) else { return Value::Dynamic };
         let args: std::vec::Vec<_> = args.iter().map(|arg| arg.to_value("argument")).collect();
         self.fuel.set(budget.fuel.get());
-        // The levels between the two evaluators count as well.
-        let value = self.apply(function, result, &args, &[], &[], budget.depth.saturating_add(4));
+        let value = self.apply(function, result, &args, &[], &[], 0);
         budget.fuel.set(self.fuel.get());
         value
     }
@@ -3788,10 +4049,10 @@ impl<'s, 'a> Evaluator<'s, 'a> {
                 let target = match self
                     .resolver()
                     .filter(|_| core_enum(specifier, &key_str()).is_none())
-                    .and_then(|resolver| resolver.resolve(specifier, &key_str()))
+                    .and_then(|resolver| self.foreign(resolver.resolve(specifier, &key_str())))
                 {
                     Some(StaticValue::Reference(target)) => Some(target),
-                    Some(value) => return value.to_value(&key_str()),
+                    Some(value) => return self.copy(value.to_value(&key_str())),
                     None if self
                         .resolver()
                         .is_some_and(|resolver| resolver.lacks(specifier, &key_str())) =>
@@ -3822,8 +4083,8 @@ impl<'s, 'a> Evaluator<'s, 'a> {
                     &object
                     && let Some(resolver) = self.resolver()
                 {
-                    return resolver
-                        .member(target, &key_str())
+                    return self
+                        .foreign(resolver.member(target, &key_str()))
                         .map_or_else(|| foreign_value(name, None), |value| value.to_value(name));
                 }
                 let Some((name, members)) = self.imported_core_enum(&object) else {
@@ -3885,6 +4146,7 @@ impl<'s, 'a> Evaluator<'s, 'a> {
                     return match &p.value {
                         Some(value) => {
                             let block = self.consts.scope().block_of(class);
+                            let _entered = self.enter();
                             self.eval(value, depth, &Frame::at(block))
                         }
                         None => Value::Reference {
@@ -3951,10 +4213,9 @@ impl TransformFunction {
                     (Self::Valid, Ok(Some(ty))) => {
                         let mut check = UnexportedType::new(consts.scope(), def.span());
                         check.exported_by = ExportedBy::Module {
-                            exports_all: consts.program().is_some_and(|program| {
-                                program.source_type.is_typescript_definition()
-                                    && crate::util::exports_every_declaration(program)
-                            }),
+                            exports_all: consts
+                                .program()
+                                .is_some_and(crate::util::exports_every_declaration),
                         };
                         check.visit_ts_type(ty);
                         let found = check.found.map(|(name, _)| name.to_string());
@@ -5035,4 +5296,50 @@ fn transform_param_type<'a>(
     };
     let ty = printer.print(ty);
     (!printer.other_module).then_some(ty)
+}
+
+#[cfg(test)]
+mod tests {
+    use oxc_allocator::Allocator;
+    use oxc_ast::ast::Statement;
+    use oxc_parser::Parser;
+    use oxc_span::SourceType;
+
+    use super::Evaluator;
+    use crate::directive::collect_string_consts;
+
+    /// The value of the last statement of `source`, a variable, read with `fuel`.
+    fn value_of(source: &str, fuel: u32) -> (String, u32) {
+        let allocator = Allocator::default();
+        let program = Parser::new(&allocator, source, SourceType::ts()).parse().program;
+        let consts = collect_string_consts(&allocator, &program);
+        let evaluator = Evaluator::new(&consts);
+        evaluator.fuel.set(fuel);
+        let Some(Statement::VariableDeclaration(last)) = program.body.last() else {
+            panic!("{source}")
+        };
+        let value = evaluator.evaluate(last.declarations[0].init.as_ref().unwrap());
+        let text = if value.is_dynamic() { "dynamic".to_string() } else { value.describe() };
+        (text, evaluator.fuel.get())
+    }
+
+    /// A copy of a value takes as much of the fuel as the value is large: one that doubles with
+    /// each step doesn't take all memory.
+    #[test]
+    fn values_that_double_come_to_an_end() {
+        let strings: String =
+            (1..60).map(|i| format!("const v{i} = v{0} + v{0};", i - 1)).collect();
+        for source in [
+            "function f(a) { return f([a, a]); } const v = f(1);",
+            "function f(a) { return f({ a, b: a }); } const v = f(1);",
+            "function f(a) { return f(a + a); } const v = f('x');",
+            &format!("const v0 = 'x';{strings} const v = v59;"),
+        ] {
+            assert_eq!(value_of(source, 1 << 12), ("dynamic".to_string(), 0), "{source}");
+        }
+        let (text, left) =
+            value_of("function f(a) { return [a, a]; } const v = f(['x']);", 1 << 12);
+        assert_eq!(text, "[Array, Array]");
+        assert!(left > 4000, "{left}");
+    }
 }

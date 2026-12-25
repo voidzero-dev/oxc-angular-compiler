@@ -300,6 +300,44 @@ export class A {}
     }
   }, 60_000)
 
+  // Vite watches the ones that it emits or inlines itself.
+  it.each<[string, string, PluginOptions]>([
+    ['a library', 'a.png', { compilationMode: 'partial' }],
+    ['a library, with JIT', 'a.png', { compilationMode: 'partial', jit: true }],
+    ['an app, with a `#` in its path', 'c#/a.png', {}],
+    ['an app', 'a.png', {}],
+    ['an app, with JIT', 'a.png', { jit: true }],
+  ])(
+    'rebuilds in watch mode when a file of a url() changes: %s',
+    async (_, file, options) => {
+      const inlined = (text: string) => `base64,${Buffer.from(text).toString('base64')}`
+      const code = () => {
+        const dir = join(root, 'out/assets')
+        return readdirSync(dir)
+          .map((name) => readFileSync(join(dir, name), 'utf-8'))
+          .join('\n')
+      }
+      const root = createProject({
+        'main.ts': component(`styleUrl: './${dirname(file)}/a.css'`),
+        [`${dirname(file)}/a.css`]: '.a { background: url(./a.png) }',
+        [file]: 'png 1',
+      })
+      const { ended } = await watchBuild(root, options)
+      await ended()
+      const before = code()
+      expect(before).toContain(inlined('png 1'))
+      writeFileSync(join(root, file), 'png 2')
+      await vi.waitFor(
+        () => expect(code()).toBe(before.replace(inlined('png 1'), inlined('png 2'))),
+        {
+          timeout: 20_000,
+          interval: 100,
+        },
+      )
+    },
+    60_000,
+  )
+
   it.each([
     ['a template', "templateUrl: './new/a.html', styles: '.a { color: red }'", 'a.html', 'text'],
     ['a stylesheet', "template: '', styleUrl: './new/a.scss'", 'a.scss', '.a { color: red }'],
@@ -433,17 +471,30 @@ export class A {}
     await expectOutput('text-2', '2px')
   })
 
-  it('compiles styles in JIT mode', async () => {
+  // The compiler imports the resources of a `jit: true` class in both modes.
+  it.each([
+    ['in JIT mode', { jit: true }, ''],
+    ['of a component with `jit: true`', {}, 'jit: true, '],
+    [
+      'of a `jit: true` component of a library',
+      { compilationMode: 'partial' as const },
+      'jit: true, ',
+    ],
+  ])('compiles styles %s', async (_, options, metadata) => {
+    const styles = `styleUrl: './a.scss', styles: ['.i { .j { content: "\`\${x}" } }']`
     const root = createProject({
       ...partial,
-      'main.ts': component("styleUrl: './a.scss', styles: ['.i { .j { content: \"`${x}\" } }']"),
+      'main.ts': component(metadata + styles).replace("template: ''", "templateUrl: './a.html'"),
+      'a.html': '<p>text of a file</p>',
       'a.scss': '@use "./styles/theme"; .a { .b { color: theme.$c; } }',
     })
-    const inline = config(root, { jit: true, inlineStylesExtension: 'scss' })
+    const inline = config(root, { ...options, inlineStylesExtension: 'scss' })
     const output = await buildOutput({ ...inline, build: { ...inline.build, minify: false } })
     const { code } = output.find((file) => file.type === 'chunk')!
     expect(code).toContain(JSON.stringify('.a .b {\n  color: rgb(1, 2, 3);\n}'))
     expect(code).toContain(JSON.stringify('.i .j {\n  content: "`${x}";\n}'))
+    expect(code).toContain('<p>text of a file</p>')
+    expect(code).not.toContain('"angular:jit:')
   })
 
   it.each([

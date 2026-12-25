@@ -28,19 +28,20 @@ inputs that take longest.
 
 ## Entry points
 
-| Name                        | What runs                                                         |
-| --------------------------- | ----------------------------------------------------------------- |
-| `transform`                 | `transform_angular_file` on its own                               |
-| `transform+...`             | with one more option each                                         |
-| `vite-build`, `vite-serve`  | with the options the Vite plugin passes for a build and for `dev` |
-| `vite-build+shared-modules` | the same, with one `ModuleCache` for all files, as the plugin has |
-| `extract-urls`              | `extract_component_resource_urls`                                 |
-| `hmr-fingerprint`           | the fingerprint of the code outside components                    |
-| `hmr-update`                | the update module of a component's template                       |
-| `hmr-update+shared-modules` | the same, with one `ModuleCache` that drops each edited file      |
-| `styles`                    | style encapsulation: as written, minified, and for older browsers |
-| `link`, `optimize`          | the linker and the build optimizer over FESM bundles              |
-| `dts-inject`                | the `.d.ts` declarations                                          |
+| Name                           | What runs                                                         |
+| ------------------------------ | ----------------------------------------------------------------- |
+| `transform`                    | `transform_angular_file` on its own                               |
+| `transform+...`                | with one more option each                                         |
+| `vite-build`, `vite-serve`     | with the options the Vite plugin passes for a build and for `dev` |
+| `vite-build+shared-modules`    | the same, with one `ModuleCache` for all files, as the plugin has |
+| `library-build+shared-modules` | partial compilation with class metadata, as for a library         |
+| `extract-urls`                 | `extract_component_resource_urls`                                 |
+| `hmr-fingerprint`              | the fingerprint of the code outside components                    |
+| `hmr-update`                   | the update module of a component's template                       |
+| `hmr-update+shared-modules`    | the same, with one `ModuleCache` that drops each edited file      |
+| `styles`                       | style encapsulation: as written, minified, and for older browsers |
+| `link`, `optimize`             | the linker and the build optimizer over FESM bundles              |
+| `dts-inject`                   | the `.d.ts` declarations                                          |
 
 ## Comparing two versions
 

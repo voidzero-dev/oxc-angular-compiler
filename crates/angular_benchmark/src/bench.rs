@@ -208,6 +208,19 @@ pub fn project(label: &str, root: &std::path::Path, inputs: &Arc<[Input]>) -> Ve
             tsconfig.clone(),
         )),
     );
+    add(
+        "library-build+shared-modules",
+        transform_with(cross_file(
+            TransformOptions {
+                compilation_mode: CompilationMode::Partial,
+                emit_class_metadata: true,
+                resolve_imported_values: true,
+                module_cache: Some(ModuleCache::default()),
+                ..plain_options()
+            },
+            tsconfig.clone(),
+        )),
+    );
     add("vite-serve", transform_with(cross_file(plugin_options(root, true), tsconfig.clone())));
 
     let options = cross_file(plugin_options(root, true), tsconfig.clone());
@@ -267,7 +280,7 @@ fn hmr_updates(
         }
         let mut text = String::new();
         for class_name in class_names(&input.text) {
-            let update = compile_component_hmr_update(
+            let mut update = compile_component_hmr_update(
                 &Allocator::default(),
                 &input.path,
                 &input.text,
@@ -275,6 +288,10 @@ fn hmr_updates(
                 Some(&options),
                 Some(&input.resources),
             );
+            // Escaping the long texts would take a tenth of the time.
+            text.extend(update.module.take());
+            text.push_str(&std::mem::take(&mut update.template_js));
+            text.extend(update.styles.iter_mut().flatten().map(std::mem::take));
             writeln!(text, "{update:?}").expect("a String takes it");
         }
         Output::Text(text)

@@ -283,6 +283,63 @@ describe('src/server.ts in the dev server', () => {
     expect((await get(`${url}/app/api/a`)).text).toBe('api /api/a')
   })
 
+  it('answers requests outside the base with the server', async () => {
+    const files = { 'index.html': PAGE.replace('href="/"', 'href="/app/"') }
+    const { url } = await start(project({ ...FILES, ...files }), { base: '/app/' })
+    const accept = 'text/html'
+    expect((await get(`${url}/api/a?b=1`)).text).toBe('api /api/a?b=1')
+    expect((await get(`${url}/api/a`, { method: 'POST' })).text).toBe('api /api/a')
+    expect((await get(`${url}/api/a`, { headers: { accept } })).text).toBe('api /api/a')
+    // Only the root goes to the app.
+    for (const path of ['/', '/index.html?a=1']) {
+      const response = await fetch(url + path, { redirect: 'manual' })
+      expect(response.status).toBe(302)
+      expect(response.headers.get('location')).toBe(path === '/' ? '/app/' : '/app/?a=1')
+    }
+    expect((await get(`${url}/unknown`)).text).not.toContain('did you mean to visit')
+
+    // Without a server, Vite says what the base is.
+    const client = await start(project(files), { base: '/app/', environments: {} })
+    const server = await start(
+      project({ ...files, 'src/main.server.ts': MAIN, 'src/server.ts': 'export {}' }),
+      { base: '/app/' },
+    )
+    for (const { url } of [client, server]) {
+      const { status, text } = await get(`${url}/api/a`)
+      expect(status).toBe(404)
+      expect(text).toContain('did you mean to visit /app/api/a')
+    }
+  })
+
+  it('leaves OPTIONS requests to the server', async () => {
+    const options = async (root: string, config: InlineConfig = {}, path = '/api/a') => {
+      const { url } = await start(root, config)
+      const { status, headers, text } = await get(url + path, { method: 'OPTIONS' })
+      expect(headers.has('access-control-allow-methods')).toBe(config.server?.cors !== false)
+      return [status, text]
+    }
+    const root = project(FILES)
+    expect(await options(root)).toEqual([200, 'api /api/a'])
+    expect(await options(root, { base: '/app/' })).toEqual([200, 'api /api/a'])
+    expect(await options(root, { base: '/app/' }, '/app/api/a')).toEqual([200, 'api /api/a'])
+
+    // Vite answers them if the project says how, or if there is no such server.
+    const vite = [204, '']
+    expect(await options(root, { server: { cors: true } })).toEqual(vite)
+    expect(await options(root, { server: { cors: { origin: '*' } } })).toEqual(vite)
+    expect(await options(root, { server: { cors: false } })).toEqual([200, 'api /api/a'])
+    const cors = (order?: 'post'): Plugin => ({
+      name: 'cors',
+      config: { order, handler: () => ({ server: { cors: { origin: '*' } } }) },
+    })
+    for (const plugin of [cors(), cors('post')]) {
+      expect(await options(root, { plugins: [plugin, ssrManifestPlugin({})] })).toEqual(vite)
+    }
+    expect(await options(root, { environments: {} })).toEqual(vite)
+    const other = { 'src/main.server.ts': MAIN, 'src/server.ts': 'export {}' }
+    expect(await options(project(other))).toEqual(vite)
+  })
+
   it('allows the hosts of the dev server', async () => {
     const root = project(FILES)
     const hosts = async (server: InlineConfig['server']) => {
@@ -364,6 +421,7 @@ describe('src/server.ts in the dev server', () => {
     onTestFinished(() => void http.close())
     const url = `http://localhost:${(http.address() as AddressInfo).port}`
     expect((await get(`${url}/own`)).text).toBe('own')
+    expect((await get(`${url}/own`, { method: 'OPTIONS' })).status).toBe(204)
     expect((await get(`${url}/unknown`)).text).toBe('own 404')
     const page = await get(`${url}/created`)
     expect(page.status).toBe(201)

@@ -19,16 +19,18 @@ import type { HmrContext, ModuleNode, Plugin } from 'vite'
 import { normalizePath, resolveConfig } from 'vite'
 import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest'
 
-import { angular } from '../vite-plugin/index.js'
+import { angular, type PluginOptions } from '../vite-plugin/index.js'
 
 const spies = vi.hoisted(() => ({
   extractComponentUrls: undefined as unknown as ReturnType<typeof vi.fn>,
+  compileComponentHmrUpdate: undefined as unknown as ReturnType<typeof vi.fn>,
 }))
 
 vi.mock('#binding', async (importOriginal) => {
   const actual = await importOriginal<typeof import('#binding')>()
   spies.extractComponentUrls = vi.fn(actual.extractComponentUrls)
-  return { ...actual, extractComponentUrls: spies.extractComponentUrls }
+  spies.compileComponentHmrUpdate = vi.fn(actual.compileComponentHmrUpdate)
+  return { ...actual, ...spies }
 })
 
 let tempDir: string
@@ -46,10 +48,11 @@ afterAll(() => {
 
 beforeEach(() => {
   spies.extractComponentUrls.mockClear()
+  spies.compileComponentHmrUpdate.mockClear()
 })
 
-function getAngularPlugin() {
-  const plugin = angular({ liveReload: true }).find(
+function getAngularPlugin(options: PluginOptions = {}) {
+  const plugin = angular({ liveReload: true, ...options }).find(
     (candidate) => candidate.name === '@oxc-angular/vite',
   )
   if (!plugin) throw new Error('Failed to find @oxc-angular/vite plugin')
@@ -58,7 +61,13 @@ function getAngularPlugin() {
 
 function createMockServer() {
   return {
-    watcher: { add: vi.fn(), unwatch: vi.fn(), on: vi.fn(), emit: vi.fn() },
+    watcher: {
+      add: vi.fn(),
+      unwatch: vi.fn(),
+      on: vi.fn(),
+      prependListener: vi.fn(),
+      emit: vi.fn(),
+    },
     ws: { send: vi.fn(), on: vi.fn() },
     moduleGraph: { getModuleById: vi.fn(() => null), invalidateModule: vi.fn() },
     middlewares: { use: vi.fn() },
@@ -326,5 +335,58 @@ describe('template stylesheet links', () => {
     const body = await requestUpdateModule(server, componentId)
     expect(body).toContain('color: green')
     expect(body).not.toContain('color: red')
+  })
+})
+
+// The files are changed themselves, so they need the id that Vite gives them: with `/` on Windows.
+describe('an update of a component with inline styles', () => {
+  const component = (template: string, style: string, name = 'InlineComponent') => `
+@Component({ selector: 'app-inline', template: '${template}', styles: '${style}' })
+export class ${name} {}
+`
+  const IMPORT = "import { Component } from '@angular/core';"
+
+  it.each([
+    ['of the template', component('b', '.a { .b { top: 0 } }')],
+    ['of the style', component('a', '.a { .c { top: 0 } }')],
+  ])('compiles it once: an edit %s', async (_, edited) => {
+    const plugin = getAngularPlugin({ inlineStylesExtension: 'scss' })
+    const server = await setupPlugin(plugin, 'serve')
+    const path = normalizePath(join(appDir, 'inline.component.ts'))
+    const source = IMPORT + component('a', '.a { .b { top: 0 } }')
+    writeFileSync(path, source)
+    await transform(plugin, source, path)
+
+    writeFileSync(path, IMPORT + edited)
+    await hotUpdate(plugin, path, server)
+    const update = await requestUpdateModule(server, `${path}@InlineComponent`)
+    expect(update).toMatch(/\.a\[_ngcontent-%COMP%\] +\.[bc]\[_ngcontent-%COMP%\]/)
+    expect(spies.compileComponentHmrUpdate).toHaveBeenCalledTimes(1)
+  })
+
+  it('has the error of a style, and only its own', async () => {
+    const plugin = getAngularPlugin({ inlineStylesExtension: 'scss' })
+    const server = await setupPlugin(plugin, 'serve')
+    const path = normalizePath(join(appDir, 'inline-error.component.ts'))
+    const sibling = component('s', '.s { .t { top: 0 } }', 'SiblingComponent')
+    const source = IMPORT + sibling + component('a', '.a { .b { top: 0 } }')
+    writeFileSync(path, source)
+    await transform(plugin, source, path)
+
+    const error = vi.spyOn(console, 'error').mockImplementation(() => {})
+    try {
+      writeFileSync(path, source.replace('.t {', '.t { left: $nope;').replace("'a'", "'b'"))
+      await hotUpdate(plugin, path, server)
+      const update = await requestUpdateModule(server, `${path}@InlineComponent`)
+      expect(update).toContain('.a[_ngcontent-%COMP%]   .b[_ngcontent-%COMP%]')
+      expect(await requestUpdateModule(server, `${path}@SiblingComponent`)).toBe('')
+      const sent = server.ws.send.mock.calls.map(([message]) => message)
+      expect(sent.at(-1)).toMatchObject({
+        type: 'error',
+        err: { message: expect.stringContaining('Undefined variable') },
+      })
+    } finally {
+      error.mockRestore()
+    }
   })
 })

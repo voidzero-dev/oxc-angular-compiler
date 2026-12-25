@@ -135,6 +135,17 @@ enum Declared {
     TypeList(Vec<RawRef>),
 }
 
+impl Declared {
+    /// The references of a `const` that holds some, and whether it is an array of them.
+    fn list(&self) -> Option<(&[RawRef], bool)> {
+        match self {
+            Self::List { refs, is_array } => Some((refs, *is_array)),
+            Self::TypeList(refs) => Some((refs, true)),
+            _ => None,
+        }
+    }
+}
+
 /// Whether a component, directive or pipe is standalone.
 #[derive(Debug, Clone, Copy)]
 enum Standalone {
@@ -279,12 +290,27 @@ pub(super) struct FileExports {
     locals: FxHashMap<String, Local>,
     /// The specifiers of its imports, in source order.
     import_specs: Vec<String>,
-    /// The specifiers of the imports and re-exports that load a module at
-    /// runtime: not those of types only.
-    pub(super) loads: Vec<String>,
+    /// Its imports and re-exports but `import type`.
+    pub(super) loads: Vec<Load>,
+}
+
+/// An import or re-export.
+#[derive(Debug, PartialEq, Eq)]
+pub(super) struct Load {
+    pub(super) spec: String,
+    /// Whether it loads the module at run time: whether it's not of types only.
+    pub(super) is_run: bool,
+    /// Whether ngtsc's import graph has it (`ImportGraph.scanImports`): a re-export of types is
+    /// in it, `import {} from` isn't.
+    pub(super) is_in_graph: bool,
 }
 
 impl FileExports {
+    /// Whether the file declares something itself: a barrel doesn't.
+    fn has_declarations(&self) -> bool {
+        self.locals.values().any(|local| matches!(local, Local::Declared))
+    }
+
     /// The specifier and the export that the top-level name `local` is an
     /// import of: no export for an `import * as local`.
     pub(super) fn imported(&self, local: &str) -> Option<(String, Option<String>)> {
@@ -316,9 +342,18 @@ impl std::ops::Deref for Bindings {
 /// Per NgModule, and the module it was imported through, its exported scope.
 type ExportedScopes = FxHashMap<(Decl, Option<String>), Option<Rc<[ScopeItem]>>>;
 
+/// The file being compiled, by the parse the compiler has of it.
+#[derive(Clone, Copy)]
+pub(crate) struct CompiledFile<'f, 'a> {
+    pub(crate) path: &'f Path,
+    pub(crate) program: &'a Program<'a>,
+    pub(crate) consts: &'f StringConsts<'a>,
+}
+
 /// The file being compiled, as the scope queries read it.
 struct Compiled {
     file: FileId,
+    source: String,
     bindings: Arc<FileExports>,
     /// The files it loads.
     loads: OnceCell<Arc<[FileId]>>,
@@ -400,22 +435,20 @@ impl CrossFileAnalyzer {
         Some(scopes)
     }
 
-    /// The scope ngtsc reads for a component of `file`, whose text is `source`: for a standalone
-    /// one what its `imports` give (`StandaloneComponentScopeReader`), an NgModule followed by
-    /// what it exports; for another one the compilation scope of the NgModule that declares it,
-    /// when that is in `file` too. `None` when it can't be read.
+    /// The scope ngtsc reads for a component of `compiled`: for a standalone one what its `imports`
+    /// give (`StandaloneComponentScopeReader`), an NgModule followed by what it exports; for another
+    /// one the compilation scope of the NgModule that declares it, when that is in the same file.
+    /// `None` when it can't be read.
     pub(crate) fn component_scope(
         &self,
-        file: &Path,
-        source: &str,
+        compiled: CompiledFile<'_, '_>,
         component: ScopedComponent<'_, '_>,
     ) -> Option<ComponentScope> {
-        let file = self.inner.set_compiled_source(file, source);
+        let file = self.inner.set_compiled_file(compiled);
         let inner = &self.inner;
         let own = Decl { file: file.clone(), name: component.name.into() };
-        let is_top_level = inner.parsed_file(&file)?.with(|_, program, _| {
-            find_class(program, component.name).is_some_and(|class| class.span.end == component.end)
-        });
+        let is_top_level = find_class(compiled.program, component.name)
+            .is_some_and(|class| class.span.end == component.end);
         if !component.standalone {
             let module = is_top_level.then(|| inner.declaring_module(&own)).flatten()?;
             let scope = inner.compilation_scope(&module)?;
@@ -425,7 +458,8 @@ impl CrossFileAnalyzer {
 
         let mut scope = ComponentScope::default();
         // What the decorator lists, or the names the caller read of it.
-        let declared = is_top_level.then(|| inner.declared(&own)).flatten();
+        let read = || read_declared(compiled.program, compiled.consts, &own);
+        let declared = is_top_level.then(|| inner.declared_by(&own, read)).flatten();
         let named: Vec<RawRef>;
         let refs = match declared.as_deref() {
             Some(Declared::Directive { imports: CmpImports::Read(refs), .. }) => refs,
@@ -522,16 +556,15 @@ impl CrossFileAnalyzer {
         Some(scope)
     }
 
-    /// What the partial declaration of a component of `file` whose class ends at `end` says of
+    /// What the partial declaration of a component of `compiled` whose class ends at `end` says of
     /// `class`, a class of its scope (see [`Self::component_scope`]).
     pub(crate) fn scope_class_use(
         &self,
-        file: &Path,
-        source: &str,
+        compiled: CompiledFile<'_, '_>,
         class: &ScopeClass,
         end: u32,
     ) -> ScopeClassUse {
-        let file = self.inner.set_compiled_source(file, source);
+        let file = self.inner.set_compiled_file(compiled);
         let inner = &self.inner;
         let (declaring, name) = class.declaration.clone();
         let decl = Decl { file: declaring, name };
@@ -541,18 +574,26 @@ impl CrossFileAnalyzer {
         };
         let class = ClassRef { decl, owner: class.owner.clone() };
         let name = inner.output_name(&class, &file);
-        let unnamed = if name.is_none() { inner.not_exported(&class, &file) } else { None };
-        let loads_back =
-            name.as_ref().is_some_and(|name| inner.loads_back(&file, name, &class.decl));
+        let unnamed = if name.is_none() { inner.unimportable(&class, &file) } else { None };
+        // It takes the imports of all files that the class leads to, most of which nothing else
+        // reads.
+        let loads_back = name.as_ref().is_some_and(|name| {
+            matches!(name, ImportedName::Module { .. })
+                && inner.loads_back(&file, name, &class.decl)
+        });
         // ngtsc compares the positions of the two names (`isExpressionForwardReference`).
         let is_declared_later = class.decl.file == file
-            && inner.parsed_file(&file).is_some_and(|parsed| {
-                parsed.with(|_, program, _| {
-                    find_class(program, &class.decl.name)
-                        .is_some_and(|class| class.span.start >= end)
-                })
-            });
+            && find_class(compiled.program, &class.decl.name)
+                .is_some_and(|class| class.span.start >= end);
         ScopeClassUse { name, unnamed, is_declared_later, loads_back, bindings }
+    }
+
+    /// Whether an import of the file that declares `class`, one of the scope of a component of
+    /// `compiled`, closes a cycle (`CycleAnalyzer.wouldCreateCycle`), as far as the imports that
+    /// are written tell: ngtsc also counts those it has added to the files it compiled before.
+    pub(crate) fn creates_cycle(&self, compiled: CompiledFile<'_, '_>, class: &ScopeClass) -> bool {
+        let file = self.inner.set_compiled_file(compiled);
+        self.inner.import_closes_cycle(&class.declaration.0, &file)
     }
 
     /// What the `ɵinj` of the `@NgModule` class `class_name` of `file` does
@@ -828,22 +869,40 @@ pub(super) fn is_relative(spec: &str) -> bool {
 }
 
 impl Inner {
-    /// Parse `source` as the text of `file`, the file being compiled, in
+    /// Take `source` as the text of `file`, the file being compiled, in
     /// place of what's on disk. Returns the key it's read by.
     fn set_compiled_source(&self, file: &Path, source: &str) -> String {
+        self.set_compiled(file, source, |key| {
+            let parsed = Rc::new(self.parse_file(key, source));
+            let bindings = parsed.with(|_, program, _| collect_file_exports(program));
+            self.parsed.borrow_mut().insert(key.to_string(), parsed);
+            bindings
+        })
+    }
+
+    /// [`Self::set_compiled_source`] for a `file` that is parsed already. It
+    /// is parsed again only for what a scope has of its classes.
+    fn set_compiled_file(&self, file: CompiledFile<'_, '_>) -> String {
+        self.set_compiled(file.path, file.program.source_text, |key| {
+            self.parsed.borrow_mut().remove(key);
+            collect_file_exports(file.program)
+        })
+    }
+
+    fn set_compiled(
+        &self,
+        file: &Path,
+        source: &str,
+        bindings: impl FnOnce(&str) -> FileExports,
+    ) -> String {
         let key = self.modules.real_path(&file.to_string_lossy());
-        let current = self
-            .parsed
-            .borrow()
-            .get(&key)
-            .map(|parsed| parsed.with(|_, p, _| p.source_text == source));
-        if current != Some(true) {
-            let parsed = Rc::new(self.parse_file(&key, source));
-            let bindings =
-                Arc::new(parsed.with(|_, program, _| collect_file_exports(program, false)));
-            self.parsed.borrow_mut().insert(key.clone(), parsed);
+        let file = self.modules.id(&key);
+        let is_current = |compiled: &Compiled| compiled.file == file && compiled.source == source;
+        if !self.scope.compiled.borrow().as_ref().is_some_and(is_current) {
+            let bindings = Arc::new(bindings(&key));
             *self.scope.compiled.borrow_mut() = Some(Compiled {
-                file: self.modules.id(&key),
+                file,
+                source: source.to_string(),
                 bindings,
                 loads: OnceCell::new(),
                 as_on_disk: OnceCell::new(),
@@ -851,6 +910,13 @@ impl Inner {
             self.scope.loading.take();
         }
         key
+    }
+
+    /// The text of the file being compiled, if that is `file`.
+    pub(super) fn compiled_source(&self, file: &str) -> Option<String> {
+        let compiled = self.scope.compiled.borrow();
+        let compiled = compiled.as_ref()?;
+        (compiled.file == self.modules.id(file)).then(|| compiled.source.clone())
     }
 
     /// Resolve `spec` the way TypeScript does from `from_file`: `.d.ts`
@@ -906,6 +972,29 @@ impl Inner {
         modules.loads(modules.id(from), modules.id(target), &loads, &mut loading, &mut read)
     }
 
+    /// Whether `target`, the file being compiled, would be in a cycle of ngtsc's import graph if
+    /// it imported `from` (`CycleAnalyzer.wouldCreateCycle`).
+    fn import_closes_cycle(&self, from: &str, target: &str) -> bool {
+        let modules = &self.modules;
+        let imports = |file: FileId| {
+            let exports = self.exports_of(file)?;
+            let imports = exports.loads.iter().filter(|load| load.is_in_graph);
+            let imported = imports.filter_map(|load| modules.types_from(file, &load.spec));
+            // `ImportGraph` records no import of a declaration file.
+            Some(imported.filter(|file| !modules.is_declaration(*file)).collect())
+        };
+        let mut read = FileSet::default();
+        let is_cycle = modules.loads(
+            modules.id(from),
+            modules.id(target),
+            &imports,
+            &mut Loading::default(),
+            &mut read,
+        );
+        self.resolved_files.borrow_mut().extend(&read);
+        is_cycle
+    }
+
     /// The exports and top-level bindings of `file`.
     fn file_exports(&self, file: &str) -> Option<Bindings> {
         self.exports_of(self.modules.id(file))
@@ -913,12 +1002,21 @@ impl Inner {
 
     /// [`Self::file_exports`] by the id of the file.
     fn exports_of(&self, file: FileId) -> Option<Bindings> {
+        self.exports_for(file, |_| false)
+    }
+
+    /// [`Self::exports_of`], with `is_read_next` as in [`Self::facts`].
+    fn exports_for(
+        &self,
+        file: FileId,
+        is_read_next: impl FnOnce(&FileFacts) -> bool,
+    ) -> Option<Bindings> {
         if let Some(compiled) = &*self.scope.compiled.borrow()
             && compiled.file == file
         {
             return Some(Bindings::Compiled(Arc::clone(&compiled.bindings)));
         }
-        self.modules.facts(file).map(Bindings::OnDisk)
+        self.facts(file, is_read_next).map(Bindings::OnDisk)
     }
 
     /// The declaration `file` exports as `name`, following re-exports.
@@ -996,7 +1094,8 @@ impl Inner {
         if depth > MAX_EXPORT_CHAIN || !seen.insert(file, &[name]) {
             return None;
         }
-        let exports = self.exports_of(file)?;
+        // What the class says of itself is mostly read next, or another class next to it.
+        let exports = self.exports_for(file, |facts| facts.bindings.has_declarations())?;
         match exports.named.get(name) {
             Some(Export::Local(local)) => match exports.locals.get(local)? {
                 Local::Declared => {
@@ -1201,6 +1300,18 @@ impl Inner {
 
     /// What the declaration `decl` is to a module scope.
     fn declared(&self, decl: &Decl) -> Option<Arc<Declared>> {
+        self.declared_by(decl, || {
+            self.parsed_file(&decl.file)?
+                .with(|_, program, consts| read_declared(program, consts, decl))
+        })
+    }
+
+    /// [`Self::declared`], from what `read` gives when it isn't known.
+    fn declared_by(
+        &self,
+        decl: &Decl,
+        read: impl FnOnce() -> Option<Declared>,
+    ) -> Option<Arc<Declared>> {
         if let Some(declared) = self.scope.declared.borrow().get(decl) {
             return declared.clone();
         }
@@ -1209,7 +1320,9 @@ impl Inner {
             |known: &Arc<ReadDeclaration>| self.is_on_disk(file, &known.values, &known.read);
         let known = self.modules.declaration_of(file, &decl.name).filter(on_disk);
         let declaration = known.unwrap_or_else(|| {
-            let declaration = Arc::new(self.read_declaration(decl));
+            let (declared, values, read) = self.recorded(read);
+            let declaration =
+                Arc::new(ReadDeclaration { declared: declared.map(Arc::new), values, read });
             // A file that nests too deep for this thread was not read.
             if on_disk(&declaration) && !crate::parser::is_depth_limit_reached() {
                 self.modules.add_declaration(file, &decl.name, &declaration);
@@ -1221,16 +1334,6 @@ impl Inner {
         let declared = declaration.declared.clone();
         self.scope.declared.borrow_mut().insert(decl.clone(), declared.clone());
         declared
-    }
-
-    /// Read `decl` from its file, with the files that takes.
-    fn read_declaration(&self, decl: &Decl) -> ReadDeclaration {
-        let (declared, values, read) = self.recorded(|| {
-            self.parsed_file(&decl.file)?
-                .with(|_, program, consts| read_declared(program, consts, decl))
-                .map(Arc::new)
-        });
-        ReadDeclaration { declared, values, read }
     }
 
     /// What `find` gives, and the files read for it.
@@ -1304,20 +1407,16 @@ impl Inner {
             let class = self.resolve_ref(raw, owner, 0)?;
             let declared = self.declared(&class.decl)?;
             let forward = through.forward || raw.forward;
-            let (items, is_array) = match &*declared {
-                Declared::List { refs, is_array } => (refs, *is_array),
-                Declared::TypeList(refs) => (refs, true),
-                _ => {
-                    out.push(Flat {
-                        raw: raw.clone(),
-                        class,
-                        declared,
-                        is_mwp: raw.is_mwp || raw.method.is_some(),
-                        forward,
-                        aliases: through.aliases.clone(),
-                    });
-                    continue;
-                }
+            let Some((items, is_array)) = declared.list() else {
+                out.push(Flat {
+                    raw: raw.clone(),
+                    class,
+                    declared,
+                    is_mwp: raw.is_mwp || raw.method.is_some(),
+                    forward,
+                    aliases: through.aliases.clone(),
+                });
+                continue;
             };
             if !self.scope.flattening.borrow_mut().insert(class.decl.clone()) {
                 return None;
@@ -1409,19 +1508,6 @@ impl Inner {
         (!into_package).then_some(name)
     }
 
-    /// ngtsc's reason why `file` can't import `class`: no export of the module it is reached
-    /// through, or of its own file, is the class.
-    fn not_exported(&self, class: &ClassRef, file: &str) -> Option<String> {
-        let ClassRef { decl, owner } = class;
-        if let Some(module) = owner {
-            let entry = self.resolve_types(file, module)?.replace('\\', "/");
-            return Some(format!("The symbol is not exported from {entry} (module '{module}')."));
-        }
-        let is_exported = decl.file == file || self.export_name(&decl.file, decl).is_some();
-        (!is_exported)
-            .then(|| format!("The symbol is not exported from {}.", decl.file.replace('\\', "/")))
-    }
-
     /// The compilation scope of the NgModule `module` of the compiled file: what the NgModules it
     /// imports export, the standalone classes it imports, then its declarations (ngtsc's
     /// `LocalModuleScopeRegistry`). `None` when part of it can't be read statically.
@@ -1503,7 +1589,7 @@ impl Inner {
             return None;
         }
         let compiled = self.compiled_file();
-        let scope = (|| {
+        let scope = self.within_stack(|| {
             // ngtsc has the reference to a class from the `declarations` or `imports` that list
             // it.
             let listed = (module.decl.file == compiled)
@@ -1532,7 +1618,7 @@ impl Inner {
                 by_kind(scope)
             };
             Some(Rc::from(in_order))
-        })();
+        });
         self.scope.visiting.borrow_mut().remove(&module.decl);
         self.scope.exported.borrow_mut().insert(key, scope.clone());
         scope
@@ -1638,6 +1724,10 @@ impl Inner {
     /// The name the module `file` exports `decl` by, preferring the
     /// declaration's own name, like ngtsc's `AbsoluteModuleStrategy`.
     fn export_name(&self, file: &str, decl: &Decl) -> Option<String> {
+        // Its own name, mostly, for which the other exports needn't be read.
+        if self.find_export(file, &decl.name).as_ref() == Some(decl) {
+            return Some(decl.name.clone());
+        }
         let id = self.modules.id(file);
         let cached = self.scope.export_names.borrow().get(&id).cloned();
         if let Some(found) = cached {
@@ -1722,8 +1812,8 @@ impl Inner {
 
 /// The exports and top-level bindings of `program`. Type-only ones are left
 /// out: no scope names an interface.
-pub(super) fn collect_file_exports(program: &Program<'_>, declaration_file: bool) -> FileExports {
-    let exports_all = declaration_file && crate::util::exports_every_declaration(program);
+pub(super) fn collect_file_exports(program: &Program<'_>) -> FileExports {
+    let exports_all = crate::util::exports_every_declaration(program);
     let mut exports = FileExports::default();
     let export = |exports: &mut FileExports, name: &str, how: Export| {
         if !exports.named.contains_key(name) {
@@ -1763,16 +1853,21 @@ pub(super) fn collect_file_exports(program: &Program<'_>, declaration_file: bool
                 exports.import_specs.push(spec.to_string());
                 // `import { type A }` is erased; `import {} from` and
                 // `import 'x'` load the module.
+                let is_empty = import.specifiers.as_ref().is_some_and(|names| names.is_empty());
                 let types_only = import.import_kind.is_type()
-                    || import.specifiers.as_ref().is_some_and(|specifiers| {
-                        !specifiers.is_empty()
-                            && specifiers.iter().all(|specifier| {
+                    || !is_empty
+                        && import.specifiers.as_ref().is_some_and(|specifiers| {
+                            specifiers.iter().all(|specifier| {
                                 matches!(specifier, ImportDeclarationSpecifier::ImportSpecifier(s)
                                     if s.import_kind.is_type())
                             })
-                    });
+                        });
                 if !types_only {
-                    exports.loads.push(spec.to_string());
+                    exports.loads.push(Load {
+                        spec: spec.to_string(),
+                        is_run: true,
+                        is_in_graph: !is_empty,
+                    });
                 }
                 for specifier in import.specifiers.iter().flatten() {
                     let (local, imported) = match specifier {
@@ -1802,12 +1897,15 @@ pub(super) fn collect_file_exports(program: &Program<'_>, declaration_file: bool
                     export(&mut exports, &spec.exported.name(), Export::Local(local));
                 }
             }
-            Statement::ExportFromDeclaration(decl) if !decl.export_kind.is_type() => {
+            Statement::ExportFromDeclaration(decl) => {
                 let Some(source) = decl.source.value.as_str() else { continue };
-                if decl.specifiers.is_empty()
-                    || decl.specifiers.iter().any(|spec| !spec.export_kind.is_type())
-                {
-                    exports.loads.push(source.to_string());
+                let types_only = decl.export_kind.is_type();
+                let is_run = !types_only
+                    && (decl.specifiers.is_empty()
+                        || decl.specifiers.iter().any(|spec| !spec.export_kind.is_type()));
+                exports.loads.push(Load { spec: source.to_string(), is_run, is_in_graph: true });
+                if types_only {
+                    continue;
                 }
                 for spec in decl.specifiers.iter().filter(|spec| !spec.export_kind.is_type()) {
                     let how = Export::From {
@@ -1817,9 +1915,17 @@ pub(super) fn collect_file_exports(program: &Program<'_>, declaration_file: bool
                     export(&mut exports, &spec.exported.name(), how);
                 }
             }
-            Statement::ExportAllDeclaration(decl) if !decl.export_kind.is_type() => {
+            Statement::ExportAllDeclaration(decl) => {
                 if let Some(source) = decl.source.value.as_str() {
-                    exports.loads.push(source.to_string());
+                    let is_run = !decl.export_kind.is_type();
+                    exports.loads.push(Load {
+                        spec: source.to_string(),
+                        is_run,
+                        is_in_graph: true,
+                    });
+                    if !is_run {
+                        continue;
+                    }
                     // `export * as ns` names a namespace, which no scope
                     // reads a class through (the NG2016 walk does).
                     match &decl.exported {
@@ -1868,7 +1974,9 @@ pub(super) fn find_class<'p, 'a>(program: &'p Program<'a>, name: &str) -> Option
 }
 
 /// The classes `program` declares at the top level.
-fn top_level_classes<'p, 'a>(program: &'p Program<'a>) -> impl Iterator<Item = &'p Class<'a>> {
+pub(super) fn top_level_classes<'p, 'a>(
+    program: &'p Program<'a>,
+) -> impl Iterator<Item = &'p Class<'a>> {
     program.body.iter().filter_map(|stmt| match stmt {
         Statement::ClassDeclaration(class) => Some(&**class),
         Statement::ExportDeclaration(decl) => match &decl.declaration {
@@ -2015,16 +2123,19 @@ fn type_string(ty: &TSType<'_>) -> Option<String> {
 
 /// The name and the type arguments of a `static ɵcmp: i0.ɵɵComponentDeclaration<...>`.
 fn declaration_type<'c, 'a>(element: &'c ClassElement<'a>) -> Option<(&'c str, &'c [TSType<'a>])> {
+    let (name, ty) = static_field(element)?;
+    let TSType::TSTypeReference(reference) = ty? else { return None };
+    Some((name, &reference.type_arguments.as_ref()?.params))
+}
+
+/// The name and the type of a static field.
+fn static_field<'c, 'a>(
+    element: &'c ClassElement<'a>,
+) -> Option<(&'c str, Option<&'c TSType<'a>>)> {
     let ClassElement::PropertyDefinition(property) = element else { return None };
-    if !property.r#static {
-        return None;
-    }
     let PropertyKey::StaticIdentifier(key) = &property.key else { return None };
-    let TSType::TSTypeReference(reference) = &property.type_annotation.as_ref()?.type_annotation
-    else {
-        return None;
-    };
-    Some((key.name.as_str(), &reference.type_arguments.as_ref()?.params))
+    let ty = property.type_annotation.as_ref().map(|ty| &ty.type_annotation);
+    property.r#static.then_some((key.name.as_str(), ty))
 }
 
 /// The scope a declaration file's `static ɵcmp`/`ɵdir`/`ɵpipe`/`ɵmod`

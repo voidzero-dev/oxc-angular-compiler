@@ -364,6 +364,37 @@ impl CandidateUse {
 /// An `imports` class `@defer` may lazy-load, by the name it is known by.
 pub(super) type Candidate<'a> = (Ident<'a>, CandidateUse);
 
+/// Orders `candidates` as ngc does: from v20.1 its declarations have the pipes after the directives
+/// (`componentDependenciesToDeclarations`), those of `imports` first. Of the pipes of a name only
+/// the last one counts, those of `imports` again before the `deferred` ones, which come first in
+/// `candidates`: from v20.1 it has the place of the first.
+pub(super) fn order_candidates(
+    candidates: &mut std::vec::Vec<Candidate<'_>>,
+    deferred: usize,
+    version: Option<super::metadata::AngularVersion>,
+) {
+    let has_pipes_last = version.is_none_or(|v| v.lists_pipes_after_directives());
+    let mut placed = std::vec::Vec::with_capacity(candidates.len());
+    for (index, candidate) in candidates.drain(..).enumerate() {
+        let mut place = (false, false, index);
+        if let CandidateUse::Pipe(name) = &candidate.1 {
+            if has_pipes_last {
+                place = (true, index < deferred, index);
+            }
+            let is_same = |(_, (_, other)): &(_, Candidate<'_>)| matches!(other, CandidateUse::Pipe(other) if other == name);
+            if let Some(earlier) = placed.iter().position(is_same) {
+                let (first, _) = placed.remove(earlier);
+                if has_pipes_last {
+                    place = place.min(first);
+                }
+            }
+        }
+        placed.push((place, candidate));
+    }
+    placed.sort_by_key(|(place, _)| *place);
+    candidates.extend(placed.into_iter().map(|(_, candidate)| candidate));
+}
+
 /// The `candidates` matched only inside the main content of `@defer` blocks
 /// (`resolveDeferBlocks` in ngc's component `handler.ts`). `@placeholder`,
 /// `@loading` and `@error` count as eager. Selectorless templates return none.

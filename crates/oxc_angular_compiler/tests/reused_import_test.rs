@@ -43,6 +43,7 @@ fn compile_with(
     let path = dir.path().join("a.ts");
     std::fs::write(&path, source).unwrap();
     let options = TransformOptions {
+        cross_file_elision: true,
         resolve_imported_values: true,
         angular_version: version
             .map(|(major, minor, patch)| AngularVersion::new(major, minor, patch)),
@@ -158,7 +159,8 @@ export function g(Svc: any) {
 }
 
 /// The import has to name a value of the module (`hasValueExport`): `import { TypeOnly }`
-/// of an `export type { TypeOnly }` does not link, nor does an unknown export.
+/// of an `export type { TypeOnly }` does not link, nor does an unknown export. ngtsc still
+/// takes the class as the token.
 #[test]
 fn an_import_without_a_value_is_not_reused() {
     let code = compile(

@@ -60,7 +60,7 @@ fn compile(source: &str, version: Option<&str>) -> Vec<Error> {
         ("b.ts", "export {X as Renamed} from './a';\n"),
         ("dep.d.ts", COMPILED),
         ("isolated.d.ts", ISOLATED),
-        ("ambient.d.ts", "declare class X {}\n"),
+        ("ambient.d.ts", "declare class X {}\nexport declare class Y {}\n"),
         ("explicit.d.ts", "declare class X {}\nexport {};\n"),
         (
             "cycle.ts",
@@ -68,6 +68,10 @@ fn compile(source: &str, version: Option<&str>) -> Vec<Error> {
              @Component({selector: 'y', template: ''}) export class Cycle {app?: App}\n",
         ),
         ("broken.ts", "export {X} from './missing';\n"),
+        ("nameless.ts", "export default class {}\n"),
+        ("renamed.ts", "export {default as X} from './nameless';\n"),
+        ("nameless.d.ts", "export default class {}\n"),
+        ("function.ts", "export default function () {}\n"),
         ("script.js", "export class X {}\n"),
         ("node_modules/lib/package.json", r#"{"name": "lib", "types": "./index.d.ts"}"#),
         ("node_modules/lib/index.d.ts", COMPILED),
@@ -76,7 +80,8 @@ fn compile(source: &str, version: Option<&str>) -> Vec<Error> {
         std::fs::create_dir_all(path.parent().unwrap()).unwrap();
         std::fs::write(path, text).unwrap();
     }
-    let source = format!("import {{NgModule}} from '@angular/core';\n{source}");
+    let source =
+        format!("import {{Component, Directive, NgModule}} from '@angular/core';\n{source}");
     let path = dir.path().join("app.ts");
     std::fs::write(&path, &source).unwrap();
     let options = TransformOptions {
@@ -325,6 +330,57 @@ fn value_that_is_no_class_is_an_error() {
     let source = "import {value} from './dep';\n\
                   @NgModule({declarations: [value]}) export class App {}\n";
     assert_eq!(errors(source), [error(0, "declarations")]);
+}
+
+#[test]
+fn class_without_a_name_is_no_class() {
+    let module = |marked: &str, field: &str| {
+        format!(
+            "NG1010 {marked}: Value at position 0 in the NgModule.{field} of App is not a class \
+             Value is a reference to an anonymous declaration."
+        )
+    };
+    let component = |marked: &str| {
+        format!(
+            "NG1010 {marked}: 'imports' must be an array of components, directives, pipes, or \
+             NgModules. Value is a reference to an anonymous declaration."
+        )
+    };
+    let host = |marked: &str| {
+        format!(
+            "NG1010 {marked}: Host directive reference must be a class Value is a reference to an \
+             anonymous declaration."
+        )
+    };
+    for (import, name) in [
+        ("import X from './nameless';", "X"),
+        ("import * as ns from './nameless';", "ns.default"),
+        ("import X from './nameless.d';", "X"),
+    ] {
+        let list = format!("[{name}]");
+        // As in ngtsc, a member of a namespace has no place of its own.
+        let marked = if name == "X" { name } else { &list };
+        for field in ["imports", "exports", "declarations"] {
+            let source =
+                format!("{import}\n@NgModule({{{field}: [{name}]}}) export class App {{}}\n");
+
+            assert_eq!(errors(&source), [module(marked, field)], "{source}");
+        }
+        let source = format!(
+            "{import}\n@Component({{template: '', imports: [{name}]}}) export class App {{}}\n"
+        );
+        assert_eq!(errors(&source), [component(marked)], "{source}");
+        let source =
+            format!("{import}\n@Directive({{hostDirectives: {list}}}) export class App {{}}\n");
+        assert_eq!(errors(&source), [host(&list)], "{source}");
+    }
+    let source = "import {X} from './renamed';\n@NgModule({imports: [X]}) export class App {}\n";
+    assert_eq!(errors(source), [module("X", "imports")]);
+    let source = "import X from './function';\n@Component({template: '', imports: [X]}) export class App {}\n";
+    assert_eq!(errors(source), [component("X")]);
+    let source =
+        "import Def from './a';\n@Component({template: '', imports: [Def]}) export class App {}\n";
+    assert_eq!(errors(source), Vec::<String>::new());
 }
 
 #[test]

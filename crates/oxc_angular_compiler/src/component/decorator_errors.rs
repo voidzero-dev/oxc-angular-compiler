@@ -276,9 +276,15 @@ pub(super) fn service_error<'a>(
         return Some(error);
     }
     // The `ɵfac` of a service has no deps: a parameter would be `undefined`.
+    let name = class.id.as_ref().map_or(class.span, |id| id.span);
     let has_ctor_params = match crate::util::find_constructor(class) {
         Some(ctor) => !ctor.value.params.items.is_empty() || ctor.value.params.rest.is_some(),
-        None => inherited_ctor().is_some_and(|ctor| ctor.kind != CtorKind::Empty),
+        None => match inherited_ctor() {
+            Some(ctor) if ctor.kind == CtorKind::Circular => {
+                return Some(ctor.circular_error(name));
+            }
+            ctor => ctor.is_some_and(|ctor| ctor.kind != CtorKind::Empty),
+        },
     };
     if has_ctor_params {
         return Some(
@@ -287,7 +293,7 @@ pub(super) fn service_error<'a>(
                 "@Service class cannot use constructor dependency injection. Use the `inject` \
                  function instead.",
             )
-            .with_label(class.id.as_ref().map_or(class.span, |id| id.span)),
+            .with_label(name),
         );
     }
     duplicate_prov(class, "Services").map(OxcDiagnostic::from)
@@ -411,8 +417,8 @@ pub(crate) struct ForeignFault {
     /// Its name there.
     pub(crate) name: String,
     pub(crate) kind: ForeignFaultKind,
-    /// Whether the entry is this declaration, and not a list that has it.
-    pub(crate) is_direct: bool,
+    /// Whether the entry is a name of this declaration, and not a list that has it.
+    pub(crate) is_named: bool,
 }
 
 #[cfg_attr(not(feature = "cross_file_elision"), expect(dead_code))]
@@ -614,16 +620,16 @@ impl<'a> ReadList<'_, 'a> {
     ) -> Result<(), FatalError> {
         let origin = written.and_then(|written| reference_origin(written, self.consts));
         for fault in entry.faults {
-            let direct = origin.filter(|_| fault.is_direct);
-            let origin = direct.unwrap_or_else(|| self.expr.span());
+            let named = origin.filter(|_| fault.is_named);
+            let origin = named.unwrap_or_else(|| self.expr.span());
             match fault.kind {
                 ForeignFaultKind::NoClass => {
                     return Err(self.no_class_error(&fault.name, origin));
                 }
                 ForeignFaultKind::Unimportable(reason) => {
-                    let origin = direct.unwrap_or(self.class_span);
+                    let origin = named.unwrap_or(self.class_span);
                     self.list.unimportable.get_or_insert_with(|| {
-                        FatalError::import_failure(&fault.name, reason, origin)
+                        FatalError::import_failure("class", &fault.name, &reason, origin)
                     });
                 }
                 _ => self.list.entries.push(ModuleEntry::Fault(fault, origin)),
@@ -643,10 +649,15 @@ impl<'a> ReadList<'_, 'a> {
         value.wrong_type_error(&self.message(expected), span, self.consts.scope())
     }
 
-    /// The same for `name`, which another file declares. ngtsc reports it there.
+    /// The same for `name`, which another file declares (`"default"` for a class without a name).
+    /// ngtsc reports it there.
     fn no_class_error(&self, name: &str, span: Span) -> FatalError {
         let message = self.message("a class");
-        let message = format!("{message} Value is a reference to '{name}'.");
+        let value = match name {
+            "default" => "an anonymous declaration".to_string(),
+            name => format!("'{name}'"),
+        };
+        let message = format!("{message} Value is a reference to {value}.");
         FatalError::new(ErrorCode::ValueHasWrongType, message, span)
     }
 

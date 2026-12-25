@@ -16,26 +16,37 @@
 //! that knows when files change can share one between the files of a build
 //! (see [`ModuleCache`]).
 
+use std::borrow::Cow;
 use std::collections::HashMap;
 use std::ffi::OsStr;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::sync::{Arc, LazyLock, Mutex, OnceLock, PoisonError, RwLock};
 
 use oxc_allocator::Allocator;
+use oxc_ast::ast::{Class, Expression, Program, PropertyKey, StringLiteral};
+use oxc_ast_visit::Visit;
 use oxc_parser::Parser;
-use oxc_resolver::{Resolution, ResolveError, ResolveOptions, Resolver, TsConfig};
+use oxc_resolver::{
+    PackageJson, Resolution, ResolveError, ResolveOptions, TsConfig, TsconfigDiscovery,
+    TsconfigOptions, TsconfigReferences,
+};
 use oxc_span::SourceType;
 use rustc_hash::FxHashMap;
 
-use super::const_enums::{EnumShape, enum_shape_of};
+use super::const_enums::{EnumShape, collect_enum_shape};
 use super::ng_module_scope::{
     ExportNames, FileExports, ReadBindings, ReadDeclaration, collect_file_exports, in_node_modules,
+    top_level_classes,
 };
-use super::{CrossFileAnalyzer, ExportInfo, dts_lookup, exports_of, path_text, real_path};
+use super::{
+    CrossFileAnalyzer, ExportInfo, FxIndexMap, dts_lookup, exports_of, is_declaration_file,
+    path_text, real_path,
+};
 use crate::component::AngularVersion;
-use crate::directive::{StaticValue, TransformFunction};
+use crate::component::tsconfig_lib::property;
+use crate::directive::{StaticValue, TransformFunction, class_decorator_config, config_property};
 use crate::util::file_stamp::FileStamp;
-use crate::util::read_text::read_text;
+use crate::util::read_text::{Resolver, read_text};
 
 /// The facts of the files (package and project files alike) any analyzer
 /// has read, by the path the resolver gives (a real path), with the
@@ -56,17 +67,19 @@ struct StampedFacts {
 #[derive(Debug)]
 pub(super) struct FileFacts {
     /// Its exports, for values and type-only imports.
-    pub(super) exports: FxHashMap<String, ExportInfo>,
+    pub(super) exports: FxIndexMap<String, ExportInfo>,
     /// Its exports and top-level bindings, for NgModule scopes.
     pub(super) bindings: FileExports,
     /// Its types and `const enum`s; `None` when it can't be parsed.
     pub(super) shape: Option<EnumShape>,
+    /// Whether it declares a directive that has host directives or a base class.
+    pub(super) leads_to_directives: bool,
 }
 
 impl FileFacts {
-    /// The facts of `file`, from [`FILE_FACTS`] while it keeps its stamp.
-    /// `None` when it can't be read.
-    fn read(file: &str) -> Option<Arc<Self>> {
+    /// The facts of `file`, from [`FILE_FACTS`] while it keeps its stamp, or
+    /// from what `parse` makes of its text. `None` when it can't be read.
+    fn read(file: &str, parse: impl FnOnce(&str) -> Self) -> Option<Arc<Self>> {
         let lock = || FILE_FACTS.lock().unwrap_or_else(PoisonError::into_inner);
         let Some(stamp) = FileStamp::of(Path::new(file)) else {
             lock().files.remove(file);
@@ -86,26 +99,44 @@ impl FileFacts {
             lock().files.remove(file);
             return None;
         };
-        let facts = Arc::new(crate::parser::read_source(&source, || {
-            let allocator = Allocator::default();
-            let source_type = SourceType::from_path(file).unwrap_or_default();
-            let parsed = Parser::new(&allocator, &source, source_type).parse();
-            let program = &parsed.program;
-            Self {
-                exports: exports_of(program),
-                bindings: collect_file_exports(
-                    program,
-                    super::is_declaration_file(Path::new(file)),
-                ),
-                shape: (!parsed.fatal_error).then(|| enum_shape_of(program, source_type)),
-            }
-        })?);
+        let facts = Arc::new(if crate::parser::source_fits_here(&source) {
+            parse(&source)
+        } else {
+            crate::parser::read_deep_source(&source, || Self::parse(file, &source))?
+        });
         let mut known = lock();
         if known.cleared == cleared {
             known.files.insert(file.to_string(), (stamp, Arc::clone(&facts)));
         }
         Some(facts)
     }
+
+    /// The facts of `source`, the text of `file`.
+    fn parse(file: &str, source: &str) -> Self {
+        let allocator = Allocator::default();
+        let source_type = SourceType::from_path(file).unwrap_or_default();
+        let parsed = Parser::new(&allocator, source, source_type).parse();
+        Self::of(&parsed.program, parsed.fatal_error)
+    }
+
+    /// The facts of `program`. `is_broken`: whether its text can't be parsed.
+    pub(super) fn of(program: &Program<'_>, is_broken: bool) -> Self {
+        Self {
+            exports: exports_of(program),
+            bindings: collect_file_exports(program),
+            shape: (!is_broken).then(|| collect_enum_shape(program)),
+            leads_to_directives: top_level_classes(program).any(leads_to_directives),
+        }
+    }
+}
+
+/// Whether `class` has a decorator and a base class or host directives.
+fn leads_to_directives(class: &Class<'_>) -> bool {
+    class.decorators.iter().any(|decorator| {
+        class.heritage.is_some()
+            || class_decorator_config(decorator)
+                .is_some_and(|config| config_property(config, "hostDirectives").is_some())
+    })
 }
 
 /// A file of a [`Modules`], by its index there.
@@ -270,12 +301,23 @@ impl Modules {
             .as_ref()
             .and_then(|tsconfig| tsconfig.compiler_options.custom_conditions.clone())
             .unwrap_or_default();
-        // No tsconfig in the options: the resolver would read it from disk
-        // again. [`Self::resolve`] and [`Self::resolve_dts`] map its aliases
-        // instead.
+        // Mostly no tsconfig in the options: the resolver would read it from
+        // disk again. [`Self::resolve`] and [`Self::resolve_dts`] map its
+        // aliases instead. Only the resolver can look for a file by the names
+        // that `moduleSuffixes` give it.
+        let has_suffixes = |tsconfig: &&Arc<TsConfig>| {
+            let suffixes = tsconfig.compiler_options.module_suffixes.as_deref();
+            suffixes.is_some_and(|suffixes| suffixes.iter().any(|suffix| !suffix.is_empty()))
+        };
         let options = ResolveOptions {
             extensions: vec![".ts".into(), ".tsx".into(), ".js".into(), ".jsx".into()],
             condition_names: custom_conditions.clone(),
+            tsconfig: tsconfig.as_ref().filter(has_suffixes).map(|tsconfig| {
+                TsconfigDiscovery::Manual(TsconfigOptions {
+                    config_file: tsconfig.path().to_path_buf(),
+                    references: TsconfigReferences::Disabled,
+                })
+            }),
             ..Default::default()
         };
         // `./x.js` names `x.ts` where that exists (TypeScript's
@@ -290,8 +332,7 @@ impl Modules {
         .into();
         let resolver = Resolver::new(ResolveOptions { extension_alias, ..options.clone() });
         // `resolve_dts` adds `types` to these, as `moduleResolution:
-        // "bundler"` does for an `import`. No tsconfig either, so it shares
-        // `resolver`'s cache.
+        // "bundler"` does for an `import`. It shares `resolver`'s cache.
         let condition_names =
             std::iter::once("import".to_string()).chain(custom_conditions).collect();
         let dts_resolver =
@@ -374,32 +415,100 @@ impl Modules {
     }
 
     fn find_source(&self, dir: &Path, spec: &str) -> Result<Resolution, ResolveError> {
-        if !dir.components().any(|c| c.as_os_str() == "node_modules") {
+        if !in_node_modules(&path_text(dir)) {
             for candidate in self.alias_targets(spec) {
                 if let Ok(resolution) = self.resolver.resolve(dir, &candidate) {
                     return Ok(resolution);
                 }
             }
         }
-        self.resolver.resolve(dir, spec)
+        self.resolver.resolve(dir, spec).or_else(|error| {
+            self.root_dir_targets(dir, spec)
+                .find_map(|target| self.resolver.resolve(dir, target.to_str()?).ok())
+                .ok_or(error)
+        })
     }
 
-    /// `resolver.resolve_dts`, with the tsconfig's `paths` and `baseUrl`.
+    /// Where the relative `spec` from `dir` leads in the other `rootDirs` of the tsconfig, in order
+    /// (TypeScript's `tryLoadModuleUsingRootDirs`).
+    fn root_dir_targets(&self, dir: &Path, spec: &str) -> impl Iterator<Item = PathBuf> {
+        let roots = self.tsconfig.as_ref().filter(|_| spec.starts_with('.'));
+        let roots = roots.and_then(|tsconfig| tsconfig.compiler_options.root_dirs.as_deref());
+        let roots = roots.unwrap_or_default();
+        let target = roots.first().map(|_| {
+            let mut target = dir.to_path_buf();
+            for part in Path::new(spec).components() {
+                match part {
+                    Component::CurDir => {}
+                    Component::ParentDir => _ = target.pop(),
+                    part => target.push(part),
+                }
+            }
+            target
+        });
+        let place = target.and_then(|target| {
+            // TypeScript compares text: `.` isn't in the root that it names, `./` is.
+            let is_in = |root: &&PathBuf| {
+                target.starts_with(root) && (target != **root || spec.ends_with('/'))
+            };
+            let roots = roots.iter().filter(is_in);
+            let root = roots.max_by_key(|root| root.as_os_str().len())?;
+            Some((root, target.strip_prefix(root).ok()?.to_path_buf()))
+        });
+        place.into_iter().flat_map(move |(own, inner)| {
+            roots.iter().filter(move |root| *root != own).map(move |root| root.join(&inner))
+        })
+    }
+
+    /// `resolver.resolve_dts`, with the tsconfig's `paths`, `baseUrl` and `rootDirs`.
     fn resolve_dts(
         &self,
         resolver: &Resolver,
         dir: &Path,
         spec: &str,
     ) -> Result<Resolution, ResolveError> {
-        for candidate in self.alias_targets(spec) {
-            // The dts resolver has no tsconfig, so the file it resolves from
-            // only gives the directory.
-            let Some((from, specifier)) = dts_lookup(Path::new(&candidate)) else { continue };
-            if let Ok(resolution) = resolver.resolve_dts(&from, &specifier) {
-                return Ok(resolution);
-            }
+        // The dts resolver takes no aliases from a tsconfig, so the file it resolves from only
+        // gives the directory.
+        let find = |target: &Path| {
+            let (from, specifier) = dts_lookup(target)?;
+            resolver.resolve_dts(&from, &specifier).ok()
+        };
+        // `resolver` takes the path `C:/lib/a` for a package.
+        if Path::new(spec).is_absolute()
+            && let Some(resolution) = find(Path::new(spec))
+        {
+            return Ok(resolution);
         }
-        resolver.resolve_dts(dir.join("_"), spec)
+        let aliased = self.alias_targets(spec);
+        if let Some(resolution) = aliased.iter().find_map(|target| find(Path::new(target))) {
+            return Ok(resolution);
+        }
+        resolver.resolve_dts(dir.join("_"), spec).or_else(|error| {
+            self.root_dir_targets(dir, spec).find_map(|target| find(&target)).ok_or(error)
+        })
+    }
+
+    /// The file of `resolution`. TypeScript looks for a file that a package.json names with a
+    /// TypeScript extension under the `moduleSuffixes` too, but takes the name that is written
+    /// there (`loadFileNameFromPackageJsonField`); the resolver gives the file it found.
+    fn named_by_package<'r>(&self, resolution: &'r Resolution) -> Cow<'r, Path> {
+        let path = resolution.path();
+        let suffixes = self
+            .tsconfig
+            .as_ref()
+            .and_then(|tsconfig| tsconfig.compiler_options.module_suffixes.as_deref())
+            .unwrap_or_default();
+        let named = suffixes.iter().filter(|suffix| !suffix.is_empty()).find_map(|suffix| {
+            let name = path.file_name()?.to_str()?;
+            let (stem, extension) = name.rsplit_once(suffix.as_str())?;
+            let extensions = [".d.ts", ".d.mts", ".d.cts", ".ts", ".tsx", ".mts", ".cts"];
+            let file = path.with_file_name(format!("{stem}{extension}"));
+            let is_named = extensions.contains(&extension)
+                && file.is_file()
+                && names_file(resolution.package_json()?, &file);
+            is_named.then_some(file)
+        });
+        named.map_or(Cow::Borrowed(path), Cow::Owned)
     }
 
     /// The file `spec`, as written in `containing_file`, names as TypeScript
@@ -408,7 +517,7 @@ impl Modules {
         let dir = containing_file.parent().unwrap_or(containing_file);
         find_once(&self.dir(dir).declarations, spec, || {
             let resolved = self.resolve_dts(&self.dts_resolver, dir, spec).ok()?;
-            Some(self.replace(resolved.path()))
+            Some(self.replace(&self.named_by_package(&resolved)))
         })
     }
 
@@ -430,7 +539,7 @@ impl Modules {
             let path = Path::new(&*file.path);
             let dir = path.parent().unwrap_or(path);
             let resolved = self.resolve_dts(resolver, dir, spec).ok()?;
-            Some(self.id(&path_text(&self.replace(resolved.path()))))
+            Some(self.id(&path_text(&self.replace(&self.named_by_package(&resolved)))))
         })
     }
 
@@ -481,10 +590,26 @@ impl Modules {
         self.file(id).path.to_string()
     }
 
+    /// Whether it is a `.d.ts` file.
+    pub(super) fn is_declaration(&self, id: FileId) -> bool {
+        is_declaration_file(Path::new(&*self.file(id).path))
+    }
+
     /// What `file` holds. `None` when it can't be read.
     pub(super) fn facts(&self, file: FileId) -> Option<Arc<FileFacts>> {
+        self.facts_or(file, FileFacts::parse)
+    }
+
+    /// [`Self::facts`], from what `parse` makes of the path and the text of
+    /// the file when it is read for the first time.
+    pub(super) fn facts_or(
+        &self,
+        file: FileId,
+        parse: impl FnOnce(&str, &str) -> FileFacts,
+    ) -> Option<Arc<FileFacts>> {
         let file = self.file(file);
-        file.facts.get_or_init(|| FileFacts::read(&file.path)).clone()
+        let read = || FileFacts::read(&file.path, |source| parse(&file.path, source));
+        file.facts.get_or_init(read).clone()
     }
 
     /// Whether loading the workspace file `from` loads `target`: whether it
@@ -543,7 +668,8 @@ impl Modules {
 
     /// The files the specifiers `bindings` loads name from `file`.
     pub(super) fn resolve_loads(&self, file: FileId, bindings: &FileExports) -> Arc<[FileId]> {
-        bindings.loads.iter().filter_map(|spec| self.types_from(file, spec)).collect()
+        let loads = bindings.loads.iter().filter(|load| load.is_run);
+        loads.filter_map(|load| self.types_from(file, &load.spec)).collect()
     }
 
     /// The names the module `file` exports, as it is on disk.
@@ -859,6 +985,46 @@ impl Searched {
     }
 }
 
+/// Whether a field that gives the entries of `package` names `file` with its extension.
+#[cold]
+fn names_file(package: &PackageJson, file: &Path) -> bool {
+    struct Names<'p> {
+        /// `file` in the package.
+        file: &'p str,
+        is_named: bool,
+    }
+    impl<'a> Visit<'a> for Names<'_> {
+        fn visit_property_key(&mut self, _: &PropertyKey<'a>) {}
+
+        fn visit_string_literal(&mut self, literal: &StringLiteral<'a>) {
+            let name = literal.value.as_str().unwrap_or_default();
+            let name = name.strip_prefix("./").unwrap_or(name);
+            self.is_named |= match name.split_once('*') {
+                Some((start, end)) => {
+                    let inner = self.file.strip_prefix(start);
+                    inner.and_then(|inner| inner.strip_suffix(end)).is_some()
+                }
+                None => name == self.file,
+            };
+        }
+    }
+    let Ok(inner) = file.strip_prefix(package.directory()) else { return false };
+    let Ok(text) = std::fs::read_to_string(package.realpath()) else { return false };
+    let allocator = Allocator::default();
+    let text = format!("({text}\n)");
+    let Ok(json) = Parser::new(&allocator, &text, SourceType::mjs()).parse_expression() else {
+        return false;
+    };
+    let Expression::ObjectExpression(json) = json.without_parentheses() else { return false };
+    let mut names = Names { file: &path_text(inner).replace('\\', "/"), is_named: false };
+    for field in ["typings", "types", "main", "exports", "imports"] {
+        if let Some(value) = property(json, field) {
+            names.visit_expression(value);
+        }
+    }
+    names.is_named
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -869,9 +1035,10 @@ mod tests {
         let path = dir.path().join("a.ts");
         std::fs::write(&path, "export const a = 1;").unwrap();
         let path = path.to_str().unwrap();
-        let before = FileFacts::read(path).unwrap();
+        let read = |path| FileFacts::read(path, |source| FileFacts::parse(path, source));
+        let before = read(path).unwrap();
         ModuleCache::default().clear();
-        let after = FileFacts::read(path).unwrap();
+        let after = read(path).unwrap();
         assert!(!Arc::ptr_eq(&before, &after), "read again");
     }
 

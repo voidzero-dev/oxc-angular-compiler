@@ -136,19 +136,19 @@ describe('prerendering', () => {
     const root = project({
       'src/main.server.ts': app(`{ route: '/**', renderMode: RenderMode.Server }`),
     })
-    expect(await build(root, {})).toEqual([])
+    expect(await build(root, {})).toEqual(['Prerendered 0 static routes.'])
     expect(html(root)).toEqual(['index.html'])
     expect(ask(root, ['/a'])).toEqual({ '/a': rendered('/a') })
 
     // As with the option of the CLI.
-    expect(await build(root, { outputMode: 'server' })).toEqual([])
+    expect(await build(root, { outputMode: 'server' })).toEqual(['Prerendered 0 static routes.'])
     expect(html(root)).toEqual(['index.csr.html', 'index.html'])
     expect(read(root, 'browser/index.csr.html')).toContain('ngcm=""')
   })
 
   it('renders on request with `prerender: false`', async () => {
     const root = project({ 'src/main.server.ts': PRERENDER_ALL })
-    expect(await build(root, { prerender: false })).toEqual([])
+    expect(await build(root, { prerender: false })).toEqual(['Prerendered 0 static routes.'])
     expect(html(root)).toEqual(['index.html'])
     expect(ask(root, ['/', '/unknown'])).toEqual({
       '/': rendered('/'),

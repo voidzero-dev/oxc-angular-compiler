@@ -55,11 +55,12 @@ use utf16::Utf16String;
 /// 30 KiB and 120 KiB in an unoptimized one), which any thread that calls the
 /// binding has. Nested CSS rules need about 0.6 KiB per level (1.25 KiB in an
 /// unoptimized build). A TypeScript source needs 1 to 5 KiB per level (about 40 KiB in
-/// an unoptimized build). Real templates, stylesheets and sources rarely nest deeper.
+/// an unoptimized build). The values of about 100 files that lead to each other fit in
+/// the stack for those. Real templates, stylesheets, sources and values rarely nest deeper.
 const INLINE_DEPTH_LIMITS: DepthLimits = if cfg!(debug_assertions) {
-    DepthLimits { template: 8, expression: 8, css: 64, source: 32 }
+    DepthLimits { template: 8, expression: 8, css: 64, source: 32, value_stack: 1 << 20 }
 } else {
-    DepthLimits { template: 32, expression: 64, css: 256, source: 256 }
+    DepthLimits { template: 32, expression: 64, css: 256, source: 256, value_stack: 512 << 10 }
 };
 
 /// The text of a source, with U+FFFD for each lone surrogate.

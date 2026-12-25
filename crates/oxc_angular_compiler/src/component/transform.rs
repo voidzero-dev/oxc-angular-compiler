@@ -31,10 +31,11 @@ use crate::optimizer::{
 };
 
 use super::class_errors::{
-    LocalImports, is_standalone_component, is_standalone_declarable, standalone_import_errors,
+    LocalImports, evaluate_decorators, is_standalone_component, is_standalone_declarable,
+    report_circular, standalone_import_errors,
 };
 #[cfg(feature = "cross_file_elision")]
-use super::cross_file_elision::CrossFileAnalyzer;
+use super::cross_file_elision::{CompiledFile, CrossFileAnalyzer};
 use super::decorator::{
     MissingResource, collect_angular_decorator_spans, component_errors, extract_component_metadata,
     find_component_decorator, resource_not_found_errors,
@@ -48,7 +49,9 @@ use super::decorator_errors::{
 };
 #[cfg(feature = "cross_file_elision")]
 use super::decorator_metadata::DecoratorMetadata;
-use super::deferred_imports::{DeferredFile, DeferredScope, UseCheck, deferred_scope, eager_uses};
+use super::deferred_imports::{
+    DeferredFile, DeferredScope, DeferredUses, UseCheck, deferred_scope, eager_uses,
+};
 use super::definition::{const_value_to_expression, generate_component_definitions};
 use super::hoist::{collect_hoist_edits, program_has_angular_decorated_class};
 use super::host_directive_errors::{FileInfo, host_directive_errors};
@@ -5596,6 +5599,7 @@ fn transform_angular_file_jit(
             continue;
         }
         info.namespace = namespace;
+        evaluate_decorators(class, &string_consts);
         result.diagnostics.append(&mut info.initializer_api_errors);
         if info.synthesized_signal_apis {
             synthesized_class_spans.push(class.span);
@@ -5760,7 +5764,7 @@ fn transform_angular_file_jit(
             exports.elide_exports(reads.dropped_exports);
             edits.extend(import_elision_edits(source, &parser_ret.program, &exports));
         }
-        edits.extend(scope.finish().into_file_edits(&edits));
+        edits.extend(scope.finish().into_file_edits(source, &edits));
         let edited = EditedSource::new(source, edits, options.sourcemap.then_some(path));
         result.code = edited.code;
         result.map = edited.map.map(|map| map.to_json_string());
@@ -5831,6 +5835,8 @@ fn transform_angular_file_jit(
         }
     }
 
+    let is_error = false;
+    report_circular(&mut result.diagnostics, &parser_ret.program, &string_consts, is_error);
     result
 }
 
@@ -6120,7 +6126,14 @@ fn transform_angular_file_aot(
                     // Check if this import is type-only using the original import path.
                     // Resolves the file and checks if the exported symbol is an interface
                     // or type alias. Unresolvable imports return false (conservative).
-                    if analyzer.is_type_only_import(source, imported_name, file_path) {
+                    // A class behind an `export type` is still the token of a
+                    // constructor parameter for ngtsc.
+                    if analyzer.is_type_only_import(source, imported_name, file_path)
+                        && !matches!(
+                            analyzer.export_end(source, &[imported_name], file_path),
+                            (super::cross_file_elision::PathEnd::Value, _)
+                        )
+                    {
                         type_only.insert(local_name.to_string(), true);
                     }
                 }
@@ -6414,7 +6427,12 @@ fn transform_angular_file_aot(
             options.resolve_imported_values
                 && matches!(options.compilation_mode, crate::CompilationMode::Partial)
         })
-        .map(|analyzer| FileScopes { analyzer, path: std::path::Path::new(path), source });
+        .map(|analyzer| {
+            let path = std::path::Path::new(path);
+            let program = &parser_ret.program;
+            let file = CompiledFile { path, program, consts: &string_consts };
+            FileScopes { analyzer, file }
+        });
     // Without cross-file analysis, only the classes declared in this file
     // have a selector to read: they need no other file, and are never
     // lazy-loaded.
@@ -7102,7 +7120,11 @@ fn transform_angular_file_aot(
                     {
                         let consts = string_consts;
                         let file = FileInfo { allocator, source, consts, implicit_standalone };
-                        errors.extend(host_directive_errors(expr, file));
+                        let found = host_directive_errors(expr, file);
+                        let (warnings, found): (Vec<_>, Vec<_>) =
+                            found.into_iter().partition(|e| e.severity == Severity::Warning);
+                        result.diagnostics.extend(warnings);
+                        errors.extend(found);
                     }
                 }
                 errors.truncate(last.unwrap_or(errors.len()));
@@ -7343,6 +7365,7 @@ fn transform_angular_file_aot(
                         name_foreign_deferred(
                             allocator,
                             &mut metadata,
+                            &mut resolved,
                             (analyzer, path, source),
                             &mut file_namespace_registry,
                         );
@@ -8408,6 +8431,8 @@ fn transform_angular_file_aot(
         }
     }
 
+    report_circular(&mut result.diagnostics, &parser_ret.program, &string_consts, true);
+
     // The update is written: nothing reads the code of the file.
     if is_update {
         return result;
@@ -8708,7 +8733,7 @@ fn transform_angular_file_aot(
     }
 
     // 5g. The signal `debugName` edits of the text the file keeps.
-    let debug_name_edits = debug_names_scope.finish().into_file_edits(&edits);
+    let debug_name_edits = debug_names_scope.finish().into_file_edits(source, &edits);
     edits.extend(debug_name_edits);
 
     // Members can reference namespace aliases the `.d.ts` registry assigned
@@ -9313,6 +9338,45 @@ pub struct ComponentResourceUrls {
     pub value_dependencies: Vec<String>,
 }
 
+/// Tells whether the value of an import was asked for, which it doesn't know.
+#[cfg(feature = "cross_file_elision")]
+#[derive(Default)]
+struct AskedForImports(std::cell::Cell<bool>);
+
+#[cfg(feature = "cross_file_elision")]
+impl AskedForImports {
+    fn unknown<T>(&self) -> Option<T> {
+        self.0.set(true);
+        None
+    }
+}
+
+/// The methods an evaluation can call first: the others take what these give.
+#[cfg(feature = "cross_file_elision")]
+impl crate::directive::ImportValueResolver for AskedForImports {
+    fn resolve(&self, _module: &str, _name: &str) -> Option<crate::directive::StaticValue> {
+        self.unknown()
+    }
+
+    fn lacks(&self, _module: &str, _name: &str) -> bool {
+        self.0.set(true);
+        false
+    }
+
+    fn module(&self, _module: &str) -> Option<crate::directive::ForeignRef> {
+        self.unknown()
+    }
+
+    fn module_call(
+        &self,
+        _module: &str,
+        _path: &[&str],
+        _modules: bool,
+    ) -> Option<crate::ng_module::module_with_providers::OutsideCall> {
+        self.unknown()
+    }
+}
+
 /// The `templateUrl` and `styleUrl(s)` of every `@Component` class in a file:
 /// the files a build tool reads and passes to [`transform_angular_file`] as
 /// [`ResolvedResources`], keyed by these same strings.
@@ -9361,20 +9425,43 @@ pub fn extract_component_resources(
     let parser_ret = Parser::new(allocator, source, source_type).parse();
     let program = &parser_ret.program;
 
-    #[cfg(feature = "cross_file_elision")]
-    let analyzer =
-        if options.resolve_imported_values { new_cross_file_analyzer(path, options) } else { None };
     let string_consts = collect_string_consts(allocator, program);
-    #[cfg(feature = "cross_file_elision")]
-    let string_consts = with_imported_values(string_consts, analyzer.as_ref(), path, options);
+    let classes = crate::util::declared_classes(program);
 
+    #[cfg(feature = "cross_file_elision")]
+    if options.resolve_imported_values && project_file(path, options).is_some() {
+        // Most URLs are literals. The tsconfig is only looked up for one that is not.
+        let asked = std::rc::Rc::<AskedForImports>::default();
+        let string_consts = string_consts.with_resolver(asked.clone());
+        let urls = resource_urls_of(allocator, &classes, &string_consts, with_styles);
+        if !asked.0.get() {
+            return urls;
+        }
+        let analyzer = new_cross_file_analyzer(path, options);
+        let string_consts = with_imported_values(string_consts, analyzer.as_ref(), path, options);
+        let mut urls = resource_urls_of(allocator, &classes, &string_consts, with_styles);
+        if let Some(analyzer) = &analyzer {
+            urls.value_dependencies.extend(analyzer.take_value_dependencies());
+        }
+        return urls;
+    }
+    resource_urls_of(allocator, &classes, &string_consts, with_styles)
+}
+
+/// The resources that `classes` name, nested classes included: the transform
+/// compiles those too.
+fn resource_urls_of<'a>(
+    allocator: &'a Allocator,
+    classes: &[crate::util::DeclaredClass<'a, 'a>],
+    string_consts: &crate::directive::StringConsts<'a>,
+    with_styles: bool,
+) -> ComponentResourceUrls {
     let mut urls = ComponentResourceUrls::default();
-    // Nested classes too: the transform compiles those.
-    for declared in crate::util::declared_classes(program) {
+    for declared in classes {
         let Some((template_url, style_urls)) = super::decorator::extract_component_resource_urls_of(
             allocator,
             declared.class,
-            &string_consts,
+            string_consts,
             with_styles.then_some(&mut urls.inline_styles),
         ) else {
             continue;
@@ -9383,11 +9470,6 @@ pub fn extract_component_resources(
             urls.template_urls.push(template_url.to_string());
         }
         urls.style_urls.extend(style_urls.iter().map(ToString::to_string));
-    }
-    #[cfg(feature = "cross_file_elision")]
-    if let Some(analyzer) = &analyzer {
-        urls.value_dependencies.extend(analyzer.take_value_dependencies());
-        urls.value_dependencies.sort_unstable();
     }
     urls
 }
@@ -10214,22 +10296,25 @@ fn end_parser_error(
 /// refers to (see [`ImportedClass`]).
 type ImportSelector<'f> = &'f dyn Fn(&ImportRef<'_>) -> Option<ImportedClass>;
 
-/// [`ComponentScopes`] of the file `source` at `path`.
+/// [`ComponentScopes`] of `file`.
 #[cfg(feature = "cross_file_elision")]
-struct FileScopes<'f> {
+struct FileScopes<'f, 'a> {
     analyzer: &'f CrossFileAnalyzer,
-    path: &'f std::path::Path,
-    source: &'f str,
+    file: CompiledFile<'f, 'a>,
 }
 
 #[cfg(feature = "cross_file_elision")]
-impl ComponentScopes for FileScopes<'_> {
+impl ComponentScopes for FileScopes<'_, '_> {
     fn scope(&self, component: ScopedComponent<'_, '_>) -> Option<ComponentScope> {
-        self.analyzer.component_scope(self.path, self.source, component)
+        self.analyzer.component_scope(self.file, component)
     }
 
     fn class_use(&self, class: &ScopeClass, position: u32) -> ScopeClassUse {
-        self.analyzer.scope_class_use(self.path, self.source, class, position)
+        self.analyzer.scope_class_use(self.file, class, position)
+    }
+
+    fn creates_cycle(&self, class: &ScopeClass) -> bool {
+        self.analyzer.creates_cycle(self.file, class)
     }
 }
 
@@ -10312,12 +10397,13 @@ struct DeferCandidates<'a> {
 /// spread, a nested array, `ns.Cmp`) is never marked, as ngc's
 /// `registerDeferrableCandidate` skips anything but an identifier, and the
 /// classes it brings in stay eager, like the classes of a `const` array
-/// (`imports: IMPORTS`). `own` is the component itself, the first candidate:
-/// its class comes first in ngc's scope.
+/// (`imports: IMPORTS`). `candidates` are those that ngc's scope has before
+/// `imports`: the classes of `deferredImports`, and `own`, the component itself.
 fn implicit_defer_candidates<'a>(
     metadata: &ComponentMetadata<'a>,
     nodes: &[crate::ast::r3::R3Node<'a>],
-    own: Option<super::defer_resolver::Candidate<'a>>,
+    mut candidates: std::vec::Vec<super::defer_resolver::Candidate<'a>>,
+    own: Option<Ident<'a>>,
     angular_version: Option<AngularVersion>,
     import_selector: ImportSelector<'_>,
 ) -> Option<DeferCandidates<'a>> {
@@ -10332,36 +10418,31 @@ fn implicit_defer_candidates<'a>(
     let mut imported = std::vec::Vec::new();
     // Each class is listed once, where `imports` first names it, as ngc's
     // scope does; an identifier naming it may still lazy-load it.
-    let mut candidates: std::vec::Vec<super::defer_resolver::Candidate<'a>> = std::vec::Vec::new();
+    let deferred = candidates.len();
     let mut declarations = std::vec::Vec::new();
-    if let Some(own) = own {
-        declarations.push((String::new(), own.0.to_string()));
-        candidates.push(own);
+    if let Some(own) = own
+        && let Some(index) = candidates.iter().position(|(name, _)| *name == own)
+    {
+        declarations.push(((String::new(), own.to_string()), index));
     }
     for import in &metadata.import_refs {
         let Some(class) = import_selector(import) else { continue };
         if class.is_imported {
             imported.push(import.key);
         }
-        if let Some(index) =
-            declarations.iter().position(|declaration| *declaration == class.declaration)
+        if let Some(&(_, index)) =
+            declarations.iter().find(|(declaration, _)| *declaration == class.declaration)
         {
             if class.is_imported && !imported.contains(&candidates[index].0) {
                 candidates[index].0 = import.key;
             }
         } else {
-            declarations.push(class.declaration);
+            declarations.push((class.declaration, candidates.len()));
             candidates
                 .push((import.key, super::defer_resolver::CandidateUse::of(&class.class_use)));
         }
     }
-    // ngc's declarations list the pipes after the directives
-    // (`componentDependenciesToDeclarations`).
-    if angular_version.is_none_or(|v| v.lists_pipes_after_directives()) {
-        candidates.sort_by_key(|(_, class_use)| {
-            matches!(class_use, super::defer_resolver::CandidateUse::Pipe(_))
-        });
-    }
+    super::defer_resolver::order_candidates(&mut candidates, deferred, angular_version);
     let block_only = super::defer_resolver::implicitly_deferred_imports(nodes, &candidates);
     let marked = metadata
         .import_entry_classes
@@ -10548,6 +10629,7 @@ fn component_deferrable_marks<'a>(
     implicit_defer_candidates(
         &metadata,
         &r3_result.nodes,
+        std::vec::Vec::new(),
         None,
         options.angular_version,
         import_selector,
@@ -10566,12 +10648,14 @@ type DeferBlockDependencies<'a> = std::vec::Vec<(Span, std::vec::Vec<Ident<'a>>)
 /// cross-file analysis for the selectors. Under HMR the blocks' functions name
 /// eager dependencies only, like ngc's (`canDeferDeps`).
 ///
-/// `own` is the component itself when a `@defer` block uses it: with nothing
+/// `candidates` are the classes of a `deferredImports` array whose use is known,
+/// and `own`, the component itself, when a `@defer` block uses it: with nothing
 /// else to resolve, its blocks still get a function that lists it.
 fn resolve_implicit_defer<'a>(
     metadata: &mut ComponentMetadata<'a>,
     nodes: &[crate::ast::r3::R3Node<'a>],
-    own: Option<super::defer_resolver::Candidate<'a>>,
+    mut candidates: std::vec::Vec<super::defer_resolver::Candidate<'a>>,
+    own: Option<Ident<'a>>,
     options: &TransformOptions,
     import_selector: Option<ImportSelector<'_>>,
     can_defer: Option<CanDefer<'_>>,
@@ -10580,23 +10664,29 @@ fn resolve_implicit_defer<'a>(
     // What each `@defer` block uses, keyed by the block's span, when its own
     // dependency function can be built (see below).
     let mut defer_block_dependencies = None;
+    // An explicit `deferredImports` whose classes aren't known keeps the
+    // shared function.
+    let has_known = candidates.len() > usize::from(own.is_some());
+    let has_block_functions = !options.jit && (metadata.deferred_imports.is_empty() || has_known);
     // Without block functions the blocks read `dependencies`. The runtime
     // finds the component itself there when it resolves `imports`.
-    if let Some(own) = &own
-        && metadata.deferred_imports.is_empty()
-        && !options.jit
-        && (options.compilation_mode.is_partial()
-            || metadata.declaration_list_emit_mode
-                == super::metadata::DeclarationListEmitMode::Direct)
+    if has_block_functions
+        && (has_known
+            || own.is_some()
+                && (options.compilation_mode.is_partial()
+                    || metadata.declaration_list_emit_mode
+                        == super::metadata::DeclarationListEmitMode::Direct))
     {
+        super::defer_resolver::order_candidates(&mut candidates, 0, options.angular_version);
         defer_block_dependencies =
-            super::defer_resolver::defer_block_dependencies(nodes, std::slice::from_ref(own));
+            super::defer_resolver::defer_block_dependencies(nodes, &candidates);
     }
     if let Some(import_selector) = import_selector
         && let Some(can_defer) = can_defer
         && let Some(DeferCandidates { candidates, block_only, marked }) = implicit_defer_candidates(
             metadata,
             nodes,
+            candidates,
             own,
             options.angular_version,
             import_selector,
@@ -10623,9 +10713,8 @@ fn resolve_implicit_defer<'a>(
         // (`resolveDeferBlocks` and `compileDeferBlocks` in its component
         // `handler.ts`). An `imports` entry whose selector is unknown is left
         // out; it stays eager, and `dependencies` already provides it to the
-        // block. An explicit `deferredImports` keeps the shared function: its
-        // selectors aren't read.
-        if metadata.deferred_imports.is_empty() && !options.jit {
+        // block.
+        if has_block_functions {
             defer_block_dependencies =
                 super::defer_resolver::defer_block_dependencies(nodes, &candidates);
         }
@@ -10755,26 +10844,39 @@ fn deferred_imports_diagnostics(
 
 /// What each `@defer` block loads when `@Component.deferredImports` maps
 /// block names to dependencies: the list its `name` picks, as written, as
-/// ngtsc's local compilation gives it (`DeferBlockDepsEmitMode.PerBlock`).
-/// The full compilation keeps only what the block's template uses, with
-/// directives before pipes; the runtime gets the same classes either way.
-/// `blocks` come from `defer_block_names`, and each has a known name
-/// (`deferred_imports_diagnostics`).
+/// ngtsc's local compilation gives it (`DeferBlockDepsEmitMode.PerBlock`),
+/// but only those that the block's own content uses, as the full compilation
+/// does: another one belongs to a nested block, or to none. A class whose use
+/// isn't known (`uses`) stays. `blocks` come from `defer_block_names`, and each
+/// has a known name (`deferred_imports_diagnostics`).
 fn named_defer_block_dependencies<'a>(
     metadata: &ComponentMetadata<'a>,
+    nodes: &[crate::ast::r3::R3Node<'a>],
+    uses: &DeferredUses<'a>,
     blocks: &[(Span, Option<Ident<'a>>)],
 ) -> DeferBlockDependencies<'a> {
+    let used = super::defer_resolver::defer_block_dependencies(nodes, &uses.candidates);
     blocks
         .iter()
-        .map(|(span, name)| {
+        .enumerate()
+        .map(|(index, (span, name))| {
+            let listed = metadata
+                .deferred_imports_by_block
+                .iter()
+                .filter(|(block, _)| Some(*block) == *name)
+                .flat_map(|(_, classes)| classes)
+                .copied();
             let mut dependencies = std::vec::Vec::new();
-            for (_, classes) in
-                metadata.deferred_imports_by_block.iter().filter(|(block, _)| Some(*block) == *name)
-            {
-                for class in classes {
-                    if !dependencies.contains(class) {
-                        dependencies.push(*class);
-                    }
+            if let Some((_, used)) = used.as_ref().and_then(|blocks| blocks.get(index)) {
+                let listed: std::vec::Vec<_> =
+                    listed.clone().filter_map(|class| uses.known(&class)).collect();
+                dependencies.extend(used.iter().filter(|class| listed.contains(class)));
+            }
+            for class in listed {
+                if !dependencies.contains(&class)
+                    && (used.is_none() || uses.known(&class).is_none())
+                {
+                    dependencies.push(class);
                 }
             }
             (*span, dependencies)
@@ -10788,6 +10890,7 @@ fn named_defer_block_dependencies<'a>(
 fn name_foreign_deferred<'a>(
     allocator: &'a Allocator,
     metadata: &mut ComponentMetadata<'a>,
+    deferred: &mut DeferredScope,
     (analyzer, path, source): (&super::cross_file_elision::CrossFileAnalyzer, &str, &str),
     namespaces: &mut NamespaceRegistry<'a>,
 ) {
@@ -10810,6 +10913,13 @@ fn name_foreign_deferred<'a>(
             let span = metadata.deferred_imports_span.unwrap_or_default();
             ImportRef { key, namespace, name, span, is_forward_reference: false }
         });
+        for name in deferred.classes.iter_mut().flat_map(|class| &mut class.keys) {
+            if let Some(import) = &import
+                && *name == key.as_str()
+            {
+                *name = import.key.to_string();
+            }
+        }
         let lists = metadata.deferred_imports_by_block.iter_mut().map(|(_, classes)| classes);
         for list in lists.chain([&mut metadata.deferred_import_list]) {
             let Some(index) = list.iter().position(|other| *other == key) else { continue };
@@ -10824,15 +10934,17 @@ fn name_foreign_deferred<'a>(
     }
 }
 
-/// `blocks`, what each of the `defer_blocks` loads, with the classes that a `deferredImports`
-/// array doesn't name itself. The other ones a function that all blocks share can load.
+/// `blocks`, what each of the `defer_blocks` loads, with the classes of a `deferredImports` array
+/// whose use isn't known. A function that all blocks share can load those that the array names
+/// itself, without `blocks`.
 fn with_deferred_list<'a>(
     metadata: &ComponentMetadata<'a>,
+    uses: &DeferredUses<'a>,
     defer_blocks: &[(Span, Option<Ident<'a>>)],
     blocks: Option<DeferBlockDependencies<'a>>,
 ) -> Option<DeferBlockDependencies<'a>> {
     let list = &metadata.deferred_import_list;
-    if list.iter().all(|class| metadata.deferred_imports.contains(class)) {
+    if blocks.is_none() && list.iter().all(|class| metadata.deferred_imports.contains(class)) {
         return blocks;
     }
     let mut blocks = blocks.unwrap_or_else(|| {
@@ -10841,12 +10953,26 @@ fn with_deferred_list<'a>(
     });
     for (_, dependencies) in &mut blocks {
         for class in list {
-            if !dependencies.contains(class) {
+            if !dependencies.contains(class) && uses.known(class).is_none() {
                 dependencies.push(*class);
             }
         }
     }
     Some(blocks)
+}
+
+/// Lists the lazy classes block by block, like `resolveAllDeferredDependencies` for
+/// `setClassMetadataAsync`. Those that no block loads stay, last: ngtsc leaves them out, and its
+/// class metadata then reads a name whose import is gone.
+fn order_lazy_classes<'a>(
+    metadata: &mut ComponentMetadata<'a>,
+    blocks: Option<&DeferBlockDependencies<'a>>,
+) {
+    let Some(blocks) = blocks else { return };
+    metadata.deferred_imports.sort_by_key(|class| {
+        let mut loaded = blocks.iter().flat_map(|(_, classes)| classes);
+        loaded.position(|other| other == class).unwrap_or(usize::MAX)
+    });
 }
 
 /// The `@Component.deferredImports` classes that `@defer` loads with a
@@ -11058,11 +11184,23 @@ fn compile_component_full<'a>(
     // source cannot tell which of them it is passed, so it has no functions: the live
     // `dependencies` hold every class.
     let has_defer_functions = hmr_update.unwrap_or(true);
+    let classes = std::mem::take(&mut resolved.classes);
+    let mut deferred_uses = if options.jit || !has_defer_functions || defer_blocks.is_empty() {
+        DeferredUses::default()
+    } else {
+        DeferredUses::new(allocator, classes, &metadata.deferred_imports, options.angular_version)
+    };
     let named_defer_blocks = (metadata.deferred_imports_form
         == Some(super::metadata::DeferredImportsForm::Object))
     .then(|| {
-        (!options.jit && has_defer_functions)
-            .then(|| named_defer_block_dependencies(metadata, &defer_blocks))
+        (!options.jit && has_defer_functions).then(|| {
+            named_defer_block_dependencies(
+                metadata,
+                &r3_result.nodes,
+                &deferred_uses,
+                &defer_blocks,
+            )
+        })
     });
     let explicitly_deferred_imports =
         explicitly_deferred_imports(metadata, !defer_blocks.is_empty(), options, import_map);
@@ -11085,12 +11223,25 @@ fn compile_component_full<'a>(
         .as_ref()
         .map_or_else(Default::default, |own| super::defer_resolver::own_use(&r3_result.nodes, own));
     // With `deferredImports`, a block's function lists only what that gives the
-    // block, so the block needs the component among the eager ones.
-    if own_use.eager || (own_use.deferred && metadata.deferred_imports_form.is_some()) {
+    // block, so the block needs the component among the eager ones. The function
+    // for an array lists the component too when the use of the classes is known.
+    let lists_own = match metadata.deferred_imports_form {
+        None => true,
+        Some(super::metadata::DeferredImportsForm::Array) => !deferred_uses.candidates.is_empty(),
+        Some(super::metadata::DeferredImportsForm::Object) => false,
+    };
+    if own_use.eager || (own_use.deferred && !lists_own) {
         let itself = own_dependency(allocator, metadata);
         metadata.declarations.insert(0, itself);
     }
     let own = own.filter(|_| own_use.deferred);
+    let own_name = own.as_ref().map(|(name, _)| *name);
+    // What the blocks can use, but for `imports`.
+    let mut candidates = std::vec::Vec::new();
+    if metadata.deferred_imports_form == Some(super::metadata::DeferredImportsForm::Array) {
+        candidates.append(&mut deferred_uses.candidates);
+    }
+    candidates.extend(own);
 
     // Resolve stylesheet `<link>`s the preparser collected (`_extractTemplateStyleUrls`):
     // they compile to styles like decorator `styleUrls` (handler.ts resolves both through
@@ -11163,14 +11314,16 @@ fn compile_component_full<'a>(
             None => resolve_implicit_defer(
                 metadata,
                 &r3_result.nodes,
-                own,
+                candidates,
+                own_name,
                 options,
                 Some(&|import| scope.imported_class(import)),
                 can_defer,
             ),
         };
         let defer_block_dependencies =
-            with_deferred_list(metadata, &defer_blocks, defer_block_dependencies);
+            with_deferred_list(metadata, &deferred_uses, &defer_blocks, defer_block_dependencies);
+        order_lazy_classes(metadata, defer_block_dependencies.as_ref());
         // A `deferredImports` array (before v22.2) gives every block all its
         // classes. Without `deferBlockDependencies`, the linker would leave
         // the blocks no dependency function to load them (#654).
@@ -11315,7 +11468,8 @@ fn compile_component_full<'a>(
         None => resolve_implicit_defer(
             metadata,
             &r3_result.nodes,
-            own,
+            candidates,
+            own_name,
             options,
             import_selector.filter(|_| has_defer_functions),
             can_defer,
@@ -11324,8 +11478,9 @@ fn compile_component_full<'a>(
     let defer_block_dependencies = if options.jit || !has_defer_functions {
         defer_block_dependencies
     } else {
-        with_deferred_list(metadata, &defer_blocks, defer_block_dependencies)
+        with_deferred_list(metadata, &deferred_uses, &defer_blocks, defer_block_dependencies)
     };
+    order_lazy_classes(metadata, defer_block_dependencies.as_ref());
 
     // Build the deferrable-dependencies resolver from
     // `@Component.deferredImports`.
