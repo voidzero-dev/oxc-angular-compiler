@@ -765,6 +765,21 @@ describe('a file that is created or deleted', () => {
     },
   )
 
+  it('reloads a page with an error for a script that was missing for a moment', async () => {
+    const using = (value: string) => `import { ID } from './id'\n${component(`template: ${value}`)}`
+    const { code, create, edit, path } = await start({
+      'a.ts': using('ID'),
+      'id.ts': "export const ID = 'id-1'",
+    })
+    expect(await code('/a.ts')).toContain('id-1')
+    unlinkSync(path('id.ts'))
+    await create('other.txt', '')
+    await edit('a.ts', using("ID + '!'"))
+    await expect(code('/a.ts')).rejects.toThrow('template must be a string')
+    expect(await edit('id.ts', "export const ID = 'id-2'")).toEqual(['full-reload'])
+    expect(await code('/a.ts')).toContain('id-2!')
+  })
+
   // There, templates and styles are modules of their own.
   it.each([
     ['a template', "templateUrl: './b.html'", 'b.html', 'text-1'],

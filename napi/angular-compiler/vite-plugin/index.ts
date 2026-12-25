@@ -1208,7 +1208,7 @@ function pluginsOfBuild(options: PluginOptions, shared: SharedState): Plugin[] {
   // always has.
   const compiledStyles = new Map<string, CompiledStyle>()
   // Called when a file was created or deleted, or may have been since the last
-  // build, see `renewStyleImports`.
+  // build or since something failed, see `renewStyleImports`.
   let renewImports: (() => void) | undefined
   // Bumped with every clear, so a compile that started in an earlier cycle
   // cannot store its (possibly stale) output in the new one.
@@ -1248,6 +1248,18 @@ function pluginsOfBuild(options: PluginOptions, shared: SharedState): Plugin[] {
     if (JSON_REGEX.test(file)) return clearModuleCache()
     moduleCacheChanges++
     moduleCache.evict(file)
+  }
+
+  // Whether something has failed to compile since `forgetMissingFiles` was
+  // called, maybe because of one.
+  let mayMissFile = false
+
+  // Look for the files anew that were not there for the compiler, or for an
+  // import of a stylesheet.
+  function forgetMissingFiles(): void {
+    mayMissFile = false
+    clearModuleCache()
+    renewImports?.()
   }
 
   // Keep what `moduleCache` knows while `work` runs.
@@ -1313,6 +1325,7 @@ function pluginsOfBuild(options: PluginOptions, shared: SharedState): Plugin[] {
       hasFailed = false
       return result
     } finally {
+      mayMissFile ||= hasFailed
       fileChanges.end(compilation, [id], hasFailed, viteServer)
     }
   }
@@ -1346,8 +1359,10 @@ function pluginsOfBuild(options: PluginOptions, shared: SharedState): Plugin[] {
   // Drop what is cached from a changed file. Called by `watchChange` and
   // `handleHotUpdate`; running twice for one event is harmless.
   function invalidateCachedFile(file: string, isEdit: boolean): void {
-    if (isEdit) evictFromModuleCache(file)
-    else clearModuleCache()
+    // The watcher also reports a file as edited that is deleted and created
+    // again within 100 ms.
+    if (isEdit && !mayMissFile) evictFromModuleCache(file)
+    else forgetMissingFiles()
 
     // Every file event starts a new HMR cycle for compiled styles, before
     // anything can preprocess one (see `compiledStyles`).
@@ -2746,7 +2761,7 @@ function pluginsOfBuild(options: PluginOptions, shared: SharedState): Plugin[] {
   async function updateMissed({ files, modules }: MissedEvents, server: ViteDevServer) {
     debugHmr('%o missed the change of %o, or a new file', modules, files)
     // As in `watchChange`, where it was not known yet that something would fail.
-    renewImports?.()
+    if (mayMissFile) forgetMissingFiles()
     invalidateModules(modules, server)
     const all = [...files, ...modules]
     const servers = serversWith(all, server)
@@ -3252,6 +3267,7 @@ function pluginsOfBuild(options: PluginOptions, shared: SharedState): Plugin[] {
               }
               consume('')
               failUpdate(server, componentId, errors)
+              mayMissFile = true
               hasFailed = true
               send('')
             }
@@ -3983,10 +3999,6 @@ function pluginsOfBuild(options: PluginOptions, shared: SharedState): Plugin[] {
           onWatchedTsconfigChange(id, (message) => this.warn(message))
         }
         invalidateCachedFile(id, change?.event === 'update')
-        // The watcher reports a file as edited that is deleted and created again within 100 ms.
-        // Something may have failed as it was missing.
-        const hasError = failedFiles.size + updateErrors.size + failedJitResources.size > 0
-        if (change?.event !== 'update' || hasError) renewImports?.()
         // Also the files compiled from the changed one. `handleHotUpdate` only
         // does that for an edit, not for a new or a deleted file. The
         // module-graph edge of a reader to it (see `addScriptDepEdges`) only
