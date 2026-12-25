@@ -119,7 +119,7 @@ decorator that reads it has that error (`RangeError: Maximum call stack size
 exceeded`), or in JIT mode a warning if the value is of the same file.
 `extractComponentUrls` has no place for it and gives no URL. A function that calls
 itself more than about 150 levels deep has the error too: Angular's compiler gets to
-about 1,000.
+more than 1,000.
 
 Each file is compiled on its own. These errors of Angular's compiler are missing when
 what a decorator lists comes from another file. `oxc-ngc` reports them, as it reads the
@@ -913,19 +913,34 @@ says. Besides that:
   module has a function as its `export =`. With `moduleResolution: classic`, packages
   in `node_modules` are found. `moduleSuffixes` are also tried for a file that a
   `package.json` names with its extension (`"types": "./index.d.ts"`).
-- **Local compilation.** With `compilationMode: experimental-local`, `ngc` reports a
-  value in a decorator that comes from a file that does not exist, and no wrong
-  `changeDetection`. `oxc-ngc` does the opposite.
+- **Local compilation.** With `compilationMode: experimental-local`, `ngc` has an error of
+  its own (NG11001) for some values in decorators that come from a file that does not
+  exist, such as a selector. `oxc-ngc` has the one of a full compilation (NG1010), but
+  none for `hostDirectives`. It also reports a wrong `changeDetection` or
+  `encapsulation`, which `ngc` does not.
+- **Values that only a global has.** A selector, `host` or `imports` with a value of
+  `declare module 'name'`, or of a declaration file without `import` and `export`, is
+  taken for one that cannot be evaluated: `selector: NAME` with
+  `declare const NAME: 'app-root'` is an error. A name that nobody declares, which only
+  `@ts-nocheck` allows, is taken for such a global.
+- **Why a value is wrong.** The error for a value in a decorator is at the same place, but
+  the places that explain it can be others.
+- **Files of modules.** `ngc` reports the errors of a `.mts`, `.cts` or JavaScript file
+  twice if a component in it is not exported. `oxc-ngc` reports them once.
 - **Private types.** A template of a class that no other file can name is checked in a
   copy of its file. If a class of that file with private members, or a `unique symbol`,
   gets there both from the copy and from another file, these are two types.
 - **Crashes.** Where `ngc` runs out of stack, it prints only that (TS500). For a value
   or a base class that needs itself, like `const LIST = [A, ...LIST]`, and for a directive
   that is its own host directive, `oxc-ngc` has the error at the place in the class that
-  reads it, and still checks the other classes. So has a function that calls itself more
-  than about 150 levels deep. For tsconfigs that extend each other or very long
-  expressions it reports what it finds. If the compiler of Angular throws an error, the
-  message is there without the stack trace.
+  reads it, and still checks the other classes. For tsconfigs that extend each other or
+  very long expressions it reports what it finds. If the compiler of Angular throws an
+  error, the message is there without the stack trace.
+- **Limits.** `ngc` follows a value more than 1,000 levels deep before it runs out of
+  stack. `oxc-ngc` stops with that error, or with the one for a value that cannot be
+  evaluated, after about 500 files, constants or calls of functions in other files, and
+  after about 150 calls of a function in the file that uses it. A value of more than
+  about 260,000 elements cannot be evaluated either.
 - **Libraries.** With `flatModuleOutFile`, `ngc` does not report the errors in the
   `index.ts` of the library. `oxc-ngc` does. `/// <reference no-default-lib="true" />`
   does not keep the libraries of TypeScript 5 out.
