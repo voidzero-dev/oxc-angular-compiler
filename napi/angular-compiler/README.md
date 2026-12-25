@@ -550,6 +550,14 @@ from the page when the app uses neither. It gets the page's `ngCspNonce` as
 `nonce`. `index.csr.html`, which has nothing to hydrate, does not have it, and
 neither has a page whose `index.html` has no `<body>` tag.
 
+### Content Security Policy
+
+With `ngCspNonce` on an element of `index.html` (usually the app root), the page
+gets its value as the `nonce` of each `<script>` and `<style>`, and of links to
+stylesheets and module preloads, like in the Angular CLI: also of the tags that
+Vite adds, and in dev. A tag that has a `nonce` keeps it. With Vite's
+`html.cspNonce`, Vite does that with its own value.
+
 ### Critical CSS in SSR
 
 Like the Angular CLI, the SSR manifest gives `@angular/ssr` the CSS files of
@@ -807,6 +815,7 @@ The Vite plugin consists of these sub-plugins (all named `@oxc-angular/...`):
 - **`vite-jit`**, **`vite-jit-compiler`** - Serve templates, styles and the runtime compiler in JIT mode
 - **`vite-server`** - Sets up server environments (SSR)
 - **`vite-optimizer`** - Applies the Angular build optimizer to production builds
+- **`vite-csp-nonce`** - Gives the tags of `index.html` the nonce of its `ngCspNonce`
 - **`vite-ssr-manifest`** - Provides the manifests of `@angular/ssr`
 - **`vite-downlevel-async`** - Downlevels `async` for zone.js
 

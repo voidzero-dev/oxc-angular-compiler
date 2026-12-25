@@ -27,6 +27,7 @@ import { basename, dirname, join, relative, resolve } from 'node:path'
 import type { Plugin, ResolvedConfig, Rolldown, ViteBuilder, ViteDevServer } from 'vite'
 import { isRunnableDevEnvironment, normalizePath } from 'vite'
 
+import { escapeAttribute } from './angular-csp-nonce-plugin.js'
 import { hasVitestPlugin } from './angular-server-plugin.js'
 import { devAllowedHosts, devManifestCode, ssrMiddleware } from './angular-ssr-dev.js'
 import {
@@ -326,11 +327,6 @@ function contractCode(page: string, contract: string | undefined): string {
     '<script type="text/javascript" id="ng-event-dispatch-contract"' +
     `${nonce ? ` nonce="${escapeAttribute(nonce)}"` : ''}>${contract}</script>`
   return `[${tag.end}, ${guardedJson(script)}, ${Buffer.byteLength(script, 'utf-8')}]`
-}
-
-/** An attribute value as parse5 writes it between double quotes. */
-function escapeAttribute(value: string): string {
-  return value.replaceAll('&', '&amp;').replaceAll('\u00a0', '&nbsp;').replaceAll('"', '&quot;')
 }
 
 /** The app manifest for the page. */

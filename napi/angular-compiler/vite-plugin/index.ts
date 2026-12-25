@@ -52,6 +52,7 @@ import {
 
 import { asyncDownlevelPlugin } from './angular-async-downlevel-plugin.js'
 import { buildOptimizerPlugin } from './angular-build-optimizer-plugin.js'
+import { cspNoncePlugin } from './angular-csp-nonce-plugin.js'
 import { fileReplacementsPlugin } from './angular-file-replacements-plugin.js'
 import { jitCompilerPlugin, jitPlugin } from './angular-jit-plugin.js'
 import { angularLinkerPlugin } from './angular-linker-plugin.js'
@@ -4181,6 +4182,7 @@ function pluginsOfBuild(options: PluginOptions, shared: SharedState): Plugin[] {
         sourcemap: pluginOptions.sourceMap,
         thirdPartySourcemaps: pluginOptions.vendorSourceMap,
       }),
+    cspNoncePlugin(),
     ssrManifestPlugin({
       ssrEntry: options.ssrEntry,
       inlineCriticalCss: options.inlineCriticalCss,
