@@ -218,29 +218,56 @@ pub struct FileGraph {
     shown: Vec<OnceLock<Box<[u32]>>>,
 }
 
-/// Calls something for each file that a file leads to, with the specifier of an import.
+/// How a file leads to another one.
+struct Way<'n> {
+    /// What an import calls the file.
+    specifier: Option<&'n str>,
+    /// Whether it goes through `node_modules`, also if a link there leads out of it.
+    is_of_package: bool,
+}
+
+/// Calls something for each file that a file leads to.
 fn for_each_target(
     program: &Program,
     file: P<SourceFile>,
-    mut found: impl FnMut(Option<&str>, P<SourceFile>),
+    mut found: impl FnMut(Way<'_>, P<SourceFile>),
 ) {
     let modules = program.get_resolved_modules().get(file.path()).into_iter().flatten();
-    let modules = modules.map(|(key, module)| (Some(key.name()), module.resolved_file_name));
+    let modules = modules.map(|(key, module)| {
+        let is_of_package = module.is_external_library_import;
+        (Way { specifier: Some(key.name()), is_of_package }, module.resolved_file_name)
+    });
     let references = program.get_resolved_type_reference_directives().get(file.path());
-    let references =
-        references.into_iter().flatten().map(|(_, reference)| (None, reference.resolved_file_name));
-    for (specifier, name) in modules.chain(references) {
+    let references = references.into_iter().flatten().map(|(_, reference)| {
+        let is_of_package = reference.is_external_library_import;
+        (Way { specifier: None, is_of_package }, reference.resolved_file_name)
+    });
+    for (way, name) in modules.chain(references) {
         if !name.is_empty()
             && let Some(target) = program.get_source_file_for_resolved_module(name)
         {
-            found(specifier, target);
+            found(way, target);
         }
     }
     for reference in file.referenced_files() {
         if let Some(target) = program.get_source_file_from_reference(file, *reference) {
-            found(None, target);
+            found(Way { specifier: None, is_of_package: false }, target);
         }
     }
+}
+
+/// The files that others lead to without a way through `node_modules`, with these. TypeScript takes
+/// the rest for those of packages (`isSourceFileFromExternalLibrary`).
+pub fn files_without_packages(program: &Program, mut queue: Vec<P<SourceFile>>) -> FxHashSet<Path> {
+    let mut reached: FxHashSet<Path> = queue.iter().map(|file| file.path().clone()).collect();
+    while let Some(file) = queue.pop() {
+        for_each_target(program, file, |way, to| {
+            if !way.is_of_package && reached.insert(to.path().clone()) {
+                queue.push(to);
+            }
+        });
+    }
+    reached
 }
 
 impl FileGraph {
@@ -277,8 +304,8 @@ impl FileGraph {
             let file = program.get_source_files()[by];
             let known = Shown::of(file);
             let mut places = Vec::new();
-            for_each_target(program, file, |specifier, to| {
-                let is_shown = match (&known, specifier) {
+            for_each_target(program, file, |way, to| {
+                let is_shown = match (&known, way.specifier) {
                     (Some(known), Some(specifier)) => known.has(specifier),
                     _ => true,
                 };

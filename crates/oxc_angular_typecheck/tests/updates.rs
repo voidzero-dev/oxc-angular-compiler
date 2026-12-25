@@ -1457,6 +1457,69 @@ fn follows_files_that_are_only_listed() {
     }
 }
 
+/// A package of the workspace that `node_modules` has a link to. Its files are sources, but for
+/// TypeScript they are not those of the project.
+#[test]
+#[cfg(unix)]
+fn follows_components_of_linked_packages() {
+    let tsconfig = tsconfig_with_packages();
+    let project = |options: &str| {
+        let options = format!("\"compilerOptions\": {{ {options},");
+        tsconfig.replace("\"compilerOptions\": {", &options).replace("\"src\"]", "\"app\"]")
+    };
+    let main = |from: &str, more: &str| {
+        format!(
+            "import {{ Component }} from '@angular/core';
+import {{ Lib }} from '{from}';
+{more}@Component({{ selector: 'app-main', imports: [Lib], template: '<lib-lib [a]=\"1\" />' }})
+export class Main {{ lib = new Lib(); }}
+"
+        )
+    };
+    let lib = "import { Component, Input } from '@angular/core';
+import { Part } from './part';
+@Component({ selector: 'lib-lib', imports: [Part], template: '<lib-part />{{ missing }}' })
+export class Lib { @Input() a!: string; }
+";
+    let part = "import { Component } from '@angular/core';
+@Component({ selector: 'lib-part', template: '{{ missing }}' })
+export class Part {}
+";
+    let mut watched = Watched::new(
+        "workspace",
+        &[
+            ("tsconfig.json", &project("\"rootDir\": \"app\"")),
+            ("app/main.ts", &main("lib", "")),
+            ("lib/package.json", r#"{ "name": "lib", "types": "index.ts" }"#),
+            ("lib/index.ts", "export * from './lib';\n"),
+            ("lib/lib.ts", lib),
+            ("lib/part.ts", part),
+        ],
+    );
+    let modules = watched.path("node_modules");
+    std::fs::create_dir(modules).unwrap();
+    std::os::unix::fs::symlink(watched.path("lib"), watched.path("node_modules/lib")).unwrap();
+    let found = watched.follow("a link", &["node_modules/lib"]);
+    assert_eq!(found.matches("TS2339").count(), 2, "{found}");
+    expect_codes(&found, &["TS2322"], &["TS6059", "TS6307"]);
+
+    // They are if a file of the project says where they are.
+    watched.write("app/main.ts", main("lib", "import '../lib/part';\n"));
+    let found = watched.follow("an import of one of them", &["app/main.ts"]);
+    assert_eq!(found.matches("TS6059").count(), 2, "{found}");
+    expect_codes(&found, &["lib/part.ts' is not"], &["lib/lib.ts' is not"]);
+    watched.write("app/main.ts", main("../lib", ""));
+    let found = watched.follow("no package", &["app/main.ts"]);
+    assert_eq!(found.matches("TS6059").count(), 6, "{found}");
+    watched.write("app/main.ts", main("lib", ""));
+    let found = watched.follow("the package", &["app/main.ts"]);
+    expect_codes(&found, &["TS2339"], &["TS6059"]);
+
+    watched.write("tsconfig.json", project("\"composite\": true"));
+    let found = watched.follow("a composite project", &["tsconfig.json"]);
+    expect_codes(&found, &["TS2339"], &["TS6059", "TS6307"]);
+}
+
 /// Files that import something whose type is decided by what others usually cannot see.
 #[test]
 fn follows_types_that_values_narrow() {

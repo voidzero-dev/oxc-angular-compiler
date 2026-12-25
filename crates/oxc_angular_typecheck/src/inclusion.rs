@@ -5,11 +5,13 @@
 //! (`ngtsc/shims/src/adapter.ts`). Here only sources with something to check have such a file, and
 //! all of them are root files. That is not the same to an error that explains why a file is there.
 
+use std::cell::LazyCell;
 use std::fmt::Display;
 
 use rustc_hash::{FxHashMap, FxHashSet};
 use tsrs_ast::{Diagnostic as TsDiagnostic, new_compiler_diagnostic};
-use tsrs_core::{P, tspath};
+use tsrs_core::P;
+use tsrs_core::tspath::{self, Path};
 use tsrs_diagnostics::{self as messages, Message};
 
 use oxc_angular_tcb::ngtsc::shim::{replaces_source, shim_for};
@@ -17,6 +19,7 @@ use oxc_angular_tcb::ngtsc::shim::{replaces_source, shim_for};
 use crate::diagnostic::{
     Category, Diagnostic, Location, MessageChain, SourceTexts, from_tsrs, message_of,
 };
+use crate::kept::files_without_packages;
 use crate::session::Session;
 
 /// The errors that say that a file should not be there. The first argument is its name.
@@ -39,10 +42,13 @@ impl Session {
     /// `ts.Program.getOptionsDiagnostics`.
     pub(crate) fn global_diagnostics(&self) -> Vec<Diagnostic> {
         let diagnostics = self.program.get_options_diagnostics();
+        let packages = self.files_of_packages();
         // See `misplaced_check_files`.
         let is_kept = |it: &&P<TsDiagnostic>| {
             !self.is_about_a_guess(it)
-                && misplaced_file(it).is_none_or(|name| !self.has_check_file(name))
+                && misplaced_file(it).is_none_or(|name| {
+                    !self.has_check_file(name) && !packages.contains(&self.path(name))
+                })
         };
         let diagnostics = diagnostics.iter().filter(is_kept).map(|it| self.without_check_files(it));
         diagnostics.chain(self.unreadable_root_files()).collect()
@@ -73,12 +79,33 @@ impl Session {
         self.guesses_root_dir() && diagnostic.code() == not_under_root.code()
     }
 
+    /// The files that are of packages for ngtsc. It looks for errors about places before there is
+    /// something in the type-check files, which lead to the directives of others by relative paths. So
+    /// tsrs does not take a source for one of a package that `node_modules` has a link to, once a
+    /// template there is checked.
+    fn files_of_packages(&self) -> LazyCell<FxHashSet<Path>, impl FnOnce() -> FxHashSet<Path>> {
+        LazyCell::new(|| {
+            let files = self.program.get_source_files().iter().copied();
+            let check_files = files.filter(|&file| self.is_check_file(file)).collect();
+            let sources = self.root_files().iter().filter_map(|name| self.file(name)).collect();
+            let sources = files_without_packages(self.program, sources);
+            let mut packages = files_without_packages(self.program, check_files);
+            packages.retain(|path| !sources.contains(path));
+            packages
+        })
+    }
+
     /// By the name of a file, the errors in it that say why another one is in the program.
     pub(crate) fn inclusion_diagnostics(&self) -> FxHashMap<String, Vec<Diagnostic>> {
+        let packages = self.files_of_packages();
         let mut result = FxHashMap::default();
         for &file in self.program.get_source_files() {
             let mut found = self.program.get_include_processor_diagnostics(file);
-            found.retain(|diagnostic| !self.is_about_a_guess(diagnostic));
+            found.retain(|diagnostic| {
+                let name = misplaced_file(diagnostic);
+                !self.is_about_a_guess(diagnostic)
+                    && name.is_none_or(|name| !packages.contains(&self.path(name)))
+            });
             if !found.is_empty() && !self.is_check_file(file) {
                 let found = found.iter().map(|diagnostic| self.without_check_files(diagnostic));
                 result.insert(file.file_name().to_string(), found.collect());
@@ -99,10 +126,11 @@ impl Session {
             .extend(sources.flat_map(|&file| program.get_include_processor_diagnostics(file)));
         // Those of sources that only declaration files import are not reported if these are not checked.
         diagnostics.extend(self.unreported_misplaced_files());
+        let packages = self.files_of_packages();
         let mut roots: Option<FxHashSet<&String>> = None;
         for diagnostic in diagnostics {
             let Some(name) = misplaced_file(&diagnostic) else { continue };
-            if self.is_about_a_guess(&diagnostic) {
+            if self.is_about_a_guess(&diagnostic) || packages.contains(&self.path(name)) {
                 continue;
             }
             let check_file = shim_for(name);
