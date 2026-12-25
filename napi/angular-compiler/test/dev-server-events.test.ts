@@ -791,6 +791,33 @@ describe('a file that is emptied before it is written', () => {
   })
 })
 
+describe('a file that is emptied for good', () => {
+  const files = {
+    'a.ts': component("templateUrl: './a.html', styleUrl: './a.css'"),
+    'a.html': '<b>text-1</b>',
+    'a.css': 'b { top: 0 }',
+  }
+
+  it('gives the component an empty template', async () => {
+    const { code, edit, names, update } = await start(files)
+    await code('/a.ts')
+    expect(await edit('a.html', '')).toContain(UPDATE)
+    const updated = await update('a.ts@A')
+    // Like a page that is loaded now.
+    const templateOf = (js: string) =>
+      /template:\s*function A_Template[^]*?\}/.exec(js)?.[0].replace(/\s+/g, '')
+    expect(updated).toContain('ɵɵdefineComponent')
+    expect(templateOf(updated)).toBeDefined()
+    expect(templateOf(updated)).toBe(templateOf(await code('/a.ts')))
+    expect(updated).toContain('b[_ngcontent-%COMP%]')
+    // The page has it now, so there is nothing to do for the same text.
+    expect(await edit('a.html', '')).not.toContain(UPDATE)
+    expect(await edit('a.html', '<b>text-2</b>')).toContain(UPDATE)
+    expect(await update('a.ts@A')).toContain('text-2')
+    expect(names()).not.toContain('full-reload')
+  })
+})
+
 // As by an editor that saves a file, and formats it. The watcher drops the event of a change that
 // is less than 50 ms after another one of the file.
 describe('a file that is saved twice in a moment', () => {

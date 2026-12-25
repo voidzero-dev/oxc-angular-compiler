@@ -524,6 +524,13 @@ interface PlainResources {
   processedStyles?: ProcessedStyle[]
 }
 
+/**
+ * What an update is compiled with for a template file that is empty, and compiles to the same: for
+ * one without any text, the compiler returns no update, since the file may be being saved.
+ * `readModifiedFile` waits for that.
+ */
+const EMPTY_TEMPLATE = '<!---->'
+
 /** The templates and stylesheets of a component, as it names them. */
 interface ResourceUrls {
   templateUrls: string[]
@@ -3030,8 +3037,7 @@ function pluginsOfBuild(options: PluginOptions, shared: SharedState): Plugin[] {
               // message names, the Angular version and the file path behind
               // error locations match), same metadata evaluation (imported
               // values included), same style finishing. A class the transform
-              // did not compile, or whose template file is empty (the truncate
-              // phase of an atomic write), gets no module.
+              // did not compile gets no module.
               //
               // The compiler cannot read files, so it names the resources it
               // was not given: the class's `templateUrl` and `styleUrls`, then
@@ -3101,7 +3107,15 @@ function pluginsOfBuild(options: PluginOptions, shared: SharedState): Plugin[] {
                       fileId,
                       className,
                       transformOptionsFor(fileId, false),
-                      resources as unknown as ResolvedResources,
+                      {
+                        ...resources,
+                        templates: Object.fromEntries(
+                          Object.entries(resources.templates).map(([url, text]) => [
+                            url,
+                            text || EMPTY_TEMPLATE,
+                          ]),
+                        ),
+                      } as unknown as ResolvedResources,
                       {
                         sourceFingerprint: componentFingerprintCache.get(fileId),
                         compiledClassNames,
@@ -3176,11 +3190,6 @@ function pluginsOfBuild(options: PluginOptions, shared: SharedState): Plugin[] {
               }
 
               if (result.hmrModule) {
-                // Only consume the pending slot once we have real content to
-                // serve. If we deleted unconditionally and the file was
-                // transiently empty (truncate phase of an atomic write on
-                // Linux), the next inotify event's request would find no
-                // pending entry and deliver no HMR.
                 consume(result.hmrModule, {
                   fingerprint: result.componentFingerprint ?? undefined,
                   resources: resourceTexts(fileId, urls, resources),
@@ -3196,12 +3205,9 @@ function pluginsOfBuild(options: PluginOptions, shared: SharedState): Plugin[] {
               return
             }
 
-            // Template content was empty or null for longer than `readSource`
-            // waits — either the file is in a transient state during a multi-step
-            // write (truncate phase), or the template was legitimately removed.
-            // In both cases, preserve the pending entry: a transient empty
-            // resolves on the next watcher event; a permanent removal is
-            // bounded — the next successful save will consume the entry.
+            // The file does not have the class, for longer than `readSource` waits
+            // for a file that is being saved. The next event of the file decides:
+            // the pending entry is for an update that this one may not have.
             res.setHeader('Content-Type', 'text/javascript')
             res.setHeader('Cache-Control', 'no-cache')
             res.end('')
