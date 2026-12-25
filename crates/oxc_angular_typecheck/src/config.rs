@@ -139,9 +139,16 @@ impl Config {
             )))
         } else {
             let _scope = region.enter();
+            files.take_forbidden_directory();
             // As the command line of tsrs does: the matching of `include` runs on the pool.
-            tsrs_compiler::worker_pool()
-                .install(|| read_config(&project, &base_path, existing_options, &host))
+            let result = tsrs_compiler::worker_pool()
+                .install(|| read_config(&project, &base_path, existing_options, &host));
+            result.and_then(|config| match files.take_forbidden_directory() {
+                Some(directory) => Err(unknown_error(format!(
+                    "Error: EACCES: permission denied, scandir '{directory}'"
+                ))),
+                None => Ok(config),
+            })
         };
         let mut flags = Vec::new();
         let (command_line, angular, errors, parsing) = match result {
@@ -534,8 +541,14 @@ fn read_config(
 
 pub(crate) fn cannot_read_file(path: &str) -> Diagnostic {
     // The second part is the message of Node.
-    let text =
-        format!("Cannot read file '{path}': ENOENT: no such file or directory, open '{path}'.");
+    let is_forbidden = std::fs::File::open(path)
+        .is_err_and(|error| error.kind() == std::io::ErrorKind::PermissionDenied);
+    let reason = if is_forbidden {
+        "EACCES: permission denied"
+    } else {
+        "ENOENT: no such file or directory"
+    };
+    let text = format!("Cannot read file '{path}': {reason}, open '{path}'.");
     Diagnostic::global(5012, Category::Error, text)
 }
 

@@ -14,7 +14,7 @@ use tsrs_diagnostics::{self as messages, Message};
 
 use oxc_angular_tcb::ngtsc::shim::{replaces_source, shim_for};
 
-use crate::diagnostic::{Diagnostic, Location, MessageChain, SourceTexts, from_tsrs, message_of};
+use crate::diagnostic::{Category, Diagnostic, Location, MessageChain, SourceTexts, from_tsrs, message_of};
 use crate::session::Session;
 
 /// The errors that say that a file should not be there. The first argument is its name.
@@ -41,7 +41,23 @@ impl Session {
         let is_kept = |it: &&P<TsDiagnostic>| {
             misplaced_file(it).is_none_or(|name| !self.has_check_file(name))
         };
-        diagnostics.iter().filter(is_kept).map(|it| self.without_check_files(it)).collect()
+        let diagnostics = diagnostics.iter().filter(is_kept).map(|it| self.without_check_files(it));
+        diagnostics.chain(self.unreadable_root_files()).collect()
+    }
+
+    /// The errors about root files that are there, but could not be read. tsrs leaves them out.
+    fn unreadable_root_files(&self) -> impl Iterator<Item = Diagnostic> {
+        let program = self.program;
+        let is_unreadable = |name: &&String| {
+            program.is_missing_path(&self.path(name)) && program.host().fs().file_exists(name)
+        };
+        self.root_files().iter().filter(is_unreadable).map(|name| {
+            let mut message = explanation(&messages::FILE_0_NOT_FOUND, &[name]);
+            let mut why = explanation(&messages::THE_FILE_IS_IN_THE_PROGRAM_BECAUSE_COLON, &[]);
+            why.next.push(explanation(&messages::ROOT_FILE_SPECIFIED_FOR_COMPILATION, &[]));
+            message.next.push(why);
+            Diagnostic::global(messages::FILE_0_NOT_FOUND.code(), Category::Error, message)
+        })
     }
 
     /// By the name of a file, the errors in it that say why another one is in the program.

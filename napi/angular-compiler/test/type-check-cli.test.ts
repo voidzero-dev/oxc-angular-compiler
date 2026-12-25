@@ -1,6 +1,6 @@
 /** `oxc-ngc` against `ngc` of the installed `@angular/compiler-cli`. */
 import { spawn, type SpawnOptions } from 'node:child_process'
-import { existsSync, readFileSync } from 'node:fs'
+import { accessSync, chmodSync, constants, existsSync, readFileSync, statSync } from 'node:fs'
 import { join } from 'node:path'
 import { pathToFileURL } from 'node:url'
 import { stripVTControlCharacters } from 'node:util'
@@ -39,6 +39,15 @@ function start(
     child.on('close', (code) => resolve({ ...output, code }))
   })
   return { child, output, ended }
+}
+
+function isReadable(path: string): boolean {
+  try {
+    accessSync(path, constants.R_OK)
+    return true
+  } catch {
+    return false
+  }
 }
 
 const run = (script: string, args: string[], options: SpawnOptions = {}) =>
@@ -120,6 +129,42 @@ describe('oxc-ngc', () => {
     })
     expect(existsSync(project.path('dist'))).toBe(false)
     expect(existsSync(project.path('src/app.js'))).toBe(false)
+  })
+
+  it('reports what it may not read', async ({ skip }) => {
+    const project = createProject({ 'src/b.ts': '', 'src/new/c.ts': '' })
+    /** Runs without the right to read a file or directory. */
+    const without = async (name: string) => {
+      const path = project.path(name)
+      const { mode } = statSync(path)
+      chmodSync(path, 0)
+      try {
+        // On Windows there is no such mode, and an administrator may read everything.
+        if (isReadable(path)) skip()
+        const { code, stderr } = await run(OXC_NGC, ['-p', project.root])
+        return { code, text: stripVTControlCharacters(stderr).replaceAll(project.root, '') }
+      } finally {
+        chmodSync(path, mode)
+      }
+    }
+    const missing = (name: string) => `error TS6053: File '/src/${name}' not found.
+  The file is in the program because:
+    Root file specified for compilation
+`
+    expect(await without('src/b.ts')).toEqual({
+      code: 1,
+      text: `${missing('b.ngtypecheck.ts')}${missing('b.ts')}\n`,
+    })
+    expect(await without('src/new')).toEqual({
+      code: 2,
+      text: "error TS500: Error: EACCES: permission denied, scandir '/src/new'\n\n",
+    })
+    const file = '/tsconfig.json'
+    const reason = `EACCES: permission denied, open '${file}'`
+    expect(await without('tsconfig.json')).toEqual({
+      code: 1,
+      text: `error TS5012: Cannot read file '${file}': ${reason}.\n\n`,
+    })
   })
 
   // The type checker ends the process if it does not get the memory that it reserves.

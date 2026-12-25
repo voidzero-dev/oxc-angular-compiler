@@ -6,7 +6,8 @@
 //! texts that it has not written yet here as well.
 
 use std::collections::BTreeSet;
-use std::sync::{Arc, RwLock};
+use std::io::ErrorKind;
+use std::sync::{Arc, Mutex, PoisonError, RwLock};
 use std::time::{Duration, SystemTime};
 
 use rustc_hash::FxHashMap;
@@ -44,6 +45,8 @@ pub struct Overlay {
     base: Option<&'static dyn FS>,
     case_sensitive: bool,
     files: RwLock<Files>,
+    /// See [`Overlay::take_forbidden_directory`].
+    forbidden: Mutex<BTreeSet<String>>,
 }
 
 /// `path` without the slash at its end.
@@ -75,12 +78,18 @@ impl Overlay {
             case_sensitive: base.use_case_sensitive_file_names(),
             base: Some(base),
             files: RwLock::default(),
+            forbidden: Mutex::default(),
         })
     }
 
     /// Files without a disk behind them. Their names are case-sensitive.
     pub fn in_memory() -> Arc<Self> {
-        Arc::new(Self { case_sensitive: true, base: None, files: RwLock::default() })
+        Arc::new(Self {
+            case_sensitive: true,
+            base: None,
+            files: RwLock::default(),
+            forbidden: Mutex::default(),
+        })
     }
 
     fn key(&self, path: &str) -> String {
@@ -187,6 +196,13 @@ impl Overlay {
         }
     }
 
+    /// A directory of the disk that had to be listed since the last call, but may not be. For tsrs
+    /// such a directory is empty.
+    pub(crate) fn take_forbidden_directory(&self) -> Option<String> {
+        let mut forbidden = self.forbidden.lock().unwrap_or_else(PoisonError::into_inner);
+        std::mem::take(&mut *forbidden).pop_first()
+    }
+
     /// Whether a file was added by [`Self::set_generated`].
     pub(crate) fn is_generated(&self, path: &str) -> bool {
         self.find(&read(&self.files), path).is_some_and(|file| file.is_generated)
@@ -207,11 +223,11 @@ impl Overlay {
 /// A panic while the lock is held leaves the maps usable: nothing in between can panic but the
 /// allocator.
 fn read<T>(lock: &RwLock<T>) -> std::sync::RwLockReadGuard<'_, T> {
-    lock.read().unwrap_or_else(std::sync::PoisonError::into_inner)
+    lock.read().unwrap_or_else(PoisonError::into_inner)
 }
 
 fn write<T>(lock: &RwLock<T>) -> std::sync::RwLockWriteGuard<'_, T> {
-    lock.write().unwrap_or_else(std::sync::PoisonError::into_inner)
+    lock.write().unwrap_or_else(PoisonError::into_inner)
 }
 
 /// An [`Overlay`] as a file system of tsrs.
@@ -254,6 +270,13 @@ impl FS for OverlayFs {
             });
         };
         let mut entries = base.get_accessible_entries(path);
+        if entries.files.is_empty()
+            && entries.directories.is_empty()
+            && std::fs::read_dir(path).is_err_and(|it| it.kind() == ErrorKind::PermissionDenied)
+        {
+            let mut forbidden = self.0.forbidden.lock().unwrap_or_else(PoisonError::into_inner);
+            forbidden.insert(trimmed(path).to_string());
+        }
         if let Some(own) = own {
             // A file that the disk does not have yet.
             for (known, own) in
