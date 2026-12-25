@@ -19,7 +19,7 @@ use oxc_ast::ast::{
 use oxc_span::{GetSpan, Span};
 use oxc_str::Ident;
 
-use super::decorator::{binding_error, value_error};
+use super::decorator::binding_error;
 use super::evaluator::{Evaluator, Value};
 use super::metadata::{QueryPredicate, R3InputMetadata, R3QueryMetadata};
 use crate::diagnostics::{ErrorCode, FatalError};
@@ -1826,7 +1826,7 @@ fn host_member_name<'a>(key: &PropertyKey<'a>) -> Option<Ident<'a>> {
 
 /// The host property a `@HostBinding` binds: its argument, evaluated, or the
 /// member's name without one. `None` when the argument isn't known, and the
-/// error is ngtsc's `extractHostBindings` one (see [`value_error`]).
+/// error is ngtsc's `extractHostBindings` one (see [`binding_error`]).
 fn host_binding_name<'a>(
     allocator: &'a Allocator,
     decorator: &'a Decorator<'a>,
@@ -1842,7 +1842,7 @@ fn host_binding_name<'a>(
     }
     let message = || "@HostBinding's argument must be a string".to_string();
     host_string(allocator, evaluate_argument(arg, consts)).map(Some).or_else(|value| {
-        value_error("@HostBinding", message, &value, decorator.span, consts)
+        binding_error("@HostBinding", message, &value, decorator.span, consts)
             .map_or(Ok(None), |error| Err(traced_argument(error, &value, arg, consts)))
     })
 }
@@ -2028,7 +2028,7 @@ pub(crate) fn host_member_error<'a>(
 /// The event and handler arguments of a `@HostListener`, evaluated: the event
 /// is the member's name without an argument. `None` when an argument isn't
 /// known, and the error is ngtsc's `extractHostBindings` one (see
-/// [`value_error`]).
+/// [`binding_error`]).
 fn host_listener_config<'a>(
     allocator: &'a Allocator,
     decorator: &'a Decorator<'a>,
@@ -2050,7 +2050,7 @@ fn host_listener_config<'a>(
     let event_name = match host_string(allocator, evaluate_argument(event, consts)) {
         Ok(name) => name,
         Err(value) => {
-            return value_error(SUBJECT, message, &value, event.span(), consts)
+            return binding_error(SUBJECT, message, &value, event.span(), consts)
                 .map_or(Ok(None), |error| Err(traced_argument(error, &value, event, consts)));
         }
     };
@@ -2058,7 +2058,7 @@ fn host_listener_config<'a>(
         let Value::Array(items) = evaluate_argument(arg, consts) else {
             let value = evaluate_argument(arg, consts);
             let message = || "@HostListener's second argument must be a string array".to_string();
-            return value_error(SUBJECT, message, &value, arg.span(), consts)
+            return binding_error(SUBJECT, message, &value, arg.span(), consts)
                 .map_or(Ok(None), |error| Err(traced_argument(error, &value, arg, consts)));
         };
         for (position, item) in items.into_iter().enumerate() {
@@ -2073,7 +2073,7 @@ fn host_listener_config<'a>(
             match host_string(allocator, item) {
                 Ok(item) => handler_args.push(item),
                 Err(value) => {
-                    let error = value_error(SUBJECT, message, &value, arg.span(), consts);
+                    let error = binding_error(SUBJECT, message, &value, arg.span(), consts);
                     return error.map_or(Ok(None), |error| {
                         Err(match arg.as_expression() {
                             Some(expr) => error.traced_part(

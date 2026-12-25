@@ -567,6 +567,44 @@ export class Dir {{
     }
 }
 
+/// The same for what `@HostBinding(...)` and `@HostListener(...)` bind, as in `host`.
+#[test]
+fn host_decorator_arguments_imported_from_another_module_are_reported() {
+    let cases = [
+        ("@HostBinding(NAME) x: any;", "@HostBinding", "NAME", "@HostBinding(NAME)"),
+        (
+            "@HostBinding(`attr.${NAME}`) x: any;",
+            "@HostBinding",
+            "NAME",
+            "@HostBinding(`attr.${NAME}`)",
+        ),
+        ("@HostListener(NAME) x() {}", "@HostListener", "NAME", "NAME"),
+        ("@HostListener('click', ARGS) x(a: any) {}", "@HostListener", "ARGS", "ARGS"),
+        ("@HostListener('click', [ns.NAME]) x(a: any) {}", "@HostListener", "NAME", "[ns.NAME]"),
+    ];
+    for (member, subject, name, span) in cases {
+        let source = format!(
+            "import {{Directive, HostBinding, HostListener}} from '@angular/core';
+import {{NAME, ARGS}} from './shared';
+import * as ns from './shared';
+@Directive({{selector: '[d]'}})
+export class Dir {{
+  {member}
+}}
+"
+        );
+        let message = format!(
+            "{subject} depends on '{name}', which is imported from another module. \
+             OXC reads the values of other files only with `resolveImportedValues`."
+        );
+        assert_eq!(
+            errors(&transform(&source), &source),
+            vec![(message, span.to_string())],
+            "{member}"
+        );
+    }
+}
+
 /// A transform returned by a function the metadata calls is emitted where the
 /// directive is compiled, outside that function. A parameter becomes the
 /// argument it was passed (the snapshot's `scope-*` probes), and a reference
