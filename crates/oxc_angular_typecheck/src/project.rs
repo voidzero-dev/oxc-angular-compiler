@@ -531,6 +531,7 @@ fn convert(
                     }
                 }),
                 has_host_bindings: from.has_host_bindings,
+                is_silent: block.is_silent,
                 parse_errors: parse_errors
                     .map(|error| ParseError { span: error.span, message: error.message })
                     .collect(),

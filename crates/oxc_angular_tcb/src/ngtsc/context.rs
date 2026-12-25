@@ -18,7 +18,7 @@ use super::reference_emit_environment::{
 };
 use super::reference_emitter::EmitFlags;
 use super::shim::shim_for;
-use super::source_file::SourceFile;
+use super::source_file::{SourceFile, has_no_check};
 use super::tcb_adapter::{CheckedClass, generate_adapted_type_check_block};
 use super::tcb_util::{
     TCB_FUNCTION_PREFIX, TcbInliningRequirement, ensure_type_check_file_preparation_imports,
@@ -145,6 +145,7 @@ impl<'t, 'a, 'r: 't> TypeCheckContext<'t, 'a, 'r> {
             class: node,
             id: class.id.0.to_string(),
             is_checked: true,
+            is_silent: false,
         });
 
         let used_directives = class.bound_target.get_used_directives();
@@ -308,7 +309,12 @@ impl<'t, 'a, 'r: 't> TypeCheckContext<'t, 'a, 'r> {
                 let imports = ImportManager::new(self.services.allocator);
                 let mut import_manager =
                     std::mem::replace(&mut self.files[pending].file.import_manager, imports);
-                let text = self.execute_operations(context_file, ops, &mut import_manager);
+                let mut text = self.execute_operations(context_file, ops, &mut import_manager);
+                if self.sources.get(file).is_some_and(|source| has_no_check(source.text())) {
+                    self.silence_blocks(*file, ops);
+                    // Only the comments before the first token count.
+                    text.insert(0, ';');
+                }
                 // ngtsc replaces the source with these operations by the check file.
                 if check_file_in_place_of(self.services.emitter.path(*file)).is_none() {
                     self.files[pending].file.set_source_content(text);
@@ -332,6 +338,25 @@ impl<'t, 'a, 'r: 't> TypeCheckContext<'t, 'a, 'r> {
             }
         }));
         output
+    }
+
+    /// Marks the blocks that ngtsc would write into a source with `@ts-nocheck`. The blocks of the
+    /// other classes in the file are in its check file, where the comment is not.
+    fn silence_blocks(&mut self, file: FileId, ops: &[Op<'t, 'a, 'r>]) {
+        // It is not at the start of the source any more if ngtsc has to add an import.
+        let mut inline = TypeCheckContext::new(self.services, InliningMode::InlineOps);
+        let blocks = ops.iter().filter_map(|op| match op {
+            Op::Tcb { class, block } => Some((*class, *block)),
+            Op::TypeCtor { .. } => None,
+        });
+        blocks.clone().for_each(|(class, _)| inline.add_directive(class));
+        let sources = inline.finalize().sources;
+        if sources.iter().any(|(source, text)| *source == file && has_no_check(text)) {
+            let pending = self.file_map[&file];
+            for (_, block) in blocks {
+                self.files[pending].blocks[block as usize].is_silent = true;
+            }
+        }
     }
 
     /// Writes the results of the operations on a source into its text, which is that of

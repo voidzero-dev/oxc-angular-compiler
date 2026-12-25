@@ -63,7 +63,7 @@ fn convert_diagnostic(
         diagnostic.pos()?,
         /* is_diagnostics_request */ true,
     )?;
-    let class = classes.get(location.id)?;
+    let class = classes.get(location.id).filter(|class| !class.is_silent)?;
     let mapping = if location.in_host_bindings {
         class.has_host_bindings.then_some(&crate::check_file::TemplateMapping::Direct)?
     } else {

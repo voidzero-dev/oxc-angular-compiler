@@ -69,6 +69,36 @@ pub struct ImportSpecifier<'t> {
     pub name: &'t str,
 }
 
+/// Whether the comments before the first token turn the checks of TypeScript off (`@ts-nocheck`).
+/// The last one with `@ts-check` or `@ts-nocheck` counts (`processCommentPragmas`).
+pub fn has_no_check(text: &str) -> bool {
+    let mut rest = text;
+    if rest.starts_with("#!") {
+        rest = rest.find(['\n', '\r']).map_or("", |end| &rest[end..]);
+    }
+    let mut result = false;
+    loop {
+        rest = rest.trim_start_matches(|it: char| it.is_whitespace() || it == '\u{feff}');
+        if let Some(comment) = rest.strip_prefix("/*") {
+            let Some(end) = comment.find("*/") else { return result };
+            rest = &comment[end + 2..];
+        } else if let Some(comment) = rest.strip_prefix("//") {
+            let end = comment.find(['\n', '\r', '\u{2028}', '\u{2029}']).unwrap_or(comment.len());
+            let (line, after) = comment.split_at(end);
+            rest = after;
+            let line = line.strip_prefix('/').unwrap_or(line).trim_start();
+            let name = line.split(|it: char| it.is_whitespace() || it == ':').next();
+            match name {
+                Some(name) if name.eq_ignore_ascii_case("@ts-nocheck") => result = true,
+                Some(name) if name.eq_ignore_ascii_case("@ts-check") => result = false,
+                _ => {}
+            }
+        } else {
+            return result;
+        }
+    }
+}
+
 impl<'t> SourceFile<'t> {
     /// A file with its text. What is parsed goes into `allocator`.
     pub fn new(path: &'t str, text: &'t str, allocator: &'t Allocator) -> Self {
@@ -255,5 +285,34 @@ impl<'t> Visit<'t> for Identifiers<'t> {
     fn visit_export_all_declaration(&mut self, it: &ExportAllDeclaration<'t>) {
         self.names.extend(it.source.value.as_str());
         walk::walk_export_all_declaration(self, it);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::has_no_check;
+
+    #[test]
+    fn finds_the_comment_that_turns_the_checks_off() {
+        for text in [
+            "// @ts-nocheck\nlet a;",
+            "\u{feff}\n/* license */ //@ts-nocheck why\r\nlet a;",
+            "#!/usr/bin/env node\n/// @TS-nocheck: why",
+            "// @ts-check\n// @ts-nocheck\n",
+        ] {
+            assert!(has_no_check(text), "{text}");
+        }
+        for text in [
+            "",
+            "let a; // @ts-nocheck",
+            ";// @ts-nocheck",
+            "/* @ts-nocheck */ let a;",
+            "// no @ts-nocheck",
+            "// @ts-nochecks",
+            "// @ts-nocheck\n// @ts-check\n",
+            "/* // @ts-nocheck",
+        ] {
+            assert!(!has_no_check(text), "{text}");
+        }
     }
 }

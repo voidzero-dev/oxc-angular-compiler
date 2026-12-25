@@ -57,6 +57,9 @@ pub struct CheckedClass {
     pub template: Option<TemplateMapping>,
     /// Whether the host bindings are checked. They are always in the source file.
     pub has_host_bindings: bool,
+    /// Whether nothing is reported about the types in the block. See
+    /// [`Block::is_silent`](oxc_angular_tcb::ngtsc::check_file::Block::is_silent).
+    pub is_silent: bool,
     /// The errors of the template's parser.
     pub parse_errors: Vec<ParseError>,
 }
