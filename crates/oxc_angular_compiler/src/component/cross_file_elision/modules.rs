@@ -452,6 +452,12 @@ impl Modules {
             let (from, specifier) = dts_lookup(target)?;
             resolver.resolve_dts(&from, &specifier).ok()
         };
+        // `resolver` takes the path `C:/lib/a` for a package.
+        if Path::new(spec).is_absolute()
+            && let Some(resolution) = find(Path::new(spec))
+        {
+            return Ok(resolution);
+        }
         let aliased = self.alias_targets(spec);
         if let Some(resolution) = aliased.iter().find_map(|target| find(Path::new(target))) {
             return Ok(resolution);
