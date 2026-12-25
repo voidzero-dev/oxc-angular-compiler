@@ -1181,7 +1181,14 @@ export function ssrManifestPlugin(options: SsrManifestPluginOptions): Plugin {
         const serverBuild = environment && serverBuilds.get(environment.name)
         if (!serverBuild?.manifest || isWatch(environment, this.meta)) return
         const { outputMode } = options
-        if (!outputMode && (options.prerender === false || !serverBuild.prerenderRoutes)) return
+        // The CLI says so for each app with a server, also without such routes.
+        const logPages = ({ length }: { length: number }) =>
+          resolvedConfig.logger.info(
+            `Prerendered ${length} static route${length === 1 ? '' : 's'}.`,
+          )
+        if (!outputMode && (options.prerender === false || !serverBuild.prerenderRoutes)) {
+          return logPages([])
+        }
 
         // Without `outputMode`, a server that cannot be prerendered still
         // answers: it renders its prerender routes on request.
@@ -1236,17 +1243,14 @@ export function ssrManifestPlugin(options: SsrManifestPluginOptions): Plugin {
 
         await addPrerendered(join(dir, manifestChunk), result)
         const { pages } = result
+        logPages(pages)
         if (!pages.length && !outputMode) return
         // Like the CLI, the client's page is index.csr.html, since a prerendered
         // `/` takes the place of index.html. An app shell has its place.
         if (!pages.some(({ file }) => file === 'index.csr.html')) {
           await writePages(clientDir, [{ file: 'index.csr.html', content: csrPage(page) }])
         }
-        if (!pages.length) return
         await writePages(clientDir, pages)
-        resolvedConfig.logger.info(
-          `Prerendered ${pages.length} static route${pages.length === 1 ? '' : 's'}.`,
-        )
       },
     },
 
