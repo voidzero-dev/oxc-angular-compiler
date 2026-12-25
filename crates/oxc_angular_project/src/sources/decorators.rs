@@ -33,6 +33,7 @@ use super::members::{Member, MemberKind, add_members, core_decorator, is_structu
 use super::names::{CORE, ClassNode, Meaning, Names, ScopeId, static_members};
 use super::template;
 use super::values::{Interpreter, is_open, is_pending, unwrap_expression};
+use crate::diagnostics::UNKNOWN_ERROR_CODE;
 use crate::options::Options;
 use crate::record::{
     AnimationTriggerNames, ClassError, ClassRecord, ComponentRecord, DeferredImports,
@@ -139,7 +140,6 @@ where
         record.is_pending &= self.others.is_none();
         let mut errors = self.errors(analysis.errors);
         errors.append(&mut in_template);
-        record.errors = Local(errors.into_boxed_slice());
         debug_assert!(
             analysis.decorator.is_none()
                 || analysis.has_metadata
@@ -149,6 +149,7 @@ where
             record.name,
             self.names.file.path,
         );
+        record.errors = Local(errors.into_boxed_slice());
     }
 
     /// What the handlers of `@Service` and `@Injectable` have, and what the classes that extend one
@@ -218,15 +219,18 @@ where
 
     fn errors(&self, errors: Vec<ReaderError>) -> Vec<ClassError> {
         let place = |span| self.names.file.place(span);
-        let errors = errors.into_iter().filter_map(|error| {
+        let errors = errors.into_iter().map(|error| {
             let related = error.related.into_iter();
             let related_error = |place, message: String| RelatedError {
                 file: None,
                 place,
                 message: message.into(),
             };
-            let code = error.code?;
-            let message = if code == HOST_BINDING_PARSE_ERROR {
+            // Without a code it is one that ngtsc throws.
+            let code = error.code.unwrap_or(UNKNOWN_ERROR_CODE);
+            let message = if error.code.is_none() {
+                format!("Error: {}", error.message)
+            } else if code == HOST_BINDING_PARSE_ERROR {
                 // The reader does not know the file: `Parser Error: ... in [a b] in @3:4`, or
                 // `... cannot contain pipes @3:4 [a | b] in undefined` before 20.1.
                 let places = ["] in @", "contain pipes @", "contain chained expressions @"];
@@ -237,7 +241,7 @@ where
             } else {
                 error.message
             };
-            Some(ClassError {
+            ClassError {
                 code,
                 is_warning: error.is_warning,
                 file: None,
@@ -254,7 +258,7 @@ where
                         is_at_value: value.is_at_value,
                     })
                 }),
-            })
+            }
         });
         errors.collect()
     }

@@ -7,7 +7,7 @@
 use std::sync::{Arc, OnceLock};
 
 use oxc_angular_binder::changes::Changes;
-use oxc_angular_project::diagnostics::Diagnostic as ProjectDiagnostic;
+use oxc_angular_project::diagnostics::{self, Diagnostic as ProjectDiagnostic};
 use oxc_angular_project::ids::{ClassId, FileId};
 use oxc_angular_project::options::Options;
 use oxc_angular_project::project::Project;
@@ -30,6 +30,7 @@ use crate::config::Config;
 use crate::diagnostic::{
     Category, Diagnostic, Location, MessageChain, RelatedInformation, ng_error_code,
 };
+use crate::errors::UNKNOWN_ERROR_CODE;
 use crate::extended::{CheckedTemplate, ExtendedTemplateChecker};
 use crate::foreign_component::analyze_foreign_component_features;
 use crate::probe::Candidate;
@@ -436,10 +437,14 @@ fn class_diagnostic(error: ProjectDiagnostic, texts: &Texts<'_>) -> Diagnostic {
     });
     let message = MessageChain::from_flattened(error.message.as_str());
     let category = if error.is_warning { Category::Warning } else { Category::Error };
+    let code = match error.code {
+        diagnostics::UNKNOWN_ERROR_CODE => UNKNOWN_ERROR_CODE,
+        code => ng_error_code(code),
+    };
     Diagnostic {
         location: location(error.file, error.range),
         related: related.collect(),
-        ..Diagnostic::global(ng_error_code(error.code), category, message)
+        ..Diagnostic::global(code, category, message)
     }
 }
 

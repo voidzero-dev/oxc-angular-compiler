@@ -100,7 +100,8 @@ pub struct InjectableRecord {
 /// An error in a class.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ClassError {
-    /// The code as upstream's `ErrorCode` has it, such as 1010.
+    /// The code as upstream's `ErrorCode` has it, such as 1010. Or
+    /// [`UNKNOWN_ERROR_CODE`](crate::diagnostics::UNKNOWN_ERROR_CODE).
     pub code: u32,
     /// Whether it is only a warning.
     pub is_warning: bool,
