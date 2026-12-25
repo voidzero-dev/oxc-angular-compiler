@@ -30,6 +30,86 @@ const angular = (angularCompilerOptions, compilerOptions) => ({
   ...MAIN,
 })
 const STRICT = { strictTemplates: true }
+/** Packages that export a class, a function or an object with `export =`, and all imports of them. */
+const EXPORT_EQUALS = {
+  'node_modules/zip/package.json': { name: 'zip' },
+  'node_modules/zip/index.d.ts': `interface Zip { load(file: string): Promise<Zip>; }
+declare var Zip: { new (): Zip; (): Zip };
+export = Zip;
+`,
+  'node_modules/run/package.json': { name: 'run' },
+  'node_modules/run/index.d.ts': `declare function run(then: (a: number) => void): string;
+export = run;
+`,
+  'node_modules/named/package.json': { name: 'named' },
+  'node_modules/named/index.d.ts': `declare function named(then: (a: number) => void): string;
+declare namespace named { const version: string; interface Options { a: string } }
+export = named;
+`,
+  'node_modules/common/package.json': { name: 'common', type: 'commonjs' },
+  'node_modules/common/index.d.ts': `declare function common(then: (a: number) => void): string;
+declare namespace common { const version: string }
+export = common;
+`,
+  'node_modules/object/package.json': { name: 'object' },
+  'node_modules/object/index.d.ts': `declare const object: { a: number; default: string };
+export = object;
+`,
+  'node_modules/module/package.json': { name: 'module' },
+  'node_modules/module/index.d.ts': `export const a: number;
+export default function f(): void;
+`,
+  'node_modules/user/package.json': { name: 'user' },
+  'node_modules/user/index.d.ts': `import * as named from 'named';
+import * as Zip from 'zip';
+export declare const again: typeof named;
+export declare const Again: typeof Zip;
+`,
+  'ambient.d.ts': `declare module 'ambient' {
+  import * as named from 'named';
+  export = named;
+}
+`,
+  'main.ts': `import * as Zip from 'zip';
+import * as run from 'run';
+import * as named from 'named';
+import * as common from 'common';
+import * as object from 'object';
+import * as module from 'module';
+import * as ambient from 'ambient';
+import * as missing from 'missing';
+import { again, Again } from 'user';
+export * as space from 'run';
+export { other } from 'run';
+new Zip().load('a').then((a) => a.wrong);
+Zip().load('b').then((a) => a.wrong);
+run((a) => a.wrong);
+named((a) => a.wrong);
+named.version.wrong;
+export const options: named.Options = { a: 1 };
+common((a) => a.wrong);
+common.version.wrong;
+object.a.wrong;
+module.a.wrong;
+module.default(1);
+module();
+ambient((a) => a.wrong);
+missing((a) => a);
+again((a) => a.wrong);
+new Again().load('').then((a) => a.wrong);
+`,
+  'ignored.ts': `// @ts-expect-error
+import * as run from 'run';
+run((a) => a.wrong);
+`,
+}
+const exportEquals = (compilerOptions) => ({
+  'tsconfig.json': {
+    compilerOptions: { target: 'es2022', types: [], strict: true, ...compilerOptions },
+    files: ['main.ts', 'ignored.ts', 'ambient.d.ts'],
+  },
+  ...EXPORT_EQUALS,
+})
 /** A project with components inside and outside of its directory, and an error in each template. */
 const components = (compilerOptions, others) => ({
   'app/tsconfig.json': {
@@ -453,6 +533,28 @@ export const after: Map<string, string> = 1;
     {},
     { 'main.ts': `import {a} from './missing';\nimport b from 'missing';\nexport {a, b};\n` },
   ),
+  'modules with export =': exportEquals({ module: 'es2022', moduleResolution: 'bundler' }),
+  'modules with export = without esModuleInterop': exportEquals({
+    module: 'es2022',
+    moduleResolution: 'bundler',
+    esModuleInterop: false,
+    ignoreDeprecations: '6.0',
+  }),
+  'modules with export = without esModuleInterop, for CommonJS': exportEquals({
+    module: 'commonjs',
+    moduleResolution: 'node10',
+    esModuleInterop: false,
+    ignoreDeprecations: '6.0',
+  }),
+  'modules with export = without esModuleInterop, for Node.js': exportEquals({
+    module: 'nodenext',
+    esModuleInterop: false,
+    ignoreDeprecations: '6.0',
+  }),
+  'modules with export = without esModuleInterop, in an ES module of Node.js': {
+    ...exportEquals({ module: 'nodenext', esModuleInterop: false, ignoreDeprecations: '6.0' }),
+    'package.json': { type: 'module' },
+  },
   'names of files that differ in their letters': options(
     {},
     {

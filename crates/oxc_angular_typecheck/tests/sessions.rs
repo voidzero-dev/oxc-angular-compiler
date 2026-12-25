@@ -182,3 +182,46 @@ fn does_nothing_before_it_is_used() {
     assert!(threads() > before);
     drop(session);
 }
+
+/// What an `import * as f` is depends on the module, which can change, and on the options.
+#[test]
+fn follows_changes_of_modules_with_export_equals() {
+    let overlay = Overlay::in_memory();
+    let tsconfig = |options: &str| {
+        let options = format!(r#""strict": true, "lib": ["es2022"], "noEmit": true{options}"#);
+        overlay.set(
+            "/tsconfig.json",
+            format!(r#"{{ "compilerOptions": {{ {options} }}, "files": ["main.ts"] }}"#),
+        );
+    };
+    tsconfig("");
+    let call = "import * as run from './run';\nrun((a) => a.nope);\n";
+    overlay.set("/main.ts", call);
+    let variable = "declare const run: (a: (b: number) => void) => void;\nexport = run;\n";
+    let function = "declare function run(a: (b: number) => void): void;\nexport = run;\n";
+    overlay.set("/run.d.ts", variable);
+    let mut session = open(&overlay);
+    let (no_call, no_module, no_property) = (
+        ["/main.ts:30+3 TS2349", "/main.ts:35+1 TS7006"],
+        ["/main.ts:21+7 TS2497", "/main.ts:43+4 TS2339"],
+        ["/main.ts:43+4 TS2339"],
+    );
+    assert_eq!(all(&session), no_call);
+    let changes = ProgramChanges { changed: &["/run.d.ts"], ..ProgramChanges::default() };
+    let replaced = UpdateStats { replaced: 1, rebuilt: false };
+    overlay.set("/run.d.ts", function);
+    assert_eq!(session.update(changes), replaced);
+    assert_eq!(all(&session), no_module);
+    overlay.set("/run.d.ts", variable);
+    assert_eq!(session.update(changes), replaced);
+    assert_eq!(all(&session), no_call);
+
+    for (options, expected) in [
+        (r#", "esModuleInterop": false, "ignoreDeprecations": "6.0""#, &no_property[..]),
+        ("", &no_call),
+    ] {
+        tsconfig(options);
+        session.reconfigure(Config::read("/tsconfig.json", "/", None, &overlay));
+        assert_eq!(all(&session), expected, "{options}");
+    }
+}

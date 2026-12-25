@@ -33,6 +33,7 @@ mod kept;
 mod library;
 pub mod limits;
 mod missing_heads;
+mod namespace_imports;
 pub mod overlay;
 mod own_errors;
 mod own_parsing;

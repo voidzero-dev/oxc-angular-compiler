@@ -31,6 +31,7 @@ use crate::host::{CurrentProgram, ProgramHost};
 use crate::kept::{Before, FileGraph, Found, Kept};
 use crate::library::{InstalledTypeScript, LibraryFs};
 use crate::missing_heads::with_head;
+use crate::namespace_imports::{self, Interop};
 use crate::overlay::Overlay;
 use crate::own_errors::own_errors;
 use crate::seen::{Seen, SeenFs};
@@ -237,8 +238,6 @@ pub struct UpdateStats {
 /// of the program's tables.
 const MAX_REPLACED_FILES: usize = 16;
 
-/// "Type originates at this import. A namespace-style import cannot be called or constructed …"
-const TYPE_ORIGINATES_AT_THIS_IMPORT: i32 = 7038;
 /// So many files are checked by one type checker, and more by all that a program has. Each has to
 /// find out about the types of the libraries on its own.
 const MAX_LONE_FILES: usize = 8;
@@ -326,8 +325,7 @@ struct ProgramConfig {
     /// Those of the [`Config`].
     original_options: CompilerOptions,
     current_directory: String,
-    /// Whether a function that is imported with `import * as f` can be called.
-    calls_namespace_imports: bool,
+    interop: Interop,
     /// What the version of Angular changed.
     changes: Changes,
     /// See [`LibraryFs`].
@@ -344,7 +342,7 @@ impl ProgramConfig {
             command_line,
             mut options,
             region,
-            calls_namespace_imports,
+            interop,
             installed_typescript: typescript,
             ..
         } = config;
@@ -363,7 +361,7 @@ impl ProgramConfig {
             options,
             original_options,
             current_directory,
-            calls_namespace_imports,
+            interop,
             changes: angular.changes,
             typescript,
             _region: region,
@@ -656,6 +654,7 @@ impl Session {
             };
             program.bind_source_files();
             self.free_checker();
+            namespace_imports::link(program, self.config.interop);
             let old = std::mem::replace(&mut self.program, program);
             self.current.set(Some(program));
             // SAFETY: `self.program` and `self.current` were the only references that are left, as
@@ -872,16 +871,8 @@ impl Session {
         checker: &mut Checker,
         file: P<SourceFile>,
     ) -> Vec<P<tsrs_ast::Diagnostic>> {
-        let mut diagnostics = own_errors(self.program, context, checker, file);
+        let mut diagnostics = own_errors(self.program, context, checker, file, self.config.interop);
         self.additions.retain_own(file, &mut diagnostics);
-        if self.config.calls_namespace_imports {
-            // Without `esModuleInterop` the import is the function itself.
-            let is_call_of_import = |diagnostic: &P<tsrs_ast::Diagnostic>| {
-                let mut related = diagnostic.related_information().iter();
-                related.any(|related| related.code() == TYPE_ORIGINATES_AT_THIS_IMPORT)
-            };
-            diagnostics.retain(|diagnostic| !is_call_of_import(diagnostic));
-        }
         for diagnostic in &mut diagnostics {
             *diagnostic = with_head(file, *diagnostic);
         }
@@ -939,7 +930,7 @@ impl Build {
         check_files: &std::collections::BTreeSet<String>,
         host: Arc<dyn CompilerHost>,
     ) -> Self {
-        let ProgramConfig { command_line, options, .. } = config;
+        let ProgramConfig { command_line, options, interop, .. } = config;
         // Not a scratch region: the command line fills parts of itself when they are asked for.
         let command_line_region = Region::new(64 << 10);
         let config = {
@@ -959,6 +950,7 @@ impl Build {
         options.regions = Some(Arc::clone(&regions));
         let program = tsrs_compiler::new_program(&Context::default(), options)
             .expect("a program without cancellation is always created");
+        namespace_imports::link(program, *interop);
         Self { program, regions, command_line_region }
     }
 

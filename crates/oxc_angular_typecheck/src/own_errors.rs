@@ -15,6 +15,8 @@ use tsrs_core::{Context, P, ScriptKind};
 use tsrs_diagnostics::UNUSED_TS_EXPECT_ERROR_DIRECTIVE;
 use tsrs_scanner::{compute_line_of_position, get_ecma_line_starts};
 
+use crate::namespace_imports::{self, Interop};
+
 /// Whether [`own_errors`] has no others. JavaScript has more rules, which are left to tsrs.
 pub fn are_apart(file: P<SourceFile>) -> bool {
     matches!(file.script_kind(), ScriptKind::TS | ScriptKind::TSX)
@@ -27,6 +29,7 @@ pub fn own_errors(
     context: &Context,
     checker: &mut Checker,
     file: P<SourceFile>,
+    interop: Interop,
 ) -> Vec<P<Diagnostic>> {
     if !are_apart(file) {
         let found = program.get_semantic_diagnostics_with_checker(context, checker, file);
@@ -37,6 +40,7 @@ pub fn own_errors(
     }
     let mut found = file.bind_diagnostics().to_vec();
     found.extend(checker.get_diagnostics_exported(context, file));
+    found.extend(namespace_imports::errors(program, checker, file, interop));
     let found = without_expected(file, found);
     let found = filter_no_emit_semantic_diagnostics(found, &program.options());
     sort_and_deduplicate_diagnostics(&found)
@@ -90,6 +94,7 @@ fn is_comment_or_blank(text: &str) -> bool {
 mod tests {
     use super::own_errors;
     use crate::config::Config;
+    use crate::namespace_imports::Interop;
     use crate::overlay::Overlay;
     use crate::session::Session;
 
@@ -133,7 +138,7 @@ mod tests {
             texts.iter().map(|(name, _)| session.file(&format!("/{name}")).unwrap()).collect();
         let found = session.check(&files, |context, checker, file| {
             let program = session.program;
-            let own = own_errors(program, context, checker, file);
+            let own = own_errors(program, context, checker, file, Interop::new(&program.options()));
             let all = program.get_semantic_diagnostics_with_checker(context, checker, file);
             let all = tsrs_compiler::sort_and_deduplicate_diagnostics(&all);
             [own, all].map(|found| {

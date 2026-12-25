@@ -430,6 +430,25 @@ export class Main {}
     },
   },
 
+  {
+    name: 'modules with export =',
+    changes: ['TypeScript6'],
+    files: {
+      'node_modules/zip/index.d.ts': `interface Zip { load(file: string): Zip; a: number }
+declare var Zip: { new (): Zip };
+export = Zip;
+`,
+      'node_modules/run/index.d.ts': `declare function run(a: (b: number) => void): string;
+export = run;
+`,
+      'main.ts': `import * as Zip from 'zip';
+import * as run from 'run';
+run((a) => a.missing);
+export const load = () => new Zip().load('a').missing;
+`,
+    },
+  },
+
   // Options that leave something out.
   {
     name: 'classes that are not exported, with compileNonExportedClasses: false',

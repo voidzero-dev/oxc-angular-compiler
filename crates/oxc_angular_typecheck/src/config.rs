@@ -28,6 +28,7 @@ use crate::entry_point::find_flat_index_entry_point;
 use crate::errors::{code, doc_page_base_url};
 use crate::extended;
 use crate::library::InstalledTypeScript;
+use crate::namespace_imports::Interop;
 use crate::overlay::{Overlay, OverlayFs};
 use crate::own_parsing::OwnParsing;
 
@@ -102,8 +103,7 @@ pub struct Config {
     parsing: OwnParsing,
     /// The TypeScript that a compilation next to the tsconfig would use.
     pub(crate) installed_typescript: Option<Arc<InstalledTypeScript>>,
-    /// Whether `import * as f` of a function can be called, as without `esModuleInterop`.
-    pub(crate) calls_namespace_imports: bool,
+    pub(crate) interop: Interop,
     /// See [`Self::toggle_change`].
     toggled: Vec<Change>,
     /// The directory that relative paths start at.
@@ -196,7 +196,7 @@ impl Config {
             parsed: (options, errors),
             parsing,
             installed_typescript,
-            calls_namespace_imports: false,
+            interop: Interop::new(&CompilerOptions::default()),
             toggled: Vec::new(),
             current_directory: host.current_directory,
             region,
@@ -262,12 +262,10 @@ impl Config {
     /// it. In TypeScript 7 they are errors, and TypeScript 5 says nothing.
     ///
     /// Not the same as there (nothing in 7 can do it): the checks for `esModuleInterop: false` and
-    /// `allowSyntheticDefaultImports: false` that a default import can fail; with the former also
-    /// the type of a call of an `import * as f`, which is `any` here, so that parameters of its
-    /// callbacks can have no type (TS7006); the checks for `alwaysStrict: false`, and for iteration
-    /// with `target: ES5`; the module resolution `classic`, which does not find packages; and how
-    /// TypeScript 5 guesses the source of a package that imports its own output by name, with
-    /// `outDir` but no `rootDir` (it also reports TS2209).
+    /// `allowSyntheticDefaultImports: false` that a default import can fail; the checks for
+    /// `alwaysStrict: false`, and for iteration with `target: ES5`; the module resolution
+    /// `classic`, which does not find packages; and how TypeScript 5 guesses the source of a package
+    /// that imports its own output by name, with `outDir` but no `rootDir` (it also reports TS2209).
     fn follow_typescript(&mut self) {
         let is_6 = self.is_typescript_6();
         let mut deprecations = Deprecations::default();
@@ -284,7 +282,7 @@ impl Config {
         if !is_6 {
             use_defaults_of_typescript_5(options, &self.project);
         }
-        self.calls_namespace_imports = options.es_module_interop.is_false();
+        self.interop = Interop::new(options);
 
         // `verifyDeprecatedCompilerOptions`, in its order.
         if options.always_strict.is_false() {

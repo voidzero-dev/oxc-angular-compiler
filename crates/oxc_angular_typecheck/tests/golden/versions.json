@@ -588,6 +588,36 @@
    ]
  },
  {
+  "name": "modules with export =",
+  "changes": ["TypeScript6"],
+  "tsconfig": "{\"compilerOptions\":{\"target\":\"es2022\",\"module\":\"es2022\",\"moduleResolution\":\"bundler\",\"strict\":true,\"noLib\":true,\"experimentalDecorators\":true,\"types\":[]},\"angularCompilerOptions\":{\"strictTemplates\":true},\"files\":[\"lib.d.ts\",\"node_modules/zip/index.d.ts\",\"node_modules/run/index.d.ts\",\"main.ts\"]}",
+  "files": [
+   ["node_modules/zip/index.d.ts","interface Zip { load(file: string): Zip; a: number }\ndeclare var Zip: { new (): Zip };\nexport = Zip;\n"],
+   ["node_modules/run/index.d.ts","declare function run(a: (b: number) => void): string;\nexport = run;\n"],
+   ["main.ts","import * as Zip from 'zip';\nimport * as run from 'run';\nrun((a) => a.missing);\nexport const load = () => new Zip().load('a').missing;\n"]
+  ],
+  "reports": [
+    {
+     "from": "19.0.5",
+     "to": "21.2.28",
+     "diagnostics": [
+      {"code":2497,"category":"Error","file":"/main.ts","span":[49,5],"message":"This module can only be referenced with ECMAScript imports/exports by turning on the 'allowSyntheticDefaultImports' flag and referencing its default export."},
+      {"code":2339,"category":"Error","file":"/main.ts","span":[69,7],"message":"Property 'missing' does not exist on type 'number'."},
+      {"code":2339,"category":"Error","file":"/main.ts","span":[125,7],"message":"Property 'missing' does not exist on type 'Zip'."}
+     ]
+    },
+    {
+     "from": "22.0.8",
+     "to": "22.3.4",
+     "diagnostics": [
+      {"code":2497,"category":"Error","file":"/main.ts","span":[49,5],"message":"This module can only be referenced with ECMAScript imports/exports by turning on the 'allowSyntheticDefaultImports' flag and referencing its default export."},
+      {"code":2339,"category":"Error","file":"/main.ts","span":[69,7],"message":"Property 'missing' does not exist on type 'number'."},
+      {"code":2351,"category":"Error","file":"/main.ts","span":[109,3],"message":"This expression is not constructable.\n  Type '{ default: new () => Zip; }' has no construct signatures.","related":[{"code":7038,"category":"Message","file":"/main.ts","span":[0,27],"message":"Type originates at this import. A namespace-style import cannot be called or constructed, and will cause a failure at runtime. Consider using a default import or import require here instead."}]}
+     ]
+    }
+   ]
+ },
+ {
   "name": "classes that are not exported, with compileNonExportedClasses: false",
   "changes": ["StandaloneClassesAreExported"],
   "tsconfig": "{\"compilerOptions\":{\"target\":\"es2022\",\"module\":\"es2022\",\"moduleResolution\":\"bundler\",\"strict\":true,\"noLib\":true,\"experimentalDecorators\":true,\"types\":[]},\"angularCompilerOptions\":{\"strictTemplates\":true,\"compileNonExportedClasses\":false},\"files\":[\"lib.d.ts\",\"main.ts\"]}",
