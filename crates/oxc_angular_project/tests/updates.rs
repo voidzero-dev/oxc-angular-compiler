@@ -352,6 +352,140 @@ fn an_error_depends_on_the_values_of_others() {
     }
 }
 
+/// Edits a class that takes a value of another file, which its own record can't have. What uses the
+/// class is checked again by what the class is with that value.
+#[test]
+fn a_file_depends_on_a_class_with_values_of_others() {
+    let values = "export const X = 'a'; export const Y = false; export const L: any[] = [];
+        export const M = [{ name: 'other' }]; export const O = { title: 'a' };
+        export function f(v: string) { return 1; }";
+    // The class before and after.
+    let cases = [
+        (
+            "the selector",
+            "@Directive({ selector: '[a]', exportAs: X }) class Main {}",
+            "@Directive({ selector: '[b]', exportAs: X }) class Main {}",
+        ),
+        (
+            "a value that is no longer one of the other file",
+            "@Directive({ selector: X }) class Main {}",
+            "@Directive({ selector: 'b' }) class Main {}",
+        ),
+        (
+            "an input",
+            "@Directive({ selector: '[a]', host: O }) class Main { @Input() x = 1; }",
+            "@Directive({ selector: '[a]', host: O }) class Main { @Input('y') x = 1; }",
+        ),
+        (
+            "an input whose name the other file has",
+            "@Directive({ selector: '[a]' }) class Main { @Input(X) x = 1; }",
+            "@Directive({ selector: '[a]' }) class Main { @Input({ alias: X, required: true }) x = 1; }",
+        ),
+        (
+            "an input in the decorator",
+            "@Directive({ selector: '[a]', inputs: [{ name: 'x', alias: X }] }) class Main { x = 1; }",
+            "@Directive({ selector: '[a]', inputs: [{ name: 'y', alias: X }] }) class Main { y = 1; }",
+        ),
+        (
+            "an output",
+            "@Directive({ selector: '[a]', exportAs: X }) class Main { @Output() x: any; }",
+            "@Directive({ selector: '[a]', exportAs: X }) class Main { @Output() y: any; }",
+        ),
+        (
+            "standalone",
+            "@Directive({ selector: '[a]', exportAs: X }) class Main {}",
+            "@Directive({ selector: '[a]', exportAs: X, standalone: false }) class Main {}",
+        ),
+        (
+            "standalone by a value",
+            "@Component({ selector: 'a', template: '', standalone: Y }) class Main {}",
+            "@Component({ selector: 'a', template: '', standalone: !Y }) class Main {}",
+        ),
+        (
+            "a component",
+            "@Component({ selector: 'a', template: '', host: O }) class Main {}",
+            "@Component({ selector: 'b', template: '', host: O }) class Main {}",
+        ),
+        (
+            "the template of a component",
+            "@Component({ selector: X, template: '' }) class Main {}",
+            "@Component({ selector: X, template: '<ng-content select=\"b\"/>' }) class Main {}",
+        ),
+        (
+            "the name of a pipe",
+            "@Pipe({ name: X + 'y' }) class Main { transform(v: any) { return v; } }",
+            "@Pipe({ name: X + 'z' }) class Main { transform(v: any) { return v; } }",
+        ),
+        (
+            "an error",
+            "@Directive({ selector: '[a]', exportAs: X }) class Main {}",
+            "@Directive({ selector: '[a]', exportAs: [X] }) class Main {}",
+        ),
+        (
+            "a class to inherit from",
+            "@Directive() class Main { @Input(X) x = 1; }",
+            "@Directive() class Main { @Input(X) y = 1; }",
+        ),
+        (
+            "a transform",
+            "@Directive({ selector: '[a]' }) class Main { @Input({ transform: f }) x = 1; }",
+            "@Directive({ selector: '[a]' }) class Main { @Input({ transform: f, alias: X }) x = 1; }",
+        ),
+        (
+            "the lists of an NgModule",
+            "@Directive({ selector: '[a]', standalone: false }) class A {}
+            @NgModule({ declarations: [A, ...L], exports: [A] }) class Main {}",
+            "@Directive({ selector: '[a]', standalone: false }) class A {}
+            @NgModule({ declarations: [A, ...L], exports: L }) class Main {}",
+        ),
+        (
+            "a directive in the lists of an NgModule",
+            "@Directive({ selector: '[a]', exportAs: X, standalone: false }) class A {}
+            @NgModule({ declarations: [A], exports: [A] }) class Main {}",
+            "@Directive({ selector: '[b]', exportAs: X, standalone: false }) class A {}
+            @NgModule({ declarations: [A], exports: [A] }) class Main {}",
+        ),
+    ];
+    let main = |class: &str| {
+        format!(
+            "import {{ Component, Directive, Input, NgModule, Output, Pipe }} from '@angular/core';
+            import {{ f, L, M, O, X, Y }} from './values';
+            {class}
+            export {{ Main }};"
+        )
+    };
+    let user = "import { Component } from '@angular/core';
+        import { Main } from './main';
+        @Component({ selector: 'user', imports: [Main], template: '<p a b></p>' })
+        export class User extends Main {}";
+    for (what, before, after) in cases {
+        let [before, after] = [before, after].map(main);
+        for [before, after] in [[&before, &after], [&after, &before]] {
+            // Only the class, with the file that has the value, and with the one that uses it.
+            for others in [&[][..], &["values"], &["user"], &["values", "user"]] {
+                let comment = |name: &str, text: &str| {
+                    let is_edited = others.contains(&name);
+                    if is_edited { format!("// Edited.\n{text}") } else { text.to_owned() }
+                };
+                let first =
+                    [("main", before.clone()), ("values", values.into()), ("user", user.into())];
+                let second = [
+                    ("main", after.clone()),
+                    ("values", comment("values", values)),
+                    ("user", comment("user", user)),
+                ];
+                let what = format!("{what}, with {others:?}");
+                let [first, second] = edit_files(&what, &first, &second, &["main", "user"]);
+                let user = "/project/src/user.ts";
+                let errors = "structuralDiagnostics";
+                let is_same = first.files[user] == second.files[user]
+                    && first.all[errors] == second.all[errors];
+                assert!(!is_same, "{what}: the edit has no effect");
+            }
+        }
+    }
+}
+
 /// What a project says before and after the values that a class takes from another file change.
 /// These files have to be checked again, and the updated project is the same as a new one.
 fn edit_values(
@@ -361,8 +495,6 @@ fn edit_values(
     after: &str,
     expected: &[&str],
 ) -> [Known; 2] {
-    let core = "node_modules/@angular/core/types/core.d.ts";
-    let core_text = RandomProject::new(0, 1, true).texts()[core].clone();
     let main = format!(
         "import {{ Component, ContentChildren, ViewChild, ViewChildren }} from '@angular/core';
         import {{ E, f, K, L, O, X }} from './values';
@@ -379,27 +511,58 @@ fn edit_values(
         export { Y as Renamed } from './values';
         export function calls() { return f(); }
         export function through<T>(value: T) { return value; }";
-    let texts = |values: &str| {
-        BTreeMap::from([
+    let files = |values: &str| {
+        [
+            ("main", main.clone()),
+            ("user", user.to_owned()),
+            ("middle", middle.to_owned()),
+            ("values", values.to_owned()),
+        ]
+    };
+    let known = edit_files(what, &files(before), &files(after), expected);
+    // The same if the file of the class or the one that uses it changes too.
+    for others in [&["main"][..], &["user"], &["main", "user"]] {
+        let mut after = files(after);
+        for (_, text) in after.iter_mut().filter(|(name, _)| others.contains(name)) {
+            text.insert_str(0, "// Edited.\n");
+        }
+        edit_files(&format!("{what}, with {others:?}"), &files(before), &after, expected);
+    }
+    known
+}
+
+/// What a project says before and after some of its files change, all in one update. `expected` have
+/// to be checked again, and the updated project is the same as a new one.
+fn edit_files(
+    what: &str,
+    before: &[(&str, String)],
+    after: &[(&str, String)],
+    expected: &[&str],
+) -> [Known; 2] {
+    let core = "node_modules/@angular/core/types/core.d.ts";
+    let core_text = RandomProject::new(0, 1, true).texts()[core].clone();
+    let texts = |files: &[(&str, String)]| {
+        let mut texts = BTreeMap::from([
             (core.to_owned(), core_text.clone()),
-            ("src/main.ts".to_owned(), main.clone()),
-            ("src/user.ts".to_owned(), user.to_owned()),
             ("src/other.ts".to_owned(), "export const other = 1;".to_owned()),
-            ("src/middle.ts".to_owned(), middle.to_owned()),
-            ("src/values.ts".to_owned(), values.to_owned()),
-        ])
+        ]);
+        texts.extend(files.iter().map(|(name, text)| (format!("src/{name}.ts"), text.clone())));
+        texts
     };
     let path = |name: &str| format!("{ROOT}src/{name}.ts");
-    let sources = ["main", "user", "other", "middle", "values"].map(path);
-    let open = |values: &str| {
+    let names = before.iter().map(|(name, _)| *name);
+    let sources: Vec<_> = names.chain(["other"]).map(path).collect();
+    let open = |files: &[(&str, String)]| {
         let host = Memory::default();
-        host.set(&texts(values));
+        host.set(&texts(files));
         (Project::open(Box::new(host.clone()), Options::default(), &sources), host)
     };
     let (mut project, host) = open(before);
     let first = known(&project, project.sources());
     host.set(&texts(after));
-    let affected = project.update(&[path("values").as_str()]).affected;
+    let changed = before.iter().zip(after).filter(|(before, after)| before != after);
+    let changed: Vec<_> = changed.map(|((name, _), _)| path(name)).collect();
+    let affected = project.update(&changed.iter().map(String::as_str).collect::<Vec<_>>()).affected;
     let affected_paths: Vec<_> = affected.iter().map(|&file| project.path(file)).collect();
     for name in expected {
         let path = path(name);
