@@ -10407,10 +10407,7 @@ fn implicit_defer_candidates<'a>(
     let mut imported = std::vec::Vec::new();
     // Each class is listed once, where `imports` first names it, as ngc's
     // scope does; an identifier naming it may still lazy-load it.
-    let is_pipe = |(_, class_use): &super::defer_resolver::Candidate<'_>| {
-        matches!(class_use, super::defer_resolver::CandidateUse::Pipe(_))
-    };
-    let deferred_pipes = candidates.iter().filter(|candidate| is_pipe(candidate)).count();
+    let deferred = candidates.len();
     let mut declarations = std::vec::Vec::new();
     if let Some(own) = own
         && let Some(index) = candidates.iter().position(|(name, _)| *name == own)
@@ -10434,11 +10431,7 @@ fn implicit_defer_candidates<'a>(
                 .push((import.key, super::defer_resolver::CandidateUse::of(&class.class_use)));
         }
     }
-    if super::defer_resolver::order_candidates(&mut candidates, angular_version) {
-        // Of the pipes, those of `imports` come first.
-        let pipes = candidates.partition_point(|candidate| !is_pipe(candidate));
-        candidates[pipes..].rotate_left(deferred_pipes);
-    }
+    super::defer_resolver::order_candidates(&mut candidates, deferred, angular_version);
     let block_only = super::defer_resolver::implicitly_deferred_imports(nodes, &candidates);
     let marked = metadata
         .import_entry_classes
@@ -10673,7 +10666,7 @@ fn resolve_implicit_defer<'a>(
                     || metadata.declaration_list_emit_mode
                         == super::metadata::DeclarationListEmitMode::Direct))
     {
-        super::defer_resolver::order_candidates(&mut candidates, options.angular_version);
+        super::defer_resolver::order_candidates(&mut candidates, 0, options.angular_version);
         defer_block_dependencies =
             super::defer_resolver::defer_block_dependencies(nodes, &candidates);
     }
@@ -11184,7 +11177,7 @@ fn compile_component_full<'a>(
     let mut deferred_uses = if options.jit || !has_defer_functions || defer_blocks.is_empty() {
         DeferredUses::default()
     } else {
-        DeferredUses::new(allocator, classes, options.angular_version)
+        DeferredUses::new(allocator, classes, &metadata.deferred_imports, options.angular_version)
     };
     let named_defer_blocks = (metadata.deferred_imports_form
         == Some(super::metadata::DeferredImportsForm::Object))

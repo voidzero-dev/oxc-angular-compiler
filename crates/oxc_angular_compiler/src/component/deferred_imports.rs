@@ -41,6 +41,8 @@ use super::defer_resolver::{
     visit_pipes,
 };
 use super::metadata::AngularVersion;
+#[cfg(feature = "cross_file_elision")]
+use super::metadata::DirectiveSelector;
 use crate::ast::expression::AngularExpression;
 use crate::ast::r3::{
     R3BoundAttribute, R3BoundEvent, R3BoundText, R3BoundaryBlock, R3BoundaryErrorBlock,
@@ -424,11 +426,15 @@ impl<'a> DeferredFile<'_, 'a> {
         let ImportedClass { file, name, kind } = class;
         let kind = match kind {
             ImportedKind::Directive { is_component, selector, standalone } => {
-                ScopeClassKind::Declarable {
-                    used_by: used_by(selector, false),
-                    is_component,
-                    standalone,
-                }
+                let used_by = match selector {
+                    DirectiveSelector::Is(selector) => used_by(Some(selector), false),
+                    // No template uses it.
+                    DirectiveSelector::Missing => {
+                        Some(CandidateUse::Selectors(std::vec::Vec::new()))
+                    }
+                    DirectiveSelector::Unknown => None,
+                };
+                ScopeClassKind::Declarable { used_by, is_component, standalone }
             }
             ImportedKind::Pipe { name, standalone } => ScopeClassKind::Declarable {
                 used_by: used_by(name, true),
@@ -509,7 +515,7 @@ pub(super) fn deferred_scope<'a>(
         for class in file.classes_of(&entry.value) {
             if let Some((_, known)) = classes.iter_mut().find(|(id, _)| *id == class.id) {
                 known.blocks.extend(entry.block.clone().filter(|b| !known.blocks.contains(b)));
-                known.keys.extend(key.clone().filter(|key| !known.keys.contains(key)));
+                known.keys.extend(key.clone());
                 continue;
             }
             let (used_by, is_component) = match class.kind {
@@ -560,7 +566,7 @@ pub(super) fn deferred_scope<'a>(
 pub(super) struct DeferredClass {
     /// The name of the class.
     pub name: Option<String>,
-    /// What the metadata calls it ([`deferred_key`]): one for each name the file has for it.
+    /// What the metadata calls it ([`deferred_key`]), for each entry that names it.
     pub keys: std::vec::Vec<String>,
     /// How the template uses it: `None` when that is not known.
     pub used_by: Option<CandidateUse>,
@@ -572,35 +578,38 @@ pub(super) struct DeferredClass {
 /// How a template uses the `deferredImports` classes of its component.
 #[derive(Default)]
 pub(super) struct DeferredUses<'a> {
-    /// The classes whose use is known, in the order that ngtsc has them in, each by the first name
-    /// that the component has for it.
+    /// The classes whose use is known, in the order that ngtsc has them in, each by one name.
     pub candidates: std::vec::Vec<Candidate<'a>>,
-    /// Every name of theirs, with the first one.
+    /// Every name of theirs, with that one.
     names: std::vec::Vec<(String, Ident<'a>)>,
 }
 
 impl<'a> DeferredUses<'a> {
+    /// `lazy` has the names whose import `@defer` can load. The last one of a class counts
+    /// (`registerDeferrableCandidate`).
     pub fn new(
         allocator: &'a Allocator,
         classes: std::vec::Vec<DeferredClass>,
+        lazy: &[Ident<'a>],
         version: Option<AngularVersion>,
     ) -> Self {
         let mut uses = Self::default();
         for class in classes {
-            let (Some(used_by), Some(first)) = (class.used_by, class.keys.first()) else {
-                continue;
-            };
-            let first = Ident::from(allocator.alloc_str(first));
-            uses.names.extend(class.keys.into_iter().map(|key| (key, first)));
-            uses.candidates.push((first, used_by));
+            let Some(used_by) = class.used_by else { continue };
+            let last =
+                class.keys.iter().rev().find(|key| lazy.iter().any(|name| name.as_str() == **key));
+            let Some(name) = last.or(class.keys.first()) else { continue };
+            let name = Ident::from(allocator.alloc_str(name));
+            uses.names.extend(class.keys.into_iter().map(|key| (key, name)));
+            uses.candidates.push((name, used_by));
         }
-        order_candidates(&mut uses.candidates, version);
+        order_candidates(&mut uses.candidates, 0, version);
         uses
     }
 
-    /// The first name of the class that the component calls `key`, when its use is known.
+    /// The name of the class that the component calls `key`, when its use is known.
     pub fn known(&self, key: &str) -> Option<Ident<'a>> {
-        self.names.iter().find(|(name, _)| name == key).map(|(_, first)| *first)
+        self.names.iter().find(|(name, _)| name == key).map(|(_, known)| *known)
     }
 }
 

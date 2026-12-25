@@ -21,8 +21,7 @@ pub(crate) struct ImportedClass {
 pub(crate) enum ImportedKind {
     Directive {
         is_component: bool,
-        /// `None` when it has none, or none that can be read.
-        selector: Option<String>,
+        selector: DirectiveSelector,
         /// `None` when it can't be read.
         standalone: Option<bool>,
     },
@@ -475,10 +474,7 @@ impl Inner {
                 Some(Declared::Directive { is_component, selector, standalone, .. }) => {
                     ImportedKind::Directive {
                         is_component: *is_component,
-                        selector: match selector {
-                            DirectiveSelector::Is(selector) => Some(selector.clone()),
-                            DirectiveSelector::Missing | DirectiveSelector::Unknown => None,
-                        },
+                        selector: selector.clone(),
                         standalone: standalone.known(implicit_standalone),
                     }
                 }

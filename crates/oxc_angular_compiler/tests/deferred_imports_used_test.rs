@@ -15,7 +15,10 @@ const LIB: &str = "import {Component, Directive, Pipe} from '@angular/core';
 @Directive({selector: '[d]'}) export class D {}
 @Pipe({name: 'p'}) export class P { transform(x: any) { return x; } }
 @Pipe({name: 'q'}) export class Q { transform(x: any) { return x; } }
+@Directive({}) export class N {}
+@Pipe({name: 'p'}) export class R { transform(x: any) { return x; } }
 export const LIST = [P, B, A];
+export {A as A2};
 ";
 
 /// The output for `source` without whitespace and with `A~` for `import(\"./l\").then((m) => m.A)`.
@@ -37,7 +40,7 @@ fn compile(source: &str, mode: CompilationMode, version: &str) -> String {
     assert!(!result.has_errors(), "unexpected errors: {:?}", result.diagnostics);
     let code: String = result.code.chars().filter(|c| !c.is_whitespace()).collect();
     let mut code = code.replace("/*@ts-ignore*/", "");
-    for class in ["A", "B", "D", "P", "Q"] {
+    for class in ["A", "B", "D", "P", "Q", "N", "R", "A2"] {
         let import = format!("import(\"./l\").then((m)=>m.{class})");
         code = code.replace(&import, &format!("{class}~"));
     }
@@ -141,10 +144,67 @@ fn names_and_unknown_classes() {
     let import = "import {A as X, A as Y, B} from './l';";
     let config = "deferredImports: {m: [X, B, Y]}";
     let source = app(import, config, "@defer (name m) {<a-x/>}");
-    assert_loaded(&source, "22.3.4", "()=>[A~]", "A~,B~,A~");
+    assert_loaded(&source, "22.3.4", "()=>[A~]", "A~,A~,B~");
     let import = "import {A, B} from './l';\nimport {C} from './missing';";
     let config = "deferredImports: {m: [C, B, A]}";
     let source = app(import, config, "@defer (name m) {<a-x/>}");
     let unread = "import(\"./missing\").then((m)=>m.C)";
     assert_loaded(&source, "22.3.4", &format!("()=>[A~,{unread}]"), &format!("A~,{unread},B~"));
+}
+
+/// Of the names of a class the last one that is imported and in the field itself counts.
+#[test]
+fn a_class_is_loaded_by_its_last_name() {
+    for (names, list, functions, classes) in [
+        ("A, A2", "[A, A2]", "()=>[A2~]", "A2~,A~"),
+        ("A, A2", "[A2, A]", "()=>[A~]", "A~,A2~"),
+        ("A, A2, B", "[A, B, A2, A]", "()=>[A~,B~]", "A~,B~,A2~"),
+        ("A", "[A, ns.A2]", "()=>[A~]", "A~"),
+        ("A", "[ns.A2, A]", "()=>[A~]", "A~"),
+        ("A, B", "[...ns.LIST, B, A]", "()=>[B~,A~]", "B~,A~"),
+    ] {
+        let import = format!("import {{{names}}} from './l';\nimport * as ns from './l';");
+        let config = format!("deferredImports: {{m: {list}}}");
+        let b = if list.contains('B') { "<b-x/>" } else { "" };
+        let source = app(&import, &config, &format!("@defer (name m) {{<a-x/>{b}}}"));
+        assert_loaded(&source, "22.3.4", functions, classes);
+    }
+}
+
+/// The last pipe of a name counts. It has the place of the first one since v20.1.
+#[test]
+fn the_last_pipe_of_a_name_is_loaded() {
+    for (list, functions, classes, old_functions) in [
+        ("[P, R]", "()=>[R~]", "R~,P~", "()=>[R~]"),
+        ("[R, P]", "()=>[P~]", "P~,R~", "()=>[P~]"),
+        ("[P, Q, R]", "()=>[R~,Q~]", "R~,Q~,P~", "()=>[Q~,R~]"),
+        ("[R, Q, P, Q]", "()=>[P~,Q~]", "P~,Q~,R~", "()=>[Q~,P~]"),
+    ] {
+        let (import, q) = if list.contains('Q') {
+            ("import {P, R, Q} from './l';", "{{1 | q}}")
+        } else {
+            ("import {P, R} from './l';", "")
+        };
+        let template = format!("{{{q}{{{{1 | p}}}}}}");
+        let config = format!("deferredImports: {{m: {list}}}");
+        let source = app(import, &config, &format!("@defer (name m) {template}"));
+        assert_loaded(&source, "22.3.4", functions, classes);
+        let source =
+            app(import, &format!("deferredImports: {list}"), &format!("@defer {template}"));
+        assert_loaded(&source, "21.2.0", functions, classes);
+        assert_eq!(loaded(&source, "19.2.17").0, old_functions, "{list}");
+        // The import of the other one stays, and with it that of this one.
+        let source = app(import, &format!("imports: {list}"), &format!("@defer {template}"));
+        assert_loaded(&source, "22.3.4", &functions.replace('~', ""), "");
+    }
+}
+
+/// No template uses a directive without a selector.
+#[test]
+fn a_directive_without_a_selector_is_not_loaded() {
+    let config = "deferredImports: {m: [N, A]}";
+    let source = app("import {A, N} from './l';", config, "@defer (name m) {<a-x/>}");
+    assert_loaded(&source, "22.3.4", "()=>[A~]", "A~,N~");
+    let source = app("import {N} from './l';", "deferredImports: [N]", "@defer {<a-x/>}");
+    assert_loaded(&source, "21.2.0", "", "N~");
 }
