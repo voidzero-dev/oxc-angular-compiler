@@ -329,13 +329,14 @@ impl<'n, 'f, 'a> Interpreter<'n, 'f, 'a> {
             }
             Expression::BinaryExpression(binary) => self.binary(binary, context),
             Expression::LogicalExpression(logical) => {
+                // Not one of the operators of upstream, which does not look at the operands.
+                if logical.operator == LogicalOperator::Coalesce {
+                    return UNKNOWN;
+                }
                 let left = self.visit(&logical.left, context);
                 let right = self.visit(&logical.right, context);
                 let is_dynamic = |value: &Value| matches!(value, Value::Dynamic(_));
-                if logical.operator == LogicalOperator::Coalesce
-                    || is_dynamic(&left)
-                    || is_dynamic(&right)
-                {
+                if is_dynamic(&left) || is_dynamic(&right) {
                     return UNKNOWN;
                 }
                 match self.truth(left.clone()) {

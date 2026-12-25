@@ -249,6 +249,7 @@ fn an_unknown_value_does_not_need_itself() {
         ("const f = (): any => f();", "f()", false),
         ("namespace N { export const a: any = N.a; }", "N.a", false),
         ("type T = T;\ndeclare const V: T;", "V", false),
+        ("const V: any = V ?? 1;", "V", false),
         ("const V: any = forwardRef(() => V);", "V", true),
         ("const V: any = [forwardRef(() => V)];", "V", true),
     ] {
