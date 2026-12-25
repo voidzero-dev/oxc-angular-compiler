@@ -182,11 +182,10 @@ impl<'n, 'f, 'a> Interpreter<'n, 'f, 'a> {
         for node in parameters_of(function) {
             let index = length(&parameters);
             let default = node.default.map(|default| {
-                self.visit(default, Context { parameters: Some(&names), ..context })
+                self.visit_direct(default, Context { parameters: Some(&names), ..context })
             });
             parameters.push(Parameter { default, is_rest: node.is_rest });
-            let value = |name: &str| open(Open::Parameter { index, name: Some(name.into()) });
-            node.bind(value, &mut names);
+            node.bind(|_| open(Open::Parameter { index, name: None }), &mut names);
         }
         self.calls.borrow_mut().push(function.span.start);
         let value = self.visit(expression, Context { parameters: Some(&names), ..context });
@@ -456,13 +455,7 @@ impl<'n, 'f, 'a> Interpreter<'n, 'f, 'a> {
     /// `{ name }`. TypeScript finds no value for an import here.
     fn shorthand(&self, name: &'a str, span: Span, context: Context<'_, 'a>) -> Value {
         if let Some(value) = context.parameters.and_then(|parameters| parameters.get(name)) {
-            return match value {
-                Value::Open(value) => match **value {
-                    Open::Parameter { index, .. } => open(Open::Parameter { index, name: None }),
-                    _ => Value::Open(value.clone()),
-                },
-                value => value.clone(),
-            };
+            return value.clone();
         }
         match self.names.value(context.scope, name) {
             Meaning::Bound(scope, bound) => self.bound(name, bound, Context { scope, ..context }),
@@ -472,6 +465,8 @@ impl<'n, 'f, 'a> Interpreter<'n, 'f, 'a> {
 
     fn identifier(&self, name: &'a str, span: Span, context: Context<'_, 'a>) -> Value {
         let mut value = match context.parameters.and_then(|parameters| parameters.get(name)) {
+            // `DynamicValue.fromDynamicInput`
+            Some(Value::Function(_)) => return Value::Dynamic(self.place(span)),
             Some(value) => value.clone(),
             None => self.declared(name, context),
         };
@@ -496,11 +491,18 @@ impl<'n, 'f, 'a> Interpreter<'n, 'f, 'a> {
                 value
             }
             Value::Open(operation) => {
-                if let Open::Named { place: named_at, .. } = &mut **operation {
-                    if named_at.0 == container {
-                        *named_at = place();
+                match &mut **operation {
+                    Open::Named { place: named_at, .. } => {
+                        if named_at.0 == container {
+                            *named_at = place();
+                        }
+                        return value;
                     }
-                    return value;
+                    Open::Parameter { name: named_by, .. } => {
+                        named_by.get_or_insert_with(|| Name::from(name));
+                        return value;
+                    }
+                    _ => {}
                 }
                 if !is_reference_possible(operation) {
                     return value;
@@ -911,7 +913,7 @@ impl<'n, 'f, 'a> Interpreter<'n, 'f, 'a> {
                 match node.default {
                     Some(default) if argument == Value::Undefined || is_open(&argument) => {
                         let context = Context { scope, parameters: Some(&names), depth, ..context };
-                        let default = self.visit(default, context);
+                        let default = self.visit_direct(default, context);
                         if argument == Value::Undefined {
                             default
                         } else {
@@ -1293,7 +1295,7 @@ fn is_known_function(member: &Open) -> bool {
 }
 
 /// Whether an operation can have a class or a function as its value, other than a parameter: that
-/// has its name already.
+/// keeps its name itself.
 fn is_reference_possible(operation: &Open) -> bool {
     match operation {
         Open::Member { .. } => !is_known_function(operation),
