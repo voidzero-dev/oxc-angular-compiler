@@ -1715,6 +1715,19 @@ function pluginsOfBuild(options: PluginOptions, shared: SharedState): Plugin[] {
     servedHmrUpdates.delete(componentId)
   }
 
+  /**
+   * The pages are reloaded as more than the templates and styles of the components in `files` has
+   * changed. An update from before that would bring back the components as they were.
+   */
+  function dropUpdatesOf(files: Iterable<string>): void {
+    for (const file of files) {
+      for (const className of componentsByFile.get(file) ?? []) {
+        dropUpdate(`${file}@${className}`)
+        liveComponents.delete(`${file}@${className}`)
+      }
+    }
+  }
+
   // The error of each component whose last update failed. The page keeps the
   // component as it was and shows the error, like that of the Angular CLI.
   const updateErrors = new Map<string, ErrorPayload>()
@@ -2828,10 +2841,7 @@ function pluginsOfBuild(options: PluginOptions, shared: SharedState): Plugin[] {
       // update is pending (the template was saved just before the class):
       // it has the new template only, for a class that lacks what the
       // template now binds to. The reload brings both.
-      for (const className of fileClassNames) {
-        dropUpdate(`${ctx.file}@${className}`)
-        liveComponents.delete(`${ctx.file}@${className}`)
-      }
+      dropUpdatesOf([ctx.file, ...readersOf(normalizedFile)])
       // Of what the page no longer has. The next edit may undo this one before
       // the file compiled again, or after it failed to.
       componentFingerprintCache.delete(ctx.file)
@@ -2866,6 +2876,7 @@ function pluginsOfBuild(options: PluginOptions, shared: SharedState): Plugin[] {
       scriptDepReaders.has(normalizedFile)
     ) {
       debugHmr('plain script: triggering full reload for %s', ctx.file)
+      dropUpdatesOf(readersOf(normalizedFile))
       for (const mod of ctx.modules) {
         ctx.server.moduleGraph.invalidateModule(mod)
       }
@@ -4003,6 +4014,7 @@ function pluginsOfBuild(options: PluginOptions, shared: SharedState): Plugin[] {
           modules.some((mod) => isImportedScript(mod, file))
         ) {
           debugHmr('%s of %s: triggering full reload', type, file)
+          if (scriptDepReaders.has(file)) dropUpdatesOf(readers)
           reloadPage(server)
         } else {
           if (await updateResourceOwners(file, server)) {

@@ -1367,6 +1367,45 @@ describe('while a component is compiled', () => {
     expect(await edit('a.html', 'text-2')).not.toContain(UPDATE)
   })
 
+  // The update for the page that got the old one is from before the edit of the other file.
+  it.each([
+    ['id.ts', "import { ID } from './id';"],
+    ['b.ts', "import { ID } from './b';"],
+  ])('a page that gets the old one has an edit of %s after that', async (file, importId) => {
+    const using = (style: string) =>
+      component(`templateUrl: './a.html', styleUrl: './${style}', host: { id: ID }`, importId)
+    const { code, edit, create, remove, update, hold, path } = await startSlow(using('a.scss'))
+    const idOf = (id: string) =>
+      `${file === 'b.ts' ? component("template: ''") : ''}export const ID = '${id}';`
+    await create(file, idOf('id-1'))
+    if (file === 'b.ts') await code('/b.ts')
+
+    const makeOutdated = async (text: string) => {
+      // Not compiled yet.
+      writeFileSync(path(`${text}.css`), '.a { top: 0 }')
+      expect(await edit('a.ts', using(`${text}.css`))).toEqual([UPDATE])
+      const { isStarted, end } = hold()
+      const first = code('/a.ts')
+      await isStarted
+      expect(await edit('a.html', text)).toContain(UPDATE)
+      end()
+      expect(await first).not.toContain(`${text}"`)
+      expect(await update('a.ts@A')).toContain(`${text}"`)
+    }
+
+    await code('/a.ts')
+    await makeOutdated('text-2')
+    expect(await edit(file, idOf('id-2'))).toEqual(['full-reload'])
+    expect(await code('/a.ts')).toMatch(/text-2.*id-2|id-2.*text-2/s)
+    expect(await update('a.ts@A')).toBe('')
+
+    await makeOutdated('text-3')
+    await remove(file)
+    expect(await create(file, idOf('id-3'))).toContain('full-reload')
+    expect(await code('/a.ts')).toMatch(/text-3.*id-3|id-3.*text-3/s)
+    expect(await update('a.ts@A')).toBe('')
+  })
+
   it.each([
     ["template: '</i>'", "template: 'text-2'", 'text-2', [UPDATE]],
     ["template: 'text-1'", "template: 'text-2'", 'text-2', [UPDATE]],
