@@ -1,6 +1,15 @@
 /** `oxc-ngc` against `ngc` of the installed `@angular/compiler-cli`. */
 import { spawn, type SpawnOptions } from 'node:child_process'
-import { accessSync, chmodSync, constants, existsSync, readFileSync, statSync } from 'node:fs'
+import {
+  accessSync,
+  chmodSync,
+  constants,
+  existsSync,
+  readFileSync,
+  rmSync,
+  statSync,
+  symlinkSync,
+} from 'node:fs'
 import { join } from 'node:path'
 import { pathToFileURL } from 'node:url'
 import { stripVTControlCharacters } from 'node:util'
@@ -8,6 +17,7 @@ import { stripVTControlCharacters } from 'node:util'
 import { describe, expect, it, onTestFinished, vi } from 'vitest'
 
 import { parseNgcArguments } from '../vite-plugin/type-check/arguments.js'
+import { watchFiles } from '../vite-plugin/type-check/watch-files.js'
 import { createProject } from './type-check-project.js'
 
 // `ngc` takes a few seconds on a busy machine.
@@ -216,12 +226,58 @@ describe('oxc-ngc', () => {
     project.remove('src/new/a.ts')
     expect(await next()).toEqual([changed, complete])
 
+    project.write('src/.hidden.ts', '')
+    expect(await next()).toEqual([changed, complete])
+
     // Not a source.
     project.write('src/b.js', '')
+    project.write('.git/index', '')
     project.edit('tsconfig.json', '"skipLibCheck": true', '"skipLibCheck": true, "a": 1')
     const unknown = "Unknown compiler option 'a'."
     expect(await next(unknown)).toEqual([changed, `error TS5023: ${unknown}`])
     expect(output.stdout).toBe('')
+  })
+})
+
+describe('watchFiles', () => {
+  it('follows links', async () => {
+    const outside = createProject({ 'shared/a.ts': '', 'shared/deep/b.ts': '', 'c.html': '' })
+    const project = createProject({ 'node_modules/d.ts': '' })
+    const link = (target: string, path: string) =>
+      symlinkSync(target, join(project.root, path), 'junction')
+    link(join(outside.root, 'shared'), 'src/shared')
+    // Links that have no end.
+    link(project.root, 'src/root')
+    link(join(outside.root, 'shared'), 'src/shared/deep/again')
+    const files = ['src/new.ts', 'src/shared/a.ts', 'src/shared/deep/b.ts']
+    if (process.platform !== 'win32') {
+      symlinkSync(join(outside.root, 'c.html'), project.path('src/c.html'))
+      symlinkSync('itself.ts', project.path('src/itself.ts'))
+      files.push('src/c.html')
+    }
+
+    const changed = new Set<string>()
+    const watcher = watchFiles(
+      project.root,
+      (name) => name === 'node_modules',
+      (path) => changed.add(path.replaceAll('\\', '/').slice(project.root.length + 1)),
+      () => {},
+    )
+    onTestFinished(() => watcher.close())
+    // The system can also tell what was written before.
+    const waitFor = async (expected: string[]) => {
+      const areFound = () => expect([...changed]).toEqual(expect.arrayContaining(expected))
+      await vi.waitFor(areFound, { timeout: 20_000, interval: 20 })
+      expect([...changed].filter((path) => /root|again/.test(path))).toEqual([])
+      changed.clear()
+    }
+    for (const file of files) project.write(file, 'changed')
+    await waitFor(files)
+
+    outside.write('shared/new/e.ts', '')
+    await waitFor(['src/shared/new/e.ts'])
+    rmSync(project.path('src/shared'))
+    await waitFor(['src/shared/a.ts', 'src/shared/deep/b.ts', 'src/shared/new/e.ts'])
   })
 })
 

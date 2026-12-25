@@ -1,11 +1,31 @@
-import { readdirSync, statSync, watch, type FSWatcher } from 'node:fs'
-import { join, sep } from 'node:path'
+import {
+  lstatSync,
+  readdirSync,
+  realpathSync,
+  statSync,
+  watch,
+  type FSWatcher,
+  type Stats,
+} from 'node:fs'
+import { basename, dirname, join, sep } from 'node:path'
+
+/** A directory that is watched. */
+interface Directory {
+  watcher: FSWatcher | undefined
+  /** The directory itself, whatever links lead to it. */
+  real: string
+  /**
+   * The real directories that links on the path to this one are in. A link back to one of them, or
+   * to a directory around it, has no end.
+   */
+  passed: readonly string[]
+}
 
 /**
- * Watches all files in a directory and those below it.
+ * Watches all files in a directory and those below it, also behind links to files and directories.
  *
  * On Linux, `recursive` of `fs.watch` also goes into `node_modules`, however large it is. So there
- * is a watcher for each directory that is not ignored. Links to directories are not followed.
+ * is a watcher for each directory that is not ignored.
  *
  * @param isIgnored whether to leave out files and directories of this name
  * @param onChange is called with the absolute path of a file that was changed, added or removed,
@@ -18,8 +38,9 @@ export function watchFiles(
   onChange: (path: string) => void,
   onLost: () => void,
 ): { close(): void } {
-  const files = new Set<string>()
-  const directories = new Map<string, FSWatcher | undefined>()
+  /** For a link, the watcher of what it leads to. */
+  const files = new Map<string, FSWatcher | undefined>()
+  const directories = new Map<string, Directory>()
   const isRecursive = process.platform !== 'linux'
 
   const start = (directory: string) => {
@@ -34,51 +55,134 @@ export function watchFiles(
     return watcher
   }
 
+  /** Watches the directory of a file, as an editor can replace the file with a new one. */
+  const startLinked = (link: string, file: string) => {
+    const target = basename(file)
+    const watcher = watch(dirname(file), (_, name) => {
+      if (name === null || name === target) onChange(link)
+    })
+    watcher.on('error', () => {})
+    return watcher
+  }
+
   /** Finds the files of a directory that are not known yet. */
   const scan = (directory: string, isFirst = false) => {
-    if (!directories.has(directory)) {
-      const isWatched = isRecursive && directory !== root
-      directories.set(directory, isWatched ? undefined : start(directory))
-    }
     let entries
     try {
+      if (!directories.has(directory) && !enter(directory)) return
       entries = readdirSync(directory, { withFileTypes: true })
-    } catch {
-      return // removed in the meantime
+    } catch (error) {
+      // There can be too many watchers, but not for a directory that was removed in the meantime.
+      if (directory !== root && !isReadable(directory)) return
+      throw error
     }
     for (const entry of entries) {
       if (isIgnored(entry.name)) continue
       const path = join(directory, entry.name)
-      if (entry.isDirectory()) scan(path, isFirst)
+      const isDirectory = entry.isSymbolicLink()
+        ? statsOf(path)?.isDirectory()
+        : entry.isDirectory()
+      if (isDirectory) scan(path, isFirst)
       else if (!files.has(path)) {
-        files.add(path)
+        add(path, entry.isSymbolicLink())
         if (!isFirst) onChange(path)
       }
     }
   }
 
-  const update = (path: string) => {
-    const stats = statSync(path, { throwIfNoEntry: false })
-    if (stats?.isDirectory()) return scan(path)
-    if (stats) files.add(path)
-    if (stats || files.delete(path)) onChange(path)
-    if (stats) return
+  /** Begins to watch a directory. Returns whether to go into it. */
+  const enter = (directory: string): boolean => {
+    const real = realpathSync.native(directory)
+    let passed: readonly string[] = []
+    let isLink = false
+    if (directory !== root) {
+      const parent = directories.get(dirname(directory))
+      const realParent = parent?.real ?? realpathSync.native(dirname(directory))
+      passed = parent?.passed ?? []
+      isLink = join(realParent, basename(directory)) !== real
+      if (isLink) passed = [...passed, realParent]
+    }
+    const isInside = (inner: string) => inner === real || inner.startsWith(real + sep)
+    if (isLink && passed.some(isInside)) return false
+    const isWatched = isRecursive && directory !== root && !isLink
+    const watcher = isWatched ? undefined : start(directory)
+    directories.set(directory, { watcher, real, passed })
+    return true
+  }
+
+  const add = (path: string, isLink: boolean) => {
+    const real = isLink ? realOf(path) : undefined
+    files.set(path, real === undefined ? undefined : startLinked(path, real))
+  }
+
+  const removeFile = (path: string) => {
+    files.get(path)?.close()
+    return files.delete(path)
+  }
+
+  const removeDirectory = (path: string) => {
     if (!directories.has(path)) return
     const isInside = (inner: string) => inner === path || inner.startsWith(path + sep)
-    for (const [directory, watcher] of directories) {
+    for (const [directory, { watcher }] of directories) {
       if (!isInside(directory)) continue
       watcher?.close()
       directories.delete(directory)
     }
-    for (const file of files) {
-      if (isInside(file)) update(file)
+    for (const file of files.keys()) {
+      if (isInside(file) && removeFile(file)) onChange(file)
     }
+  }
+
+  const update = (path: string) => {
+    const stats = statsOf(path)
+    if (stats?.isDirectory()) {
+      const known = directories.get(path)
+      // A link that leads somewhere else now.
+      if (known !== undefined && realOf(path) !== known.real) removeDirectory(path)
+      return scan(path)
+    }
+    const wasFile = removeFile(path)
+    if (stats) add(path, isLink(path))
+    if (stats || wasFile) onChange(path)
+    removeDirectory(path)
   }
 
   scan(root, true)
   return {
     close() {
-      for (const watcher of directories.values()) watcher?.close()
+      for (const { watcher } of directories.values()) watcher?.close()
+      for (const watcher of files.values()) watcher?.close()
     },
+  }
+}
+
+/** What is at a path, whatever links lead to it. */
+function statsOf(path: string): Stats | undefined {
+  try {
+    return statSync(path, { throwIfNoEntry: false })
+  } catch {
+    return undefined // a link to itself, or nothing that may be read
+  }
+}
+
+function isReadable(directory: string): boolean {
+  try {
+    readdirSync(directory)
+    return true
+  } catch {
+    return false
+  }
+}
+
+function isLink(path: string): boolean {
+  return lstatSync(path, { throwIfNoEntry: false })?.isSymbolicLink() ?? false
+}
+
+/** The path without links, if there is something at it. */
+function realOf(path: string): string | undefined {
+  try {
+    return realpathSync.native(path)
+  } catch {
+    return undefined
   }
 }

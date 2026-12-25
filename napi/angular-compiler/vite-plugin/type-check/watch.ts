@@ -7,8 +7,11 @@ import { watchFiles } from './watch-files.ts'
 /** How long `ngc` waits for more changes, so that files that are saved together are checked once. */
 const DELAY = 250
 
-/** `ngc` does not check again for these. Of names that start with a dot, it means to say so too. */
-const IGNORED = /^\.|\.js$|\.map$|\.metadata\.json|^node_modules$/
+/**
+ * `ngc` does not check again for these, except for the directories with a dot. There is no source
+ * in those, and tools write to them all the time.
+ */
+const IGNORED = /\.js$|\.map$|\.metadata\.json|^node_modules$|^\.(angular|git|hg|nx|svn)$/
 
 /**
  * `performWatchCompilation` of `compiler-cli/src/perform_watch.ts` and `watchMode` of `main.ts`:
