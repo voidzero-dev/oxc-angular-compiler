@@ -70,7 +70,7 @@ fn schemas_of_local_compilations() {
         ),
     ];
     let local = Options { is_local: true, ..Options::default() };
-    assert!(errors_with(&local, &files).is_empty());
+    assert_eq!(errors_with(&local, &files), Vec::<String>::new());
     let expected = [
         "b.ts: 1010 `1` NgModule.schemas must be an array",
         "b.ts: 1010 `TEXT` NgModule.schemas must be an array",

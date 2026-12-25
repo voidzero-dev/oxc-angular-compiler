@@ -205,7 +205,7 @@ impl<'p> Evaluator<'p> {
     }
 
     /// Evaluates something from the start. What is too large has no value.
-    fn from_start(&mut self, evaluate: impl FnOnce(&mut Self) -> Resolved<'p>) -> Resolved<'p> {
+    fn begin(&mut self, evaluate: impl FnOnce(&mut Self) -> Resolved<'p>) -> Resolved<'p> {
         (self.steps, self.is_circular) = (0, false);
         let value = evaluate(self);
         if self.is_circular {
@@ -223,7 +223,7 @@ impl<'p> Evaluator<'p> {
         evaluate: impl FnOnce(&mut Self) -> Option<Resolved<'p>>,
     ) -> Option<Resolved<'p>> {
         let mut is_there = true;
-        let value = self.from_start(|evaluator| {
+        let value = self.begin(|evaluator| {
             let value = evaluate(evaluator);
             is_there = value.is_some();
             value.unwrap_or(Resolved::Undefined)
@@ -233,13 +233,13 @@ impl<'p> Evaluator<'p> {
 
     /// Evaluates a value of a file. `owner` is the module by which the file is known.
     pub fn evaluate(&mut self, file: FileId, value: &Value, owner: Owner<'p>) -> Resolved<'p> {
-        self.from_start(|it| it.value(value, Context { file, owner, parameters: &[] }))
+        self.begin(|it| it.value(value, Context { file, owner, parameters: &[] }))
     }
 
     /// What a name in a file is.
     pub fn evaluate_symbol(&mut self, file: FileId, symbol: &SymbolRef) -> Resolved<'p> {
         let context = Context { file, owner: Owner::None, parameters: &[] };
-        self.from_start(|it| it.follow(symbol, context).unwrap_or(Resolved::Dynamic(None)))
+        self.begin(|it| it.follow(symbol, context).unwrap_or(Resolved::Dynamic(None)))
     }
 
     /// Something that a file declares at its top level.
@@ -250,7 +250,7 @@ impl<'p> Evaluator<'p> {
         owner: Owner<'p>,
     ) -> Option<Resolved<'p>> {
         let kind = self.project.declared(file, name)?;
-        Some(self.from_start(|it| it.declaration(file, kind, owner, &mut &[][..])))
+        Some(self.begin(|it| it.declaration(file, kind, owner, &mut &[][..])))
     }
 
     /// An export of a file. `None` if there is none with the name.
@@ -290,7 +290,7 @@ impl<'p> Evaluator<'p> {
         name: &str,
     ) -> Resolved<'p> {
         let context = Context { file, owner: Owner::None, parameters: &[] };
-        self.from_start(|it| it.member(object, name, context))
+        self.begin(|it| it.member(object, name, context))
     }
 
     /// What a function returns that a file calls.
@@ -301,7 +301,7 @@ impl<'p> Evaluator<'p> {
         arguments: &[Resolved<'p>],
     ) -> Resolved<'p> {
         let context = Context { file, owner: Owner::None, parameters: &[] };
-        self.from_start(|it| it.apply(function, arguments, None, context))
+        self.begin(|it| it.apply(function, arguments, None, context))
     }
 
     /// All exports of a file with their names (`ResolvedModule.getExports`).
