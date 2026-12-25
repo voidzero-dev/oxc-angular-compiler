@@ -20,6 +20,7 @@ use oxc_angular_tcb::ngtsc::project::{BoundClass, CheckFiles, CheckOptions, Chec
 use oxc_angular_tcb::ngtsc::shim::shim_for;
 use rayon::prelude::*;
 use rustc_hash::{FxHashMap, FxHashSet};
+use tsrs_core::ModuleResolutionKind;
 
 use crate::check_file::{
     CheckFile, CheckedClass, FindingPlace, ParseError, RelatedMessage, TemplateFinding,
@@ -63,6 +64,10 @@ impl Config {
             enable_selectorless: self.angular.enable_selectorless == Some(true)
                 && angular_version.is_some_and(|version| version.supports_selectorless()),
             root_dirs: root_dirs.unwrap_or_default(),
+            needs_extensions: matches!(
+                options.get_module_resolution_kind(),
+                ModuleResolutionKind::NODE16 | ModuleResolutionKind::NODE_NEXT
+            ),
             resource_dirs,
         }
     }

@@ -473,6 +473,41 @@
    ]
  },
  {
+  "name": "modules of Node.js",
+  "changes": [],
+  "tsconfig": "{\"compilerOptions\":{\"target\":\"es2022\",\"module\":\"nodenext\",\"moduleResolution\":\"nodenext\",\"strict\":true,\"noLib\":true,\"experimentalDecorators\":true,\"types\":[]},\"angularCompilerOptions\":{\"strictTemplates\":true},\"files\":[\"lib.d.ts\",\"pick.d.ts\",\"types.ts\",\"lib/generic.ts\",\"alone.mts\",\"main.ts\"]}",
+  "files": [
+   ["package.json","{ \"type\": \"module\" }"],
+   ["pick.d.ts","type Pick<T, K extends keyof T> = { [P in K]: T[P] };\n"],
+   ["types.ts","export interface Data { a: number }\n"],
+   ["lib/generic.ts","import { Directive, Input } from '@angular/core';\nimport { Data } from '../types.js';\n@Directive({ selector: '[generic]', exportAs: 'generic' })\nexport class Generic<T extends Data> { @Input() generic!: T; }\n"],
+   ["alone.mts","import { Directive, Input } from '@angular/core';\n@Directive({ selector: '[alone]' })\nexport class Alone { @Input() alone = 0; }\n"],
+   ["main.ts","import { Component } from '@angular/core';\nimport { Alone } from './alone.mjs';\nimport { Generic } from './lib/generic.js';\n@Component({\n  selector: 'app-main',\n  imports: [Alone, Generic],\n  template: `\n    <p [alone]=\"true\"></p>\n    <p [generic]=\"{ a: 1, b: 2 }\" #a=\"generic\"></p>{{ a.generic.b }}{{ a.generic.c }}\n    <p [generic]=\"{ a: true }\"></p>{{ missing }}\n  `,\n})\nexport class Main {}\n"]
+  ],
+  "reports": [
+    {
+     "from": "19.0.7",
+     "to": "21.0.9",
+     "diagnostics": [
+      {"code":2322,"category":"Error","file":"/main.ts","span":[212,5],"message":"Type 'boolean' is not assignable to type 'number'."},
+      {"code":2339,"category":"Error","file":"/main.ts","span":[312,1],"message":"Property 'c' does not exist on type '{ a: number; b: number; }'."},
+      {"code":2322,"category":"Error","file":"/main.ts","span":[340,4],"message":"Type 'boolean' is not assignable to type 'number'."},
+      {"code":2339,"category":"Error","file":"/main.ts","span":[355,7],"message":"Property 'missing' does not exist on type 'Main'."}
+     ]
+    },
+    {
+     "from": "21.2.28",
+     "to": "22.3.4",
+     "diagnostics": [
+      {"code":2322,"category":"Error","file":"/main.ts","span":[212,5],"message":"Type 'boolean' is not assignable to type 'number'."},
+      {"code":2339,"category":"Error","file":"/main.ts","span":[312,1],"message":"Property 'c' does not exist on type '{ a: number; b: number; }'."},
+      {"code":2322,"category":"Error","file":"/main.ts","span":[337,1],"message":"Type 'boolean' is not assignable to type 'number'."},
+      {"code":2339,"category":"Error","file":"/main.ts","span":[355,7],"message":"Property 'missing' does not exist on type 'Main'."}
+     ]
+    }
+   ]
+ },
+ {
   "name": "missing pipes and directives",
   "changes": ["PipeSuggestions","GuideLinks"],
   "tsconfig": "{\"compilerOptions\":{\"target\":\"es2022\",\"module\":\"es2022\",\"moduleResolution\":\"bundler\",\"strict\":true,\"noLib\":true,\"experimentalDecorators\":true,\"types\":[]},\"angularCompilerOptions\":{\"strictTemplates\":true},\"files\":[\"lib.d.ts\",\"main.ts\"]}",

@@ -32,6 +32,10 @@ pub struct Options {
     /// The absolute `rootDirs` of the tsconfig. If it has them, ngtsc writes the import of a file
     /// in one of them relative to these (`LogicalProjectStrategy`).
     pub root_dirs: Vec<String>,
+    /// Whether an ES module has to name the output of a file to import it: `./a.js`. The check
+    /// files of ngtsc import `./a`, as they are no ES modules, whatever the `package.json` says.
+    /// Here a check file is what the source file is.
+    pub needs_extensions: bool,
     /// The absolute directories in which the URL of a resource starts that has a `/` first:
     /// `rootDirs`, else `rootDir`, else the current directory (`NgCompilerAdapter.rootDirs`).
     pub resource_dirs: Vec<String>,

@@ -303,6 +303,40 @@ export class Main { also: number = 'a'; }
     },
   },
 
+  {
+    name: 'modules of Node.js',
+    changes: [],
+    options: { compilerOptions: { module: 'nodenext', moduleResolution: 'nodenext' } },
+    files: {
+      'package.json': '{ "type": "module" }',
+      'pick.d.ts': 'type Pick<T, K extends keyof T> = { [P in K]: T[P] };\n',
+      'types.ts': 'export interface Data { a: number }\n',
+      'lib/generic.ts': `import { Directive, Input } from '@angular/core';
+import { Data } from '../types.js';
+@Directive({ selector: '[generic]', exportAs: 'generic' })
+export class Generic<T extends Data> { @Input() generic!: T; }
+`,
+      'alone.mts': `import { Directive, Input } from '@angular/core';
+@Directive({ selector: '[alone]' })
+export class Alone { @Input() alone = 0; }
+`,
+      'main.ts': `import { Component } from '@angular/core';
+import { Alone } from './alone.mjs';
+import { Generic } from './lib/generic.js';
+@Component({
+  selector: 'app-main',
+  imports: [Alone, Generic],
+  template: \`
+    <p [alone]="true"></p>
+    <p [generic]="{ a: 1, b: 2 }" #a="generic"></p>{{ a.generic.b }}{{ a.generic.c }}
+    <p [generic]="{ a: true }"></p>{{ missing }}
+  \`,
+})
+export class Main {}
+`,
+    },
+  },
+
   // Links and texts.
   {
     name: 'missing pipes and directives',

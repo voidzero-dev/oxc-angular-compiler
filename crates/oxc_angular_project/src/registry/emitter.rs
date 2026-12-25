@@ -209,7 +209,10 @@ impl<'p> Registry<'p> {
         }
         let name = self.exported_name(target, target.file);
         let name = name.ok_or_else(|| format!("The symbol is not exported from {path}."))?;
-        let module = module.unwrap_or_else(|| relative_import(origin, path));
+        let mut module = module.unwrap_or_else(|| relative_import(origin, path));
+        if project.options().needs_extensions && strip_extension(path) != path {
+            module.push_str(if path.ends_with(".tsx") { ".jsx" } else { ".js" });
+        }
         Ok(Emitted::Imported { module: Cow::Owned(module), name })
     }
 
