@@ -2071,7 +2071,8 @@ pub struct ScopeClassUse {
     pub unnamed: Option<String>,
     /// Whether the file declares it after the component.
     pub is_declared_later: bool,
-    /// Whether it may not exist yet when the file runs: its file loads this one.
+    /// Whether a class that takes an import of its own may not exist yet when the file runs: its
+    /// file loads this one.
     pub loads_back: bool,
     pub bindings: std::sync::Arc<DirectiveBindings>,
 }

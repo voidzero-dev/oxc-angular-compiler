@@ -258,7 +258,7 @@ impl Inner {
                 let path = self.diagnostic_path(&decl.file);
                 return Some(format!("The file {path} is outside of the configured 'rootDir'."));
             }
-            if self.is_exported_from(&decl.file, decl) || !self.exports_are_known(&decl.file) {
+            if self.export_name(&decl.file, decl).is_some() || !self.exports_are_known(&decl.file) {
                 return None;
             }
             let path = self.diagnostic_path(&decl.file);
@@ -269,17 +269,11 @@ impl Inner {
             return None;
         }
         let entry = self.resolve_types(file, module)?;
-        if self.is_exported_from(&entry, decl) || !self.exports_are_known(&entry) {
+        if self.export_name(&entry, decl).is_some() || !self.exports_are_known(&entry) {
             return None;
         }
         let entry = self.diagnostic_path(&entry);
         Some(format!("The symbol is not exported from {entry} (module '{module}')."))
-    }
-
-    fn is_exported_from(&self, file: &str, decl: &Decl) -> bool {
-        // By its own name, mostly, for which the other exports needn't be read.
-        self.find_export(file, &decl.name).as_ref() == Some(decl)
-            || self.export_name(file, decl).is_some()
     }
 
     fn is_outside_root_dirs(&self, file: &str) -> bool {

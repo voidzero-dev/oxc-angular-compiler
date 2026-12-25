@@ -42,7 +42,7 @@ use crate::ng_module::module_with_providers::OutsideCall;
 use crate::util::exports_every_declaration;
 use crate::util::read_text::read_text;
 pub use modules::ModuleCache;
-use modules::{FileFacts, FileSet, Modules};
+use modules::{FileFacts, FileId, FileSet, Modules};
 use ng_module_scope::in_node_modules;
 
 mod const_enums;
@@ -52,7 +52,7 @@ mod modules;
 mod ng_module_scope;
 mod project_tsconfig;
 
-pub(crate) use ng_module_scope::{ImportedClass, ImportedKind};
+pub(crate) use ng_module_scope::{CompiledFile, ImportedClass, ImportedKind};
 
 pub(crate) use const_enums::{ExportedType, PathEnd, TypeDeclaration, can_be_called};
 
@@ -183,8 +183,8 @@ struct Inner {
     modules: Arc<Modules>,
     /// Cache of file path -> export analysis
     cache: RefCell<FxHashMap<String, Arc<FileFacts>>>,
-    /// Files parsed for `eval_export` and `class_selector`, so each is
-    /// parsed once, on first use. `analyze_file` doesn't keep its parse.
+    /// Files parsed for what their facts don't have, or for the facts by
+    /// [`Self::facts`], so that a file is mostly parsed once.
     parsed: RefCell<FxHashMap<String, Rc<ParsedFile>>>,
     /// Memoized per-export value evaluations: `(file, local_name)` -> value.
     /// `None` means evaluated-but-opaque.
@@ -220,6 +220,8 @@ struct ParsedFile {
     consts: StringConsts<'static>,
     program: &'static Program<'static>,
     allocator: Box<Allocator>,
+    /// Whether the text can't be parsed.
+    is_broken: bool,
     /// Its scopes and the values of its enums: see [`Self::scoping`].
     scoping: OnceCell<Scoping>,
 }
@@ -1021,11 +1023,24 @@ impl Inner {
     /// The facts of `file`, whose exported values are read: it's watched,
     /// unless a package has it.
     fn value_facts(&self, file: &str) -> Option<Arc<FileFacts>> {
+        self.value_facts_for(file, |_| false)
+    }
+
+    /// [`Self::value_facts`], with `is_read_next` as in [`Self::facts`].
+    fn value_facts_for(
+        &self,
+        file: &str,
+        is_read_next: impl FnOnce(&FileFacts) -> bool,
+    ) -> Option<Arc<FileFacts>> {
         if !in_node_modules(file) {
             self.value_dependencies.borrow_mut().insert(file.to_string());
         }
-        self.analyze_file(file);
-        self.cache.borrow().get(file).cloned()
+        if let Some(facts) = self.cache.borrow().get(file) {
+            return Some(Arc::clone(facts));
+        }
+        let facts = self.facts(self.modules.id(file), is_read_next)?;
+        self.cache.borrow_mut().insert(file.to_string(), Arc::clone(&facts));
+        Some(facts)
     }
 
     fn standalone_directive_selector(
@@ -1261,7 +1276,10 @@ impl Inner {
         if !visited.insert(file.to_string()) {
             return None;
         }
-        let facts = self.value_facts(file)?;
+        let facts = self.value_facts_for(file, |facts| {
+            let export = facts.exports.get(name);
+            export.is_some_and(|export| export.value_local.is_some() && !export.never_static)
+        })?;
         if let Some(export) = facts.exports.get(name) {
             return Some((file.to_string(), export.clone()));
         }
@@ -1462,7 +1480,10 @@ impl Inner {
         if let Some(file) = self.parsed.borrow().get(file_path) {
             return Some(Rc::clone(file));
         }
-        let source = read_text(file_path).ok()?;
+        let source = match self.compiled_source(file_path) {
+            Some(source) => source,
+            None => read_text(file_path).ok()?,
+        };
         if !crate::parser::source_fits(&source) {
             return None;
         }
@@ -1481,7 +1502,8 @@ impl Inner {
         let arena: &'static Allocator = unsafe { &*std::ptr::from_ref::<Allocator>(&*allocator) };
         let source = arena.alloc_str(source);
         let source_type = SourceType::from_path(file_path).unwrap_or_default();
-        let program = arena.alloc(Parser::new(arena, source, source_type).parse().program);
+        let parsed = Parser::new(arena, source, source_type).parse();
+        let program = arena.alloc(parsed.program);
         let resolver = ParsedFileResolver {
             inner: Weak::clone(&self.this),
             from_file: Path::new(file_path).to_path_buf(),
@@ -1489,7 +1511,25 @@ impl Inner {
         let consts = crate::directive::collect_string_consts(arena, program)
             .with_angular_version(self.modules.angular_version())
             .with_resolver(Rc::new(resolver));
-        ParsedFile { consts, program, allocator, scoping: OnceCell::new() }
+        let is_broken = parsed.fatal_error;
+        ParsedFile { consts, program, allocator, is_broken, scoping: OnceCell::new() }
+    }
+
+    /// The facts of `file`. When this reads it, the parse stays in
+    /// [`Self::parsed`] if `is_read_next` says so of the facts.
+    fn facts(
+        &self,
+        file: FileId,
+        is_read_next: impl FnOnce(&FileFacts) -> bool,
+    ) -> Option<Arc<FileFacts>> {
+        self.modules.facts_or(file, |path, source| {
+            let parsed = self.parse_file(path, source);
+            let facts = parsed.with(|_, program, _| FileFacts::of(program, parsed.is_broken));
+            if is_read_next(&facts) {
+                self.parsed.borrow_mut().insert(path.to_string(), Rc::new(parsed));
+            }
+            facts
+        })
     }
 
     /// The initializer expression of `export default <expr>`, searching the

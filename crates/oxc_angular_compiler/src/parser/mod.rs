@@ -145,13 +145,19 @@ pub fn source_fits(source: &str) -> bool {
     fits
 }
 
-/// What `read` makes of a parse of `source`, on this thread or, if it nests deeper than the
-/// limit here, on one with a large stack. `None` when the source cannot be parsed there either.
+/// Whether `source` can be parsed on this thread. [`read_deep_source`] is for one that can't.
 #[cfg(feature = "cross_file_elision")]
-pub(crate) fn read_source<T: Send>(source: &str, read: impl FnOnce() -> T + Send) -> Option<T> {
-    if source_depth::nests_at_most(source, depth_limits().source) {
-        return Some(read());
-    }
+pub(crate) fn source_fits_here(source: &str) -> bool {
+    source_depth::nests_at_most(source, depth_limits().source)
+}
+
+/// What `read` makes of a parse of `source`, which nests deeper than the limit here, on a thread
+/// with a large stack. `None` when the source cannot be parsed there either.
+#[cfg(feature = "cross_file_elision")]
+pub(crate) fn read_deep_source<T: Send>(
+    source: &str,
+    read: impl FnOnce() -> T + Send,
+) -> Option<T> {
     source_depth::nests_at_most(source, MAX_SOURCE_DEPTH)
         .then(|| on_large_stack(read).ok())
         .flatten()

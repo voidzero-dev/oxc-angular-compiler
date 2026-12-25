@@ -34,7 +34,7 @@ use super::class_errors::{
     LocalImports, is_standalone_component, is_standalone_declarable, standalone_import_errors,
 };
 #[cfg(feature = "cross_file_elision")]
-use super::cross_file_elision::CrossFileAnalyzer;
+use super::cross_file_elision::{CompiledFile, CrossFileAnalyzer};
 use super::decorator::{
     MissingResource, collect_angular_decorator_spans, component_errors, extract_component_metadata,
     find_component_decorator, resource_not_found_errors,
@@ -6423,7 +6423,12 @@ fn transform_angular_file_aot(
             options.resolve_imported_values
                 && matches!(options.compilation_mode, crate::CompilationMode::Partial)
         })
-        .map(|analyzer| FileScopes { analyzer, path: std::path::Path::new(path), source });
+        .map(|analyzer| {
+            let path = std::path::Path::new(path);
+            let program = &parser_ret.program;
+            let file = CompiledFile { path, program, consts: &string_consts };
+            FileScopes { analyzer, file }
+        });
     // Without cross-file analysis, only the classes declared in this file
     // have a selector to read: they need no other file, and are never
     // lazy-loaded.
@@ -10213,26 +10218,25 @@ fn end_parser_error(
 /// refers to (see [`ImportedClass`]).
 type ImportSelector<'f> = &'f dyn Fn(&ImportRef<'_>) -> Option<ImportedClass>;
 
-/// [`ComponentScopes`] of the file `source` at `path`.
+/// [`ComponentScopes`] of `file`.
 #[cfg(feature = "cross_file_elision")]
-struct FileScopes<'f> {
+struct FileScopes<'f, 'a> {
     analyzer: &'f CrossFileAnalyzer,
-    path: &'f std::path::Path,
-    source: &'f str,
+    file: CompiledFile<'f, 'a>,
 }
 
 #[cfg(feature = "cross_file_elision")]
-impl ComponentScopes for FileScopes<'_> {
+impl ComponentScopes for FileScopes<'_, '_> {
     fn scope(&self, component: ScopedComponent<'_, '_>) -> Option<ComponentScope> {
-        self.analyzer.component_scope(self.path, self.source, component)
+        self.analyzer.component_scope(self.file, component)
     }
 
     fn class_use(&self, class: &ScopeClass, position: u32) -> ScopeClassUse {
-        self.analyzer.scope_class_use(self.path, self.source, class, position)
+        self.analyzer.scope_class_use(self.file, class, position)
     }
 
     fn creates_cycle(&self, class: &ScopeClass) -> bool {
-        self.analyzer.creates_cycle(self.path, self.source, class)
+        self.analyzer.creates_cycle(self.file, class)
     }
 }
 

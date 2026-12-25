@@ -22,6 +22,7 @@ use std::path::{Component, Path, PathBuf};
 use std::sync::{Arc, LazyLock, Mutex, OnceLock, PoisonError, RwLock};
 
 use oxc_allocator::Allocator;
+use oxc_ast::ast::Program;
 use oxc_parser::Parser;
 use oxc_resolver::{
     Resolution, ResolveError, ResolveOptions, Resolver, TsConfig, TsconfigDiscovery,
@@ -67,9 +68,9 @@ pub(super) struct FileFacts {
 }
 
 impl FileFacts {
-    /// The facts of `file`, from [`FILE_FACTS`] while it keeps its stamp.
-    /// `None` when it can't be read.
-    fn read(file: &str) -> Option<Arc<Self>> {
+    /// The facts of `file`, from [`FILE_FACTS`] while it keeps its stamp, or
+    /// from what `parse` makes of its text. `None` when it can't be read.
+    fn read(file: &str, parse: impl FnOnce(&str) -> Self) -> Option<Arc<Self>> {
         let lock = || FILE_FACTS.lock().unwrap_or_else(PoisonError::into_inner);
         let Some(stamp) = FileStamp::of(Path::new(file)) else {
             lock().files.remove(file);
@@ -89,22 +90,33 @@ impl FileFacts {
             lock().files.remove(file);
             return None;
         };
-        let facts = Arc::new(crate::parser::read_source(&source, || {
-            let allocator = Allocator::default();
-            let source_type = SourceType::from_path(file).unwrap_or_default();
-            let parsed = Parser::new(&allocator, &source, source_type).parse();
-            let program = &parsed.program;
-            Self {
-                exports: exports_of(program),
-                bindings: collect_file_exports(program),
-                shape: (!parsed.fatal_error).then(|| collect_enum_shape(program)),
-            }
-        })?);
+        let facts = Arc::new(if crate::parser::source_fits_here(&source) {
+            parse(&source)
+        } else {
+            crate::parser::read_deep_source(&source, || Self::parse(file, &source))?
+        });
         let mut known = lock();
         if known.cleared == cleared {
             known.files.insert(file.to_string(), (stamp, Arc::clone(&facts)));
         }
         Some(facts)
+    }
+
+    /// The facts of `source`, the text of `file`.
+    fn parse(file: &str, source: &str) -> Self {
+        let allocator = Allocator::default();
+        let source_type = SourceType::from_path(file).unwrap_or_default();
+        let parsed = Parser::new(&allocator, source, source_type).parse();
+        Self::of(&parsed.program, parsed.fatal_error)
+    }
+
+    /// The facts of `program`. `is_broken`: whether its text can't be parsed.
+    pub(super) fn of(program: &Program<'_>, is_broken: bool) -> Self {
+        Self {
+            exports: exports_of(program),
+            bindings: collect_file_exports(program),
+            shape: (!is_broken).then(|| collect_enum_shape(program)),
+        }
     }
 }
 
@@ -528,8 +540,19 @@ impl Modules {
 
     /// What `file` holds. `None` when it can't be read.
     pub(super) fn facts(&self, file: FileId) -> Option<Arc<FileFacts>> {
+        self.facts_or(file, FileFacts::parse)
+    }
+
+    /// [`Self::facts`], from what `parse` makes of the path and the text of
+    /// the file when it is read for the first time.
+    pub(super) fn facts_or(
+        &self,
+        file: FileId,
+        parse: impl FnOnce(&str, &str) -> FileFacts,
+    ) -> Option<Arc<FileFacts>> {
         let file = self.file(file);
-        file.facts.get_or_init(|| FileFacts::read(&file.path)).clone()
+        let read = || FileFacts::read(&file.path, |source| parse(&file.path, source));
+        file.facts.get_or_init(read).clone()
     }
 
     /// Whether loading the workspace file `from` loads `target`: whether it
@@ -915,9 +938,10 @@ mod tests {
         let path = dir.path().join("a.ts");
         std::fs::write(&path, "export const a = 1;").unwrap();
         let path = path.to_str().unwrap();
-        let before = FileFacts::read(path).unwrap();
+        let read = |path| FileFacts::read(path, |source| FileFacts::parse(path, source));
+        let before = read(path).unwrap();
         ModuleCache::default().clear();
-        let after = FileFacts::read(path).unwrap();
+        let after = read(path).unwrap();
         assert!(!Arc::ptr_eq(&before, &after), "read again");
     }
 

@@ -306,6 +306,11 @@ pub(super) struct Load {
 }
 
 impl FileExports {
+    /// Whether the file declares something itself: a barrel doesn't.
+    fn has_declarations(&self) -> bool {
+        self.locals.values().any(|local| matches!(local, Local::Declared))
+    }
+
     /// The specifier and the export that the top-level name `local` is an
     /// import of: no export for an `import * as local`.
     pub(super) fn imported(&self, local: &str) -> Option<(String, Option<String>)> {
@@ -337,9 +342,18 @@ impl std::ops::Deref for Bindings {
 /// Per NgModule, and the module it was imported through, its exported scope.
 type ExportedScopes = FxHashMap<(Decl, Option<String>), Option<Rc<[ScopeItem]>>>;
 
+/// The file being compiled, by the parse the compiler has of it.
+#[derive(Clone, Copy)]
+pub(crate) struct CompiledFile<'f, 'a> {
+    pub(crate) path: &'f Path,
+    pub(crate) program: &'a Program<'a>,
+    pub(crate) consts: &'f StringConsts<'a>,
+}
+
 /// The file being compiled, as the scope queries read it.
 struct Compiled {
     file: FileId,
+    source: String,
     bindings: Arc<FileExports>,
     /// The files it loads.
     loads: OnceCell<Arc<[FileId]>>,
@@ -421,22 +435,20 @@ impl CrossFileAnalyzer {
         Some(scopes)
     }
 
-    /// The scope ngtsc reads for a component of `file`, whose text is `source`: for a standalone
-    /// one what its `imports` give (`StandaloneComponentScopeReader`), an NgModule followed by
-    /// what it exports; for another one the compilation scope of the NgModule that declares it,
-    /// when that is in `file` too. `None` when it can't be read.
+    /// The scope ngtsc reads for a component of `compiled`: for a standalone one what its `imports`
+    /// give (`StandaloneComponentScopeReader`), an NgModule followed by what it exports; for another
+    /// one the compilation scope of the NgModule that declares it, when that is in the same file.
+    /// `None` when it can't be read.
     pub(crate) fn component_scope(
         &self,
-        file: &Path,
-        source: &str,
+        compiled: CompiledFile<'_, '_>,
         component: ScopedComponent<'_, '_>,
     ) -> Option<ComponentScope> {
-        let file = self.inner.set_compiled_source(file, source);
+        let file = self.inner.set_compiled_file(compiled);
         let inner = &self.inner;
         let own = Decl { file: file.clone(), name: component.name.into() };
-        let is_top_level = inner.parsed_file(&file)?.with(|_, program, _| {
-            find_class(program, component.name).is_some_and(|class| class.span.end == component.end)
-        });
+        let is_top_level = find_class(compiled.program, component.name)
+            .is_some_and(|class| class.span.end == component.end);
         if !component.standalone {
             let module = is_top_level.then(|| inner.declaring_module(&own)).flatten()?;
             let scope = inner.compilation_scope(&module)?;
@@ -446,7 +458,8 @@ impl CrossFileAnalyzer {
 
         let mut scope = ComponentScope::default();
         // What the decorator lists, or the names the caller read of it.
-        let declared = is_top_level.then(|| inner.declared(&own)).flatten();
+        let read = || read_declared(compiled.program, compiled.consts, &own);
+        let declared = is_top_level.then(|| inner.declared_by(&own, read)).flatten();
         let named: Vec<RawRef>;
         let refs = match declared.as_deref() {
             Some(Declared::Directive { imports: CmpImports::Read(refs), .. }) => refs,
@@ -543,16 +556,15 @@ impl CrossFileAnalyzer {
         Some(scope)
     }
 
-    /// What the partial declaration of a component of `file` whose class ends at `end` says of
+    /// What the partial declaration of a component of `compiled` whose class ends at `end` says of
     /// `class`, a class of its scope (see [`Self::component_scope`]).
     pub(crate) fn scope_class_use(
         &self,
-        file: &Path,
-        source: &str,
+        compiled: CompiledFile<'_, '_>,
         class: &ScopeClass,
         end: u32,
     ) -> ScopeClassUse {
-        let file = self.inner.set_compiled_source(file, source);
+        let file = self.inner.set_compiled_file(compiled);
         let inner = &self.inner;
         let (declaring, name) = class.declaration.clone();
         let decl = Decl { file: declaring, name };
@@ -563,24 +575,24 @@ impl CrossFileAnalyzer {
         let class = ClassRef { decl, owner: class.owner.clone() };
         let name = inner.output_name(&class, &file);
         let unnamed = if name.is_none() { inner.unimportable(&class, &file) } else { None };
-        let loads_back =
-            name.as_ref().is_some_and(|name| inner.loads_back(&file, name, &class.decl));
+        // It takes the imports of all files that the class leads to, most of which nothing else
+        // reads.
+        let loads_back = name.as_ref().is_some_and(|name| {
+            matches!(name, ImportedName::Module { .. })
+                && inner.loads_back(&file, name, &class.decl)
+        });
         // ngtsc compares the positions of the two names (`isExpressionForwardReference`).
         let is_declared_later = class.decl.file == file
-            && inner.parsed_file(&file).is_some_and(|parsed| {
-                parsed.with(|_, program, _| {
-                    find_class(program, &class.decl.name)
-                        .is_some_and(|class| class.span.start >= end)
-                })
-            });
+            && find_class(compiled.program, &class.decl.name)
+                .is_some_and(|class| class.span.start >= end);
         ScopeClassUse { name, unnamed, is_declared_later, loads_back, bindings }
     }
 
     /// Whether an import of the file that declares `class`, one of the scope of a component of
-    /// `file`, closes a cycle (`CycleAnalyzer.wouldCreateCycle`), as far as the imports that are
-    /// written tell: ngtsc also counts those it has added to the files it compiled before.
-    pub(crate) fn creates_cycle(&self, file: &Path, source: &str, class: &ScopeClass) -> bool {
-        let file = self.inner.set_compiled_source(file, source);
+    /// `compiled`, closes a cycle (`CycleAnalyzer.wouldCreateCycle`), as far as the imports that
+    /// are written tell: ngtsc also counts those it has added to the files it compiled before.
+    pub(crate) fn creates_cycle(&self, compiled: CompiledFile<'_, '_>, class: &ScopeClass) -> bool {
+        let file = self.inner.set_compiled_file(compiled);
         self.inner.import_closes_cycle(&class.declaration.0, &file)
     }
 
@@ -857,21 +869,40 @@ pub(super) fn is_relative(spec: &str) -> bool {
 }
 
 impl Inner {
-    /// Parse `source` as the text of `file`, the file being compiled, in
+    /// Take `source` as the text of `file`, the file being compiled, in
     /// place of what's on disk. Returns the key it's read by.
     fn set_compiled_source(&self, file: &Path, source: &str) -> String {
+        self.set_compiled(file, source, |key| {
+            let parsed = Rc::new(self.parse_file(key, source));
+            let bindings = parsed.with(|_, program, _| collect_file_exports(program));
+            self.parsed.borrow_mut().insert(key.to_string(), parsed);
+            bindings
+        })
+    }
+
+    /// [`Self::set_compiled_source`] for a `file` that is parsed already. It
+    /// is parsed again only for what a scope has of its classes.
+    fn set_compiled_file(&self, file: CompiledFile<'_, '_>) -> String {
+        self.set_compiled(file.path, file.program.source_text, |key| {
+            self.parsed.borrow_mut().remove(key);
+            collect_file_exports(file.program)
+        })
+    }
+
+    fn set_compiled(
+        &self,
+        file: &Path,
+        source: &str,
+        bindings: impl FnOnce(&str) -> FileExports,
+    ) -> String {
         let key = self.modules.real_path(&file.to_string_lossy());
-        let current = self
-            .parsed
-            .borrow()
-            .get(&key)
-            .map(|parsed| parsed.with(|_, p, _| p.source_text == source));
-        if current != Some(true) {
-            let parsed = Rc::new(self.parse_file(&key, source));
-            let bindings = Arc::new(parsed.with(|_, program, _| collect_file_exports(program)));
-            self.parsed.borrow_mut().insert(key.clone(), parsed);
+        let file = self.modules.id(&key);
+        let is_current = |compiled: &Compiled| compiled.file == file && compiled.source == source;
+        if !self.scope.compiled.borrow().as_ref().is_some_and(is_current) {
+            let bindings = Arc::new(bindings(&key));
             *self.scope.compiled.borrow_mut() = Some(Compiled {
-                file: self.modules.id(&key),
+                file,
+                source: source.to_string(),
                 bindings,
                 loads: OnceCell::new(),
                 as_on_disk: OnceCell::new(),
@@ -879,6 +910,13 @@ impl Inner {
             self.scope.loading.take();
         }
         key
+    }
+
+    /// The text of the file being compiled, if that is `file`.
+    pub(super) fn compiled_source(&self, file: &str) -> Option<String> {
+        let compiled = self.scope.compiled.borrow();
+        let compiled = compiled.as_ref()?;
+        (compiled.file == self.modules.id(file)).then(|| compiled.source.clone())
     }
 
     /// Resolve `spec` the way TypeScript does from `from_file`: `.d.ts`
@@ -962,12 +1000,21 @@ impl Inner {
 
     /// [`Self::file_exports`] by the id of the file.
     fn exports_of(&self, file: FileId) -> Option<Bindings> {
+        self.exports_for(file, |_| false)
+    }
+
+    /// [`Self::exports_of`], with `is_read_next` as in [`Self::facts`].
+    fn exports_for(
+        &self,
+        file: FileId,
+        is_read_next: impl FnOnce(&FileFacts) -> bool,
+    ) -> Option<Bindings> {
         if let Some(compiled) = &*self.scope.compiled.borrow()
             && compiled.file == file
         {
             return Some(Bindings::Compiled(Arc::clone(&compiled.bindings)));
         }
-        self.modules.facts(file).map(Bindings::OnDisk)
+        self.facts(file, is_read_next).map(Bindings::OnDisk)
     }
 
     /// The declaration `file` exports as `name`, following re-exports.
@@ -1045,7 +1092,8 @@ impl Inner {
         if depth > MAX_EXPORT_CHAIN || !seen.insert(file, &[name]) {
             return None;
         }
-        let exports = self.exports_of(file)?;
+        // What the class says of itself is mostly read next, or another class next to it.
+        let exports = self.exports_for(file, |facts| facts.bindings.has_declarations())?;
         match exports.named.get(name) {
             Some(Export::Local(local)) => match exports.locals.get(local)? {
                 Local::Declared => {
@@ -1250,6 +1298,18 @@ impl Inner {
 
     /// What the declaration `decl` is to a module scope.
     fn declared(&self, decl: &Decl) -> Option<Arc<Declared>> {
+        self.declared_by(decl, || {
+            self.parsed_file(&decl.file)?
+                .with(|_, program, consts| read_declared(program, consts, decl))
+        })
+    }
+
+    /// [`Self::declared`], from what `read` gives when it isn't known.
+    fn declared_by(
+        &self,
+        decl: &Decl,
+        read: impl FnOnce() -> Option<Declared>,
+    ) -> Option<Arc<Declared>> {
         if let Some(declared) = self.scope.declared.borrow().get(decl) {
             return declared.clone();
         }
@@ -1258,7 +1318,9 @@ impl Inner {
             |known: &Arc<ReadDeclaration>| self.is_on_disk(file, &known.values, &known.read);
         let known = self.modules.declaration_of(file, &decl.name).filter(on_disk);
         let declaration = known.unwrap_or_else(|| {
-            let declaration = Arc::new(self.read_declaration(decl));
+            let (declared, values, read) = self.recorded(read);
+            let declaration =
+                Arc::new(ReadDeclaration { declared: declared.map(Arc::new), values, read });
             // A file that nests too deep for this thread was not read.
             if on_disk(&declaration) && !crate::parser::is_depth_limit_reached() {
                 self.modules.add_declaration(file, &decl.name, &declaration);
@@ -1270,16 +1332,6 @@ impl Inner {
         let declared = declaration.declared.clone();
         self.scope.declared.borrow_mut().insert(decl.clone(), declared.clone());
         declared
-    }
-
-    /// Read `decl` from its file, with the files that takes.
-    fn read_declaration(&self, decl: &Decl) -> ReadDeclaration {
-        let (declared, values, read) = self.recorded(|| {
-            self.parsed_file(&decl.file)?
-                .with(|_, program, consts| read_declared(program, consts, decl))
-                .map(Arc::new)
-        });
-        ReadDeclaration { declared, values, read }
     }
 
     /// What `find` gives, and the files read for it.
@@ -1666,6 +1718,10 @@ impl Inner {
     /// The name the module `file` exports `decl` by, preferring the
     /// declaration's own name, like ngtsc's `AbsoluteModuleStrategy`.
     fn export_name(&self, file: &str, decl: &Decl) -> Option<String> {
+        // Its own name, mostly, for which the other exports needn't be read.
+        if self.find_export(file, &decl.name).as_ref() == Some(decl) {
+            return Some(decl.name.clone());
+        }
         let id = self.modules.id(file);
         let cached = self.scope.export_names.borrow().get(&id).cloned();
         if let Some(found) = cached {
