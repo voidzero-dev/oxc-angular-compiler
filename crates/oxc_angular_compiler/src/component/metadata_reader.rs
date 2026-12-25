@@ -328,8 +328,9 @@ const DYNAMIC: &str = " Value could not be determined statically.";
 fn chained(message: &str) -> String {
     const PRIVATE_MEMBER: &str = "\nUpdate the class field to be either: ";
     let wrong = message.rfind(" Value is of type '");
-    let wrong = wrong.or_else(|| message.rfind(" Value is a reference to '"));
-    let wrong = wrong.filter(|_| message.ends_with("'."));
+    let wrong = wrong.or_else(|| message.rfind(" Value is a reference to "));
+    let is_end = message.ends_with("'.") || message.ends_with(" to an anonymous declaration.");
+    let wrong = wrong.filter(|_| is_end);
     let dynamic = message.ends_with(DYNAMIC).then(|| message.len() - DYNAMIC.len());
     match wrong.or(dynamic).or_else(|| message.find(PRIVATE_MEMBER)) {
         Some(at) => format!("{}\n  {}", &message[..at], &message[at + 1..]),

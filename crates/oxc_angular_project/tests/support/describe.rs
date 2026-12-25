@@ -682,13 +682,14 @@ impl<'r> Describer<'r> {
                     } else {
                         // What has no name is called by its kind.
                         let declaration = record.and_then(|record| record.declaration(name));
-                        let is_function = declaration.is_some_and(|declaration| {
-                            matches!(declaration.kind, DeclarationKind::Function(_))
-                        });
-                        let name = match name.as_str() {
-                            "default" if is_function => "FunctionDeclaration",
-                            "default" => "ExportAssignment",
-                            name => name,
+                        let kind = declaration.map(|declaration| &declaration.kind);
+                        let name = match (name.as_str(), kind) {
+                            ("default", Some(DeclarationKind::Function(_))) => {
+                                "FunctionDeclaration"
+                            }
+                            ("default", Some(DeclarationKind::Type)) => "ClassDeclaration",
+                            ("default", _) => "ExportAssignment",
+                            (name, _) => name,
                         };
                         format!("{}#{name}", self.relative(*file))
                     }

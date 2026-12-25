@@ -787,7 +787,10 @@ impl Frame<'_, '_, '_, '_> {
         let program = self.names.file.program;
         let context = Context { scope: ScopeId::FILE, parameters: None, owner };
         match self.names.value(ScopeId::FILE, name) {
-            Meaning::Bound(scope, bound) if !matches!(kind, DeclarationKind::Type) => {
+            Meaning::Bound(scope, bound)
+                if !matches!(kind, DeclarationKind::Type)
+                    || matches!(bound, Bound::UnnamedClass(_)) =>
+            {
                 self.bound(name, bound, program.span, &Context { scope, ..context })
             }
             _ => {
@@ -835,7 +838,8 @@ impl Frame<'_, '_, '_, '_> {
                 let node = self.statement(context.scope, first.span);
                 let identifier = first.id.as_ref().map_or(node, |id| id.span);
                 let value = self.reference(name, node, identifier, context);
-                with_target(value, Target::Function(context.scope, name.to_owned()))
+                let value = with_target(value, Target::Function(context.scope, name.to_owned()));
+                if first.id.is_some() { value } else { unnamed(value) }
             }
             Bound::Namespace(declaration) => {
                 let node = self.statement(context.scope, declaration.span);
@@ -843,6 +847,13 @@ impl Frame<'_, '_, '_, '_> {
                 with_target(value, Target::Node)
             }
             Bound::Alias(_) => self.dynamic(span, Reason::UnknownIdentifier),
+            Bound::Expression(expression) => self.visit(expression, context),
+            Bound::UnnamedClass(class) => {
+                let node = self.statement(context.scope, class.span);
+                let decorator = class.decorators.first().map_or(node, |decorator| decorator.span);
+                let node = Span::new(node.start.min(decorator.start), node.end);
+                unnamed(self.reference(name, node, node, context))
+            }
         }
     }
 
@@ -1547,6 +1558,15 @@ fn set(entries: &mut Vec<(String, Explained)>, name: String, value: Explained) {
     match entries.iter_mut().find(|(known, _)| *known == name) {
         Some((_, known)) => *known = value,
         None => entries.push((name, value)),
+    }
+}
+
+fn unnamed(value: Explained) -> Explained {
+    match value {
+        Explained::Reference(reference) => {
+            Explained::Reference(Reference { name: None, ..reference })
+        }
+        value => value,
     }
 }
 

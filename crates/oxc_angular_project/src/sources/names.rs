@@ -81,6 +81,12 @@ pub enum Bound<'a> {
     Namespace(&'a TSNamespaceDeclaration<'a>),
     /// `import A = B.C`.
     Alias(&'a TSImportEqualsDeclaration<'a>),
+    /// `export default expression` with the name `default`, or `export = expression` with the name
+    /// `export=`. Not if the expression is a name: then the export is what that names.
+    Expression(&'a Expression<'a>),
+    /// `export default class {}`, with the name `default`. It has no name for ngtsc, which makes it
+    /// no class.
+    UnnamedClass(&'a Class<'a>),
 }
 
 /// What a name means where it is used.
@@ -431,15 +437,26 @@ impl<'a> Bindings<'_, '_, 'a> {
         match statement {
             Statement::ExportDeclaration(export) => self.add_declaration(&export.declaration),
             Statement::ExportDefaultDeclaration(export) => match &export.declaration {
-                ExportDefaultDeclarationKind::ClassDeclaration(class) => self.add_class(class),
+                ExportDefaultDeclarationKind::ClassDeclaration(class) => match &class.id {
+                    Some(_) => self.add_class(class),
+                    None => self.add_value("default", Bound::UnnamedClass(class)),
+                },
                 ExportDefaultDeclarationKind::FunctionDeclaration(function) => {
-                    self.add_function(function);
+                    let name = function.id.as_ref().map_or("default", |id| id.name.as_str());
+                    self.add_function(name, function);
                 }
                 ExportDefaultDeclarationKind::TSInterfaceDeclaration(interface) => {
                     self.add_type(interface.id.name.as_str());
                 }
-                _ => {}
+                declaration => {
+                    if let Some(expression) = declaration.as_expression() {
+                        self.add_expression("default", expression);
+                    }
+                }
             },
+            Statement::TSExportAssignment(export) => {
+                self.add_expression("export=", &export.expression);
+            }
             _ => {
                 if let Some(declaration) = statement.as_declaration() {
                     self.add_declaration(declaration);
@@ -456,7 +473,11 @@ impl<'a> Bindings<'_, '_, 'a> {
                     add_names(&declarator.id, &mut |name| self.add_value(name, bound));
                 }
             }
-            DeclarationNode::FunctionDeclaration(function) => self.add_function(function),
+            DeclarationNode::FunctionDeclaration(function) => {
+                if let Some(id) = &function.id {
+                    self.add_function(id.name.as_str(), function);
+                }
+            }
             DeclarationNode::ClassDeclaration(class) => self.add_class(class),
             DeclarationNode::TSTypeAliasDeclaration(alias) => {
                 self.add_type(alias.id.name.as_str());
@@ -499,15 +520,20 @@ impl<'a> Bindings<'_, '_, 'a> {
         }
     }
 
-    fn add_function(&mut self, function: &'a Function<'a>) {
-        let Some(id) = &function.id else { return };
-        let declared = self.entry(id.name.as_str());
+    fn add_expression(&mut self, name: &'static str, expression: &'a Expression<'a>) {
+        if !matches!(expression, Expression::Identifier(_)) {
+            self.add_value(name, Bound::Expression(expression));
+        }
+    }
+
+    fn add_function(&mut self, name: &'a str, function: &'a Function<'a>) {
+        let declared = self.entry(name);
         let is_overload = u32::from(function.body.is_none());
         if let Some(Bound::Function { overloads, .. }) = &mut declared.value {
             *overloads += is_overload;
         } else {
             let bound = Bound::Function { first: function, overloads: is_overload };
-            self.add_value(id.name.as_str(), bound);
+            self.add_value(name, bound);
         }
     }
 

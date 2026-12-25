@@ -7,7 +7,8 @@ use oxc_allocator::Box as ArenaBox;
 use oxc_angular_binder::offsets::SourceRange;
 use oxc_ast::ast::{
     Class, Declaration as DeclarationNode, ExportDefaultDeclarationKind, Expression,
-    FormalParameters, Function, Statement, TSModuleReference, TSTypeParameterDeclaration,
+    FormalParameters, Function, IdentifierReference, Statement, TSModuleReference,
+    TSTypeParameterDeclaration,
 };
 use rustc_hash::FxHashSet;
 
@@ -46,13 +47,6 @@ pub fn read_names<'a>(
             name: Name::from(*name),
             kind: reader.declaration(name, declared, ScopeId::FILE, is_visible(name)),
         })
-        .chain(exports.expression.map(|(name, value)| Declaration {
-            name: Name::from(name),
-            kind: DeclarationKind::Variable(match value {
-                Some(value) => reader.values.evaluate(value, ScopeId::FILE).value,
-                None => Value::UNKNOWN,
-            }),
-        }))
         .collect::<Vec<_>>();
     declarations.sort_unstable_by(|a, b| a.name.as_str().cmp(b.name.as_str()));
     let classes = names.classes.iter().map(|node| {
@@ -85,10 +79,6 @@ struct Exports<'a> {
     stars: Vec<u32>,
     /// The names of the file that are exported.
     locals: FxHashSet<&'a str>,
-    /// `export default expression` or `export = expression`, by the name of its declaration. Not
-    /// if the expression is a name: then the export is what that names. Without the expression it
-    /// is a class or function without a name.
-    expression: Option<(&'static str, Option<&'a Expression<'a>>)>,
 }
 
 impl<'a> Exports<'a> {
@@ -200,24 +190,17 @@ impl<'a> Exports<'a> {
                 return;
             }
         };
-        let target = if let Some(id) = name {
-            self.locals.insert(id.name.as_str());
-            Name::from(id.name.as_str())
-        } else {
-            self.expression = Some(("default", None));
-            Name::from("default")
-        };
-        self.add(Name::from("default"), ExportTarget::Local(target));
+        self.add_default("default", name.map_or("default", |id| id.name.as_str()));
     }
 
     fn add_expression(&mut self, name: &'static str, expression: &'a Expression<'a>) {
-        let target = if let Expression::Identifier(id) = expression {
-            self.locals.insert(id.name.as_str());
-            id.name.as_str()
-        } else {
-            self.expression = Some((name, Some(expression)));
-            name
-        };
+        let is_name = |id: &'a IdentifierReference<'a>| id.name.as_str();
+        self.add_default(name, expression.get_identifier_reference().map_or(name, is_name));
+    }
+
+    /// Adds an export of something by the name that it has in the file.
+    fn add_default(&mut self, name: &'static str, target: &'a str) {
+        self.locals.insert(target);
         // The overloads of a default export are one export.
         if !self.named.iter().any(|export| export.name == name) {
             self.add(Name::from(name), ExportTarget::Local(Name::from(target)));
@@ -288,6 +271,10 @@ impl<'a> Reader<'_, '_, '_, 'a> {
             Some(Bound::Alias(_)) => {
                 DeclarationKind::Variable(self.values.evaluate_name(name, scope))
             }
+            Some(Bound::Expression(expression)) => {
+                DeclarationKind::Variable(self.values.evaluate_constant(expression, scope))
+            }
+            Some(Bound::UnnamedClass(_)) => DeclarationKind::Type,
             Some(Bound::Namespace(_)) | None => {
                 let blocks = self.names.namespace_blocks(scope, name);
                 if blocks.is_empty() {

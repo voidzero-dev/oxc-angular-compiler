@@ -141,6 +141,13 @@ impl<'n, 'f, 'a> Interpreter<'n, 'f, 'a> {
         self.variable(name, declarator, is_declared, context)
     }
 
+    /// The value of an expression that is a declaration by itself, such as a default export.
+    pub fn evaluate_constant(&self, expression: &'a Expression<'a>, scope: ScopeId) -> Value {
+        self.steps.set(0);
+        let container = self.names.file.range(expression.span());
+        self.visit_direct(expression, Context::new(scope, container))
+    }
+
     /// The value of a name in a scope.
     pub fn evaluate_name(&self, name: &'a str, scope: ScopeId) -> Value {
         self.steps.set(0);
@@ -538,6 +545,8 @@ impl<'n, 'f, 'a> Interpreter<'n, 'f, 'a> {
                 let member = entity.right.name.as_str();
                 block.map_or(UNKNOWN, |scopes| self.declared_in(member, &scopes, context))
             }
+            // The file has no name for them.
+            Bound::Expression(_) | Bound::UnnamedClass(_) => UNKNOWN,
         }
     }
 
