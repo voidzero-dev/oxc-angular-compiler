@@ -60,7 +60,7 @@ fn compile(source: &str, version: Option<&str>) -> Vec<Error> {
         ("b.ts", "export {X as Renamed} from './a';\n"),
         ("dep.d.ts", COMPILED),
         ("isolated.d.ts", ISOLATED),
-        ("ambient.d.ts", "declare class X {}\n"),
+        ("ambient.d.ts", "declare class X {}\nexport declare class Y {}\n"),
         ("explicit.d.ts", "declare class X {}\nexport {};\n"),
         (
             "cycle.ts",
