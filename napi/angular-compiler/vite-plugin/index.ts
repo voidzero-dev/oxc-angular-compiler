@@ -553,9 +553,14 @@ interface LiveComponent {
   fingerprint: string | undefined
   /** The text of each template, and the CSS of each stylesheet, by the path. */
   resources: Map<string, string | undefined>
+  /** The CSS of its inline styles, or of all in its file. Unset when the pages can have another. */
+  inlineStyles: (InlineStyle & { css: string | undefined })[]
   /** The timestamp of the last update that was sent before a page loaded it. */
   loadedAfter?: number
 }
+
+const findStyle = <T extends InlineStyle>(styles: T[], { source, templateUrl }: InlineStyle) =>
+  styles.find((style) => style.source === source && style.templateUrl === templateUrl)
 
 /** A build outside Vite: what its plugin hooks tell that Vite has in its config. */
 interface RolldownBuild {
@@ -1437,9 +1442,7 @@ function pluginsOfBuild(options: PluginOptions, shared: SharedState): Plugin[] {
     let changed = false
     for (const { source, templateUrl } of styles) {
       // The same style can be in several components.
-      if (processed.some((done) => done.source === source && done.templateUrl === templateUrl)) {
-        continue
-      }
+      if (findStyle(processed, { source, templateUrl })) continue
       const file = templateUrl ? resourcePath(dirname(id), templateUrl) : id
       const stylePath = `${file}.${templateUrl ? 'css' : pluginOptions.inlineStylesExtension}`
       let css = ''
@@ -1486,7 +1489,8 @@ function pluginsOfBuild(options: PluginOptions, shared: SharedState): Plugin[] {
    * The name the preprocessor dependencies of the inline styles of a component
    * file are registered under, in place of a stylesheet's path.
    */
-  const inlineStylesKey = (id: string) => `${normalizePath(id)}?inline-styles`
+  const inlineStylesKey = (id: string) => `${normalizePath(id)}${INLINE_STYLES}`
+  const INLINE_STYLES = '?inline-styles'
 
   // Dispatch HMR to the component file `owner` when one of `deps`, the
   // preprocessor dependencies of its inline styles, changes.
@@ -1495,6 +1499,14 @@ function pluginsOfBuild(options: PluginOptions, shared: SharedState): Plugin[] {
     ownResource(key, owner)
     addOwner(styleComponentOwners, key, owner)
     for (const dep of deps) watchFile(dep)
+  }
+
+  // The same for what an update of a component found, which may not be all: the
+  // dependencies that are known stay.
+  function addInlineStyleDeps(owner: string, deps: Iterable<string>): void {
+    const key = inlineStylesKey(owner)
+    registerStyleDeps(key, new Set([...(styleDepsCache.get(key) ?? []), ...deps]))
+    ownInlineStyles(owner, deps)
   }
 
   // Re-read and re-preprocess a style file so its dependency registration in
@@ -1518,6 +1530,23 @@ function pluginsOfBuild(options: PluginOptions, shared: SharedState): Plugin[] {
     if (!content.trim()) return content
     // Whatever compiles the component next reports the error.
     return (await compileComponentStyle(stylePath, content, styleContextFor(''))).css
+  }
+
+  // The same for the inline styles that the pages have of the components in
+  // `file`. Returns whether the CSS of a component is another one now, or has an
+  // error.
+  async function refreshInlineStyles(
+    file: string,
+  ): Promise<(live: LiveComponent | undefined) => boolean> {
+    const styles = [...(componentsByFile.get(file) ?? [])].flatMap(
+      (className) => liveComponents.get(`${file}@${className}`)?.inlineStyles ?? [],
+    )
+    const context = styleContextFor('')
+    const { processed, deps } = await processInlineStyles(file, styles, context)
+    addInlineStyleDeps(file, deps)
+    if (context.errors.length > 0) return () => true
+    return (live) =>
+      !live || live.inlineStyles.some((style) => findStyle(processed, style)?.css !== style.css)
   }
 
   // Compile the stylesheet of a component for an update, and register what it
@@ -1733,6 +1762,10 @@ function pluginsOfBuild(options: PluginOptions, shared: SharedState): Plugin[] {
       for (const [path, text] of loaded.resources) {
         if (live.resources.get(path) !== text) loaded.resources.set(path, undefined)
       }
+      loaded.inlineStyles = loaded.inlineStyles.map((style) => {
+        const known = findStyle(live.inlineStyles, style)
+        return known && known.css !== style.css ? { ...style, css: undefined } : style
+      })
     }
     liveComponents.set(componentId, { ...loaded, loadedAfter: lastTimestamp })
   }
@@ -2483,7 +2516,17 @@ function pluginsOfBuild(options: PluginOptions, shared: SharedState): Plugin[] {
     const updates = new Map<string, Map<string, boolean>>()
     // Update the components in one owner file that have `resource`, unless it
     // has the `text` that they have. No text: it is not known.
-    const dispatchOwner = (owner: string, resource: string, text: string | undefined): boolean => {
+    const dispatchOwner = (owner: string, resource: string, text: string | undefined): boolean =>
+      dispatchChanged(
+        owner,
+        resource,
+        (live) => text === undefined || live?.resources.get(resource) !== text,
+      )
+    const dispatchChanged = (
+      owner: string,
+      resource: string,
+      isChanged: (live: LiveComponent | undefined) => boolean,
+    ): boolean => {
       // Nor has the page a module that was only compiled for a server. What
       // that rendered may be in the page.
       const reason = failedFiles.has(owner)
@@ -2503,8 +2546,7 @@ function pluginsOfBuild(options: PluginOptions, shared: SharedState): Plugin[] {
       if (!changes) updates.set(owner, (changes = new Map()))
       for (const className of componentsUsing(owner, resource)) {
         const live = liveComponents.get(`${owner}@${className}`)
-        const isChanged = text === undefined || live?.resources.get(resource) !== text
-        changes.set(className, isChanged || changes.get(className) === true)
+        changes.set(className, changes.get(className) === true || isChanged(live))
       }
       handled = true
       return true
@@ -2517,6 +2559,14 @@ function pluginsOfBuild(options: PluginOptions, shared: SharedState): Plugin[] {
       // visited again during live Set iteration.
       for (const stylePath of Array.from(styleDepOwners.get(normalizedFile)!)) {
         resourceCache.delete(stylePath)
+        if (stylePath.endsWith(INLINE_STYLES)) {
+          for (const owner of styleComponentOwners.get(stylePath) ?? []) {
+            if (dispatchChanged(owner, stylePath, await refreshInlineStyles(owner))) {
+              debugHmr('style dep HMR: %s -> inline styles of %s', normalizedFile, owner)
+            }
+          }
+          continue
+        }
         // Rebuild the owning style's dependency registration: its dep
         // list includes the edited partial transitively, and if that
         // partial switched a nested `@use`/`@import`, the newly loaded
@@ -3137,9 +3187,7 @@ function pluginsOfBuild(options: PluginOptions, shared: SharedState): Plugin[] {
               // The class's inline styles, new ones or with a changed import.
               const addInlineStyles = ({ processed, deps }: InlineStyles) => {
                 resources.processedStyles!.push(...processed)
-                const key = inlineStylesKey(fileId)
-                registerStyleDeps(key, new Set([...(styleDepsCache.get(key) ?? []), ...deps]))
-                ownInlineStyles(fileId, deps)
+                addInlineStyleDeps(fileId, deps)
               }
               // As in `transform`. Of several classes, the styles are not known
               // to be of this one.
@@ -3217,6 +3265,7 @@ function pluginsOfBuild(options: PluginOptions, shared: SharedState): Plugin[] {
                 consume(result.hmrModule, {
                   fingerprint: result.componentFingerprint ?? undefined,
                   resources: resourceTexts(fileId, urls, resources),
+                  inlineStyles: resources.processedStyles ?? [],
                 })
                 clearUpdateError(server, componentId)
                 send(result.hmrModule)
@@ -3719,6 +3768,7 @@ function pluginsOfBuild(options: PluginOptions, shared: SharedState): Plugin[] {
                 loadComponent(componentId, {
                   fingerprint: component.fingerprint,
                   resources: resourceTexts(id, urls, plainResources(resources)),
+                  inlineStyles: plainResources(resources).processedStyles ?? [],
                 })
               }
             }

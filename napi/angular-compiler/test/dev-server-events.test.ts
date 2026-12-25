@@ -1601,15 +1601,48 @@ export class C {}
     expect(await edit('_partial.scss', '$left: 1px;')).toEqual(['B'])
   })
 
-  it('updates all of them for a partial of an inline style', async () => {
+  it('updates those with inline styles that a partial changes something of', async () => {
     const { code, edit, update } = await open()
-    const inline = source(A.replace("['", '[\'@use "./partial"; '))
+    const inline = source(A.replace("['", '[\'@use "./partial"; ').replace('1px', 'partial.$left'))
     expect(await edit('a.ts', inline)).toEqual(['A'])
     expect(await update('A')).toContain('top: 1px')
-    expect(await edit('_partial.scss', '$left: 1px; // edited')).toEqual(['A', 'B', 'C'])
+    expect(await edit('_partial.scss', '$left: 1px;')).toEqual([])
+    expect(await edit('_partial.scss', '$left: 1px; // edited')).toEqual([])
+    expect(await edit('_partial.scss', '$left: 2px;')).toEqual(['A', 'B'])
+    for (const [name, text] of [
+      ['A', 'top: 2px'],
+      ['B', 'left: 2px'],
+    ]) {
+      expect(await update(name!)).toContain(text)
+    }
 
+    // The styles of the file are not known to be of one of its components.
     await code('/a.ts')
+    expect(await edit('_partial.scss', '$left: 2px;')).toEqual([])
     expect(await edit('_partial.scss', '$left: 1px;')).toEqual(['A', 'B', 'C'])
+    for (const name of ['A', 'B', 'C']) expect(await update(name)).toContain('1px')
+    expect(await edit('_partial.scss', '$left: 1px;')).toEqual([])
+  })
+
+  it('knows what an inline style is built from after an edit that changes nothing', async () => {
+    const styles =
+      'styles: \'@use "./partial"; a { left: partial.$left; background: url(./b.svg) }\''
+    const { create, edit, update } = await open(undefined, {
+      ...files,
+      'b.svg': '<svg xmlns="http://www.w3.org/2000/svg"/>',
+      'a.ts': source(`template: '', ${styles}`, "template: ''", "template: ''"),
+    })
+    expect(await create('_nested.scss', '$left: 1px;')).toEqual([])
+    expect(await edit('_partial.scss', '@forward "./nested";')).toEqual([])
+    expect(await edit('_nested.scss', '$left: 2px;')).toEqual(['A', 'B', 'C'])
+    expect(await update('A')).toContain('left: 2px')
+
+    // An error is shown, and gone when it is fixed.
+    expect(await edit('_nested.scss', '$right: 2px;')).toEqual(['A', 'B', 'C'])
+    expect(await update('A')).toBe('')
+    expect(await edit('_nested.scss', '$left: 2px;')).toContain('A')
+    expect(await update('A')).toContain('left: 2px')
+    expect(await edit('_nested.scss', '$left: 2px;')).not.toContain('A')
   })
 
   it('updates what still waits for an update, or failed to', async () => {
