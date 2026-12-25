@@ -1470,3 +1470,21 @@ export class C {
         )]
     );
 }
+
+/// ngtsc reads `read`, `descendants`, `emitDistinctChangesOnly` and `static`, in this order, and
+/// stops at the first error.
+#[test]
+fn the_options_of_a_query_are_read_in_the_order_of_ngtsc() {
+    let source = "import { ContentChild, Directive } from '@angular/core';
+const n: any = 1;
+@Directive({ selector: 'a' }) export class A {
+  @ContentChild('x', { static: n, read: Object, descendants: n }) x: any;
+}
+";
+    let errors = errors(&transform(source), source);
+    assert_eq!(errors.len(), 1, "{errors:?}");
+    assert!(
+        errors[0].0.starts_with("@ContentChild options.descendants must be a boolean"),
+        "{errors:?}"
+    );
+}

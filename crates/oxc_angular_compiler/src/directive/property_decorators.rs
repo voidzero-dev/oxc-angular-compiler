@@ -2533,7 +2533,12 @@ fn decorator_query<'a>(
                 span,
             ));
         };
-        for (key, value) in reflect_object_literal(options) {
+        let options = reflect_object_literal(options);
+        // The order in which ngtsc reads them, and stops at an error.
+        for key in ["read", "descendants", "emitDistinctChangesOnly", "static"] {
+            let Some((_, value)) = options.iter().find(|(known, _)| known == key) else {
+                continue;
+            };
             // ngtsc reports a bad `static` on the predicate, the others on their value.
             let flag = |option: &str, span: Span| match evaluator.evaluate(value) {
                 Value::Bool(b) => Ok(b),
@@ -2546,7 +2551,7 @@ fn decorator_query<'a>(
                 )
                 .traced(&other, value, evaluator)),
             };
-            match key.as_str() {
+            match key {
                 "read" => config.read = convert_oxc_expression(allocator, value, source_text),
                 "descendants" => config.descendants = flag("descendants", value.span())?,
                 "emitDistinctChangesOnly" => {
