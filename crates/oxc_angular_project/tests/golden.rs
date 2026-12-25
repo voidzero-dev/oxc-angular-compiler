@@ -132,7 +132,7 @@ macro_rules! projects {
     };
 }
 
-projects! { errors inheritance modules order references selectorless standalone typings }
+projects! { errors inheritance modules order owners references selectorless standalone typings }
 
 /// The files that TypeScript finds for the specifiers of the projects.
 #[test]

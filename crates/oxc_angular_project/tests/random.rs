@@ -677,7 +677,7 @@ impl<'p> Typings<'p> {
         }
         let kind = kinds[self.project.random.below(kinds.len())];
         let number = self.project.random.below(self.number);
-        self.imports.add(&format!("p{number}"), format!("*p{number}"));
+        self.import(number);
         format!("p{number}.P{number}{}", kind.suffix())
     }
 
@@ -688,8 +688,16 @@ impl<'p> Typings<'p> {
         if number == self.number {
             return name;
         }
-        self.imports.add(&format!("p{number}"), format!("*p{number}"));
+        self.import(number);
         format!("p{number}.{name}")
+    }
+
+    /// Imports another package by its name, or as the entry points of one package can.
+    fn import(&mut self, number: usize) {
+        let is_relative = (self.number + number) % 2 == 1;
+        let specifier =
+            if is_relative { format!("../p{number}/index") } else { format!("p{number}") };
+        self.imports.add(&specifier, format!("*p{number}"));
     }
 
     fn list(&mut self, kinds: &[Kind], most: usize) -> String {

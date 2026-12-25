@@ -60,8 +60,12 @@ impl<'p> Reference<'p> {
     /// reference into it replaces that with the owner of the reference.
     #[must_use]
     pub fn known_through(&self, parent: Owner<'p>) -> Self {
-        let owner = if self.owner == Owner::Parent { parent } else { self.owner };
-        Self { owner, ..self.clone() }
+        Self { owner: self.known_by(parent), ..self.clone() }
+    }
+
+    /// The owner that it has then.
+    pub(crate) fn known_by(&self, parent: Owner<'p>) -> Owner<'p> {
+        if self.owner == Owner::Parent { parent } else { self.owner }
     }
 
     /// A reference to a class by itself, as its own file has it.

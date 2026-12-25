@@ -181,24 +181,8 @@ impl<'p> Scopes<'p> for InOrder<'_, 'p> {
 /// them.
 fn make_all(registry: &Registry<'_>) {
     let mut scopes = InOrder { registry, scopes: FxHashMap::default() };
-    let sources = registry.project().sources().iter();
-    for class in sources.flat_map(|&file| registry.project().classes(file)) {
-        if let Some(directive) = registry.own_directive(class) {
-            if let Some(ng_module) = registry.declaring_ng_module(class) {
-                scopes.make(ng_module);
-            } else if directive.component.is_some() {
-                let imports = registry.directive_lists(class).imports.iter();
-                for reference in imports.flat_map(|imports| &imports.references) {
-                    if registry.is_standalone(reference.class).is_none() {
-                        scopes.make(reference.class);
-                    }
-                }
-            }
-        }
-        if registry.ng_module(class).is_some() {
-            scopes.make(class);
-        }
-    }
+    let declaring = |class| registry.declaring_ng_modules(class);
+    registry.for_each_asked_ng_module(&declaring, &mut |class, _| scopes.make(class));
     let mut scopes: Vec<_> = scopes
         .scopes
         .into_iter()
@@ -312,9 +296,14 @@ fn make_foreign<'p>(
     let exports = &registry.ng_module_lists(class).exports;
     let mut files = exports.files.clone();
     let mut dependencies = Vec::new();
+    // Upstream makes this scope once, for the reference that asks first.
+    let owner = registry.owner_in_program(class).unwrap_or(Owner::Parent);
+    if let Owner::Module { specifier, from } = owner {
+        files.extend(registry.owning_module(specifier, from));
+    }
     for reference in &exports.references {
         files.push(reference.class.file);
-        if let Some(dependency) = registry.dependency(reference.clone()) {
+        if let Some(dependency) = registry.dependency(reference.known_through(owner)) {
             dependencies.push(dependency);
             continue;
         }
@@ -322,7 +311,8 @@ fn make_foreign<'p>(
         scopes.find(reference.class, &mut |scope| {
             files.extend_from_slice(&scope.files);
             let exported = scope.exported.dependencies.iter();
-            dependencies.extend(exported.map(|exported| exported.known_through(reference.owner)));
+            let owner = reference.known_by(owner);
+            dependencies.extend(exported.map(|exported| exported.known_through(owner)));
         });
     }
     files.sort_unstable();
@@ -505,6 +495,35 @@ impl<'p> Registry<'p> {
             return None;
         };
         Some(Dependency { reference, kind, deferral: Deferral::None })
+    }
+
+    /// Calls `ask` for the NgModules whose scopes upstream asks for, in this order: it resolves the
+    /// classes in the order of the source files. A component asks for the NgModule that declares it, or
+    /// if there is none for those that it imports. `declaring` has the NgModules that declare a class.
+    pub(super) fn for_each_asked_ng_module<'d>(
+        &self,
+        declaring: &dyn Fn(ClassId) -> &'d [ClassId],
+        ask: &mut dyn FnMut(ClassId, Owner<'p>),
+    ) {
+        for class in self.project().sources().iter().flat_map(|&file| self.project().classes(file))
+        {
+            let component = self.own_directive(class).filter(|own| own.component.is_some());
+            if component.is_some() && !self.is_poisoned(class) {
+                if let [ng_module] = declaring(class) {
+                    ask(*ng_module, Owner::None);
+                } else {
+                    let imports = self.directive_lists(class).imports.iter();
+                    for reference in imports.flat_map(|imports| &imports.references) {
+                        if self.is_standalone(reference.class).is_none() {
+                            ask(reference.class, reference.owner);
+                        }
+                    }
+                }
+            }
+            if self.ng_module(class).is_some() {
+                ask(class, Owner::None);
+            }
+        }
     }
 
     /// Whether a directive, component or pipe is standalone. `None` if the class is none of these.

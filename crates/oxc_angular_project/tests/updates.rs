@@ -3,6 +3,8 @@
 
 use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
+use std::fs;
+use std::path::Path;
 use std::sync::{Arc, PoisonError, RwLock};
 
 use oxc_angular_project::host::Host;
@@ -42,6 +44,9 @@ impl Host for Memory {
         } else if let Some(name) = specifier.strip_prefix("./") {
             let directory = from.strip_prefix(ROOT)?.rsplit_once('/')?.0;
             vec![format!("{directory}/{name}.ts"), format!("{directory}/{name}.d.ts")]
+        } else if let Some(name) = specifier.strip_prefix("../") {
+            let directory = from.strip_prefix(ROOT)?.rsplitn(3, '/').nth(2)?;
+            vec![format!("{directory}/{name}.d.ts")]
         } else {
             vec![format!("node_modules/{specifier}/index.d.ts")]
         };
@@ -82,6 +87,13 @@ fn known(project: &Project, affected: &[FileId]) -> Known {
                     fields.retain(|name, _| {
                         name != "decorator" && name != "rawImports" && name != "imports"
                     });
+                    // The describer has them by the module that leads to the directive first in the
+                    // whole project. That of this scope is in `scope`.
+                    let hosts = fields.get_mut("hostDirectives").and_then(Value::as_array_mut);
+                    for host in hosts.into_iter().flatten() {
+                        let class = host["directive"].as_str().unwrap_or_default();
+                        host["directive"] = class.split(' ').next().into();
+                    }
                 }
                 directive
             });
@@ -173,6 +185,61 @@ fn edit(seed: u64, count: usize, edits: usize) {
         }
         before = after;
     }
+}
+
+/// By which module an NgModule of a package is known decides the first component of the program that
+/// uses it, which no other file refers to.
+#[test]
+fn finds_the_users_of_a_module_that_is_known_by_another_name() {
+    let packages = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/packages");
+    let mut texts = BTreeMap::new();
+    for name in [
+        "@angular/core/types/core.d.ts",
+        "@angular/core/types/_signals-chunk.d.ts",
+        "lib/dialog/index.d.ts",
+        "lib/portal/index.d.ts",
+    ] {
+        let text = fs::read_to_string(packages.join(name)).expect("the fixture is there");
+        texts.insert(format!("node_modules/{name}"), text);
+    }
+    let first = "import {Component} from '@angular/core';
+        import {DialogModule} from 'lib/dialog';
+        @Component({selector: 'app-first', imports: [], template: ''})
+        export class First {}";
+    let second = "import {Component} from '@angular/core';
+        import {OverlayModule} from 'lib/portal';
+        @Component({selector: 'app-second', imports: [OverlayModule], template: ''})
+        export class Second {}";
+    texts.insert("first.ts".into(), first.into());
+    texts.insert("second.ts".into(), second.into());
+
+    let host = Memory::default();
+    host.set(&texts);
+    let paths = ["first.ts", "second.ts"].map(|name| format!("{ROOT}{name}"));
+    let mut project = Project::open(Box::new(host.clone()), Options::default(), &paths);
+    let overlay = |project: &Project, affected: &[FileId]| {
+        let known = known(project, affected);
+        let references = known.files[&paths[1]]["references"].as_object().unwrap().clone();
+        let (_, overlay) =
+            references.into_iter().find(|(key, _)| key.contains("#Overlay ")).unwrap();
+        format!("{}: {}", overlay["module"], overlay["name"])
+    };
+    let all = project.sources().to_vec();
+    assert_eq!(overlay(&project, &all), "\"lib/portal\": \"Overlay\"");
+    for (first, expected) in [
+        (first.replace("[]", "[DialogModule]"), "\"lib/dialog\": \"ɵɵOverlay\""),
+        (first.to_owned(), "\"lib/portal\": \"Overlay\""),
+    ] {
+        texts.insert("first.ts".into(), first);
+        host.set(&texts);
+        let affected = project.update(&[&paths[0]]).affected;
+        assert_eq!(affected, all);
+        assert_eq!(overlay(&project, &affected), expected);
+    }
+    // The first one uses it as before.
+    texts.insert("first.ts".into(), format!("{first}\nexport class Other {{}}"));
+    host.set(&texts);
+    assert_eq!(project.update(&[&paths[0]]).affected, all[..1]);
 }
 
 /// The projects of some seeds. `RANDOM_PROJECTS` is how many of them there are, if it is set.

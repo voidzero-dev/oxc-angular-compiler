@@ -15,6 +15,11 @@
 //! let bound = binder.bind(target)?;
 //! // Each `DirectiveId` of an answer is a place in `scope.metas` and `scope.directives`.
 //! ```
+//!
+//! Upstream has the metadata of a directive once for the program (`flattenedDirectiveMetaCache`), with
+//! the reference of the scope that was made first. So if two components import the same directive
+//! from two modules, its check files import it from one of them, and those made here from both. That is
+//! the same type.
 
 use std::collections::hash_map::Entry;
 use std::sync::{Arc, OnceLock};
