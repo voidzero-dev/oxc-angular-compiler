@@ -17,9 +17,9 @@ use oxc_ast::ast::{
     Argument, ArrayExpression, ArrayExpressionElement, BindingPattern, CallExpression,
     ChainElement, Expression, Function, FunctionBody, LogicalOperator, ObjectExpression,
     ObjectPropertyKind, PropertyKey, ReturnStatement, Statement, TSEnumDeclaration,
-    TSEnumMemberName, TSImportType, TSImportTypeQualifier, TSLiteral, TSModuleReference,
-    TSSignature, TSTupleElement, TSType, TSTypeName, TSTypeOperatorOperator, TSTypeQueryExprName,
-    TemplateLiteral, VariableDeclarator,
+    TSEnumMemberName, TSImportType, TSImportTypeQualifier, TSLiteral, TSSignature, TSTupleElement,
+    TSType, TSTypeName, TSTypeOperatorOperator, TSTypeQueryExprName, TemplateLiteral,
+    VariableDeclarator,
 };
 use oxc_span::{GetSpan, Span};
 use oxc_str::JSStr;
@@ -27,8 +27,8 @@ use rustc_hash::{FxHashMap, FxHashSet};
 
 use super::declarations::parameter_type;
 use super::names::{
-    Bound, CORE, ElementKey, Meaning, Names, ScopeId, StaticNode, add_names, path_to_binding,
-    static_members,
+    AliasTarget, Bound, CORE, ElementKey, Meaning, Names, ScopeId, StaticNode, add_names,
+    path_to_binding, static_members,
 };
 use crate::operators::{self, Entries, Evaluated as _, Operand, Outcome};
 use crate::record::{
@@ -488,7 +488,9 @@ impl<'n, 'f, 'a> Interpreter<'n, 'f, 'a> {
                 if referenced.place.0 == container {
                     referenced.place = place();
                 }
-                if referenced.named_by.is_none() && !referenced.symbol.path.is_empty() {
+                let symbol = &referenced.symbol;
+                let has_no_name = !symbol.path.is_empty() || matches!(symbol.root, Root::Alias(_));
+                if referenced.named_by.is_none() && has_no_name {
                     referenced.named_by = Some(Name::from(name));
                 }
                 value
@@ -538,12 +540,22 @@ impl<'n, 'f, 'a> Interpreter<'n, 'f, 'a> {
                 Self::reference_to(name, context)
             }
             Bound::Alias(import) => {
-                let TSModuleReference::QualifiedName(entity) = &import.module_reference else {
+                let start = import.span.start;
+                if self.path.borrow().contains(&start) {
                     return UNKNOWN;
+                }
+                self.path.borrow_mut().push(start);
+                let value = match self.names.alias(import, context.scope) {
+                    Some(AliasTarget::Name(scope, name)) => {
+                        self.declared(name, Context { scope, ..context })
+                    }
+                    Some(AliasTarget::Symbol(symbol)) => {
+                        Value::reference(Root::Alias(Box::new(symbol)), context.container)
+                    }
+                    None => UNKNOWN,
                 };
-                let block = self.namespace(&entity.left, context.scope, 0);
-                let member = entity.right.name.as_str();
-                block.map_or(UNKNOWN, |scopes| self.declared_in(member, &scopes, context))
+                self.path.borrow_mut().pop();
+                value
             }
             // The file has no name for them.
             Bound::Expression(_) | Bound::UnnamedClass(_) => UNKNOWN,
@@ -557,54 +569,10 @@ impl<'n, 'f, 'a> Interpreter<'n, 'f, 'a> {
         Value::reference(root, context.container)
     }
 
-    /// The scopes of a namespace of the file.
-    fn namespace(&self, name: &TSTypeName<'a>, scope: ScopeId, depth: u32) -> Option<Vec<ScopeId>> {
-        if depth > MAX_DEPTH {
-            return None;
-        }
-        let named = |scope: ScopeId, name: &str| match self.names.bindings(scope).get(name)?.value {
-            Some(Bound::Alias(import)) => match &import.module_reference {
-                TSModuleReference::QualifiedName(entity) => {
-                    let blocks = self.namespace(&entity.left, scope, depth + 1)?;
-                    let name = entity.right.name.as_str();
-                    let blocks = blocks.iter().flat_map(|b| self.names.namespace_blocks(*b, name));
-                    Some(blocks.collect())
-                }
-                _ => None,
-            },
-            _ => Some(self.names.namespace_blocks(scope, name)),
-        };
-        match name {
-            TSTypeName::IdentifierReference(id) => {
-                let Meaning::Bound(scope, _) = self.names.value(scope, &id.name) else {
-                    return None;
-                };
-                named(scope, id.name.as_str())
-            }
-            TSTypeName::QualifiedName(entity) => {
-                let blocks = self.namespace(&entity.left, scope, depth + 1)?;
-                blocks.iter().find_map(|block| named(*block, entity.right.name.as_str()))
-            }
-            TSTypeName::ThisExpression(_) => None,
-        }
-        .filter(|blocks| !blocks.is_empty())
-    }
-
     /// What one of the blocks of a namespace declares or exports by a name.
     fn declared_in(&self, name: &'a str, scopes: &[ScopeId], context: Context<'_, 'a>) -> Value {
-        let found = scopes.iter().find_map(|&scope| {
-            let bound = self.names.bindings(scope).get(name)?.value?;
-            Some(self.bound(name, bound, Context { scope, ..context }))
-        });
-        // The declaration files of Angular before 19.2 have `declare namespace i1 { export { A } }`
-        // for the modules that they were made of.
-        let exported = || {
-            scopes.iter().find_map(|&scope| {
-                let local = self.names.exported_from(scope, name)?;
-                Some(self.declared(local, Context { scope, ..context }))
-            })
-        };
-        found.or_else(exported).unwrap_or(UNKNOWN)
+        let found = self.names.member_of_namespace(name, scopes);
+        found.map_or(UNKNOWN, |(scope, name)| self.declared(name, Context { scope, ..context }))
     }
 
     /// `visitVariableDeclaration`, `visitBindingElement`
@@ -740,7 +708,7 @@ impl<'n, 'f, 'a> Interpreter<'n, 'f, 'a> {
                     None => Value::Undefined,
                 }
             }
-            Root::Import(_) => {
+            Root::Import(_) | Root::Alias(_) => {
                 member(symbol.root, symbol.path.iter().cloned().chain([Name::from(name)]).collect())
             }
             _ => UNKNOWN,
@@ -811,7 +779,7 @@ impl<'n, 'f, 'a> Interpreter<'n, 'f, 'a> {
             return name.map_or(UNKNOWN, |name| Value::Object([name].into()));
         }
         let arguments = self.arguments(call, context);
-        if matches!(callee.symbol.root, Root::Import(_)) {
+        if callee.symbol.root.is_imported() {
             return self.open_call(Value::Reference(callee), arguments, call.span);
         }
         let Some((function, scope)) = self.function(&callee.symbol, context.scope) else {
@@ -1160,7 +1128,7 @@ impl<'n, 'f, 'a> Interpreter<'n, 'f, 'a> {
 
     /// `ReturnType<typeof function>` of a function with the type `ModuleWithProviders<T>`: `T`.
     fn return_type(&self, function: Referenced, context: Context<'_, 'a>) -> Option<Value> {
-        if matches!(function.symbol.root, Root::Import(_)) {
+        if function.symbol.root.is_imported() {
             return Some(open(Open::ReturnType(function)));
         }
         let (function, scope) = self.function(&function.symbol, context.scope)?;
@@ -1180,7 +1148,7 @@ impl<'n, 'f, 'a> Interpreter<'n, 'f, 'a> {
         let Value::Reference(class) = value else { return None };
         match &class.symbol.root {
             Root::Class(_) if class.symbol.path.is_empty() => Some(Value::Reference(class)),
-            Root::Import(_) => Some(open(Open::ClassType(*class))),
+            Root::Import(_) | Root::Alias(_) => Some(open(Open::ClassType(*class))),
             _ => None,
         }
     }
@@ -1191,7 +1159,7 @@ impl<'n, 'f, 'a> Interpreter<'n, 'f, 'a> {
             TSTypeName::IdentifierReference(id) => Some(self.declared(id.name.as_str(), context)),
             TSTypeName::QualifiedName(entity) => {
                 let member = entity.right.name.as_str();
-                if let Some(blocks) = self.namespace(&entity.left, context.scope, 0) {
+                if let Some(blocks) = self.names.namespace(&entity.left, context.scope) {
                     return Some(self.declared_in(member, &blocks, context));
                 }
                 match self.entity(&entity.left, context)? {
@@ -1348,9 +1316,7 @@ impl operators::Evaluated for Value {
             Self::Array(values) => Operand::List(values),
             Self::EnumMember { value, .. } => Operand::EnumMember(value),
             Self::Object(_) => Operand::Object,
-            Self::Reference(referenced) if matches!(referenced.symbol.root, Root::Import(_)) => {
-                Operand::Open
-            }
+            Self::Reference(referenced) if referenced.symbol.root.is_imported() => Operand::Open,
             Self::Reference(_) => Operand::Object,
             Self::Open(operation) if is_known_function(operation) => Operand::Object,
             // Who asks decides whether it is dynamic.
@@ -1472,7 +1438,7 @@ pub fn enum_member_name<'a>(name: &TSEnumMemberName<'a>) -> Option<&'a str> {
 }
 
 fn is_imported(value: &Value) -> bool {
-    matches!(value, Value::Reference(referenced) if matches!(referenced.symbol.root, Root::Import(_)))
+    matches!(value, Value::Reference(referenced) if referenced.symbol.root.is_imported())
 }
 
 /// The `return` of a body, if it has nothing else.

@@ -132,13 +132,14 @@ macro_rules! projects {
     };
 }
 
-projects! { defaults errors foreign inheritance modules order references scripts selectorless standalone typings values }
+projects! { aliases defaults errors foreign inheritance modules order references scripts selectorless standalone typings values }
 
 /// The files that TypeScript finds for the specifiers of the projects.
 #[test]
 fn resolves_modules() {
     let mut differences = String::new();
     for name in [
+        "aliases",
         "defaults",
         "errors",
         "foreign",

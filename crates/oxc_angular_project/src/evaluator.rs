@@ -572,6 +572,12 @@ impl<'p> Evaluator<'p> {
                 is_synthetic: false,
                 place: None,
             })),
+            Root::Alias(symbol) => {
+                let files = &mut self.files;
+                let visit = &mut |file| files.push(file);
+                let symbol = self.project.aliased(file, symbol, visit)?;
+                self.declaration(symbol.file, symbol.kind, owner, &mut path)
+            }
             Root::TypeParameter(_) => return None,
             Root::Foreign(foreign) => {
                 let origin = foreign.origin;
@@ -925,7 +931,7 @@ impl<'p> Evaluator<'p> {
                 let import = record.imports.get(*index as usize)?;
                 Some(&*import.local).filter(|name| !name.is_empty())
             }
-            Root::Global(_) | Root::TypeParameter(_) | Root::Foreign(_) => None,
+            Root::Global(_) | Root::Alias(_) | Root::TypeParameter(_) | Root::Foreign(_) => None,
         }
     }
 

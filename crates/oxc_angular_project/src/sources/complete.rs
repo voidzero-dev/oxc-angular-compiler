@@ -28,7 +28,7 @@ use crate::evaluator::{DeclarationReference, EnumMember, Evaluator, FunctionValu
 use crate::ids::{ClassId, FileId};
 use crate::operators::Entries;
 use crate::parsed::ParsedFile;
-use crate::project::Project;
+use crate::project::{Project, SymbolKind};
 use crate::record::{
     ClassError, ClassRecord, Declaration, DeclarationKind, DirectiveRecord, Expression, Foreign,
     ForeignFile, FunctionExpression, InputTransform, Local, Name, Place, Referenced, Root,
@@ -178,7 +178,12 @@ fn read_again(project: &Project, class: ClassId) -> ClassRecord {
         let value = Evaluator::new(project).evaluate(class.file, &expression.value, Owner::None);
         to_value(project, class.file, expression.place, value)
     };
-    let files = Rc::new(ProjectFiles { project, file: class.file, owners: RefCell::default() });
+    let files = Rc::new(ProjectFiles {
+        project,
+        file: class.file,
+        owners: RefCell::default(),
+        nested: RefCell::default(),
+    });
     let template = |url: &str| read_template_of(project, class.file, url);
     let specifier = |owner| match project.owner(Some(owner)) {
         Owner::Module { specifier, .. } => Some(Name::from(specifier)),
@@ -283,6 +288,9 @@ fn foreign_file(project: &Project, file: FileId, owner: Owner<'_>) -> ForeignFil
     ForeignFile { file, owner: project.owning_module(owner) }
 }
 
+/// What the [path](ForeignRef::path) of something in a namespace starts with, which is no name.
+const NESTED: &str = "";
+
 /// The other files for the readers of the compiler.
 struct ProjectFiles<'p> {
     project: &'p Project,
@@ -291,6 +299,9 @@ struct ProjectFiles<'p> {
     /// The modules by which the compiler was told that something is known. It only knows their
     /// specifiers.
     owners: RefCell<Vec<Owner<'p>>>,
+    /// The classes and functions of namespaces that the compiler was told of. Their file has none by
+    /// their names.
+    nested: RefCell<Vec<Resolved<'p>>>,
 }
 
 impl OtherFiles for ProjectFiles<'_> {
@@ -328,6 +339,15 @@ impl OtherFiles for ProjectFiles<'_> {
             Some(value) => Some(self.to_static(&value)),
             None => Some(StaticValue::Dynamic),
         }
+    }
+
+    fn entity(&self, import: &str, path: &[&str]) -> Option<StaticValue> {
+        let mut imports = self.project.record(self.file)?.imports.iter();
+        let root = Root::Import(imports.position(|it| it.local == import)?.try_into().ok()?);
+        let path = path.iter().map(|&name| Name::from(name)).collect();
+        let symbol = SymbolRef::new(Root::Alias(Box::new(SymbolRef { root, path })));
+        let value = Evaluator::new(self.project).evaluate_symbol(self.file, &symbol);
+        Some(self.to_static(&value))
     }
 
     fn module(&self, module: &str) -> Option<ForeignRef> {
@@ -408,14 +428,56 @@ impl<'p> ProjectFiles<'p> {
         });
         let owner = owner.unwrap_or(Owner::None);
         let mut evaluator = Evaluator::new(self.project);
-        let Some((name, path)) = reference.path.split_first() else {
-            return Some(Resolved::Module { file, owner });
+        let (value, path) = match &reference.path[..] {
+            [] => return Some(Resolved::Module { file, owner }),
+            [start, index, _, path @ ..] if start == NESTED => {
+                (self.nested.borrow().get(index.parse::<usize>().ok()?)?.clone(), path)
+            }
+            [name, path @ ..] => (evaluator.evaluate_declaration(file, name, owner)?, path),
         };
-        let value = evaluator.evaluate_declaration(file, name, owner)?;
         let value = path
             .iter()
             .fold(value, |value, name| evaluator.evaluate_member(self.file, value, name));
         Some(value)
+    }
+
+    /// The path of a class for the compiler.
+    fn class_path(&self, class: ClassId, value: &Resolved<'p>) -> Vec<String> {
+        let record = self.project.incomplete_class(class);
+        let name = record.name.to_string();
+        if record.is_top_level { vec![name] } else { self.nested_path(value, name) }
+    }
+
+    /// Whether something is a function that its file does not have at the top level.
+    fn is_nested(&self, found: &DeclarationReference<'p>) -> bool {
+        found.function.is_some_and(|function| {
+            let declared = self.project.declared(found.file, &found.name);
+            !matches!(declared, Some(SymbolKind::Declaration(Declaration {
+                kind: DeclarationKind::Function(known),
+                ..
+            })) if std::ptr::eq(&raw const **known, function))
+        })
+    }
+
+    /// The path of something in a namespace: its place in the list, and its name for errors.
+    fn nested_path(&self, value: &Resolved<'p>, name: String) -> Vec<String> {
+        let is_same = |known: &Resolved<'p>| match (known, value) {
+            (Resolved::Class(known), Resolved::Class(class)) => {
+                known.class == class.class && known.owner == class.owner
+            }
+            (Resolved::Declaration(known), Resolved::Declaration(found)) => {
+                known.owner == found.owner
+                    && known.function.map(std::ptr::from_ref)
+                        == found.function.map(std::ptr::from_ref)
+            }
+            _ => false,
+        };
+        let mut nested = self.nested.borrow_mut();
+        let index = nested.iter().position(is_same).unwrap_or_else(|| {
+            nested.push(value.clone());
+            nested.len() - 1
+        });
+        vec![NESTED.to_owned(), index.to_string(), name]
     }
 
     /// A value as the compiler has it.
@@ -456,17 +518,23 @@ impl<'p> ProjectFiles<'p> {
             }
             Resolved::Module { file, owner } => reference(*file, Vec::new(), *owner, false, &[]),
             Resolved::Class(class) => {
-                let name = self.project.incomplete_class(class.class).name.to_string();
-                reference(class.class.file, vec![name], class.owner, class.is_synthetic, &[])
+                let path = self.class_path(class.class, value);
+                reference(class.class.file, path, class.owner, class.is_synthetic, &[])
             }
             Resolved::Declaration(found) if found.is_global => {
                 StaticValue::Global(found.name.to_string())
             }
             Resolved::Declaration(found) => {
-                let class = found.class.map(|index| ClassId { file: found.file, index });
-                let class =
-                    class.map(|class| self.project.incomplete_class(class).name.to_string());
-                let path = class.into_iter().chain([found.name.to_string()]).collect();
+                let name = found.name.to_string();
+                let path = if let Some(index) = found.class {
+                    let class = ClassId { file: found.file, index };
+                    let of_class = Resolved::Class(Reference::to(class));
+                    self.class_path(class, &of_class).into_iter().chain([name]).collect()
+                } else if self.is_nested(found) {
+                    self.nested_path(value, name)
+                } else {
+                    vec![name]
+                };
                 reference(found.file, path, found.owner, found.is_synthetic, &found.named_in)
             }
             Resolved::Function(function) => {

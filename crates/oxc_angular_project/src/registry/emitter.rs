@@ -79,8 +79,10 @@ struct Target<'p> {
     file: FileId,
     name: &'p str,
     owner: Owner<'p>,
-    /// Whether other files can name it.
+    /// Whether it is no member of a namespace, which only an `import A = B.C` exports.
     is_top_level: bool,
+    /// The class, if it is one.
+    class: Option<ClassId>,
 }
 
 impl EmitInto {
@@ -115,6 +117,7 @@ impl<'p> Registry<'p> {
             name: &class.name,
             owner: reference.owner,
             is_top_level: class.is_top_level,
+            class: Some(reference.class),
         };
         self.emit(&target, into, flags)
     }
@@ -171,12 +174,12 @@ impl<'p> Registry<'p> {
         }
         let unknown = || "Unable to resolve a type reference.".to_owned();
         let symbol = self.project().resolve(file, name).ok_or_else(unknown)?;
-        let (name, is_top_level) = match symbol.kind {
-            SymbolKind::Class(class) => {
-                let class = self.class(class);
-                (class.name.as_str(), class.is_top_level)
+        let (name, is_top_level, class) = match symbol.kind {
+            SymbolKind::Class(id) => {
+                let class = self.class(id);
+                (class.name.as_str(), class.is_top_level, Some(id))
             }
-            SymbolKind::Declaration(declaration) => (declaration.name.as_str(), true),
+            SymbolKind::Declaration(declaration) => (declaration.name.as_str(), true, None),
             SymbolKind::Member(..) | SymbolKind::Module | SymbolKind::Global(_) => {
                 return Err(unknown());
             }
@@ -187,7 +190,7 @@ impl<'p> Registry<'p> {
             return Ok(Emitted::Local(name));
         }
         let owner = if symbol.owner == Owner::None { owner } else { symbol.owner };
-        self.emit(&Target { file: symbol.file, name, owner, is_top_level }, into, flags)
+        self.emit(&Target { file: symbol.file, name, owner, is_top_level, class }, into, flags)
     }
 
     fn emit(
@@ -272,8 +275,11 @@ impl<'p> Registry<'p> {
 
     /// The name by which a file exports something (`findExportedNameOfNode`).
     fn exported_name(&self, target: &Target<'p>, file: FileId) -> Option<&'p str> {
-        let exports = target.is_top_level.then(|| self.project().exports(file))?;
-        exports.name_of(target.file, target.name)
+        if target.is_top_level {
+            self.project().exports(file).name_of(target.file, target.name)
+        } else {
+            self.project().alias_of(file, target.class?)
+        }
     }
 
     /// Whether the bounds of the type parameters of a class can be written into a file

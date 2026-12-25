@@ -22,9 +22,9 @@ use oxc_angular_compiler::component::metadata_reader::{
 use oxc_ast::AstKind;
 use oxc_ast::ast::{
     Argument, ArrayExpressionElement, BindingPattern, CallExpression, ChainElement, Expression,
-    Function, LogicalOperator, ObjectPropertyKind, PropertyKey, Statement, TSLiteral, TSSignature,
-    TSType, TSTypeName, TSTypeOperatorOperator, TSTypeQueryExprName, UnaryOperator,
-    VariableDeclarator,
+    Function, LogicalOperator, ObjectPropertyKind, PropertyKey, Statement,
+    TSImportEqualsDeclaration, TSLiteral, TSSignature, TSType, TSTypeName, TSTypeOperatorOperator,
+    TSTypeQueryExprName, UnaryOperator, VariableDeclarator,
 };
 use oxc_ast_visit::{Visit, walk};
 use oxc_span::{GetSpan, Span};
@@ -33,8 +33,8 @@ use rustc_hash::FxHashMap;
 
 use super::host_bindings::computed_name;
 use super::names::{
-    Bound, CORE, ElementKey, Meaning, Names, ScopeId, StaticNode, add_names, path_to_binding,
-    static_members,
+    AliasTarget, Bound, CORE, ElementKey, Meaning, Names, ScopeId, StaticNode, add_names,
+    path_to_binding, static_members,
 };
 use super::values::{enum_member_name, expand_forward_ref, returned};
 use crate::diagnostics::{Diagnostic, RelatedInformation};
@@ -666,7 +666,7 @@ impl Frame<'_, '_, '_, '_> {
                 self.bound(name, bound, span, &Context { scope, ..context.clone() })
             }
             Meaning::Import(import) => {
-                let value = self.imported(import, context);
+                let value = self.imported(&SymbolRef::new(Root::Import(import)), context);
                 value.unwrap_or_else(|| self.dynamic(span, Reason::UnknownIdentifier))
             }
             Meaning::Parameter => {
@@ -710,11 +710,34 @@ impl Frame<'_, '_, '_, '_> {
         })
     }
 
+    /// What `import A = B.C` names. `None` if there is no such thing.
+    fn alias(
+        &self,
+        import: &TSImportEqualsDeclaration<'_>,
+        span: Span,
+        context: &Context<'_>,
+    ) -> Option<Explained> {
+        let depth = &self.explainer.depth;
+        if depth.get() > MAX_DEPTH {
+            return None;
+        }
+        depth.set(depth.get() + 1);
+        let value = self.names.alias(import, context.scope).and_then(|target| match target {
+            AliasTarget::Name(scope, name) => {
+                Some(self.declared(name, span, &Context { scope, ..context.clone() }))
+            }
+            AliasTarget::Symbol(symbol) => {
+                self.imported(&SymbolRef::new(Root::Alias(Box::new(symbol))), context)
+            }
+        });
+        depth.set(depth.get() - 1);
+        value
+    }
+
     /// What an import leads to. `None` if there is no such thing.
-    fn imported(&self, import: u32, context: &Context<'_>) -> Option<Explained> {
-        let symbol = SymbolRef::new(Root::Import(import));
+    fn imported(&self, symbol: &SymbolRef, context: &Context<'_>) -> Option<Explained> {
         let project = self.explainer.project;
-        let (found, []) = project.resolve_with(self.file, &symbol, &mut |_| {})? else {
+        let (found, []) = project.resolve_with(self.file, symbol, &mut |_| {})? else {
             return None;
         };
         let owner = match found.owner {
@@ -848,7 +871,9 @@ impl Frame<'_, '_, '_, '_> {
                 let value = self.reference(name, node, declaration.id.span, context);
                 with_target(value, Target::Node)
             }
-            Bound::Alias(_) => self.dynamic(span, Reason::UnknownIdentifier),
+            Bound::Alias(import) => self
+                .alias(import, span, context)
+                .unwrap_or_else(|| self.dynamic(span, Reason::UnknownIdentifier)),
             Bound::Expression(expression) => self.visit(expression, context),
             Bound::UnnamedClass(class) => {
                 let node = self.statement(context.scope, class.span);

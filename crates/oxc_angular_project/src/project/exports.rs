@@ -361,6 +361,7 @@ impl Project {
             Root::Class(index) => own(SymbolKind::Class(ClassId { file, index: *index })),
             Root::Declaration(name) => own(self.declared(file, name)?),
             Root::Global(name) => Symbol { owner: Owner::Ambient, ..own(SymbolKind::Global(name)) },
+            Root::Alias(symbol) => self.aliased(file, symbol, visit)?,
             Root::TypeParameter(_) => return None,
             Root::Foreign(foreign) => {
                 let origin = foreign.origin;
@@ -368,43 +369,95 @@ impl Project {
                 let kind = kind_of(origin.file, &foreign.declaration);
                 Symbol { file: origin.file, kind, owner: self.owner(origin.owner) }
             }
-            Root::Import(index) => {
-                let record = self.record(file)?;
-                let binding = record.imports.get(*index as usize)?;
-                let target = self.module(file, binding.module)?;
-                visit(target);
-                let specifier = record.modules[binding.module as usize].as_str();
-                let owner = if specifier.starts_with('.') {
-                    Owner::None
-                } else {
-                    Owner::Module { specifier, from: file }
-                };
-                let module = Symbol { file: target, kind: SymbolKind::Module, owner };
-                match &binding.imported {
-                    Some(name) => self.exported(module, name, visit)?,
-                    None => module,
-                }
-            }
+            Root::Import(index) => self.imported(file, *index, visit)?,
         };
         while let Some((name, rest)) = path.split_first() {
-            at = match at.kind {
-                SymbolKind::Module => self.exported(at, name, visit)?,
-                SymbolKind::Class(class) => {
-                    let statics = &self.incomplete_class(class).statics;
-                    let Some((_, member)) = statics.iter().find(|(known, _)| known == name) else {
-                        break;
-                    };
-                    Symbol { kind: SymbolKind::Member(class, member), ..at }
-                }
-                SymbolKind::Declaration(Declaration {
-                    kind: DeclarationKind::Namespace(members),
-                    ..
-                }) => Symbol { kind: member(at.file, members, name)?, ..at },
-                _ => break,
-            };
+            let Some(member) = self.member_symbol(at, name, visit)? else { break };
+            at = member;
             path = rest;
         }
         Some((at, path))
+    }
+
+    /// The name by which to import a class of a namespace, which a file exports as `import A = B.C`.
+    pub(crate) fn alias_of(&self, file: FileId, class: ClassId) -> Option<&str> {
+        let exports = self.exports(file);
+        let is_class = |name: &&Name| match exports.by_name.get(name.as_str()) {
+            Some(ExportedSymbol::Declaration { file, name }) => {
+                matches!(self.declared(*file, name), Some(SymbolKind::Class(known)) if known == class)
+            }
+            _ => false,
+        };
+        // Like for others, the last one is it, unless there is one with the name of the class.
+        let name = &self.incomplete_class(class).name;
+        let own = exports.order.iter().find(|known| *known == name).filter(is_class);
+        own.or_else(|| exports.order.iter().rev().find(is_class)).map(Name::as_str)
+    }
+
+    /// What `import A = ns.B` names, by the import that it starts with. ngtsc does not see that it is
+    /// an import (`getImportOfIdentifier`), so it has no owner.
+    pub(crate) fn aliased(
+        &self,
+        file: FileId,
+        symbol: &SymbolRef,
+        visit: &mut dyn FnMut(FileId),
+    ) -> Option<Symbol<'_>> {
+        let Root::Import(index) = symbol.root else { return None };
+        let mut at = self.imported(file, index, visit)?;
+        for name in &symbol.path {
+            at = self.member_symbol(at, name, visit)??;
+        }
+        Some(Symbol { owner: Owner::None, ..at })
+    }
+
+    /// What an import of a file binds.
+    fn imported(
+        &self,
+        file: FileId,
+        index: u32,
+        visit: &mut dyn FnMut(FileId),
+    ) -> Option<Symbol<'_>> {
+        let record = self.record(file)?;
+        let binding = record.imports.get(index as usize)?;
+        let target = self.module(file, binding.module)?;
+        visit(target);
+        let specifier = record.modules[binding.module as usize].as_str();
+        let owner = if specifier.starts_with('.') {
+            Owner::None
+        } else {
+            Owner::Module { specifier, from: file }
+        };
+        let module = Symbol { file: target, kind: SymbolKind::Module, owner };
+        match &binding.imported {
+            Some(name) => self.exported(module, name, visit),
+            None => Some(module),
+        }
+    }
+
+    /// The member of a symbol. `None` if there is none, and `Some(None)` if only the value of the
+    /// symbol says it.
+    fn member_symbol<'p>(
+        &'p self,
+        at: Symbol<'p>,
+        name: &str,
+        visit: &mut dyn FnMut(FileId),
+    ) -> Option<Option<Symbol<'p>>> {
+        let kind = match at.kind {
+            SymbolKind::Module => return self.exported(at, name, visit).map(Some),
+            SymbolKind::Class(class) => {
+                let mut statics = self.incomplete_class(class).statics.iter();
+                match statics.find(|(known, _)| known == name) {
+                    Some((_, member)) => SymbolKind::Member(class, member),
+                    None => return Some(None),
+                }
+            }
+            SymbolKind::Declaration(Declaration {
+                kind: DeclarationKind::Namespace(members),
+                ..
+            }) => member(at.file, members, name)?,
+            _ => return Some(None),
+        };
+        Some(Some(Symbol { kind, ..at }))
     }
 
     /// An export of a file, by its name.

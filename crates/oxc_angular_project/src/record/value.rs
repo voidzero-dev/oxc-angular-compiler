@@ -278,6 +278,9 @@ pub enum Root {
     Import(u32),
     /// A name that the file neither declares nor imports.
     Global(Name),
+    /// What `import A = ns.B` names, which starts with an import: a declaration, and not the member
+    /// of a value.
+    Alias(Box<SymbolRef>),
     /// A type parameter of the class. Only in a type.
     TypeParameter(Name),
     /// Something that another file declares. Not in the record that is made from a file: only in a
@@ -307,6 +310,13 @@ impl Foreign {
         let function = FunctionRecord { returns: Returned::unknown(), transform };
         let kind = DeclarationKind::Function(Box::new(function));
         Self { origin, declaration: Declaration { name, kind }, is_named }
+    }
+}
+
+impl Root {
+    /// Whether the files that this one imports decide what it is.
+    pub fn is_imported(&self) -> bool {
+        matches!(self, Self::Import(_) | Self::Alias(_))
     }
 }
 

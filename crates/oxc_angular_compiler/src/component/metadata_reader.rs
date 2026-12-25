@@ -70,6 +70,9 @@ pub trait OtherFiles {
     /// What `import * as namespace` is, if that is not the object of the exports of a module.
     fn namespace(&self, module: &str) -> Option<StaticValue>;
 
+    /// What `ns.A.B` is in `import name = ns.A.B`, for an import `ns` of the file.
+    fn entity(&self, import: &str, path: &[&str]) -> Option<StaticValue>;
+
     /// A module itself (`import * as namespace`).
     fn module(&self, module: &str) -> Option<ForeignRef>;
 
@@ -145,6 +148,10 @@ impl ImportValueResolver for Resolver<'_> {
             return None;
         };
         files.namespace(module)
+    }
+
+    fn entity(&self, import: &str, path: &[&str]) -> Option<StaticValue> {
+        self.ask(|files| files.entity(import, path))
     }
 
     fn module(&self, module: &str) -> Option<ForeignRef> {

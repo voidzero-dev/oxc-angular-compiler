@@ -8,15 +8,16 @@ use oxc_angular_binder::offsets::SourceRange;
 use oxc_ast::ast::{
     AssignmentTarget, Class, Declaration as DeclarationNode, ExportDefaultDeclarationKind,
     Expression, FormalParameters, Function, IdentifierReference, ObjectExpression,
-    ObjectPropertyKind, PropertyKey, Statement, TSModuleReference, TSTypeParameterDeclaration,
+    ObjectPropertyKind, PropertyKey, Statement, TSImportEqualsDeclaration, TSModuleReference,
+    TSTypeParameterDeclaration,
 };
 use oxc_span::Span;
 use rustc_hash::FxHashSet;
 
 use super::injection::constructor;
 use super::names::{
-    Bound, ClassNode, Declared, Meaning, Names, ScopeId, StaticNode, add_names, export_name,
-    local_name, static_members,
+    AliasTarget, Bound, ClassNode, Declared, MAX_ALIASES, Meaning, Names, ScopeId, StaticNode,
+    add_names, export_name, local_name, static_members,
 };
 use super::types::{TypeScope, print_type, type_parameters};
 use super::values::Interpreter;
@@ -91,16 +92,20 @@ impl<'a> Exports<'a> {
         // Without such a statement, all that is declared in a declaration file is exported.
         let mut is_explicit = !names.is_declaration_file;
         let mut declared = Vec::new();
+        let mut has_aliases = false;
         for statement in statements {
             match statement {
                 Statement::ImportDeclaration(_) => self.is_module = true,
                 Statement::TSImportEqualsDeclaration(import) => {
+                    has_aliases = true;
                     let module = &import.module_reference;
                     self.is_module |=
                         matches!(module, TSModuleReference::ExternalModuleReference(_));
                 }
                 Statement::ExportDeclaration(export) => {
                     self.is_module = true;
+                    has_aliases |=
+                        matches!(export.declaration, DeclarationNode::TSImportEqualsDeclaration(_));
                     add_declared(&export.declaration, &mut |name| {
                         if self.locals.insert(name) {
                             self.add(Name::from(name), ExportTarget::Local(Name::from(name)));
@@ -175,6 +180,9 @@ impl<'a> Exports<'a> {
                     }
                 });
             }
+        }
+        if has_aliases {
+            self.follow_aliases(names);
         }
         if !self.is_module && is_script(names.file.path) {
             self.read_common_js(names);
@@ -283,6 +291,37 @@ impl<'a> Exports<'a> {
         self.add(Name::from(name), ExportTarget::Local(Name::from(target)));
     }
 
+    /// An `import A = B.C` that is exported is an export of what it names, if other files can name
+    /// that (`getAliasedSymbol`).
+    fn follow_aliases(&mut self, names: &Names<'_, 'a>) {
+        for export in &mut self.named {
+            // An alias can lead to itself.
+            for _ in 0..MAX_ALIASES {
+                let ExportTarget::Local(local) = &export.target else { break };
+                let declared = names.bindings(ScopeId::FILE).get(local.as_str());
+                let Some(Bound::Alias(import)) = declared.and_then(|it| it.value) else { break };
+                let target = match names.alias(import, ScopeId::FILE) {
+                    Some(AliasTarget::Name(ScopeId::FILE, name)) => {
+                        self.locals.insert(name);
+                        ExportTarget::Local(Name::from(name))
+                    }
+                    Some(AliasTarget::Symbol(SymbolRef { root: Root::Import(place), path })) => {
+                        let import = &names.imports[place as usize];
+                        match (&*path, &import.imported) {
+                            ([], _) => ExportTarget::Local(import.local.clone()),
+                            ([name], None) => {
+                                ExportTarget::From { module: import.module, name: name.clone() }
+                            }
+                            _ => break,
+                        }
+                    }
+                    _ => break,
+                };
+                export.target = target;
+            }
+        }
+    }
+
     fn add(&mut self, name: Name, target: ExportTarget) {
         self.named.push(Export { name, target });
     }
@@ -382,9 +421,7 @@ impl<'a> Reader<'_, '_, '_, 'a> {
                     FunctionRecord { returns: Returned::unknown(), transform }
                 }))
             }
-            Some(Bound::Alias(_)) => {
-                DeclarationKind::Variable(self.values.evaluate_name(name, scope))
-            }
+            Some(Bound::Alias(import)) => self.aliased(name, import, scope, is_visible),
             Some(Bound::Expression(expression)) => {
                 DeclarationKind::Variable(self.values.evaluate_constant(expression, scope))
             }
@@ -398,6 +435,32 @@ impl<'a> Reader<'_, '_, '_, 'a> {
                 }
             }
         }
+    }
+
+    /// What `import A = B.C` names. For the file that declares it, it is the same.
+    fn aliased(
+        &self,
+        name: &'a str,
+        mut import: &'a TSImportEqualsDeclaration<'a>,
+        declared_in: ScopeId,
+        is_visible: bool,
+    ) -> DeclarationKind {
+        let mut scope = declared_in;
+        // An alias can lead to itself.
+        for _ in 0..MAX_ALIASES {
+            let Some(AliasTarget::Name(at, name)) = self.names.alias(import, scope) else {
+                // The reader of the metadata asks for an imported one too, so it is always known.
+                return DeclarationKind::Variable(self.values.evaluate_name(name, declared_in));
+            };
+            match self.names.bindings(at).get(name) {
+                Some(Declared { value: Some(Bound::Alias(next)), .. }) => {
+                    (import, scope) = (next, at);
+                }
+                Some(declared) => return self.declaration(name, declared, at, is_visible),
+                None => break,
+            }
+        }
+        DeclarationKind::Variable(Value::UNKNOWN)
     }
 
     fn function(

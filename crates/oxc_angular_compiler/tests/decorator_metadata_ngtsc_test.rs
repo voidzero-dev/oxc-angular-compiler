@@ -1036,6 +1036,28 @@ fn file_namespaces_and_aliases_are_not_assumed_to_be_global_functions() {
     assert!(strip(&result.code).contains(r#"inputs:{x:[2,"x","x",f]}"#), "{}", result.code);
 }
 
+/// `import A = B` stands for the enum `B`, and for the class `B` when a
+/// namespace has its name, however many aliases lead there. ngtsc 22.3.4
+/// reads their members like those of `B`.
+#[test]
+fn import_equals_aliases_of_enums_and_classes_are_read() {
+    let source = "import {Directive} from '@angular/core';
+enum E { A = 'a' }
+class K { static s = 'k'; }
+namespace K { export const z = 'z'; }
+import E2 = E;
+import E3 = E2;
+import K2 = K;
+namespace N { export import E4 = E3; export import K3 = K2; }
+import K4 = N.K3;
+@Directive({selector: `[${E2.A}-${E3.A}-${K2.s}-${K4.s}]`})
+export class Dir {}
+";
+    let result = transform(source);
+    assert_eq!(errors(&result, source), vec![]);
+    assert!(strip(&result.code).contains(r#"selectors:[["","a-a-k-k",""]]"#), "{}", result.code);
+}
+
 /// A shorthand `{ transform }` naming a global is looked up through
 /// TypeScript's shorthand symbol, which ngtsc 22.1.7 never accepts as a
 /// transform: "could not be determined statically" when nothing declares

@@ -673,7 +673,7 @@ impl<'a> DecoratedClass<'_, '_, '_, 'a> {
                 None => function.transform.clone(),
             },
             Value::Reference(function) => match &function.symbol.root {
-                Root::Import(_) | Root::Foreign(_) => {
+                Root::Import(_) | Root::Alias(_) | Root::Foreign(_) => {
                     let Referenced { symbol, named_by, place, .. } = &**function;
                     return foreign(symbol, named_by, *place);
                 }

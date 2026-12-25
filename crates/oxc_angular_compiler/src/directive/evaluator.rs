@@ -176,8 +176,8 @@ struct NamespaceBlock<'a> {
 enum Qualified<'a> {
     /// The value `X` declared (and exported) in a namespace block.
     Declared(usize, &'a str),
-    /// The (instantiated) namespace `X`, and its id.
-    Namespace(&'a str, usize),
+    /// The (instantiated) namespace `X`, its id, and the block it's in.
+    Namespace(&'a str, usize, usize),
     /// Nothing TypeScript can resolve: `X` isn't exported, or doesn't exist.
     Missing,
 }
@@ -1035,6 +1035,39 @@ impl<'a> Declarations<'a> {
         Some(id)
     }
 
+    /// Whether `name`, declared in the block `from` or at the top level, is
+    /// what TypeScript looks for as `B` of `import A = B`: a namespace, an
+    /// enum, or an alias of one. An alias of an import counts as one.
+    fn is_namespace_or_enum(&self, from: Option<usize>, name: &str, depth: u16) -> bool {
+        if depth > MAX_ALIASES {
+            return false;
+        }
+        let declarations = self.declarations(from);
+        let Some(reference) = declarations.aliases.get(name) else {
+            return declarations.enums.contains_key(name)
+                || self.namespace_of(from, name, depth).is_some();
+        };
+        match reference {
+            TSModuleReference::IdentifierReference(id) => {
+                let name = id.name.as_str();
+                let from = from.and_then(|from| self.declaring_block(from, name));
+                (from.is_none() && self.imports.contains_key(name))
+                    || self.is_namespace_or_enum(from, name, depth + 1)
+            }
+            TSModuleReference::QualifiedName(q) => {
+                let qualified = qualified_parts(q).map(|parts| self.qualified(from, &parts));
+                match qualified {
+                    Some(Some(Qualified::Declared(b, member))) => {
+                        self.is_namespace_or_enum(Some(b), member, depth + 1)
+                    }
+                    Some(None | Some(Qualified::Namespace(..))) => true,
+                    Some(Some(Qualified::Missing)) | None => false,
+                }
+            }
+            TSModuleReference::ExternalModuleReference(_) => true,
+        }
+    }
+
     /// The declarations of the block `block`, or of the top level for `None`.
     fn declarations(&self, block: Option<usize>) -> &Declarations<'a> {
         block.map_or(self, |b| &self.blocks[b].scope)
@@ -1066,9 +1099,52 @@ impl<'a> Declarations<'a> {
             return Some(Qualified::Missing);
         };
         Some(match self.blocks[b].namespaces.get(last) {
-            Some(id) => Qualified::Namespace(last, *id),
+            Some(id) => Qualified::Namespace(last, *id, b),
             None => Qualified::Declared(b, last),
         })
+    }
+
+    /// The import the entity `parts` (`["A", "B", "X"]` for `A.B.X`), written
+    /// in `from`, starts with, and the names that are read from it. `None`
+    /// when the file declares the entity.
+    #[cfg(feature = "cross_file_elision")]
+    fn imported_entity(
+        &self,
+        from: Option<usize>,
+        parts: &[&'a str],
+        depth: u16,
+    ) -> Option<(&'a str, std::vec::Vec<&'a str>)> {
+        if depth > MAX_ALIASES {
+            return None;
+        }
+        let (head, mut rest) = parts.split_first()?;
+        let mut name = *head;
+        let mut block = from.and_then(|from| self.declaring_block(from, name));
+        if block.is_none() && !self.declares(name) && self.imports.contains_key(name) {
+            return Some((name, rest.to_vec()));
+        }
+        loop {
+            if let Some(reference) = self.declarations(block).aliases.get(name) {
+                let parts = match reference {
+                    TSModuleReference::IdentifierReference(id) => std::vec![id.name.as_str()],
+                    TSModuleReference::QualifiedName(q) => qualified_parts(q)?,
+                    TSModuleReference::ExternalModuleReference(_) => {
+                        return block.is_none().then(|| (name, rest.to_vec()));
+                    }
+                };
+                if let Some((import, mut path)) = self.imported_entity(block, &parts, depth + 1) {
+                    path.extend(rest);
+                    return Some((import, path));
+                }
+            }
+            // The alias can be in a namespace of the file.
+            let namespace = match block {
+                Some(b) if name != *head => *self.blocks[b].namespaces.get(name)?,
+                _ => self.namespace_of(block, name, depth)?,
+            };
+            (name, rest) = rest.split_first().map(|(name, rest)| (*name, rest))?;
+            block = Some(self.exporting_block(namespace, name)?);
+        }
     }
 
     fn declaration(&mut self, decl: &'a Declaration<'a>, exported: bool, span: Span) {
@@ -1738,6 +1814,7 @@ pub struct ForeignRef {
     pub file: String,
     /// The name the file declares it by at its top level, and for a static
     /// method its own name (`["K", "make"]`). Empty for the module itself.
+    /// Before the name can be what the resolver finds something else by.
     pub path: Vec<String>,
     /// The non-relative module specifier it was reached through, if any
     /// (ngtsc's `bestGuessOwningModule`).
@@ -1978,6 +2055,14 @@ pub(crate) trait ImportValueResolver {
     /// an `export =`, or dynamic for a JSON file and for what has no types.
     fn namespace(&self, module: &str) -> Option<StaticValue> {
         let _ = module;
+        None
+    }
+
+    /// What `import.A.B` is in an import-equals alias of the resolver's file:
+    /// a symbol, and not what a value has by the names. `import` is what the
+    /// file calls an import.
+    fn entity(&self, import: &str, path: &[&str]) -> Option<StaticValue> {
+        let _ = (import, path);
         None
     }
 
@@ -3188,19 +3273,7 @@ impl<'s, 'a> Evaluator<'s, 'a> {
                 None if let Some(value) =
                     self.resolver().and_then(|resolver| resolver.namespace(import.module)) =>
                 {
-                    match value {
-                        StaticValue::Reference(target) => Value::Reference {
-                            name: target.declared_name().unwrap_or(name).into(),
-                            kind: RefKind::Import {
-                                namespace_member: false,
-                                local: Some(name),
-                                namespace: None,
-                                named: NamedBy::Nothing,
-                                target: Some(target),
-                            },
-                        },
-                        value => value.to_value_of(name, self.forward_refs),
-                    }
+                    self.imported_value(value, name)
                 }
                 None => Value::Module { specifier: import.module, local: name },
             };
@@ -3215,6 +3288,24 @@ impl<'s, 'a> Evaluator<'s, 'a> {
             "globalThis" => Value::Dynamic,
             _ if scope.unread.contains(name) => Value::Dynamic,
             _ => Value::Reference { name: name.into(), kind: RefKind::Ambient },
+        }
+    }
+
+    /// What is imported as `name`, by its value.
+    #[cfg(feature = "cross_file_elision")]
+    fn imported_value(&self, value: StaticValue, name: &'a str) -> Value<'a> {
+        match value {
+            StaticValue::Reference(target) => Value::Reference {
+                name: target.declared_name().unwrap_or(name).into(),
+                kind: RefKind::Import {
+                    namespace_member: false,
+                    local: Some(name),
+                    namespace: None,
+                    named: NamedBy::Nothing,
+                    target: Some(target),
+                },
+            },
+            value => value.to_value_of(name, self.forward_refs),
         }
     }
 
@@ -3241,7 +3332,7 @@ impl<'s, 'a> Evaluator<'s, 'a> {
             return Some(Value::Reference { name: name.into(), kind: RefKind::Class(class) });
         }
         if let Some(reference) = scope.aliases.get(name) {
-            return Some(self.alias(block, reference, depth));
+            return Some(self.alias(block, name, reference, depth));
         }
         let namespace = match block {
             Some(b) => file.blocks[b]
@@ -3255,12 +3346,14 @@ impl<'s, 'a> Evaluator<'s, 'a> {
             .map(|id| file.namespace_reference(name, *id))
     }
 
-    /// The value of an import-equals alias declared in `block`: what its
-    /// entity names (`import f = NS.f` is `NS.f`), resolved where the alias
-    /// is written. Another module's (`import m = require('m')`) is dynamic.
+    /// The value of the import-equals alias `name` declared in `block`: what
+    /// its entity names (`import f = NS.f` is `NS.f`), resolved where the
+    /// alias is written. Another module's (`import m = require('m')`) is
+    /// dynamic, unless the classes are only checked.
     fn alias(
         &self,
         block: Option<usize>,
+        name: &'a str,
         reference: &'a TSModuleReference<'a>,
         depth: u16,
     ) -> Value<'a> {
@@ -3270,25 +3363,45 @@ impl<'s, 'a> Evaluator<'s, 'a> {
         let depth = depth + 1;
         let scope = self.consts.scope();
         let parts = match reference {
-            // TypeScript resolves `import A = B` only as a namespace.
+            // TypeScript resolves `import A = B` only as a namespace or enum.
             TSModuleReference::IdentifierReference(id) => {
-                return match scope.namespace_of(block, id.name.as_str(), 0) {
-                    Some(ns) if scope.instantiated.contains(&ns) => {
-                        scope.namespace_reference(scope.namespace_names[ns], ns)
-                    }
-                    _ => Value::Dynamic,
-                };
+                let entity = id.name.as_str();
+                let from = block.and_then(|from| scope.declaring_block(from, entity));
+                if scope.is_namespace_or_enum(from, entity, 0) {
+                    return self.declared(from, entity, depth).unwrap_or(Value::Dynamic);
+                }
+                Some(vec![entity])
             }
             TSModuleReference::QualifiedName(q) => qualified_parts(q),
+            #[cfg(feature = "cross_file_elision")]
+            TSModuleReference::ExternalModuleReference(module)
+                if let Some(resolver) = self.resolver()
+                    && resolver.checks_only()
+                    && let Some(specifier) = module.expression.value.as_str() =>
+            {
+                return match resolver.namespace(specifier) {
+                    Some(value) => self.imported_value(value, name),
+                    None => Value::Module { specifier, local: name },
+                };
+            }
             TSModuleReference::ExternalModuleReference(_) => None,
         };
-        match parts.and_then(|parts| scope.qualified(block, &parts)) {
-            Some(Qualified::Declared(b, member)) => {
-                self.declared(Some(b), member, depth).unwrap_or(Value::Dynamic)
+        let Some(parts) = parts else { return Value::Dynamic };
+        match scope.qualified(block, &parts) {
+            Some(Qualified::Declared(b, member) | Qualified::Namespace(member, _, b)) => {
+                return self.declared(Some(b), member, depth).unwrap_or(Value::Dynamic);
             }
-            Some(Qualified::Namespace(name, id)) => scope.namespace_reference(name, id),
-            _ => Value::Dynamic,
+            Some(Qualified::Missing) => return Value::Dynamic,
+            None => {}
         }
+        #[cfg(feature = "cross_file_elision")]
+        if let Some(resolver) = self.resolver()
+            && let Some((import, path)) = scope.imported_entity(block, &parts, 0)
+            && let Some(value) = resolver.entity(import, &path)
+        {
+            return self.imported_value(value, name);
+        }
+        Value::Dynamic
     }
 
     /// A variable's or enum's value, evaluated once.
@@ -3530,7 +3643,7 @@ impl<'s, 'a> Evaluator<'s, 'a> {
                         Some(Qualified::Declared(b, member)) => {
                             return self.declared(Some(b), member, depth).unwrap_or(Value::Dynamic);
                         }
-                        Some(Qualified::Namespace(name, id)) => {
+                        Some(Qualified::Namespace(name, id, _)) => {
                             return scope.namespace_reference(name, id);
                         }
                         Some(Qualified::Missing) => return Value::Dynamic,
