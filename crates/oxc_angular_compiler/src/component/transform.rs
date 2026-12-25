@@ -6122,7 +6122,14 @@ fn transform_angular_file_aot(
                     // Check if this import is type-only using the original import path.
                     // Resolves the file and checks if the exported symbol is an interface
                     // or type alias. Unresolvable imports return false (conservative).
-                    if analyzer.is_type_only_import(source, imported_name, file_path) {
+                    // A class behind an `export type` is still the token of a
+                    // constructor parameter for ngtsc.
+                    if analyzer.is_type_only_import(source, imported_name, file_path)
+                        && !matches!(
+                            analyzer.export_end(source, &[imported_name], file_path),
+                            (super::cross_file_elision::PathEnd::Value, _)
+                        )
+                    {
                         type_only.insert(local_name.to_string(), true);
                     }
                 }
