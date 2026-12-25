@@ -1,3 +1,4 @@
+import { existsSync } from 'node:fs'
 import { stat } from 'node:fs/promises'
 
 import type { ViteDevServer } from 'vite'
@@ -20,12 +21,15 @@ interface FileChange {
 
 /**
  * Finds the changes of files that no page is told of, which would keep what was made of the file
- * before them:
+ * before them, or the error of a missing one:
  *
  * - Vite's watcher drops a change in the 50 ms after another one of the file: when an editor
  *   formats a file it saved, or when an error is undone.
  * - The plugin tells about the modules that it knows to be compiled from the file. It learns that
  *   of a new one when that is compiled, which may have read the file before the change.
+ * - It tells about a file that is created if a module failed to compile. One may fail after that
+ *   which did not find the file. And the watcher does not report the file when it was told to
+ *   watch it, as one of the component, just before it noticed.
  *
  * They are reported through the watcher, so that Vite and all caches learn of them.
  */
@@ -34,6 +38,10 @@ export class FileChanges {
   readonly #changes = new Map<string, FileChange>()
   /** The files whose last change is reported again, and since when they are as they are. */
   readonly #repeated = new Map<string, number>()
+  /** The last file that was created, and when. */
+  #created: { file: string; at: number } | undefined
+  /** The files that were not there the last time a component was compiled from them. */
+  readonly missing = new Set<string>()
   readonly #readersOf: (file: string) => Set<string>
 
   /** `readersOf` tells the modules that are now known to be compiled from a file. */
@@ -58,6 +66,23 @@ export class FileChanges {
     this.#changes.set(file, change)
     change.state = await stateOf(file, isText)
     if (at === undefined) change.at = performance.now()
+  }
+
+  /** Vite hands over that `file` was created. */
+  addCreated(file: string): void {
+    this.#created = { file, at: performance.now() }
+  }
+
+  /**
+   * A module failed to compile, which began at `startedAt`. Reports the creation of a file that
+   * it may have missed.
+   */
+  addFailure(startedAt: number, server: ViteDevServer): void {
+    let file = [...this.missing].find((name) => existsSync(name))
+    if (file !== undefined) this.missing.delete(file)
+    else if (this.#created && this.#created.at >= startedAt) file = this.#created.file
+    // After the caller has recorded the failure.
+    if (file !== undefined) setTimeout(() => server.watcher.emit('add', file)).unref?.()
   }
 
   /** Reports a change of `file` that the watcher dropped after the last one. */

@@ -1304,6 +1304,18 @@ function pluginsOfBuild(options: PluginOptions, shared: SharedState): Plugin[] {
     return watchMode ? readModifiedFile(file) : readFile(file, 'utf-8')
   }
 
+  // The text of a template or stylesheet, for a component.
+  async function readResource(file: string): Promise<string> {
+    try {
+      const text = await readSource(file)
+      fileChanges.missing.delete(file)
+      return text
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === 'ENOENT') fileChanges.missing.add(file)
+      throw error
+    }
+  }
+
   /**
    * The config for `preprocessCSS` in `environment`: the one that its CSS plugin of Vite was made
    * for, the first that has the plugin (with `builder.sharedPlugins`, all do). For any other, Vite
@@ -1867,7 +1879,7 @@ function pluginsOfBuild(options: PluginOptions, shared: SharedState): Plugin[] {
       let content = resourceCache.get(normalizedTemplatePath)
       if (!content) {
         try {
-          content = await readSource(templatePath)
+          content = await readResource(templatePath)
           if (options.templateTransform) {
             content = options.templateTransform(content, templatePath)
           }
@@ -1915,7 +1927,7 @@ function pluginsOfBuild(options: PluginOptions, shared: SharedState): Plugin[] {
     let content = resourceCache.get(normalizedStylePath)
     if (!content) {
       try {
-        content = await readSource(stylePath)
+        content = await readResource(stylePath)
         // Preprocess styles (SCSS, Less, etc.)
         if (context.config) {
           try {
@@ -3015,6 +3027,7 @@ function pluginsOfBuild(options: PluginOptions, shared: SharedState): Plugin[] {
             const fail = (errors: ReportedError[]) => {
               consume('')
               failUpdate(server, componentId, errors)
+              fileChanges.addFailure(startedAt, server)
               send('')
             }
 
@@ -3054,7 +3067,7 @@ function pluginsOfBuild(options: PluginOptions, shared: SharedState): Plugin[] {
               const attempted = new Set<string>()
               const readTemplate = async (url: string) => {
                 const templatePath = resourcePath(dir, url)
-                let content = await readSource(templatePath)
+                let content = await readResource(templatePath)
                 if (options.templateTransform) {
                   content = options.templateTransform(content, templatePath)
                 }
@@ -3064,7 +3077,7 @@ function pluginsOfBuild(options: PluginOptions, shared: SharedState): Plugin[] {
                 const stylePath = resourcePath(dir, url)
                 let content: string
                 try {
-                  content = await readSource(stylePath)
+                  content = await readResource(stylePath)
                 } catch {
                   return
                 }
@@ -3338,6 +3351,7 @@ function pluginsOfBuild(options: PluginOptions, shared: SharedState): Plugin[] {
             )
             if (error) {
               failedFiles.add(id)
+              if (viteServer) fileChanges.addFailure(startedAt, viteServer)
               this.error(error)
             }
             failedFiles.delete(id)
@@ -3600,6 +3614,7 @@ function pluginsOfBuild(options: PluginOptions, shared: SharedState): Plugin[] {
           )
           if (error) {
             failedFiles.add(id)
+            if (viteServer) fileChanges.addFailure(startedAt, viteServer)
             watchForMissing(dependencies, this)
             this.error(error)
           }
@@ -3820,6 +3835,7 @@ function pluginsOfBuild(options: PluginOptions, shared: SharedState): Plugin[] {
       async hotUpdate({ type, file, modules, server }) {
         // Once, not in each environment.
         if (type === 'update' || this.environment.name !== 'client') return
+        if (type === 'create') fileChanges.addCreated(file)
         // Any file may be the one that an error is about, as for Vite when an
         // import could not be resolved.
         const failedUpdates = type === 'create' ? [...updateErrors.keys()] : []
