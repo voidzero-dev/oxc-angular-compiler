@@ -852,12 +852,20 @@ says. Besides that:
   `allowSyntheticDefaultImports` as if they were `true`. If neither of
   `esModuleInterop` and `allowSyntheticDefaultImports` is on, a call of what
   `await import('name')` returns is an error, though TypeScript 5 allows it if the
-  module has a function as its `export =`.
+  module has a function as its `export =`. With `moduleResolution: classic`, packages
+  in `node_modules` are found.
+- **Local compilation.** With `compilationMode: experimental-local`, `ngc` reports a
+  value in a decorator that comes from a file that does not exist, and no wrong
+  `changeDetection`. `oxc-ngc` does the opposite.
+- **Private types.** A template of a class that no other file can name is checked in a
+  copy of its file. If a class of that file with private members, or a `unique symbol`,
+  gets there both from the copy and from another file, these are two types.
 - **Crashes.** Where `ngc` runs out of stack (TS500), as for tsconfigs that extend each
   other or very long expressions, `oxc-ngc` reports what it finds. If the compiler of
   Angular throws an error, the message is there without the stack trace.
 - **Libraries.** With `flatModuleOutFile`, `ngc` does not report the errors in the
-  `index.ts` of the library. `oxc-ngc` does.
+  `index.ts` of the library. `oxc-ngc` does. `/// <reference no-default-lib="true" />`
+  does not keep the libraries of TypeScript 5 out.
 - **Arguments.** `--help` and `--version` have texts of their own, also as `-h` and `-v`.
   `--checkers <n>` and `--singleThreaded` say how much is done at the same time, as in
   TypeScript 7.
