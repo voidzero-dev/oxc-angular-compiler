@@ -14,7 +14,7 @@ use oxc_angular_binder::t2_binder::R3BoundTarget;
 use oxc_angular_project::ids::ClassId;
 use oxc_angular_project::record::GuardKind;
 use oxc_angular_project::reference::Reference;
-use oxc_angular_project::registry::{Deferral, Emitted};
+use oxc_angular_project::registry::{Deferral, EmitInto, Emitted};
 use oxc_angular_project::scope::TypeCheckScope;
 use rustc_hash::FxHashMap;
 
@@ -331,7 +331,16 @@ impl<'t, 'r: 't> BlockEnvironment<'_, 't, '_, 'r> {
             return metadata;
         }
 
-        match services.emitter.emit_class(reference, into, EmitFlags::Value) {
+        let mut emitted = services.emitter.emit_class(reference, into, EmitFlags::Value);
+        if let (Err(_), Some(source)) = (&emitted, self.env.copied_source_origin) {
+            // Nobody can import it, but `ngc` writes the block into the source file. What that
+            // calls the class is also known in the copy.
+            let source = EmitInto::SourceFile(source);
+            if let Ok(name) = services.emitter.emit_class(reference, source, EmitFlags::Value) {
+                emitted = Ok(name);
+            }
+        }
+        match emitted {
             Ok(Emitted::Local(name)) => TcbReferenceMetadata { name, ..metadata },
             Ok(Emitted::Imported { module, name }) => TcbReferenceMetadata {
                 name,
