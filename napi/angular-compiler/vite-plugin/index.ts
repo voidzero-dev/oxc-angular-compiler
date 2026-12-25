@@ -927,9 +927,11 @@ function pluginsOfBuild(options: PluginOptions, shared: SharedState): Plugin[] {
   // template or stylesheet of it.
   const filesWithoutHmr = new Set<string>()
 
-  // Files whose last transform reported an error. The page has no module for
-  // them, so nothing in it can take an HMR update: an edit of the file, or of
-  // one it is compiled from, may fix the error and reloads the page.
+  // Files whose transform ended with an error since the pages were last told to
+  // load again. A page has no module for them, so nothing in it can take an HMR
+  // update: an edit of the file, or of one it is compiled from, may fix the
+  // error and reloads the page. Also when the file has compiled since: that is
+  // for another page, which asked for it before the watcher noticed the edit.
   const failedFiles = new Set<string>()
 
   // Cache for resolved resources
@@ -1279,11 +1281,13 @@ function pluginsOfBuild(options: PluginOptions, shared: SharedState): Plugin[] {
     return async function (code, id, options) {
       if (!viteServer) return transform.call(this, code, id, options)
       const compilation = fileChanges.start()
-      let hasFailed = true
+      let hasFailed = false
       try {
-        const result = await transform.call(this, code, id, options)
-        hasFailed = false
-        return result
+        return await transform.call(this, code, id, options)
+      } catch (error) {
+        hasFailed = true
+        failedFiles.add(id)
+        throw error
       } finally {
         fileChanges.end(compilation, [id], hasFailed, viteServer)
       }
@@ -2473,6 +2477,7 @@ function pluginsOfBuild(options: PluginOptions, shared: SharedState): Plugin[] {
 
   function reloadPage(server: ViteDevServer, path = '*'): void {
     pageReloads++
+    failedFiles.clear()
     server.ws.send({ type: 'full-reload', path })
   }
 
@@ -2694,7 +2699,6 @@ function pluginsOfBuild(options: PluginOptions, shared: SharedState): Plugin[] {
     for (const ssr of servers) reloadServer(ssr, all)
     if (!pluginOptions.liveReload) return
 
-    // They may have compiled since then.
     if ([...modules].some((id) => failedFiles.has(id))) return reloadPage(server)
     const reloads = pageReloads
     for (const file of files) {
@@ -3464,7 +3468,6 @@ function pluginsOfBuild(options: PluginOptions, shared: SharedState): Plugin[] {
           ) {
             // Not compiled any more: it reads no other file through us.
             if (readerScriptDeps.has(id)) recordScriptDeps(id, [])
-            failedFiles.delete(id)
             if (importsJitCompiler)
               return prependJitCompilerImport(code, identitySourceMap(code, id))
             return
@@ -3504,11 +3507,7 @@ function pluginsOfBuild(options: PluginOptions, shared: SharedState): Plugin[] {
               result.errors.map((e) => reportedDiagnostic(e, id)),
               errorModule(id),
             )
-            if (error) {
-              failedFiles.add(id)
-              this.error(error)
-            }
-            failedFiles.delete(id)
+            if (error) this.error(error)
             for (const warning of result.warnings) {
               this.warn(combineErrors([reportedDiagnostic(warning, id)], errorModule(id))!)
             }
@@ -3771,11 +3770,9 @@ function pluginsOfBuild(options: PluginOptions, shared: SharedState): Plugin[] {
             errorModule(id),
           )
           if (error) {
-            failedFiles.add(id)
             watchForMissing(dependencies, this)
             this.error(error)
           }
-          failedFiles.delete(id)
           for (const warning of result.warnings) {
             this.warn(combineErrors([reportedDiagnostic(warning, id)], errorModule(id))!)
           }

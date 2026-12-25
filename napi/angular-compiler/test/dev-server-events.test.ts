@@ -402,6 +402,25 @@ export class Derived extends Base {}
     expect(await code('/a.ts')).toContain('left: 2px')
   })
 
+  // The other one asked for it after the file was written, and before the watcher noticed.
+  it.each([
+    ['a file that is edited', 'a.ts', component("template: ''"), 'change'],
+    ['a file that is created', 'b.css', '', 'add'],
+  ] as const)('reloads the page when another one has %s', async (_, file, content, event) => {
+    const { code, path, report } = await start({
+      'a.ts': component(file === 'a.ts' ? "template: '</i>'" : "template: '', styleUrl: './b.css'"),
+    })
+    await expect(code('/a.ts')).rejects.toThrow()
+    // Later than the plugin looks for a file that the watcher does not report.
+    await new Promise((resolve) => setTimeout(resolve, 100))
+    writeFileSync(path(file), content)
+    await code('/a.ts')
+    expect(await report(event, file)).toContain('full-reload')
+    // Only once.
+    await code('/a.ts')
+    expect(await report(event, file)).not.toContain('full-reload')
+  })
+
   it('reloads the page for an edit that is undone at once', async () => {
     const { code, edit } = await start(files)
     await code('/a.ts')
@@ -1279,6 +1298,22 @@ describe('while a component is compiled', () => {
       expect(watched()).toBe(known + 1)
     })
 
+    it('are told when another page has compiled what failed', async () => {
+      const { compile, code, edit, names, path } = await startSeveral()
+      writeFileSync(path('a.html'), '</i>')
+      const failed = await compile('b', "templateUrl: './a.html'")
+      const other = await compile('c')
+      // Vite reloads the page for an `.html` file that it knows no module of.
+      expect(await edit('a.html', 'text-2')).toEqual(['full-reload'])
+      failed.end()
+      expect(await failed.result).toContain('error: ')
+      expect(await code('/b.ts')).toContain('text-2')
+      expect(names()).toEqual(['full-reload'])
+      other.end()
+      expect(await other.result).toContain('.c')
+      await vi.waitFor(() => expect(names()).toEqual(['full-reload', 'full-reload']), 10_000)
+    })
+
     it.each([{}, { liveReload: false }])(
       'are loaded again by a server once: %j',
       async (options) => {
@@ -1467,6 +1502,21 @@ describe('while a component is compiled', () => {
       await failed
       await vi.waitFor(() => expect(project.names()).toContain('full-reload'), 10_000)
       expect(await project.code('/a.ts')).toContain('top: 2px')
+    })
+
+    it('reloads the page also when another one has the component by then', async () => {
+      const project = await startSlow(using)
+      vi.spyOn(console, 'warn').mockImplementation(() => {})
+      const { isStarted, end } = project.hold()
+      const failed = expect(project.code('/a.ts')).rejects.toThrow('b.css')
+      await isStarted
+      if (how === 'not reported') writeFileSync(project.path('b.css'), '.b { top: 2px }')
+      end()
+      await failed
+      if (how === 'reported') writeFileSync(project.path('b.css'), '.b { top: 2px }')
+      expect(await project.code('/a.ts')).toContain('top: 2px')
+      if (how === 'reported') await project.report('add', 'b.css')
+      await vi.waitFor(() => expect(project.names()).toContain('full-reload'), 10_000)
     })
 
     it('is found by the update of a component', async () => {
