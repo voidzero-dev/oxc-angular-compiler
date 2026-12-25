@@ -21,7 +21,7 @@ use super::metadata::{
 use super::namespace_registry::NamespaceRegistry;
 use super::transform::{ImportMap, ImportedClass, imported_export, local_dependency};
 use crate::ast::r3::R3Node;
-use crate::diagnostics::FatalError;
+use crate::diagnostics::{ErrorCode, FatalError, ng_error};
 use crate::pipeline::selector::CssSelector;
 
 /// See the [module docs](self).
@@ -187,20 +187,32 @@ impl<'a> PartialScope<'a> {
             kept.iter().filter_map(|listed| Some((listed.key, listed.class_use()?))).collect();
         // What only `@defer` blocks use and is still in `import_refs` is in none of their functions.
         let uses = template_uses(nodes, &candidates);
-        let unused: std::vec::Vec<_> = candidates
-            .iter()
-            .zip(uses)
-            .filter(|(_, uses)| !uses.eager && !uses.deferred && !uses.selectorless)
-            .map(|((key, _), _)| *key)
-            .collect();
+        let uses: std::vec::Vec<_> = candidates.iter().map(|(key, _)| *key).zip(uses).collect();
+        let is_unused = |listed: &&Listed<'a>| {
+            uses.iter().any(|(key, uses)| {
+                *key == listed.key && !uses.eager && !uses.deferred && !uses.selectorless
+            })
+        };
+        let is_eager =
+            |listed: &Listed<'a>| uses.iter().any(|(key, uses)| *key == listed.key && uses.eager);
+        // The user has written the imports of a standalone component.
+        let mut cycle = None;
         let mut is_forward = self.has_forward_ref;
         // Whether the list has the kind of every class.
         let mut is_known = true;
         let mut dependencies = std::vec::Vec::new();
-        for listed in kept.into_iter().filter(|listed| !unused.contains(&listed.key)) {
+        for listed in kept.into_iter().filter(|listed| !is_unused(listed)) {
             let Some(Named { dependency, is_later }) = namer.name(allocator, listed) else {
                 continue;
             };
+            if cycle.is_none()
+                && !metadata.standalone
+                && dependency.type_namespace.is_some()
+                && is_eager(listed)
+                && namer.scopes.is_some_and(|scopes| scopes.creates_cycle(&listed.class))
+            {
+                cycle = Some(listed);
+            }
             is_forward |= is_later;
             is_known &= !matches!(&listed.class.kind, None | Some(ScopeKind::Pipe { name: None }));
             dependencies.push(dependency);
@@ -208,6 +220,9 @@ impl<'a> PartialScope<'a> {
         // An entry that may be a pipe keeps its place: the runtime takes the last one of a name.
         if is_known && namer.version.is_none_or(|v| v.lists_pipes_after_directives()) {
             dependencies.sort_by_key(|entry| matches!(entry.kind, TemplateDependencyKind::Pipe));
+        }
+        if let Some(listed) = cycle {
+            namer.unnamed.push(cycle_error(listed, metadata.class_span));
         }
         if is_forward {
             metadata.declaration_list_emit_mode = DeclarationListEmitMode::Closure;
@@ -258,6 +273,23 @@ impl<'a> PartialScope<'a> {
             .with_label(metadata.class_span)
         })
     }
+}
+
+/// NG3003 for a component of an NgModule whose template uses the class `listed`: the file would
+/// have to import it from a file that loads this one. `span` is that of the component.
+#[cold]
+fn cycle_error(listed: &Listed<'_>, span: Span) -> OxcDiagnostic {
+    let kind = listed.class.kind_name();
+    let name = &listed.class.declaration.1;
+    ng_error(
+        ErrorCode::ImportCycleDetected,
+        "One or more import cycles would need to be created to compile this component, which is \
+         not supported by the current compiler configuration.",
+    )
+    .with_help(format!(
+        "The {kind} '{name}' is used in the template but importing it would create a cycle."
+    ))
+    .with_label(span)
 }
 
 /// How the file names the classes of the scope of a component.
@@ -358,12 +390,7 @@ impl Namer<'_, '_> {
     /// can't either.
     #[cold]
     fn unnamed_error(&self, class: &ScopeClass, reason: Option<String>) -> OxcDiagnostic {
-        let kind = match &class.kind {
-            Some(ScopeKind::Directive { is_component: true, .. }) => "component",
-            Some(ScopeKind::Pipe { .. }) => "pipe",
-            Some(ScopeKind::NgModule) => "NgModule",
-            _ => "directive",
-        };
+        let kind = class.kind_name();
         let name = &class.declaration.1;
         match reason {
             Some(reason) => FatalError::import_failure(kind, name, &reason, self.span).into(),

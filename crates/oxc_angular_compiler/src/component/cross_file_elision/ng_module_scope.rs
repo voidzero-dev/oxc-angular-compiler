@@ -290,9 +290,19 @@ pub(super) struct FileExports {
     locals: FxHashMap<String, Local>,
     /// The specifiers of its imports, in source order.
     import_specs: Vec<String>,
-    /// The specifiers of the imports and re-exports that load a module at
-    /// runtime: not those of types only.
-    pub(super) loads: Vec<String>,
+    /// Its imports and re-exports but `import type`.
+    pub(super) loads: Vec<Load>,
+}
+
+/// An import or re-export.
+#[derive(Debug, PartialEq, Eq)]
+pub(super) struct Load {
+    pub(super) spec: String,
+    /// Whether it loads the module at run time: whether it's not of types only.
+    pub(super) is_run: bool,
+    /// Whether ngtsc's import graph has it (`ImportGraph.scanImports`): a re-export of types is
+    /// in it, `import {} from` isn't.
+    pub(super) is_in_graph: bool,
 }
 
 impl FileExports {
@@ -564,6 +574,14 @@ impl CrossFileAnalyzer {
                 })
             });
         ScopeClassUse { name, unnamed, is_declared_later, loads_back, bindings }
+    }
+
+    /// Whether an import of the file that declares `class`, one of the scope of a component of
+    /// `file`, closes a cycle (`CycleAnalyzer.wouldCreateCycle`), as far as the imports that are
+    /// written tell: ngtsc also counts those it has added to the files it compiled before.
+    pub(crate) fn creates_cycle(&self, file: &Path, source: &str, class: &ScopeClass) -> bool {
+        let file = self.inner.set_compiled_source(file, source);
+        self.inner.import_closes_cycle(&class.declaration.0, &file)
     }
 
     /// What the `ɵinj` of the `@NgModule` class `class_name` of `file` does
@@ -914,6 +932,27 @@ impl Inner {
         let mut read = self.resolved_files.borrow_mut();
         let mut loading = self.scope.loading.borrow_mut();
         modules.loads(modules.id(from), modules.id(target), &loads, &mut loading, &mut read)
+    }
+
+    /// Whether `target`, the file being compiled, would be in a cycle of ngtsc's import graph if
+    /// it imported `from` (`CycleAnalyzer.wouldCreateCycle`).
+    fn import_closes_cycle(&self, from: &str, target: &str) -> bool {
+        let modules = &self.modules;
+        let imports = |file: FileId| {
+            let exports = self.exports_of(file)?;
+            let imports = exports.loads.iter().filter(|load| load.is_in_graph);
+            Some(imports.filter_map(|load| modules.types_from(file, &load.spec)).collect())
+        };
+        let mut read = FileSet::default();
+        let is_cycle = modules.loads(
+            modules.id(from),
+            modules.id(target),
+            &imports,
+            &mut Loading::default(),
+            &mut read,
+        );
+        self.resolved_files.borrow_mut().extend(&read);
+        is_cycle
     }
 
     /// The exports and top-level bindings of `file`.
@@ -1752,16 +1791,21 @@ pub(super) fn collect_file_exports(program: &Program<'_>) -> FileExports {
                 exports.import_specs.push(spec.to_string());
                 // `import { type A }` is erased; `import {} from` and
                 // `import 'x'` load the module.
+                let is_empty = import.specifiers.as_ref().is_some_and(|names| names.is_empty());
                 let types_only = import.import_kind.is_type()
-                    || import.specifiers.as_ref().is_some_and(|specifiers| {
-                        !specifiers.is_empty()
-                            && specifiers.iter().all(|specifier| {
+                    || !is_empty
+                        && import.specifiers.as_ref().is_some_and(|specifiers| {
+                            specifiers.iter().all(|specifier| {
                                 matches!(specifier, ImportDeclarationSpecifier::ImportSpecifier(s)
                                     if s.import_kind.is_type())
                             })
-                    });
+                        });
                 if !types_only {
-                    exports.loads.push(spec.to_string());
+                    exports.loads.push(Load {
+                        spec: spec.to_string(),
+                        is_run: true,
+                        is_in_graph: !is_empty,
+                    });
                 }
                 for specifier in import.specifiers.iter().flatten() {
                     let (local, imported) = match specifier {
@@ -1791,12 +1835,15 @@ pub(super) fn collect_file_exports(program: &Program<'_>) -> FileExports {
                     export(&mut exports, &spec.exported.name(), Export::Local(local));
                 }
             }
-            Statement::ExportFromDeclaration(decl) if !decl.export_kind.is_type() => {
+            Statement::ExportFromDeclaration(decl) => {
                 let Some(source) = decl.source.value.as_str() else { continue };
-                if decl.specifiers.is_empty()
-                    || decl.specifiers.iter().any(|spec| !spec.export_kind.is_type())
-                {
-                    exports.loads.push(source.to_string());
+                let types_only = decl.export_kind.is_type();
+                let is_run = !types_only
+                    && (decl.specifiers.is_empty()
+                        || decl.specifiers.iter().any(|spec| !spec.export_kind.is_type()));
+                exports.loads.push(Load { spec: source.to_string(), is_run, is_in_graph: true });
+                if types_only {
+                    continue;
                 }
                 for spec in decl.specifiers.iter().filter(|spec| !spec.export_kind.is_type()) {
                     let how = Export::From {
@@ -1806,9 +1853,17 @@ pub(super) fn collect_file_exports(program: &Program<'_>) -> FileExports {
                     export(&mut exports, &spec.exported.name(), how);
                 }
             }
-            Statement::ExportAllDeclaration(decl) if !decl.export_kind.is_type() => {
+            Statement::ExportAllDeclaration(decl) => {
                 if let Some(source) = decl.source.value.as_str() {
-                    exports.loads.push(source.to_string());
+                    let is_run = !decl.export_kind.is_type();
+                    exports.loads.push(Load {
+                        spec: source.to_string(),
+                        is_run,
+                        is_in_graph: true,
+                    });
+                    if !is_run {
+                        continue;
+                    }
                     // `export * as ns` names a namespace, which no scope
                     // reads a class through (the NG2016 walk does).
                     match &decl.exported {

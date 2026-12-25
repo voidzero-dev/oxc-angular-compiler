@@ -316,7 +316,8 @@ impl Inner {
                 continue;
             }
             let Some(exports) = self.file_exports(&file) else { continue };
-            let specs = exports.import_specs.iter().chain(&exports.loads);
+            let loads = exports.loads.iter().map(|load| &load.spec);
+            let specs = exports.import_specs.iter().chain(loads);
             pending.extend(specs.filter_map(|spec| self.resolve_types(&file, spec)));
         }
         false

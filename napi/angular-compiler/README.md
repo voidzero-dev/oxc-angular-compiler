@@ -653,6 +653,12 @@ file is not tree-shakable there: an application keeps the component, and what
 its NgModule imports, also when it uses neither. Standalone components, or an
 NgModule in the file of its components, avoid that.
 
+For the same reason, NG3003 (the template uses a class whose file imports the
+component's file, so that its import would close a cycle) is an error only when
+the NgModule is in the same file as the component. The cycle has to be in the
+imports as they are written: Angular's compiler also counts the ones that it
+adds itself to files it has compiled before.
+
 What `imports` names has to be readable from its source or declaration file.
 Oxc warns about an entry that it can't read, and lists it as one directive.
 

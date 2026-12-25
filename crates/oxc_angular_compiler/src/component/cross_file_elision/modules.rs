@@ -588,7 +588,8 @@ impl Modules {
 
     /// The files the specifiers `bindings` loads name from `file`.
     pub(super) fn resolve_loads(&self, file: FileId, bindings: &FileExports) -> Arc<[FileId]> {
-        bindings.loads.iter().filter_map(|spec| self.types_from(file, spec)).collect()
+        let loads = bindings.loads.iter().filter(|load| load.is_run);
+        loads.filter_map(|load| self.types_from(file, &load.spec)).collect()
     }
 
     /// The names the module `file` exports, as it is on disk.

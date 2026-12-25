@@ -2021,6 +2021,18 @@ pub struct ScopeClass {
     pub import: Option<String>,
 }
 
+impl ScopeClass {
+    /// What ngtsc's messages call it.
+    pub(crate) fn kind_name(&self) -> &'static str {
+        match &self.kind {
+            Some(ScopeKind::Directive { is_component: true, .. }) => "component",
+            Some(ScopeKind::Pipe { .. }) => "pipe",
+            Some(ScopeKind::NgModule) => "NgModule",
+            _ => "directive",
+        }
+    }
+}
+
 /// The scope of a component: every class once, in ngtsc's order, without the component itself.
 #[derive(Debug, Clone, Default)]
 pub struct ComponentScope {
@@ -2073,6 +2085,9 @@ pub trait ComponentScopes {
 
     /// What the declaration of a component whose class ends at `end` says of `class`.
     fn class_use(&self, class: &ScopeClass, end: u32) -> ScopeClassUse;
+
+    /// Whether an import of the file that declares `class` closes a cycle of ngtsc's import graph.
+    fn creates_cycle(&self, class: &ScopeClass) -> bool;
 }
 
 #[cfg(test)]

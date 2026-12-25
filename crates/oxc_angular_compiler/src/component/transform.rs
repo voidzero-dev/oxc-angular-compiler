@@ -10230,6 +10230,10 @@ impl ComponentScopes for FileScopes<'_> {
     fn class_use(&self, class: &ScopeClass, position: u32) -> ScopeClassUse {
         self.analyzer.scope_class_use(self.path, self.source, class, position)
     }
+
+    fn creates_cycle(&self, class: &ScopeClass) -> bool {
+        self.analyzer.creates_cycle(self.path, self.source, class)
+    }
 }
 
 /// What `@defer` reads of the standalone component or directive an `imports`
