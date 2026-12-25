@@ -346,7 +346,7 @@ fn a_list_of_another_file_gives_its_block_the_classes_eagerly() {
     let source = app(
         "import {MORE} from './b';\nimport {P} from './a';",
         "deferredImports: {b: [...MORE, P]}",
-        template,
+        "@defer (name b) {<a-cmp>{{1 | p}}</a-cmp>}",
     );
     let code = code(&source, &TransformOptions::default());
     assert!(code.contains("()=>[i1.A,/*@ts-ignore*/import(\"./a\").then((m)=>m.P)]"), "{code}");
@@ -354,7 +354,7 @@ fn a_list_of_another_file_gives_its_block_the_classes_eagerly() {
 
 #[test]
 fn a_list_before_22_2_gives_each_block_the_classes_eagerly() {
-    let template = "@defer {<a-cmp/>} @defer {<i b-dir></i>}";
+    let template = "@defer {<a-cmp b-dir/>} @defer {<a-cmp b-dir></a-cmp>}";
     for (import, list, classes) in [
         ("import {LIST} from './a';", "LIST", "i1.A,i1.B"),
         ("import {LIST} from './a';", "[...LIST]", "i1.A,i1.B"),

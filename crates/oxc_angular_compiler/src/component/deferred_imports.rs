@@ -21,6 +21,7 @@
 //! What a class of another file is comes from the cross-file analysis. Without
 //! it, or when a class can't be read, no error depends on that class.
 
+use oxc_allocator::Allocator;
 use oxc_ast::ast::{
     Class, Expression, IdentifierReference, ImportDeclaration, ImportDeclarationSpecifier,
     ObjectExpression, ObjectPropertyKind, Program, PropertyKey, Statement,
@@ -29,12 +30,15 @@ use oxc_ast_visit::{Visit, walk};
 use oxc_diagnostics::OxcDiagnostic;
 use oxc_semantic::{Scoping, SymbolId};
 use oxc_span::{GetSpan, Span};
+use oxc_str::Ident;
 
 use super::class_errors::{ConstsOf, LocalKind, NamedImports, is_standalone_component, local_kind};
 #[cfg(feature = "cross_file_elision")]
 use super::cross_file_elision::{CrossFileAnalyzer, ImportedClass, ImportedKind};
+use super::decorator::deferred_key;
 use super::defer_resolver::{
-    CandidateUse, ClassUse, element_selector, template_selector, visit_pipes,
+    Candidate, CandidateUse, ClassUse, element_selector, order_candidates, template_selector,
+    visit_pipes,
 };
 use super::metadata::AngularVersion;
 use crate::ast::expression::AngularExpression;
@@ -501,9 +505,11 @@ pub(super) fn deferred_scope<'a>(
     let mut unusable = std::vec::Vec::new();
     for entry in &named.deferred {
         let span = entry.origin.unwrap_or(field);
+        let key = deferred_key(&entry.value);
         for class in file.classes_of(&entry.value) {
             if let Some((_, known)) = classes.iter_mut().find(|(id, _)| *id == class.id) {
                 known.blocks.extend(entry.block.clone().filter(|b| !known.blocks.contains(b)));
+                known.keys.extend(key.clone().filter(|key| !known.keys.contains(key)));
                 continue;
             }
             let (used_by, is_component) = match class.kind {
@@ -535,7 +541,8 @@ pub(super) fn deferred_scope<'a>(
                 overlap = Some(overlap_error(class.name.as_deref(), span));
             }
             let blocks = entry.block.clone().into_iter().collect();
-            let deferred = DeferredClass { name: class.name, used_by, is_component, blocks };
+            let keys = key.clone().into_iter().collect();
+            let deferred = DeferredClass { name: class.name, keys, used_by, is_component, blocks };
             classes.push((class.id, deferred));
         }
     }
@@ -553,11 +560,48 @@ pub(super) fn deferred_scope<'a>(
 pub(super) struct DeferredClass {
     /// The name of the class.
     pub name: Option<String>,
+    /// What the metadata calls it ([`deferred_key`]): one for each name the file has for it.
+    pub keys: std::vec::Vec<String>,
     /// How the template uses it: `None` when that is not known.
     pub used_by: Option<CandidateUse>,
     pub is_component: bool,
     /// The `@defer` blocks that load it. From v22.2.
     pub blocks: std::vec::Vec<String>,
+}
+
+/// How a template uses the `deferredImports` classes of its component.
+#[derive(Default)]
+pub(super) struct DeferredUses<'a> {
+    /// The classes whose use is known, in the order that ngtsc has them in, each by the first name
+    /// that the component has for it.
+    pub candidates: std::vec::Vec<Candidate<'a>>,
+    /// Every name of theirs, with the first one.
+    names: std::vec::Vec<(String, Ident<'a>)>,
+}
+
+impl<'a> DeferredUses<'a> {
+    pub fn new(
+        allocator: &'a Allocator,
+        classes: std::vec::Vec<DeferredClass>,
+        version: Option<AngularVersion>,
+    ) -> Self {
+        let mut uses = Self::default();
+        for class in classes {
+            let (Some(used_by), Some(first)) = (class.used_by, class.keys.first()) else {
+                continue;
+            };
+            let first = Ident::from(allocator.alloc_str(first));
+            uses.names.extend(class.keys.into_iter().map(|key| (key, first)));
+            uses.candidates.push((first, used_by));
+        }
+        order_candidates(&mut uses.candidates, version);
+        uses
+    }
+
+    /// The first name of the class that the component calls `key`, when its use is known.
+    pub fn known(&self, key: &str) -> Option<Ident<'a>> {
+        self.names.iter().find(|(name, _)| name == key).map(|(_, first)| *first)
+    }
 }
 
 /// NG8014 (`validateNoImportOverlap`) for the class `name`, which both `imports` and
@@ -637,7 +681,7 @@ struct EagerUses<'c, 'a> {
     classes: &'c [DeferredClass],
     check: UseCheck,
     /// The names of the `@defer` blocks whose main content this is, the innermost last.
-    blocks: std::vec::Vec<Option<oxc_str::Ident<'a>>>,
+    blocks: std::vec::Vec<Option<Ident<'a>>>,
     /// Whether ngtsc type-checks the content.
     is_checked: bool,
     is_selectorless: bool,
