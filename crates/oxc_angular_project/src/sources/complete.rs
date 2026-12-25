@@ -418,7 +418,8 @@ impl<'p> ProjectFiles<'p> {
             _ => None,
         };
         let is_named = file == self.file;
-        ForeignRef { file: self.project.path(file).to_owned(), path, owner: specifier, is_named }
+        let file = self.project.path(file).to_owned();
+        ForeignRef { file, path, owner: specifier, is_named, argument: None }
     }
 
     /// What a reference of the compiler is to.

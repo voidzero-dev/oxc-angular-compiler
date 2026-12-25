@@ -549,6 +549,83 @@ import df from './d';
     }
 }
 
+/// What a function of another file is called with is known here, whatever it is: a global, a class
+/// or a function of this file, or one of a third file. Compared with ngtsc 19.2 and 22.3.
+#[test]
+fn functions_of_other_files_get_references_of_this_file() {
+    let dir = TempDir::new().unwrap();
+    create_test_file(
+        dir.path(),
+        "app/lib.ts",
+        "export function own(p: any): any { return p; }
+export function wrap(p: any): any { return [p]; }
+export function short(p: any): any { return { p }; }
+export function pick(c: any, a: any, b: any): any { return c ? a : b; }
+",
+    );
+    create_test_file(
+        dir.path(),
+        "app/tr.ts",
+        "export function tr(v: string): string { return v; }
+function hidden(v: string): string { return v; }
+export const viaMember = { tr }.tr;
+export const lost = { hidden };
+",
+    );
+    let source = |class: &str| {
+        format!(
+            "import {{ Component, Directive, Input, forwardRef }} from '@angular/core';
+import {{ own, wrap, short, pick }} from './lib';
+import {{ viaMember, lost }} from './tr';
+import * as lib from './lib';
+declare const ENV: any;
+export function mine(p: any): any {{ return p; }}
+@Directive({{ selector: '[l]' }}) export class Local {{}}
+{class}
+"
+        )
+    };
+    for class in [
+        "@Component({ template: pick(ENV, '{{ x }}', 1) }) export class A { x: any }",
+        "@Component({ template: pick(window, '{{ x }}', 1) }) export class A { x: any }",
+        "@Component({ template: pick(Local, '{{ x }}', 1) }) export class A { x: any }",
+        "@Component({ template: pick(mine, '{{ x }}', 1) }) export class A { x: any }",
+        "@Component({ template: pick(own(Local), '{{ x }}', 1) }) export class A { x: any }",
+        "@Component({ template: pick([ENV], '{{ x }}', 1) }) export class A { x: any }",
+        "@Component({ template: '<b l></b>', imports: [own(Local)] }) export class A {}",
+        "@Component({ template: '<b l></b>', imports: wrap(Local) }) export class A {}",
+        "@Component({ template: '<b l></b>', imports: [short(Local).p] }) export class A {}",
+        "@Component({ template: '<b l></b>', imports: own([...wrap(Local)]) }) export class A {}",
+        "@Directive({ selector: 'a' }) export class A { @Input({ transform: own(viaMember) }) x: any }",
+        "@Directive({ selector: 'a' }) export class A { @Input({ transform: lib.short(viaMember).p }) x: any }",
+        "@Directive({ selector: 'a' }) export class A { @Input({ transform: own(mine) }) x: any }",
+    ] {
+        let result = transform(&dir, &source(class), &resolve_options());
+        assert_eq!(error_messages(&result), "", "{class}");
+    }
+    for (class, message) in [
+        (
+            "@Component({ template: pick(ENV, 1, '{{ x }}') }) export class A { x: any }",
+            "template must be a string Value is of type 'number'.",
+        ),
+        (
+            "@Component({ template: own(Local) }) export class A {}",
+            "template must be a string Value is a reference to 'Local'.",
+        ),
+        (
+            "@Directive({ selector: 'a' }) export class A { @Input({ transform: own(Local) }) x: any }",
+            "Input transform must be a function Value is a reference to 'Local'.",
+        ),
+        (
+            "@Directive({ selector: 'a' }) export class A { @Input({ transform: own(lost.hidden) }) x: any }",
+            "Input transform function could not be referenced Value is a reference to 'hidden'.",
+        ),
+    ] {
+        let result = transform(&dir, &source(class), &resolve_options());
+        assert_eq!(error_messages(&result), message, "{class}");
+    }
+}
+
 /// Only the part that's read has to be known. ngtsc rejects each of these with
 /// the same text (it runs out of stack for `loop(1)`).
 #[test]

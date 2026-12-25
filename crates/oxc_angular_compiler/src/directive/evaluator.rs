@@ -1823,6 +1823,10 @@ pub struct ForeignRef {
     /// not only one that asks it in return: it declares it, or an import cycle
     /// leads through a name of it (ngtsc's `getIdentityIn`).
     pub is_named: bool,
+    /// For a reference in the arguments of a function of another file, its place among them. The
+    /// file with the call knows what it is, and what it calls it. If nobody else does, `file` is
+    /// empty.
+    pub argument: Option<usize>,
 }
 
 impl ForeignRef {
@@ -1901,8 +1905,45 @@ impl StaticValue {
                     path,
                     owner: None,
                     is_named: consts.checks_only(),
+                    argument: None,
                 })
                 .map_or(Self::Unknown, |target| Self::Reference(std::sync::Arc::new(target))),
+        }
+    }
+
+    /// An argument for a function of another file, whose references go to `references` (see
+    /// [`ForeignRef::argument`]).
+    fn to_argument<'a>(
+        value: &Value<'a>,
+        references: &mut Vec<Value<'a>>,
+        consts: &super::StringConsts<'_>,
+    ) -> Self {
+        let mut part = |value: &Value<'a>| Self::to_argument(value, references, consts);
+        match value {
+            Value::Array(items) => Self::Array(items.iter().map(part).collect()),
+            Value::Object(props) => {
+                Self::Object(props.iter().map(|p| (p.key.clone(), part(&p.value))).collect())
+            }
+            Value::Forward(value) => match part(value) {
+                Self::Reference(target) => Self::Forward(target),
+                _ => Self::Unknown,
+            },
+            Value::Reference { name, .. } if !value.is_unread_import() => {
+                let target = match Self::to_static(value, None, consts) {
+                    Self::Reference(target) => ForeignRef::clone(&target),
+                    _ => ForeignRef {
+                        file: String::new(),
+                        path: vec![name.clone()],
+                        owner: None,
+                        is_named: false,
+                        argument: None,
+                    },
+                };
+                references.push(value.clone());
+                let argument = Some(references.len() - 1);
+                Self::Reference(std::sync::Arc::new(ForeignRef { argument, ..target }))
+            }
+            value => Self::to_static(value, None, consts),
         }
     }
 
@@ -2183,6 +2224,27 @@ impl<'a> Value<'a> {
         match StaticValue::to_static(self, Some(file), consts) {
             StaticValue::Unknown => None,
             value => Some(value),
+        }
+    }
+
+    /// Puts the references that a function of another file was called with in the place of what
+    /// it returns for them.
+    #[cfg(feature = "cross_file_elision")]
+    fn restore_arguments(&mut self, references: &[Value<'a>]) {
+        match self {
+            Value::Array(items) => {
+                items.iter_mut().for_each(|item| item.restore_arguments(references));
+            }
+            Value::Object(props) => {
+                props.iter_mut().for_each(|prop| prop.value.restore_arguments(references));
+            }
+            Value::Forward(value) => value.restore_arguments(references),
+            Value::Reference { kind: RefKind::Import { target: Some(target), .. }, .. } => {
+                if let Some(reference) = target.argument.and_then(|place| references.get(place)) {
+                    *self = reference.clone();
+                }
+            }
+            _ => {}
         }
     }
 
@@ -3786,17 +3848,26 @@ impl<'s, 'a> Evaluator<'s, 'a> {
             Value::Reference { name, kind: RefKind::Import { target: Some(target), .. } }
                 if let Some(resolver) = self.resolver() =>
             {
+                let own_file = resolver.own_file();
+                let mut references = std::vec::Vec::new();
                 let args: std::vec::Vec<_> = self
                     .arguments(call, depth, frame)
                     .iter()
-                    .map(|arg| StaticValue::to_static(arg, resolver.own_file(), self.consts))
+                    .map(|arg| match own_file {
+                        Some(_) => StaticValue::to_static(arg, own_file, self.consts),
+                        None => StaticValue::to_argument(arg, &mut references, self.consts),
+                    })
                     .collect();
                 let budget = Budget { depth, fuel: Cell::new(self.fuel.get()) };
                 let value = resolver.call(&target, &args, &budget);
                 self.fuel.set(budget.fuel.get());
                 return value.map_or_else(
                     || foreign_value(&name, None),
-                    |value| value.to_value_of(&name, self.forward_refs),
+                    |value| {
+                        let mut value = value.to_value_of(&name, self.forward_refs);
+                        value.restore_arguments(&references);
+                        value
+                    },
                 );
             }
             callee if callee.is_unread_import() => return callee.computed(),
