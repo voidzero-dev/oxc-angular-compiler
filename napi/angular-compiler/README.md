@@ -95,10 +95,11 @@ It does not look at the disk again: call its `evict(path)` when the content of a
 script changes, and its `clear()` when a file is created or deleted, or for a
 `package.json`.
 
-It follows the `import` and `export` declarations of ES modules. Two kinds of constants
+It follows the `import` and `export` declarations of ES modules. Three kinds of constants
 that Angular's compiler reads are an error (NG1010) where it needs the value: one that a
-module gets from `import x = require('./y')`, and a global one (`declare const` in a
-`.d.ts` file that is not imported), which only the whole program has.
+module gets from `import x = require('./y')`, the object that `import * as x` gets from
+a file with `export =`, and a global one (`declare const` in a `.d.ts` file that is not
+imported), which only the whole program has.
 
 #### Errors
 
@@ -109,6 +110,23 @@ Compile errors are in the `errors` of a result (`OxcError[]`), not thrown. The
 An error that Angular's compiler has a code for carries it: `code.name` is
 `NG2008` for a template or stylesheet that is not found. It is `null` for others,
 like syntax errors.
+
+A constant, function or alias that needs its own value, like
+`const LIST = [A, ...LIST]`, ends Angular's compiler with a `RangeError`. Here the
+decorator that reads it has that error (`RangeError: Maximum call stack size
+exceeded`), or in JIT mode a warning. `extractComponentUrls` has no place for it and
+gives no URL.
+
+Each file is compiled on its own. These errors of Angular's compiler are missing when
+what a decorator lists comes from another file:
+
+- NG2011 (a class in the `imports` of a component is not standalone) and NG2012 (it is
+  none that can be imported). The first one tells which NgModule declares the class, and
+  any file of the program can be that one;
+- NG6002 and NG6003 for an NgModule that imports or exports itself through other files;
+- the `RangeError` above for a list in `imports`, `schemas`, `providers`,
+  `viewProviders` or `animations`, unless something else needs what is in it, such as
+  partial mode.
 
 #### Component Metadata Extraction
 
@@ -673,6 +691,11 @@ file is not tree-shakable there: an application keeps the component, and what
 its NgModule imports, also when it uses neither. Standalone components, or an
 NgModule in the file of its components, avoid that.
 
+The partial declaration of a component whose NgModule is in a function
+(`function f() { @NgModule({…}) class M {} … }`) lists no directives or pipes, unless
+the component is standalone: the library has to have the NgModule at the top level of
+the file.
+
 For the same reason, NG3003 (the template uses a class whose file imports the
 component's file, so that its import would close a cycle) is an error only when
 the NgModule is in the same file as the component. The cycle has to be in the
@@ -856,6 +879,9 @@ to the one of the component's file (`/src/app/@ng/component?...`).
 - Template references and variables
 - Content projection (ng-content)
 - Structural directives
+
+A class that `imports` lists under two names (`import {A, A as B}`) is loaded with the
+component, not with the `@defer` block that uses it.
 
 ### Components
 
