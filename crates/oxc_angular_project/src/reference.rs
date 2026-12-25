@@ -43,6 +43,10 @@ pub struct Reference<'p> {
     /// written into a file can use the first one of the file (`getIdentityIn`). In the file that
     /// declares the class that is its own name, which is not among them.
     pub identifiers: Vec<(FileId, &'p str)>,
+    /// The members of an `import * as ns` that name it (`ns.X`), with their files. A file without
+    /// an identifier for it can use the first one of them, from Angular 22.3.2
+    /// (`getExpressionIn`). None before that.
+    pub members: Vec<(FileId, &'p str)>,
     /// Whether the expression does not have the class at the time when it is evaluated: it is the
     /// NgModule of a `ModuleWithProviders`, or was in a `forwardRef`.
     pub is_synthetic: bool,
@@ -70,6 +74,7 @@ impl<'p> Reference<'p> {
             class,
             owner: Owner::None,
             identifiers: Vec::new(),
+            members: Vec::new(),
             is_synthetic: false,
             place: None,
         }

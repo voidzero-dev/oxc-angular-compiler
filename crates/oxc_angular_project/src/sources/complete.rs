@@ -233,7 +233,11 @@ fn to_value(project: &Project, file: FileId, expression: Place, value: Resolved<
                 Root::Foreign(Box::new(Foreign {
                     origin: foreign_file(project, declaring, class.owner),
                     declaration: Declaration { name, kind: DeclarationKind::Class(index) },
-                    is_named: class.identifiers.iter().any(|(known, _)| *known == file),
+                    is_named: class
+                        .identifiers
+                        .iter()
+                        .chain(&class.members)
+                        .any(|(known, _)| *known == file),
                 }))
             };
             reference(SymbolRef::new(root), class.place, class.is_synthetic)

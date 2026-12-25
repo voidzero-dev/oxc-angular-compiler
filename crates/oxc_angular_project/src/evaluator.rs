@@ -519,11 +519,13 @@ impl<'p> Evaluator<'p> {
         let mut value = self.follow(&referenced.symbol, context).unwrap_or(Resolved::Dynamic(None));
         match &mut value {
             Resolved::Class(class) => {
-                if !class.is_synthetic
-                    && let Some(name) = self.identifier(file, referenced)
-                {
-                    class.place = Some(place);
-                    class.identifiers.push((file, name));
+                if !class.is_synthetic {
+                    if let Some(name) = self.identifier(file, referenced) {
+                        class.place = Some(place);
+                        class.identifiers.push((file, name));
+                    } else if let Some(name) = self.member_of_namespace(file, &referenced.symbol) {
+                        class.members.push((file, name));
+                    }
                 }
                 class.is_synthetic |= referenced.is_forward;
             }
@@ -532,7 +534,7 @@ impl<'p> Evaluator<'p> {
                     if self.identifier(file, referenced).is_some() {
                         declaration.place = Some(place);
                         declaration.named_in.push(file);
-                    } else if self.is_member_of_namespace(file, &referenced.symbol) {
+                    } else if self.member_of_namespace(file, &referenced.symbol).is_some() {
                         declaration.named_in.push(file);
                     }
                 }
@@ -935,16 +937,18 @@ impl<'p> Evaluator<'p> {
         }
     }
 
-    /// Whether something is `ns.name`, for an `import * as ns`, and that can be written somewhere
-    /// else in the file (`Reference.addExpression`).
-    fn is_member_of_namespace(&self, file: FileId, symbol: &SymbolRef) -> bool {
+    /// `ns.name`, for an `import * as ns`, if it can be written somewhere else in the file
+    /// (`Reference.addExpression`).
+    fn member_of_namespace(&self, file: FileId, symbol: &SymbolRef) -> Option<&'p str> {
         let version = self.project.options().angular_version;
-        let Root::Import(import) = symbol.root else { return false };
-        symbol.path.len() == 1
-            && version.is_none_or(|version| version.names_namespace_members())
-            && self.project.record(file).is_some_and(|file| {
-                file.imports.get(import as usize).is_some_and(|it| it.imported.is_none())
-            })
+        let (Root::Import(import), [name]) = (&symbol.root, &*symbol.path) else { return None };
+        if version.is_some_and(|version| !version.names_namespace_members()) {
+            return None;
+        }
+        let record = self.project.record(file).filter(|file| !file.is_declaration_file)?;
+        let import = record.imports.get(*import as usize)?;
+        let is_namespace = import.imported.is_none();
+        is_namespace.then(|| self.project.keep(&format!("{}.{name}", import.local)))
     }
 
     fn is_type_import(&self, file: FileId, symbol: &SymbolRef) -> bool {

@@ -58,7 +58,12 @@ impl Host for Files {
     fn resolve_module(&self, specifier: &str, _from: &str) -> Option<String> {
         match specifier {
             "@angular/core" => Some("/core.d.ts".to_owned()),
-            _ => Some(format!("{}.d.ts", specifier.strip_prefix('.')?)),
+            _ => {
+                let name = specifier.strip_prefix('.').or_else(|| specifier.strip_prefix("app"))?;
+                let source = format!("{name}.ts");
+                let is_source = self.texts.iter().any(|(path, _)| *path == source);
+                Some(if is_source { source } else { format!("{name}.d.ts") })
+            }
         }
     }
 }
@@ -169,4 +174,38 @@ export {};
     is(error("20.0.0-next.8"), "pipe P");
     is(error("20.0.0-next.9"), "directive D");
     is(error("22.3.4"), "directive D");
+}
+
+#[test]
+fn a_file_can_use_a_member_of_a_namespace_for_a_class() {
+    // The module of the list does not export the pipe. Its own name for it was no name for ngtsc
+    // until 22.3.2.
+    let texts: Texts = &[
+        (
+            "/a.ts",
+            "import { Component } from '@angular/core';
+import * as pipes from './pipes';
+import { through } from './through';
+export const list = [pipes.Shout];
+@Component({ template: '{{ 1 | shout }}', imports: through }) export class Uses {}
+",
+        ),
+        ("/through.ts", "import { list } from 'app/a';\nexport const through = list;\n"),
+        (
+            "/pipes.ts",
+            "import { Pipe } from '@angular/core';
+@Pipe({ name: 'shout' }) export class Shout { transform(text: string) { return text } }
+",
+        ),
+    ];
+    let error = |version: &str| {
+        let project = open(version, texts);
+        let class = project.classes(project.file("/a.ts")).next().expect("there is one");
+        Registry::new(&project).import_error(class, &|_| true).map(|error| error.message)
+    };
+    let unknown = "Unable to import pipe Shout.
+  The symbol is not exported from /a.ts (module 'app/a').";
+    assert_eq!(error("19.2.25").as_deref(), Some(unknown));
+    assert_eq!(error("22.3.1").as_deref(), Some(unknown));
+    assert_eq!(error("22.3.4"), None);
 }

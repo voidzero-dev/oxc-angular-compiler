@@ -63,7 +63,7 @@ impl ImportFlags {
 /// A reference in a file.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Emitted<'p> {
-    /// A name of the file.
+    /// A name of the file: an identifier, or a member of a namespace (`ns.X`).
     Local(&'p str),
     /// An export of a module. The writer of the file imports the module: `i1.name`.
     Imported {
@@ -135,8 +135,8 @@ impl<'p> Registry<'p> {
         if flags.force_new_import {
             return None;
         }
-        let mut identifiers = reference.identifiers.iter();
-        identifiers.find(|(file, _)| *file == context).map(|(_, name)| *name)
+        let mut names = reference.identifiers.iter().chain(&reference.members);
+        names.find(|(file, _)| *file == context).map(|(_, name)| *name)
     }
 
     /// Refers to a name in a type that `file` has. Use it to write a
