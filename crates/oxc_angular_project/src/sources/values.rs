@@ -1074,7 +1074,19 @@ impl<'n, 'f, 'a> Interpreter<'n, 'f, 'a> {
                 }
                 name => {
                     let name = name.as_ts_type_name();
-                    name.and_then(|name| self.entity(name, context)).unwrap_or(dynamic)
+                    let mut value = name.and_then(|name| self.entity(name, context));
+                    // `typeof Enum.Member` is the declaration of the member, which has no value.
+                    if let Some(Value::Reference(referenced)) = &mut value
+                        && let SymbolRef { root: Root::Import(import), path } =
+                            &mut referenced.symbol
+                        && !path.is_empty()
+                        && self.names.imported(*import).1.is_some()
+                    {
+                        let path = std::mem::take(path);
+                        let symbol = SymbolRef { root: Root::Import(*import), path };
+                        referenced.symbol = SymbolRef::new(Root::Alias(Box::new(symbol)));
+                    }
+                    value.unwrap_or(dynamic)
                 }
             },
             TSType::TSTypeReference(reference) if reads_references() => {

@@ -106,6 +106,10 @@ pub enum Explained {
     EnumMember {
         /// The enum.
         of: String,
+        /// The name in the enum.
+        name: String,
+        /// Where the name is.
+        place: Node,
         /// Its value.
         value: Box<Self>,
     },
@@ -854,8 +858,13 @@ impl Frame<'_, '_, '_, '_> {
                         }
                         None => Explained::Undefined,
                     };
-                    let (of, value) = (of.to_owned(), Box::new(value));
-                    set(&mut entries, name.to_owned(), Explained::EnumMember { of, value });
+                    let member = Explained::EnumMember {
+                        of: of.to_owned(),
+                        name: name.to_owned(),
+                        place: self.node(member.id.span()),
+                        value: Box::new(value),
+                    };
+                    set(&mut entries, name.to_owned(), member);
                 }
                 Explained::Object(entries)
             }
@@ -1421,7 +1430,20 @@ impl Frame<'_, '_, '_, '_> {
             }
             TSType::TSTypeQuery(query) => {
                 let name = query.expr_name.as_ts_type_name();
-                name.and_then(|name| self.entity(name, context)).unwrap_or_else(dynamic)
+                match name.and_then(|name| self.entity(name, context)) {
+                    // It is the declaration of the member, which has no value.
+                    Some(Explained::EnumMember { name, place, .. }) => {
+                        Explained::Reference(Reference {
+                            name: Some(name),
+                            node: place,
+                            identifier: place,
+                            target: Target::Node,
+                            named_by: Vec::new(),
+                            owner: None,
+                        })
+                    }
+                    value => value.unwrap_or_else(dynamic),
+                }
             }
             TSType::TSTypeReference(reference)
                 if self.is_since(AngularVersion::reads_type_references) =>

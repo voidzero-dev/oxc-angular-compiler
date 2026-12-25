@@ -1,4 +1,5 @@
 import { Component, Directive, forwardRef, NgModule, Type } from '@angular/core';
+import { ON_PUSH, Strategy } from 'lib/members';
 import * as unnamed from 'lib/unnamed';
 import { MODULES } from 'lib/unnamed';
 
@@ -82,3 +83,9 @@ export class DeclaresLater {}
 export class DeclaresForwardRef {}
 @NgModule({ declarations: [same(declared)] })
 export class DeclaresConstant {}
+
+/** What a type query of a member of an enum is. */
+@Component({ template: '', changeDetection: ON_PUSH })
+export class OfMember {}
+@Component({ template: '', changeDetection: Strategy.OnPush })
+export class OfEnum {}
