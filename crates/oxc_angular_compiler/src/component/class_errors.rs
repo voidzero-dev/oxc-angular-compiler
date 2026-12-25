@@ -664,7 +664,7 @@ pub fn schemas_error<'a>(
             .is_some_and(|import| import.module == crate::r3::CORE)
     };
     // The index has read the other files, and what has no value here has none for ngtsc.
-    let is_final = consts.checks_only() && consts.reads_imports();
+    let is_final = consts.knows_all();
     let Value::Array(schemas) = &value else {
         let is_known = match &value {
             Value::Reference { kind: RefKind::Import { local, namespace, .. }, .. } => {

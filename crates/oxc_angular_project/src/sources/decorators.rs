@@ -140,6 +140,15 @@ where
         let mut errors = self.errors(analysis.errors);
         errors.append(&mut in_template);
         record.errors = Local(errors.into_boxed_slice());
+        debug_assert!(
+            analysis.decorator.is_none()
+                || analysis.has_metadata
+                || record.is_pending
+                || !errors.is_empty(),
+            "nothing says why {} in {} has no metadata",
+            record.name,
+            self.names.file.path,
+        );
     }
 
     /// What the handlers of `@Service` and `@Injectable` have, and what the classes that extend one

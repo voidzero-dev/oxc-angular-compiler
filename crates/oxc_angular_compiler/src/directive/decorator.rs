@@ -444,6 +444,12 @@ impl<'a> StringConsts<'a> {
         false
     }
 
+    /// Whether the index of a project has read the other files. What has no value then has none for
+    /// ngtsc either.
+    pub(crate) fn knows_all(&self) -> bool {
+        self.checks_only() && self.reads_imports()
+    }
+
     /// Attach an import value resolver (see [`Self::resolver`]).
     #[cfg(feature = "cross_file_elision")]
     pub(crate) fn with_resolver(
@@ -1273,9 +1279,11 @@ fn parse_input_object<'a>(
         }
     };
     // An imported alias or `required` flag that could not be read: guessing
-    // would compile the wrong binding.
+    // would compile the wrong binding. ngtsc does without one that has no value.
     for key in ["alias", "required"] {
-        if let Some(value) = item.prop(key).map(|p| &p.value).filter(|v| v.is_unread_import()) {
+        if let Some(value) = item.prop(key).map(|p| &p.value).filter(|v| v.is_unread_import())
+            && !consts.knows_all()
+        {
             return Some(unread_error("@Directive.inputs", value, span, consts));
         }
     }
@@ -3009,9 +3017,11 @@ fn input_decorator_error<'a>(
     let options = evaluator.evaluate(written);
     // Imported options (or an imported alias or `required`) that could not be
     // read: compiling the input without them would be a different binding.
+    // ngtsc does without an `alias` or `required` that has no value.
+    let properties = ["alias", "required"].iter().filter(|_| !consts.knows_all());
     let imported = std::iter::once(&options)
         .filter(|_| !consts.reads_imports())
-        .chain(["alias", "required"].iter().filter_map(|k| Some(&options.prop(k)?.value)))
+        .chain(properties.filter_map(|k| Some(&options.prop(k)?.value)))
         .find(|value| value.is_unread_import());
     if let Some(value) = imported {
         return Some(unread_error(&subject, value, span, consts));
@@ -3356,6 +3366,13 @@ fn evaluate_host_metadata_uncached<'a>(
             {
                 entries.push((alloc(&prop.key), HostValue::Expression(origin)));
             }
+            // The index has nothing to emit, and nothing to check in an attribute.
+            _ if dynamic
+                && consts.checks_only()
+                && matches!(
+                    HostKey::of(&prop.key, consts.angular_version).0,
+                    HostKey::Attribute
+                ) => {}
             // `parseHostBindings` rejects a dynamic value for everything but a
             // plain attribute, on the host expression.
             _ if dynamic && !is_unread => {

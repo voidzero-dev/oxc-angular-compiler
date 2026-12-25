@@ -4206,7 +4206,7 @@ pub(crate) fn transform_error<'a>(
         }
         // For the index, once it has the other files: one that isn't there, or a module.
         Value::Reference { kind: RefKind::Import { target: None, .. }, .. }
-            if consts.checks_only() && consts.reads_imports() =>
+            if consts.knows_all() =>
         {
             let error = Value::Dynamic.wrong_type_error(NO_FUNCTION, node(), scope);
             return Some(located(error));

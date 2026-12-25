@@ -239,7 +239,8 @@ pub struct ClassAnalysis {
     /// Whether it depends on a value of another file that is not known.
     pub is_pending: bool,
     /// The decorator that makes the class what it is: `Component`, `Directive`, `Pipe` or
-    /// `NgModule`, and where it is.
+    /// `NgModule`, and where it is. None with a `jit`. Without metadata there is an error then, or
+    /// the class is pending.
     pub decorator: Option<(&'static str, Span)>,
     /// The fields of a directive or component with metadata.
     pub fields: DirectiveFields,
@@ -513,7 +514,6 @@ impl<'a> FileReader<'a> {
         consts: &StringConsts<'a>,
     ) -> ClassAnalysis {
         let mut analysis = ClassAnalysis::default();
-        analysis.decorator = Some((name, decorator.span));
         let config = class_decorator_config(decorator);
         if name != "Pipe" && config.is_some_and(|config| config_property(config, "jit").is_some()) {
             return analysis;
@@ -529,6 +529,7 @@ impl<'a> FileReader<'a> {
                     Ok(errors) => {
                         module_errors = errors;
                         None
+        analysis.decorator = Some((name, decorator.span));
                     }
                     Err(error) => {
                         // It looks at the lists first, and those of other files can be wrong.
