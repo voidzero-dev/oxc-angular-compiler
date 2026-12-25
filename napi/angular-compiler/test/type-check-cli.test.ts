@@ -191,7 +191,9 @@ describe('oxc-ngc', () => {
     ] as const) {
       const { code, stdout, stderr } = await limited(option, size)
       expect(stripVTControlCharacters(stderr)).toMatch(
-        new RegExp(`error TS500: Error: the type check needs [\\d.]+ GiB of ${what},.*ulimit ${option}`),
+        new RegExp(
+          `error TS500: Error: the type check needs [\\d.]+ GiB of ${what},.*ulimit ${option}`,
+        ),
       )
       expect({ code, stdout }).toEqual({ code: 2, stdout: '' })
     }
