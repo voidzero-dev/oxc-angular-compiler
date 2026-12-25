@@ -27,6 +27,7 @@ use crate::diagnostic::{
 use crate::entry_point::find_flat_index_entry_point;
 use crate::errors::{code, doc_page_base_url};
 use crate::extended;
+use crate::library::InstalledTypeScript;
 use crate::overlay::{Overlay, OverlayFs};
 use crate::own_parsing::OwnParsing;
 
@@ -99,8 +100,8 @@ pub struct Config {
     parsed: (CompilerOptions, Vec<Diagnostic>),
     /// What there is in the tsconfig that only other versions of TypeScript know.
     parsing: OwnParsing,
-    /// The version of the TypeScript that a compilation next to the tsconfig would use.
-    installed_typescript: Option<TypeScriptVersion>,
+    /// The TypeScript that a compilation next to the tsconfig would use.
+    pub(crate) installed_typescript: Option<Arc<InstalledTypeScript>>,
     /// Whether `import * as f` of a function can be called, as without `esModuleInterop`.
     pub(crate) calls_namespace_imports: bool,
     /// See [`Self::toggle_change`].
@@ -110,9 +111,6 @@ pub struct Config {
     /// Holds the parsed files and what `command_line` points to.
     pub(crate) region: Region,
 }
-
-/// The major and minor version of a TypeScript.
-pub(crate) type TypeScriptVersion = (u32, u32);
 
 pub(crate) type Object = OrderedMap<String, CompilerOptionsValue>;
 
@@ -179,7 +177,7 @@ impl Config {
         }
         let installed_typescript = {
             let _scope = region.enter();
-            installed_typescript(&base_path, &*host.fs)
+            InstalledTypeScript::find(&base_path, &*host.fs).map(Arc::new)
         };
         let mut config = Self {
             project,
@@ -243,8 +241,8 @@ impl Config {
     /// Whether the compilation would use TypeScript 6 and not 5. If there is none next to the
     /// tsconfig, the version of Angular tells.
     fn is_typescript_6(&self) -> bool {
-        match self.installed_typescript {
-            Some((major, _)) => major >= 6,
+        match &self.installed_typescript {
+            Some(installed) => installed.version >= (6, 0),
             None => self.angular.changes.has(Change::TypeScript6),
         }
     }
@@ -272,7 +270,8 @@ impl Config {
 
         self.errors.clone_from(parsed_errors);
         // The newest that the version of Angular can have.
-        let version = self.installed_typescript.unwrap_or(if is_6 { (6, 0) } else { (5, 9) });
+        let newest = if is_6 { (6, 0) } else { (5, 9) };
+        let version = self.installed_typescript.as_ref().map_or(newest, |it| it.version);
         self.parsing.follow(version, &mut self.errors);
         self.removed_options.clone_from(&self.parsing.removed_options);
         if !is_6 {
@@ -421,22 +420,6 @@ impl Deprecations {
         }));
         self.other
     }
-}
-
-/// The version of the TypeScript that a package in `directory` would import.
-fn installed_typescript(directory: &str, fs: &dyn FS) -> Option<TypeScriptVersion> {
-    let (path, text) = tspath::for_each_ancestor_directory(directory, |directory| {
-        let path =
-            tspath::combine_paths(directory, &["node_modules", "typescript", "package.json"]);
-        fs.read_file(&path).map(|text| (path, text))
-    })?;
-    let key = tspath::to_path(&path, "", fs.use_case_sensitive_file_names());
-    let (manifest, _) = tsrs_tsoptions::parse_config_file_text_to_json(&path, key, &text);
-    let Some(CompilerOptionsValue::String(version)) = manifest.as_object()?.get("version") else {
-        return None;
-    };
-    let mut numbers = version.split('.').map(str::parse);
-    Some((numbers.next()?.ok()?, numbers.next()?.ok()?))
 }
 
 /// Sets the options that are not set to what they are by default in TypeScript 5, if that is

@@ -1136,6 +1136,60 @@ export class Main {}
     }
 }
 
+/// The libraries are those of the installed TypeScript, which also decides on what packages have for
+/// some versions only.
+#[test]
+fn follows_the_installed_typescript() {
+    let main = "import { Component } from '@angular/core';
+import { some } from 'some';
+@Component({ selector: 'app-main', template: '{{ list.special }}' })
+export class Main { list = [some]; name: boolean = some; }
+";
+    let mut watched = Watched::new(
+        "typescript",
+        &[
+            ("tsconfig.json", &tsconfig_with_packages()),
+            ("src/main.ts", main),
+            (
+                "node_modules/some/package.json",
+                r#"{ "types": "new.d.ts", "typesVersions": { "<5.7": { "*": ["old.d.ts"] } } }"#,
+            ),
+            ("node_modules/some/new.d.ts", "export declare const some: string;\n"),
+            ("node_modules/some/old.d.ts", "export declare const some: number;\n"),
+        ],
+    );
+    let found = watched.follow("the libraries of the checker", &[]);
+    expect_codes(&found, &["TS2339", "Type 'string' is not assignable"], &["TS2318"]);
+
+    let package = |version: &str| format!(r#"{{ "version": "{version}" }}"#);
+    let (manifest, library) =
+        ("node_modules/typescript/package.json", "node_modules/typescript/lib/lib.es2022.d.ts");
+    let types = "interface Boolean {} interface CallableFunction {} interface Function {}
+interface IArguments {} interface NewableFunction {} interface Number {} interface Object {}
+interface RegExp {} interface String {}
+interface Array<T> { [index: number]: T; special: T }
+";
+    watched.write("node_modules/typescript/lib/lib.d.ts", "");
+    watched.write("node_modules/typescript/lib/lib.dom.d.ts", "");
+    watched.write(library, types);
+    watched.write(manifest, package("5.7.3"));
+    let found = watched.follow("the libraries of TypeScript 5.7", &["node_modules/typescript"]);
+    expect_codes(&found, &["Type 'string' is not assignable"], &["TS2339", "TS2318"]);
+    watched.write(library, types.replace("special", "other"));
+    let found = watched.follow("a library", &[library]);
+    expect_codes(&found, &["TS2339", "Type 'string' is not assignable"], &["TS2318"]);
+    watched.write(library, types);
+    watched.follow("the library again", &[library]);
+
+    // The same files, but for another version.
+    watched.write(manifest, package("5.6.3"));
+    let found = watched.follow("TypeScript 5.6", &[manifest]);
+    expect_codes(&found, &["Type 'number' is not assignable"], &["TS2339", "TS2318"]);
+    watched.write(manifest, package("7.0.2"));
+    let found = watched.follow("TypeScript 7", &[manifest]);
+    expect_codes(&found, &["TS2339", "Type 'string' is not assignable"], &["TS2318"]);
+}
+
 /// Errors in the options end the compilation, so that nothing else is known when a file goes.
 #[test]
 fn follows_errors_of_options() {

@@ -29,6 +29,7 @@ pub mod format;
 pub mod host;
 mod inclusion;
 mod kept;
+mod library;
 pub mod overlay;
 mod own_errors;
 mod own_parsing;

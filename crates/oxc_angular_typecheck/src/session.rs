@@ -28,7 +28,8 @@ use crate::config::Config;
 use crate::diagnostic::{Diagnostic, SourceTexts, from_tsrs, sort_and_deduplicate};
 use crate::host::{CurrentProgram, ProgramHost};
 use crate::kept::{Before, FileGraph, Found, Kept};
-use crate::overlay::{Overlay, OverlayFs};
+use crate::library::{InstalledTypeScript, LibraryFs};
+use crate::overlay::Overlay;
 use crate::own_errors::own_errors;
 use crate::seen::{Seen, SeenFs};
 use crate::source_text::SourceText;
@@ -323,6 +324,8 @@ struct ProgramConfig {
     calls_namespace_imports: bool,
     /// What the version of Angular changed.
     changes: Changes,
+    /// See [`LibraryFs`].
+    typescript: Option<Arc<InstalledTypeScript>>,
     /// What `command_line` points to.
     _region: Region,
 }
@@ -336,6 +339,7 @@ impl ProgramConfig {
             mut options,
             region,
             calls_namespace_imports,
+            installed_typescript: typescript,
             ..
         } = config;
         let original_options = options.clone();
@@ -355,6 +359,7 @@ impl ProgramConfig {
             current_directory,
             calls_namespace_imports,
             changes: angular.changes,
+            typescript,
             _region: region,
         }
     }
@@ -373,7 +378,7 @@ impl Session {
         let cache = Arc::new(FileCache::default());
         let check_files = std::collections::BTreeSet::new();
         let seen = Arc::new(Seen::new(overlay.is_case_sensitive()));
-        let host = Build::host(&config.current_directory, &overlay, &cache, &seen);
+        let host = Build::host(&config, &overlay, &cache, &seen);
         let build = with_large_stack(|| Build::new(&config, &check_files, host));
         let current = Arc::new(CurrentProgram::default());
         current.set(Some(build.program));
@@ -495,6 +500,11 @@ impl Session {
     /// The file system of the program.
     pub fn overlay(&self) -> &Arc<Overlay> {
         &self.overlay
+    }
+
+    /// The files as the program sees them, but for those that are in the checker.
+    pub(crate) fn file_system(&self) -> LibraryFs {
+        LibraryFs::new(&self.overlay, self.config.typescript.clone())
     }
 
     /// Reads the files of the program and follows its imports, for `oxc_angular_project`. It can
@@ -646,7 +656,7 @@ impl Session {
     }
 
     fn compiler_host(&self) -> Arc<dyn CompilerHost> {
-        Build::host(&self.config.current_directory, &self.overlay, &self.cache, &self.seen)
+        Build::host(&self.config, &self.overlay, &self.cache, &self.seen)
     }
 
     /// Has to be called before the program is freed.
@@ -925,20 +935,21 @@ impl Build {
     }
 
     fn host(
-        current_directory: &str,
+        config: &ProgramConfig,
         overlay: &Arc<Overlay>,
         cache: &Arc<FileCache>,
         seen: &Arc<Seen>,
     ) -> Arc<dyn CompilerHost> {
         let fs: Arc<dyn FS> = Arc::new(bundled::wrap_fs(SeenFs {
             overlay: Arc::clone(overlay),
-            inner: OverlayFs(Arc::clone(overlay)),
+            inner: LibraryFs::new(overlay, config.typescript.clone()),
             seen: Arc::clone(seen),
         }));
+        let library = config.typescript.as_ref().and_then(|it| it.library.clone());
         let inner = tsrs_compiler::new_compiler_host(
-            current_directory,
+            &config.current_directory,
             fs,
-            &bundled::default_lib_path(),
+            &library.unwrap_or_else(bundled::default_lib_path),
             None,
             None,
             None,

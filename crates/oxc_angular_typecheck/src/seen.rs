@@ -15,6 +15,7 @@ use tsrs_core::collections::SyncMap;
 use tsrs_core::tspath;
 use tsrs_vfs::{Entries, FS, FileInfo};
 
+use crate::library::LibraryFs;
 use crate::overlay::{Overlay, OverlayFs, trimmed};
 use crate::session::on_workers;
 
@@ -148,9 +149,9 @@ impl Seen {
 ///
 /// Files in memory are answered for by the [`Overlay`]: type-check files come and go without anyone
 /// who says so.
-pub struct SeenFs {
+pub(crate) struct SeenFs {
     pub overlay: Arc<Overlay>,
-    pub inner: OverlayFs,
+    pub inner: LibraryFs,
     pub seen: Arc<Seen>,
 }
 
@@ -212,14 +213,15 @@ mod tests {
     use tsrs_vfs::FS;
 
     use super::{Seen, SeenFs};
-    use crate::overlay::{Overlay, OverlayFs};
+    use crate::library::LibraryFs;
+    use crate::overlay::Overlay;
 
     #[test]
     fn knows_which_files_matter() {
         let overlay = Overlay::in_memory();
         overlay.set("/a/b.ts", "");
         let seen = Arc::new(Seen::new(true));
-        let inner = OverlayFs(Arc::clone(&overlay));
+        let inner = LibraryFs::new(&overlay, None);
         let fs = SeenFs { overlay: Arc::clone(&overlay), inner, seen: Arc::clone(&seen) };
         assert!(fs.file_exists("/a/b.ts") && !fs.file_exists("/a/c.ts"));
         assert!(!fs.directory_exists("/a/node_modules/"));

@@ -3,8 +3,9 @@
 
 use tsrs_tsoptions::CompilerOptionsValue;
 
-use crate::config::{Object, TypeScriptVersion, cannot_read_file};
+use crate::config::{Object, cannot_read_file};
 use crate::diagnostic::{Category, Diagnostic, MessageChain};
+use crate::library::TypeScriptVersion;
 
 /// What TypeScript 5 and 6 say about a tsconfig and those that it extends, and 7 does not.
 #[derive(Default)]

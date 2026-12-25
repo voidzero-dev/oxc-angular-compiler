@@ -34,7 +34,8 @@ use crate::entry_point::ReferenceGraph;
 use crate::extended::ExtendedTemplateChecker;
 use crate::format::{FormatHost, exit_code};
 use crate::host::ProgramHost;
-use crate::overlay::{Overlay, OverlayFs};
+use crate::library::LibraryFs;
+use crate::overlay::Overlay;
 use crate::project::{Affected, CheckFileChanges, Checks};
 use crate::session::{ProgramChanges, Session, on_workers};
 
@@ -254,6 +255,7 @@ impl NgProgram {
             new.set_angular_version(self.options.angular_version);
             let parts = Parts::new(&new);
             let is_same = *new.compiler_options() == *self.session.options_of_config()
+                && new.installed_typescript == self.session.file_system().typescript
                 && parts.project == *self.project.options()
                 && parts.angular == self.angular;
             if !is_same {
@@ -282,7 +284,7 @@ impl NgProgram {
     fn effects(&self, pending: &Pending) -> Effects {
         let mut effects = Effects::default();
         let overlay = self.session.overlay();
-        let fs = OverlayFs(Arc::clone(overlay));
+        let fs = self.session.file_system();
         if pending.is_incomplete {
             effects.files.extend(self.known_files());
             effects.has_other_files = true;
@@ -368,7 +370,7 @@ impl NgProgram {
         &self,
         path: &str,
         is_file: bool,
-        fs: &OverlayFs,
+        fs: &LibraryFs,
         real_paths: &mut Option<FxHashMap<String, Vec<String>>>,
     ) -> Vec<String> {
         // One that is not there any more has no real path.
