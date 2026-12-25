@@ -21,18 +21,16 @@
 //! What a class of another file is comes from the cross-file analysis. Without
 //! it, or when a class can't be read, no error depends on that class.
 
+use std::cell::OnceCell;
+
 use oxc_allocator::Allocator;
-use oxc_ast::ast::{
-    Class, Expression, IdentifierReference, ImportDeclaration, ImportDeclarationSpecifier,
-    ObjectExpression, ObjectPropertyKind, Program, PropertyKey, Statement,
-};
-use oxc_ast_visit::{Visit, walk};
+use oxc_ast::ast::{Class, ObjectExpression, Program};
 use oxc_diagnostics::OxcDiagnostic;
-use oxc_semantic::{Scoping, SymbolId};
+use oxc_semantic::Scoping;
 use oxc_span::{GetSpan, Span};
 use oxc_str::Ident;
 
-use super::class_errors::{ConstsOf, LocalKind, NamedImports, is_standalone_component, local_kind};
+use super::class_errors::{ConstsOf, LocalKind, NamedImports, local_kind};
 #[cfg(feature = "cross_file_elision")]
 use super::cross_file_elision::{CrossFileAnalyzer, ImportedClass, ImportedKind};
 use super::decorator::deferred_key;
@@ -40,6 +38,7 @@ use super::defer_resolver::{
     Candidate, CandidateUse, ClassUse, element_selector, order_candidates, template_selector,
     visit_pipes,
 };
+use super::deferred_symbols::{DeferredSymbols, KEPT_DEFERRED_IMPORT};
 use super::metadata::AngularVersion;
 #[cfg(feature = "cross_file_elision")]
 use super::metadata::DirectiveSelector;
@@ -52,107 +51,11 @@ use crate::ast::r3::{
 };
 use crate::diagnostics::{ErrorCode, ng_error};
 use crate::directive::{
-    Evaluator, RefKind, StringConsts, Value, class_decorator_config, config_property,
-    find_angular_class_decorator, try_unwrap_forward_ref,
+    Evaluator, RefKind, Value, class_decorator_config, config_property,
+    find_angular_class_decorator,
 };
 use crate::pipeline::selector::CssSelector;
 use crate::util::DeclaredClass;
-
-/// The identifiers of `deferredImports` that ngtsc's
-/// `collectExplicitlyDeferredSymbols` marks: `A` or `forwardRef(() => A)` in an
-/// array literal, of a `@defer` block from v22.2.
-fn deferred_identifiers<'a>(
-    config: &'a ObjectExpression<'a>,
-    consts: &StringConsts<'a>,
-    version: Option<AngularVersion>,
-) -> std::vec::Vec<&'a IdentifierReference<'a>> {
-    let mut found = std::vec::Vec::new();
-    let mut read = |list: &'a Expression<'a>| {
-        let Expression::ArrayExpression(array) = list else { return };
-        for element in array.elements.iter().filter_map(|element| element.as_expression()) {
-            if let Expression::Identifier(id) =
-                try_unwrap_forward_ref(element, Some(consts)).unwrap_or(element)
-            {
-                found.push(&**id);
-            }
-        }
-    };
-    match config_property(config, "deferredImports") {
-        Some(list @ Expression::ArrayExpression(_))
-            if version.is_some_and(|v| !v.requires_named_deferred_imports()) =>
-        {
-            read(list);
-        }
-        Some(Expression::ObjectExpression(blocks))
-            if version.is_none_or(|v| v.supports_named_deferred_imports()) =>
-        {
-            for property in &blocks.properties {
-                if let ObjectPropertyKind::ObjectProperty(property) = property
-                    && matches!(
-                        property.key,
-                        PropertyKey::StaticIdentifier(_) | PropertyKey::StringLiteral(_)
-                    )
-                    && !property.key.is_computed()
-                    && !property.shorthand
-                {
-                    read(&property.value);
-                }
-            }
-        }
-        _ => {}
-    }
-    found
-}
-
-/// How often the file uses an import, like ngtsc's `lookupIdentifiersInSourceFile`: not in a type,
-/// nor in the shorthands `{A}` and `export {A}`, whose symbol TypeScript takes to be the property
-/// or the export.
-struct ImportUses<'s> {
-    scoping: &'s Scoping,
-    symbol: SymbolId,
-    /// Whether `extends A` counts (since 22.1.2).
-    counts_extends: bool,
-    count: usize,
-}
-
-impl<'a> Visit<'a> for ImportUses<'_> {
-    fn visit_identifier_reference(&mut self, id: &IdentifierReference<'a>) {
-        let symbol = id
-            .reference_id
-            .get()
-            .and_then(|reference| self.scoping.get_reference(reference).symbol_id());
-        self.count += usize::from(symbol == Some(self.symbol));
-    }
-
-    fn visit_object_property(&mut self, property: &oxc_ast::ast::ObjectProperty<'a>) {
-        if !property.shorthand {
-            walk::walk_object_property(self, property);
-        }
-    }
-
-    fn visit_export_specifier(&mut self, specifier: &oxc_ast::ast::ExportSpecifier<'a>) {
-        if specifier.local.span() != specifier.exported.span() {
-            walk::walk_export_specifier(self, specifier);
-        }
-    }
-
-    fn visit_class(&mut self, class: &oxc_ast::ast::Class<'a>) {
-        if self.counts_extends {
-            walk::walk_class(self, class);
-            return;
-        }
-        for decorator in &class.decorators {
-            self.visit_decorator(decorator);
-        }
-        self.visit_class_body(&class.body);
-    }
-
-    fn visit_ts_type(&mut self, _: &oxc_ast::ast::TSType<'a>) {}
-
-    fn visit_ts_class_implements(&mut self, _: &oxc_ast::ast::TSClassImplements<'a>) {}
-
-    fn visit_ts_interface_declaration(&mut self, _: &oxc_ast::ast::TSInterfaceDeclaration<'a>) {}
-}
 
 /// What the checks of a component's `deferredImports` need of its file.
 pub(super) struct DeferredFile<'s, 'a> {
@@ -177,113 +80,36 @@ pub(super) type EarlierMarks<'s> = &'s dyn Fn(&str) -> usize;
 /// of the `deferredImports` of the file's components.
 fn non_removable_imports<'a>(
     file: &DeferredFile<'_, 'a>,
-    class: &Class<'a>,
-    config: &'a ObjectExpression<'a>,
+    class: &'a Class<'a>,
     earlier: EarlierMarks<'_>,
 ) -> std::vec::Vec<OxcDiagnostic> {
-    let mut marked = None;
-    let mut known: std::vec::Vec<(Span, bool)> = std::vec::Vec::new();
-    let mut errors = std::vec::Vec::new();
-    for id in deferred_identifiers(config, (file.consts_of)(class), file.version) {
-        let Some(import) = symbol_of(id, file.scoping).and_then(|symbol| import_of(file, symbol))
-        else {
-            continue;
-        };
-        let is_removable = known.iter().find(|(span, _)| *span == import.span).map(|known| known.1);
-        let is_removable = is_removable.unwrap_or_else(|| {
-            let marked = marked.get_or_insert_with(|| marked_symbols(file));
-            let is_removable = can_remove(file, import, marked, earlier);
-            known.push((import.span, is_removable));
-            is_removable
-        });
-        if !is_removable {
-            let message = "This import contains symbols that are used both inside and outside of \
-                           the `@Component.deferredImports` fields in the file. This renders all \
-                           these defer imports useless as this import remains and its module is \
-                           eagerly loaded. To fix this, make sure that all symbols from the import \
-                           are *only* used within `@Component.deferredImports` arrays and there \
-                           are no other references to those symbols present in this file.";
-            errors.push(
-                ng_error(ErrorCode::DeferredDependencyImportedEagerly, message)
-                    .with_label(import.span),
-            );
-        }
-    }
-    errors
-}
-
-/// What the `deferredImports` of the file's standalone components name, each time they do.
-fn marked_symbols(file: &DeferredFile<'_, '_>) -> std::vec::Vec<SymbolId> {
-    let mut symbols = std::vec::Vec::new();
-    for declared in file.classes {
-        let class = declared.class;
-        let consts = (file.consts_of)(class);
-        let config = find_angular_class_decorator(&class.decorators, "Component", consts)
-            .and_then(class_decorator_config);
-        if let Some(config) = config
-            && is_standalone_component(class, consts, file.implicit_standalone)
-        {
-            let ids = deferred_identifiers(config, consts, file.version);
-            symbols.extend(ids.into_iter().filter_map(|id| symbol_of(id, file.scoping)));
-        }
-    }
-    symbols
-}
-
-fn symbol_of(id: &IdentifierReference<'_>, scoping: &Scoping) -> Option<SymbolId> {
-    scoping.get_reference(id.reference_id.get()?).symbol_id()
-}
-
-/// The declaration that imports `symbol`.
-fn import_of<'a>(
-    file: &DeferredFile<'_, 'a>,
-    symbol: SymbolId,
-) -> Option<&'a ImportDeclaration<'a>> {
-    file.program.body.iter().find_map(|stmt| {
-        let Statement::ImportDeclaration(import) = stmt else { return None };
-        import
-            .specifiers
-            .iter()
-            .flatten()
-            .any(|specifier| specifier.local().symbol_id() == symbol)
-            .then_some(&**import)
-    })
-}
-
-/// ngtsc's `DeferredSymbolTracker.canDefer`: whether `marked` has every use of every name `import`
-/// binds. True for a name ngtsc doesn't look up.
-fn can_remove(
-    file: &DeferredFile<'_, '_>,
-    import: &ImportDeclaration<'_>,
-    marked: &[SymbolId],
-    earlier: EarlierMarks<'_>,
-) -> bool {
-    let counts_extends = file.version.is_none_or(|v| v.tracks_extends_of_deferred_imports());
-    let specifiers = || import.specifiers.iter().flatten();
-    // `extractImportedSymbols` reads the named bindings, and the default one only without those.
-    let is_named = |s: &ImportDeclarationSpecifier<'_>| {
-        !matches!(s, ImportDeclarationSpecifier::ImportDefaultSpecifier(_))
+    let symbols = DeferredSymbols {
+        program: file.program,
+        scoping: file.scoping,
+        consts_of: file.consts_of,
+        version: file.version,
+        implicit_standalone: file.implicit_standalone,
     };
-    let has_named = specifiers().any(is_named);
-    specifiers()
-        .filter(|specifier| is_named(specifier) || !has_named)
-        .filter(|specifier| {
-            !matches!(specifier, ImportDeclarationSpecifier::ImportSpecifier(s)
-                if s.import_kind.is_type())
-        })
-        .all(|specifier| {
-            let local = specifier.local();
-            let symbol = local.symbol_id();
-            // Another declaration of the name hides which uses are the import's.
-            if (file.scoping.symbol_flags(symbol) - oxc_semantic::SymbolFlags::Import).is_value() {
-                return true;
-            }
-            let marks = marked.iter().filter(|marked| **marked == symbol).count();
-            let mut uses = ImportUses { scoping: file.scoping, symbol, counts_extends, count: 0 };
-            uses.visit_program(file.program);
-            let marks = if marks < uses.count { marks + earlier(&local.name) } else { marks };
-            marks > 0 && marks >= uses.count
-        })
+    let classes = file.classes.iter().map(|declared| declared.class);
+    let kept = symbols.kept_imports(class, classes, &OnceCell::new());
+    // Usually all names are of one declaration.
+    let mut last = None;
+    let kept = kept.iter().filter(|import| match last {
+        Some((span, is_kept)) if span == import.span => is_kept,
+        _ => {
+            let is_kept = import
+                .uses
+                .as_ref()
+                .is_none_or(|uses| uses.iter().any(|it| earlier(it.name) < it.count));
+            last = Some((import.span, is_kept));
+            is_kept
+        }
+    });
+    kept.map(|import| {
+        ng_error(ErrorCode::DeferredDependencyImportedEagerly, KEPT_DEFERRED_IMPORT)
+            .with_label(import.span)
+    })
+    .collect()
 }
 
 /// The class an entry of `imports` or `deferredImports` names, whichever name it goes by.
@@ -481,12 +307,12 @@ pub(super) struct DeferredScope {
 ///   file are in [`standalone_import_errors`](super::class_errors::standalone_import_errors)).
 pub(super) fn deferred_scope<'a>(
     file: &DeferredFile<'_, 'a>,
-    class: &Class<'a>,
+    class: &'a Class<'a>,
     config: &'a ObjectExpression<'a>,
     named: &NamedImports<'a>,
     earlier: EarlierMarks<'_>,
 ) -> DeferredScope {
-    let errors = non_removable_imports(file, class, config, earlier);
+    let errors = non_removable_imports(file, class, earlier);
     if !errors.is_empty() {
         return DeferredScope { errors, is_final: true, ..DeferredScope::default() };
     }
@@ -880,7 +706,9 @@ impl<'a> R3Visitor<'a> for EagerUses<'_, 'a> {
 
     fn visit_for_loop_block(&mut self, block: &R3ForLoopBlock<'a>) {
         self.check_pipes(&block.expression.ast);
-        self.check_pipes(&block.track_by.ast);
+        if let Some(track_by) = &block.track_by {
+            self.check_pipes(&track_by.ast);
+        }
         self.in_body(|this| {
             visit_all(this, &block.children);
             if let Some(empty) = &block.empty {

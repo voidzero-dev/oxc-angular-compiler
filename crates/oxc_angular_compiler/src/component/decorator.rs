@@ -957,6 +957,7 @@ pub fn component_errors<'a>(
             Ok(member) => {
                 is_shadow_dom |= matches!(member, "ShadowDom" | "ExperimentalIsolatedShadowDom");
             }
+            Err(_) if consts.is_local() => {}
             Err(value) => {
                 let message = format!("{name} must be a member of {of} enum from @angular/core");
                 return ComponentErrors::fatal(wrong_type(expr, name, &message, &value));
@@ -1034,6 +1035,9 @@ pub fn component_errors<'a>(
         }
     };
     if let Some(error) = template_error() {
+        if angular_version.is_some_and(|v| !v.recovers_from_template_errors()) {
+            return ComponentErrors::fatal(error);
+        }
         found.errors.push(error);
         found.stops = true;
     }
@@ -1895,6 +1899,43 @@ mod tests {
             );
             assert_eq!(error.code.to_string(), "NG1010");
         }
+    }
+
+    /// Before `ChangeDetectionStrategy.Eager` and `ViewEncapsulation.ExperimentalIsolatedShadowDom`
+    /// they are `undefined`.
+    #[test]
+    fn test_enum_members_that_a_version_lacks_are_errors() {
+        let code =
+            "import {ChangeDetectionStrategy, Component, ViewEncapsulation} from '@angular/core';
+             @Component({
+                 selector: 'app-test',
+                 template: '',
+                 encapsulation: ViewEncapsulation.ExperimentalIsolatedShadowDom,
+                 changeDetection: ChangeDetectionStrategy.Eager
+             })
+             class TestComponent {}";
+        let allocator = Allocator::default();
+        let program = Parser::new(&allocator, code, SourceType::ts()).parse().program;
+        let class = program.body.iter().find_map(|stmt| match stmt {
+            Statement::ClassDeclaration(class) => Some(class),
+            _ => None,
+        });
+        let errors = |version: &str| {
+            let version = AngularVersion::parse(version);
+            let consts = crate::directive::collect_string_consts(&allocator, &program)
+                .with_angular_version(version);
+            let errors = component_errors(class.unwrap(), &consts, version).errors;
+            errors.iter().map(|error| error.message.to_string()).collect::<std::vec::Vec<_>>()
+        };
+        let error =
+            |of: &str| vec![format!("{of} enum from @angular/core Value is of type 'undefined'.")];
+        let no_encapsulation = error("encapsulation must be a member of ViewEncapsulation");
+        let no_strategy = error("changeDetection must be a member of ChangeDetectionStrategy");
+        assert_eq!(errors("20.3.36"), no_encapsulation);
+        assert_eq!(errors("21.0.0-rc.1"), no_encapsulation);
+        assert_eq!(errors("21.0.0-rc.2"), no_strategy);
+        assert_eq!(errors("21.2.0-next.1"), no_strategy);
+        assert!(errors("21.2.0-next.2").is_empty());
     }
 
     #[test]

@@ -1,0 +1,4 @@
+{
+  "extends": "./tsconfig.cases.json",
+  "files": ["src/recovery.ts"]
+}

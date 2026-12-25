@@ -374,6 +374,13 @@ impl AngularVersion {
         self.cmp_release(&Self::new(22, 3, 2)).is_ge()
     }
 
+    /// Check if the compiler knows selectorless components, behind the internal
+    /// option `_enableSelectorless` (v20.0.0-next.9+, removed in v22.3.0-rc.0).
+    pub fn supports_selectorless(&self) -> bool {
+        self.cmp_release(&Self::new(20, 0, 0).with_prerelease(Prerelease::Next(9))).is_ge()
+            && self.cmp_release(&Self::new(22, 3, 0).with_prerelease(Prerelease::Rc(0))).is_lt()
+    }
+
     /// The form of the HMR code of this version (see [`HmrForm`]), read in the published
     /// `@angular/compiler`, `@angular/core` and `@angular/build`.
     pub(crate) fn hmr_form(&self) -> Option<HmrForm> {
@@ -406,7 +413,7 @@ impl AngularVersion {
 
     /// Check if an enum member without an initializer has its index for a
     /// value in decorator metadata, not `undefined` (v19.1.5+ / v19.2.0-next.2+).
-    pub(crate) fn numbers_enum_members(&self) -> bool {
+    pub fn numbers_enum_members(&self) -> bool {
         self.fixed_since(&[
             Self::new(19, 1, 5),
             Self::new(19, 2, 0).with_prerelease(Prerelease::Next(2)),
@@ -415,7 +422,7 @@ impl AngularVersion {
 
     /// Check if the type of a `declare const X: typeof ns.Y` is read
     /// (v21.0.7+ and v21.1.0-rc.0+).
-    pub(crate) fn reads_qualified_type_queries(&self) -> bool {
+    pub fn reads_qualified_type_queries(&self) -> bool {
         self.fixed_since(&[
             Self::new(21, 0, 7),
             Self::new(21, 1, 0).with_prerelease(Prerelease::Rc(0)),
@@ -425,13 +432,13 @@ impl AngularVersion {
     /// Check if the type of a `declare const X: K` is read when it names a
     /// class, also in another module (`import('./k').K`): then `X` is a
     /// reference to `K` (v22.0.0-rc.2+).
-    pub(crate) fn reads_type_references(&self) -> bool {
+    pub fn reads_type_references(&self) -> bool {
         self.cmp_release(&Self::new(22, 0, 0).with_prerelease(Prerelease::Rc(2))).is_ge()
     }
 
     /// Check if the type of a `declare const X: 'a' & Brand` is read
     /// (v22.3.0-next.0+), and one in parentheses.
-    pub(crate) fn reads_intersection_types(&self) -> bool {
+    pub fn reads_intersection_types(&self) -> bool {
         self.cmp_release(&Self::new(22, 3, 0).with_prerelease(Prerelease::Next(0))).is_ge()
     }
 
@@ -476,6 +483,19 @@ impl AngularVersion {
     /// (v21.2.0-next.2+), the value that was only named `Default` before.
     pub fn has_eager_change_detection(&self) -> bool {
         self.cmp_release(&Self::new(21, 2, 0).with_prerelease(Prerelease::Next(2))).is_ge()
+    }
+
+    /// Check if `ChangeDetectionStrategy` or `ViewEncapsulation` of this
+    /// version has a member that some version has
+    /// (`ExperimentalIsolatedShadowDom` is there since v21.0.0-rc.2).
+    pub fn has_enum_member(&self, member: &str) -> bool {
+        match member {
+            "Eager" => self.has_eager_change_detection(),
+            "ExperimentalIsolatedShadowDom" => {
+                self.cmp_release(&Self::new(21, 0, 0).with_prerelease(Prerelease::Rc(2))).is_ge()
+            }
+            _ => true,
+        }
     }
 
     /// Check if ngtsc's `signalMetadataTransform` names the signals that
@@ -645,6 +665,13 @@ impl AngularVersion {
     /// (or, in v22.2.0-next.4, one of two).
     pub fn requires_named_deferred_imports(&self) -> bool {
         self.is_at_least_22_2_next(5)
+    }
+
+    /// Check if the error for a pipe in a `host` property has the position of
+    /// the text where the one in the expression belongs, and `undefined` where
+    /// the position belongs (before v20.1.0-next.3).
+    pub fn misplaces_host_binding_positions(&self) -> bool {
+        self.cmp_release(&Self::new(20, 1, 0).with_prerelease(Prerelease::Next(3))).is_lt()
     }
 
     /// Check if `ShadowCss` looks for `::ng-deep` in each rule's selector with
@@ -986,6 +1013,45 @@ impl AngularVersion {
         !self.rejects_namespaced_event_attribute_bindings()
     }
 
+    /// Check if an error in how a component declares its template leaves ngtsc with the component,
+    /// which gets an empty one (v20.0.0-next.2+). Before, the error was fatal: ngtsc reported
+    /// nothing else about the class.
+    ///
+    /// `angular/angular@a1cacc5b1` (verified against the published
+    /// `@angular/compiler-cli@20.0.0-next.1` and `@20.0.0-next.2`).
+    pub fn recovers_from_template_errors(&self) -> bool {
+        self.cmp_release(&Self::new(20, 0, 0).with_prerelease(Prerelease::Next(2))).is_ge()
+    }
+
+    /// Check if an error in the `schemas` of an NgModule leaves ngtsc with the NgModule
+    /// (v20.0.0-rc.1+). Before, the error was fatal, and the class was no NgModule for others.
+    ///
+    /// Verified against the published `@angular/compiler-cli@20.0.0-rc.0` and `@20.0.0-rc.1`.
+    pub fn recovers_from_schemas_errors(&self) -> bool {
+        self.cmp_release(&Self::new(20, 0, 0).with_prerelease(Prerelease::Rc(1))).is_ge()
+    }
+
+    /// Check if a component imports the pipes of its template after all else (v20.0.0-next.9+).
+    /// Before, they came in the order of its scope. It decides which one ngtsc reports if it can
+    /// import neither a pipe nor a directive.
+    ///
+    /// Verified against the published `@angular/compiler-cli@20.0.0-next.8` and `@20.0.0-next.9`.
+    pub fn imports_pipes_last(&self) -> bool {
+        self.cmp_release(&Self::new(20, 0, 0).with_prerelease(Prerelease::Next(9))).is_ge()
+    }
+
+    /// Check if this version keeps the metadata of a class with
+    /// `standalone: false` under `strictStandalone`. Before, the error is
+    /// fatal, and an NgModule that lists the class has errors too.
+    ///
+    /// `angular/angular@74b294cd5`, first in 22.1.4 and 22.2.0-next.4.
+    pub fn keeps_strict_standalone_metadata(&self) -> bool {
+        self.fixed_since(&[
+            Self::new(22, 1, 4),
+            Self::new(22, 2, 0).with_prerelease(Prerelease::Next(4)),
+        ])
+    }
+
     /// Check if this version sanitizes two-way property bindings
     /// (`[(innerHTML)]`, `[(href)]`, ...).
     ///
@@ -1202,6 +1268,13 @@ impl AngularVersion {
         self.cmp_release(&Self::new(22, 3, 0).with_prerelease(Prerelease::Rc(0))).is_ge()
     }
 
+    /// Check if the parser of a template forgets the errors of one binding before the next one
+    /// (v20.1.0-next.0+, `angular/angular@5a76826d26`). Before, no later two-way binding is found
+    /// to be valid.
+    pub fn forgets_expression_errors(&self) -> bool {
+        self.fixed_since(&[Self::new(20, 1, 0).with_prerelease(Prerelease::Next(0))])
+    }
+
     /// Check if the linker verifies a partial declaration's host bindings: its
     /// `toR3DirectiveMeta` runs `verifyHostBindings` and throws a
     /// `FatalLinkerError` (22.3.0-rc.0+; not in 22.3.0-next.5, 22.2.7 or 21.2.26).
@@ -1215,7 +1288,7 @@ impl AngularVersion {
     /// A version on a listed `major.minor` line compares against that line's
     /// cutoff; a version newer than every listed line has the fix; a version
     /// on any other line does not.
-    pub(crate) fn fixed_since(&self, cutoffs: &[AngularVersion]) -> bool {
+    pub fn fixed_since(&self, cutoffs: &[AngularVersion]) -> bool {
         if let Some(cutoff) =
             cutoffs.iter().find(|c| c.major == self.major && c.minor == self.minor)
         {

@@ -14,7 +14,8 @@ use oxc_allocator::{Allocator, Box, Vec};
 use oxc_span::Span;
 use oxc_str::Ident;
 
-/// A span within the expression source.
+/// A span within the expression source, in bytes of the template: a part that is an HTML entity there
+/// counts as many as [`AbsoluteSourceSpan`] does.
 #[derive(Debug, Clone, Copy)]
 pub struct ParseSpan {
     /// Start offset (relative to expression start).
@@ -401,6 +402,8 @@ impl<'a> AngularExpression<'a> {
                     keys.push(match key {
                         LiteralMapKey::Property(prop) => {
                             LiteralMapKey::Property(LiteralMapPropertyKey {
+                                span: prop.span,
+                                source_span: prop.source_span,
                                 key: prop.key.clone(),
                                 quoted: prop.quoted,
                                 is_shorthand_initialized: prop.is_shorthand_initialized,
@@ -850,6 +853,10 @@ pub enum LiteralMapKey<'a> {
 /// A property key in a literal map.
 #[derive(Debug)]
 pub struct LiteralMapPropertyKey<'a> {
+    /// The span of the key.
+    pub span: ParseSpan,
+    /// The absolute source span.
+    pub source_span: AbsoluteSourceSpan,
     /// The key string.
     pub key: Ident<'a>,
     /// Whether the key is quoted.
@@ -1268,6 +1275,8 @@ pub struct ASTWithSource<'a> {
     pub location: Ident<'a>,
     /// The absolute offset in the template.
     pub absolute_offset: u32,
+    /// Where the source is in the template: from the offset on, as many UTF-16 units.
+    pub source_span: AbsoluteSourceSpan,
     // Note: Errors are collected separately in the parser/transformer context
     // rather than inline in AST nodes, to keep AST types arena-allocatable.
 }

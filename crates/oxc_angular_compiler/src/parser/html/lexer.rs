@@ -548,6 +548,8 @@ pub struct HtmlLexer<'a> {
     entity_error: Option<EntityError>,
     /// Enable escape sequence processing (for inline template strings).
     escaped_string: bool,
+    /// Keep CRLF and CR in the text of tokens.
+    preserve_line_endings: bool,
     /// Whether the line endings in the switch value of an ICU are normalized
     /// (`i18nNormalizeLineEndingsInICUs`).
     normalize_icu_line_endings: bool,
@@ -597,6 +599,7 @@ impl<'a> HtmlLexer<'a> {
             tag_stopped: false,
             entity_error: None,
             escaped_string: false,
+            preserve_line_endings: false,
             normalize_icu_line_endings: false,
             tokenize_blocks: true, // default to true like Angular
             tokenize_let: true,    // default to true like Angular
@@ -633,6 +636,12 @@ impl<'a> HtmlLexer<'a> {
     /// Enables escape sequence processing (for inline template strings).
     pub fn with_escaped_string(mut self, enabled: bool) -> Self {
         self.escaped_string = enabled;
+        self
+    }
+
+    /// Keeps CRLF and CR in the text of tokens, where Angular otherwise reads LF.
+    pub fn with_preserved_line_endings(mut self, enabled: bool) -> Self {
+        self.preserve_line_endings = enabled;
         self
     }
 
@@ -759,8 +768,8 @@ impl<'a> HtmlLexer<'a> {
                         | HtmlTokenType::AttrValueText
                         | HtmlTokenType::EscapableRawText
                         | HtmlTokenType::Interpolation
-                        | HtmlTokenType::AttrValueInterpolation => true,
-                        HtmlTokenType::RawText => {
+                        | HtmlTokenType::AttrValueInterpolation => !self.preserve_line_endings,
+                        HtmlTokenType::RawText if !self.preserve_line_endings => {
                             let icu_switch = before(1) == Some(HtmlTokenType::ExpansionFormStart);
                             let icu_type = before(1) == Some(HtmlTokenType::RawText)
                                 && before(2) == Some(HtmlTokenType::ExpansionFormStart);
@@ -964,7 +973,11 @@ impl<'a> HtmlLexer<'a> {
     /// Normalizes the line endings of token text, but only outside an escaped string: there, the escape pass does it
     /// once the escapes are decoded, as Angular's `_processCarriageReturns` runs on the characters its cursor reads.
     fn normalize_plain_line_endings(&self, text: &str) -> String {
-        if self.escaped_string { text.to_string() } else { normalize_line_endings(text) }
+        if self.escaped_string || self.preserve_line_endings {
+            text.to_string()
+        } else {
+            normalize_line_endings(text)
+        }
     }
 
     /// Pushes the attribute value text from `start` to `end`, with its line endings normalized.
@@ -3764,8 +3777,16 @@ impl<'a> HtmlLexer<'a> {
                 // Parse and decode. Angular's `String.fromCodePoint` throws for no digits or a value past
                 // U+10FFFF: an unknown entity, reported after the `;`.
                 let radix = if is_hex { 16 } else { 10 };
-                let Some(decoded) = parse_int_prefix(num_str, radix).and_then(decode_code_point)
-                else {
+                let mut decoded = parse_int_prefix(num_str, radix).and_then(decode_code_point);
+                if !self.syntax.checks_code_points {
+                    // `String.fromCharCode`, of `NaN` too.
+                    let digits = num_str.chars().map_while(|digit| digit.to_digit(radix));
+                    let unit = digits.fold(0u16, |unit, digit| {
+                        unit.wrapping_mul(radix as u16).wrapping_add(digit as u16)
+                    });
+                    decoded = decoded.or_else(|| decode_code_point(unit.into()));
+                }
+                let Some(decoded) = decoded else {
                     let entity_str = self.cursor_text(start, self.index);
                     let msg = format!(
                         "Unknown entity \"{entity_str}\" - use the \"&#<decimal>;\" or  \"&#x<hex>;\" syntax"
@@ -3833,7 +3854,8 @@ impl<'a> HtmlLexer<'a> {
         let mut name = String::new();
         while self.index < self.length {
             let ch = self.peek();
-            if !ch.is_ascii_alphanumeric() {
+            let is_digit = ch.is_ascii_digit() && self.syntax.digits_in_entity_names;
+            if !ch.is_ascii_alphabetic() && !is_digit {
                 break;
             }
             name.push(advance!());

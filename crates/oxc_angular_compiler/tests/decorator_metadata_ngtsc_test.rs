@@ -1036,6 +1036,28 @@ fn file_namespaces_and_aliases_are_not_assumed_to_be_global_functions() {
     assert!(strip(&result.code).contains(r#"inputs:{x:[2,"x","x",f]}"#), "{}", result.code);
 }
 
+/// `import A = B` stands for the enum `B`, and for the class `B` when a
+/// namespace has its name, however many aliases lead there. ngtsc 22.3.4
+/// reads their members like those of `B`.
+#[test]
+fn import_equals_aliases_of_enums_and_classes_are_read() {
+    let source = "import {Directive} from '@angular/core';
+enum E { A = 'a' }
+class K { static s = 'k'; }
+namespace K { export const z = 'z'; }
+import E2 = E;
+import E3 = E2;
+import K2 = K;
+namespace N { export import E4 = E3; export import K3 = K2; }
+import K4 = N.K3;
+@Directive({selector: `[${E2.A}-${E3.A}-${K2.s}-${K4.s}]`})
+export class Dir {}
+";
+    let result = transform(source);
+    assert_eq!(errors(&result, source), vec![]);
+    assert!(strip(&result.code).contains(r#"selectors:[["","a-a-k-k",""]]"#), "{}", result.code);
+}
+
 /// A shorthand `{ transform }` naming a global is looked up through
 /// TypeScript's shorthand symbol, which ngtsc 22.1.7 never accepts as a
 /// transform: "could not be determined statically" when nothing declares
@@ -1468,5 +1490,67 @@ export class C {
                 .to_string(),
             "OPTS".to_string()
         )]
+    );
+}
+
+/// ngtsc reads `read`, `descendants`, `emitDistinctChangesOnly` and `static`, in this order, and
+/// stops at the first error.
+#[test]
+fn the_options_of_a_query_are_read_in_the_order_of_ngtsc() {
+    let source = "import { ContentChild, Directive } from '@angular/core';
+const n: any = 1;
+@Directive({ selector: 'a' }) export class A {
+  @ContentChild('x', { static: n, read: Object, descendants: n }) x: any;
+}
+";
+    let errors = errors(&transform(source), source);
+    assert_eq!(errors.len(), 1, "{errors:?}");
+    assert!(
+        errors[0].0.starts_with("@ContentChild options.descendants must be a boolean"),
+        "{errors:?}"
+    );
+}
+
+/// Angular 20 keeps a class of which it can't read the template (since 20.0.0-next.2) or the
+/// schemas (since 20.0.0-rc.1). Before, there was nothing else about the class, and others had none
+/// to use. The messages were recorded from ngc 19.2.25 and 20.3.36.
+#[test]
+fn errors_of_templates_and_schemas_were_fatal_before_angular_20() {
+    let source = "import { Component, NgModule } from '@angular/core';
+const n: any = 1;
+const s: any = 's';
+@Component({ selector: 'a', template: n, imports: [s] }) export class Template {}
+@Component({ selector: 'b', template: '', imports: [Template] }) export class UsesTemplate {}
+@NgModule({ schemas: n, bootstrap: [Template] }) export class Schemas {}
+@NgModule({ imports: [Schemas] }) export class UsesSchemas {}
+";
+    let messages = |version: &str| -> Vec<String> {
+        errors(&transform_for(source, AngularVersion::parse(version)), source)
+            .into_iter()
+            .map(|(message, _)| {
+                message.split(" Value is of type").next().unwrap_or_default().to_string()
+            })
+            .collect()
+    };
+    assert_eq!(
+        messages("19.2.25"),
+        [
+            "template must be a string",
+            "Component imports must be standalone components, directives, pipes, or must be \
+             NgModules.",
+            "NgModule.schemas must be an array",
+            "'Schemas' does not appear to be an NgModule class.",
+        ]
+    );
+    assert_eq!(
+        messages("20.3.36"),
+        [
+            "'imports' must be an array of components, directives, pipes, or NgModules.",
+            "template must be a string",
+            "The `Template` class is a standalone component, which can not be used in the \
+             `@NgModule.bootstrap` array. Use the `bootstrapApplication` function for \
+             bootstrap instead.",
+            "NgModule.schemas must be an array",
+        ]
     );
 }

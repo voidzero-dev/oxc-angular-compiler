@@ -2,7 +2,7 @@ import { resolve } from 'node:path'
 
 import type { AngularVersion } from '#binding'
 
-import { findInstalledPackageJson, readPackageJson } from './package-json.js'
+import { findInstalledPackageJson, readPackageJson } from './package-json.ts'
 
 /**
  * The version of `@angular/core` installed for the project at `root` (Vite's

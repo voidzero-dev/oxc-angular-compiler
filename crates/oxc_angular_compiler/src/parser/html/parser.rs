@@ -117,6 +117,7 @@ impl<'a> HtmlParser<'a> {
             TemplateSyntax::LATEST,
             None,
             false,
+            false,
         )
     }
 
@@ -134,6 +135,7 @@ impl<'a> HtmlParser<'a> {
             TemplateSyntax::LATEST,
             None,
             false,
+            false,
         )
     }
 
@@ -150,6 +152,7 @@ impl<'a> HtmlParser<'a> {
             true,
             TemplateSyntax::LATEST,
             None,
+            false,
             false,
         )
     }
@@ -172,6 +175,7 @@ impl<'a> HtmlParser<'a> {
             true,
             TemplateSyntax::LATEST,
             None,
+            false,
             false,
         )
     }
@@ -197,6 +201,7 @@ impl<'a> HtmlParser<'a> {
             options.enable_let_syntax,
             options.syntax,
             options.interpolation.as_ref().map(|(s, e)| (s.as_str(), e.as_str())),
+            options.preserve_line_endings,
             options.i18n_normalize_line_endings_in_icus,
         )
     }
@@ -213,9 +218,11 @@ impl<'a> HtmlParser<'a> {
         tokenize_let: bool,
         syntax: TemplateSyntax,
         interpolation: Option<(&str, &str)>,
+        preserve_line_endings: bool,
         normalize_icu_line_endings: bool,
     ) -> Self {
         let mut lexer = HtmlLexer::new(source)
+            .with_preserved_line_endings(preserve_line_endings)
             .with_normalized_icu_line_endings(normalize_icu_line_endings)
             .with_selectorless(selectorless)
             .with_expansion_forms(expansion_forms)

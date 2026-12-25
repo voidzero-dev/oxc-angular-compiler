@@ -6966,16 +6966,27 @@ fn transform_angular_file_aot(
                                 is_analyzed = false;
                                 injectable_failed = true;
                             } else {
-                                primary_failed &= found.is_fatal;
-                                if options.strict_standalone && !found.is_fatal {
-                                    result.diagnostics.extend(primary.and_then(
-                                        |(kind, decorator)| {
-                                            strict_standalone_error(kind, decorator, string_consts)
-                                        },
-                                    ));
+                                let strict_error = primary
+                                    .filter(|_| options.strict_standalone)
+                                    .and_then(|(kind, decorator)| {
+                                        strict_standalone_error(kind, decorator, string_consts)
+                                    });
+                                // It is the first error of the class, and was thrown at first.
+                                if strict_error.is_some()
+                                    && options
+                                        .angular_version
+                                        .is_some_and(|v| !v.keeps_strict_standalone_metadata())
+                                {
+                                    result.diagnostics.extend(strict_error);
+                                    stops = true;
+                                } else {
+                                    primary_failed &= found.is_fatal;
+                                    result
+                                        .diagnostics
+                                        .extend(strict_error.filter(|_| !found.is_fatal));
+                                    result.diagnostics.extend(found.errors);
+                                    result.diagnostics.append(&mut module_errors);
                                 }
-                                result.diagnostics.extend(found.errors);
-                                result.diagnostics.append(&mut module_errors);
                             }
                         }
                     }

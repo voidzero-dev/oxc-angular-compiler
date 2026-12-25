@@ -16,6 +16,7 @@ mod decorator_errors;
 mod decorator_metadata;
 mod defer_resolver;
 mod deferred_imports;
+mod deferred_symbols;
 mod definition;
 mod dependency;
 mod hmr_fingerprint;
@@ -26,12 +27,14 @@ mod inherited_constructor;
 pub(crate) mod lib_type_names;
 mod merged_namespaces;
 mod metadata;
+#[cfg(feature = "cross_file_elision")]
+pub mod metadata_reader;
 mod namespace_registry;
 mod partial_scope;
 mod scope_errors;
 pub(crate) mod signal_debug_name;
 mod source_locations;
-pub(crate) use source_locations::cook_literal;
+pub use source_locations::cook_literal;
 mod transform;
 #[cfg(feature = "cross_file_elision")]
 pub(crate) mod tsconfig_lib;
@@ -39,7 +42,7 @@ pub(crate) mod tsconfig_lib;
 mod value_types;
 
 #[cfg(feature = "cross_file_elision")]
-pub use cross_file_elision::{CrossFileAnalyzer, ModuleCache};
+pub use cross_file_elision::{CrossFileAnalyzer, ModuleCache, TypesResolver};
 pub use decorator::extract_component_metadata;
 pub(crate) use decorator::find_component_decorator;
 pub(crate) use definition::create_directive_reference;

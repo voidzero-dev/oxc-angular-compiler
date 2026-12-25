@@ -1,0 +1,154 @@
+//! The errors of small projects whose files are in the tests.
+
+use std::collections::BTreeMap;
+use std::fs;
+use std::path::Path;
+use std::thread;
+
+use oxc_angular_project::options::Options;
+use oxc_angular_project::project::Project;
+use oxc_angular_project::registry::Registry;
+
+use crate::updates::Memory;
+
+/// What each source file starts with.
+const IMPORT: &str = "import {Attribute, Component, Directive, HostBinding, HostListener, Inject, \
+    Injectable, Input, NgModule, Output, Pipe, Service, ViewChild, forwardRef, input, model, \
+    output, viewChild} from '@angular/core';\n";
+
+/// The errors of a project: "file: code `text at the place` message".
+pub fn errors(files: &[(&str, &str)]) -> Vec<String> {
+    errors_with(&Options::default(), files)
+}
+
+pub fn errors_with(options: &Options, files: &[(&str, &str)]) -> Vec<String> {
+    // The threads that check a project have a larger stack than those of the tests.
+    thread::scope(|scope| {
+        let thread = thread::Builder::new().stack_size(16 << 20);
+        thread.spawn_scoped(scope, || diagnostics(options, files)).unwrap().join().unwrap()
+    })
+}
+
+fn diagnostics(options: &Options, files: &[(&str, &str)]) -> Vec<String> {
+    let core = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/packages/@angular/core");
+    let mut texts = BTreeMap::new();
+    for name in ["types/core.d.ts", "types/_signals-chunk.d.ts"] {
+        let text = fs::read_to_string(core.join(name)).expect("the fixture is there");
+        texts.insert(format!("node_modules/@angular/core/{name}"), text);
+    }
+    for (name, text) in files {
+        let import = if name.ends_with(".d.ts") { "" } else { IMPORT };
+        texts.insert(format!("src/{name}"), format!("{import}{text}"));
+    }
+    let host = Memory::default();
+    host.set(&texts);
+    let sources = files.iter().filter(|(name, _)| !name.ends_with(".d.ts"));
+    let sources: Vec<_> = sources.map(|(name, _)| format!("/project/src/{name}")).collect();
+    let project = Project::open(Box::new(host), options.clone(), &sources);
+    let registry = Registry::new(&project);
+    let diagnostics = project.sources().iter().flat_map(|&file| registry.diagnostics(file));
+    let described = diagnostics.map(|error| {
+        let name = project.path(error.file).trim_start_matches("/project/src/");
+        let text =
+            &texts[&format!("src/{name}")][error.range.start as usize..error.range.end as usize];
+        let message = error.message.lines().next().unwrap_or_default();
+        format!("{name}: {} `{text}` {message}", error.code)
+    });
+    described.collect()
+}
+
+/// Upstream does not look at `schemas` in the local compilation mode.
+#[test]
+fn schemas_of_local_compilations() {
+    let files = [
+        ("a.ts", "export const TEXT = 'a';\n"),
+        (
+            "b.ts",
+            "import {TEXT} from './a';\n@NgModule({schemas: 1}) export class One {}\n\
+             @NgModule({schemas: TEXT}) export class Two {}\n\
+             @Component({schemas: [1], template: ''}) export class Three {}\n",
+        ),
+    ];
+    let local = Options { is_local: true, ..Options::default() };
+    assert_eq!(errors_with(&local, &files), Vec::<String>::new());
+    let expected = [
+        "b.ts: 1010 `1` NgModule.schemas must be an array",
+        "b.ts: 1010 `TEXT` NgModule.schemas must be an array",
+        "b.ts: 1010 `[1]` Component.schemas must be an array of schemas",
+    ];
+    assert_eq!(errors(&files), expected);
+}
+
+/// Upstream does not look at the function of a `transform` in the local compilation mode, or at the
+/// members of enums.
+#[test]
+fn values_of_local_compilations() {
+    let own = "import {Nope} from './none';\nimport {NUMBER, make} from './b';\n\
+         @Component({changeDetection: Nope.x, encapsulation: Nope.y, template: ''})\
+         export class One {}\n\
+         @Component({changeDetection: 7, template: ''}) export class Two {}\n\
+         @Component({encapsulation: 'a', template: ''}) export class Three {}\n\
+         @Directive({inputs: [{name: 'a', transform: Nope.t}]}) export class Four { a = 1; }\n\
+         @Directive() export class Five { @Input({transform: Nope}) a = 1; }\n\
+         @Directive() export class Six { @Input({transform: One}) a = 1; }\n\
+         @Directive() export class Seven { @Input({transform: make}) a = 1; }\n\
+         @Directive() export class Eight { @Input({transform: <T>(a: T) => a}) a = 1; }\n\
+         @Directive() export class Nine { @Input({transform: (a) => a}) a = 1;\
+         static ngAcceptInputType_a: number; }\n\
+         @Directive() export class Ten { @Input({transform: NUMBER}) a = 1; }\n\
+         @Directive({inputs: [{name: 'a', transform: 1}]}) export class Eleven { a = 1; }\n";
+    let other = "export const NUMBER = 1;\nexport function make<T>(a: T) { return a; }\n";
+    let local = Options { is_local: true, ..Options::default() };
+    let expected = [
+        "a.ts: 1010 `{transform: NUMBER}` Input transform must be a function",
+        "a.ts: 1010 `[{name: 'a', transform: 1}]` Transform of value at position 0 of \
+         @Directive.inputs array must be a function",
+    ];
+    assert_eq!(errors_with(&local, &[("a.ts", own), ("b.ts", other)]), expected);
+}
+
+/// A `forwardRef` has no value in what lists no classes. The outer one of a query has.
+#[test]
+fn forward_refs_in_other_fields() {
+    let own = "const V: any = forwardRef(() => V);\nconst W: any = [forwardRef(() => W)];\n\
+         @NgModule({schemas: V}) export class One {}\n\
+         @NgModule({schemas: W}) export class Two {}\n\
+         @Directive({queries: {a: new ViewChild(V)}}) export class Three {}\n\
+         @Directive({queries: {a: new ViewChild(forwardRef(() => W))}}) export class Four {}\n\
+         @Directive({queries: {a: new ViewChild(forwardRef(() => forwardRef(() => 1)))}})\
+         export class Five {}\n";
+    let expected = [
+        "a.ts: 1010 `V` NgModule.schemas must be an array",
+        "a.ts: 1010 `W` NgModule.schemas must be an array of schemas",
+        "a.ts: 1010 `W` Failed to resolve @ViewChild predicate at position 0 to a string",
+    ];
+    assert_eq!(errors(&[("a.ts", own)]), expected);
+    let (values, classes) = own.split_at(own.find("@NgModule").unwrap());
+    let values = values.replace("const", "export const");
+    let classes = format!("import {{V, W}} from './b';\n{classes}");
+    assert_eq!(errors(&[("a.ts", &classes), ("b.ts", &values)]), expected);
+}
+
+/// `forwardRef(() => X)` has no value but in a list of classes, whatever `X` is.
+#[test]
+fn forward_refs_of_values() {
+    let own = "const T: any = forwardRef(() => 'text');\nconst L: any = forwardRef(() => ['p {}']);\n\
+         const O: any = forwardRef(() => ({a: 'b'}));\n\
+         @Component({selector: T, template: ''}) export class One {}\n\
+         @Component({styles: L, template: ''}) export class Two {}\n\
+         @Component({host: O, template: ''}) export class Three {}\n\
+         @Component({host: {[T]: 'a'}, template: ''}) export class Four {}\n\
+         @Component({imports: L, template: ''}) export class Five {}\n";
+    let expected = [
+        "a.ts: 1010 `T` selector must be a string",
+        "a.ts: 1010 `L` Failed to resolve @Component.styles to a string or an array of strings",
+        "a.ts: 1010 `O` Decorator host metadata must be an object",
+        "a.ts: 1010 `{[T]: 'a'}` Decorator host metadata must be an object",
+        "a.ts: 1010 `L` 'imports' must be an array of components, directives, pipes, or NgModules.",
+    ];
+    assert_eq!(errors(&[("a.ts", own)]), expected);
+    let (values, classes) = own.split_at(own.find("@Component").unwrap());
+    let values = values.replace("const", "export const");
+    let classes = format!("import {{T, L, O}} from './b';\n{classes}");
+    assert_eq!(errors(&[("a.ts", &classes), ("b.ts", &values)]), expected);
+}

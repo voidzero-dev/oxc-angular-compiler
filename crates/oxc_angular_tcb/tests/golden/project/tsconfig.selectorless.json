@@ -1,0 +1,5 @@
+{
+  "extends": "./tsconfig.cases.json",
+  "angularCompilerOptions": { "_enableSelectorless": true, "_enableTemplateTypeChecker": true },
+  "files": ["src/selectorless.ts"]
+}

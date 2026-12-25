@@ -753,7 +753,9 @@ impl<'a> R3Visitor<'a> for CandidateMatcher<'_, 'a> {
 
     fn visit_for_loop_block(&mut self, block: &R3ForLoopBlock<'a>) {
         self.record_pipes(&block.expression.ast);
-        self.record_pipes(&block.track_by.ast);
+        if let Some(track_by) = &block.track_by {
+            self.record_pipes(&track_by.ast);
+        }
         visit_all(self, &block.children);
         if let Some(empty) = &block.empty {
             self.visit_for_loop_block_empty(empty);

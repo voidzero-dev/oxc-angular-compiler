@@ -3256,8 +3256,21 @@ fn ingest_for_block<'a>(
         let len = source.map_or(0, |source| source.len() as u32);
         Some(Span::sized(for_block.source_span.start, len))
     };
-    let track_span = expression_span(for_block.track_by.source);
-    let track = convert_ast_to_ir(job, for_block.track_by.ast, track_span);
+    // Without one, which is an error, Angular tracks the index.
+    let track = match for_block.track_by {
+        Some(track_by) => {
+            let track_span = expression_span(track_by.source);
+            convert_ast_to_ir(job, track_by.ast, track_span)
+        }
+        None => {
+            let index = ReadVarExpr { name: Ident::from("$index"), source_span: None };
+            let index = OutputExpression::ReadVar(Box::new_in(index, &job.allocator));
+            Box::new_in(
+                IrExpression::OutputExpr(Box::new_in(index, &job.allocator)),
+                &job.allocator,
+            )
+        }
+    };
 
     let op = CreateOp::RepeaterCreate(RepeaterCreateOp {
         base: CreateOpBase { source_span: Some(for_block.source_span), ..Default::default() },

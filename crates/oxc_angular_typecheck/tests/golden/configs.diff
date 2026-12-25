@@ -1,0 +1,40 @@
+### compiler options of another type
+@@ -1 +1 @@
+-Error TS5023 at : Unknown compiler option '0'.
++Error TS2322 at /project/main.ts:13+4: Type 'number' is not assignable to type 'string'.
+
+### extends a file with an error
+@@ -1 +1 @@
+-Error TS5024 at /project/base.json:33+3: Compiler option 'strict' requires a value of type boolean.
++Error TS1328 at /project/base.json:33+3: Property value can only be string literal, numeric literal, 'true', 'false', 'null', object literal or array literal.
+
+### options with values of another type
+@@ -1,5 +1,6 @@
+ Error TS5024 at : Compiler option 'strict' requires a value of type boolean.
+ Error TS5024 at : Compiler option 'target' requires a value of type string.
+ Error TS5024 at : Compiler option 'lib' requires a value of type Array.
++Error TS5024 at : Compiler option 'paths' requires a value of type object.
+ Error TS5024 at : Compiler option 'outDir' requires a value of type string.
+ Error TS5024 at : Compiler option 'maxNodeModuleJsDepth' requires a value of type number.
+
+### options for the command line
+@@ -1,2 +1,2 @@
+-Error TS6369 at : Option '--build' must be the first command line argument.
++Error TS5023 at : Unknown compiler option 'build'.
+ Error TS6266 at : Option 'help' can only be specified on command line.
+
+### paths that are wrong
+@@ -1,5 +1,5 @@
+ Error TS5061 at : Pattern 'a/*/*' can have at most one '*' character.
+ Error TS5062 at : Substitution './*/*' in pattern 'e/*' can have at most one '*' character.
+ Error TS5063 at : Substitutions for pattern 'c' should be an array.
+-Error TS5064 at : Substitution '1' for pattern 'd' has incorrect type, expected 'string', got 'number'.
+ Error TS5066 at : Substitutions for pattern 'b' shouldn't be an empty array.
++Error TS5066 at : Substitutions for pattern 'd' shouldn't be an empty array.
+
+### project references that are wrong
+@@ -1,4 +1,3 @@
+ Error TS5024 at : Compiler option 'references' requires a value of type object.
+ Error TS5024 at : Compiler option 'references' requires a value of type object.
+ Error TS5024 at : Compiler option 'reference.path' requires a value of type string.
+-Error TS5024 at : Compiler option 'reference.path' requires a value of type string.

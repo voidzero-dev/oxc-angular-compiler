@@ -1,0 +1,19 @@
+{
+  "compilerOptions": {
+    "target": "ES2022",
+    "module": "ES2022",
+    "moduleResolution": "bundler",
+    "lib": ["ES2022", "DOM"],
+    "strict": true,
+    "skipLibCheck": true,
+    "types": [],
+    "paths": {
+      "@angular/*": ["./packages/@angular/*"],
+      "lib": ["./packages/lib"],
+      "lib/*": ["./packages/lib/*"]
+    },
+    "experimentalDecorators": true,
+    "noEmit": true
+  },
+  "angularCompilerOptions": { "strictTemplates": true }
+}

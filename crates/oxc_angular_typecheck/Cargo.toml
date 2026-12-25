@@ -1,0 +1,56 @@
+[package]
+name = "oxc_angular_typecheck"
+version = "0.0.0"
+authors.workspace = true
+edition.workspace = true
+homepage.workspace = true
+keywords.workspace = true
+license.workspace = true
+publish = false
+autotests = false
+repository.workspace = true
+description = "Template type checking for the Oxc Angular compiler, on top of tsrs"
+# tsrs 7.1.0 declares 1.100; the rest of the workspace declares 1.90.
+rust-version = "1.100"
+
+[lints]
+workspace = true
+
+[lib]
+doctest = false
+
+[[test]]
+name = "main"
+path = "tests/main.rs"
+
+[dependencies]
+oxc_allocator = { workspace = true }
+oxc_angular_binder = { path = "../oxc_angular_binder" }
+oxc_angular_compiler = { workspace = true }
+oxc_angular_project = { path = "../oxc_angular_project" }
+oxc_angular_tcb = { path = "../oxc_angular_tcb" }
+oxc_ast = { workspace = true }
+oxc_ast_visit = { workspace = true }
+oxc_parser = { workspace = true }
+oxc_semantic = { workspace = true }
+oxc_span = { workspace = true }
+rayon = "1.11"
+rustc-hash = { workspace = true }
+tsrs_ast = "=7.1.0"
+tsrs_astnav = "=7.1.0"
+tsrs_checker = "=7.1.0"
+tsrs_compiler = "=7.1.0"
+tsrs_contentmapper = "=7.1.0"
+tsrs_core = "=7.1.0"
+tsrs_diagnostics = "=7.1.0"
+tsrs_module = "=7.1.0"
+tsrs_scanner = "=7.1.0"
+tsrs_tsoptions = "=7.1.0"
+tsrs_vfs = "=7.1.0"
+
+[dev-dependencies]
+mimalloc-safe = { workspace = true }
+oxc_str = { workspace = true }
+serde = { workspace = true, features = ["derive"] }
+serde_json = { workspace = true }
+similar = { workspace = true }

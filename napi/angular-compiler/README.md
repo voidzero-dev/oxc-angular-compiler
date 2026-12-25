@@ -8,6 +8,7 @@ A high-performance, Rust-based Angular compiler for Node.js. Provides both a sta
 - **Vite integration** - Full-featured Vite plugin with HMR support
 - **Template compilation** - Angular template to JavaScript transformation
 - **Style encapsulation** - ViewEncapsulation.Emulated support
+- **Type checking** - `oxc-ngc`, which reports what `ngc --noEmit` reports
 - **Cross-file elision** - Type-only import and export detection and removal
 - **Drop-in replacement** - Compatible API with @angular/compiler-cli
 
@@ -57,11 +58,12 @@ const template = await compileTemplate('<div>{{ title }}</div>', 'AppComponent',
 
 ### Package Exports
 
-| Export                  | Description                                                                                |
-| ----------------------- | ------------------------------------------------------------------------------------------ |
-| `@oxc-angular/vite`     | Vite plugin                                                                                |
-| `@oxc-angular/vite/api` | Low level API                                                                              |
-| `@oxc-angular/vite/dts` | `augmentDeclarations`, for `.d.ts` from a `tsc` run ([more](#declarations-from-a-tsc-run)) |
+| Export                         | Description                                                                                |
+| ------------------------------ | ------------------------------------------------------------------------------------------ |
+| `@oxc-angular/vite`            | Vite plugin                                                                                |
+| `@oxc-angular/vite/api`        | Low level API                                                                              |
+| `@oxc-angular/vite/dts`        | `augmentDeclarations`, for `.d.ts` from a `tsc` run ([more](#declarations-from-a-tsc-run)) |
+| `@oxc-angular/vite/type-check` | `TypeCheckProcess`, which type checks a project ([more](#type-checking))                   |
 
 ### Core Functions
 
@@ -117,10 +119,11 @@ decorator that reads it has that error (`RangeError: Maximum call stack size
 exceeded`), or in JIT mode a warning if the value is of the same file.
 `extractComponentUrls` has no place for it and gives no URL. A function that calls
 itself more than about 150 levels deep has the error too: Angular's compiler gets to
-about 1,000.
+more than 1,000.
 
 Each file is compiled on its own. These errors of Angular's compiler are missing when
-what a decorator lists comes from another file:
+what a decorator lists comes from another file. `oxc-ngc` reports them, as it reads the
+whole program ([Type Checking](#type-checking)):
 
 - NG2011 (a class in the `imports` of a component is not standalone) and NG2012 (it is
   none that can be imported). The first one tells which NgModule declares the class, and
@@ -844,6 +847,135 @@ partial mode). Templates are read as they are, without the plugin's
 `templateTransform`. Like the Vite build, a component's `ngContentSelectors`
 is `never`, where ngc lists the selectors.
 
+## Type Checking
+
+The Vite plugin does not check types. `oxc-ngc` does, for the TypeScript of a
+project and its templates, as `ngc --noEmit` of Angular 22 does it:
+
+```bash
+npx oxc-ngc -p tsconfig.app.json
+npx oxc-ngc -p tsconfig.app.json --watch
+```
+
+It takes the arguments of `ngc` and those of TypeScript (`--strict false`),
+prints the same text and ends with the same exit code: 0 without errors, 1 with
+errors. The path can be that of a directory. A tsconfig with `"files": []` and
+`references`, as `ng new` makes it, checks nothing: name the one with the files.
+
+What is reported:
+
+- the errors of TypeScript in all files of the tsconfig and what they import
+- type errors in templates and host bindings, as strict as `strictTemplates` and
+  the other options in the `angularCompilerOptions` say
+- the errors and warnings of Angular itself, with the extended diagnostics
+
+It checks like the `@angular/core` that is installed for the project does, from
+Angular 19 to 22: an error, a check or a syntax that came with a later version is
+not there. Files are never written, with or without `--noEmit`.
+
+With `--watch` it checks again after every change of a file that the project is made
+of, a link that leads to one, or a tsconfig, and a second time only what the change can
+have an effect on.
+
+For the sources of [angular/components](https://github.com/angular/components),
+`oxc-ngc` took 1.2 s of CPU time and 280 MiB of memory, `ngc` 14 s and 600 MiB, for
+the same text (Linux x64, Node.js 22, Angular 22.3).
+
+TypeScript 7 decides about types (the port [tsrs](https://crates.io/crates/tsrs_core),
+which is in the binding), not the `typescript` that is installed. But what the project
+sees of its TypeScript, 5.5 to 6.0, is that of the installed one:
+
+- its libraries (`lib.*.d.ts`), so `Uint8Array` or a member of the DOM is what `ngc`
+  takes it for
+- the options that it has, their defaults and their values. Those that TypeScript 7 no
+  longer has, such as `baseUrl`, `outFile`, `downlevelIteration`, `module: AMD` and
+  `moduleResolution: node10`, work as before with TypeScript 5. With TypeScript 6 they
+  are the errors that they are there, unless the tsconfig has
+  `"ignoreDeprecations": "6.0"`
+- the parts of a package that are for some versions of TypeScript (`typesVersions`,
+  `types@<5.7`)
+- what `import * as name` of a CommonJS module is without `esModuleInterop`
+
+### Differences from `ngc`
+
+Some code is an error in TypeScript 7 and not before, or the other way around, as the
+[list of its changes](https://github.com/microsoft/typescript-go/blob/main/CHANGES.md)
+says. Besides that:
+
+- **Texts.** Some messages of TypeScript have other words, and the members of a union or
+  the properties of an object are listed in another order. With Angular 19.0 to 20.0,
+  which repeat an error in the syntax of an expression at later ones, it is reported
+  once.
+- **Options.** `target: ES5` is checked as `ES2015`, and `alwaysStrict` and
+  `allowSyntheticDefaultImports` as if they were `true`. If neither of
+  `esModuleInterop` and `allowSyntheticDefaultImports` is on, a call of what
+  `await import('name')` returns is an error, though TypeScript 5 allows it if the
+  module has a function as its `export =`. With `moduleResolution: classic`, packages
+  in `node_modules` are found. `moduleSuffixes` are also tried for a file that a
+  `package.json` names with its extension (`"types": "./index.d.ts"`).
+- **Local compilation.** With `compilationMode: experimental-local`, `ngc` has an error of
+  its own (NG11001) for some values in decorators that come from a file that does not
+  exist, such as a selector. `oxc-ngc` has the one of a full compilation (NG1010), but
+  none for `hostDirectives`.
+- **Values that only a global has.** A selector, `host` or `imports` with a value of
+  `declare module 'name'`, or of a declaration file without `import` and `export`, is
+  taken for one that cannot be evaluated: `selector: NAME` with
+  `declare const NAME: 'app-root'` is an error. A name that nobody declares, which only
+  `@ts-nocheck` allows, is taken for such a global.
+- **Why a value is wrong.** The error for a value in a decorator is at the same place, but
+  the places that explain it can be others.
+- **Files of modules.** `ngc` reports the errors of a `.mts`, `.cts` or JavaScript file
+  twice if a component in it is not exported. `oxc-ngc` reports them once.
+- **Private types.** A template of a class that no other file can name is checked in a
+  copy of its file. If a class of that file with private members, or a `unique symbol`,
+  gets there both from the copy and from another file, these are two types.
+- **Crashes.** Where `ngc` runs out of stack, it prints only that (TS500). For a value
+  or a base class that needs itself, like `const LIST = [A, ...LIST]`, and for a directive
+  that is its own host directive, `oxc-ngc` has the error at the place in the class that
+  reads it, and still checks the other classes. For tsconfigs that extend each other or
+  very long expressions it reports what it finds. If the compiler of Angular throws an
+  error, the message is there without the stack trace.
+- **Limits.** `ngc` follows a value more than 1,000 levels deep before it runs out of
+  stack. `oxc-ngc` stops with that error, or with the one for a value that cannot be
+  evaluated, after about 500 files, constants or calls of functions in other files, and
+  after about 150 calls of a function in the file that uses it. A value of more than
+  about 260,000 elements cannot be evaluated either.
+- **Libraries.** With `flatModuleOutFile`, `ngc` does not report the errors in the
+  `index.ts` of the library. `oxc-ngc` does. `/// <reference no-default-lib="true" />`
+  does not keep the libraries of TypeScript 5 out.
+- **Arguments.** `--help` and `--version` have texts of their own, also as `-h` and `-v`.
+  `--checkers <n>` and `--singleThreaded` say how much is done at the same time, as in
+  TypeScript 7.
+- **Watch mode.** Changes in `.angular`, `.git`, `.hg`, `.nx` and `.svn` are not
+  followed. Other directories and files that start with a dot are.
+- **Memory.** The type checker reserves about 40 GiB of addresses, not of memory. If a
+  limit of the system (`ulimit -v`, `-d` or `-u`) forbids that, `oxc-ngc` says so and
+  ends with the exit code 2. `--checkers 1`, with `RAYON_NUM_THREADS=1` in the
+  environment, needs less.
+
+### From JavaScript
+
+```typescript
+import { TypeCheckProcess } from '@oxc-angular/vite/type-check'
+
+const checker = new TypeCheckProcess({ tsconfig: 'tsconfig.app.json' })
+const { diagnostics, exitCode } = await checker.check()
+
+// Later, with the absolute paths of what changed
+checker.update({ changed: ['/app/src/main.ts'] })
+const next = await checker.check()
+checker.close()
+```
+
+The type checker runs in a process of its own, which starts with the first
+`check()` and ends with this one. If it crashes or runs out of memory, `check()`
+rejects with a `TypeCheckCrash`, and the first check after the next change starts
+another one. A diagnostic has a code, category, message and location, with offsets
+in UTF-16 units; the location of an error in a template file is in that file.
+
+`TypeChecker` of `@oxc-angular/vite/api` is the same without the process. Use it in
+a process that does nothing else: a crash of the type checker cannot be caught.
+
 ## Vite Plugin Architecture
 
 The Vite plugin consists of these sub-plugins (all named `@oxc-angular/...`):
@@ -971,12 +1103,15 @@ pnpm run build-dev --features allocator,cross_file_elision --release
 ```
 napi/angular-compiler/
 ├── src/
-│   └── lib.rs              # NAPI bindings (Rust)
+│   ├── lib.rs              # NAPI bindings (Rust)
+│   └── typecheck.rs        # `TypeChecker`
+├── bin/oxc-ngc.js
 ├── index.js, index.d.ts    # Generated bindings (`@oxc-angular/vite/api`)
 ├── vite-plugin/
 │   ├── index.ts            # Main plugin (`@oxc-angular/vite`)
 │   ├── dts-augment.ts      # `@oxc-angular/vite/dts`
 │   ├── angular-*-plugin.ts # Sub-plugins
+│   ├── type-check/         # `oxc-ngc`, and the process of `@oxc-angular/vite/type-check`
 │   └── utils/
 ├── test/                   # Vitest tests
 ├── e2e/

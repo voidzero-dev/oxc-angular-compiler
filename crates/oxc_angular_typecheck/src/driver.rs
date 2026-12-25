@@ -1,0 +1,672 @@
+//! Checks a project as `ngc --noEmit` does, from its tsconfig to all that is reported.
+//!
+//! Ports `performCompilation` of `compiler-cli/src/perform_compile.ts`, and of `NgtscProgram`
+//! (`ngtsc/program.ts`) and `NgCompiler` (`ngtsc/core/src/compiler.ts`) the order of the steps.
+//!
+//! ngtsc makes a program, analyzes its classes with the type checker of that program, and makes a
+//! second program with the type-check files. Here `oxc_angular_project` analyzes the classes without
+//! a type checker, so only the second program is ever checked.
+
+use std::borrow::Cow;
+use std::collections::BTreeSet;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use oxc_angular_compiler::AngularVersion;
+use oxc_angular_project::host::{GlobalValue, Host};
+use oxc_angular_project::ids::FileId;
+use oxc_angular_project::options::Options as ProjectOptions;
+use oxc_angular_project::project::{FileChanges, Project};
+use oxc_angular_project::registry::Registry;
+use oxc_angular_project::scope::TypeCheckScopes;
+use oxc_angular_tcb::ngtsc::context::InliningMode;
+use oxc_angular_tcb::ngtsc::project::CheckOptions;
+use rayon::prelude::*;
+use rustc_hash::{FxHashMap, FxHashSet};
+use tsrs_core::collections::SyncMap;
+use tsrs_core::{CompilerOptions, Tristate, tspath};
+use tsrs_vfs::FS;
+
+use crate::compile::{Compilation, Stages};
+use crate::config::{Config, NgCompilerOptions};
+use crate::diagnostic::Diagnostic;
+use crate::entry_point::ReferenceGraph;
+use crate::extended::ExtendedTemplateChecker;
+use crate::format::{FormatHost, exit_code};
+use crate::host::ProgramHost;
+use crate::library::LibraryFs;
+use crate::overlay::Overlay;
+use crate::project::{Affected, CheckFileChanges, Checks};
+use crate::session::{ProgramChanges, Session, on_workers};
+
+/// What decides how a project is checked, besides its tsconfig.
+#[derive(Clone, Debug, Default)]
+pub struct DriverOptions {
+    /// The number of type checkers, which work at the same time; `None` lets tsrs decide.
+    pub checkers: Option<usize>,
+    /// The version of Angular, if the tsconfig does not have it as `_angularCoreVersion`, which the
+    /// Angular CLI sets. `None` is the newest.
+    pub angular_version: Option<AngularVersion>,
+    /// Takes a stylesheet that is not there as an empty one, for a project whose build makes them.
+    pub allow_missing_styles: bool,
+    /// Options of TypeScript that win over those of the tsconfig when [`NgProgram::update`] reads it
+    /// again. The [`Config`] that is given to [`NgProgram::open`] has to be read with them too.
+    pub command_line: CompilerOptions,
+}
+
+/// What happened to files since a program was made.
+///
+/// Paths are absolute, with `/` as separator. It does no harm to name a file that has not changed or
+/// that is no part of the project: a watcher of files does not know either.
+#[derive(Clone, Debug, Default)]
+pub struct Changes {
+    /// Files that were changed, added or removed on the disk. A directory stands for all files in it.
+    pub files: Vec<String>,
+    /// New texts in memory, which hide the files on the disk; `None` shows that again. An editor or
+    /// a dev server has texts that are not written yet.
+    pub texts: Vec<(String, Option<Arc<str>>)>,
+    /// Whether there are other changes that nobody knows of, as when a watcher has lost events.
+    pub is_incomplete: bool,
+}
+
+/// How long each step took.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Times {
+    /// The program of the tsconfig: its files are read, parsed and resolved.
+    pub program: Duration,
+    /// The classes of its files are read.
+    pub index: Duration,
+    /// The scopes, and from them the type-check files.
+    pub check_files: Duration,
+    /// The program with the type-check files.
+    pub check_program: Duration,
+}
+
+/// Whether there is a file that can be read, by the paths that a project has asked for.
+type AskedFiles = SyncMap<String, bool>;
+
+/// The files of the program, for `oxc_angular_project`.
+struct ProjectHost {
+    program: ProgramHost,
+    allow_missing_styles: bool,
+    /// The project asks for the same styles after each change.
+    asked: Arc<AskedFiles>,
+}
+
+impl Host for ProjectHost {
+    fn read(&self, path: &str) -> Option<Cow<'_, str>> {
+        self.program.read(path)
+    }
+
+    fn exists(&self, path: &str) -> bool {
+        let exists = self.asked.load(path).unwrap_or_else(|| {
+            let exists = self.program.exists(path);
+            self.asked.store(path.to_string(), exists);
+            exists
+        });
+        exists || self.allow_missing_styles && has_extension(path, &STYLES)
+    }
+
+    fn resolve_module(&self, specifier: &str, from: &str) -> Option<String> {
+        self.program.resolve_module(specifier, from)
+    }
+
+    fn global(&self, name: &str) -> Option<GlobalValue> {
+        self.program.global(name)
+    }
+}
+
+/// `NgtscProgram`: a project with all that has to be there before something can be reported.
+pub struct NgProgram {
+    /// The path of the tsconfig, and the directory that `ngc` runs in.
+    configuration: (String, String),
+    /// The tsconfig and those that it extends.
+    config_files: Vec<String>,
+    /// What is wrong with the tsconfig, if anything. The rest is then that of the last one that was
+    /// right.
+    config_errors: Vec<Diagnostic>,
+    /// The files that have changed since then.
+    pending: Pending,
+    format_host: FormatHost,
+    session: Session,
+    project: Project,
+    asked: Arc<AskedFiles>,
+    options: DriverOptions,
+    angular: NgCompilerOptions,
+    extended: ExtendedTemplateChecker,
+    removed_options: Vec<Diagnostic>,
+    checks: Checks,
+    compilation: Compilation,
+    times: Times,
+}
+
+/// The files that a program has not followed yet.
+#[derive(Default)]
+struct Pending {
+    paths: BTreeSet<String>,
+    is_incomplete: bool,
+}
+
+/// What changed files mean for a program.
+#[derive(Default)]
+struct Effects {
+    /// Files that the program or the project has read, or found missing, as these name them.
+    files: BTreeSet<String>,
+    /// Whether the program may have other files now, or an import may lead elsewhere.
+    has_other_files: bool,
+    /// Whether the tsconfig may be another one, or lead to other files.
+    has_other_config: bool,
+    /// Whether a `templateUrl` or a style may lead to another file.
+    has_other_resources: bool,
+}
+
+/// The extensions of the files that TypeScript can take for a source.
+const SOURCES: [&str; 9] =
+    [".ts", ".tsx", ".mts", ".cts", ".js", ".jsx", ".mjs", ".cjs", CONFIGURATION];
+const CONFIGURATION: &str = ".json";
+const TEMPLATES: [&str; 2] = [".html", ".svg"];
+const STYLES: [&str; 4] = [".css", ".scss", ".sass", ".less"];
+
+fn has_extension(path: &str, extensions: &[&str]) -> bool {
+    extensions.iter().any(|extension| path.ends_with(extension))
+}
+
+/// What the steps after [`Session::open`] need of a [`Config`], which the session takes.
+struct Parts {
+    configuration: (String, String),
+    config_files: Vec<String>,
+    config_errors: Vec<Diagnostic>,
+    format_host: FormatHost,
+    angular: NgCompilerOptions,
+    removed_options: Vec<Diagnostic>,
+    project: ProjectOptions,
+    extended: ExtendedTemplateChecker,
+    compilation: Compilation,
+}
+
+impl Parts {
+    fn new(config: &Config) -> Self {
+        let compilation = Compilation::new(config);
+        let angular = config.angular.clone();
+        let extended = ExtendedTemplateChecker::new(&angular, config.compiler_options().into());
+        let mut config_files = config.command_line.extended_source_files();
+        config_files.push(config.project.clone());
+        Self {
+            configuration: (config.project.clone(), config.current_directory.clone()),
+            config_files,
+            config_errors: config.errors.clone(),
+            format_host: FormatHost::new(config),
+            project: config.project_options(),
+            extended,
+            removed_options: config.removed_options.clone(),
+            angular,
+            compilation,
+        }
+    }
+}
+
+impl NgProgram {
+    /// Makes the programs and the type-check files of a tsconfig. The files are read from
+    /// `overlay`, from which the configuration has to be read too.
+    pub fn open(mut config: Config, overlay: &Arc<Overlay>, options: DriverOptions) -> Self {
+        config.set_angular_version(options.angular_version);
+        let parts = Parts::new(&config);
+        let started = Instant::now();
+        let session = Session::open(config, Arc::clone(overlay), options.checkers);
+        Self::analyze(session, parts, options, started.elapsed())
+    }
+
+    /// The program after changes. All that it reports is what a new one would report.
+    ///
+    /// The tsconfig is read again if it may have changed. If there is something wrong with it, that
+    /// is all that is reported ([`Self::compile`]) until it is right again.
+    #[must_use]
+    pub fn update(mut self, changes: &Changes) -> Self {
+        let started = Instant::now();
+        let overlay = Arc::clone(self.session.overlay());
+        let Changes { files, texts, is_incomplete } = changes;
+        self.pending.paths.extend(files.iter().map(|path| path.trim_end_matches('/').to_string()));
+        for (path, text) in texts {
+            let is_other = match text {
+                Some(text) => overlay.set(path, Arc::clone(text)),
+                None => overlay.remove(path),
+            };
+            if is_other {
+                self.pending.paths.insert(path.clone());
+            }
+        }
+        self.pending.is_incomplete |= is_incomplete;
+        let effects = self.effects(&self.pending);
+        let is_config_file =
+            |path: &String| self.config_files.iter().any(|it| self.is_same_path(it, path));
+        let is_config_changed =
+            self.pending.is_incomplete || self.pending.paths.iter().any(is_config_file);
+
+        let mut config = None;
+        if effects.has_other_config || is_config_changed || !self.config_errors.is_empty() {
+            let (project, current_directory) = &self.configuration;
+            let options =
+                CompilerOptions { no_emit: Tristate::True, ..self.options.command_line.clone() };
+            let mut new = Config::read(project, current_directory, Some(&options), &overlay);
+            self.config_errors = std::mem::take(&mut new.errors);
+            if !self.config_errors.is_empty() {
+                return self;
+            }
+            new.set_angular_version(self.options.angular_version);
+            let parts = Parts::new(&new);
+            let is_same = *new.compiler_options() == *self.session.options_of_config()
+                && new.installed_typescript == self.session.file_system().typescript
+                && parts.project == *self.project.options()
+                && parts.angular == self.angular;
+            if !is_same {
+                self.pending = Pending::default();
+                return self.reconfigure(new);
+            }
+            if is_config_changed || new.file_names() != self.session.root_files() {
+                config = Some((new, parts));
+            }
+        }
+        if std::mem::take(&mut self.pending).is_incomplete {
+            self.session.forget_all_files();
+        }
+        self.follow(effects, config, started);
+        self
+    }
+
+    fn is_same_path(&self, path: &str, other: &str) -> bool {
+        path == other
+            || !self.session.overlay().is_case_sensitive()
+                && tspath::get_canonical_file_name(path, false)
+                    == tspath::get_canonical_file_name(other, false)
+    }
+
+    /// Finds out what the changed files are to the program.
+    fn effects(&self, pending: &Pending) -> Effects {
+        let mut effects = Effects::default();
+        let overlay = self.session.overlay();
+        let fs = self.session.file_system();
+        if pending.is_incomplete {
+            effects.files.extend(self.known_files());
+            effects.has_other_files = true;
+            effects.has_other_config = true;
+            effects.has_other_resources = true;
+            return effects;
+        }
+        let mut real_paths = None;
+        for path in &pending.paths {
+            let is_file = overlay.exists(path);
+            let mut names = self.names_of(path);
+            if names.is_empty() {
+                let below = format!("{path}/");
+                let mut known = self.known_files();
+                if fs.directory_exists(path) || known.any(|name| name.starts_with(&below)) {
+                    // Whatever is or was in the directory.
+                    let known = self.known_files().filter(|name| name.starts_with(&below));
+                    effects.files.extend(known);
+                    effects.has_other_files = true;
+                    effects.has_other_config = true;
+                    effects.has_other_resources = true;
+                    continue;
+                }
+                let can_be_linked =
+                    has_extension(path, &SOURCES) || has_extension(path, &TEMPLATES);
+                if can_be_linked && overlay.text(path).is_none() {
+                    names = self.names_by_link(path, is_file, &fs, &mut real_paths);
+                }
+            }
+            for name in names.iter().filter(|name| has_extension(name, &SOURCES)) {
+                let was_file =
+                    self.session.file(name).is_some() || self.project.has_file(name) == Some(true);
+                // The tsconfig can lead to one that nobody could read. It may be gone now, or have a
+                // text.
+                if was_file != overlay.exists(name)
+                    || !was_file && self.session.root_files().contains(name)
+                {
+                    effects.has_other_files = true;
+                    effects.has_other_config = true;
+                }
+            }
+            if self.asked.load(path).is_some_and(|known| known != overlay.is_readable(path)) {
+                effects.has_other_resources = true;
+            }
+            let is_package = path.ends_with("/package.json");
+            let seen = self.session.seen();
+            effects.has_other_files |= seen.is_outdated(path, overlay)
+                || is_package && seen.has_seen_file(path)
+                || names.is_empty()
+                    && has_extension(path, &SOURCES)
+                    && overlay.text(path).is_none()
+                    && seen.has_link_to(path, overlay);
+            // `include` can lead to it, or `extends`.
+            effects.has_other_config |= has_extension(path, &[CONFIGURATION])
+                || names.is_empty() && has_extension(path, &SOURCES);
+            effects.files.extend(names);
+        }
+        effects
+    }
+
+    /// The files that the program or the project has read, or found missing.
+    fn known_files(&self) -> impl Iterator<Item = String> {
+        let files = self.session.program().get_source_files().iter();
+        let sources = files.map(|file| file.get().file_name());
+        let sources = sources.filter(|name| !self.session.has_check_file(name));
+        sources.chain(self.project.asked_files()).map(str::to_string)
+    }
+
+    /// What the program or the project calls a file that it knows.
+    fn names_of(&self, path: &str) -> Vec<String> {
+        if let Some(file) = self.session.file(path) {
+            return vec![file.file_name().to_string()];
+        }
+        if self.project.has_file(path).is_some() {
+            return vec![path.to_string()];
+        }
+        if self.session.overlay().is_case_sensitive() {
+            return Vec::new();
+        }
+        let mut names = self.known_files();
+        names.find(|name| self.is_same_path(name, path)).into_iter().collect()
+    }
+
+    /// The names of a file that is known by the path of a symbolic link to it, or one of its
+    /// directories.
+    fn names_by_link(
+        &self,
+        path: &str,
+        is_file: bool,
+        fs: &LibraryFs,
+        real_paths: &mut Option<FxHashMap<String, Vec<String>>>,
+    ) -> Vec<String> {
+        // One that is not there any more has no real path.
+        if !is_file {
+            return self
+                .known_files()
+                .filter(|name| {
+                    self.session.file(name).is_some() || self.project.has_file(name) == Some(true)
+                })
+                .filter(|name| !name.starts_with("bundled:") && !fs.file_exists(name))
+                .collect();
+        }
+        let real_paths = real_paths.get_or_insert_with(|| {
+            let names: Vec<String> = self.known_files().collect();
+            let real = |name: String| (fs.realpath(&name), name);
+            let real: Vec<_> = on_workers(|| names.into_par_iter().map(real).collect());
+            let mut by_path: FxHashMap<String, Vec<String>> = FxHashMap::default();
+            for (path, name) in real {
+                by_path.entry(path).or_default().push(name);
+            }
+            by_path
+        });
+        real_paths.get(&fs.realpath(path)).cloned().unwrap_or_default()
+    }
+
+    /// Does what [`Self::analyze`] does, as far as a change can make a difference.
+    fn follow(&mut self, effects: Effects, config: Option<(Config, Parts)>, started: Instant) {
+        let Effects { files, has_other_files, has_other_resources, .. } = effects;
+        let names: Vec<&str> = files.iter().map(String::as_str).collect();
+        let mut started = started;
+        let mut lap = || std::mem::replace(&mut started, Instant::now()).elapsed();
+
+        self.session.hold();
+        self.session.forget_files(names.iter().copied());
+        if has_other_files || has_other_resources {
+            for name in self.asked.keys() {
+                if has_other_resources || files.contains(&name) {
+                    self.asked.delete(&name);
+                }
+            }
+        }
+        if has_other_files || config.is_some() {
+            self.session.forget_file_system();
+        }
+        let is_rebuilt = if let Some((config, parts)) = config {
+            let Parts { config_files, format_host, removed_options, compilation, .. } = parts;
+            self.config_files = config_files;
+            self.format_host = format_host;
+            self.removed_options = removed_options;
+            self.compilation.construction_diagnostics = compilation.construction_diagnostics;
+            self.compilation.entry_point = compilation.entry_point;
+            self.session.set_config(config);
+            true
+        } else if has_other_files {
+            self.session.make_again();
+            true
+        } else {
+            let is_in_program = |name: &&str| self.session.file(name).is_some();
+            let changed: Vec<&str> = names.iter().copied().filter(is_in_program).collect();
+            let changes = ProgramChanges { changed: &changed, ..ProgramChanges::default() };
+            self.session.update_held(changes).rebuilt
+        };
+        self.times.program = lap();
+
+        // Each import leads where it leads in the new program.
+        let sources = is_rebuilt.then(|| self.session.sources_without_check_files());
+        let known = |name: &&str| self.project.has_file(name).is_some();
+        let paths: Vec<&str> = names.into_iter().filter(known).collect();
+        let changes = FileChanges {
+            paths: &paths,
+            sources: sources.as_deref(),
+            all_check_files: has_other_resources,
+        };
+        let update = on_workers(|| self.project.update_files(changes));
+        let changed: FxHashSet<FileId> = paths.iter().map(|path| self.project.file(path)).collect();
+        let mut sources = update.affected;
+        let known: FxHashSet<FileId> = sources.iter().copied().collect();
+        let others = self.project.sources().iter().copied();
+        let others = others.filter(|source| !known.contains(source));
+        sources.extend(others.filter(|&source| self.checks.points_to(source, &changed)));
+        self.times.index = lap();
+
+        self.make_check_files(Affected {
+            sources: &sources,
+            changed: &changed,
+            all_classes: update.has_other_meaning,
+        });
+        self.session.settle();
+        self.times.check_program = lap();
+    }
+
+    /// The program of another tsconfig, or of the same one after a change. A file is not parsed
+    /// again if it is as it was.
+    #[must_use]
+    pub fn reconfigure(self, mut config: Config) -> Self {
+        let Self { mut session, options, .. } = self;
+        config.set_angular_version(options.angular_version);
+        let parts = Parts::new(&config);
+        let started = Instant::now();
+        session.forget_all_files();
+        session.reconfigure(config);
+        Self::analyze(session, parts, options, started.elapsed())
+    }
+
+    /// `analyzeSync`, and what makes the second program.
+    fn analyze(
+        mut session: Session,
+        parts: Parts,
+        options: DriverOptions,
+        program: Duration,
+    ) -> Self {
+        let Parts {
+            configuration,
+            config_files,
+            config_errors,
+            format_host,
+            angular,
+            removed_options,
+            project,
+            extended,
+            compilation,
+        } = parts;
+        let started = Instant::now();
+        let sources: Vec<String> = session.source_files().map(str::to_string).collect();
+        let asked = Arc::<AskedFiles>::default();
+        let host = ProjectHost {
+            program: session.host(),
+            allow_missing_styles: options.allow_missing_styles,
+            asked: Arc::clone(&asked),
+        };
+        let project = on_workers(|| Project::open(Box::new(host), project, &sources));
+        let index = started.elapsed();
+        session.hold();
+        let mut program = Self {
+            configuration,
+            config_files,
+            config_errors,
+            pending: Pending::default(),
+            format_host,
+            session,
+            project,
+            asked,
+            options,
+            angular,
+            extended,
+            removed_options,
+            checks: Checks::default(),
+            compilation,
+            times: Times { program, index, ..Times::default() },
+        };
+        let started = Instant::now();
+        let sources = program.project.sources().to_vec();
+        program.make_check_files(Affected {
+            sources: &sources,
+            changed: &FxHashSet::default(),
+            all_classes: true,
+        });
+        program.session.settle();
+        program.times.check_program = started.elapsed().saturating_sub(program.times.check_files);
+        program
+    }
+
+    /// Makes the type-check files of some sources, and a program that has them.
+    fn make_check_files(&mut self, affected: Affected<'_>) {
+        let started = Instant::now();
+        let Self { session, project, checks, compilation, extended, angular, .. } = self;
+        let changes = make_check_files(project, angular, extended, checks, affected, compilation);
+        self.times.check_files = started.elapsed();
+
+        let changed = changes.changed.iter().map(|&place| &compilation.check_files[place]);
+        session.forget_check_files(changed.clone().map(|file| file.path.as_str()));
+        let changed: Vec<(&str, &str)> =
+            changed.map(|file| (file.path.as_str(), file.text.as_str())).collect();
+        let removed: Vec<&str> = changes.removed.iter().map(String::as_str).collect();
+        // The end of a file with an error in its syntax can be anywhere. Nobody asks for the
+        // templates then.
+        let additions = changes.additions.iter();
+        let additions = additions.map(|(path, text)| (path.as_str(), text.as_str()));
+        let is_complete =
+            |path: &str| session.file(path).is_some_and(|it| it.diagnostics().is_empty());
+        let additions: Vec<_> = additions.filter(|(path, _)| is_complete(path)).collect();
+        session.update_held(ProgramChanges {
+            check_files: &changed,
+            removed_check_files: &removed,
+            additions: Some(&additions),
+            ..ProgramChanges::default()
+        });
+    }
+
+    /// What is wrong with the tsconfig. `ngc` stops here if there is anything.
+    pub fn config_errors(&self) -> &[Diagnostic] {
+        &self.config_errors
+    }
+
+    /// Everything that `ngc --noEmit` says about the project.
+    pub fn compile(&self) -> Compiled {
+        if !self.config_errors.is_empty() {
+            let format_host = FormatHost::without_options(self.configuration.1.as_str());
+            return Compiled { diagnostics: self.config_errors.clone(), format_host };
+        }
+        let format_host = self.format_host.clone();
+        Compiled { diagnostics: self.stages().gather(), format_host }
+    }
+
+    /// What each stage of `ngc` reports, if the tsconfig has [no errors](Self::config_errors).
+    pub fn stages(&self) -> Stages<'_> {
+        Stages::new(&self.session, &self.angular, &self.removed_options, &self.compilation)
+    }
+
+    /// The program with the type-check files.
+    pub fn session(&self) -> &Session {
+        &self.session
+    }
+
+    /// The classes of the project.
+    pub fn project(&self) -> &Project {
+        &self.project
+    }
+
+    /// The type-check files, and what was found on the way to them.
+    pub fn compilation(&self) -> &Compilation {
+        &self.compilation
+    }
+
+    /// How long the steps of [`Self::open`] took.
+    pub fn times(&self) -> &Times {
+        &self.times
+    }
+}
+
+/// Makes the type-check files of some sources of a project.
+fn make_check_files(
+    project: &Project,
+    angular: &NgCompilerOptions,
+    extended: &ExtendedTemplateChecker,
+    checks: &mut Checks,
+    affected: Affected<'_>,
+    compilation: &mut Compilation,
+) -> CheckFileChanges {
+    let registry = Registry::new(project);
+    let scopes = TypeCheckScopes::new(&registry);
+    let doc_page_base_url = compilation.doc_page_base_url.clone();
+    let config = angular.type_checking_config(/* supports inline code */ false);
+    let options = CheckOptions {
+        // A source is copied into its type-check file if it would have to have code in it.
+        config: &config,
+        inlining: InliningMode::CopySourceToTcb,
+        type_check_host_bindings: angular.checks_host_bindings(),
+        doc_page_base_url: &doc_page_base_url,
+        failed: None,
+    };
+    let changes = checks.update(&registry, &scopes, options, extended, affected, compilation);
+    if let Some((_, graph)) = &mut compilation.entry_point {
+        *graph = ReferenceGraph::new(&registry);
+    }
+    changes
+}
+
+/// `PerformCompilationResult`: everything that `ngc --noEmit` says about a project.
+#[derive(Clone, Debug)]
+pub struct Compiled {
+    /// All diagnostics, in the order in which they are printed.
+    pub diagnostics: Vec<Diagnostic>,
+    /// What the text of the diagnostics depends on.
+    pub format_host: FormatHost,
+}
+
+impl Compiled {
+    /// The exit code of `ngc`.
+    pub fn exit_code(&self) -> i32 {
+        exit_code(&self.diagnostics)
+    }
+}
+
+/// `readConfiguration` for `ngc --noEmit`.
+pub fn read_configuration(project: &str, current_directory: &str, files: &Arc<Overlay>) -> Config {
+    let options = CompilerOptions { no_emit: Tristate::True, ..CompilerOptions::default() };
+    Config::read(project, current_directory, Some(&options), files)
+}
+
+/// Checks the project of a tsconfig, whose path may also be that of its directory, as
+/// `ngc --noEmit -p <project>` does in `current_directory`.
+pub fn perform_compilation(
+    project: &str,
+    current_directory: &str,
+    files: &Arc<Overlay>,
+    options: DriverOptions,
+) -> Compiled {
+    let mut config = read_configuration(project, current_directory, files);
+    if !config.errors.is_empty() {
+        let format_host = FormatHost::without_options(current_directory);
+        return Compiled { diagnostics: std::mem::take(&mut config.errors), format_host };
+    }
+    NgProgram::open(config, files, options).compile()
+}

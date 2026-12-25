@@ -1,0 +1,17 @@
+{
+  "compilerOptions": {
+    "target": "ES2022",
+    "module": "ES2022",
+    "moduleResolution": "bundler",
+    "lib": ["ES2022", "DOM"],
+    "strict": true,
+    "skipLibCheck": true,
+    "types": [],
+    "paths": { "@angular/*": ["../../../../../napi/angular-compiler/node_modules/@angular/*"] },
+    "experimentalDecorators": true,
+    "rootDir": "./src",
+    "outDir": "./out"
+  },
+  "angularCompilerOptions": { "strictTemplates": true },
+  "files": ["src/main.ts"]
+}

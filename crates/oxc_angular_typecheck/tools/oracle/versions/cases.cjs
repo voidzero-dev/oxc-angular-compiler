@@ -1,0 +1,1963 @@
+/**
+ * Small projects that show what has changed between the versions. `changes` names the variants of
+ * `Change` in `oxc_angular_binder` that a project depends on: the test turns each of them around,
+ * and expects to see it.
+ */
+
+/** A file with a component. `rest` can have `imports`, `body`, `before` and other `metadata`. */
+function component(template, { imports = '', body = '', before = '', metadata = '' } = {}) {
+  return `import {
+  AnimationCallbackEvent, Component, CUSTOM_ELEMENTS_SCHEMA, Directive, EventEmitter, HostListener,
+  Input, Output, Pipe, TemplateRef, input, signal,
+} from '@angular/core';
+import { NgForOf, NgIf } from '@angular/common';
+${before}
+@Component({
+  selector: 'app-main',${metadata}
+  imports: [${imports}],
+  template: \`${template}\`,
+})
+export class Main {
+  ${body}
+}
+`
+}
+
+const main = (template, rest) => ({ 'main.ts': component(template, rest) })
+
+const TWO_WAY = `
+@Directive({ selector: '[value]' })
+export class Value { @Input() value = 0; }
+@Component({ selector: 'app-listener', template: '' })
+export class Listener { @Output() valueChange = new EventEmitter<number>(); }
+`
+
+const REQUIRED = `
+@Directive({ selector: '[needs]' })
+export class Needs { @Input({ required: true }) needs!: number; @Input({ required: true }) also!: number; }
+`
+
+const TITLED = `@Directive({ selector: '[titled]' })
+export class Titled {}`
+
+const DEFERRED = `import { Later, LaterPipe } from './later';
+`
+const LATER = `import { Component, Pipe } from '@angular/core';
+@Component({ selector: 'app-later', template: '' })
+export class Later {}
+@Pipe({ name: 'later' })
+export class LaterPipe { transform(value: number) { return value; } }
+`
+
+/** Turns extended diagnostics into errors, which ngc shows also if there are others. */
+/** The text of the JSON file is an error if the program has it. */
+const WITH_JSON = {
+  'main.ts': 'export const main: string = 1;\n',
+  'data/data.json': '{ "a": 1 "b": 2 }\n',
+}
+
+const EXTENDED = { angularCompilerOptions: { extendedDiagnostics: { defaultCategory: 'warning' } } }
+
+module.exports = [
+  // Which files `include` leads to.
+  ...[
+    ['node10', { moduleResolution: 'node' }],
+    ['CommonJS', { module: 'commonjs', moduleResolution: undefined }],
+    ['AMD', { module: 'amd', moduleResolution: undefined, ignoreDeprecations: '6.0' }],
+    ['a bundler', {}],
+    ['Node.js', { module: 'nodenext', moduleResolution: undefined }],
+    ['Node.js 16', { module: 'node16', moduleResolution: undefined }],
+  ].map(([name, compilerOptions]) => ({
+    name: `JSON files with resolveJsonModule as it is for ${name}`,
+    changes: [],
+    hasTypeScript: true,
+    options: { compilerOptions },
+    roots: { include: ['*.ts', 'data/*.json'] },
+    files: WITH_JSON,
+  })),
+  {
+    name: 'nothing but JSON files',
+    changes: [],
+    options: { compilerOptions: { moduleResolution: 'node' } },
+    roots: { include: ['data/*.json'] },
+    files: WITH_JSON,
+  },
+  {
+    name: 'a JSON file that the tsconfig has by its name',
+    changes: [],
+    options: { compilerOptions: { moduleResolution: 'node' } },
+    roots: { files: ['lib.d.ts', 'main.ts', 'data/data.json'], include: ['data/*.json'] },
+    files: WITH_JSON,
+  },
+  {
+    name: 'options of TypeScript for these files among those of Angular',
+    changes: ['FilesWithoutAngularOptions'],
+    options: {
+      compilerOptions: { allowJs: false },
+      angularCompilerOptions: { allowJs: true, checkJs: true, resolveJsonModule: false },
+    },
+    roots: { include: ['*.ts', '*.js', 'data/*.json'] },
+    files: { ...WITH_JSON, 'script.js': '/** @type {string} */\nexport const script = 1;\n' },
+  },
+
+  // Options.
+  {
+    name: 'strictTemplates is not set',
+    changes: ['StrictTemplates'],
+    options: { angularCompilerOptions: { strictTemplates: undefined } },
+    files: main('<b value="1"></b>', { imports: 'Value', before: TWO_WAY }),
+  },
+  {
+    name: 'fullTemplateTypeCheck',
+    changes: ['NoFullTemplateTypeCheck'],
+    options: { angularCompilerOptions: { strictTemplates: false, fullTemplateTypeCheck: true } },
+    files: main('@if (true) { {{ missing }} } <b *ngIf="true">{{ also }}</b>', { imports: 'NgIf' }),
+  },
+  {
+    name: 'strictTemplates without fullTemplateTypeCheck',
+    changes: ['NoFullTemplateTypeCheck', 'NextDocumentation'],
+    options: { angularCompilerOptions: { fullTemplateTypeCheck: false } },
+    files: main('{{ missing }}'),
+  },
+  {
+    name: 'neither strictTemplates nor fullTemplateTypeCheck',
+    changes: [],
+    options: { angularCompilerOptions: { strictTemplates: false, fullTemplateTypeCheck: false } },
+    files: main('@if (true) { {{ missing }} } <b *ngIf="true">{{ also }}</b>', { imports: 'NgIf' }),
+  },
+  {
+    name: 'options of TypeScript that are not set',
+    changes: ['TypeScript6'],
+    options: {
+      compilerOptions: {
+        target: undefined,
+        module: undefined,
+        moduleResolution: undefined,
+        strict: undefined,
+      },
+    },
+    files: main('<b *ngIf="true">{{ a.length }}</b>', {
+      imports: 'NgIf',
+      body: 'a: string | null = null; f(a) { return a; }',
+    }),
+  },
+  {
+    name: 'sources outside of the directory of the tsconfig',
+    changes: ['TypeScript6'],
+    project: 'app/tsconfig.json',
+    options: { compilerOptions: { outDir: 'out' } },
+    files: {
+      'app/main.ts': `import { a } from '../shared/a';\nexport const b: string = a;\n`,
+      'shared/a.ts': 'export const a = 1;\n',
+    },
+  },
+  {
+    name: 'the same with composite',
+    changes: [],
+    project: 'app/tsconfig.json',
+    options: { compilerOptions: { outDir: 'out', composite: true } },
+    files: {
+      'app/main.ts': `import { a } from '../shared/a';\nexport const b: string = a;\n`,
+      'shared/a.ts': 'export const a = 1;\n',
+    },
+  },
+  {
+    name: 'a package that imports its own outputs',
+    changes: [],
+    project: 'app/tsconfig.json',
+    options: { compilerOptions: { outDir: 'dist' } },
+    files: {
+      'app/package.json': JSON.stringify({
+        name: 'mine',
+        type: 'module',
+        exports: { '.': './dist/index.js', './deep': './dist/part.js' },
+        imports: { '#part': './dist/src/part.js' },
+      }),
+      'app/index.ts': `export const index = 1;\n`,
+      'app/src/part.ts': `export const part = 1;\n`,
+      'app/main.ts': `import { index } from 'mine';
+import { nothing } from 'mine/deep';
+import { part } from '#part';
+import { a } from '../shared/a';
+export const all: string[] = [index, part, a];
+`,
+      'shared/a.ts': 'export const a = 1;\n',
+    },
+  },
+  {
+    name: 'a package that imports itself with node10',
+    changes: [],
+    hasTypeScript: true,
+    options: { compilerOptions: { module: 'es2022', moduleResolution: 'node10' } },
+    files: {
+      'package.json': JSON.stringify({
+        name: 'mine',
+        exports: { '.': './index.ts', './deep': './deep.ts' },
+      }),
+      'index.ts': 'export const index = 1;\n',
+      'deep.ts': 'export const deep = 1;\n',
+      'main.ts': `import { index } from 'mine';
+import { deep } from 'mine/deep';
+import { a } from './node_modules/other';
+import { b } from './node_modules/plain';
+export const all: [string, string] = [a, b];
+export const own = [index, deep];
+`,
+      'node_modules/other/package.json': JSON.stringify({
+        name: 'other',
+        exports: { '.': { types: './index.d.ts' }, './deep': { types: './deep.d.ts' } },
+      }),
+      'node_modules/other/index.d.ts': `export { deep as a } from 'other/deep';\n`,
+      'node_modules/other/deep.d.ts': 'export declare const deep: number;\n',
+      'node_modules/plain/index.d.ts': `export { c as b } from 'inner';\n`,
+      'node_modules/inner/package.json': JSON.stringify({
+        name: 'inner',
+        types: './types.d.ts',
+        exports: { '.': { types: './other.d.ts' } },
+      }),
+      'node_modules/inner/types.d.ts': 'export declare const c: number;\n',
+      'node_modules/inner/other.d.ts': 'export declare const c: string;\n',
+    },
+  },
+  {
+    name: 'emitDeclarationOnly',
+    changes: ['RejectsEmitDeclarationOnly'],
+    options: { compilerOptions: { declaration: true, emitDeclarationOnly: true } },
+    files: main(''),
+  },
+  {
+    name: 'typeCheckHostBindings is not set',
+    changes: ['HostBindingTypeCheckByDefault'],
+    files: main('', { metadata: " host: { '[title]': 'missing' }," }),
+  },
+  {
+    name: 'typeCheckHostBindings',
+    changes: ['HostBindingTypeCheck'],
+    options: { angularCompilerOptions: { typeCheckHostBindings: true } },
+    files: main('', { metadata: " host: { '[title]': 'missing', '(click)': 'also()' }," }),
+  },
+  {
+    name: 'animations in host bindings',
+    changes: ['AnimationsInHostBindings'],
+    options: { angularCompilerOptions: { typeCheckHostBindings: true } },
+    files: main('', {
+      metadata: " host: { '[animate.enter]': 'a', '(animate.leave)': 'b($event)' },",
+      body: "a = ''; b(event: { c: number }) {}",
+    }),
+  },
+
+  {
+    name: 'options and values of a newer TypeScript',
+    changes: [],
+    hasTypeScript: true,
+    options: {
+      compilerOptions: {
+        target: 'es2024',
+        module: 'node18',
+        moduleResolution: undefined,
+        noUncheckedSideEffectImports: true,
+        rewriteRelativeImportExtensions: true,
+        erasableSyntaxOnly: true,
+        stableTypeOrdering: true,
+        deduplicatePackages: true,
+      },
+    },
+    files: {},
+  },
+
+  ...[
+    ['a bundler for CommonJS modules', { module: 'commonjs' }],
+    ['no kind of modules', { module: 'none' }],
+    [
+      'JSON files with classic resolution',
+      { moduleResolution: 'classic', resolveJsonModule: true },
+    ],
+    [
+      'UMD modules like those of ES2015',
+      {
+        module: 'umd',
+        moduleResolution: 'node10',
+        verbatimModuleSyntax: true,
+        resolveJsonModule: true,
+      },
+    ],
+    [
+      'no values for the options that take a word',
+      {
+        target: '',
+        module: '',
+        moduleResolution: '',
+        lib: [''],
+        jsx: '',
+        newLine: '',
+        moduleDetection: '',
+      },
+    ],
+    ['an unknown jsx', { jsx: 'none' }],
+    ['an unknown module resolution', { moduleResolution: 'webpack' }],
+    ['names of removed options with other letters', { KeyOfStringsOnly: true, charSet: 'a' }],
+    ['the removed option out', { out: 'main.js' }],
+  ].map(([name, compilerOptions]) => ({
+    name,
+    changes: [],
+    hasTypeScript: true,
+    isPrinted: true,
+    options: { compilerOptions },
+    files: { 'main.ts': 'export const main: string = 1;\n' },
+  })),
+  {
+    name: 'options of later versions in a file that is extended',
+    changes: [],
+    hasTypeScript: true,
+    isPrinted: true,
+    roots: { extends: './base.json', files: ['main.ts'] },
+    files: {
+      'base.json': `{
+  "compilerOptions": {
+    "libReplacement": true, "stableTypeOrdering": true,
+    "module": "node20",
+    "lib": ["es2023", "es2024", "es2025"]
+  }
+}`,
+      'main.ts': 'export const main: string = 1;\n',
+    },
+  },
+  {
+    name: 'errors with other words in TypeScript 7',
+    changes: [],
+    hasTypeScript: true,
+    options: {
+      compilerOptions: { module: 'es2022', allowJs: true, checkJs: true },
+    },
+    roots: { include: ['*'] },
+    files: {
+      'globals.d.ts': `interface ImportAttributes {}
+interface ImportCallOptions {}
+interface ImportMeta {}
+interface Promise<T> {}
+declare var Promise: any;
+`,
+      'data.d.ts': 'export const data: number;\n',
+      'main.ts': `import { data } from './data' with { type: 'data' };
+export const later = import('./data', { with: { type: 'data' } });
+export const constant = data as const;
+export function main() { return class { all = arguments; }; }
+label: class Labelled {}
+`,
+      'script.js': `/** @type {number} */\nexport function script() {}\n`,
+    },
+  },
+  {
+    name: 'errors with other words in TypeScript 7 about modules',
+    changes: [],
+    hasTypeScript: true,
+    options: {
+      compilerOptions: { module: 'commonjs', moduleResolution: 'node10', target: 'es2015' },
+    },
+    files: {
+      'globals.d.ts': `interface AsyncDisposable {}
+interface Disposable {}
+interface ImportMeta {}
+`,
+      'main.ts': `export const meta = import.meta;
+export class Object {}
+declare const all: any;
+await all;
+for await (const one of all) { }
+await using used = all;
+`,
+    },
+  },
+  {
+    name: 'modules of ECMAScript in files of CommonJS',
+    changes: [],
+    hasTypeScript: true,
+    options: {
+      compilerOptions: {
+        module: 'nodenext',
+        moduleResolution: 'nodenext',
+        verbatimModuleSyntax: true,
+      },
+    },
+    files: {
+      'package.json': '{ "type": "module" }',
+      'other.cts': `export = 1;\n`,
+      'main.cts': `import other from './other.cjs';\nexport { other };\nexport const a = 1;\n`,
+      'near.ts': `export const near = 1;\n`,
+      'old/package.json': '{ "type": "commonjs" }',
+      'old/near.ts': `export const near = 1;\nexport { near as same };\n`,
+    },
+  },
+  {
+    name: 'a file of CommonJS next to modules that stay as they are',
+    changes: [],
+    hasTypeScript: true,
+    options: { compilerOptions: { module: 'preserve' } },
+    files: { 'main.cts': `export const a = 1;\nexport default a;\n` },
+  },
+  {
+    name: 'wrong options with other words in TypeScript 7',
+    changes: [],
+    hasTypeScript: true,
+    isPrinted: true,
+    options: {
+      compilerOptions: { allowImportingTsExtensions: true, paths: { '@app/*': ['app/*'] } },
+    },
+    files: { 'main.ts': 'export const main: string = 1;\n' },
+  },
+  {
+    name: 'values without all properties of what is expected in a template',
+    changes: [],
+    files: {
+      'main.ts': `import { Component, Directive, input, Input } from '@angular/core';
+interface One { one: number }
+interface Many { a: string; b: string; c: string; d: string; e: string; f: string }
+@Directive({ selector: '[of]' })
+export class Of<T extends One> { @Input() of!: T; needs = input.required<One>(); @Input() many!: Many; }
+@Component({
+  selector: 'app-main',
+  imports: [Of],
+  template: \`
+    <p (keydown)="mouse($event)" (click)="one($event)" (input)="one({}); many({ a: '' })"></p>
+    <p [of]="none" [needs]="none" [many]="none" (click)="one((none)); has.call(); has[has.name]()"></p>
+    <p (click)="list(readonly); nested({ one: none }); two({ one: 1 }, none)"></p>
+  \`,
+})
+export class Main {
+  none = {};
+  readonly: readonly number[] = [];
+  has!: { name: 'call'; call(this: One): void };
+  mouse(event: MouseEvent) {}
+  one(value: One) {}
+  many(value: Many) {}
+  list(value: number[]) {}
+  nested(value: { one: One }) {}
+  two(...values: One[]) {}
+}
+`,
+    },
+  },
+
+  {
+    name: 'values without all properties of what is expected',
+    changes: [],
+    files: {
+      'types.ts': `interface One { one: number }
+interface Two { one: number; two: number }
+declare const none: {};
+declare const list: readonly number[];
+declare function one(value: One | undefined, ...others: One[]): void;
+declare function overloaded(value: One): void;
+declare function overloaded(value: One, other: number): void;
+declare function generic<T extends One>(value?: T): (value: T) => void;
+declare function numbers<T extends number[]>(value: T): void;
+declare function callback(value: { (): void; one: number }): void;
+declare function tag(texts: TemplateStringsArray, value: One, other: Two): void;
+declare const has: { call(this: One): void; self: { call(this: One): void } };
+class Made { constructor(value: One) {} }
+class More extends Made { constructor() { super({}); } }
+type Constrained<T extends One = {}, U extends Two = One> = T | U;
+
+one({});
+one(none, none, { one: none });
+one((none));
+one?.(none /* here */);
+one(...[none]);
+new Made({});
+new Made(none as {});
+overloaded({});
+overloaded({}, 1);
+generic<{}>();
+generic<{}>;
+generic<Two>()(none as One);
+numbers(list);
+numbers<readonly number[]>([]);
+callback(() => {});
+callback(() => {
+  return;
+});
+callback(function () {});
+tag\`\${none}\${{ one: 1 }}\`;
+has.call();
+has.self.call();
+has['call']();
+(has).call();
+const a: Constrained<{}> | import('./types').Exported<{}> | undefined = undefined;
+const b = {} satisfies One;
+const c = (none) satisfies Two;
+const d = list satisfies number[];
+const e: One = none;
+const f: number[] = list;
+const g = (): One => none;
+const h = none as One;
+class Kept implements One {}
+class Shown extends (null! as new <T extends One>() => T)<{}> {}
+export type Exported<T extends One> = T;
+export { a, b, c, d, e, f, g, h, More, Kept, Shown };
+`,
+    },
+  },
+
+  {
+    // The check file of `main.mts` is `main.mts`, so what checks a template does not know its classes.
+    name: 'components in modules with the extensions of Node.js',
+    changes: [],
+    options: { angularCompilerOptions: { typeCheckHostBindings: true } },
+    files: {
+      'main.mts': `import { Component, Directive, Input } from '@angular/core';
+import { Alone } from './alone.mjs';
+import { Host } from './host.cjs';
+export interface Data { text: string }
+@Directive({ selector: '[own]' })
+export class Own { @Input() own = 0; }
+@Component({
+  selector: 'app-main',
+  imports: [Own, Alone, Host],
+  template: '{{ missing }} {{ a b }}',
+})
+export class Main {}
+@Component({
+  selector: 'app-other',
+  imports: [Own, Alone, Host],
+  template: '{{ missing }}<b [own]="true"></b><b [alone]="true"></b><b [host]="true"></b><missing></missing>',
+})
+export class Other { @Input({ required: true }) data!: Data; }
+`,
+      'alone.mts': `import { Directive, Input } from '@angular/core';
+@Directive({ selector: '[alone]' })
+export class Alone { @Input() alone = 0; }
+`,
+      'host.cts': `import { Directive, Input } from '@angular/core';
+@Directive({ selector: '[host]', host: { '[title]': 'missing' } })
+export class Host { @Input() host = 0; }
+`,
+      'user.ts': `import { Component } from '@angular/core';
+import { Alone } from './alone.mjs';
+import { Host } from './host.cjs';
+import { Data, Other, Own } from './main.mjs';
+@Component({
+  selector: 'app-user',
+  imports: [Own, Alone, Host, Other],
+  template: '{{ missing }}<b [own]="true"></b><b [alone]="true"></b><b [host]="true"></b><app-other /><app-other [data]="1" />',
+})
+export class User {}
+`,
+    },
+  },
+  {
+    name: 'errors in a module with the extension of Node.js that has a component',
+    changes: [],
+    files: {
+      'main.mts': `import { Component } from '@angular/core';
+const wrong: number = 'a';
+@Component({ selector: 'app-main', template: '' })
+export class Main { also: number = 'a'; }
+`,
+      'user.ts': `import { Main } from './main.mjs';\nexport const user: string = new Main().also;\n`,
+    },
+  },
+
+  // Type constructors that a check file cannot declare.
+  {
+    name: 'bounds of type parameters that their file does not export',
+    changes: [],
+    files: {
+      'pick.d.ts': 'type Pick<T, K extends keyof T> = { [P in K]: T[P] };\n',
+      'index.ts': `export * from './other';\nexport { default as Renamed, Mode } from './mode';\n`,
+      'mode.ts': `import { Directive, EventEmitter, input, Input, Output } from '@angular/core';
+interface Data { a: number }
+type Modes = 'single' | 'multiple';
+type Chosen<M extends Modes> = M extends 'single' ? string : string[];
+@Directive({ selector: '[mode]' })
+export class Mode<M extends Modes = 'single'> {
+  mode = input.required<M>();
+  @Output() chosen = new EventEmitter<Chosen<M>>();
+}
+@Directive({ selector: '[data]', exportAs: 'data' })
+export default class Renamed<const T extends Data, U extends keyof T = keyof T> {
+  @Input() data!: T;
+  @Input('other-key') key!: U;
+  private value = 1;
+}
+export const last: number = 1; // The end of the file`,
+      'other.ts': `import { Directive, Input } from '@angular/core';
+interface Data { b: string }
+@Directive({ selector: '[other]', exportAs: 'other' })
+export class Mode2<T extends Data> { @Input() other!: T; }
+`,
+      'main.ts': `import { Component, Directive, Input } from '@angular/core';
+import { Mode, Mode2, Renamed } from './index';
+interface Data { a: number }
+@Directive({ selector: '[own]', exportAs: 'own' })
+export class Own<T extends Data> { @Input() own!: T; private value = 1; }
+@Component({
+  selector: 'app-main',
+  imports: [Own, Mode, Mode2, Renamed],
+  template: \`
+    <p mode="single" (chosen)="one($event); many($event)"></p>
+    <p mode="multiple" (chosen)="one($event); many($event)"></p>
+    <p mode="none"></p>
+    <p [data]="{ a: 1, b: 2 }" #data="data" other-key="c"></p>{{ data.data.b + data.data.c }}
+    <p [other]="{ b: '' }" #other="other"></p>{{ other.other.c }}
+    <p [own]="{ a: 1, b: 2 }" #own="own"></p>{{ own.own.b }}{{ own.own.c }}
+  \`,
+})
+export class Main { one(value: string) {} many(value: string[]) {} }
+@Component({
+  selector: 'app-not-exported',
+  imports: [Own],
+  template: '<p [own]="{ a: 1 }" #own="own"></p>{{ take(own) }}{{ own.own.c }}',
+})
+class NotExported { take(value: Own<Data>) {} }
+@Component({
+  selector: 'app-generic',
+  imports: [Own],
+  template: '<p [own]="value" #own="own"></p>{{ take(own) }}{{ own.own.c }}',
+})
+export class Generic<T extends Data> { value!: T; take(value: Own<T>) {} }
+`,
+    },
+  },
+  {
+    name: 'modules with such directives as values',
+    changes: [],
+    files: {
+      'pick.d.ts': `type Pick<T, K extends keyof T> = { [P in K]: T[P] };
+declare const Promise: Function;
+`,
+      'select.ts': `import { Directive, input } from '@angular/core';
+type Mode = 'single' | 'multiple';
+@Directive({ selector: '[select]' })
+export class Select<M extends Mode> { select = input.required<M>(); static own = 1; }
+@Directive({ selector: '[default]' })
+export default abstract class Default<M extends Mode> { default = input.required<M>(); }
+`,
+      'package.d.ts': `import * as i0 from '@angular/core';
+interface Data { a: number }
+export declare class Packaged<T extends Data> {
+  packaged: T;
+  static ɵdir: i0.ɵɵDirectiveDeclaration<Packaged<any>, "[packaged]", never, { "packaged": { "alias": "packaged"; "required": false; }; }, {}, never, never, true, never>;
+}
+export {};
+`,
+      'both.ts': `export * from './package';\nexport * from './select';\n`,
+      'types.ts': `import * as both from './both';
+import * as declared from './package';
+import * as select from './select';
+type Each<T> = { [K in keyof T]: 0 };
+export const all: Each<typeof select & typeof declared> = { Select: 0, default: 0, Packaged: 0 };
+export const statics: Each<typeof select.Select> = { prototype: 0, own: 0 };
+export const [one]: 'Select'[] = null! as (keyof typeof both & keyof typeof select)[];
+export const lazy = import('./select').then((it) => {
+  const each: Each<typeof it> = { Select: 0, default: 0 };
+});
+`,
+      'main.ts': `import { Component } from '@angular/core';
+import { Packaged } from './package';
+import Default, { Select } from './select';
+@Component({
+  selector: 'app-main',
+  imports: [Default, Packaged, Select],
+  template: '<p select="a" default="b" [packaged]="{ a: true }"></p>',
+})
+export class Main {}
+`,
+    },
+  },
+  {
+    name: 'modules with such directives of one name',
+    changes: [],
+    files: {
+      'pick.d.ts': 'type Pick<T, K extends keyof T> = { [P in K]: T[P] };\n',
+      'one/select.ts': `import { Directive, input } from '@angular/core';
+type Mode = 'one';
+@Directive({ selector: '[one]' })
+export class Select<M extends Mode> { one = input.required<M>(); }
+`,
+      'two/select.ts': `import { Directive, input } from '@angular/core';
+type Mode = 'two';
+@Directive({ selector: '[two]' })
+export class Select<M extends Mode> { two = input.required<M>(); }
+`,
+      'both.ts': `export * from './one/select';\nexport * from './two/select';\n`,
+      'types.ts': `import * as one from './one/select';
+export const name: keyof typeof one = 'a';
+export const member: keyof typeof one.Select = 'b';
+`,
+      'main.ts': `import { Component } from '@angular/core';
+import { Select as One } from './one/select';
+import { Select as Two } from './two/select';
+@Component({ selector: 'app-main', imports: [One, Two], template: '<p one="a" two="b"></p>' })
+export class Main {}
+`,
+    },
+  },
+  {
+    name: 'a class that no other file can name next to declarations for others',
+    changes: [],
+    files: {
+      'other.ts': `export class Other { one = 1; }\n`,
+      'named.ts': `import { Directive, Input } from '@angular/core';
+@Directive({ selector: '[named]' })
+export class Named { @Input() named!: string; }
+`,
+      'all.ts': `import { Named } from './named';\nexport const all = [Named];\n`,
+      'first.ts': `declare global { type First = string }
+import { Component } from '@angular/core';
+import { all } from './all';
+@Component({ selector: 'app-first', imports: [all], template: '<p [named]="1">{{ first.b }}</p>' })
+class Main { first!: First; }
+export const main = Main;
+`,
+      'main.ts': `import { Component } from '@angular/core';
+import { Other } from './other';
+interface Hidden { a: number }
+declare global {
+  type GlobalAlias = string;
+  const globalConst: number;
+  class GlobalClass { private a; b: GlobalAlias; }
+  enum GlobalEnum { A }
+  namespace GlobalNamespace { const a: 1; type T = 2; }
+}
+declare module './other' {
+  interface Other { two: string }
+  type OtherAlias = string;
+  const otherConst: number;
+}
+namespace Own { export const a = 1; }
+@Component({
+  selector: 'app-main',
+  template: '{{ data.b }}{{ global.b.b }}{{ other.two.b }}{{ own.b }}',
+})
+export class Main<T extends Hidden> { data!: T; global!: GlobalClass; other!: Other; own = Own; }
+`,
+    },
+  },
+  {
+    name: 'directives of classes that no file can name',
+    changes: [],
+    files: {
+      'pick.d.ts': 'type Pick<T, K extends keyof T> = { [P in K]: T[P] };\n',
+      'main.ts': `import { Component, Directive, EventEmitter, input, Output } from '@angular/core';
+type Modes = 'single' | 'multiple';
+export namespace Space {
+  @Directive({ selector: '[mode]' })
+  export class Mode<M extends Modes> {
+    mode = input.required<M>();
+    @Output() chosen = new EventEmitter<M extends 'single' ? string : string[]>();
+  }
+  @Component({
+    selector: 'app-main',
+    imports: [Mode],
+    template: '<p mode="single" (chosen)="one($event)"></p><p mode="a" (chosen)="missing"></p>',
+  })
+  export class Main { one(value: string) {} }
+}
+`,
+    },
+  },
+  {
+    name: 'modules of Node.js',
+    changes: [],
+    options: { compilerOptions: { module: 'nodenext', moduleResolution: 'nodenext' } },
+    files: {
+      'package.json': '{ "type": "module" }',
+      'pick.d.ts': 'type Pick<T, K extends keyof T> = { [P in K]: T[P] };\n',
+      'types.ts': 'export interface Data { a: number }\n',
+      'lib/generic.ts': `import { Directive, Input } from '@angular/core';
+import { Data } from '../types.js';
+@Directive({ selector: '[generic]', exportAs: 'generic' })
+export class Generic<T extends Data> { @Input() generic!: T; }
+`,
+      'alone.mts': `import { Directive, Input } from '@angular/core';
+@Directive({ selector: '[alone]' })
+export class Alone { @Input() alone = 0; }
+`,
+      'main.ts': `import { Component } from '@angular/core';
+import { Alone } from './alone.mjs';
+import { Generic } from './lib/generic.js';
+@Component({
+  selector: 'app-main',
+  imports: [Alone, Generic],
+  template: \`
+    <p [alone]="true"></p>
+    <p [generic]="{ a: 1, b: 2 }" #a="generic"></p>{{ a.generic.b }}{{ a.generic.c }}
+    <p [generic]="{ a: true }"></p>{{ missing }}
+  \`,
+})
+export class Main {}
+`,
+    },
+  },
+
+  {
+    name: 'modules with export =',
+    changes: ['TypeScript6'],
+    files: {
+      'node_modules/zip/index.d.ts': `interface Zip { load(file: string): Zip; a: number }
+declare var Zip: { new (): Zip };
+export = Zip;
+`,
+      'node_modules/run/index.d.ts': `declare function run(a: (b: number) => void): string;
+export = run;
+`,
+      'main.ts': `import * as Zip from 'zip';
+import * as run from 'run';
+run((a) => a.missing);
+export const load = () => new Zip().load('a').missing;
+`,
+    },
+  },
+
+  // Options that leave something out.
+  {
+    name: 'classes that are not exported, with compileNonExportedClasses: false',
+    changes: ['StandaloneClassesAreExported'],
+    options: { angularCompilerOptions: { compileNonExportedClasses: false } },
+    files: {
+      'main.ts': `import { Component, NgModule, Directive, Input, Pipe } from '@angular/core';
+class NoClass { @Input() a = 1; }
+@Directive({ selector: '[dir]', standalone: false }) class Dir {}
+@Pipe({ name: 'pipe', standalone: false }) class APipe { transform(a: string) { return a; } }
+@Pipe({ name: 'alone' }) class Alone { transform(a: string) { return a; } }
+@Component({ selector: 'c-c', template: '{{ nope }}' }) class C { @Input() c!: string; }
+@Component({ selector: 'd-d', template: '{{ nope }}', standalone: false, imports: [C] }) class D {}
+@Component({ selector: 'e-e', template: '{{ nope }}', standalone: false }) class E {}
+@Component({ selector: 'f-f', template: '{{ nope }}<c-c [c]="1" />', standalone: false }) class F {}
+@Component({ selector: 'g-g', template: '{{ nope }}', standalone: false }) export class G {}
+@NgModule({ declarations: [F, G, APipe] }) export class M {}
+@NgModule({ declarations: [G, APipe, M] }) class M2 {}
+@Component({ selector: 'h-h', template: '{{ nope }}', imports: [C, Alone, E, M2] }) export class H {}
+@Component({ selector: 'i-i', template: '<c-c [c]="1" />{{ 1 | alone }}', imports: [C, Alone] })
+export class I {}
+export { E as E2 };
+`,
+    },
+  },
+  {
+    name: 'syntax of templates in local compilations',
+    changes: [],
+    options: { angularCompilerOptions: { compilationMode: 'experimental-local' } },
+    files: {
+      'main.ts': `import { Component, Directive } from '@angular/core';
+import { Nope } from './nope';
+@Component({ selector: 'a-a', imports: [Nope], template: '{{ 1 + }}' }) export class A {}
+@Component({ selector: 'b-b', imports: Nope, template: '</b>{{ nope }}' }) export class B {}
+@Component({ selector: 'c-c', hostDirectives: [Nope], template: '@for (a of b) {}' })
+export class C {}
+@Component({ selector: 'd-d', imports: [A, B], template: '<a-a [x]="1"/>{{ | }}' })
+export class D {}
+`,
+    },
+  },
+  {
+    name: 'local compilation',
+    changes: [],
+    options: { angularCompilerOptions: { compilationMode: 'experimental-local' } },
+    files: {
+      'other.ts': 'export const NAME = 1;\nexport const LIST: any = 1;\nexport class Other {}\n',
+      'main.ts': `import { Component, NgModule, Directive, Pipe } from '@angular/core';
+import { LIST, NAME, Other } from './other';
+const wrong: number = 'a';
+@Component({ selector: 'a-a', imports: [Other], template: '<p [title]="1">{{ nope }}</p>' })
+export class A {}
+@Component({ selector: 'b-b', hostDirectives: [Other], template: '{{ nope }}' })
+export class B {}
+@NgModule({ declarations: [A, B], imports: LIST, bootstrap: [A], schemas: LIST })
+export class M {}
+@Directive({ selector: '' }) export class D {}
+@Pipe({ name: 1 }) export class P {}
+@Component({ selector: 'e-e', template: '@defer (name a) {}', providers: [Other, D] }) export class E {}
+@NgModule({ declarations: [D, P] }) export class N {}
+@NgModule({ declarations: [D, P] }) export class O {}
+@Component({ selector: 'c-c', template: '{{ a b }}' }) export class C {}
+`,
+    },
+  },
+
+  // Links and texts.
+  {
+    name: 'what is printed for errors in templates',
+    changes: ['ListsOfRelatedInformation'],
+    isPrinted: true,
+    files: {
+      ...main('{{ inline }}{{ a b }}<unknown />', {
+        imports: 'External',
+        before: "import { External } from './external';",
+      }),
+      'external.html': '{{ external }}\n',
+      'external.ts': `import { Component } from '@angular/core';
+@Component({ selector: 'app-external', templateUrl: './external.html' })
+export class External {}
+`,
+    },
+  },
+  {
+    name: 'missing pipes and directives',
+    changes: ['PipeSuggestions', 'GuideLinks'],
+    files: main(
+      '{{ 1 | uppercase }} {{ 1 | missing }} <missing-element></missing-element> <b [missing]="1"></b> <b #a="missing"></b>',
+    ),
+  },
+  {
+    name: 'missing required inputs',
+    changes: ['TagNamesOfMissingInputs'],
+    files: main('<b title="a" needs="1"></b><ng-template needs></ng-template>', {
+      imports: 'Needs',
+      before: REQUIRED,
+    }),
+  },
+  {
+    name: 'split two-way binding',
+    changes: ['DirectivesInTwoWayBindings', 'NextDocumentation'],
+    files: main('<app-listener [(value)]="a"></app-listener>', {
+      imports: 'Value, Listener',
+      before: TWO_WAY,
+      body: 'a = 1;',
+    }),
+  },
+  {
+    name: 'deferredImports outside of @defer',
+    changes: ['DeferredImportsByBlock'],
+    files: {
+      'later.ts': LATER,
+      ...main('<app-later /> <ng-template app-later /> {{ 1 | later }}', {
+        before: DEFERRED,
+        metadata: ' // @ts-ignore\n  deferredImports: [Later, LaterPipe],',
+      }),
+    },
+  },
+  {
+    name: 'deferredImports of a block outside of it',
+    changes: ['DeferredImportsByBlock'],
+    files: {
+      'later.ts': LATER,
+      ...main(
+        '<app-later /> <ng-template app-later /> {{ 1 | later }} @defer (name b) { <app-later /> }',
+        {
+          before: DEFERRED,
+          metadata: ' // @ts-ignore\n  deferredImports: { a: [Later, LaterPipe], b: [LaterPipe] },',
+        },
+      ),
+    },
+  },
+  {
+    name: 'deferredImports whose import is needed',
+    changes: [],
+    files: {
+      'later.ts': LATER,
+      'main.ts': `import { Component } from '@angular/core';
+import { Later } from './later';
+@Component({
+  selector: 'app-list',
+  // @ts-ignore
+  deferredImports: [Later],
+  template: '@defer { <app-later /> }',
+})
+export class List { readonly later = Later; }
+@Component({
+  selector: 'app-blocks',
+  // @ts-ignore
+  deferredImports: { a: [Later] },
+  template: '@defer (name a) { <app-later /> }',
+})
+export class Blocks {}
+`,
+    },
+  },
+  {
+    name: 'deferredImports whose import is extended',
+    changes: [],
+    files: {
+      'later.ts': LATER,
+      ...main('@defer { <app-later /> }', {
+        before: "import { Later } from './later'; class Sub extends Later {}",
+        metadata: ' // @ts-ignore\n  deferredImports: [Later],',
+      }),
+      'blocks.ts': component('@defer (name a) { <app-later /> }', {
+        before: "import { Later } from './later'; class Sub extends Later {}",
+        metadata: ' // @ts-ignore\n  deferredImports: { a: [Later] },',
+      }),
+    },
+  },
+  {
+    name: 'animations and animate.enter',
+    changes: ['RejectsMixedAnimations'],
+    files: main('<b animate.enter="a">{{ missing }}</b>', {
+      metadata: ' // @ts-ignore\n  animations: [],',
+    }),
+  },
+  {
+    name: 'control flow and content projection',
+    changes: ['ContentProjectionByAttribute', 'GuideOfContentProjection'],
+    files: main('<app-box>@if (true) { <b title="a"></b><i></i> }</app-box>', {
+      imports: 'Box',
+      before: `@Component({ selector: 'app-box', template: '<ng-content select="b"/><ng-content/>' })
+export class Box {}`,
+    }),
+  },
+  {
+    name: 'content projection of control flow with a declaration, and of boundaries',
+    changes: ['LetsInContentProjection', 'BoundariesInContentProjection'],
+    files: main(
+      `<app-box>@if (true) { @let a = 1; <b></b> }</app-box>
+<app-box>@boundary { <b></b><i></i> } @error { <b></b><i></i> }</app-box>`,
+      {
+        imports: 'Box',
+        before: `@Component({ selector: 'app-box', template: '<ng-content select="b"/><ng-content/>' })
+export class Box {}`,
+      },
+    ),
+  },
+
+  // Extended diagnostics.
+  {
+    name: 'extended diagnostics',
+    changes: [
+      'ExtendedDiagnosticLinks',
+      'NoCodesInMessages',
+      'SkipHydrationNotStatic',
+      'UninvokedFunctionInTextInterpolation',
+      'RemovesTemplateChecks',
+      'NoFunctionInEventBinding',
+      'NumericCssPropertyRequiresUnit',
+    ],
+    options: EXTENDED,
+    files: main(
+      `{{ s }} {{ f }} {{ text ?? 'b' }} {{ text?.length }} {{ o!['x'] }}
+<b ([c])="n" (click)="f" (load)="g" ngSkipHydration="yes" attr.x="1" [style.width]="100"></b>
+<b [ngSkipHydration]="true"></b> @let unused = 1;`,
+      {
+        imports: 'Banana',
+        before:
+          "@Directive({ selector: '[c]' })\nexport class Banana { @Input() c = 0; @Output() cChange = new EventEmitter<number>(); }",
+        body: "s = signal(1); f() { return 1; } g = () => this.f(); text = 'a'; n = 1; o: { x: number } | null = { x: 1 };",
+      },
+    ),
+  },
+  {
+    name: 'arrow functions in events',
+    changes: [],
+    files: main('<b (click)="() => f()"></b>', { body: 'f() { return 1; }' }),
+  },
+  {
+    name: 'nullish coalescing without parentheses',
+    changes: ['UnparenthesizedNullishCoalescing'],
+    files: main('{{ a ?? b && c }}', { body: 'a: boolean | null = null; b = true; c = true;' }),
+  },
+  {
+    name: 'track functions',
+    changes: ['UninvokedTrackFunction', 'CallableTrackObjects', 'RemovesTemplateChecks'],
+    files: main('@for (a of all; track f) { {{ a }} } @for (a of all; track call) { {{ a }} }', {
+      body: 'all = [1]; f(index: number, item: number) { return item; } call!: { (): number };',
+    }),
+  },
+  {
+    name: 'structural directives',
+    changes: ['MissingStructuralDirective'],
+    files: main('<b *missing></b> <i *also="let a; from: 1"></i>'),
+  },
+  {
+    name: 'structural directives with other directives',
+    changes: ['MissingStructuralDirectiveByName'],
+    files: main('<b *missing="1; from: 2"></b> <i *other></i>', {
+      imports: 'From',
+      before:
+        "@Directive({ selector: '[missingFrom]' })\nexport class From { @Input() missingFrom = 0; }",
+    }),
+  },
+  {
+    name: 'defer triggers',
+    changes: [
+      'DeferTriggerMisconfiguration',
+      'DeferTriggerOptions',
+      'PrefetchWithoutMainTrigger',
+      'IdlePrefetchTriggers',
+      'PrefetchTriggerOptions',
+      'PrefetchWhenExpressions',
+    ],
+    files: main(
+      `@defer (on immediate; prefetch on idle) { a }
+@defer (on timer(100ms); prefetch on timer(200ms)) { a }
+@defer (on hover; prefetch on hover) { a } @placeholder { <b></b> }
+@defer (on hover) { a }
+@defer (prefetch on immediate) { a }
+@defer (when a; prefetch when a) { a }
+@defer (on idle; prefetch on idle) { a }
+<b #t></b> @defer (on viewport(t); prefetch on viewport(t)) { a }
+@defer (on immediate; on timer(1s)) { a }`,
+      { body: 'a = true;' },
+    ),
+  },
+  {
+    name: 'options of triggers',
+    changes: ['IdlePrefetchTriggers'],
+    files: main(`@defer (on idle(100ms); prefetch on idle(200ms)) { a }
+@defer (on idle(100ms); prefetch on idle(50ms)) { a }
+@defer (on idle; prefetch on idle) { a }`),
+  },
+  {
+    name: 'viewport options',
+    changes: ['DeferTriggerOptions', 'PrefetchTriggerOptions'],
+    files:
+      main(`@defer (on viewport({ trigger: t, rootMargin: '1px' }); prefetch on viewport({ trigger: t, rootMargin: '2px' })) { a } <b #t></b>
+@defer (on viewport({ rootMargin: '1px' })) { a } @defer (on viewport) { a }`),
+  },
+  {
+    name: 'nullish checks in structural directives',
+    changes: ['ChecksInStructuralAttributes'],
+    options: EXTENDED,
+    files: main('<b *ngIf="a ?? 1"></b> <b *ngIf="a?.toFixed()"></b>', {
+      imports: 'NgIf',
+      body: 'a = 1;',
+    }),
+  },
+  {
+    name: 'nullish checks after indexed accesses',
+    changes: ['OptionalChainsOfIndexedAccess', 'NullishChecksFollowIndexedAccess'],
+    options: EXTENDED,
+    files: main('{{ a[0]?.b }} {{ a[0] ?? 1 }} {{ a[0].b?.toFixed() }} {{ a[0].b ?? 1 }}', {
+      body: 'a: { b: number }[] = [];',
+    }),
+  },
+  {
+    name: 'signals that are not called',
+    changes: [
+      'NegatedSignals',
+      'SignalsInControlFlow',
+      'SignalsInNestedExpressions',
+      'SignalAliases',
+    ],
+    options: EXTENDED,
+    files: main(
+      `<b [title]="!s"></b> @if (s) {} @else if (!s) {} @switch (s) { @case (1) {} }
+<b [title]="a ? s : 'b'"></b> <b [title]="s!"></b> <b [title]="(s)"></b>
+@let l = s; <b [title]="l"></b> {{ l }} @if (s; as v) { {{ v }} }`,
+      { body: "s = signal('a'); a = true;" },
+    ),
+  },
+  {
+    name: 'names of functions at signals that are not called',
+    changes: ['NamesOfOtherReceivers'],
+    options: EXTENDED,
+    files: main('{{ s.name }} {{ s!.name }} {{ l[0].set }} {{ o?.s!.length }} {{ s().name }}', {
+      body: "s = signal('a'); l = [signal(1)]; o?: { s: import('@angular/core').WritableSignal<number> };",
+    }),
+  },
+  {
+    name: 'nullish checks after parentheses',
+    changes: ['ParenthesizedExpressions'],
+    options: EXTENDED,
+    files: main('{{ (a)?.b }} {{ (a) ?? 1 }} {{ (a.b)?.toFixed() }}', { body: 'a = { b: 1 };' }),
+  },
+  {
+    name: 'signals and inputs of the same name',
+    changes: ['SignalsOfInputsWithSameName'],
+    options: EXTENDED,
+    files: main('<b title="a" [title]="s"></b> <i titled [title]="s"></i>', {
+      imports: 'Titled',
+      before: "@Directive({ selector: '[titled]' })\nexport class Titled { @Input() title: any; }",
+      body: "s = signal('a');",
+    }),
+  },
+
+  // Forms.
+  {
+    name: 'the first name of the directive for form fields',
+    changes: ['SignalForms', 'FormFieldDirective', 'NoFieldDirective'],
+    files: main('<input [field]="a" value="a"> <input [formField]="a">', {
+      imports: 'Field, FormField',
+      before: "import { Field, FieldTree, FormField } from '@angular/forms/signals';",
+      body: 'a!: FieldTree<boolean>;',
+    }),
+  },
+  {
+    name: 'types of form fields',
+    changes: ['NullInNumberInputs', 'NumbersInTextInputs'],
+    files: main(
+      `<input type="number" [formField]="a"> <input type="number" [formField]="b"> <input [formField]="a"> <input [formField]="c">
+<input type="date" [formField]="c">`,
+      {
+        imports: 'FormField',
+        before: "import { FieldTree, FormField } from '@angular/forms/signals';",
+        body: 'a!: FieldTree<number>; b!: FieldTree<number | null>; c!: FieldTree<boolean>;',
+      },
+    ),
+  },
+  {
+    name: 'limits of form fields for dates',
+    changes: ['LimitsOfDateInputs'],
+    files: main(
+      `<input type="date" [formField]="a" [min]="1"> <input type="number" [formField]="b" [max]="2">
+<input [type]="'time'" [formField]="a" min="3">`,
+      {
+        imports: 'FormField',
+        before: "import { FieldTree, FormField } from '@angular/forms/signals';",
+        body: 'a!: FieldTree<string>; b!: FieldTree<number>;',
+      },
+    ),
+  },
+  {
+    name: 'bindings of form fields',
+    changes: ['TwoWayBindingsOfFormFields', 'FormFieldGuide'],
+    files: main('<input [formField]="a" [(value)]="b"> <input [formField]="a" value="a">', {
+      imports: 'FormField',
+      before: "import { FieldTree, FormField } from '@angular/forms/signals';",
+      body: "a!: FieldTree<string>; b = 'a';",
+    }),
+  },
+
+  // The schema of the DOM.
+  {
+    name: 'elements',
+    changes: ['SearchElement', 'SelectedContentElement', 'GeolocationElement'],
+    files: main('<search></search><selectedcontent></selectedcontent><geolocation></geolocation>'),
+  },
+  {
+    name: 'properties',
+    changes: [
+      'AriaPropertyBindings',
+      'AriaInvalidProperty',
+      'AriaElementProperties',
+      'PopoverProperties',
+      'CredentiallessIframes',
+      'LocalNamesOfTags',
+    ],
+    files: main(
+      `<b [aria-label]="'a'" [ariaLabel]="'a'" [aria-invalid]="'a'" [ariaInvalid]="'a'"
+[aria-owns]="a" [ariaOwnsElements]="a" [popover]="'a'"></b>
+<button [popoverTargetElement]="a"></button><iframe [credentialless]="true"></iframe>
+<svg><circle [missing]="1"></circle></svg>`,
+      { body: 'a: any;' },
+    ),
+  },
+
+  // Components and directives in templates.
+  {
+    name: 'two components for an element',
+    changes: ['MultipleMatchingComponents'],
+    files: main('<app-a></app-a>', {
+      imports: 'A, B',
+      before: `@Component({ selector: 'app-a', template: '' }) export class A {}
+@Component({ selector: 'app-a', template: '' }) export class B {}`,
+    }),
+  },
+  {
+    name: 'directives that are not exported',
+    changes: ['InlinesForUnexportedDirectives', 'NoPlacesOfUnexportedClasses'],
+    files: main('<b value></b> <b [value]="missing"></b>', {
+      imports: 'Value',
+      before: "@Directive({ selector: '[value]' })\nclass Value { @Input() value: any; }",
+    }),
+  },
+  {
+    name: 'directives with bounds that are not exported',
+    changes: ['NoPlacesOfUnexportedClasses', 'InlinesForUnexportedDirectives'],
+    files: main('<b [value]="1"></b>', {
+      imports: 'Value',
+      before: `interface Bound { a: string }
+@Directive({ selector: '[value]' })
+class Value<T extends Bound> { @Input() value!: T; }`,
+    }),
+  },
+  {
+    name: 'directives with bounds that are not exported in a file with a component like that',
+    changes: ['NoPlacesOfUnexportedClasses', 'InlinesForUnexportedDirectives'],
+    files: main('<b [value]="1"></b>', {
+      imports: 'Value',
+      before: `interface Bound { a: string }
+@Directive({ selector: '[value]' })
+class Value<T extends Bound> { @Input() value!: T; }
+@Component({ selector: 'app-other', imports: [Value], template: '<b [value]="1"></b>' })
+class Other<T extends Bound> { @Input() other!: T; }`,
+    }),
+  },
+  {
+    name: 'host directives that are on an element more than once',
+    changes: ['ConflictingHostDirectiveBindings'],
+    files: main(
+      '<b a b [d]="s" [e]="s"></b> <b a [host]="s" [d]="s"></b> <b a c [d]="s" (out)="f($event)"></b>',
+      {
+        imports: 'Host, A, B, C',
+        before: `@Directive({ selector: '[host]' })
+export class Host { @Input('host') value = 0; @Output() out = new EventEmitter<number>(); }
+@Directive({ selector: '[a]', hostDirectives: [{ directive: Host, inputs: ['host: d'] }] })
+export class A {}
+@Directive({ selector: '[b]', hostDirectives: [{ directive: Host, inputs: ['host: e'] }] })
+export class B {}
+@Directive({ selector: '[c]', hostDirectives: [{ directive: Host, outputs: ['out'] }] })
+export class C {}`,
+        body: "s = 'a'; f(value: string) {}",
+      },
+    ),
+  },
+  {
+    name: 'conflicting names of host directives',
+    changes: ['ConflictingHostDirectiveBindings'],
+    files: main('<b a b></b>', {
+      imports: 'A, B',
+      before: `@Directive() export class Host { @Input() c = 0; }
+@Directive({ selector: '[a]', hostDirectives: [{ directive: Host, inputs: ['c: d'] }] })
+export class A {}
+@Directive({ selector: '[b]', hostDirectives: [{ directive: Host, inputs: ['c: e'] }] })
+export class B {}`,
+    }),
+  },
+  {
+    name: 'strictUnclaimedEventNames',
+    changes: ['UnclaimedEventNames'],
+    options: { angularCompilerOptions: { strictUnclaimedEventNames: true } },
+    files: main('<b titled (missingOne)="1" (missing)="1"></b>', {
+      imports: 'Titled',
+      before: TITLED,
+    }),
+  },
+  {
+    name: 'strictUnknownElements',
+    changes: ['UnknownElementTypes'],
+    options: { angularCompilerOptions: { strictUnknownElements: true } },
+    files: main('<missing-element titled></missing-element>', {
+      imports: 'Titled',
+      before: TITLED,
+    }),
+  },
+  {
+    name: 'strictNgTemplateTypes',
+    changes: ['NgTemplateTypes'],
+    options: { angularCompilerOptions: { strictNgTemplateTypes: true } },
+    files: main(
+      '<ng-template [missing]="1"></ng-template><ng-template titled [other]="1" [titled]="1"></ng-template>',
+      {
+        imports: 'Titled',
+        before: TITLED,
+      },
+    ),
+  },
+
+  // Blocks of host bindings and events.
+  {
+    name: 'listeners of own outputs',
+    changes: ['HostListenersOfOwnOutputs'],
+    options: { angularCompilerOptions: { typeCheckHostBindings: true } },
+    files: main('', {
+      metadata: " host: { '(changed)': 'on($event)' },",
+      body: '@Output() changed = new EventEmitter<string>(); on(value: number) {}',
+    }),
+  },
+  {
+    name: 'targets of void elements',
+    changes: ['TargetsOfVoidElements'],
+    files: main('<input (click)="$event.target.value" (load)="on($event.target)">', {
+      body: 'on(value: number) {}',
+    }),
+  },
+  {
+    name: 'animations of host listeners',
+    changes: ['AnimationsOfHostListeners'],
+    options: { angularCompilerOptions: { typeCheckHostBindings: true } },
+    files: main('', { body: "@HostListener('animate.enter', ['$event']) on(value: number) {}" }),
+  },
+  {
+    name: 'private members',
+    changes: ['PrivateMembersInTemplates'],
+    options: { angularCompilerOptions: { typeCheckHostBindings: true } },
+    files: main('{{ a }} {{ b }} <b value [value]="c"></b>', {
+      imports: 'Value',
+      before:
+        "@Directive({ selector: '[value]' })\nexport class Value { @Input() private value = 0; }",
+      metadata: " host: { '[title]': 'a' },",
+      body: "private a = 'a'; protected b = 1; private c = 'c';",
+    }),
+  },
+
+  // Blocks of templates.
+  {
+    name: 'bindings of elements and structural directives',
+    changes: ['OnlyMicrosyntaxInputs'],
+    files: main('<b *ngIf="true" [ngIf]="1" ngIfElse="a"></b> <b *value [value]="1" a="1"></b>', {
+      imports: 'NgIf, Value',
+      before:
+        "@Directive({ selector: '[value]' })\nexport class Value { @Input() value = ''; @Input() a = 0; }",
+    }),
+  },
+  {
+    name: 'contexts of templates',
+    changes: ['IgnoresTemplateContextGuards'],
+    files: main('<b *dir="1; let a">{{ a }}</b>', {
+      imports: 'Dir',
+      before: `@Directive({ selector: '[dir]' })
+export class Dir {
+  @Input() dir = 0;
+  static ngTemplateContextGuard(dir: string, ctx: any): ctx is {} { return true; }
+}`,
+    }),
+  },
+  {
+    name: '@let declarations',
+    changes: ['WholeLetDeclarations', 'GuideLinks'],
+    files: main('@let a = 1; @let a = 2; <b #c></b> @let c = 3; <b value [(value)]="a"></b>', {
+      imports: 'Value',
+      before:
+        "@Directive({ selector: '[value]' })\nexport class Value { @Input() value = 0; @Output() valueChange = new EventEmitter<number>(); }",
+    }),
+  },
+  {
+    name: 'external templates',
+    changes: ['CategoriesOfExternalTemplates'],
+    options: EXTENDED,
+    files: {
+      'main.html': '<b ([value])="a"></b>\n{{ missing }}\n',
+      'main.ts': `import { Component, Directive, EventEmitter, Input, Output } from '@angular/core';
+@Directive({ selector: '[value]' })
+export class Value { @Input() value = 0; @Output() valueChange = new EventEmitter<number>(); }
+@Component({ selector: 'app-main', imports: [Value], templateUrl: 'main.html' })
+export class Main { a = 1; }
+`,
+    },
+  },
+  {
+    name: 'conditions of defer triggers',
+    changes: ['ConditionsOfDeferTriggers'],
+    files: main('@defer (when f) { a }', { body: 'f() { return true; }' }),
+  },
+  {
+    name: 'loops without track',
+    changes: [],
+    files: main('@for (a of missing) { {{ also }} }'),
+  },
+  {
+    name: 'collections of loops',
+    changes: ['WrappedLoopExpressions'],
+    files: main('@for (a of b && c; track a) { {{ a }} } @for (a of d; track a) { {{ a }} }', {
+      body: 'b: { e: number } | null = null; c = { e: 1 }; d: { e: number } = { e: 1 };',
+    }),
+  },
+
+  // Expressions.
+  {
+    name: 'parentheses',
+    changes: ['ParenthesizedExpressions'],
+    files: main('{{ (s) }} <b [title]="(s)" (click)="(f)"></b>', { body: 's = signal(1); f() {}' }),
+  },
+  {
+    name: 'writes',
+    changes: ['AssignmentsAsBinary', 'WritesInWrittenValues', 'GuideLinks'],
+    files: main(
+      `<b (click)="a.b = 'c'; a['b'] = 'c'"></b> @let l = 1; <b (click)="l = 2"></b>
+@for (x of [1]; track x) { <b (click)="x = 2; a.b = (x = 3)"></b> }`,
+      { body: 'a = { b: 1 };' },
+    ),
+  },
+  {
+    name: 'object literals',
+    changes: ['LiteralMapKeySpans'],
+    files: main("<b [value]=\"{ a: 1, 'b': 2, c: 'd' }\"></b> {{ { a: missing } }}", {
+      imports: 'Value',
+      before:
+        "@Directive({ selector: '[value]' })\nexport class Value { @Input() value!: { a: string }; }",
+    }),
+  },
+  {
+    name: 'safe navigation that is not needed',
+    changes: ['SafeNavigationChains'],
+    options: EXTENDED,
+    files: main('{{ a?.b?.c.length }} {{ there?.b.toFixed() }}', {
+      body: 'a?: { b?: { c: string } }; there = { b: 1 };',
+    }),
+  },
+  {
+    name: 'properties of events and namespaces of elements',
+    changes: ['EventPropertyErrors', 'NamespacesOfTagNames'],
+    files: main('<b [onclick]="1"></b> <other:b [title]="1"></other:b> <svg:other/>'),
+  },
+  {
+    name: 'properties with a colon',
+    changes: ['LocalNamesOfEventProperties'],
+    files: main('<b [other:onclick]="1"></b> <b [other:title]="1"></b>'),
+  },
+  {
+    name: 'safe navigation',
+    changes: [
+      'NativeSafeNavigation',
+      'NativeSafeCalls',
+      'SafeNavigationChains',
+      'DeepSafeNavigationChains',
+    ],
+    files: main(
+      `<b [value]="a?.b"></b> <b [value]="f?.()"></b> <b [value]="a?.b.c"></b> <b [value]="a?.b!.c.d"></b>
+<b [value]="a?.['b']"></b> <b [value]="a?.b.f().c"></b> <b [value]="there?.b"></b> <b [value]="is?.()"></b>`,
+      {
+        imports: 'Value',
+        before:
+          "@Directive({ selector: '[value]' })\nexport class Value { @Input() value!: number; }",
+        body: 'a?: { b: { c: { d: number }; f(): { c: number } } }; f?: () => number; there = { b: 1 }; is!: () => number;',
+      },
+    ),
+  },
+  {
+    name: 'arrow functions',
+    changes: ['ArrowFunctionParameterSpans'],
+    files: main('{{ retry(attempt => attempt) }} {{ retry((attempt) => () => 1) }}', {
+      body: 'retry(callback: () => number) {}',
+    }),
+  },
+
+  {
+    // A component each, as the parser of a template once repeated all errors before.
+    name: 'syntax',
+    changes: [],
+    files: {
+      'main.ts': `import { Component } from '@angular/core';
+class A { a = 1; o = { a: 1 }; l = [1]; tag(a: TemplateStringsArray) { return 1; } }
+${[
+  '{{ typeof a }}',
+  '{{ `a${a}` }}',
+  "{{ 'a' in o }}",
+  '{{ void a }}',
+  '{{ a ** 2 }}',
+  '{{ tag`a` }}',
+  '{{ { ...o }.a }}',
+  '{{ [...l].length }}',
+  "{{ (/a/g).test('a') }}",
+  '{{ a instanceof A }}',
+  '{{ a = 1 }}',
+  '<b (click)="a += 1"></b>',
+  '<b (click)="a++"></b>',
+  '{{ a }} // {{ a }}',
+]
+  .map((template, index) => {
+    const text = template.replaceAll(/[`$]/g, '\\$&')
+    return `@Component({ template: \`${text}\` }) export class Main${index} extends A {}\n`
+  })
+  .join('')}`,
+    },
+  },
+  {
+    name: 'entities',
+    changes: [],
+    files: main(
+      '&#x110041; &#; {{ first }} <b title="&#1114112;">&x1; &half2; {{ second }}</b> &sup2; &frac12;',
+    ),
+  },
+  {
+    name: 'variables of loops',
+    changes: [],
+    files: main(
+      `@for (a of [1]; track a; let b-c = $index) { {{ missing }} }
+@for (a of [1]; track a; let a = $index) { {{ a.toFixed() }} }`,
+    ),
+  },
+  {
+    name: 'unknown variables of loops',
+    changes: [],
+    files: main('@for (a of [1]; track a; let b = $other, c = $index) { {{ b }} {{ c }} }'),
+  },
+  {
+    name: 'parameters of loops',
+    changes: ['SpellingOfLoopParameters'],
+    files: main('@for (a of [1]; track a; track) {}'),
+  },
+  {
+    name: 'syntax of blocks',
+    changes: [],
+    files: main(
+      `@switch (a) { @case (1) @case (2) { a } @default never; }
+@if (a) {} @else if (b; as c) { {{ c.d }} } @boundary { a } @error { b }`,
+      { body: "a: 1 | 2 | 3 = 1; b = 'a';" },
+    ),
+  },
+
+  // Classes.
+  {
+    name: 'inputs and outputs of the same name',
+    changes: [],
+    files: main('<b [a]="\'c\'"></b>', {
+      imports: 'Two',
+      before:
+        "@Directive({ selector: '[a]' })\nexport class Two { @Input('a') b = 0; @Input('a') c = 0; }",
+    }),
+  },
+  {
+    name: 'what is no class in imports',
+    changes: ['ElementsOfWrongImports', 'ElementsOfNestedImports'],
+    files: {
+      'main.ts': `import { Component } from '@angular/core';
+declare const late: any;
+@Component({ selector: 'app-a', template: '' }) export class A {}
+@Component({ selector: 'app-one', template: '', imports: [A, 'b'] }) export class One {}
+@Component({ selector: 'app-two', template: '', imports: [[A], [A, 'b'], 'c'] }) export class Two {}
+@Component({ selector: 'app-late', template: '', imports: [A, late] }) export class Late {}
+const LIST = [A, 'b'];
+@Component({ selector: 'app-list', template: '', imports: LIST }) export class List {}
+@Component({ selector: 'app-lists', template: '', imports: [LIST] }) export class Lists {}
+`,
+    },
+  },
+  {
+    name: 'unused imports that a function or constant passes on',
+    changes: [],
+    files: {
+      'chip.ts': `import { Component } from '@angular/core';
+@Component({ selector: 'app-chip', template: '' }) export class Chip {}
+@Component({ selector: 'app-other', template: '' }) export class Other {}
+export function group(a: any) { return [a]; }
+export const SHARED = [Chip];
+`,
+      'main.ts': `import { Component } from '@angular/core';
+import * as chips from './chip';
+import { Chip, Other, group, SHARED } from './chip';
+const ONE = Chip; const LOCAL = [Chip]; export const EXPORTED = [Chip];
+${[
+  '[group(Chip)]',
+  '[group(Chip), Other]',
+  '[group(ONE), Other]',
+  '[ONE, Other]',
+  '[LOCAL, Other]',
+  '[EXPORTED, Other]',
+  '[SHARED, Other]',
+  '[chips.Chip, Other]',
+  '[[Chip].concat(Other)]',
+  '[true ? Chip : Chip, Other]',
+]
+  .map(
+    (imports, index) =>
+      `@Component({ template: '<app-other/>', imports: ${imports} }) export class Main${index} {}\n`,
+  )
+  .join('')}`,
+    },
+  },
+  {
+    name: 'cycles and collisions of the imports and exports of a library',
+    changes: [],
+    options: {
+      angularCompilerOptions: { compilationMode: 'partial', generateDeepReexports: true },
+    },
+    files: {
+      'a.ts': `import { Component } from '@angular/core';
+@Component({ selector: 'app-a', template: '<app-b/>{{ missing }}', standalone: false }) export class A {}
+@Component({ selector: 'app-c', template: '@defer { <app-b/> }{{ missing }}', standalone: false }) export class C {}
+@Component({ selector: 'app-d', template: '<b two></b>{{ 1 | two }}', standalone: false }) export class D {}
+`,
+      'b.ts': `import { Component } from '@angular/core';
+import { A } from './a';
+@Component({ selector: 'app-b', template: '<app-a/>', standalone: false }) export class B { a = A; }
+`,
+      'one.ts': `import { Directive } from '@angular/core';
+@Directive({ selector: '[one]', standalone: false }) export class Dir {}
+`,
+      'two.ts': `import { Directive, Pipe } from '@angular/core';
+import type { A } from './a';
+import './side';
+@Directive({ selector: '[two]', standalone: false }) export class Dir { a!: A; }
+@Pipe({ name: 'two', standalone: false }) export class Two { transform(value: number) { return value; } }
+`,
+      'side.ts': `export * from './b';
+`,
+      'main.ts': `import { NgModule } from '@angular/core';
+import { A, C, D } from './a';
+import { B } from './b';
+import * as one from './one';
+import * as two from './two';
+@NgModule({ declarations: [A, B, C, D, one.Dir, two.Dir, two.Two], exports: [one.Dir, two.Dir] }) export class Main {}
+@NgModule({ imports: [Main], exports: [Main] }) export class Again {}
+`,
+    },
+  },
+  {
+    name: 'control flow directives next to other directives',
+    changes: ['DirectivesOfTemplates'],
+    options: EXTENDED,
+    files: main(
+      '<b *ngIf="1" [value]="1"></b> <b *ngIf="1" value></b> <b *ngFor="1" title="a"></b> <b *ngIf="1"></b>',
+      {
+        imports: 'Value',
+        before: TWO_WAY,
+      },
+    ),
+  },
+  {
+    name: 'classes that are not at the top level',
+    changes: ['LinesOfInlineBlocks'],
+    files: {
+      'main.ts': `import { Component } from '@angular/core';
+namespace N { @Component({ template: '{{ missing }}' }) export class One {} }
+function make() {
+  @Component({ template: '{{ missing }}' })
+  class Two {}
+  @Component({ template: '{{ missing }}' })
+  class Three {} // Not in a line of its own.
+  return [Two, Three];
+}
+@Component({ template: '{{ missing }}' }) class Four {} export { Four };
+`,
+    },
+  },
+  {
+    name: 'the member of a host binding is private',
+    changes: ['NamesOfHostBindingDecorators'],
+    options: { angularCompilerOptions: { typeCheckHostBindings: true } },
+    files: {
+      'main.ts': `import { Directive, HostBinding } from '@angular/core';
+@Directive({ selector: '[one]' }) export class One { @HostBinding('title') private name = 'a'; }
+@Directive({ selector: '[two]' }) export class Two { @HostBinding() private title = 'a'; }
+`,
+    },
+  },
+  {
+    name: 'escapes in host bindings',
+    changes: ['EscapesInHostBindings'],
+    files: main('', { metadata: ` host: { '[title]': '\\'a\\' + missing' },` }),
+  },
+  {
+    name: 'names of the file and the globals',
+    changes: ['SymbolsToExpose'],
+    files: {
+      ...main(
+        '{{ PREFIX }} {{ Exported }} {{ make() }} {{ String }} {{ console }} {{ Shape }} {{ Type }} {{ tools.x }} {{ Later }} {{ missing }}',
+        {
+          before:
+            "import * as tools from './tools'; import { make, Type } from './tools';\n" +
+            "import type { Later } from './tools';\n" +
+            "const PREFIX = 'a'; export const Exported = 1; interface Shape {}",
+        },
+      ),
+      'tools.ts':
+        'export function make() {}\nexport interface Type {}\nexport class Later {}\nexport const x = 1;',
+    },
+  },
+  {
+    name: 'unused imports that a function returns',
+    changes: [],
+    files: {
+      'main.ts': `import { Component } from '@angular/core';
+import { group, Later } from './later';
+const GROUPS = [group(Later)];
+@Component({ selector: 'app-a', template: '', imports: [group(Later)] }) export class A {}
+@Component({ selector: 'app-b', template: '<app-a />', imports: [group(Later), A] }) export class B {}
+@Component({ selector: 'app-c', template: '', imports: GROUPS }) export class C {}
+@Component({ selector: 'app-d', template: '<app-a />', imports: [GROUPS, A] }) export class D {}
+`,
+      'later.ts': `${LATER}export function group(a: unknown) { return [a] as any; }`,
+    },
+  },
+  {
+    name: 'object literals',
+    changes: ['ParenthesizedLiteralMaps', 'LiteralMapKeySpans'],
+    files: main(
+      `<b (click)="go({a: 2}); {a: missing}" [title]="{a: missing}">{{ go({}) }} {{ go(1, {a: 1}) }} {{ {a: 1} | p: {b: 2} }}</b>
+@for (a of {b: 1}; track {c: missing}) {} @if ({a: 1}; as b) { {{ b.c }} }
+<b [title]="$any({a: 1}).x + {a: 1}.y"></b>`,
+      {
+        imports: 'P',
+        before: "@Pipe({ name: 'p' }) export class P { transform(a: { b: 1 }, b: number) {} }",
+        body: 'go() {}',
+      },
+    ),
+  },
+  {
+    name: 'operands with operators',
+    changes: ['OperandsAsText'],
+    files: main(
+      `@for (v of a < s; track v) {} @for (v of 2 - a; track v) {}
+<b *ngIf="n || s as v">{{ v.missing }}</b> <b *ngIf="a == s"></b>
+@switch (none || x) { @case ('a') { <b (click)="x.missing"></b> } }`,
+      {
+        imports: 'NgIf',
+        body: "a = 1; s = 's'; n: { b: 1 } | null = null; none = null; x: 'a' | 'b' = 'a';",
+      },
+    ),
+  },
+  {
+    name: 'places of casts',
+    changes: ['PlacesInCasts'],
+    options: {
+      angularCompilerOptions: {
+        strictSafeNavigationTypes: false,
+        ...EXTENDED.angularCompilerOptions,
+      },
+    },
+    files: main('{{ a?.[0] }} {{ s()?.toFixed() }}', { body: 'a = [1]; s = signal(1);' }),
+  },
+  {
+    name: 'templates in namespaces',
+    changes: ['NgTemplatesInNamespaces'],
+    options: EXTENDED,
+    files: main('<svg><ng-template needs [also]="s"></ng-template></svg>', {
+      imports: 'Needs',
+      before: REQUIRED,
+      body: 's = signal(1);',
+    }),
+  },
+  {
+    name: 'components of other frameworks',
+    changes: ['ForeignComponents'],
+    files: main('<Button (a)="1"></Button>', {
+      before:
+        'declare const Button: unique symbol; declare const foreign: (component: unknown) => unknown;',
+      metadata: '\n  // @ts-ignore\n  foreignImports: [foreign(Button)],',
+    }),
+  },
+  {
+    name: 'classes under strictStandalone',
+    changes: [],
+    options: { angularCompilerOptions: { strictStandalone: true } },
+    files: {
+      'main.ts': `import { Component, NgModule, Pipe } from '@angular/core';
+@Component({ selector: 'app-a', template: '{{ missing }}', standalone: false }) export class A {}
+@Pipe({ name: 'p', standalone: false }) export class P { transform() {} }
+@NgModule({ declarations: [A, P], exports: [A, P] }) export class M {}
+`,
+    },
+  },
+  {
+    name: 'type parameters without strictContextGenerics',
+    changes: ['CopiesTypeParameters'],
+    options: { angularCompilerOptions: { strictContextGenerics: false } },
+    files: {
+      'main.ts': component('<b [of]="1"></b>', {
+        imports: 'Generic',
+        before: "import { Generic } from './generic';",
+      }),
+      'generic.ts': `import { Directive, Input } from '@angular/core';
+export type Bound = { a: number };
+@Directive({ selector: '[of]' })
+export class Generic<T extends Bound = Bound> { @Input() of!: T & Bound; }
+`,
+    },
+  },
+  {
+    name: 'modifiers in the wrong order in a declaration file',
+    changes: [],
+    options: { compilerOptions: { skipLibCheck: true } },
+    files: {
+      'main.ts': component('<wrong-order [a]="s"></wrong-order>', {
+        imports: 'WrongModule',
+        before: "import { WrongModule } from './wrong';",
+        body: "s = 's';",
+      }),
+      'wrong.d.ts': `import * as i0 from '@angular/core';
+declare export class Wrong {
+  a: number;
+  static ɵcmp: i0.ɵɵComponentDeclaration<Wrong, "wrong-order", never, { "a": { "alias": "a"; "required": false; }; }, {}, never, never, true, never>;
+}
+declare export class WrongModule {
+  static ɵmod: i0.ɵɵNgModuleDeclaration<WrongModule, never, [typeof Wrong], [typeof Wrong]>;
+}
+`,
+    },
+  },
+  {
+    name: 'files that are not there',
+    changes: ['ComponentsWithoutTemplate'],
+    files: {
+      'main.ts': `import { Component } from '@angular/core';
+declare const missing: any;
+@Component({ selector: 'app-a', templateUrl: './a.html', styleUrls: ['./a.css'], imports: [missing] })
+export class A {}
+@Component({ selector: 'app-b', template: '{{ missing }}', styleUrls: ['./b.css'] }) export class B {}
+`,
+    },
+  },
+  {
+    name: 'aliases that are no names',
+    changes: [],
+    files: main('@if (a; as b.c) { {{ b.c }} }', { body: 'a = 1; b = { c: 1 };' }),
+  },
+  {
+    name: 'constants in declaration files',
+    changes: ['NamedListsOfModules', 'BaseClassesInVariables'],
+    files: {
+      'main.ts': component('<lib-a></lib-a> <b own [a]="s" [b]="s"></b> <b other [a]="s"></b>', {
+        imports: 'LibModule, Own, Other',
+        before: "import { LibModule, Other, Own } from './widgets';",
+        body: "s = 's';",
+      }),
+      'base.d.ts': `import * as i0 from '@angular/core';
+export declare class Base {
+  a: number;
+  static ɵdir: i0.ɵɵDirectiveDeclaration<Base, never, never, { "a": { "alias": "a"; "required": false; }; }, {}, never, never, true, never>;
+}
+export declare const Imported: typeof Base;
+`,
+      'widgets.d.ts': `import * as i0 from '@angular/core';
+import { Base, Imported } from './base';
+declare const Local: typeof Base;
+export declare class Own extends Local {
+  b: number;
+  static ɵdir: i0.ɵɵDirectiveDeclaration<Own, "[own]", never, { "b": { "alias": "b"; "required": false; }; }, {}, never, never, true, never>;
+}
+export declare class Other extends Imported {
+  static ɵdir: i0.ɵɵDirectiveDeclaration<Other, "[other]", never, {}, {}, never, never, true, never>;
+}
+export declare class LibA {
+  static ɵcmp: i0.ɵɵComponentDeclaration<LibA, "lib-a", never, {}, {}, never, never, true, never>;
+}
+export declare const LIST: readonly [typeof LibA];
+export declare class LibModule {
+  static ɵmod: i0.ɵɵNgModuleDeclaration<LibModule, never, never, typeof LIST>;
+}
+`,
+    },
+  },
+  {
+    name: 'spans of typeof',
+    changes: ['SpansOfTypeofAndVoid'],
+    files: main('{{ go(typeof a) }} {{ go(typeof (a)) }} {{ go(typeof typeof a) }}', {
+      body: 'a = 1; go() {}',
+    }),
+  },
+  {
+    name: 'spans of void',
+    changes: ['SpansOfTypeofAndVoid'],
+    files: main('{{ go(void a) }}', { body: 'a = 1; go() {}' }),
+  },
+  {
+    name: 'parentheses',
+    changes: ['ParenthesizedExpressions'],
+    files: main(
+      '{{ go((a)) }} {{ go(((a + 1))) }} {{ -(a + missing) }} {{ (a || go)(1) }} {{ (go)(2) }} {{ (a ? 1 : 2).x }}',
+      { body: 'a = 1; go() {}' },
+    ),
+  },
+  {
+    name: 'pipes in track expressions',
+    changes: ['RejectsPipesInTrack'],
+    files: main('@for (a of [1]; track a | p) { {{ a.missing }} }', {
+      imports: 'P',
+      before: "@Pipe({ name: 'p' }) export class P { transform(a: number) { return a; } }",
+    }),
+  },
+  {
+    name: 'object literals that are not strict',
+    changes: ['ParenthesizedLiteralMaps'],
+    options: { angularCompilerOptions: { strictLiteralTypes: false } },
+    files: main('<b (click)="go({a: 2}); {a: missing}">{{ go(1, {a: 1}) }} {{ go([1]) }}</b>', {
+      body: 'go() {}',
+    }),
+  },
+  {
+    name: 'object literals of arrow functions',
+    changes: [],
+    files: main('{{ go(() => ({a: missing})) }} {{ go({...a}, 1) }}', { body: 'go() {} a = {};' }),
+  },
+  {
+    name: 'names of host bindings that are not of events',
+    changes: [],
+    files: main('', {
+      metadata:
+        " host: { '[style!:onclick]': '1', '[class!:onclick]': '1', '[class.a:onclick]': '1' },",
+    }),
+  },
+  {
+    name: 'pipes in host bindings',
+    changes: [],
+    files: main('', { metadata: " host: { '[title]': 'a | b' }," }),
+  },
+  {
+    name: 'markers of interpolations',
+    changes: [],
+    files: main('<b title="a [[ missing ]] {{ missing }}">[[ missing ]]</b>', {
+      metadata: "\n  // @ts-expect-error\n  interpolation: ['[[', ']]'],",
+    }),
+  },
+]
