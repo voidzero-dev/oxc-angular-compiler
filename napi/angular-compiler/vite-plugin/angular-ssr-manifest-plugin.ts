@@ -759,6 +759,8 @@ export function ssrManifestPlugin(options: SsrManifestPluginOptions): Plugin {
   let resolvedConfig: ResolvedConfig
   let ssrEntryPath: string
   let devServer: ViteDevServer | undefined
+  /** Whether the config sets `server.cors`. */
+  let hasOwnCors = false
   // The global variable with the dev server, for the module of the manifests.
   // That runs in the module runner of a server environment, in this process.
   const DEV_SERVER = `__oxc_angular_dev_server_${nonce}`
@@ -864,6 +866,14 @@ export function ssrManifestPlugin(options: SsrManifestPluginOptions): Plugin {
     // build sees the client's index.html.
     sharedDuringBuild: true,
 
+    config: {
+      // After the plugins that set it.
+      order: 'post',
+      handler({ server }) {
+        hasOwnCors = server?.cors !== undefined
+      },
+    },
+
     configResolved(config) {
       resolvedConfig = config
 
@@ -883,7 +893,7 @@ export function ssrManifestPlugin(options: SsrManifestPluginOptions): Plugin {
         globals[DEV_SERVER] = server
         // A server in middleware mode does the rendering itself.
         if (server.config.server.middlewareMode) return
-        return ssrMiddleware(server)
+        return ssrMiddleware(server, hasOwnCors)
       },
     },
 

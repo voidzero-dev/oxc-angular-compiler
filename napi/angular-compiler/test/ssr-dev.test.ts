@@ -311,6 +311,35 @@ describe('src/server.ts in the dev server', () => {
     }
   })
 
+  it('leaves OPTIONS requests to the server', async () => {
+    const options = async (root: string, config: InlineConfig = {}, path = '/api/a') => {
+      const { url } = await start(root, config)
+      const { status, headers, text } = await get(url + path, { method: 'OPTIONS' })
+      expect(headers.has('access-control-allow-methods')).toBe(config.server?.cors !== false)
+      return [status, text]
+    }
+    const root = project(FILES)
+    expect(await options(root)).toEqual([200, 'api /api/a'])
+    expect(await options(root, { base: '/app/' })).toEqual([200, 'api /api/a'])
+    expect(await options(root, { base: '/app/' }, '/app/api/a')).toEqual([200, 'api /api/a'])
+
+    // Vite answers them if the project says how, or if there is no such server.
+    const vite = [204, '']
+    expect(await options(root, { server: { cors: true } })).toEqual(vite)
+    expect(await options(root, { server: { cors: { origin: '*' } } })).toEqual(vite)
+    expect(await options(root, { server: { cors: false } })).toEqual([200, 'api /api/a'])
+    const cors = (order?: 'post'): Plugin => ({
+      name: 'cors',
+      config: { order, handler: () => ({ server: { cors: { origin: '*' } } }) },
+    })
+    for (const plugin of [cors(), cors('post')]) {
+      expect(await options(root, { plugins: [plugin, ssrManifestPlugin({})] })).toEqual(vite)
+    }
+    expect(await options(root, { environments: {} })).toEqual(vite)
+    const other = { 'src/main.server.ts': MAIN, 'src/server.ts': 'export {}' }
+    expect(await options(project(other))).toEqual(vite)
+  })
+
   it('allows the hosts of the dev server', async () => {
     const root = project(FILES)
     const hosts = async (server: InlineConfig['server']) => {
@@ -392,6 +421,7 @@ describe('src/server.ts in the dev server', () => {
     onTestFinished(() => void http.close())
     const url = `http://localhost:${(http.address() as AddressInfo).port}`
     expect((await get(`${url}/own`)).text).toBe('own')
+    expect((await get(`${url}/own`, { method: 'OPTIONS' })).status).toBe(204)
     expect((await get(`${url}/unknown`)).text).toBe('own 404')
     const page = await get(`${url}/created`)
     expect(page.status).toBe(201)

@@ -505,6 +505,7 @@ export default defineConfig({
   client renders the pages. To keep it so with a `reqHandler`, set the input for
   builds only (`command === 'build'` in the config).
 - `@angular/ssr` answers the hosts of `server.allowedHosts` and of the dev server.
+- `OPTIONS` requests reach the server too, unless the config sets `server.cors`.
 - A server in middleware mode, or a plugin that answers the page requests itself,
   works as without this. It can load `src/server.ts` too, for example with
   `server.ssrLoadModule('/src/server.ts')`, and call its `reqHandler`.
