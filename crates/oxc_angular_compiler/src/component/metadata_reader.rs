@@ -28,9 +28,9 @@ use rustc_hash::FxHashSet;
 use super::class_errors::is_standalone_component;
 use super::decorator::{component_errors, find_component_decorator};
 use super::decorator_errors::{
-    directive_argument_error, find_service_decorator, injectable_argument_error, ng_module_errors,
-    pipe_error, primary_decorator, service_argument_error, service_collision_error,
-    strict_standalone_error, undecorated_class_error,
+    directive_argument_error, find_service_decorator, injectable_argument_error, ng_module_config,
+    ng_module_field_errors, pipe_error, primary_decorator, service_argument_error,
+    service_collision_error, strict_standalone_error, undecorated_class_error,
 };
 use super::{AngularVersion, ImportInfo, ImportMap, build_import_map};
 use crate::class_metadata::entity_path;
@@ -518,40 +518,29 @@ impl<'a> FileReader<'a> {
         if name != "Pipe" && config.is_some_and(|config| config_property(config, "jit").is_some()) {
             return analysis;
         }
-        let implicit_standalone =
-            self.options.angular_version.is_none_or(|it| it.supports_implicit_standalone());
         let mut module_errors = Vec::new();
-        let fatal: Vec<_> = match name {
-            "Component" | "Directive" => directive_argument_error(decorator).into_iter().collect(),
-            "Pipe" => pipe_error(decorator, consts).into_iter().collect(),
-            _ => {
-                let is_standalone =
-                    |class| is_standalone_component(class, consts, implicit_standalone);
-                // The index reads the entries of the lists that other files have.
-                match ng_module_errors(class, decorator, consts, is_standalone, None) {
-                    Ok((errors, _)) => {
+        let fatal = match name {
+            "Component" | "Directive" => directive_argument_error(decorator),
+            "Pipe" => pipe_error(decorator, consts),
+            // The index checks the lists of an NgModule.
+            _ => match ng_module_config(decorator) {
+                Ok(None) => None,
+                Ok(Some(config)) => match ng_module_field_errors(config, consts) {
+                    Ok(errors) => {
                         module_errors = errors;
-                        Vec::new()
+                        None
                     }
-                    Err(errors) => errors,
-                }
-            }
+                    Err(error) => {
+                        // It looks at the lists first, and those of other files can be wrong.
+                        analysis.has_metadata = true;
+                        Some(error)
+                    }
+                },
+                Err(error) => Some(error),
+            },
         };
-        if !fatal.is_empty() {
-            for error in fatal {
-                let error = OxcDiagnostic::from(error);
-                let lists: &[&str] = &["declarations", "imports", "exports", "bootstrap"];
-                if name == "NgModule" && is_in(config, lists, &error) {
-                    // The index has it. ngtsc reads no more of the class, but that takes nothing
-                    // away from a class that has no metadata.
-                    analysis.has_metadata = true;
-                } else {
-                    // The index looks at the lists first, and those of other files can be wrong.
-                    analysis.has_metadata |=
-                        name == "NgModule" && is_in(config, &["schemas"], &error);
-                    analysis.add(&error, self.has_unknown.get());
-                }
-            }
+        if let Some(error) = fatal {
+            analysis.add(&error.into(), self.has_unknown.get());
             return analysis;
         }
         let error = self.directive_errors(class, consts);
@@ -565,10 +554,7 @@ impl<'a> FileReader<'a> {
         analysis.has_metadata = true;
         if name == "NgModule" {
             for error in &module_errors {
-                // The index has those of the bootstrapped components.
-                if !is_in(config, &["bootstrap"], error) {
-                    analysis.add(error, self.has_unknown.get());
-                }
+                analysis.add(error, self.has_unknown.get());
             }
             return analysis;
         }

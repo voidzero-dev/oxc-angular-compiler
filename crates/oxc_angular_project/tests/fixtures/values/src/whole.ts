@@ -1,13 +1,16 @@
 /** An export of a module that is spread is what the constant is, not a name of it. */
 
-import { Directive, Input } from '@angular/core';
+import { Component, Directive, Input, NgModule } from '@angular/core';
 import * as module from './whole_values';
 import {
   byName,
+  dynamicSchemas,
+  listed,
   member,
   short,
   take,
   together,
+  wrongSchemas,
 } from './whole_objects';
 
 @Directive({ selector: 'a', inputs: [{ ...module }] as any })
@@ -49,4 +52,23 @@ export class Member {
 @Directive({ selector: 'a' })
 export class SpreadInDecorator {
   @Input({ ...module } as any) b!: string;
+}
+
+@NgModule({ schemas: wrongSchemas, exports: take(listed) })
+export class WrongSchemas {}
+
+@NgModule({ exports: own(listed), schemas: wrongSchemas })
+export class WrongSchemasAfterFunction {}
+
+@NgModule({ exports: own({ x: 1 }), schemas: wrongSchemas })
+export class WrongExports {}
+
+@NgModule({ schemas: dynamicSchemas[0], bootstrap: own(listed) })
+export class DynamicSchemas {}
+
+@Component({ template: '', schemas: dynamicSchemas[0], imports: own(listed) })
+export class DynamicSchemasOfComponent {}
+
+function own(from: any): any {
+  return from.x;
 }
