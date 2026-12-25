@@ -1654,9 +1654,13 @@ impl Inner {
     /// The class `target` is.
     fn foreign_class(&self, target: &ForeignRef) -> Option<ClassRef> {
         let [name] = target.path.as_slice() else { return None };
+        // As the file being compiled is written here, and with it what that imports: the resolver
+        // keeps the spelling of the directory it starts from (a Windows 8.3 short name, another
+        // case), and the evaluator starts from the path the caller passed.
+        let file = self.modules.real_path(&target.file);
         let decl = match name.as_str() {
-            "default" => self.find_export(&target.file, name)?,
-            _ => Decl { file: target.file.clone(), name: name.clone() },
+            "default" => self.find_export(&file, name)?,
+            _ => Decl { file, name: name.clone() },
         };
         Some(ClassRef { decl, owner: target.owner.clone() })
     }
