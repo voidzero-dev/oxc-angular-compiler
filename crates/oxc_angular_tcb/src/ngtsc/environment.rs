@@ -25,6 +25,13 @@ pub struct EnvironmentState<'t> {
     pub pipe_inst_statements: Vec<TcbExpr>,
 }
 
+impl EnvironmentState<'_> {
+    /// The name of the next type constructor that is declared.
+    fn next_type_ctor(&self) -> String {
+        format!("_ctor{}", self.type_ctor_statements.len() + 1)
+    }
+}
+
 /// The type constructors that a check file wants where there is no inline code
 /// ([`AddedTypeCtor`]).
 #[derive(Default)]
@@ -82,7 +89,12 @@ impl<'t, 'r: 't> Environment<'_, 't, 'r> {
                 // It is an error all the same that the class cannot be named.
                 let _ = node_type_ref(self);
             }
-            self.base.reference_external_symbol(module, name).into_string()
+            let fn_name = self.state.next_type_ctor();
+            let mut statement = format!("const {fn_name}: ");
+            self.base.reference_external_symbol(module, name).print_to(&mut statement);
+            statement.push_str(" = null!");
+            self.state.type_ctor_statements.push(TcbExpr::new(statement));
+            fn_name
         } else if dir.requires_inline_type_ctor {
             // The constructor has already been created inline, we just need to construct a
             // reference to it.
@@ -90,7 +102,7 @@ impl<'t, 'r: 't> Environment<'_, 't, 'r> {
             expression.push_str(".ngTypeCtor");
             expression
         } else {
-            let fn_name = format!("_ctor{}", self.state.type_ctor_statements.len() + 1);
+            let fn_name = self.state.next_type_ctor();
             let node_type_ref = node_type_ref(self).into_string();
             let meta = TypeCtorMetadata {
                 fn_name: &fn_name,

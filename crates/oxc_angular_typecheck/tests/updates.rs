@@ -1190,6 +1190,53 @@ export class Main {{}}
     edit("no user", "src/main.ts", user("{{ missing }}"), &[missing], &[type_of_c]);
 }
 
+/// Nothing in the project can see the constructors that the type checker gets.
+#[test]
+fn follows_modules_with_type_constructors() {
+    let directive = |bound: &str| {
+        format!(
+            "import {{ Directive, Input }} from '@angular/core';
+{bound} {{ a: number }}
+@Directive({{ selector: '[of]' }})
+export class Of<T extends Bound> {{ @Input() of!: T; }}
+"
+        )
+    };
+    let user = "import { Component } from '@angular/core';
+import { Of } from './of';
+@Component({ selector: 'app-main', imports: [Of], template: `<p [of]=\"{ a: '' }\"></p>` })
+export class Main {}
+";
+    let module = "import * as of from './of';
+export const all: { [K in keyof typeof of]: 0 } = { Of: 0 };
+";
+    let mut watched = Watched::new(
+        "type-constructors",
+        &[
+            ("tsconfig.json", &tsconfig_with_packages()),
+            ("src/of.ts", &directive("export interface Bound")),
+            ("src/main.ts", user),
+            ("src/module.ts", module),
+        ],
+    );
+    let hidden = directive("interface Bound");
+    let same_name = "export * from './of';\nexport * from './other';\n";
+    let other = hidden.replace("[of]", "[other]");
+    // An error in the module would hide those of the templates.
+    let error = &["TS2322 at", "main.ts"];
+    for (step, path, text, there, gone) in [
+        ("a bound without a name", "src/of.ts", hidden.as_str(), &error[..], &["TS2741"][..]),
+        ("another use", "src/module.ts", &module.replace("all", "each"), error, &["TS2741"]),
+        ("another class", "src/other.ts", &other, error, &["TS2308"]),
+        ("both", "src/both.ts", same_name, &["member named 'Of'"], &["'_ngTypeCtor"]),
+        ("a use of the class", "src/both.ts", "", error, &["TS2308"]),
+        ("no other use", "src/main.ts", "export {};\n", &[], error),
+    ] {
+        watched.write(path, text);
+        expect_codes(&watched.follow(step, &[path]), there, gone);
+    }
+}
+
 /// The libraries are those of the installed TypeScript, which also decides on what packages have for
 /// some versions only.
 #[test]

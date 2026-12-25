@@ -2,10 +2,11 @@
 //!
 //! ngtsc writes a type constructor into the class of a directive if a type-check file cannot name
 //! the types in the bounds of its type parameters. That moves all that comes after it, so ngtsc has
-//! found the errors of the file before, in a program of its own. Here there is one program for both:
-//! the constructor is at the very end of the text, where nothing moves
-//! ([`added_type_ctors`](oxc_angular_tcb::ngtsc::project::added_type_ctors)), and what the type
-//! checker says about it is not reported.
+//! found the errors of the file before, in a program of its own. Here there is one program for both.
+//! So what is added is at the very end of the text, where nothing moves, and it is a type, which is no
+//! property of the module
+//! ([`added_type_ctors`](oxc_angular_tcb::ngtsc::project::added_type_ctors)). What the type checker
+//! says about it is not reported.
 
 use std::sync::{Arc, PoisonError, RwLock};
 

@@ -609,6 +609,63 @@
    ]
  },
  {
+  "name": "modules with such directives as values",
+  "changes": [],
+  "tsconfig": "{\"compilerOptions\":{\"target\":\"es2022\",\"module\":\"es2022\",\"moduleResolution\":\"bundler\",\"strict\":true,\"noLib\":true,\"experimentalDecorators\":true,\"types\":[]},\"angularCompilerOptions\":{\"strictTemplates\":true},\"files\":[\"lib.d.ts\",\"pick.d.ts\",\"select.ts\",\"package.d.ts\",\"both.ts\",\"types.ts\",\"main.ts\"]}",
+  "files": [
+   ["pick.d.ts","type Pick<T, K extends keyof T> = { [P in K]: T[P] };\ndeclare const Promise: Function;\n"],
+   ["select.ts","import { Directive, input } from '@angular/core';\ntype Mode = 'single' | 'multiple';\n@Directive({ selector: '[select]' })\nexport class Select<M extends Mode> { select = input.required<M>(); static own = 1; }\n@Directive({ selector: '[default]' })\nexport default abstract class Default<M extends Mode> { default = input.required<M>(); }\n"],
+   ["package.d.ts","import * as i0 from '@angular/core';\ninterface Data { a: number }\nexport declare class Packaged<T extends Data> {\n  packaged: T;\n  static ɵdir: i0.ɵɵDirectiveDeclaration<Packaged<any>, \"[packaged]\", never, { \"packaged\": { \"alias\": \"packaged\"; \"required\": false; }; }, {}, never, never, true, never>;\n}\nexport {};\n"],
+   ["both.ts","export * from './package';\nexport * from './select';\n"],
+   ["types.ts","import * as both from './both';\nimport * as declared from './package';\nimport * as select from './select';\ntype Each<T> = { [K in keyof T]: 0 };\nexport const all: Each<typeof select & typeof declared> = { Select: 0, default: 0, Packaged: 0 };\nexport const statics: Each<typeof select.Select> = { prototype: 0, own: 0 };\nexport const [one]: 'Select'[] = null! as (keyof typeof both & keyof typeof select)[];\nexport const lazy = import('./select').then((it) => {\n  const each: Each<typeof it> = { Select: 0, default: 0 };\n});\n"],
+   ["main.ts","import { Component } from '@angular/core';\nimport { Packaged } from './package';\nimport Default, { Select } from './select';\n@Component({\n  selector: 'app-main',\n  imports: [Default, Packaged, Select],\n  template: '<p select=\"a\" default=\"b\" [packaged]=\"{ a: true }\"></p>',\n})\nexport class Main {}\n"]
+  ],
+  "reports": [
+    {
+     "from": "19.0.5",
+     "to": "21.0.9",
+     "diagnostics": [
+      {"code":2322,"category":"Error","file":"/main.ts","span":[218,6],"message":"Type '\"a\"' is not assignable to type 'Mode'."},
+      {"code":2322,"category":"Error","file":"/main.ts","span":[229,7],"message":"Type '\"b\"' is not assignable to type 'Mode'."},
+      {"code":2322,"category":"Error","file":"/main.ts","span":[258,4],"message":"Type 'boolean' is not assignable to type 'number'."}
+     ]
+    },
+    {
+     "from": "21.2.28",
+     "to": "22.3.4",
+     "diagnostics": [
+      {"code":2322,"category":"Error","file":"/main.ts","span":[218,6],"message":"Type '\"a\"' is not assignable to type 'Mode'."},
+      {"code":2322,"category":"Error","file":"/main.ts","span":[229,7],"message":"Type '\"b\"' is not assignable to type 'Mode'."},
+      {"code":2322,"category":"Error","file":"/main.ts","span":[255,1],"message":"Type 'boolean' is not assignable to type 'number'."}
+     ]
+    }
+   ]
+ },
+ {
+  "name": "modules with such directives of one name",
+  "changes": [],
+  "tsconfig": "{\"compilerOptions\":{\"target\":\"es2022\",\"module\":\"es2022\",\"moduleResolution\":\"bundler\",\"strict\":true,\"noLib\":true,\"experimentalDecorators\":true,\"types\":[]},\"angularCompilerOptions\":{\"strictTemplates\":true},\"files\":[\"lib.d.ts\",\"pick.d.ts\",\"one/select.ts\",\"two/select.ts\",\"both.ts\",\"types.ts\",\"main.ts\"]}",
+  "files": [
+   ["pick.d.ts","type Pick<T, K extends keyof T> = { [P in K]: T[P] };\n"],
+   ["one/select.ts","import { Directive, input } from '@angular/core';\ntype Mode = 'one';\n@Directive({ selector: '[one]' })\nexport class Select<M extends Mode> { one = input.required<M>(); }\n"],
+   ["two/select.ts","import { Directive, input } from '@angular/core';\ntype Mode = 'two';\n@Directive({ selector: '[two]' })\nexport class Select<M extends Mode> { two = input.required<M>(); }\n"],
+   ["both.ts","export * from './one/select';\nexport * from './two/select';\n"],
+   ["types.ts","import * as one from './one/select';\nexport const name: keyof typeof one = 'a';\nexport const member: keyof typeof one.Select = 'b';\n"],
+   ["main.ts","import { Component } from '@angular/core';\nimport { Select as One } from './one/select';\nimport { Select as Two } from './two/select';\n@Component({ selector: 'app-main', imports: [One, Two], template: '<p one=\"a\" two=\"b\"></p>' })\nexport class Main {}\n"]
+  ],
+  "reports": [
+    {
+     "from": "19.0.5",
+     "to": "22.3.4",
+     "diagnostics": [
+      {"code":2308,"category":"Error","file":"/both.ts","span":[30,29],"message":"Module './one/select' has already exported a member named 'Select'. Consider explicitly re-exporting to resolve the ambiguity."},
+      {"code":2322,"category":"Error","file":"/types.ts","span":[50,4],"message":"Type '\"a\"' is not assignable to type '\"Select\"'."},
+      {"code":2322,"category":"Error","file":"/types.ts","span":[93,6],"message":"Type '\"b\"' is not assignable to type '\"prototype\"'."}
+     ]
+    }
+   ]
+ },
+ {
   "name": "directives of classes that no file can name",
   "changes": [],
   "tsconfig": "{\"compilerOptions\":{\"target\":\"es2022\",\"module\":\"es2022\",\"moduleResolution\":\"bundler\",\"strict\":true,\"noLib\":true,\"experimentalDecorators\":true,\"types\":[]},\"angularCompilerOptions\":{\"strictTemplates\":true},\"files\":[\"lib.d.ts\",\"pick.d.ts\",\"main.ts\"]}",

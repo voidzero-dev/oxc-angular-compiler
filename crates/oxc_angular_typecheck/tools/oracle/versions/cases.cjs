@@ -432,6 +432,80 @@ export class Generic<T extends Data> { value!: T; take(value: Own<T>) {} }
     },
   },
   {
+    name: 'modules with such directives as values',
+    changes: [],
+    files: {
+      'pick.d.ts': `type Pick<T, K extends keyof T> = { [P in K]: T[P] };
+declare const Promise: Function;
+`,
+      'select.ts': `import { Directive, input } from '@angular/core';
+type Mode = 'single' | 'multiple';
+@Directive({ selector: '[select]' })
+export class Select<M extends Mode> { select = input.required<M>(); static own = 1; }
+@Directive({ selector: '[default]' })
+export default abstract class Default<M extends Mode> { default = input.required<M>(); }
+`,
+      'package.d.ts': `import * as i0 from '@angular/core';
+interface Data { a: number }
+export declare class Packaged<T extends Data> {
+  packaged: T;
+  static ɵdir: i0.ɵɵDirectiveDeclaration<Packaged<any>, "[packaged]", never, { "packaged": { "alias": "packaged"; "required": false; }; }, {}, never, never, true, never>;
+}
+export {};
+`,
+      'both.ts': `export * from './package';\nexport * from './select';\n`,
+      'types.ts': `import * as both from './both';
+import * as declared from './package';
+import * as select from './select';
+type Each<T> = { [K in keyof T]: 0 };
+export const all: Each<typeof select & typeof declared> = { Select: 0, default: 0, Packaged: 0 };
+export const statics: Each<typeof select.Select> = { prototype: 0, own: 0 };
+export const [one]: 'Select'[] = null! as (keyof typeof both & keyof typeof select)[];
+export const lazy = import('./select').then((it) => {
+  const each: Each<typeof it> = { Select: 0, default: 0 };
+});
+`,
+      'main.ts': `import { Component } from '@angular/core';
+import { Packaged } from './package';
+import Default, { Select } from './select';
+@Component({
+  selector: 'app-main',
+  imports: [Default, Packaged, Select],
+  template: '<p select="a" default="b" [packaged]="{ a: true }"></p>',
+})
+export class Main {}
+`,
+    },
+  },
+  {
+    name: 'modules with such directives of one name',
+    changes: [],
+    files: {
+      'pick.d.ts': 'type Pick<T, K extends keyof T> = { [P in K]: T[P] };\n',
+      'one/select.ts': `import { Directive, input } from '@angular/core';
+type Mode = 'one';
+@Directive({ selector: '[one]' })
+export class Select<M extends Mode> { one = input.required<M>(); }
+`,
+      'two/select.ts': `import { Directive, input } from '@angular/core';
+type Mode = 'two';
+@Directive({ selector: '[two]' })
+export class Select<M extends Mode> { two = input.required<M>(); }
+`,
+      'both.ts': `export * from './one/select';\nexport * from './two/select';\n`,
+      'types.ts': `import * as one from './one/select';
+export const name: keyof typeof one = 'a';
+export const member: keyof typeof one.Select = 'b';
+`,
+      'main.ts': `import { Component } from '@angular/core';
+import { Select as One } from './one/select';
+import { Select as Two } from './two/select';
+@Component({ selector: 'app-main', imports: [One, Two], template: '<p one="a" two="b"></p>' })
+export class Main {}
+`,
+    },
+  },
+  {
     name: 'directives of classes that no file can name',
     changes: [],
     files: {

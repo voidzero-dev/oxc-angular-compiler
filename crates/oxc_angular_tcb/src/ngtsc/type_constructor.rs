@@ -70,26 +70,28 @@ pub fn generate_inline_type_ctor<'t, 'r: 't>(
     source
 }
 
-/// Generates the function that the file of a directive gets for the type checker, see
+/// Generates the interface that the file of a directive gets for the type checker, see
 /// [`AddedTypeCtor::Export`](crate::api::AddedTypeCtor::Export). `name` is that of the class.
 ///
-/// It does the same as [`generate_inline_type_ctor`]. As it comes after all that is in the file and
-/// needs no import, everything there stays where it is.
+/// Its signature is that of [`generate_inline_type_ctor`]. As it comes after all that is in the file
+/// and needs no import, everything there stays where it is. As it is a type, it is in no type that the
+/// file has as a module, such as that of `import * as file`.
 pub fn generate_added_type_ctor<'t>(
     name: &str,
     meta: &TypeCtorMetadata<'_, 't>,
     type_params: &[TcbTypeParameter<'t>],
 ) -> String {
     let type_ref_with_generics = with_generic_args(name, type_params);
-    let mut source = String::from("export declare function ");
+    let mut source = String::from("export interface ");
     source.push_str(meta.fn_name);
+    source.push_str(" { ");
     push_type_parameters_with_default_types(&mut source, type_params);
     let (module, symbol) = UNWRAP_DIRECTIVE_SIGNAL_INPUTS;
     let unwrap_ref = || format!("import(\"{module}\").{symbol}");
     push_type_ctor_parameter(unwrap_ref, meta, name, &type_ref_with_generics, &mut source);
     source.push_str(": ");
     source.push_str(&type_ref_with_generics);
-    source.push(';');
+    source.push_str("; }");
     source
 }
 

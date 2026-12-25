@@ -127,11 +127,12 @@ pub struct TemplateGuardMeta<'t> {
 pub enum AddedTypeCtor<'t> {
     /// The static method `ngTypeCtor` of the class, which the check file has a copy of.
     Member,
-    /// A function that the file of the directive exports, for the type checker only.
+    /// An interface with its signature that the file of the directive exports, for the type checker
+    /// only.
     Export {
         /// The specifier of the file.
         module: &'t str,
-        /// The name of the function.
+        /// The name of the interface.
         name: &'t str,
     },
     /// There is no place for one. An instance is `any`: with `any` for the type parameters only,

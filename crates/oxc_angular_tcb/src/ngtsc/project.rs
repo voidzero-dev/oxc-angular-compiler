@@ -6,6 +6,7 @@
 
 use std::borrow::Cow;
 use std::cell::OnceCell;
+use std::hash::{Hash, Hasher};
 use std::rc::Rc;
 use std::sync::Arc;
 
@@ -33,7 +34,7 @@ use oxc_angular_project::registry::{EmitInto, Emitted, ImportFlags, Registry, Te
 use oxc_angular_project::scope::{TypeCheckScope, TypeCheckScopes};
 use oxc_span::Span;
 use rayon::prelude::*;
-use rustc_hash::FxHashSet;
+use rustc_hash::{FxHashSet, FxHasher};
 
 use super::check_file::{BlockSource, CheckFile, TemplateMapping, TemplateParseError};
 use super::context::{InliningMode, Output, TypeCheckContext};
@@ -432,17 +433,11 @@ pub fn added_type_ctors<'r>(
     text
 }
 
-/// Two files with an `export *` in a third one cannot have an export with one name. So this has the
-/// name that the file exports the class by.
+/// No other file may export this name: a third one can have an `export *` of both.
 fn added_type_ctor_name(registry: &Registry<'_>, class: ClassId) -> String {
-    let own = registry.class(class).name.as_str();
-    let exported = registry.project().exports(class.file).name_of(class.file, own);
-    // It can also be the text of a string.
-    let is_other = |c: char| c.is_ascii() && !c.is_ascii_alphanumeric() && c != '_' && c != '$';
-    match exported.filter(|name| !name.contains(is_other)) {
-        Some(name) if name != "default" => format!("_ngTypeCtor_{name}"),
-        _ => format!("_ngTypeCtor_default_{own}"),
-    }
+    let mut hasher = FxHasher::default();
+    registry.project().path(class.file).hash(&mut hasher);
+    format!("_ngTypeCtor_{}_{:x}", registry.class(class).name, hasher.finish())
 }
 
 impl<T> CheckedFile<T> {
@@ -844,7 +839,7 @@ impl<'r> ReferenceEmitter<'r> for ProjectEmitter<'r> {
         let file = project.record(class.file)?;
         let is_hidden =
             replaces_source(project.path(class.file)) && self.has_check_file(class.file);
-        // Next to an `export =` there can be no other export.
+        // Next to an `export =` there can be no other export. Nobody can import the class then.
         let can_have_exports = file.is_module && file.exports.iter().all(|it| it.name != "export=");
         if is_hidden || !can_have_exports || !self.registry.class(class).is_top_level {
             return None;
