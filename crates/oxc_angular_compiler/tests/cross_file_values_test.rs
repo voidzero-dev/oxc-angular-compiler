@@ -7,8 +7,9 @@
 #![cfg(feature = "cross_file_elision")]
 
 use oxc_allocator::Allocator;
+use oxc_angular_compiler::parser::{DepthLimits, on_large_stack, with_depth_limits};
 use oxc_angular_compiler::{
-    AngularVersion, TransformOptions, TransformResult, transform_angular_file,
+    AngularVersion, ModuleCache, TransformOptions, TransformResult, transform_angular_file,
 };
 use tempfile::TempDir;
 
@@ -1014,5 +1015,113 @@ import { TEXT } from './size';
         assert!(!result.has_errors(), "{text}: {}", error_messages(&result));
         let call = define_call(&result.code, "A");
         assert!(call.contains(&format!("ɵɵtext(0,\"{text}\")")), "{text}: {call}");
+    }
+}
+
+/// The selector that `v` of the first of `count` files gives a component. Each file has it from
+/// the next one, as `link` writes that; the last one declares it.
+fn value_through(count: usize, link: &str, last: &str, read: &str) -> TransformResult {
+    let dir = TempDir::new().unwrap();
+    for file in 0..count {
+        let text = link.replace("NEXT", &format!("./f{}", file + 1));
+        let text = if file + 1 == count { last.to_string() } else { text };
+        create_test_file(dir.path(), &format!("app/f{file}.ts"), &text);
+    }
+    let source = format!(
+        "import {{ Component }} from '@angular/core';\nimport {{ v }} from './f0';\n\
+         @Component({{ selector: {read}, template: '' }}) export class A {{}}\n"
+    );
+    transform(&dir, &source, &resolve_options())
+}
+
+const CONSTANT: &str = "export const v = 'x-app';";
+const FUNCTION: &str = "export function v() { return 'x-app'; }";
+
+/// How files lead to each other, what the last one has, and how it is read.
+const LINKS: [(&str, &str, &str); 6] = [
+    ("import { v as next } from 'NEXT'; export const v = next;", CONSTANT, "v"),
+    ("import { v as next } from 'NEXT'; export const v = `${next}`;", CONSTANT, "v"),
+    ("import { v as next } from 'NEXT'; export const v = { a: next }.a;", CONSTANT, "v"),
+    ("import { v as next } from 'NEXT'; export function v() { return next(); }", FUNCTION, "v()"),
+    ("export { v } from 'NEXT';", CONSTANT, "v"),
+    ("export * from 'NEXT';", CONSTANT, "v"),
+];
+
+/// ngtsc reads a value through 1,200 files, however they lead to each other.
+#[test]
+fn a_value_is_read_through_many_files() {
+    for (link, last, read) in LINKS {
+        let result = on_large_stack(|| {
+            let result = value_through(300, link, last, read);
+            (error_messages(&result), result.code)
+        });
+        let (errors, code) = result.unwrap();
+        assert_eq!(errors, "", "{link}");
+        let call = define_call(&code, "A");
+        assert!(call.contains(r#"selectors:[["x-app"]]"#), "{link}: {call}");
+    }
+}
+
+/// A value that leads from file to file takes a part of the stack for each. A caller with a small
+/// stack learns that it wasn't enough, and that the value isn't one that can't be read.
+#[test]
+fn a_value_that_needs_a_larger_stack_is_told() {
+    let limits = DepthLimits { value_stack: 64 << 10, ..DepthLimits::MAX };
+    for (link, last, read) in LINKS {
+        let compile = |count| with_depth_limits(limits, || value_through(count, link, last, read));
+        let near = compile(2).unwrap_or_else(|_| panic!("2 files: {link}"));
+        assert!(!near.has_errors(), "{link}: {}", error_messages(&near));
+        match compile(100) {
+            // These are followed in a loop.
+            Ok(result) => {
+                assert!(link.starts_with("export {") || link.starts_with("export *"), "{link}");
+                assert!(!result.has_errors(), "{link}: {}", error_messages(&result));
+            }
+            Err(result) => assert_eq!(
+                error_messages(&result),
+                "selector must be a string Value could not be determined statically.",
+                "{link}"
+            ),
+        }
+    }
+}
+
+/// What a caller with a small stack can't read of a package isn't kept as a value that can't be
+/// read.
+#[test]
+fn a_package_that_needs_a_larger_stack_is_read_with_one() {
+    let dir = TempDir::new().unwrap();
+    let deep = format!("export declare const deep: {}{};\n", "[".repeat(40), "]".repeat(40));
+    let typings = deep + "export declare const NAME: \"x-app\";\n";
+    create_test_file(dir.path(), "node_modules/dep/index.d.ts", &typings);
+    let manifest = r#"{ "name": "dep", "version": "1.0.0", "types": "./index.d.ts" }"#;
+    create_test_file(dir.path(), "node_modules/dep/package.json", manifest);
+    let options =
+        TransformOptions { module_cache: Some(ModuleCache::default()), ..resolve_options() };
+    let compile = || {
+        let source = "import { Component } from '@angular/core';\nimport { NAME } from 'dep';\n\
+             @Component({ selector: NAME, template: '' }) export class A {}\n";
+        transform(&dir, source, &options)
+    };
+    let limits = DepthLimits { source: 32, ..DepthLimits::MAX };
+    assert!(with_depth_limits(limits, compile).is_err());
+    let result = compile();
+    assert!(!result.has_errors(), "{}", error_messages(&result));
+    let call = define_call(&result.code, "A");
+    assert!(call.contains(r#"selectors:[["x-app"]]"#), "{call}");
+}
+
+/// Names that files only pass to each other have no value, and end.
+#[test]
+fn a_circle_of_re_exports_has_no_value() {
+    for link in ["export { v } from './g';", "export * from './g';"] {
+        let dir = TempDir::new().unwrap();
+        create_test_file(dir.path(), "app/f.ts", link);
+        create_test_file(dir.path(), "app/g.ts", &link.replace("./g", "./f"));
+        let source = "import { Component } from '@angular/core';\nimport { v } from './f';\n\
+             @Component({ selector: v, template: '' }) export class A {}\n";
+        let result = transform(&dir, source, &resolve_options());
+        let errors = error_messages(&result);
+        assert!(errors.starts_with("selector must be a string"), "{link}: {errors}");
     }
 }

@@ -1587,7 +1587,7 @@ impl Inner {
             return None;
         }
         let compiled = self.compiled_file();
-        let scope = (|| {
+        let scope = self.within_stack(|| {
             // ngtsc has the reference to a class from the `declarations` or `imports` that list
             // it.
             let listed = (module.decl.file == compiled)
@@ -1616,7 +1616,7 @@ impl Inner {
                 by_kind(scope)
             };
             Some(Rc::from(in_order))
-        })();
+        });
         self.scope.visiting.borrow_mut().remove(&module.decl);
         self.scope.exported.borrow_mut().insert(key, scope.clone());
         scope

@@ -2484,10 +2484,10 @@ enum Key<'k> {
     Num(f64),
 }
 
-/// How much an evaluator has left for what it calls in another file.
+/// How much an evaluator has left for what it calls in another file. How deep
+/// it is counts anew there: the [`ImportValueResolver`] bounds the stack.
 #[cfg(feature = "cross_file_elision")]
 pub struct Budget {
-    depth: u16,
     fuel: Cell<u32>,
 }
 
@@ -3551,7 +3551,7 @@ impl<'s, 'a> Evaluator<'s, 'a> {
                     .iter()
                     .map(|arg| StaticValue::to_static(arg, None, self.consts))
                     .collect();
-                let budget = Budget { depth, fuel: Cell::new(self.fuel.get()) };
+                let budget = Budget { fuel: Cell::new(self.fuel.get()) };
                 let value = resolver.call(&target, &args, &budget);
                 self.fuel.set(budget.fuel.get());
                 return value
@@ -3678,8 +3678,7 @@ impl<'s, 'a> Evaluator<'s, 'a> {
         let Some(result) = returned(function, *overloads) else { return Value::Dynamic };
         let args: std::vec::Vec<_> = args.iter().map(|arg| arg.to_value("argument")).collect();
         self.fuel.set(budget.fuel.get());
-        // The levels between the two evaluators count as well.
-        let value = self.apply(function, result, &args, &[], &[], budget.depth.saturating_add(4));
+        let value = self.apply(function, result, &args, &[], &[], 0);
         budget.fuel.set(self.fuel.get());
         value
     }
