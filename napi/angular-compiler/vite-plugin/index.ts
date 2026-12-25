@@ -490,6 +490,8 @@ const ANGULAR_COMPONENT_PREFIX = '@ng/component'
 const COMPONENT_MODULE_REGEX = /@ng\/component/
 // How long after a compiled file the next one is taken to be of the same page load.
 const MODULE_CACHE_IDLE_MS = 250
+// How long Vite's watcher (chokidar) reports no other change of a file after one.
+const WATCHER_THROTTLE_MS = 50
 
 // The `angularCompilerOptions` that are plugin options, too, and change what is compiled.
 const TSCONFIG_OPTIONS = [
@@ -3772,9 +3774,15 @@ function pluginsOfBuild(options: PluginOptions, shared: SharedState): Plugin[] {
         const servers = serversWith(readers, ctx.server)
         for (const server of servers) reloadServer(server, [file, ...readers])
 
+        const change = {}
+        lastChanges.set(file, change)
+        // Before anything is compiled with it.
+        const isCompiled = readers.length > 0 || pluginOptions.jit || ANGULAR_TS_REGEX.test(file)
+        const text = isCompiled ? await readSource(ctx.file).catch(() => undefined) : undefined
         const modules = pluginOptions.liveReload
           ? await updatePage(ctx)
           : modulesWithoutReload(ctx.file, ctx.modules)
+        if (text !== undefined) reportLostChange(ctx, change, text)
         // Vite does it for the modules that are left.
         const isComplete = modules.length > 0 && modules.length === ctx.modules.length
         if (!isComplete) {
@@ -3785,6 +3793,25 @@ function pluginsOfBuild(options: PluginOptions, shared: SharedState): Plugin[] {
         return modules
       },
     }
+  }
+
+  // The last change that Vite's watcher reported of each file.
+  const lastChanges = new Map<string, object>()
+
+  /**
+   * Reports a change of a file that the watcher dropped. It does with one in the 50 ms after
+   * another one: when an editor formats a file it saved, or when an error is undone. The page
+   * would keep what was made of the file after the first `change`, when it had this `text`.
+   */
+  function reportLostChange({ file, server }: HmrContext, change: object, text: string): void {
+    const key = normalizePath(file)
+    const check = async () => {
+      if (lastChanges.get(key) !== change) return
+      lastChanges.delete(key)
+      const now = await readSource(file).catch(() => text)
+      if (now !== text && !lastChanges.has(key)) server.watcher.emit('change', file)
+    }
+    setTimeout(() => void check(), WATCHER_THROTTLE_MS + 10).unref?.()
   }
 
   /**
