@@ -525,6 +525,15 @@ interface PlainResources {
   processedStyles?: ProcessedStyle[]
 }
 
+/** Inline styles that are compiled. */
+interface InlineStyles {
+  processed: ProcessedStyle[]
+  /** Whether that changed one. */
+  changed: boolean
+  /** The files they are built from. */
+  deps: Set<string>
+}
+
 /**
  * What an update is compiled with for a template file that is empty, and compiles to the same: for
  * one without any text, the compiler returns no update, since the file may be being saved.
@@ -1429,7 +1438,7 @@ function pluginsOfBuild(options: PluginOptions, shared: SharedState): Plugin[] {
     id: string,
     styles: InlineStyle[],
     context: StyleContext,
-  ): Promise<{ processed: ProcessedStyle[]; changed: boolean; deps: Set<string> }> {
+  ): Promise<InlineStyles> {
     const processed: ProcessedStyle[] = []
     const deps = new Set<string>()
     let changed = false
@@ -1466,6 +1475,19 @@ function pluginsOfBuild(options: PluginOptions, shared: SharedState): Plugin[] {
   let changedInlineStyleFiles = 0
   const expectsChangedInlineStyles = () =>
     pluginOptions.inlineStylesExtension !== 'css' || changedInlineStyleFiles * 5 > inlineStyleFiles
+
+  /**
+   * The inline styles `sources` of the component file `id` for its first compile, or nothing when
+   * one has an error: that is reported if the compiler lists the style after that, not for a class
+   * that it doesn't compile.
+   */
+  async function expectedInlineStyles(id: string, sources: string[], context: StyleContext) {
+    if (sources.length === 0) return undefined
+    const errors: ReportedError[] = []
+    const styles = sources.map((source) => ({ source }))
+    const inline = await processInlineStyles(id, styles, { ...context, errors })
+    return errors.length === 0 ? inline : undefined
+  }
 
   /**
    * The name the preprocessor dependencies of the inline styles of a component
@@ -3100,6 +3122,7 @@ function pluginsOfBuild(options: PluginOptions, shared: SharedState): Plugin[] {
               }
 
               const compiledClassNames = [...(componentsByFile.get(fileId) ?? [])]
+              const transformOptions = transformOptionsFor(fileId, false)
               const compile = () =>
                 withModuleCache(
                   (modules) =>
@@ -3107,7 +3130,7 @@ function pluginsOfBuild(options: PluginOptions, shared: SharedState): Plugin[] {
                       source,
                       fileId,
                       className,
-                      transformOptionsFor(fileId, false),
+                      transformOptions,
                       {
                         ...resources,
                         templates: Object.fromEntries(
@@ -3126,18 +3149,31 @@ function pluginsOfBuild(options: PluginOptions, shared: SharedState): Plugin[] {
                   true,
                 )
               // The class's inline styles, new ones or with a changed import.
-              const compileInlineStyles = async (inline: InlineStyle[]) => {
-                if (inline.length === 0) return false
-                const { processed, changed, deps } = await processInlineStyles(
-                  fileId,
-                  inline,
-                  styleContext,
-                )
+              const addInlineStyles = ({ processed, deps }: InlineStyles) => {
                 resources.processedStyles!.push(...processed)
                 const key = inlineStylesKey(fileId)
                 registerStyleDeps(key, new Set([...(styleDepsCache.get(key) ?? []), ...deps]))
                 ownInlineStyles(fileId, deps)
-                return changed
+              }
+              // As in `transform`. Of several classes, the styles are not known
+              // to be of this one.
+              if (
+                styleContext.config &&
+                source.includes('styles') &&
+                expectsChangedInlineStyles() &&
+                compiledClassNames.length === 1
+              ) {
+                const { inlineStyles } = await withModuleCache((modules) =>
+                  extractComponentUrls(source, fileId, transformOptions, modules, true),
+                )
+                const expected = await expectedInlineStyles(fileId, inlineStyles, styleContext)
+                if (expected) addInlineStyles(expected)
+              }
+              const compileInlineStyles = async (styles: InlineStyle[]) => {
+                if (styles.length === 0) return false
+                const inline = await processInlineStyles(fileId, styles, styleContext)
+                addInlineStyles(inline)
+                return inline.changed
               }
               let result = await compile()
               for (;;) {
@@ -3402,21 +3438,12 @@ function pluginsOfBuild(options: PluginOptions, shared: SharedState): Plugin[] {
               : emptyResources()
 
           const inlineStyleDeps = new Set<string>()
-          if (inlineStyles.length > 0) {
-            const errors: ReportedError[] = []
-            const inline = await processInlineStyles(
-              id,
-              inlineStyles.map((source) => ({ source })),
-              { ...styleContext, errors },
-            )
-            // An error is reported if the compiler lists the style below: not
-            // for a class that it doesn't compile.
-            if (errors.length === 0) {
-              for (const dep of inline.deps) inlineStyleDeps.add(dep)
-              plainResources(resources).processedStyles = inline.processed
-              inlineStyleFiles++
-              if (inline.changed) changedInlineStyleFiles++
-            }
+          const expected = await expectedInlineStyles(id, inlineStyles, styleContext)
+          if (expected) {
+            for (const dep of expected.deps) inlineStyleDeps.add(dep)
+            plainResources(resources).processedStyles = expected.processed
+            inlineStyleFiles++
+            if (expected.changed) changedInlineStyleFiles++
           }
 
           let result = await transformFile(code, id, transformOptions, resources)
