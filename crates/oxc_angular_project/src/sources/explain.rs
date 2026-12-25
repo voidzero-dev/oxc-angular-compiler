@@ -20,9 +20,10 @@ use oxc_angular_compiler::component::metadata_reader::{
 };
 use oxc_ast::AstKind;
 use oxc_ast::ast::{
-    Argument, ArrayExpressionElement, BindingPattern, CallExpression, ChainElement, Expression,
-    Function, LogicalOperator, ObjectPropertyKind, PropertyKey, Statement, TSEnumMemberName,
-    TSLiteral, TSSignature, TSType, TSTypeName, TSTypeOperatorOperator, VariableDeclarator,
+    Argument, ArrayExpressionElement, BindingPattern, CallExpression, ChainElement,
+    ExportDefaultDeclarationKind, Expression, Function, LogicalOperator, ObjectPropertyKind,
+    PropertyKey, Statement, TSEnumMemberName, TSLiteral, TSSignature, TSType, TSTypeName,
+    TSTypeOperatorOperator, VariableDeclarator,
 };
 use oxc_ast_visit::{Visit, walk};
 use oxc_span::{GetSpan, Span};
@@ -725,9 +726,48 @@ impl Frame<'_, '_, '_, '_> {
             Meaning::Bound(scope, bound) if !matches!(kind, DeclarationKind::Type) => {
                 self.bound(name, bound, program.span, &Context { scope, ..context })
             }
-            _ => {
+            _ => self.exported(name, &context).unwrap_or_else(|| {
                 let span = type_declaration(program, &[name]).unwrap_or(program.span);
                 self.reference(name, span, span, &context)
+            }),
+        }
+    }
+
+    /// The value of an `export default` or `export =` without a name.
+    fn exported(&self, name: &str, context: &Context<'_>) -> Option<Explained> {
+        let anonymous = |start: u32, end: u32| {
+            let span = Span::new(start, end);
+            let Explained::Reference(reference) = self.reference(name, span, span, context) else {
+                unreachable!("it is a reference");
+            };
+            Explained::Reference(Reference { name: None, ..reference })
+        };
+        let (span, value) =
+            self.names.file.program.body.iter().find_map(|statement| match statement {
+                Statement::ExportDefaultDeclaration(export) if name == "default" => {
+                    Some((export.span, &export.declaration))
+                }
+                _ => None,
+            })?;
+        match value {
+            ExportDefaultDeclarationKind::ClassDeclaration(class) => {
+                let start = class.decorators.first().map_or(span.start, |it| it.span.start);
+                Some(anonymous(start.min(span.start), span.end))
+            }
+            ExportDefaultDeclarationKind::FunctionDeclaration(_) => {
+                Some(anonymous(span.start, span.end))
+            }
+            value => {
+                let value = value.as_expression()?;
+                let node = self.node(value.span());
+                let path = &self.explainer.path;
+                if path.borrow().contains(&node) {
+                    return Some(self.unknown(value.span()));
+                }
+                path.borrow_mut().push(node);
+                let value = self.visit(value, context);
+                path.borrow_mut().pop();
+                Some(value)
             }
         }
     }
