@@ -341,7 +341,7 @@ impl FileKind {
         match extension {
             // `a.d.ts`, and `a.d.css.ts` for `a.css`.
             "ts" | "mts" | "cts" if format!("{stem}.").contains(".d.") => Self::Typings,
-            "ts" | "tsx" | "mts" | "cts" => Self::Source,
+            "ts" | "tsx" | "mts" | "cts" | "js" | "jsx" | "mjs" | "cjs" => Self::Source,
             "json" => Self::Json,
             _ => Self::Template,
         }
@@ -371,6 +371,8 @@ mod tests {
             ("/a.d/b.ts", FileKind::Source),
             ("/a/b.tsx", FileKind::Source),
             ("/a/b.component.mts", FileKind::Source),
+            ("/a/b.js", FileKind::Source),
+            ("/a/b.d.cjs", FileKind::Source),
             ("/a/b.d.ts", FileKind::Typings),
             ("/a/b.d.cts", FileKind::Typings),
             ("/a/b.d.html.ts", FileKind::Typings),

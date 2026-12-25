@@ -132,7 +132,7 @@ macro_rules! projects {
     };
 }
 
-projects! { defaults errors foreign inheritance modules order references selectorless standalone typings values }
+projects! { defaults errors foreign inheritance modules order references scripts selectorless standalone typings values }
 
 /// The files that TypeScript finds for the specifiers of the projects.
 #[test]
@@ -146,6 +146,7 @@ fn resolves_modules() {
         "modules",
         "order",
         "references",
+        "scripts",
         "selectorless",
         "standalone",
         "typings",

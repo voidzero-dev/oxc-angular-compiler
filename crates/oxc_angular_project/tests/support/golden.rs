@@ -5,7 +5,7 @@ use std::fs;
 use std::path::Path;
 
 use oxc_angular_project::host::{Host, typescript_path};
-use rustc_hash::FxHashMap;
+use rustc_hash::{FxHashMap, FxHashSet};
 use serde_json::{Map, Value};
 
 /// A recording: an object of the parts that `tools/oracle/main.cjs` writes.
@@ -50,9 +50,14 @@ impl Golden {
     pub fn host(&self) -> GoldenHost {
         let mut modules = FxHashMap::default();
         let mut packages = FxHashMap::default();
+        let sources: FxHashSet<&str> = self.sources().collect();
+        let is_script =
+            |file: &str| Path::new(file).extension().is_some_and(|it| it == "js" || it == "mjs");
         for (file, entry) in self.part("files") {
             for (specifier, target) in entry["imports"].as_object().into_iter().flatten() {
-                if let Some(target) = target.as_str() {
+                // TypeScript finds a JavaScript file that is not in the program.
+                let target = target.as_str();
+                if let Some(target) = target.filter(|it| !is_script(it) || sources.contains(it)) {
                     modules.insert((self.path(file), specifier.clone()), self.path(target));
                     if !specifier.starts_with('.') {
                         packages.insert(specifier.clone(), self.path(target));

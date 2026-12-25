@@ -757,8 +757,10 @@ impl Frame<'_, '_, '_, '_> {
     ) -> Option<Explained> {
         if let DeclarationKind::Property(Local(range)) = declaration.kind {
             let node = Node { file, range };
+            // In a JSON file the name is a string.
+            let is_json = self.explainer.project.record(file).is_some_and(|it| it.json.is_some());
             return Some(Explained::Reference(Reference {
-                name: None,
+                name: (!is_json).then(|| declaration.name.to_string()),
                 node,
                 identifier: node,
                 target: Target::Node,

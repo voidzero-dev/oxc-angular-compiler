@@ -6,10 +6,11 @@
 use oxc_allocator::Box as ArenaBox;
 use oxc_angular_binder::offsets::SourceRange;
 use oxc_ast::ast::{
-    Class, Declaration as DeclarationNode, ExportDefaultDeclarationKind, Expression,
-    FormalParameters, Function, IdentifierReference, Statement, TSModuleReference,
-    TSTypeParameterDeclaration,
+    AssignmentTarget, Class, Declaration as DeclarationNode, ExportDefaultDeclarationKind,
+    Expression, FormalParameters, Function, IdentifierReference, ObjectExpression,
+    ObjectPropertyKind, PropertyKey, Statement, TSModuleReference, TSTypeParameterDeclaration,
 };
+use oxc_span::Span;
 use rustc_hash::FxHashSet;
 
 use super::injection::constructor;
@@ -47,6 +48,7 @@ pub fn read_names<'a>(
             name: Name::from(*name),
             kind: reader.declaration(name, declared, ScopeId::FILE, is_visible(name)),
         })
+        .chain(exports.properties)
         .collect::<Vec<_>>();
     declarations.sort_unstable_by(|a, b| a.name.as_str().cmp(b.name.as_str()));
     let classes = names.classes.iter().map(|node| {
@@ -79,6 +81,8 @@ struct Exports<'a> {
     stars: Vec<u32>,
     /// The names of the file that are exported.
     locals: FxHashSet<&'a str>,
+    /// What a CommonJS module exports that is no name of the file, by the name of the export.
+    properties: Vec<Declaration>,
 }
 
 impl<'a> Exports<'a> {
@@ -172,6 +176,111 @@ impl<'a> Exports<'a> {
                 });
             }
         }
+        if !self.is_module && is_script(names.file.path) {
+            self.read_common_js(names);
+        }
+    }
+
+    /// Reads `exports.name = value` and `module.exports = value` of a file without an import or
+    /// export (`getAssignmentDeclarationKind` of TypeScript's binder), as statements of the file.
+    ///
+    /// A name of the file is exported as what it is. For ngtsc everything else is a property, which
+    /// has no value that it knows.
+    fn read_common_js(&mut self, names: &Names<'_, 'a>) {
+        let is_exports = |object: &Expression<'a>| match object {
+            Expression::Identifier(id) => id.name == "exports",
+            Expression::StaticMemberExpression(member) => {
+                member.property.name == "exports"
+                    && matches!(&member.object, Expression::Identifier(id) if id.name == "module")
+            }
+            _ => false,
+        };
+        for statement in &names.file.program.body {
+            let Statement::ExpressionStatement(statement) = statement else { continue };
+            let Expression::AssignmentExpression(assignment) = &statement.expression else {
+                continue;
+            };
+            let AssignmentTarget::StaticMemberExpression(target) = &assignment.left else {
+                continue;
+            };
+            let name = target.property.name.as_str();
+            if is_exports(&target.object) {
+                self.is_module = true;
+                self.add_property(names, name, &assignment.right, target.property.span);
+            } else if name == "exports"
+                && matches!(&target.object, Expression::Identifier(id) if id.name == "module")
+            {
+                self.is_module = true;
+                let Expression::ObjectExpression(object) = &assignment.right else {
+                    self.add_expression("export=", &assignment.right);
+                    continue;
+                };
+                self.read_exports_object(names, object);
+            }
+        }
+    }
+
+    /// Reads the object of `module.exports = { … }`. If it has nothing but names, they are the
+    /// exports. Otherwise the object is the module, like a namespace.
+    fn read_exports_object(&mut self, names: &Names<'_, 'a>, object: &'a ObjectExpression<'a>) {
+        let mut properties = Vec::new();
+        let mut has_only_names = true;
+        for property in &object.properties {
+            let ObjectPropertyKind::ObjectProperty(property) = property else {
+                has_only_names = false;
+                continue;
+            };
+            has_only_names &= property.shorthand;
+            if let PropertyKey::StaticIdentifier(name) = &property.key {
+                properties.push((name.name.as_str(), &property.value, name.span));
+            }
+        }
+        if has_only_names {
+            for (name, value, span) in properties {
+                self.add_property(names, name, value, span);
+            }
+            return;
+        }
+        let properties = properties.into_iter().map(|(name, _, span)| Declaration {
+            name: Name::from(name),
+            kind: DeclarationKind::Property(names.file.place(span)),
+        });
+        let mut properties: Vec<_> = properties.collect();
+        properties.sort_by(|a, b| a.name.as_str().cmp(b.name.as_str()));
+        properties.dedup_by(|a, b| a.name == b.name);
+        if !self.named.iter().any(|export| export.name == "export=") {
+            let kind = DeclarationKind::Namespace(properties.into());
+            self.properties.push(Declaration { name: Name::from("export="), kind });
+            self.add_default("export=", "export=");
+        }
+    }
+
+    fn add_property(
+        &mut self,
+        names: &Names<'_, 'a>,
+        name: &'a str,
+        value: &'a Expression<'a>,
+        span: Span,
+    ) {
+        if self.named.iter().any(|export| export.name == name) {
+            return;
+        }
+        let known = names.bindings(ScopeId::FILE);
+        let value = value.get_identifier_reference().map(|value| value.name.as_str());
+        let target = match value {
+            Some(local) if known.contains_key(local) => {
+                self.locals.insert(local);
+                local
+            }
+            // A name of the file that has nothing to do with it.
+            _ if known.contains_key(name) => return,
+            _ => {
+                let kind = DeclarationKind::Property(names.file.place(span));
+                self.properties.push(Declaration { name: Name::from(name), kind });
+                name
+            }
+        };
+        self.add(Name::from(name), ExportTarget::Local(Name::from(target)));
     }
 
     fn add(&mut self, name: Name, target: ExportTarget) {
@@ -206,6 +315,11 @@ impl<'a> Exports<'a> {
             self.add(Name::from(name), ExportTarget::Local(Name::from(target)));
         }
     }
+}
+
+/// Whether a path is that of a JavaScript file.
+fn is_script(path: &str) -> bool {
+    [".js", ".jsx", ".mjs", ".cjs"].iter().any(|extension| path.ends_with(extension))
 }
 
 /// Calls a function with each name that a declaration declares.

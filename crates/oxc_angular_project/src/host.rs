@@ -33,7 +33,8 @@ pub trait Host: Send + Sync {
     }
 
     /// The file that the import of `specifier` in the file `from` leads to, as TypeScript resolves
-    /// it for types: a source file, or the declaration file of a package.
+    /// it for types: a source file, or the declaration file of a package. It has to be a file of the
+    /// program, which a JavaScript file is only with `allowJs`.
     ///
     /// The project asks once for each specifier of a file, and only when it needs the answer.
     fn resolve_module(&self, specifier: &str, from: &str) -> Option<String>;
@@ -56,7 +57,8 @@ pub trait Host: Send + Sync {
     }
 }
 
-/// The files on the disk, with the module resolution of a tsconfig.
+/// The files on the disk, with the module resolution of a tsconfig. It does not know which
+/// JavaScript files are in the program.
 #[derive(Debug)]
 pub struct FileSystemHost {
     resolver: TypesResolver,

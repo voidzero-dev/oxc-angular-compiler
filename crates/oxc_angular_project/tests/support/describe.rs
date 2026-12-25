@@ -689,6 +689,7 @@ impl<'r> Describer<'r> {
                             }
                             ("default", Some(DeclarationKind::Type)) => "ClassDeclaration",
                             ("default", _) => "ExportAssignment",
+                            ("export=", _) => "BinaryExpression",
                             (name, _) => name,
                         };
                         format!("{}#{name}", self.relative(*file))
