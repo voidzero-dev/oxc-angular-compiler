@@ -20,7 +20,7 @@ use super::explain::{
 };
 use super::injection::missing_token;
 use super::names::{CORE, Names, ScopeId};
-use super::values::{Interpreter, OtherValues, is_dynamic, is_open, is_pending};
+use super::values::{Interpreter, OtherValues, has_open, is_dynamic, is_open, is_pending};
 use crate::diagnostics::Diagnostic;
 use crate::ids::{ClassId, FileId};
 use crate::parsed::ParsedFile;
@@ -693,10 +693,7 @@ pub(crate) fn is_circular(members: &[(Name, Value)]) -> bool {
 
 /// Whether other files decide a member of an enum.
 pub(crate) fn needs_others(members: &[(Name, Value)]) -> bool {
-    members.iter().any(|(_, member)| match member {
-        Value::EnumMember { value, .. } => is_open(value) || is_pending(value),
-        _ => false,
-    })
+    members.iter().any(|(_, member)| has_open(member))
 }
 
 /// A reference. Its place is in another file, so errors are reported at the expression.

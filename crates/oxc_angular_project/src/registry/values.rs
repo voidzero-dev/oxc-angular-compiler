@@ -270,7 +270,11 @@ impl<'p> Evaluator<'p> {
             };
             Some((symbol, returned))
         });
-        let Some((symbol, returned)) = returned else { return Resolved::Dynamic(place) };
+        let Some((symbol, returned)) = returned else {
+            // Upstream has the value of what is called before it finds that it is no function.
+            self.reference(file, called, owner);
+            return Resolved::Dynamic(place);
+        };
         // Only what a function without a body returns is known by the module of the function.
         let is_foreign = self.modules_with_providers == ModulesWithProviders::Known
             && self.is_declaration_file(symbol.file);

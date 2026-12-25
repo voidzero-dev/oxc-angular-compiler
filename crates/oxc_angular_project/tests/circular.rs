@@ -273,7 +273,7 @@ fn an_unknown_value_does_not_need_itself() {
 fn a_value_can_need_itself_through_other_files() {
     let mut wrong = Wrong::default();
     // The first file has the component.
-    let cases: [(&str, &str, &[(&str, &str)]); 13] = [
+    let cases: [(&str, &str, &[(&str, &str)]); 14] = [
         (
             "import {V} from './b';\nexport const W: any = [...V];",
             "V",
@@ -341,6 +341,11 @@ fn a_value_can_need_itself_through_other_files() {
             "V",
             &[("b.d.ts", "export declare const V: typeof import('./b').V;")],
         ),
+        (
+            "import {V as W} from './b';\nexport const V: any = [1, ...W];",
+            "V",
+            &[("b.ts", "import {V as W} from './a';\nexport const V: any = [...W, 1];")],
+        ),
         // Both have no value until the other one is known.
         (
             "import {V} from './b';",
@@ -370,6 +375,9 @@ fn a_base_class_can_need_itself() {
     for (classes, place) in [
         ("@Directive({}) export class «A» extends V {}", "A"),
         ("@Directive({}) export class «A» extends V { CONSTRUCTOR }", "A"),
+        ("@Directive({}) export class «A» extends V(1) {}", "A"),
+        ("@Directive({}) export class «A» extends [V][0](1) {}", "A"),
+        ("@Directive({}) export class «A» extends [1, ...V](1) {}", "A"),
         ("@Injectable() export class «A» extends V {}", "A"),
         ("@Injectable() export class A extends V { CONSTRUCTOR }", ""),
         ("@Injectable({providedIn: 'root', useValue: 1}) export class A extends V {}", ""),

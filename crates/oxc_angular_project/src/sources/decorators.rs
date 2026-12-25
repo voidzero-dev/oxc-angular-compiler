@@ -33,7 +33,7 @@ use super::injection::injected_types;
 use super::members::{Member, MemberKind, add_members, core_decorator, is_structural, unique};
 use super::names::{CORE, ClassNode, Meaning, Names, ScopeId, static_members};
 use super::template;
-use super::values::{Interpreter, OtherValues, is_open, is_pending, unwrap_expression};
+use super::values::{Interpreter, OtherValues, has_open, is_open, is_pending, unwrap_expression};
 use crate::options::Options;
 use crate::record::{
     AnimationTriggerNames, BaseClass, ClassError, ClassRecord, ComponentRecord, DeferredImports,
@@ -356,15 +356,21 @@ impl<'a> DecoratedClass<'_, '_, '_, 'a> {
     fn string(&mut self, field: &str) -> Option<Name> {
         match self.value(self.field(field)?) {
             Value::String(text) => Some(text),
-            _ => None,
+            value => self.wrong(&value),
         }
     }
 
     fn flag(&mut self, field: &str) -> Option<bool> {
         match self.value(self.field(field)?) {
             Value::Boolean(value) => Some(value),
-            _ => None,
+            value => self.wrong(&value),
         }
+    }
+
+    /// A value of a wrong type is an error, but a part of it that another file has can need itself.
+    fn wrong<T>(&mut self, value: &Value) -> Option<T> {
+        self.is_pending |= has_open(value);
+        None
     }
 
     /// The value of a property that lists classes. The registry looks into other files.

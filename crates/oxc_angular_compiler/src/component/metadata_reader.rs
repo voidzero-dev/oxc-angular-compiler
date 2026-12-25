@@ -198,12 +198,12 @@ pub struct KeptImport {
 const PARAM_MISSING_TOKEN: u32 = 2003;
 
 impl ClassAnalysis {
-    /// Adds an error. One without a code can stand for a value of another file.
+    /// Adds an error. One without a code can stand for a value of another file. Any other stays, but
+    /// not if that value needs itself.
     fn add(&mut self, error: &OxcDiagnostic, has_unknown: bool) {
         let error = ClassError::new(error);
-        if error.code.is_none() && has_unknown {
-            self.is_pending = true;
-        } else {
+        self.is_pending |= has_unknown;
+        if error.code.is_some() || !has_unknown {
             self.errors.push(error);
         }
     }

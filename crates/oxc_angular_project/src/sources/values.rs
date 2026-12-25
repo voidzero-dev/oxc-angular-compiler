@@ -836,7 +836,7 @@ impl<'n, 'f, 'a> Interpreter<'n, 'f, 'a> {
         }
         let callee = match self.visit(&call.callee, context) {
             Value::Reference(callee) => callee,
-            value if is_open(&value) => return Value::Pending,
+            value if has_open(&value) => return Value::Pending,
             _ => return UNKNOWN,
         };
         let place = self.names.file.range(call.span);
@@ -1457,6 +1457,16 @@ pub fn is_open(value: &Value) -> bool {
         }
         Value::Call(_) | Value::Spread(_) | Value::Pending => true,
         _ => false,
+    }
+}
+
+/// Whether a value has something in it that another file decides.
+pub fn has_open(value: &Value) -> bool {
+    match value {
+        Value::Array(values) => values.iter().any(has_open),
+        Value::Object(entries) => entries.iter().any(|(_, value)| has_open(value)),
+        Value::EnumMember { value, .. } => has_open(value),
+        value => is_open(value),
     }
 }
 
