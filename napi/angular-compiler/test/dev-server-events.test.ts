@@ -1580,6 +1580,53 @@ describe('while a component is compiled', () => {
     expect(await code('/a.ts')).toContain('left: 2px')
   })
 
+  // There, a style is a module of its own. Vite does not know yet what that is made of.
+  it('a file that is saved reloads a page that has a new style in JIT mode', async () => {
+    let started = () => {}
+    let end = () => {}
+    const wait = new Promise<void>((resolve) => (end = resolve))
+    const isStarted = new Promise<void>((resolve) => (started = resolve))
+    const { edit, jitResource, names } = await start(
+      {
+        'a.ts': component("template: '', styleUrl: './a.scss'"),
+        'a.scss': '@use "./partial"; .a { top: wait(0); left: partial.$left }',
+        '_partial.scss': '$left: 1px;',
+      },
+      { jit: true },
+      {
+        css: {
+          preprocessorOptions: {
+            scss: {
+              functions: {
+                'wait($value)': async ([value]) => {
+                  started()
+                  await wait
+                  return value!
+                },
+              },
+            },
+          },
+        },
+      },
+    )
+    const first = jitResource()
+    await isStarted
+    expect(await edit('_partial.scss', '$left: 2px;')).toEqual([])
+    end()
+    expect(await first).toContain('left: 1px')
+    await vi.waitFor(() => expect(names()).toEqual(['full-reload']), 10_000)
+    expect(await jitResource()).toContain('left: 2px')
+
+    // Vite knows it now. The error is not in the partial.
+    for (const [content, result] of [
+      ['$right: 1px;', 'Undefined variable'],
+      ['$left: 3px;', 'left: 3px'],
+    ] as const) {
+      expect(await edit('_partial.scss', content)).toEqual(['full-reload'])
+      expect(await jitResource().catch(({ message }: Error) => message)).toContain(result)
+    }
+  })
+
   // Only the preprocessor knows which file it did not find.
   it('a partial that is deleted, and created and not reported, is found', async () => {
     const using = (styles: string) => component(`template: '', styleUrls: [${styles}]`)

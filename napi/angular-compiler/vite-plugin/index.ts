@@ -1051,7 +1051,14 @@ function pluginsOfBuild(options: PluginOptions, shared: SharedState): Plugin[] {
     ])
   }
 
-  const fileChanges = new FileChanges(readersOf, updateMissed)
+  // In JIT mode, templates and styles are modules of their own. The files (normalized) that each
+  // style was compiled from, or that have the error of a module.
+  const jitResourceFiles = new Map<string, string[]>()
+
+  const fileChanges = new FileChanges((file) => {
+    const styles = [...jitResourceFiles].filter(([, files]) => files.includes(normalizePath(file)))
+    return new Set([...readersOf(file), ...styles.map(([id]) => id)])
+  }, updateMissed)
 
   // Drop the cached transform of the modules `ids`, so the next request (after
   // the reload `handleHotUpdate` or Vite sends) compiles them again. For the
@@ -1274,23 +1281,32 @@ function pluginsOfBuild(options: PluginOptions, shared: SharedState): Plugin[] {
     for (const file of files) context.addWatchFile(file)
   }
 
+  /** Compiles the module `id` with `compile`, whose error is one that the page shows. */
+  async function trackCompilation<T>(id: string, compile: () => Promise<T> | T): Promise<T> {
+    if (!viteServer) return compile()
+    const compilation = fileChanges.start()
+    let hasFailed = true
+    try {
+      const result = await compile()
+      hasFailed = false
+      return result
+    } finally {
+      fileChanges.end(compilation, [id], hasFailed, viteServer)
+    }
+  }
+
   type TransformHandler = Extract<NonNullable<Plugin['transform']>, (...args: never[]) => unknown>
 
-  /** `transform`, whose error is one that the page shows. */
   function trackTransform(transform: TransformHandler): TransformHandler {
-    return async function (code, id, options) {
-      if (!viteServer) return transform.call(this, code, id, options)
-      const compilation = fileChanges.start()
-      let hasFailed = false
-      try {
-        return await transform.call(this, code, id, options)
-      } catch (error) {
-        hasFailed = true
-        failedFiles.add(id)
-        throw error
-      } finally {
-        fileChanges.end(compilation, [id], hasFailed, viteServer)
-      }
+    return function (code, id, options) {
+      return trackCompilation(id, async () => {
+        try {
+          return await transform.call(this, code, id, options)
+        } catch (error) {
+          failedFiles.add(id)
+          throw error
+        }
+      })
     }
   }
 
@@ -2055,14 +2071,15 @@ function pluginsOfBuild(options: PluginOptions, shared: SharedState): Plugin[] {
   /** What `combineErrors` needs for an error of the module `id`. */
   const errorModule = (id: string) => (watchMode ? undefined : id)
 
-  // In JIT mode, templates and styles are modules of their own. The ones that
-  // could not be loaded, with the files that have the error or are missing: Vite
-  // knows no module for these, and an edit would leave the page with the error.
+  // The templates and styles of JIT mode that could not be loaded, with the files
+  // that have the error or are missing: Vite knows no module for these, and an
+  // edit would leave the page with the error.
   const failedJitResources = new Map<string, string[]>()
 
   function failJitResource(id: string, files: string[]): void {
     if (!watchMode) return
     failedJitResources.set(id, files.map(normalizePath))
+    jitResourceFiles.set(id, files.map(normalizePath))
     for (const file of files) watchFile(file)
   }
 
@@ -2098,7 +2115,9 @@ function pluginsOfBuild(options: PluginOptions, shared: SharedState): Plugin[] {
     inline: { source: string; file: string } | undefined,
   ): Promise<string> {
     failedJitResources.delete(id)
+    const ownFile = inline?.file ?? stylePath
     let source = inline?.source
+    const styleDeps: string[] = []
     if (source === undefined) {
       plugin.addWatchFile(stylePath)
       source = await readSource(stylePath).catch(() => {
@@ -2113,12 +2132,12 @@ function pluginsOfBuild(options: PluginOptions, shared: SharedState): Plugin[] {
     if (context.config) {
       try {
         const { code, deps } = await compileStyle(stylePath, source, context.config)
-        for (const dep of deps ?? []) plugin.addWatchFile(dep)
+        styleDeps.push(...(deps ?? []))
         compiled = code
       } catch (e) {
         const error = styleError(e, stylePath, inline?.file)
         if (error.loc) plugin.addWatchFile(error.loc.file)
-        failJitResource(id, [inline?.file ?? stylePath, ...(error.loc ? [error.loc.file] : [])])
+        failJitResource(id, [ownFile, ...(error.loc ? [error.loc.file] : [])])
         plugin.error(combineErrors([error], errorModule(''))!)
       }
     }
@@ -2129,7 +2148,9 @@ function pluginsOfBuild(options: PluginOptions, shared: SharedState): Plugin[] {
         ? (code) => minifyComponentStyle(code, componentStyleTargets)
         : undefined,
     })
-    for (const file of files) plugin.addWatchFile(file)
+    styleDeps.push(...files)
+    for (const file of styleDeps) plugin.addWatchFile(file)
+    jitResourceFiles.set(id, [ownFile, ...styleDeps].map(normalizePath))
     const code = `export default ${JSON.stringify(css)};`
     return context.assets?.apply(code) ?? code
   }
@@ -2701,7 +2722,8 @@ function pluginsOfBuild(options: PluginOptions, shared: SharedState): Plugin[] {
     for (const ssr of servers) reloadServer(ssr, all)
     if (!pluginOptions.liveReload) return
 
-    if ([...modules].some((id) => failedFiles.has(id))) return reloadPage(server)
+    const isReloaded = (id: string) => failedFiles.has(id) || jitResourceFiles.has(id)
+    if ([...modules].some(isReloaded)) return reloadPage(server)
     const reloads = pageReloads
     for (const file of files) {
       const read = () => readSource(file)
@@ -3952,7 +3974,7 @@ function pluginsOfBuild(options: PluginOptions, shared: SharedState): Plugin[] {
         for (const server of servers) reloadServer(server, [file, ...readers])
 
         const isCompiled = readers.length > 0 || pluginOptions.jit || ANGULAR_TS_REGEX.test(file)
-        const setTold = await fileChanges.add(file, readers, isCompiled, ctx.server)
+        const setTold = await fileChanges.add(file, isCompiled, ctx.server)
         const modules = pluginOptions.liveReload
           ? await updatePage(ctx)
           : modulesWithoutReload(ctx.file, ctx.modules)
@@ -4008,7 +4030,7 @@ function pluginsOfBuild(options: PluginOptions, shared: SharedState): Plugin[] {
         const readers = [...readersOf(file)]
         for (const ssr of serversWith(readers, server)) reloadServer(ssr, readers)
         const isRead = type === 'create' && readers.length > 0
-        const setTold = await fileChanges.add(file, readers, isRead, server)
+        const setTold = await fileChanges.add(file, isRead, server)
         if (!pluginOptions.liveReload) {
           modules = modulesWithoutReload(file, modules)
         } else if (
@@ -4318,7 +4340,8 @@ function pluginsOfBuild(options: PluginOptions, shared: SharedState): Plugin[] {
     }),
     jitPlugin({
       inlineStylesExtension: pluginOptions.inlineStylesExtension,
-      loadStyle: loadJitStyle,
+      loadStyle: (plugin, id, stylePath, inline) =>
+        trackCompilation(id, () => loadJitStyle(plugin, id, stylePath, inline)),
       checkTemplate: checkJitTemplate,
     }),
     loadsJitCompiler && jitCompilerPlugin(() => workspaceRoot),

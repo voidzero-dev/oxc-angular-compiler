@@ -98,21 +98,16 @@ export class FileChanges {
 
   /**
    * Vite hands over that `file` was edited, created or deleted. To be called before anything is
-   * compiled with it. Returns what to call when `readers` have been told of it, the modules that
-   * are known to be compiled from the file.
+   * compiled with it. Returns what to call when the modules have been told of it that are known to
+   * be compiled from the file.
    *
    * `isText`: whether to compare the text of the file. That is not read (it may be a large asset)
    * if nothing is known to be compiled from it.
    */
-  async add(
-    file: string,
-    readers: readonly string[],
-    isText: boolean,
-    server: ViteDevServer,
-  ): Promise<() => void> {
+  async add(file: string, isText: boolean, server: ViteDevServer): Promise<() => void> {
     const change: FileChange = {
       at: Infinity,
-      readers: new Set(readers),
+      readers: this.#readersOf(file),
       isTold: false,
       isText,
       state: undefined,
