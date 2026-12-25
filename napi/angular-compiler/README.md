@@ -111,13 +111,15 @@ An error that Angular's compiler has a code for carries it: `code.name` is
 `NG2008` for a template or stylesheet that is not found. It is `null` for others,
 like syntax errors.
 
-A constant, function or alias that needs its own value, like
-`const LIST = [A, ...LIST]`, ends Angular's compiler with a `RangeError`. Here the
-decorator that reads it has that error (`RangeError: Maximum call stack size
-exceeded`), or in JIT mode a warning if the value is of the same file.
-`extractComponentUrls` has no place for it and gives no URL. A function that calls
-itself more than about 150 levels deep has the error too: Angular's compiler gets to
-about 1,000.
+A constant or function that needs its own value, like `const LIST = [A, ...LIST]`, ends
+Angular's compiler with a `RangeError`. Here the decorator that reads it has that error
+(`RangeError: Maximum call stack size exceeded`). `extractComponentUrls` has no place for
+it and gives no URL. A function that calls itself more than about 150 levels deep has the
+error too: Angular's compiler gets to about 1,000.
+
+In JIT mode the JavaScript engine evaluates the decorators, and not Angular's compiler.
+There is a warning when a value of the same file fails then because it needs itself, with
+the `ReferenceError` or `RangeError` of the engine.
 
 Each file is compiled on its own. These errors of Angular's compiler are missing when
 what a decorator lists comes from another file:

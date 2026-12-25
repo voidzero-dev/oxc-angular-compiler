@@ -31,8 +31,8 @@ use crate::optimizer::{
 };
 
 use super::class_errors::{
-    LocalImports, evaluate_decorators, is_standalone_component, is_standalone_declarable,
-    report_circular, standalone_import_errors,
+    LocalImports, is_standalone_component, is_standalone_declarable, report_circular,
+    run_time_error, standalone_import_errors,
 };
 #[cfg(feature = "cross_file_elision")]
 use super::cross_file_elision::{CompiledFile, CrossFileAnalyzer};
@@ -5599,7 +5599,7 @@ fn transform_angular_file_jit(
             continue;
         }
         info.namespace = namespace;
-        evaluate_decorators(class, &string_consts);
+        result.diagnostics.extend(run_time_error(class, &parser_ret.program, &string_consts));
         result.diagnostics.append(&mut info.initializer_api_errors);
         if info.synthesized_signal_apis {
             synthesized_class_spans.push(class.span);
@@ -5835,8 +5835,6 @@ fn transform_angular_file_jit(
         }
     }
 
-    let is_error = false;
-    report_circular(&mut result.diagnostics, &parser_ret.program, &string_consts, is_error);
     result
 }
 
@@ -8420,7 +8418,7 @@ fn transform_angular_file_aot(
         }
     }
 
-    report_circular(&mut result.diagnostics, &parser_ret.program, &string_consts, true);
+    report_circular(&mut result.diagnostics, &parser_ret.program, &string_consts);
 
     // The update is written: nothing reads the code of the file.
     if is_update {

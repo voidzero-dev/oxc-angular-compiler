@@ -6,6 +6,8 @@
 //! ngtsc reads these through the whole program. Here only what this file
 //! declares is checked: a class or value of another file is taken to be right.
 
+use std::rc::Rc;
+
 use oxc_ast::ast::{
     Argument, ArrayExpression, ArrayExpressionElement, CallExpression, Class, ClassElement,
     Decorator, Expression, ObjectExpression, ObjectPropertyKind, Program,
@@ -15,6 +17,7 @@ use oxc_span::{GetSpan, Span};
 
 use super::metadata::AngularVersion;
 use crate::diagnostics::{ErrorCode, FatalError, ng_error};
+use crate::directive::run_time::{Circle, Circles};
 use crate::directive::{
     Evaluator, RefKind, StringConsts, Tracer, Value, angular_class_decorator,
     class_decorator_config, config_property, evaluate_boolean, find_angular_class_decorator,
@@ -416,81 +419,80 @@ fn circular_errors(
     errors
 }
 
-/// Evaluates what the decorators of `class` and its members are called with, for
-/// [`report_circular`], as far as it names variables or functions of the file: JIT output has the
-/// decorators as they are written, and nothing else reads them.
-pub(super) fn evaluate_decorators<'a>(class: &'a Class<'a>, consts: &StringConsts<'a>) {
-    let mut decorators = DecoratorArguments { consts, evaluator: None };
-    decorators.read(&class.decorators);
+/// Adds [`circular_errors`] for what the evaluators of the file have found.
+pub(super) fn report_circular(
+    diagnostics: &mut std::vec::Vec<OxcDiagnostic>,
+    program: &Program<'_>,
+    consts: &StringConsts<'_>,
+) {
+    let found = consts.take_circular();
+    if !found.is_empty() {
+        let errors = circular_errors(&found, diagnostics, &declared_classes(program));
+        diagnostics.extend(errors);
+    }
+}
+
+/// A warning for JIT output, which has the decorators of `class` and its members as they are
+/// written, when a value that they name needs itself: the module fails when it runs, or Angular
+/// does when it reads the parameters of the constructor. Whether ngtsc can evaluate the value
+/// doesn't matter there.
+pub(super) fn run_time_error<'a>(
+    class: &'a Class<'a>,
+    program: &Program<'a>,
+    consts: &StringConsts<'a>,
+) -> Option<OxcDiagnostic> {
+    let mut arguments = DecoratorArguments { consts, program, circles: None, found: None };
+    arguments.read(&class.decorators);
     for element in &class.body.body {
         match element {
             ClassElement::MethodDefinition(method) => {
-                decorators.read(&method.decorators);
+                arguments.read(&method.decorators);
                 if method.kind.is_constructor() {
                     let params = method.value.params.items.iter();
-                    params.for_each(|param| decorators.read(&param.decorators));
+                    params.for_each(|param| arguments.read(&param.decorators));
                 }
             }
-            ClassElement::PropertyDefinition(property) => decorators.read(&property.decorators),
-            ClassElement::AccessorProperty(property) => decorators.read(&property.decorators),
+            ClassElement::PropertyDefinition(property) => arguments.read(&property.decorators),
+            ClassElement::AccessorProperty(property) => arguments.read(&property.decorators),
             ClassElement::StaticBlock(_) | ClassElement::TSIndexSignature(_) => {}
         }
     }
+    let (circle, span) = arguments.found?;
+    let (first, others) = circle.names.split_first()?;
+    let needs = if let [_] = others {
+        "itself".to_string()
+    } else {
+        let others = others.iter().map(|name| format!("'{name}'"));
+        others.collect::<std::vec::Vec<_>>().join(", which needs ")
+    };
+    Some(
+        OxcDiagnostic::warn(circle.error.clone())
+            .with_help(format!("This is thrown when the value is read: '{first}' needs {needs}."))
+            .with_label(span),
+    )
 }
 
 struct DecoratorArguments<'s, 'a> {
     consts: &'s StringConsts<'a>,
-    evaluator: Option<Evaluator<'s, 'a>>,
+    program: &'s Program<'a>,
+    circles: Option<Circles<'s, 'a>>,
+    /// The first circle, and the argument that needs it.
+    found: Option<(Rc<Circle>, Span)>,
 }
 
 impl<'a> DecoratorArguments<'_, 'a> {
     fn read(&mut self, decorators: &'a [Decorator<'a>]) {
         for decorator in decorators {
-            if let Expression::CallExpression(call) = &decorator.expression {
-                self.evaluate(&call.arguments);
-                // The evaluator doesn't know `new`: `queries: {q: new ViewChild(X)}`.
-                if let Some(Expression::ObjectExpression(config)) =
-                    call.arguments.first().and_then(Argument::as_expression)
-                    && let Some(Expression::ObjectExpression(queries)) =
-                        config_property(config, "queries")
-                {
-                    for query in &queries.properties {
-                        if let ObjectPropertyKind::ObjectProperty(query) = query
-                            && let Expression::NewExpression(query) = &query.value
-                        {
-                            self.evaluate(&query.arguments);
-                        }
-                    }
+            let Expression::CallExpression(call) = &decorator.expression else { continue };
+            for argument in call.arguments.iter().filter_map(Argument::as_expression) {
+                let scope = self.consts.scope();
+                if self.found.is_none() && scope.names_value(argument) {
+                    let program = self.program;
+                    let circles = self.circles.get_or_insert_with(|| Circles::new(scope, program));
+                    self.found = circles.of(argument).map(|circle| (circle, argument.span()));
                 }
             }
         }
-    }
-
-    fn evaluate(&mut self, arguments: &'a [Argument<'a>]) {
-        for argument in arguments.iter().filter_map(Argument::as_expression) {
-            if self.consts.scope().names_value(argument) {
-                let consts = self.consts;
-                self.evaluator
-                    .get_or_insert_with(|| Evaluator::this_file(consts))
-                    .evaluate(argument);
-            }
-        }
-    }
-}
-
-/// Adds [`circular_errors`] for what the evaluators of the file have found: as warnings unless
-/// `is_error`, where ngtsc doesn't evaluate the decorators.
-pub(super) fn report_circular(
-    diagnostics: &mut std::vec::Vec<OxcDiagnostic>,
-    program: &Program<'_>,
-    consts: &StringConsts<'_>,
-    is_error: bool,
-) {
-    let found = consts.take_circular();
-    if !found.is_empty() {
-        let severity = if is_error { Severity::Error } else { Severity::Warning };
-        let errors = circular_errors(&found, diagnostics, &declared_classes(program));
-        diagnostics.extend(errors.into_iter().map(|error| error.with_severity(severity)));
     }
 }
 

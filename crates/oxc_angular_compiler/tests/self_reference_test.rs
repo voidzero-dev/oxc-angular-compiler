@@ -1,7 +1,7 @@
 //! Decorators whose values need themselves: `const L1 = [...L2]; const L2 = [...L1];`. ngtsc's
 //! evaluator overflows its stack on them (`RangeError: Maximum call stack size exceeded`), and
 //! TypeScript reports TS2448 or TS7022. Here each compilation ends, with an error or, in JIT mode,
-//! where ngtsc doesn't evaluate the decorators, with a warning.
+//! where ngtsc doesn't evaluate the decorators, with a warning when the module fails as it runs.
 
 use oxc_allocator::Allocator;
 use oxc_angular_compiler::parser::on_large_stack;
@@ -199,11 +199,86 @@ fn a_value_that_needs_itself_is_an_error_in_partial_mode() {
     assert!(silent.is_empty(), "{silent:#?}");
 }
 
+/// What the module throws when it runs, and where in the decorator. A `forwardRef` waits, and an
+/// alias of itself is a type for the emitted code.
 #[test]
 fn jit_mode_tells_of_a_value_that_needs_itself() {
     let options = TransformOptions { jit: true, ..Default::default() };
-    let silent = silent(all_cases(|name| name.starts_with("spread,")), &options, |_| true);
-    assert!(silent.is_empty(), "{silent:#?}");
+    for (name, source) in all_cases(|name| name.starts_with("spread,")) {
+        let found = diagnostics("a.ts", &source, &options);
+        if name.starts_with("forwardRef,") || name.starts_with("alias of a namespace,") {
+            assert_eq!(found, [], "{name}");
+            continue;
+        }
+        let [(Severity::Warning, message)] = &found[..] else { panic!("{name}: {found:?}") };
+        let is_call = ["function", "argument"].iter().any(|shape| name.starts_with(shape));
+        if is_call {
+            assert_eq!(message, RANGE_ERROR, "{name}");
+        } else {
+            assert!(message.starts_with("ReferenceError: Cannot access '"), "{name}: {message}");
+        }
+    }
+}
+
+/// The messages are those that Node.js 22 has for the compiled module or, for the parameter of a
+/// constructor, when Angular reads it. ngtsc's evaluator has no value for the first nine, or doesn't
+/// end.
+#[test]
+fn jit_mode_tells_only_what_fails_at_run_time() {
+    let cannot_access =
+        |name: &str| Some(format!("ReferenceError: Cannot access '{name}' before initialization"));
+    let cases = [
+        ("enum E { A = 1, B = E.A }", "E.B", None),
+        ("enum E { A = 'a', B = `${E.A}b` }", "[E, E.B]", None),
+        ("const L: any = [forwardRef(() => L), D];", "L", None),
+        ("const L: any = () => [L, D];", "L", None),
+        ("const L: any = true ? [D] : [...L];", "L", None),
+        ("const L: any = [D] || [...L];", "L", None),
+        ("var L: any = [...(L ?? []), D];", "L", None),
+        ("namespace N { export const L: any = [N.L, D]; }", "N.L", None),
+        ("class K { static l: any = [K.l, D]; }", "K.l", None),
+        ("function f(n: number): any { return n ? [D, ...f(n - 1)] : []; }", "f(400)", None),
+        ("function f(L: any): any { return [...L]; }\nconst L: any = f([D]);", "L", None),
+        ("const L: any = {l: {get l(): any { return L; }}};", "L.l", None),
+        ("const L: any = [L, D];", "L", cannot_access("L")),
+        ("const L: any = {l: D, m: L.l};", "L", cannot_access("L")),
+        ("const L: any = [M]; const M: any = [N]; const N: any = [L];", "N", cannot_access("M")),
+        ("let L: any = L ? [D] : [];", "L", cannot_access("L")),
+        ("const f = 1, L: any = [L as any, f];", "L", cannot_access("L")),
+        ("class K { static l: any = [J.l]; } class J { static l: any = [K.l]; }", "K.l", {
+            cannot_access("J")
+        }),
+        ("function f(): any { return [f()]; }", "f()", Some(RANGE_ERROR.to_string())),
+        ("function f(x: any = f()): any { return x; }", "f()", Some(RANGE_ERROR.to_string())),
+        ("function f(x: any = f()): any { return x; }", "f(1)", None),
+        ("function f(): any { return L; } const L: any = [f()];", "f()", cannot_access("L")),
+    ];
+    for (declarations, value, expected) in cases {
+        for (decorator, member) in [
+            ("@Component({selector: 'a-a', template: '', imports: $})", ""),
+            ("@Directive({selector: '[a]'})", "@Input({transform: $} as any) a: any;"),
+            ("@Injectable()", "constructor(@Inject($) a: any) {}"),
+        ] {
+            let source = format!(
+                "{IMPORTS}import {{Inject}} from '@angular/core';\n\
+                 @Directive({{selector: '[d]'}}) export class D {{}}\n{declarations}\n\
+                 {}\nexport class A {{ {} }}\n",
+                decorator.replace('$', value),
+                member.replace('$', value),
+            );
+            let allocator = Allocator::default();
+            let options = TransformOptions { jit: true, ..Default::default() };
+            let result = transform_angular_file(&allocator, "a.ts", &source, Some(&options), None);
+            let found: Vec<_> =
+                result.diagnostics.iter().map(|d| (d.severity, d.message.to_string())).collect();
+            let expected = expected.clone().map(|message| (Severity::Warning, message));
+            assert_eq!(found, Vec::from_iter(expected), "{source}");
+            for warning in &result.diagnostics {
+                let at = warning.labels[0].span().source_text(&source);
+                assert!(at.contains(value), "{at}: {source}");
+            }
+        }
+    }
 }
 
 /// Unoptimized, the default of a parameter needs a larger stack than the others.

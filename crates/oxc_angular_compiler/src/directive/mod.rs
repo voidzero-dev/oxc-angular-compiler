@@ -63,6 +63,7 @@ pub(crate) use decorator::{
 pub(crate) use decorator::{first_ctor, first_ctor_of_alias};
 pub use definition::{DirectiveDefinitions, generate_directive_definitions};
 pub(crate) use dts_type::{quote as ts_string_literal, quote_literal as quote_string_literal};
+pub(crate) use evaluator::run_time;
 #[cfg(feature = "cross_file_elision")]
 pub(crate) use evaluator::{
     Budget, DeclarationKind, ImportValueResolver, MAX_DEPTH, StaticValue, TransformFunction,
