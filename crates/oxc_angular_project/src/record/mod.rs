@@ -226,4 +226,18 @@ pub enum DeclarationKind {
     Namespace(Box<[Declaration]>),
     /// A property of a JSON file, and where it is.
     Property(Place),
+    /// What `export default a.b` names, unless a namespace of this file has it.
+    Entity(Box<Entity>),
+}
+
+/// `a.b` after `export default` or `export =`. For TypeScript that is a name and no expression, so
+/// the export is what declares it (`getTargetOfAliasLikeExpression`): `b` itself, and not its value.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Entity {
+    /// The name, if it starts with an import. It can be that of a declaration of another file.
+    pub symbol: Option<SymbolRef>,
+    /// The value of `a`.
+    pub object: Value,
+    /// `b`
+    pub name: Name,
 }

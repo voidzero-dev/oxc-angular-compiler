@@ -134,6 +134,17 @@ function record(tsconfig, { root, lenient, packages, compare }) {
       .filter((file) => !file.isDeclarationFile)
       .flatMap((file) => file.imports.filter(ts.isStringLiteral).map(resolve)),
   )
+  // What an export names. `export default a.b` is one of its own, unless a file exports `a.b`.
+  const leadsTo = (symbol) => {
+    const isAlias = (symbol) => symbol.flags & ts.SymbolFlags.Alias
+    const target = isAlias(symbol) ? checker.getAliasedSymbol(symbol) : symbol
+    if (target.parent?.declarations?.some(ts.isSourceFile)) return target
+    const isNamed = ({ declarations: [node] }) =>
+      ts.isExportAssignment(node) && ts.isPropertyAccessExpression(node.expression)
+    let next = symbol
+    while (next && isAlias(next) && !isNamed(next)) next = checker.getImmediateAliasedSymbol(next)
+    return next && isAlias(next) ? next : target
+  }
   for (const file of tsProgram.getSourceFiles()) {
     const name = relative(file.fileName)
     if (file.fileName.endsWith('.ngtypecheck.ts') || tsProgram.isSourceFileDefaultLibrary(file)) {
@@ -154,8 +165,7 @@ function record(tsconfig, { root, lenient, packages, compare }) {
     const exported = symbol && checker.getExportsOfModule(symbol)
     const exports = symbol
       ? (assigned ? [assigned] : exported.filter((it) => it.name !== 'export=')).map((exported) => {
-          const target =
-            exported.flags & ts.SymbolFlags.Alias ? checker.getAliasedSymbol(exported) : exported
+          const target = leadsTo(exported)
           const declaration = target.valueDeclaration ?? target.declarations?.[0]
           return [
             exported.name,

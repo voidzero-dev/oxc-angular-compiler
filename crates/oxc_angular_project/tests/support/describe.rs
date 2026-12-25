@@ -665,6 +665,31 @@ impl<'r> Describer<'r> {
         references
     }
 
+    /// What `export default a.b` names, if a file exports it. Anything else is what it is.
+    fn named(&self, file: FileId, name: &Name) -> (FileId, Name) {
+        let project = self.project();
+        let declaration = |file, name| project.record(file).and_then(|it| it.declaration(name));
+        if let Some(DeclarationKind::Entity(entity)) = declaration(file, name).map(|it| &it.kind)
+            && let Some(symbol) = &entity.symbol
+            && let Some(found) = project.resolve(file, symbol)
+        {
+            let name = match found.kind {
+                SymbolKind::Class(class) => &project.class(class).name,
+                SymbolKind::Declaration(declaration) => &declaration.name,
+                _ => return (file, name.clone()),
+            };
+            let is_known = match (declaration(found.file, name), found.kind) {
+                (Some(known), SymbolKind::Declaration(found)) => std::ptr::eq(known, found),
+                (Some(known), _) => matches!(known.kind, DeclarationKind::Class(_)),
+                _ => false,
+            };
+            if is_known {
+                return (found.file, name.clone());
+            }
+        }
+        (file, name.clone())
+    }
+
     /// The modules and exports of a file.
     pub fn file(&self, file: FileId) -> Value {
         let record = self.project().record(file);
@@ -676,6 +701,7 @@ impl<'r> Describer<'r> {
         let exports = self.project().exports(file).by_name.iter().map(|(name, symbol)| {
             let value = match symbol {
                 ExportedSymbol::Declaration { file, name } => {
+                    let (file, name) = &self.named(*file, name);
                     let record = self.project().record(*file);
                     if let Some(index) = record.and_then(|record| record.class_named(name)) {
                         self.key(ClassId { file: *file, index })

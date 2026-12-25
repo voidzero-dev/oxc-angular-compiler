@@ -17,12 +17,12 @@ use rustc_hash::FxHashSet;
 use super::injection::constructor;
 use super::names::{
     AliasTarget, Bound, ClassNode, Declared, MAX_ALIASES, Meaning, Names, ScopeId, StaticNode,
-    add_names, export_name, local_name, static_members,
+    add_names, entity_name, export_name, local_name, static_members,
 };
 use super::types::{TypeScope, print_type, type_parameters};
 use super::values::Interpreter;
 use crate::record::{
-    BaseClass, ClassPlace, ClassRecord, Constructor, Declaration, DeclarationKind, Export,
+    BaseClass, ClassPlace, ClassRecord, Constructor, Declaration, DeclarationKind, Entity, Export,
     ExportTarget, FileRecord, FunctionRecord, Local, Name, Returned, Root, StaticMember, SymbolRef,
     TransformParameter, Value,
 };
@@ -115,7 +115,9 @@ impl<'a> Exports<'a> {
                 Statement::ExportDefaultDeclaration(export) => {
                     self.is_module = true;
                     // `export default expression`, and not `export default class`.
-                    is_explicit |= export.declaration.as_expression().is_some();
+                    let expression = export.declaration.as_expression();
+                    is_explicit |= expression.is_some();
+                    has_aliases |= expression.is_some_and(|it| entity_name(it).is_some());
                     self.read_default(&export.declaration);
                 }
                 Statement::ExportNamedDeclaration(export) => {
@@ -161,6 +163,7 @@ impl<'a> Exports<'a> {
                 Statement::TSExportAssignment(export) => {
                     self.is_module = true;
                     is_explicit = true;
+                    has_aliases |= entity_name(&export.expression).is_some();
                     self.add_expression("export=", &export.expression);
                 }
                 _ => {
@@ -292,15 +295,20 @@ impl<'a> Exports<'a> {
     }
 
     /// An `import A = B.C` that is exported is an export of what it names, if other files can name
-    /// that (`getAliasedSymbol`).
+    /// that (`getAliasedSymbol`). `export default b.c` is the same.
     fn follow_aliases(&mut self, names: &Names<'_, 'a>) {
         for export in &mut self.named {
             // An alias can lead to itself.
             for _ in 0..MAX_ALIASES {
                 let ExportTarget::Local(local) = &export.target else { break };
                 let declared = names.bindings(ScopeId::FILE).get(local.as_str());
-                let Some(Bound::Alias(import)) = declared.and_then(|it| it.value) else { break };
-                let target = match names.alias(import, ScopeId::FILE) {
+                let named = match declared.and_then(|it| it.value) {
+                    Some(Bound::Alias(import)) => names.alias(import, ScopeId::FILE),
+                    Some(Bound::Expression(expression)) => entity_name(expression)
+                        .and_then(|(object, name)| names.entity(object, name)),
+                    _ => None,
+                };
+                let target = match named {
                     Some(AliasTarget::Name(ScopeId::FILE, name)) => {
                         self.locals.insert(name);
                         ExportTarget::Local(Name::from(name))
@@ -422,9 +430,10 @@ impl<'a> Reader<'_, '_, '_, 'a> {
                 }))
             }
             Some(Bound::Alias(import)) => self.aliased(name, import, scope, is_visible),
-            Some(Bound::Expression(expression)) => {
-                DeclarationKind::Variable(self.values.evaluate_constant(expression, scope))
-            }
+            Some(Bound::Expression(expression)) => match entity_name(expression) {
+                Some((object, name)) => self.entity(object, name, is_visible),
+                None => DeclarationKind::Variable(self.values.evaluate_constant(expression, scope)),
+            },
             Some(Bound::UnnamedClass(_)) => DeclarationKind::Type,
             Some(Bound::Namespace(_)) | None => {
                 let blocks = self.names.namespace_blocks(scope, name);
@@ -435,6 +444,27 @@ impl<'a> Reader<'_, '_, '_, 'a> {
                 }
             }
         }
+    }
+
+    /// What `export default object.name` names.
+    fn entity(
+        &self,
+        object: &'a Expression<'a>,
+        name: &'a str,
+        is_visible: bool,
+    ) -> DeclarationKind {
+        let symbol = match self.names.entity(object, name) {
+            Some(AliasTarget::Name(scope, name)) => {
+                let declared = self.names.bindings(scope).get(name);
+                return declared.map_or(DeclarationKind::Variable(Value::UNKNOWN), |declared| {
+                    self.declaration(name, declared, scope, is_visible)
+                });
+            }
+            Some(AliasTarget::Symbol(symbol)) => Some(symbol),
+            None => None,
+        };
+        let object = self.values.evaluate_constant(object, ScopeId::FILE);
+        DeclarationKind::Entity(Box::new(Entity { symbol, object, name: Name::from(name) }))
     }
 
     /// What `import A = B.C` names. For the file that declares it, it is the same.

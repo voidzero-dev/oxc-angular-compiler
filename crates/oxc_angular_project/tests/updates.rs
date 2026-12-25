@@ -577,6 +577,34 @@ fn a_file_depends_on_what_is_no_module() {
     }
 }
 
+/// `export default a.b` is what `b` is in another file.
+#[test]
+fn a_file_depends_on_what_a_default_export_names() {
+    let of = "import { a } from './library'; export default a.b.c;";
+    let main = "import { Component } from '@angular/core'; import of from './of';
+        @Component({ selector: of, template: '' }) export class A {}
+        @Component({ selector: 'app-b', template: '', host: { a: of } }) export class B {}";
+    let cases = [
+        ("a variable", "export namespace a { export namespace b { export const c = 'c'; } }"),
+        ("an enum member", "export namespace a { export enum b { c = 'c' } }"),
+        ("a static property", "class b { static c = 'c'; } export const a = { b };"),
+        ("a property", "export const a = { b: { c: 'c' } };"),
+        ("nothing", "export const a = { b: {} };"),
+    ];
+    for (before, before_text) in cases {
+        for (after, after_text) in cases.iter().filter(|(after, _)| *after != before) {
+            let files = |library: &str| {
+                [("main", main), ("of", of), ("library", library)]
+                    .map(|(name, text)| (name, text.to_owned()))
+            };
+            let what = format!("{before} becomes {after}");
+            let [first, second] =
+                edit_files(&what, &files(before_text), &files(after_text), &["main"]);
+            assert_ne!(first.all, second.all, "{what}: the edit has no effect");
+        }
+    }
+}
+
 /// What a project says before and after some of its files change, all in one update. `expected` have
 /// to be checked again, and the updated project is the same as a new one.
 fn edit_files(

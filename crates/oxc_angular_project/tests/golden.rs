@@ -132,7 +132,7 @@ macro_rules! projects {
     };
 }
 
-projects! { aliases defaults errors foreign inheritance modules order references scripts selectorless standalone typings values }
+projects! { aliases defaults entities errors foreign inheritance modules order references scripts selectorless standalone typings values }
 
 /// The files that TypeScript finds for the specifiers of the projects.
 #[test]
@@ -141,6 +141,7 @@ fn resolves_modules() {
     for name in [
         "aliases",
         "defaults",
+        "entities",
         "errors",
         "foreign",
         "inheritance",

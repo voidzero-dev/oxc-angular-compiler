@@ -732,6 +732,37 @@ impl<'p> Evaluator<'p> {
                     self.declaration(file, kind, owner, path)
                 })
             }
+            DeclarationKind::Entity(entity) => {
+                if let Some(symbol) = &entity.symbol {
+                    let files = &mut self.files;
+                    let found = self.project.aliased(file, symbol, &mut |file| files.push(file));
+                    if let Some(found) = found
+                        && !matches!(found.kind, SymbolKind::Member(..))
+                    {
+                        return self.declaration(found.file, found.kind, owner, path);
+                    }
+                }
+                let is_it = |name: &Name| *name == entity.name;
+                match self.value(&entity.object, context) {
+                    Resolved::Object(entries) if entries.iter().any(|(name, _)| is_it(name)) => {
+                        reference(None)
+                    }
+                    Resolved::Class(class) => {
+                        let statics = &self.project.incomplete_class(class.class).statics;
+                        match statics.iter().find(|(name, _)| is_it(name)) {
+                            Some((_, StaticMember::Method(_))) => {
+                                self.static_member(&class, &entity.name, context)
+                            }
+                            Some(_) => {
+                                self.files.push(class.class.file);
+                                reference(None)
+                            }
+                            None => Resolved::Dynamic(None),
+                        }
+                    }
+                    _ => Resolved::Dynamic(None),
+                }
+            }
             DeclarationKind::Class(_)
             | DeclarationKind::Type
             | DeclarationKind::Namespace(_)

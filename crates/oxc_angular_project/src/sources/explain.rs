@@ -34,7 +34,7 @@ use rustc_hash::FxHashMap;
 use super::host_bindings::computed_name;
 use super::names::{
     AliasTarget, Bound, CORE, ElementKey, Meaning, Names, ScopeId, StaticNode, add_names,
-    path_to_binding, static_members,
+    entity_name, path_to_binding, static_members,
 };
 use super::values::{enum_member_name, expand_forward_ref, returned};
 use crate::diagnostics::{Diagnostic, RelatedInformation};
@@ -42,7 +42,7 @@ use crate::ids::{ClassId, FileId};
 use crate::operators::{self, Evaluated, Operand, Outcome};
 use crate::parsed::ParsedFile;
 use crate::project::{Project, Symbol, SymbolKind};
-use crate::record::{Declaration, DeclarationKind, Local, Place, Root, SymbolRef};
+use crate::record::{Declaration, DeclarationKind, Local, Name, Place, Root, SymbolRef};
 use crate::reference::Owner;
 
 /// How deep expressions are followed through constants, functions and files.
@@ -796,7 +796,154 @@ impl Frame<'_, '_, '_, '_> {
             }));
         }
         self.explainer
-            .in_file(file, |frame| frame.top_level(&declaration.name, &declaration.kind, owner))
+            .in_file(file, |frame| frame.top_level(&declaration.name, &declaration.kind, owner))?
+    }
+
+    /// What `export default object.name` names (`getTargetOfAliasLikeExpression`). `None` if there
+    /// is no such thing.
+    fn exported_entity(
+        &self,
+        object: &Expression<'_>,
+        name: &str,
+        context: &Context<'_>,
+    ) -> Option<Explained> {
+        let project = self.explainer.project;
+        match self.names.entity(object, name) {
+            Some(AliasTarget::Name(scope, name)) => {
+                let span = object.span();
+                return Some(self.declared(name, span, &Context { scope, ..context.clone() }));
+            }
+            Some(AliasTarget::Symbol(symbol)) => {
+                if let Some(found) = project.aliased(self.file, &symbol, &mut |_| {})
+                    && let Some(value) = self.symbol(found, context.owner)
+                {
+                    return Some(value);
+                }
+            }
+            None => {}
+        }
+        if let Explained::Reference(Reference { target: Target::Class(class), owner, .. }) =
+            self.visit(object, context)
+            && let Explained::Reference(member) = self.static_member(class, name, owner.as_deref())
+            && matches!(member.target, Target::Method(..))
+        {
+            return Some(Explained::Reference(member));
+        }
+        let (node, identifier) = self.property(object, &[name], context.scope)?;
+        Some(Explained::Reference(Reference {
+            name: Some(name.to_owned()),
+            node,
+            identifier,
+            target: Target::Node,
+            named_by: Vec::new(),
+            owner: context.owner.map(str::to_owned),
+        }))
+    }
+
+    /// Where the property of an expression is declared that a path leads to, and its name there.
+    fn property(
+        &self,
+        object: &Expression<'_>,
+        path: &[&str],
+        scope: ScopeId,
+    ) -> Option<(Node, Node)> {
+        let (name, rest) = path.split_first()?;
+        match object {
+            Expression::Identifier(id) => self.property_of(&id.name, path, scope),
+            Expression::StaticMemberExpression(member) => {
+                let path = [&[member.property.name.as_str()], path].concat();
+                self.property(&member.object, &path, scope)
+            }
+            Expression::ParenthesizedExpression(inner) => {
+                self.property(&inner.expression, path, scope)
+            }
+            Expression::TSAsExpression(inner) => self.property(&inner.expression, path, scope),
+            Expression::TSSatisfiesExpression(inner) => {
+                self.property(&inner.expression, path, scope)
+            }
+            Expression::ObjectExpression(object) => {
+                let mut properties =
+                    object.properties.iter().filter_map(|property| match property {
+                        ObjectPropertyKind::ObjectProperty(property) => Some(property),
+                        _ => None,
+                    });
+                let property = properties
+                    .rfind(|it| it.key.static_name().is_some_and(|known| known == *name))?;
+                if rest.is_empty() {
+                    return Some((self.node(property.span), self.node(property.key.span())));
+                }
+                self.property(&property.value, rest, scope)
+            }
+            _ => None,
+        }
+    }
+
+    /// The same for what a name of the file is.
+    fn property_of(&self, object: &str, path: &[&str], scope: ScopeId) -> Option<(Node, Node)> {
+        let (name, rest) = path.split_first()?;
+        let depth = &self.explainer.depth;
+        if depth.get() > MAX_DEPTH {
+            return None;
+        }
+        depth.set(depth.get() + 1);
+        let found = match self.names.value(scope, object) {
+            Meaning::Bound(scope, Bound::Variable { declarator, .. }) => {
+                declarator.init.as_ref().and_then(|value| self.property(value, path, scope))
+            }
+            Meaning::Bound(_, Bound::Class(index)) => {
+                let node = self.names.classes.get(index as usize);
+                node.and_then(|node| {
+                    let mut elements = node.class.body.body.iter().filter(|it| it.r#static());
+                    let element = elements.find(|element| {
+                        let key = element.property_key().and_then(PropertyKey::static_name);
+                        key.is_some_and(|key| key == *name)
+                    })?;
+                    if rest.is_empty() {
+                        let key = element.property_key()?;
+                        return Some((self.node(element.span()), self.node(key.span())));
+                    }
+                    let members = static_members(node.class);
+                    match members.into_iter().find(|(known, _)| known == name)? {
+                        (_, StaticNode::Value(value)) => self.property(value, rest, node.scope),
+                        _ => None,
+                    }
+                })
+            }
+            Meaning::Bound(_, Bound::Enum(declaration)) => {
+                let mut members = declaration.body.members.iter();
+                let member = members.find(|member| enum_member_name(&member.id) == Some(*name));
+                member.map(|member| (self.node(member.span), self.node(member.id.span())))
+            }
+            Meaning::Bound(scope, Bound::Namespace(_)) => {
+                let blocks = self.names.namespace_blocks(scope, object);
+                let found = self.names.member_of_namespace(name, &blocks);
+                found.and_then(|(scope, name)| self.property_of(name, rest, scope))
+            }
+            Meaning::Import(import) => self.property_of_import(import, path),
+            _ => None,
+        };
+        depth.set(depth.get() - 1);
+        found
+    }
+
+    fn property_of_import(&self, import: u32, path: &[&str]) -> Option<(Node, Node)> {
+        let project = self.explainer.project;
+        // What is in a namespace is also only found by the name of that.
+        for (index, _) in path.iter().enumerate() {
+            let (modules, rest) = path.split_at(index);
+            let modules = modules.iter().map(|&name| Name::from(name)).collect();
+            let symbol = SymbolRef { root: Root::Import(import), path: modules };
+            let (found, _) = project.resolve_with(self.file, &symbol, &mut |_| {})?;
+            let name = match found.kind {
+                SymbolKind::Module => continue,
+                SymbolKind::Declaration(declaration) => &declaration.name,
+                SymbolKind::Class(class) => &project.incomplete_class(class).name,
+                SymbolKind::Member(..) | SymbolKind::Global(_) => return None,
+            };
+            let find = |frame: &Frame<'_, '_, '_, '_>| frame.property_of(name, rest, ScopeId::FILE);
+            return self.explainer.in_file(found.file, find)?;
+        }
+        None
     }
 
     fn class(&self, class: ClassId, owner: Option<&str>) -> Explained {
@@ -812,10 +959,20 @@ impl Frame<'_, '_, '_, '_> {
     }
 
     /// Something that the file declares at its top level, for another file.
-    fn top_level(&self, name: &str, kind: &DeclarationKind, owner: Option<&str>) -> Explained {
+    fn top_level(
+        &self,
+        name: &str,
+        kind: &DeclarationKind,
+        owner: Option<&str>,
+    ) -> Option<Explained> {
         let program = self.names.file.program;
         let context = Context { scope: ScopeId::FILE, parameters: None, owner };
-        match self.names.value(ScopeId::FILE, name) {
+        Some(match self.names.value(ScopeId::FILE, name) {
+            Meaning::Bound(_, Bound::Expression(expression))
+                if let Some((object, name)) = entity_name(expression) =>
+            {
+                return self.exported_entity(object, name, &context);
+            }
             Meaning::Bound(scope, bound)
                 if !matches!(kind, DeclarationKind::Type)
                     || matches!(bound, Bound::UnnamedClass(_)) =>
@@ -826,7 +983,7 @@ impl Frame<'_, '_, '_, '_> {
                 let span = type_declaration(program, &[name]).unwrap_or(program.span);
                 self.reference(name, span, span, &context)
             }
-        }
+        })
     }
 
     /// The value of a declaration in the scope of the context. `span` is what leads to it.

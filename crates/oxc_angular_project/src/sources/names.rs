@@ -519,6 +519,42 @@ impl<'f, 'a> Names<'f, 'a> {
         Some((import, path))
     }
 
+    /// What `object.name` names for `export default object.name` (`getTargetOfAliasLikeExpression`), if
+    /// a namespace of the file has it, or it starts with an import. The import need not have it.
+    pub fn entity<'n>(&self, object: &Expression<'_>, name: &'n str) -> Option<AliasTarget<'n>>
+    where
+        'a: 'n,
+    {
+        let blocks = self.namespace_of(object).unwrap_or_default();
+        if let Some((scope, name)) = self.member_of_namespace(name, &blocks) {
+            return Some(AliasTarget::Name(scope, name));
+        }
+        let mut path = vec![Name::from(name)];
+        let mut object = object;
+        while let Expression::StaticMemberExpression(member) = object {
+            path.push(Name::from(member.property.name.as_str()));
+            object = &member.object;
+        }
+        path.reverse();
+        let Expression::Identifier(id) = object else { return None };
+        let Meaning::Import(import) = self.value(ScopeId::FILE, &id.name) else { return None };
+        let path = path.into_boxed_slice();
+        Some(AliasTarget::Symbol(SymbolRef { root: Root::Import(import), path }))
+    }
+
+    /// The blocks of a namespace of the file that an expression names.
+    fn namespace_of(&self, name: &Expression<'_>) -> Option<Vec<ScopeId>> {
+        match name {
+            Expression::Identifier(id) => self.namespace_named(&id.name, ScopeId::FILE, 0),
+            Expression::StaticMemberExpression(member) => {
+                let blocks = self.namespace_of(&member.object)?;
+                let name = member.property.name.as_str();
+                blocks.iter().find_map(|block| self.namespace_in(name, *block, 0))
+            }
+            _ => None,
+        }
+    }
+
     /// The name in a namespace of what `export { name }` in it exports.
     pub fn exported_from(&self, scope: ScopeId, name: &str) -> Option<&'a str> {
         self.statements(scope).iter().find_map(|statement| {
@@ -592,6 +628,19 @@ impl<'f, 'a> Names<'f, 'a> {
             TSTypeName::ThisExpression(_) => false,
         }
     }
+}
+
+/// The parts of `a.b`, if that is a name for TypeScript (`isEntityNameExpression`).
+pub(super) fn entity_name<'e, 'a>(
+    expression: &'e Expression<'a>,
+) -> Option<(&'e Expression<'a>, &'a str)> {
+    let Expression::StaticMemberExpression(member) = expression else { return None };
+    let mut root = &member.object;
+    while let Expression::StaticMemberExpression(member) = root {
+        root = &member.object;
+    }
+    matches!(root, Expression::Identifier(_))
+        .then(|| (&member.object, member.property.name.as_str()))
 }
 
 /// The name of an export or import.
