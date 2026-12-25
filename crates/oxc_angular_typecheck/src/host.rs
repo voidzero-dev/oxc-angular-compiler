@@ -59,7 +59,7 @@ impl Host for ProgramHost {
     }
 
     fn exists(&self, path: &str) -> bool {
-        self.overlay.exists(path)
+        self.overlay.is_readable(path)
     }
 
     fn resolve_module(&self, specifier: &str, from: &str) -> Option<String> {

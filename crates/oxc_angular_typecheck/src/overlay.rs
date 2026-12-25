@@ -214,6 +214,13 @@ impl Overlay {
             || self.base.is_some_and(|base| base.file_exists(path))
     }
 
+    /// Whether [`Self::read`] would find a text, which it does not read.
+    pub fn is_readable(&self, path: &str) -> bool {
+        self.find(&read(&self.files), path).is_some()
+            || self.base.is_some_and(|base| base.file_exists(path))
+                && std::fs::File::open(path).is_ok()
+    }
+
     /// Whether names that only differ in their case are different files.
     pub fn is_case_sensitive(&self) -> bool {
         self.case_sensitive

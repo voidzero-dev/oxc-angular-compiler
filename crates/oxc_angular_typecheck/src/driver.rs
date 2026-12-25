@@ -82,7 +82,7 @@ pub struct Times {
     pub check_program: Duration,
 }
 
-/// Whether there is a file, by the paths that a project has asked for.
+/// Whether there is a file that can be read, by the paths that a project has asked for.
 type AskedFiles = SyncMap<String, bool>;
 
 /// The files of the program, for `oxc_angular_project`.
@@ -326,7 +326,7 @@ impl NgProgram {
                     effects.has_other_config = true;
                 }
             }
-            if self.asked.load(path).is_some_and(|known| known != is_file) {
+            if self.asked.load(path).is_some_and(|known| known != overlay.is_readable(path)) {
                 effects.has_other_resources = true;
             }
             let is_package = path.ends_with("/package.json");

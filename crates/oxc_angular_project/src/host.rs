@@ -27,7 +27,8 @@ pub trait Host: Send + Sync {
     /// The text of a file; `None` if there is no such file. The project does not keep it.
     fn read(&self, path: &str) -> Option<Cow<'_, str>>;
 
-    /// Whether there is a file. The project only asks for stylesheets, whose texts it does not need.
+    /// Whether there is a file that can be read. The project only asks for stylesheets, whose texts it
+    /// does not need.
     fn exists(&self, path: &str) -> bool {
         self.read(path).is_some()
     }

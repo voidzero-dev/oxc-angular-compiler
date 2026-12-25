@@ -1440,6 +1440,29 @@ fn follows_files_that_cannot_be_read() {
     expect_codes(&watched.follow("a text", &["src/main.ts"]), &["TS2322"], &["TS6053"]);
 }
 
+/// Whoever runs this, nobody may read there. If it is not there, the link leads to no file.
+#[test]
+#[cfg(target_os = "linux")]
+fn follows_styles_that_cannot_be_read() {
+    let main = "import { Component } from '@angular/core';
+@Component({ selector: 'app-main', template: '', styleUrl: './main.css' })
+export class Main {}
+";
+    let tsconfig = tsconfig_with_packages();
+    let files = [("tsconfig.json", tsconfig.as_str()), ("src/main.ts", main), ("src/main.css", "")];
+    let mut watched = Watched::new("unreadable-style", &files);
+    for _ in 0..2 {
+        watched.remove("src/main.css");
+        let unreadable = "/proc/sys/vm/compact_memory";
+        std::os::unix::fs::symlink(unreadable, watched.path("src/main.css")).unwrap();
+        expect_codes(&watched.follow("no text", &["src/main.css"]), &["NG2008"], &[]);
+        watched.remove("src/main.css");
+        expect_codes(&watched.follow("no file", &["src/main.css"]), &["NG2008"], &[]);
+        watched.write("src/main.css", "a {}");
+        expect_codes(&watched.follow("a text", &["src/main.css"]), &[], &["NG2008"]);
+    }
+}
+
 /// Files that `files` names, and that no program can have.
 #[test]
 fn follows_files_that_are_only_listed() {
