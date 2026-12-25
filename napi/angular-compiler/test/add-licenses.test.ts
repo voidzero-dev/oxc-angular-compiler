@@ -8,7 +8,7 @@ import { expect, it, onTestFinished } from 'vitest'
 
 it('adds the licenses to all packages with the binding', () => {
   const npm = mkdtempSync(join(tmpdir(), 'npm-'))
-  onTestFinished(() => rmSync(npm, { recursive: true, force: true }))
+  onTestFinished(() => rmSync(npm, { recursive: true, force: true, maxRetries: 5 }))
   for (const platform of ['linux-x64-gnu', 'win32-arm64-msvc']) {
     mkdirSync(join(npm, platform))
     const manifest = { name: platform, files: [`angular-compiler.${platform}.node`] }
