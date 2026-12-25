@@ -1443,6 +1443,72 @@ describe('while a component is compiled', () => {
     expect(await edit('a.html', 'text-2')).not.toContain(UPDATE)
   })
 
+  // The update has an edit that the watcher reports later: the page has it by then, it seems.
+  it('a page that gets the old one is updated with what another page has', async () => {
+    const using = (style: string) => component(`templateUrl: './a.html', styleUrl: './${style}'`)
+    const { code, create, edit, hold, path, report, update } = await startSlow(using('a.scss'))
+    await code('/a.ts')
+    writeFileSync(path('b.css'), '')
+    expect(await edit('a.ts', using('b.css'))).toEqual([UPDATE])
+    const { isStarted, end } = hold()
+    const second = code('/a.ts')
+    await isStarted
+    hold().end()
+    // The styles are compiled anew.
+    await create('other.txt', '')
+    writeFileSync(path('a.html'), 'text-2')
+    expect(await update('a.ts@A')).toContain('text-2')
+    expect(await report('change', 'a.html')).not.toContain(UPDATE)
+    end()
+    expect(await second).toContain('text-1')
+    expect(await update('a.ts@A')).toContain('text-2')
+    expect(await code('/a.ts')).toContain('text-2')
+  })
+
+  // As above, but the update is still being compiled when the page has the component.
+  it('a page that got the old one is updated with what another page gets then', async () => {
+    const using = (styles: string) => component(`template: '', styleUrls: [${styles}]`)
+    const { code, edit, hold, path, report, update } = await startSlow(using("'./a.scss'"))
+    await code('/a.ts')
+    writeFileSync(path('b.css'), '')
+    writeFileSync(path('c.css'), '.c { left: 1px }')
+    expect(await edit('a.ts', using("'./b.css', './c.css'"))).toEqual([UPDATE])
+    const { isStarted, end } = hold()
+    const first = update('a.ts@A')
+    await isStarted
+    hold().end()
+    expect(await code('/a.ts')).toContain('left: 1px')
+    writeFileSync(path('c.css'), '.c { left: 2px }')
+    end()
+    expect(await first).toContain('left: 2px')
+    expect(await update('a.ts@A')).toContain('left: 2px')
+    expect(await report('change', 'c.css')).toContain(UPDATE)
+  })
+
+  it('a page that got a newer one is not updated with an older one', async () => {
+    const using = (styles: string) => component(`template: '', styleUrls: [${styles}]`)
+    const { code, create, edit, hold, path, update } = await startSlow(using("'./a.scss'"))
+    await code('/a.ts')
+    writeFileSync(path('b.css'), '')
+    writeFileSync(path('c.css'), '.c { left: 1px }')
+    writeFileSync(path('d.ts'), component("template: '</i>'"))
+    expect(await edit('a.ts', using("'./b.css', './c.css'"))).toEqual([UPDATE])
+    // As above: a page has the old one, which needs the update.
+    const { isStarted, end } = hold()
+    const first = update('a.ts@A')
+    await isStarted
+    hold().end()
+    expect(await code('/a.ts')).toContain('left: 1px')
+    writeFileSync(path('c.css'), '.c { left: 2px }')
+    end()
+    expect(await first).toContain('left: 2px')
+    // A new file reloads a page with an error. No update is sent.
+    await expect(code('/d.ts')).rejects.toThrow('Unexpected closing tag')
+    expect(await create('c.css', '.c { left: 3px }')).toEqual(['full-reload'])
+    expect(await code('/a.ts')).toContain('left: 3px')
+    expect(await update('a.ts@A')).toBe('')
+  })
+
   // The update for the page that got the old one is from before the edit of the other file.
   it.each([
     ['id.ts', "import { ID } from './id';"],

@@ -547,18 +547,37 @@ interface ResourceUrls {
   styleUrls: string[]
 }
 
-/** What the open pages have of a component. */
-interface LiveComponent {
+/** What a component is compiled from, besides the rest of its file. */
+interface ComponentContent {
   /** `HmrComponent.fingerprint`. Unset when the pages can have different ones. */
   fingerprint: string | undefined
   /** The text of each template, and the CSS of each stylesheet, by the path. */
   resources: Map<string, string | undefined>
   /** The CSS of its inline styles, or of all in its file. Unset when the pages can have another. */
   inlineStyles: (InlineStyle & { css: string | undefined })[]
+}
+
+/** What the open pages have of a component. */
+interface LiveComponent extends ComponentContent {
+  /** What the pages have that have loaded it since the last update was sent. */
+  loaded?: ComponentContent
   /** The timestamp of the last update that was sent before what a page loaded was compiled. */
   compiledAfter?: number
-  /** Of one that was sent while that was compiled: the page may have what was before the edit. */
+  /**
+   * Of one that was sent while that was compiled, or that has what is not in it: the page may have
+   * what was before the edit.
+   */
   outdatedBy?: number
+}
+
+/** An update of a component that a page got. */
+interface ServedUpdate {
+  timestamp: number
+  /** Empty for one that failed. */
+  hmrModule: string
+  content: ComponentContent | undefined
+  /** When that was done, as `performance.now()`. */
+  compiledAt: number
 }
 
 const findStyle = <T extends InlineStyle>(styles: T[], { source, templateUrl }: InlineStyle) =>
@@ -1730,7 +1749,7 @@ function pluginsOfBuild(options: PluginOptions, shared: SharedState): Plugin[] {
   // The last update of each component that was consumed. Every open page asks for
   // it, with the timestamp it was told (one that loads the component asks with
   // the current time).
-  const servedHmrUpdates = new Map<string, { timestamp: number; hmrModule: string }>()
+  const servedHmrUpdates = new Map<string, ServedUpdate>()
   let lastTimestamp = 0
 
   function dropUpdate(componentId: string): void {
@@ -1821,21 +1840,30 @@ function pluginsOfBuild(options: PluginOptions, shared: SharedState): Plugin[] {
     ])
   }
 
-  // A page has `added` of a component from now on. Another one can still have
-  // it from before an edit that is not dispatched yet.
-  function addLiveComponent(componentId: string, added: LiveComponent): void {
-    const live = liveComponents.get(componentId)
-    if (live) {
-      if (live.fingerprint !== added.fingerprint) added.fingerprint = undefined
-      for (const [path, text] of added.resources) {
-        if (live.resources.get(path) !== text) added.resources.set(path, undefined)
-      }
-      added.inlineStyles = added.inlineStyles.map((style) => {
-        const known = findStyle(live.inlineStyles, style)
-        return known && known.css !== style.css ? { ...style, css: undefined } : style
-      })
+  // What the pages have when some have `live` of a component and others `added`,
+  // and whether that is the same.
+  function mergeContent(
+    live: ComponentContent | undefined,
+    added: ComponentContent,
+  ): { merged: ComponentContent; isSame: boolean } {
+    if (!live) return { merged: added, isSame: true }
+    let isSame = true
+    const ofBoth = (known: string | undefined, text: string | undefined) => {
+      if (known === text) return text
+      isSame = false
+      return undefined
     }
-    liveComponents.set(componentId, { ...live, ...added })
+    const merged: ComponentContent = {
+      fingerprint: ofBoth(live.fingerprint, added.fingerprint),
+      resources: new Map(
+        [...added.resources].map(([path, text]) => [path, ofBoth(live.resources.get(path), text)]),
+      ),
+      inlineStyles: added.inlineStyles.map((style) => {
+        const known = findStyle(live.inlineStyles, style)
+        return known ? { ...style, css: ofBoth(known.css, style.css) } : style
+      }),
+    }
+    return { merged, isSame }
   }
 
   // The timestamp of the last update of a component that the pages were told of.
@@ -2526,6 +2554,7 @@ function pluginsOfBuild(options: PluginOptions, shared: SharedState): Plugin[] {
     const timestamp = Math.max(Date.now(), lastTimestamp + 1)
     lastTimestamp = timestamp
     pendingHmrUpdates.set(componentId, timestamp)
+    delete liveComponents.get(componentId)?.loaded
     updateErrors.delete(componentId)
 
     // Invalidate the component's module so the next request reads fresh
@@ -3192,15 +3221,25 @@ function pluginsOfBuild(options: PluginOptions, shared: SharedState): Plugin[] {
             const isOutdated = () => (servedHmrUpdates.get(componentId)?.timestamp ?? 0) > timestamp
 
             // Not one of an edit since then: this may be from before it.
-            const consume = (hmrModule: string, live?: LiveComponent) => {
+            const consume = (hmrModule: string, live?: ComponentContent) => {
               if (pendingHmrUpdates.get(componentId) !== timestamp) return
               pendingHmrUpdates.delete(componentId)
-              servedHmrUpdates.set(componentId, { timestamp, hmrModule })
+              servedHmrUpdates.set(componentId, {
+                timestamp,
+                hmrModule,
+                content: live,
+                compiledAt: performance.now(),
+              })
               if (!live) return
               const known = liveComponents.get(componentId)
-              if (known?.outdatedBy === timestamp) addLiveComponent(componentId, live)
-              // Else all pages have it, or the same from a load since the edit.
-              else liveComponents.set(componentId, { ...known, ...live })
+              // All pages have it now, besides one that has loaded the component since it was sent.
+              // That can be from what the files were before another edit.
+              const { merged, isSame } = mergeContent(known?.loaded, live)
+              liveComponents.set(componentId, {
+                ...known,
+                ...merged,
+                ...(!isSame && { outdatedBy: timestamp }),
+              })
             }
 
             // Show the errors in the page, which goes on with the component it
@@ -3422,6 +3461,7 @@ function pluginsOfBuild(options: PluginOptions, shared: SharedState): Plugin[] {
             return
           }
           const compiledAfter = lastTimestamp
+          const startedAt = performance.now()
 
           if (pluginOptions.compilationMode === 'partial') transformedTsIds.add(id)
 
@@ -3878,13 +3918,27 @@ function pluginsOfBuild(options: PluginOptions, shared: SharedState): Plugin[] {
                   styleUrls: component.styleUrls,
                 }
                 hmrResourceUrls.set(componentId, urls)
-                const update = updateOf(componentId)
-                addLiveComponent(componentId, {
+                const added: ComponentContent = {
                   fingerprint: component.fingerprint,
                   resources: resourceTexts(id, urls, plainResources(resources)),
                   inlineStyles: plainResources(resources).processedStyles ?? [],
+                }
+                const served = servedHmrUpdates.get(componentId)
+                const isOther = served?.content && !mergeContent(served.content, added).isSame
+                // The files have changed since the last update. It would undo that.
+                if (isOther && served.compiledAt < startedAt) servedHmrUpdates.delete(componentId)
+                // It can also have an edit from after this one was begun. The other pages have it
+                // with that, so that none is sent when the watcher reports the edit.
+                const isBehind = isOther && served.compiledAt >= startedAt
+                const update = updateOf(componentId)
+                // Another page can still have it from before an edit that is not dispatched yet.
+                const live = liveComponents.get(componentId)
+                liveComponents.set(componentId, {
+                  ...live,
+                  ...mergeContent(live, added).merged,
+                  loaded: mergeContent(live?.loaded, added).merged,
                   compiledAfter,
-                  ...(update > compiledAfter && { outdatedBy: update }),
+                  ...((update > compiledAfter || isBehind) && { outdatedBy: update }),
                 })
               }
             }
