@@ -1974,7 +1974,9 @@ pub(super) fn find_class<'p, 'a>(program: &'p Program<'a>, name: &str) -> Option
 }
 
 /// The classes `program` declares at the top level.
-fn top_level_classes<'p, 'a>(program: &'p Program<'a>) -> impl Iterator<Item = &'p Class<'a>> {
+pub(super) fn top_level_classes<'p, 'a>(
+    program: &'p Program<'a>,
+) -> impl Iterator<Item = &'p Class<'a>> {
     program.body.iter().filter_map(|stmt| match stmt {
         Statement::ClassDeclaration(class) => Some(&**class),
         Statement::ExportDeclaration(decl) => match &decl.declaration {

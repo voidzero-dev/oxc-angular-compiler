@@ -2002,6 +2002,18 @@ pub(crate) trait ImportValueResolver {
         None
     }
 
+    /// [`HostDirectiveWalk::is_circular`] for the class `target`.
+    ///
+    /// [`HostDirectiveWalk::is_circular`]: crate::component::HostDirectiveWalk::is_circular
+    fn is_circular_host(
+        &self,
+        target: &ForeignRef,
+        walk: &mut crate::component::HostDirectiveWalk,
+    ) -> bool {
+        let _ = (target, walk);
+        false
+    }
+
     /// What the class or function `target` is to an input `transform`. `None`
     /// when it can't be read.
     fn transform_function(&self, target: &ForeignRef) -> Option<TransformFunction> {

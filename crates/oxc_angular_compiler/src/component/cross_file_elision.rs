@@ -349,6 +349,10 @@ impl ImportValueResolver for ParsedFileResolver {
         self.inner.upgrade()?.host_directive(target, implicit_standalone, depth)
     }
 
+    fn is_circular_host(&self, target: &ForeignRef, walk: &mut super::HostDirectiveWalk) -> bool {
+        self.inner.upgrade().is_some_and(|inner| inner.is_circular_host(target, walk))
+    }
+
     fn transform_function(&self, target: &ForeignRef) -> Option<TransformFunction> {
         self.inner.upgrade()?.transform_function(target)
     }
@@ -424,6 +428,10 @@ impl ImportValueResolver for CrossFileResolver {
         self.inner.host_directive(target, implicit_standalone, depth)
     }
 
+    fn is_circular_host(&self, target: &ForeignRef, walk: &mut super::HostDirectiveWalk) -> bool {
+        self.inner.is_circular_host(target, walk)
+    }
+
     fn transform_function(&self, target: &ForeignRef) -> Option<TransformFunction> {
         self.inner.transform_function(target)
     }
@@ -474,6 +482,19 @@ fn declaration_value<'a>(
         evaluator.evaluate_name(allocator.alloc_str(name))
     };
     Some(evaluator.follow(value, members.iter().map(String::as_str)))
+}
+
+/// The class `name` of `program`, or the one it exports by default for `"default"`.
+fn class_or_default<'a>(program: &'a Program<'a>, name: &str) -> Option<&'a Class<'a>> {
+    ng_module_scope::find_class(program, name).or_else(|| {
+        program.body.iter().filter(|_| name == "default").find_map(|stmt| match stmt {
+            Statement::ExportDefaultDeclaration(decl) => match &decl.declaration {
+                ExportDefaultDeclarationKind::ClassDeclaration(class) => Some(&**class),
+                _ => None,
+            },
+            _ => None,
+        })
+    })
 }
 
 /// The [`ClassUse`] of the class `local` declares in `program` (`"default"`
@@ -1553,18 +1574,31 @@ impl Inner {
         let [name] = target.path.as_slice() else { return None };
         self.value_dependencies.borrow_mut().insert(target.file.clone());
         self.parsed_file(&target.file)?.with(|allocator, program, consts| {
-            let class = ng_module_scope::find_class(program, name).or_else(|| {
-                program.body.iter().filter(|_| name == "default").find_map(|stmt| match stmt {
-                    Statement::ExportDefaultDeclaration(decl) => match &decl.declaration {
-                        ExportDefaultDeclarationKind::ClassDeclaration(class) => Some(&**class),
-                        _ => None,
-                    },
-                    _ => None,
-                })
-            })?;
+            let class = class_or_default(program, name)?;
             let source = program.source_text;
             let file = FileInfo { allocator, source, consts, implicit_standalone };
             super::host_directive(class, file, depth)
+        })
+    }
+
+    /// See [`ImportValueResolver::is_circular_host`].
+    fn is_circular_host(&self, target: &ForeignRef, walk: &mut super::HostDirectiveWalk) -> bool {
+        let ForeignRef { file, path, .. } = target;
+        let [name] = path.as_slice() else { return false };
+        if is_declaration_file(Path::new(file)) || in_node_modules(file) {
+            return false;
+        }
+        let leads_on = |facts: &FileFacts| facts.leads_to_directives;
+        // The facts are those of the file on disk.
+        if !self.value_facts_for(file, leads_on).is_some_and(|facts| leads_on(&facts))
+            && self.compiled_source(file).is_none()
+        {
+            return false;
+        }
+        self.parsed_file(file).is_some_and(|parsed| {
+            parsed.with(|_, program, consts| {
+                class_or_default(program, name).is_some_and(|class| walk.is_circular(class, consts))
+            })
         })
     }
 

@@ -51,7 +51,7 @@ pub(super) struct CtorState {
     /// not found within the step bound is kept too, which can only hide an
     /// error.
     ctors: RefCell<FxHashMap<(String, String), Option<InheritedCtor>>>,
-    /// The bases being read: an `extends` cycle across files has no constructor.
+    /// The bases being read, which can lead back to themselves.
     visiting: RefCell<FxHashSet<(String, String)>>,
 }
 
@@ -88,7 +88,7 @@ impl CrossFileAnalyzer {
             return ctor.clone();
         }
         if !inner.ctor.visiting.borrow_mut().insert(key.clone()) {
-            return None;
+            return Some(InheritedCtor { class_name: key.1, kind: CtorKind::Circular });
         }
         let ctor = self.exported_ctor(&key.0, &key.1, base.steps_left, strict);
         inner.ctor.visiting.borrow_mut().remove(&key);

@@ -5,11 +5,12 @@
 
 use oxc_allocator::Allocator;
 use oxc_angular_compiler::{
-    CompilationMode, ComponentHmrUpdateInput, TransformOptions, compile_component_hmr_update,
-    extract_component_resource_urls, transform_angular_file,
+    AngularVersion, CompilationMode, ComponentHmrUpdateInput, TransformOptions,
+    compile_component_hmr_update, extract_component_resource_urls, transform_angular_file,
 };
 use oxc_diagnostics::Severity;
 
+const RANGE_ERROR: &str = "RangeError: Maximum call stack size exceeded";
 const IMPORTS: &str = "import {Component, Directive, NgModule, Pipe, Injectable, Input, ViewChild, forwardRef} from '@angular/core';\n";
 
 /// `shape(i, j)` for each of the `steps`, where `j` is the step after `i`, and the first after the
@@ -222,6 +223,84 @@ fn the_other_entries_end_for_a_value_that_needs_itself() {
     }
 }
 
+/// ngtsc follows such bases forever. TypeScript has the error.
+#[test]
+fn a_class_that_extends_itself_is_an_error() {
+    for (decorator, first) in [
+        ("@Component({selector: 'a-a', template: ''}) ", "A"),
+        ("@Directive({selector: '[a]'}) ", "E1"),
+        ("@Injectable() ", "(E1 as any)"),
+    ] {
+        for steps in 1..=4 {
+            let bases = chain(steps, |i, j| format!("class E{i} extends E{j} {{}}"));
+            let source = format!("{IMPORTS}{bases}{decorator}class A extends {first} {{}}\n");
+            let found = diagnostics("a.ts", &source, &TransformOptions::default());
+            let [(Severity::Error, message)] = &found[..] else { panic!("{source}{found:?}") };
+            let text = "' is referenced directly or indirectly in its own base expression.";
+            assert!(message.ends_with(text), "{message}");
+        }
+    }
+}
+
+/// ngtsc's stack ends in `HostDirectivesResolver`: from v21 for each of these directives,
+/// before that only for a component that uses one.
+#[test]
+fn host_directives_that_lead_back_to_themselves_are_an_error() {
+    let hosts = |steps: usize| {
+        chain(steps, |i, next| {
+            format!(
+                "@Directive({{selector: '[e{i}]', hostDirectives: [forwardRef(() => E{next})]}}) \
+                 export class E{i} {{}}"
+            )
+        })
+    };
+    let by_its_base = "@Directive({selector: '[b]', hostDirectives: [forwardRef(() => E1)]}) \
+                       export class B {}\n\
+                       @Directive({selector: '[e]'}) export class E1 extends B {}\n";
+    let used = "@Directive({selector: '[u]', hostDirectives: [E1]}) export class U {}\n";
+    for (code, count) in [
+        (hosts(1), 1),
+        (hosts(2), 2),
+        (hosts(3), 3),
+        (hosts(4), 4),
+        (hosts(3) + used, 4),
+        (by_its_base.into(), 1),
+        ("@Directive({selector: '[a]'}) export class E1 {}\n".to_string() + used, 0),
+    ] {
+        let source = format!("{IMPORTS}{code}");
+        for (major, severity) in
+            [(19, Severity::Warning), (20, Severity::Warning), (21, Severity::Error)]
+        {
+            let options = TransformOptions {
+                angular_version: Some(AngularVersion::new(major, 0, 0)),
+                ..Default::default()
+            };
+            let allocator = Allocator::default();
+            let result = transform_angular_file(&allocator, "a.ts", &source, Some(&options), None);
+            let found: Vec<_> =
+                result.diagnostics.iter().map(|e| (e.severity, &*e.message)).collect();
+            assert_eq!(found, vec![(severity, RANGE_ERROR); count], "{major} {source}");
+        }
+    }
+}
+
+/// Each class of 40 has the two after it: there are 2^40 ways to the last one.
+#[test]
+fn host_directives_with_many_ways_to_a_class_are_read_once() {
+    let classes = chain(40, |i, next| {
+        let next = if next > i { format!("P{next}, Q{next}") } else { String::new() };
+        ["P", "Q"]
+            .map(|class| {
+                format!("@Directive({{hostDirectives: [{next}]}}) export class {class}{i} {{}}\n")
+            })
+            .concat()
+    });
+    let source = format!("{IMPORTS}{classes}");
+    let allocator = Allocator::default();
+    let result = transform_angular_file(&allocator, "a.ts", &source, None, None);
+    assert!(result.diagnostics.is_empty(), "{:?}", result.diagnostics);
+}
+
 #[test]
 fn a_list_behind_many_others_is_read() {
     for steps in [3, 20, 400] {
@@ -329,6 +408,62 @@ mod files {
     /// The modules `f1.ts` to `f{steps}.ts`.
     fn modules(steps: usize, module: impl Fn(usize) -> String) -> Vec<(String, String)> {
         (1..=steps).map(|i| (format!("f{i}.ts"), module(i))).collect()
+    }
+
+    #[test]
+    fn a_class_that_extends_itself_through_other_files_is_an_error() {
+        for steps in 1..=4 {
+            let files = modules(steps, |i| {
+                let next = i % steps + 1;
+                format!("import {{E as F}} from './f{next}';\nexport class E extends F {{}}\n")
+            });
+            let source = format!(
+                "{IMPORTS}import {{E}} from './f1';\n\
+                 @Directive({{selector: '[a]'}}) export class A extends E {{}}\n"
+            );
+            let message = "'E' is referenced directly or indirectly in its own base expression.";
+            assert_eq!(compile(&files, &source, CompilationMode::Full), [message], "{steps}");
+        }
+    }
+
+    #[test]
+    fn host_directives_that_lead_back_through_other_files_are_an_error() {
+        // The last module of the third shape has a base class with the host directive.
+        let shapes: [fn(usize, usize) -> String; 3] = [
+            |_, _| "@Directive({hostDirectives: [forwardRef(() => F)]}) export class E {}".into(),
+            |_, _| "@Directive({hostDirectives: [{directive: F}]}) export class E {}".into(),
+            |i, steps| {
+                let base = "@Directive({hostDirectives: [F]}) class B {}\n\
+                            @Directive() export class E extends B {}";
+                let first = "@Directive({hostDirectives: [F]}) export class E {}";
+                if i == steps { base.into() } else { first.into() }
+            },
+        ];
+        let source = format!(
+            "{IMPORTS}import {{E}} from './f1';\n\
+             @Directive({{hostDirectives: [E]}}) export class A {{}}\n"
+        );
+        for shape in shapes {
+            for steps in 1..=4 {
+                let files = modules(steps, |i| {
+                    let next = i % steps + 1;
+                    format!("{IMPORTS}import {{E as F}} from './f{next}';\n{}\n", shape(i, steps))
+                });
+                let found = compile(&files, &source, CompilationMode::Full);
+                assert_eq!(found, [RANGE_ERROR], "{steps} {files:?}");
+            }
+        }
+        // Two ways lead from each of 40 to the next one, and none back.
+        let files = modules(40, |i| match i {
+            40 => format!("{IMPORTS}@Directive() export class E {{}}\nexport {{E as G}};\n"),
+            _ => format!(
+                "{IMPORTS}import {{E as F, G}} from './f{}';\n\
+                 @Directive({{hostDirectives: [F, H]}}) export class E {{}}\n\
+                 @Directive({{hostDirectives: [F, G]}}) class H {{}}\nexport {{H as G}};\n",
+                i + 1
+            ),
+        });
+        assert_eq!(compile(&files, &source, CompilationMode::Full), [""; 0]);
     }
 
     /// Two ways lead from each module to the next one, and none to `T`.

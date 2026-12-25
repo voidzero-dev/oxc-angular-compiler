@@ -7109,7 +7109,11 @@ fn transform_angular_file_aot(
                     {
                         let consts = string_consts;
                         let file = FileInfo { allocator, source, consts, implicit_standalone };
-                        errors.extend(host_directive_errors(expr, file));
+                        let found = host_directive_errors(expr, file);
+                        let (warnings, found): (Vec<_>, Vec<_>) =
+                            found.into_iter().partition(|e| e.severity == Severity::Warning);
+                        result.diagnostics.extend(warnings);
+                        errors.extend(found);
                     }
                 }
                 errors.truncate(last.unwrap_or(errors.len()));

@@ -277,9 +277,15 @@ pub(super) fn service_error<'a>(
         );
     }
     // The `ɵfac` of a service has no deps: a parameter would be `undefined`.
+    let name = class.id.as_ref().map_or(class.span, |id| id.span);
     let has_ctor_params = match crate::util::find_constructor(class) {
         Some(ctor) => !ctor.value.params.items.is_empty() || ctor.value.params.rest.is_some(),
-        None => inherited_ctor().is_some_and(|ctor| ctor.kind != CtorKind::Empty),
+        None => match inherited_ctor() {
+            Some(ctor) if ctor.kind == CtorKind::Circular => {
+                return Some(ctor.circular_error(name));
+            }
+            ctor => ctor.is_some_and(|ctor| ctor.kind != CtorKind::Empty),
+        },
     };
     if has_ctor_params {
         return Some(
@@ -288,7 +294,7 @@ pub(super) fn service_error<'a>(
                 "@Service class cannot use constructor dependency injection. Use the `inject` \
                  function instead.",
             )
-            .with_label(class.id.as_ref().map_or(class.span, |id| id.span)),
+            .with_label(name),
         );
     }
     duplicate_prov(class, "Services").map(OxcDiagnostic::from)

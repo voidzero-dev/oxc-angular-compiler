@@ -23,7 +23,7 @@ use std::path::{Component, Path, PathBuf};
 use std::sync::{Arc, LazyLock, Mutex, OnceLock, PoisonError, RwLock};
 
 use oxc_allocator::Allocator;
-use oxc_ast::ast::{Expression, Program, PropertyKey, StringLiteral};
+use oxc_ast::ast::{Class, Expression, Program, PropertyKey, StringLiteral};
 use oxc_ast_visit::Visit;
 use oxc_parser::Parser;
 use oxc_resolver::{
@@ -36,6 +36,7 @@ use rustc_hash::FxHashMap;
 use super::const_enums::{EnumShape, collect_enum_shape};
 use super::ng_module_scope::{
     ExportNames, FileExports, ReadBindings, ReadDeclaration, collect_file_exports, in_node_modules,
+    top_level_classes,
 };
 use super::{
     CrossFileAnalyzer, ExportInfo, FxIndexMap, dts_lookup, exports_of, is_declaration_file,
@@ -43,7 +44,7 @@ use super::{
 };
 use crate::component::AngularVersion;
 use crate::component::tsconfig_lib::property;
-use crate::directive::{StaticValue, TransformFunction};
+use crate::directive::{StaticValue, TransformFunction, class_decorator_config, config_property};
 use crate::util::file_stamp::FileStamp;
 use crate::util::read_text::{Resolver, read_text};
 
@@ -71,6 +72,8 @@ pub(super) struct FileFacts {
     pub(super) bindings: FileExports,
     /// Its types and `const enum`s; `None` when it can't be parsed.
     pub(super) shape: Option<EnumShape>,
+    /// Whether it declares a directive that has host directives or a base class.
+    pub(super) leads_to_directives: bool,
 }
 
 impl FileFacts {
@@ -122,8 +125,18 @@ impl FileFacts {
             exports: exports_of(program),
             bindings: collect_file_exports(program),
             shape: (!is_broken).then(|| collect_enum_shape(program)),
+            leads_to_directives: top_level_classes(program).any(leads_to_directives),
         }
     }
+}
+
+/// Whether `class` has a decorator and a base class or host directives.
+fn leads_to_directives(class: &Class<'_>) -> bool {
+    class.decorators.iter().any(|decorator| {
+        class.heritage.is_some()
+            || class_decorator_config(decorator)
+                .is_some_and(|config| config_property(config, "hostDirectives").is_some())
+    })
 }
 
 /// A file of a [`Modules`], by its index there.

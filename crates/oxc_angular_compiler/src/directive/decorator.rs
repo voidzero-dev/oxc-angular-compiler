@@ -2221,6 +2221,10 @@ pub fn inherited_ctor_errors<'a>(
         return errors;
     }
     let Some(ctor) = inherited() else { return errors };
+    if ctor.kind == CtorKind::Circular {
+        errors.push(ctor.circular_error(id.span));
+        return errors;
+    }
     let (name, base_name) = (id.name.as_str(), &ctor.class_name);
     for kind in kinds {
         let (code, message) = match ctor.kind {
@@ -2278,6 +2282,19 @@ pub struct InheritedCtor {
     pub kind: CtorKind,
 }
 
+impl InheritedCtor {
+    /// TypeScript's TS2506 for the bases of the class at `span`, which lead back to
+    /// [`Self::class_name`]: ngtsc follows them forever.
+    #[cold]
+    pub fn circular_error(&self, span: Span) -> OxcDiagnostic {
+        OxcDiagnostic::error(format!(
+            "'{}' is referenced directly or indirectly in its own base expression.",
+            self.class_name
+        ))
+        .with_label(span)
+    }
+}
+
 /// What ngtsc's checks need of an inherited constructor.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CtorKind {
@@ -2290,6 +2307,8 @@ pub enum CtorKind {
     /// Like `Decorated`, and a parameter has no DI token: ngtsc's
     /// `InjectableClassRegistry` holds the class with `ctorDeps: 'invalid'`.
     Invalid,
+    /// There is none: the class extends itself, directly or through others.
+    Circular,
 }
 
 /// The file the walk of [`inherited_ctor`] is in.
@@ -2345,9 +2364,13 @@ pub fn first_ctor<'a>(
         if let Some(ctor) = find_ctor(current) {
             break ctor;
         }
-        steps_left = steps_left.checked_sub(1)?;
+        let base = |class| base_class(class, &evaluator, consts, scope.full.map(|(_, s)| s));
+        let Some(steps) = steps_left.checked_sub(1) else {
+            return circular_base(current, &base);
+        };
+        steps_left = steps;
         // `readBaseClass`: anything but a class stops the walk.
-        match base_class(current, &evaluator, consts, scope.full.map(|(_, scope)| scope))? {
+        match base(current)? {
             BaseClass::Local(base) => current = base,
             BaseClass::Imported { module, path } => {
                 return imported(ImportedBase { module, path, steps_left });
@@ -2370,6 +2393,22 @@ pub fn first_ctor<'a>(
         CtorKind::Decorated
     };
     Some(InheritedCtor { class_name: current.id.as_ref()?.name.to_string(), kind })
+}
+
+/// The class that the bases of `start` in its file lead to twice.
+#[cold]
+fn circular_base<'a>(
+    start: &'a Class<'a>,
+    base: &dyn Fn(&'a Class<'a>) -> Option<BaseClass<'a>>,
+) -> Option<InheritedCtor> {
+    let mut seen = rustc_hash::FxHashSet::default();
+    let mut current = start;
+    while seen.insert(std::ptr::from_ref(current)) {
+        let Some(BaseClass::Local(base)) = base(current) else { return None };
+        current = base;
+    }
+    let class_name = current.id.as_ref()?.name.to_string();
+    Some(InheritedCtor { class_name, kind: CtorKind::Circular })
 }
 
 /// Whether ngtsc has the constructor of `class` in its
