@@ -6,6 +6,7 @@ import {
   constants,
   existsSync,
   readFileSync,
+  renameSync,
   rmSync,
   statSync,
   symlinkSync,
@@ -18,7 +19,7 @@ import { describe, expect, it, onTestFinished, vi } from 'vitest'
 
 import { parseNgcArguments } from '../vite-plugin/type-check/arguments.js'
 import { watchFiles } from '../vite-plugin/type-check/watch-files.js'
-import { createProject } from './type-check-project.js'
+import { createProject, type TypeCheckProject } from './type-check-project.js'
 
 // `ngc` takes a few seconds on a busy machine.
 vi.setConfig({ testTimeout: 60_000 })
@@ -241,6 +242,27 @@ describe('oxc-ngc', () => {
   })
 })
 
+/** Watches a project, and collects the names of the files that it is told of. */
+function watchFilesOf(project: TypeCheckProject) {
+  const changed = new Set<string>()
+  const onChange = (path: string) => {
+    changed.add(path.replaceAll('\\', '/').slice(project.root.length + 1))
+  }
+  const isIgnored = (name: string) => name === 'node_modules'
+  const watcher = watchFiles(project.root, isIgnored, onChange, () => {})
+  onTestFinished(() => watcher.close())
+  /** Waits until these are told, and returns all that were. */
+  const waitFor = async (expected: string[]) => {
+    // The system can also tell what was written before.
+    const areFound = () => expect([...changed]).toEqual(expect.arrayContaining(expected))
+    await vi.waitFor(areFound, { timeout: 20_000, interval: 20 })
+    const names = [...changed]
+    changed.clear()
+    return names
+  }
+  return { waitFor }
+}
+
 describe('watchFiles', () => {
   it('follows links', async () => {
     const outside = createProject({ 'shared/a.ts': '', 'shared/deep/b.ts': '', 'c.html': '' })
@@ -258,20 +280,10 @@ describe('watchFiles', () => {
       files.push('src/c.html')
     }
 
-    const changed = new Set<string>()
-    const watcher = watchFiles(
-      project.root,
-      (name) => name === 'node_modules',
-      (path) => changed.add(path.replaceAll('\\', '/').slice(project.root.length + 1)),
-      () => {},
-    )
-    onTestFinished(() => watcher.close())
-    // The system can also tell what was written before.
+    const watched = watchFilesOf(project)
     const waitFor = async (expected: string[]) => {
-      const areFound = () => expect([...changed]).toEqual(expect.arrayContaining(expected))
-      await vi.waitFor(areFound, { timeout: 20_000, interval: 20 })
-      expect([...changed].filter((path) => /root|again/.test(path))).toEqual([])
-      changed.clear()
+      const names = await watched.waitFor(expected)
+      expect(names.filter((path) => /root|again/.test(path))).toEqual([])
     }
     for (const file of files) project.write(file, 'changed')
     await waitFor(files)
@@ -280,6 +292,18 @@ describe('watchFiles', () => {
     await waitFor(['src/shared/new/e.ts'])
     rmSync(project.path('src/shared'))
     await waitFor(['src/shared/a.ts', 'src/shared/deep/b.ts', 'src/shared/new/e.ts'])
+  })
+
+  it('tells of a file in place of a directory, and the other way around', async () => {
+    const project = createProject({ 'src/a.ts': '', 'src/b.ts/c.ts': '' })
+    const { waitFor } = watchFilesOf(project)
+    renameSync(project.path('src/a.ts'), project.path('src/old-a.ts'))
+    project.write('src/a.ts/d.ts', '')
+    renameSync(project.path('src/b.ts'), project.path('src/old-b.ts'))
+    project.write('src/b.ts', '')
+    await waitFor(['src/a.ts', 'src/a.ts/d.ts', 'src/b.ts/c.ts', 'src/b.ts'])
+    project.remove('src/b.ts')
+    await waitFor(['src/b.ts'])
   })
 })
 

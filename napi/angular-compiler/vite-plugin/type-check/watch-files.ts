@@ -136,15 +136,17 @@ export function watchFiles(
   const update = (path: string) => {
     const stats = statsOf(path)
     if (stats?.isDirectory()) {
+      // A file that was there before.
+      if (removeFile(path)) onChange(path)
       const known = directories.get(path)
       // A link that leads somewhere else now.
       if (known !== undefined && realOf(path) !== known.real) removeDirectory(path)
       return scan(path)
     }
+    removeDirectory(path)
     const wasFile = removeFile(path)
     if (stats) add(path, isLink(path))
     if (stats || wasFile) onChange(path)
-    removeDirectory(path)
   }
 
   scan(root, true)
