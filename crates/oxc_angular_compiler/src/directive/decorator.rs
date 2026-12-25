@@ -435,6 +435,15 @@ impl<'a> StringConsts<'a> {
         false
     }
 
+    /// Whether the classes are checked for the index of a project, and not compiled (see
+    /// [`ImportValueResolver::checks_only`](super::evaluator::ImportValueResolver::checks_only)).
+    pub(crate) fn checks_only(&self) -> bool {
+        #[cfg(feature = "cross_file_elision")]
+        return self.resolver.as_deref().is_some_and(|resolver| resolver.checks_only());
+        #[cfg(not(feature = "cross_file_elision"))]
+        false
+    }
+
     /// Attach an import value resolver (see [`Self::resolver`]).
     #[cfg(feature = "cross_file_elision")]
     pub(crate) fn with_resolver(
@@ -1059,14 +1068,20 @@ fn imported_transform_error(
     span: Span,
     consts: &StringConsts<'_>,
 ) -> Option<FatalError> {
-    let computed = matches!(
-        transform.value,
-        Value::Reference {
-            kind: RefKind::Import { namespace_member: false, local: None, target: None, .. },
-            ..
-        }
-    );
-    computed.then(|| unread_error(subject, &transform.value, span, consts))
+    let Value::Reference {
+        kind: RefKind::Import { namespace_member, local: None, target: None, .. },
+        ..
+    } = transform.value
+    else {
+        return None;
+    };
+    let is_unread = if consts.checks_only() {
+        // The index waits for the other files. Then ngtsc has no value for it either.
+        !consts.reads_imports()
+    } else {
+        !namespace_member
+    };
+    is_unread.then(|| unread_error(subject, &transform.value, span, consts))
 }
 
 /// Whether [`transform_expression`] has no expression to emit for a transform
@@ -1074,6 +1089,7 @@ fn imported_transform_error(
 /// in (see [`scoped_transform_error`]).
 fn is_out_of_scope(transform: &Prop<'_>, consts: &StringConsts<'_>) -> bool {
     transform.expr.is_some()
+        && !consts.checks_only()
         && transform.origin.is_none()
         && reference_identity(transform, consts).is_none()
 }
@@ -1248,6 +1264,9 @@ fn parse_input_object<'a>(
             let value = other.unwrap_or(&Value::Undefined);
             let error = io_error("inputs", message, value, span, consts);
             return Some(match prop.and_then(|prop| prop.expr) {
+                _ if consts.checks_only() => {
+                    error.about(span, &[&position.to_string(), "name"], false)
+                }
                 Some(expr) => error.traced(value, expr, &Evaluator::new(consts)),
                 None => error,
             });
@@ -3318,7 +3337,7 @@ fn evaluate_host_metadata_uncached<'a>(
         let dynamic = value.is_dynamic()
             || (value.is_unread_import()
                 && !(is_unread && last.origin.is_some_and(|o| consts.scope().names_import(o))))
-            || matches!(value, Value::Function(_));
+            || matches!(value, Value::Function(_) | Value::ForeignFunction(_));
         match value {
             Value::String(s) => entries.push((alloc(&prop.key), HostValue::String(alloc(s)))),
             // A plain attribute's dynamic value is emitted as it is written
@@ -3361,7 +3380,7 @@ fn evaluate_host_metadata_uncached<'a>(
                 }
             }
             _ => {
-                return Err(value_error(
+                let error = value_error(
                     &subject,
                     || {
                         "Decorator host metadata must be a string -> string object, but found \
@@ -3371,7 +3390,12 @@ fn evaluate_host_metadata_uncached<'a>(
                     value,
                     expr.span(),
                     consts,
-                ));
+                );
+                // Of a member of an enum it is about the value that this has.
+                return Err(match &last.value {
+                    Value::Enum { .. } => error,
+                    value => error.traced_part(value, expr, &[&prop.key], &evaluator),
+                });
             }
         }
     }

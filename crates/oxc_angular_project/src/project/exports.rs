@@ -22,7 +22,8 @@ use rustc_hash::{FxHashMap, FxHashSet};
 use super::Project;
 use crate::ids::{ClassId, FileId};
 use crate::record::{
-    Declaration, DeclarationKind, ExportTarget, FileRecord, Name, Root, StaticMember, SymbolRef,
+    Declaration, DeclarationKind, ExportTarget, FileRecord, Name, OwningModule, Root, StaticMember,
+    SymbolRef,
 };
 use crate::reference::Owner;
 
@@ -320,12 +321,11 @@ impl Project {
             Root::Declaration(name) => own(self.declared(file, name)?),
             Root::Global(name) => Symbol { owner: Owner::Ambient, ..own(SymbolKind::Global(name)) },
             Root::TypeParameter(_) => return None,
-            Root::Foreign { file: target, name, specifier } => {
-                visit(*target);
-                let owner = specifier
-                    .as_deref()
-                    .map_or(Owner::None, |specifier| Owner::Module { specifier, from: file });
-                Symbol { file: *target, kind: self.declared(*target, name)?, owner }
+            Root::Foreign(foreign) => {
+                let origin = foreign.origin;
+                visit(origin.file);
+                let kind = kind_of(origin.file, &foreign.declaration);
+                Symbol { file: origin.file, kind, owner: self.owner(origin.owner) }
             }
             Root::Import(index) => {
                 let record = self.record(file)?;
@@ -367,16 +367,33 @@ impl Project {
     }
 
     /// An export of a file, by its name.
-    pub(crate) fn export<'p>(&'p self, file: FileId, name: &'p Name) -> Option<Symbol<'p>> {
+    pub(crate) fn export(&self, file: FileId, name: &str) -> Option<Symbol<'_>> {
         let module = Symbol { file, kind: SymbolKind::Module, owner: Owner::None };
         self.exported(module, name, &mut |_| {})
     }
 
+    /// The module that something of another file is known by.
+    pub(crate) fn owner(&self, owner: Option<OwningModule>) -> Owner<'_> {
+        let module = |owner: OwningModule| {
+            let specifier = self.record(owner.from)?.modules.get(owner.module as usize)?;
+            Some(Owner::Module { specifier, from: owner.from })
+        };
+        owner.and_then(module).unwrap_or(Owner::None)
+    }
+
+    /// The same for a record.
+    pub(crate) fn owning_module(&self, owner: Owner<'_>) -> Option<OwningModule> {
+        let Owner::Module { specifier, from } = owner else { return None };
+        let mut modules = (0..).zip(&self.record(from)?.modules);
+        let (module, _) = modules.find(|(_, module)| *module == specifier)?;
+        Some(OwningModule { from, module })
+    }
+
     /// An export of a module, by its name.
-    fn exported<'p>(
+    pub(crate) fn exported<'p>(
         &'p self,
         module: Symbol<'p>,
-        name: &'p Name,
+        name: &str,
         visit: &mut dyn FnMut(FileId),
     ) -> Option<Symbol<'p>> {
         let exports = self.exports(module.file);
@@ -404,9 +421,24 @@ impl Project {
     pub(crate) fn declared(&self, file: FileId, name: &str) -> Option<SymbolKind<'_>> {
         Some(kind_of(file, self.record(file)?.declaration(name)?))
     }
+
+    /// Something that a namespace of a file exports.
+    pub(crate) fn member_of_namespace<'p>(
+        &'p self,
+        file: FileId,
+        members: &'p [Declaration],
+        name: &str,
+    ) -> Option<SymbolKind<'p>> {
+        member(file, members, name)
+    }
 }
 
 impl ExportMap {
+    /// The names of the exports in the order of upstream's map (`getExportsOfModule`).
+    pub(crate) fn ordered_names(&self) -> impl Iterator<Item = &Name> {
+        self.order.iter()
+    }
+
     /// An export by its name. A file with `export = X` has that as its default export, and what X has
     /// as the others.
     fn get(&self, name: &str) -> Option<&ExportedSymbol> {

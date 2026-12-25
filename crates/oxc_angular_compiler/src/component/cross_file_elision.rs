@@ -414,7 +414,7 @@ impl ImportValueResolver for CrossFileResolver {
 
 /// A reference to what `path` names in `file` (see [`ForeignRef`]).
 fn reference(file: String, path: Vec<String>) -> StaticValue {
-    StaticValue::Reference(Arc::new(ForeignRef { file, path, owner: None }))
+    StaticValue::Reference(Arc::new(ForeignRef { file, path, owner: None, is_named: false }))
 }
 
 /// `value`, read through an import of `module`, which is the owner of its
@@ -1422,7 +1422,7 @@ impl Inner {
         let file = self.value_module(&path_text(from_file), module)?;
         self.value_facts(&file)?;
         let owner = (!ng_module_scope::is_relative(module)).then(|| module.to_string());
-        Some(ForeignRef { file, path: Vec::new(), owner })
+        Some(ForeignRef { file, path: Vec::new(), owner, is_named: false })
     }
 
     /// [`Self::eval_export`] without the memo: evaluate the named binding in

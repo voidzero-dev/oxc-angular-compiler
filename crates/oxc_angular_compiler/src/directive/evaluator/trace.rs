@@ -106,6 +106,9 @@ impl FatalError {
         path: &[&str],
         evaluator: &Evaluator<'_, 'a>,
     ) -> Self {
+        if evaluator.consts.checks_only() {
+            return self.about(expr.span(), path, false);
+        }
         if !is_dynamic(value) {
             return self;
         }
@@ -119,7 +122,10 @@ const COMPLEX_FUNCTION: &str = "Unable to evaluate function call of complex func
 
 /// Whether `value` is one of ngtsc's `DynamicValue`s for certain.
 fn is_dynamic(value: &Value<'_>) -> bool {
-    matches!(value, Value::Dynamic | Value::Function(_) | Value::Forward(_))
+    matches!(
+        value,
+        Value::Dynamic | Value::Function(_) | Value::ForeignFunction(_) | Value::Forward(_)
+    )
 }
 
 /// Reading it again takes one more evaluation at each step.

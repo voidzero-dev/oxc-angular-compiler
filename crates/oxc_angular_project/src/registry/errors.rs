@@ -14,12 +14,12 @@ use oxc_angular_binder::property_mapping::{ClassPropertyMapping, InputOrOutput};
 use rustc_hash::{FxHashMap, FxHashSet};
 
 use super::explained;
-use super::values::Resolved;
 use super::{
     ComponentScope, Dependency, DependencyKind, EmitInto, HostDirective, ImportFlags, NeededImport,
     NgModuleScope, Registry, ResolvedBase,
 };
 use crate::diagnostics::{Diagnostic, RelatedInformation};
+use crate::evaluator::Resolved;
 use crate::ids::{ClassId, FileId};
 use crate::inheritance::FlatDirective;
 use crate::project::Project;
@@ -34,6 +34,7 @@ const INJECTABLE_INHERITS_INVALID_CONSTRUCTOR: u32 = 2016;
 const SERVICE_CONSTRUCTOR_DI: u32 = 2028;
 const DIRECTIVE_MISSING_SELECTOR: u32 = 2004;
 const UNDECORATED_PROVIDER: u32 = 2005;
+const COMPONENT_INVALID_SHADOW_DOM_SELECTOR: u32 = 2009;
 const COMPONENT_IMPORT_NOT_STANDALONE: u32 = 2011;
 pub(super) const COMPONENT_UNKNOWN_IMPORT: u32 = 2012;
 const HOST_DIRECTIVE_INVALID: u32 = 2013;
@@ -43,6 +44,7 @@ const HOST_DIRECTIVE_UNDEFINED_BINDING: u32 = 2017;
 const HOST_DIRECTIVE_CONFLICTING_ALIAS: u32 = 2018;
 const HOST_DIRECTIVE_MISSING_REQUIRED_BINDING: u32 = 2019;
 const COMPONENT_UNKNOWN_DEFERRED_IMPORT: u32 = 2022;
+const NON_STANDALONE_NOT_ALLOWED: u32 = 2023;
 pub(super) const NGMODULE_INVALID_DECLARATION: u32 = 6001;
 const IMPORT_GENERATION_FAILURE: u32 = 3004;
 const NGMODULE_INVALID_IMPORT: u32 = 6002;
@@ -107,7 +109,9 @@ impl Origin<'_> {
     ) -> Diagnostic {
         let mut related = Vec::new();
         let reason = match value {
-            Resolved::Dynamic(_) => "Value could not be determined statically.".to_owned(),
+            Resolved::Dynamic(_) | Resolved::Function(_) => {
+                "Value could not be determined statically.".to_owned()
+            }
             Resolved::Class(class) => {
                 let record = self.project.incomplete_class(class.class);
                 let message = "Reference is declared here.".to_owned();
@@ -115,7 +119,9 @@ impl Origin<'_> {
                 related.push(RelatedInformation { file: class.class.file, range, message });
                 format!("Value is a reference to '{}'.", record.name)
             }
-            Resolved::Declaration { name } => format!("Value is a reference to '{name}'."),
+            Resolved::Declaration(declaration) => {
+                format!("Value is a reference to '{}'.", declaration.name)
+            }
             value => format!("Value is of type '{}'.", value.describe(self.project, 1)),
         };
         let message = format!("{message}\n  {reason}");
@@ -395,13 +401,17 @@ impl<'p> Registry<'p> {
     }
 
     /// Those that the file of a class decides.
-    fn add_errors(&self, class: ClassId, errors: &[ClassError], diagnostics: &mut Vec<Diagnostic>) {
-        diagnostics.extend(errors.iter().map(|error| {
-            let is_unknown = error.related.is_empty()
-                && error.message.ends_with("\n  Value could not be determined statically.");
-            let mut trace = Vec::new();
-            if is_unknown {
-                trace = explained::trace(self.project(), class, error.place);
+    fn add_errors<'e>(
+        &self,
+        class: ClassId,
+        errors: impl IntoIterator<Item = &'e ClassError>,
+        diagnostics: &mut Vec<Diagnostic>,
+    ) {
+        diagnostics.extend(errors.into_iter().map(|error| {
+            if let Some(value) = &error.value
+                && let Some(error) = explained::wrong_value(self.project(), class, error, value)
+            {
+                return error;
             }
             Diagnostic {
                 code: error.code,
@@ -417,7 +427,6 @@ impl<'p> Registry<'p> {
                         range: related.place.0,
                         message: related.message.to_string(),
                     })
-                    .chain(trace)
                     .collect(),
             }
         }));
@@ -472,16 +481,27 @@ impl<'p> Registry<'p> {
         if record.ng_module.is_none() {
             return;
         }
-        self.add_errors(class, &record.errors.0, diagnostics);
-        // It stops at the first list with an error, which has all foreign declarations.
+        // It stops at the first list with an error, which has all foreign declarations, and at a
+        // class that cannot be imported. Then it does not say what else it has found.
         let lists = self.ng_module_lists(class);
-        let list = lists.all().into_iter().find(|list| list.has_errors);
-        diagnostics.extend(list.into_iter().flat_map(|list| &list.errors).cloned());
-        diagnostics.extend(lists.reference_error.clone());
-        let Some(ng_module) = self.ng_module(class) else { return };
-        if let Some(bootstrap) = &ng_module.bootstrap {
+        if let Some(list) = lists.all().into_iter().find(|list| list.has_errors) {
+            diagnostics.extend_from_slice(&list.errors);
+            return;
+        }
+        if let Some(error) = &lists.reference_error {
+            diagnostics.push(error.clone());
+            return;
+        }
+        if let Some(error) = self.schemas_error(class) {
+            self.add_errors(class, [error], diagnostics);
+            return;
+        }
+        let ng_module = self.ng_module(class);
+        if let Some(bootstrap) = ng_module.and_then(|ng_module| ng_module.bootstrap.as_ref()) {
             self.validate_bootstrap(class, bootstrap, diagnostics);
         }
+        self.add_errors(class, &record.errors.0, diagnostics);
+        let Some(ng_module) = ng_module else { return };
         let Some(scope) = self.ng_module_scope(class) else { return };
         if let Some(error) = self.missing_selector(class, scope) {
             diagnostics.push(error);
@@ -576,27 +596,42 @@ impl<'p> Registry<'p> {
     /// that is none of these it is what makes it so.
     fn add_analysis_diagnostics(&self, class: ClassId, diagnostics: &mut Vec<Diagnostic>) {
         let record = self.class(class);
-        if record.ng_module.is_none() {
-            self.add_errors(class, &record.errors.0, diagnostics);
-        }
-        if record.directive.is_some() {
-            let lists = self.directive_lists(class);
-            // It stops at an unreadable host directive.
-            if let Some(error) = &lists.host_directive_error {
-                diagnostics.push(error.clone());
-                return;
+        let errors = &record.errors.0;
+        let Some(directive) = record.directive.as_deref() else {
+            if record.ng_module.is_none() {
+                self.add_errors(class, errors, diagnostics);
             }
-            let is_fatal = !self.project().options().changes.has(Change::ComponentsWithoutTemplate)
-                && is_template_missing(self.project(), class);
-            if is_fatal {
-                diagnostics.extend(missing_resources(self.project(), class).into_iter().next());
-                return;
-            }
-            let all = [&lists.imports, &lists.deferred_imports];
-            let errors = all.into_iter().flatten().flat_map(|list| &list.errors);
-            diagnostics.extend(errors.cloned());
-            diagnostics.extend(missing_resources(self.project(), class));
+            return;
+        };
+        let lists = self.directive_lists(class);
+        // It stops at an unreadable host directive, and stopped at a missing template. Then it
+        // does not say what else it has found.
+        if let Some(error) = &lists.host_directive_error {
+            diagnostics.push(error.clone());
+            return;
         }
+        if directive.stops_at_component {
+            self.add_errors(class, errors, diagnostics);
+            return;
+        }
+        let is_fatal = !self.project().options().changes.has(Change::ComponentsWithoutTemplate)
+            && is_template_missing(self.project(), class);
+        if is_fatal {
+            diagnostics.extend(missing_resources(self.project(), class).into_iter().next());
+            return;
+        }
+        // Whether the class is standalone comes before what it imports, and the selector of a
+        // shadow root after its styles.
+        let is_first = |error: &&ClassError| error.code == NON_STANDALONE_NOT_ALLOWED;
+        let is_last = |error: &&ClassError| error.code == COMPONENT_INVALID_SHADOW_DOM_SELECTOR;
+        self.add_errors(class, errors.iter().filter(is_first), diagnostics);
+        for list in [&lists.imports, &lists.deferred_imports].into_iter().flatten() {
+            diagnostics.extend_from_slice(&list.errors);
+        }
+        let others = errors.iter().filter(|error| !is_first(error) && !is_last(error));
+        self.add_errors(class, others, diagnostics);
+        diagnostics.extend(missing_resources(self.project(), class));
+        self.add_errors(class, errors.iter().filter(is_last), diagnostics);
     }
 
     /// Those that `resolve` of the handlers of directives, components and pipes finds. A class

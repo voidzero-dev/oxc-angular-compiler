@@ -229,18 +229,49 @@ pub(crate) struct FatalError {
     related: Vec<(Span, String)>,
     /// The message below `message` in ngtsc's `ts.DiagnosticMessageChain`.
     help: Option<String>,
+    /// The value it is about, for the index.
+    subject: Option<(Span, Subject)>,
+}
+
+/// The value that an error is about, in that of an expression.
+///
+/// The value can come from another file, and then so do the reasons for the error, or even its
+/// place. This is for the index, which has the other files and evaluates the expression again. It
+/// gets it as the last label of the diagnostic.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Subject {
+    /// The indices and keys that lead to it.
+    pub path: Vec<String>,
+    /// Whether the error is at the node of the value (ngtsc's `value.node`).
+    pub is_at_value: bool,
+}
+
+impl Subject {
+    fn to_label(&self) -> String {
+        let start = if self.is_at_value { "\0node" } else { "\0value" };
+        self.path.iter().fold(start.to_string(), |label, key| format!("{label}\0{key}"))
+    }
+
+    /// Reads the text of a label. `None` for one that a reader of the diagnostic should see.
+    #[cfg(feature = "cross_file_elision")]
+    pub(crate) fn from_label(label: &str) -> Option<Self> {
+        let mut parts = label.strip_prefix('\0')?.split('\0');
+        let is_at_value = parts.next()? == "node";
+        Some(Self { path: parts.map(str::to_string).collect(), is_at_value })
+    }
 }
 
 impl FatalError {
     #[cold]
     pub(crate) fn new(code: ErrorCode, message: impl Into<String>, span: Span) -> Self {
-        Self { code: Some(code), message: message.into(), span, related: Vec::new(), help: None }
+        Self { code: Some(code), ..Self::without_code(message, span) }
     }
 
     /// An error that ngtsc does not have.
     #[cold]
     pub(crate) fn without_code(message: impl Into<String>, span: Span) -> Self {
-        Self { code: None, message: message.into(), span, related: Vec::new(), help: None }
+        let message = message.into();
+        Self { code: None, message, span, related: Vec::new(), help: None, subject: None }
     }
 
     pub(crate) fn with_related(
@@ -248,6 +279,13 @@ impl FatalError {
         related: impl IntoIterator<Item = (Span, String)>,
     ) -> Self {
         self.related.extend(related);
+        self
+    }
+
+    /// The same with what it is about: the value at `path` in that of the expression at `expr`.
+    pub(crate) fn about(mut self, expr: Span, path: &[&str], is_at_value: bool) -> Self {
+        let path = path.iter().map(ToString::to_string).collect();
+        self.subject = Some((expr, Subject { path, is_at_value }));
         self
     }
 
@@ -273,9 +311,11 @@ impl From<FatalError> for OxcDiagnostic {
             Some(help) => diagnostic.with_help(help),
             None => diagnostic,
         };
+        let subject = error.subject.map(|(span, subject)| (span, subject.to_label()));
         error
             .related
             .into_iter()
+            .chain(subject)
             .fold(diagnostic.with_label(error.span), |diagnostic, (span, message)| {
                 diagnostic.and_label(span.label(message))
             })

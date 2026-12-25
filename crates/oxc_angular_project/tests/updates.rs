@@ -202,3 +202,150 @@ fn an_updated_project_is_like_a_new_one_2() {
 fn an_updated_project_is_like_a_new_one_3() {
     edit_all(3);
 }
+
+/// Edits a file that only has a value, for each way in which the decorator of another file can take
+/// it. That file has to be checked again, and what uses the class of it.
+#[test]
+fn a_file_depends_on_the_values_of_others() {
+    // The value before and after, and the selector that has it.
+    let cases = [
+        ("a constant", "export const X = 'a';", "export const X = 'b';", "X"),
+        (
+            "a chain",
+            "const y = 'a'; export const X = y;",
+            "const y = 'b'; export const X = y;",
+            "X",
+        ),
+        ("`export *`", "export const X = 'a';", "export const X = 'b';", "middle.X"),
+        ("`export * as`", "export const X = 'a';", "export const X = 'b';", "middle.values.X"),
+        ("a renamed export", "export const Y = 'a';", "export const Y = 'b';", "middle.Renamed"),
+        (
+            "a member of an enum",
+            "export enum E { A = 'a' }",
+            "export enum E { A = 'b' }",
+            "`${E.A}`",
+        ),
+        ("an object", "export const O = { x: 'a' };", "export const O = { x: 'b' };", "O.x"),
+        (
+            "a spread",
+            "export const O = { ...{ x: 'a' } };",
+            "export const O = { ...{ x: 'b' } };",
+            "{ ...O }.x",
+        ),
+        ("a list", "export const L = ['a'];", "export const L = ['b'];", "[...L][0]"),
+        ("a length", "export const L = ['a'];", "export const L = ['a', 'b'];", "`x-${L.length}`"),
+        (
+            "a pattern",
+            "export const { x: X } = { x: 'a' };",
+            "export const { x: X } = { x: 'b' };",
+            "X",
+        ),
+        (
+            "a static property",
+            "export class K { static x = 'a'; }",
+            "export class K { static x = 'b'; }",
+            "K.x",
+        ),
+        (
+            "a static method",
+            "export class K { static f(x: string) { return 'a' + x; } }",
+            "export class K { static f(x: string) { return 'b' + x; } }",
+            "K.f('')",
+        ),
+        (
+            "the body of a function",
+            "export function f(x: string) { return 'a' + x; }",
+            "export function f(x: string) { return 'b' + x; }",
+            "f('')",
+        ),
+        (
+            "the default of a parameter",
+            "export function f(x = 'a') { return x; }",
+            "export function f(x = 'b') { return x; }",
+            "f()",
+        ),
+        (
+            "a function that is no longer to be evaluated",
+            "export function f() { return 'a'; }",
+            "export function f() { const x = 'a'; return x; }",
+            "f()",
+        ),
+        (
+            "a function that can be evaluated now",
+            "export function f() { const x = 'a'; return x; }",
+            "export function f() { return 'a'; }",
+            "f()",
+        ),
+        (
+            "a function that another file calls",
+            "export function f() { return 'a'; }",
+            "export function f() { return 'b'; }",
+            "middle.calls()",
+        ),
+        (
+            "a function that another file is given",
+            "export const O = { f: () => 1, x: 'a' };",
+            "export const O = { f: () => 1, x: 'b' };",
+            "middle.through(O).x",
+        ),
+        ("a condition", "export const X = true;", "export const X = false;", "X ? 'a' : 'b'"),
+        ("a value that comes", "export {};", "export const X = 'b';", "X"),
+        ("a value that goes", "export const X = 'a';", "export {};", "X"),
+    ];
+    let core = "node_modules/@angular/core/types/core.d.ts";
+    let core_text = RandomProject::new(0, 1, true).texts()[core].clone();
+    for (what, before, after, selector) in cases {
+        let main = format!(
+            "import {{ Component }} from '@angular/core';
+            import {{ E, f, K, L, O, X }} from './values';
+            import * as middle from './middle';
+            @Component({{ selector: {selector}, template: '' }}) export class Main {{}}"
+        );
+        let user = "import { Component } from '@angular/core';
+            import { Main } from './main';
+            @Component({ selector: 'user', imports: [Main], template: '' }) export class User {}";
+        let middle = "import { f } from './values';
+            export * from './values';
+            export * as values from './values';
+            export { Y as Renamed } from './values';
+            export function calls() { return f(); }
+            export function through<T>(value: T) { return value; }";
+        let texts = |values: &str| {
+            BTreeMap::from([
+                (core.to_owned(), core_text.clone()),
+                ("src/main.ts".to_owned(), main.clone()),
+                ("src/user.ts".to_owned(), user.to_owned()),
+                ("src/other.ts".to_owned(), "export const other = 1;".to_owned()),
+                ("src/middle.ts".to_owned(), middle.to_owned()),
+                ("src/values.ts".to_owned(), values.to_owned()),
+            ])
+        };
+        let sources = ["main", "user", "other", "middle", "values"];
+        let sources = sources.map(|name| format!("{ROOT}src/{name}.ts"));
+        let open = |values: &str| {
+            let host = Memory::default();
+            host.set(&texts(values));
+            (Project::open(Box::new(host.clone()), Options::default(), &sources), host)
+        };
+        let selector_of = |known: &Known| {
+            let class = &known.files[&sources[0]]["classes"][0];
+            (class["own"]["selector"].clone(), known.all["structuralDiagnostics"].clone())
+        };
+        let (mut project, host) = open(before);
+        let first = known(&project, project.sources());
+        host.set(&texts(after));
+        let affected = project.update(&[&sources[4]]).affected;
+        let affected_paths: Vec<_> = affected.iter().map(|&file| project.path(file)).collect();
+        for path in &sources[..2] {
+            assert!(affected_paths.contains(&path.as_str()), "{what}: {path} is not affected");
+        }
+        assert!(!affected_paths.contains(&sources[2].as_str()), "{what}: everything is affected");
+        let second = known(&project, &affected);
+        assert_ne!(selector_of(&first), selector_of(&second), "{what}: the edit has no effect");
+        let new = known(&open(after).0, &[]);
+        check(&format!("{what}: the project"), &second.all, &new.all);
+        for (path, expected) in &new.files {
+            check(&format!("{what}: {path}"), &second.files[path], expected);
+        }
+    }
+}

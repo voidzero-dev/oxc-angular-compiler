@@ -132,7 +132,7 @@ macro_rules! projects {
     };
 }
 
-projects! { errors inheritance modules order references selectorless standalone typings }
+projects! { errors inheritance modules order references selectorless standalone typings values }
 
 /// The files that TypeScript finds for the specifiers of the projects.
 #[test]
@@ -147,6 +147,7 @@ fn resolves_modules() {
         "selectorless",
         "standalone",
         "typings",
+        "values",
     ] {
         let golden = fixture(name);
         let sources: Vec<_> = golden.sources().map(|source| golden.path(source)).collect();

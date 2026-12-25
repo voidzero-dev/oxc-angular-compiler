@@ -3,10 +3,11 @@
 //! Owner: sources. Ported from `@angular/compiler-cli`, `src/ngtsc/reflection/src/typescript.ts`,
 //! where TypeScript's checker answers this.
 
+use oxc_allocator::Box as ArenaBox;
 use oxc_angular_binder::offsets::SourceRange;
 use oxc_ast::ast::{
-    Class, Declaration as DeclarationNode, ExportDefaultDeclarationKind, Expression, Function,
-    Statement, TSModuleReference,
+    Class, Declaration as DeclarationNode, ExportDefaultDeclarationKind, Expression,
+    FormalParameters, Function, Statement, TSModuleReference, TSTypeParameterDeclaration,
 };
 use rustc_hash::FxHashSet;
 
@@ -16,11 +17,10 @@ use super::names::{
     local_name, static_members,
 };
 use super::types::{TypeScope, print_type, type_parameters};
-use super::values::{Interpreter, is_pending};
-use crate::parsed::ParsedFile;
+use super::values::Interpreter;
 use crate::record::{
     BaseClass, ClassPlace, ClassRecord, Constructor, Declaration, DeclarationKind, Export,
-    ExportTarget, FileRecord, FunctionRecord, Local, Name, Root, StaticMember, SymbolRef,
+    ExportTarget, FileRecord, FunctionRecord, Local, Name, Returned, Root, StaticMember, SymbolRef,
     TransformParameter, Value,
 };
 
@@ -29,20 +29,12 @@ use crate::record::{
 ///
 /// Both kinds of files use it: in a declaration file the constants are read from their types
 /// (`declare const LIST: readonly [typeof A]`).
-pub fn read_file<'a>(
-    file: &ParsedFile<'a>,
-    is_declaration_file: bool,
-    read_metadata: impl FnMut(&'a Class<'a>, &mut ClassRecord),
-) -> FileRecord {
-    read_names(&Names::new(file, is_declaration_file), read_metadata)
-}
-
-/// Like [`read_file`], if the names of the file are known already.
 pub fn read_names<'a>(
-    names: &Names<'_, 'a>,
+    values: &Interpreter<'_, '_, 'a>,
     mut read_metadata: impl FnMut(&'a Class<'a>, &mut ClassRecord),
 ) -> FileRecord {
-    let reader = Reader { names, values: Interpreter::new(names, None) };
+    let names = values.names();
+    let reader = Reader { names, values };
     let mut exports = Exports::default();
     exports.read(names);
     // What is not exported has no meaning for another file, and what this file makes of it is in
@@ -58,7 +50,7 @@ pub fn read_names<'a>(
             name: Name::from(name),
             kind: DeclarationKind::Variable(match value {
                 Some(value) => reader.values.evaluate(value, ScopeId::FILE).value,
-                None => dynamic(),
+                None => Value::UNKNOWN,
             }),
         }))
         .collect::<Vec<_>>();
@@ -69,6 +61,7 @@ pub fn read_names<'a>(
         class
     });
     let classes = classes.collect();
+    reader.add_named_functions(&mut declarations);
     FileRecord {
         is_declaration_file: names.is_declaration_file,
         is_module: exports.is_module,
@@ -79,11 +72,6 @@ pub fn read_names<'a>(
         declarations: declarations.into_boxed_slice(),
         classes,
     }
-}
-
-/// A value that is not known.
-fn dynamic() -> Value {
-    Value::Dynamic(Local(SourceRange { start: 0, end: 0 }))
 }
 
 /// The exports of a file.
@@ -260,12 +248,12 @@ fn add_declared<'a>(declaration: &'a DeclarationNode<'a>, add: &mut impl FnMut(&
     }
 }
 
-struct Reader<'n, 'f, 'a> {
+struct Reader<'r, 'n, 'f, 'a> {
     names: &'n Names<'f, 'a>,
-    values: Interpreter<'n, 'f, 'a>,
+    values: &'r Interpreter<'n, 'f, 'a>,
 }
 
-impl<'a> Reader<'_, '_, 'a> {
+impl<'a> Reader<'_, '_, '_, 'a> {
     /// What a name is in its scope. Without `is_visible` nothing outside of the file uses it, and
     /// it has no value.
     fn declaration(
@@ -281,7 +269,7 @@ impl<'a> Reader<'_, '_, 'a> {
                 DeclarationKind::Variable(if is_visible {
                     self.values.evaluate_variable(name, declarator, is_declared, scope)
                 } else {
-                    dynamic()
+                    Value::UNKNOWN
                 })
             }
             Some(Bound::Enum(declaration)) => {
@@ -289,13 +277,10 @@ impl<'a> Reader<'_, '_, 'a> {
             }
             Some(Bound::Function { first, overloads }) => {
                 DeclarationKind::Function(Box::new(if is_visible {
-                    FunctionRecord {
-                        returns: self.values.returns(first, scope),
-                        transform: transform_parameter(self.names, first, overloads, scope),
-                    }
+                    self.function(first, overloads, scope)
                 } else {
                     let transform = TransformParameter::None;
-                    FunctionRecord { returns: dynamic(), transform }
+                    FunctionRecord { returns: Returned::unknown(), transform }
                 }))
             }
             Some(Bound::Alias(_)) => {
@@ -308,6 +293,45 @@ impl<'a> Reader<'_, '_, 'a> {
                 } else {
                     DeclarationKind::Namespace(self.namespace(&blocks))
                 }
+            }
+        }
+    }
+
+    fn function(
+        &self,
+        function: &'a Function<'a>,
+        overloads: u32,
+        scope: ScopeId,
+    ) -> FunctionRecord {
+        FunctionRecord {
+            returns: self.values.returns(function, scope),
+            transform: transform_parameter(self.names, function, overloads, scope),
+        }
+    }
+
+    /// Adds what the functions return that a value names, whether they are exported or not. Each can
+    /// name others.
+    fn add_named_functions(&self, declarations: &mut [Declaration]) {
+        let mut known = FxHashSet::default();
+        loop {
+            let named = self.values.functions();
+            let mut is_done = true;
+            for name in named {
+                if !known.insert(name) {
+                    continue;
+                }
+                is_done = false;
+                let declared = self.names.bindings(ScopeId::FILE).get(name);
+                let place = declarations.binary_search_by(|it| it.name.as_str().cmp(name));
+                if let Some(Bound::Function { first, overloads }) = declared.and_then(|it| it.value)
+                    && let Ok(place) = place
+                {
+                    let function = self.function(first, overloads, ScopeId::FILE);
+                    declarations[place].kind = DeclarationKind::Function(Box::new(function));
+                }
+            }
+            if is_done {
+                return;
             }
         }
     }
@@ -389,7 +413,7 @@ impl<'a> Reader<'_, '_, 'a> {
             is_top_level: node.scope == ScopeId::FILE,
             blocks: self.names.blocks(node.scope),
             needs_others: false,
-            is_pending: base.as_ref().is_some_and(is_pending),
+            is_pending: false,
             type_parameters: type_parameters(
                 self.names,
                 node.scope,
@@ -426,12 +450,11 @@ impl<'a> Reader<'_, '_, 'a> {
                     StaticNode::Value(value) => {
                         StaticMember::Property(self.values.evaluate(value, node.scope).value)
                     }
-                    StaticNode::Method(function, _) => {
-                        StaticMember::Method(self.values.returns(function, node.scope))
+                    StaticNode::Method(function, overloads) => {
+                        let function = self.function(function, overloads, node.scope);
+                        StaticMember::Method(Box::new(function))
                     }
-                    StaticNode::Declared(_) | StaticNode::Accessor => {
-                        StaticMember::Property(dynamic())
-                    }
+                    StaticNode::Declared(_) | StaticNode::Accessor => StaticMember::Declared,
                 };
                 (Name::from(name), member)
             })
@@ -448,21 +471,22 @@ pub fn transform_parameter<'a>(
     scope: ScopeId,
 ) -> TransformParameter {
     // An implementation counts as a signature if it is the only one.
-    if function.type_parameters.is_some() {
-        return TransformParameter::Generic;
-    }
-    if overloads > 1 {
+    if overloads > 1 && function.type_parameters.is_none() {
         return TransformParameter::Overloaded;
     }
-    parameter_type(names, function.params.as_ref(), scope)
+    parameter_type(names, &function.type_parameters, &function.params, scope)
 }
 
-/// The type of the first parameter.
+/// The type of the first parameter. A `this` is not one of them here.
 pub fn parameter_type<'a>(
     names: &Names<'_, 'a>,
-    parameters: &'a oxc_ast::ast::FormalParameters<'a>,
+    type_parameters: &Option<ArenaBox<'a, TSTypeParameterDeclaration<'a>>>,
+    parameters: &'a FormalParameters<'a>,
     scope: ScopeId,
 ) -> TransformParameter {
+    if type_parameters.is_some() {
+        return TransformParameter::Generic;
+    }
     let annotation = match (parameters.items.first(), &parameters.rest) {
         (Some(parameter), _) => parameter.type_annotation.as_deref(),
         (None, Some(rest)) if rest.type_annotation.is_some() => return TransformParameter::Rest,

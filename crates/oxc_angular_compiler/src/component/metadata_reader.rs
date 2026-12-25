@@ -34,7 +34,7 @@ use super::decorator_errors::{
 };
 use super::{AngularVersion, ImportInfo, ImportMap, build_import_map};
 use crate::class_metadata::entity_path;
-use crate::diagnostics::ErrorCode;
+use crate::diagnostics::{ErrorCode, Subject};
 use crate::directive::{
     Budget, FileScope, ImportValueResolver, StrictScope, StringConsts, Value,
     angular_decorator_config, binary_operation, class_bindings, class_decorator_config,
@@ -47,19 +47,40 @@ use crate::directive::{
 };
 use crate::util::{ctor_params, declared_classes, find_constructor};
 
-pub use crate::directive::{ForeignRef, StaticValue, type_declaration};
+pub use crate::directive::{
+    DeclarationKind as ForeignKind, ForeignRef, StaticValue, TransformFunction, core_enum_member,
+    type_declaration,
+};
 
-/// Gives the values that other files export.
+/// Gives the values that other files export. A module is named by the specifier that the file has.
 pub trait OtherFiles {
-    /// The value of an export of a module, by the specifier that the file has. `None` if it is not
-    /// known.
+    /// The value of an export of a module. `None` if it is not known.
     fn export(&self, module: &str, name: &str) -> Option<StaticValue>;
 
-    /// A static member of a class.
-    fn member(&self, class: &ForeignRef, name: &str) -> Option<StaticValue>;
+    /// The file itself, as [`ForeignRef::file`] names it.
+    fn own_file(&self) -> &str;
 
-    /// What a function returns, unless that depends on its arguments.
-    fn call(&self, function: &ForeignRef) -> Option<StaticValue>;
+    /// Whether a module is there and has no export with a name.
+    fn lacks(&self, module: &str, name: &str) -> bool;
+
+    /// All exports of a module, each with its value unless that is dynamic. `None` if the module is
+    /// not there.
+    fn exports(&self, module: &str) -> Option<Vec<(String, Option<StaticValue>)>>;
+
+    /// A module itself (`import * as namespace`).
+    fn module(&self, module: &str) -> Option<ForeignRef>;
+
+    /// A static member of a class, or an export of a file.
+    fn member(&self, target: &ForeignRef, name: &str) -> Option<StaticValue>;
+
+    /// What a function returns for arguments. `None` if it is no function.
+    fn call(&self, function: &ForeignRef, arguments: &[StaticValue]) -> Option<StaticValue>;
+
+    /// What a reference is to. `None` if that is not there.
+    fn kind(&self, target: &ForeignRef) -> Option<ForeignKind>;
+
+    /// What a reference is to the `transform` of an input.
+    fn transform(&self, target: &ForeignRef) -> TransformFunction;
 }
 
 /// Asks [`OtherFiles`], and remembers if something is not known.
@@ -84,19 +105,56 @@ impl Resolver<'_> {
 impl ImportValueResolver for Resolver<'_> {
     /// The index asks again once it knows the other files, and decides what is an error then.
     fn is_final(&self) -> bool {
-        false
+        self.files.is_some()
+    }
+
+    fn checks_only(&self) -> bool {
+        true
+    }
+
+    fn own_file(&self) -> Option<&str> {
+        self.files.as_deref().map(|files| files.own_file())
+    }
+
+    fn transform_function(&self, target: &ForeignRef) -> Option<TransformFunction> {
+        self.files.as_deref().map(|files| files.transform(target))
     }
 
     fn resolve(&self, module: &str, name: &str) -> Option<StaticValue> {
         self.ask(|files| files.export(module, name))
     }
 
+    fn lacks(&self, module: &str, name: &str) -> bool {
+        self.files.as_deref().is_some_and(|files| files.lacks(module, name))
+    }
+
+    fn exports(&self, module: &str) -> Option<Vec<(String, Option<StaticValue>)>> {
+        let exports = self.files.as_deref().and_then(|files| files.exports(module));
+        if exports.is_none() {
+            self.has_unknown.set(true);
+        }
+        exports
+    }
+
+    fn module(&self, module: &str) -> Option<ForeignRef> {
+        self.files.as_deref()?.module(module)
+    }
+
     fn member(&self, target: &ForeignRef, key: &str) -> Option<StaticValue> {
         self.ask(|files| files.member(target, key))
     }
 
-    fn call(&self, target: &ForeignRef, _: &[StaticValue], _: &Budget) -> Option<StaticValue> {
-        self.ask(|files| files.call(target))
+    fn call(
+        &self,
+        target: &ForeignRef,
+        arguments: &[StaticValue],
+        _: &Budget,
+    ) -> Option<StaticValue> {
+        self.ask(|files| files.call(target, arguments))
+    }
+
+    fn declaration_kind(&self, target: &ForeignRef) -> Option<ForeignKind> {
+        self.files.as_deref()?.kind(target)
     }
 }
 
@@ -125,6 +183,19 @@ pub struct ClassError {
     /// Other nodes that explain it. Why a value is dynamic is not among them: that can take other
     /// files, and is for the one who has them.
     pub related: Vec<(Span, String)>,
+    /// The value that it is about, if it is about one.
+    pub value: Option<WrongValue>,
+}
+
+/// The value that an error is about. What it is and why, and sometimes where, can take other files.
+#[derive(Debug, Clone)]
+pub struct WrongValue {
+    /// The expression that has it.
+    pub expression: Span,
+    /// The indices and keys that lead to it in the value of the expression.
+    pub path: Vec<String>,
+    /// Whether the error is where the value comes from, and not at its own node.
+    pub is_at_value: bool,
 }
 
 /// An input that a class declares itself.
@@ -159,6 +230,10 @@ pub struct ClassAnalysis {
     /// Whether ngtsc has metadata of the class: it throws none of the errors, and no `jit` turns
     /// the class over to another compiler.
     pub has_metadata: bool,
+    /// Whether ngtsc throws an error in what only a component has. That takes the metadata away,
+    /// but the errors in what other files say of its `hostDirectives` and of the parameters of its
+    /// constructor come first.
+    pub stops_at_component: bool,
     /// Whether ngtsc does not check the template, because of one of the errors.
     pub is_poisoned: bool,
     /// Whether it depends on a value of another file that is not known.
@@ -189,12 +264,12 @@ pub struct ClassAnalysis {
 const PARAM_MISSING_TOKEN: u32 = 2003;
 
 impl ClassAnalysis {
-    /// Adds an error. One without a code can stand for a value of another file.
+    /// Adds an error. One without a code can stand for a value of another file, and before any
+    /// other there can be one that such a value decides.
     fn add(&mut self, error: &OxcDiagnostic, has_unknown: bool) {
         let error = ClassError::new(error);
-        if error.code.is_none() && has_unknown {
-            self.is_pending = true;
-        } else {
+        self.is_pending |= has_unknown;
+        if error.code.is_some() || !has_unknown {
             self.errors.push(error);
         }
     }
@@ -209,7 +284,15 @@ impl ClassError {
             let text = label.label().unwrap_or_default().to_owned();
             (Span::new(start, start + label.len()), text)
         });
-        let mut labels = labels.collect::<Vec<_>>().into_iter();
+        let mut labels = labels.collect::<Vec<_>>();
+        let value = labels.last().and_then(|(expression, label)| {
+            let Subject { path, is_at_value } = Subject::from_label(label)?;
+            Some(WrongValue { expression: *expression, path, is_at_value })
+        });
+        if value.is_some() {
+            labels.pop();
+        }
+        let mut labels = labels.into_iter();
         let (span, _) = labels.next().unwrap_or_default();
         let mut message = chained(&error.message);
         // The chain of an error in a constructor is written as help.
@@ -221,7 +304,7 @@ impl ClassError {
         let is_warning = error.severity != Severity::Error;
         let is_dynamic = error.message.ends_with(DYNAMIC);
         let related = if is_dynamic { Vec::new() } else { labels.collect() };
-        Self { code, is_warning, span, message, related }
+        Self { code, is_warning, span, message, related, value }
     }
 }
 
@@ -457,12 +540,15 @@ impl<'a> FileReader<'a> {
         if !fatal.is_empty() {
             for error in fatal {
                 let error = OxcDiagnostic::from(error);
-                let lists: &[&str] = &["declarations", "imports", "exports"];
+                let lists: &[&str] = &["declarations", "imports", "exports", "bootstrap"];
                 if name == "NgModule" && is_in(config, lists, &error) {
                     // The index has it. ngtsc reads no more of the class, but that takes nothing
                     // away from a class that has no metadata.
                     analysis.has_metadata = true;
                 } else {
+                    // The index looks at the lists first, and those of other files can be wrong.
+                    analysis.has_metadata |=
+                        name == "NgModule" && is_in(config, &["schemas"], &error);
                     analysis.add(&error, self.has_unknown.get());
                 }
             }
@@ -505,7 +591,7 @@ impl<'a> FileReader<'a> {
             analysis.kept_deferred_imports = self.kept_deferred_imports(class, consts);
             self.has_unknown.set(false);
             let found = component_errors(class, consts, self.options.angular_version);
-            analysis.has_metadata = !found.is_fatal;
+            analysis.stops_at_component = found.is_fatal;
             let errors = found.errors.iter().filter(|error| error.severity == Severity::Error);
             for error in errors {
                 let is_listed = is_in(config, &["imports", "deferredImports"], error);

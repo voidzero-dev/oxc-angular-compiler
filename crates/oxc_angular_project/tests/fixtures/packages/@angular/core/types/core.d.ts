@@ -122,6 +122,15 @@ type ɵɵInjectableDeclaration<T> = unknown;
 type ɵɵFactoryDeclaration<T, CtorDependencies> = unknown;
 type ɵUnwrapDirectiveSignalInputs<Dir, Fields extends keyof Dir> = Pick<Dir, Fields>;
 declare const ɵNgFieldDirective: unique symbol;
+declare enum ChangeDetectionStrategy {
+  OnPush = 0,
+  Default = 1,
+}
+declare enum ViewEncapsulation {
+  Emulated = 0,
+  None = 2,
+  ShadowDom = 3,
+}
 
-export { CUSTOM_ELEMENTS_SCHEMA, Component, ContentChildren, Directive, ElementRef, EventEmitter, HostBinding, HostListener, Injectable, Input, NO_ERRORS_SCHEMA, NgModule, Output, OutputEmitterRef, Pipe, QueryList, TemplateRef, ViewChild, ViewContainerRef, booleanAttribute, contentChildren, forwardRef, inject, input, model, numberAttribute, output, viewChild, ɵNgFieldDirective };
+export { CUSTOM_ELEMENTS_SCHEMA, ChangeDetectionStrategy, Component, ContentChildren, Directive, ElementRef, EventEmitter, HostBinding, HostListener, Injectable, Input, NO_ERRORS_SCHEMA, NgModule, Output, OutputEmitterRef, Pipe, QueryList, TemplateRef, ViewChild, ViewContainerRef, ViewEncapsulation, booleanAttribute, contentChildren, forwardRef, inject, input, model, numberAttribute, output, viewChild, ɵNgFieldDirective };
 export type { InputSignal, InputSignalWithTransform, ModelOptions, ModelSignal, ModuleWithProviders, NgIterable, PipeTransform, SchemaMetadata, Signal, Type, WritableSignal, ɵUnwrapDirectiveSignalInputs, ɵɵComponentDeclaration, ɵɵDirectiveDeclaration, ɵɵFactoryDeclaration, ɵɵInjectableDeclaration, ɵɵInjectorDeclaration, ɵɵNgModuleDeclaration, ɵɵPipeDeclaration };

@@ -70,16 +70,18 @@ pub(crate) use dts_type::{quote as ts_string_literal, quote_literal as quote_str
 pub(crate) use evaluator::ForeignRef;
 #[cfg(feature = "cross_file_elision")]
 pub(crate) use evaluator::{
-    Budget, DeclarationKind, ImportValueResolver, TransformFunction, binary as binary_operation,
-    es_global_function_param, imported_transform_type, is_es_global,
-    to_js_string as primitive_to_string, unary as unary_operation,
+    Budget, ImportValueResolver, binary as binary_operation, es_global_function_param,
+    imported_transform_type, is_es_global, to_js_string as primitive_to_string,
+    unary as unary_operation,
+};
+#[cfg(feature = "cross_file_elision")]
+pub use evaluator::{
+    DeclarationKind, ForeignRef, StaticValue, TransformFunction, core_enum_member,
 };
 pub(crate) use evaluator::{
     Evaluator, FileScope, RefKind, Tracer, Value, evaluate_boolean, evaluate_core_enum,
     input_transform_types, value_node_span,
 };
-#[cfg(feature = "cross_file_elision")]
-pub use evaluator::{ForeignRef, StaticValue};
 pub use metadata::{
     ControlCreate, NameInFile, QueryPredicate, R3DirectiveMetadata, R3DirectiveMetadataBuilder,
     R3HostDirectiveMetadata, R3HostMetadata, R3InputMetadata, R3QueryMetadata,

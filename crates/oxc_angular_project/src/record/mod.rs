@@ -32,7 +32,7 @@ use oxc_str::CompactStr;
 
 pub use class::{
     BaseClass, ClassError, ClassPlace, ClassRecord, Constructor, InjectableRecord, InjectedType,
-    NgModuleRecord, PipeRecord, RelatedError, StaticMember,
+    NgModuleRecord, PipeRecord, RelatedError, StaticMember, WrongValue,
 };
 pub use directive::{
     AnimationTriggerNames, ComponentRecord, DeferredImports, DirectiveRecord, GuardKind,
@@ -41,7 +41,10 @@ pub use directive::{
     StyleSource, TemplateGuard, TemplateSource, TransformFunction,
 };
 pub use types::{FunctionRecord, TransformParameter, TypeHole, TypeParameter, TypeText};
-pub use value::{Expression, Referenced, Root, SymbolRef, Value};
+pub use value::{
+    Expression, Foreign, ForeignFile, FunctionExpression, Open, OwningModule, Parameter, Property,
+    Referenced, Returned, Root, SymbolRef, Value,
+};
 
 /// A name or a short text that a record owns. Up to 24 bytes are stored in place.
 pub type Name = CompactStr;

@@ -53,6 +53,7 @@ use crate::record::{
     ClassRecord, FileContent, FileRecord, Name, NgContentSelectors, TemplateRecord, TemplateSource,
 };
 use crate::registry::declarations::Declarations;
+use crate::slots::Texts;
 use crate::sources::resources::resolve_resource;
 use crate::sources::{complete_class, read_source, read_template};
 use crate::typings::read_typings;
@@ -68,6 +69,8 @@ pub struct Project {
     files: Files,
     /// Which NgModules declare the classes. A registry makes it, and [`Self::update`] compares it.
     declarations: OnceLock<Declarations>,
+    /// The names that no record has.
+    texts: Texts,
 }
 
 impl Project {
@@ -80,6 +83,7 @@ impl Project {
             source_places: FxHashMap::default(),
             files: Files::default(),
             declarations: OnceLock::new(),
+            texts: Texts::default(),
         }
     }
 
@@ -287,6 +291,11 @@ impl Project {
                 Some(template.map_or(&[], |template| &template.ng_content_selectors))
             }
         }
+    }
+
+    /// Keeps a text that was computed, for what borrows its texts from the project.
+    pub(crate) fn keep(&self, text: &str) -> &str {
+        self.texts.keep(text)
     }
 
     pub(crate) fn declarations_slot(&self) -> &OnceLock<Declarations> {

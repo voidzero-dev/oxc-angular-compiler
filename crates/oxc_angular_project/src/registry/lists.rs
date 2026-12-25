@@ -16,9 +16,9 @@ use super::errors::{
     COMPONENT_UNKNOWN_IMPORT, NGMODULE_INVALID_DECLARATION, Origin, VALUE_HAS_WRONG_TYPE,
 };
 use super::explained;
-use super::values::{Evaluator, ModulesWithProviders, Resolved};
 use super::{HostDirective, Registry, ResolvedBase};
 use crate::diagnostics::{Diagnostic, RelatedInformation};
+use crate::evaluator::{Evaluator, ModulesWithProviders, Resolved};
 use crate::ids::{ClassId, FileId};
 use crate::project::{Project, SymbolKind};
 use crate::record::{BaseClass, Constructor, DeferredImports, Expression, Root, Value};
@@ -183,7 +183,19 @@ pub(super) fn directive_lists<'p>(registry: &Registry<'p>, class: ClassId) -> Di
         }
         Some(DeferredImports::List(expression)) => {
             let mut list = ComponentImports::new(origin(expression), DEFERRED_IMPORTS);
-            list.reject(&expression.value);
+            let value = list.evaluator.evaluate(class.file, &expression.value, Owner::None);
+            if let Resolved::Object(blocks) = value {
+                let mut all = ClassList { files: list.finish().files, ..ClassList::default() };
+                let blocks = blocks.into_iter().map(|(block, value)| {
+                    let mut list = ComponentImports::new(origin(expression), IMPORTS);
+                    list.add_resolved(value);
+                    (project.keep(&block), add_block(&mut all, list.finish()))
+                });
+                lists.deferred_imports_by_block = Some(blocks.collect());
+                lists.deferred_imports = Some(all);
+                return lists;
+            }
+            list.wrong_type(expression.place.0, &value);
             let mut list = list.finish();
             let error = explained::wrong_type(project, class, expression.place, DEFERRED_IMPORTS);
             if let Some(error) = error {
@@ -204,27 +216,31 @@ pub(super) fn directive_lists<'p>(registry: &Registry<'p>, class: ClassId) -> Di
             let blocks = blocks.iter().map(|(block, expression)| {
                 let mut list = ComponentImports::new(origin(expression), IMPORTS);
                 list.add(&expression.value);
-                let mut list = explained(list.finish(), expression, IMPORTS);
-                let places = list.references.drain(..).map(|reference| {
-                    let known =
-                        all.references.iter().position(|known| known.class == reference.class);
-                    let place = known.unwrap_or(all.references.len());
-                    if place == all.references.len() {
-                        all.references.push(reference);
-                    }
-                    u32::try_from(place).expect("a list has fewer than 2^32 classes")
-                });
-                let places = places.collect();
-                all.has_errors |= list.has_errors;
-                all.errors.append(&mut list.errors);
-                merge_files(&mut all.files, &list.files);
-                (block.as_str(), places)
+                let list = explained(list.finish(), expression, IMPORTS);
+                (block.as_str(), add_block(&mut all, list))
             });
             lists.deferred_imports_by_block = Some(blocks.collect());
             lists.deferred_imports = Some(all);
         }
     }
     lists
+}
+
+/// Adds the classes of a block to those of all, and returns their places there.
+fn add_block<'p>(all: &mut ClassList<'p>, mut list: ClassList<'p>) -> Vec<u32> {
+    let places = list.references.drain(..).map(|reference| {
+        let known = all.references.iter().position(|known| known.class == reference.class);
+        let place = known.unwrap_or(all.references.len());
+        if place == all.references.len() {
+            all.references.push(reference);
+        }
+        u32::try_from(place).expect("a list has fewer than 2^32 classes")
+    });
+    let places = places.collect();
+    all.has_errors |= list.has_errors;
+    all.errors.append(&mut list.errors);
+    merge_files(&mut all.files, &list.files);
+    places
 }
 
 /// Adds files to a sorted list.
@@ -274,17 +290,16 @@ impl<'p> ComponentImports<'p> {
     }
 
     /// Adds the classes of the expression.
-    fn add(&mut self, value: &'p Value) {
-        match self.evaluator.evaluate(self.origin.file, value, Owner::None) {
+    fn add(&mut self, value: &Value) {
+        let value = self.evaluator.evaluate(self.origin.file, value, Owner::None);
+        self.add_resolved(value);
+    }
+
+    fn add_resolved(&mut self, value: Resolved<'p>) {
+        match value {
             Resolved::List(values) => self.flatten(values),
             value => self.wrong_type(self.origin.place.0, &value),
         }
-    }
-
-    /// Reports the expression, whatever its value is.
-    fn reject(&mut self, value: &'p Value) {
-        let value = self.evaluator.evaluate(self.origin.file, value, Owner::None);
-        self.wrong_type(self.origin.place.0, &value);
     }
 
     fn wrong_type(&mut self, range: SourceRange, value: &Resolved<'p>) {
@@ -297,9 +312,7 @@ impl<'p> ComponentImports<'p> {
                 Resolved::List(values) => self.flatten(values),
                 Resolved::Class(class) => self.list.references.push(class),
                 Resolved::ModuleWithProviders(_, call) => self.reject_module(call),
-                Resolved::Object(entries)
-                    if entries.iter().any(|(name, _)| *name == "ngModule") =>
-                {
+                Resolved::Object(entries) if entries.iter().any(|(name, _)| name == "ngModule") => {
                     self.reject_module(None);
                 }
                 Resolved::Dynamic(place) => {
@@ -399,22 +412,22 @@ fn host_directive<'p>(
         |value: &_, message: &str| Err(origin.wrong_type(origin.place.0, value, message));
     let (directive, entries) = match value {
         Resolved::Object(mut entries) => {
-            let place = entries.iter().rposition(|(name, _)| *name == "directive");
+            let place = entries.iter().position(|(name, _)| name == "directive");
             let directive = place.map(|place| entries.swap_remove(place).1);
-            (directive.unwrap_or(Resolved::Other("undefined")), entries)
+            (directive.unwrap_or(Resolved::Undefined), entries)
         }
         value => (value, Vec::new()),
     };
     let directive = match directive {
         Resolved::Class(directive) => directive,
-        value @ Resolved::Declaration { .. } => {
+        value @ Resolved::Declaration(_) => {
             return wrong_type(&value, "Host directive reference must be a class");
         }
         value => return wrong_type(&value, "Host directive must be a reference"),
     };
     // `parseHostDirectivesMapping`
     let mapping = |field: &str, kind: &str| {
-        let Some((_, Resolved::List(values))) = entries.iter().rfind(|(name, _)| *name == field)
+        let Some((_, Resolved::List(values))) = entries.iter().find(|(name, _)| name == field)
         else {
             return Ok(None);
         };
@@ -426,7 +439,9 @@ fn host_directive<'p>(
                 let message = format!("Failed to resolve {name} at position {at} to a string");
                 return Err(origin.wrong_type(origin.place.0, value, &message));
             };
-            add_binding(&mut mapping, binding(text));
+            let (name, alias) = binding(text);
+            let project = origin.project;
+            add_binding(&mut mapping, (project.keep(name), project.keep(alias)));
         }
         Ok(Some(mapping))
     };
@@ -596,8 +611,8 @@ fn provided_classes<'p>(
                 continue;
             }
             Resolved::Object(mut entries) => {
-                let place = entries.iter().rposition(|(name, _)| *name == "useClass");
-                let has_deps = entries.iter().any(|(name, _)| *name == "deps");
+                let place = entries.iter().position(|(name, _)| name == "useClass");
+                let has_deps = entries.iter().any(|(name, _)| name == "deps");
                 match place.filter(|_| !has_deps) {
                     Some(place) => entries.swap_remove(place).1,
                     None => continue,
@@ -632,7 +647,7 @@ fn type_list<'p>(
         let value = match value {
             Resolved::ModuleWithProviders(ng_module, _) => *ng_module,
             Resolved::Object(mut entries) => {
-                match entries.iter().rposition(|(name, _)| *name == "ngModule") {
+                match entries.iter().position(|(name, _)| name == "ngModule") {
                     Some(place) => entries.swap_remove(place).1,
                     None => Resolved::Object(entries),
                 }
@@ -650,7 +665,7 @@ fn type_list<'p>(
                 place += 1;
             }
             value => {
-                let is_reference = matches!(value, Resolved::Declaration { .. });
+                let is_reference = matches!(value, Resolved::Declaration(_));
                 let what = if is_reference { "a class" } else { "a reference" };
                 let message = format!("Value at position {place} in {of} is not {what}");
                 return Err(Box::new(origin.wrong_type(origin.place.0, &value, &message)));

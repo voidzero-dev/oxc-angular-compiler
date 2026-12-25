@@ -10,11 +10,12 @@
 use oxc_angular_binder::changes::{Change, Changes};
 
 use super::errors::COMPONENT_UNKNOWN_IMPORT;
-use crate::diagnostics::{Diagnostic, RelatedInformation};
+use crate::diagnostics::Diagnostic;
 use crate::ids::ClassId;
 use crate::project::Project;
-use crate::record::Place;
+use crate::record::{ClassError, Place, WrongValue};
 use crate::sources::explain::{Explained, Node, Resolver, Shape, Target, explain};
+use crate::sources::transforms::{IMPORT_GENERATION_FAILURE, hidden_type};
 
 /// The errors in the `imports` of a component, or in those of a block of its `deferredImports`.
 /// None if there are none after all.
@@ -49,15 +50,41 @@ pub(super) fn wrong_type(
     Some(explanation.value.map_or_else(|error| error, |value| value.wrong_type(node, message)))
 }
 
-/// Why something in an expression is not known.
-pub(super) fn trace(project: &Project, class: ClassId, place: Place) -> Vec<RelatedInformation> {
-    let Some(explanation) = explain(project, class, place, Resolver::None) else {
-        return Vec::new();
+/// An error about a value of the class, with what that is in all files. `None` if the file has
+/// changed since.
+pub(super) fn wrong_value(
+    project: &Project,
+    class: ClassId,
+    error: &ClassError,
+    about: &WrongValue,
+) -> Option<Diagnostic> {
+    let value = explain(project, class, about.expression, Resolver::None)?.value.ok()?;
+    let value = about.path.iter().fold(value, |value, key| {
+        let member = match value {
+            Explained::Array(values) => {
+                key.parse().ok().and_then(|index| values.into_iter().nth(index))
+            }
+            Explained::Object(entries) => {
+                entries.into_iter().find(|(name, _)| *name == key.as_str()).map(|(_, value)| value)
+            }
+            _ => None,
+        };
+        member.unwrap_or(Explained::Undefined)
+    });
+    let node = Node { file: class.file, range: error.place.0 };
+    let node = match &value {
+        Explained::Dynamic(value) if about.is_at_value => value.node,
+        Explained::Reference(reference) if about.is_at_value => reference.node,
+        _ => node,
     };
-    let node = explanation.shape.node;
-    let value = explanation.value.ok();
-    let dynamic = value.as_ref().and_then(Explained::first_dynamic);
-    dynamic.map(|value| value.trace(node)).unwrap_or_default()
+    if error.code == IMPORT_GENERATION_FAILURE {
+        return hidden_type(project, class.file, &value);
+    }
+    let reason = error.message.rfind("\n  Value ");
+    Some(match reason {
+        Some(reason) => value.wrong_type(node, &error.message[..reason]),
+        None => node.error(error.code, error.message.to_string()),
+    })
 }
 
 /// `validateAndFlattenComponentImports`

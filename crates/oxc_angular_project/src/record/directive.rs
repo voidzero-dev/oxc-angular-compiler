@@ -19,6 +19,10 @@ pub struct DirectiveRecord {
     /// Whether the decorator has an error that this file decides. The registry adds the errors in
     /// what the decorator lists.
     pub is_poisoned: bool,
+    /// Whether an error in what only a component has takes the metadata away, so that it is no
+    /// directive for anything else. The errors in what other files say of its `hostDirectives` and
+    /// of the parameters of its constructor come first, and are the only ones then.
+    pub stops_at_component: bool,
     /// What a class that extends this one has too.
     pub members: InheritedMembers,
     /// The class properties of the inputs that are in the `inputs` of the decorator.
@@ -50,7 +54,7 @@ pub struct DirectiveRecord {
 
 /// The metadata that a directive has together with that of its base classes; see
 /// [`crate::inheritance`].
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct InheritedMembers {
     /// The inputs. A property has one.
     pub inputs: Box<[InputRecord]>,
@@ -71,7 +75,7 @@ pub struct InheritedMembers {
 }
 
 /// An input (`InputMapping`).
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct InputRecord {
     /// The property of the class.
     pub class_property_name: Name,
@@ -86,7 +90,7 @@ pub struct InputRecord {
 }
 
 /// The type that the `transform` of an input takes (`DecoratorInputTransform`).
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq)]
 pub enum InputTransform {
     /// The type `unknown`, which is not written anywhere.
     Unknown,
@@ -97,12 +101,14 @@ pub enum InputTransform {
 }
 
 /// A function of another file that is the `transform` of an input.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct TransformFunction {
     /// The function. What it takes is the [`FunctionRecord::transform`] there.
     ///
     /// [`FunctionRecord::transform`]: super::FunctionRecord::transform
     pub symbol: SymbolRef,
+    /// See [`Referenced::named_by`](super::Referenced::named_by).
+    pub named_by: Option<Name>,
     /// Where it is named.
     pub place: Place,
     /// What an error is at if this has a value that is no function: the argument of the `@Input`,

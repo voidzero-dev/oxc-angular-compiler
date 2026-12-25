@@ -413,7 +413,7 @@ impl AngularVersion {
 
     /// Check if an enum member without an initializer has its index for a
     /// value in decorator metadata, not `undefined` (v19.1.5+ / v19.2.0-next.2+).
-    pub(crate) fn numbers_enum_members(&self) -> bool {
+    pub fn numbers_enum_members(&self) -> bool {
         self.fixed_since(&[
             Self::new(19, 1, 5),
             Self::new(19, 2, 0).with_prerelease(Prerelease::Next(2)),
@@ -422,7 +422,7 @@ impl AngularVersion {
 
     /// Check if the type of a `declare const X: typeof ns.Y` is read
     /// (v21.0.7+ and v21.1.0-rc.0+).
-    pub(crate) fn reads_qualified_type_queries(&self) -> bool {
+    pub fn reads_qualified_type_queries(&self) -> bool {
         self.fixed_since(&[
             Self::new(21, 0, 7),
             Self::new(21, 1, 0).with_prerelease(Prerelease::Rc(0)),
@@ -432,13 +432,13 @@ impl AngularVersion {
     /// Check if the type of a `declare const X: K` is read when it names a
     /// class, also in another module (`import('./k').K`): then `X` is a
     /// reference to `K` (v22.0.0-rc.2+).
-    pub(crate) fn reads_type_references(&self) -> bool {
+    pub fn reads_type_references(&self) -> bool {
         self.cmp_release(&Self::new(22, 0, 0).with_prerelease(Prerelease::Rc(2))).is_ge()
     }
 
     /// Check if the type of a `declare const X: 'a' & Brand` is read
     /// (v22.3.0-next.0+), and one in parentheses.
-    pub(crate) fn reads_intersection_types(&self) -> bool {
+    pub fn reads_intersection_types(&self) -> bool {
         self.cmp_release(&Self::new(22, 3, 0).with_prerelease(Prerelease::Next(0))).is_ge()
     }
 

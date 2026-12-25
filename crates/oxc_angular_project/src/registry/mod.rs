@@ -18,7 +18,6 @@
 //! | [`emitter`]            | `imports/src/emitter.ts`                                          |
 //! | `cycles`               | `cycles/src/analyzer.ts`, `cycles/src/imports.ts`                 |
 //! | `errors`               | `scope/src/util.ts`, `annotations/common/src/diagnostics.ts`      |
-//! | `values`               | `partial_evaluator/src/interpreter.ts`                            |
 //!
 //! # Cycles
 //!
@@ -35,7 +34,7 @@ use crate::ids::{ClassId, FileId};
 use crate::inheritance::{FlatDirective, flatten};
 use crate::project::{Project, SymbolKind, publish};
 use crate::record::{
-    ClassRecord, DeclarationKind, DirectiveRecord, InputTransform, NgContentSelectors,
+    ClassError, ClassRecord, DeclarationKind, DirectiveRecord, InputTransform, NgContentSelectors,
     NgModuleRecord, PipeRecord, TransformParameter, TypeText,
 };
 use crate::reference::Reference;
@@ -51,7 +50,6 @@ mod explained;
 pub mod host_directives;
 pub mod lists;
 pub mod ng_module_scope;
-mod values;
 
 pub use component_scope::{
     ComponentScope, Deferral, Dependency, DependencyKind, SelectorlessScope, StandaloneScope,
@@ -127,6 +125,9 @@ impl<'p> Registry<'p> {
     /// directive for anything that uses it. The code that resolves the lists has to use the record.
     pub fn own_directive(&self, class: ClassId) -> Option<&'p DirectiveRecord> {
         let directive = self.class(class).directive.as_deref()?;
+        if directive.stops_at_component {
+            return None;
+        }
         let is_unreadable = directive.host_directives.is_some()
             && !self.is_in_declaration_file(class)
             && self.directive_lists(class).has_host_directive_errors;
@@ -146,9 +147,20 @@ impl<'p> Registry<'p> {
         let ng_module = self.class(class).ng_module.as_deref()?;
         let is_unreadable = !self.is_in_declaration_file(class) && {
             let lists = self.ng_module_lists(class);
-            lists.reference_error.is_some() || lists.all().iter().any(|list| list.has_errors)
+            lists.reference_error.is_some()
+                || lists.all().iter().any(|list| list.has_errors)
+                || self.schemas_error(class).is_some()
         };
         (!is_unreadable).then_some(ng_module)
+    }
+
+    /// The error in the `schemas` of an NgModule, if it takes the metadata away.
+    pub(super) fn schemas_error(&self, class: ClassId) -> Option<&'p ClassError> {
+        let version = self.project.options().angular_version?;
+        if version.recovers_from_schemas_errors() {
+            return None;
+        }
+        self.class(class).errors.0.iter().find(|error| !error.is_warning)
     }
 
     /// Whether a directive or component has an error in its own decorator, or in a list of it. A

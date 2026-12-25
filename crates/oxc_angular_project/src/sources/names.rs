@@ -20,7 +20,7 @@ use oxc_ast::ast::{
     TSTypeParameterDeclaration, TSTypeParameterInstantiation, VariableDeclarator,
 };
 use oxc_ast_visit::Visit;
-use oxc_span::GetSpan;
+use oxc_span::{GetSpan, Span};
 use rustc_hash::FxHashMap;
 
 use crate::parsed::ParsedFile;
@@ -553,6 +553,81 @@ pub(super) fn add_names<'a>(pattern: &'a BindingPattern<'a>, add: &mut impl FnMu
         }
         BindingPattern::AssignmentPattern(assignment) => add_names(&assignment.left, add),
     }
+}
+
+/// A step from the value of a pattern to that of a name in it (`ts.BindingElement`).
+pub(super) struct BindingElement<'a> {
+    /// What it takes of the value. `None` if that is not looked at.
+    pub key: Option<ElementKey<'a>>,
+    pub span: Span,
+}
+
+/// Which part of a value an element of a pattern takes.
+pub(super) enum ElementKey<'a> {
+    Name(&'a str),
+    Index(usize),
+}
+
+/// The steps to a name in a pattern. There are none if it is the name itself, or does not have it.
+///
+/// Upstream looks neither at the default of an element nor at the `...` before it.
+pub(super) fn path_to_binding<'a>(
+    pattern: &'a BindingPattern<'a>,
+    name: &str,
+) -> Vec<BindingElement<'a>> {
+    let mut path = Vec::new();
+    let mut next = Some(pattern);
+    while let Some(pattern) = next.take() {
+        let has_name = |pattern: &BindingPattern<'_>| {
+            pattern.any_binding_identifiers(&mut |id| id.name == name)
+        };
+        let (key, span, inner) = match pattern {
+            BindingPattern::BindingIdentifier(_) => break,
+            BindingPattern::AssignmentPattern(assignment) => {
+                next = Some(&assignment.left);
+                continue;
+            }
+            BindingPattern::ObjectPattern(object) => {
+                let property = object.properties.iter().find(|it| has_name(&it.value));
+                if let Some(property) = property {
+                    let key = match &property.key {
+                        PropertyKey::StaticIdentifier(key) => {
+                            Some(ElementKey::Name(key.name.as_str()))
+                        }
+                        _ => None,
+                    };
+                    (key, property.span, &property.value)
+                } else if let Some(rest) = &object.rest {
+                    let key = match &rest.argument {
+                        BindingPattern::BindingIdentifier(id) => {
+                            Some(ElementKey::Name(id.name.as_str()))
+                        }
+                        _ => None,
+                    };
+                    (key, rest.span, &rest.argument)
+                } else {
+                    break;
+                }
+            }
+            BindingPattern::ArrayPattern(array) => {
+                let mut elements = array
+                    .elements
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(index, it)| Some((index, it.as_binding_pattern()?)));
+                if let Some((index, element)) = elements.find(|(_, element)| has_name(element)) {
+                    (Some(ElementKey::Index(index)), element.span(), element)
+                } else if let Some(rest) = &array.rest {
+                    (Some(ElementKey::Index(array.elements.len())), rest.span, &rest.argument)
+                } else {
+                    break;
+                }
+            }
+        };
+        path.push(BindingElement { key, span });
+        next = Some(inner);
+    }
+    path
 }
 
 /// Whether a namespace has a value (`getModuleInstanceState`). One that only has types is none.

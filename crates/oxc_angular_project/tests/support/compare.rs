@@ -316,21 +316,11 @@ impl Comparer<'_> {
         comparison
     }
 
-    /// The errors in the lists of the decorators, by their file.
+    /// The errors that are not in a template, by their file.
     pub fn diagnostics(&self) -> Comparison {
-        /// `COMPONENT_NOT_STANDALONE` up to the last code of host directives, and those of NgModules
-        /// from `NGMODULE_INVALID_DECLARATION` on. A list that is no list of classes is
-        /// `VALUE_HAS_WRONG_TYPE`, which `oxc_angular_compiler` has for other values too, so it is
-        /// not compared.
-        const CODES: [std::ops::RangeInclusive<i64>; 3] =
-            [-992_026..=-992_010, CANNOT_IMPORT..=CANNOT_IMPORT, -996_999..=-996_001];
         /// `IMPORT_GENERATION_FAILURE`: the last error of a component. Only the recording says which
         /// components have it, because it depends on what the template uses.
         const CANNOT_IMPORT: i64 = -993_004;
-        let is_compared = |diagnostic: &&Value| {
-            let code = diagnostic["code"].as_i64().unwrap_or_default();
-            CODES.iter().any(|codes| codes.contains(&code))
-        };
         // A class of a cycle of NgModules has an error that is in the file of another one.
         let mut by_file: BTreeMap<String, Vec<Value>> = BTreeMap::new();
         for name in self.golden.sources() {
@@ -342,16 +332,16 @@ impl Comparer<'_> {
                 })
             };
             let actual = self.describer.diagnostics(self.file(name), &cannot_import);
-            for diagnostic in actual.iter().filter(is_compared) {
+            for diagnostic in actual {
                 let file = diagnostic["file"].as_str().unwrap_or_default().to_owned();
-                by_file.entry(file).or_default().push(diagnostic.clone());
+                by_file.entry(file).or_default().push(diagnostic);
             }
         }
         let mut comparison = Comparison::default();
         for name in self.golden.sources() {
             let recorded = self.golden.list("structuralDiagnostics").iter();
             let recorded = recorded.filter(|diagnostic| diagnostic["file"] == name);
-            let expected: Value = recorded.filter(is_compared).cloned().collect();
+            let expected: Value = recorded.cloned().collect();
             let actual = Value::from(by_file.remove(name).unwrap_or_default());
             comparison.add(name, Some(&expected), Some(&actual));
         }

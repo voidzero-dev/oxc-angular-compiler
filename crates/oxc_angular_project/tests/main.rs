@@ -6,3 +6,4 @@ mod random;
 mod resources;
 mod support;
 mod updates;
+mod versions;

@@ -1019,3 +1019,46 @@ import { TEXT } from './size';
         assert!(call.contains(&format!("ɵɵtext(0,\"{text}\")")), "{text}: {call}");
     }
 }
+
+/// The errors were recorded from ngc 22.3.4.
+#[test]
+fn schemas_of_other_files_are_checked() {
+    let dir = TempDir::new().unwrap();
+    create_test_file(
+        dir.path(),
+        "app/b.ts",
+        "import { CUSTOM_ELEMENTS_SCHEMA, NO_ERRORS_SCHEMA } from '@angular/core';
+export const SCHEMA = CUSTOM_ELEMENTS_SCHEMA;
+export const SCHEMAS = [CUSTOM_ELEMENTS_SCHEMA, NO_ERRORS_SCHEMA];
+export const WRONG: any = { name: 'x' };
+export function same(value: any): any { return value; }
+",
+    );
+    let result = transform(
+        &dir,
+        "import { Component, CUSTOM_ELEMENTS_SCHEMA, NgModule } from '@angular/core';
+import { same, SCHEMA, SCHEMAS, WRONG } from './b';
+@Component({ selector: 'a', template: '', schemas: [SCHEMA] }) export class One {}
+@Component({ selector: 'b', template: '', schemas: SCHEMAS }) export class Many {}
+@Component({ selector: 'c', template: '', schemas: [same(SCHEMA)] }) export class Called {}
+@Component({ selector: 'd', template: '', schemas: [CUSTOM_ELEMENTS_SCHEMA, WRONG] })
+export class WrongOne {}
+@NgModule({ schemas: [WRONG] }) export class WrongModule {}
+@NgModule({ schemas: [same(WRONG)] }) export class WrongCall {}
+@NgModule({ schemas: WRONG }) export class WrongList {}
+",
+        &resolve_options(),
+    );
+    let messages: Vec<_> =
+        result.diagnostics.iter().map(|it| it.message.replace("\n  ", " ")).collect();
+    assert_eq!(
+        messages,
+        [
+            "Component.schemas must be an array of schemas Value is of type \
+             '[CUSTOM_ELEMENTS_SCHEMA, object]'.",
+            "NgModule.schemas must be an array of schemas Value is of type '[object]'.",
+            "NgModule.schemas must be an array of schemas Value is of type '[object]'.",
+            "NgModule.schemas must be an array Value is of type '{ name: string }'.",
+        ]
+    );
+}

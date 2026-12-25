@@ -4,6 +4,8 @@
 //! have what the recording has: no positions of single references, no templates, host bindings or
 //! types of transforms, and every reference leads directly to its class.
 
+use std::cell::RefCell;
+
 use oxc_angular_binder::dom_element_schema::SchemaMetadata;
 use oxc_angular_binder::offsets::SourceRange;
 use oxc_angular_project::ids::FileId;
@@ -12,9 +14,10 @@ use oxc_angular_project::project::Project;
 use oxc_angular_project::record::{
     AnimationTriggerNames, BaseClass, ClassPlace, ClassRecord, ComponentRecord, Constructor,
     Declaration, DeclarationKind, DeferredImports, DirectiveRecord, Export, ExportTarget,
-    Expression, FileContent, FileRecord, GuardKind, HostBindings, ImportBinding, InheritedMembers,
-    InputRecord, Local, Name, NgContentSelectors, NgModuleRecord, OutputRecord, PipeRecord, Place,
-    Referenced, Root, SymbolRef, TemplateGuard, TypeHole, TypeParameter, TypeText, Value,
+    Expression, FileContent, FileRecord, Foreign, ForeignFile, GuardKind, HostBindings,
+    ImportBinding, InheritedMembers, InputRecord, Local, Name, NgContentSelectors, NgModuleRecord,
+    OutputRecord, OwningModule, PipeRecord, Place, Referenced, Root, SymbolRef, TemplateGuard,
+    TypeHole, TypeParameter, TypeText, Value,
 };
 use oxc_span::Span;
 use rustc_hash::FxHashMap;
@@ -84,6 +87,8 @@ struct File<'l, 'g> {
     /// The specifier by which the class is known that is being made, in a declaration file. What
     /// it lists is known by the same, and the file does not say so.
     owner: Option<&'g str>,
+    /// The specifiers that the file has.
+    modules: &'l RefCell<Vec<Name>>,
 }
 
 fn strings(value: &Json) -> Box<[Name]> {
@@ -119,7 +124,8 @@ fn class_name(name: &str) -> &str {
 
 impl<'g> Loader<'g> {
     fn file(&self, project: &Project, name: &'g str) -> FileRecord {
-        let file = File { loader: self, project, name, owner: None };
+        let modules = RefCell::default();
+        let file = File { loader: self, project, name, owner: None, modules: &modules };
         let classes = self.classes.get(name).map_or(&[][..], Vec::as_slice);
         let entry = self.golden.part("files").get(name);
         let mut record = FileRecord {
@@ -137,7 +143,7 @@ impl<'g> Loader<'g> {
             ..FileRecord::default()
         };
 
-        let mut modules: Vec<Name> = Vec::new();
+        let mut modules: Vec<Name> = modules.into_inner();
         let mut exports: Vec<Export> = Vec::new();
         let mut declarations: Vec<Declaration> = Vec::new();
         for (index, (name, _)) in (0..).zip(classes).filter(|(_, (name, _))| !name.contains('@')) {
@@ -262,11 +268,30 @@ impl File<'_, '_> {
         {
             return Root::Class(u32::try_from(index).unwrap());
         }
-        Root::Foreign {
-            file: self.id(file),
-            name: class_name(name).into(),
-            specifier: specifier.filter(|_| via == Some("via")).map(Into::into),
-        }
+        let index = classes.iter().position(|(known, _)| *known == name);
+        let kind = index.map_or(DeclarationKind::Type, |index| {
+            DeclarationKind::Class(u32::try_from(index).unwrap())
+        });
+        let owner = specifier.filter(|_| via == Some("via"));
+        Root::Foreign(Box::new(Foreign {
+            origin: ForeignFile {
+                file: self.id(file),
+                owner: owner.map(|specifier| self.owning_module(specifier)),
+            },
+            declaration: Declaration { name: class_name(name).into(), kind },
+            is_named: true,
+        }))
+    }
+
+    /// A specifier as a module of the file.
+    fn owning_module(&self, specifier: &str) -> OwningModule {
+        let mut modules = self.modules.borrow_mut();
+        let place = modules.iter().position(|known| *known == specifier);
+        let place = place.unwrap_or_else(|| {
+            modules.push(specifier.into());
+            modules.len() - 1
+        });
+        OwningModule { from: self.id(self.name), module: u32::try_from(place).unwrap() }
     }
 
     fn id(&self, file: &str) -> FileId {
@@ -279,6 +304,7 @@ impl File<'_, '_> {
         Value::Reference(Box::new(Referenced {
             symbol: SymbolRef::new(self.root(reference)),
             place: Place::new(0, 0),
+            named_by: None,
             is_forward: is_forward || reference.ends_with(" synthetic"),
         }))
     }
@@ -350,7 +376,7 @@ impl File<'_, '_> {
                     imports: list("imports", "rawImports"),
                     exports: list("exports", "rawExports"),
                     providers: flag(&ng_module["mayDeclareProviders"])
-                        .then(|| Expression { value: Value::Pending, place: Place::new(0, 0) }),
+                        .then(|| Expression { value: Value::Undefined, place: Place::new(0, 0) }),
                     schemas: schemas(&ng_module["schemas"]),
                     is_poisoned: flag(&ng_module["isPoisoned"]),
                     decorator: place(&ng_module["decorator"]),
@@ -421,6 +447,7 @@ impl File<'_, '_> {
             is_standalone: flag(&directive["isStandalone"]),
             is_signal: flag(&directive["isSignal"]),
             is_poisoned: flag(&directive["isPoisoned"]),
+            stops_at_component: false,
             members: members(directive),
             input_fields_from_metadata_array: strings(
                 &directive["inputFieldNamesFromMetadataArray"],

@@ -1623,10 +1623,12 @@ pub(crate) enum RefKind<'a> {
 
 /// What the declaration that a reference leads to is.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum DeclarationKind {
+pub enum DeclarationKind {
+    /// A class.
     Class,
     /// `declare const X: string`
     Variable,
+    /// Something else, such as a function.
     Other,
 }
 
@@ -1669,6 +1671,10 @@ pub(crate) enum Value<'a> {
     /// An arrow or function expression written directly as a property value;
     /// the only place ngtsc keeps a function expression analyzable.
     Function(FnDef<'a>),
+    /// The same for one in another file, as far as an input `transform` needs it. Only where the
+    /// classes are checked: nothing can write the function into this file.
+    #[cfg_attr(not(feature = "cross_file_elision"), allow(dead_code))]
+    ForeignFunction(TransformFunction),
 }
 
 /// A value read from another file, in the owned form an
@@ -1715,6 +1721,9 @@ pub enum StaticValue {
     /// A value ngtsc can't evaluate either (`DynamicValue`), such as an arrow
     /// function.
     Dynamic,
+    /// A function expression that is an input `transform` (see
+    /// [`ImportValueResolver::checks_only`]). For anything else it is dynamic.
+    Function(TransformFunction),
     /// A standard global that isn't a function (`Boolean`), by its name.
     Global(String),
     /// A part the reader's file can't evaluate.
@@ -1732,11 +1741,15 @@ pub struct ForeignRef {
     /// The non-relative module specifier it was reached through, if any
     /// (ngtsc's `bestGuessOwningModule`).
     pub owner: Option<String>,
+    /// Whether the file that asks for the value has an identifier for it, and
+    /// not only one that asks it in return: it declares it, or an import cycle
+    /// leads through a name of it (ngtsc's `getIdentityIn`).
+    pub is_named: bool,
 }
 
 impl ForeignRef {
     /// The name in the declaration, if it's known.
-    fn declared_name(&self) -> Option<&str> {
+    pub(crate) fn declared_name(&self) -> Option<&str> {
         self.path.last().map(String::as_str).filter(|name| *name != "default")
     }
 }
@@ -1768,8 +1781,16 @@ impl StaticValue {
                     core_member: *core_member,
                 },
             },
-            Value::Reference { kind: RefKind::Import { target: Some(target), .. }, .. } => {
-                Self::Reference(std::sync::Arc::clone(target))
+            Value::Reference {
+                kind: RefKind::Import { target: Some(target), local, named, .. },
+                ..
+            } => {
+                let mut target = std::sync::Arc::clone(target);
+                let has_name = local.is_some() || !matches!(named, NamedBy::Nothing);
+                if consts.checks_only() && has_name && !target.is_named {
+                    std::sync::Arc::make_mut(&mut target).is_named = true;
+                }
+                Self::Reference(target)
             }
             Value::Forward(value) => match part(value) {
                 Self::Reference(target) => Self::Forward(target),
@@ -1779,6 +1800,10 @@ impl StaticValue {
                 .resolver()
                 .and_then(|resolver| resolver.module(specifier))
                 .map_or(Self::Unknown, |target| Self::Reference(std::sync::Arc::new(target))),
+            Value::Function(def) if consts.checks_only() => {
+                Self::Function(TransformFunction::read(*def, 1))
+            }
+            Value::ForeignFunction(function) => Self::Function(function.clone()),
             Value::Function(_) | Value::Dynamic => Self::Dynamic,
             Value::Reference { name, kind: RefKind::Global }
                 if es_global_function_param(name).is_none() =>
@@ -1787,7 +1812,12 @@ impl StaticValue {
             }
             _ => file
                 .zip(consts.scope().path_of(value))
-                .map(|(file, path)| ForeignRef { file: file.to_string(), path, owner: None })
+                .map(|(file, path)| ForeignRef {
+                    file: file.to_string(),
+                    path,
+                    owner: None,
+                    is_named: consts.checks_only(),
+                })
                 .map_or(Self::Unknown, |target| Self::Reference(std::sync::Arc::new(target))),
         }
     }
@@ -1808,7 +1838,19 @@ impl StaticValue {
     /// The [`Value`] an identifier bound to this import resolves to; `name`
     /// stands for a part of it that isn't known. Built from owned data, so it
     /// fits any arena lifetime.
-    fn to_value(&self, name: &str) -> Value<'static> {
+    ///
+    /// `forward_refs` is whether the evaluator knows `forwardRef` (see
+    /// [`Evaluator::with_forward_refs`]).
+    fn to_value_of(&self, name: &str, forward_refs: bool) -> Value<'static> {
+        match self {
+            // ngtsc wraps it in a dynamic value for that name.
+            Self::Function(_) => Value::Dynamic,
+            value => value.to_value(name, forward_refs),
+        }
+    }
+
+    /// The [`Value`] in an object or array, where a function stays one.
+    fn to_value(&self, name: &str, forward_refs: bool) -> Value<'static> {
         match self {
             Self::Null => Value::Null,
             Self::Undefined => Value::Undefined,
@@ -1816,14 +1858,14 @@ impl StaticValue {
             Self::Number(n) => Value::Number(*n),
             Self::String(s) => Value::String(s.clone()),
             Self::Array(items) => {
-                Value::Array(items.iter().map(|item| item.to_value(name)).collect())
+                Value::Array(items.iter().map(|item| item.to_value(name, forward_refs)).collect())
             }
             Self::Object(props) => Value::Object(
                 props
                     .iter()
                     .map(|(key, value)| Prop {
                         key: key.clone(),
-                        value: value.to_value(name),
+                        value: value.to_value(name, forward_refs),
                         expr: None,
                         origin: None,
                     })
@@ -1831,17 +1873,19 @@ impl StaticValue {
             ),
             Self::Enum { name, value, core_member } => Value::Enum {
                 name: name.clone(),
-                value: Box::new(value.to_value(name)),
+                value: Box::new(value.to_value(name, forward_refs)),
                 core_member: *core_member,
             },
             Self::Reference(target) => foreign_value(
                 target.declared_name().unwrap_or(name),
                 Some(std::sync::Arc::clone(target)),
             ),
+            Self::Forward(_) if !forward_refs => Value::Dynamic,
             Self::Forward(target) => Value::Forward(Box::new(
-                Self::Reference(std::sync::Arc::clone(target)).to_value(name),
+                Self::Reference(std::sync::Arc::clone(target)).to_value(name, forward_refs),
             )),
             Self::Dynamic => Value::Dynamic,
+            Self::Function(function) => Value::ForeignFunction(function.clone()),
             Self::Global(name) => Value::Reference { name: name.clone(), kind: RefKind::Global },
             Self::Unknown => foreign_value(name, None),
         }
@@ -1881,6 +1925,19 @@ pub(crate) trait ImportValueResolver {
     /// known yet.
     fn is_final(&self) -> bool {
         true
+    }
+
+    /// The file whose imports these are, as [`ForeignRef::file`] names it. Its own declarations can
+    /// only be given to functions of other files if it is known.
+    fn own_file(&self) -> Option<&str> {
+        None
+    }
+
+    /// Whether the classes are only checked, and not compiled: by the index of a project. It says
+    /// itself why ngtsc can't tell a value (see [`Subject`](crate::diagnostics::Subject)), and
+    /// what is only an error because it can't be written into the output is none.
+    fn checks_only(&self) -> bool {
+        false
     }
 
     /// Whether `module` was read and exports no `name`.
@@ -2141,7 +2198,7 @@ impl<'a> Value<'a> {
             }
             Value::Enum { name, .. } => name.clone(),
             Value::Builtin(_) => "Function".into(),
-            Value::Dynamic | Value::Forward(_) | Value::Function(_) => {
+            Value::Dynamic | Value::Forward(_) | Value::Function(_) | Value::ForeignFunction(_) => {
                 "(not statically analyzable)".into()
             }
         }
@@ -2150,7 +2207,9 @@ impl<'a> Value<'a> {
     /// The chained line ngtsc's `createValueHasWrongTypeError` adds after a message.
     pub(crate) fn wrong_type_suffix(&self) -> String {
         match self {
-            Value::Function(_) => " Value could not be determined statically.".into(),
+            Value::Function(_) | Value::ForeignFunction(_) => {
+                " Value could not be determined statically.".into()
+            }
             _ if self.is_dynamic() => " Value could not be determined statically.".into(),
             Value::Reference { name, .. } if !self.is_foreign_module() => {
                 match self.foreign_name(name) {
@@ -2308,6 +2367,28 @@ fn core_enum(module: &str, name: &str) -> Option<CoreEnum> {
     CORE_ENUMS.iter().copied().find(|(core_enum, _)| module == CORE && *core_enum == name)
 }
 
+/// The name of a member of one of `@angular/core`'s enums that metadata can have, as
+/// [`StaticValue::Enum::core_member`] has it.
+#[cfg(feature = "cross_file_elision")]
+pub fn core_enum_member(name: &str, member: &str) -> Option<&'static str> {
+    let (_, members) = core_enum(CORE, without_alias(name))?;
+    members.iter().map(|(known, _)| *known).find(|known| *known == member)
+}
+
+/// The name of an export of `@angular/core` without the number that the bundler of its declarations
+/// can add: `ViewEncapsulation$1` (`isAngularCoreReferenceWithPotentialAliasing`).
+fn without_alias(name: &str) -> &str {
+    let number = name.rfind('$').map(|dollar| (dollar, &name[dollar + 1..]));
+    match number {
+        Some((dollar, number))
+            if !number.is_empty() && number.bytes().all(|digit| digit.is_ascii_digit()) =>
+        {
+            &name[..dollar]
+        }
+        _ => name,
+    }
+}
+
 /// ngtsc's `resolveEnumValue`: the member of `@angular/core`'s enum `name` that
 /// `expr` evaluates to, or else its value.
 pub fn evaluate_core_enum<'a>(
@@ -2316,7 +2397,9 @@ pub fn evaluate_core_enum<'a>(
     consts: &super::StringConsts<'a>,
 ) -> Result<&'static str, Value<'a>> {
     match Evaluator::new(consts).evaluate(expr) {
-        Value::Enum { name: of, core_member: Some(member), .. } if of == name => Ok(member),
+        Value::Enum { name: of, core_member: Some(member), .. } if without_alias(&of) == name => {
+            Ok(member)
+        }
         value => Err(value),
     }
 }
@@ -2816,7 +2899,10 @@ impl<'s, 'a> Evaluator<'s, 'a> {
                         && let Some((block, name)) = self.slot(frame.block, id.name.as_str())
                         && let Some(init) =
                             self.consts.scope().declarations(block).own_initializer(name)
-                        && matches!(value, Value::Function(_) | Value::Dynamic)
+                        && matches!(
+                            value,
+                            Value::Function(_) | Value::ForeignFunction(_) | Value::Dynamic
+                        )
                     {
                         expr = init;
                         origin = self.origin(init, &Frame::at(block));
@@ -2987,7 +3073,8 @@ impl<'s, 'a> Evaluator<'s, 'a> {
             exports
                 .into_iter()
                 .map(|(key, value)| Prop {
-                    value: value.map_or(Value::Dynamic, |value| value.to_value(&key)),
+                    value: value
+                        .map_or(Value::Dynamic, |value| value.to_value(&key, self.forward_refs)),
                     key,
                     expr: None,
                     origin: None,
@@ -3032,7 +3119,7 @@ impl<'s, 'a> Evaluator<'s, 'a> {
                 // A function expression passed as an argument isn't
                 // analyzable through the parameter's name (ngtsc wraps it in
                 // a dynamic value for that identifier).
-                Value::Function(_) => Value::Dynamic,
+                Value::Function(_) | Value::ForeignFunction(_) => Value::Dynamic,
                 value => value.clone(),
             };
         }
@@ -3061,7 +3148,7 @@ impl<'s, 'a> Evaluator<'s, 'a> {
                         .and_then(|resolver| resolver.resolve(import.module, imported))
                     {
                         Some(StaticValue::Reference(target)) => Some(target),
-                        Some(value) => return value.to_value(name),
+                        Some(value) => return value.to_value_of(name, self.forward_refs),
                         None => None,
                     };
                     let declared = if imported == "default" { name } else { imported };
@@ -3107,7 +3194,7 @@ impl<'s, 'a> Evaluator<'s, 'a> {
                 // A function expression isn't analyzable through the
                 // variable's name (ngtsc wraps it in a dynamic value for that
                 // identifier).
-                Value::Function(_) => Value::Dynamic,
+                Value::Function(_) | Value::ForeignFunction(_) => Value::Dynamic,
                 value => value,
             });
         }
@@ -3554,13 +3641,15 @@ impl<'s, 'a> Evaluator<'s, 'a> {
                 let args: std::vec::Vec<_> = self
                     .arguments(call, depth, frame)
                     .iter()
-                    .map(|arg| StaticValue::to_static(arg, None, self.consts))
+                    .map(|arg| StaticValue::to_static(arg, resolver.own_file(), self.consts))
                     .collect();
                 let budget = Budget { depth, fuel: Cell::new(self.fuel.get()) };
                 let value = resolver.call(&target, &args, &budget);
                 self.fuel.set(budget.fuel.get());
-                return value
-                    .map_or_else(|| foreign_value(&name, None), |value| value.to_value(&name));
+                return value.map_or_else(
+                    || foreign_value(&name, None),
+                    |value| value.to_value_of(&name, self.forward_refs),
+                );
             }
             callee if callee.is_unread_import() => return callee.computed(),
             _ => return Value::Dynamic,
@@ -3681,7 +3770,8 @@ impl<'s, 'a> Evaluator<'s, 'a> {
             return Value::Dynamic;
         };
         let Some(result) = returned(function, *overloads) else { return Value::Dynamic };
-        let args: std::vec::Vec<_> = args.iter().map(|arg| arg.to_value("argument")).collect();
+        let args: std::vec::Vec<_> =
+            args.iter().map(|arg| arg.to_value("argument", true)).collect();
         self.fuel.set(budget.fuel.get());
         // The levels between the two evaluators count as well.
         let value = self.apply(function, result, &args, &[], &[], budget.depth.saturating_add(4));
@@ -3756,7 +3846,9 @@ impl<'s, 'a> Evaluator<'s, 'a> {
             Value::Object(props) => {
                 let key = key_str();
                 match props.into_iter().rev().find(|p| p.key == key) {
-                    Some(Prop { value: Value::Function(_), .. }) => Value::Dynamic,
+                    Some(Prop {
+                        value: Value::Function(_) | Value::ForeignFunction(_), ..
+                    }) => Value::Dynamic,
                     Some(p) => p.value,
                     None => Value::Undefined,
                 }
@@ -3791,7 +3883,7 @@ impl<'s, 'a> Evaluator<'s, 'a> {
                     .and_then(|resolver| resolver.resolve(specifier, &key_str()))
                 {
                     Some(StaticValue::Reference(target)) => Some(target),
-                    Some(value) => return value.to_value(&key_str()),
+                    Some(value) => return value.to_value_of(&key_str(), self.forward_refs),
                     None if self
                         .resolver()
                         .is_some_and(|resolver| resolver.lacks(specifier, &key_str())) =>
@@ -3822,9 +3914,10 @@ impl<'s, 'a> Evaluator<'s, 'a> {
                     &object
                     && let Some(resolver) = self.resolver()
                 {
-                    return resolver
-                        .member(target, &key_str())
-                        .map_or_else(|| foreign_value(name, None), |value| value.to_value(name));
+                    return resolver.member(target, &key_str()).map_or_else(
+                        || foreign_value(name, None),
+                        |value| value.to_value_of(name, self.forward_refs),
+                    );
                 }
                 let Some((name, members)) = self.imported_core_enum(&object) else {
                     return object.computed();
@@ -3909,20 +4002,27 @@ impl<'s, 'a> Evaluator<'s, 'a> {
 // Input transforms
 // =============================================================================
 
+const NO_FUNCTION: &str = "Input transform must be a function";
+
 /// What ngtsc checks of the function an input `transform` names.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum TransformFunction {
     /// Not a function: a class, or a constant whose type is one.
     #[cfg(feature = "cross_file_elision")]
     No,
+    /// It has type parameters, which ngtsc rejects.
     Generic,
+    /// It has more than one signature, which ngtsc rejects.
     Overloaded,
+    /// Its first parameter has no type, which ngtsc rejects.
     UntypedParameter,
+    /// Its first parameter is a rest parameter, which ngtsc rejects.
     SpreadParameter,
     /// The type of its first parameter names this type, which the file of the
     /// function doesn't export. Only for a function of another file.
     #[cfg(feature = "cross_file_elision")]
     UnexportedType(String),
+    /// One that ngtsc takes.
     Valid,
 }
 
@@ -3980,7 +4080,7 @@ impl TransformFunction {
     fn error(&self) -> Option<(&'static str, bool)> {
         Some(match self {
             #[cfg(feature = "cross_file_elision")]
-            Self::No => ("Input transform must be a function", true),
+            Self::No => (NO_FUNCTION, true),
             Self::Generic => ("Input transform function cannot be generic", true),
             Self::Overloaded => ("Input transform function cannot have multiple signatures", true),
             Self::UntypedParameter => {
@@ -4014,9 +4114,20 @@ pub(crate) fn transform_error<'a>(
 ) -> Option<FatalError> {
     let scope = consts.scope();
     let value = &transform.value;
+    // For the index, all errors are where the value is.
+    let located = |error: FatalError| {
+        if !consts.checks_only() {
+            return error;
+        }
+        let position = position.map(|position| position.to_string());
+        let path: std::vec::Vec<_> =
+            position.as_deref().into_iter().chain(std::iter::once("transform")).collect();
+        error.about(container, &path, true)
+    };
     let wrong_type = |message: &str, span: Span| {
         let error = value.wrong_type_error(message, span, scope);
         Some(match transform.expr {
+            _ if consts.checks_only() => located(error),
             Some(expr) => error.traced(value, expr, &Evaluator::new(consts)),
             None => error,
         })
@@ -4040,20 +4151,57 @@ pub(crate) fn transform_error<'a>(
                         .is_some_and(|n| js_str_to_str(n.as_js_str()) == conflicting.as_str())
             })
             .then(|| {
-                FatalError::new(
+                located(FatalError::new(
                     ErrorCode::ConflictingInputTransform,
                     format!(
                         "Class cannot have both a transform function on Input {input_name} and a static member called {conflicting}"
                     ),
                     node(),
-                )
+                ))
             })
+    };
+    #[cfg(feature = "cross_file_elision")]
+    let unexported = |function: &TransformFunction, file: &str| {
+        let TransformFunction::UnexportedType(name) = function else { return None };
+        // ngtsc has the error at the type, in the other file.
+        let message = format!("Unable to import type {name}.");
+        let reason = format!("The symbol is not exported from {}.", file.replace('\\', "/"));
+        let code = ErrorCode::ImportGenerationFailure;
+        Some(located(FatalError::new(code, message, node()).with_help(reason)))
+    };
+    // A value that isn't even a reference.
+    let no_function = || match position {
+        Some(i) => format!(
+            "Transform of value at position {i} of @Directive.inputs array must be a function"
+        ),
+        None => NO_FUNCTION.to_string(),
     };
     let def = match value {
         Value::Function(def) => *def,
+        Value::ForeignFunction(function) => {
+            let error = function.error();
+            if let Some((message, true)) = error {
+                return wrong_type(message, node());
+            }
+            return clash().or_else(|| {
+                #[cfg(feature = "cross_file_elision")]
+                if let Some(error) = unexported(function, "") {
+                    return Some(error);
+                }
+                error.and_then(|(message, _)| wrong_type(message, node()))
+            });
+        }
         Value::Reference { name, kind: RefKind::Function(function, _) } => {
             FnDef::Function(scope.first_declaration(name, function))
         }
+        // For the index, once it has the other files: one that isn't there, or a module.
+        Value::Reference { kind: RefKind::Import { target: None, .. }, .. }
+            if consts.checks_only() && consts.reads_imports() =>
+        {
+            let error = Value::Dynamic.wrong_type_error(NO_FUNCTION, node(), scope);
+            return Some(located(error));
+        }
+        _ if value.is_foreign_module() => return wrong_type(&no_function(), container),
         // An imported function is read by the resolver. Without one, whether
         // it's generic or overloaded is unknown, and only the import itself is
         // assumed to be a function, not a value computed from it (`!FLAG`,
@@ -4074,17 +4222,18 @@ pub(crate) fn transform_error<'a>(
                 return wrong_type(message, node());
             }
             return clash().or_else(|| {
-                if local.is_none() && matches!(named, NamedBy::Nothing) {
+                #[cfg(feature = "cross_file_elision")]
+                let is_named = target.as_ref().is_some_and(|target| target.is_named);
+                #[cfg(not(feature = "cross_file_elision"))]
+                let is_named = false;
+                if local.is_none() && matches!(named, NamedBy::Nothing) && !is_named {
                     return wrong_type("Input transform function could not be referenced", node());
                 }
                 #[cfg(feature = "cross_file_elision")]
-                if let Some((target, TransformFunction::UnexportedType(name))) = &function {
-                    // ngtsc has the error at the type, in the other file.
-                    let message = format!("Unable to import type {name}.");
-                    let file = target.file.replace('\\', "/");
-                    let reason = format!("The symbol is not exported from {file}.");
-                    let code = ErrorCode::ImportGenerationFailure;
-                    return Some(FatalError::new(code, message, node()).with_help(reason));
+                if let Some((target, function)) = &function
+                    && let Some(error) = unexported(function, &target.file)
+                {
+                    return Some(error);
                 }
                 error.and_then(|(message, _)| wrong_type(message, node()))
             });
@@ -4099,18 +4248,8 @@ pub(crate) fn transform_error<'a>(
         // A global declared outside the file (`atob`) is assumed to be a
         // function, like an imported one.
         Value::Reference { kind: RefKind::Ambient, .. } => return clash(),
-        Value::Reference { .. } | Value::Dynamic => {
-            return wrong_type("Input transform must be a function", node());
-        }
-        _ => {
-            let message = match position {
-                Some(i) => format!(
-                    "Transform of value at position {i} of @Directive.inputs array must be a function"
-                ),
-                None => "Input transform must be a function".to_string(),
-            };
-            return wrong_type(&message, container);
-        }
+        Value::Reference { .. } | Value::Dynamic => return wrong_type(NO_FUNCTION, node()),
+        _ => return wrong_type(&no_function(), container),
     };
     let signatures = match value {
         Value::Reference { kind: RefKind::Function(_, overloads), .. } => *overloads,

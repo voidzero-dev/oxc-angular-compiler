@@ -1,0 +1,111 @@
+//! What the versions of Angular say of the same values. The expected errors are those of `ngc
+//! --noEmit` of 19.2.25, 20.3.36, 21.2.28 and 22.3.4.
+
+use std::borrow::Cow;
+
+use oxc_angular_binder::changes::Changes;
+use oxc_angular_compiler::AngularVersion;
+use oxc_angular_project::host::Host;
+use oxc_angular_project::options::Options;
+use oxc_angular_project::project::Project;
+use oxc_angular_project::registry::{Registry, TemplateErrors};
+
+use crate::random::RandomProject;
+
+const FILES: [(&str, &str); 3] = [
+    (
+        "/a.ts",
+        "import { Component, NgModule } from '@angular/core';
+import * as types from './types';
+const n: any = 1;
+const s: any = 's';
+@Component({ selector: 'a', template: n, imports: [s] }) export class Template {}
+@Component({ selector: 'b', template: '', imports: [Template] }) export class UsesTemplate {}
+@NgModule({ schemas: n, bootstrap: [Template] }) export class Schemas {}
+@NgModule({ imports: [Schemas] }) export class UsesSchemas {}
+@Component({ selector: 'c', template: '', imports: [types.LIST] }) export class Typed {}
+",
+    ),
+    (
+        "/types.d.ts",
+        "import * as other from './other';\nexport declare const LIST: [typeof other.X];\n",
+    ),
+    ("/other.d.ts", "export declare const X: 1;\n"),
+];
+
+struct Files(String);
+
+impl Host for Files {
+    fn read(&self, path: &str) -> Option<Cow<'_, str>> {
+        if path == "/core.d.ts" {
+            return Some(Cow::Borrowed(&self.0));
+        }
+        FILES.iter().find(|(name, _)| *name == path).map(|(_, text)| Cow::Borrowed(*text))
+    }
+
+    fn resolve_module(&self, specifier: &str, _from: &str) -> Option<String> {
+        match specifier {
+            "@angular/core" => Some("/core.d.ts".to_owned()),
+            _ => Some(format!("{}.d.ts", specifier.strip_prefix('.')?)),
+        }
+    }
+}
+
+/// Each error with its place, and the last of its related messages.
+fn errors(version: &str) -> Vec<String> {
+    let core = "node_modules/@angular/core/types/core.d.ts";
+    let core = RandomProject::new(0, 1, true).texts()[core].clone();
+    let angular_version = AngularVersion::parse(version);
+    let changes = Changes::of(angular_version);
+    let options = Options { angular_version, changes, ..Options::default() };
+    let project = Project::open(Box::new(Files(core)), options, &["/a.ts".to_owned()]);
+    let registry = Registry::new(&project);
+    let classes = project.classes(project.file("/a.ts"));
+    let errors = classes.flat_map(|it| registry.class_diagnostics(it, TemplateErrors::default()));
+    let errors = errors.map(|error| {
+        let path = project.path(error.file);
+        let (_, text) = FILES.iter().find(|(name, _)| *name == path).expect("it is one of them");
+        let place = &text[error.range.start as usize..error.range.end as usize];
+        let related = error.related.last().map_or("", |related| &related.message);
+        let mut lines = error.message.split('\n');
+        let (first, value) = (lines.next().unwrap_or_default(), lines.next().unwrap_or_default());
+        let first = first.split_inclusive(['.', ',']).next().unwrap_or_default();
+        format!("{path} {place} NG{}: {first}{value} {related}", error.code).trim_end().to_owned()
+    });
+    errors.collect()
+}
+
+const LIST: &str = "'imports' must be an array of components,";
+
+#[test]
+fn an_error_ends_the_analysis_before_it_was_recovered_from() {
+    // An error in a template lost those before it and the metadata until 20.0.0-next.2, and one in
+    // the `schemas` of an NgModule until 20.0.0-rc.1. `typeof ns.X` was read later.
+    let recovered = [
+        format!("/a.ts s NG1010: {LIST}  Value is of type 'string'."),
+        "/a.ts n NG1010: template must be a string  Value is of type 'number'.".to_owned(),
+        "/a.ts Template NG6009: The `Template` class is a standalone component, The 'bootstrap' \
+         array is present on this NgModule."
+            .to_owned(),
+        "/a.ts n NG1010: NgModule.".to_owned() + "  Value is of type 'number'.",
+    ];
+    let unread = format!(
+        "/types.d.ts typeof other.X NG1010: {LIST}  Value could not be determined statically. \
+         Unable to evaluate statically."
+    );
+    let read = format!("/a.ts types.LIST NG1010: {LIST}  Value is of type '[number]'.");
+    let fatal = [
+        recovered[1].clone(),
+        "/a.ts Template NG2012: Component imports must be standalone components,".to_owned(),
+        recovered[3].clone(),
+        "/a.ts Schemas NG6002: 'Schemas' does not appear to be an NgModule class. Is it missing \
+         an @NgModule annotation?"
+            .to_owned(),
+        unread.clone(),
+    ];
+    assert_eq!(errors("19.2.25"), fatal);
+    assert_eq!(errors("20.3.36"), [&recovered[..], &[unread]].concat());
+    let last = [&recovered[..], &[read]].concat();
+    assert_eq!(errors("21.2.28"), last);
+    assert_eq!(errors("22.3.4"), last);
+}

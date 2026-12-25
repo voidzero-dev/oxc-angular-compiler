@@ -39,9 +39,10 @@ pub fn read_typings(
         return FileRecord { is_declaration_file: true, ..FileRecord::default() };
     };
     let names = Names::new(&file, true);
-    let values = Interpreter::new(&names, None);
-    let reader = Definitions { file: &file, names: &names, values, changes: options.changes };
-    read_names(&names, |class, record| reader.read(class, record))
+    let values = Interpreter::new(&names, options.angular_version);
+    let reader =
+        Definitions { file: &file, names: &names, values: &values, changes: options.changes };
+    read_names(&values, |class, record| reader.read(class, record))
 }
 
 /// Reads the metadata of the classes of a file from their static members
@@ -49,7 +50,7 @@ pub fn read_typings(
 struct Definitions<'n, 'f, 'a> {
     file: &'n ParsedFile<'a>,
     names: &'n Names<'f, 'a>,
-    values: Interpreter<'n, 'f, 'a>,
+    values: &'n Interpreter<'n, 'f, 'a>,
     changes: Changes,
 }
 

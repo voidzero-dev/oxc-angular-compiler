@@ -2,13 +2,13 @@
 
 use oxc_span::Span;
 
-use super::{Name, SymbolRef, Value};
+use super::{Name, Returned, SymbolRef};
 
 /// A type, printed as TypeScript prints it, with the places that differ in another file.
 ///
 /// Upstream keeps the node and prints it when a check file needs it (`TypeEmitter`,
 /// `TypeParameterEmitter`, `tempPrint`).
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct TypeText {
     /// The type with the names and literals of the source. Members of an object type have a line
     /// each and an indentation of four spaces, whatever the source has.
@@ -21,7 +21,7 @@ pub struct TypeText {
 }
 
 /// A place in a type.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq)]
 pub enum TypeHole {
     /// The name of a type reference: `Entity`, or `models.Entity`. Type arguments follow it.
     Name {
@@ -83,7 +83,7 @@ impl TypeText {
 }
 
 /// A type parameter of a class.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct TypeParameter {
     /// Its name.
     pub name: Name,
@@ -112,16 +112,15 @@ impl TypeParameter {
 /// What metadata can use a function or static method for.
 #[derive(Clone, Debug, PartialEq)]
 pub struct FunctionRecord {
-    /// What a call returns: the NgModule of a `ModuleWithProviders`, or the value of a body that
-    /// is one `return` and does not depend on the arguments.
-    pub returns: Value,
+    /// What a call returns.
+    pub returns: Returned,
     /// The function as the `transform` of an input.
     pub transform: TransformParameter,
 }
 
 /// The first parameter of a function that is the `transform` of an input
 /// (`parseDecoratorInputTransformFunction`).
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq)]
 pub enum TransformParameter {
     /// There is no parameter, or `this` is the only one: the type is `unknown`.
     None,

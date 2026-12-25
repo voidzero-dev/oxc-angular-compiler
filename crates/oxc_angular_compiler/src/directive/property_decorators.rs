@@ -2478,7 +2478,10 @@ fn decorator_query<'a>(
         // evaluated is wrapped in a `WrappedNodeExpr` and emitted as written,
         // so the source text is the fallback for nodes the output AST can't
         // represent (`class Foo {}`, an import, ...).
-        Value::Reference { .. } | Value::Dynamic | Value::Function(_) => {
+        Value::Reference { .. }
+        | Value::Dynamic
+        | Value::Function(_)
+        | Value::ForeignFunction(_) => {
             let expr = convert_oxc_expression(allocator, node, source_text)
                 .or_else(|| make_raw_source(allocator, source_text, node.span()))
                 .ok_or_else(|| {
@@ -2514,11 +2517,9 @@ fn decorator_query<'a>(
             QueryPredicate::Selectors(selectors)
         }
         other => {
-            return Err(other.wrong_type_error(
-                &format!("@{name} predicate cannot be interpreted"),
-                node.span(),
-                consts.scope(),
-            ));
+            let message = format!("@{name} predicate cannot be interpreted");
+            let error = other.wrong_type_error(&message, node.span(), consts.scope());
+            return Err(error.traced(&other, node, evaluator));
         }
     };
 
