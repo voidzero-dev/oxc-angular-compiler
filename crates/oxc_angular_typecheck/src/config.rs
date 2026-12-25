@@ -27,7 +27,7 @@ use crate::diagnostic::{
 use crate::entry_point::find_flat_index_entry_point;
 use crate::errors::{code, doc_page_base_url};
 use crate::extended;
-use crate::library::InstalledTypeScript;
+use crate::library::{InstalledTypeScript, TypeScriptVersion};
 use crate::namespace_imports::Interop;
 use crate::overlay::{Overlay, OverlayFs};
 use crate::own_parsing::OwnParsing;
@@ -280,7 +280,7 @@ impl Config {
         self.parsing.follow(version, &mut self.errors);
         self.removed_options.clone_from(&self.parsing.removed_options);
         if !is_6 {
-            use_defaults_of_typescript_5(options, &self.project);
+            use_defaults_of_typescript_5(options, version, &self.project);
         }
         self.interop = Interop::new(options);
 
@@ -429,7 +429,11 @@ impl Deprecations {
 
 /// Sets the options that are not set to what they are by default in TypeScript 5, if that is
 /// something else than in TypeScript 7.
-fn use_defaults_of_typescript_5(options: &mut CompilerOptions, tsconfig: &str) {
+fn use_defaults_of_typescript_5(
+    options: &mut CompilerOptions,
+    version: TypeScriptVersion,
+    tsconfig: &str,
+) {
     let set_default = |option: &mut Tristate, value: bool| {
         if option.is_unknown() {
             *option = if value { Tristate::True } else { Tristate::False };
@@ -463,6 +467,9 @@ fn use_defaults_of_typescript_5(options: &mut CompilerOptions, tsconfig: &str) {
     set_default(&mut options.strict, false);
     set_default(&mut options.no_unchecked_side_effect_imports, false);
     set_default(&mut options.lib_replacement, true);
+    if options.module == ModuleKind::NODE_NEXT && version < (5, 9) {
+        set_default(&mut options.resolve_json_module, false);
+    }
     options.types.get_or_insert_with(|| vec!["*".to_string()]);
     // `getCommonSourceDirectory`: the directory that all files have in common, so that none is
     // outside (TS6059).

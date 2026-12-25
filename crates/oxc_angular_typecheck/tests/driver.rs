@@ -147,3 +147,23 @@ fn a_crash_of_ngtsc() {
     assert_eq!(found, format!("Error TS500 at : Error: {message}\n"));
     assert_eq!(compiled.exit_code(), 1);
 }
+
+/// `module: nodenext` implies `resolveJsonModule` since TypeScript 5.9.
+#[test]
+fn modules_of_json_with_the_installed_typescript() {
+    let overlay = Overlay::in_memory();
+    let options = r#"{ "lib": ["es2022"], "module": "nodenext", "types": [] }"#;
+    overlay.set(
+        "/tsconfig.json",
+        format!(r#"{{ "files": ["main.ts"], "compilerOptions": {options} }}"#),
+    );
+    overlay.set("/data.json", "1");
+    overlay.set("/main.ts", "import data from './data.json';\nexport const text: string = data;\n");
+    for (version, codes) in [("5.8.3", &["2732"][..]), ("5.9.3", &["2322"]), ("6.0.3", &["2322"])] {
+        let manifest = format!(r#"{{ "name": "typescript", "version": "{version}" }}"#);
+        overlay.set("/node_modules/typescript/package.json", manifest);
+        let compiled = perform_compilation("/", "/", &overlay, cases::one_checker());
+        let found: Vec<_> = compiled.diagnostics.iter().map(|it| it.code.to_string()).collect();
+        assert_eq!(found, codes, "{version}");
+    }
+}
