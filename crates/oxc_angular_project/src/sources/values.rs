@@ -467,23 +467,38 @@ impl<'n, 'f, 'a> Interpreter<'n, 'f, 'a> {
             Some(value) => value.clone(),
             None => self.declared(name, context),
         };
-        if let Value::Reference(referenced) = &mut value
-            && !referenced.is_forward
-        {
-            // The first identifier that names the class is where errors are reported
-            // (`getOriginForDiagnostics`), and what the file can use (`getIdentityIn`).
-            if referenced.place.0 == context.container {
-                let range = self.names.file.range(span);
-                let container = context.container;
-                if range.start >= container.start && range.end <= container.end {
-                    referenced.place = Local(range);
+        // The first identifier that names the class is where errors are reported
+        // (`getOriginForDiagnostics`), and what the file can use (`getIdentityIn`).
+        let container = context.container;
+        let place = || {
+            let range = self.names.file.range(span);
+            let is_in_container = range.start >= container.start && range.end <= container.end;
+            Local(if is_in_container { range } else { container })
+        };
+        match &mut value {
+            Value::Reference(referenced) if !referenced.is_forward => {
+                if referenced.place.0 == container {
+                    referenced.place = place();
                 }
+                if referenced.named_by.is_none() && !referenced.symbol.path.is_empty() {
+                    referenced.named_by = Some(Name::from(name));
+                }
+                value
             }
-            if referenced.named_by.is_none() && !referenced.symbol.path.is_empty() {
-                referenced.named_by = Some(Name::from(name));
+            Value::Open(operation) => {
+                if let Open::Named { place: named_at, .. } = &mut **operation {
+                    if named_at.0 == container {
+                        *named_at = place();
+                    }
+                    return value;
+                }
+                if !is_reference_possible(operation) {
+                    return value;
+                }
+                open(Open::Named { value, name: Name::from(name), place: place() })
             }
+            _ => value,
         }
-        value
     }
 
     /// What a name is in a scope (`visitDeclaration`).
@@ -1285,6 +1300,31 @@ fn is_known_function(member: &Open) -> bool {
     }
 }
 
+/// Whether an operation can have a class or a function as its value, other than a parameter: that
+/// has its name already.
+fn is_reference_possible(operation: &Open) -> bool {
+    match operation {
+        Open::Member { .. } => !is_known_function(operation),
+        Open::Element { .. }
+        | Open::Call { .. }
+        | Open::Conditional { .. }
+        | Open::Logical { .. }
+        | Open::Argument { .. }
+        | Open::Intersection(_)
+        | Open::Returned { .. }
+        | Open::ReturnType(_)
+        | Open::ClassType(_) => true,
+        // The reference of a `forwardRef` is synthetic.
+        Open::Parameter { .. }
+        | Open::Named { .. }
+        | Open::Unary { .. }
+        | Open::Binary { .. }
+        | Open::Template { .. }
+        | Open::Object(_)
+        | Open::ForwardRef(_) => false,
+    }
+}
+
 impl operators::Evaluated for Value {
     fn operand(&self) -> Operand<'_, Self> {
         match self {
@@ -1339,6 +1379,7 @@ fn has_parameter(value: &Value) -> bool {
         Value::Open(operation) => match &**operation {
             Open::Parameter { .. } => true,
             Open::Member { object: value, .. }
+            | Open::Named { value, .. }
             | Open::Unary { value, .. }
             | Open::ForwardRef(value)
             | Open::Returned { value, .. } => has_parameter(value),

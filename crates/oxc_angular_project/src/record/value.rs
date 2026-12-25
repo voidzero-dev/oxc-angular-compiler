@@ -66,6 +66,16 @@ pub enum Open {
         /// which also keeps a [`Value::Function`].
         name: Option<Name>,
     },
+    /// A variable or parameter of this file with an open value, which the file then has a name for
+    /// (`Reference.addIdentifier`). Only for a value that can be a class or a function.
+    Named {
+        /// The value.
+        value: Value,
+        /// The first name that it has here.
+        name: Name,
+        /// The identifier.
+        place: Place,
+    },
     /// `object.name`. If the object is an import, it is a [`Value::Reference`] with a path. Also
     /// `[..].concat` and `''.concat` (`KnownFn`).
     Member {

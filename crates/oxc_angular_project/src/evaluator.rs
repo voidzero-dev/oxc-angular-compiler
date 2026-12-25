@@ -339,6 +339,11 @@ impl<'p> Evaluator<'p> {
                 }
                 value
             }
+            Open::Named { value, name, place } => {
+                let mut value = self.value(value, context);
+                self.name(&mut value, name, (context.file, place.0));
+                value
+            }
             Open::Member { object, name } => {
                 let object = self.value(object, context);
                 self.member(object, name, context)
@@ -475,6 +480,36 @@ impl<'p> Evaluator<'p> {
             }
         }
         Some(entries.finish())
+    }
+
+    /// Names a value that its file already evaluated (`visitIdentifier`).
+    fn name(&self, value: &mut Resolved<'p>, name: &Name, place: FilePlace) {
+        let (file, range) = place;
+        // The first identifier of an expression counts, and that is the narrowest.
+        let is_first = |old: Option<FilePlace>| {
+            old.is_none_or(|(of, old)| {
+                of != file || (range.start >= old.start && range.end <= old.end)
+            })
+        };
+        match value {
+            Resolved::Class(class) if !class.is_synthetic => {
+                class.identifiers.push((file, self.project.keep(name)));
+                if is_first(class.place) {
+                    class.place = Some(place);
+                }
+            }
+            Resolved::Declaration(declaration) if !declaration.is_synthetic => {
+                declaration.named_in.push(file);
+                if is_first(declaration.place) {
+                    declaration.place = Some(place);
+                }
+            }
+            // `DynamicValue.fromDynamicInput`
+            Resolved::Dynamic(_) | Resolved::Function(_) => {
+                *value = Resolved::Dynamic(Some(place));
+            }
+            _ => {}
+        }
     }
 
     /// Evaluates a name (`visitIdentifier`, `visitPropertyAccessExpression`, `visitTypeQuery`).

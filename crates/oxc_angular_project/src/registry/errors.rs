@@ -86,13 +86,13 @@ impl Origin<'_> {
         self.part(place).unwrap_or(self.place.0)
     }
 
-    /// The place, if it is a part of the expression.
+    /// The place, if it is a part of the expression (`getIdentityInExpression`). One that is all of
+    /// it stands for a name somewhere else: a list is no name of a class.
     pub fn part(&self, place: Option<(FileId, SourceRange)>) -> Option<SourceRange> {
         let expression = self.place.0;
         let (file, place) = place?;
-        let is_part =
-            file == self.file && place.start >= expression.start && place.end <= expression.end;
-        is_part.then_some(place)
+        let is_inside = place.start >= expression.start && place.end <= expression.end;
+        (file == self.file && is_inside && place != expression).then_some(place)
     }
 
     pub fn error(&self, code: u32, range: SourceRange, message: String) -> Diagnostic {
