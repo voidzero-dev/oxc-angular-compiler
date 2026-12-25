@@ -1604,6 +1604,25 @@ describe('while a component is compiled', () => {
     expect(await code('/a.ts')).toContain('text-2')
   })
 
+  // Vite resolves the import of the template after the component is compiled.
+  it('a page that did not find a deleted template is reloaded when it is there again', async () => {
+    const using = (style: string) => component(`templateUrl: './a.html', styleUrl: './${style}'`)
+    const { code, create, edit, hold, path, report } = await startSlow(using('a.scss'))
+    await code('/a.ts')
+    writeFileSync(path('b.css'), '')
+    await edit('a.ts', using('b.css'))
+    const { isStarted, end } = hold()
+    const failed = expect(code('/a.ts')).rejects.toThrow('Failed to resolve import')
+    await isStarted
+    unlinkSync(path('a.html'))
+    await report('unlink', 'a.html')
+    end()
+    await failed
+    // Vite also updates the template itself.
+    expect(await create('a.html', 'text-2')).toEqual(['full-reload', 'update'])
+    expect(await code('/a.ts')).toContain('text-2')
+  })
+
   // It is not reported if Vite's watcher is told to watch it just before it would find it.
   describe.each([['reported'], ['not reported']])('a file that is created and %s', (how) => {
     const create = async (project: Awaited<ReturnType<typeof startSlow>>, content: string) => {

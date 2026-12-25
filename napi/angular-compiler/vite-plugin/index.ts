@@ -1098,6 +1098,7 @@ function pluginsOfBuild(options: PluginOptions, shared: SharedState): Plugin[] {
     type Graph = {
       getModuleById(id: string): object | undefined
       invalidateModule(mod: never): void
+      _hasResolveFailedErrorModules?: ReadonlySet<object>
     }
     const graphs: Graph[] = server.environments
       ? Object.values(server.environments).map((environment) => environment.moduleGraph)
@@ -1105,7 +1106,11 @@ function pluginsOfBuild(options: PluginOptions, shared: SharedState): Plugin[] {
     for (const id of ids) {
       for (const moduleGraph of graphs) {
         const mod = moduleGraph.getModuleById(id)
-        if (mod) moduleGraph.invalidateModule(mod as never)
+        if (!mod) continue
+        // Its template was deleted once it was compiled: Vite did not find that,
+        // which the page has an error of. It is forgotten with the module.
+        if (moduleGraph._hasResolveFailedErrorModules?.has(mod)) failedFiles.add(id)
+        moduleGraph.invalidateModule(mod as never)
       }
     }
   }
