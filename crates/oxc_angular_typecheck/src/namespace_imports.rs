@@ -14,9 +14,9 @@
 
 use tsrs_ast::{
     Diagnostic, INTERNAL_SYMBOL_NAME_DEFAULT, INTERNAL_SYMBOL_NAME_EXPORT_EQUALS, Kind, Node,
-    NodeFactory, SourceFile, SymbolFlags, get_namespace_declaration_node, is_export_declaration,
-    is_import_declaration, is_js_import_declaration, is_named_exports, is_named_imports,
-    is_string_literal_like, new_diagnostic,
+    NodeFactory, SourceFile, Symbol, SymbolFlags, get_namespace_declaration_node,
+    is_export_declaration, is_import_declaration, is_js_import_declaration, is_named_exports,
+    is_named_imports, is_source_file, is_string_literal_like, new_diagnostic,
 };
 use tsrs_checker::Checker;
 use tsrs_compiler::Program;
@@ -151,7 +151,7 @@ fn is_only_referenced_by_default(file: P<SourceFile>) -> bool {
         return false;
     };
     if !export.flags().intersects(SymbolFlags::Alias) {
-        return is_no_namespace(export.flags());
+        return is_no_namespace(export);
     }
     let declaration = export.declarations().first();
     let name = declaration
@@ -159,12 +159,13 @@ fn is_only_referenced_by_default(file: P<SourceFile>) -> bool {
         .and_then(|declaration| declaration.expression())
         .filter(|expression| expression.kind() == Kind::Identifier);
     let exported = name.and_then(|name| file.locals()?.lookup(name.text()));
-    exported
-        .is_some_and(|it| !it.flags().intersects(SymbolFlags::Alias) && is_no_namespace(it.flags()))
+    exported.is_some_and(|it| !it.flags().intersects(SymbolFlags::Alias) && is_no_namespace(it))
 }
 
-fn is_no_namespace(flags: SymbolFlags) -> bool {
-    !flags.intersects(SymbolFlags::Module | SymbolFlags::Variable)
+/// What a JSON file exports is the file itself.
+fn is_no_namespace(export: P<Symbol>) -> bool {
+    !export.flags().intersects(SymbolFlags::Module | SymbolFlags::Variable)
+        && !export.declarations().iter().any(|declaration| is_source_file(*declaration))
 }
 
 /// The errors of a file that TypeScript 5 and 6 report for modules that can only be imported by
@@ -190,7 +191,7 @@ pub fn errors(
         else {
             continue;
         };
-        if !is_no_namespace(checker.skip_alias(export).flags()) {
+        if !is_no_namespace(checker.skip_alias(export)) {
             continue;
         }
         let option = if program.options().get_emit_module_kind() >= ModuleKind::ES2015 {

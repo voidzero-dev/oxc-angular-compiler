@@ -65,6 +65,7 @@ import * as Zip from 'zip';
 export declare const again: typeof named;
 export declare const Again: typeof Zip;
 `,
+  'data.json': '{ "one": { "a": 1 }, "two": { "a": 2 } }',
   'ambient.d.ts': `declare module 'ambient' {
   import * as named from 'named';
   export = named;
@@ -78,6 +79,8 @@ import * as object from 'object';
 import * as module from 'module';
 import * as ambient from 'ambient';
 import * as missing from 'missing';
+import * as data from './data.json';
+import { one } from './data.json';
 import { again, Again } from 'user';
 export * as space from 'run';
 export { other } from 'run';
@@ -97,6 +100,10 @@ ambient((a) => a.wrong);
 missing((a) => a);
 again((a) => a.wrong);
 new Again().load('').then((a) => a.wrong);
+data.one.wrong;
+one.wrong;
+data as Record<string, { a: number }>;
+data as { one: string };
 `,
   'ignored.ts': `// @ts-expect-error
 import * as run from 'run';
