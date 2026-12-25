@@ -1500,6 +1500,27 @@ describe('while a component is compiled', () => {
     expect(await report('change', 'c.css')).toContain(UPDATE)
   })
 
+  it('two pages that ask for an update at the same time get the same one', async () => {
+    const { code, edit, hold, path, report, update } = await startSlow(
+      component("template: '', styleUrls: ['./b.css', './c.css']"),
+    )
+    writeFileSync(path('b.css'), '.b { left: 1px }')
+    writeFileSync(path('c.css'), '')
+    await code('/a.ts')
+    expect(await edit('c.css', '.c { top: 1px }')).toContain(UPDATE)
+    // The first one has read the old `b.css`.
+    const { isStarted, end } = hold()
+    const first = update('a.ts@A')
+    await isStarted
+    hold().end()
+    writeFileSync(path('b.css'), '.b { left: 2px }')
+    expect(await update('a.ts@A')).toContain('left: 2px')
+    // The pages have that.
+    expect(await report('change', 'b.css')).not.toContain(UPDATE)
+    end()
+    expect(await first).toContain('left: 2px')
+  })
+
   it('a page that got a newer one is not updated with an older one', async () => {
     const using = (styles: string) => component(`template: '', styleUrls: [${styles}]`)
     const { code, create, edit, hold, path, update } = await startSlow(using("'./a.scss'"))

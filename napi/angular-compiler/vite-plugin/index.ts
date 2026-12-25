@@ -3236,9 +3236,15 @@ function pluginsOfBuild(options: PluginOptions, shared: SharedState): Plugin[] {
               return
             }
 
-            // The page has the result of an edit since then: it must not get
-            // this one, which is from before that, on top of it.
-            const isOutdated = () => (servedHmrUpdates.get(componentId)?.timestamp ?? 0) > timestamp
+            // What the page gets instead of this one. Another page that asked at
+            // the same time may have got it: all get the same, since a file can
+            // have been edited in between. And nothing if the page has the result
+            // of an edit since then: this is from before that.
+            const servedInstead = (): string | undefined => {
+              const served = servedHmrUpdates.get(componentId)
+              if (!served || served.timestamp < timestamp) return undefined
+              return served.timestamp === timestamp ? served.hmrModule : ''
+            }
 
             // Not one of an edit since then: this may be from before it.
             const consume = (hmrModule: string, live?: ComponentContent) => {
@@ -3266,13 +3272,14 @@ function pluginsOfBuild(options: PluginOptions, shared: SharedState): Plugin[] {
             // has, like the Angular CLI's. Consume the pending slot to prevent
             // repeated failed compilations on every subsequent browser request.
             const fail = (errors: ReportedError[]) => {
-              if (isOutdated()) {
-                send('')
+              mayMissFile = true
+              const instead = servedInstead()
+              if (instead !== undefined) {
+                send(instead)
                 return
               }
               consume('')
               failUpdate(server, componentId, errors)
-              mayMissFile = true
               hasFailed = true
               send('')
             }
@@ -3443,7 +3450,12 @@ function pluginsOfBuild(options: PluginOptions, shared: SharedState): Plugin[] {
                 return
               }
 
-              if (result.hmrModule && !isOutdated()) {
+              const instead = servedInstead()
+              if (instead !== undefined) {
+                send(instead)
+                return
+              }
+              if (result.hmrModule) {
                 consume(result.hmrModule, {
                   fingerprint: result.componentFingerprint ?? undefined,
                   resources: resourceTexts(fileId, urls, resources),
