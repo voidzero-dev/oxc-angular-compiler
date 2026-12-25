@@ -134,6 +134,7 @@ fn templates_have_the_errors_of_ngtsc() {
                     let parsed = parse_template(
                         text,
                         call.preserve_whitespaces,
+                        None,
                         &options(template),
                         &allocator,
                     );

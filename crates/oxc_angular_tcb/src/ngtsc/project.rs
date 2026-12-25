@@ -16,7 +16,7 @@ use oxc_angular_binder::t2_api::{DirectiveId, HostTarget, MatchSource, Target};
 use oxc_angular_binder::t2_binder::{BindError, R3BoundTarget, R3TargetBinder};
 use oxc_angular_compiler::ast::r3::{R3HostElement, R3Node};
 use oxc_angular_compiler::parser::html::{HtmlParser, remove_whitespaces};
-use oxc_angular_compiler::parser::{ParseTemplateOptions, TemplateSyntax};
+use oxc_angular_compiler::parser::{InterpolationMarkers, ParseTemplateOptions, TemplateSyntax};
 use oxc_angular_compiler::transform::HtmlToR3Transform;
 use oxc_angular_compiler::transform::html_to_r3::{RawLiteral, TransformOptions};
 use oxc_angular_project::ids::{ClassId, FileId};
@@ -537,9 +537,11 @@ impl<'t> Source<'t> {
         allocator: &'t Allocator,
     ) -> (ParsedTemplate<'t>, TemplateMapping) {
         let preserve_whitespaces = component.preserve_whitespaces;
+        let interpolation = component.interpolation.0.as_deref().map(|it| it.markers(allocator));
         let options = project.options();
         let parse = |text, mapping| {
-            let mut template = parse_template(text, preserve_whitespaces, options, allocator);
+            let mut template =
+                parse_template(text, preserve_whitespaces, interpolation, options, allocator);
             let errors = &mut template.errors;
             match &mapping {
                 TemplateMapping::Direct => {
@@ -633,10 +635,12 @@ fn end_messages(errors: &mut [TemplateParseError], url: &str, text: &str) {
 const PIPES_IN_TRACK: &str = "Cannot use pipes in track expressions";
 
 /// Parses a template for type checking (`parseExtractedTemplate` of
-/// `annotations/component/src/resources.ts`). `preserve_whitespaces` is that of the component.
+/// `annotations/component/src/resources.ts`). `preserve_whitespaces` and `interpolation` are those of
+/// the component.
 pub fn parse_template<'t>(
     text: TemplateText<'t>,
     preserve_whitespaces: bool,
+    interpolation: Option<InterpolationMarkers<'t>>,
     options: &Options,
     allocator: &'t Allocator,
 ) -> ParsedTemplate<'t> {
@@ -672,6 +676,7 @@ pub fn parse_template<'t>(
         };
         let r3 = HtmlToR3Transform::new(allocator, text, transform_options)
             .with_untrimmed_nodes(untrimmed)
+            .with_interpolation(interpolation)
             .with_raw_literal((is_literal && raw.contains('\\')).then_some(literal))
             .with_selectorless(options.enable_selectorless)
             .transform(nodes);
@@ -694,6 +699,7 @@ pub fn parse_template<'t>(
         i18n_normalize_line_endings_in_icus: is_literal,
         syntax: TemplateSyntax::of(options.angular_version),
         leading_trivia_chars: None,
+        interpolation: interpolation.map(InterpolationMarkers::to_owned),
         ..ParseTemplateOptions::default()
     };
     let (html, nodes, mut errors) = parse(&parse_options);

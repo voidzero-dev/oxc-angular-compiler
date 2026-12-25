@@ -1,6 +1,8 @@
 //! The metadata of a directive or component.
 
+use oxc_allocator::Allocator;
 use oxc_angular_binder::dom_element_schema::SchemaMetadata;
+use oxc_angular_compiler::parser::InterpolationMarkers;
 use oxc_span::Span;
 
 use super::{Expression, Local, Name, Place, SymbolRef, TypeText, Value};
@@ -172,10 +174,31 @@ pub struct ComponentRecord {
     pub animation_trigger_names: Option<AnimationTriggerNames>,
     /// Whether the template preserves whitespaces.
     pub preserve_whitespaces: bool,
+    /// `interpolation`, in a version that has it.
+    pub interpolation: Local<Option<Box<Interpolation>>>,
     /// Whether the template names directives by their class, and not by selector.
     pub is_selectorless: bool,
     /// The names of the file that a selectorless template uses.
     pub local_referenced_symbols: Option<Box<[Name]>>,
+}
+
+/// What starts and ends an interpolation in a template, if not `{{` and `}}`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Interpolation {
+    /// The start marker.
+    pub start: Name,
+    /// The end marker.
+    pub end: Name,
+}
+
+impl Interpolation {
+    /// The markers for the template parser.
+    pub fn markers<'a>(&self, allocator: &'a Allocator) -> InterpolationMarkers<'a> {
+        InterpolationMarkers {
+            start: allocator.alloc_str(&self.start),
+            end: allocator.alloc_str(&self.end),
+        }
+    }
 }
 
 /// The `<ng-content>`s of a component.

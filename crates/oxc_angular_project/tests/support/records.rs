@@ -535,6 +535,7 @@ impl File<'_, '_> {
                 }
             }),
             preserve_whitespaces: flag(&component["preserveWhitespaces"]),
+            interpolation: Local::default(),
             is_selectorless: flag(&component["selectorlessEnabled"]),
             local_referenced_symbols: component.get("localReferencedSymbols").map(strings),
         }

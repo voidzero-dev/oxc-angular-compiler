@@ -148,6 +148,7 @@ impl<'a> Definitions<'_, '_, 'a> {
                     schemas: None,
                     animation_trigger_names: None,
                     preserve_whitespaces: false,
+                    interpolation: Local::default(),
                     is_selectorless: false,
                     local_referenced_symbols: None,
                 })

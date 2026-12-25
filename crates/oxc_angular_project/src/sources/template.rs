@@ -15,7 +15,7 @@ use oxc_angular_compiler::ast::r3::{
     R3TemplateAttr, R3Visitor, visit_all,
 };
 use oxc_angular_compiler::parser::html::{HtmlParser, remove_whitespaces};
-use oxc_angular_compiler::parser::{ParseTemplateOptions, TemplateSyntax};
+use oxc_angular_compiler::parser::{InterpolationMarkers, ParseTemplateOptions, TemplateSyntax};
 use oxc_angular_compiler::transform::HtmlToR3Transform;
 use oxc_angular_compiler::transform::html_to_r3::TransformOptions;
 use rustc_hash::FxHashSet;
@@ -23,14 +23,15 @@ use rustc_hash::FxHashSet;
 use crate::options::Options;
 use crate::record::{Name, TemplateRecord};
 
-/// Reads a template. `preserves_whitespaces` is that of the component.
+/// Reads a template. `preserves_whitespaces` and `interpolation` are those of the component.
 ///
 /// A template with errors that the HTML parser finds has nothing (`parseTemplate`).
-pub fn read(
+pub fn read<'a>(
     text: &str,
     preserves_whitespaces: bool,
+    interpolation: Option<InterpolationMarkers<'a>>,
     options: &Options,
-    allocator: &Allocator,
+    allocator: &'a Allocator,
 ) -> TemplateRecord {
     let may_have_animations = text.contains(ANIMATE);
     let has_element = has_ng_content(text) || has_link(text);
@@ -45,6 +46,7 @@ pub fn read(
         enable_selectorless: options.enable_selectorless,
         tokenize_expansion_forms: true,
         syntax: TemplateSyntax::of(options.angular_version),
+        interpolation: interpolation.map(InterpolationMarkers::to_owned),
         ..ParseTemplateOptions::default()
     };
     let html = HtmlParser::with_options(allocator, text, "", &parse_options).parse();
@@ -63,6 +65,7 @@ pub fn read(
     };
     let template = HtmlToR3Transform::new(allocator, text, transform_options)
         .with_untrimmed_nodes(untrimmed)
+        .with_interpolation(interpolation)
         .with_selectorless(options.enable_selectorless)
         .transform(nodes);
     let selectors = template.ng_content_selectors.iter();

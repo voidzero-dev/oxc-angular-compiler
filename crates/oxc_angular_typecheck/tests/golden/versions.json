@@ -3873,6 +3873,31 @@
      ]
     }
    ]
+ },
+ {
+  "name": "markers of interpolations",
+  "changes": [],
+  "tsconfig": "{\"compilerOptions\":{\"target\":\"es2022\",\"module\":\"es2022\",\"moduleResolution\":\"bundler\",\"strict\":true,\"noLib\":true,\"experimentalDecorators\":true,\"types\":[]},\"angularCompilerOptions\":{\"strictTemplates\":true},\"files\":[\"lib.d.ts\",\"main.ts\"]}",
+  "files": [
+   ["main.ts","import {\n  AnimationCallbackEvent, Component, CUSTOM_ELEMENTS_SCHEMA, Directive, EventEmitter, HostListener,\n  Input, Output, Pipe, TemplateRef, input, signal,\n} from '@angular/core';\nimport { NgForOf, NgIf } from '@angular/common';\n\n@Component({\n  selector: 'app-main',\n  // @ts-expect-error\n  interpolation: ['[[', ']]'],\n  imports: [],\n  template: `<b title=\"a [[ missing ]] {{ missing }}\">[[ missing ]]</b>`,\n})\nexport class Main {\n  \n}\n"]
+  ],
+  "reports": [
+    {
+     "from": "19.0.7",
+     "to": "20.3.36",
+     "diagnostics": [
+      {"code":2339,"category":"Error","file":"/main.ts","span":[367,7],"message":"Property 'missing' does not exist on type 'Main'."},
+      {"code":2339,"category":"Error","file":"/main.ts","span":[396,7],"message":"Property 'missing' does not exist on type 'Main'."}
+     ]
+    },
+    {
+     "from": "21.0.0",
+     "to": "22.3.4",
+     "diagnostics": [
+      {"code":2339,"category":"Error","file":"/main.ts","span":[381,7],"message":"Property 'missing' does not exist on type 'Main'."}
+     ]
+    }
+   ]
  }
 ]
 }

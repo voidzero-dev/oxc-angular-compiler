@@ -76,7 +76,8 @@ pub fn read_json(text: &str, allocator: &Allocator) -> FileRecord {
 
 /// Reads a template that is in a file of its own.
 ///
-/// `preserveWhitespaces` of the component is not known here. It decides nothing of the record.
+/// `preserveWhitespaces` and `interpolation` of the component are not known here. The first decides
+/// nothing of the record, and the second only where the text of an interpolation has tags.
 pub fn read_template(text: &str, options: &Options, allocator: &Allocator) -> TemplateRecord {
-    template::read(text, options.preserve_whitespaces, options, allocator)
+    template::read(text, options.preserve_whitespaces, None, options, allocator)
 }

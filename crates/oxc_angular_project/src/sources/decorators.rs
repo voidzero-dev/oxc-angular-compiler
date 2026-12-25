@@ -18,6 +18,7 @@ use oxc_angular_compiler::component::metadata_reader::{
     ClassAnalysis, ClassError as ReaderError, FileReader, OtherFiles, ReaderOptions,
     library_function_parameter,
 };
+use oxc_angular_compiler::parser::InterpolationMarkers;
 use oxc_ast::ast::{
     Argument, ArrayExpressionElement, Class, ClassElement, Decorator, Expression, ObjectExpression,
     ObjectPropertyKind, PropertyKey,
@@ -38,9 +39,10 @@ use crate::options::Options;
 use crate::record::{
     AnimationTriggerNames, ClassError, ClassRecord, ComponentRecord, DeferredImports,
     DirectiveRecord, Expression as Evaluated, Foreign, InjectableRecord, InputRecord,
-    InputTransform, Local, Name, NgContentSelectors, NgModuleRecord, OutputRecord, OwningModule,
-    PipeRecord, Place, Referenced, RelatedError, Root, StyleSource, SymbolRef, TemplateRecord,
-    TemplateSource, TransformFunction, TransformParameter, TypeText, Value, WrongValue,
+    InputTransform, Interpolation, Local, Name, NgContentSelectors, NgModuleRecord, OutputRecord,
+    OwningModule, PipeRecord, Place, Referenced, RelatedError, Root, StyleSource, SymbolRef,
+    TemplateRecord, TemplateSource, TransformFunction, TransformParameter, TypeText, Value,
+    WrongValue,
 };
 
 /// The `transform` of the inputs by name, each with its position in the list.
@@ -726,6 +728,8 @@ impl<'a> DecoratedClass<'_, '_, '_, 'a> {
             AnimationTriggerNames { includes_dynamic_animations, static_trigger_names }
         });
         let template = self.template();
+        let interpolation = self.interpolation();
+        let markers = interpolation.as_deref().map(|it| it.markers(self.reader.allocator));
         // Else nothing of a file is part of the metadata.
         let needs_file = self.reader.options.enable_selectorless || animations.is_some();
         self.is_pending |= needs_file
@@ -740,10 +744,10 @@ impl<'a> DecoratedClass<'_, '_, '_, 'a> {
             Some(TemplateSource::Inline { .. }) => {
                 // The literal without its escapes.
                 let text = self.field("template").and_then(literal).unwrap_or_default();
-                Some(self.read_template(text, preserve_whitespaces))
+                Some(self.read_template(text, preserve_whitespaces, markers))
             }
             Some(TemplateSource::Indirect { text, .. }) => {
-                Some(self.read_template(text, preserve_whitespaces))
+                Some(self.read_template(text, preserve_whitespaces, markers))
             }
         };
         let mut styles = self.styles();
@@ -778,6 +782,7 @@ impl<'a> DecoratedClass<'_, '_, '_, 'a> {
             schemas,
             animation_trigger_names: animations,
             preserve_whitespaces,
+            interpolation: Local(interpolation),
             is_selectorless: symbols.is_some(),
             local_referenced_symbols: symbols,
         }));
@@ -830,9 +835,32 @@ impl<'a> DecoratedClass<'_, '_, '_, 'a> {
         self.errors.len() > count
     }
 
-    fn read_template(&self, text: &str, preserves_whitespaces: bool) -> TemplateRecord {
+    fn read_template(
+        &self,
+        text: &str,
+        preserves_whitespaces: bool,
+        interpolation: Option<InterpolationMarkers<'a>>,
+    ) -> TemplateRecord {
         let reader = self.reader;
-        template::read(text, preserves_whitespaces, reader.options, reader.allocator)
+        let options = reader.options;
+        template::read(text, preserves_whitespaces, interpolation, options, reader.allocator)
+    }
+
+    /// `interpolation`, for a version that has it. That it is wrong is an error, which the compiler
+    /// has found.
+    fn interpolation(&mut self) -> Option<Box<Interpolation>> {
+        let version = self.reader.options.angular_version?;
+        let markers = self.field("interpolation")?;
+        if !version.reads_interpolation_markers() {
+            return None;
+        }
+        let Value::Array(markers) = self.value(markers) else { return None };
+        match &*markers {
+            [Value::String(start), Value::String(end)] => {
+                Some(Box::new(Interpolation { start: start.clone(), end: end.clone() }))
+            }
+            _ => None,
+        }
     }
 
     /// `validateAndFlattenComponentImports`, as far as it finds the expression of each block.
