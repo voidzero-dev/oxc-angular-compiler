@@ -373,8 +373,7 @@ describe('handleHotUpdate for transitive style dependencies', () => {
       bComponentPath,
     )
     // Transform A last: its transitive dep on shared.component.scss must NOT
-    // clobber B's direct-owner mapping in resourceToComponent (which is
-    // single-owner). This order previously left B without updates.
+    // clobber that B owns it directly.
     await transformComponent(plugin, componentSource('app-a', 'a.component.scss'), aComponentPath)
 
     const result = await (plugin.handleHotUpdate as Function).call(
@@ -546,8 +545,8 @@ describe('handleHotUpdate for transitive style dependencies', () => {
       bComponentPath,
     )
 
-    // B switches to a different style; its prune removes the single-valued
-    // resourceToComponent entry for the shared style.
+    // B switches to a different style; its prune removes it from the owners of
+    // the shared style.
     writeFileSync(bComponentPath, componentSource('app-owner-b', 'owner-b-other.component.scss'))
     await transformComponent(
       plugin,
@@ -555,8 +554,7 @@ describe('handleHotUpdate for transitive style dependencies', () => {
       bComponentPath,
     )
 
-    // Editing the shared root style must still update A (reachable via
-    // styleComponentOwners even though resourceToComponent no longer has it).
+    // Editing the shared root style must still update A.
     const result = await (plugin.handleHotUpdate as Function).call(
       plugin,
       createMockHmrContext(edited(sharedStylePath), mockServer),

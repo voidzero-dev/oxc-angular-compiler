@@ -163,7 +163,7 @@ async function callPluginHook<TArgs extends unknown[], TResult>(
 
 /**
  * Set up a plugin through the full Vite lifecycle so that internal state
- * (watchMode, viteServer, resourceToComponent, componentIds) is populated.
+ * (watchMode, viteServer, the owners of resources, componentIds) is populated.
  */
 async function setupPluginWithServer(plugin: Plugin) {
   const mockServer = createMockServer()
@@ -190,9 +190,9 @@ async function setupPluginWithServer(plugin: Plugin) {
   }
 
   // Replace the real fs.watch-based watcher with a no-op to avoid EPERM
-  // errors on Windows when temp files are cleaned up. resourceToComponent
-  // is populated in transform *before* watchFn is called, so the map is
-  // still correctly populated for handleHotUpdate tests.
+  // errors on Windows when temp files are cleaned up. The owners of resources
+  // are registered in transform *before* watchFn is called, so handleHotUpdate
+  // still finds them.
   ;(mockServer as any).__angularWatchTemplate = () => {}
 
   return mockServer
@@ -200,7 +200,7 @@ async function setupPluginWithServer(plugin: Plugin) {
 
 /**
  * Transform a component that references external template + style files,
- * populating resourceToComponent and componentIds.
+ * populating the owners of resources and componentIds.
  */
 async function transformComponent(plugin: Plugin, id = componentPath) {
   if (!plugin.transform || typeof plugin.transform === 'function') {
@@ -970,7 +970,7 @@ describe('handleHotUpdate - Issue #185', () => {
     await transformComponent(plugin)
 
     writeFileSync(stylePath, 'h1 { color: blue; }')
-    // The component's CSS file IS in resourceToComponent
+    // The component's CSS file IS in styleComponentOwners
     const componentCssFile = normalizePath(stylePath)
     const mockModules = [{ id: componentCssFile }]
     const ctx = createMockHmrContext(componentCssFile, mockModules, mockServer)
@@ -992,7 +992,7 @@ describe('handleHotUpdate - Issue #185', () => {
     await transformComponent(plugin)
 
     writeFileSync(templatePath, '<h1>Hello!</h1>')
-    // The component's HTML template IS in resourceToComponent.
+    // The component's HTML template IS in templateComponentOwners.
     // `_clientModule` mirrors Vite's mixed module node: `isSelfAccepting` is
     // a prototype getter there, so the flag lands on the client node.
     const componentHtmlFile = normalizePath(templatePath)
@@ -1199,7 +1199,7 @@ describe('handleHotUpdate for a templateUrl shared across component files - Issu
     await transformSharedComponent(plugin, betaSource, betaPath)
 
     // Editing the shared template must update BOTH owner files, not just the
-    // last-transformed one that resourceToComponent happens to point at.
+    // last-transformed one.
     writeFileSync(sharedHtmlPath, '<p>Shared edited</p>')
     const ctx = createMockHmrContext(
       normalizePath(sharedHtmlPath),
@@ -1240,8 +1240,8 @@ describe('handleHotUpdate for a templateUrl shared across component files - Issu
     await transformSharedComponent(plugin, alphaSource, alphaPath)
     await transformSharedComponent(plugin, betaSource, betaPath)
 
-    // Beta switches to its own template; its prune removes the single-valued
-    // resourceToComponent entry for the shared template.
+    // Beta switches to its own template; its prune removes it from the owners
+    // of the shared template.
     const betaSwitchedSource = componentSource(
       'app-prune-b',
       'BetaComponent',
@@ -1250,8 +1250,7 @@ describe('handleHotUpdate for a templateUrl shared across component files - Issu
     writeFileSync(betaPath, betaSwitchedSource)
     await transformSharedComponent(plugin, betaSwitchedSource, betaPath)
 
-    // Editing the shared template must still update Alpha (reachable via
-    // templateComponentOwners even though resourceToComponent no longer has it).
+    // Editing the shared template must still update Alpha.
     writeFileSync(sharedHtmlPath, '<p>Shared edited</p>')
     const ctx = createMockHmrContext(
       normalizePath(sharedHtmlPath),
