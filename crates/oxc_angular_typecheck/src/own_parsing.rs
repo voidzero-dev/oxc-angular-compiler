@@ -14,6 +14,7 @@ use tsrs_tsoptions::{
 use crate::config::{Object, cannot_read_file};
 use crate::diagnostic::{Category, Diagnostic, Location, MessageChain};
 use crate::library::TypeScriptVersion;
+use crate::older_messages::use_message_of;
 use crate::source_text::SourceText;
 
 /// What TypeScript 5 and 6 say about a tsconfig and those that it extends, and 7 does not.
@@ -141,6 +142,9 @@ impl OwnParsing {
     /// does not know all of them.
     pub fn follow(&self, version: TypeScriptVersion, errors: &mut Vec<Diagnostic>) {
         name_known_values(version, errors);
+        for error in &mut *errors {
+            use_message_of(version, error);
+        }
         let unknown = self.newer.iter().filter(|(_, since, _)| version < *since);
         errors.extend(unknown.map(|(newer, _, location)| {
             let error = match newer {

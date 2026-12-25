@@ -290,12 +290,13 @@ impl Config {
         tspath::get_directory_path(&self.project)
     }
 
-    /// Whether the compilation would use TypeScript 6 and not 5. If there is none next to the
-    /// tsconfig, the version of Angular tells.
-    fn is_typescript_6(&self) -> bool {
+    /// The version of TypeScript that the compilation would use. If there is none next to the
+    /// tsconfig, it is the newest that the version of Angular can have.
+    pub(crate) fn typescript_version(&self) -> TypeScriptVersion {
         match &self.installed_typescript {
-            Some(installed) => installed.version >= (6, 0),
-            None => self.angular.changes.has(Change::TypeScript6),
+            Some(installed) => installed.version,
+            None if self.angular.changes.has(Change::TypeScript6) => (6, 0),
+            None => (5, 9),
         }
     }
 
@@ -311,14 +312,12 @@ impl Config {
     /// `alwaysStrict: false`, and for iteration with `target: ES5`; and the module resolution
     /// `classic`, which does not find packages.
     fn follow_typescript(&mut self) {
-        let is_6 = self.is_typescript_6();
+        let version = self.typescript_version();
+        let is_6 = version >= (6, 0);
         let mut deprecations = Deprecations::default();
         self.options.clone_from(&self.parsed.0);
         let options = &mut self.options;
 
-        // The newest that the version of Angular can have.
-        let newest = if is_6 { (6, 0) } else { (5, 9) };
-        let version = self.installed_typescript.as_ref().map_or(newest, |it| it.version);
         self.removed_options = self.parsing.removed_options(version);
         self.guesses_root_dir = false;
         if self.parsing.is_module_none {
@@ -759,6 +758,11 @@ struct ConfigTexts;
 impl SourceTexts for ConfigTexts {
     fn source_text(&self, file: P<tsrs_ast::SourceFile>) -> Arc<SourceText> {
         Arc::new(SourceText::new(file.get().file_name(), file.get().text()))
+    }
+
+    /// [`OwnParsing::follow`] comes later.
+    fn typescript_version(&self) -> TypeScriptVersion {
+        (7, 0)
     }
 }
 

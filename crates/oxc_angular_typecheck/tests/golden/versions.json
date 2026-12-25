@@ -954,6 +954,194 @@
    ]
  },
  {
+  "name": "errors with other words in TypeScript 7",
+  "changes": [],
+  "hasTypeScript": true,
+  "tsconfig": "{\"compilerOptions\":{\"target\":\"es2022\",\"module\":\"es2022\",\"moduleResolution\":\"bundler\",\"strict\":true,\"noLib\":true,\"experimentalDecorators\":true,\"types\":[],\"allowJs\":true,\"checkJs\":true},\"angularCompilerOptions\":{\"strictTemplates\":true},\"include\":[\"*\"]}",
+  "files": [
+   ["globals.d.ts","interface ImportAttributes {}\ninterface ImportCallOptions {}\ninterface ImportMeta {}\ninterface Promise<T> {}\ndeclare var Promise: any;\n"],
+   ["data.d.ts","export const data: number;\n"],
+   ["main.ts","import { data } from './data' with { type: 'data' };\nexport const later = import('./data', { with: { type: 'data' } });\nexport const constant = data as const;\nexport function main() { return class { all = arguments; }; }\nlabel: class Labelled {}\n"],
+   ["script.js","/** @type {number} */\nexport function script() {}\n"]
+  ],
+  "reports": [
+    {
+     "from": "19.0.5",
+     "to": "19.0.7",
+     "diagnostics": [
+      {"code":2823,"category":"Error","file":"/main.ts","span":[30,21],"message":"Import attributes are only supported when the '--module' option is set to 'esnext', 'nodenext', or 'preserve'."},
+      {"code":1324,"category":"Error","file":"/main.ts","span":[91,26],"message":"Dynamic imports only support a second argument when the '--module' option is set to 'esnext', 'node16', 'nodenext', or 'preserve'."},
+      {"code":1355,"category":"Error","file":"/main.ts","span":[144,4],"message":"A 'const' assertions can only be applied to references to enum members, or string, number, boolean, array, or object literals."},
+      {"code":2815,"category":"Error","file":"/main.ts","span":[205,9],"message":"'arguments' cannot be referenced in property initializers."},
+      {"code":1344,"category":"Error","file":"/main.ts","span":[221,5],"message":"'A label is not allowed here."},
+      {"code":8030,"category":"Error","file":"/script.js","span":[11,6],"message":"The type of a function declaration must match the function's signature."}
+     ]
+    },
+    {
+     "from": "19.2.25",
+     "to": "20.0.7",
+     "diagnostics": [
+      {"code":2823,"category":"Error","file":"/main.ts","span":[30,21],"message":"Import attributes are only supported when the '--module' option is set to 'esnext', 'node18', 'nodenext', or 'preserve'."},
+      {"code":1324,"category":"Error","file":"/main.ts","span":[91,26],"message":"Dynamic imports only support a second argument when the '--module' option is set to 'esnext', 'node16', 'node18', 'nodenext', or 'preserve'."},
+      {"code":1355,"category":"Error","file":"/main.ts","span":[144,4],"message":"A 'const' assertions can only be applied to references to enum members, or string, number, boolean, array, or object literals."},
+      {"code":2815,"category":"Error","file":"/main.ts","span":[205,9],"message":"'arguments' cannot be referenced in property initializers."},
+      {"code":1344,"category":"Error","file":"/main.ts","span":[221,5],"message":"'A label is not allowed here."},
+      {"code":8030,"category":"Error","file":"/script.js","span":[11,6],"message":"The type of a function declaration must match the function's signature."}
+     ]
+    },
+    {
+     "from": "20.3.36",
+     "to": "21.2.28",
+     "diagnostics": [
+      {"code":2823,"category":"Error","file":"/main.ts","span":[30,21],"message":"Import attributes are only supported when the '--module' option is set to 'esnext', 'node18', 'node20', 'nodenext', or 'preserve'."},
+      {"code":1324,"category":"Error","file":"/main.ts","span":[91,26],"message":"Dynamic imports only support a second argument when the '--module' option is set to 'esnext', 'node16', 'node18', 'node20', 'nodenext', or 'preserve'."},
+      {"code":1355,"category":"Error","file":"/main.ts","span":[144,4],"message":"A 'const' assertions can only be applied to references to enum members, or string, number, boolean, array, or object literals."},
+      {"code":2815,"category":"Error","file":"/main.ts","span":[205,9],"message":"'arguments' cannot be referenced in property initializers or class static initialization blocks."},
+      {"code":1344,"category":"Error","file":"/main.ts","span":[221,5],"message":"'A label is not allowed here."},
+      {"code":8030,"category":"Error","file":"/script.js","span":[11,6],"message":"The type of a function declaration must match the function's signature."}
+     ]
+    },
+    {
+     "from": "22.0.8",
+     "to": "22.3.4",
+     "diagnostics": [
+      {"code":2823,"category":"Error","file":"/main.ts","span":[30,21],"message":"Import attributes are only supported when the '--module' option is set to 'esnext', 'node18', 'node20', 'nodenext', or 'preserve'."},
+      {"code":1324,"category":"Error","file":"/main.ts","span":[91,26],"message":"Dynamic imports only support a second argument when the '--module' option is set to 'esnext', 'node16', 'node18', 'node20', 'nodenext', or 'preserve'."},
+      {"code":1355,"category":"Error","file":"/main.ts","span":[144,4],"message":"A 'const' assertion can only be applied to references to enum members, or string, number, boolean, array, or object literals."},
+      {"code":2815,"category":"Error","file":"/main.ts","span":[205,9],"message":"'arguments' cannot be referenced in property initializers or class static initialization blocks."},
+      {"code":1344,"category":"Error","file":"/main.ts","span":[221,5],"message":"'A label is not allowed here."},
+      {"code":8030,"category":"Error","file":"/script.js","span":[11,6],"message":"The type of a function declaration must match the function's signature."}
+     ]
+    }
+   ]
+ },
+ {
+  "name": "errors with other words in TypeScript 7 about modules",
+  "changes": [],
+  "hasTypeScript": true,
+  "tsconfig": "{\"compilerOptions\":{\"target\":\"es2015\",\"module\":\"commonjs\",\"moduleResolution\":\"node10\",\"strict\":true,\"noLib\":true,\"experimentalDecorators\":true,\"types\":[]},\"angularCompilerOptions\":{\"strictTemplates\":true},\"files\":[\"lib.d.ts\",\"globals.d.ts\",\"main.ts\"]}",
+  "files": [
+   ["globals.d.ts","interface AsyncDisposable {}\ninterface Disposable {}\ninterface ImportMeta {}\n"],
+   ["main.ts","export const meta = import.meta;\nexport class Object {}\ndeclare const all: any;\nawait all;\nfor await (const one of all) { }\nawait using used = all;\n"]
+  ],
+  "reports": [
+    {
+     "from": "19.0.5",
+     "to": "19.0.7",
+     "diagnostics": [
+      {"code":1343,"category":"Error","file":"/main.ts","span":[20,11],"message":"The 'import.meta' meta-property is only allowed when the '--module' option is 'es2020', 'es2022', 'esnext', 'system', 'node16', or 'nodenext'."},
+      {"code":2725,"category":"Error","file":"/main.ts","span":[46,6],"message":"Class name cannot be 'Object' when targeting ES5 with module CommonJS."},
+      {"code":1378,"category":"Error","file":"/main.ts","span":[80,5],"message":"Top-level 'await' expressions are only allowed when the 'module' option is set to 'es2022', 'esnext', 'system', 'node16', 'nodenext', or 'preserve', and the 'target' option is set to 'es2017' or higher."},
+      {"code":1432,"category":"Error","file":"/main.ts","span":[95,5],"message":"Top-level 'for await' loops are only allowed when the 'module' option is set to 'es2022', 'esnext', 'system', 'node16', 'nodenext', or 'preserve', and the 'target' option is set to 'es2017' or higher."},
+      {"code":2854,"category":"Error","file":"/main.ts","span":[124,5],"message":"Top-level 'await using' statements are only allowed when the 'module' option is set to 'es2022', 'esnext', 'system', 'node16', 'nodenext', or 'preserve', and the 'target' option is set to 'es2017' or higher."}
+     ]
+    },
+    {
+     "from": "19.2.25",
+     "to": "20.0.7",
+     "diagnostics": [
+      {"code":1343,"category":"Error","file":"/main.ts","span":[20,11],"message":"The 'import.meta' meta-property is only allowed when the '--module' option is 'es2020', 'es2022', 'esnext', 'system', 'node16', 'node18', or 'nodenext'."},
+      {"code":2725,"category":"Error","file":"/main.ts","span":[46,6],"message":"Class name cannot be 'Object' when targeting ES5 with module CommonJS."},
+      {"code":1378,"category":"Error","file":"/main.ts","span":[80,5],"message":"Top-level 'await' expressions are only allowed when the 'module' option is set to 'es2022', 'esnext', 'system', 'node16', 'node18', 'nodenext', or 'preserve', and the 'target' option is set to 'es2017' or higher."},
+      {"code":1432,"category":"Error","file":"/main.ts","span":[95,5],"message":"Top-level 'for await' loops are only allowed when the 'module' option is set to 'es2022', 'esnext', 'system', 'node16', 'node18', 'nodenext', or 'preserve', and the 'target' option is set to 'es2017' or higher."},
+      {"code":2854,"category":"Error","file":"/main.ts","span":[124,5],"message":"Top-level 'await using' statements are only allowed when the 'module' option is set to 'es2022', 'esnext', 'system', 'node16', 'node18', 'nodenext', or 'preserve', and the 'target' option is set to 'es2017' or higher."}
+     ]
+    },
+    {
+     "from": "20.3.36",
+     "to": "21.2.28",
+     "diagnostics": [
+      {"code":1343,"category":"Error","file":"/main.ts","span":[20,11],"message":"The 'import.meta' meta-property is only allowed when the '--module' option is 'es2020', 'es2022', 'esnext', 'system', 'node16', 'node18', 'node20', or 'nodenext'."},
+      {"code":2725,"category":"Error","file":"/main.ts","span":[46,6],"message":"Class name cannot be 'Object' when targeting ES5 and above with module CommonJS."},
+      {"code":1378,"category":"Error","file":"/main.ts","span":[80,5],"message":"Top-level 'await' expressions are only allowed when the 'module' option is set to 'es2022', 'esnext', 'system', 'node16', 'node18', 'node20', 'nodenext', or 'preserve', and the 'target' option is set to 'es2017' or higher."},
+      {"code":1432,"category":"Error","file":"/main.ts","span":[95,5],"message":"Top-level 'for await' loops are only allowed when the 'module' option is set to 'es2022', 'esnext', 'system', 'node16', 'node18', 'node20', 'nodenext', or 'preserve', and the 'target' option is set to 'es2017' or higher."},
+      {"code":2854,"category":"Error","file":"/main.ts","span":[124,5],"message":"Top-level 'await using' statements are only allowed when the 'module' option is set to 'es2022', 'esnext', 'system', 'node16', 'node18', 'node20', 'nodenext', or 'preserve', and the 'target' option is set to 'es2017' or higher."}
+     ]
+    },
+    {
+     "from": "22.0.8",
+     "to": "22.3.4",
+     "diagnostics": [
+      {"code":5107,"category":"Error","message":"Option 'moduleResolution=node10' is deprecated and will stop functioning in TypeScript 7.0. Specify compilerOption '\"ignoreDeprecations\": \"6.0\"' to silence this error.\n  Visit https://aka.ms/ts6 for migration information."}
+     ]
+    }
+   ]
+ },
+ {
+  "name": "modules of ECMAScript in files of CommonJS",
+  "changes": [],
+  "hasTypeScript": true,
+  "tsconfig": "{\"compilerOptions\":{\"target\":\"es2022\",\"module\":\"nodenext\",\"moduleResolution\":\"nodenext\",\"strict\":true,\"noLib\":true,\"experimentalDecorators\":true,\"types\":[],\"verbatimModuleSyntax\":true},\"angularCompilerOptions\":{\"strictTemplates\":true},\"files\":[\"lib.d.ts\",\"other.cts\",\"main.cts\",\"near.ts\",\"old/near.ts\"]}",
+  "files": [
+   ["package.json","{ \"type\": \"module\" }"],
+   ["other.cts","export = 1;\n"],
+   ["main.cts","import other from './other.cjs';\nexport { other };\nexport const a = 1;\n"],
+   ["near.ts","export const near = 1;\n"],
+   ["old/package.json","{ \"type\": \"commonjs\" }"],
+   ["old/near.ts","export const near = 1;\nexport { near as same };\n"]
+  ],
+  "reports": [
+    {
+     "from": "19.0.5",
+     "to": "20.0.7",
+     "diagnostics": [
+      {"code":1286,"category":"Error","file":"/main.cts","span":[7,5],"message":"ESM syntax is not allowed in a CommonJS module when 'verbatimModuleSyntax' is enabled."},
+      {"code":1286,"category":"Error","file":"/main.cts","span":[42,5],"message":"ESM syntax is not allowed in a CommonJS module when 'verbatimModuleSyntax' is enabled."},
+      {"code":1287,"category":"Error","file":"/main.cts","span":[51,6],"message":"A top-level 'export' modifier cannot be used on value declarations in a CommonJS module when 'verbatimModuleSyntax' is enabled."},
+      {"code":1287,"category":"Error","file":"/old/near.ts","span":[0,6],"message":"A top-level 'export' modifier cannot be used on value declarations in a CommonJS module when 'verbatimModuleSyntax' is enabled."},
+      {"code":1286,"category":"Error","file":"/old/near.ts","span":[32,12],"message":"ESM syntax is not allowed in a CommonJS module when 'verbatimModuleSyntax' is enabled."}
+     ]
+    },
+    {
+     "from": "20.3.36",
+     "to": "22.3.4",
+     "diagnostics": [
+      {"code":1286,"category":"Error","file":"/main.cts","span":[7,5],"message":"ECMAScript imports and exports cannot be written in a CommonJS file under 'verbatimModuleSyntax'."},
+      {"code":1286,"category":"Error","file":"/main.cts","span":[42,5],"message":"ECMAScript imports and exports cannot be written in a CommonJS file under 'verbatimModuleSyntax'."},
+      {"code":1287,"category":"Error","file":"/main.cts","span":[51,6],"message":"A top-level 'export' modifier cannot be used on value declarations in a CommonJS module when 'verbatimModuleSyntax' is enabled."},
+      {"code":1287,"category":"Error","file":"/old/near.ts","span":[0,6],"message":"A top-level 'export' modifier cannot be used on value declarations in a CommonJS module when 'verbatimModuleSyntax' is enabled."},
+      {"code":1295,"category":"Error","file":"/old/near.ts","span":[32,12],"message":"ECMAScript imports and exports cannot be written in a CommonJS file under 'verbatimModuleSyntax'. Adjust the 'type' field in the nearest 'package.json' to make this file an ECMAScript module, or adjust your 'verbatimModuleSyntax', 'module', and 'moduleResolution' settings in TypeScript."}
+     ]
+    }
+   ]
+ },
+ {
+  "name": "a file of CommonJS next to modules that stay as they are",
+  "changes": [],
+  "hasTypeScript": true,
+  "tsconfig": "{\"compilerOptions\":{\"target\":\"es2022\",\"module\":\"preserve\",\"moduleResolution\":\"bundler\",\"strict\":true,\"noLib\":true,\"experimentalDecorators\":true,\"types\":[]},\"angularCompilerOptions\":{\"strictTemplates\":true},\"files\":[\"lib.d.ts\",\"main.cts\"]}",
+  "files": [
+   ["main.cts","export const a = 1;\nexport default a;\n"]
+  ],
+  "reports": [
+    {
+     "from": "19.0.5",
+     "to": "22.3.4",
+     "diagnostics": []
+    }
+   ]
+ },
+ {
+  "name": "wrong options with other words in TypeScript 7",
+  "changes": [],
+  "hasTypeScript": true,
+  "isPrinted": true,
+  "tsconfig": "{\"compilerOptions\":{\"target\":\"es2022\",\"module\":\"es2022\",\"moduleResolution\":\"bundler\",\"strict\":true,\"noLib\":true,\"experimentalDecorators\":true,\"types\":[],\"allowImportingTsExtensions\":true,\"paths\":{\"@app/*\":[\"app/*\"]}},\"angularCompilerOptions\":{\"strictTemplates\":true},\"files\":[\"lib.d.ts\",\"main.ts\"]}",
+  "files": [
+   ["main.ts","export const main: string = 1;\n"]
+  ],
+  "reports": [
+    {
+     "from": "19.0.5",
+     "to": "22.3.4",
+     "diagnostics": [
+      {"code":5090,"category":"Error","message":"Non-relative paths are not allowed when 'baseUrl' is not set. Did you forget a leading './'?"},
+      "\u001b[91merror\u001b[0m\u001b[90m TS5090: \u001b[0mNon-relative paths are not allowed when 'baseUrl' is not set. Did you forget a leading './'?\n"
+     ]
+    }
+   ]
+ },
+ {
   "name": "values without all properties of what is expected in a template",
   "changes": [],
   "tsconfig": "{\"compilerOptions\":{\"target\":\"es2022\",\"module\":\"es2022\",\"moduleResolution\":\"bundler\",\"strict\":true,\"noLib\":true,\"experimentalDecorators\":true,\"types\":[]},\"angularCompilerOptions\":{\"strictTemplates\":true},\"files\":[\"lib.d.ts\",\"main.ts\"]}",

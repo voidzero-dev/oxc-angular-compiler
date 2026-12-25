@@ -34,6 +34,7 @@ mod library;
 pub mod limits;
 mod missing_heads;
 mod namespace_imports;
+mod older_messages;
 pub mod overlay;
 mod own_errors;
 mod own_parsing;

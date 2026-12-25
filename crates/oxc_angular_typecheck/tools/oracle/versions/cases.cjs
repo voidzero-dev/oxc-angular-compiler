@@ -323,6 +323,89 @@ export const own = [index, deep];
     },
   },
   {
+    name: 'errors with other words in TypeScript 7',
+    changes: [],
+    hasTypeScript: true,
+    options: {
+      compilerOptions: { module: 'es2022', allowJs: true, checkJs: true },
+    },
+    roots: { include: ['*'] },
+    files: {
+      'globals.d.ts': `interface ImportAttributes {}
+interface ImportCallOptions {}
+interface ImportMeta {}
+interface Promise<T> {}
+declare var Promise: any;
+`,
+      'data.d.ts': 'export const data: number;\n',
+      'main.ts': `import { data } from './data' with { type: 'data' };
+export const later = import('./data', { with: { type: 'data' } });
+export const constant = data as const;
+export function main() { return class { all = arguments; }; }
+label: class Labelled {}
+`,
+      'script.js': `/** @type {number} */\nexport function script() {}\n`,
+    },
+  },
+  {
+    name: 'errors with other words in TypeScript 7 about modules',
+    changes: [],
+    hasTypeScript: true,
+    options: {
+      compilerOptions: { module: 'commonjs', moduleResolution: 'node10', target: 'es2015' },
+    },
+    files: {
+      'globals.d.ts': `interface AsyncDisposable {}
+interface Disposable {}
+interface ImportMeta {}
+`,
+      'main.ts': `export const meta = import.meta;
+export class Object {}
+declare const all: any;
+await all;
+for await (const one of all) { }
+await using used = all;
+`,
+    },
+  },
+  {
+    name: 'modules of ECMAScript in files of CommonJS',
+    changes: [],
+    hasTypeScript: true,
+    options: {
+      compilerOptions: {
+        module: 'nodenext',
+        moduleResolution: 'nodenext',
+        verbatimModuleSyntax: true,
+      },
+    },
+    files: {
+      'package.json': '{ "type": "module" }',
+      'other.cts': `export = 1;\n`,
+      'main.cts': `import other from './other.cjs';\nexport { other };\nexport const a = 1;\n`,
+      'near.ts': `export const near = 1;\n`,
+      'old/package.json': '{ "type": "commonjs" }',
+      'old/near.ts': `export const near = 1;\nexport { near as same };\n`,
+    },
+  },
+  {
+    name: 'a file of CommonJS next to modules that stay as they are',
+    changes: [],
+    hasTypeScript: true,
+    options: { compilerOptions: { module: 'preserve' } },
+    files: { 'main.cts': `export const a = 1;\nexport default a;\n` },
+  },
+  {
+    name: 'wrong options with other words in TypeScript 7',
+    changes: [],
+    hasTypeScript: true,
+    isPrinted: true,
+    options: {
+      compilerOptions: { allowImportingTsExtensions: true, paths: { '@app/*': ['app/*'] } },
+    },
+    files: { 'main.ts': 'export const main: string = 1;\n' },
+  },
+  {
     name: 'values without all properties of what is expected in a template',
     changes: [],
     files: {

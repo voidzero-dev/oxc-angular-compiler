@@ -29,7 +29,7 @@ use crate::config::Config;
 use crate::diagnostic::{Diagnostic, SourceTexts, from_tsrs, sort_and_deduplicate};
 use crate::host::{CurrentProgram, ProgramHost};
 use crate::kept::{Before, FileGraph, Found, Kept};
-use crate::library::{InstalledTypeScript, LibraryFs};
+use crate::library::{InstalledTypeScript, LibraryFs, TypeScriptVersion};
 use crate::missing_heads::with_head;
 use crate::namespace_imports::{self, Interop};
 use crate::overlay::Overlay;
@@ -332,12 +332,15 @@ struct ProgramConfig {
     changes: Changes,
     /// See [`LibraryFs`].
     typescript: Option<Arc<InstalledTypeScript>>,
+    /// See [`Config::typescript_version`].
+    typescript_version: TypeScriptVersion,
     /// What `command_line` points to.
     _region: Region,
 }
 
 impl ProgramConfig {
     fn new(config: Config, checkers: Option<i64>, settings: Settings) -> Self {
+        let typescript_version = config.typescript_version();
         let Config {
             project,
             angular,
@@ -368,6 +371,7 @@ impl ProgramConfig {
             guesses_root_dir,
             changes: angular.changes,
             typescript,
+            typescript_version,
             _region: region,
         }
     }
@@ -892,6 +896,10 @@ impl Session {
 impl SourceTexts for Session {
     fn source_text(&self, file: P<SourceFile>) -> Arc<SourceText> {
         text_of(&self.texts, file)
+    }
+
+    fn typescript_version(&self) -> TypeScriptVersion {
+        self.config.typescript_version
     }
 }
 

@@ -8,6 +8,8 @@ use std::sync::Arc;
 
 use tsrs_core::P;
 
+use crate::library::TypeScriptVersion;
+use crate::older_messages::use_message_of;
 use crate::source_text::SourceText;
 
 /// `ts.DiagnosticCategory`.
@@ -224,6 +226,9 @@ impl Diagnostic {
 pub trait SourceTexts {
     /// The text of `file`. It has to be the same one each time.
     fn source_text(&self, file: P<tsrs_ast::SourceFile>) -> Arc<SourceText>;
+
+    /// The version of TypeScript whose messages the errors have.
+    fn typescript_version(&self) -> TypeScriptVersion;
 }
 
 fn location_of(
@@ -274,7 +279,7 @@ pub fn from_tsrs(
     diagnostic: &tsrs_ast::Diagnostic,
     texts: &(impl SourceTexts + ?Sized),
 ) -> Diagnostic {
-    Diagnostic {
+    let mut result = Diagnostic {
         code: diagnostic.code(),
         category: diagnostic.category().into(),
         location: location_of(diagnostic, texts),
@@ -282,7 +287,9 @@ pub fn from_tsrs(
         related: related_of(diagnostic, texts),
         source: Source::TypeScript,
         type_check_id: None,
-    }
+    };
+    use_message_of(texts.typescript_version(), &mut result);
+    result
 }
 
 /// `compareMessageText` and `compareMessageChain`: of two messages with the same text, the one

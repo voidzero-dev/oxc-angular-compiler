@@ -11,8 +11,7 @@
 ### options with values of another type
 @@ -1,5 +1,6 @@
  Error TS5024 at : Compiler option 'strict' requires a value of type boolean.
--Error TS5024 at : Compiler option 'target' requires a value of type string.
-+Error TS5024 at : Compiler option 'target' requires a value of type enum.
+ Error TS5024 at : Compiler option 'target' requires a value of type string.
  Error TS5024 at : Compiler option 'lib' requires a value of type Array.
 +Error TS5024 at : Compiler option 'paths' requires a value of type object.
  Error TS5024 at : Compiler option 'outDir' requires a value of type string.
@@ -23,11 +22,6 @@
 -Error TS6369 at : Option '--build' must be the first command line argument.
 +Error TS5023 at : Unknown compiler option 'build'.
  Error TS6266 at : Option 'help' can only be specified on command line.
-
-### paths without baseUrl
-@@ -1 +1 @@
--Error TS5090 at : Non-relative paths are not allowed when 'baseUrl' is not set. Did you forget a leading './'?
-+Error TS5090 at : Non-relative paths are not allowed. Did you forget a leading './'?
 
 ### paths that are wrong
 @@ -1,5 +1,5 @@
