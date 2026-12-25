@@ -1139,31 +1139,190 @@ describe('while a component is compiled', () => {
     },
   )
 
-  it('a file that is saved is not reported again for each component', async () => {
-    const { server, code, edit, hold, path } = await startSlow('')
-    const changes = vi.fn()
-    server.watcher.on('change', changes)
-    const compile = async (name: string) => {
-      const using = component(`templateUrl: './a.html', styleUrl: './${name}.css'`)
-      writeFileSync(path(`${name}.ts`), using)
-      writeFileSync(path(`${name}.css`), `.${name} { top: 0 }`)
-      const { isStarted, end } = hold()
-      const result = code(`/${name}.ts`)
-      await isStarted
-      return { result, end }
+  describe('several components', () => {
+    /** Starts to compile a component for each name, which end one after another. */
+    const startSeveral = async (options: PluginOptions = {}, environment = 'client') => {
+      const project = await startSlow('', options)
+      const { server, code, hold, path } = project
+      const events = vi.fn()
+      for (const event of ['change', 'add', 'unlink']) server.watcher.on(event, events)
+      /** Has only what `run` compiles wait. */
+      const wait = async (name: string, run: () => Promise<string>) => {
+        const { isStarted, end } = hold()
+        cleanups.push(end)
+        // Not thrown before the test looks at it.
+        const result = run().catch(({ message }: Error) => `error: ${message}`)
+        await isStarted
+        hold().end()
+        return { name, result, end }
+      }
+      const compile = (name: string, metadata = '', styleUrl = '') => {
+        const urls = [styleUrl, `./${name}.css`].filter(Boolean)
+        const use = `${metadata || "template: ''"}, styleUrls: ${JSON.stringify(urls)}`
+        writeFileSync(path(`${name}.ts`), component(use))
+        writeFileSync(path(`${name}.css`), `.${name} { top: 0 }`)
+        return wait(name, () => code(`/${name}.ts`, environment))
+      }
+      const moment = () => new Promise((resolve) => setTimeout(resolve, 100))
+      return { ...project, wait, compile, moment, watched: () => events.mock.calls.length }
     }
 
-    const early = [await compile('b'), await compile('c')]
-    await edit('a.html', 'text-2')
-    // This one has the new text.
-    const late = await compile('d')
-    for (const { end } of early) end()
-    for (const { result } of early) expect(await result).toContain('text-1')
-    await vi.waitFor(() => expect(changes).toHaveBeenCalledTimes(2), 10_000)
-    late.end()
-    expect(await late.result).toContain('text-2')
-    await new Promise((resolve) => setTimeout(resolve, 200))
-    expect(changes).toHaveBeenCalledTimes(2)
+    it('are told of a file that is saved once', async () => {
+      const { compile, code, edit, moment, names, update, watched } = await startSeveral()
+      const using = "templateUrl: './a.html'"
+      const early = [
+        await compile('b', using),
+        await compile('c', using),
+        await compile('d', using),
+      ]
+      expect(await edit('a.html', 'text-2')).not.toContain(UPDATE)
+      // This one has the new text.
+      const late = await compile('e', using)
+      for (const { result, end } of early) {
+        end()
+        expect(await result).toContain('text-1')
+        await moment()
+      }
+      const told = [UPDATE, UPDATE, UPDATE]
+      await vi.waitFor(
+        () => expect(names().filter((name) => name === UPDATE)).toEqual(told),
+        10_000,
+      )
+      for (const { name } of early) {
+        expect(await update(`${name}.ts@A`)).toContain('text-2')
+        expect(await code(`/${name}.ts`)).toContain('text-2')
+      }
+      late.end()
+      expect(await late.result).toContain('text-2')
+      await moment()
+      expect(names().filter((name) => name === UPDATE)).toEqual(told)
+      // Vite and other plugins know of it.
+      expect(watched()).toBe(1)
+    })
+
+    it('are told of files that are created once', async () => {
+      vi.spyOn(console, 'warn').mockImplementation(() => {})
+      const { compile, code, create, moment, names, watched } = await startSeveral()
+      const early = [
+        await compile('b', '', './new-1.css'),
+        await compile('c', '', './new-2.css'),
+        await compile('d', '', './new-1.css'),
+        await compile('e', "template: '</i>'"),
+      ]
+      expect(await create('new-1.css', '.new { top: 1px }')).toEqual([])
+      expect(await create('new-2.css', '.new { top: 2px }')).toEqual([])
+      expect(await create('new.txt', '')).toEqual([])
+      // Not of what begins after that, or the page is loaded again and again.
+      const late = await compile('f', "template: '</i>'")
+      for (const { result, end } of early) {
+        end()
+        expect(await result).toMatch(/^error: .*(new-|Unexpected closing tag)/s)
+        await moment()
+      }
+      await vi.waitFor(() => expect(names()).toContain('full-reload'), 10_000)
+      expect(await code('/b.ts')).toContain('top: 1px')
+      expect(await code('/c.ts')).toContain('top: 2px')
+      expect(await code('/d.ts')).toContain('top: 1px')
+      late.end()
+      expect(await late.result).toContain('error: ')
+      await moment()
+      expect(names()).toEqual(['full-reload'])
+      expect(watched()).toBe(3)
+
+      // A later one is told again.
+      const next = [await compile('g', '', './new-3.css'), await compile('h', '', './new-3.css')]
+      expect(await create('new-3.css', '.new { top: 3px }')).toEqual(['full-reload'])
+      for (const { result, end } of next.reverse()) {
+        end()
+        expect(await result).toContain('new-3.css')
+        await moment()
+      }
+      await vi.waitFor(() => expect(names()).toEqual(['full-reload', 'full-reload']), 10_000)
+      expect(await code('/g.ts')).toContain('top: 3px')
+      expect(await code('/h.ts')).toContain('top: 3px')
+      await moment()
+      expect(names()).toEqual(['full-reload', 'full-reload'])
+      expect(watched()).toBe(4)
+    })
+
+    // Only the one that the component names is known to be missing.
+    it.each([
+      ['new.css', './new.css'],
+      ['_new.scss', './a.scss'],
+    ])('are updated once when their updates fail without %s', async (file, styleUrl) => {
+      const { wait, code, create, edit, moment, names, path, update, watched } =
+        await startSeveral()
+      writeFileSync(path('a.scss'), '@use "./new";')
+      const files = ['b', 'c', 'd']
+      const updates = []
+      for (const name of files) {
+        await edit(`${name}.ts`, component("template: ''"))
+        await code(`/${name}.ts`)
+        await edit(`${name}.css`, `.${name} { top: 0 }`)
+        const use = component(`template: '', styleUrls: ['${styleUrl}', './${name}.css']`)
+        expect(await edit(`${name}.ts`, use)).toEqual([UPDATE])
+        updates.push(await wait(name, () => update(`${name}.ts@A`)))
+      }
+      const known = watched()
+      expect(await create(file, '.new { top: 1px }')).toEqual([])
+      for (const { result, end } of updates) {
+        end()
+        expect(await result).toBe('')
+        await moment()
+      }
+      const updated = () => names().filter((name) => name === UPDATE)
+      await vi.waitFor(() => expect(updated()).toHaveLength(3), 10_000)
+      for (const name of files) expect(await update(`${name}.ts@A`)).toContain('top: 1px')
+      await moment()
+      expect(updated()).toHaveLength(3)
+      expect(names()).not.toContain('full-reload')
+      expect(watched()).toBe(known + 1)
+    })
+
+    it.each([{}, { liveReload: false }])(
+      'are loaded again by a server once: %j',
+      async (options) => {
+        vi.spyOn(console, 'warn').mockImplementation(() => {})
+        const { server, compile, code, create, edit, moment, names, path } = await startSeveral(
+          options,
+          'ssr',
+        )
+        // It may have been rendered with the others.
+        const parent = component(
+          "template: ''",
+          '((globalThis as any).devServerEvents ??= []).push(1);',
+        )
+        writeFileSync(path('parent.ts'), parent)
+        const loads: number[] = ((globalThis as any).devServerEvents = [])
+        await server.ssrLoadModule('/parent.ts')
+
+        const missing = [await compile('b', '', './new.css'), await compile('c', '', './new.css')]
+        const using = "templateUrl: './a.html'"
+        const old = [await compile('d', using), await compile('e', using)]
+        await edit('a.html', 'text-2')
+        await create('new.css', '.new { top: 1px }')
+        const toRunner = vi.spyOn(server.environments.ssr.hot, 'send')
+        for (const { result, end } of [...missing, ...old]) {
+          end()
+          expect(await result).toMatch(/new\.css|text-1/)
+          await moment()
+        }
+        await vi.waitFor(() => expect(toRunner).toHaveBeenCalled(), 10_000)
+        for (const { name } of missing)
+          expect(await code(`/${name}.ts`, 'ssr')).toContain('top: 1px')
+        for (const { name } of old) expect(await code(`/${name}.ts`, 'ssr')).toContain('text-2')
+        expect(loads).toHaveLength(1)
+        await server.ssrLoadModule('/parent.ts')
+        expect(loads).toHaveLength(2)
+        await moment()
+        // The runner asks for its modules in other messages.
+        const told = toRunner.mock.calls.filter(
+          ([message]) => (message as unknown as HotPayload).type === 'full-reload',
+        )
+        expect(told).toHaveLength(1)
+        if (options.liveReload === false) expect(names()).toEqual([])
+      },
+    )
   })
 
   it.each([
@@ -1287,33 +1446,6 @@ describe('while a component is compiled', () => {
       expect(await update('a.ts@A')).toContain('top: 2px')
       expect(names().at(-1)).toBe('update')
     })
-  })
-
-  it('a file that is created is not reported again for each component', async () => {
-    const { server, code, create, hold, path } = await startSlow('')
-    const created = vi.fn()
-    server.watcher.on('add', created)
-    const fail = async (name: string) => {
-      writeFileSync(path(`${name}.ts`), component(`template: '</i>', styleUrl: './${name}.css'`))
-      writeFileSync(path(`${name}.css`), `.${name} { top: 0 }`)
-      const { isStarted, end } = hold()
-      const failed = expect(code(`/${name}.ts`)).rejects.toThrow('Unexpected closing tag')
-      await isStarted
-      return { failed, end }
-    }
-
-    const early = await fail('b')
-    await create('new.txt', '')
-    // Not of what began since then, or the page is loaded again and again.
-    const late = await fail('c')
-    early.end()
-    await early.failed
-    await vi.waitFor(() => expect(created).toHaveBeenCalledTimes(2), 10_000)
-    await new Promise((resolve) => setTimeout(resolve, 50))
-    late.end()
-    await late.failed
-    await new Promise((resolve) => setTimeout(resolve, 50))
-    expect(created).toHaveBeenCalledTimes(2)
   })
 
   it('a file that cannot be read is no reason to compile it again', async () => {
