@@ -338,6 +338,7 @@ describe('template stylesheet links', () => {
   })
 })
 
+// The files are changed themselves, so they need the id that Vite gives them: with `/` on Windows.
 describe('an update of a component with inline styles', () => {
   const component = (template: string, style: string, name = 'InlineComponent') => `
 @Component({ selector: 'app-inline', template: '${template}', styles: '${style}' })
@@ -351,7 +352,7 @@ export class ${name} {}
   ])('compiles it once: an edit %s', async (_, edited) => {
     const plugin = getAngularPlugin({ inlineStylesExtension: 'scss' })
     const server = await setupPlugin(plugin, 'serve')
-    const path = join(appDir, 'inline.component.ts')
+    const path = normalizePath(join(appDir, 'inline.component.ts'))
     const source = IMPORT + component('a', '.a { .b { top: 0 } }')
     writeFileSync(path, source)
     await transform(plugin, source, path)
@@ -366,7 +367,7 @@ export class ${name} {}
   it('has the error of a style, and only its own', async () => {
     const plugin = getAngularPlugin({ inlineStylesExtension: 'scss' })
     const server = await setupPlugin(plugin, 'serve')
-    const path = join(appDir, 'inline-error.component.ts')
+    const path = normalizePath(join(appDir, 'inline-error.component.ts'))
     const sibling = component('s', '.s { .t { top: 0 } }', 'SiblingComponent')
     const source = IMPORT + sibling + component('a', '.a { .b { top: 0 } }')
     writeFileSync(path, source)
