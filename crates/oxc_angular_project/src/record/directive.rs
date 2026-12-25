@@ -1,9 +1,11 @@
 //! The metadata of a directive or component.
 
+use oxc_allocator::Allocator;
 use oxc_angular_binder::dom_element_schema::SchemaMetadata;
+use oxc_angular_compiler::parser::InterpolationMarkers;
 use oxc_span::Span;
 
-use super::{Expression, Local, Name, Place, SymbolRef, TypeText};
+use super::{Expression, Local, Name, Place, SymbolRef, TypeText, Value};
 
 /// The metadata of a directive (`DirectiveMeta`).
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -19,12 +21,19 @@ pub struct DirectiveRecord {
     /// Whether the decorator has an error that this file decides. The registry adds the errors in
     /// what the decorator lists.
     pub is_poisoned: bool,
+    /// Whether an error in what only a component has takes the metadata away, so that it is no
+    /// directive for anything else. The errors in what other files say of its `hostDirectives` and
+    /// of the parameters of its constructor come first, and are the only ones then.
+    pub stops_at_component: bool,
     /// What a class that extends this one has too.
     pub members: InheritedMembers,
     /// The class properties of the inputs that are in the `inputs` of the decorator.
     pub input_fields_from_metadata_array: Box<[Name]>,
     /// The class properties of the queries.
     pub queries: Box<[Name]>,
+    /// What the queries look for, if other files say what that is. Most are classes. The index only
+    /// has to know if one is a value that no query can look for.
+    pub open_predicates: Local<Box<[Value]>>,
     /// `hostDirectives`: an array of references and objects.
     pub host_directives: Option<Expression>,
     /// The template guards.
@@ -50,7 +59,7 @@ pub struct DirectiveRecord {
 
 /// The metadata that a directive has together with that of its base classes; see
 /// [`crate::inheritance`].
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct InheritedMembers {
     /// The inputs. A property has one.
     pub inputs: Box<[InputRecord]>,
@@ -71,7 +80,7 @@ pub struct InheritedMembers {
 }
 
 /// An input (`InputMapping`).
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct InputRecord {
     /// The property of the class.
     pub class_property_name: Name,
@@ -86,7 +95,7 @@ pub struct InputRecord {
 }
 
 /// The type that the `transform` of an input takes (`DecoratorInputTransform`).
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq)]
 pub enum InputTransform {
     /// The type `unknown`, which is not written anywhere.
     Unknown,
@@ -97,12 +106,14 @@ pub enum InputTransform {
 }
 
 /// A function of another file that is the `transform` of an input.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct TransformFunction {
     /// The function. What it takes is the [`FunctionRecord::transform`] there.
     ///
     /// [`FunctionRecord::transform`]: super::FunctionRecord::transform
     pub symbol: SymbolRef,
+    /// See [`Referenced::named_by`](super::Referenced::named_by).
+    pub named_by: Option<Name>,
     /// Where it is named.
     pub place: Place,
     /// What an error is at if this has a value that is no function: the argument of the `@Input`,
@@ -174,10 +185,31 @@ pub struct ComponentRecord {
     pub animation_trigger_names: Option<AnimationTriggerNames>,
     /// Whether the template preserves whitespaces.
     pub preserve_whitespaces: bool,
+    /// `interpolation`, in a version that has it.
+    pub interpolation: Local<Option<Box<Interpolation>>>,
     /// Whether the template names directives by their class, and not by selector.
     pub is_selectorless: bool,
     /// The names of the file that a selectorless template uses.
     pub local_referenced_symbols: Option<Box<[Name]>>,
+}
+
+/// What starts and ends an interpolation in a template, if not `{{` and `}}`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Interpolation {
+    /// The start marker.
+    pub start: Name,
+    /// The end marker.
+    pub end: Name,
+}
+
+impl Interpolation {
+    /// The markers for the template parser.
+    pub fn markers<'a>(&self, allocator: &'a Allocator) -> InterpolationMarkers<'a> {
+        InterpolationMarkers {
+            start: allocator.alloc_str(&self.start),
+            end: allocator.alloc_str(&self.end),
+        }
+    }
 }
 
 /// The `<ng-content>`s of a component.
@@ -255,8 +287,13 @@ pub enum StyleSource {
 /// `@defer` block, from there on.
 #[derive(Clone, Debug, PartialEq)]
 pub enum DeferredImports {
-    /// The array.
-    List(Expression),
+    /// The array, or an object with something of another file in it.
+    List {
+        /// What it is.
+        list: Expression,
+        /// The places of the blocks that are written in it, by their names.
+        blocks: Local<Box<[(Name, Place)]>>,
+    },
     /// An object.
     ByBlock {
         /// The names of the blocks, with the array of each.
@@ -270,7 +307,7 @@ impl DeferredImports {
     /// Where the expression is.
     pub fn place(&self) -> Place {
         match self {
-            Self::List(expression) => expression.place,
+            Self::List { list, .. } => list.place,
             Self::ByBlock { place, .. } => *place,
         }
     }

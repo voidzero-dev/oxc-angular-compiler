@@ -591,6 +591,175 @@ import df from './d';
     }
 }
 
+/// What a function of another file is called with is known here, whatever it is: a global, a class
+/// or a function of this file, or one of a third file. Compared with ngtsc 19.2 and 22.3.
+#[test]
+fn functions_of_other_files_get_references_of_this_file() {
+    let dir = TempDir::new().unwrap();
+    create_test_file(
+        dir.path(),
+        "app/lib.ts",
+        "export function own(p: any): any { return p; }
+export function wrap(p: any): any { return [p]; }
+export function short(p: any): any { return { p }; }
+export function pick(c: any, a: any, b: any): any { return c ? a : b; }
+",
+    );
+    create_test_file(
+        dir.path(),
+        "app/tr.ts",
+        "export function tr(v: string): string { return v; }
+function hidden(v: string): string { return v; }
+export const viaMember = { tr }.tr;
+export const lost = { hidden };
+",
+    );
+    let source = |class: &str| {
+        format!(
+            "import {{ Component, Directive, Input, forwardRef }} from '@angular/core';
+import {{ own, wrap, short, pick }} from './lib';
+import {{ viaMember, lost }} from './tr';
+import * as lib from './lib';
+declare const ENV: any;
+export function mine(p: any): any {{ return p; }}
+@Directive({{ selector: '[l]' }}) export class Local {{}}
+{class}
+"
+        )
+    };
+    for class in [
+        "@Component({ template: pick(ENV, '{{ x }}', 1) }) export class A { x: any }",
+        "@Component({ template: pick(window, '{{ x }}', 1) }) export class A { x: any }",
+        "@Component({ template: pick(Local, '{{ x }}', 1) }) export class A { x: any }",
+        "@Component({ template: pick(mine, '{{ x }}', 1) }) export class A { x: any }",
+        "@Component({ template: pick(own(Local), '{{ x }}', 1) }) export class A { x: any }",
+        "@Component({ template: pick([ENV], '{{ x }}', 1) }) export class A { x: any }",
+        "@Component({ template: '<b l></b>', imports: [own(Local)] }) export class A {}",
+        "@Component({ template: '<b l></b>', imports: wrap(Local) }) export class A {}",
+        "@Component({ template: '<b l></b>', imports: [short(Local).p] }) export class A {}",
+        "@Component({ template: '<b l></b>', imports: own([...wrap(Local)]) }) export class A {}",
+        "@Directive({ selector: 'a' }) export class A { @Input({ transform: own(viaMember) }) x: any }",
+        "@Directive({ selector: 'a' }) export class A { @Input({ transform: lib.short(viaMember).p }) x: any }",
+        "@Directive({ selector: 'a' }) export class A { @Input({ transform: own(mine) }) x: any }",
+    ] {
+        let result = transform(&dir, &source(class), &resolve_options());
+        assert_eq!(error_messages(&result), "", "{class}");
+    }
+    for (class, message) in [
+        (
+            "@Component({ template: pick(ENV, 1, '{{ x }}') }) export class A { x: any }",
+            "template must be a string Value is of type 'number'.",
+        ),
+        (
+            "@Component({ template: own(Local) }) export class A {}",
+            "template must be a string Value is a reference to 'Local'.",
+        ),
+        (
+            "@Directive({ selector: 'a' }) export class A { @Input({ transform: own(Local) }) x: any }",
+            "Input transform must be a function Value is a reference to 'Local'.",
+        ),
+        (
+            "@Directive({ selector: 'a' }) export class A { @Input({ transform: own(lost.hidden) }) x: any }",
+            "Input transform function could not be referenced Value is a reference to 'hidden'.",
+        ),
+    ] {
+        let result = transform(&dir, &source(class), &resolve_options());
+        assert_eq!(error_messages(&result), message, "{class}");
+    }
+}
+
+/// `{ transform }` in a function of another file is the function expression that it is called with:
+/// ngtsc looks up a shorthand by its declaration. The name in `{ transform: transform }` is opaque.
+#[test]
+fn functions_of_other_files_get_function_expressions() {
+    let dir = TempDir::new().unwrap();
+    create_test_file(
+        dir.path(),
+        "app/lib.ts",
+        "export function own(p: any): any { return p; }
+export function short(alias: string, transform: any): any { return { alias, transform }; }
+export function named(transform: any): any { return { transform: transform }; }
+export function all(...options: any): any { return { ...options[0], alias: 'z' }; }
+export function again(transform: any): any { return short('a', transform); }
+",
+    );
+    let source = |option: &str| {
+        format!(
+            "import {{ Directive, Input }} from '@angular/core';
+import {{ own, short, named, all, again }} from './lib';
+@Directive({{ selector: 'a' }}) export class A {{ @Input({option}) x: any }}
+"
+        )
+    };
+    for (option, input) in [
+        ("short('y', (v: string) => v.length)", r#"x:[2,"y","x",(v)=>v.length]"#),
+        ("short('y', function (v: string) { return v })", r#"x:[2,"y","x",function(v){returnv}]"#),
+        ("{ ...short('y', (v: string) => v), alias: 'w' }", r#"x:[2,"w","x",(v)=>v]"#),
+        ("all({ transform: (v: string) => v })", r#"x:[2,"z","x",(v)=>v]"#),
+    ] {
+        let result = transform(&dir, &source(option), &resolve_options());
+        assert_eq!(error_messages(&result), "", "{option}");
+        let code = define_call(&result.code, "A");
+        assert!(code.replace([' ', '\n', '\t', ';'], "").contains(input), "{option}: {code}");
+    }
+    for option in [
+        "named((v: string) => v)",
+        "again((v: string) => v)",
+        "{ transform: own((v: string) => v) }",
+        "short('y', 'text')",
+    ] {
+        let result = transform(&dir, &source(option), &resolve_options());
+        let message = error_messages(&result);
+        assert!(message.starts_with("Input transform must be a function"), "{option}: {message}");
+    }
+}
+
+/// ngtsc reads what is in `forwardRef` before it asks what an import is.
+#[test]
+fn calls_in_a_forward_ref_of_imports_are_read() {
+    let dir = TempDir::new().unwrap();
+    create_test_file(
+        dir.path(),
+        "node_modules/@angular/core/index.d.ts",
+        "export declare interface Type<T> extends Function { new (...args: any[]): T; }
+export declare function forwardRef(fn: () => any): Type<any>;
+",
+    );
+    create_test_file(
+        dir.path(),
+        "app/lib.ts",
+        "export function own(p: any): any { return p; }
+export function wrap(p: any): any { return [p]; }
+export declare function outside(p: any): any;
+",
+    );
+    for (imports, message) in [
+        ("[forwardRef(() => own(Local))]", ""),
+        ("[(forwardRef(() => lib.own(Local)))]", ""),
+        ("[forwardRef(() => mine(Local))]", ""),
+        ("[forwardRef(() => wrap(Local))]", ""),
+        ("[LATE]", ""),
+        (
+            "[forwardRef(() => outside(Local))]",
+            "'imports' must be an array of components, directives, pipes, or NgModules. Value \
+             could not be determined statically.",
+        ),
+    ] {
+        let source = format!(
+            "import {{ Component, Directive, forwardRef }} from '@angular/core';
+import {{ own, wrap, outside }} from './lib';
+import * as lib from './lib';
+export function mine(p: any): any {{ return p; }}
+@Directive({{ selector: '[l]' }}) export class Local {{}}
+const LATE = forwardRef(() => own(Local));
+@Component({{ template: '<b l></b>', imports: {imports} }}) export class A {{}}
+"
+        );
+        let result = transform(&dir, &source, &resolve_options());
+        assert_eq!(error_messages(&result), message, "{imports}");
+    }
+}
+
 /// Only the part that's read has to be known. ngtsc rejects each of these with
 /// the same text (it runs out of stack for `loop(1)`).
 #[test]
@@ -1271,4 +1440,47 @@ import * as attrs from './attrs';
     let result = transform(&dir, source, &resolve_options());
     let errors = error_messages(&result);
     assert!(errors.contains("Value is a reference to 'c'."), "{errors}");
+}
+
+/// The errors were recorded from ngc 22.3.4.
+#[test]
+fn schemas_of_other_files_are_checked() {
+    let dir = TempDir::new().unwrap();
+    create_test_file(
+        dir.path(),
+        "app/b.ts",
+        "import { CUSTOM_ELEMENTS_SCHEMA, NO_ERRORS_SCHEMA } from '@angular/core';
+export const SCHEMA = CUSTOM_ELEMENTS_SCHEMA;
+export const SCHEMAS = [CUSTOM_ELEMENTS_SCHEMA, NO_ERRORS_SCHEMA];
+export const WRONG: any = { name: 'x' };
+export function same(value: any): any { return value; }
+",
+    );
+    let result = transform(
+        &dir,
+        "import { Component, CUSTOM_ELEMENTS_SCHEMA, NgModule } from '@angular/core';
+import { same, SCHEMA, SCHEMAS, WRONG } from './b';
+@Component({ selector: 'a', template: '', schemas: [SCHEMA] }) export class One {}
+@Component({ selector: 'b', template: '', schemas: SCHEMAS }) export class Many {}
+@Component({ selector: 'c', template: '', schemas: [same(SCHEMA)] }) export class Called {}
+@Component({ selector: 'd', template: '', schemas: [CUSTOM_ELEMENTS_SCHEMA, WRONG] })
+export class WrongOne {}
+@NgModule({ schemas: [WRONG] }) export class WrongModule {}
+@NgModule({ schemas: [same(WRONG)] }) export class WrongCall {}
+@NgModule({ schemas: WRONG }) export class WrongList {}
+",
+        &resolve_options(),
+    );
+    let messages: Vec<_> =
+        result.diagnostics.iter().map(|it| it.message.replace("\n  ", " ")).collect();
+    assert_eq!(
+        messages,
+        [
+            "Component.schemas must be an array of schemas Value is of type \
+             '[CUSTOM_ELEMENTS_SCHEMA, object]'.",
+            "NgModule.schemas must be an array of schemas Value is of type '[object]'.",
+            "NgModule.schemas must be an array of schemas Value is of type '[object]'.",
+            "NgModule.schemas must be an array Value is of type '{ name: string }'.",
+        ]
+    );
 }

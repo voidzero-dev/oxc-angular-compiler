@@ -10,3 +10,4 @@ mod resources;
 mod support;
 mod updates;
 mod values;
+mod versions;

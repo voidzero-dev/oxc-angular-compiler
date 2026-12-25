@@ -139,7 +139,7 @@ fn key(key: &PropertyKey<'_>) -> HostNode {
 }
 
 /// The place of a property name in brackets, with them.
-fn computed_name(text: &str, property: Span, key: &PropertyKey<'_>) -> Option<Span> {
+pub(super) fn computed_name(text: &str, property: Span, key: &PropertyKey<'_>) -> Option<Span> {
     let end = key.span().end;
     if property.start == key.span().start {
         return None;

@@ -53,8 +53,9 @@ use crate::record::{
     ClassRecord, FileContent, FileRecord, Name, NgContentSelectors, TemplateRecord, TemplateSource,
 };
 use crate::registry::declarations::Declarations;
+use crate::slots::Texts;
 use crate::sources::resources::resolve_resource;
-use crate::sources::{complete_class, read_source, read_template};
+use crate::sources::{complete_class, read_json, read_source, read_template};
 use crate::typings::read_typings;
 
 /// The files of a project; see the [module's documentation](self).
@@ -68,6 +69,8 @@ pub struct Project {
     files: Files,
     /// Which NgModules declare the classes. A registry makes it, and [`Self::update`] compares it.
     declarations: OnceLock<Declarations>,
+    /// The names that no record has.
+    texts: Texts,
 }
 
 impl Project {
@@ -80,6 +83,7 @@ impl Project {
             source_places: FxHashMap::default(),
             files: Files::default(),
             declarations: OnceLock::new(),
+            texts: Texts::default(),
         }
     }
 
@@ -181,8 +185,8 @@ impl Project {
         self.files.path(file)
     }
 
-    /// The record of a source file or declaration file. `None` if there is no such file, or it is
-    /// a template.
+    /// The record of a source file, declaration file or JSON file. `None` if there is no such file,
+    /// or it is a template.
     pub fn record(&self, file: FileId) -> Option<&FileRecord> {
         match self.content(file)? {
             FileContent::Module(record) => Some(record),
@@ -289,6 +293,11 @@ impl Project {
         }
     }
 
+    /// Keeps a text that was computed, for what borrows its texts from the project.
+    pub(crate) fn keep(&self, text: &str) -> &str {
+        self.texts.keep(text)
+    }
+
     pub(crate) fn declarations_slot(&self) -> &OnceLock<Declarations> {
         &self.declarations
     }
@@ -310,6 +319,7 @@ impl Project {
             FileKind::Typings => {
                 FileContent::Module(Box::new(read_typings(path, &text, options, allocator)))
             }
+            FileKind::Json => FileContent::Module(Box::new(read_json(&text, allocator))),
             FileKind::Template => FileContent::Template(read_template(&text, options, allocator)),
         })
     }
@@ -320,6 +330,7 @@ impl Project {
 enum FileKind {
     Source,
     Typings,
+    Json,
     Template,
 }
 
@@ -330,7 +341,8 @@ impl FileKind {
         match extension {
             // `a.d.ts`, and `a.d.css.ts` for `a.css`.
             "ts" | "mts" | "cts" if format!("{stem}.").contains(".d.") => Self::Typings,
-            "ts" | "tsx" | "mts" | "cts" => Self::Source,
+            "ts" | "tsx" | "mts" | "cts" | "js" | "jsx" | "mjs" | "cjs" => Self::Source,
+            "json" => Self::Json,
             _ => Self::Template,
         }
     }
@@ -359,9 +371,12 @@ mod tests {
             ("/a.d/b.ts", FileKind::Source),
             ("/a/b.tsx", FileKind::Source),
             ("/a/b.component.mts", FileKind::Source),
+            ("/a/b.js", FileKind::Source),
+            ("/a/b.d.cjs", FileKind::Source),
             ("/a/b.d.ts", FileKind::Typings),
             ("/a/b.d.cts", FileKind::Typings),
             ("/a/b.d.html.ts", FileKind::Typings),
+            ("/a/b.json", FileKind::Json),
             ("/a/b.html", FileKind::Template),
             ("/a.ts/b", FileKind::Template),
         ] {

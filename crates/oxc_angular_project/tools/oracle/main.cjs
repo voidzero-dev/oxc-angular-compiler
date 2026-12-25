@@ -134,6 +134,17 @@ function record(tsconfig, { root, lenient, packages, compare }) {
       .filter((file) => !file.isDeclarationFile)
       .flatMap((file) => file.imports.filter(ts.isStringLiteral).map(resolve)),
   )
+  // What an export names. `export default a.b` is one of its own, unless a file exports `a.b`.
+  const leadsTo = (symbol) => {
+    const isAlias = (symbol) => symbol.flags & ts.SymbolFlags.Alias
+    const target = isAlias(symbol) ? checker.getAliasedSymbol(symbol) : symbol
+    if (target.parent?.declarations?.some(ts.isSourceFile)) return target
+    const isNamed = ({ declarations: [node] }) =>
+      ts.isExportAssignment(node) && ts.isPropertyAccessExpression(node.expression)
+    let next = symbol
+    while (next && isAlias(next) && !isNamed(next)) next = checker.getImmediateAliasedSymbol(next)
+    return next && isAlias(next) ? next : target
+  }
   for (const file of tsProgram.getSourceFiles()) {
     const name = relative(file.fileName)
     if (file.fileName.endsWith('.ngtypecheck.ts') || tsProgram.isSourceFileDefaultLibrary(file)) {
@@ -148,10 +159,13 @@ function record(tsconfig, { root, lenient, packages, compare }) {
       .map((specifier) => [specifier.text, resolve(specifier)])
       .map(([specifier, target]) => [specifier, target ? relative(target) : null])
     const symbol = checker.getSymbolAtLocation(file)
+    // The other names of a file with an `export =` are those that this has, and are only looked up
+    // by name. An `export *` has it too, of a JSON file, where nobody can name it.
+    const assigned = symbol?.exports?.get('export=')
+    const exported = symbol && checker.getExportsOfModule(symbol)
     const exports = symbol
-      ? checker.getExportsOfModule(symbol).map((exported) => {
-          const target =
-            exported.flags & ts.SymbolFlags.Alias ? checker.getAliasedSymbol(exported) : exported
+      ? (assigned ? [assigned] : exported.filter((it) => it.name !== 'export=')).map((exported) => {
+          const target = leadsTo(exported)
           const declaration = target.valueDeclaration ?? target.declarations?.[0]
           return [
             exported.name,

@@ -32,16 +32,20 @@ use oxc_str::CompactStr;
 
 pub use class::{
     BaseClass, ClassError, ClassPlace, ClassRecord, Constructor, InjectableRecord, InjectedType,
-    NgModuleRecord, PipeRecord, RelatedError, StaticMember,
+    NgModuleRecord, PipeRecord, RelatedError, StaticMember, WrongValue,
 };
 pub use directive::{
     AnimationTriggerNames, ComponentRecord, DeferredImports, DirectiveRecord, GuardKind,
     HostBindingMember, HostBindings, HostListenerMember, HostLiteralBinding, HostNode,
-    HostNodeKind, InheritedMembers, InputRecord, InputTransform, KeptImport, NgContentSelectors,
-    OutputRecord, StyleSource, TemplateGuard, TemplateSource, TransformFunction,
+    HostNodeKind, InheritedMembers, InputRecord, InputTransform, Interpolation, KeptImport,
+    NgContentSelectors, OutputRecord, StyleSource, TemplateGuard, TemplateSource,
+    TransformFunction,
 };
 pub use types::{FunctionRecord, TransformParameter, TypeHole, TypeParameter, TypeText};
-pub use value::{Expression, Referenced, Root, SymbolRef, Value};
+pub use value::{
+    Expression, Foreign, ForeignFile, FunctionExpression, Open, OwningModule, Parameter, Property,
+    Referenced, Returned, Root, SymbolRef, Value,
+};
 
 /// A name or a short text that a record owns. Up to 24 bytes are stored in place.
 pub type Name = CompactStr;
@@ -73,7 +77,7 @@ impl Place {
 /// A file.
 #[derive(Clone, Debug, PartialEq)]
 pub enum FileContent {
-    /// A source file or a declaration file.
+    /// A source file, a declaration file or a JSON file.
     Module(Box<FileRecord>),
     /// A template in a file of its own.
     Template(TemplateRecord),
@@ -94,13 +98,18 @@ pub struct TemplateRecord {
     pub style_urls: Box<[Name]>,
 }
 
-/// A source file or a declaration file.
+/// A source file, a declaration file or a JSON file.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct FileRecord {
     /// Whether it is a declaration file.
     pub is_declaration_file: bool,
+    /// The whole file, if it is a JSON file. Its declarations are the properties.
+    pub json: Option<Place>,
     /// Whether it has an import or export. The names of a file without one are global.
     pub is_module: bool,
+    /// Whether its default export is all of it for those that import it
+    /// (`canHaveSyntheticDefault`).
+    pub is_own_default: bool,
     /// The specifiers of the import and export declarations, each once. They are resolved when
     /// one is first needed ([`Project::module`](crate::project::Project::module)).
     pub modules: Box<[Name]>,
@@ -134,7 +143,7 @@ impl FileRecord {
     /// Whether it exports something of a module, as its place in `modules`.
     pub fn exports_from(&self, module: u32) -> bool {
         let is_from = |export: &Export| match &export.target {
-            ExportTarget::Local(_) => false,
+            ExportTarget::Local(_) | ExportTarget::File => false,
             ExportTarget::From { module: from, .. } | ExportTarget::Namespace { module: from } => {
                 *from == module
             }
@@ -191,6 +200,8 @@ pub enum ExportTarget {
         /// The module, as its place in [`FileRecord::modules`].
         module: u32,
     },
+    /// This file as a whole: the default export of a JSON file.
+    File,
 }
 
 /// Something declared at the top level of a file or of a namespace.
@@ -217,4 +228,20 @@ pub enum DeclarationKind {
     Type,
     /// A namespace, with what it exports, sorted by name.
     Namespace(Box<[Declaration]>),
+    /// A property of a JSON file, and where it is.
+    Property(Place),
+    /// What `export default a.b` names, unless a namespace of this file has it.
+    Entity(Box<Entity>),
+}
+
+/// `a.b` after `export default` or `export =`. For TypeScript that is a name and no expression, so
+/// the export is what declares it (`getTargetOfAliasLikeExpression`): `b` itself, and not its value.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Entity {
+    /// The name, if it starts with an import. It can be that of a declaration of another file.
+    pub symbol: Option<SymbolRef>,
+    /// The value of `a`.
+    pub object: Value,
+    /// `b`
+    pub name: Name,
 }

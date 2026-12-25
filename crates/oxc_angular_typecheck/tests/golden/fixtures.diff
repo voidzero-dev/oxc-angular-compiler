@@ -1,3 +1,67 @@
+### foreign (semantic)
+@@ -1,14 +1,13 @@
+ Error TS2498 at /crates/oxc_angular_project/tests/fixtures/foreign/src/all_json.ts:14+13: Module '"/crates/oxc_angular_project/tests/fixtures/foreign/src/data"' uses 'export =' and cannot be used with 'export *'.
+ Error TS2498 at /crates/oxc_angular_project/tests/fixtures/foreign/src/through_json.ts:754+13: Module '"/crates/oxc_angular_project/tests/fixtures/foreign/src/data"' uses 'export =' and cannot be used with 'export *'.
+ Error TS2339 at /crates/oxc_angular_project/tests/fixtures/foreign/src/json.ts:3697+7: Property 'version' does not exist on type '{ default: { version: string; }; }'.
+ Error TS2307 at /crates/oxc_angular_project/tests/fixtures/foreign/src/through_none.ts:65+11: Cannot find module './missing' or its corresponding type declarations.
+ Error TS2306 at /crates/oxc_angular_project/tests/fixtures/foreign/src/through_none.ts:136+10: File '/crates/oxc_angular_project/tests/fixtures/foreign/src/script.ts' is not a module.
+ Error TS2307 at /crates/oxc_angular_project/tests/fixtures/foreign/src/through_none.ts:552+11: Cannot find module './missing' or its corresponding type declarations.
+ Error TS2306 at /crates/oxc_angular_project/tests/fixtures/foreign/src/through_none.ts:623+10: File '/crates/oxc_angular_project/tests/fixtures/foreign/src/script.ts' is not a module.
+ Error TS2498 at /crates/oxc_angular_project/tests/fixtures/foreign/src/through_none.ts:661+12: Module '"/crates/oxc_angular_project/tests/fixtures/foreign/src/assigned"' uses 'export =' and cannot be used with 'export *'.
+-Error TS2497 at /crates/oxc_angular_project/tests/fixtures/foreign/src/through_none.ts:698+18: This module can only be referenced with ECMAScript imports/exports by turning on the 'allowSyntheticDefaultImports' flag and referencing its default export.
+ Error TS2498 at /crates/oxc_angular_project/tests/fixtures/foreign/src/through_none.ts:698+18: Module '"/crates/oxc_angular_project/tests/fixtures/foreign/src/assigned_class"' uses 'export =' and cannot be used with 'export *'.
+ Error TS2497 at /crates/oxc_angular_project/tests/fixtures/foreign/src/none.ts:160+18: This module can only be referenced with ECMAScript imports/exports by turning on the 'allowSyntheticDefaultImports' flag and referencing its default export.
+ Error TS2307 at /crates/oxc_angular_project/tests/fixtures/foreign/src/none.ts:299+11: Cannot find module './missing' or its corresponding type declarations.
+ Error TS2307 at /crates/oxc_angular_project/tests/fixtures/foreign/src/none.ts:349+11: Cannot find module './missing' or its corresponding type declarations.
+ Error TS2306 at /crates/oxc_angular_project/tests/fixtures/foreign/src/none.ts:469+10: File '/crates/oxc_angular_project/tests/fixtures/foreign/src/script.ts' is not a module.
+
+### foreign (output)
+@@ -13,44 +13,40 @@
+ [96msrc/through_none.ts[0m:[93m2[0m:[93m26[0m - [91merror[0m[90m TS2307: [0mCannot find module './missing' or its corresponding type declarations.
+ 
+ [7m2[0m import * as missing from './missing';
+ [7m [0m [91m                         ~~~~~~~~~~~[0m
+ [96msrc/through_none.ts[0m:[93m4[0m:[93m25[0m - [91merror[0m[90m TS2306: [0mFile '/crates/oxc_angular_project/tests/fixtures/foreign/src/script.ts' is not a module.
+ 
+ [7m4[0m import * as script from './script';
+ [7m [0m [91m                        ~~~~~~~~~~[0m
+ [96msrc/through_none.ts[0m:[93m15[0m:[93m38[0m - [91merror[0m[90m TS2307: [0mCannot find module './missing' or its corresponding type declarations.
+ 
+ [7m15[0m export { version as ofMissing } from './missing';
+ [7m  [0m [91m                                     ~~~~~~~~~~~[0m
+ [96msrc/through_none.ts[0m:[93m17[0m:[93m25[0m - [91merror[0m[90m TS2306: [0mFile '/crates/oxc_angular_project/tests/fixtures/foreign/src/script.ts' is not a module.
+ 
+ [7m17[0m export * as script from './script';
+ [7m  [0m [91m                        ~~~~~~~~~~[0m
+ [96msrc/through_none.ts[0m:[93m18[0m:[93m27[0m - [91merror[0m[90m TS2498: [0mModule '"/crates/oxc_angular_project/tests/fixtures/foreign/src/assigned"' uses 'export =' and cannot be used with 'export *'.
+ 
+ [7m18[0m export * as assigned from './assigned';
+ [7m  [0m [91m                          ~~~~~~~~~~~~[0m
+-[96msrc/through_none.ts[0m:[93m19[0m:[93m24[0m - [91merror[0m[90m TS2497: [0mThis module can only be referenced with ECMAScript imports/exports by turning on the 'allowSyntheticDefaultImports' flag and referencing its default export.
+-
+-[7m19[0m export * as Known from './assigned_class';
+-[7m  [0m [91m                       ~~~~~~~~~~~~~~~~~~[0m
+ [96msrc/through_none.ts[0m:[93m19[0m:[93m24[0m - [91merror[0m[90m TS2498: [0mModule '"/crates/oxc_angular_project/tests/fixtures/foreign/src/assigned_class"' uses 'export =' and cannot be used with 'export *'.
+ 
+ [7m19[0m export * as Known from './assigned_class';
+ [7m  [0m [91m                       ~~~~~~~~~~~~~~~~~~[0m
+ [96msrc/none.ts[0m:[93m5[0m:[93m24[0m - [91merror[0m[90m TS2497: [0mThis module can only be referenced with ECMAScript imports/exports by turning on the 'allowSyntheticDefaultImports' flag and referencing its default export.
+ 
+ [7m5[0m import * as Known from './assigned_class';
+ [7m [0m [91m                       ~~~~~~~~~~~~~~~~~~[0m
+ [96msrc/none.ts[0m:[93m8[0m:[93m26[0m - [91merror[0m[90m TS2307: [0mCannot find module './missing' or its corresponding type declarations.
+ 
+ [7m8[0m import * as missing from './missing';
+ [7m [0m [91m                         ~~~~~~~~~~~[0m
+ [96msrc/none.ts[0m:[93m9[0m:[93m38[0m - [91merror[0m[90m TS2307: [0mCannot find module './missing' or its corresponding type declarations.
+ 
+ [7m9[0m import { version as ofMissing } from './missing';
+ [7m [0m [91m                                     ~~~~~~~~~~~[0m
+ [96msrc/none.ts[0m:[93m12[0m:[93m25[0m - [91merror[0m[90m TS2306: [0mFile '/crates/oxc_angular_project/tests/fixtures/foreign/src/script.ts' is not a module.
+ 
+ [7m12[0m import * as script from './script';
+ [7m  [0m [91m                        ~~~~~~~~~~[0m
+
 ### inheritance (semantic)
 @@ -1,8 +1,7 @@
  Error TS1238 at /crates/oxc_angular_project/tests/fixtures/inheritance/src/main.ts:736+37: Unable to resolve signature of class decorator when called as an expression.
@@ -117,3 +181,67 @@
  [7m117[0m @Component({ selector: 'app-old', standalone: false, imports: [Host], schemas: [], template: '' })
  [7m   [0m [91m                                                                               ~~[0m
  [96msrc/main.ts[0m:[93m119[0m:[93m48[0m - [91merror[0m[90m NG1010: [0mComponent.schemas must be an array of schemas
+
+### values (semantic)
+@@ -1,20 +1,20 @@
+ Error TS2345 at /crates/oxc_angular_project/tests/fixtures/values/src/main.ts:1484+3: Argument of type 'typeof Two' is not assignable to parameter of type 'typeof One'.
+   Property 'one' is missing in type 'Two' but required in type 'One'.
+   - Message TS2728 at /crates/oxc_angular_project/tests/fixtures/values/src/classes.ts:354+3: 'one' is declared here.
+ Error TS2493 at /crates/oxc_angular_project/tests/fixtures/values/src/errors.ts:3059+1: Tuple type '[string, string]' of length '2' has no element at index '7'.
+ Error TS2724 at /crates/oxc_angular_project/tests/fixtures/values/src/alone.ts:127+12: '"@angular/core"' has no exported member named 'ViewChildren'. Did you mean 'ViewChild'?
+ Error TS1240 at /crates/oxc_angular_project/tests/fixtures/values/src/alone.ts:1352+22: Unable to resolve signature of property decorator when called as an expression.
+   The runtime will invoke the decorator with 3 arguments, but the decorator expects 2.
+ Error TS7009 at /crates/oxc_angular_project/tests/fixtures/values/src/alone.ts:1440+20: 'new' expression, whose target lacks a construct signature, implicitly has an 'any' type.
+ Error TS7009 at /crates/oxc_angular_project/tests/fixtures/values/src/alone.ts:1555+38: 'new' expression, whose target lacks a construct signature, implicitly has an 'any' type.
+ Error TS2345 at /crates/oxc_angular_project/tests/fixtures/values/src/ambient.ts:934+8: Argument of type 'typeof OwnClass' is not assignable to parameter of type 'boolean'.
+ Error TS2345 at /crates/oxc_angular_project/tests/fixtures/values/src/ambient.ts:981+11: Argument of type '() => void' is not assignable to parameter of type 'boolean'.
+ Error TS2345 at /crates/oxc_angular_project/tests/fixtures/values/src/ambient.ts:1083+12: Argument of type 'typeof OwnNamespace' is not assignable to parameter of type 'boolean'.
+ Error TS2345 at /crates/oxc_angular_project/tests/fixtures/values/src/ambient.ts:1176+13: Argument of type 'string' is not assignable to parameter of type 'boolean'.
+ Error TS2345 at /crates/oxc_angular_project/tests/fixtures/values/src/ambient.ts:1509+8: Argument of type 'Document' is not assignable to parameter of type 'boolean'.
+ Error TS2345 at /crates/oxc_angular_project/tests/fixtures/values/src/ambient.ts:1641+8: Argument of type 'Document' is not assignable to parameter of type 'boolean'.
+ Error TS2345 at /crates/oxc_angular_project/tests/fixtures/values/src/ambient.ts:1688+6: Argument of type 'StringConstructor' is not assignable to parameter of type 'boolean'.
+-Error TS2345 at /crates/oxc_angular_project/tests/fixtures/values/src/ambient.ts:1786+5: Argument of type '(input: RequestInfo | URL, init?: RequestInit | undefined) => Promise<Response>' is not assignable to parameter of type 'boolean'.
++Error TS2345 at /crates/oxc_angular_project/tests/fixtures/values/src/ambient.ts:1786+5: Argument of type '(input: URL | RequestInfo, init?: RequestInit | undefined) => Promise<Response>' is not assignable to parameter of type 'boolean'.
+ Error TS2345 at /crates/oxc_angular_project/tests/fixtures/values/src/ambient.ts:1821+8: Argument of type '(string: string, radix?: number | undefined) => number' is not assignable to parameter of type 'boolean'.
+ Error TS2345 at /crates/oxc_angular_project/tests/fixtures/values/src/ambient.ts:1906+13: Argument of type 'Document' is not assignable to parameter of type 'boolean'.
+ Error TS2305 at /crates/oxc_angular_project/tests/fixtures/values/src/unknown_values.ts:9+7: Module '"@angular/core"' has no exported member 'VERSION'.
+
+### values (output)
+@@ -40,36 +40,36 @@
+ [96msrc/ambient.ts[0m:[93m35[0m:[93m36[0m - [91merror[0m[90m TS2345: [0mArgument of type 'typeof OwnNamespace' is not assignable to parameter of type 'boolean'.
+ 
+ [7m35[0m @Component({ template: choose<any>(OwnNamespace, 1, '') })
+ [7m  [0m [91m                                   ~~~~~~~~~~~~[0m
+ [96msrc/ambient.ts[0m:[93m37[0m:[93m36[0m - [91merror[0m[90m TS2345: [0mArgument of type 'string' is not assignable to parameter of type 'boolean'.
+ 
+ [7m37[0m @Component({ template: choose<any>(Static.member, 1, '') })
+ [7m  [0m [91m                                   ~~~~~~~~~~~~~[0m
+ [96msrc/ambient.ts[0m:[93m45[0m:[93m26[0m - [91merror[0m[90m TS2345: [0mArgument of type 'Document' is not assignable to parameter of type 'boolean'.
+ 
+ [7m45[0m   @ViewChild(choose<any>(document, MAIN, 1)) a: unknown;
+ [7m  [0m [91m                         ~~~~~~~~[0m
+ [96msrc/ambient.ts[0m:[93m48[0m:[93m36[0m - [91merror[0m[90m TS2345: [0mArgument of type 'Document' is not assignable to parameter of type 'boolean'.
+ 
+ [7m48[0m @Component({ template: choose<any>(document, '{{ one }}', 1), styles: choose<any>(String, MAIN, 1) })
+ [7m  [0m [91m                                   ~~~~~~~~[0m
+ [96msrc/ambient.ts[0m:[93m48[0m:[93m83[0m - [91merror[0m[90m TS2345: [0mArgument of type 'StringConstructor' is not assignable to parameter of type 'boolean'.
+ 
+ [7m48[0m @Component({ template: choose<any>(document, '{{ one }}', 1), styles: choose<any>(String, MAIN, 1) })
+ [7m  [0m [91m                                                                                  ~~~~~~[0m
+-[96msrc/ambient.ts[0m:[93m52[0m:[93m36[0m - [91merror[0m[90m TS2345: [0mArgument of type '(input: RequestInfo | URL, init?: RequestInit | undefined) => Promise<Response>' is not assignable to parameter of type 'boolean'.
++[96msrc/ambient.ts[0m:[93m52[0m:[93m36[0m - [91merror[0m[90m TS2345: [0mArgument of type '(input: URL | RequestInfo, init?: RequestInit | undefined) => Promise<Response>' is not assignable to parameter of type 'boolean'.
+ 
+ [7m52[0m @Component({ template: choose<any>(fetch, '', 1), styles: choose<any>(parseInt, '', 1) })
+ [7m  [0m [91m                                   ~~~~~[0m
+ [96msrc/ambient.ts[0m:[93m52[0m:[93m71[0m - [91merror[0m[90m TS2345: [0mArgument of type '(string: string, radix?: number | undefined) => number' is not assignable to parameter of type 'boolean'.
+ 
+ [7m52[0m @Component({ template: choose<any>(fetch, '', 1), styles: choose<any>(parseInt, '', 1) })
+ [7m  [0m [91m                                                                      ~~~~~~~~[0m
+ [96msrc/ambient.ts[0m:[93m54[0m:[93m34[0m - [91merror[0m[90m TS2345: [0mArgument of type 'Document' is not assignable to parameter of type 'boolean'.
+ 
+ [7m54[0m @NgModule({ exports: choose<any>([document][0], list(One), 1) })
+ [7m  [0m [91m                                 ~~~~~~~~~~~~~[0m
+ [96msrc/unknown_values.ts[0m:[93m1[0m:[93m10[0m - [91merror[0m[90m TS2305: [0mModule '"@angular/core"' has no exported member 'VERSION'.
+ 
+ [7m1[0m import { VERSION } from '@angular/core';
+ [7m [0m [91m         ~~~~~~~[0m

@@ -1,6 +1,9 @@
 //! A table that threads can add to while others read it.
 
-use std::sync::OnceLock;
+use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::{OnceLock, PoisonError, RwLock};
+
+use rustc_hash::FxHashMap;
 
 /// How many slots the first segment has. Each other one has twice as many as the one before.
 const FIRST: u32 = 64;
@@ -55,6 +58,30 @@ impl<T: Default> Slots<T> {
         let (segment, place) = place(index);
         let slots = self.segments[segment].get_mut().expect("`get` made the segment");
         &mut slots[place]
+    }
+}
+
+/// Texts that are kept for as long as the table, each once.
+///
+/// Nearly everything borrows its names from the records of the files. This is for a text that no file
+/// has, because it is computed.
+#[derive(Debug, Default)]
+pub struct Texts {
+    places: RwLock<FxHashMap<Box<str>, u32>>,
+    texts: Slots<OnceLock<Box<str>>>,
+    count: AtomicU32,
+}
+
+impl Texts {
+    /// The text of the table that is equal to another one.
+    pub fn keep(&self, text: &str) -> &str {
+        let known = self.places.read().unwrap_or_else(PoisonError::into_inner).get(text).copied();
+        let place = known.unwrap_or_else(|| {
+            let mut places = self.places.write().unwrap_or_else(PoisonError::into_inner);
+            let next = || self.count.fetch_add(1, Ordering::Relaxed);
+            *places.entry(text.into()).or_insert_with(next)
+        });
+        self.texts.get(place).get_or_init(|| text.into())
     }
 }
 

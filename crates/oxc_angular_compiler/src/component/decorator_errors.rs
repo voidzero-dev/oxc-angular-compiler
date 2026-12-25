@@ -680,6 +680,57 @@ fn is_from_angular(value: &Value<'_>, consts: &StringConsts<'_>) -> bool {
         .is_some_and(|import| import.module.starts_with("@angular/"))
 }
 
+/// The fields of an `@NgModule`. `None` if it has none.
+pub(super) fn ng_module_config<'a>(
+    decorator: &'a Decorator<'a>,
+) -> Result<Option<&'a ObjectExpression<'a>>, FatalError> {
+    match arguments(decorator) {
+        Some([]) => Ok(None),
+        Some([argument]) => class_decorator_config(decorator).map(Some).ok_or_else(|| {
+            FatalError::new(
+                ErrorCode::DecoratorArgNotLiteral,
+                "@NgModule argument must be an object literal",
+                unwrapped_span(argument),
+            )
+        }),
+        _ => Err(FatalError::new(
+            ErrorCode::DecoratorArityWrong,
+            "Incorrect number of arguments to @NgModule decorator",
+            decorator.span,
+        )),
+    }
+}
+
+/// The errors of the fields of an `@NgModule` that come after those of its lists.
+pub(super) fn ng_module_field_errors<'a>(
+    config: &'a ObjectExpression<'a>,
+    consts: &StringConsts<'a>,
+) -> Result<std::vec::Vec<OxcDiagnostic>, FatalError> {
+    let mut errors = std::vec::Vec::new();
+    if let Some(schemas) = config_property(config, "schemas")
+        && let Some(error) = schemas_error(schemas, "NgModule", consts)
+    {
+        if consts.angular_version().is_some_and(|it| !it.recovers_from_schemas_errors()) {
+            return Err(error);
+        }
+        errors.push(error.into());
+    }
+    if let Some(Expression::StaticMemberExpression(id)) = config_property(config, "id")
+        && id.property.name == "id"
+        && matches!(&id.object, Expression::Identifier(object) if object.name == "module")
+    {
+        errors.push(
+            ng_warning(
+                ErrorCode::WarnNgmoduleIdUnnecessary,
+                "Using 'module.id' for NgModule.id is a common anti-pattern that is ignored by \
+                 the Angular compiler.",
+            )
+            .with_label(id.span),
+        );
+    }
+    Ok(errors)
+}
+
 /// The errors of an `@NgModule` and its fields
 /// (`NgModuleDecoratorHandler.analyze`), up to its constructor, with the
 /// classes its lists name. `foreign` reads their imported entries. The errors
@@ -692,30 +743,11 @@ pub(super) fn ng_module_errors<'a>(
     foreign: Option<ReadForeign<'_, 'a>>,
 ) -> Result<(std::vec::Vec<OxcDiagnostic>, ModuleLists<'a>), std::vec::Vec<FatalError>> {
     let one = |error: FatalError| vec![error];
-    let config: Option<&'a ObjectExpression<'a>> = match arguments(decorator) {
-        Some([]) => None,
-        Some([argument]) => Some(
-            class_decorator_config(decorator)
-                .ok_or_else(|| {
-                    FatalError::new(
-                        ErrorCode::DecoratorArgNotLiteral,
-                        "@NgModule argument must be an object literal",
-                        unwrapped_span(argument),
-                    )
-                })
-                .map_err(one)?,
-        ),
-        _ => {
-            return Err(vec![FatalError::new(
-                ErrorCode::DecoratorArityWrong,
-                "Incorrect number of arguments to @NgModule decorator",
-                decorator.span,
-            )]);
-        }
-    };
     let mut errors = std::vec::Vec::new();
     let mut lists = ModuleLists::default();
-    let Some(config) = config else { return Ok((errors, lists)) };
+    let Some(config) = ng_module_config(decorator).map_err(one)? else {
+        return Ok((errors, lists));
+    };
 
     let evaluator = Evaluator::this_file(consts);
     let class_name = class.id.as_ref().map_or("", |id| id.name.as_str());
@@ -806,22 +838,8 @@ pub(super) fn ng_module_errors<'a>(
                 .and_label(class_node_span(class, consts).label(hint)),
         );
     }
-    if let Some(schemas) = config_property(config, "schemas") {
-        errors.extend(schemas_error(schemas, "NgModule", consts).map(OxcDiagnostic::from));
-    }
-    if let Some(Expression::StaticMemberExpression(id)) = config_property(config, "id")
-        && id.property.name == "id"
-        && matches!(&id.object, Expression::Identifier(object) if object.name == "module")
-    {
-        errors.push(
-            ng_warning(
-                ErrorCode::WarnNgmoduleIdUnnecessary,
-                "Using 'module.id' for NgModule.id is a common anti-pattern that is ignored by \
-                 the Angular compiler.",
-            )
-            .with_label(id.span),
-        );
-    }
+    // An error that is fatal loses the errors before it.
+    errors.extend(ng_module_field_errors(config, consts).map_err(one)?);
     Ok((errors, lists))
 }
 

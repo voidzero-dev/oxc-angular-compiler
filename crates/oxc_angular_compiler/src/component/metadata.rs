@@ -413,7 +413,7 @@ impl AngularVersion {
 
     /// Check if an enum member without an initializer has its index for a
     /// value in decorator metadata, not `undefined` (v19.1.5+ / v19.2.0-next.2+).
-    pub(crate) fn numbers_enum_members(&self) -> bool {
+    pub fn numbers_enum_members(&self) -> bool {
         self.fixed_since(&[
             Self::new(19, 1, 5),
             Self::new(19, 2, 0).with_prerelease(Prerelease::Next(2)),
@@ -422,7 +422,7 @@ impl AngularVersion {
 
     /// Check if the type of a `declare const X: typeof ns.Y` is read
     /// (v21.0.7+ and v21.1.0-rc.0+).
-    pub(crate) fn reads_qualified_type_queries(&self) -> bool {
+    pub fn reads_qualified_type_queries(&self) -> bool {
         self.fixed_since(&[
             Self::new(21, 0, 7),
             Self::new(21, 1, 0).with_prerelease(Prerelease::Rc(0)),
@@ -432,13 +432,13 @@ impl AngularVersion {
     /// Check if the type of a `declare const X: K` is read when it names a
     /// class, also in another module (`import('./k').K`): then `X` is a
     /// reference to `K` (v22.0.0-rc.2+).
-    pub(crate) fn reads_type_references(&self) -> bool {
+    pub fn reads_type_references(&self) -> bool {
         self.cmp_release(&Self::new(22, 0, 0).with_prerelease(Prerelease::Rc(2))).is_ge()
     }
 
     /// Check if the type of a `declare const X: 'a' & Brand` is read
     /// (v22.3.0-next.0+), and one in parentheses.
-    pub(crate) fn reads_intersection_types(&self) -> bool {
+    pub fn reads_intersection_types(&self) -> bool {
         self.cmp_release(&Self::new(22, 3, 0).with_prerelease(Prerelease::Next(0))).is_ge()
     }
 
@@ -1011,6 +1011,33 @@ impl AngularVersion {
     /// v22.3.0-rc.0): `<b :foo>` has the attribute `foo`. Later versions keep and reject it.
     pub fn drops_leading_colon_of_names(&self) -> bool {
         !self.rejects_namespaced_event_attribute_bindings()
+    }
+
+    /// Check if an error in how a component declares its template leaves ngtsc with the component,
+    /// which gets an empty one (v20.0.0-next.2+). Before, the error was fatal: ngtsc reported
+    /// nothing else about the class.
+    ///
+    /// `angular/angular@a1cacc5b1` (verified against the published
+    /// `@angular/compiler-cli@20.0.0-next.1` and `@20.0.0-next.2`).
+    pub fn recovers_from_template_errors(&self) -> bool {
+        self.cmp_release(&Self::new(20, 0, 0).with_prerelease(Prerelease::Next(2))).is_ge()
+    }
+
+    /// Check if an error in the `schemas` of an NgModule leaves ngtsc with the NgModule
+    /// (v20.0.0-rc.1+). Before, the error was fatal, and the class was no NgModule for others.
+    ///
+    /// Verified against the published `@angular/compiler-cli@20.0.0-rc.0` and `@20.0.0-rc.1`.
+    pub fn recovers_from_schemas_errors(&self) -> bool {
+        self.cmp_release(&Self::new(20, 0, 0).with_prerelease(Prerelease::Rc(1))).is_ge()
+    }
+
+    /// Check if a component imports the pipes of its template after all else (v20.0.0-next.9+).
+    /// Before, they came in the order of its scope. It decides which one ngtsc reports if it can
+    /// import neither a pipe nor a directive.
+    ///
+    /// Verified against the published `@angular/compiler-cli@20.0.0-next.8` and `@20.0.0-next.9`.
+    pub fn imports_pipes_last(&self) -> bool {
+        self.cmp_release(&Self::new(20, 0, 0).with_prerelease(Prerelease::Next(9))).is_ge()
     }
 
     /// Check if this version keeps the metadata of a class with

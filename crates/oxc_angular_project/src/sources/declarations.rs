@@ -3,24 +3,27 @@
 //! Owner: sources. Ported from `@angular/compiler-cli`, `src/ngtsc/reflection/src/typescript.ts`,
 //! where TypeScript's checker answers this.
 
+use oxc_allocator::Box as ArenaBox;
 use oxc_angular_binder::offsets::SourceRange;
 use oxc_ast::ast::{
-    Class, Declaration as DeclarationNode, ExportDefaultDeclarationKind, Expression, Function,
-    Statement, TSModuleReference,
+    AssignmentExpression, AssignmentTarget, Class, Declaration as DeclarationNode,
+    ExportDefaultDeclarationKind, Expression, FormalParameters, Function, ObjectExpression,
+    ObjectPropertyKind, PropertyKey, Statement, StaticMemberExpression, TSImportEqualsDeclaration,
+    TSModuleReference, TSTypeParameterDeclaration,
 };
+use oxc_span::Span;
 use rustc_hash::FxHashSet;
 
 use super::injection::constructor;
 use super::names::{
-    Bound, ClassNode, Declared, Meaning, Names, ScopeId, StaticNode, add_names, export_name,
-    local_name, static_members,
+    AliasTarget, Bound, ClassNode, Declared, MAX_ALIASES, Meaning, Names, ScopeId, StaticNode,
+    add_names, entity_name, export_name, local_name, static_members,
 };
 use super::types::{TypeScope, print_type, type_parameters};
-use super::values::{Interpreter, is_pending};
-use crate::parsed::ParsedFile;
+use super::values::Interpreter;
 use crate::record::{
-    BaseClass, ClassPlace, ClassRecord, Constructor, Declaration, DeclarationKind, Export,
-    ExportTarget, FileRecord, FunctionRecord, Local, Name, Root, StaticMember, SymbolRef,
+    BaseClass, ClassPlace, ClassRecord, Constructor, Declaration, DeclarationKind, Entity, Export,
+    ExportTarget, FileRecord, FunctionRecord, Local, Name, Returned, Root, StaticMember, SymbolRef,
     TransformParameter, Value,
 };
 
@@ -29,20 +32,12 @@ use crate::record::{
 ///
 /// Both kinds of files use it: in a declaration file the constants are read from their types
 /// (`declare const LIST: readonly [typeof A]`).
-pub fn read_file<'a>(
-    file: &ParsedFile<'a>,
-    is_declaration_file: bool,
-    read_metadata: impl FnMut(&'a Class<'a>, &mut ClassRecord),
-) -> FileRecord {
-    read_names(&Names::new(file, is_declaration_file), read_metadata)
-}
-
-/// Like [`read_file`], if the names of the file are known already.
 pub fn read_names<'a>(
-    names: &Names<'_, 'a>,
+    values: &Interpreter<'_, '_, 'a>,
     mut read_metadata: impl FnMut(&'a Class<'a>, &mut ClassRecord),
 ) -> FileRecord {
-    let reader = Reader { names, values: Interpreter::new(names, None) };
+    let names = values.names();
+    let reader = Reader { names, values };
     let mut exports = Exports::default();
     exports.read(names);
     // What is not exported has no meaning for another file, and what this file makes of it is in
@@ -54,13 +49,7 @@ pub fn read_names<'a>(
             name: Name::from(*name),
             kind: reader.declaration(name, declared, ScopeId::FILE, is_visible(name)),
         })
-        .chain(exports.expression.map(|(name, value)| Declaration {
-            name: Name::from(name),
-            kind: DeclarationKind::Variable(match value {
-                Some(value) => reader.values.evaluate(value, ScopeId::FILE).value,
-                None => dynamic(),
-            }),
-        }))
+        .chain(exports.properties)
         .collect::<Vec<_>>();
     declarations.sort_unstable_by(|a, b| a.name.as_str().cmp(b.name.as_str()));
     let classes = names.classes.iter().map(|node| {
@@ -69,9 +58,12 @@ pub fn read_names<'a>(
         class
     });
     let classes = classes.collect();
+    reader.add_named_functions(&mut declarations);
     FileRecord {
         is_declaration_file: names.is_declaration_file,
+        json: None,
         is_module: exports.is_module,
+        is_own_default: exports.is_own_default,
         modules: names.modules.clone().into_boxed_slice(),
         imports: names.imports.clone().into_boxed_slice(),
         exports: exports.named.into_boxed_slice(),
@@ -81,25 +73,20 @@ pub fn read_names<'a>(
     }
 }
 
-/// A value that is not known.
-fn dynamic() -> Value {
-    Value::Dynamic(Local(SourceRange { start: 0, end: 0 }))
-}
-
 /// The exports of a file.
 #[derive(Default)]
 struct Exports<'a> {
     /// Whether the file has an import or export (`externalModuleIndicator`).
     is_module: bool,
+    /// Whether an import of its default export gets all of it.
+    is_own_default: bool,
     named: Vec<Export>,
     /// The modules of each `export *`.
     stars: Vec<u32>,
     /// The names of the file that are exported.
     locals: FxHashSet<&'a str>,
-    /// `export default expression` or `export = expression`, by the name of its declaration. Not
-    /// if the expression is a name: then the export is what that names. Without the expression it
-    /// is a class or function without a name.
-    expression: Option<(&'static str, Option<&'a Expression<'a>>)>,
+    /// What a CommonJS module exports that is no name of the file, by the name of the export.
+    properties: Vec<Declaration>,
 }
 
 impl<'a> Exports<'a> {
@@ -108,16 +95,20 @@ impl<'a> Exports<'a> {
         // Without such a statement, all that is declared in a declaration file is exported.
         let mut is_explicit = !names.is_declaration_file;
         let mut declared = Vec::new();
+        let mut has_aliases = false;
         for statement in statements {
             match statement {
                 Statement::ImportDeclaration(_) => self.is_module = true,
                 Statement::TSImportEqualsDeclaration(import) => {
+                    has_aliases = true;
                     let module = &import.module_reference;
                     self.is_module |=
                         matches!(module, TSModuleReference::ExternalModuleReference(_));
                 }
                 Statement::ExportDeclaration(export) => {
                     self.is_module = true;
+                    has_aliases |=
+                        matches!(export.declaration, DeclarationNode::TSImportEqualsDeclaration(_));
                     add_declared(&export.declaration, &mut |name| {
                         if self.locals.insert(name) {
                             self.add(Name::from(name), ExportTarget::Local(Name::from(name)));
@@ -127,7 +118,9 @@ impl<'a> Exports<'a> {
                 Statement::ExportDefaultDeclaration(export) => {
                     self.is_module = true;
                     // `export default expression`, and not `export default class`.
-                    is_explicit |= export.declaration.as_expression().is_some();
+                    let expression = export.declaration.as_expression();
+                    is_explicit |= expression.is_some();
+                    has_aliases |= expression.is_some_and(|it| entity_name(it).is_some());
                     self.read_default(&export.declaration);
                 }
                 Statement::ExportNamedDeclaration(export) => {
@@ -173,6 +166,7 @@ impl<'a> Exports<'a> {
                 Statement::TSExportAssignment(export) => {
                     self.is_module = true;
                     is_explicit = true;
+                    has_aliases |= entity_name(&export.expression).is_some();
                     self.add_expression("export=", &export.expression);
                 }
                 _ => {
@@ -193,6 +187,151 @@ impl<'a> Exports<'a> {
                 });
             }
         }
+        if has_aliases {
+            self.follow_aliases(names);
+        }
+        let is_common_js = !self.is_module && is_script(names.file.path);
+        if is_common_js {
+            self.read_common_js(names);
+        }
+        let has = |name| self.named.iter().any(|export| export.name == name);
+        // For a package it depends on its `package.json`: that of Angular has modules.
+        let can_be = is_common_js
+            || names.is_declaration_file
+                && !names.file.path.contains("/node_modules/")
+                && !names.file.path.ends_with(".d.mts")
+                && !has("default");
+        self.is_own_default = self.is_module && can_be && !has("__esModule");
+    }
+
+    /// Reads `exports.name = value` and `module.exports = value` of a file without an import or
+    /// export (`getAssignmentDeclarationKind` of TypeScript's binder), as statements of the file.
+    ///
+    /// A name of the file is exported as what it is. For ngtsc everything else is a property, which
+    /// has no value that it knows.
+    fn read_common_js(&mut self, names: &Names<'_, 'a>) {
+        let is_exports = |object: &Expression<'a>| match object {
+            Expression::Identifier(id) => id.name == "exports",
+            Expression::StaticMemberExpression(member) => {
+                member.property.name == "exports"
+                    && matches!(&member.object, Expression::Identifier(id) if id.name == "module")
+            }
+            _ => false,
+        };
+        for statement in &names.file.program.body {
+            let Some((target, assignment)) = assigned_property(statement) else { continue };
+            if is_exports(&target.object) {
+                self.is_module = true;
+                let name = &target.property;
+                self.add_property(names, name.name.as_str(), &assignment.right, name.span);
+            } else if assigned_exports(statement).is_some() {
+                self.is_module = true;
+                let Expression::ObjectExpression(object) = &assignment.right else {
+                    self.add_expression("export=", &assignment.right);
+                    continue;
+                };
+                self.read_exports_object(names, object);
+            }
+        }
+    }
+
+    /// Reads the object of `module.exports = { … }`. If it has nothing but names, they are the
+    /// exports. Otherwise the object is the module, like a namespace.
+    fn read_exports_object(&mut self, names: &Names<'_, 'a>, object: &'a ObjectExpression<'a>) {
+        let mut properties = Vec::new();
+        let mut has_only_names = true;
+        for property in &object.properties {
+            let ObjectPropertyKind::ObjectProperty(property) = property else {
+                has_only_names = false;
+                continue;
+            };
+            has_only_names &= property.shorthand;
+            if let PropertyKey::StaticIdentifier(name) = &property.key {
+                properties.push((name.name.as_str(), &property.value, name.span));
+            }
+        }
+        if has_only_names {
+            for (name, value, span) in properties {
+                self.add_property(names, name, value, span);
+            }
+            return;
+        }
+        let properties = properties.into_iter().map(|(name, _, span)| Declaration {
+            name: Name::from(name),
+            kind: DeclarationKind::Property(names.file.place(span)),
+        });
+        let mut properties: Vec<_> = properties.collect();
+        properties.sort_by(|a, b| a.name.as_str().cmp(b.name.as_str()));
+        properties.dedup_by(|a, b| a.name == b.name);
+        if !self.named.iter().any(|export| export.name == "export=") {
+            let kind = DeclarationKind::Namespace(properties.into());
+            self.properties.push(Declaration { name: Name::from("export="), kind });
+            self.add_default("export=", "export=");
+        }
+    }
+
+    fn add_property(
+        &mut self,
+        names: &Names<'_, 'a>,
+        name: &'a str,
+        value: &'a Expression<'a>,
+        span: Span,
+    ) {
+        if self.named.iter().any(|export| export.name == name) {
+            return;
+        }
+        let known = names.bindings(ScopeId::FILE);
+        let value = value.get_identifier_reference().map(|value| value.name.as_str());
+        let target = match value {
+            Some(local) if known.contains_key(local) => {
+                self.locals.insert(local);
+                local
+            }
+            // A name of the file that has nothing to do with it.
+            _ if known.contains_key(name) => return,
+            _ => {
+                let kind = DeclarationKind::Property(names.file.place(span));
+                self.properties.push(Declaration { name: Name::from(name), kind });
+                name
+            }
+        };
+        self.add(Name::from(name), ExportTarget::Local(Name::from(target)));
+    }
+
+    /// An `import A = B.C` that is exported is an export of what it names, if other files can name
+    /// that (`getAliasedSymbol`). `export default b.c` is the same.
+    fn follow_aliases(&mut self, names: &Names<'_, 'a>) {
+        for export in &mut self.named {
+            // An alias can lead to itself.
+            for _ in 0..MAX_ALIASES {
+                let ExportTarget::Local(local) = &export.target else { break };
+                let declared = names.bindings(ScopeId::FILE).get(local.as_str());
+                let named = match declared.and_then(|it| it.value) {
+                    Some(Bound::Alias(import)) => names.alias(import, ScopeId::FILE),
+                    Some(Bound::Expression(expression)) => entity_name(expression)
+                        .and_then(|(object, name)| names.entity(object, name)),
+                    _ => None,
+                };
+                let target = match named {
+                    Some(AliasTarget::Name(ScopeId::FILE, name)) => {
+                        self.locals.insert(name);
+                        ExportTarget::Local(Name::from(name))
+                    }
+                    Some(AliasTarget::Symbol(SymbolRef { root: Root::Import(place), path })) => {
+                        let import = &names.imports[place as usize];
+                        match (&*path, &import.imported) {
+                            ([], _) => ExportTarget::Local(import.local.clone()),
+                            ([name], None) => {
+                                ExportTarget::From { module: import.module, name: name.clone() }
+                            }
+                            _ => break,
+                        }
+                    }
+                    _ => break,
+                };
+                export.target = target;
+            }
+        }
     }
 
     fn add(&mut self, name: Name, target: ExportTarget) {
@@ -211,29 +350,52 @@ impl<'a> Exports<'a> {
                 return;
             }
         };
-        let target = if let Some(id) = name {
-            self.locals.insert(id.name.as_str());
-            Name::from(id.name.as_str())
-        } else {
-            self.expression = Some(("default", None));
-            Name::from("default")
-        };
-        self.add(Name::from("default"), ExportTarget::Local(target));
+        self.add_default("default", name.map_or("default", |id| id.name.as_str()));
     }
 
     fn add_expression(&mut self, name: &'static str, expression: &'a Expression<'a>) {
-        let target = if let Expression::Identifier(id) = expression {
-            self.locals.insert(id.name.as_str());
-            id.name.as_str()
-        } else {
-            self.expression = Some((name, Some(expression)));
-            name
-        };
+        // `(name)` and `name as any` are values like any other (`exportAssignmentIsAlias`).
+        self.add_default(
+            name,
+            match expression {
+                Expression::Identifier(id) => id.name.as_str(),
+                _ => name,
+            },
+        );
+    }
+
+    /// Adds an export of something by the name that it has in the file.
+    fn add_default(&mut self, name: &'static str, target: &'a str) {
+        self.locals.insert(target);
         // The overloads of a default export are one export.
         if !self.named.iter().any(|export| export.name == name) {
             self.add(Name::from(name), ExportTarget::Local(Name::from(target)));
         }
     }
+}
+
+/// `object.name = value`
+fn assigned_property<'n, 'a>(
+    statement: &'n Statement<'a>,
+) -> Option<(&'n StaticMemberExpression<'a>, &'n AssignmentExpression<'a>)> {
+    let Statement::ExpressionStatement(statement) = statement else { return None };
+    let Expression::AssignmentExpression(assignment) = &statement.expression else { return None };
+    let AssignmentTarget::StaticMemberExpression(target) = &assignment.left else { return None };
+    Some((target, assignment))
+}
+
+/// `module.exports = value`
+pub(super) fn assigned_exports<'n, 'a>(
+    statement: &'n Statement<'a>,
+) -> Option<&'n AssignmentExpression<'a>> {
+    let (target, assignment) = assigned_property(statement)?;
+    let is_module = matches!(&target.object, Expression::Identifier(id) if id.name == "module");
+    (is_module && target.property.name == "exports").then_some(assignment)
+}
+
+/// Whether a path is that of a JavaScript file.
+fn is_script(path: &str) -> bool {
+    [".js", ".jsx", ".mjs", ".cjs"].iter().any(|extension| path.ends_with(extension))
 }
 
 /// Calls a function with each name that a declaration declares.
@@ -260,12 +422,12 @@ fn add_declared<'a>(declaration: &'a DeclarationNode<'a>, add: &mut impl FnMut(&
     }
 }
 
-struct Reader<'n, 'f, 'a> {
+struct Reader<'r, 'n, 'f, 'a> {
     names: &'n Names<'f, 'a>,
-    values: Interpreter<'n, 'f, 'a>,
+    values: &'r Interpreter<'n, 'f, 'a>,
 }
 
-impl<'a> Reader<'_, '_, 'a> {
+impl<'a> Reader<'_, '_, '_, 'a> {
     /// What a name is in its scope. Without `is_visible` nothing outside of the file uses it, and
     /// it has no value.
     fn declaration(
@@ -278,10 +440,11 @@ impl<'a> Reader<'_, '_, 'a> {
         match declared.value {
             Some(Bound::Class(class)) => DeclarationKind::Class(class),
             Some(Bound::Variable { declarator, is_declared }) => {
-                DeclarationKind::Variable(if is_visible {
+                // Without a value of its own a constant is a reference to itself, also here.
+                DeclarationKind::Variable(if is_visible || is_declared {
                     self.values.evaluate_variable(name, declarator, is_declared, scope)
                 } else {
-                    dynamic()
+                    Value::UNKNOWN
                 })
             }
             Some(Bound::Enum(declaration)) => {
@@ -289,18 +452,18 @@ impl<'a> Reader<'_, '_, 'a> {
             }
             Some(Bound::Function { first, overloads }) => {
                 DeclarationKind::Function(Box::new(if is_visible {
-                    FunctionRecord {
-                        returns: self.values.returns(first, scope),
-                        transform: transform_parameter(self.names, first, overloads, scope),
-                    }
+                    self.function(first, overloads, scope)
                 } else {
                     let transform = TransformParameter::None;
-                    FunctionRecord { returns: dynamic(), transform }
+                    FunctionRecord { returns: Returned::unknown(), transform }
                 }))
             }
-            Some(Bound::Alias(_)) => {
-                DeclarationKind::Variable(self.values.evaluate_name(name, scope))
-            }
+            Some(Bound::Alias(import)) => self.aliased(name, import, scope, is_visible),
+            Some(Bound::Expression(expression)) => match entity_name(expression) {
+                Some((object, name)) => self.entity(object, name, is_visible),
+                None => DeclarationKind::Variable(self.values.evaluate_constant(expression, scope)),
+            },
+            Some(Bound::UnnamedClass(_)) => DeclarationKind::Type,
             Some(Bound::Namespace(_)) | None => {
                 let blocks = self.names.namespace_blocks(scope, name);
                 if blocks.is_empty() {
@@ -308,6 +471,92 @@ impl<'a> Reader<'_, '_, 'a> {
                 } else {
                     DeclarationKind::Namespace(self.namespace(&blocks))
                 }
+            }
+        }
+    }
+
+    /// What `export default object.name` names.
+    fn entity(
+        &self,
+        object: &'a Expression<'a>,
+        name: &'a str,
+        is_visible: bool,
+    ) -> DeclarationKind {
+        let symbol = match self.names.entity(object, name) {
+            Some(AliasTarget::Name(scope, name)) => {
+                let declared = self.names.bindings(scope).get(name);
+                return declared.map_or(DeclarationKind::Variable(Value::UNKNOWN), |declared| {
+                    self.declaration(name, declared, scope, is_visible)
+                });
+            }
+            Some(AliasTarget::Symbol(symbol)) => Some(symbol),
+            None => None,
+        };
+        let object = self.values.evaluate_constant(object, ScopeId::FILE);
+        DeclarationKind::Entity(Box::new(Entity { symbol, object, name: Name::from(name) }))
+    }
+
+    /// What `import A = B.C` names. For the file that declares it, it is the same.
+    fn aliased(
+        &self,
+        name: &'a str,
+        mut import: &'a TSImportEqualsDeclaration<'a>,
+        declared_in: ScopeId,
+        is_visible: bool,
+    ) -> DeclarationKind {
+        let mut scope = declared_in;
+        // An alias can lead to itself.
+        for _ in 0..MAX_ALIASES {
+            let Some(AliasTarget::Name(at, name)) = self.names.alias(import, scope) else {
+                // The reader of the metadata asks for an imported one too, so it is always known.
+                return DeclarationKind::Variable(self.values.evaluate_name(name, declared_in));
+            };
+            match self.names.bindings(at).get(name) {
+                Some(Declared { value: Some(Bound::Alias(next)), .. }) => {
+                    (import, scope) = (next, at);
+                }
+                Some(declared) => return self.declaration(name, declared, at, is_visible),
+                None => break,
+            }
+        }
+        DeclarationKind::Variable(Value::UNKNOWN)
+    }
+
+    fn function(
+        &self,
+        function: &'a Function<'a>,
+        overloads: u32,
+        scope: ScopeId,
+    ) -> FunctionRecord {
+        FunctionRecord {
+            returns: self.values.returns(function, scope),
+            transform: transform_parameter(self.names, function, overloads, scope),
+        }
+    }
+
+    /// Adds what the functions return that a value names, whether they are exported or not. Each can
+    /// name others.
+    fn add_named_functions(&self, declarations: &mut [Declaration]) {
+        let mut known = FxHashSet::default();
+        loop {
+            let named = self.values.functions();
+            let mut is_done = true;
+            for name in named {
+                if !known.insert(name) {
+                    continue;
+                }
+                is_done = false;
+                let declared = self.names.bindings(ScopeId::FILE).get(name);
+                let place = declarations.binary_search_by(|it| it.name.as_str().cmp(name));
+                if let Some(Bound::Function { first, overloads }) = declared.and_then(|it| it.value)
+                    && let Ok(place) = place
+                {
+                    let function = self.function(first, overloads, ScopeId::FILE);
+                    declarations[place].kind = DeclarationKind::Function(Box::new(function));
+                }
+            }
+            if is_done {
+                return;
             }
         }
     }
@@ -382,20 +631,20 @@ impl<'a> Reader<'_, '_, 'a> {
         };
         let base = class.heritage.as_ref();
         let base =
-            base.map(|heritage| self.values.evaluate(&heritage.expression, node.scope).value);
+            base.map(|heritage| self.values.evaluate_strictly(&heritage.expression, node.scope));
         ClassRecord {
             name: Name::from(id.map_or("", |id| id.name.as_str())),
             place: Local(place),
             is_top_level: node.scope == ScopeId::FILE,
             blocks: self.names.blocks(node.scope),
             needs_others: false,
-            is_pending: base.as_ref().is_some_and(is_pending),
+            is_pending: false,
             type_parameters: type_parameters(
                 self.names,
                 node.scope,
                 class.type_parameters.as_deref(),
             ),
-            base: base.map_or(BaseClass::None, BaseClass::Extends),
+            base: base.map_or(BaseClass::None, |base| BaseClass::Extends(base.value)),
             statics: self.statics(node),
             directive: None,
             pipe: None,
@@ -424,14 +673,13 @@ impl<'a> Reader<'_, '_, 'a> {
             .map(|(name, member)| {
                 let member = match member {
                     StaticNode::Value(value) => {
-                        StaticMember::Property(self.values.evaluate(value, node.scope).value)
+                        StaticMember::Property(self.values.evaluate_property(value, node.scope))
                     }
-                    StaticNode::Method(function, _) => {
-                        StaticMember::Method(self.values.returns(function, node.scope))
+                    StaticNode::Method(function, overloads) => {
+                        let function = self.function(function, overloads, node.scope);
+                        StaticMember::Method(Box::new(function))
                     }
-                    StaticNode::Declared(_) | StaticNode::Accessor => {
-                        StaticMember::Property(dynamic())
-                    }
+                    StaticNode::Declared(_) | StaticNode::Accessor => StaticMember::Declared,
                 };
                 (Name::from(name), member)
             })
@@ -448,21 +696,22 @@ pub fn transform_parameter<'a>(
     scope: ScopeId,
 ) -> TransformParameter {
     // An implementation counts as a signature if it is the only one.
-    if function.type_parameters.is_some() {
-        return TransformParameter::Generic;
-    }
-    if overloads > 1 {
+    if overloads > 1 && function.type_parameters.is_none() {
         return TransformParameter::Overloaded;
     }
-    parameter_type(names, function.params.as_ref(), scope)
+    parameter_type(names, &function.type_parameters, &function.params, scope)
 }
 
-/// The type of the first parameter.
+/// The type of the first parameter. A `this` is not one of them here.
 pub fn parameter_type<'a>(
     names: &Names<'_, 'a>,
-    parameters: &'a oxc_ast::ast::FormalParameters<'a>,
+    type_parameters: &Option<ArenaBox<'a, TSTypeParameterDeclaration<'a>>>,
+    parameters: &'a FormalParameters<'a>,
     scope: ScopeId,
 ) -> TransformParameter {
+    if type_parameters.is_some() {
+        return TransformParameter::Generic;
+    }
     let annotation = match (parameters.items.first(), &parameters.rest) {
         (Some(parameter), _) => parameter.type_annotation.as_deref(),
         (None, Some(rest)) if rest.type_annotation.is_some() => return TransformParameter::Rest,

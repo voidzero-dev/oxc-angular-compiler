@@ -132,21 +132,30 @@ macro_rules! projects {
     };
 }
 
-projects! { errors inheritance modules order owners references selectorless standalone typings }
+projects! {
+    aliases defaults entities errors foreign inheritance modules order owners references scripts
+    selectorless standalone typings values
+}
 
 /// The files that TypeScript finds for the specifiers of the projects.
 #[test]
 fn resolves_modules() {
     let mut differences = String::new();
     for name in [
+        "aliases",
+        "defaults",
+        "entities",
         "errors",
+        "foreign",
         "inheritance",
         "modules",
         "order",
         "references",
+        "scripts",
         "selectorless",
         "standalone",
         "typings",
+        "values",
     ] {
         let golden = fixture(name);
         let sources: Vec<_> = golden.sources().map(|source| golden.path(source)).collect();

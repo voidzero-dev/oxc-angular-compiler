@@ -243,6 +243,7 @@ impl Source {
             name: class.name.clone(),
             template: class.template.as_ref().map(|mapping| mapping.build(&source, &class.name)),
             has_host_bindings: class.host,
+            is_silent: false,
             parse_errors: class.parse.iter().map(Expected::parse_error).collect(),
         });
         let classes: Vec<CheckedClass> = classes.collect();

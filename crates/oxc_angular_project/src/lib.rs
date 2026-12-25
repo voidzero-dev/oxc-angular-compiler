@@ -22,8 +22,8 @@
 //! | owner   | files                                                                           |
 //! | ------- | ------------------------------------------------------------------------------- |
 //! | both    | [`ids`], [`options`], [`record`], [`parsed`], [`reference`], [`diagnostics`]    |
-//! | sources | [`sources`], [`inheritance`]                                                    |
-//! | graph   | [`host`], [`slots`], [`typings`], [`project`], [`registry`], [`scope`]          |
+//! | sources | [`sources`], [`operators`], [`inheritance`]                                     |
+//! | graph   | [`host`], [`slots`], [`typings`], [`project`], [`evaluator`], [`registry`], [`scope`] |
 //!
 //! [`reference`]: mod@reference
 //!
@@ -43,9 +43,11 @@
 //! the semantic graph, local compilation, and aliases by an `UnifiedModulesHost`.
 
 pub mod diagnostics;
+pub mod evaluator;
 pub mod host;
 pub mod ids;
 pub mod inheritance;
+pub mod operators;
 pub mod options;
 pub mod parsed;
 pub mod project;

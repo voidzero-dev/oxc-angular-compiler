@@ -18,6 +18,7 @@ use oxc_angular_compiler::component::metadata_reader::{
     ClassAnalysis, ClassError as ReaderError, FileReader, OtherFiles, ReaderOptions,
     library_function_parameter,
 };
+use oxc_angular_compiler::parser::InterpolationMarkers;
 use oxc_ast::ast::{
     Argument, ArrayExpressionElement, Class, ClassElement, Decorator, Expression, ObjectExpression,
     ObjectPropertyKind, PropertyKey,
@@ -26,21 +27,24 @@ use oxc_span::{GetSpan, Span};
 use oxc_str::JSStr;
 use rustc_hash::FxHashMap;
 
-use super::complete::is_unreferenced_transform;
-use super::declarations::{parameter_type, transform_parameter};
+use super::declarations::transform_parameter;
 use super::host_bindings::read_host_bindings;
 use super::injection::injected_types;
 use super::members::{Member, MemberKind, add_members, core_decorator, is_structural, unique};
 use super::names::{CORE, ClassNode, Meaning, Names, ScopeId, static_members};
 use super::template;
-use super::values::{Interpreter, OtherValues, has_open, is_open, is_pending, unwrap_expression};
+use super::values::{
+    Interpreter, expand_forward_ref, has_open, is_open, is_pending, unwrap_expression,
+};
+use crate::diagnostics::UNKNOWN_ERROR_CODE;
 use crate::options::Options;
 use crate::record::{
-    AnimationTriggerNames, BaseClass, ClassError, ClassRecord, ComponentRecord, DeferredImports,
-    DirectiveRecord, Expression as Evaluated, InjectableRecord, InputRecord, InputTransform,
-    KeptImport, Local, Name, NgContentSelectors, NgModuleRecord, OutputRecord, PipeRecord, Place,
-    RelatedError, Root, StyleSource, TemplateRecord, TemplateSource, TransformFunction,
-    TransformParameter, TypeText, Value,
+    AnimationTriggerNames, ClassError, ClassRecord, ComponentRecord, DeferredImports,
+    DirectiveRecord, Expression as Evaluated, Foreign, InjectableRecord, InputRecord,
+    InputTransform, Interpolation, KeptImport, Local, Name, NgContentSelectors, NgModuleRecord,
+    OutputRecord, OwningModule, PipeRecord, Place, Referenced, RelatedError, Root, StyleSource,
+    SymbolRef, TemplateRecord, TemplateSource, TransformFunction, TransformParameter, TypeText,
+    Value, WrongValue,
 };
 
 /// The `transform` of the inputs by name, each with its position in the list.
@@ -48,8 +52,10 @@ type Transforms = FxHashMap<Name, (u32, Value)>;
 
 /// What other files know, if they were read already.
 pub struct Others<'a> {
-    /// The values, for the interpreter.
-    pub values: &'a dyn OtherValues,
+    /// Evaluates what a value of the file leaves to the other files. Nothing in it is open then.
+    pub close: &'a dyn Fn(&Evaluated) -> Value,
+    /// The specifier of a module that another file has.
+    pub specifier: &'a dyn Fn(OwningModule) -> Option<Name>,
     /// The same for the readers of the compiler.
     pub files: Rc<dyn OtherFiles + 'a>,
     /// Reads the file of a `templateUrl`.
@@ -59,7 +65,7 @@ pub struct Others<'a> {
 /// Reads the metadata of the classes of a file.
 pub struct MetadataReader<'n, 'f, 'a> {
     names: &'n Names<'f, 'a>,
-    values: Interpreter<'n, 'f, 'a>,
+    values: &'n Interpreter<'n, 'f, 'a>,
     options: &'n Options,
     allocator: &'a Allocator,
     others: Option<Others<'a>>,
@@ -75,14 +81,13 @@ where
 {
     /// A reader of the classes of a file. The file is in the allocator.
     pub fn new(
-        names: &'n Names<'f, 'a>,
+        values: &'n Interpreter<'n, 'f, 'a>,
         options: &'n Options,
         allocator: &'a Allocator,
         others: Option<Others<'a>>,
     ) -> Self {
-        let values = Interpreter::new(names, others.as_ref().map(|others| others.values));
         let (top, nested) = (OnceCell::new(), OnceCell::new());
-        Self { names, values, options, allocator, others, top, nested }
+        Self { names: values.names(), values, options, allocator, others, top, nested }
     }
 
     /// Reads the metadata of a class from its decorators and members.
@@ -122,7 +127,8 @@ where
                         matches!(input.transform.as_deref(), Some(InputTransform::Function(..)))
                     };
                     record.needs_others = component.is_some_and(|it| it.core_enum.0.is_some())
-                        || directive.members.inputs.iter().any(is_function);
+                        || directive.members.inputs.iter().any(is_function)
+                        || !directive.open_predicates.0.is_empty();
                     record.directive = Some(Box::new(directive));
                 }
             }
@@ -131,7 +137,9 @@ where
                 record.injected = injected_types(self.names, node);
             }
             record.is_pending |= class.is_pending;
-            in_template = class.errors;
+            if !analysis.stops_at_component {
+                in_template = class.errors;
+            }
         }
         // Once the other files are read, there is nothing left to wait for.
         record.is_pending &= self.others.is_none();
@@ -143,7 +151,15 @@ where
         }
         let mut errors = self.errors(analysis.errors);
         errors.append(&mut in_template);
-        record.needs_others |= errors.iter().any(is_unreferenced_transform);
+        debug_assert!(
+            analysis.decorator.is_none()
+                || analysis.has_metadata
+                || record.is_pending
+                || !errors.is_empty(),
+            "nothing says why {} in {} has no metadata",
+            record.name,
+            self.names.file.path,
+        );
         record.errors = Local(errors.into_boxed_slice());
     }
 
@@ -178,18 +194,6 @@ where
         }
     }
 
-    /// Evaluates again what a class extends, if that is computed with values of other files.
-    pub fn read_base(&self, index: u32, record: &mut ClassRecord) {
-        let node = &self.names.classes[index as usize];
-        if let (BaseClass::Extends(base), Some(heritage)) = (&mut record.base, &node.class.heritage)
-            && is_pending(base)
-        {
-            let evaluated = self.values.evaluate(&heritage.expression, node.scope);
-            *base = evaluated.value;
-            settle(base, evaluated.place);
-        }
-    }
-
     fn analyze(&self, index: u32) -> ClassAnalysis {
         let node = &self.names.classes[index as usize];
         let file = self.names.file;
@@ -197,6 +201,7 @@ where
             angular_version: self.options.angular_version,
             strict_injection_parameters: self.options.strict_injection_parameters,
             strict_standalone: self.options.strict_standalone,
+            is_local: self.options.is_local,
         };
         let files = || self.others.as_ref().map(|others| Rc::clone(&others.files));
         if node.scope == ScopeId::FILE {
@@ -226,15 +231,18 @@ where
 
     fn errors(&self, errors: Vec<ReaderError>) -> Vec<ClassError> {
         let place = |span| self.names.file.place(span);
-        let errors = errors.into_iter().filter_map(|error| {
+        let errors = errors.into_iter().map(|error| {
             let related = error.related.into_iter();
             let related_error = |place, message: String| RelatedError {
                 file: None,
                 place,
                 message: message.into(),
             };
-            let code = error.code?;
-            let message = if code == HOST_BINDING_PARSE_ERROR {
+            // Without a code it is one that ngtsc throws.
+            let code = error.code.unwrap_or(UNKNOWN_ERROR_CODE);
+            let message = if error.code.is_none() {
+                format!("Error: {}", error.message)
+            } else if code == HOST_BINDING_PARSE_ERROR {
                 // The reader does not know the file: `Parser Error: ... in [a b] in @3:4`, or
                 // `... cannot contain pipes @3:4 [a | b] in undefined` before 20.1.
                 let places = ["] in @", "contain pipes @", "contain chained expressions @"];
@@ -245,7 +253,7 @@ where
             } else {
                 error.message
             };
-            Some(ClassError {
+            ClassError {
                 code,
                 is_warning: error.is_warning,
                 file: None,
@@ -254,7 +262,15 @@ where
                 related: related
                     .map(|(span, message)| related_error(place(span), message))
                     .collect(),
-            })
+                value: error.value.map(|value| {
+                    let path = value.path.iter().map(|key| Name::from(key.as_str()));
+                    Box::new(WrongValue {
+                        expression: place(value.expression),
+                        path: path.collect(),
+                        is_at_value: value.is_at_value,
+                    })
+                }),
+            }
         });
         errors.collect()
     }
@@ -274,17 +290,21 @@ fn may_have_metadata(class: &Class<'_>) -> bool {
         return true;
     }
     class.body.body.iter().any(|element| {
-        let decorators = match element {
-            ClassElement::PropertyDefinition(member) => &member.decorators,
-            ClassElement::AccessorProperty(member) => &member.decorators,
-            ClassElement::MethodDefinition(member) => &member.decorators,
-            _ => return false,
-        };
-        !decorators.is_empty()
+        !decorators_of(element).is_empty()
             || Member::of(element).is_some_and(|member| {
                 member.kind == MemberKind::Method && member.name.starts_with("ng")
             })
     })
+}
+
+/// The decorators of a member.
+fn decorators_of<'m, 'a>(member: &'m ClassElement<'a>) -> &'m [Decorator<'a>] {
+    match member {
+        ClassElement::PropertyDefinition(member) => &member.decorators,
+        ClassElement::AccessorProperty(member) => &member.decorators,
+        ClassElement::MethodDefinition(member) => &member.decorators,
+        _ => &[],
+    }
 }
 
 /// The properties of the object that a decorator has (`reflectObjectLiteral`).
@@ -297,17 +317,20 @@ fn fields<'a>(decorator: &'a Decorator<'a>) -> Vec<(&'a str, &'a Expression<'a>)
     }
 }
 
+fn key_name<'a>(key: &'a PropertyKey<'a>) -> Option<&'a str> {
+    match key {
+        PropertyKey::StaticIdentifier(id) => Some(id.name.as_str()),
+        PropertyKey::StaticStringLiteral(literal) => literal.value.as_str(),
+        _ => None,
+    }
+}
+
 fn properties<'a>(
     object: &'a ObjectExpression<'a>,
 ) -> impl Iterator<Item = (&'a str, &'a Expression<'a>)> {
     object.properties.iter().filter_map(|property| {
         let ObjectPropertyKind::ObjectProperty(property) = property else { return None };
-        let name = match &property.key {
-            PropertyKey::StaticIdentifier(id) => id.name.as_str(),
-            PropertyKey::StaticStringLiteral(literal) => literal.value.as_str()?,
-            _ => return None,
-        };
-        Some((name, &property.value))
+        Some((key_name(&property.key)?, &property.value))
     })
 }
 
@@ -347,8 +370,14 @@ impl<'a> DecoratedClass<'_, '_, '_, 'a> {
 
     /// The value of an expression that has to be known now.
     fn value(&mut self, expression: &'a Expression<'a>) -> Value {
-        let value = self.reader.values.evaluate_strictly(expression, self.scope).value;
-        let value = self.reader.values.closed(value);
+        let evaluated = self.reader.values.evaluate_strictly(expression, self.scope);
+        let value = match &self.reader.others {
+            Some(others) => (others.close)(&evaluated),
+            None => evaluated.value,
+        };
+        if value == Value::Circular {
+            self.reader.values.found_circular();
+        }
         self.is_pending |= is_open(&value) || is_pending(&value);
         value
     }
@@ -374,23 +403,14 @@ impl<'a> DecoratedClass<'_, '_, '_, 'a> {
     }
 
     /// The value of a property that lists classes. The registry looks into other files.
-    fn list(&mut self, field: &str) -> Option<Evaluated> {
+    fn list(&self, field: &str) -> Option<Evaluated> {
         let expression = self.field(field)?;
         Some(self.evaluate(expression))
     }
 
-    fn evaluate(&mut self, expression: &'a Expression<'a>) -> Evaluated {
-        let evaluated = self.reader.values.evaluate(expression, self.scope);
-        self.settled(evaluated)
-    }
-
-    fn settled(&mut self, mut evaluated: Evaluated) -> Evaluated {
-        if self.reader.others.is_some() {
-            settle(&mut evaluated.value, evaluated.place);
-        } else {
-            self.is_pending |= is_pending(&evaluated.value);
-        }
-        evaluated
+    /// The value of an expression that the registry closes. No class waits for it.
+    fn evaluate(&self, expression: &'a Expression<'a>) -> Evaluated {
+        self.reader.values.evaluate(expression, self.scope)
     }
 
     fn implicit_standalone(&self) -> bool {
@@ -421,39 +441,47 @@ impl<'a> DecoratedClass<'_, '_, '_, 'a> {
         }
     }
 
-    /// Providers. No template depends on what is computed in them with a value of another file, but
-    /// upstream evaluates it, and it can need itself.
-    fn providers(&mut self, field: &str) -> Option<Evaluated> {
+    /// Providers. A `forwardRef` in them is a call of a function like any other.
+    fn providers(&self, field: &str) -> Option<Evaluated> {
         let providers = self.field(field)?;
-        let providers = self.reader.values.evaluate_strictly(providers, self.scope);
-        Some(self.settled(providers))
+        Some(self.reader.values.evaluate_strictly(providers, self.scope))
     }
 
-    /// `extractSchemas`. `None` if there are none, or one is no schema.
+    /// `extractSchemas`. `None` if there are none, or one is no schema. The compiler only knows what
+    /// is wrong then if it knows the other files.
     fn schemas(&mut self) -> Option<Box<[SchemaMetadata]>> {
-        let schemas = self.field("schemas")?;
-        let Value::Array(values) = self.value(schemas) else { return None };
+        let schemas = self.field("schemas").filter(|_| !self.reader.options.is_local)?;
+        let Value::Array(values) = self.value(schemas) else {
+            self.is_pending = true;
+            return None;
+        };
         let mut schemas = Vec::with_capacity(values.len());
         for value in values {
-            let is_named = |value: &Value, name| {
-                matches!(value, Value::Reference(schema)
-                    if self.reader.values.is_core(&schema.symbol, name))
+            let schema = match &value {
+                Value::Reference(schema) => match &schema.symbol.root {
+                    Root::Foreign(schema) => {
+                        let others = self.reader.others.as_ref();
+                        let owner = schema.origin.owner;
+                        let owner = others.zip(owner).and_then(|(it, owner)| (it.specifier)(owner));
+                        let is_core = owner.is_some_and(|specifier| specifier == CORE);
+                        is_core.then_some(schema.declaration.name.as_str())
+                    }
+                    _ => ["CUSTOM_ELEMENTS_SCHEMA", "NO_ERRORS_SCHEMA"]
+                        .into_iter()
+                        .find(|name| self.reader.values.is_core(&schema.symbol, name)),
+                },
+                _ => None,
             };
-            let schema = |value: &Value| {
-                if is_named(value, "CUSTOM_ELEMENTS_SCHEMA") {
-                    Some(SchemaMetadata::CustomElements)
-                } else if is_named(value, "NO_ERRORS_SCHEMA") {
-                    Some(SchemaMetadata::NoErrors)
-                } else {
-                    None
-                }
+            // Upstream looks at the name of the declaration, not at that of the export.
+            let schema = match schema {
+                Some("CUSTOM_ELEMENTS_SCHEMA") => Some(SchemaMetadata::CustomElements),
+                Some("NO_ERRORS_SCHEMA") => Some(SchemaMetadata::NoErrors),
+                _ => None,
             };
-            let known =
-                schema(&value).or_else(|| schema(&self.reader.values.closed(value.clone())));
-            if known.is_none() {
-                self.is_pending |= is_open(&value);
+            if schema.is_none() {
+                self.is_pending = true;
             }
-            schemas.push(known?);
+            schemas.push(schema?);
         }
         Some(schemas.into_boxed_slice())
     }
@@ -480,8 +508,10 @@ impl<'a> DecoratedClass<'_, '_, '_, 'a> {
             is_standalone,
             is_signal: reads_signals && self.flag("signals").unwrap_or(false),
             is_poisoned: analysis.is_poisoned,
+            stops_at_component: analysis.stops_at_component,
             input_fields_from_metadata_array: listed,
             queries: queries.map(|query| Name::from(query.as_str())).collect(),
+            open_predicates: Local(self.open_predicates()),
             host_directives: self.list("hostDirectives"),
             providers: self.providers("providers"),
             host: Local(read_host_bindings(names, self.scope, self.class, self.field("host"))),
@@ -509,7 +539,7 @@ impl<'a> DecoratedClass<'_, '_, '_, 'a> {
             return (Box::default(), transforms);
         };
         for (position, input) in (0..).zip(inputs) {
-            match self.reader.values.closed(input) {
+            match input {
                 Value::String(mapping) => {
                     let field = mapping.split(':').next().unwrap_or_default();
                     let field = Name::from(js_trim(field));
@@ -524,7 +554,6 @@ impl<'a> DecoratedClass<'_, '_, '_, 'a> {
                             transform = Some(value);
                             continue;
                         }
-                        let value = self.reader.values.closed(value);
                         self.is_pending |= is_open(&value);
                         if let ("name", Value::String(value)) = (key.as_str(), value) {
                             name = Some(value);
@@ -572,16 +601,58 @@ impl<'a> DecoratedClass<'_, '_, '_, 'a> {
         inputs.into_boxed_slice()
     }
 
+    /// The predicates of the queries that need other files (`extractDecoratorQueryMetadata`).
+    fn open_predicates(&self) -> Box<[Value]> {
+        if self.reader.others.is_some() {
+            return Box::default();
+        }
+        let names = self.reader.names;
+        let is_query = |callee: &Expression<'_>| {
+            let name = core_decorator(names, self.scope, callee);
+            matches!(name, Some("ViewChild" | "ViewChildren" | "ContentChild" | "ContentChildren"))
+        };
+        let of_members = self.class.body.body.iter().flat_map(decorators_of);
+        let of_members = of_members.filter_map(|decorator| match &decorator.expression {
+            Expression::CallExpression(call) => Some((&call.callee, &call.arguments)),
+            _ => None,
+        });
+        let listed = match self.field("queries").map(unwrap_expression) {
+            Some(Expression::ObjectExpression(queries)) => &queries.properties[..],
+            _ => &[],
+        };
+        let listed = listed.iter().filter_map(|query| match query {
+            ObjectPropertyKind::ObjectProperty(query) => match unwrap_expression(&query.value) {
+                Expression::NewExpression(new) => Some((&new.callee, &new.arguments)),
+                _ => None,
+            },
+            _ => None,
+        });
+        let queries = of_members.chain(listed).filter(|(callee, _)| is_query(callee));
+        let predicates = queries.filter_map(|(_, arguments)| arguments.first()?.as_expression());
+        let values = predicates.map(|predicate| {
+            let predicate = self.unwrap_forward_ref(predicate);
+            self.reader.values.evaluate_strictly(predicate, self.scope).value
+        });
+        values.filter(is_open).collect()
+    }
+
+    /// `X` if the expression is `forwardRef(() => X)` (`tryUnwrapForwardRef`).
+    fn unwrap_forward_ref(&self, expression: &'a Expression<'a>) -> &'a Expression<'a> {
+        let Expression::CallExpression(call) = unwrap_expression(expression) else {
+            return expression;
+        };
+        let [argument] = call.arguments.as_slice() else { return expression };
+        if core_decorator(self.reader.names, self.scope, &call.callee) != Some("forwardRef") {
+            return expression;
+        }
+        argument.as_expression().and_then(expand_forward_ref).unwrap_or(expression)
+    }
+
     /// The members with an `@Input`, and its argument.
     fn input_options(&self) -> FxHashMap<&'a str, Option<&'a Expression<'a>>> {
         let mut members = FxHashMap::default();
         for element in &self.class.body.body {
-            let decorators = match element {
-                ClassElement::PropertyDefinition(member) => &member.decorators,
-                ClassElement::AccessorProperty(member) => &member.decorators,
-                ClassElement::MethodDefinition(member) => &member.decorators,
-                _ => continue,
-            };
+            let decorators = decorators_of(element);
             if decorators.is_empty() {
                 continue;
             }
@@ -615,7 +686,7 @@ impl<'a> DecoratedClass<'_, '_, '_, 'a> {
             if name == "transform" {
                 transform = Some(value);
             } else {
-                self.is_pending |= is_open(&self.reader.values.closed(value));
+                self.is_pending |= is_open(&value);
             }
         }
         transform
@@ -629,27 +700,29 @@ impl<'a> DecoratedClass<'_, '_, '_, 'a> {
         (container, position): (&Expression<'_>, Option<u32>),
     ) -> Option<InputTransform> {
         let names = self.reader.names;
+        let foreign = |symbol: &SymbolRef, named_by: &Option<Name>, place| {
+            Some(InputTransform::Function(TransformFunction {
+                symbol: symbol.clone(),
+                named_by: named_by.clone(),
+                place,
+                container: self.place(container.span()),
+                position,
+            }))
+        };
         let parameter = match value {
-            Value::Dynamic(place) => {
-                let (function, scope) = self.reader.values.function_at(*place)?;
-                match function {
-                    Expression::ArrowFunctionExpression(function) => {
-                        parameter_type(names, &function.params, scope)
-                    }
-                    Expression::FunctionExpression(function) => {
-                        parameter_type(names, &function.params, scope)
-                    }
-                    _ => return None,
+            Value::Function(function) => match function.origin {
+                Some(origin) => {
+                    let transform = function.transform.clone();
+                    let function = Foreign::function(origin, Name::new_const(""), transform, true);
+                    let symbol = SymbolRef::new(Root::Foreign(Box::new(function)));
+                    return foreign(&symbol, &None, self.place(container.span()));
                 }
-            }
+                None => function.transform.clone(),
+            },
             Value::Reference(function) => match &function.symbol.root {
-                Root::Import(_) | Root::Foreign { .. } => {
-                    return Some(InputTransform::Function(TransformFunction {
-                        symbol: function.symbol.clone(),
-                        place: function.place,
-                        container: self.place(container.span()),
-                        position,
-                    }));
+                Root::Import(_) | Root::Alias(_) | Root::Foreign(_) => {
+                    let Referenced { symbol, named_by, place, .. } = &**function;
+                    return foreign(symbol, named_by, *place);
                 }
                 _ => match self.reader.values.function(&function.symbol, self.scope) {
                     // That there are more signatures is an error, which the compiler has found.
@@ -703,6 +776,8 @@ impl<'a> DecoratedClass<'_, '_, '_, 'a> {
             AnimationTriggerNames { includes_dynamic_animations, static_trigger_names }
         });
         let template = self.template();
+        let interpolation = self.interpolation();
+        let markers = interpolation.as_deref().map(|it| it.markers(self.reader.allocator));
         // Else nothing of a file is part of the metadata.
         let needs_file = self.reader.options.enable_selectorless || animations.is_some();
         self.is_pending |= needs_file
@@ -717,10 +792,10 @@ impl<'a> DecoratedClass<'_, '_, '_, 'a> {
             Some(TemplateSource::Inline { .. }) => {
                 // The literal without its escapes.
                 let text = self.field("template").and_then(literal).unwrap_or_default();
-                Some(self.read_template(text, preserve_whitespaces))
+                Some(self.read_template(text, preserve_whitespaces, markers))
             }
             Some(TemplateSource::Indirect { text, .. }) => {
-                Some(self.read_template(text, preserve_whitespaces))
+                Some(self.read_template(text, preserve_whitespaces, markers))
             }
         };
         let mut styles = self.styles();
@@ -755,6 +830,7 @@ impl<'a> DecoratedClass<'_, '_, '_, 'a> {
             schemas,
             animation_trigger_names: animations,
             preserve_whitespaces,
+            interpolation: Local(interpolation),
             is_selectorless: symbols.is_some(),
             local_referenced_symbols: symbols,
         }));
@@ -775,6 +851,7 @@ impl<'a> DecoratedClass<'_, '_, '_, 'a> {
             place,
             message: message.into(),
             related: Box::default(),
+            value: None,
         };
         if has_animations && let Some(animations) = self.field("animations") {
             self.errors.push(error(
@@ -806,27 +883,56 @@ impl<'a> DecoratedClass<'_, '_, '_, 'a> {
         self.errors.len() > count
     }
 
-    fn read_template(&self, text: &str, preserves_whitespaces: bool) -> TemplateRecord {
+    fn read_template(
+        &self,
+        text: &str,
+        preserves_whitespaces: bool,
+        interpolation: Option<InterpolationMarkers<'a>>,
+    ) -> TemplateRecord {
         let reader = self.reader;
-        template::read(text, preserves_whitespaces, reader.options, reader.allocator)
+        let options = reader.options;
+        template::read(text, preserves_whitespaces, interpolation, options, reader.allocator)
+    }
+
+    /// `interpolation`, for a version that has it. That it is wrong is an error, which the compiler
+    /// has found.
+    fn interpolation(&mut self) -> Option<Box<Interpolation>> {
+        let version = self.reader.options.angular_version?;
+        let markers = self.field("interpolation")?;
+        if !version.reads_interpolation_markers() {
+            return None;
+        }
+        let Value::Array(markers) = self.value(markers) else { return None };
+        match &*markers {
+            [Value::String(start), Value::String(end)] => {
+                Some(Box::new(Interpolation { start: start.clone(), end: end.clone() }))
+            }
+            _ => None,
+        }
     }
 
     /// `validateAndFlattenComponentImports`, as far as it finds the expression of each block.
-    fn deferred_imports(&mut self) -> Option<DeferredImports> {
+    fn deferred_imports(&self) -> Option<DeferredImports> {
         let expression = self.field("deferredImports")?;
         let evaluated = self.evaluate(expression);
-        let Value::Object(blocks) = evaluated.value else {
-            return Some(DeferredImports::List(evaluated));
+        let properties = match expression {
+            Expression::ObjectExpression(object) => &object.properties[..],
+            _ => &[],
         };
-        let places = match expression {
-            Expression::ObjectExpression(object) => {
-                let places = properties(object).map(|(name, value)| (name, value.span()));
-                places.collect::<FxHashMap<_, _>>()
+        // Upstream looks for an assignment, which `{ block }` is not.
+        let places = properties.iter().filter_map(|property| match property {
+            ObjectPropertyKind::ObjectProperty(block) if !block.shorthand => {
+                Some((Name::from(key_name(&block.key)?), self.place(block.value.span())))
             }
-            _ => FxHashMap::default(),
+            _ => None,
+        });
+        let places = places.collect::<Vec<_>>();
+        let Value::Object(blocks) = evaluated.value else {
+            let blocks = Local(places.into_boxed_slice());
+            return Some(DeferredImports::List { list: evaluated, blocks });
         };
         let blocks = blocks.into_iter().map(|(name, value)| {
-            let place = places.get(name.as_str()).map(|span| self.place(*span));
+            let place = places.iter().find(|(block, _)| *block == name).map(|(_, place)| *place);
             let place = place.unwrap_or(evaluated.place);
             (name, Evaluated { value, place })
         });
@@ -856,7 +962,7 @@ impl<'a> DecoratedClass<'_, '_, '_, 'a> {
 
     /// `collectLegacyAnimationNames`. Returns whether all names are known.
     fn triggers(&mut self, value: Value, names: &mut Vec<Name>) -> bool {
-        match self.reader.values.closed(value) {
+        match value {
             Value::Object(entries) => {
                 match entries.into_iter().find(|(key, _)| key == "name").map(|(_, name)| name) {
                     Some(Value::String(name)) => {
@@ -1010,16 +1116,4 @@ fn literal<'a>(expression: &'a Expression<'a>) -> Option<&'a str> {
 /// `text.trim()`
 fn js_trim(text: &str) -> &str {
     text.trim_matches(oxc_angular_compiler::is_js_whitespace)
-}
-
-/// What still waits for another file, after all are read, is not known.
-fn settle(value: &mut Value, place: Place) {
-    match value {
-        Value::Pending => *value = Value::Dynamic(place),
-        Value::Array(values) => values.iter_mut().for_each(|value| settle(value, place)),
-        Value::Spread(spread) => settle(&mut spread.value, spread.place),
-        Value::Object(entries) => entries.iter_mut().for_each(|(_, value)| settle(value, place)),
-        Value::EnumMember { value, .. } => settle(value, place),
-        _ => {}
-    }
 }

@@ -20,11 +20,11 @@ use oxc_ast::ast::{
     TSTypeParameterDeclaration, TSTypeParameterInstantiation, VariableDeclarator,
 };
 use oxc_ast_visit::Visit;
-use oxc_span::GetSpan;
+use oxc_span::{GetSpan, Span};
 use rustc_hash::FxHashMap;
 
 use crate::parsed::ParsedFile;
-use crate::record::{ImportBinding, Name, Root};
+use crate::record::{ImportBinding, Name, Root, SymbolRef};
 
 /// The module of Angular's decorators.
 pub(super) const CORE: &str = "@angular/core";
@@ -81,7 +81,24 @@ pub enum Bound<'a> {
     Namespace(&'a TSNamespaceDeclaration<'a>),
     /// `import A = B.C`.
     Alias(&'a TSImportEqualsDeclaration<'a>),
+    /// `export default expression` with the name `default`, or `export = expression` with the name
+    /// `export=`. Not if the expression is a name: then the export is what that names.
+    Expression(&'a Expression<'a>),
+    /// `export default class {}`, with the name `default`. It has no name for ngtsc, which makes it
+    /// no class.
+    UnnamedClass(&'a Class<'a>),
 }
+
+/// What `import A = B.C` names.
+pub enum AliasTarget<'a> {
+    /// Something of the file, by its name in a scope.
+    Name(ScopeId, &'a str),
+    /// Something of another file.
+    Symbol(SymbolRef),
+}
+
+/// How many aliases of aliases there can be in a name, which can also lead to itself.
+pub const MAX_ALIASES: u32 = 100;
 
 /// What a name means where it is used.
 #[derive(Clone, Copy)]
@@ -322,6 +339,222 @@ impl<'f, 'a> Names<'f, 'a> {
         blocks
     }
 
+    /// The blocks of the namespace that a name with its qualifiers is, if the file declares it.
+    pub fn namespace(&self, name: &TSTypeName<'_>, scope: ScopeId) -> Option<Vec<ScopeId>> {
+        self.namespace_at(name, scope, 0)
+    }
+
+    fn namespace_at(
+        &self,
+        name: &TSTypeName<'_>,
+        scope: ScopeId,
+        depth: u32,
+    ) -> Option<Vec<ScopeId>> {
+        match name {
+            TSTypeName::IdentifierReference(id) => self.namespace_named(&id.name, scope, depth),
+            TSTypeName::QualifiedName(entity) => {
+                let blocks = self.namespace_at(&entity.left, scope, depth + 1)?;
+                let name = entity.right.name.as_str();
+                blocks.iter().find_map(|block| self.namespace_in(name, *block, depth))
+            }
+            TSTypeName::ThisExpression(_) => None,
+        }
+    }
+
+    fn namespace_named(&self, name: &str, scope: ScopeId, depth: u32) -> Option<Vec<ScopeId>> {
+        let Meaning::Bound(scope, _) = self.value(scope, name) else { return None };
+        self.namespace_in(name, scope, depth)
+    }
+
+    /// The same for a name that the scope declares itself.
+    fn namespace_in(&self, name: &str, scope: ScopeId, depth: u32) -> Option<Vec<ScopeId>> {
+        if depth > MAX_ALIASES {
+            return None;
+        }
+        let blocks = match self.bindings(scope).get(name)?.value {
+            Some(Bound::Alias(import)) => match &import.module_reference {
+                TSModuleReference::IdentifierReference(id) => {
+                    self.namespace_named(&id.name, scope, depth + 1)?
+                }
+                TSModuleReference::QualifiedName(entity) => {
+                    let blocks = self.namespace_at(&entity.left, scope, depth + 1)?;
+                    let name = entity.right.name.as_str();
+                    blocks.iter().flat_map(|block| self.namespace_blocks(*block, name)).collect()
+                }
+                TSModuleReference::ExternalModuleReference(_) => return None,
+            },
+            _ => self.namespace_blocks(scope, name),
+        };
+        Some(blocks).filter(|blocks| !blocks.is_empty())
+    }
+
+    /// Where a name leads to that one of the blocks of a namespace declares or exports.
+    pub fn member_of_namespace<'n>(
+        &self,
+        name: &'n str,
+        blocks: &[ScopeId],
+    ) -> Option<(ScopeId, &'n str)>
+    where
+        'a: 'n,
+    {
+        let has_value = |block: &ScopeId| {
+            self.bindings(*block).get(name).is_some_and(|declared| declared.value.is_some())
+        };
+        let found = blocks.iter().copied().find(has_value).map(|block| (block, name));
+        // The declaration files of Angular before 19.2 have `declare namespace i1 { export { A } }`
+        // for the modules that they were made of.
+        found.or_else(|| {
+            blocks.iter().find_map(|&block| Some((block, self.exported_from(block, name)?)))
+        })
+    }
+
+    /// What `import A = B.C` in a scope names (`getAliasedSymbol`).
+    pub fn alias<'n>(
+        &self,
+        import: &'n TSImportEqualsDeclaration<'_>,
+        scope: ScopeId,
+    ) -> Option<AliasTarget<'n>>
+    where
+        'a: 'n,
+    {
+        self.alias_at(import, scope, 0)
+    }
+
+    fn is_namespace_or_enum(
+        &self,
+        name: &str,
+        bound: Bound<'a>,
+        scope: ScopeId,
+        depth: u32,
+    ) -> bool {
+        match bound {
+            Bound::Enum(_) | Bound::Namespace(_) => true,
+            Bound::Alias(_) if depth > MAX_ALIASES => false,
+            Bound::Alias(import) => match self.alias_at(import, scope, depth + 1) {
+                Some(AliasTarget::Name(scope, name)) => {
+                    let bound = self.bindings(scope).get(name).and_then(|declared| declared.value);
+                    bound.is_some_and(|it| self.is_namespace_or_enum(name, it, scope, depth + 1))
+                }
+                Some(AliasTarget::Symbol(_)) => true,
+                None => false,
+            },
+            _ => !self.namespace_blocks(scope, name).is_empty(),
+        }
+    }
+
+    fn alias_at<'n>(
+        &self,
+        import: &'n TSImportEqualsDeclaration<'_>,
+        scope: ScopeId,
+        depth: u32,
+    ) -> Option<AliasTarget<'n>>
+    where
+        'a: 'n,
+    {
+        match &import.module_reference {
+            TSModuleReference::IdentifierReference(id) => {
+                let name = id.name.as_str();
+                // TypeScript only looks for an enum or namespace there.
+                match self.value(scope, name) {
+                    Meaning::Bound(scope, bound) => self
+                        .is_namespace_or_enum(name, bound, scope, depth)
+                        .then_some(AliasTarget::Name(scope, name)),
+                    Meaning::Import(import) => {
+                        Some(AliasTarget::Symbol(SymbolRef::new(Root::Import(import))))
+                    }
+                    Meaning::Parameter | Meaning::Unknown => None,
+                }
+            }
+            TSModuleReference::QualifiedName(entity) => {
+                let name = entity.right.name.as_str();
+                if let Some(blocks) = self.namespace(&entity.left, scope) {
+                    let (scope, name) = self.member_of_namespace(name, &blocks)?;
+                    return Some(AliasTarget::Name(scope, name));
+                }
+                let (import, mut path) = self.imported_entity(&entity.left, scope, 0)?;
+                path.push(Name::from(name));
+                Some(AliasTarget::Symbol(SymbolRef {
+                    root: Root::Import(import),
+                    path: path.into_boxed_slice(),
+                }))
+            }
+            TSModuleReference::ExternalModuleReference(_) => None,
+        }
+    }
+
+    /// The import that a name with its qualifiers starts with, and what is read from it.
+    fn imported_entity(
+        &self,
+        name: &TSTypeName<'_>,
+        scope: ScopeId,
+        depth: u32,
+    ) -> Option<(u32, Vec<Name>)> {
+        if depth > MAX_ALIASES {
+            return None;
+        }
+        let (left, right) = match name {
+            TSTypeName::IdentifierReference(id) => match self.value(scope, &id.name) {
+                Meaning::Import(import) => return Some((import, Vec::new())),
+                Meaning::Bound(scope, Bound::Alias(import)) => match &import.module_reference {
+                    TSModuleReference::IdentifierReference(id) => {
+                        let Meaning::Import(import) = self.value(scope, &id.name) else {
+                            return None;
+                        };
+                        return Some((import, Vec::new()));
+                    }
+                    TSModuleReference::QualifiedName(entity) => {
+                        (self.imported_entity(&entity.left, scope, depth + 1)?, &entity.right)
+                    }
+                    TSModuleReference::ExternalModuleReference(_) => return None,
+                },
+                _ => return None,
+            },
+            TSTypeName::QualifiedName(entity) => {
+                (self.imported_entity(&entity.left, scope, depth + 1)?, &entity.right)
+            }
+            TSTypeName::ThisExpression(_) => return None,
+        };
+        let (import, mut path) = left;
+        path.push(Name::from(right.name.as_str()));
+        Some((import, path))
+    }
+
+    /// What `object.name` names for `export default object.name` (`getTargetOfAliasLikeExpression`), if
+    /// a namespace of the file has it, or it starts with an import. The import need not have it.
+    pub fn entity<'n>(&self, object: &Expression<'_>, name: &'n str) -> Option<AliasTarget<'n>>
+    where
+        'a: 'n,
+    {
+        let blocks = self.namespace_of(object).unwrap_or_default();
+        if let Some((scope, name)) = self.member_of_namespace(name, &blocks) {
+            return Some(AliasTarget::Name(scope, name));
+        }
+        let mut path = vec![Name::from(name)];
+        let mut object = object;
+        while let Expression::StaticMemberExpression(member) = object {
+            path.push(Name::from(member.property.name.as_str()));
+            object = &member.object;
+        }
+        path.reverse();
+        let Expression::Identifier(id) = object else { return None };
+        let Meaning::Import(import) = self.value(ScopeId::FILE, &id.name) else { return None };
+        let path = path.into_boxed_slice();
+        Some(AliasTarget::Symbol(SymbolRef { root: Root::Import(import), path }))
+    }
+
+    /// The blocks of a namespace of the file that an expression names.
+    fn namespace_of(&self, name: &Expression<'_>) -> Option<Vec<ScopeId>> {
+        match name {
+            Expression::Identifier(id) => self.namespace_named(&id.name, ScopeId::FILE, 0),
+            Expression::StaticMemberExpression(member) => {
+                let blocks = self.namespace_of(&member.object)?;
+                let name = member.property.name.as_str();
+                blocks.iter().find_map(|block| self.namespace_in(name, *block, 0))
+            }
+            _ => None,
+        }
+    }
+
     /// The name in a namespace of what `export { name }` in it exports.
     pub fn exported_from(&self, scope: ScopeId, name: &str) -> Option<&'a str> {
         self.statements(scope).iter().find_map(|statement| {
@@ -397,6 +630,19 @@ impl<'f, 'a> Names<'f, 'a> {
     }
 }
 
+/// The parts of `a.b`, if that is a name for TypeScript (`isEntityNameExpression`).
+pub(super) fn entity_name<'e, 'a>(
+    expression: &'e Expression<'a>,
+) -> Option<(&'e Expression<'a>, &'a str)> {
+    let Expression::StaticMemberExpression(member) = expression else { return None };
+    let mut root = &member.object;
+    while let Expression::StaticMemberExpression(member) = root {
+        root = &member.object;
+    }
+    matches!(root, Expression::Identifier(_))
+        .then(|| (&member.object, member.property.name.as_str()))
+}
+
 /// The name of an export or import.
 pub(super) fn export_name(name: &ModuleExportName<'_>) -> Name {
     Name::from(local_name(name))
@@ -431,15 +677,26 @@ impl<'a> Bindings<'_, '_, 'a> {
         match statement {
             Statement::ExportDeclaration(export) => self.add_declaration(&export.declaration),
             Statement::ExportDefaultDeclaration(export) => match &export.declaration {
-                ExportDefaultDeclarationKind::ClassDeclaration(class) => self.add_class(class),
+                ExportDefaultDeclarationKind::ClassDeclaration(class) => match &class.id {
+                    Some(_) => self.add_class(class),
+                    None => self.add_value("default", Bound::UnnamedClass(class)),
+                },
                 ExportDefaultDeclarationKind::FunctionDeclaration(function) => {
-                    self.add_function(function);
+                    let name = function.id.as_ref().map_or("default", |id| id.name.as_str());
+                    self.add_function(name, function);
                 }
                 ExportDefaultDeclarationKind::TSInterfaceDeclaration(interface) => {
                     self.add_type(interface.id.name.as_str());
                 }
-                _ => {}
+                declaration => {
+                    if let Some(expression) = declaration.as_expression() {
+                        self.add_expression("default", expression);
+                    }
+                }
             },
+            Statement::TSExportAssignment(export) => {
+                self.add_expression("export=", &export.expression);
+            }
             _ => {
                 if let Some(declaration) = statement.as_declaration() {
                     self.add_declaration(declaration);
@@ -456,7 +713,11 @@ impl<'a> Bindings<'_, '_, 'a> {
                     add_names(&declarator.id, &mut |name| self.add_value(name, bound));
                 }
             }
-            DeclarationNode::FunctionDeclaration(function) => self.add_function(function),
+            DeclarationNode::FunctionDeclaration(function) => {
+                if let Some(id) = &function.id {
+                    self.add_function(id.name.as_str(), function);
+                }
+            }
             DeclarationNode::ClassDeclaration(class) => self.add_class(class),
             DeclarationNode::TSTypeAliasDeclaration(alias) => {
                 self.add_type(alias.id.name.as_str());
@@ -499,15 +760,20 @@ impl<'a> Bindings<'_, '_, 'a> {
         }
     }
 
-    fn add_function(&mut self, function: &'a Function<'a>) {
-        let Some(id) = &function.id else { return };
-        let declared = self.entry(id.name.as_str());
+    fn add_expression(&mut self, name: &'static str, expression: &'a Expression<'a>) {
+        if !matches!(expression, Expression::Identifier(_)) {
+            self.add_value(name, Bound::Expression(expression));
+        }
+    }
+
+    fn add_function(&mut self, name: &'a str, function: &'a Function<'a>) {
+        let declared = self.entry(name);
         let is_overload = u32::from(function.body.is_none());
         if let Some(Bound::Function { overloads, .. }) = &mut declared.value {
             *overloads += is_overload;
         } else {
             let bound = Bound::Function { first: function, overloads: is_overload };
-            self.add_value(id.name.as_str(), bound);
+            self.add_value(name, bound);
         }
     }
 
@@ -553,6 +819,81 @@ pub(super) fn add_names<'a>(pattern: &'a BindingPattern<'a>, add: &mut impl FnMu
         }
         BindingPattern::AssignmentPattern(assignment) => add_names(&assignment.left, add),
     }
+}
+
+/// A step from the value of a pattern to that of a name in it (`ts.BindingElement`).
+pub(super) struct BindingElement<'a> {
+    /// What it takes of the value. `None` if that is not looked at.
+    pub key: Option<ElementKey<'a>>,
+    pub span: Span,
+}
+
+/// Which part of a value an element of a pattern takes.
+pub(super) enum ElementKey<'a> {
+    Name(&'a str),
+    Index(usize),
+}
+
+/// The steps to a name in a pattern. There are none if it is the name itself, or does not have it.
+///
+/// Upstream looks neither at the default of an element nor at the `...` before it.
+pub(super) fn path_to_binding<'a>(
+    pattern: &'a BindingPattern<'a>,
+    name: &str,
+) -> Vec<BindingElement<'a>> {
+    let mut path = Vec::new();
+    let mut next = Some(pattern);
+    while let Some(pattern) = next.take() {
+        let has_name = |pattern: &BindingPattern<'_>| {
+            pattern.any_binding_identifiers(&mut |id| id.name == name)
+        };
+        let (key, span, inner) = match pattern {
+            BindingPattern::BindingIdentifier(_) => break,
+            BindingPattern::AssignmentPattern(assignment) => {
+                next = Some(&assignment.left);
+                continue;
+            }
+            BindingPattern::ObjectPattern(object) => {
+                let property = object.properties.iter().find(|it| has_name(&it.value));
+                if let Some(property) = property {
+                    let key = match &property.key {
+                        PropertyKey::StaticIdentifier(key) => {
+                            Some(ElementKey::Name(key.name.as_str()))
+                        }
+                        _ => None,
+                    };
+                    (key, property.span, &property.value)
+                } else if let Some(rest) = &object.rest {
+                    let key = match &rest.argument {
+                        BindingPattern::BindingIdentifier(id) => {
+                            Some(ElementKey::Name(id.name.as_str()))
+                        }
+                        _ => None,
+                    };
+                    (key, rest.span, &rest.argument)
+                } else {
+                    break;
+                }
+            }
+            BindingPattern::ArrayPattern(array) => {
+                let mut elements = array
+                    .elements
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(index, it)| Some((index, it.as_binding_pattern()?)));
+                if let Some((index, element)) = elements.find(|(_, element)| has_name(element)) {
+                    (Some(ElementKey::Index(index)), element.span(), element)
+                } else if let Some(rest) = &array.rest {
+                    (Some(ElementKey::Index(array.elements.len())), rest.span, &rest.argument)
+                } else {
+                    break;
+                }
+            }
+        };
+        path.push(BindingElement { key, span });
+        next = Some(inner);
+    }
+    path
 }
 
 /// Whether a namespace has a value (`getModuleInstanceState`). One that only has types is none.

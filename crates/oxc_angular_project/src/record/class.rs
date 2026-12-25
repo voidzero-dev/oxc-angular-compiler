@@ -4,7 +4,10 @@ use oxc_angular_binder::dom_element_schema::SchemaMetadata;
 use oxc_angular_binder::offsets::SourceRange;
 use oxc_angular_compiler::parser::MAX_CALL_STACK_ERROR;
 
-use super::{DirectiveRecord, Expression, Local, Name, Place, SymbolRef, TypeParameter, Value};
+use super::{
+    DirectiveRecord, Expression, FunctionRecord, Local, Name, Place, SymbolRef, TypeParameter,
+    Value,
+};
 use crate::diagnostics::UNKNOWN_ERROR_CODE;
 use crate::ids::FileId;
 
@@ -23,8 +26,9 @@ pub struct ClassRecord {
     pub is_top_level: bool,
     /// The blocks of the file that it is in, as numbers. The innermost comes first.
     pub blocks: Box<[u32]>,
-    /// Whether some of its metadata is [`Value::Pending`] or missing, because it is computed with
-    /// a value of another file, such as an imported constant in the `selector`.
+    /// Whether some of its metadata is missing because it needs a value of another file, such as an
+    /// imported constant in the `selector`. A list of classes keeps such a value open and does not
+    /// make a class pending.
     /// [`Project::class`](crate::project::Project::class) then returns a record that
     /// [`complete_class`](crate::sources::complete_class) made.
     pub is_pending: bool,
@@ -87,6 +91,7 @@ impl ClassRecord {
             place,
             message: MAX_CALL_STACK_ERROR.into(),
             related: Box::default(),
+            value: None,
         }]));
     }
 
@@ -130,6 +135,20 @@ pub struct ClassError {
     pub message: Box<str>,
     /// What explains it.
     pub related: Box<[RelatedError]>,
+    /// The value that it is about, if it is about one. Then the expression is evaluated again for
+    /// the diagnostic, which says what the value is and why.
+    pub value: Option<Box<WrongValue>>,
+}
+
+/// The value that a [`ClassError`] is about.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct WrongValue {
+    /// The expression that has it.
+    pub expression: Place,
+    /// The indices and keys that lead to it in the value of the expression.
+    pub path: Box<[Name]>,
+    /// Whether the error is where the value comes from, which can be another file.
+    pub is_at_value: bool,
 }
 
 /// Something that explains a [`ClassError`].
@@ -148,7 +167,7 @@ pub struct RelatedError {
 ///
 /// If it is not, upstream mostly stops at the class (`PARAM_MISSING_TOKEN`). The file of the class
 /// does not say so, and [`Project::class`](crate::project::Project::class) looks at the others.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct InjectedType {
     /// The type.
     pub symbol: SymbolRef,
@@ -197,8 +216,11 @@ pub enum Constructor {
 pub enum StaticMember {
     /// The value of a property.
     Property(Value),
-    /// What a method returns, like [`FunctionRecord::returns`](super::FunctionRecord::returns).
-    Method(Value),
+    /// A method.
+    Method(Box<FunctionRecord>),
+    /// Something without a value: an accessor, or a property without an initializer
+    /// (`accessHelper` makes a reference to it).
+    Declared,
 }
 
 /// The metadata of a pipe (`PipeMeta`).

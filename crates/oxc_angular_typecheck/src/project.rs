@@ -11,7 +11,9 @@ use oxc_angular_project::diagnostics::{self, Diagnostic as ProjectDiagnostic};
 use oxc_angular_project::ids::{ClassId, FileId};
 use oxc_angular_project::options::Options;
 use oxc_angular_project::project::Project;
-use oxc_angular_project::registry::{NeededImport, Registry, TemplateErrors};
+use oxc_angular_project::registry::{
+    NeededImport, Registry, TemplateErrors, check_file_in_place_of,
+};
 use oxc_angular_project::scope::TypeCheckScopes;
 use oxc_angular_tcb::api::DiagnosticSeverity;
 use oxc_angular_tcb::ngtsc::check_file as tcb;
@@ -555,6 +557,7 @@ fn convert(
                     }
                 }),
                 has_host_bindings: from.has_host_bindings,
+                is_silent: block.is_silent,
                 parse_errors: parse_errors
                     .map(|error| ParseError { span: error.span, message: error.message })
                     .collect(),
@@ -593,9 +596,10 @@ fn convert(
         extended.extend(checked.extended);
     }
     classes.retain(|class| !failed.contains(&class.id));
+    let path = check_file_in_place_of(&source.name).unwrap_or(file.path);
     CheckFile {
         source,
-        path: file.path,
+        path,
         text: file.text,
         inline_source: None,
         copied_source: file.has_copied_source,

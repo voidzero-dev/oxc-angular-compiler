@@ -273,7 +273,7 @@ fn an_unknown_value_does_not_need_itself() {
 fn a_value_can_need_itself_through_other_files() {
     let mut wrong = Wrong::default();
     // The first file has the component.
-    let cases: [(&str, &str, &[(&str, &str)]); 17] = [
+    let cases: [(&str, &str, &[(&str, &str)]); 18] = [
         (
             "import {V} from './b';\nexport const W: any = [...V];",
             "V",
@@ -309,6 +309,15 @@ fn a_value_can_need_itself_through_other_files() {
             ],
         ),
         ("import {f} from './b';", "f()", &[("b.ts", "export function f(): any { return f(); }")]),
+        // All of an object is evaluated.
+        (
+            "import {C} from './b';",
+            "C.b",
+            &[
+                ("b.ts", "import {D} from './c';\nexport const C: any = {a: D.x, b: []};"),
+                ("c.ts", "import {C} from './b';\nexport const D: any = {x: C.b};"),
+            ],
+        ),
         ("import V from './b';", "V", &[("b.ts", "import V from './b';\nexport default [...V];")]),
         (
             "import * as n from './b';",

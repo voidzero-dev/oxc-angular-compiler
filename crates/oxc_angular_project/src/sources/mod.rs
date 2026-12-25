@@ -10,11 +10,12 @@
 //! | ------------------- | ------------------------------------------------------------------ |
 //! | [`declarations`]    | imports, exports, constants, functions and classes of a file       |
 //! | [`names`]           | what the names in a file are bound to                              |
-//! | [`values`]          | the evaluator's values as [`Value`](crate::record::Value)s         |
+//! | [`values`]          | expressions as [`Value`](crate::record::Value)s                    |
 //! | [`decorators`]      | the metadata of the decorated classes                              |
 //! | [`members`]         | guards, coerced and restricted fields, public methods              |
 //! | `complete`          | classes that are computed with values of other files               |
 //! | `explain`           | why an expression cannot be evaluated, for an error                |
+//! | `json`              | the names that a JSON file has for others                          |
 //! | [`injection`]       | the types that the constructors inject by                          |
 //! | [`resources`]       | the files of a component that are not there                        |
 //! | `template`          | the `<ng-content>`s of a template, and the names it uses           |
@@ -30,9 +31,10 @@ use crate::record::{FileRecord, TemplateRecord};
 use declarations::read_names;
 use decorators::MetadataReader;
 use names::Names;
+use values::Interpreter;
 
 pub use complete::complete_class;
-pub(crate) use complete::{is_circular, lacks_core, needs_itself, needs_others};
+pub(crate) use complete::lacks_core;
 
 mod complete;
 pub mod declarations;
@@ -40,10 +42,12 @@ pub mod decorators;
 pub(crate) mod explain;
 pub mod host_bindings;
 pub mod injection;
+mod json;
 pub mod members;
 pub mod names;
 pub mod resources;
 mod template;
+pub(crate) mod transforms;
 pub mod types;
 pub mod values;
 
@@ -56,17 +60,24 @@ pub fn read_source(path: &str, text: &str, options: &Options, allocator: &Alloca
         return FileRecord::default();
     };
     let names = Names::new(&file, false);
-    let reader = MetadataReader::new(&names, options, allocator, None);
-    read_names(&names, |class, record| {
+    let values = Interpreter::new(&names, options.angular_version);
+    let reader = MetadataReader::new(&values, options, allocator, None);
+    read_names(&values, |class, record| {
         if let Some(index) = names.class(class) {
             reader.read(index, record);
         }
     })
 }
 
+/// Reads a JSON file.
+pub fn read_json(text: &str, allocator: &Allocator) -> FileRecord {
+    json::read(text, allocator)
+}
+
 /// Reads a template that is in a file of its own.
 ///
-/// `preserveWhitespaces` of the component is not known here. It decides nothing of the record.
+/// `preserveWhitespaces` and `interpolation` of the component are not known here. The first decides
+/// nothing of the record, and the second only where the text of an interpolation has tags.
 pub fn read_template(text: &str, options: &Options, allocator: &Allocator) -> TemplateRecord {
-    template::read(text, options.preserve_whitespaces, options, allocator)
+    template::read(text, options.preserve_whitespaces, None, options, allocator)
 }

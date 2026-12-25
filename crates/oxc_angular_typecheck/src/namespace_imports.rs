@@ -162,10 +162,14 @@ fn is_only_referenced_by_default(file: P<SourceFile>) -> bool {
     exported.is_some_and(|it| !it.flags().intersects(SymbolFlags::Alias) && is_no_namespace(it))
 }
 
-/// What a JSON file exports is the file itself.
+/// What a JSON file exports is the file itself, and a value that JavaScript assigns to
+/// `module.exports` is a module.
 fn is_no_namespace(export: P<Symbol>) -> bool {
+    let is_module = |declaration: &P<Node>| {
+        is_source_file(*declaration) || declaration.kind() == Kind::BinaryExpression
+    };
     !export.flags().intersects(SymbolFlags::Module | SymbolFlags::Variable)
-        && !export.declarations().iter().any(|declaration| is_source_file(*declaration))
+        && !export.declarations().iter().any(is_module)
 }
 
 /// The errors of a file that TypeScript 5 and 6 report for modules that can only be imported by

@@ -1,34 +1,39 @@
-//! The values of decorators, with what other files decide left open.
+//! The values of a file, with what other files decide left open.
 //!
 //! Owner: sources. Ported from `@angular/compiler-cli`, `src/ngtsc/partial_evaluator/src/interpreter.ts`
-//! and `annotations/ng_module/src/module_with_providers.ts`. The operators are those of
-//! `oxc_angular_compiler`.
+//! and `annotations/ng_module/src/module_with_providers.ts`.
 //!
-//! Upstream evaluates through the whole program. Here an import stays a reference, and so does
-//! what is read from it or called on it. Something computed with one is [`Value::Pending`], unless
-//! [`OtherValues`] give its value.
+//! Upstream evaluates through the whole program. Here an import stays a reference, and what is
+//! computed with one is an [`Open`] operation on it: the [evaluator](crate::evaluator) of the project
+//! goes on from there. Names of the file are not left: their values are put in their place, and the
+//! functions of the file are applied. So a record only changes if the values in it do.
 
 use std::cell::{Cell, RefCell};
 
 use oxc_angular_binder::offsets::SourceRange;
-use oxc_angular_compiler::component::metadata_reader::{
-    Primitive, evaluate_binary, evaluate_unary, number_to_string,
-};
+use oxc_angular_compiler::component::AngularVersion;
+use oxc_angular_compiler::component::metadata_reader::{Primitive, number_to_string};
 use oxc_ast::ast::{
     Argument, ArrayExpression, ArrayExpressionElement, BinaryExpression, BindingPattern,
     CallExpression, ChainElement, Expression, Function, FunctionBody, LogicalOperator,
     ObjectExpression, ObjectPropertyKind, PropertyKey, ReturnStatement, Statement,
     TSEnumDeclaration, TSEnumMemberName, TSImportType, TSImportTypeQualifier, TSLiteral,
-    TSModuleReference, TSSignature, TSTupleElement, TSType, TSTypeName, TSTypeOperatorOperator,
-    TSTypeQueryExprName, TemplateLiteral, VariableDeclarator,
+    TSSignature, TSTupleElement, TSType, TSTypeName, TSTypeOperatorOperator, TSTypeQueryExprName,
+    TemplateLiteral, VariableDeclarator,
 };
 use oxc_span::{GetSpan, Span};
 use oxc_str::JSStr;
-use rustc_hash::FxHashMap;
+use rustc_hash::{FxHashMap, FxHashSet};
 
-use super::names::{Bound, CORE, Meaning, Names, ScopeId, StaticNode, add_names, static_members};
+use super::declarations::parameter_type;
+use super::names::{
+    AliasTarget, Bound, CORE, ElementKey, Meaning, Names, ScopeId, StaticNode, add_names,
+    path_to_binding, static_members,
+};
+use crate::operators::{self, Entries, Evaluated as _, Operand, Outcome};
 use crate::record::{
-    Expression as Evaluated, Local, Name, Place, Referenced, Root, SymbolRef, Value,
+    Expression as Evaluated, FunctionExpression, Local, Name, Open, Parameter, Place, Property,
+    Referenced, Returned, Root, SymbolRef, Value,
 };
 
 /// How deep expressions, and the constants that they name, are followed.
@@ -37,39 +42,47 @@ const MAX_DEPTH: u32 = 500;
 /// How many expressions one evaluation looks at. `const B = [...A, ...A]` can grow exponentially.
 const MAX_STEPS: u32 = 1 << 18;
 
-/// The values that other files have.
-pub trait OtherValues {
-    /// What a name that leads to another file stands for. A class or function is a reference with
-    /// [`Root::Foreign`]. `None` if it is not found.
-    fn value(&self, symbol: &SymbolRef) -> Option<Value>;
-
-    /// What a function of another file returns.
-    fn call(&self, symbol: &SymbolRef, arguments: &[Value]) -> Option<Value>;
+/// What `forwardRef(() => X)` is (`forwardRefResolver`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ForwardRefs {
+    /// `X`: in the lists of classes.
+    Resolved,
+    /// A call of a function like any other, which has no body: anywhere else.
+    Dynamic,
+    /// Who asks for the value decides.
+    Kept,
 }
-
-/// Function expressions with their scope, by their place.
-type Functions<'a> = FxHashMap<(u32, u32), (&'a Expression<'a>, ScopeId)>;
 
 /// Evaluates expressions of a file (`StaticInterpreter`).
 pub struct Interpreter<'n, 'f, 'a> {
     names: &'n Names<'f, 'a>,
-    others: Option<&'n dyn OtherValues>,
+    angular_version: Option<AngularVersion>,
     steps: Cell<u32>,
-    /// Where the variables start that are being evaluated.
-    path: RefCell<Vec<u32>>,
+    /// The variables and aliases that are being evaluated.
+    path: RefCell<Vec<Followed>>,
     /// How many functions, static members, enums and aliases are being evaluated, each in the one
     /// before.
     entered: Cell<u32>,
-    /// Whether the expression that is being evaluated needs itself, see [`Value::Circular`].
+    /// Whether what is being evaluated needs itself, see [`Value::Circular`].
     is_circular: Cell<bool>,
-    /// Whether `forwardRef(() => X)` is `X` (`forwardRefResolver`).
-    has_forward_refs: Cell<bool>,
+    forward_refs: Cell<ForwardRefs>,
     /// The last expression that was evaluated.
     expression: Cell<Place>,
     /// See [`Self::take_circular`].
     circular: Cell<Option<Place>>,
-    /// The function expressions that were evaluated, by their place. Their value is dynamic.
-    functions: RefCell<Functions<'a>>,
+    /// Where the functions start that are being applied.
+    calls: RefCell<Vec<u32>>,
+    /// The functions of the file that values name, see [`Self::functions`].
+    functions: RefCell<FxHashSet<&'a str>>,
+}
+
+/// A variable or alias that is being evaluated.
+#[derive(Clone, Copy)]
+struct Followed {
+    /// Where it starts.
+    start: u32,
+    /// What [`Interpreter::entered`] was at an alias. `None` for a variable.
+    alias: Option<u32>,
 }
 
 /// Where an expression is evaluated (`Context`).
@@ -80,38 +93,70 @@ struct Context<'c, 'a> {
     parameters: Option<&'c FxHashMap<&'a str, Value>>,
     /// The expression that is evaluated for the metadata. Errors are reported in it.
     container: SourceRange,
+    /// Whether another file decides if the expression is evaluated at all.
+    is_undecided: bool,
+    /// Whether a type is an element of a list in a declaration file, and not that of a variable.
+    is_in_list: bool,
     depth: u32,
 }
 
-/// The value of an operand.
-enum Operand {
-    Primitive(Primitive),
-    /// It is computed with a value of another file.
-    Pending,
-    Dynamic,
+impl Context<'_, '_> {
+    fn new(scope: ScopeId, container: SourceRange) -> Self {
+        Self {
+            scope,
+            parameters: None,
+            container,
+            is_undecided: false,
+            is_in_list: false,
+            depth: 0,
+        }
+    }
 }
 
 impl<'n, 'f, 'a> Interpreter<'n, 'f, 'a> {
-    /// Evaluates the expressions of a file.
-    pub fn new(names: &'n Names<'f, 'a>, others: Option<&'n dyn OtherValues>) -> Self {
+    /// Evaluates the expressions of a file as a version of Angular does; `None` for the newest.
+    pub fn new(names: &'n Names<'f, 'a>, angular_version: Option<AngularVersion>) -> Self {
         Self {
             names,
-            others,
+            angular_version,
             steps: Cell::new(0),
             path: RefCell::default(),
             entered: Cell::new(0),
             is_circular: Cell::new(false),
-            has_forward_refs: Cell::new(true),
+            forward_refs: Cell::new(ForwardRefs::Kept),
             expression: Cell::new(Place::new(0, 0)),
             circular: Cell::new(None),
+            calls: RefCell::default(),
             functions: RefCell::default(),
         }
+    }
+
+    /// The names of the file.
+    pub fn names(&self) -> &'n Names<'f, 'a> {
+        self.names
+    }
+
+    /// The functions at the top level that were named since the last time. A value can have the name
+    /// of one: for a function that calls itself as often as another file says, or one in an object
+    /// that another file has. So the record needs them, exported or not.
+    pub fn functions(&self) -> FxHashSet<&'a str> {
+        self.functions.take()
+    }
+
+    fn is_since(&self, change: impl Fn(&AngularVersion) -> bool) -> bool {
+        self.angular_version.as_ref().is_none_or(change)
     }
 
     /// The first expression that needs itself of those that were evaluated since the last time, see
     /// [`Value::Circular`].
     pub fn take_circular(&self) -> Option<Place> {
         self.circular.take()
+    }
+
+    /// Tells that the last expression that was evaluated needs itself through other files.
+    pub fn found_circular(&self) {
+        let first = self.circular.get().unwrap_or_else(|| self.expression.get());
+        self.circular.set(Some(first));
     }
 
     /// Evaluates something from the start.
@@ -122,38 +167,43 @@ impl<'n, 'f, 'a> Interpreter<'n, 'f, 'a> {
         if !self.is_circular.get() {
             return value;
         }
-        let first = self.circular.get().unwrap_or_else(|| self.expression.get());
-        self.circular.set(Some(first));
+        self.found_circular();
         Value::Circular
     }
 
-    /// The names of the file.
-    pub fn names(&self) -> &'n Names<'f, 'a> {
-        self.names
+    /// Evaluates an expression that is written in a scope and that lists classes.
+    pub fn evaluate(&self, expression: &'a Expression<'a>, scope: ScopeId) -> Evaluated {
+        self.evaluate_with(ForwardRefs::Resolved, expression, scope)
     }
 
-    /// Evaluates an expression that is written in a scope.
-    pub fn evaluate(&self, expression: &'a Expression<'a>, scope: ScopeId) -> Evaluated {
+    /// Evaluates any other expression of the metadata.
+    pub fn evaluate_strictly(&self, expression: &'a Expression<'a>, scope: ScopeId) -> Evaluated {
+        self.evaluate_with(ForwardRefs::Dynamic, expression, scope)
+    }
+
+    /// The value of a static property, which other files can ask for.
+    pub fn evaluate_property(&self, expression: &'a Expression<'a>, scope: ScopeId) -> Value {
+        self.evaluate_with(ForwardRefs::Kept, expression, scope).value
+    }
+
+    fn evaluate_with(
+        &self,
+        forward_refs: ForwardRefs,
+        expression: &'a Expression<'a>,
+        scope: ScopeId,
+    ) -> Evaluated {
         let container = self.names.file.range(expression.span());
-        let context = Context { scope, parameters: None, container, depth: 0 };
         self.expression.set(Local(container));
-        let value = self.from_start(|| self.visit(expression, context));
+        self.forward_refs.set(forward_refs);
+        let value = self.from_start(|| self.visit(expression, Context::new(scope, container)));
+        self.forward_refs.set(ForwardRefs::Kept);
         Evaluated { value, place: Local(container) }
     }
 
-    /// Evaluates an expression in which `forwardRef` is a function like any other. That is so in all
-    /// but the lists of classes.
-    pub fn evaluate_strictly(&self, expression: &'a Expression<'a>, scope: ScopeId) -> Evaluated {
-        self.has_forward_refs.set(false);
-        let evaluated = self.evaluate(expression, scope);
-        self.has_forward_refs.set(true);
-        evaluated
-    }
-
-    /// The value that a type stands for.
+    /// The value of an element of a list in a declaration file.
     pub fn evaluate_type(&self, ty: &'a TSType<'a>, scope: ScopeId) -> Evaluated {
         let container = self.names.file.range(ty.span());
-        let context = Context { scope, parameters: None, container, depth: 0 };
+        let context = Context { is_in_list: true, ..Context::new(scope, container) };
         let value = self.from_start(|| self.visit_type(ty, context));
         Evaluated { value, place: Local(container) }
     }
@@ -166,28 +216,20 @@ impl<'n, 'f, 'a> Interpreter<'n, 'f, 'a> {
         is_declared: bool,
         scope: ScopeId,
     ) -> Value {
-        let container = self.names.file.range(declarator.span);
-        let context = Context { scope, parameters: None, container, depth: 0 };
+        let context = Context::new(scope, self.names.file.range(declarator.span));
         self.from_start(|| self.variable(name, declarator, is_declared, context))
+    }
+
+    /// The value of an expression that is a declaration by itself, such as a default export.
+    pub fn evaluate_constant(&self, expression: &'a Expression<'a>, scope: ScopeId) -> Value {
+        let container = self.names.file.range(expression.span());
+        self.from_start(|| self.visit_direct(expression, Context::new(scope, container)))
     }
 
     /// The value of a name in a scope.
     pub fn evaluate_name(&self, name: &'a str, scope: ScopeId) -> Value {
-        let container = SourceRange { start: 0, end: 0 };
-        let context = Context { scope, parameters: None, container, depth: 0 };
+        let context = Context::new(scope, SourceRange { start: 0, end: 0 });
         self.from_start(|| self.declared(name, context))
-    }
-
-    /// The value of a static property of a class of the file.
-    pub fn static_value(&self, class: u32, name: &str) -> Option<Value> {
-        let node = &self.names.classes.get(class as usize)?;
-        let mut members = static_members(node.class).into_iter();
-        members.find_map(|(known, member)| match member {
-            StaticNode::Value(value) if known == name => {
-                Some(self.evaluate(value, node.scope).value)
-            }
-            _ => None,
-        })
     }
 
     /// The members of an enum. Upstream has them all or none.
@@ -196,8 +238,7 @@ impl<'n, 'f, 'a> Interpreter<'n, 'f, 'a> {
         declaration: &'a TSEnumDeclaration<'a>,
         scope: ScopeId,
     ) -> Box<[(Name, Value)]> {
-        let container = self.names.file.range(declaration.span);
-        let context = Context { scope, parameters: None, container, depth: 0 };
+        let context = Context::new(scope, self.names.file.range(declaration.span));
         let mut members = Box::default();
         let value = self.from_start(|| {
             members = self.enumeration(declaration, context);
@@ -209,20 +250,38 @@ impl<'n, 'f, 'a> Interpreter<'n, 'f, 'a> {
         members
     }
 
-    /// What a function returns if that does not depend on its arguments.
-    pub fn returns(&self, function: &'a Function<'a>, scope: ScopeId) -> Value {
+    /// What a function returns.
+    pub fn returns(&self, function: &'a Function<'a>, scope: ScopeId) -> Returned {
         let container = self.names.file.range(function.span);
-        let context = Context { scope, parameters: None, container, depth: 0 };
-        self.from_start(|| self.apply(function, None, container, scope, context))
-    }
-
-    /// What a function at the top level, or a static method of a class, returns for arguments.
-    pub fn returns_for(&self, function: &SymbolRef, arguments: &[Value]) -> Option<Value> {
-        let (function, scope) = self.function(function, ScopeId::FILE)?;
-        let container = self.names.file.range(function.span);
-        let context = Context { scope, parameters: None, container, depth: 0 };
-        let apply = || self.apply(function, Some(arguments), container, scope, context);
-        Some(self.from_start(apply))
+        let context = Context::new(scope, container);
+        let ng_module = self.module_with_providers(function, scope, container).map(Box::new);
+        let Some(expression) = function.body.as_deref().and_then(returned) else {
+            return Returned { ng_module, ..Returned::unknown() };
+        };
+        let Some(expression) = &expression.argument else {
+            return Returned { value: Value::Undefined, ..Returned::unknown() };
+        };
+        let mut names = FxHashMap::default();
+        let mut parameters = Vec::new();
+        for node in parameters_of(function) {
+            let index = length(&parameters);
+            let default = node.default.map(|default| {
+                let context = Context { parameters: Some(&names), ..context };
+                self.from_start(|| self.visit_direct(default, context))
+            });
+            parameters.push(Parameter { default, is_rest: node.is_rest });
+            node.bind(|_| open(Open::Parameter { index, name: None }), &mut names);
+        }
+        self.calls.borrow_mut().push(function.span.start);
+        let context = Context { parameters: Some(&names), ..context };
+        let value = self.from_start(|| self.visit(expression, context));
+        self.calls.borrow_mut().pop();
+        let is_circular = |it: &Parameter| it.default == Some(Value::Circular);
+        if !has_parameter(&value) && !parameters.iter().any(is_circular) {
+            parameters.clear();
+        }
+        let ng_module = ng_module.filter(|_| value.is_dynamic() || is_open(&value));
+        Returned { value, parameters: parameters.into_boxed_slice(), ng_module }
     }
 
     fn place(&self, span: Span) -> Place {
@@ -234,7 +293,6 @@ impl<'n, 'f, 'a> Interpreter<'n, 'f, 'a> {
     #[cold]
     fn never_ends(&self) -> Value {
         self.is_circular.set(true);
-        self.steps.set(MAX_STEPS);
         UNKNOWN
     }
 
@@ -246,7 +304,7 @@ impl<'n, 'f, 'a> Interpreter<'n, 'f, 'a> {
         if depth > MAX_DEPTH && self.entered.get() > 1 {
             self.never_ends();
         }
-        steps <= MAX_STEPS && depth <= MAX_DEPTH
+        steps <= MAX_STEPS && depth <= MAX_DEPTH && !self.is_circular.get()
     }
 
     /// Evaluates something that is written elsewhere, and has no other bound than the depth if it
@@ -258,12 +316,12 @@ impl<'n, 'f, 'a> Interpreter<'n, 'f, 'a> {
         value
     }
 
-    /// A value of another file. `None` is one that is not found.
-    fn foreign(&self, value: Option<Value>) -> Value {
-        match value {
-            Some(Value::Circular) => self.never_ends(),
-            value => value.unwrap_or(UNKNOWN),
-        }
+    /// Evaluates something that upstream may not evaluate at all, because another file decides that.
+    /// If it needs itself, the rest does not.
+    fn undecided(&self, evaluate: impl FnOnce() -> Value) -> Value {
+        let is_circular = self.is_circular.replace(false);
+        let value = evaluate();
+        if self.is_circular.replace(is_circular) { Value::Circular } else { value }
     }
 
     fn visit(&self, expression: &'a Expression<'a>, context: Context<'_, 'a>) -> Value {
@@ -274,7 +332,7 @@ impl<'n, 'f, 'a> Interpreter<'n, 'f, 'a> {
         let context = Context { depth: context.depth + 1, ..context };
         match self.visit_expression(expression, context) {
             // An expression with something dynamic in it is dynamic itself (`fromDynamicInput`).
-            Value::Dynamic(_) => dynamic,
+            Value::Dynamic(_) | Value::Function(_) => dynamic,
             value => value,
         }
     }
@@ -312,20 +370,23 @@ impl<'n, 'f, 'a> Interpreter<'n, 'f, 'a> {
                 ChainElement::PrivateFieldExpression(_) => UNKNOWN,
             },
             Expression::ConditionalExpression(conditional) => {
-                match self.truth(self.visit(&conditional.test, context)) {
-                    Ok(true) => self.visit(&conditional.consequent, context),
-                    Ok(false) => self.visit(&conditional.alternate, context),
-                    Err(value) => value,
+                let test = self.visit(&conditional.test, context);
+                match operators::truth(&test) {
+                    Outcome::Known(true) => self.visit(&conditional.consequent, context),
+                    Outcome::Known(false) => self.visit(&conditional.alternate, context),
+                    Outcome::Dynamic => UNKNOWN,
+                    Outcome::Open => {
+                        let context = Context { is_undecided: true, ..context };
+                        let yes = self.undecided(|| self.visit(&conditional.consequent, context));
+                        let no = self.undecided(|| self.visit(&conditional.alternate, context));
+                        open(Open::Conditional { test, yes, no })
+                    }
                 }
             }
-            Expression::UnaryExpression(unary) => {
-                match self.operand(self.visit(&unary.argument, context)) {
-                    Operand::Primitive(value) => {
-                        evaluate_unary(unary.operator, &value).map_or(UNKNOWN, from_primitive)
-                    }
-                    Operand::Pending => Value::Pending,
-                    Operand::Dynamic => UNKNOWN,
-                }
+            Expression::UnaryExpression(unary) if operators::has_unary(unary.operator) => {
+                let value = self.visit(&unary.argument, context);
+                let operator = unary.operator;
+                or_open(operators::unary(operator, &value), || Open::Unary { operator, value })
             }
             Expression::BinaryExpression(binary) => self.binary(binary, context),
             Expression::LogicalExpression(logical) => {
@@ -335,62 +396,82 @@ impl<'n, 'f, 'a> Interpreter<'n, 'f, 'a> {
                 }
                 let left = self.visit(&logical.left, context);
                 let right = self.visit(&logical.right, context);
-                let is_dynamic = |value: &Value| matches!(value, Value::Dynamic(_));
-                if is_dynamic(&left) || is_dynamic(&right) {
-                    return UNKNOWN;
-                }
-                match self.truth(left.clone()) {
-                    Ok(is_true) if is_true == (logical.operator == LogicalOperator::And) => right,
-                    Ok(_) => left,
-                    Err(value) => value,
+                let is_and = logical.operator == LogicalOperator::And;
+                match operators::takes_right(is_and, &left, &right) {
+                    Outcome::Known(true) => right,
+                    Outcome::Known(false) => left,
+                    Outcome::Dynamic => UNKNOWN,
+                    Outcome::Open => open(Open::Logical { is_and, left, right }),
                 }
             }
             Expression::ParenthesizedExpression(inner) => self.visit(&inner.expression, context),
             Expression::TSAsExpression(inner) => self.visit(&inner.expression, context),
             Expression::TSNonNullExpression(inner) => self.visit(&inner.expression, context),
-            Expression::ArrowFunctionExpression(_) | Expression::FunctionExpression(_) => {
-                let place = self.names.file.range(expression.span());
-                let function = (expression, context.scope);
-                self.functions.borrow_mut().insert((place.start, place.end), function);
-                UNKNOWN
-            }
             _ => UNKNOWN,
         }
     }
 
     /// An operation with those that are its left operand: a sum can have thousands of operands.
     fn binary(&self, binary: &'a BinaryExpression<'a>, context: Context<'_, 'a>) -> Value {
-        let mut operations = vec![binary];
+        if !operators::has_binary(binary.operator) {
+            return UNKNOWN;
+        }
+        let mut expressions = vec![binary];
         let mut first = &binary.left;
-        while let Expression::BinaryExpression(binary) = first {
-            operations.push(binary);
+        while let Expression::BinaryExpression(binary) = first
+            && operators::has_binary(binary.operator)
+        {
+            expressions.push(binary);
             first = &binary.left;
         }
-        let mut left = self.operand(self.visit(first, context));
-        for operation in operations.into_iter().rev() {
-            let right = self.operand(self.visit(&operation.right, context));
-            left = match (left, right) {
-                (Operand::Dynamic, _) | (_, Operand::Dynamic) => Operand::Dynamic,
-                (Operand::Primitive(left), Operand::Primitive(right)) => {
-                    let value = evaluate_binary(operation.operator, &left, &right);
-                    value.map_or(Operand::Dynamic, Operand::Primitive)
+        let mut value = self.visit(first, context);
+        // Those that wait for another file.
+        let mut operations = Vec::new();
+        for expression in expressions.into_iter().rev() {
+            let operator = expression.operator;
+            let right = self.visit(&expression.right, context);
+            let result = if operations.is_empty() {
+                operators::binary(operator, &value, &right)
+            } else {
+                match operators::literal(&right) {
+                    Outcome::Dynamic => Outcome::Dynamic,
+                    _ => Outcome::Open,
                 }
-                _ => Operand::Pending,
             };
+            match result {
+                Outcome::Known(result) => value = from_primitive(result),
+                Outcome::Open => operations.push((operator, right)),
+                Outcome::Dynamic => {
+                    value = UNKNOWN;
+                    operations.clear();
+                }
+            }
         }
-        match left {
-            Operand::Primitive(value) => from_primitive(value),
-            Operand::Pending => Value::Pending,
-            Operand::Dynamic => UNKNOWN,
+        if operations.is_empty() {
+            return value;
         }
+        open(Open::Binary { first: value, operations: operations.into_boxed_slice() })
     }
 
-    /// The function expression that a dynamic value stands for, and its scope.
-    pub fn function_at(&self, place: Place) -> Option<(&'a Expression<'a>, ScopeId)> {
-        self.functions.borrow().get(&(place.0.start, place.0.end)).copied()
+    /// The value of a property, an argument or a constant. A function there keeps what a
+    /// `transform` needs, which `{ ...ns }` also gets from the constants of a module.
+    fn visit_direct(&self, expression: &'a Expression<'a>, context: Context<'_, 'a>) -> Value {
+        let (type_parameters, parameters) = match expression {
+            Expression::ArrowFunctionExpression(function) => {
+                (&function.type_parameters, &function.params)
+            }
+            Expression::FunctionExpression(function) => {
+                (&function.type_parameters, &function.params)
+            }
+            _ => return self.visit(expression, context),
+        };
+        let transform = parameter_type(self.names, type_parameters, parameters, context.scope);
+        let place = self.place(expression.span());
+        Value::Function(Box::new(FunctionExpression { place, transform, origin: None }))
     }
 
     fn template(&self, template: &'a TemplateLiteral<'a>, context: Context<'_, 'a>) -> Value {
+        let mut parts = Vec::new();
         let mut text = String::new();
         for (index, quasi) in template.quasis.iter().enumerate() {
             let Some(cooked) = quasi.value.cooked.and_then(JSStr::as_str) else {
@@ -398,14 +479,21 @@ impl<'n, 'f, 'a> Interpreter<'n, 'f, 'a> {
             };
             text.push_str(cooked);
             if let Some(expression) = template.expressions.get(index) {
-                match self.operand(self.visit(expression, context)) {
-                    Operand::Primitive(value) => text.push_str(&value.to_js_string()),
-                    Operand::Pending => return Value::Pending,
-                    Operand::Dynamic => return UNKNOWN,
+                let visit = || self.visit(expression, context);
+                // Upstream stops at a value that is dynamic.
+                let value = if parts.is_empty() { visit() } else { self.undecided(visit) };
+                match operators::text(&value) {
+                    Outcome::Known(value) => text.push_str(&value),
+                    Outcome::Open => parts.push((Name::from(std::mem::take(&mut text)), value)),
+                    Outcome::Dynamic => return UNKNOWN,
                 }
             }
         }
-        Value::String(Name::from(text))
+        let end = Name::from(text);
+        if parts.is_empty() {
+            return Value::String(end);
+        }
+        open(Open::Template { parts: parts.into_boxed_slice(), end })
     }
 
     /// The elements of an array of another file.
@@ -418,16 +506,8 @@ impl<'n, 'f, 'a> Interpreter<'n, 'f, 'a> {
         for element in &array.elements {
             match element {
                 ArrayExpressionElement::SpreadElement(spread) => {
-                    match self.close(self.visit(&spread.argument, context)) {
-                        Value::Array(spread) => {
-                            self.steps.set(self.steps.get().saturating_add(length(&spread)));
-                            values.extend(spread);
-                        }
-                        value if is_open(&value) => {
-                            values.push(self.spread(value, spread.span));
-                        }
-                        _ => values.push(Value::Dynamic(self.place(spread.span))),
-                    }
+                    let value = self.visit(&spread.argument, context);
+                    self.add_spread(value, spread.span, &mut values);
                 }
                 ArrayExpressionElement::Elision(elision) => {
                     values.push(Value::Dynamic(self.place(elision.span)));
@@ -442,57 +522,91 @@ impl<'n, 'f, 'a> Interpreter<'n, 'f, 'a> {
         Value::Array(values.into_boxed_slice())
     }
 
+    /// Adds the elements of `...value`.
+    fn add_spread(&self, value: Value, span: Span, values: &mut Vec<Value>) {
+        match value {
+            Value::Array(spread) => {
+                self.steps.set(self.steps.get().saturating_add(length(&spread)));
+                values.extend(spread);
+            }
+            value if is_open(&value) => values.push(self.spread(value, span)),
+            _ => values.push(Value::Dynamic(self.place(span))),
+        }
+    }
+
     fn object(&self, object: &'a ObjectExpression<'a>, context: Context<'_, 'a>) -> Value {
         let mut entries = Entries::default();
+        // The same in the order of the source, once a key is not known.
+        let mut all: Option<Vec<Property>> = None;
         for property in &object.properties {
             match property {
                 ObjectPropertyKind::ObjectProperty(property) => {
-                    let name = match self.key(&property.key, context) {
-                        Ok(name) => name,
-                        Err(value) => return value,
-                    };
-                    let value = match &property.value {
+                    let key = self.key(&property.key, context);
+                    if key.is_dynamic() {
+                        return UNKNOWN;
+                    }
+                    let visit = || match &property.value {
                         Expression::Identifier(id) if property.shorthand => {
                             self.shorthand(id.name.as_str(), property.span, context)
                         }
+                        // Nobody asks for the parameters of another function.
+                        value if matches!(&key, Value::String(name) if name == "transform") => {
+                            self.visit_direct(value, context)
+                        }
                         value => self.visit(value, context),
                     };
-                    entries.set(name, value);
+                    // Upstream stops at a key or spread that is dynamic.
+                    let is_decided = all.is_none() && !is_open(&key);
+                    let value = if is_decided { visit() } else { self.undecided(visit) };
+                    match (&mut all, key) {
+                        (Some(all), key) => all.push(Property::Entry { key, value }),
+                        (None, Value::String(name)) => entries.set(name, value),
+                        (None, key) => {
+                            let known = properties(std::mem::take(&mut entries));
+                            let known = known.chain([Property::Entry { key, value }]);
+                            all = Some(known.collect());
+                        }
+                    }
                 }
                 ObjectPropertyKind::SpreadProperty(spread) => {
-                    match self.close(self.visit(&spread.argument, context)) {
-                        Value::Object(spread) => {
+                    match (self.visit(&spread.argument, context), &mut all) {
+                        (Value::Object(spread), None) => {
                             self.steps.set(self.steps.get().saturating_add(length(&spread)));
                             for (name, value) in spread {
                                 entries.set(name, value);
                             }
                         }
-                        value if is_open(&value) => return Value::Pending,
+                        (value @ Value::Object(_), Some(all)) => all.push(Property::Spread(value)),
+                        (value, all) if is_open(&value) => {
+                            let known = properties(std::mem::take(&mut entries));
+                            let all = all.get_or_insert_with(|| known.collect());
+                            all.push(Property::Spread(value));
+                        }
                         _ => return UNKNOWN,
                     }
                 }
                 ObjectPropertyKind::MethodProperty(_) => return UNKNOWN,
             }
         }
-        Value::Object(entries.finish())
+        all.map_or_else(
+            || Value::Object(entries.finish().into_boxed_slice()),
+            |all| open(Open::Object(all.into_boxed_slice())),
+        )
     }
 
-    /// The name of a property (`stringNameFromPropertyName`).
-    fn key(&self, key: &'a PropertyKey<'a>, context: Context<'_, 'a>) -> Result<Name, Value> {
+    /// The name of a property (`stringNameFromPropertyName`): a string, something open or dynamic.
+    fn key(&self, key: &'a PropertyKey<'a>, context: Context<'_, 'a>) -> Value {
         match key {
-            PropertyKey::StaticIdentifier(id) => Ok(Name::from(id.name.as_str())),
-            PropertyKey::StaticStringLiteral(literal) => {
-                literal.value.as_str().map(Name::from).ok_or(UNKNOWN)
-            }
+            PropertyKey::StaticIdentifier(id) => Value::String(Name::from(id.name.as_str())),
+            PropertyKey::StaticStringLiteral(literal) => string(literal.value.as_str()),
             PropertyKey::StaticNumericLiteral(literal) => {
-                Ok(Name::from(number_to_string(literal.value)))
+                Value::String(Name::from(number_to_string(literal.value)))
             }
             key => {
-                let Some(expression) = key.as_expression() else { return Err(UNKNOWN) };
-                match self.close(self.visit(expression, context)) {
-                    Value::String(name) => Ok(name),
-                    value if is_open(&value) => Err(Value::Pending),
-                    _ => Err(UNKNOWN),
+                let Some(expression) = key.as_expression() else { return UNKNOWN };
+                match self.visit(expression, context) {
+                    value if matches!(value, Value::String(_)) || is_open(&value) => value,
+                    _ => UNKNOWN,
                 }
             }
         }
@@ -511,21 +625,52 @@ impl<'n, 'f, 'a> Interpreter<'n, 'f, 'a> {
 
     fn identifier(&self, name: &'a str, span: Span, context: Context<'_, 'a>) -> Value {
         let mut value = match context.parameters.and_then(|parameters| parameters.get(name)) {
+            // `DynamicValue.fromDynamicInput`
+            Some(Value::Function(_)) => return Value::Dynamic(self.place(span)),
             Some(value) => value.clone(),
             None => self.declared(name, context),
         };
         // The first identifier that names the class is where errors are reported
-        // (`getOriginForDiagnostics`).
-        if let Value::Reference(referenced) = &mut value
-            && referenced.place.0 == context.container
-        {
+        // (`getOriginForDiagnostics`), and what the file can use (`getIdentityIn`).
+        let container = context.container;
+        let place = || {
             let range = self.names.file.range(span);
-            let container = context.container;
-            if range.start >= container.start && range.end <= container.end {
-                referenced.place = Local(range);
+            let is_in_container = range.start >= container.start && range.end <= container.end;
+            Local(if is_in_container { range } else { container })
+        };
+        match &mut value {
+            Value::Reference(referenced) if !referenced.is_forward => {
+                if referenced.place.0 == container {
+                    referenced.place = place();
+                }
+                let symbol = &referenced.symbol;
+                let has_no_name = !symbol.path.is_empty() || matches!(symbol.root, Root::Alias(_));
+                if referenced.named_by.is_none() && has_no_name {
+                    referenced.named_by = Some(Name::from(name));
+                }
+                value
             }
+            Value::Open(operation) => {
+                match &mut **operation {
+                    Open::Named { place: named_at, .. } => {
+                        if named_at.0 == container {
+                            *named_at = place();
+                        }
+                        return value;
+                    }
+                    Open::Parameter { name: named_by, .. } => {
+                        named_by.get_or_insert_with(|| Name::from(name));
+                        return value;
+                    }
+                    _ => {}
+                }
+                if !is_reference_possible(operation) {
+                    return value;
+                }
+                open(Open::Named { value, name: Name::from(name), place: place() })
+            }
+            _ => value,
         }
-        value
     }
 
     /// What a name is in a scope (`visitDeclaration`).
@@ -552,21 +697,36 @@ impl<'n, 'f, 'a> Interpreter<'n, 'f, 'a> {
             Bound::Enum(declaration) => {
                 Value::Object(self.enter(|| self.enumeration(declaration, context)))
             }
-            Bound::Function { .. } | Bound::Namespace(_) => Self::reference_to(name, context),
-            Bound::Alias(import) => {
-                let TSModuleReference::QualifiedName(entity) = &import.module_reference else {
-                    return UNKNOWN;
-                };
-                let context = Context { depth: context.depth + 1, ..context };
-                if !self.can_go_on(context.depth) {
-                    return UNKNOWN;
+            Bound::Function { .. } | Bound::Namespace(_) => {
+                if context.scope == ScopeId::FILE {
+                    self.functions.borrow_mut().insert(name);
                 }
-                let block = self.namespace(&entity.left, context.scope, 0);
-                let member = entity.right.name.as_str();
-                block.map_or(UNKNOWN, |scopes| {
-                    self.enter(|| self.declared_in(member, &scopes, context))
-                })
+                Self::reference_to(name, context)
             }
+            Bound::Alias(import) => {
+                let (start, alias) = (import.span.start, Some(self.entered.get()));
+                let known = self.path.borrow().iter().position(|it| it.start == start);
+                if let Some(known) = known {
+                    // An alias that only leads to itself names nothing. If there is a value on the
+                    // way, that needs itself.
+                    let is_empty = self.path.borrow()[known..].iter().all(|it| it.alias == alias);
+                    return if is_empty { UNKNOWN } else { self.never_ends() };
+                }
+                self.path.borrow_mut().push(Followed { start, alias });
+                let value = match self.names.alias(import, context.scope) {
+                    Some(AliasTarget::Name(scope, name)) => {
+                        self.declared(name, Context { scope, ..context })
+                    }
+                    Some(AliasTarget::Symbol(symbol)) => {
+                        Value::reference(Root::Alias(Box::new(symbol)), context.container)
+                    }
+                    None => UNKNOWN,
+                };
+                self.path.borrow_mut().pop();
+                value
+            }
+            // The file has no name for them.
+            Bound::Expression(_) | Bound::UnnamedClass(_) => UNKNOWN,
         }
     }
 
@@ -577,54 +737,10 @@ impl<'n, 'f, 'a> Interpreter<'n, 'f, 'a> {
         Value::reference(root, context.container)
     }
 
-    /// The scopes of a namespace of the file.
-    fn namespace(&self, name: &TSTypeName<'a>, scope: ScopeId, depth: u32) -> Option<Vec<ScopeId>> {
-        if depth > MAX_DEPTH {
-            return None;
-        }
-        let named = |scope: ScopeId, name: &str| match self.names.bindings(scope).get(name)?.value {
-            Some(Bound::Alias(import)) => match &import.module_reference {
-                TSModuleReference::QualifiedName(entity) => {
-                    let blocks = self.namespace(&entity.left, scope, depth + 1)?;
-                    let name = entity.right.name.as_str();
-                    let blocks = blocks.iter().flat_map(|b| self.names.namespace_blocks(*b, name));
-                    Some(blocks.collect())
-                }
-                _ => None,
-            },
-            _ => Some(self.names.namespace_blocks(scope, name)),
-        };
-        match name {
-            TSTypeName::IdentifierReference(id) => {
-                let Meaning::Bound(scope, _) = self.names.value(scope, &id.name) else {
-                    return None;
-                };
-                named(scope, id.name.as_str())
-            }
-            TSTypeName::QualifiedName(entity) => {
-                let blocks = self.namespace(&entity.left, scope, depth + 1)?;
-                blocks.iter().find_map(|block| named(*block, entity.right.name.as_str()))
-            }
-            TSTypeName::ThisExpression(_) => None,
-        }
-        .filter(|blocks| !blocks.is_empty())
-    }
-
     /// What one of the blocks of a namespace declares or exports by a name.
     fn declared_in(&self, name: &'a str, scopes: &[ScopeId], context: Context<'_, 'a>) -> Value {
-        let found = scopes.iter().find_map(|&scope| {
-            let bound = self.names.bindings(scope).get(name)?.value?;
-            Some(self.bound(name, bound, Context { scope, ..context }))
-        });
-        // The declaration files of Angular before 19.2 have `declare namespace i1 { export { A } }`
-        // for the modules that they were made of.
-        let exported = || {
-            scopes.iter().find_map(|&scope| {
-                let local = self.names.exported_from(scope, name)?;
-                Some(self.declared(local, Context { scope, ..context }))
-            })
-        };
-        found.or_else(exported).unwrap_or(UNKNOWN)
+        let found = self.names.member_of_namespace(name, scopes);
+        found.map_or(UNKNOWN, |(scope, name)| self.declared(name, Context { scope, ..context }))
     }
 
     /// `visitVariableDeclaration`, `visitBindingElement`
@@ -636,13 +752,15 @@ impl<'n, 'f, 'a> Interpreter<'n, 'f, 'a> {
         context: Context<'_, 'a>,
     ) -> Value {
         let start = declarator.span.start;
-        if self.path.borrow().contains(&start) {
+        if self.path.borrow().iter().any(|it| it.start == start) {
             return self.never_ends();
         }
-        let context = Context { parameters: None, ..context };
-        self.path.borrow_mut().push(start);
+        let context = Context { parameters: None, is_in_list: false, ..context };
+        self.path.borrow_mut().push(Followed { start, alias: None });
         let value = match (&declarator.id, &declarator.init) {
-            (BindingPattern::BindingIdentifier(_), Some(value)) => self.visit(value, context),
+            (BindingPattern::BindingIdentifier(_), Some(value)) => {
+                self.visit_direct(value, context)
+            }
             (BindingPattern::BindingIdentifier(id), None) if is_declared => {
                 let annotation = declarator.type_annotation.as_ref();
                 let value = annotation.map(|ty| self.visit_type(&ty.type_annotation, context));
@@ -654,7 +772,7 @@ impl<'n, 'f, 'a> Interpreter<'n, 'f, 'a> {
             (BindingPattern::BindingIdentifier(_), None) => Value::Undefined,
             (pattern, Some(value)) => {
                 let value = self.visit(value, context);
-                self.destructured(pattern, name, value, context).unwrap_or(UNKNOWN)
+                self.destructured(pattern, name, value, context)
             }
             (_, None) => UNKNOWN,
         };
@@ -669,33 +787,13 @@ impl<'n, 'f, 'a> Interpreter<'n, 'f, 'a> {
         name: &str,
         value: Value,
         context: Context<'_, 'a>,
-    ) -> Option<Value> {
-        match pattern {
-            BindingPattern::BindingIdentifier(id) => (id.name == name).then_some(value),
-            // Upstream does not look at the default.
-            BindingPattern::AssignmentPattern(assignment) => {
-                self.destructured(&assignment.left, name, value, context)
-            }
-            BindingPattern::ObjectPattern(object) => {
-                object.properties.iter().find_map(|property| {
-                    if !binds(&property.value, name) {
-                        return None;
-                    }
-                    let PropertyKey::StaticIdentifier(key) = &property.key else {
-                        return Some(UNKNOWN);
-                    };
-                    let value = self.member(value.clone(), key.name.as_str(), context);
-                    self.destructured(&property.value, name, value, context)
-                })
-            }
-            BindingPattern::ArrayPattern(array) => {
-                array.elements.iter().enumerate().find_map(|(index, element)| {
-                    let element = element.as_binding_pattern().filter(|e| binds(e, name))?;
-                    let value = self.indexed(value.clone(), index);
-                    self.destructured(element, name, value, context)
-                })
-            }
-        }
+    ) -> Value {
+        path_to_binding(pattern, name).into_iter().fold(value, |value, element| match element.key {
+            Some(ElementKey::Name(key)) => self.member(value, key, context),
+            #[expect(clippy::cast_precision_loss, reason = "no pattern is that long")]
+            Some(ElementKey::Index(index)) => self.indexed(value, index as f64, context),
+            None => UNKNOWN,
+        })
     }
 
     /// `visitEnumDeclaration`
@@ -704,27 +802,22 @@ impl<'n, 'f, 'a> Interpreter<'n, 'f, 'a> {
         declaration: &'a TSEnumDeclaration<'a>,
         context: Context<'_, 'a>,
     ) -> Box<[(Name, Value)]> {
-        let name_of = |name: &'a TSEnumMemberName<'a>| match name {
-            TSEnumMemberName::Identifier(id) => Some(id.name.as_str()),
-            TSEnumMemberName::String(name) | TSEnumMemberName::ComputedString(name) => {
-                name.value.as_str()
-            }
-            TSEnumMemberName::ComputedTemplateString(template) => {
-                template.quasis.first().and_then(|quasi| quasi.value.cooked?.as_str())
-            }
-        };
         let members = &declaration.body.members;
         // In a member the name of another one is a reference to its declaration, which is no value.
-        let parameters = members.iter().filter_map(|member| Some((name_of(&member.id)?, UNKNOWN)));
+        let parameters =
+            members.iter().filter_map(|member| Some((enum_member_name(&member.id)?, UNKNOWN)));
         let parameters = parameters.collect::<FxHashMap<_, _>>();
         let context = Context { parameters: Some(&parameters), ..context };
         let mut entries = Entries::default();
         for (index, member) in members.iter().enumerate() {
-            let Some(name) = name_of(&member.id).map(Name::from) else { continue };
+            let Some(name) = enum_member_name(&member.id).map(Name::from) else { continue };
             #[expect(clippy::cast_precision_loss, reason = "no enum has that many members")]
             let value = match &member.initializer {
                 Some(value) => self.visit(value, context),
-                None => Value::Number(index as f64),
+                None if self.is_since(AngularVersion::numbers_enum_members) => {
+                    Value::Number(index as f64)
+                }
+                None => Value::Undefined,
             };
             let value = Value::EnumMember {
                 of: Name::from(declaration.id.name.as_str()),
@@ -733,7 +826,7 @@ impl<'n, 'f, 'a> Interpreter<'n, 'f, 'a> {
             };
             entries.set(name, value);
         }
-        entries.finish()
+        entries.finish().into_boxed_slice()
     }
 
     /// `object.name` (`accessHelper`)
@@ -744,24 +837,32 @@ impl<'n, 'f, 'a> Interpreter<'n, 'f, 'a> {
                 entry.map_or(Value::Undefined, |(_, value)| value)
             }
             #[expect(clippy::cast_precision_loss, reason = "no array is that long")]
-            Value::Array(values) if name == "length" => {
-                if values.iter().any(|value| matches!(value, Value::Spread(_))) {
-                    Value::Pending
-                } else {
-                    Value::Number(values.len() as f64)
-                }
+            Value::Array(values) if name == "length" && !values.iter().any(is_spread) => {
+                Value::Number(values.len() as f64)
             }
             Value::Reference(referenced) => self.member_of(*referenced, name, context),
-            value if is_open(&value) => match self.close(value) {
-                value if is_open(&value) => Value::Pending,
-                value => self.member(value, name, context),
-            },
+            object
+                if is_open(&object)
+                    || matches!(
+                        (&object, name),
+                        (Value::Array(_), "length" | "slice" | "concat")
+                    )
+                    || matches!((&object, name), (Value::String(_), "concat")) =>
+            {
+                open(Open::Member { object, name: Name::from(name) })
+            }
             _ => UNKNOWN,
         }
     }
 
     fn member_of(&self, object: Referenced, name: &str, context: Context<'_, 'a>) -> Value {
-        let Referenced { symbol, is_forward, .. } = object;
+        let symbol = object.symbol;
+        let member = |root, path| {
+            let place = Local(context.container);
+            let symbol = SymbolRef { root, path };
+            let (named_by, is_forward) = (None, false);
+            Value::Reference(Box::new(Referenced { symbol, place, named_by, is_forward }))
+        };
         match symbol.root {
             Root::Class(class) if symbol.path.is_empty() => {
                 let node = &self.names.classes[class as usize];
@@ -770,20 +871,12 @@ impl<'n, 'f, 'a> Interpreter<'n, 'f, 'a> {
                     Some((_, StaticNode::Value(value))) => {
                         self.enter(|| self.visit(value, Context { scope: node.scope, ..context }))
                     }
-                    Some(_) => {
-                        let symbol =
-                            SymbolRef { root: symbol.root, path: [Name::from(name)].into() };
-                        let place = Local(context.container);
-                        Value::Reference(Box::new(Referenced { symbol, place, is_forward: false }))
-                    }
+                    Some(_) => member(symbol.root, [Name::from(name)].into()),
                     None => Value::Undefined,
                 }
             }
-            Root::Import(_) | Root::Foreign { .. } => {
-                let path = symbol.path.iter().cloned().chain([Name::from(name)]).collect();
-                let symbol = SymbolRef { root: symbol.root, path };
-                let place = Local(context.container);
-                Value::Reference(Box::new(Referenced { symbol, place, is_forward }))
+            Root::Import(_) | Root::Alias(_) => {
+                member(symbol.root, symbol.path.iter().cloned().chain([Name::from(name)]).collect())
             }
             _ => UNKNOWN,
         }
@@ -791,183 +884,129 @@ impl<'n, 'f, 'a> Interpreter<'n, 'f, 'a> {
 
     /// `object[key]`
     fn element(&self, object: Value, key: &'a Expression<'a>, context: Context<'_, 'a>) -> Value {
-        if matches!(object, Value::Dynamic(_)) {
+        if object.is_dynamic() {
             return UNKNOWN;
         }
-        match self.close(self.visit(key, context)) {
+        let visit = || self.visit(key, context);
+        match if is_open(&object) { self.undecided(visit) } else { visit() } {
             Value::String(name) => self.member(object, name.as_str(), context),
-            #[expect(
-                clippy::cast_possible_truncation,
-                clippy::cast_sign_loss,
-                reason = "it is a small integer"
-            )]
-            Value::Number(index) => match object {
-                Value::Array(_) if index.fract() != 0.0 => UNKNOWN,
-                Value::Array(_) if !(0.0..1e9).contains(&index) => Value::Undefined,
-                Value::Array(_) => self.indexed(object, index as usize),
-                object => self.member(object, &number_to_string(index), context),
-            },
-            value if is_open(&value) => Value::Pending,
+            Value::Number(index) => self.indexed(object, index, context),
+            key if is_open(&key) => open(Open::Element { object, key }),
             _ => UNKNOWN,
         }
     }
 
-    fn indexed(&self, object: Value, index: usize) -> Value {
+    fn indexed(&self, object: Value, index: f64, context: Context<'_, 'a>) -> Value {
         match object {
             Value::Array(values) => {
-                let is_spread = |value: &Value| matches!(value, Value::Spread(_));
-                if values.iter().take(index + 1).any(is_spread) {
-                    return Value::Pending;
+                let Some(place) = array_index(index) else {
+                    return if index.fract() == 0.0 { Value::Undefined } else { UNKNOWN };
+                };
+                if values.iter().take(place.saturating_add(1)).any(is_spread) {
+                    let object = Value::Array(values);
+                    return open(Open::Element { object, key: Value::Number(index) });
                 }
-                values.into_iter().nth(index).unwrap_or(Value::Undefined)
+                values.into_iter().nth(place).unwrap_or(Value::Undefined)
             }
-            object if is_open(&object) => match self.close(object) {
-                object if is_open(&object) => Value::Pending,
-                object => self.indexed(object, index),
-            },
-            _ => UNKNOWN,
+            object if is_open(&object) => open(Open::Element { object, key: Value::Number(index) }),
+            object => self.member(object, &number_to_string(index), context),
         }
     }
 
     /// `visitCallExpression`
     fn call(&self, call: &'a CallExpression<'a>, context: Context<'_, 'a>) -> Value {
-        if let Some(value) = self.call_of_known_function(call, context) {
-            return value;
-        }
         let callee = match self.visit(&call.callee, context) {
             Value::Reference(callee) => callee,
-            value if has_open(&value) => return Value::Pending,
-            _ => return UNKNOWN,
-        };
-        let place = self.names.file.range(call.span);
-        match &callee.symbol.root {
-            Root::Import(_) | Root::Foreign { .. } => {
-                if self.is_core(&callee.symbol, "forwardRef") {
-                    return self.forward_ref(call, context);
-                }
-                if self.is_export(&callee.symbol, "@angular/animations", "trigger") {
-                    // `legacyAnimationTriggerResolver`. Upstream only has it for `animations`; a
-                    // trigger has no meaning anywhere else.
-                    let name = call.arguments.first().and_then(Argument::as_expression);
-                    let name = name.map(|name| (Name::from("name"), self.visit(name, context)));
-                    return name.map_or(UNKNOWN, |name| Value::Object([name].into()));
-                }
-                if let Some(others) = self.others {
-                    let arguments = self.arguments(call, context);
-                    if let Some(mut value) = others.call(&callee.symbol, &arguments) {
-                        if value == Value::Circular {
-                            return self.never_ends();
+            Value::Open(function) => {
+                let is_known = is_known_function(&function);
+                let arguments = self.arguments(call, context, is_known);
+                if let Open::Member { object, name } = &*function
+                    && is_known
+                    && !(name == "slice" && arguments.iter().any(is_spread))
+                {
+                    let known = call_of_known_function(object, name, &arguments);
+                    if let Some(value) = known {
+                        if let Value::Array(values) = &value {
+                            self.steps.set(self.steps.get().saturating_add(length(values)));
                         }
-                        self.place_arguments(&mut value, &arguments);
                         return value;
                     }
-                } else if !call.arguments.is_empty() && self.is_function(&callee.symbol) {
-                    // Only its file tells whether the arguments matter. A static method is nearly
-                    // always a `forRoot`, for which they do not.
-                    return Value::Pending;
                 }
-                Value::Call(Box::new(Referenced { place: Local(place), ..*callee }))
+                return self.open_call(Value::Open(function), arguments, call.span);
             }
-            _ => match self.function(&callee.symbol, context.scope) {
-                Some((function, scope)) => {
-                    let arguments = self.arguments(call, context);
-                    self.enter(|| self.apply(function, Some(&arguments), place, scope, context))
-                }
-                None => UNKNOWN,
-            },
+            // It is no function, but what is in it can need itself.
+            callee if has_open(&callee) => {
+                return self.open_call(callee, Vec::new(), call.span);
+            }
+            _ => return UNKNOWN,
+        };
+        if self.is_core(&callee.symbol, "forwardRef") {
+            return self.forward_ref(call, context);
         }
+        if self.is_export(&callee.symbol, "@angular/animations", "trigger") {
+            // `legacyAnimationTriggerResolver`. Upstream only has it for `animations`; a trigger has
+            // no meaning anywhere else.
+            let name = call.arguments.first().and_then(Argument::as_expression);
+            let name = name.map(|name| (Name::from("name"), self.visit(name, context)));
+            return name.map_or(UNKNOWN, |name| Value::Object([name].into()));
+        }
+        if callee.symbol.root.is_imported() {
+            let arguments = self.arguments(call, context, false);
+            return self.open_call(Value::Reference(callee), arguments, call.span);
+        }
+        let Some((function, scope)) = self.function(&callee.symbol, context.scope) else {
+            return UNKNOWN;
+        };
+        let place = self.names.file.range(call.span);
+        let Some(returned) = function.body.as_deref().and_then(returned) else {
+            // Upstream does not look at the arguments.
+            let ng_module = self.module_with_providers(function, scope, place);
+            return ng_module.map_or(UNKNOWN, |it| Value::ModuleWithProviders(Box::new(it)));
+        };
+        let arguments = self.arguments(call, context, true);
+        let is_open_ended = || {
+            let known = arguments.iter().take_while(|value| !is_spread(value)).count();
+            known < arguments.len()
+                && known < parameters_of(function).filter(|it| !it.is_rest).count()
+        };
+        let calls_itself =
+            context.is_undecided && self.calls.borrow().contains(&function.span.start);
+        if calls_itself || is_open_ended() {
+            return match &callee.symbol.root {
+                Root::Global(_) => UNKNOWN,
+                _ => self.open_call(Value::Reference(callee), arguments, call.span),
+            };
+        }
+        let context = Context { scope, ..context };
+        self.enter(|| self.apply(function, returned, &arguments, place, context))
     }
 
-    /// What a function of another file returns is in no place of this one, except for the classes
-    /// that it was given.
-    fn place_arguments(&self, value: &mut Value, arguments: &[Value]) {
-        match value {
-            Value::Reference(referenced) => {
-                let mut given = arguments.iter().filter_map(|argument| {
-                    let Value::Reference(given) = argument else { return None };
-                    let known = self.close(argument.clone());
-                    let is_same =
-                        matches!(&known, Value::Reference(known) if known.symbol == referenced.symbol);
-                    is_same.then_some(given)
-                });
-                if let Some(given) = given.next() {
-                    referenced.clone_from(given);
-                }
-            }
-            Value::Array(values) => {
-                values.iter_mut().for_each(|value| self.place_arguments(value, arguments));
-            }
-            _ => {}
-        }
+    fn open_call(&self, function: Value, arguments: Vec<Value>, span: Span) -> Value {
+        let arguments = arguments.into_boxed_slice();
+        open(Open::Call { function, arguments, place: self.place(span) })
     }
 
-    /// `array.slice()`, `array.concat(...)` and `string.concat(...)` (`KnownFn`).
-    fn call_of_known_function(
+    /// The arguments of a call. Upstream only evaluates them for a function that it can look into,
+    /// and `is_decided` says whether this is one.
+    fn arguments(
         &self,
         call: &'a CallExpression<'a>,
         context: Context<'_, 'a>,
-    ) -> Option<Value> {
-        let Expression::StaticMemberExpression(member) = &call.callee else { return None };
-        let name = member.property.name.as_str();
-        if name != "slice" && name != "concat" {
-            return None;
-        }
-        Some(match (self.close(self.visit(&member.object, context)), name) {
-            (Value::Array(values), "slice") => {
-                if call.arguments.is_empty() {
-                    Value::Array(values)
-                } else {
-                    UNKNOWN
-                }
-            }
-            (Value::Array(values), _) => {
-                let mut values = values.into_vec();
-                for argument in self.arguments(call, context) {
-                    match self.close(argument.clone()) {
-                        Value::Reference(_) if self.others.is_some() => values.push(argument),
-                        Value::Array(more) => {
-                            self.steps.set(self.steps.get().saturating_add(length(&more)));
-                            values.extend(more);
-                        }
-                        // Only an array is spread, and nobody knows yet whether it is one.
-                        value if is_open(&value) => return Some(Value::Pending),
-                        value => values.push(value),
-                    }
-                }
-                Value::Array(values.into_boxed_slice())
-            }
-            (Value::String(text), "concat") => {
-                let mut text = text.to_string();
-                for argument in self.arguments(call, context) {
-                    match self.operand(argument) {
-                        Operand::Primitive(value) => text.push_str(&value.to_js_string()),
-                        Operand::Pending => return Some(Value::Pending),
-                        Operand::Dynamic => return Some(UNKNOWN),
-                    }
-                }
-                Value::String(Name::from(text))
-            }
-            // An import can have a member of this name.
-            (value, _) if is_open(&value) => return None,
-            (Value::Object(_) | Value::Reference(_), _) => return None,
-            _ => UNKNOWN,
-        })
-    }
-
-    fn arguments(&self, call: &'a CallExpression<'a>, context: Context<'_, 'a>) -> Vec<Value> {
+        is_decided: bool,
+    ) -> Vec<Value> {
+        let decided = |visit: &dyn Fn() -> Value| {
+            if is_decided { visit() } else { self.undecided(visit) }
+        };
         let mut values = Vec::with_capacity(call.arguments.len());
         for argument in &call.arguments {
             match argument {
                 Argument::SpreadElement(spread) => {
-                    match self.close(self.visit(&spread.argument, context)) {
-                        Value::Array(spread) => values.extend(spread),
-                        value if is_open(&value) => values.push(Value::Pending),
-                        _ => values.push(Value::Dynamic(self.place(spread.span))),
-                    }
+                    let value = decided(&|| self.visit(&spread.argument, context));
+                    self.add_spread(value, spread.span, &mut values);
                 }
                 argument => {
                     if let Some(argument) = argument.as_expression() {
-                        values.push(self.visit(argument, context));
+                        values.push(decided(&|| self.visit_direct(argument, context)));
                     }
                 }
             }
@@ -977,19 +1016,24 @@ impl<'n, 'f, 'a> Interpreter<'n, 'f, 'a> {
 
     /// `forwardRef(() => X)` (`createForwardRefResolver`)
     fn forward_ref(&self, call: &'a CallExpression<'a>, context: Context<'_, 'a>) -> Value {
-        if !self.has_forward_refs.get() {
-            return UNKNOWN;
-        }
         let [argument] = call.arguments.as_slice() else { return UNKNOWN };
         let Some(body) = argument.as_expression().and_then(expand_forward_ref) else {
             return UNKNOWN;
         };
-        match self.visit(body, context) {
-            Value::Reference(mut referenced) => {
-                referenced.is_forward = true;
-                Value::Reference(referenced)
-            }
-            value => value,
+        match self.forward_refs.get() {
+            ForwardRefs::Dynamic => UNKNOWN,
+            ForwardRefs::Resolved => match self.visit(body, context) {
+                Value::Reference(mut referenced) => {
+                    referenced.is_forward = true;
+                    Value::Reference(referenced)
+                }
+                value if is_open(&value) => open(Open::ForwardRef(value)),
+                value => value,
+            },
+            ForwardRefs::Kept => match self.undecided(|| self.visit(body, context)) {
+                Value::Dynamic(_) => UNKNOWN,
+                value => open(Open::ForwardRef(value)),
+            },
         }
     }
 
@@ -1004,18 +1048,8 @@ impl<'n, 'f, 'a> Interpreter<'n, 'f, 'a> {
             (Root::Import(import), [name]) => {
                 name == export && self.names.imported(*import) == (module, None)
             }
-            (Root::Foreign { name, specifier, .. }, []) => {
-                name == export && specifier.as_deref() == Some(module)
-            }
             _ => false,
         }
-    }
-
-    /// Whether something of another file is no member of a class, if it is a function.
-    fn is_function(&self, symbol: &SymbolRef) -> bool {
-        let Root::Import(import) = symbol.root else { return false };
-        let is_namespace = self.names.imported(import).1.is_none();
-        symbol.path.len() == usize::from(is_namespace)
     }
 
     /// The first declaration of a function of the file, and its scope.
@@ -1047,71 +1081,51 @@ impl<'n, 'f, 'a> Interpreter<'n, 'f, 'a> {
         }
     }
 
-    /// What a function returns (`visitFunctionBody`). Without the arguments the parameters are
-    /// dynamic.
+    /// What a function returns (`visitFunctionBody`). The context has its scope.
     fn apply(
         &self,
         function: &'a Function<'a>,
-        arguments: Option<&[Value]>,
+        returned: &'a ReturnStatement<'a>,
+        arguments: &[Value],
         place: SourceRange,
-        scope: ScopeId,
         context: Context<'_, 'a>,
     ) -> Value {
-        let returned = function.body.as_deref().and_then(returned);
-        let value = match returned.map(|returned| returned.argument.as_ref()) {
-            Some(Some(expression)) => {
-                let mut parameters = FxHashMap::default();
-                for (index, parameter) in function.params.items.iter().enumerate() {
-                    let value = match arguments {
-                        None => UNKNOWN,
-                        Some(arguments) => {
-                            let default = || {
-                                let context = Context {
-                                    scope,
-                                    parameters: Some(&parameters),
-                                    depth: context.depth + 1,
-                                    ..context
-                                };
-                                let value = parameter.initializer.as_ref();
-                                value.map_or(Value::Undefined, |value| self.visit(value, context))
-                            };
-                            match arguments.get(index) {
-                                None | Some(Value::Undefined) => default(),
-                                Some(value) => value.clone(),
-                            }
+        let ng_module = || self.module_with_providers(function, context.scope, place);
+        let Some(expression) = &returned.argument else { return Value::Undefined };
+        let depth = context.depth + 1;
+        let mut names = FxHashMap::default();
+        for (index, node) in parameters_of(function).enumerate() {
+            let value = if node.is_rest {
+                Value::Array(arguments.get(index..).unwrap_or_default().into())
+            } else {
+                let argument = arguments.get(index).cloned().unwrap_or(Value::Undefined);
+                match node.default {
+                    Some(default) if argument == Value::Undefined || is_open(&argument) => {
+                        let context = Context { parameters: Some(&names), depth, ..context };
+                        let visit = || self.visit_direct(default, context);
+                        if argument == Value::Undefined {
+                            visit()
+                        } else {
+                            let default = self.undecided(visit);
+                            open(Open::Argument { value: argument, default })
                         }
-                    };
-                    if let BindingPattern::BindingIdentifier(id) = &parameter.pattern {
-                        parameters.insert(id.name.as_str(), value);
-                    } else {
-                        add_names(&parameter.pattern, &mut |name| {
-                            parameters.insert(name, UNKNOWN);
-                        });
                     }
+                    _ => argument,
                 }
-                if let Some(rest) = &function.params.rest {
-                    let rest_arguments = arguments.map(|arguments| {
-                        let start = function.params.items.len().min(arguments.len());
-                        Value::Array(arguments[start..].into())
-                    });
-                    let value = rest_arguments.unwrap_or(UNKNOWN);
-                    if let BindingPattern::BindingIdentifier(id) = &rest.rest.argument {
-                        parameters.insert(id.name.as_str(), value);
-                    }
-                }
-                let context = Context {
-                    scope,
-                    parameters: Some(&parameters),
-                    depth: context.depth + 1,
-                    ..context
-                };
-                self.visit(expression, context)
-            }
-            Some(None) => Value::Undefined,
-            None => UNKNOWN,
-        };
-        if matches!(value, Value::Dynamic(_)) {
-            return self.module_with_providers(function, scope, place).unwrap_or(value);
+            };
+            node.bind(|_| value, &mut names);
+        }
+        self.calls.borrow_mut().push(function.span.start);
+        let context = Context { parameters: Some(&names), depth, ..context };
+        let value = self.visit(expression, context);
+        self.calls.borrow_mut().pop();
+        if value.is_dynamic() {
+            return ng_module().map_or(value, |it| Value::ModuleWithProviders(Box::new(it)));
+        }
+        if is_open(&value)
+            && let Some(ng_module) = ng_module()
+        {
+            return open(Open::Returned { value, ng_module });
         }
         value
     }
@@ -1123,24 +1137,21 @@ impl<'n, 'f, 'a> Interpreter<'n, 'f, 'a> {
         function: &'a Function<'a>,
         scope: ScopeId,
         place: SourceRange,
-    ) -> Option<Value> {
+    ) -> Option<Referenced> {
         let returned = &function.return_type.as_ref()?.type_annotation;
-        let context = Context { scope, parameters: None, container: place, depth: 0 };
-        match self.module_type(returned, scope)? {
+        let context = Context::new(scope, place);
+        let value = match self.module_type(returned, scope)? {
             ModuleType::Type(ty) => match ty {
                 TSType::TSTypeReference(reference) => self.entity(&reference.type_name, context),
                 TSType::TSImportType(import) => self.import_type(import, context),
                 _ => None,
             },
             ModuleType::Query(name) => self.entity(name, context),
-        }
-        .and_then(|value| match value {
-            Value::Reference(ng_module) => {
-                let ng_module = Referenced { place: Local(place), ..*ng_module };
-                Some(Value::ModuleWithProviders(Box::new(ng_module)))
-            }
+        };
+        match value? {
+            Value::Reference(ng_module) => Some(Referenced { place: Local(place), ..*ng_module }),
             _ => None,
-        })
+        }
     }
 
     /// The type of the NgModule in the type of a `ModuleWithProviders`.
@@ -1189,6 +1200,10 @@ impl<'n, 'f, 'a> Interpreter<'n, 'f, 'a> {
             return dynamic;
         }
         let context = Context { depth: context.depth + 1, ..context };
+        let is_since =
+            |change: fn(&AngularVersion) -> bool| context.is_in_list || self.is_since(change);
+        let reads_intersections = || is_since(AngularVersion::reads_intersection_types);
+        let reads_references = || is_since(AngularVersion::reads_type_references);
         match ty {
             TSType::TSNullKeyword(_) => Value::Null,
             TSType::TSLiteralType(literal) => match &literal.literal {
@@ -1196,10 +1211,9 @@ impl<'n, 'f, 'a> Interpreter<'n, 'f, 'a> {
                 TSLiteral::NumericLiteral(literal) => Value::Number(literal.value),
                 TSLiteral::StringLiteral(literal) => string(literal.value.as_str()),
                 TSLiteral::UnaryExpression(unary) => {
-                    match self.operand(self.visit(&unary.argument, context)) {
-                        Operand::Primitive(value) => {
-                            evaluate_unary(unary.operator, &value).map_or(dynamic, from_primitive)
-                        }
+                    let value = self.visit(&unary.argument, context);
+                    match operators::unary(unary.operator, &value) {
+                        Outcome::Known(value) => from_primitive(value),
                         _ => dynamic,
                     }
                 }
@@ -1216,26 +1230,56 @@ impl<'n, 'f, 'a> Interpreter<'n, 'f, 'a> {
             {
                 self.visit_type(&operator.type_annotation, context)
             }
-            TSType::TSParenthesizedType(inner) => self.visit_type(&inner.type_annotation, context),
-            TSType::TSIntersectionType(intersection) => {
+            TSType::TSParenthesizedType(inner) if reads_intersections() => {
+                self.visit_type(&inner.type_annotation, context)
+            }
+            TSType::TSIntersectionType(intersection) if reads_intersections() => {
                 let values = intersection.types.iter().map(|ty| self.visit_type(ty, context));
                 let mut values = values.filter(|value| match value {
                     Value::Dynamic(_) => false,
                     Value::Reference(referenced) => !self.is_variable(&referenced.symbol),
                     _ => true,
                 });
-                values.next().unwrap_or(dynamic)
+                match values.next() {
+                    None => dynamic,
+                    Some(first) => {
+                        let is_open = |value: &Value| is_open(value) || is_imported(value);
+                        if !is_open(&first) {
+                            return first;
+                        }
+                        let first = std::iter::once(first);
+                        open(Open::Intersection(first.chain(values).collect()))
+                    }
+                }
             }
             TSType::TSTypeQuery(query) => match &query.expr_name {
+                TSTypeQueryExprName::TSImportType(_) if !reads_references() => dynamic,
                 TSTypeQueryExprName::TSImportType(import) => {
                     self.import_type(import, context).unwrap_or(dynamic)
                 }
+                TSTypeQueryExprName::QualifiedName(_)
+                    if !is_since(AngularVersion::reads_qualified_type_queries) =>
+                {
+                    dynamic
+                }
                 name => {
                     let name = name.as_ts_type_name();
-                    name.and_then(|name| self.entity(name, context)).unwrap_or(dynamic)
+                    let mut value = name.and_then(|name| self.entity(name, context));
+                    // `typeof Enum.Member` is the declaration of the member, which has no value.
+                    if let Some(Value::Reference(referenced)) = &mut value
+                        && let SymbolRef { root: Root::Import(import), path } =
+                            &mut referenced.symbol
+                        && !path.is_empty()
+                        && self.names.imported(*import).1.is_some()
+                    {
+                        let path = std::mem::take(path);
+                        let symbol = SymbolRef { root: Root::Import(*import), path };
+                        referenced.symbol = SymbolRef::new(Root::Alias(Box::new(symbol)));
+                    }
+                    value.unwrap_or(dynamic)
                 }
             },
-            TSType::TSTypeReference(reference) => {
+            TSType::TSTypeReference(reference) if reads_references() => {
                 if let TSTypeName::IdentifierReference(id) = &reference.type_name
                     && id.name == "ReturnType"
                     && let Some(arguments) = &reference.type_arguments
@@ -1246,7 +1290,9 @@ impl<'n, 'f, 'a> Interpreter<'n, 'f, 'a> {
                 }
                 self.class_type(&reference.type_name, context).unwrap_or(dynamic)
             }
-            TSType::TSImportType(import) => self.import_type(import, context).unwrap_or(dynamic),
+            TSType::TSImportType(import) if reads_references() => {
+                self.import_type(import, context).unwrap_or(dynamic)
+            }
             _ => dynamic,
         }
     }
@@ -1278,30 +1324,37 @@ impl<'n, 'f, 'a> Interpreter<'n, 'f, 'a> {
         let root = Root::Import(self.names.type_import(import)?);
         let symbol = SymbolRef { root, path: path.into_boxed_slice() };
         let place = Local(context.container);
-        Some(Value::Reference(Box::new(Referenced { symbol, place, is_forward: false })))
+        let (named_by, is_forward) = (None, false);
+        Some(Value::Reference(Box::new(Referenced { symbol, place, named_by, is_forward })))
     }
 
     /// `ReturnType<typeof function>` of a function with the type `ModuleWithProviders<T>`: `T`.
-    fn return_type(&self, function: Referenced, context: Context<'_, 'a>) -> Option<Value> {
-        if matches!(function.symbol.root, Root::Import(_) | Root::Foreign { .. }) {
-            return Some(Value::Call(Box::new(function)));
+    fn return_type(&self, mut function: Referenced, context: Context<'_, 'a>) -> Option<Value> {
+        // It can be a static member of an imported class.
+        if let Root::Alias(symbol) = function.symbol.root {
+            function.symbol = *symbol;
+        }
+        if function.symbol.root.is_imported() {
+            return Some(open(Open::ReturnType(function)));
         }
         let (function, scope) = self.function(&function.symbol, context.scope)?;
-        self.module_with_providers(function, scope, context.container)
+        let ng_module = self.module_with_providers(function, scope, context.container)?;
+        Some(Value::ModuleWithProviders(Box::new(ng_module)))
     }
 
-    /// The class that a type names. A name that is imported could be another type.
+    /// The class that a type names. What an imported name is only another file says.
     fn class_type(&self, name: &'a TSTypeName<'a>, context: Context<'_, 'a>) -> Option<Value> {
-        match self.entity(name, context)? {
-            Value::Reference(referenced) => {
-                let root = &referenced.symbol.root;
-                let is_class = match root {
-                    Root::Class(_) => referenced.symbol.path.is_empty(),
-                    Root::Import(_) | Root::Foreign { .. } | Root::Global(_) => true,
-                    Root::Declaration(_) | Root::TypeParameter(_) => false,
-                };
-                is_class.then_some(Value::Reference(referenced))
+        let value = match name {
+            TSTypeName::IdentifierReference(id) => {
+                let root = self.names.type_root(context.scope, id.name.as_str());
+                Value::reference(root, context.container)
             }
+            name => self.entity(name, context)?,
+        };
+        let Value::Reference(class) = value else { return None };
+        match &class.symbol.root {
+            Root::Class(_) if class.symbol.path.is_empty() => Some(Value::Reference(class)),
+            Root::Import(_) | Root::Alias(_) => Some(open(Open::ClassType(*class))),
             _ => None,
         }
     }
@@ -1312,7 +1365,7 @@ impl<'n, 'f, 'a> Interpreter<'n, 'f, 'a> {
             TSTypeName::IdentifierReference(id) => Some(self.declared(id.name.as_str(), context)),
             TSTypeName::QualifiedName(entity) => {
                 let member = entity.right.name.as_str();
-                if let Some(blocks) = self.namespace(&entity.left, context.scope, 0) {
+                if let Some(blocks) = self.names.namespace(&entity.left, context.scope) {
                     return Some(self.declared_in(member, &blocks, context));
                 }
                 match self.entity(&entity.left, context)? {
@@ -1329,60 +1382,6 @@ impl<'n, 'f, 'a> Interpreter<'n, 'f, 'a> {
         let declared = self.names.bindings(ScopeId::FILE).get(name.as_str());
         matches!(declared.and_then(|declared| declared.value), Some(Bound::Variable { .. }))
     }
-
-    /// The value of something that another file decides, if that is known.
-    pub fn closed(&self, value: Value) -> Value {
-        self.from_start(|| self.close(value))
-    }
-
-    fn close(&self, value: Value) -> Value {
-        let Some(others) = self.others else { return value };
-        let known = match &value {
-            Value::Reference(referenced) if is_open(&value) => others.value(&referenced.symbol),
-            Value::Call(called) => others.call(&called.symbol, &[]),
-            Value::Pending => None,
-            Value::Circular => Some(value),
-            _ => return value,
-        };
-        self.foreign(known)
-    }
-
-    /// Whether a value is true in a condition.
-    fn truth(&self, value: Value) -> Result<bool, Value> {
-        let value = match value {
-            Value::Reference(_) if self.others.is_some() => match self.close(value) {
-                Value::Reference(_) => return Ok(true),
-                value => value,
-            },
-            value => self.close(value),
-        };
-        match value {
-            Value::Dynamic(_) => Err(UNKNOWN),
-            value if is_open(&value) => Err(Value::Pending),
-            Value::Null | Value::Undefined => Ok(false),
-            Value::Boolean(value) => Ok(value),
-            Value::Number(value) => Ok(value != 0.0 && !value.is_nan()),
-            Value::String(value) => Ok(!value.is_empty()),
-            _ => Ok(true),
-        }
-    }
-
-    /// The primitive value of an operand (`literal`).
-    fn operand(&self, value: Value) -> Operand {
-        let value = match self.close(value) {
-            Value::EnumMember { value, .. } => *value,
-            value => value,
-        };
-        match value {
-            Value::Null => Operand::Primitive(Primitive::Null),
-            Value::Undefined => Operand::Primitive(Primitive::Undefined),
-            Value::Boolean(value) => Operand::Primitive(Primitive::Bool(value)),
-            Value::Number(value) => Operand::Primitive(Primitive::Number(value)),
-            Value::String(value) => Operand::Primitive(Primitive::String(value.to_string())),
-            value if self.others.is_none() && is_open(&value) => Operand::Pending,
-            _ => Operand::Dynamic,
-        }
-    }
 }
 
 /// The type of the NgModule of a `ModuleWithProviders`.
@@ -1392,50 +1391,15 @@ enum ModuleType<'a> {
     Query(&'a TSTypeName<'a>),
 }
 
-/// The entries of a `Map`.
-#[derive(Default)]
-struct Entries {
-    entries: Vec<(Name, Value)>,
-    /// The places of the entries, once there are many.
-    places: FxHashMap<Name, usize>,
-}
-
-impl Entries {
-    fn set(&mut self, name: Name, value: Value) {
-        const MANY: usize = 16;
-        let count = self.entries.len();
-        let known = if count < MANY {
-            self.entries.iter().position(|(known, _)| *known == name)
-        } else {
-            if self.places.is_empty() {
-                let names = self.entries.iter().map(|(name, _)| name.clone());
-                self.places = names.zip(0..).collect();
-            }
-            self.places.get(&name).copied()
-        };
-        if let Some(known) = known {
-            self.entries[known].1 = value;
-            return;
-        }
-        if count >= MANY {
-            self.places.insert(name.clone(), count);
-        }
-        self.entries.push((name, value));
-    }
-
-    fn finish(self) -> Box<[(Name, Value)]> {
-        self.entries.into_boxed_slice()
-    }
-}
-
 /// A dynamic value inside of an expression. The expression around it gives it a place.
-const UNKNOWN: Value = Value::Dynamic(Local(SourceRange { start: 0, end: 0 }));
+const UNKNOWN: Value = Value::UNKNOWN;
 
 fn string(text: Option<&str>) -> Value {
     text.map_or(UNKNOWN, |text| Value::String(Name::from(text)))
 }
 
-fn from_primitive(value: Primitive) -> Value {
+/// A primitive value.
+pub fn from_primitive(value: Primitive) -> Value {
     match value {
         Primitive::Null => Value::Null,
         Primitive::Undefined => Value::Undefined,
@@ -1445,19 +1409,134 @@ fn from_primitive(value: Primitive) -> Value {
     }
 }
 
+fn properties(entries: Entries<Value>) -> impl Iterator<Item = Property> {
+    let entries = entries.finish().into_iter();
+    entries.map(|(name, value)| Property::Entry { key: Value::String(name), value })
+}
+
 fn length<T>(values: &[T]) -> u32 {
     u32::try_from(values.len()).unwrap_or(u32::MAX)
 }
 
-/// Whether another file decides what a value is.
-pub fn is_open(value: &Value) -> bool {
-    match value {
-        Value::Reference(referenced) => {
-            matches!(referenced.symbol.root, Root::Import(_) | Root::Foreign { .. })
+fn open(operation: Open) -> Value {
+    Value::Open(Box::new(operation))
+}
+
+fn or_open(outcome: Outcome<Primitive>, operation: impl FnOnce() -> Open) -> Value {
+    match outcome {
+        Outcome::Known(value) => from_primitive(value),
+        Outcome::Open => open(operation()),
+        Outcome::Dynamic => UNKNOWN,
+    }
+}
+
+/// The place in an array, unless the number is none.
+pub fn array_index(index: f64) -> Option<usize> {
+    #[expect(
+        clippy::cast_possible_truncation,
+        clippy::cast_sign_loss,
+        reason = "it is a small integer"
+    )]
+    (index.fract() == 0.0 && (0.0..1e9).contains(&index)).then_some(index as usize)
+}
+
+/// `array.slice()`, `array.concat(...)` and `string.concat(...)` (`KnownFn`). `None` if an argument
+/// is open.
+fn call_of_known_function(object: &Value, name: &str, arguments: &[Value]) -> Option<Value> {
+    Some(match (object, name) {
+        (Value::Array(values), "slice") if arguments.is_empty() => Value::Array(values.clone()),
+        (Value::Array(values), "concat") => {
+            let mut values = values.to_vec();
+            for argument in arguments {
+                match argument {
+                    Value::Array(more) => values.extend_from_slice(more),
+                    // Only an array is spread, and nobody knows yet whether it is one.
+                    argument if is_open(argument) => return None,
+                    Value::Function(function) => values.push(Value::Dynamic(function.place)),
+                    argument => values.push(argument.clone()),
+                }
+            }
+            Value::Array(values.into_boxed_slice())
         }
-        Value::Call(_) | Value::Spread(_) | Value::Pending => true,
+        (Value::String(text), _) => {
+            let mut text = text.to_string();
+            let mut has_open = false;
+            for argument in arguments {
+                match operators::text(argument) {
+                    Outcome::Known(argument) => text.push_str(&argument),
+                    Outcome::Open => has_open = true,
+                    Outcome::Dynamic => return Some(UNKNOWN),
+                }
+            }
+            if has_open {
+                return None;
+            }
+            Value::String(Name::from(text))
+        }
+        _ => UNKNOWN,
+    })
+}
+
+/// Whether a member is one of the functions that upstream has itself.
+fn is_known_function(member: &Open) -> bool {
+    match member {
+        Open::Member { object: Value::Array(_), name } => name == "slice" || name == "concat",
+        Open::Member { object: Value::String(_), name } => name == "concat",
         _ => false,
     }
+}
+
+/// Whether an operation can have a class or a function as its value, other than a parameter: that
+/// keeps its name itself.
+fn is_reference_possible(operation: &Open) -> bool {
+    match operation {
+        Open::Member { .. } => !is_known_function(operation),
+        Open::Element { .. }
+        | Open::Call { .. }
+        | Open::Conditional { .. }
+        | Open::Logical { .. }
+        | Open::Argument { .. }
+        | Open::Intersection(_)
+        | Open::Returned { .. }
+        | Open::ReturnType(_)
+        | Open::ClassType(_) => true,
+        // The reference of a `forwardRef` is synthetic.
+        Open::Parameter { .. }
+        | Open::Named { .. }
+        | Open::Unary { .. }
+        | Open::Binary { .. }
+        | Open::Template { .. }
+        | Open::Object(_)
+        | Open::ForwardRef(_) => false,
+    }
+}
+
+impl operators::Evaluated for Value {
+    fn operand(&self) -> Operand<'_, Self> {
+        match self {
+            Self::Null => Operand::Null,
+            Self::Undefined => Operand::Undefined,
+            Self::Boolean(value) => Operand::Boolean(*value),
+            Self::Number(value) => Operand::Number(*value),
+            Self::String(value) => Operand::String(value),
+            Self::Array(values) => Operand::List(values),
+            Self::EnumMember { value, .. } => Operand::EnumMember(value),
+            Self::Object(_) => Operand::Object,
+            Self::Reference(referenced) if referenced.symbol.root.is_imported() => Operand::Open,
+            Self::Reference(_) => Operand::Object,
+            Self::Open(operation) if is_known_function(operation) => Operand::Object,
+            // Who asks decides whether it is dynamic.
+            Self::ModuleWithProviders(_) | Self::Open(_) | Self::Spread(_) | Self::Circular => {
+                Operand::Open
+            }
+            Self::Function(_) | Self::Dynamic(_) => Operand::Dynamic,
+        }
+    }
+}
+
+/// Whether another file decides what a value is.
+pub fn is_open(value: &Value) -> bool {
+    matches!(value.operand(), Operand::Open)
 }
 
 /// Whether a value has something in it that another file decides.
@@ -1470,31 +1549,116 @@ pub fn has_open(value: &Value) -> bool {
     }
 }
 
-/// Whether a value has something in it that is computed with a value of another file.
+fn is_spread(value: &Value) -> bool {
+    matches!(value, Value::Spread(_))
+}
+
+/// Whether a value has something in it that is computed with a value of another file. A name alone
+/// is not.
 pub fn is_pending(value: &Value) -> bool {
     match value {
-        Value::Pending => true,
+        Value::Open(_) | Value::Spread(_) => is_open(value),
         Value::Array(values) => values.iter().any(is_pending),
-        Value::Spread(spread) => is_pending(&spread.value),
         Value::Object(entries) => entries.iter().any(|(_, value)| is_pending(value)),
         Value::EnumMember { value, .. } => is_pending(value),
         _ => false,
     }
 }
 
-/// Whether a value has something in it that cannot be evaluated.
-pub fn is_dynamic(value: &Value) -> bool {
+/// Whether a value has a parameter of the function in it whose body it is.
+fn has_parameter(value: &Value) -> bool {
     match value {
-        Value::Dynamic(_) => true,
-        Value::Array(values) => values.iter().any(is_dynamic),
-        Value::Spread(spread) => is_dynamic(&spread.value),
-        Value::Object(entries) => entries.iter().any(|(_, value)| is_dynamic(value)),
+        Value::Array(values) => values.iter().any(has_parameter),
+        Value::Spread(spread) => has_parameter(&spread.value),
+        Value::Object(entries) => entries.iter().any(|(_, value)| has_parameter(value)),
+        Value::EnumMember { value, .. } => has_parameter(value),
+        Value::Open(operation) => match &**operation {
+            Open::Parameter { .. } => true,
+            Open::Member { object: value, .. }
+            | Open::Named { value, .. }
+            | Open::Unary { value, .. }
+            | Open::ForwardRef(value)
+            | Open::Returned { value, .. } => has_parameter(value),
+            Open::Binary { first, operations } => {
+                has_parameter(first) || operations.iter().any(|(_, value)| has_parameter(value))
+            }
+            Open::Element { object: left, key: right }
+            | Open::Logical { left, right, .. }
+            | Open::Argument { value: left, default: right } => {
+                has_parameter(left) || has_parameter(right)
+            }
+            Open::Call { function, arguments, .. } => {
+                has_parameter(function) || arguments.iter().any(has_parameter)
+            }
+            Open::Conditional { test, yes, no } => {
+                has_parameter(test) || has_parameter(yes) || has_parameter(no)
+            }
+            Open::Template { parts, .. } => parts.iter().any(|(_, value)| has_parameter(value)),
+            Open::Object(properties) => properties.iter().any(|property| match property {
+                Property::Entry { key, value } => has_parameter(key) || has_parameter(value),
+                Property::Spread(value) => has_parameter(value),
+            }),
+            Open::Intersection(values) => values.iter().any(has_parameter),
+            Open::ReturnType(_) | Open::ClassType(_) => false,
+        },
         _ => false,
     }
 }
 
-fn binds(pattern: &BindingPattern<'_>, name: &str) -> bool {
-    pattern.any_binding_identifiers(&mut |id| id.name == name)
+/// A parameter of a function.
+struct ParameterNode<'a> {
+    /// The pattern. `None` for a `this`, which is a parameter for TypeScript.
+    pattern: Option<&'a BindingPattern<'a>>,
+    default: Option<&'a Expression<'a>>,
+    is_rest: bool,
+}
+
+impl<'a> ParameterNode<'a> {
+    /// Gives the name of the parameter its value. Upstream knows none of those in a pattern.
+    fn bind(&self, value: impl FnOnce(&'a str) -> Value, names: &mut FxHashMap<&'a str, Value>) {
+        match self.pattern {
+            Some(BindingPattern::BindingIdentifier(id)) => {
+                names.insert(id.name.as_str(), value(id.name.as_str()));
+            }
+            Some(pattern) => add_names(pattern, &mut |name| {
+                names.insert(name, UNKNOWN);
+            }),
+            None => {}
+        }
+    }
+}
+
+fn parameters_of<'a>(function: &'a Function<'a>) -> impl Iterator<Item = ParameterNode<'a>> {
+    let this = function.this_param.as_ref();
+    let this = this.map(|_| ParameterNode { pattern: None, default: None, is_rest: false });
+    let rest = function.params.rest.as_ref().map(|rest| ParameterNode {
+        pattern: Some(&rest.rest.argument),
+        default: None,
+        is_rest: true,
+    });
+    let items = function.params.items.iter().map(|parameter| ParameterNode {
+        pattern: Some(&parameter.pattern),
+        default: parameter.initializer.as_deref(),
+        is_rest: false,
+    });
+    this.into_iter().chain(items).chain(rest)
+}
+
+/// The name of a member of an enum.
+pub fn enum_member_name<'a>(name: &TSEnumMemberName<'a>) -> Option<&'a str> {
+    match name {
+        TSEnumMemberName::Identifier(id) => Some(id.name.as_str()),
+        TSEnumMemberName::String(name) | TSEnumMemberName::ComputedString(name) => {
+            name.value.as_str()
+        }
+        TSEnumMemberName::ComputedTemplateString(template) => {
+            template.quasis.first().and_then(|quasi| quasi.value.cooked?.as_str())
+        }
+    }
+}
+
+fn is_imported(value: &Value) -> bool {
+    matches!(value, Value::Reference(referenced) if referenced.symbol.root.is_imported())
 }
 
 /// The `return` of a body, if it has nothing else.

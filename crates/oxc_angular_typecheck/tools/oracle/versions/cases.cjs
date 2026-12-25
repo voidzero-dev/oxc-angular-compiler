@@ -1925,4 +1925,11 @@ export declare class LibModule {
     changes: [],
     files: main('', { metadata: " host: { '[title]': 'a | b' }," }),
   },
+  {
+    name: 'markers of interpolations',
+    changes: [],
+    files: main('<b title="a [[ missing ]] {{ missing }}">[[ missing ]]</b>', {
+      metadata: "\n  // @ts-expect-error\n  interpolation: ['[[', ']]'],",
+    }),
+  },
 ]

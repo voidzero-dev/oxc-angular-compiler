@@ -246,9 +246,16 @@ impl<'a> ImportsCheck<'_, 'a> {
             let source_node = sources.as_ref().and_then(|sources| sources[index]);
             let source = source_node.and_then(|node| node.expr);
             let element = elements.map(|elements| Node::of_element(&elements[index]));
-            let value = match value {
-                Value::Forward(class) => class,
-                value => value,
+            let (value, source) = match value {
+                Value::Forward(class) => {
+                    let call = source.map(|source| self::source(source, self.consts));
+                    let forward = call.and_then(|call| match call {
+                        Expression::CallExpression(call) => forward_ref_target(call, self.consts),
+                        _ => None,
+                    });
+                    (&**class, forward)
+                }
+                value => (value, source),
             };
             self.trail.indices.push(index);
             let call = source.and_then(|source| outside_call(value, source, true, self.consts));
@@ -746,7 +753,7 @@ impl Trail {
         evaluator: &Evaluator<'_, 'a>,
     ) -> bool {
         match value {
-            Value::Dynamic | Value::Function(_) | Value::Forward(_) => {
+            Value::Dynamic | Value::Function(_) | Value::ForeignFunction(_) | Value::Forward(_) => {
                 self.with_keys(|keys| self.tracer(evaluator).is_certain(list, keys))
             }
             value => !value.is_dynamic() && !value.is_import(),
@@ -862,43 +869,68 @@ pub fn schemas_error<'a>(
     context: &str,
     consts: &StringConsts<'a>,
 ) -> Option<FatalError> {
-    let evaluator = Evaluator::this_file(consts);
+    if consts.skips_schemas() {
+        return None;
+    }
+    let evaluator = Evaluator::new(consts);
     let value = evaluator.evaluate(expr);
     let whole = &value;
     let error = |message: &str, value: &Value<'a>| {
         let error = value.wrong_type_error(message, expr.span(), consts.scope());
         Some(if std::ptr::eq(value, whole) { error.traced(value, expr, &evaluator) } else { error })
     };
+    let invalid = |index: usize, name: &str, schema: &Value<'a>| {
+        let message = format!("'{name}' is not a valid {context} schema");
+        let error = schema.wrong_type_error(&message, expr.span(), consts.scope());
+        Some(error.traced_part(schema, expr, &[&index.to_string()], &evaluator))
+    };
     let is_angular = |local: Option<&str>| {
         local
             .and_then(|name| consts.scope().import(name))
             .is_some_and(|import| import.module == crate::r3::CORE)
     };
+    // The index has read the other files, and what has no value here has none for ngtsc.
+    let is_final = consts.knows_all();
     let Value::Array(schemas) = &value else {
         let is_known = match &value {
             Value::Reference { kind: RefKind::Import { local, namespace, .. }, .. } => {
                 is_angular(local.or(*namespace))
             }
-            value => Trail::default().is_certain(value, expr, &evaluator),
+            value => consts.checks_only() || Trail::default().is_certain(value, expr, &evaluator),
         };
-        return is_known
+        return (is_final || is_known)
             .then(|| error(&format!("{context}.schemas must be an array"), &value))
             .flatten();
     };
     for (index, schema) in schemas.iter().enumerate() {
         match schema {
-            Value::Reference { name, kind: RefKind::Import { local, namespace, .. } } => {
+            // ngtsc also looks at the module by which it's known, not only at its name.
+            Value::Reference { name, kind: RefKind::Import { target: Some(target), .. } } => {
+                let name = target.declared_name().unwrap_or(name);
+                if target.owner.as_deref() != Some(crate::r3::CORE) {
+                    return error(
+                        &format!("{context}.schemas must be an array of schemas"),
+                        &value,
+                    );
+                }
+                if !matches!(name, "CUSTOM_ELEMENTS_SCHEMA" | "NO_ERRORS_SCHEMA") {
+                    return invalid(index, name, schema);
+                }
+            }
+            Value::Reference { name, kind: RefKind::Import { local, namespace, .. } }
+                if !is_final =>
+            {
                 // Another file may export one of Angular's.
                 if !is_angular(local.or(*namespace)) {
                     return None;
                 }
                 if !matches!(name.as_str(), "CUSTOM_ELEMENTS_SCHEMA" | "NO_ERRORS_SCHEMA") {
-                    let message = format!("'{name}' is not a valid {context} schema");
-                    return error(&message, schema);
+                    return invalid(index, name, schema);
                 }
             }
             schema
                 if schema.is_dynamic()
+                    && !consts.checks_only()
                     && !(Trail { indices: vec![index], ..Trail::default() })
                         .is_certain(schema, expr, &evaluator) =>
             {

@@ -15,29 +15,38 @@ use std::rc::Rc;
 
 use oxc_allocator::Allocator;
 use oxc_angular_binder::offsets::SourceRange;
+use oxc_angular_compiler::AngularVersion;
 use oxc_angular_compiler::component::metadata_reader::{
-    Primitive, evaluate_binary, evaluate_unary, number_to_string, type_declaration,
+    Primitive, evaluate_binary, number_to_string, type_declaration,
 };
 use oxc_angular_compiler::parser::MAX_CALL_STACK_ERROR;
 use oxc_ast::AstKind;
 use oxc_ast::ast::{
-    Argument, ArrayExpressionElement, BindingPattern, CallExpression, ChainElement,
-    ExportDefaultDeclarationKind, Expression, Function, LogicalOperator, ObjectPropertyKind,
-    PropertyKey, Statement, TSEnumMemberName, TSLiteral, TSSignature, TSType, TSTypeName,
-    TSTypeOperatorOperator, VariableDeclarator,
+    Argument, ArrayExpressionElement, BindingPattern, CallExpression, ChainElement, Class,
+    Expression, Function, LogicalOperator, ObjectPropertyKind, PropertyKey, Statement,
+    TSImportEqualsDeclaration, TSLiteral, TSSignature, TSType, TSTypeName, TSTypeOperatorOperator,
+    TSTypeQueryExprName, VariableDeclarator,
 };
 use oxc_ast_visit::{Visit, walk};
 use oxc_span::{GetSpan, Span};
 use oxc_str::JSStr;
 use rustc_hash::FxHashMap;
 
-use super::names::{Bound, CORE, Meaning, Names, ScopeId, StaticNode, add_names, static_members};
-use super::values::{expand_forward_ref, returned};
+use super::declarations::assigned_exports;
+use super::host_bindings::computed_name;
+use super::names::{
+    AliasTarget, Bound, CORE, ElementKey, Meaning, Names, ScopeId, StaticNode, add_names,
+    entity_name, path_to_binding, static_members,
+};
+use super::values::{enum_member_name, expand_forward_ref, returned};
 use crate::diagnostics::{Diagnostic, RelatedInformation, UNKNOWN_ERROR_CODE};
 use crate::ids::{ClassId, FileId};
+use crate::operators::{self, Evaluated, Operand, Outcome};
 use crate::parsed::ParsedFile;
-use crate::project::{Project, SymbolKind};
-use crate::record::{DeclarationKind, Name, Place, Root, SymbolRef};
+use crate::project::{Project, Symbol, SymbolKind};
+use crate::record::{
+    Declaration, DeclarationKind, Local, Name, Place, Root, StaticMember, SymbolRef,
+};
 use crate::reference::Owner;
 
 /// How deep expressions are followed through constants, functions and files.
@@ -95,12 +104,16 @@ pub enum Explained {
     Array(Vec<Self>),
     /// An object, or an enum.
     Object(Vec<(String, Self)>),
-    /// The exports of a file (`ResolvedModule`).
-    Module(FileId),
+    /// The exports of a file (`ResolvedModule`), and the module by which it is known.
+    Module(FileId, Option<String>),
     /// A member of an enum.
     EnumMember {
         /// The enum.
         of: String,
+        /// The name in the enum.
+        name: String,
+        /// Where the name is.
+        place: Node,
         /// Its value.
         value: Box<Self>,
     },
@@ -140,8 +153,11 @@ pub enum Target {
     Function(ScopeId, String),
     /// A static method.
     Method(ClassId, String),
-    /// Something else.
+    /// Another variable or type.
     Other,
+    /// What upstream takes for no declaration: a namespace, a parameter, or a static property
+    /// without a value.
+    Node,
 }
 
 /// `DynamicValue`
@@ -503,7 +519,7 @@ impl Frame<'_, '_, '_, '_> {
             Expression::Identifier(id) => self.identifier(&id.name, id.span, context),
             Expression::StaticMemberExpression(member) => {
                 let object = self.visit(&member.object, context);
-                self.access(span, object, member.property.name.as_str(), context)
+                self.access(span, object, member.property.name.as_str())
             }
             Expression::ComputedMemberExpression(member) => {
                 let object = self.visit(&member.object, context);
@@ -515,7 +531,7 @@ impl Frame<'_, '_, '_, '_> {
                 ChainElement::TSNonNullExpression(inner) => self.visit(&inner.expression, context),
                 ChainElement::StaticMemberExpression(member) => {
                     let object = self.visit(&member.object, context);
-                    self.access(span, object, member.property.name.as_str(), context)
+                    self.access(span, object, member.property.name.as_str())
                 }
                 ChainElement::ComputedMemberExpression(member) => {
                     let object = self.visit(&member.object, context);
@@ -525,26 +541,32 @@ impl Frame<'_, '_, '_, '_> {
             },
             Expression::ConditionalExpression(conditional) => {
                 let condition = self.visit(&conditional.test, context);
-                if matches!(condition, Explained::Dynamic(_)) {
-                    return self.input(span, condition);
+                match operators::truth(&condition) {
+                    Outcome::Known(true) => self.visit(&conditional.consequent, context),
+                    Outcome::Known(false) => self.visit(&conditional.alternate, context),
+                    _ => self.input(span, condition),
                 }
-                let is_true = condition.is_true();
-                let chosen = if is_true { &conditional.consequent } else { &conditional.alternate };
-                self.visit(chosen, context)
             }
             Expression::UnaryExpression(unary) => {
+                if !operators::has_unary(unary.operator) {
+                    return self.dynamic(span, Reason::Unsupported);
+                }
                 let value = self.visit(&unary.argument, context);
-                match literal(value, || self.unknown(span)) {
-                    Ok(value) => evaluate_unary(unary.operator, &value)
-                        .map_or_else(|| self.dynamic(span, Reason::Unsupported), from_primitive),
-                    Err(value) => self.input(span, *value),
+                match operators::unary(unary.operator, &value) {
+                    Outcome::Known(value) => from_primitive(value),
+                    _ => self.input(span, value),
                 }
             }
             Expression::BinaryExpression(binary) => {
+                if !operators::has_binary(binary.operator) {
+                    return self.dynamic(span, Reason::Unsupported);
+                }
                 // The left operand can be a sum of thousands of others.
                 let mut operations = vec![binary];
                 let mut first = &binary.left;
-                while let Expression::BinaryExpression(binary) = first {
+                while let Expression::BinaryExpression(binary) = first
+                    && operators::has_binary(binary.operator)
+                {
                     operations.push(binary);
                     first = &binary.left;
                 }
@@ -573,15 +595,12 @@ impl Frame<'_, '_, '_, '_> {
                 }
                 let left = self.visit(&logical.left, context);
                 let right = self.visit(&logical.right, context);
-                let is_dynamic = |value: &Explained| matches!(value, Explained::Dynamic(_));
-                if is_dynamic(&left) {
-                    self.input(span, left)
-                } else if is_dynamic(&right) {
-                    self.input(span, right)
-                } else if left.is_true() == (logical.operator == LogicalOperator::And) {
-                    right
-                } else {
-                    left
+                let is_and = logical.operator == LogicalOperator::And;
+                match operators::takes_right(is_and, &left, &right) {
+                    Outcome::Known(true) => right,
+                    Outcome::Known(false) => left,
+                    _ if matches!(left, Explained::Dynamic(_)) => self.input(span, left),
+                    _ => self.input(span, right),
                 }
             }
             Expression::ParenthesizedExpression(inner) => self.visit(&inner.expression, context),
@@ -611,7 +630,9 @@ impl Frame<'_, '_, '_, '_> {
         let (name, value) = match property {
             ObjectPropertyKind::ObjectProperty(property) => {
                 let Some(name) = self.key(&property.key, context) else {
-                    let name = self.dynamic(property.key.span(), Reason::String);
+                    let text = self.names.file.text;
+                    let range = computed_name(text, property.span, &property.key);
+                    let name = self.dynamic(range.unwrap_or(property.key.span()), Reason::String);
                     return Err(Box::new(self.input(object, name)));
                 };
                 let value = match &property.value {
@@ -630,10 +651,10 @@ impl Frame<'_, '_, '_, '_> {
                         }
                         Ok(())
                     }
-                    Explained::Module(file) => {
-                        let exports = self.explainer.project.exports(file);
-                        for name in exports.ordered_names() {
-                            let value = self.export(file, name, context);
+                    Explained::Module(file, owner) => {
+                        let project = self.explainer.project;
+                        for name in project.exports(file).ordered_names() {
+                            let value = self.export(file, name, owner.as_deref());
                             set(entries, name.to_string(), value);
                         }
                         Ok(())
@@ -697,10 +718,12 @@ impl Frame<'_, '_, '_, '_> {
                 self.bound(name, bound, span, &Context { scope, ..context.clone() })
             }
             Meaning::Import(import) => {
-                let value = self.imported(import, &[], context);
+                let value = self.imported(&SymbolRef::new(Root::Import(import)), context);
                 value.unwrap_or_else(|| self.dynamic(span, Reason::UnknownIdentifier))
             }
-            Meaning::Parameter => self.reference(name, span, span, context),
+            Meaning::Parameter => {
+                with_target(self.reference(name, span, span, context), Target::Node)
+            }
             Meaning::Unknown if name == "undefined" => Explained::Undefined,
             Meaning::Unknown => {
                 let project = self.explainer.project;
@@ -739,12 +762,34 @@ impl Frame<'_, '_, '_, '_> {
         })
     }
 
-    /// What an import leads to, or an export of the module that is imported as a namespace. `None`
-    /// if there is no such thing.
-    fn imported(&self, import: u32, path: &[Name], context: &Context<'_>) -> Option<Explained> {
-        let symbol = SymbolRef { root: Root::Import(import), path: path.into() };
+    /// What `import A = B.C` names. `None` if there is no such thing.
+    fn alias(
+        &self,
+        import: &TSImportEqualsDeclaration<'_>,
+        span: Span,
+        context: &Context<'_>,
+    ) -> Option<Explained> {
+        let depth = &self.explainer.depth;
+        if depth.get() > MAX_DEPTH {
+            return None;
+        }
+        depth.set(depth.get() + 1);
+        let value = self.names.alias(import, context.scope).and_then(|target| match target {
+            AliasTarget::Name(scope, name) => {
+                Some(self.declared(name, span, &Context { scope, ..context.clone() }))
+            }
+            AliasTarget::Symbol(symbol) => {
+                self.imported(&SymbolRef::new(Root::Alias(Box::new(symbol))), context)
+            }
+        });
+        depth.set(depth.get() - 1);
+        value
+    }
+
+    /// What an import leads to. `None` if there is no such thing.
+    fn imported(&self, symbol: &SymbolRef, context: &Context<'_>) -> Option<Explained> {
         let project = self.explainer.project;
-        let (found, []) = project.resolve_with(self.file, &symbol, &mut |_| {})? else {
+        let (found, []) = project.resolve_with(self.file, symbol, &mut |_| {})? else {
             return None;
         };
         let owner = match found.owner {
@@ -752,13 +797,237 @@ impl Frame<'_, '_, '_, '_> {
             _ => context.owner,
         };
         match found.kind {
-            SymbolKind::Module => Some(Explained::Module(found.file)),
+            SymbolKind::Module => self.symbol(project.whole(found.file, found.owner)?, owner),
+            _ => self.symbol(found, owner),
+        }
+    }
+
+    /// The value of a declaration of another file (`visitDeclaration`).
+    fn symbol(&self, symbol: Symbol<'_>, owner: Option<&str>) -> Option<Explained> {
+        let file = symbol.file;
+        match symbol.kind {
+            SymbolKind::Module => {
+                let json = self.explainer.project.record(file).and_then(|record| record.json);
+                Some(match json {
+                    Some(Local(range)) => {
+                        let node = Node { file, range };
+                        let dynamic = Dynamic { node, container: range, reason: Reason::Unknown };
+                        Explained::Dynamic(Rc::new(dynamic))
+                    }
+                    None => Explained::Module(file, owner.map(str::to_owned)),
+                })
+            }
             SymbolKind::Class(class) => Some(self.class(class, owner)),
-            SymbolKind::Declaration(declaration) => self.explainer.in_file(found.file, |frame| {
-                frame.top_level(&declaration.name, &declaration.kind, owner)
-            }),
+            SymbolKind::Declaration(declaration) => self.declaration(file, declaration, owner),
             SymbolKind::Member(..) | SymbolKind::Global(_) => None,
         }
+    }
+
+    /// Something that a file declares at its top level.
+    fn declaration(
+        &self,
+        file: FileId,
+        declaration: &Declaration,
+        owner: Option<&str>,
+    ) -> Option<Explained> {
+        if let DeclarationKind::Property(Local(range)) = declaration.kind {
+            let node = Node { file, range };
+            // In a JSON file the name is a string.
+            let is_json = self.explainer.project.record(file).is_some_and(|it| it.json.is_some());
+            return Some(Explained::Reference(Reference {
+                name: (!is_json).then(|| declaration.name.to_string()),
+                node,
+                identifier: node,
+                target: Target::Node,
+                named_by: Vec::new(),
+                owner: owner.map(str::to_owned),
+            }));
+        }
+        self.explainer
+            .in_file(file, |frame| frame.top_level(&declaration.name, &declaration.kind, owner))?
+    }
+
+    /// What `export default object.name` names (`getTargetOfAliasLikeExpression`). `None` if there
+    /// is no such thing.
+    fn exported_entity(
+        &self,
+        object: &Expression<'_>,
+        name: &str,
+        context: &Context<'_>,
+    ) -> Option<Explained> {
+        let project = self.explainer.project;
+        match self.names.entity(object, name) {
+            Some(AliasTarget::Name(scope, name)) => {
+                let span = object.span();
+                return Some(self.declared(name, span, &Context { scope, ..context.clone() }));
+            }
+            Some(AliasTarget::Symbol(symbol)) => {
+                let found = project.aliased(self.file, &symbol, &mut |_| {});
+                match found.map(|found| (found, found.kind)) {
+                    Some((_, SymbolKind::Member(class, StaticMember::Method(_)))) => {
+                        return Some(self.static_member(class, name, context.owner));
+                    }
+                    Some((_, SymbolKind::Member(..))) => {}
+                    Some((found, _)) => return self.symbol(found, context.owner),
+                    None => {}
+                }
+            }
+            None => {}
+        }
+        if let Explained::Reference(Reference { target: Target::Class(class), owner, .. }) =
+            self.visit(object, context)
+            && let Explained::Reference(member) = self.static_member(class, name, owner.as_deref())
+            && matches!(member.target, Target::Method(..))
+        {
+            return Some(Explained::Reference(member));
+        }
+        let (node, identifier) = self.property(object, &[name], context.scope)?;
+        Some(Explained::Reference(Reference {
+            name: Some(name.to_owned()),
+            node,
+            identifier,
+            target: Target::Node,
+            named_by: Vec::new(),
+            owner: context.owner.map(str::to_owned),
+        }))
+    }
+
+    /// Where the property of an expression is declared that a path leads to, and its name there.
+    fn property(
+        &self,
+        object: &Expression<'_>,
+        path: &[&str],
+        scope: ScopeId,
+    ) -> Option<(Node, Node)> {
+        let (name, rest) = path.split_first()?;
+        match object {
+            Expression::Identifier(id) => self.property_of(&id.name, path, scope),
+            Expression::StaticMemberExpression(member) => {
+                let path = [&[member.property.name.as_str()], path].concat();
+                self.property(&member.object, &path, scope)
+            }
+            Expression::ParenthesizedExpression(inner) => {
+                self.property(&inner.expression, path, scope)
+            }
+            Expression::TSAsExpression(inner) => self.property(&inner.expression, path, scope),
+            Expression::TSSatisfiesExpression(inner) => {
+                self.property(&inner.expression, path, scope)
+            }
+            Expression::ObjectExpression(object) => {
+                let mut properties =
+                    object.properties.iter().filter_map(|property| match property {
+                        ObjectPropertyKind::ObjectProperty(property) => Some(property),
+                        _ => None,
+                    });
+                let property = properties
+                    .rfind(|it| it.key.static_name().is_some_and(|known| known == *name))?;
+                if rest.is_empty() {
+                    return Some((self.node(property.span), self.node(property.key.span())));
+                }
+                self.property(&property.value, rest, scope)
+            }
+            _ => None,
+        }
+    }
+
+    /// The same for what a name of the file is.
+    fn property_of(&self, object: &str, path: &[&str], scope: ScopeId) -> Option<(Node, Node)> {
+        let (name, rest) = path.split_first()?;
+        let depth = &self.explainer.depth;
+        if depth.get() > MAX_DEPTH {
+            return None;
+        }
+        depth.set(depth.get() + 1);
+        let found = match self.names.value(scope, object) {
+            Meaning::Bound(scope, Bound::Variable { declarator, .. }) => {
+                declarator.init.as_ref().and_then(|value| self.property(value, path, scope))
+            }
+            Meaning::Bound(scope, Bound::Expression(value)) => self.property(value, path, scope),
+            Meaning::Bound(scope, Bound::UnnamedClass(class)) => {
+                self.property_of_class(class, path, scope)
+            }
+            Meaning::Bound(_, Bound::Class(index)) => {
+                let node = self.names.classes.get(index as usize);
+                node.and_then(|node| self.property_of_class(node.class, path, node.scope))
+            }
+            Meaning::Bound(_, Bound::Enum(declaration)) => {
+                let mut members = declaration.body.members.iter();
+                let member = members.find(|member| enum_member_name(&member.id) == Some(*name));
+                member.map(|member| (self.node(member.span), self.node(member.id.span())))
+            }
+            Meaning::Bound(scope, Bound::Namespace(_)) => {
+                let blocks = self.names.namespace_blocks(scope, object);
+                let found = self.names.member_of_namespace(name, &blocks);
+                found.and_then(|(scope, name)| self.property_of(name, rest, scope))
+            }
+            Meaning::Bound(scope, Bound::Alias(import)) => match self.names.alias(import, scope) {
+                Some(AliasTarget::Name(scope, name)) => self.property_of(name, path, scope),
+                Some(AliasTarget::Symbol(SymbolRef {
+                    root: Root::Import(import),
+                    path: names,
+                })) => {
+                    let names = names.iter().map(Name::as_str);
+                    let path = names.chain(path.iter().copied()).collect::<Vec<_>>();
+                    self.property_of_import(import, &path)
+                }
+                _ => None,
+            },
+            Meaning::Import(import) => self.property_of_import(import, path),
+            _ => None,
+        };
+        depth.set(depth.get() - 1);
+        found
+    }
+
+    fn property_of_class(
+        &self,
+        class: &Class<'_>,
+        path: &[&str],
+        scope: ScopeId,
+    ) -> Option<(Node, Node)> {
+        let (name, rest) = path.split_first()?;
+        let mut elements = class.body.body.iter().filter(|it| it.r#static());
+        let element = elements.find(|element| {
+            let key = element.property_key().and_then(PropertyKey::static_name);
+            key.is_some_and(|key| key == *name)
+        })?;
+        if rest.is_empty() {
+            let key = element.property_key()?;
+            return Some((self.node(element.span()), self.node(key.span())));
+        }
+        match static_members(class).into_iter().find(|(known, _)| known == name)? {
+            (_, StaticNode::Value(value)) => self.property(value, rest, scope),
+            _ => None,
+        }
+    }
+
+    fn property_of_import(&self, import: u32, path: &[&str]) -> Option<(Node, Node)> {
+        let project = self.explainer.project;
+        // What is in a namespace is also only found by the name of that.
+        for (index, _) in path.iter().enumerate() {
+            let (modules, rest) = path.split_at(index);
+            let modules = modules.iter().map(|&name| Name::from(name)).collect();
+            let symbol = SymbolRef { root: Root::Import(import), path: modules };
+            let (found, _) = project.resolve_with(self.file, &symbol, &mut |_| {})?;
+            return match found.kind {
+                SymbolKind::Module => continue,
+                SymbolKind::Declaration(Declaration { name, .. }) => {
+                    let find = |frame: &Frame<'_, '_, '_, '_>| {
+                        frame.property_of(name, rest, ScopeId::FILE)
+                    };
+                    self.explainer.in_file(found.file, find)?
+                }
+                SymbolKind::Class(ClassId { file, index }) => {
+                    let find = |frame: &Frame<'_, '_, '_, '_>| {
+                        let node = frame.names.classes.get(index as usize)?;
+                        frame.property_of_class(node.class, rest, node.scope)
+                    };
+                    self.explainer.in_file(file, find)?
+                }
+                SymbolKind::Member(..) | SymbolKind::Global(_) => None,
+            };
+        }
+        None
     }
 
     fn class(&self, class: ClassId, owner: Option<&str>) -> Explained {
@@ -774,57 +1043,44 @@ impl Frame<'_, '_, '_, '_> {
     }
 
     /// Something that the file declares at its top level, for another file.
-    fn top_level(&self, name: &str, kind: &DeclarationKind, owner: Option<&str>) -> Explained {
+    fn top_level(
+        &self,
+        name: &str,
+        kind: &DeclarationKind,
+        owner: Option<&str>,
+    ) -> Option<Explained> {
         let program = self.names.file.program;
         let context = Context { scope: ScopeId::FILE, parameters: None, owner };
-        match self.names.value(ScopeId::FILE, name) {
-            Meaning::Bound(scope, bound) if !matches!(kind, DeclarationKind::Type) => {
+        Some(match self.names.value(ScopeId::FILE, name) {
+            Meaning::Bound(_, Bound::Expression(expression))
+                if let Some((object, name)) = entity_name(expression) =>
+            {
+                return self.exported_entity(object, name, &context);
+            }
+            Meaning::Bound(scope, bound)
+                if !matches!(kind, DeclarationKind::Type)
+                    || matches!(bound, Bound::UnnamedClass(_)) =>
+            {
                 self.bound(name, bound, program.span, &Context { scope, ..context })
             }
-            _ => self.exported(name, &context).unwrap_or_else(|| {
+            _ if name == "export="
+                && let Some(assignment) = program.body.iter().find_map(assigned_exports) =>
+            {
+                let node = self.node(assignment.span);
+                Explained::Reference(Reference {
+                    name: None,
+                    node,
+                    identifier: node,
+                    target: Target::Node,
+                    named_by: Vec::new(),
+                    owner: owner.map(str::to_owned),
+                })
+            }
+            _ => {
                 let span = type_declaration(program, &[name]).unwrap_or(program.span);
                 self.reference(name, span, span, &context)
-            }),
-        }
-    }
-
-    /// The value of an `export default` or `export =` without a name.
-    fn exported(&self, name: &str, context: &Context<'_>) -> Option<Explained> {
-        let anonymous = |start: u32, end: u32| {
-            let span = Span::new(start, end);
-            let Explained::Reference(reference) = self.reference(name, span, span, context) else {
-                unreachable!("it is a reference");
-            };
-            Explained::Reference(Reference { name: None, ..reference })
-        };
-        let (span, value) =
-            self.names.file.program.body.iter().find_map(|statement| match statement {
-                Statement::ExportDefaultDeclaration(export) if name == "default" => {
-                    Some((export.span, &export.declaration))
-                }
-                _ => None,
-            })?;
-        match value {
-            ExportDefaultDeclarationKind::ClassDeclaration(class) => {
-                let start = class.decorators.first().map_or(span.start, |it| it.span.start);
-                Some(anonymous(start.min(span.start), span.end))
             }
-            ExportDefaultDeclarationKind::FunctionDeclaration(_) => {
-                Some(anonymous(span.start, span.end))
-            }
-            value => {
-                let value = value.as_expression()?;
-                let node = self.node(value.span());
-                let path = &self.explainer.path;
-                if path.borrow().contains(&node) {
-                    return Some(self.unknown(value.span()));
-                }
-                path.borrow_mut().push(node);
-                let value = self.visit(value, context);
-                path.borrow_mut().pop();
-                Some(value)
-            }
-        }
+        })
     }
 
     /// The value of a declaration in the scope of the context. `span` is what leads to it.
@@ -836,25 +1092,33 @@ impl Frame<'_, '_, '_, '_> {
             Bound::Class(index) => self.class(ClassId { file: self.file, index }, context.owner),
             Bound::Enum(declaration) => {
                 let of = declaration.id.name.as_str();
+                let members = &declaration.body.members;
+                // In a member the name of another one is a reference to its declaration.
+                let parameters = members.iter().filter_map(|member| {
+                    let name = enum_member_name(&member.id)?;
+                    let value = self.dynamic(member.span, Reason::Unknown);
+                    Some((name.to_owned(), value))
+                });
+                let parameters = parameters.collect::<FxHashMap<_, _>>();
+                let context = &Context { parameters: Some(&parameters), ..context.clone() };
                 let mut entries = Vec::new();
-                for (index, member) in declaration.body.members.iter().enumerate() {
-                    let name = match &member.id {
-                        TSEnumMemberName::Identifier(id) => Some(id.name.as_str()),
-                        TSEnumMemberName::String(name) | TSEnumMemberName::ComputedString(name) => {
-                            name.value.as_str()
-                        }
-                        TSEnumMemberName::ComputedTemplateString(template) => {
-                            template.quasis.first().and_then(|quasi| quasi.value.cooked?.as_str())
-                        }
-                    };
-                    let Some(name) = name else { continue };
+                for (index, member) in members.iter().enumerate() {
+                    let Some(name) = enum_member_name(&member.id) else { continue };
                     #[expect(clippy::cast_precision_loss, reason = "no enum has that many members")]
                     let value = match &member.initializer {
                         Some(value) => self.explainer.enter(|| self.visit(value, context)),
-                        None => Explained::Number(index as f64),
+                        None if self.is_since(AngularVersion::numbers_enum_members) => {
+                            Explained::Number(index as f64)
+                        }
+                        None => Explained::Undefined,
                     };
-                    let (of, value) = (of.to_owned(), Box::new(value));
-                    set(&mut entries, name.to_owned(), Explained::EnumMember { of, value });
+                    let member = Explained::EnumMember {
+                        of: of.to_owned(),
+                        name: name.to_owned(),
+                        place: self.node(member.id.span()),
+                        value: Box::new(value),
+                    };
+                    set(&mut entries, name.to_owned(), member);
                 }
                 Explained::Object(entries)
             }
@@ -862,13 +1126,24 @@ impl Frame<'_, '_, '_, '_> {
                 let node = self.statement(context.scope, first.span);
                 let identifier = first.id.as_ref().map_or(node, |id| id.span);
                 let value = self.reference(name, node, identifier, context);
-                with_target(value, Target::Function(context.scope, name.to_owned()))
+                let value = with_target(value, Target::Function(context.scope, name.to_owned()));
+                if first.id.is_some() { value } else { unnamed(value) }
             }
             Bound::Namespace(declaration) => {
                 let node = self.statement(context.scope, declaration.span);
-                self.reference(name, node, declaration.id.span, context)
+                let value = self.reference(name, node, declaration.id.span, context);
+                with_target(value, Target::Node)
             }
-            Bound::Alias(_) => self.dynamic(span, Reason::UnknownIdentifier),
+            Bound::Alias(import) => self
+                .alias(import, span, context)
+                .unwrap_or_else(|| self.dynamic(span, Reason::UnknownIdentifier)),
+            Bound::Expression(expression) => self.visit(expression, context),
+            Bound::UnnamedClass(class) => {
+                let node = self.statement(context.scope, class.span);
+                let decorator = class.decorators.first().map_or(node, |decorator| decorator.span);
+                let node = Span::new(node.start.min(decorator.start), node.end);
+                unnamed(self.reference(name, node, node, context))
+            }
         }
     }
 
@@ -915,10 +1190,9 @@ impl Frame<'_, '_, '_, '_> {
             (BindingPattern::BindingIdentifier(_), None) => Explained::Undefined,
             (pattern, Some(value)) => {
                 let value = self.visit(value, context);
-                self.destructured(pattern, name, value, context)
-                    .unwrap_or_else(|| self.unknown(pattern.span()))
+                self.destructured(pattern, name, value)
             }
-            (pattern, None) => self.unknown(pattern.span()),
+            (pattern, None) => self.unbound(pattern, name),
         };
         path.borrow_mut().pop();
         value
@@ -929,55 +1203,31 @@ impl Frame<'_, '_, '_, '_> {
         &self,
         pattern: &BindingPattern<'_>,
         name: &str,
-        value: Explained,
-        context: &Context<'_>,
-    ) -> Option<Explained> {
-        let binds = |pattern: &BindingPattern<'_>| {
-            pattern.any_binding_identifiers(&mut |id| id.name == name)
-        };
-        let next = |element: Span, pattern: &BindingPattern<'_>, value: Explained| match value {
-            value @ Explained::Dynamic(_) => Some(self.input(element, value)),
-            value => self.destructured(pattern, name, value, context),
-        };
-        match pattern {
-            BindingPattern::BindingIdentifier(id) => (id.name == name).then_some(value),
-            // Upstream does not look at the default.
-            BindingPattern::AssignmentPattern(assignment) => {
-                self.destructured(&assignment.left, name, value, context)
-            }
-            BindingPattern::ObjectPattern(object) => {
-                let property = object.properties.iter().find(|it| binds(&it.value))?;
-                let PropertyKey::StaticIdentifier(key) = &property.key else {
-                    return Some(self.unknown(property.span));
-                };
-                let value = self.access(property.span, value, key.name.as_str(), context);
-                next(property.span, &property.value, value)
-            }
-            BindingPattern::ArrayPattern(array) => {
-                array.elements.iter().enumerate().find_map(|(index, element)| {
-                    let element = element.as_binding_pattern().filter(|element| binds(element))?;
-                    let value = self.at(element.span(), value.clone(), index, context);
-                    next(element.span(), element, value)
-                })
+        mut value: Explained,
+    ) -> Explained {
+        for element in path_to_binding(pattern, name) {
+            value = match element.key {
+                Some(ElementKey::Name(key)) => self.access(element.span, value, key),
+                Some(ElementKey::Index(index)) => self.at(element.span, value, index),
+                None => self.unknown(element.span),
+            };
+            // Unlike elsewhere, it is not the element that has no value then.
+            if matches!(value, Explained::Dynamic(_)) {
+                break;
             }
         }
+        value
     }
 
     /// `accessHelper` with a name
-    fn access(
-        &self,
-        span: Span,
-        object: Explained,
-        name: &str,
-        context: &Context<'_>,
-    ) -> Explained {
+    fn access(&self, span: Span, object: Explained, name: &str) -> Explained {
         #[expect(clippy::cast_precision_loss, reason = "no array is that long")]
         match object {
             Explained::Object(entries) => {
                 let entry = entries.into_iter().find(|(known, _)| known == name);
                 entry.map_or(Explained::Undefined, |(_, value)| value)
             }
-            Explained::Module(file) => self.export(file, name, context),
+            Explained::Module(file, owner) => self.export(file, name, owner.as_deref()),
             Explained::Array(values) => match name {
                 "length" => Explained::Number(values.len() as f64),
                 "slice" => Explained::Method(Box::new(Explained::Array(values)), "slice"),
@@ -987,17 +1237,18 @@ impl Frame<'_, '_, '_, '_> {
             Explained::String(text) if name == "concat" => {
                 Explained::Method(Box::new(Explained::String(text)), "concat")
             }
-            Explained::Reference(reference) => {
-                if let Target::Class(class) = reference.target {
-                    return self.static_member(class, name, reference.owner.as_deref());
+            Explained::Reference(reference) => match reference.target {
+                Target::Class(class) => self.static_member(class, name, reference.owner.as_deref()),
+                Target::Function(..) | Target::Other => {
+                    let external = Dynamic {
+                        node: reference.node,
+                        container: reference.node.range,
+                        reason: Reason::External(reference.name),
+                    };
+                    self.input(span, Explained::Dynamic(Rc::new(external)))
                 }
-                let external = Dynamic {
-                    node: reference.node,
-                    container: reference.node.range,
-                    reason: Reason::External(reference.name),
-                };
-                self.input(span, Explained::Dynamic(Rc::new(external)))
-            }
+                Target::Method(..) | Target::Node => self.unknown(span),
+            },
             value @ Explained::Dynamic(_) => self.input(span, value),
             Explained::ModuleWithProviders(..) => self.dynamic(span, Reason::Synthetic),
             _ => self.unknown(span),
@@ -1005,21 +1256,10 @@ impl Frame<'_, '_, '_, '_> {
     }
 
     /// `ResolvedModule.getExport`
-    fn export(&self, file: FileId, name: &str, context: &Context<'_>) -> Explained {
+    fn export(&self, file: FileId, name: &str, owner: Option<&str>) -> Explained {
         let project = self.explainer.project;
-        let name = Name::from(name);
-        let Some(found) = project.export(file, &name) else { return Explained::Undefined };
-        match found.kind {
-            SymbolKind::Module => Explained::Module(found.file),
-            SymbolKind::Class(class) => self.class(class, context.owner),
-            SymbolKind::Declaration(declaration) => {
-                let value = self.explainer.in_file(found.file, |frame| {
-                    frame.top_level(&declaration.name, &declaration.kind, context.owner)
-                });
-                value.unwrap_or(Explained::Undefined)
-            }
-            SymbolKind::Member(..) | SymbolKind::Global(_) => Explained::Undefined,
-        }
+        let value = project.export(file, name).and_then(|found| self.symbol(found, owner));
+        value.unwrap_or(Explained::Undefined)
     }
 
     /// A static member of a class.
@@ -1039,12 +1279,11 @@ impl Frame<'_, '_, '_, '_> {
             })?;
             let identifier = element.property_key().map_or(element.span(), GetSpan::span);
             let value = frame.reference(name, element.span(), identifier, &context);
-            Some(match member {
-                StaticNode::Method(..) => {
-                    with_target(value, Target::Method(class, name.to_owned()))
-                }
-                _ => value,
-            })
+            let target = match member {
+                StaticNode::Method(..) => Target::Method(class, name.to_owned()),
+                _ => Target::Node,
+            };
+            Some(with_target(value, target))
         });
         member.flatten().unwrap_or(Explained::Undefined)
     }
@@ -1066,12 +1305,12 @@ impl Frame<'_, '_, '_, '_> {
             reason = "it is a small integer"
         )]
         match self.visit(key, context) {
-            Explained::String(name) => self.access(span, object, &name, context),
+            Explained::String(name) => self.access(span, object, &name),
             Explained::Number(index) => match object {
                 Explained::Array(_) if index.fract() != 0.0 => self.dynamic(span, Reason::Invalid),
                 Explained::Array(_) if !(0.0..1e9).contains(&index) => Explained::Undefined,
-                Explained::Array(_) => self.at(span, object, index as usize, context),
-                object => self.access(span, object, &number_to_string(index), context),
+                Explained::Array(_) => self.at(span, object, index as usize),
+                object => self.access(span, object, &number_to_string(index)),
             },
             value @ Explained::Dynamic(_) => self.input(span, value),
             _ => self.dynamic(span, Reason::Invalid),
@@ -1079,12 +1318,12 @@ impl Frame<'_, '_, '_, '_> {
     }
 
     /// `accessHelper` with a number
-    fn at(&self, span: Span, object: Explained, index: usize, context: &Context<'_>) -> Explained {
+    fn at(&self, span: Span, object: Explained, index: usize) -> Explained {
         match object {
             Explained::Array(values) => {
                 values.into_iter().nth(index).unwrap_or(Explained::Undefined)
             }
-            object => self.access(span, object, &index.to_string(), context),
+            object => self.access(span, object, &index.to_string()),
         }
     }
 
@@ -1131,7 +1370,7 @@ impl Frame<'_, '_, '_, '_> {
                     self.explainer.in_file(class.file, evaluate).flatten()
                 }
             }
-            Target::Class(_) | Target::Other => None,
+            Target::Class(_) | Target::Other | Target::Node => None,
         };
         value.unwrap_or_else(|| self.dynamic(callee, Reason::Invalid))
     }
@@ -1203,7 +1442,10 @@ impl Frame<'_, '_, '_, '_> {
         scope: ScopeId,
         context: &Context<'_>,
     ) -> FxHashMap<String, Explained> {
-        let arguments = self.arguments(call, context);
+        // TypeScript has `this` as the first parameter, and upstream gives it an argument.
+        let first = usize::from(function.this_param.is_some());
+        let mut arguments = self.arguments(call, context);
+        arguments.drain(..first.min(arguments.len()));
         let mut parameters = FxHashMap::default();
         for (index, parameter) in function.params.items.iter().enumerate() {
             let value = match (arguments.get(index), &parameter.initializer) {
@@ -1218,18 +1460,36 @@ impl Frame<'_, '_, '_, '_> {
                 BindingPattern::BindingIdentifier(id) => {
                     parameters.insert(id.name.to_string(), value);
                 }
-                pattern => add_names(pattern, &mut |name| {
-                    parameters.insert(name.to_owned(), frame.unknown(pattern.span()));
-                }),
+                pattern => frame.add_unbound(pattern, &mut parameters),
             }
         }
-        if let Some(rest) = &function.params.rest
-            && let BindingPattern::BindingIdentifier(id) = &rest.rest.argument
-        {
-            let start = function.params.items.len().min(arguments.len());
-            parameters.insert(id.name.to_string(), Explained::Array(arguments[start..].to_vec()));
+        match function.params.rest.as_ref().map(|rest| &rest.rest.argument) {
+            Some(BindingPattern::BindingIdentifier(id)) => {
+                let start = function.params.items.len().min(arguments.len());
+                let rest = Explained::Array(arguments[start..].to_vec());
+                parameters.insert(id.name.to_string(), rest);
+            }
+            Some(pattern) => frame.add_unbound(pattern, &mut parameters),
+            None => {}
         }
         parameters
+    }
+
+    /// Upstream knows none of the names in the pattern of a parameter.
+    fn add_unbound(
+        &self,
+        pattern: &BindingPattern<'_>,
+        parameters: &mut FxHashMap<String, Explained>,
+    ) {
+        add_names(pattern, &mut |name| {
+            parameters.insert(name.to_owned(), self.unbound(pattern, name));
+        });
+    }
+
+    /// A name in a pattern that has no value.
+    fn unbound(&self, pattern: &BindingPattern<'_>, name: &str) -> Explained {
+        let element = path_to_binding(pattern, name).pop();
+        self.unknown(element.map_or(pattern.span(), |element| element.span))
     }
 
     /// `evaluateFunctionArguments`
@@ -1368,15 +1628,21 @@ impl Frame<'_, '_, '_, '_> {
             }
             TSTypeName::QualifiedName(entity) => {
                 let object = self.entity(&entity.left, context)?;
-                Some(self.access(entity.span, object, entity.right.name.as_str(), context))
+                Some(self.access(entity.span, object, entity.right.name.as_str()))
             }
             TSTypeName::ThisExpression(_) => None,
         }
     }
 
+    fn is_since(&self, change: fn(&AngularVersion) -> bool) -> bool {
+        let version = self.explainer.project.options().angular_version;
+        version.is_none_or(|version| change(&version))
+    }
+
     /// `visitType`, as far as it is of any use for an error.
     fn visit_type(&self, ty: &TSType<'_>, context: &Context<'_>) -> Explained {
         let dynamic = || self.dynamic(ty.span(), Reason::Type);
+        let reads_intersections = || self.is_since(AngularVersion::reads_intersection_types);
         match ty {
             TSType::TSNullKeyword(_) => Explained::Null,
             TSType::TSLiteralType(literal) => match &literal.literal {
@@ -1404,12 +1670,40 @@ impl Frame<'_, '_, '_, '_> {
             {
                 self.visit_type(&operator.type_annotation, context)
             }
-            TSType::TSParenthesizedType(inner) => self.visit_type(&inner.type_annotation, context),
+            TSType::TSParenthesizedType(inner) if reads_intersections() => {
+                self.visit_type(&inner.type_annotation, context)
+            }
+            TSType::TSIntersectionType(intersection) if reads_intersections() => {
+                let values = intersection.types.iter().map(|ty| self.visit_type(ty, context));
+                let mut values = values.filter(|value| !matches!(value, Explained::Dynamic(_)));
+                values.next().unwrap_or_else(dynamic)
+            }
+            TSType::TSTypeQuery(query)
+                if matches!(&query.expr_name, TSTypeQueryExprName::QualifiedName(_))
+                    && !self.is_since(AngularVersion::reads_qualified_type_queries) =>
+            {
+                self.unknown(ty.span())
+            }
             TSType::TSTypeQuery(query) => {
                 let name = query.expr_name.as_ts_type_name();
-                name.and_then(|name| self.entity(name, context)).unwrap_or_else(dynamic)
+                match name.and_then(|name| self.entity(name, context)) {
+                    // It is the declaration of the member, which has no value.
+                    Some(Explained::EnumMember { name, place, .. }) => {
+                        Explained::Reference(Reference {
+                            name: Some(name),
+                            node: place,
+                            identifier: place,
+                            target: Target::Node,
+                            named_by: Vec::new(),
+                            owner: None,
+                        })
+                    }
+                    value => value.unwrap_or_else(dynamic),
+                }
             }
-            TSType::TSTypeReference(reference) => {
+            TSType::TSTypeReference(reference)
+                if self.is_since(AngularVersion::reads_type_references) =>
+            {
                 match self.entity(&reference.type_name, context) {
                     Some(Explained::Reference(class))
                         if matches!(class.target, Target::Class(_)) =>
@@ -1425,17 +1719,6 @@ impl Frame<'_, '_, '_, '_> {
 }
 
 impl Explained {
-    /// Whether it is true in a condition.
-    fn is_true(&self) -> bool {
-        match self {
-            Self::Null | Self::Undefined => false,
-            Self::Boolean(value) => *value,
-            Self::Number(value) => *value != 0.0 && !value.is_nan(),
-            Self::String(value) => !value.is_empty(),
-            _ => true,
-        }
-    }
-
     /// `describeResolvedType`. Of the values in it `depth` levels are described.
     fn describe(&self, depth: u32) -> String {
         match self {
@@ -1463,7 +1746,7 @@ impl Explained {
                 });
                 format!("{{ {} }}", entries.collect::<Vec<_>>().join("; "))
             }
-            Self::Module(_) => "(module)".to_owned(),
+            Self::Module(..) => "(module)".to_owned(),
             Self::EnumMember { of, .. } => of.clone(),
             Self::Reference(reference) => {
                 reference.name.clone().unwrap_or_else(|| "(anonymous)".to_owned())
@@ -1494,29 +1777,9 @@ impl Explained {
         let message = format!("{message}\n  {reason}");
         Diagnostic { related, ..node.error(VALUE_HAS_WRONG_TYPE, message) }
     }
-
-    /// The first thing in the value that cannot be evaluated.
-    pub fn first_dynamic(&self) -> Option<&Rc<Dynamic>> {
-        match self {
-            Self::Dynamic(value) => Some(value),
-            Self::Array(values) => values.iter().find_map(Self::first_dynamic),
-            Self::Object(entries) => entries.iter().find_map(|(_, value)| value.first_dynamic()),
-            _ => None,
-        }
-    }
 }
 
 impl Reference {
-    /// Whether it is a function or a method.
-    pub fn is_function(&self) -> bool {
-        matches!(self.target, Target::Function(..) | Target::Method(..))
-    }
-
-    /// Whether a file has a name for it (`getIdentityIn`).
-    pub fn is_named_in(&self, file: FileId) -> bool {
-        self.node.file == file || self.named_by.iter().any(|node| node.file == file)
-    }
-
     /// Where to report something about it in an expression (`getOriginForDiagnostics`).
     pub fn origin(&self, expression: Node) -> Node {
         let mut named_by = self.named_by.iter();
@@ -1603,10 +1866,39 @@ fn set(entries: &mut Vec<(String, Explained)>, name: String, value: Explained) {
     }
 }
 
+fn unnamed(value: Explained) -> Explained {
+    match value {
+        Explained::Reference(reference) => {
+            Explained::Reference(Reference { name: None, ..reference })
+        }
+        value => value,
+    }
+}
+
 fn with_target(value: Explained, target: Target) -> Explained {
     match value {
         Explained::Reference(reference) => Explained::Reference(Reference { target, ..reference }),
         value => value,
+    }
+}
+
+impl Evaluated for Explained {
+    fn operand(&self) -> Operand<'_, Self> {
+        match self {
+            Self::Null => Operand::Null,
+            Self::Undefined => Operand::Undefined,
+            Self::Boolean(value) => Operand::Boolean(*value),
+            Self::Number(value) => Operand::Number(*value),
+            Self::String(value) => Operand::String(value),
+            Self::Array(values) => Operand::List(values),
+            Self::EnumMember { value, .. } => Operand::EnumMember(value),
+            Self::Object(_)
+            | Self::Module(..)
+            | Self::Method(..)
+            | Self::Reference(_)
+            | Self::ModuleWithProviders(..) => Operand::Object,
+            Self::Dynamic(_) => Operand::Dynamic,
+        }
     }
 }
 
@@ -1615,19 +1907,14 @@ fn literal(
     value: Explained,
     reject: impl FnOnce() -> Explained,
 ) -> Result<Primitive, Box<Explained>> {
-    let value = match value {
-        Explained::EnumMember { value, .. } => *value,
-        value => value,
-    };
-    Ok(match value {
-        Explained::Null => Primitive::Null,
-        Explained::Undefined => Primitive::Undefined,
-        Explained::Boolean(value) => Primitive::Bool(value),
-        Explained::Number(value) => Primitive::Number(value),
-        Explained::String(value) => Primitive::String(value),
-        value @ Explained::Dynamic(_) => return Err(Box::new(value)),
-        _ => return Err(Box::new(reject())),
-    })
+    match (operators::literal(&value), value) {
+        (Outcome::Known(literal), _) => Ok(literal),
+        (_, value @ Explained::Dynamic(_)) => Err(Box::new(value)),
+        (_, Explained::EnumMember { value, .. }) if matches!(*value, Explained::Dynamic(_)) => {
+            Err(value)
+        }
+        _ => Err(Box::new(reject())),
+    }
 }
 
 fn from_primitive(value: Primitive) -> Explained {

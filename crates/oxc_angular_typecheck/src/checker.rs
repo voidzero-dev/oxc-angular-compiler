@@ -63,7 +63,7 @@ fn convert_diagnostic(
         diagnostic.pos()?,
         /* is_diagnostics_request */ true,
     )?;
-    let class = classes.get(location.id)?;
+    let class = classes.get(location.id).filter(|class| !class.is_silent)?;
     let mapping = if location.in_host_bindings {
         class.has_host_bindings.then_some(&crate::check_file::TemplateMapping::Direct)?
     } else {
@@ -199,6 +199,13 @@ impl Session {
         all.collect()
     }
 
+    /// Whether TypeScript reports nothing about the types in the type-check file of a source. For
+    /// ngtsc, that of a JavaScript file is JavaScript too: it has the same path.
+    fn is_unchecked_script(&self, source: &str) -> bool {
+        let is_script = [".js", ".jsx", ".mjs", ".cjs"].iter().any(|it| source.ends_with(it));
+        is_script && !self.options().check_js.is_true()
+    }
+
     fn find_template_diagnostics(&self, files: &[&CheckFile]) -> Vec<TemplateDiagnostics> {
         // What to ask: for each file, the source if it has blocks, and the type-check file.
         // The type-check file comes last, so the questions wait for it.
@@ -220,7 +227,11 @@ impl Session {
                 return FoundInFile::default();
             };
             let file = files[index];
-            let mut diagnostics = self.semantic_diagnostics_of(context, checker, node);
+            let mut diagnostics = if self.is_unchecked_script(&file.source.name) {
+                Vec::new()
+            } else {
+                self.semantic_diagnostics_of(context, checker, node)
+            };
             if is_check_file && file.copied_source && !diagnostics.is_empty() {
                 let ranges = generated_code_ranges(node);
                 diagnostics.retain(|diagnostic| is_in_ranges(diagnostic, &ranges));

@@ -387,6 +387,25 @@ fn odd_templates() {
     assert!(panics.is_empty(), "panics: {panics:#?}");
 }
 
+/// What ngtsc throws is an error of the class. ngc says nothing else then, and not where it is.
+#[test]
+fn thrown_errors() {
+    let mut file = cases::read("template_typecheck.json");
+    file.cases.truncate(1);
+    let mut programs = cases::Programs::new();
+    let config = file.cases[0].config(&file, &mut programs);
+    let source = "import {Component, Directive} from '@angular/core';\n\
+                  @Directive({selector: 'a:not(b:not(c))'}) export class Dir {}\n\
+                  @Component({selector: 'cmp', template: '{{ missing }}'}) export class Cmp {}\n";
+    programs.overlay().set("/test.ts", source);
+    let found = programs.compile(config).stages().gather();
+    let found = format_diagnostics(&found, &FormatHost::without_options("/"));
+    let (thrown, others) = found.split_once('\n').expect("two lines");
+    let message = "Error: Nesting :not in a selector is not allowed";
+    assert_eq!(thrown, format!("test.ts(2,23): error TS500: {message}"));
+    assert!(others.contains("Property 'missing' does not exist on type 'Cmp'."), "{others}");
+}
+
 /// The same texts, but in a program that is there before them.
 #[test]
 fn odd_updates() {

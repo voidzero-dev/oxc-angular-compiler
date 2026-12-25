@@ -60,8 +60,8 @@ pub(super) struct Changes {
     /// The files whose record means something else to other files: it is another one, or a name in
     /// it leads elsewhere.
     altered: FxHashSet<FileId>,
-    /// The files with a class that was completed again. What only its own check file shows of it, such
-    /// as its template, may be something else now.
+    /// The other files with a class that was completed again. What only its own check file shows of
+    /// it, such as its template, may be something else now.
     completed: FxHashSet<FileId>,
 }
 
@@ -90,7 +90,7 @@ impl Project {
     ///   `export *` to it has changed;
     /// - a class can be computed with the constant of another file
     ///   ([`ClassRecord::is_pending`](crate::record::ClassRecord::is_pending)), or with the names in
-    ///   its template;
+    ///   its template, and the record of its own file does not have what comes of that;
     /// - another NgModule can declare a class, or the list of one can have an error now, which is
     ///   not said by any file that the class leads to.
     ///
@@ -125,14 +125,14 @@ impl Project {
             });
             if !is_same {
                 slot.modules = OnceLock::new();
+                slot.completed = OnceLock::new();
                 // Nobody has asked for a file that was not read.
                 if known.is_some() && changes.altered.insert(file) {
                     update.changed_records.push(file);
                 }
             }
+            // What is known of its completed classes stays for now, to be compared.
             slot.content = OnceLock::from(content);
-            // The positions in it are other ones.
-            slot.completed = OnceLock::new();
         }
         if has_other_files || sources.is_some() {
             self.host.files_changed();
@@ -141,9 +141,7 @@ impl Project {
         if !changes.altered.is_empty() {
             self.export_again(&mut changes);
         }
-        if !changes.altered.is_empty() || all_check_files {
-            self.complete_again(&mut changes, all_check_files);
-        }
+        self.complete_again(&mut changes, all_check_files);
         self.forget_places(&changes);
         let is_same = |known: &[FileId], sources: &[String]| {
             let known = known.iter().map(|&file| self.path(file));
@@ -213,7 +211,8 @@ impl Project {
         );
     }
 
-    /// Completes the classes again that were completed with values of a file that changed, or all.
+    /// Completes the classes again that were completed with values of a file that changed, those of
+    /// the changed files, or all.
     fn complete_again(&mut self, changes: &mut Changes, all: bool) {
         let is_completed = |file: &FileId| self.files.slot(*file).completed.get().is_some();
         let completed: Vec<FileId> = self.files.all().filter(is_completed).collect();
@@ -225,6 +224,8 @@ impl Project {
             // Which class has which template is not known if there is something wrong with it. That
             // the record of a template changes is rare.
             completed
+        } else if changes.altered.is_empty() {
+            completed.into_iter().filter(|file| changes.changed.contains(file)).collect()
         } else {
             let imported = self.files.all().map(|file| {
                 let modules = self.files.slot(file).modules.get().into_iter().flatten();
@@ -233,11 +234,15 @@ impl Project {
             let imported: Vec<_> = imported.collect();
             let imported = imported.iter().map(|(file, to)| (*file, &**to));
             let reached = reaching(&changes.altered, imported);
-            completed.into_iter().filter(|file| reached.contains(file)).collect()
+            let is_reached =
+                |file: &FileId| reached.contains(file) || changes.changed.contains(file);
+            completed.into_iter().filter(is_reached).collect()
         };
         for file in reached {
             let Some(old) = self.files.slot_mut(file).completed.take() else { continue };
-            changes.completed.insert(file);
+            if !changes.changed.contains(&file) {
+                changes.completed.insert(file);
+            }
             let is_same = (0..).zip(&old).all(|(index, old)| {
                 let new = || self.completed_class(ClassId { file, index });
                 old.get().is_none_or(|old| {
@@ -270,6 +275,10 @@ impl Project {
                 errors.flat_map(|error| error.related.iter().map(|it| it.file).chain([error.file]));
             files.any(has_changed)
         };
+        // Those that were just completed have the places of now.
+        let is_new =
+            |file: &FileId| changes.changed.contains(file) || changes.completed.contains(file);
+        let points_to_changed = |file: &FileId| !is_new(file) && points_to_changed(file);
         let files: Vec<FileId> = self.files.all().filter(points_to_changed).collect();
         for file in files {
             self.files.slot_mut(file).completed = OnceLock::new();

@@ -165,6 +165,7 @@ pub(super) fn missing_token(
             )
             .into(),
             related: explained.into(),
+            value: None,
         })
     })
 }

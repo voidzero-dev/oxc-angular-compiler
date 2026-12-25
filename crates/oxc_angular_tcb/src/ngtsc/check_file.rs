@@ -46,6 +46,9 @@ pub struct Block {
     /// Whether the check file or the source file has a block for it. If not,
     /// [`CheckFile::genesis`] or [`CheckFile::error`] says why.
     pub is_checked: bool,
+    /// Whether ngtsc writes the block into a source with `@ts-nocheck`. TypeScript reports nothing
+    /// about the types in such a file, but this block is in the check file, which it does check.
+    pub is_silent: bool,
 }
 
 /// Where the template and the host bindings of a [`Block`] are, for who reports diagnostics

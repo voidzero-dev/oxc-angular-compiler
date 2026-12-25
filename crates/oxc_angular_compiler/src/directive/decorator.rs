@@ -369,6 +369,8 @@ pub struct StringConsts<'a> {
     pub(crate) angular_version: Option<AngularVersion>,
     /// Whether the `.d.ts` of the classes is written, not only their JavaScript.
     writes_dts: bool,
+    /// Whether nobody looks at `schemas` (see [`Self::skips_schemas`]).
+    skips_schemas: bool,
     /// `host:` expressions already run through [`parse_host_metadata`],
     /// keyed by the expression's address and the decorator's name: the
     /// diagnostic pass (`decorator_io_errors`) and the metadata extraction
@@ -437,6 +439,21 @@ impl<'a> StringConsts<'a> {
         false
     }
 
+    /// Whether the classes are checked for the index of a project, and not compiled (see
+    /// [`ImportValueResolver::checks_only`](super::evaluator::ImportValueResolver::checks_only)).
+    pub(crate) fn checks_only(&self) -> bool {
+        #[cfg(feature = "cross_file_elision")]
+        return self.resolver.as_deref().is_some_and(|resolver| resolver.checks_only());
+        #[cfg(not(feature = "cross_file_elision"))]
+        false
+    }
+
+    /// Whether the index of a project has read the other files. What has no value then has none for
+    /// ngtsc either.
+    pub(crate) fn knows_all(&self) -> bool {
+        self.checks_only() && self.reads_imports()
+    }
+
     /// Attach an import value resolver (see [`Self::resolver`]).
     #[cfg(feature = "cross_file_elision")]
     pub(crate) fn with_resolver(
@@ -469,6 +486,7 @@ impl<'a> StringConsts<'a> {
             iterator_value_known: false,
             angular_version: None,
             writes_dts: true,
+            skips_schemas: false,
             host_values: std::cell::RefCell::new(HashMap::default()),
             failed_classes: std::rc::Rc::default(),
             circular: std::rc::Rc::default(),
@@ -510,6 +528,7 @@ impl<'a> StringConsts<'a> {
             iterator_value_known: self.iterator_value_known,
             angular_version: self.angular_version,
             writes_dts: self.writes_dts,
+            skips_schemas: self.skips_schemas,
             host_values: std::cell::RefCell::default(),
             failed_classes: std::rc::Rc::clone(&self.failed_classes),
             circular: std::rc::Rc::clone(&self.circular),
@@ -661,6 +680,17 @@ impl<'a> StringConsts<'a> {
         self
     }
 
+    /// Set whether it is ngtsc's local compilation mode.
+    pub(crate) fn with_local_compilation(mut self, is_local: bool) -> Self {
+        self.skips_schemas = is_local;
+        self
+    }
+
+    /// Whether nobody looks at `schemas`, as in ngtsc's local compilation mode.
+    pub(crate) fn skips_schemas(&self) -> bool {
+        self.skips_schemas
+    }
+
     /// Set the path of the file.
     pub(crate) fn with_path(mut self, path: &'a str) -> Self {
         self.path = path;
@@ -786,6 +816,7 @@ pub fn collect_string_consts<'a>(
         iterator_value_known: false,
         angular_version: None,
         writes_dts: true,
+        skips_schemas: false,
         host_values: std::cell::RefCell::new(HashMap::default()),
         failed_classes: std::rc::Rc::default(),
         circular: std::rc::Rc::default(),
@@ -1078,14 +1109,20 @@ fn imported_transform_error(
     span: Span,
     consts: &StringConsts<'_>,
 ) -> Option<FatalError> {
-    let computed = matches!(
-        transform.value,
-        Value::Reference {
-            kind: RefKind::Import { namespace_member: false, local: None, target: None, .. },
-            ..
-        }
-    );
-    computed.then(|| unread_error(subject, &transform.value, span, consts))
+    let Value::Reference {
+        kind: RefKind::Import { namespace_member, local: None, target: None, .. },
+        ..
+    } = transform.value
+    else {
+        return None;
+    };
+    let is_unread = if consts.checks_only() {
+        // The index waits for the other files. Then ngtsc has no value for it either.
+        !consts.reads_imports()
+    } else {
+        !namespace_member
+    };
+    is_unread.then(|| unread_error(subject, &transform.value, span, consts))
 }
 
 /// Whether [`transform_expression`] has no expression to emit for a transform
@@ -1093,6 +1130,7 @@ fn imported_transform_error(
 /// in (see [`scoped_transform_error`]).
 fn is_out_of_scope(transform: &Prop<'_>, consts: &StringConsts<'_>) -> bool {
     transform.expr.is_some()
+        && !consts.checks_only()
         && transform.origin.is_none()
         && reference_identity(transform, consts).is_none()
 }
@@ -1267,15 +1305,20 @@ fn parse_input_object<'a>(
             let value = other.unwrap_or(&Value::Undefined);
             let error = io_error("inputs", message, value, span, consts);
             return Some(match prop.and_then(|prop| prop.expr) {
+                _ if consts.checks_only() => {
+                    error.about(span, &[&position.to_string(), "name"], false)
+                }
                 Some(expr) => error.traced(value, expr, &Evaluator::new(consts)),
                 None => error,
             });
         }
     };
     // An imported alias or `required` flag that could not be read: guessing
-    // would compile the wrong binding.
+    // would compile the wrong binding. ngtsc does without one that has no value.
     for key in ["alias", "required"] {
-        if let Some(value) = item.prop(key).map(|p| &p.value).filter(|v| v.is_unread_import()) {
+        if let Some(value) = item.prop(key).map(|p| &p.value).filter(|v| v.is_unread_import())
+            && !consts.knows_all()
+        {
             return Some(unread_error("@Directive.inputs", value, span, consts));
         }
     }
@@ -3048,9 +3091,11 @@ fn input_decorator_error<'a>(
     let options = evaluator.evaluate(written);
     // Imported options (or an imported alias or `required`) that could not be
     // read: compiling the input without them would be a different binding.
+    // ngtsc does without an `alias` or `required` that has no value.
+    let properties = ["alias", "required"].iter().filter(|_| !consts.knows_all());
     let imported = std::iter::once(&options)
         .filter(|_| !consts.reads_imports())
-        .chain(["alias", "required"].iter().filter_map(|k| Some(&options.prop(k)?.value)))
+        .chain(properties.filter_map(|k| Some(&options.prop(k)?.value)))
         .find(|value| value.is_unread_import());
     if let Some(value) = imported {
         return Some(unread_error(&subject, value, span, consts));
@@ -3371,12 +3416,17 @@ fn evaluate_host_metadata_uncached<'a>(
         // has no readable value, and what could not be read from that file. An
         // import named itself (`SHARED`, `ns.SHARED`) may be a `Reference`
         // ngtsc rejects ("found unparseable value"), and is reported as
-        // imported below when other files are not read.
+        // imported below when other files are not read. The index waits for them
+        // with a computed one too.
         let is_unread = value.is_unread_import() && !consts.reads_imports();
-        let dynamic = value.is_dynamic()
-            || (value.is_unread_import()
-                && !(is_unread && last.origin.is_some_and(|o| consts.scope().names_import(o))))
-            || matches!(value, Value::Function(_));
+        let names_import =
+            || consts.checks_only() || last.origin.is_some_and(|o| consts.scope().names_import(o));
+        // A global is a `Reference` too, and one that is nowhere is an error of
+        // TypeScript already.
+        let is_global = matches!(value, Value::Reference { kind: RefKind::Ambient, .. });
+        let dynamic = (value.is_dynamic() && !(is_global && consts.checks_only()))
+            || (value.is_unread_import() && !(is_unread && names_import()))
+            || matches!(value, Value::Function(_) | Value::ForeignFunction(_));
         match value {
             Value::String(s) => entries.push((alloc(&prop.key), HostValue::String(alloc(s)))),
             // A plain attribute's dynamic value is emitted as it is written
@@ -3390,6 +3440,13 @@ fn evaluate_host_metadata_uncached<'a>(
             {
                 entries.push((alloc(&prop.key), HostValue::Expression(origin)));
             }
+            // The index has nothing to emit, and nothing to check in an attribute.
+            _ if dynamic
+                && consts.checks_only()
+                && matches!(
+                    HostKey::of(&prop.key, consts.angular_version).0,
+                    HostKey::Attribute
+                ) => {}
             // `parseHostBindings` rejects a dynamic value for everything but a
             // plain attribute, on the host expression.
             _ if dynamic && !is_unread => {
@@ -3419,7 +3476,7 @@ fn evaluate_host_metadata_uncached<'a>(
                 }
             }
             _ => {
-                return Err(value_error(
+                let error = value_error(
                     &subject,
                     || {
                         "Decorator host metadata must be a string -> string object, but found \
@@ -3429,7 +3486,12 @@ fn evaluate_host_metadata_uncached<'a>(
                     value,
                     expr.span(),
                     consts,
-                ));
+                );
+                // Of a member of an enum it is about the value that this has.
+                return Err(match &last.value {
+                    Value::Enum { .. } => error,
+                    value => error.traced_part(value, expr, &[&prop.key], &evaluator),
+                });
             }
         }
     }

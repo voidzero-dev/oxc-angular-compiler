@@ -56,3 +56,71 @@ fn diagnostics(options: &Options, files: &[(&str, &str)]) -> Vec<String> {
     });
     described.collect()
 }
+
+/// Upstream does not look at `schemas` in the local compilation mode.
+#[test]
+fn schemas_of_local_compilations() {
+    let files = [
+        ("a.ts", "export const TEXT = 'a';\n"),
+        (
+            "b.ts",
+            "import {TEXT} from './a';\n@NgModule({schemas: 1}) export class One {}\n\
+             @NgModule({schemas: TEXT}) export class Two {}\n\
+             @Component({schemas: [1], template: ''}) export class Three {}\n",
+        ),
+    ];
+    let local = Options { is_local: true, ..Options::default() };
+    assert!(errors_with(&local, &files).is_empty());
+    let expected = [
+        "b.ts: 1010 `1` NgModule.schemas must be an array",
+        "b.ts: 1010 `TEXT` NgModule.schemas must be an array",
+        "b.ts: 1010 `[1]` Component.schemas must be an array of schemas",
+    ];
+    assert_eq!(errors(&files), expected);
+}
+
+/// A `forwardRef` has no value in what lists no classes. The outer one of a query has.
+#[test]
+fn forward_refs_in_other_fields() {
+    let own = "const V: any = forwardRef(() => V);\nconst W: any = [forwardRef(() => W)];\n\
+         @NgModule({schemas: V}) export class One {}\n\
+         @NgModule({schemas: W}) export class Two {}\n\
+         @Directive({queries: {a: new ViewChild(V)}}) export class Three {}\n\
+         @Directive({queries: {a: new ViewChild(forwardRef(() => W))}}) export class Four {}\n\
+         @Directive({queries: {a: new ViewChild(forwardRef(() => forwardRef(() => 1)))}})\
+         export class Five {}\n";
+    let expected = [
+        "a.ts: 1010 `V` NgModule.schemas must be an array",
+        "a.ts: 1010 `W` NgModule.schemas must be an array of schemas",
+        "a.ts: 1010 `W` Failed to resolve @ViewChild predicate at position 0 to a string",
+    ];
+    assert_eq!(errors(&[("a.ts", own)]), expected);
+    let (values, classes) = own.split_at(own.find("@NgModule").unwrap());
+    let values = values.replace("const", "export const");
+    let classes = format!("import {{V, W}} from './b';\n{classes}");
+    assert_eq!(errors(&[("a.ts", &classes), ("b.ts", &values)]), expected);
+}
+
+/// `forwardRef(() => X)` has no value but in a list of classes, whatever `X` is.
+#[test]
+fn forward_refs_of_values() {
+    let own = "const T: any = forwardRef(() => 'text');\nconst L: any = forwardRef(() => ['p {}']);\n\
+         const O: any = forwardRef(() => ({a: 'b'}));\n\
+         @Component({selector: T, template: ''}) export class One {}\n\
+         @Component({styles: L, template: ''}) export class Two {}\n\
+         @Component({host: O, template: ''}) export class Three {}\n\
+         @Component({host: {[T]: 'a'}, template: ''}) export class Four {}\n\
+         @Component({imports: L, template: ''}) export class Five {}\n";
+    let expected = [
+        "a.ts: 1010 `T` selector must be a string",
+        "a.ts: 1010 `L` Failed to resolve @Component.styles to a string or an array of strings",
+        "a.ts: 1010 `O` Decorator host metadata must be an object",
+        "a.ts: 1010 `{[T]: 'a'}` Decorator host metadata must be an object",
+        "a.ts: 1010 `L` 'imports' must be an array of components, directives, pipes, or NgModules.",
+    ];
+    assert_eq!(errors(&[("a.ts", own)]), expected);
+    let (values, classes) = own.split_at(own.find("@Component").unwrap());
+    let values = values.replace("const", "export const");
+    let classes = format!("import {{T, L, O}} from './b';\n{classes}");
+    assert_eq!(errors(&[("a.ts", &classes), ("b.ts", &values)]), expected);
+}
