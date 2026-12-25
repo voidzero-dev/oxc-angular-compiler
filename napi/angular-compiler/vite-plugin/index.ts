@@ -71,6 +71,7 @@ import {
   combineErrors,
   overlayError,
   reportedDiagnostic,
+  reportedWarning,
   type ReportedError,
 } from './utils/diagnostic.js'
 import {
@@ -3437,7 +3438,7 @@ function pluginsOfBuild(options: PluginOptions, shared: SharedState): Plugin[] {
             }
             failedFiles.delete(id)
             for (const warning of result.warnings) {
-              this.warn(combineErrors([reportedDiagnostic(warning, id)], errorModule(id))!)
+              this.warn(reportedWarning(warning, id, errorModule(id)))
             }
             const isChanged = result.code !== code
             if (importsJitCompiler) {
@@ -3706,7 +3707,7 @@ function pluginsOfBuild(options: PluginOptions, shared: SharedState): Plugin[] {
           }
           failedFiles.delete(id)
           for (const warning of result.warnings) {
-            this.warn(combineErrors([reportedDiagnostic(warning, id)], errorModule(id))!)
+            this.warn(reportedWarning(warning, id, errorModule(id)))
           }
 
           // Library builds: stash the Ivy `.d.ts` member declarations for this
