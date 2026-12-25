@@ -126,9 +126,9 @@ what a decorator lists comes from another file:
   none that can be imported). The first one tells which NgModule declares the class, and
   any file of the program can be that one;
 - NG6002 and NG6003 for an NgModule that imports or exports itself through other files;
-- the `RangeError` above for a list in `imports`, `schemas`, `providers`,
-  `viewProviders` or `animations`, unless something else needs what is in it, such as
-  partial mode.
+- the `RangeError` above for a list in `schemas`, `providers`, `viewProviders` or
+  `animations`, and for one inside of the list that a component `imports`
+  (`imports: [LIST]`, but not `imports: LIST`).
 
 #### Component Metadata Extraction
 
