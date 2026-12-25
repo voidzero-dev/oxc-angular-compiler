@@ -1537,6 +1537,25 @@ describe('while a component is compiled', () => {
     })
   })
 
+  // Only the preprocessor knows which file it did not find.
+  it('a partial that is deleted, and created and not reported, is found', async () => {
+    const using = (styles: string) => component(`template: '', styleUrls: [${styles}]`)
+    const { code, edit, names, path, remove, hold } = await startSlow(using("'./a.scss'"))
+    vi.spyOn(console, 'warn').mockImplementation(() => {})
+    expect(await code('/a.ts')).toContain('left: 1px')
+    expect(await remove('_partial.scss')).toEqual([UPDATE])
+    writeFileSync(path('b.css'), '')
+    await edit('a.ts', using("'./a.scss', './b.css'"))
+    const { isStarted, end } = hold()
+    const failed = expect(code('/a.ts')).rejects.toThrow('./partial')
+    await isStarted
+    writeFileSync(path('_partial.scss'), '$left: 2px;')
+    end()
+    await failed
+    await vi.waitFor(() => expect(names()).toContain('full-reload'), 10_000)
+    expect(await code('/a.ts')).toContain('left: 2px')
+  })
+
   it('a file that cannot be read is no reason to compile it again', async () => {
     const { code, edit, path, server, update } = await start({ 'a.ts': component("template: ''") })
     await code('/a.ts')

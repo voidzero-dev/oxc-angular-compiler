@@ -3994,6 +3994,7 @@ function pluginsOfBuild(options: PluginOptions, shared: SharedState): Plugin[] {
         // Once, not in each environment.
         if (type === 'update' || this.environment.name !== 'client') return
         if (type === 'create') fileChanges.addCreated()
+        else if (readersOf(file).size > 0) fileChanges.addMissing(file)
         // Any file may be the one that an error is about, as for Vite when an
         // import could not be resolved.
         const failedUpdates = type === 'create' ? [...updateErrors.keys()] : []

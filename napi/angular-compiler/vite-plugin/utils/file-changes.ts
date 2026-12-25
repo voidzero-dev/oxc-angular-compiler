@@ -53,8 +53,9 @@ export interface MissedEvents {
  *
  * - Vite's watcher drops a change in the 50 ms after another one of the file: when an editor
  *   formats a file it saved, or when an error is undone. And it does not report a new file when it
- *   was told to watch it, as one of a component, just before it noticed. These are reported through
- *   the watcher, so that Vite and all caches learn of them.
+ *   was told to watch it, as one of a component, just before it noticed, or may miss it while it
+ *   reads the directory. These are reported through the watcher, so that Vite and all caches learn
+ *   of them.
  * - The plugin tells about the modules that it knows to be compiled from the file. It learns that
  *   of a new one when that is compiled, which may have read the file before the change.
  * - It sends an update of a component, or tells about a file that is created, by what it knows
