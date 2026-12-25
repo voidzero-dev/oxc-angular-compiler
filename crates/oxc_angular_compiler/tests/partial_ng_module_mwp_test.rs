@@ -256,6 +256,38 @@ export function make() {
     assert!(code.contains("type:AppModule,imports:[DepModule]}"), "{code}");
 }
 
+/// What a call is given doesn't matter for its module, as for ngtsc: it can be a parameter of the
+/// function around the class.
+#[test]
+fn a_call_in_a_function_can_be_given_a_local() {
+    let code = partial(
+        r"
+import { NgModule, ModuleWithProviders } from '@angular/core';
+@NgModule({})
+export class DepModule {}
+export class Holder {
+  static forRoot(r?: any): ModuleWithProviders<DepModule> {
+    return { ngModule: DepModule, providers: [{ provide: 'r', useValue: r }] };
+  }
+}
+export function mk(r: any): ModuleWithProviders<DepModule> {
+  return { ngModule: DepModule, providers: r };
+}
+export function make(r: any) {
+  const local = Holder;
+  @NgModule({
+    imports: [Holder.forRoot(r), Holder.forRoot({ a: [r] }), [mk(() => r), [mk(r)]]],
+    exports: [local.forRoot(r)],
+  })
+  class AppModule {}
+  return AppModule;
+}
+",
+    );
+    let lists = "imports:[DepModule,DepModule,DepModule,DepModule],exports:[local]}";
+    assert!(code.contains(&format!("type:AppModule,{lists}")), "{code}");
+}
+
 #[test]
 fn an_imported_holder_needs_cross_file_analysis() {
     // Without `resolve_imported_values`, oxc can't read another file.

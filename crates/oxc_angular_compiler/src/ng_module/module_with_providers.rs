@@ -959,7 +959,9 @@ impl<'a, B: Fn(&str) -> Binding> Walker<'a, '_, '_, B> {
                     ArrayExpressionElement::SpreadElement(spread) => Some(&spread.argument),
                     _ => element.as_expression(),
                 };
-                let refs = if expr.is_some_and(|expr| self.names_enclosing(expr)) {
+                let refs = if let Some(refs) = expr.and_then(|expr| self.nested_calls(expr)) {
+                    Some(refs)
+                } else if expr.is_some_and(|expr| self.names_enclosing(expr)) {
                     self.unsure = true;
                     self.enclosing_name(element).map(|class| vec![class])
                 } else {
@@ -973,6 +975,33 @@ impl<'a, B: Fn(&str) -> Binding> Walker<'a, '_, '_, B> {
                 Entry { fallback, refs }
             })
             .collect()
+    }
+
+    /// The module of the call `X.forRoot(…)`, `ns.X.forRoot(…)` or `mk(…)` in a list of a nested
+    /// class, or of each in an array of them, when the file declares or imports what is called. It
+    /// is read off the function, so what the call is given can be anything, as for ngtsc: a
+    /// parameter of the function around the class.
+    fn nested_calls(&mut self, expr: &'a Expression<'a>) -> Option<std::vec::Vec<Ref>> {
+        self.nested?;
+        let call = match evaluated(expr) {
+            Expression::CallExpression(call) => call,
+            Expression::ArrayExpression(array) => {
+                let mut refs = std::vec::Vec::new();
+                for element in &array.elements {
+                    refs.extend(self.nested_calls(element.as_expression()?)?);
+                }
+                return Some(refs);
+            }
+            _ => return None,
+        };
+        if self.names_enclosing(&call.callee) {
+            return None;
+        }
+        if let Expression::Identifier(function) = evaluated(&call.callee) {
+            return self.function_call(&function.name);
+        }
+        let (namespace, class, method) = static_call(call)?;
+        self.mwp_call(namespace, class, method)
     }
 
     /// Whether `expr`, in a list of a nested class, names a binding that is not
