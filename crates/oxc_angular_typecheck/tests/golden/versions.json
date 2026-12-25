@@ -26,6 +26,219 @@
  ],
  "cases": [
  {
+  "name": "JSON files with resolveJsonModule as it is for node10",
+  "changes": [],
+  "hasTypeScript": true,
+  "tsconfig": "{\"compilerOptions\":{\"target\":\"es2022\",\"module\":\"es2022\",\"moduleResolution\":\"node\",\"strict\":true,\"noLib\":true,\"experimentalDecorators\":true,\"types\":[]},\"angularCompilerOptions\":{\"strictTemplates\":true},\"include\":[\"*.ts\",\"data/*.json\"]}",
+  "files": [
+   ["main.ts","export const main: string = 1;\n"],
+   ["data/data.json","{ \"a\": 1 \"b\": 2 }\n"]
+  ],
+  "reports": [
+    {
+     "from": "19.0.5",
+     "to": "21.2.28",
+     "diagnostics": [
+      {"code":2322,"category":"Error","file":"/main.ts","span":[13,4],"message":"Type 'number' is not assignable to type 'string'."}
+     ]
+    },
+    {
+     "from": "22.0.8",
+     "to": "22.3.4",
+     "diagnostics": [
+      {"code":5107,"category":"Error","message":"Option 'moduleResolution=node10' is deprecated and will stop functioning in TypeScript 7.0. Specify compilerOption '\"ignoreDeprecations\": \"6.0\"' to silence this error.\n  Visit https://aka.ms/ts6 for migration information."}
+     ]
+    }
+   ]
+ },
+ {
+  "name": "JSON files with resolveJsonModule as it is for CommonJS",
+  "changes": [],
+  "hasTypeScript": true,
+  "tsconfig": "{\"compilerOptions\":{\"target\":\"es2022\",\"module\":\"commonjs\",\"strict\":true,\"noLib\":true,\"experimentalDecorators\":true,\"types\":[]},\"angularCompilerOptions\":{\"strictTemplates\":true},\"include\":[\"*.ts\",\"data/*.json\"]}",
+  "files": [
+   ["main.ts","export const main: string = 1;\n"],
+   ["data/data.json","{ \"a\": 1 \"b\": 2 }\n"]
+  ],
+  "reports": [
+    {
+     "from": "19.0.5",
+     "to": "21.2.28",
+     "diagnostics": [
+      {"code":2322,"category":"Error","file":"/main.ts","span":[13,4],"message":"Type 'number' is not assignable to type 'string'."}
+     ]
+    },
+    {
+     "from": "22.0.8",
+     "to": "22.3.4",
+     "diagnostics": [
+      {"code":1005,"category":"Error","file":"/data/data.json","span":[9,3],"message":"',' expected."}
+     ]
+    }
+   ]
+ },
+ {
+  "name": "JSON files with resolveJsonModule as it is for AMD",
+  "changes": [],
+  "hasTypeScript": true,
+  "tsconfig": "{\"compilerOptions\":{\"target\":\"es2022\",\"module\":\"amd\",\"strict\":true,\"noLib\":true,\"experimentalDecorators\":true,\"types\":[],\"ignoreDeprecations\":\"6.0\"},\"angularCompilerOptions\":{\"strictTemplates\":true},\"include\":[\"*.ts\",\"data/*.json\"]}",
+  "files": [
+   ["main.ts","export const main: string = 1;\n"],
+   ["data/data.json","{ \"a\": 1 \"b\": 2 }\n"]
+  ],
+  "reports": [
+    {
+     "from": "19.0.5",
+     "to": "21.2.28",
+     "diagnostics": [
+      {"code":5103,"category":"Error","message":"Invalid value for '--ignoreDeprecations'."}
+     ]
+    },
+    {
+     "from": "22.0.8",
+     "to": "22.3.4",
+     "diagnostics": [
+      {"code":2322,"category":"Error","file":"/main.ts","span":[13,4],"message":"Type 'number' is not assignable to type 'string'."}
+     ]
+    }
+   ]
+ },
+ {
+  "name": "JSON files with resolveJsonModule as it is for a bundler",
+  "changes": [],
+  "hasTypeScript": true,
+  "tsconfig": "{\"compilerOptions\":{\"target\":\"es2022\",\"module\":\"es2022\",\"moduleResolution\":\"bundler\",\"strict\":true,\"noLib\":true,\"experimentalDecorators\":true,\"types\":[]},\"angularCompilerOptions\":{\"strictTemplates\":true},\"include\":[\"*.ts\",\"data/*.json\"]}",
+  "files": [
+   ["main.ts","export const main: string = 1;\n"],
+   ["data/data.json","{ \"a\": 1 \"b\": 2 }\n"]
+  ],
+  "reports": [
+    {
+     "from": "19.0.5",
+     "to": "22.3.4",
+     "diagnostics": [
+      {"code":1005,"category":"Error","file":"/data/data.json","span":[9,3],"message":"',' expected."}
+     ]
+    }
+   ]
+ },
+ {
+  "name": "JSON files with resolveJsonModule as it is for Node.js",
+  "changes": [],
+  "hasTypeScript": true,
+  "tsconfig": "{\"compilerOptions\":{\"target\":\"es2022\",\"module\":\"nodenext\",\"strict\":true,\"noLib\":true,\"experimentalDecorators\":true,\"types\":[]},\"angularCompilerOptions\":{\"strictTemplates\":true},\"include\":[\"*.ts\",\"data/*.json\"]}",
+  "files": [
+   ["main.ts","export const main: string = 1;\n"],
+   ["data/data.json","{ \"a\": 1 \"b\": 2 }\n"]
+  ],
+  "reports": [
+    {
+     "from": "19.0.5",
+     "to": "20.0.7",
+     "diagnostics": [
+      {"code":2322,"category":"Error","file":"/main.ts","span":[13,4],"message":"Type 'number' is not assignable to type 'string'."}
+     ]
+    },
+    {
+     "from": "20.3.36",
+     "to": "22.3.4",
+     "diagnostics": [
+      {"code":1005,"category":"Error","file":"/data/data.json","span":[9,3],"message":"',' expected."}
+     ]
+    }
+   ]
+ },
+ {
+  "name": "JSON files with resolveJsonModule as it is for Node.js 16",
+  "changes": [],
+  "hasTypeScript": true,
+  "tsconfig": "{\"compilerOptions\":{\"target\":\"es2022\",\"module\":\"node16\",\"strict\":true,\"noLib\":true,\"experimentalDecorators\":true,\"types\":[]},\"angularCompilerOptions\":{\"strictTemplates\":true},\"include\":[\"*.ts\",\"data/*.json\"]}",
+  "files": [
+   ["main.ts","export const main: string = 1;\n"],
+   ["data/data.json","{ \"a\": 1 \"b\": 2 }\n"]
+  ],
+  "reports": [
+    {
+     "from": "19.0.5",
+     "to": "22.3.4",
+     "diagnostics": [
+      {"code":2322,"category":"Error","file":"/main.ts","span":[13,4],"message":"Type 'number' is not assignable to type 'string'."}
+     ]
+    }
+   ]
+ },
+ {
+  "name": "nothing but JSON files",
+  "changes": [],
+  "tsconfig": "{\"compilerOptions\":{\"target\":\"es2022\",\"module\":\"es2022\",\"moduleResolution\":\"node\",\"strict\":true,\"noLib\":true,\"experimentalDecorators\":true,\"types\":[]},\"angularCompilerOptions\":{\"strictTemplates\":true},\"include\":[\"data/*.json\"]}",
+  "files": [
+   ["main.ts","export const main: string = 1;\n"],
+   ["data/data.json","{ \"a\": 1 \"b\": 2 }\n"]
+  ],
+  "reports": [
+    {
+     "from": "19.0.5",
+     "to": "22.3.4",
+     "diagnostics": [
+      {"code":18003,"category":"Error","message":"No inputs were found in config file '/tsconfig.json'. Specified 'include' paths were '[\"data/*.json\"]' and 'exclude' paths were '[]'."}
+     ]
+    }
+   ]
+ },
+ {
+  "name": "a JSON file that the tsconfig has by its name",
+  "changes": [],
+  "tsconfig": "{\"compilerOptions\":{\"target\":\"es2022\",\"module\":\"es2022\",\"moduleResolution\":\"node\",\"strict\":true,\"noLib\":true,\"experimentalDecorators\":true,\"types\":[]},\"angularCompilerOptions\":{\"strictTemplates\":true},\"files\":[\"lib.d.ts\",\"main.ts\",\"data/data.json\"],\"include\":[\"data/*.json\"]}",
+  "files": [
+   ["main.ts","export const main: string = 1;\n"],
+   ["data/data.json","{ \"a\": 1 \"b\": 2 }\n"]
+  ],
+  "reports": [
+    {
+     "from": "19.0.5",
+     "to": "21.2.28",
+     "diagnostics": [
+      {"code":6054,"category":"Error","message":"File '/data/data.json' has an unsupported extension. The only supported extensions are '.ts', '.tsx', '.d.ts', '.cts', '.d.cts', '.mts', '.d.mts'.\n  The file is in the program because:\n    Root file specified for compilation"}
+     ]
+    },
+    {
+     "from": "22.0.8",
+     "to": "22.3.4",
+     "diagnostics": [
+      {"code":5107,"category":"Error","message":"Option 'moduleResolution=node10' is deprecated and will stop functioning in TypeScript 7.0. Specify compilerOption '\"ignoreDeprecations\": \"6.0\"' to silence this error.\n  Visit https://aka.ms/ts6 for migration information."},
+      {"code":6054,"category":"Error","message":"File '/data/data.json' has an unsupported extension. The only supported extensions are '.ts', '.tsx', '.d.ts', '.cts', '.d.cts', '.mts', '.d.mts'.\n  The file is in the program because:\n    Root file specified for compilation"}
+     ]
+    }
+   ]
+ },
+ {
+  "name": "options of TypeScript for these files among those of Angular",
+  "changes": ["FilesWithoutAngularOptions"],
+  "tsconfig": "{\"compilerOptions\":{\"target\":\"es2022\",\"module\":\"es2022\",\"moduleResolution\":\"bundler\",\"strict\":true,\"noLib\":true,\"experimentalDecorators\":true,\"types\":[],\"allowJs\":false},\"angularCompilerOptions\":{\"strictTemplates\":true,\"allowJs\":true,\"checkJs\":true,\"resolveJsonModule\":false},\"include\":[\"*.ts\",\"*.js\",\"data/*.json\"]}",
+  "files": [
+   ["main.ts","export const main: string = 1;\n"],
+   ["data/data.json","{ \"a\": 1 \"b\": 2 }\n"],
+   ["script.js","/** @type {string} */\nexport const script = 1;\n"]
+  ],
+  "reports": [
+    {
+     "from": "19.0.5",
+     "to": "22.1.8",
+     "diagnostics": [
+      {"code":2322,"category":"Error","file":"/main.ts","span":[13,4],"message":"Type 'number' is not assignable to type 'string'."},
+      {"code":2322,"category":"Error","file":"/script.js","span":[35,6],"message":"Type 'number' is not assignable to type 'string'."}
+     ]
+    },
+    {
+     "from": "22.2.2",
+     "to": "22.3.4",
+     "diagnostics": [
+      {"code":6054,"category":"Error","message":"File '/data/data.json' has an unsupported extension. The only supported extensions are '.ts', '.tsx', '.d.ts', '.js', '.jsx', '.cts', '.d.cts', '.cjs', '.mts', '.d.mts', '.mjs'.\n  The file is in the program because:\n    Root file specified for compilation"}
+     ]
+    }
+   ]
+ },
+ {
   "name": "strictTemplates is not set",
   "changes": ["StrictTemplates"],
   "tsconfig": "{\"compilerOptions\":{\"target\":\"es2022\",\"module\":\"es2022\",\"moduleResolution\":\"bundler\",\"strict\":true,\"noLib\":true,\"experimentalDecorators\":true,\"types\":[]},\"angularCompilerOptions\":{},\"files\":[\"lib.d.ts\",\"main.ts\"]}",

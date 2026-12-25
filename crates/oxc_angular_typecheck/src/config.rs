@@ -15,7 +15,9 @@ use tsrs_ast::Diagnostic as TsDiagnostic;
 use tsrs_core::arena::Region;
 use tsrs_core::collections::OrderedMap;
 use tsrs_core::tspath::{self, Path};
-use tsrs_core::{CompilerOptions, ModuleKind, ModuleResolutionKind, P, ScriptTarget, Tristate};
+use tsrs_core::{
+    CompilerOptions, ModuleKind, ModuleResolutionKind, P, ScriptTarget, Tristate, bool_to_tristate,
+};
 use tsrs_module::ResolutionHost;
 use tsrs_tsoptions::{CompilerOptionsValue, ParseConfigHost, ParsedCommandLine};
 use tsrs_vfs::{FS, bundled};
@@ -46,6 +48,11 @@ impl ConfigHost {
             "/",
         );
         Self { fs, current_directory }
+    }
+
+    fn of(files: &Arc<Overlay>, current_directory: &str) -> Self {
+        let fs = Arc::new(bundled::wrap_fs(OverlayFs(Arc::clone(files))));
+        Self::new(fs, current_directory)
     }
 
     pub(crate) fn absolute_path(&self, path: &str) -> String {
@@ -99,6 +106,9 @@ pub struct Config {
     pub(crate) options: CompilerOptions,
     /// The options as TypeScript 7 reads them, and what it says about the tsconfig.
     parsed: (CompilerOptions, Vec<Diagnostic>),
+    /// Which files `include` has led to, among these.
+    listed: Listed,
+    files: Arc<Overlay>,
     /// What there is in the tsconfig that only other versions of TypeScript know.
     parsing: OwnParsing,
     /// The TypeScript that a compilation next to the tsconfig would use.
@@ -119,6 +129,25 @@ pub struct Config {
 
 pub(crate) type Object = OrderedMap<String, CompilerOptionsValue>;
 
+/// The files that `include` leads to besides those of TypeScript.
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct Listed {
+    javascript: bool,
+    /// Those of the patterns that end with `.json`.
+    json: bool,
+}
+
+impl Listed {
+    /// Those with these options, if `resolveJsonModule` has this default.
+    fn of(options: &CompilerOptions, json: bool) -> Self {
+        let json = match options.resolve_json_module {
+            Tristate::Unknown => json,
+            value => value.is_true(),
+        };
+        Self { javascript: options.get_allow_js(), json }
+    }
+}
+
 impl Config {
     /// Reads the tsconfig at `project`, which can also be the path of its directory.
     ///
@@ -130,8 +159,7 @@ impl Config {
         existing_options: Option<&CompilerOptions>,
         files: &Arc<Overlay>,
     ) -> Self {
-        let fs: Arc<dyn FS> = Arc::new(bundled::wrap_fs(OverlayFs(Arc::clone(files))));
-        let host = ConfigHost::new(fs, current_directory);
+        let host = ConfigHost::of(files, current_directory);
         let given_project = host.absolute_path(project);
         let project = host.project_file(&given_project);
         let base_path = tspath::get_directory_path(&project);
@@ -165,9 +193,7 @@ impl Config {
                     (is_flag || is_paths).then(|| (name.clone(), value.clone()))
                 }));
                 let angular = NgCompilerOptions::from_json(&angular);
-                let errors = std::mem::take(&mut command_line.errors);
-                let mut errors = errors.iter().map(|error| without_place(error)).collect();
-                parsing.apply(&mut errors);
+                let errors = errors_of(&mut command_line, &mut parsing);
                 (command_line, angular, errors, parsing)
             }
             // No program is made after this, so what is left out does not matter.
@@ -178,6 +204,7 @@ impl Config {
         };
         let mut options =
             command_line.compiler_options().map_or_default(|options| (*options).clone());
+        let listed = Listed::of(&options, options.get_resolve_json_module());
         // `readConfiguration` gives TypeScript the options of `angularCompilerOptions` as if they
         // were of the command line. Those that take a word or a path are no use to it like that.
         // `paths` start at the `baseUrl` or the current directory then.
@@ -206,6 +233,8 @@ impl Config {
             command_line,
             options: CompilerOptions::default(),
             parsed: (options, errors),
+            listed,
+            files: Arc::clone(files),
             parsing,
             installed_typescript,
             interop: Interop::new(&CompilerOptions::default()),
@@ -282,19 +311,16 @@ impl Config {
     fn follow_typescript(&mut self) {
         let is_6 = self.is_typescript_6();
         let mut deprecations = Deprecations::default();
-        let (parsed_options, parsed_errors) = &self.parsed;
-        self.options.clone_from(parsed_options);
+        self.options.clone_from(&self.parsed.0);
         let options = &mut self.options;
 
-        self.errors.clone_from(parsed_errors);
         // The newest that the version of Angular can have.
         let newest = if is_6 { (6, 0) } else { (5, 9) };
         let version = self.installed_typescript.as_ref().map_or(newest, |it| it.version);
-        self.parsing.follow(version, &mut self.errors);
         self.removed_options.clone_from(&self.parsing.removed_options);
         self.guesses_root_dir = false;
         if !is_6 {
-            use_defaults_of_typescript_5(options, version);
+            use_defaults_of_typescript_5(options);
             if options.root_dir.is_empty() && !options.composite.is_true() {
                 self.guesses_root_dir = true;
                 options.root_dir = self.package_directory.clone().unwrap_or_else(|| {
@@ -303,6 +329,10 @@ impl Config {
             }
         }
         self.interop = Interop::new(options);
+        let resolves_json = resolves_json_by_default(options, version);
+        if options.resolve_json_module.is_unknown() && !resolves_json {
+            options.resolve_json_module = Tristate::False;
+        }
 
         // `verifyDeprecatedCompilerOptions`, in its order.
         if options.always_strict.is_false() {
@@ -345,11 +375,6 @@ impl Config {
             options.resolve_package_json_exports = Tristate::False;
             options.resolve_package_json_imports = Tristate::False;
             options.custom_conditions = None;
-            if options.resolve_json_module.is_unknown()
-                && !matches!(options.module, ModuleKind::NODE20 | ModuleKind::NODE_NEXT)
-            {
-                options.resolve_json_module = Tristate::False;
-            }
         }
         if !options.base_url.is_empty() {
             deprecations.add("baseUrl", None, true);
@@ -399,6 +424,52 @@ impl Config {
         let ignored = std::mem::take(&mut options.ignore_deprecations);
         self.removed_options.extend(deprecations.report(&ignored, is_6));
         sort_and_deduplicate(&mut self.removed_options);
+
+        // `include` was followed with the defaults of TypeScript 7.
+        let listed = if self.angular.changes.has(Change::FilesWithoutAngularOptions) {
+            let options = self.command_line.compiler_options();
+            options.map(|options| Listed::of(&options, resolves_json))
+        } else {
+            Some(Listed::of(&self.parsed.0, resolves_json))
+        };
+        if let Some(listed) = listed
+            && !self.has_listed(listed)
+        {
+            self.list(listed);
+        }
+        self.errors.clone_from(&self.parsed.1);
+        self.parsing.follow(version, &mut self.errors);
+    }
+
+    /// Whether the files are those that TypeScript would find.
+    fn has_listed(&self, listed: Listed) -> bool {
+        let without_json = Listed { json: false, ..self.listed };
+        listed == self.listed
+            || listed == without_json && {
+                let found = self.file_names().iter().skip(self.command_line.literal_file_names_len);
+                !found.map(String::as_str).any(|name| tspath::file_extension_is(name, ".json"))
+            }
+    }
+
+    /// Follows `include` again.
+    fn list(&mut self, listed: Listed) {
+        let host = ConfigHost::of(&self.files, &self.current_directory);
+        let options = CompilerOptions {
+            allow_js: bool_to_tristate(listed.javascript),
+            resolve_json_module: bool_to_tristate(listed.json),
+            ..CompilerOptions::default()
+        };
+        let _scope = self.region.enter();
+        let base_path = self.base_path();
+        let result = tsrs_compiler::worker_pool()
+            .install(|| read_config(&self.project, &base_path, Some(&options), &host));
+        // What may not be read was reported the first time.
+        self.files.take_forbidden_directory();
+        let Ok((mut command_line, _, mut parsing)) = result else { return };
+        self.listed = listed;
+        self.parsed.1 = errors_of(&mut command_line, &mut parsing);
+        self.command_line.literal_file_names_len = command_line.literal_file_names_len;
+        self.command_line.parsed_config.file_names = command_line.parsed_config.file_names;
     }
 }
 
@@ -452,10 +523,10 @@ impl Deprecations {
 
 /// Sets the options that are not set to what they are by default in TypeScript 5, if that is
 /// something else than in TypeScript 7.
-fn use_defaults_of_typescript_5(options: &mut CompilerOptions, version: TypeScriptVersion) {
+fn use_defaults_of_typescript_5(options: &mut CompilerOptions) {
     let set_default = |option: &mut Tristate, value: bool| {
         if option.is_unknown() {
-            *option = if value { Tristate::True } else { Tristate::False };
+            *option = bool_to_tristate(value);
         }
     };
     // `_computedOptions`
@@ -486,10 +557,36 @@ fn use_defaults_of_typescript_5(options: &mut CompilerOptions, version: TypeScri
     set_default(&mut options.strict, false);
     set_default(&mut options.no_unchecked_side_effect_imports, false);
     set_default(&mut options.lib_replacement, true);
-    if options.module == ModuleKind::NODE_NEXT && version < (5, 9) {
-        set_default(&mut options.resolve_json_module, false);
-    }
     options.types.get_or_insert_with(|| vec!["*".to_string()]);
+}
+
+/// Whether the module resolution is `classic`. The options have the other defaults of TypeScript 5
+/// already.
+fn has_classic_resolution(options: &CompilerOptions) -> bool {
+    match options.module_resolution {
+        ModuleResolutionKind::CLASSIC => true,
+        ModuleResolutionKind::UNKNOWN => {
+            matches!(options.module, ModuleKind::AMD | ModuleKind::UMD | ModuleKind::SYSTEM)
+        }
+        _ => false,
+    }
+}
+
+/// What `resolveJsonModule` is if nobody sets it, in TypeScript 5 or 6. The options have the other
+/// defaults of TypeScript 5 already.
+fn resolves_json_by_default(options: &CompilerOptions, version: TypeScriptVersion) -> bool {
+    let module = options.module;
+    if matches!(module, ModuleKind::NODE20 | ModuleKind::NODE_NEXT) && version >= (5, 9) {
+        return true;
+    }
+    match options.module_resolution {
+        ModuleResolutionKind::BUNDLER => true,
+        ModuleResolutionKind::UNKNOWN => {
+            !has_classic_resolution(options)
+                && !(ModuleKind::NODE16..=ModuleKind::NODE_NEXT).contains(&module)
+        }
+        _ => false,
+    }
 }
 
 /// Writes `baseUrl` into `paths`, which is all that is left of it in TypeScript 7.
@@ -530,6 +627,14 @@ fn assign_options(options: &mut CompilerOptions, source: &CompilerOptions) {
 /// error in the syntax of the JSON has one; see [`read_config_file`].
 pub(crate) fn without_place(error: &TsDiagnostic) -> Diagnostic {
     Diagnostic::global(error.code(), error.category().into(), message_of(error))
+}
+
+/// Takes the errors out of what [`read_config`] returns.
+fn errors_of(command_line: &mut ParsedCommandLine, parsing: &mut OwnParsing) -> Vec<Diagnostic> {
+    let errors = std::mem::take(&mut command_line.errors);
+    let mut errors = errors.iter().map(|error| without_place(error)).collect();
+    parsing.apply(&mut errors);
+    errors
 }
 
 fn read_config(

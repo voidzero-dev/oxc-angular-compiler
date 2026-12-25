@@ -28,14 +28,19 @@ const COMPILER_OPTIONS = {
 /** Where the tsconfig of a case is, if it does not say it. */
 const PROJECT = 'tsconfig.json'
 
-/** The tsconfig of a case. An option that is `undefined` is not set. */
-function tsconfig({ files, options = {}, project = PROJECT }) {
+/**
+ * The tsconfig of a case. An option that is `undefined` is not set. All its sources are root files,
+ * unless it says itself which are, with `files` or `include`.
+ */
+function tsconfig({ files, options = {}, project = PROJECT, roots }) {
   const { compilerOptions, angularCompilerOptions } = options
   const sources = ['lib.d.ts', ...Object.keys(files).filter((name) => /\.[mc]?ts$/.test(name))]
   return JSON.stringify({
     compilerOptions: { ...COMPILER_OPTIONS, ...compilerOptions },
     angularCompilerOptions: { strictTemplates: true, ...angularCompilerOptions },
-    files: sources.map((name) => path.posix.relative(path.posix.dirname(project), name)),
+    ...(roots ?? {
+      files: sources.map((name) => path.posix.relative(path.posix.dirname(project), name)),
+    }),
   })
 }
 

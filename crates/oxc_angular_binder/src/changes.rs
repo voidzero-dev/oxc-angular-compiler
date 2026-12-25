@@ -55,6 +55,9 @@ changes! {
     NoFullTemplateTypeCheck: next(22, 0, 5);
     /// `emitDeclarationOnly` is an error (be7110342).
     RejectsEmitDeclarationOnly: next(21, 0, 0);
+    /// Options of TypeScript among `angularCompilerOptions` do not decide which files `include` leads
+    /// to (fe9ebf5bf).
+    FilesWithoutAngularOptions: release(22, 2, 1);
     /// There is `typeCheckHostBindings` (1971e57a4).
     HostBindingTypeCheck: next(20, 0, 3);
     /// `typeCheckHostBindings` is on by default (0571b335b).

@@ -50,9 +50,56 @@ export class LaterPipe { transform(value: number) { return value; } }
 `
 
 /** Turns extended diagnostics into errors, which ngc shows also if there are others. */
+/** The text of the JSON file is an error if the program has it. */
+const WITH_JSON = {
+  'main.ts': 'export const main: string = 1;\n',
+  'data/data.json': '{ "a": 1 "b": 2 }\n',
+}
+
 const EXTENDED = { angularCompilerOptions: { extendedDiagnostics: { defaultCategory: 'warning' } } }
 
 module.exports = [
+  // Which files `include` leads to.
+  ...[
+    ['node10', { moduleResolution: 'node' }],
+    ['CommonJS', { module: 'commonjs', moduleResolution: undefined }],
+    ['AMD', { module: 'amd', moduleResolution: undefined, ignoreDeprecations: '6.0' }],
+    ['a bundler', {}],
+    ['Node.js', { module: 'nodenext', moduleResolution: undefined }],
+    ['Node.js 16', { module: 'node16', moduleResolution: undefined }],
+  ].map(([name, compilerOptions]) => ({
+    name: `JSON files with resolveJsonModule as it is for ${name}`,
+    changes: [],
+    hasTypeScript: true,
+    options: { compilerOptions },
+    roots: { include: ['*.ts', 'data/*.json'] },
+    files: WITH_JSON,
+  })),
+  {
+    name: 'nothing but JSON files',
+    changes: [],
+    options: { compilerOptions: { moduleResolution: 'node' } },
+    roots: { include: ['data/*.json'] },
+    files: WITH_JSON,
+  },
+  {
+    name: 'a JSON file that the tsconfig has by its name',
+    changes: [],
+    options: { compilerOptions: { moduleResolution: 'node' } },
+    roots: { files: ['lib.d.ts', 'main.ts', 'data/data.json'], include: ['data/*.json'] },
+    files: WITH_JSON,
+  },
+  {
+    name: 'options of TypeScript for these files among those of Angular',
+    changes: ['FilesWithoutAngularOptions'],
+    options: {
+      compilerOptions: { allowJs: false },
+      angularCompilerOptions: { allowJs: true, checkJs: true, resolveJsonModule: false },
+    },
+    roots: { include: ['*.ts', '*.js', 'data/*.json'] },
+    files: { ...WITH_JSON, 'script.js': '/** @type {string} */\nexport const script = 1;\n' },
+  },
+
   // Options.
   {
     name: 'strictTemplates is not set',
