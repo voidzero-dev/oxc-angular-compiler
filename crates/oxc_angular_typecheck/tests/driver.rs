@@ -148,6 +148,37 @@ fn a_crash_of_ngtsc() {
     assert_eq!(compiled.exit_code(), 1);
 }
 
+/// ngc runs out of stack and prints only that. Here the class has the error, with the code that ngc
+/// has for it, and the others are checked. TypeScript finds most of these circles itself.
+#[test]
+fn a_value_that_needs_itself() {
+    let overlay = Overlay::in_memory();
+    overlay.set(
+        "/tsconfig.json",
+        r#"{ "files": ["main.ts"], "compilerOptions": { "lib": ["es2022"], "experimentalDecorators": true } }"#,
+    );
+    overlay.set(
+        "/node_modules/@angular/core/index.d.ts",
+        "export declare function Component(options: object): (type: Function) => void;\n",
+    );
+    overlay.set(
+        "/main.ts",
+        "// @ts-nocheck
+import { Component } from '@angular/core';
+const own: string = own + 'x';
+@Component({ selector: own, template: '' }) export class A {}
+@Component({ selector: 1, template: '' }) export class B {}\n",
+    );
+    let compiled = perform_compilation("/", "/", &overlay, cases::one_checker());
+    let found: String = compiled.diagnostics.iter().map(cases::lines).collect();
+    assert_eq!(
+        found,
+        "Error TS500 at /main.ts:112+3: RangeError: Maximum call stack size exceeded\n\
+         Error NG1010 at /main.ts:174+1: selector must be a string\n  Value is of type 'number'.\n"
+    );
+    assert_eq!(compiled.exit_code(), 1);
+}
+
 /// `module: nodenext` implies `resolveJsonModule` since TypeScript 5.9.
 #[test]
 fn modules_of_json_with_the_installed_typescript() {

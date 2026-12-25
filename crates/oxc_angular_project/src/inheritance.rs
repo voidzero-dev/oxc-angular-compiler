@@ -107,7 +107,7 @@ pub fn flatten<'p>(registry: &Registry<'p>, class: ClassId) -> Option<FlatDirect
                 files.extend_from_slice(&registry.directive_lists(base.class).host_directive_files);
                 registry.own_directive(base.class).map(|own| (base.class, own, base.owner))
             }
-            ResolvedBase::Class(_) | ResolvedBase::Dynamic => None,
+            ResolvedBase::Class(_) | ResolvedBase::Dynamic | ResolvedBase::Circular(_) => None,
         };
         let Some(base) = base else {
             // Missing metadata for the base class means it's effectively dynamic.

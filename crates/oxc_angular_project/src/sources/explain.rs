@@ -18,6 +18,7 @@ use oxc_angular_binder::offsets::SourceRange;
 use oxc_angular_compiler::component::metadata_reader::{
     Primitive, evaluate_binary, evaluate_unary, number_to_string, type_declaration,
 };
+use oxc_angular_compiler::parser::MAX_CALL_STACK_ERROR;
 use oxc_ast::AstKind;
 use oxc_ast::ast::{
     Argument, ArrayExpressionElement, BindingPattern, CallExpression, ChainElement,
@@ -32,7 +33,7 @@ use rustc_hash::FxHashMap;
 
 use super::names::{Bound, CORE, Meaning, Names, ScopeId, StaticNode, add_names, static_members};
 use super::values::{expand_forward_ref, returned};
-use crate::diagnostics::{Diagnostic, RelatedInformation};
+use crate::diagnostics::{Diagnostic, RelatedInformation, UNKNOWN_ERROR_CODE};
 use crate::ids::{ClassId, FileId};
 use crate::parsed::ParsedFile;
 use crate::project::{Project, SymbolKind};
@@ -40,7 +41,7 @@ use crate::record::{DeclarationKind, Name, Place, Root, SymbolRef};
 use crate::reference::Owner;
 
 /// How deep expressions are followed through constants, functions and files.
-const MAX_DEPTH: u32 = 200;
+const MAX_DEPTH: u32 = 500;
 
 /// How many expressions are looked at.
 const MAX_STEPS: u32 = 1 << 16;
@@ -266,7 +267,14 @@ impl<'a> Visit<'a> for Finder<'_, '_, '_, 'a> {
             let context = Context { scope: self.scope, parameters: None, owner: None };
             let value = self.frame.visit(expression, &context);
             let error = self.frame.explainer.error.borrow_mut().take();
-            let value = error.map_or(Ok(value), Err);
+            let value = match error {
+                // Where it is noticed says nothing.
+                Some(error) if error.code == UNKNOWN_ERROR_CODE => {
+                    Err(self.frame.node(expression.span()).error(error.code, error.message))
+                }
+                Some(error) => Err(error),
+                None => Ok(value),
+            };
             self.found = Some(Explanation { shape: self.frame.shape(expression), value });
         } else if range.start <= self.place.start && range.end >= self.place.end {
             walk::walk_expression(self, expression);
@@ -311,10 +319,12 @@ struct Explainer<'p> {
     resolver: Resolver,
     /// The error that upstream throws.
     error: RefCell<Option<Diagnostic>>,
-    /// The variables that are being evaluated. Upstream does not end if one needs itself.
+    /// The variables that are being evaluated.
     path: RefCell<Vec<Node>>,
     steps: Cell<u32>,
     depth: Cell<u32>,
+    /// How many functions, static members and enums are being evaluated, each in the one before.
+    entered: Cell<u32>,
 }
 
 impl<'p> Explainer<'p> {
@@ -326,7 +336,16 @@ impl<'p> Explainer<'p> {
             path: RefCell::default(),
             steps: Cell::new(0),
             depth: Cell::new(0),
+            entered: Cell::new(0),
         }
+    }
+
+    /// Evaluates something that is written elsewhere. If it needs itself, only the depth tells.
+    fn enter<T>(&self, evaluate: impl FnOnce() -> T) -> T {
+        self.entered.update(|entered| entered + 1);
+        let value = evaluate();
+        self.entered.update(|entered| entered - 1);
+        value
     }
 
     fn in_file<T>(
@@ -394,10 +413,22 @@ impl Frame<'_, '_, '_, '_> {
         self.dynamic(span, Reason::Unknown)
     }
 
+    /// The value of what needs itself. Upstream overflows its stack there, and says nothing else.
+    #[cold]
+    fn never_ends(&self, span: Span) -> Explained {
+        self.explainer.steps.set(MAX_STEPS + 1);
+        let error = self.node(span).error(UNKNOWN_ERROR_CODE, MAX_CALL_STACK_ERROR.to_owned());
+        *self.explainer.error.borrow_mut() = Some(error);
+        self.unknown(span)
+    }
+
     /// `visitExpression`
     fn visit(&self, expression: &Expression<'_>, context: &Context<'_>) -> Explained {
         let span = expression.span();
-        let Explainer { steps, depth, .. } = self.explainer;
+        let Explainer { steps, depth, entered, .. } = self.explainer;
+        if depth.get() > MAX_DEPTH && entered.get() > 1 {
+            return self.never_ends(span);
+        }
         if steps.get() > MAX_STEPS || depth.get() > MAX_DEPTH {
             return self.unknown(span);
         }
@@ -510,15 +541,31 @@ impl Frame<'_, '_, '_, '_> {
                 }
             }
             Expression::BinaryExpression(binary) => {
-                let operand = |operand: &Expression<'_>| {
-                    let value = self.visit(operand, context);
-                    literal(value, || self.dynamic(operand.span(), Reason::Invalid))
-                };
-                match (operand(&binary.left), operand(&binary.right)) {
-                    (Err(value), _) | (_, Err(value)) => self.input(span, *value),
-                    (Ok(left), Ok(right)) => evaluate_binary(binary.operator, &left, &right)
-                        .map_or_else(|| self.dynamic(span, Reason::Unsupported), from_primitive),
+                // The left operand can be a sum of thousands of others.
+                let mut operations = vec![binary];
+                let mut first = &binary.left;
+                while let Expression::BinaryExpression(binary) = first {
+                    operations.push(binary);
+                    first = &binary.left;
                 }
+                let mut left = self.visit(first, context);
+                for operation in operations.into_iter().rev() {
+                    let span = operation.span;
+                    let operand = |value, operand: &Expression<'_>| {
+                        literal(value, || self.dynamic(operand.span(), Reason::Invalid))
+                    };
+                    let right = self.visit(&operation.right, context);
+                    left = match (operand(left, &operation.left), operand(right, &operation.right))
+                    {
+                        (Err(value), _) | (_, Err(value)) => self.input(span, *value),
+                        (Ok(left), Ok(right)) => evaluate_binary(operation.operator, &left, &right)
+                            .map_or_else(
+                                || self.dynamic(span, Reason::Unsupported),
+                                from_primitive,
+                            ),
+                    };
+                }
+                left
             }
             Expression::LogicalExpression(logical) => {
                 if logical.operator == LogicalOperator::Coalesce {
@@ -803,7 +850,7 @@ impl Frame<'_, '_, '_, '_> {
                     let Some(name) = name else { continue };
                     #[expect(clippy::cast_precision_loss, reason = "no enum has that many members")]
                     let value = match &member.initializer {
-                        Some(value) => self.visit(value, context),
+                        Some(value) => self.explainer.enter(|| self.visit(value, context)),
                         None => Explained::Number(index as f64),
                     };
                     let (of, value) = (of.to_owned(), Box::new(value));
@@ -849,7 +896,7 @@ impl Frame<'_, '_, '_, '_> {
         let node = self.node(declarator.span);
         let path = &self.explainer.path;
         if path.borrow().contains(&node) {
-            return self.unknown(declarator.span);
+            return self.never_ends(declarator.span);
         }
         path.borrow_mut().push(node);
         let context = &Context { parameters: None, ..context.clone() };
@@ -983,7 +1030,7 @@ impl Frame<'_, '_, '_, '_> {
             let (_, member) = members.into_iter().find(|(known, _)| *known == name)?;
             let context = Context { scope: node.scope, parameters: None, owner };
             if let StaticNode::Value(value) = member {
-                return Some(frame.visit(value, &context));
+                return Some(self.explainer.enter(|| frame.visit(value, &context)));
             }
             let element = node.class.body.body.iter().find(|element| {
                 let key = element.property_key();
@@ -1136,7 +1183,9 @@ impl Frame<'_, '_, '_, '_> {
                 let context =
                     Context { scope, parameters: Some(&parameters), owner: context.owner };
                 let argument = returned.argument.as_ref();
-                argument.map_or(Explained::Undefined, |value| frame.visit(value, &context))
+                argument.map_or(Explained::Undefined, |value| {
+                    self.explainer.enter(|| frame.visit(value, &context))
+                })
             }
         };
         match value {

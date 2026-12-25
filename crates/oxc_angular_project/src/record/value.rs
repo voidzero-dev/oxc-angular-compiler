@@ -52,6 +52,9 @@ pub enum Value {
     Pending,
     /// An expression that cannot be evaluated (`DynamicValue`).
     Dynamic(Place),
+    /// An expression that needs its own value, as in `const LIST = [...LIST]`. Upstream overflows
+    /// its stack there. It is never a part of another value.
+    Circular,
 }
 
 /// The value of a property of a decorator, with the expression that upstream reports errors at.

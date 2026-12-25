@@ -450,7 +450,7 @@ impl<'r> Describer<'r> {
                 "baseClass": match self.registry.base_class(class) {
                     ResolvedBase::None => Value::Null,
                     ResolvedBase::Class(reference) => self.reference(reference).into(),
-                    ResolvedBase::Dynamic => "dynamic".into(),
+                    ResolvedBase::Dynamic | ResolvedBase::Circular(_) => "dynamic".into(),
                 },
                 "isStructural": members.is_structural,
                 "inputs": self.inputs(inputs),

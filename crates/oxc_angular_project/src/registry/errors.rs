@@ -10,7 +10,7 @@
 use oxc_angular_binder::changes::Change;
 use oxc_angular_binder::offsets::SourceRange;
 use oxc_angular_binder::property_mapping::{ClassPropertyMapping, InputOrOutput};
-
+use oxc_angular_compiler::parser::MAX_CALL_STACK_ERROR;
 use rustc_hash::{FxHashMap, FxHashSet};
 
 use super::explained;
@@ -19,7 +19,7 @@ use super::{
     ComponentScope, Dependency, DependencyKind, EmitInto, HostDirective, ImportFlags, NeededImport,
     NgModuleScope, Registry, ResolvedBase,
 };
-use crate::diagnostics::{Diagnostic, RelatedInformation};
+use crate::diagnostics::{Diagnostic, RelatedInformation, UNKNOWN_ERROR_CODE};
 use crate::ids::{ClassId, FileId};
 use crate::inheritance::FlatDirective;
 use crate::project::Project;
@@ -107,6 +107,10 @@ impl Origin<'_> {
     ) -> Diagnostic {
         let mut related = Vec::new();
         let reason = match value {
+            Resolved::Circular => {
+                let message = MAX_CALL_STACK_ERROR.to_owned();
+                return self.error(UNKNOWN_ERROR_CODE, self.place.0, message);
+            }
             Resolved::Dynamic(_) => "Value could not be determined statically.".to_owned(),
             Resolved::Class(class) => {
                 let record = self.project.incomplete_class(class.class);
@@ -249,6 +253,10 @@ impl<'p> Registry<'p> {
         self.add_resolve_diagnostics(class, found, &mut diagnostics);
         self.add_injectable_diagnostics(class, &mut diagnostics);
         self.add_ng_module_diagnostics(class, &mut diagnostics);
+        // Upstream has nothing but that error.
+        if let Some(index) = diagnostics.iter().position(|it| it.code == UNKNOWN_ERROR_CODE) {
+            return vec![diagnostics.swap_remove(index)];
+        }
         diagnostics
     }
 
@@ -444,31 +452,40 @@ impl<'p> Registry<'p> {
         if self.project().options().is_local || self.is_left_out(class, false) {
             return;
         }
-        if injectable.is_service && self.has_constructor_parameters(class) {
-            let message = "@Service class cannot use constructor dependency injection. Use the \
-                           `inject` function instead.";
-            diagnostics.push(self.at_name(class, SERVICE_CONSTRUCTOR_DI, message.to_owned()));
+        if injectable.is_service {
+            match self.has_constructor_parameters(class) {
+                Ok(true) => {
+                    let message = "@Service class cannot use constructor dependency injection. \
+                                   Use the `inject` function instead.";
+                    let message = message.to_owned();
+                    diagnostics.push(self.at_name(class, SERVICE_CONSTRUCTOR_DI, message));
+                }
+                Ok(false) => {}
+                Err(error) => diagnostics.push(error),
+            }
         }
         if injectable.needs_constructor {
             diagnostics.extend(self.inherited_constructor(class, InheritedBy::Injectable));
         }
     }
 
-    /// Whether the constructor of a class or the one that it inherits has parameters.
-    fn has_constructor_parameters(&self, class: ClassId) -> bool {
+    /// Whether the constructor of a class or the one that it inherits has parameters. The error is
+    /// that a base class needs itself.
+    fn has_constructor_parameters(&self, class: ClassId) -> Result<bool, Diagnostic> {
         let mut chain = vec![class];
         while let Some(&class) = chain.last() {
             match self.class(class).constructor {
-                Constructor::WithParameters => return true,
-                Constructor::Empty => return false,
+                Constructor::WithParameters => return Ok(true),
+                Constructor::Empty => return Ok(false),
                 Constructor::Inherited => {}
             }
             match self.base_class(class) {
                 ResolvedBase::Class(base) if !chain.contains(&base.class) => chain.push(base.class),
-                _ => return false,
+                ResolvedBase::Circular(error) => return Err((**error).clone()),
+                _ => return Ok(false),
             }
         }
-        false
+        Ok(false)
     }
 
     /// An error at the name of a class.
@@ -606,7 +623,8 @@ impl<'p> Registry<'p> {
                 return;
             }
             // It stops at an unreadable host directive.
-            if let Some(error) = &lists.host_directive_error {
+            let error = lists.host_directive_error.as_ref();
+            if let Some(error) = error.or(lists.circular_error.as_ref()) {
                 diagnostics.push(error.clone());
                 return;
             }
@@ -706,8 +724,11 @@ impl<'p> Registry<'p> {
         let mut chain = vec![class];
         // `findInheritedCtor`
         let base = loop {
-            let ResolvedBase::Class(base) = self.base_class(*chain.last()?) else { return None };
-            let base = base.class;
+            let base = match self.base_class(*chain.last()?) {
+                ResolvedBase::Class(base) => base.class,
+                ResolvedBase::Circular(error) => return Some((**error).clone()),
+                ResolvedBase::None | ResolvedBase::Dynamic => return None,
+            };
             if chain.contains(&base) {
                 return None;
             }

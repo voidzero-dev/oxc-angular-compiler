@@ -183,6 +183,9 @@ pub struct ClassAnalysis {
     /// the file needs them for something else too: one for each name in the field
     /// (`getNonRemovableDeferredImports`).
     pub kept_deferred_imports: Vec<Span>,
+    /// An expression that needs its own value, as in `selector: S` with `const S = S + 'x'`. ngtsc
+    /// overflows its stack there: it has neither metadata nor another error.
+    pub circular: Option<Span>,
 }
 
 /// The code of a parameter of a constructor without a token.
@@ -318,6 +321,13 @@ impl<'a> FileReader<'a> {
     }
 
     fn analyze_in(&self, class: &'a Class<'a>, consts: &StringConsts<'a>) -> ClassAnalysis {
+        consts.take_circular();
+        let mut analysis = self.analyze_decorators(class, consts);
+        analysis.circular = consts.take_circular().first().copied();
+        analysis
+    }
+
+    fn analyze_decorators(&self, class: &'a Class<'a>, consts: &StringConsts<'a>) -> ClassAnalysis {
         self.has_unknown.set(false);
         let mut analysis = ClassAnalysis::default();
         if let Some(error) = undecorated_class_error(class, consts) {

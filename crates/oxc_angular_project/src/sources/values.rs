@@ -15,12 +15,12 @@ use oxc_angular_compiler::component::metadata_reader::{
     Primitive, evaluate_binary, evaluate_unary, number_to_string,
 };
 use oxc_ast::ast::{
-    Argument, ArrayExpression, ArrayExpressionElement, BindingPattern, CallExpression,
-    ChainElement, Expression, Function, FunctionBody, LogicalOperator, ObjectExpression,
-    ObjectPropertyKind, PropertyKey, ReturnStatement, Statement, TSEnumDeclaration,
-    TSEnumMemberName, TSImportType, TSImportTypeQualifier, TSLiteral, TSModuleReference,
-    TSSignature, TSTupleElement, TSType, TSTypeName, TSTypeOperatorOperator, TSTypeQueryExprName,
-    TemplateLiteral, VariableDeclarator,
+    Argument, ArrayExpression, ArrayExpressionElement, BinaryExpression, BindingPattern,
+    CallExpression, ChainElement, Expression, Function, FunctionBody, LogicalOperator,
+    ObjectExpression, ObjectPropertyKind, PropertyKey, ReturnStatement, Statement,
+    TSEnumDeclaration, TSEnumMemberName, TSImportType, TSImportTypeQualifier, TSLiteral,
+    TSModuleReference, TSSignature, TSTupleElement, TSType, TSTypeName, TSTypeOperatorOperator,
+    TSTypeQueryExprName, TemplateLiteral, VariableDeclarator,
 };
 use oxc_span::{GetSpan, Span};
 use oxc_str::JSStr;
@@ -32,7 +32,7 @@ use crate::record::{
 };
 
 /// How deep expressions, and the constants that they name, are followed.
-const MAX_DEPTH: u32 = 200;
+const MAX_DEPTH: u32 = 500;
 
 /// How many expressions one evaluation looks at. `const B = [...A, ...A]` can grow exponentially.
 const MAX_STEPS: u32 = 1 << 18;
@@ -57,6 +57,17 @@ pub struct Interpreter<'n, 'f, 'a> {
     steps: Cell<u32>,
     /// Where the variables start that are being evaluated.
     path: RefCell<Vec<u32>>,
+    /// How many functions, static members, enums and aliases are being evaluated, each in the one
+    /// before.
+    entered: Cell<u32>,
+    /// Whether the expression that is being evaluated needs itself, see [`Value::Circular`].
+    is_circular: Cell<bool>,
+    /// Whether `forwardRef(() => X)` is `X` (`forwardRefResolver`).
+    has_forward_refs: Cell<bool>,
+    /// The last expression that was evaluated.
+    expression: Cell<Place>,
+    /// See [`Self::take_circular`].
+    circular: Cell<Option<Place>>,
     /// The function expressions that were evaluated, by their place. Their value is dynamic.
     functions: RefCell<Functions<'a>>,
 }
@@ -83,8 +94,37 @@ enum Operand {
 impl<'n, 'f, 'a> Interpreter<'n, 'f, 'a> {
     /// Evaluates the expressions of a file.
     pub fn new(names: &'n Names<'f, 'a>, others: Option<&'n dyn OtherValues>) -> Self {
-        let (path, functions) = (RefCell::default(), RefCell::default());
-        Self { names, others, steps: Cell::new(0), path, functions }
+        Self {
+            names,
+            others,
+            steps: Cell::new(0),
+            path: RefCell::default(),
+            entered: Cell::new(0),
+            is_circular: Cell::new(false),
+            has_forward_refs: Cell::new(true),
+            expression: Cell::new(Place::new(0, 0)),
+            circular: Cell::new(None),
+            functions: RefCell::default(),
+        }
+    }
+
+    /// The first expression that needs itself of those that were evaluated since the last time, see
+    /// [`Value::Circular`].
+    pub fn take_circular(&self) -> Option<Place> {
+        self.circular.take()
+    }
+
+    /// Evaluates something from the start.
+    fn from_start(&self, evaluate: impl FnOnce() -> Value) -> Value {
+        self.steps.set(0);
+        self.is_circular.set(false);
+        let value = evaluate();
+        if !self.is_circular.get() {
+            return value;
+        }
+        let first = self.circular.get().unwrap_or_else(|| self.expression.get());
+        self.circular.set(Some(first));
+        Value::Circular
     }
 
     /// The names of the file.
@@ -94,18 +134,28 @@ impl<'n, 'f, 'a> Interpreter<'n, 'f, 'a> {
 
     /// Evaluates an expression that is written in a scope.
     pub fn evaluate(&self, expression: &'a Expression<'a>, scope: ScopeId) -> Evaluated {
-        self.steps.set(0);
         let container = self.names.file.range(expression.span());
         let context = Context { scope, parameters: None, container, depth: 0 };
-        Evaluated { value: self.visit(expression, context), place: Local(container) }
+        self.expression.set(Local(container));
+        let value = self.from_start(|| self.visit(expression, context));
+        Evaluated { value, place: Local(container) }
+    }
+
+    /// Evaluates an expression in which `forwardRef` is a function like any other. That is so in all
+    /// but the lists of classes.
+    pub fn evaluate_strictly(&self, expression: &'a Expression<'a>, scope: ScopeId) -> Evaluated {
+        self.has_forward_refs.set(false);
+        let evaluated = self.evaluate(expression, scope);
+        self.has_forward_refs.set(true);
+        evaluated
     }
 
     /// The value that a type stands for.
     pub fn evaluate_type(&self, ty: &'a TSType<'a>, scope: ScopeId) -> Evaluated {
-        self.steps.set(0);
         let container = self.names.file.range(ty.span());
         let context = Context { scope, parameters: None, container, depth: 0 };
-        Evaluated { value: self.visit_type(ty, context), place: Local(container) }
+        let value = self.from_start(|| self.visit_type(ty, context));
+        Evaluated { value, place: Local(container) }
     }
 
     /// The value of a variable, by its declaration.
@@ -116,17 +166,16 @@ impl<'n, 'f, 'a> Interpreter<'n, 'f, 'a> {
         is_declared: bool,
         scope: ScopeId,
     ) -> Value {
-        self.steps.set(0);
         let container = self.names.file.range(declarator.span);
         let context = Context { scope, parameters: None, container, depth: 0 };
-        self.variable(name, declarator, is_declared, context)
+        self.from_start(|| self.variable(name, declarator, is_declared, context))
     }
 
     /// The value of a name in a scope.
     pub fn evaluate_name(&self, name: &'a str, scope: ScopeId) -> Value {
-        self.steps.set(0);
         let container = SourceRange { start: 0, end: 0 };
-        self.declared(name, Context { scope, parameters: None, container, depth: 0 })
+        let context = Context { scope, parameters: None, container, depth: 0 };
+        self.from_start(|| self.declared(name, context))
     }
 
     /// The value of a static property of a class of the file.
@@ -141,44 +190,85 @@ impl<'n, 'f, 'a> Interpreter<'n, 'f, 'a> {
         })
     }
 
-    /// The members of an enum.
+    /// The members of an enum. Upstream has them all or none.
     pub fn evaluate_enum(
         &self,
         declaration: &'a TSEnumDeclaration<'a>,
         scope: ScopeId,
     ) -> Box<[(Name, Value)]> {
-        self.steps.set(0);
         let container = self.names.file.range(declaration.span);
         let context = Context { scope, parameters: None, container, depth: 0 };
-        self.enumeration(declaration, context)
+        let mut members = Box::default();
+        let value = self.from_start(|| {
+            members = self.enumeration(declaration, context);
+            UNKNOWN
+        });
+        if value == Value::Circular {
+            members.iter_mut().for_each(|(_, member)| *member = Value::Circular);
+        }
+        members
     }
 
     /// What a function returns if that does not depend on its arguments.
     pub fn returns(&self, function: &'a Function<'a>, scope: ScopeId) -> Value {
-        self.steps.set(0);
         let container = self.names.file.range(function.span);
         let context = Context { scope, parameters: None, container, depth: 0 };
-        self.apply(function, None, container, scope, context)
+        self.from_start(|| self.apply(function, None, container, scope, context))
     }
 
     /// What a function at the top level, or a static method of a class, returns for arguments.
     pub fn returns_for(&self, function: &SymbolRef, arguments: &[Value]) -> Option<Value> {
-        self.steps.set(0);
         let (function, scope) = self.function(function, ScopeId::FILE)?;
         let container = self.names.file.range(function.span);
         let context = Context { scope, parameters: None, container, depth: 0 };
-        Some(self.apply(function, Some(arguments), container, scope, context))
+        let apply = || self.apply(function, Some(arguments), container, scope, context);
+        Some(self.from_start(apply))
     }
 
     fn place(&self, span: Span) -> Place {
         self.names.file.place(span)
     }
 
-    fn visit(&self, expression: &'a Expression<'a>, context: Context<'_, 'a>) -> Value {
-        let steps = self.steps.get() + 1;
+    /// The value of what needs itself. Nothing more is evaluated then: each part of it can need
+    /// itself several times.
+    #[cold]
+    fn never_ends(&self) -> Value {
+        self.is_circular.set(true);
+        self.steps.set(MAX_STEPS);
+        UNKNOWN
+    }
+
+    /// Whether something can be evaluated at a depth. If not, it is code that is nested too deep, or
+    /// something that is evaluated in itself.
+    fn can_go_on(&self, depth: u32) -> bool {
+        let steps = self.steps.get().saturating_add(1);
         self.steps.set(steps);
+        if depth > MAX_DEPTH && self.entered.get() > 1 {
+            self.never_ends();
+        }
+        steps <= MAX_STEPS && depth <= MAX_DEPTH
+    }
+
+    /// Evaluates something that is written elsewhere, and has no other bound than the depth if it
+    /// needs itself.
+    fn enter<T>(&self, evaluate: impl FnOnce() -> T) -> T {
+        self.entered.update(|entered| entered + 1);
+        let value = evaluate();
+        self.entered.update(|entered| entered - 1);
+        value
+    }
+
+    /// A value of another file. `None` is one that is not found.
+    fn foreign(&self, value: Option<Value>) -> Value {
+        match value {
+            Some(Value::Circular) => self.never_ends(),
+            value => value.unwrap_or(UNKNOWN),
+        }
+    }
+
+    fn visit(&self, expression: &'a Expression<'a>, context: Context<'_, 'a>) -> Value {
         let dynamic = Value::Dynamic(self.place(expression.span()));
-        if steps > MAX_STEPS || context.depth > MAX_DEPTH {
+        if !self.can_go_on(context.depth) {
             return dynamic;
         }
         let context = Context { depth: context.depth + 1, ..context };
@@ -237,18 +327,7 @@ impl<'n, 'f, 'a> Interpreter<'n, 'f, 'a> {
                     Operand::Dynamic => UNKNOWN,
                 }
             }
-            Expression::BinaryExpression(binary) => {
-                let left = self.operand(self.visit(&binary.left, context));
-                let right = self.operand(self.visit(&binary.right, context));
-                match (left, right) {
-                    (Operand::Dynamic, _) | (_, Operand::Dynamic) => UNKNOWN,
-                    (Operand::Primitive(left), Operand::Primitive(right)) => {
-                        let value = evaluate_binary(binary.operator, &left, &right);
-                        value.map_or(UNKNOWN, from_primitive)
-                    }
-                    _ => Value::Pending,
-                }
-            }
+            Expression::BinaryExpression(binary) => self.binary(binary, context),
             Expression::LogicalExpression(logical) => {
                 let left = self.visit(&logical.left, context);
                 let right = self.visit(&logical.right, context);
@@ -275,6 +354,33 @@ impl<'n, 'f, 'a> Interpreter<'n, 'f, 'a> {
                 UNKNOWN
             }
             _ => UNKNOWN,
+        }
+    }
+
+    /// An operation with those that are its left operand: a sum can have thousands of operands.
+    fn binary(&self, binary: &'a BinaryExpression<'a>, context: Context<'_, 'a>) -> Value {
+        let mut operations = vec![binary];
+        let mut first = &binary.left;
+        while let Expression::BinaryExpression(binary) = first {
+            operations.push(binary);
+            first = &binary.left;
+        }
+        let mut left = self.operand(self.visit(first, context));
+        for operation in operations.into_iter().rev() {
+            let right = self.operand(self.visit(&operation.right, context));
+            left = match (left, right) {
+                (Operand::Dynamic, _) | (_, Operand::Dynamic) => Operand::Dynamic,
+                (Operand::Primitive(left), Operand::Primitive(right)) => {
+                    let value = evaluate_binary(operation.operator, &left, &right);
+                    value.map_or(Operand::Dynamic, Operand::Primitive)
+                }
+                _ => Operand::Pending,
+            };
+        }
+        match left {
+            Operand::Primitive(value) => from_primitive(value),
+            Operand::Pending => Value::Pending,
+            Operand::Dynamic => UNKNOWN,
         }
     }
 
@@ -311,7 +417,7 @@ impl<'n, 'f, 'a> Interpreter<'n, 'f, 'a> {
         for element in &array.elements {
             match element {
                 ArrayExpressionElement::SpreadElement(spread) => {
-                    match self.closed(self.visit(&spread.argument, context)) {
+                    match self.close(self.visit(&spread.argument, context)) {
                         Value::Array(spread) => {
                             self.steps.set(self.steps.get().saturating_add(length(&spread)));
                             values.extend(spread);
@@ -353,7 +459,7 @@ impl<'n, 'f, 'a> Interpreter<'n, 'f, 'a> {
                     entries.set(name, value);
                 }
                 ObjectPropertyKind::SpreadProperty(spread) => {
-                    match self.closed(self.visit(&spread.argument, context)) {
+                    match self.close(self.visit(&spread.argument, context)) {
                         Value::Object(spread) => {
                             self.steps.set(self.steps.get().saturating_add(length(&spread)));
                             for (name, value) in spread {
@@ -382,7 +488,7 @@ impl<'n, 'f, 'a> Interpreter<'n, 'f, 'a> {
             }
             key => {
                 let Some(expression) = key.as_expression() else { return Err(UNKNOWN) };
-                match self.closed(self.visit(expression, context)) {
+                match self.close(self.visit(expression, context)) {
                     Value::String(name) => Ok(name),
                     value if is_open(&value) => Err(Value::Pending),
                     _ => Err(UNKNOWN),
@@ -442,15 +548,23 @@ impl<'n, 'f, 'a> Interpreter<'n, 'f, 'a> {
                 self.variable(name, declarator, is_declared, context)
             }
             Bound::Class(class) => Value::reference(Root::Class(class), context.container),
-            Bound::Enum(declaration) => Value::Object(self.enumeration(declaration, context)),
+            Bound::Enum(declaration) => {
+                Value::Object(self.enter(|| self.enumeration(declaration, context)))
+            }
             Bound::Function { .. } | Bound::Namespace(_) => Self::reference_to(name, context),
             Bound::Alias(import) => {
                 let TSModuleReference::QualifiedName(entity) = &import.module_reference else {
                     return UNKNOWN;
                 };
+                let context = Context { depth: context.depth + 1, ..context };
+                if !self.can_go_on(context.depth) {
+                    return UNKNOWN;
+                }
                 let block = self.namespace(&entity.left, context.scope, 0);
                 let member = entity.right.name.as_str();
-                block.map_or(UNKNOWN, |scopes| self.declared_in(member, &scopes, context))
+                block.map_or(UNKNOWN, |scopes| {
+                    self.enter(|| self.declared_in(member, &scopes, context))
+                })
             }
         }
     }
@@ -522,8 +636,7 @@ impl<'n, 'f, 'a> Interpreter<'n, 'f, 'a> {
     ) -> Value {
         let start = declarator.span.start;
         if self.path.borrow().contains(&start) {
-            // Upstream does not end.
-            return UNKNOWN;
+            return self.never_ends();
         }
         let context = Context { parameters: None, ..context };
         self.path.borrow_mut().push(start);
@@ -638,7 +751,7 @@ impl<'n, 'f, 'a> Interpreter<'n, 'f, 'a> {
                 }
             }
             Value::Reference(referenced) => self.member_of(*referenced, name, context),
-            value if is_open(&value) => match self.closed(value) {
+            value if is_open(&value) => match self.close(value) {
                 value if is_open(&value) => Value::Pending,
                 value => self.member(value, name, context),
             },
@@ -654,7 +767,7 @@ impl<'n, 'f, 'a> Interpreter<'n, 'f, 'a> {
                 let members = static_members(node.class);
                 match members.into_iter().find(|(known, _)| *known == name) {
                     Some((_, StaticNode::Value(value))) => {
-                        self.visit(value, Context { scope: node.scope, ..context })
+                        self.enter(|| self.visit(value, Context { scope: node.scope, ..context }))
                     }
                     Some(_) => {
                         let symbol =
@@ -680,7 +793,7 @@ impl<'n, 'f, 'a> Interpreter<'n, 'f, 'a> {
         if matches!(object, Value::Dynamic(_)) {
             return UNKNOWN;
         }
-        match self.closed(self.visit(key, context)) {
+        match self.close(self.visit(key, context)) {
             Value::String(name) => self.member(object, name.as_str(), context),
             #[expect(
                 clippy::cast_possible_truncation,
@@ -707,7 +820,7 @@ impl<'n, 'f, 'a> Interpreter<'n, 'f, 'a> {
                 }
                 values.into_iter().nth(index).unwrap_or(Value::Undefined)
             }
-            object if is_open(&object) => match self.closed(object) {
+            object if is_open(&object) => match self.close(object) {
                 object if is_open(&object) => Value::Pending,
                 object => self.indexed(object, index),
             },
@@ -741,6 +854,9 @@ impl<'n, 'f, 'a> Interpreter<'n, 'f, 'a> {
                 if let Some(others) = self.others {
                     let arguments = self.arguments(call, context);
                     if let Some(mut value) = others.call(&callee.symbol, &arguments) {
+                        if value == Value::Circular {
+                            return self.never_ends();
+                        }
                         self.place_arguments(&mut value, &arguments);
                         return value;
                     }
@@ -754,7 +870,7 @@ impl<'n, 'f, 'a> Interpreter<'n, 'f, 'a> {
             _ => match self.function(&callee.symbol, context.scope) {
                 Some((function, scope)) => {
                     let arguments = self.arguments(call, context);
-                    self.apply(function, Some(&arguments), place, scope, context)
+                    self.enter(|| self.apply(function, Some(&arguments), place, scope, context))
                 }
                 None => UNKNOWN,
             },
@@ -768,7 +884,7 @@ impl<'n, 'f, 'a> Interpreter<'n, 'f, 'a> {
             Value::Reference(referenced) => {
                 let mut given = arguments.iter().filter_map(|argument| {
                     let Value::Reference(given) = argument else { return None };
-                    let known = self.closed(argument.clone());
+                    let known = self.close(argument.clone());
                     let is_same =
                         matches!(&known, Value::Reference(known) if known.symbol == referenced.symbol);
                     is_same.then_some(given)
@@ -795,7 +911,7 @@ impl<'n, 'f, 'a> Interpreter<'n, 'f, 'a> {
         if name != "slice" && name != "concat" {
             return None;
         }
-        Some(match (self.closed(self.visit(&member.object, context)), name) {
+        Some(match (self.close(self.visit(&member.object, context)), name) {
             (Value::Array(values), "slice") => {
                 if call.arguments.is_empty() {
                     Value::Array(values)
@@ -806,7 +922,7 @@ impl<'n, 'f, 'a> Interpreter<'n, 'f, 'a> {
             (Value::Array(values), _) => {
                 let mut values = values.into_vec();
                 for argument in self.arguments(call, context) {
-                    match self.closed(argument.clone()) {
+                    match self.close(argument.clone()) {
                         Value::Reference(_) if self.others.is_some() => values.push(argument),
                         Value::Array(more) => {
                             self.steps.set(self.steps.get().saturating_add(length(&more)));
@@ -842,7 +958,7 @@ impl<'n, 'f, 'a> Interpreter<'n, 'f, 'a> {
         for argument in &call.arguments {
             match argument {
                 Argument::SpreadElement(spread) => {
-                    match self.closed(self.visit(&spread.argument, context)) {
+                    match self.close(self.visit(&spread.argument, context)) {
                         Value::Array(spread) => values.extend(spread),
                         value if is_open(&value) => values.push(Value::Pending),
                         _ => values.push(Value::Dynamic(self.place(spread.span))),
@@ -860,6 +976,9 @@ impl<'n, 'f, 'a> Interpreter<'n, 'f, 'a> {
 
     /// `forwardRef(() => X)` (`createForwardRefResolver`)
     fn forward_ref(&self, call: &'a CallExpression<'a>, context: Context<'_, 'a>) -> Value {
+        if !self.has_forward_refs.get() {
+            return UNKNOWN;
+        }
         let [argument] = call.arguments.as_slice() else { return UNKNOWN };
         let Some(body) = argument.as_expression().and_then(expand_forward_ref) else {
             return UNKNOWN;
@@ -1064,10 +1183,8 @@ impl<'n, 'f, 'a> Interpreter<'n, 'f, 'a> {
 
     /// `visitType`
     fn visit_type(&self, ty: &'a TSType<'a>, context: Context<'_, 'a>) -> Value {
-        let steps = self.steps.get() + 1;
-        self.steps.set(steps);
         let dynamic = Value::Dynamic(self.place(ty.span()));
-        if steps > MAX_STEPS || context.depth > MAX_DEPTH {
+        if !self.can_go_on(context.depth) {
             return dynamic;
         }
         let context = Context { depth: context.depth + 1, ..context };
@@ -1214,24 +1331,29 @@ impl<'n, 'f, 'a> Interpreter<'n, 'f, 'a> {
 
     /// The value of something that another file decides, if that is known.
     pub fn closed(&self, value: Value) -> Value {
+        self.from_start(|| self.close(value))
+    }
+
+    fn close(&self, value: Value) -> Value {
         let Some(others) = self.others else { return value };
         let known = match &value {
             Value::Reference(referenced) if is_open(&value) => others.value(&referenced.symbol),
             Value::Call(called) => others.call(&called.symbol, &[]),
             Value::Pending => None,
+            Value::Circular => Some(value),
             _ => return value,
         };
-        known.unwrap_or(UNKNOWN)
+        self.foreign(known)
     }
 
     /// Whether a value is true in a condition.
     fn truth(&self, value: Value) -> Result<bool, Value> {
         let value = match value {
-            Value::Reference(_) if self.others.is_some() => match self.closed(value) {
+            Value::Reference(_) if self.others.is_some() => match self.close(value) {
                 Value::Reference(_) => return Ok(true),
                 value => value,
             },
-            value => self.closed(value),
+            value => self.close(value),
         };
         match value {
             Value::Dynamic(_) => Err(UNKNOWN),
@@ -1246,7 +1368,7 @@ impl<'n, 'f, 'a> Interpreter<'n, 'f, 'a> {
 
     /// The primitive value of an operand (`literal`).
     fn operand(&self, value: Value) -> Operand {
-        let value = match self.closed(value) {
+        let value = match self.close(value) {
             Value::EnumMember { value, .. } => *value,
             value => value,
         };

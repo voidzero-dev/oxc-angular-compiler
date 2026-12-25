@@ -917,9 +917,11 @@ says. Besides that:
 - **Private types.** A template of a class that no other file can name is checked in a
   copy of its file. If a class of that file with private members, or a `unique symbol`,
   gets there both from the copy and from another file, these are two types.
-- **Crashes.** Where `ngc` runs out of stack (TS500), as for tsconfigs that extend each
-  other or very long expressions, `oxc-ngc` reports what it finds. If the compiler of
-  Angular throws an error, the message is there without the stack trace.
+- **Crashes.** Where `ngc` runs out of stack, it prints only that (TS500). For a value
+  or a base class that needs itself, like `const LIST = [A, ...LIST]`, `oxc-ngc` has the
+  error at the place in the class that reads it, and still checks the other classes. For
+  tsconfigs that extend each other or very long expressions it reports what it finds. If
+  the compiler of Angular throws an error, the message is there without the stack trace.
 - **Libraries.** With `flatModuleOutFile`, `ngc` does not report the errors in the
   `index.ts` of the library. `oxc-ngc` does. `/// <reference no-default-lib="true" />`
   does not keep the libraries of TypeScript 5 out.

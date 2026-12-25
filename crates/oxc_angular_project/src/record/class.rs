@@ -2,8 +2,10 @@
 
 use oxc_angular_binder::dom_element_schema::SchemaMetadata;
 use oxc_angular_binder::offsets::SourceRange;
+use oxc_angular_compiler::parser::MAX_CALL_STACK_ERROR;
 
 use super::{DirectiveRecord, Expression, Local, Name, Place, SymbolRef, TypeParameter, Value};
+use crate::diagnostics::UNKNOWN_ERROR_CODE;
 use crate::ids::FileId;
 
 /// A class of a source file or declaration file.
@@ -69,6 +71,25 @@ pub struct ClassRecord {
 }
 
 impl ClassRecord {
+    /// Makes it a class with an expression that needs itself. Upstream overflows its stack there,
+    /// and has nothing else to say.
+    pub(crate) fn set_circular(&mut self, place: Place) {
+        self.directive = None;
+        self.pipe = None;
+        self.ng_module = None;
+        self.injectable = None;
+        self.is_injectable = false;
+        self.is_pending = false;
+        self.errors = Local(Box::new([ClassError {
+            code: UNKNOWN_ERROR_CODE,
+            is_warning: false,
+            file: None,
+            place,
+            message: MAX_CALL_STACK_ERROR.into(),
+            related: Box::default(),
+        }]));
+    }
+
     /// Whether the decorator that makes it a directive, component, pipe or NgModule needs a value
     /// for each parameter of the constructor. A directive without a selector is for others to
     /// extend, and can have any (`extractDirectiveMetadata`).
@@ -96,7 +117,8 @@ pub struct InjectableRecord {
 /// An error in a class.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ClassError {
-    /// The code as upstream's `ErrorCode` has it, such as 1010.
+    /// The code as upstream's `ErrorCode` has it, such as 1010. Or
+    /// [`UNKNOWN_ERROR_CODE`](crate::diagnostics::UNKNOWN_ERROR_CODE).
     pub code: u32,
     /// Whether it is only a warning.
     pub is_warning: bool,

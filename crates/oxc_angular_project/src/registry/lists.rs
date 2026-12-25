@@ -18,10 +18,10 @@ use super::errors::{
 use super::explained;
 use super::values::{Evaluator, ModulesWithProviders, Resolved};
 use super::{HostDirective, Registry, ResolvedBase};
-use crate::diagnostics::{Diagnostic, RelatedInformation};
+use crate::diagnostics::{Diagnostic, RelatedInformation, UNKNOWN_ERROR_CODE};
 use crate::ids::{ClassId, FileId};
 use crate::project::{Project, SymbolKind};
-use crate::record::{BaseClass, Constructor, DeferredImports, Expression, Root, Value};
+use crate::record::{BaseClass, Constructor, DeferredImports, Expression, Local, Root, Value};
 use crate::reference::{Owner, Reference};
 use crate::sources::explain::Resolver;
 use crate::sources::lacks_core;
@@ -73,6 +73,8 @@ pub struct DirectiveLists<'p> {
     pub view_providers: Vec<Reference<'p>>,
     /// The files that were looked into for the providers.
     pub provider_files: Vec<FileId>,
+    /// The error if `extends`, `providers` or `viewProviders` need their own value.
+    pub circular_error: Option<Diagnostic>,
 }
 
 /// The lists of an NgModule.
@@ -122,6 +124,11 @@ pub(super) fn base_class<'p>(
     let mut evaluator = Evaluator::new(project);
     let base = match evaluator.evaluate(class.file, value, Owner::None) {
         Resolved::Class(base) if !is_dynamic => ResolvedBase::Class(base),
+        value @ Resolved::Circular => {
+            let name = registry.class(class).place.0.name;
+            let origin = Origin { project, file: class.file, place: Local(name) };
+            ResolvedBase::Circular(Box::new(origin.wrong_type(name, &value, "")))
+        }
         _ => ResolvedBase::Dynamic,
     };
     (base, evaluator.into_files(class.file).into())
@@ -136,14 +143,20 @@ pub(super) fn directive_lists<'p>(registry: &Registry<'p>, class: ClassId) -> Di
     }
     if !registry.is_in_declaration_file(class) {
         let files = &mut lists.provider_files;
+        let mut errors = match registry.base_class(class) {
+            ResolvedBase::Circular(error) => vec![(**error).clone()],
+            _ => Vec::new(),
+        };
         let mut provided = |providers: Option<&'p Expression>| {
-            providers.map(|it| provided_classes(registry, class, it, files)).unwrap_or_default()
+            let classes = |it| provided_classes(registry, class, it, files, &mut errors);
+            providers.map(classes).unwrap_or_default()
         };
         lists.providers = provided(directive.providers.as_ref());
         let component = directive.component.as_deref();
         lists.view_providers = provided(component.and_then(|it| it.view_providers.as_ref()));
         files.sort_unstable();
         files.dedup();
+        lists.circular_error = errors.into_iter().next();
     }
     let Some(component) = directive.component.as_deref() else { return lists };
     if !directive.is_standalone {
@@ -156,6 +169,9 @@ pub(super) fn directive_lists<'p>(registry: &Registry<'p>, class: ClassId) -> Di
     // `forwardRef` is an error too.
     let lacks_core = lacks_core(project, class.file);
     let explained = |mut list: ClassList<'p>, expression: &Expression, message: &str| {
+        if list.errors.iter().any(|error| error.code == UNKNOWN_ERROR_CODE) {
+            return list;
+        }
         if list.has_errors || lacks_core {
             let errors = explained::component_imports(project, class, expression.place, message);
             if !errors.is_empty() {
@@ -531,8 +547,11 @@ pub(super) fn ng_module_lists<'p>(registry: &Registry<'p>, class: ClassId) -> Ng
             let resolver =
                 if has_modules { Resolver::ModuleWithProviders } else { Resolver::ForwardRef };
             let place = expression.place;
-            let explained = explained::ng_module_list(project, class, place, &of, resolver);
-            list.errors.extend(explained.or_else(|| result.err().map(|error| *error)));
+            let error = result.err().map(|error| *error);
+            let is_circular = error.as_ref().is_some_and(|it| it.code == UNKNOWN_ERROR_CODE);
+            let explain = || explained::ng_module_list(project, class, place, &of, resolver);
+            let explained = (!is_circular).then(explain).flatten();
+            list.errors.extend(explained.or(error));
         }
         if name == "declarations" && list.errors.is_empty() {
             for reference in &list.references {
@@ -570,24 +589,35 @@ pub(super) fn ng_module_lists<'p>(registry: &Registry<'p>, class: ClassId) -> Ng
         });
         lists.reference_error = errors.next();
         if let Some(providers) = &ng_module.providers {
-            lists.providers = provided_classes(registry, class, providers, &mut Vec::new());
+            let (mut files, mut errors) = (Vec::new(), Vec::new());
+            lists.providers = provided_classes(registry, class, providers, &mut files, &mut errors);
+            if !errors.is_empty() {
+                lists.reference_error = errors.pop();
+            }
         }
     }
     lists
 }
 
 /// The classes in providers that are created by themselves, but need something injected
-/// (`resolveProvidersRequiringFactory`).
+/// (`resolveProvidersRequiringFactory`). The only error is that they need their own value.
 fn provided_classes<'p>(
     registry: &Registry<'p>,
     class: ClassId,
     providers: &'p Expression,
     files: &mut Vec<FileId>,
+    errors: &mut Vec<Diagnostic>,
 ) -> Vec<Reference<'p>> {
     let mut evaluator = Evaluator::new(registry.project());
     let mut classes = Vec::new();
     let mut rest = match evaluator.evaluate(class.file, &providers.value, Owner::None) {
         Resolved::List(providers) => providers,
+        value @ Resolved::Circular => {
+            let origin =
+                Origin { project: registry.project(), file: class.file, place: providers.place };
+            errors.push(origin.wrong_type(providers.place.0, &value, ""));
+            Vec::new()
+        }
         _ => Vec::new(),
     };
     rest.reverse();

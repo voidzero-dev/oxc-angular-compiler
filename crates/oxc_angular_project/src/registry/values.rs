@@ -14,6 +14,11 @@ use crate::ids::{ClassId, FileId};
 use crate::project::{Project, SymbolKind};
 use crate::record::{DeclarationKind, Name, Referenced, Root, StaticMember, Value};
 use crate::reference::{Owner, Reference};
+use crate::sources::values::is_pending;
+use crate::sources::{is_circular, needs_itself, needs_others};
+
+/// How many values of other files are followed, each from the one before.
+const MAX_DEPTH: usize = 500;
 
 /// A value without anything that another file decides (`ResolvedValue`).
 #[derive(Clone, Debug)]
@@ -37,6 +42,8 @@ pub(super) enum Resolved<'p> {
     Other(&'p str),
     /// An expression that cannot be evaluated (`DynamicValue`), with where it is.
     Dynamic(Option<(FileId, SourceRange)>),
+    /// An expression that needs itself, see [`Value::Circular`].
+    Circular,
 }
 
 /// What a call of a function of the type `ModuleWithProviders<T>` is.
@@ -59,15 +66,17 @@ pub(super) struct Evaluator<'p> {
     pub modules_with_providers: ModulesWithProviders,
     /// The files whose records were used.
     files: Vec<FileId>,
-    /// The values of other declarations that are being evaluated. One that needs itself is no
-    /// value; upstream does not end.
+    /// The values of other declarations that are being evaluated.
     path: Vec<&'p Value>,
+    /// Whether the value that is being evaluated needs itself.
+    is_circular: bool,
 }
 
 impl<'p> Evaluator<'p> {
     pub fn new(project: &'p Project) -> Self {
         let modules_with_providers = ModulesWithProviders::Unknown;
-        Self { project, modules_with_providers, files: Vec::new(), path: Vec::new() }
+        let (files, path) = (Vec::new(), Vec::new());
+        Self { project, modules_with_providers, files, path, is_circular: false }
     }
 
     /// The files whose records were used, with that of the list, sorted.
@@ -80,7 +89,15 @@ impl<'p> Evaluator<'p> {
 
     /// Evaluates a value of a file. `owner` is the module by which the file is known.
     pub fn evaluate(&mut self, file: FileId, value: &'p Value, owner: Owner<'p>) -> Resolved<'p> {
+        self.is_circular = false;
+        let value = self.visit(file, value, owner);
+        if self.is_circular { Resolved::Circular } else { value }
+    }
+
+    fn visit(&mut self, file: FileId, value: &'p Value, owner: Owner<'p>) -> Resolved<'p> {
         match value {
+            // Each part of it can need itself several times.
+            _ if self.is_circular => Resolved::Dynamic(None),
             Value::Null => Resolved::Other("null"),
             Value::Undefined => Resolved::Other("undefined"),
             Value::Boolean(_) => Resolved::Other("boolean"),
@@ -91,10 +108,10 @@ impl<'p> Evaluator<'p> {
                 let mut list = Vec::with_capacity(values.len());
                 for value in values {
                     let Value::Spread(spread) = value else {
-                        list.push(self.evaluate(file, value, owner));
+                        list.push(self.visit(file, value, owner));
                         continue;
                     };
-                    match self.evaluate(file, &spread.value, owner) {
+                    match self.visit(file, &spread.value, owner) {
                         Resolved::List(values) => list.extend(values),
                         _ => list.push(Resolved::Dynamic(Some((file, spread.place.0)))),
                     }
@@ -104,7 +121,7 @@ impl<'p> Evaluator<'p> {
             Value::Object(entries) => Resolved::Object(
                 entries
                     .iter()
-                    .map(|(name, value)| (name.as_str(), self.evaluate(file, value, owner)))
+                    .map(|(name, value)| (name.as_str(), self.visit(file, value, owner)))
                     .collect(),
             ),
             Value::Reference(referenced) => self.reference(file, referenced, owner),
@@ -114,7 +131,14 @@ impl<'p> Evaluator<'p> {
             }
             Value::Spread(_) | Value::Pending => Resolved::Dynamic(None),
             Value::Dynamic(place) => Resolved::Dynamic(Some((file, place.0))),
+            Value::Circular => self.never_ends(),
         }
+    }
+
+    #[cold]
+    fn never_ends(&mut self) -> Resolved<'p> {
+        self.is_circular = true;
+        Resolved::Dynamic(None)
     }
 
     /// Evaluates a name (`visitIdentifier`, `visitPropertyAccessExpression`, `visitTypeQuery`).
@@ -137,6 +161,11 @@ impl<'p> Evaluator<'p> {
                 Resolved::Class(Reference { owner: known_by, ..Reference::to(class) })
             }
             SymbolKind::Declaration(declaration) => match &declaration.kind {
+                DeclarationKind::Variable(value)
+                    if self.is_pending_circle(file, value, referenced) =>
+                {
+                    self.never_ends()
+                }
                 DeclarationKind::Variable(value) => {
                     match self.nested(symbol.file, value, known_by) {
                         // A constant with a type that is no value is a reference to itself.
@@ -146,12 +175,24 @@ impl<'p> Evaluator<'p> {
                         value => value,
                     }
                 }
+                DeclarationKind::Enum(members)
+                    if is_circular(members)
+                        || needs_others(members)
+                            && needs_itself(self.project, file, &referenced.symbol) =>
+                {
+                    self.never_ends()
+                }
                 DeclarationKind::Enum(_) if !rest.is_empty() => {
                     return Resolved::Other(&declaration.name);
                 }
                 _ => Resolved::Declaration { name: &declaration.name },
             },
             // `accessHelper`: the value of a static property keeps the module of the access.
+            SymbolKind::Member(_, StaticMember::Property(value))
+                if self.is_pending_circle(file, value, referenced) =>
+            {
+                self.never_ends()
+            }
             SymbolKind::Member(_, StaticMember::Property(value)) => {
                 self.nested(symbol.file, value, owner)
             }
@@ -257,13 +298,20 @@ impl<'p> Evaluator<'p> {
         }
     }
 
+    /// Whether a value that is computed with values of other files needs itself.
+    fn is_pending_circle(&self, file: FileId, value: &Value, referenced: &Referenced) -> bool {
+        is_pending(value) && needs_itself(self.project, file, &referenced.symbol)
+    }
+
     /// Evaluates the value of a declaration that a name leads to.
     fn nested(&mut self, file: FileId, value: &'p Value, owner: Owner<'p>) -> Resolved<'p> {
-        if self.path.iter().any(|known| std::ptr::eq(*known, value)) {
-            return Resolved::Dynamic(None);
+        // So many files are too many for the stack of upstream too.
+        if self.path.len() == MAX_DEPTH || self.path.iter().any(|known| std::ptr::eq(*known, value))
+        {
+            return self.never_ends();
         }
         self.path.push(value);
-        let value = self.evaluate(file, value, owner);
+        let value = self.visit(file, value, owner);
         self.path.pop();
         value
     }
@@ -320,7 +368,7 @@ impl Resolved<'_> {
             }
             Self::ModuleWithProviders(..) => "unknown".to_owned(),
             Self::String(_) => "string".to_owned(),
-            Self::Dynamic(_) => "(not statically analyzable)".to_owned(),
+            Self::Dynamic(_) | Self::Circular => "(not statically analyzable)".to_owned(),
         }
     }
 }

@@ -7,7 +7,7 @@
 //! What is looked up is always a record that is made from one file. A class is never completed for
 //! another one, so two files can depend on each other.
 
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 use std::sync::Arc;
 
@@ -122,22 +122,25 @@ pub(super) fn is_unreferenced_transform(error: &ClassError) -> bool {
     error.code == VALUE_HAS_WRONG_TYPE && error.message.starts_with(UNREFERENCED_TRANSFORM)
 }
 
-/// The value of a transform. Its place can be that of the argument of the `@Input`, or of the
-/// `inputs` of the class.
+/// The value of a transform, or the error if that needs itself. Its place can be that of the
+/// argument of the `@Input`, or of the `inputs` of the class.
 fn transform_value(
     project: &Project,
     class: ClassId,
     place: Place,
     position: Option<u32>,
-) -> Option<Explained> {
-    let mut value = explain(project, class, place, Resolver::None)?.value.ok()?;
+) -> Option<Result<Explained, ClassError>> {
+    let mut value = match explain(project, class, place, Resolver::None)?.value {
+        Ok(value) => value,
+        Err(error) => return Some(Err(class_error(error))),
+    };
     if let Explained::Array(inputs) = &value {
         value = inputs.get(position? as usize)?.clone();
     }
     if let Explained::Object(entries) = &value {
         value = entries.iter().find(|(name, _)| name == "transform")?.1.clone();
     }
-    Some(value)
+    Some(Ok(value))
 }
 
 /// The error of an input with a transform of another file
@@ -146,7 +149,10 @@ fn transform_error(project: &Project, class: ClassId, record: &ClassRecord) -> O
     let Some(directive) = record.directive.as_deref() else {
         let mut errors = record.errors.0.iter();
         let place = errors.find(|error| is_unreferenced_transform(error))?.place;
-        let value = transform_value(project, class, place, None)?;
+        let value = match transform_value(project, class, place, None)? {
+            Ok(value) => value,
+            Err(error) => return Some(error),
+        };
         let Explained::Reference(reference) = &value else { return None };
         let message = if reference.is_function() {
             UNREFERENCED_TRANSFORM
@@ -187,7 +193,10 @@ fn transform_error(project: &Project, class: ClassId, record: &ClassRecord) -> O
                 }
             };
         }
-        let value = transform_value(project, class, function.place, function.position)?;
+        let value = match transform_value(project, class, function.place, function.position)? {
+            Ok(value) => value,
+            Err(error) => return Some(error),
+        };
         let node = match &value {
             Explained::Dynamic(value) => value.node,
             Explained::Reference(reference) if is_function || !reference.is_function() => {
@@ -284,6 +293,12 @@ fn hidden_type(
     })
 }
 
+/// Whether what a name of a file stands for needs itself. Of a constant that is computed with values
+/// of other files its record does not say that.
+pub(crate) fn needs_itself(project: &Project, file: FileId, symbol: &SymbolRef) -> bool {
+    matches!(ProjectValues::new(project, file).value(symbol), Some(Value::Circular))
+}
+
 /// Reads a class with the values of the other files.
 fn read_again(project: &Project, class: ClassId) -> ClassRecord {
     let incomplete = project.incomplete_class(class);
@@ -326,29 +341,68 @@ struct ProjectValues<'p> {
     file: FileId,
     steps: Cell<u32>,
     depth: Cell<u32>,
+    /// How many of the calls that lead from file to file are being evaluated.
+    calls: Cell<u32>,
+    /// The values of records that are being evaluated, by their address.
+    path: RefCell<Vec<*const Value>>,
+    /// Whether what is being evaluated needs itself, see [`Value::Circular`].
+    is_circular: Cell<bool>,
 }
 
 impl OtherValues for ProjectValues<'_> {
     fn value(&self, symbol: &SymbolRef) -> Option<Value> {
-        self.steps.set(0);
-        self.value_in(self.file, symbol)
+        self.start();
+        self.end(self.value_in(self.file, symbol))
     }
 
     fn call(&self, symbol: &SymbolRef, arguments: &[Value]) -> Option<Value> {
-        self.steps.set(0);
-        self.call_in(self.file, symbol, arguments)
+        self.start();
+        self.end(self.call_in(self.file, symbol, arguments))
     }
 }
 
 impl<'p> ProjectValues<'p> {
     fn new(project: &'p Project, file: FileId) -> Self {
-        Self { project, file, steps: Cell::new(0), depth: Cell::new(0) }
+        Self {
+            project,
+            file,
+            steps: Cell::new(0),
+            depth: Cell::new(0),
+            calls: Cell::new(0),
+            path: RefCell::default(),
+            is_circular: Cell::new(false),
+        }
+    }
+
+    fn start(&self) {
+        self.steps.set(0);
+        self.is_circular.set(false);
+    }
+
+    /// What is given to the one who asks.
+    fn end(&self, value: Option<Value>) -> Option<Value> {
+        if self.is_circular.get() { Some(Value::Circular) } else { value }
+    }
+
+    /// The value of what needs itself. Nothing more is evaluated then.
+    #[cold]
+    fn never_ends(&self) -> Value {
+        self.is_circular.set(true);
+        self.steps.set(MAX_STEPS);
+        dynamic()
     }
 
     /// Calls a function one level deeper, unless that is too deep.
     fn deeper<T>(&self, compute: impl FnOnce() -> Option<T>) -> Option<T> {
-        let (steps, depth) = (self.steps.get() + 1, self.depth.get() + 1);
-        if steps > MAX_STEPS || depth > MAX_DEPTH {
+        let (steps, depth) = (self.steps.get().saturating_add(1), self.depth.get() + 1);
+        if steps > MAX_STEPS {
+            return None;
+        }
+        if depth > MAX_DEPTH {
+            // Constants that need themselves were found before.
+            if self.calls.get() > 1 {
+                self.never_ends();
+            }
             return None;
         }
         self.steps.set(steps);
@@ -390,7 +444,9 @@ impl<'p> ProjectValues<'p> {
                             value => value,
                         }
                     }
-                    DeclarationKind::Enum(members) => Value::Object(members.clone()),
+                    DeclarationKind::Enum(members) => {
+                        self.enumeration(found.file, members, &declaration.name)
+                    }
                     DeclarationKind::Function(_) => foreign(&declaration.name, &[]),
                     DeclarationKind::Class(_)
                     | DeclarationKind::Type
@@ -446,9 +502,47 @@ impl<'p> ProjectValues<'p> {
     /// The value of a constant of a file, or of a static property of a class. If that is computed
     /// with values of other files, it is evaluated again in its file.
     fn known(&self, file: FileId, value: &Value, class: Option<u32>, name: &str) -> Value {
-        if !is_pending(value) {
-            return self.translate(file, value);
+        self.unless_in(std::ptr::from_ref(value), || {
+            if is_pending(value) {
+                self.evaluate_again(file, class, name)
+            } else {
+                self.translate(file, value)
+            }
+        })
+    }
+
+    /// The value of an enum of a file.
+    fn enumeration(&self, file: FileId, members: &[(Name, Value)], name: &str) -> Value {
+        let entries = || members.iter().cloned().collect();
+        let [(_, first), ..] = members else { return Value::Object(entries()) };
+        if is_circular(members) {
+            return self.never_ends();
         }
+        if !needs_others(members) {
+            return Value::Object(entries());
+        }
+        self.unless_in(std::ptr::from_ref(first), || {
+            if members.iter().any(|(_, member)| is_pending(member)) {
+                self.evaluate_again(file, None, name)
+            } else {
+                self.translate(file, &Value::Object(entries()))
+            }
+        })
+    }
+
+    /// Evaluates a value of a record, unless that is being evaluated.
+    fn unless_in(&self, value: *const Value, evaluate: impl FnOnce() -> Value) -> Value {
+        if self.path.borrow().contains(&value) {
+            return self.never_ends();
+        }
+        self.path.borrow_mut().push(value);
+        let value = evaluate();
+        self.path.borrow_mut().pop();
+        value
+    }
+
+    /// Evaluates something in its file with the values of the project.
+    fn evaluate_again(&self, file: FileId, class: Option<u32>, name: &str) -> Value {
         let value = self.read(file, |interpreter, allocator| match class {
             Some(class) => interpreter.static_value(class, name),
             None => Some(interpreter.evaluate_name(allocator.alloc_str(name), ScopeId::FILE)),
@@ -515,6 +609,7 @@ impl<'p> ProjectValues<'p> {
                 Some(Value::Reference(ng_module)) => Value::ModuleWithProviders(ng_module),
                 _ => dynamic(),
             },
+            Value::Circular => self.never_ends(),
             Value::Dynamic(_) | Value::Pending | Value::Spread(_) => dynamic(),
             Value::Null
             | Value::Undefined
@@ -545,6 +640,7 @@ impl<'p> ProjectValues<'p> {
                 }
                 _ => return None,
             };
+            self.calls.update(|calls| calls + 1);
             let mut value = self.translate(found.file, returned);
             // The record has what it returns for any argument.
             if is_dynamic(returned) && !arguments.is_empty() {
@@ -557,6 +653,7 @@ impl<'p> ProjectValues<'p> {
                     value = self.translate(found.file, &applied);
                 }
             }
+            self.calls.update(|calls| calls - 1);
             if let Value::ModuleWithProviders(ng_module) = &mut value
                 && let Owner::Module { specifier, .. } = found.owner
                 && let Root::Foreign { specifier: known, .. } = &mut ng_module.symbol.root
@@ -577,16 +674,29 @@ struct Nested<'v, 'p> {
 
 impl OtherValues for Nested<'_, '_> {
     fn value(&self, symbol: &SymbolRef) -> Option<Value> {
-        self.values.value_in(self.file, symbol)
+        self.values.end(self.values.value_in(self.file, symbol))
     }
 
     fn call(&self, symbol: &SymbolRef, arguments: &[Value]) -> Option<Value> {
-        self.values.call_in(self.file, symbol, arguments)
+        self.values.end(self.values.call_in(self.file, symbol, arguments))
     }
 }
 
 fn dynamic() -> Value {
     Value::Dynamic(Place::new(0, 0))
+}
+
+/// Whether the members of an enum need themselves.
+pub(crate) fn is_circular(members: &[(Name, Value)]) -> bool {
+    members.first().is_some_and(|(_, value)| *value == Value::Circular)
+}
+
+/// Whether other files decide a member of an enum.
+pub(crate) fn needs_others(members: &[(Name, Value)]) -> bool {
+    members.iter().any(|(_, member)| match member {
+        Value::EnumMember { value, .. } => is_open(value) || is_pending(value),
+        _ => false,
+    })
 }
 
 /// A reference. Its place is in another file, so errors are reported at the expression.
@@ -676,6 +786,7 @@ impl ProjectValues<'_> {
                 Root::Global(name) => StaticValue::Global(name.to_string()),
                 _ => StaticValue::Unknown,
             },
+            Value::Circular => StaticValue::Circular,
             value if is_open(&value) => StaticValue::Unknown,
             _ => StaticValue::Dynamic,
         }

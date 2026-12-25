@@ -32,6 +32,7 @@ use std::sync::{Arc, OnceLock};
 use oxc_angular_binder::changes::Change;
 use oxc_angular_compiler::pipeline::selector::CssSelector;
 
+use crate::diagnostics::Diagnostic;
 use crate::ids::{ClassId, FileId};
 use crate::inheritance::{FlatDirective, flatten};
 use crate::project::{Project, SymbolKind, publish};
@@ -73,6 +74,9 @@ pub enum ResolvedBase<'p> {
     Class(Reference<'p>),
     /// The expression is no class that is known (`'dynamic'`).
     Dynamic,
+    /// The expression needs its own value. The error is only one of a class for which upstream
+    /// evaluates it.
+    Circular(Box<Diagnostic>),
 }
 
 /// The metadata and scopes of a project; see the [module's documentation](self).
@@ -184,6 +188,7 @@ impl<'p> Registry<'p> {
             let lists = self.directive_lists(class);
             directive.is_poisoned
                 || lists.has_host_directive_errors
+                || lists.circular_error.is_some()
                 || [&lists.imports, &lists.deferred_imports]
                     .iter()
                     .any(|list| list.as_ref().is_some_and(|list| list.has_errors))

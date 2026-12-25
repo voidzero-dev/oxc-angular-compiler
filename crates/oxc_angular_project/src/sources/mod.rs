@@ -32,7 +32,7 @@ use decorators::MetadataReader;
 use names::Names;
 
 pub use complete::complete_class;
-pub(crate) use complete::lacks_core;
+pub(crate) use complete::{is_circular, lacks_core, needs_itself, needs_others};
 
 mod complete;
 pub mod declarations;

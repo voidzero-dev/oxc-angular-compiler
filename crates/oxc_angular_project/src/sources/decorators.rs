@@ -91,6 +91,7 @@ where
         if !may_have_metadata(node.class) {
             return;
         }
+        self.values.take_circular();
         let analysis = self.analyze(index);
         let mut in_template = Vec::new();
         record.is_undecorated =
@@ -134,6 +135,12 @@ where
         }
         // Once the other files are read, there is nothing left to wait for.
         record.is_pending &= self.others.is_none();
+        let circular = analysis.circular.map(|span| self.names.file.place(span));
+        let circular = circular.or_else(|| self.values.take_circular());
+        if let Some(place) = circular {
+            record.set_circular(place);
+            return;
+        }
         let mut errors = self.errors(analysis.errors);
         errors.append(&mut in_template);
         record.needs_others |= errors.iter().any(is_unreferenced_transform);
@@ -340,7 +347,7 @@ impl<'a> DecoratedClass<'_, '_, '_, 'a> {
 
     /// The value of an expression that has to be known now.
     fn value(&mut self, expression: &'a Expression<'a>) -> Value {
-        let value = self.reader.values.evaluate(expression, self.scope).value;
+        let value = self.reader.values.evaluate_strictly(expression, self.scope).value;
         let value = self.reader.values.closed(value);
         self.is_pending |= is_open(&value) || is_pending(&value);
         value
@@ -367,7 +374,11 @@ impl<'a> DecoratedClass<'_, '_, '_, 'a> {
     }
 
     fn evaluate(&mut self, expression: &'a Expression<'a>) -> Evaluated {
-        let mut evaluated = self.reader.values.evaluate(expression, self.scope);
+        let evaluated = self.reader.values.evaluate(expression, self.scope);
+        self.settled(evaluated)
+    }
+
+    fn settled(&mut self, mut evaluated: Evaluated) -> Evaluated {
         if self.reader.others.is_some() {
             settle(&mut evaluated.value, evaluated.place);
         } else {
@@ -408,9 +419,11 @@ impl<'a> DecoratedClass<'_, '_, '_, 'a> {
     /// depends on them.
     fn providers(&mut self, field: &str) -> Option<Evaluated> {
         let is_pending = self.is_pending;
-        let providers = self.list(field);
+        let providers = self.field(field)?;
+        let providers = self.reader.values.evaluate_strictly(providers, self.scope);
+        let providers = self.settled(providers);
         self.is_pending = is_pending;
-        providers
+        Some(providers)
     }
 
     /// `extractSchemas`. `None` if there are none, or one is no schema.
@@ -449,6 +462,8 @@ impl<'a> DecoratedClass<'_, '_, '_, 'a> {
         let selector = self.string("selector").filter(|selector| !selector.is_empty());
         let export_as = self.string("exportAs");
         let is_standalone = self.flag("standalone").unwrap_or_else(|| self.implicit_standalone());
+        let version = self.reader.options.angular_version;
+        let reads_signals = version.is_some_and(|version| version.reads_signals_flag());
         let (listed, transforms) = self.listed_inputs();
         let outputs = analysis.fields.outputs.iter().map(|(field, name)| OutputRecord {
             class_property_name: Name::from(field.as_str()),
@@ -460,7 +475,7 @@ impl<'a> DecoratedClass<'_, '_, '_, 'a> {
             export_as: export_as
                 .map(|names| names.split(',').map(|name| Name::from(js_trim(name))).collect()),
             is_standalone,
-            is_signal: self.flag("signals").unwrap_or(false),
+            is_signal: reads_signals && self.flag("signals").unwrap_or(false),
             is_poisoned: analysis.is_poisoned,
             input_fields_from_metadata_array: listed,
             queries: queries.map(|query| Name::from(query.as_str())).collect(),
