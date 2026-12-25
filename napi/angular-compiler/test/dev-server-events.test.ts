@@ -1137,26 +1137,28 @@ describe('while a component is compiled', () => {
   )
 
   it('a file that is saved is not reported again for each component', async () => {
-    const using = (selector: string) =>
-      component("templateUrl: './a.html', styleUrl: './a.scss'").replace('a-c', selector)
-    const { server, code, edit, hold, path } = await startSlow(using('a-c'))
+    const { server, code, edit, hold, path } = await startSlow('')
     const changes = vi.fn()
     server.watcher.on('change', changes)
-    writeFileSync(path('b.ts'), using('b-c'))
-    writeFileSync(path('c.ts'), using('c-c'))
+    const compile = async (name: string) => {
+      const using = component(`templateUrl: './a.html', styleUrl: './${name}.css'`)
+      writeFileSync(path(`${name}.ts`), using)
+      writeFileSync(path(`${name}.css`), `.${name} { top: 0 }`)
+      const { isStarted, end } = hold()
+      const result = code(`/${name}.ts`)
+      await isStarted
+      return { result, end }
+    }
 
-    const early = hold()
-    const first = [code('/a.ts'), code('/b.ts')]
-    await early.isStarted
+    const early = [await compile('b'), await compile('c')]
     await edit('a.html', 'text-2')
     // This one has the new text.
-    const late = hold()
-    const last = code('/c.ts')
-    early.end()
-    await Promise.all(first)
+    const late = await compile('d')
+    for (const { end } of early) end()
+    for (const { result } of early) expect(await result).toContain('text-1')
     await vi.waitFor(() => expect(changes).toHaveBeenCalledTimes(2), 10_000)
     late.end()
-    expect(await last).toContain('text-2')
+    expect(await late.result).toContain('text-2')
     await new Promise((resolve) => setTimeout(resolve, 200))
     expect(changes).toHaveBeenCalledTimes(2)
   })
