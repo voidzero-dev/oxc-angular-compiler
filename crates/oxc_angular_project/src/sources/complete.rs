@@ -24,7 +24,7 @@ use super::values::{Interpreter, OtherValues, is_dynamic, is_open, is_pending};
 use crate::diagnostics::Diagnostic;
 use crate::ids::{ClassId, FileId};
 use crate::parsed::ParsedFile;
-use crate::project::{Project, SymbolKind};
+use crate::project::{ExportedSymbol, Project, SymbolKind};
 use crate::record::{
     ClassError, ClassRecord, DeclarationKind, InputTransform, Local, Name, Place, Referenced,
     RelatedError, Root, StaticMember, SymbolRef, TemplateRecord, TransformParameter, TypeText,
@@ -404,7 +404,23 @@ impl<'p> ProjectValues<'p> {
                     let name = symbol.path.last()?;
                     foreign(&self.project.incomplete_class(class).name, std::slice::from_ref(name))
                 }
-                SymbolKind::Module => return None,
+                SymbolKind::Module => {
+                    // `{ ...namespace }`, also of one that another file exports.
+                    let exports = self.project.exports(found.file);
+                    let values = exports.ordered_names().map(|name| {
+                        let value = match &exports.by_name[name] {
+                            ExportedSymbol::Declaration { file, name } => {
+                                let specifier = specifier.clone();
+                                let (file, name) = (*file, name.clone());
+                                let root = Root::Foreign { file, name, specifier };
+                                self.value_in(self.file, &SymbolRef::new(root))
+                            }
+                            ExportedSymbol::Namespace(_) => None,
+                        };
+                        (name.clone(), value.unwrap_or_else(dynamic))
+                    });
+                    Value::Object(values.collect())
+                }
                 SymbolKind::Global(name) => {
                     reference(SymbolRef::new(Root::Global(Name::from(name))))
                 }

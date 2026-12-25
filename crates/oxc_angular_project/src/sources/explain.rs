@@ -583,6 +583,14 @@ impl Frame<'_, '_, '_, '_> {
                         }
                         Ok(())
                     }
+                    Explained::Module(file) => {
+                        let exports = self.explainer.project.exports(file);
+                        for name in exports.ordered_names() {
+                            let value = self.export(file, name, context);
+                            set(entries, name.to_string(), value);
+                        }
+                        Ok(())
+                    }
                     value @ Explained::Dynamic(_) => Err(Box::new(self.input(object, value))),
                     _ => {
                         let value = self.dynamic(spread.span, Reason::Invalid);

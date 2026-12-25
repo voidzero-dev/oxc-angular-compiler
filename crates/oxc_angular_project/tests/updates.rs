@@ -23,10 +23,10 @@ const ROOT: &str = "/project/";
 
 /// Files in memory, with the modules of a [`RandomProject`].
 #[derive(Clone, Default)]
-struct Memory(Arc<RwLock<BTreeMap<String, String>>>);
+pub struct Memory(Arc<RwLock<BTreeMap<String, String>>>);
 
 impl Memory {
-    fn set(&self, texts: &BTreeMap<String, String>) {
+    pub fn set(&self, texts: &BTreeMap<String, String>) {
         texts.clone_into(&mut self.0.write().unwrap_or_else(PoisonError::into_inner));
     }
 }

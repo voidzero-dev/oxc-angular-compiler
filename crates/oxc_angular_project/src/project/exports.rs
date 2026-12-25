@@ -407,6 +407,11 @@ impl Project {
 }
 
 impl ExportMap {
+    /// The names of the exports in the order of upstream's map (`getExportsOfModule`).
+    pub(crate) fn ordered_names(&self) -> impl Iterator<Item = &Name> {
+        self.order.iter()
+    }
+
     /// An export by its name. A file with `export = X` has that as its default export, and what X has
     /// as the others.
     fn get(&self, name: &str) -> Option<&ExportedSymbol> {
