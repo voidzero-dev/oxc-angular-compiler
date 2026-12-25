@@ -222,6 +222,30 @@ fn the_other_entries_end_for_a_value_that_needs_itself() {
     }
 }
 
+#[test]
+fn a_list_behind_many_others_is_read() {
+    for steps in [3, 20, 400] {
+        let lists = chain(steps, |i, next| {
+            format!(
+                "const L{i}: any = [{}];",
+                if next > i { format!("...L{next}") } else { "D".into() }
+            )
+        });
+        let source = format!(
+            "{IMPORTS}@Directive({{selector: '[d]'}}) export class D {{}}\n\
+             {lists}@Component({{selector: 'a-a', template: '<p d></p>', imports: L1}}) \
+             export class A {{}}\n"
+        );
+        let options =
+            TransformOptions { compilation_mode: CompilationMode::Partial, ..Default::default() };
+        let allocator = Allocator::default();
+        let result = transform_angular_file(&allocator, "a.ts", &source, Some(&options), None);
+        assert!(result.diagnostics.is_empty(), "{:?}", result.diagnostics);
+        let code: String = result.code.split_whitespace().collect();
+        assert!(code.contains("dependencies:[{kind:\"directive\",type:D,"), "{steps} {code}");
+    }
+}
+
 #[cfg(feature = "cross_file_elision")]
 mod files {
     use super::*;
@@ -305,6 +329,22 @@ mod files {
     /// The modules `f1.ts` to `f{steps}.ts`.
     fn modules(steps: usize, module: impl Fn(usize) -> String) -> Vec<(String, String)> {
         (1..=steps).map(|i| (format!("f{i}.ts"), module(i))).collect()
+    }
+
+    /// Two ways lead from each module to the next one, and none to `T`.
+    #[test]
+    fn modules_that_double_are_read_once() {
+        const STEPS: usize = 40;
+        let next = |i| format!("export * from './f{0}';\nexport * from './g{0}';\n", i % STEPS + 1);
+        let mut files = modules(STEPS, next);
+        files.extend((1..=STEPS).map(|i| (format!("g{i}.ts"), next(i))));
+        let transform = "import {T} from './f1';\nexport function to(v: T): any { return v; }\n";
+        files.push(("to.ts".into(), transform.into()));
+        let source = format!(
+            "{IMPORTS}import {{to}} from './to';\n@Directive({{selector: '[a]'}}) \
+             export class A {{ @Input({{transform: to}}) a: any; }}\n"
+        );
+        compile(&files, &source, CompilationMode::Partial);
     }
 
     #[test]

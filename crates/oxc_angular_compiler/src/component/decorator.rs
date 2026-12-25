@@ -11,6 +11,7 @@ use oxc_ast::ast::{
 use oxc_diagnostics::OxcDiagnostic;
 use oxc_span::{GetSpan, Span};
 use oxc_str::Ident;
+use rustc_hash::FxHashSet;
 
 use super::class_errors::{LocalImports, component_import_errors, schemas_error};
 use super::dependency::R3DependencyMetadata;
@@ -756,7 +757,7 @@ fn extract_import_refs<'a>(
     consts: &StringConsts<'a>,
 ) -> Vec<'a, ImportRef<'a>> {
     let mut refs = Vec::new_in(&allocator);
-    collect_import_refs(allocator, expr, consts, &mut refs, 0);
+    collect_import_refs(allocator, expr, consts, &mut refs, &mut FxHashSet::default(), 0);
     refs
 }
 
@@ -765,12 +766,9 @@ fn collect_import_refs<'a>(
     expr: &'a Expression<'a>,
     consts: &StringConsts<'a>,
     refs: &mut Vec<'a, ImportRef<'a>>,
+    read: &mut FxHashSet<Span>,
     depth: usize,
 ) {
-    // `const A = [...B]; const B = [...A];` never ends.
-    if depth > 16 {
-        return;
-    }
     let unwrapped = try_unwrap_forward_ref(expr, Some(consts));
     let is_forward_reference = unwrapped.is_some();
     // The evaluator reads through these.
@@ -784,7 +782,9 @@ fn collect_import_refs<'a>(
         };
     }
     match expr {
-        Expression::ArrayExpression(arr) => {
+        // Another time, it has the same classes. And `const A = [...B]; const B = [...A];` never
+        // ends.
+        Expression::ArrayExpression(arr) if depth < 1_000 && read.insert(arr.span) => {
             for element in &arr.elements {
                 let element = match element {
                     ArrayExpressionElement::SpreadElement(spread) => &spread.argument,
@@ -793,12 +793,12 @@ fn collect_import_refs<'a>(
                         None => continue,
                     },
                 };
-                collect_import_refs(allocator, element, consts, refs, depth + 1);
+                collect_import_refs(allocator, element, consts, refs, read, depth + 1);
             }
         }
         Expression::Identifier(id) => match variable_init(consts, &id.name) {
             Some(init @ Expression::ArrayExpression(_)) => {
-                collect_import_refs(allocator, init, consts, refs, depth + 1);
+                collect_import_refs(allocator, init, consts, refs, read, depth + 1);
             }
             _ => refs.push(ImportRef {
                 key: id.name,
@@ -832,7 +832,7 @@ fn collect_import_refs<'a>(
 fn variable_init<'a>(consts: &StringConsts<'a>, name: &str) -> Option<&'a Expression<'a>> {
     let mut name = name;
     // `const A = B; const B = A;` never ends.
-    for _ in 0..16 {
+    for _ in 0..1_000 {
         // A variable of a function or block around the class comes first.
         match consts.scope().initializer(name)?.get_inner_expression() {
             Expression::Identifier(id) => name = id.name.as_str(),

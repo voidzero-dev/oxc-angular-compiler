@@ -53,7 +53,8 @@ impl CrossFileAnalyzer {
         let mut refs = Vec::new();
         let mut classes = Vec::new();
         if value_refs(entry, &file, 0, &mut refs, false, false).is_some() {
-            self.inner.collect_imported(&refs, None, implicit_standalone, &mut classes, 0);
+            let read = &mut FxHashSet::default();
+            self.inner.collect_imported(&refs, None, implicit_standalone, &mut classes, read, 0);
         }
         classes
     }
@@ -442,12 +443,15 @@ impl Inner {
         })
     }
 
+    /// Adds what `refs` name to `classes`. A list that is in `read` has been read: another time, it
+    /// has the same classes, and it can lead back to itself.
     fn collect_imported(
         &self,
         refs: &[RawRef],
         owner: Option<&str>,
         implicit_standalone: bool,
         classes: &mut Vec<ImportedClass>,
+        read: &mut FxHashSet<Decl>,
         depth: u16,
     ) {
         if depth > MAX_EXPORT_CHAIN {
@@ -461,8 +465,10 @@ impl Inner {
             };
             let declared = self.declared(&class.decl);
             if let Some((items, _)) = declared.as_deref().and_then(Declared::list) {
-                let owner = class.owner.as_deref();
-                self.collect_imported(items, owner, implicit_standalone, classes, depth + 1);
+                if read.insert(class.decl) {
+                    let (owner, depth) = (class.owner.as_deref(), depth + 1);
+                    self.collect_imported(items, owner, implicit_standalone, classes, read, depth);
+                }
                 continue;
             }
             let kind = match declared.as_deref() {

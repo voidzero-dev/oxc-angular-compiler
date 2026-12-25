@@ -10,14 +10,12 @@ use std::path::Path;
 use oxc_ast::ast::{
     Declaration, ExportDefaultDeclarationKind, ImportDeclarationSpecifier, Program, Statement,
 };
+use rustc_hash::FxHashSet;
 
 use super::ng_module_scope::{in_node_modules, is_relative};
 use super::{CrossFileAnalyzer, Inner};
 use crate::directive::imported_transform_type;
 use crate::r3::CORE;
-
-/// The longest chain of re-exports followed.
-const MAX_EXPORT_CHAIN: u16 = 32;
 
 /// Where a type is declared: a file, and a name at its top level.
 type TypeDecl = (String, String);
@@ -58,14 +56,14 @@ impl CrossFileAnalyzer {
                     spec => spec,
                 };
                 let (decl_file, decl_name) = match spec {
-                    Some(spec) => inner.find_type(&inner.resolve_types(&file, spec)?, name, 0)?,
+                    Some(spec) => inner.find_type(&inner.resolve_types(&file, spec)?, name)?,
                     None => (file.clone(), name.to_string()),
                 };
                 let decl = (decl_file, decl_name);
                 // The name `module` exports it as, by preference its own
                 let exported_by = |module: &str| {
                     [decl.1.as_str(), "default"].into_iter().find(|name| {
-                        inner.find_type(module, name, 0).is_some_and(|found| found == decl)
+                        inner.find_type(module, name).is_some_and(|found| found == decl)
                     })
                 };
                 if let Some((specifier, entry)) = owner {
@@ -82,20 +80,29 @@ impl CrossFileAnalyzer {
 impl Inner {
     /// The declaration of the type or value `file` exports as `name`,
     /// following re-exports, type-only ones too.
-    fn find_type(&self, file: &str, name: &str, depth: u16) -> Option<TypeDecl> {
-        if depth > MAX_EXPORT_CHAIN {
-            return None;
-        }
-        let export = self.parsed_file(file)?.with(|_, program, _| type_export(program, name))?;
-        match export {
-            TypeExport::Declared(local) => Some((file.to_string(), local)),
-            TypeExport::From(spec, name) => {
-                self.find_type(&self.resolve_types(file, &spec)?, &name, depth + 1)
+    fn find_type(&self, file: &str, name: &str) -> Option<TypeDecl> {
+        // Modules can `export *` from each other, and by many ways.
+        let mut seen = FxHashSet::default();
+        let mut next = vec![(file.to_string(), name.to_string())];
+        while let Some((file, name)) = next.pop() {
+            if !seen.insert((file.clone(), name.clone())) {
+                continue;
             }
-            TypeExport::Stars(specs) => specs
-                .iter()
-                .find_map(|spec| self.find_type(&self.resolve_types(file, spec)?, name, depth + 1)),
+            let parsed = self.parsed_file(&file);
+            match parsed.and_then(|file| file.with(|_, program, _| type_export(program, &name))) {
+                Some(TypeExport::Declared(local)) => return Some((file, local)),
+                Some(TypeExport::From(spec, name)) => {
+                    next.extend(self.resolve_types(&file, &spec).map(|file| (file, name)));
+                }
+                Some(TypeExport::Stars(specs)) => {
+                    let files = specs.iter().rev();
+                    let files = files.filter_map(|spec| self.resolve_types(&file, spec));
+                    next.extend(files.map(|file| (file, name.clone())));
+                }
+                None => {}
+            }
         }
+        None
     }
 }
 
