@@ -1407,6 +1407,56 @@ fn follows_links() {
     assert_eq!(found.matches("TS2322").count(), 1, "{found}");
 }
 
+/// A file that is there, but cannot be read, and then is gone.
+#[test]
+#[cfg(target_os = "linux")]
+fn follows_files_that_cannot_be_read() {
+    let tsconfig = r#"{ "compilerOptions": { "strict": true, "types": [], "lib": ["es2022"] }, "include": ["src"] }"#;
+    let main = "export const main: string = 1;\n";
+    let files = [("tsconfig.json", tsconfig), ("src/main.ts", main), ("src/other.ts", main)];
+    let mut watched = Watched::new("unreadable", &files);
+    let unreadable = |watched: &Watched, name: &str| {
+        watched.remove(name);
+        // Nobody may read there, whatever the rights of a user are.
+        std::os::unix::fs::symlink("/proc/self/mem", watched.path(name)).unwrap();
+    };
+    unreadable(&watched, "src/other.ts");
+    let found = watched.follow("no text", &["src/other.ts"]);
+    expect_codes(&found, &["TS6053"], &[]);
+    watched.remove("src/other.ts");
+    let found = watched.follow("no file", &["src/other.ts"]);
+    expect_codes(&found, &["TS2322"], &["TS6053"]);
+    // One that never had a text.
+    std::os::unix::fs::symlink("/proc/self/mem", watched.path("src/new.ts")).unwrap();
+    let found = watched.follow("a new one without a text", &["src/new.ts"]);
+    expect_codes(&found, &["TS6053"], &[]);
+    watched.remove("src/new.ts");
+    let found = watched.follow("no such file", &["src/new.ts"]);
+    expect_codes(&found, &["TS2322"], &["TS6053"]);
+    unreadable(&watched, "src/main.ts");
+    expect_codes(&watched.follow("no text", &["src/main.ts"]), &["TS6053"], &["TS2322"]);
+    watched.remove("src/main.ts");
+    watched.write("src/main.ts", main);
+    expect_codes(&watched.follow("a text", &["src/main.ts"]), &["TS2322"], &["TS6053"]);
+}
+
+/// Files that `files` names, and that no program can have.
+#[test]
+fn follows_files_that_are_only_listed() {
+    let tsconfig = r#"{ "compilerOptions": { "strict": true, "types": [], "lib": ["es2022"], "resolveJsonModule": false },
+        "files": ["main.ts", "a.txt", "b.js", "c.json"] }"#;
+    let files = [("tsconfig.json", tsconfig), ("main.ts", "export const main: string = 1;\n")];
+    let mut watched = Watched::new("listed", &files);
+    for name in ["a.txt", "b.js", "c.json"] {
+        watched.write(name, "");
+        watched.follow(name, &[name]);
+        watched.remove(name);
+        watched.follow(&format!("no {name}"), &[name]);
+        watched.write(name, "1");
+        watched.follow(&format!("{name} again"), &[name]);
+    }
+}
+
 /// Files that import something whose type is decided by what others usually cannot see.
 #[test]
 fn follows_types_that_values_narrow() {

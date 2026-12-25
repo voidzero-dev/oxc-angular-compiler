@@ -317,7 +317,11 @@ impl NgProgram {
             for name in names.iter().filter(|name| has_extension(name, &SOURCES)) {
                 let was_file =
                     self.session.file(name).is_some() || self.project.has_file(name) == Some(true);
-                if was_file != overlay.exists(name) {
+                // The tsconfig can lead to one that nobody could read. It may be gone now, or have a
+                // text.
+                if was_file != overlay.exists(name)
+                    || !was_file && self.session.root_files().contains(name)
+                {
                     effects.has_other_files = true;
                     effects.has_other_config = true;
                 }
