@@ -369,7 +369,7 @@ export class A {
       expect(app).not.toContain('ngDevMode')
       expect(app).not.toContain('ngServerMode')
       expect(app).toContain('@__PURE__')
-      expect(app.includes('async load() {')).toBe(ssr)
+      expect(app).not.toContain('async load() {')
     },
     60_000,
   )

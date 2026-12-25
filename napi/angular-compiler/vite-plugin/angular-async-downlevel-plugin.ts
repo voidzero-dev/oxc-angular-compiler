@@ -46,9 +46,13 @@ const OPTIMIZER_PLUGIN = '@oxc-angular/async-downlevel'
  * Rolldown transform the `config` hook adds; the served transform then leaves
  * that optimizer's output alone, unless native async is left in it).
  *
+ * Also on the server, where a page waits for the zone's tasks: after a native
+ * `await`, `setTimeout` would run outside of the Angular zone, and the page would
+ * be sent without what it leads to.
+ *
  * Helpers are imported from `@oxc-project/runtime`, which Vite and Rolldown
- * resolve themselves. Server transforms are left native, and so is the build of a
- * library (`partial`): the one of the app that uses it knows whether it runs zone.js.
+ * resolve themselves. The build of a library (`partial`) is left native: the one
+ * of the app that uses it knows whether it runs zone.js.
  */
 export function asyncDownlevelPlugin({
   zoneless,
@@ -166,8 +170,8 @@ export function asyncDownlevelPlugin({
         id: SCRIPT_REGEX,
         code: ASYNC_REGEX,
       },
-      async handler(code, id, options) {
-        if (!downlevelAsync || options?.ssr) return
+      async handler(code, id) {
+        if (!downlevelAsync) return
 
         const env = this.environment
         const dev = env?.mode === 'dev'
