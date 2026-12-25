@@ -81,6 +81,8 @@ pub(crate) fn project_tsconfig_file(tsconfig_path: &Path, file: &Path) -> Option
 }
 
 type FxIndexSet<T> = indexmap::IndexSet<T, rustc_hash::FxBuildHasher>;
+/// The names a module exports, in the order it writes them.
+type FxIndexMap<K, V> = indexmap::IndexMap<K, V, rustc_hash::FxBuildHasher>;
 
 /// `(file, exported_name, local_name, implicit_standalone)` -> how a
 /// template uses the class (see `Inner::selector_memo`).
@@ -146,15 +148,41 @@ fn dts_lookup(target: &Path) -> Option<(PathBuf, String)> {
 }
 
 /// What `program` exports, by name (`*:<source>` for an `export *`).
-fn exports_of(program: &Program<'_>) -> FxHashMap<String, ExportInfo> {
-    let mut exports = FxHashMap::default();
-    if exports_every_declaration(program) {
-        for declaration in program.body.iter().filter_map(Statement::as_declaration) {
-            Inner::analyze_declaration(declaration, &mut exports, true);
+fn exports_of(program: &Program<'_>) -> FxIndexMap<String, ExportInfo> {
+    let mut exports = FxIndexMap::default();
+    let every_declaration = exports_every_declaration(program);
+    // What a namespace or an augmented module holds is exported by the file only with
+    // `export = N`, or as the ambient module that is imported.
+    let has_inner_exports = program.source_type.is_script()
+        || program.body.iter().any(|stmt| matches!(stmt, Statement::TSExportAssignment(_)));
+    // TypeScript binds the functions of a file first (`bindEachFunctionsFirst`).
+    for functions in [true, false] {
+        for stmt in program.body.iter().filter(|stmt| declares_function(stmt) == functions) {
+            match stmt.as_declaration() {
+                Some(declaration) if every_declaration => {
+                    Inner::analyze_declaration(declaration, &mut exports, true);
+                }
+                Some(_) if !has_inner_exports => {}
+                _ => Inner::analyze_statement(stmt, &mut exports, true),
+            }
         }
     }
-    Inner::analyze_program(program, &mut exports);
+    Inner::mark_references(program, &mut exports);
     exports
+}
+
+/// Whether `stmt` declares a function, exported or not.
+fn declares_function(stmt: &Statement<'_>) -> bool {
+    match stmt {
+        Statement::FunctionDeclaration(_) => true,
+        Statement::ExportDeclaration(decl) => {
+            matches!(decl.declaration, Declaration::FunctionDeclaration(_))
+        }
+        Statement::ExportDefaultDeclaration(decl) => {
+            matches!(decl.declaration, ExportDefaultDeclarationKind::FunctionDeclaration(_))
+        }
+        _ => false,
+    }
 }
 
 /// Bounds a re-export chain (`export { X } from ...`, `export *`) followed
@@ -1782,14 +1810,11 @@ impl Inner {
             self.cache.borrow_mut().insert(file_path.to_string(), facts);
         }
     }
-    /// Collect `program`'s exports into `exports`.
-    fn analyze_program(program: &Program, exports: &mut FxHashMap<String, ExportInfo>) {
-        for stmt in &program.body {
-            Self::analyze_statement(stmt, exports, true);
-        }
-        // The classes and functions at the top level: a variable or enum of the
-        // same name (a duplicate declaration TypeScript rejects) shadows them
-        // for the evaluator.
+
+    /// Sets [`ExportInfo::never_static`] of `exports`, those of `program`: for its classes and
+    /// functions at the top level, unless a variable or enum of the same name (a duplicate
+    /// declaration TypeScript rejects) shadows them for the evaluator.
+    fn mark_references(program: &Program, exports: &mut FxIndexMap<String, ExportInfo>) {
         let mut references = FxHashSet::default();
         let mut shadowed = Vec::new();
         for stmt in &program.body {
@@ -1839,7 +1864,7 @@ impl Inner {
     /// `stmt` is in the program body rather than a namespace or module block.
     fn analyze_statement(
         stmt: &Statement,
-        exports: &mut FxHashMap<String, ExportInfo>,
+        exports: &mut FxIndexMap<String, ExportInfo>,
         top_level: bool,
     ) {
         match stmt {
@@ -2004,7 +2029,7 @@ impl Inner {
     /// Walk a namespace body, recursing through nested `namespace A.B` forms.
     fn analyze_namespace_body(
         body: &TSNamespaceDeclarationBody,
-        exports: &mut FxHashMap<String, ExportInfo>,
+        exports: &mut FxIndexMap<String, ExportInfo>,
     ) {
         match body {
             TSNamespaceDeclarationBody::TSModuleBlock(block) => {
@@ -2023,7 +2048,7 @@ impl Inner {
     /// [`ExportInfo::never_static`]).
     fn analyze_declaration(
         decl: &Declaration,
-        exports: &mut FxHashMap<String, ExportInfo>,
+        exports: &mut FxIndexMap<String, ExportInfo>,
         top_level: bool,
     ) {
         // A runtime export binds the declared name; its value is evaluated
@@ -2039,7 +2064,7 @@ impl Inner {
             |name: &str| ExportInfo { never_static: top_level, ..value_info(name, false) };
         // A value of the same name is the export's value, whichever comes
         // first (`export const X` and `export type X`).
-        let declare_type = |exports: &mut FxHashMap<String, ExportInfo>, name: &str| {
+        let declare_type = |exports: &mut FxIndexMap<String, ExportInfo>, name: &str| {
             exports.entry(name.to_string()).or_insert_with(|| value_info(name, true));
         };
         match decl {

@@ -1125,3 +1125,70 @@ fn a_circle_of_re_exports_has_no_value() {
         assert!(errors.starts_with("selector must be a string"), "{link}: {errors}");
     }
 }
+
+/// `{ ...ns }` has the exports of a module in the order TypeScript's `getExportsOfModule` gives
+/// them to ngtsc: as the file writes them, then those of each `export *`. The expected values are
+/// the `hostAttrs` of ngtsc 22.3.4.
+#[test]
+fn a_spread_module_keeps_the_order_of_its_exports() {
+    let more = "export const q = '5'; export * from './deep'; export const c = '6';
+export const zeta = 'no';";
+    let deep = "export const y = '7'; export * from './attrs'; export const a = '8';";
+    let rows = [
+        (
+            "attrs.ts",
+            "export * from './more'; export const zeta = '1'; export const alpha = '2';
+const last = '3'; export { last as b }; export default 'd';",
+            r#"["zeta","1","alpha","2","b","3","default","d","q","5","c","6","y","7","a","8"]"#,
+        ),
+        // A name has the place of its first declaration, also when that is a type.
+        (
+            "attrs.ts",
+            "export interface zeta {} export const alpha = '1'; export const zeta = '2';",
+            r#"["zeta","2","alpha","1"]"#,
+        ),
+        // A module it augments and a namespace of its own have other exports.
+        (
+            "attrs.ts",
+            "export const b = '1'; namespace N { export const inner = 2; } export const a = '3';
+declare module './more' { export const other: 4; }",
+            r#"["b","1","a","3"]"#,
+        ),
+        // A declaration file exports what it declares, with or without `export`.
+        (
+            "attrs.d.ts",
+            "declare const z: '1'; export declare const a: '2'; declare const l: '3';",
+            r#"["z","1","a","2","l","3"]"#,
+        ),
+    ];
+    let source = "import { Component } from '@angular/core';
+import * as attrs from './attrs';
+@Component({ selector: 'a-a', host: { ...attrs }, template: '' }) export class A {}
+";
+    for (file, module, expected) in rows {
+        let dir = TempDir::new().unwrap();
+        create_test_file(dir.path(), &format!("app/{file}"), module);
+        create_test_file(dir.path(), "app/more.ts", more);
+        create_test_file(dir.path(), "app/deep.ts", deep);
+        let result = transform(&dir, source, &resolve_options());
+        assert!(!result.has_errors(), "{module}: {}", error_messages(&result));
+        let call = define_call(&result.code, "A");
+        assert!(call.contains(expected), "{module}: {call}");
+    }
+}
+
+/// The value of a spread module that is no string: the first one, where a function comes before
+/// all else, as TypeScript binds the functions of a file first.
+#[test]
+fn a_spread_module_has_its_functions_first() {
+    let dir = TempDir::new().unwrap();
+    let module = "function a() {} export { a }; export const b = 1; export function c() {}";
+    create_test_file(dir.path(), "app/attrs.ts", module);
+    let source = "import { Component } from '@angular/core';
+import * as attrs from './attrs';
+@Component({ selector: 'a-a', host: { ...attrs }, template: '' }) export class A {}
+";
+    let result = transform(&dir, source, &resolve_options());
+    let errors = error_messages(&result);
+    assert!(errors.contains("Value is a reference to 'c'."), "{errors}");
+}

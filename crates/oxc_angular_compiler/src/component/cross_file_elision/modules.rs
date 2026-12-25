@@ -35,7 +35,9 @@ use super::const_enums::{EnumShape, collect_enum_shape};
 use super::ng_module_scope::{
     ExportNames, FileExports, ReadBindings, ReadDeclaration, collect_file_exports, in_node_modules,
 };
-use super::{CrossFileAnalyzer, ExportInfo, dts_lookup, exports_of, path_text, real_path};
+use super::{
+    CrossFileAnalyzer, ExportInfo, FxIndexMap, dts_lookup, exports_of, path_text, real_path,
+};
 use crate::component::AngularVersion;
 use crate::directive::{StaticValue, TransformFunction};
 use crate::util::file_stamp::FileStamp;
@@ -60,7 +62,7 @@ struct StampedFacts {
 #[derive(Debug)]
 pub(super) struct FileFacts {
     /// Its exports, for values and type-only imports.
-    pub(super) exports: FxHashMap<String, ExportInfo>,
+    pub(super) exports: FxIndexMap<String, ExportInfo>,
     /// Its exports and top-level bindings, for NgModule scopes.
     pub(super) bindings: FileExports,
     /// Its types and `const enum`s; `None` when it can't be parsed.
