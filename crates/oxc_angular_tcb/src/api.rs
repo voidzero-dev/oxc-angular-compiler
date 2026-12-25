@@ -120,6 +120,25 @@ pub struct TemplateGuardMeta<'t> {
     pub guard_type: TemplateGuardType,
 }
 
+/// The type constructor of a directive whose bounds a check file cannot name, if it is written for a
+/// check file that has no code in a source file
+/// ([`TypeCheckingConfig::use_inline_type_constructors`]). Upstream infers nothing for it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AddedTypeCtor<'t> {
+    /// The static method `ngTypeCtor` of the class, which the check file has a copy of.
+    Member,
+    /// A function that the file of the directive exports, for the type checker only.
+    Export {
+        /// The specifier of the file.
+        module: &'t str,
+        /// The name of the function.
+        name: &'t str,
+    },
+    /// There is no place for one. An instance is `any`: with `any` for the type parameters only,
+    /// a type that is chosen by one would be the union of all.
+    Impossible,
+}
+
 /// What a block needs to know of a directive.
 #[derive(Clone, Debug)]
 pub struct TcbDirectiveMetadata<'t> {
@@ -157,6 +176,8 @@ pub struct TcbDirectiveMetadata<'t> {
     pub outputs: ClassPropertyMapping<Binding<'t>>,
     /// Whether its type constructor has to be a member of the class.
     pub requires_inline_type_ctor: bool,
+    /// What there is in place of it. `None` where upstream decides.
+    pub added_type_ctor: Option<AddedTypeCtor<'t>>,
     /// The `ngTemplateGuard_*` members.
     pub ng_template_guards: Vec<TemplateGuardMeta<'t>>,
     /// Whether the class has an `ngTemplateContextGuard`.

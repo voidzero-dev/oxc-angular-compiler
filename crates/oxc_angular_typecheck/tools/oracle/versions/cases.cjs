@@ -303,6 +303,90 @@ export class Main { also: number = 'a'; }
     },
   },
 
+  // Type constructors that a check file cannot declare.
+  {
+    name: 'bounds of type parameters that their file does not export',
+    changes: [],
+    files: {
+      'pick.d.ts': 'type Pick<T, K extends keyof T> = { [P in K]: T[P] };\n',
+      'index.ts': `export * from './other';\nexport { default as Renamed, Mode } from './mode';\n`,
+      'mode.ts': `import { Directive, EventEmitter, input, Input, Output } from '@angular/core';
+interface Data { a: number }
+type Modes = 'single' | 'multiple';
+type Chosen<M extends Modes> = M extends 'single' ? string : string[];
+@Directive({ selector: '[mode]' })
+export class Mode<M extends Modes = 'single'> {
+  mode = input.required<M>();
+  @Output() chosen = new EventEmitter<Chosen<M>>();
+}
+@Directive({ selector: '[data]', exportAs: 'data' })
+export default class Renamed<const T extends Data, U extends keyof T = keyof T> {
+  @Input() data!: T;
+  @Input('other-key') key!: U;
+  private value = 1;
+}
+export const last: number = 1; // The end of the file`,
+      'other.ts': `import { Directive, Input } from '@angular/core';
+interface Data { b: string }
+@Directive({ selector: '[other]', exportAs: 'other' })
+export class Mode2<T extends Data> { @Input() other!: T; }
+`,
+      'main.ts': `import { Component, Directive, Input } from '@angular/core';
+import { Mode, Mode2, Renamed } from './index';
+interface Data { a: number }
+@Directive({ selector: '[own]', exportAs: 'own' })
+export class Own<T extends Data> { @Input() own!: T; private value = 1; }
+@Component({
+  selector: 'app-main',
+  imports: [Own, Mode, Mode2, Renamed],
+  template: \`
+    <p mode="single" (chosen)="one($event); many($event)"></p>
+    <p mode="multiple" (chosen)="one($event); many($event)"></p>
+    <p mode="none"></p>
+    <p [data]="{ a: 1, b: 2 }" #data="data" other-key="c"></p>{{ data.data.b + data.data.c }}
+    <p [other]="{ b: '' }" #other="other"></p>{{ other.other.c }}
+    <p [own]="{ a: 1, b: 2 }" #own="own"></p>{{ own.own.b }}{{ own.own.c }}
+  \`,
+})
+export class Main { one(value: string) {} many(value: string[]) {} }
+@Component({
+  selector: 'app-not-exported',
+  imports: [Own],
+  template: '<p [own]="{ a: 1 }" #own="own"></p>{{ take(own) }}{{ own.own.c }}',
+})
+class NotExported { take(value: Own<Data>) {} }
+@Component({
+  selector: 'app-generic',
+  imports: [Own],
+  template: '<p [own]="value" #own="own"></p>{{ take(own) }}{{ own.own.c }}',
+})
+export class Generic<T extends Data> { value!: T; take(value: Own<T>) {} }
+`,
+    },
+  },
+  {
+    name: 'directives of classes that no file can name',
+    changes: [],
+    files: {
+      'pick.d.ts': 'type Pick<T, K extends keyof T> = { [P in K]: T[P] };\n',
+      'main.ts': `import { Component, Directive, EventEmitter, input, Output } from '@angular/core';
+type Modes = 'single' | 'multiple';
+export namespace Space {
+  @Directive({ selector: '[mode]' })
+  export class Mode<M extends Modes> {
+    mode = input.required<M>();
+    @Output() chosen = new EventEmitter<M extends 'single' ? string : string[]>();
+  }
+  @Component({
+    selector: 'app-main',
+    imports: [Mode],
+    template: '<p mode="single" (chosen)="one($event)"></p><p mode="a" (chosen)="missing"></p>',
+  })
+  export class Main { one(value: string) {} }
+}
+`,
+    },
+  },
   {
     name: 'modules of Node.js',
     changes: [],

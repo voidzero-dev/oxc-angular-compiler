@@ -66,6 +66,12 @@ pub trait ReferenceEmitter<'r> {
     /// The type of the transform of an input. `None` if it has no transform.
     fn transform_type(&self, input: &FlatInput<'r>) -> Option<TransformType<'r>>;
 
+    /// Where a check file can import a type constructor from that is added to the end of the file of
+    /// a class: the specifier of the file, and the name. `None` if there can be none.
+    fn added_type_ctor(&self, _class: ClassId, _into: EmitInto) -> Option<(String, String)> {
+        None
+    }
+
     /// Refers to a class (`ReferenceEmitter.emit`).
     ///
     /// # Errors

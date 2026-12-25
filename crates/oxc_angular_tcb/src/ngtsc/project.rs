@@ -12,6 +12,7 @@ use std::sync::Arc;
 use oxc_allocator::Allocator;
 use oxc_angular_binder::changes::{Change, Changes};
 use oxc_angular_binder::offsets::{OffsetMap, SourceRange};
+use oxc_angular_binder::property_mapping::ClassPropertyMapping;
 use oxc_angular_binder::t2_api::{DirectiveId, HostTarget, MatchSource, Target};
 use oxc_angular_binder::t2_binder::{BindError, R3BoundTarget, R3TargetBinder};
 use oxc_angular_compiler::ast::r3::{R3HostElement, R3Node};
@@ -36,11 +37,13 @@ use rustc_hash::FxHashSet;
 
 use super::check_file::{BlockSource, CheckFile, TemplateMapping, TemplateParseError};
 use super::context::{InliningMode, Output, TypeCheckContext};
-use super::reference_emit_environment::Services;
+use super::reference_emit_environment::{ContextFile, Services};
 use super::reference_emitter::{EmitFlags, ReferenceEmitter, TransformType};
 use super::shim::{replaces_source, shim_for};
 use super::tcb_adapter::{CheckedClass, Conversions};
-use crate::api::{TypeCheckId, TypeCheckingConfig};
+use super::tcb_util::generate_tcb_type_parameters;
+use super::type_constructor::generate_added_type_ctor;
+use crate::api::{TcbInputMapping, TypeCheckId, TypeCheckingConfig, TypeCtorMetadata};
 use crate::host_bindings::{
     HostBindingDecorator, HostClassKind, HostListenerDecorator, HostObjectLiteralBinding,
     SourceNode, StaticSourceKind, StaticSourceNode, create_host_element,
@@ -393,6 +396,52 @@ impl<'o, 'r> CheckFiles<'o, 'r> {
         let dependencies = Dependencies { templates: templates.into(), records: records.into() };
         project.set_dependencies(file, dependencies);
         pending
+    }
+}
+
+/// The type constructors of some directives of a file, for the end of its text
+/// ([`CheckFile::added_type_ctors`]). They are the same for all check files.
+pub fn added_type_ctors<'r>(
+    registry: &'r Registry<'r>,
+    classes: impl Iterator<Item = ClassId>,
+) -> String {
+    let allocator = Allocator::default();
+    let emitter = &ProjectEmitter { registry, type_check_host_bindings: false };
+    let config = &TypeCheckingConfig::default();
+    let services = Services { config, emitter, doc_page_base_url: "", allocator: &allocator };
+    let mut text = String::new();
+    for class in classes {
+        let Some(directive) = registry.directive(class) else { continue };
+        let into = EmitInto::SourceFile(class.file);
+        let type_params =
+            generate_tcb_type_parameters(&services, class, &ContextFile { into, source: None });
+        let inputs = directive.inputs.iter().map(|input| TcbInputMapping {
+            binding: input.binding(),
+            required: false,
+            transform_type: None,
+        });
+        let meta = TypeCtorMetadata {
+            fn_name: &added_type_ctor_name(registry, class),
+            body: false,
+            inputs: &ClassPropertyMapping::new(inputs),
+            coerced_input_fields: &directive.coerced_input_fields,
+        };
+        let name = &directive.record.name;
+        text.extend(["\n", &generate_added_type_ctor(name, &meta, &type_params)]);
+    }
+    text
+}
+
+/// Two files with an `export *` in a third one cannot have an export with one name. So this has the
+/// name that the file exports the class by.
+fn added_type_ctor_name(registry: &Registry<'_>, class: ClassId) -> String {
+    let own = registry.class(class).name.as_str();
+    let exported = registry.project().exports(class.file).name_of(class.file, own);
+    // It can also be the text of a string.
+    let is_other = |c: char| c.is_ascii() && !c.is_ascii_alphanumeric() && c != '_' && c != '$';
+    match exported.filter(|name| !name.contains(is_other)) {
+        Some(name) if name != "default" => format!("_ngTypeCtor_{name}"),
+        _ => format!("_ngTypeCtor_default_{own}"),
     }
 }
 
@@ -781,6 +830,19 @@ impl<'r> ReferenceEmitter<'r> for ProjectEmitter<'r> {
 
     fn is_declaration_file(&self, file: FileId) -> bool {
         self.registry.project().record(file).is_some_and(|record| record.is_declaration_file)
+    }
+
+    fn added_type_ctor(&self, class: ClassId, into: EmitInto) -> Option<(String, String)> {
+        let project = self.registry.project();
+        let file = project.record(class.file)?;
+        let is_hidden = replaces_source(project.path(class.file)) && self.has_check_file(class.file);
+        // Next to an `export =` there can be no other export.
+        let can_have_exports = file.is_module && file.exports.iter().all(|it| it.name != "export=");
+        if is_hidden || !can_have_exports || !self.registry.class(class).is_top_level {
+            return None;
+        }
+        let module = self.registry.specifier_of_output(into.file(), class.file);
+        Some((module, added_type_ctor_name(self.registry, class)))
     }
 
     fn transform_type(&self, input: &FlatInput<'r>) -> Option<TransformType<'r>> {

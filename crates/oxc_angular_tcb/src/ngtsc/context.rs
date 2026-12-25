@@ -10,7 +10,7 @@ use rustc_hash::{FxHashMap, FxHashSet};
 use super::check_file::{Block, CheckFile};
 use super::diagnostics::{Category, Diagnostic, ErrorCode, Source};
 use super::dom::RegistryDomSchemaChecker;
-use super::environment::{Environment, EnvironmentState};
+use super::environment::{Environment, EnvironmentState, TypeCtorMember};
 use super::import_manager::{ImportChanges, ImportManager};
 use super::oob::OutOfBandDiagnosticRecorderImpl;
 use super::reference_emit_environment::{
@@ -44,7 +44,9 @@ pub enum InliningMode {
     /// whose bounds cannot be named uses a method that the directive does not have. Without the
     /// option the check file declares the constructor if the bounds only have globals and what can
     /// be imported ([`EmitFlags::TypeOrGlobal`]). If they have a type that the file of the
-    /// directive does not export, its inputs are checked with `any` for its type parameters.
+    /// directive does not export, there is an [`AddedTypeCtor`].
+    ///
+    /// [`AddedTypeCtor`]: crate::api::AddedTypeCtor
     ///
     /// [`TypeCheckingConfig::use_inline_type_constructors`]:
     /// crate::api::TypeCheckingConfig::use_inline_type_constructors
@@ -313,7 +315,8 @@ impl<'t, 'a, 'r: 't> TypeCheckContext<'t, 'a, 'r> {
             }
         }
         let emitter = self.services.emitter;
-        output.files.extend(self.files.into_iter().map(|pending| {
+        output.files.extend(self.files.into_iter().map(|mut pending| {
+            let added = pending.file.added_type_ctors.take();
             let mut genesis = pending.shim_diagnostics;
             genesis.extend(pending.dom_diagnostics);
             genesis.extend(pending.oob_diagnostics);
@@ -321,6 +324,7 @@ impl<'t, 'a, 'r: 't> TypeCheckContext<'t, 'a, 'r> {
                 source: pending.source,
                 path: shim_for(emitter.path(pending.source)),
                 has_copied_source: pending.file.copied_source_origin().is_some(),
+                added_type_ctors: added.unwrap_or_default().exports,
                 text: pending.file.render(),
                 has_inlines: pending.has_inlines,
                 blocks: pending.blocks,
@@ -379,7 +383,23 @@ impl<'t, 'a, 'r: 't> TypeCheckContext<'t, 'a, 'r> {
             })
             .collect();
 
-        if let EmitInto::CheckFile(_) = context_file.into {
+        if let EmitInto::CheckFile(file) = context_file.into {
+            // The copies of the directives that the blocks need a type constructor for.
+            let pending = &mut self.files[self.file_map[&file]].file;
+            let members = pending.added_type_ctors.as_mut();
+            let members = members.map(|added| std::mem::take(&mut added.members));
+            updates.extend(members.into_iter().flatten().map(|member| {
+                let TypeCtorMember { class, inputs, coerced_input_fields } = member;
+                let mut env = ReferenceEmitEnvironment {
+                    services,
+                    import_manager,
+                    context_file,
+                    error: None,
+                };
+                let text = type_ctor(&mut env, class, &inputs, &coerced_input_fields);
+                let pos = source.byte(services.emitter.class(class).place.0.class.end - 1);
+                Update { pos, delete_pos: pos, text }
+            }));
             ensure_type_check_file_preparation_imports(&mut ReferenceEmitEnvironment {
                 services,
                 import_manager,
@@ -412,6 +432,7 @@ impl<'t, 'a, 'r: 't> TypeCheckContext<'t, 'a, 'r> {
     ) -> String {
         let node = class.reference.class;
         let is_copy = matches!(context_file.into, EmitInto::CheckFile(_));
+        let pending = &mut self.files[self.file_map[&node.file]];
         let env = Environment {
             base: ReferenceEmitEnvironment {
                 services: self.services,
@@ -420,6 +441,7 @@ impl<'t, 'a, 'r: 't> TypeCheckContext<'t, 'a, 'r> {
                 error: None,
             },
             state: &mut EnvironmentState::default(),
+            added_type_ctors: pending.file.added_type_ctors.as_mut(),
             copied_source_origin: is_copy.then_some(node.file),
             is_type_check_file: false,
         };
@@ -429,7 +451,6 @@ impl<'t, 'a, 'r: 't> TypeCheckContext<'t, 'a, 'r> {
         // appended as part of a trailing single-line comment (e.g. `// comment`).
         let mut text = String::from("\n");
 
-        let pending = &mut self.files[self.file_map[&node.file]];
         let mut dom = RegistryDomSchemaChecker {
             diagnostics: &mut pending.dom_diagnostics,
             block,
@@ -471,6 +492,9 @@ impl<'t, 'a, 'r: 't> TypeCheckContext<'t, 'a, 'r> {
     }
 
     fn pending_file(&mut self, source: FileId) -> usize {
+        // Without inline type constructors nobody writes one, unless it is done in another way.
+        let adds_type_ctors = self.inlining == InliningMode::CopySourceToTcb
+            && !self.services.config.use_inline_type_constructors;
         *self.file_map.entry(source).or_insert_with(|| {
             self.files.push(PendingFile {
                 source,
@@ -478,7 +502,7 @@ impl<'t, 'a, 'r: 't> TypeCheckContext<'t, 'a, 'r> {
                 shim_diagnostics: Vec::new(),
                 dom_diagnostics: Vec::new(),
                 oob_diagnostics: Vec::new(),
-                file: TypeCheckFile::new(self.services, source),
+                file: TypeCheckFile::new(self.services, source, adds_type_ctors),
                 blocks: Vec::new(),
                 error: None,
             });

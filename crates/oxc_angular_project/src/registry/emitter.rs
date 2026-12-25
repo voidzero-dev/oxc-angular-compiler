@@ -216,6 +216,13 @@ impl<'p> Registry<'p> {
         Ok(Emitted::Imported { module: Cow::Owned(module), name })
     }
 
+    /// The specifier for a file from another one, by the path of its output. All ways of resolving
+    /// modules know it, also those that want an extension, and it leads to the file whatever a
+    /// package says about what it exports.
+    pub fn specifier_of_output(&self, from: FileId, to: FileId) -> String {
+        output_import(self.project().path(from), self.project().path(to))
+    }
+
     /// Refers to something by an absolute specifier that a file has (`AbsoluteModuleStrategy`).
     fn emit_absolute(
         &self,
@@ -291,10 +298,36 @@ fn strip_extension(path: &str) -> &str {
     extensions.iter().find_map(|extension| path.strip_suffix(extension)).unwrap_or(path)
 }
 
+/// See [`Registry::specifier_of_output`].
+fn output_import(from: &str, to: &str) -> String {
+    let extensions = [
+        (".d.ts", ".js"),
+        (".d.mts", ".mjs"),
+        (".d.cts", ".cjs"),
+        (".ts", ".js"),
+        (".tsx", ".jsx"),
+        (".mts", ".mjs"),
+        (".cts", ".cjs"),
+    ];
+    let known = extensions
+        .iter()
+        .find_map(|(extension, output)| Some((to.strip_suffix(extension)?, *output)));
+    let (stem, output) = known.unwrap_or((to, ""));
+    // There is no relative path from one drive of Windows to another.
+    let drive = |path: &str| path.split_once('/').map(|(root, _)| root.to_owned());
+    let mut specifier =
+        if drive(from) == drive(to) { relative_path(from, stem) } else { stem.to_owned() };
+    specifier.push_str(output);
+    specifier
+}
+
 /// The specifier for a file from another one (`toRelativeImport`).
 fn relative_import(from: &str, to: &str) -> String {
+    relative_path(from, strip_extension(to))
+}
+
+fn relative_path(from: &str, to: &str) -> String {
     let directory = from.rsplit_once('/').map_or("", |(directory, _)| directory);
-    let to = strip_extension(to);
     let from: Vec<_> = directory.split('/').collect();
     let to: Vec<_> = to.split('/').collect();
     let same = from.iter().zip(&to[..to.len() - 1]).take_while(|(from, to)| from == to).count();
@@ -308,7 +341,7 @@ fn relative_import(from: &str, to: &str) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{logical_path, relative_import};
+    use super::{logical_path, output_import, relative_import};
 
     #[test]
     fn writes_the_specifier_of_a_file() {
@@ -320,6 +353,21 @@ mod tests {
             ("/a.ts", "/b.tsx", "./b"),
         ] {
             assert_eq!(relative_import(from, to), expected);
+        }
+    }
+
+    #[test]
+    fn writes_the_specifier_of_an_output() {
+        for (from, to, expected) in [
+            ("/src/a.ts", "/src/b.ts", "./b.js"),
+            ("/src/a.ts", "/src/b/c.d.mts", "./b/c.mjs"),
+            ("/src/a.ts", "/src/c.d.ts", "./c.js"),
+            ("/src/x/a.ts", "/src/b.tsx", "../b.jsx"),
+            ("C:/src/a.ts", "C:/b.component.ts", "../b.component.js"),
+            ("C:/src/a.ts", "c:/b.component.ts", "c:/b.component.js"),
+            ("C:/src/a.ts", "D:/lib/b.d.cts", "D:/lib/b.cjs"),
+        ] {
+            assert_eq!(output_import(from, to), expected);
         }
     }
 

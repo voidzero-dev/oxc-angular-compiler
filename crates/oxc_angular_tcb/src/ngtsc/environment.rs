@@ -1,11 +1,14 @@
 //! Ported from `@angular/compiler-cli`, `src/ngtsc/typecheck/src/environment.ts`.
 
-use oxc_angular_project::ids::FileId;
+use oxc_angular_binder::property_mapping::ClassPropertyMapping;
+use oxc_angular_project::ids::{ClassId, FileId};
 use rustc_hash::FxHashMap;
 
 use super::reference_emit_environment::ReferenceEmitEnvironment;
 use super::type_constructor::generate_type_ctor_declaration_fn;
-use crate::api::{TcbDirectiveMetadata, TcbPipeMetadata, TypeCtorMetadata};
+use crate::api::{
+    AddedTypeCtor, TcbDirectiveMetadata, TcbInputMapping, TcbPipeMetadata, TypeCtorMetadata,
+};
 use crate::ops::codegen::TcbExpr;
 
 /// What an environment has generated. The blocks of a check file share it, and an inline block has
@@ -22,6 +25,26 @@ pub struct EnvironmentState<'t> {
     pub pipe_inst_statements: Vec<TcbExpr>,
 }
 
+/// The type constructors that a check file wants where there is no inline code
+/// ([`AddedTypeCtor`]).
+#[derive(Default)]
+pub struct AddedTypeCtors<'t> {
+    /// Those in the copy of the source.
+    pub members: Vec<TypeCtorMember<'t>>,
+    /// The classes with one at the end of their file, each once.
+    pub exports: Vec<ClassId>,
+}
+
+/// A type constructor that is a static method of its class.
+pub struct TypeCtorMember<'t> {
+    /// The class.
+    pub class: ClassId,
+    /// Its inputs.
+    pub inputs: ClassPropertyMapping<TcbInputMapping<'t>>,
+    /// See [`TcbDirectiveMetadata::coerced_input_fields`].
+    pub coerced_input_fields: Vec<&'t str>,
+}
+
 /// A context which hosts one or more Type Check Blocks (TCBs).
 ///
 /// An `Environment` supports the generation of TCBs by tracking necessary imports, declarations of
@@ -33,6 +56,9 @@ pub struct Environment<'e, 't, 'r> {
     pub base: ReferenceEmitEnvironment<'e, 't, 'r>,
     /// What was generated.
     pub state: &'e mut EnvironmentState<'t>,
+    /// Collects what has to be written elsewhere. `None` if the type constructors are inline code, or
+    /// nobody writes them.
+    pub added_type_ctors: Option<&'e mut AddedTypeCtors<'t>>,
     /// The source file whose text the context file is a copy of.
     pub copied_source_origin: Option<FileId>,
     /// Whether the statements are at the top of the check file, and not in the block
@@ -51,7 +77,13 @@ impl<'t, 'r: 't> Environment<'_, 't, 'r> {
             return TcbExpr::new(known.as_str());
         }
         let node_type_ref = |env: &mut Self| env.base.reference_tcb_value(&dir.reference);
-        let expression = if dir.requires_inline_type_ctor {
+        let expression = if let Some(AddedTypeCtor::Export { module, name }) = dir.added_type_ctor {
+            if dir.reference.unexported_diagnostic.is_some() {
+                // It is an error all the same that the class cannot be named.
+                let _ = node_type_ref(self);
+            }
+            self.base.reference_external_symbol(module, name).into_string()
+        } else if dir.requires_inline_type_ctor {
             // The constructor has already been created inline, we just need to construct a
             // reference to it.
             let mut expression = node_type_ref(self).into_string();

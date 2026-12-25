@@ -24,6 +24,9 @@ pub struct CheckFile {
     pub has_copied_source: bool,
     /// Whether code was written into a source file for it (`hasInlines`).
     pub has_inlines: bool,
+    /// The directives that need a type constructor at the end of their file
+    /// ([`added_type_ctors`](super::project::added_type_ctors)).
+    pub added_type_ctors: Vec<ClassId>,
     /// The classes, in the order in which they were added.
     pub blocks: Vec<Block>,
     /// What the generation of the blocks found (`genesisDiagnostics`).

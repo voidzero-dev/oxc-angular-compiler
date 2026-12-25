@@ -272,6 +272,7 @@ impl TcbDirective {
             inputs: ClassPropertyMapping::new(inputs),
             outputs: meta.outputs.clone(),
             requires_inline_type_ctor: self.requires_inline_type_ctor,
+            added_type_ctor: None,
             ng_template_guards: guards.collect(),
             has_ng_template_context_guard: self.has_ng_template_context_guard,
             has_ng_field_directive: self.has_ng_field_directive,

@@ -13,6 +13,7 @@ use tsrs_core::compileroptions::{RESOLUTION_MODE_COMMON_JS, RESOLUTION_MODE_ESM}
 use tsrs_core::{P, tspath};
 use tsrs_scanner::skip_trivia;
 
+use crate::additions::Additions;
 use crate::overlay::Overlay;
 use crate::session::with_large_stack;
 use crate::source_text::SourceText;
@@ -37,6 +38,7 @@ pub struct ProgramHost {
     pub(crate) overlay: Arc<Overlay>,
     pub(crate) program: Arc<CurrentProgram>,
     pub(crate) current_directory: String,
+    pub(crate) additions: Arc<Additions>,
 }
 
 impl ProgramHost {
@@ -45,7 +47,7 @@ impl ProgramHost {
         // of TypeScript are on no disk.
         let guard = self.program.0.read().unwrap_or_else(PoisonError::into_inner);
         match guard.and_then(|program| program.get_source_file(path)) {
-            Some(file) => Some(file.text().to_owned()),
+            Some(file) => Some(self.additions.own_text(file).to_owned()),
             None => self.overlay.read(path),
         }
     }

@@ -473,6 +473,54 @@
    ]
  },
  {
+  "name": "bounds of type parameters that their file does not export",
+  "changes": [],
+  "tsconfig": "{\"compilerOptions\":{\"target\":\"es2022\",\"module\":\"es2022\",\"moduleResolution\":\"bundler\",\"strict\":true,\"noLib\":true,\"experimentalDecorators\":true,\"types\":[]},\"angularCompilerOptions\":{\"strictTemplates\":true},\"files\":[\"lib.d.ts\",\"pick.d.ts\",\"index.ts\",\"mode.ts\",\"other.ts\",\"main.ts\"]}",
+  "files": [
+   ["pick.d.ts","type Pick<T, K extends keyof T> = { [P in K]: T[P] };\n"],
+   ["index.ts","export * from './other';\nexport { default as Renamed, Mode } from './mode';\n"],
+   ["mode.ts","import { Directive, EventEmitter, input, Input, Output } from '@angular/core';\ninterface Data { a: number }\ntype Modes = 'single' | 'multiple';\ntype Chosen<M extends Modes> = M extends 'single' ? string : string[];\n@Directive({ selector: '[mode]' })\nexport class Mode<M extends Modes = 'single'> {\n  mode = input.required<M>();\n  @Output() chosen = new EventEmitter<Chosen<M>>();\n}\n@Directive({ selector: '[data]', exportAs: 'data' })\nexport default class Renamed<const T extends Data, U extends keyof T = keyof T> {\n  @Input() data!: T;\n  @Input('other-key') key!: U;\n  private value = 1;\n}\nexport const last: number = 1; // The end of the file"],
+   ["other.ts","import { Directive, Input } from '@angular/core';\ninterface Data { b: string }\n@Directive({ selector: '[other]', exportAs: 'other' })\nexport class Mode2<T extends Data> { @Input() other!: T; }\n"],
+   ["main.ts","import { Component, Directive, Input } from '@angular/core';\nimport { Mode, Mode2, Renamed } from './index';\ninterface Data { a: number }\n@Directive({ selector: '[own]', exportAs: 'own' })\nexport class Own<T extends Data> { @Input() own!: T; private value = 1; }\n@Component({\n  selector: 'app-main',\n  imports: [Own, Mode, Mode2, Renamed],\n  template: `\n    <p mode=\"single\" (chosen)=\"one($event); many($event)\"></p>\n    <p mode=\"multiple\" (chosen)=\"one($event); many($event)\"></p>\n    <p mode=\"none\"></p>\n    <p [data]=\"{ a: 1, b: 2 }\" #data=\"data\" other-key=\"c\"></p>{{ data.data.b + data.data.c }}\n    <p [other]=\"{ b: '' }\" #other=\"other\"></p>{{ other.other.c }}\n    <p [own]=\"{ a: 1, b: 2 }\" #own=\"own\"></p>{{ own.own.b }}{{ own.own.c }}\n  `,\n})\nexport class Main { one(value: string) {} many(value: string[]) {} }\n@Component({\n  selector: 'app-not-exported',\n  imports: [Own],\n  template: '<p [own]=\"{ a: 1 }\" #own=\"own\"></p>{{ take(own) }}{{ own.own.c }}',\n})\nclass NotExported { take(value: Own<Data>) {} }\n@Component({\n  selector: 'app-generic',\n  imports: [Own],\n  template: '<p [own]=\"value\" #own=\"own\"></p>{{ take(own) }}{{ own.own.c }}',\n})\nexport class Generic<T extends Data> { value!: T; take(value: Own<T>) {} }\n"]
+  ],
+  "reports": [
+    {
+     "from": "19.0.7",
+     "to": "22.3.4",
+     "diagnostics": [
+      {"code":2339,"category":"Error","file":"/main.ts","span":[956,1],"message":"Property 'c' does not exist on type '{ a: number; }'."},
+      {"code":2339,"category":"Error","file":"/main.ts","span":[1143,1],"message":"Property 'c' does not exist on type 'T'."},
+      {"code":2345,"category":"Error","file":"/main.ts","span":[403,6],"message":"Argument of type 'string' is not assignable to parameter of type 'string[]'."},
+      {"code":2345,"category":"Error","file":"/main.ts","span":[454,6],"message":"Argument of type 'string[]' is not assignable to parameter of type 'string'."},
+      {"code":2322,"category":"Error","file":"/main.ts","span":[489,4],"message":"Type '\"none\"' is not assignable to type 'Modes'."},
+      {"code":2322,"category":"Error","file":"/main.ts","span":[550,9],"message":"Type '\"c\"' is not assignable to type '\"a\" | \"b\"'."},
+      {"code":2339,"category":"Error","file":"/main.ts","span":[595,1],"message":"Property 'c' does not exist on type '{ readonly a: 1; readonly b: 2; }'."},
+      {"code":2339,"category":"Error","file":"/main.ts","span":[661,1],"message":"Property 'c' does not exist on type '{ b: string; }'."},
+      {"code":2339,"category":"Error","file":"/main.ts","span":[737,1],"message":"Property 'c' does not exist on type '{ a: number; b: number; }'."}
+     ]
+    }
+   ]
+ },
+ {
+  "name": "directives of classes that no file can name",
+  "changes": [],
+  "tsconfig": "{\"compilerOptions\":{\"target\":\"es2022\",\"module\":\"es2022\",\"moduleResolution\":\"bundler\",\"strict\":true,\"noLib\":true,\"experimentalDecorators\":true,\"types\":[]},\"angularCompilerOptions\":{\"strictTemplates\":true},\"files\":[\"lib.d.ts\",\"pick.d.ts\",\"main.ts\"]}",
+  "files": [
+   ["pick.d.ts","type Pick<T, K extends keyof T> = { [P in K]: T[P] };\n"],
+   ["main.ts","import { Component, Directive, EventEmitter, input, Output } from '@angular/core';\ntype Modes = 'single' | 'multiple';\nexport namespace Space {\n  @Directive({ selector: '[mode]' })\n  export class Mode<M extends Modes> {\n    mode = input.required<M>();\n    @Output() chosen = new EventEmitter<M extends 'single' ? string : string[]>();\n  }\n  @Component({\n    selector: 'app-main',\n    imports: [Mode],\n    template: '<p mode=\"single\" (chosen)=\"one($event)\"></p><p mode=\"a\" (chosen)=\"missing\"></p>',\n  })\n  export class Main { one(value: string) {} }\n}\n"]
+  ],
+  "reports": [
+    {
+     "from": "19.0.7",
+     "to": "22.3.4",
+     "diagnostics": [
+      {"code":2322,"category":"Error","file":"/main.ts","span":[463,4],"message":"Type '\"a\"' is not assignable to type 'Modes'."},
+      {"code":2339,"category":"Error","file":"/main.ts","span":[482,7],"message":"Property 'missing' does not exist on type 'Main'."}
+     ]
+    }
+   ]
+ },
+ {
   "name": "modules of Node.js",
   "changes": [],
   "tsconfig": "{\"compilerOptions\":{\"target\":\"es2022\",\"module\":\"nodenext\",\"moduleResolution\":\"nodenext\",\"strict\":true,\"noLib\":true,\"experimentalDecorators\":true,\"types\":[]},\"angularCompilerOptions\":{\"strictTemplates\":true},\"files\":[\"lib.d.ts\",\"pick.d.ts\",\"types.ts\",\"lib/generic.ts\",\"alone.mts\",\"main.ts\"]}",

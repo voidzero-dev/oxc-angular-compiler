@@ -7,7 +7,7 @@ use super::base::TcbOp;
 use super::codegen::{Comments, TcbExpr, TcbIdentifier, declare_variable};
 use super::context::Context;
 use super::scope::Scope;
-use crate::api::TcbDirectiveMetadata;
+use crate::api::{AddedTypeCtor, TcbDirectiveMetadata};
 use crate::comments::ExpressionIdentifier;
 
 /// A `TcbOp` which constructs an instance of a directive _without_ setting any of its inputs.
@@ -38,7 +38,9 @@ impl<'t, 'a> TcbOp<'t, 'a> for TcbDirectiveTypeOp<'t, 'a> {
     fn execute(self, tcb: &mut Context<'_, 't, 'a>, scope: Scope) -> Option<TcbIdentifier> {
         let mut ty = tcb.env.reference_tcb_value(&self.dir.reference);
         let type_parameters = self.dir.type_parameters.as_deref().unwrap_or_default();
-        if self.dir.is_generic && !type_parameters.is_empty() {
+        if self.dir.added_type_ctor == Some(AddedTypeCtor::Impossible) {
+            ty = TcbExpr::new("any");
+        } else if self.dir.is_generic && !type_parameters.is_empty() {
             let mut source = ty.into_string();
             source.push('<');
             for index in 0..type_parameters.len() {

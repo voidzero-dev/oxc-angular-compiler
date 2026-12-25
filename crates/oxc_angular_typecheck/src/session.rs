@@ -24,6 +24,7 @@ use tsrs_core::{CompilerOptions, P};
 use tsrs_tsoptions::ParsedCommandLine;
 use tsrs_vfs::{FS, bundled};
 
+use crate::additions::Additions;
 use crate::config::Config;
 use crate::diagnostic::{Diagnostic, SourceTexts, from_tsrs, sort_and_deduplicate};
 use crate::host::{CurrentProgram, ProgramHost};
@@ -217,6 +218,8 @@ pub struct ProgramChanges<'c> {
     pub check_files: &'c [(&'c str, &'c str)],
     /// Type-check files that there are no longer.
     pub removed_check_files: &'c [&'c str],
+    /// All [`Additions`], by path, if they can be other ones.
+    pub additions: Option<&'c [(&'c str, &'c str)]>,
     /// The files of the tsconfig, if any were added or removed.
     pub file_names: Option<&'c [String]>,
 }
@@ -247,6 +250,8 @@ pub struct Session {
     /// The paths of the type-check files, which are root files too.
     check_files: std::collections::BTreeSet<String>,
     overlay: Arc<Overlay>,
+    /// What only the type checker sees.
+    additions: Arc<Additions>,
     cache: Arc<FileCache>,
     /// It is not to be kept: the next change frees it.
     pub(crate) program: &'static Program,
@@ -379,7 +384,8 @@ impl Session {
         let cache = Arc::new(FileCache::default());
         let check_files = std::collections::BTreeSet::new();
         let seen = Arc::new(Seen::new(overlay.is_case_sensitive()));
-        let host = Build::host(&config, &overlay, &cache, &seen);
+        let additions = Arc::new(Additions::new(overlay.is_case_sensitive()));
+        let host = Build::host(&config, &overlay, &additions, &cache, &seen);
         let build = with_large_stack(|| Build::new(&config, &check_files, host));
         let current = Arc::new(CurrentProgram::default());
         current.set(Some(build.program));
@@ -388,6 +394,7 @@ impl Session {
             checkers,
             check_files,
             overlay,
+            additions,
             cache,
             program: build.program,
             current,
@@ -413,6 +420,7 @@ impl Session {
         for path in std::mem::take(&mut self.check_files) {
             self.overlay.remove(&path);
         }
+        self.set_additions(&[]);
         *lock(&self.kept) = Kept::default();
         self.forget_file_system();
         self.set_config(config);
@@ -515,6 +523,7 @@ impl Session {
             overlay: Arc::clone(&self.overlay),
             program: Arc::clone(&self.current),
             current_directory: self.config.current_directory.clone(),
+            additions: Arc::clone(&self.additions),
         }
     }
 
@@ -607,6 +616,9 @@ impl Session {
             rebuild |= self.check_files.remove(path);
             self.overlay.remove(path);
         }
+        let added = changes.additions.map(|additions| self.set_additions(additions));
+        let added = added.unwrap_or_default();
+        changed.extend(added.iter().map(String::as_str));
         if let Some(names) = changes.file_names
             && names != self.config.command_line.parsed_config.file_names
         {
@@ -656,8 +668,15 @@ impl Session {
         stats
     }
 
+    /// Puts these in place of all [`Additions`], and returns the files with other ones than before.
+    fn set_additions(&self, additions: &[(&str, &str)]) -> Vec<String> {
+        let changed = self.additions.set_all(additions);
+        self.forget_files(changed.iter().map(String::as_str));
+        changed
+    }
+
     fn compiler_host(&self) -> Arc<dyn CompilerHost> {
-        Build::host(&self.config, &self.overlay, &self.cache, &self.seen)
+        Build::host(&self.config, &self.overlay, &self.additions, &self.cache, &self.seen)
     }
 
     /// Has to be called before the program is freed.
@@ -726,7 +745,11 @@ impl Session {
                 .get_source_files()
                 .iter()
                 .filter(|&&file| !self.is_check_file(file))
-                .flat_map(|&file| self.program.get_syntactic_diagnostics(&context, Some(file)))
+                .flat_map(|&file| {
+                    let mut found = self.program.get_syntactic_diagnostics(&context, Some(file));
+                    self.additions.retain_own(file, &mut found);
+                    found
+                })
                 .map(|diagnostic| from_tsrs(&diagnostic, self))
                 .collect()
         })
@@ -850,6 +873,7 @@ impl Session {
         file: P<SourceFile>,
     ) -> Vec<P<tsrs_ast::Diagnostic>> {
         let mut diagnostics = own_errors(self.program, context, checker, file);
+        self.additions.retain_own(file, &mut diagnostics);
         if self.config.calls_namespace_imports {
             // Without `esModuleInterop` the import is the function itself.
             let is_call_of_import = |diagnostic: &P<tsrs_ast::Diagnostic>| {
@@ -941,12 +965,14 @@ impl Build {
     fn host(
         config: &ProgramConfig,
         overlay: &Arc<Overlay>,
+        additions: &Arc<Additions>,
         cache: &Arc<FileCache>,
         seen: &Arc<Seen>,
     ) -> Arc<dyn CompilerHost> {
         let fs: Arc<dyn FS> = Arc::new(bundled::wrap_fs(SeenFs {
             overlay: Arc::clone(overlay),
             inner: LibraryFs::new(overlay, config.typescript.clone()),
+            additions: Arc::clone(additions),
             seen: Arc::clone(seen),
         }));
         let library = config.typescript.as_ref().and_then(|it| it.library.clone());

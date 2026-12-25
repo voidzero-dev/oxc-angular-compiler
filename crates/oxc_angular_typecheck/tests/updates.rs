@@ -1136,6 +1136,59 @@ export class Main {}
     }
 }
 
+/// The file of a directive has a type constructor that only the type checker sees if a template needs
+/// one that its type-check file cannot declare.
+#[test]
+fn follows_bounds_that_cannot_be_named() {
+    let directive = |bound: &str, rest: &str| {
+        format!(
+            "import {{ Directive, Input }} from '@angular/core';
+{bound} {{ a: number }}
+@Directive({{ selector: '[of]', exportAs: 'of' }})
+export class Of<T extends Bound> {{ @Input() of!: T; }}
+{rest}"
+        )
+    };
+    let user = |template: &str| {
+        format!(
+            "import {{ Component }} from '@angular/core';
+import {{ Of }} from './of';
+@Component({{ selector: 'app-main', imports: [Of], template: `{template}` }})
+export class Main {{}}
+"
+        )
+    };
+    let (hidden, exported) = ("interface Bound", "export interface Bound");
+    let shows = user("<p [of]=\"{ a: 1 }\" #of=\"of\"></p>{{ of.of.b }}");
+    let mut watched = Watched::new(
+        "bounds",
+        &[
+            ("tsconfig.json", &tsconfig_with_packages()),
+            ("src/of.ts", &directive(hidden, "")),
+            ("src/main.ts", &user("{{ missing }}")),
+        ],
+    );
+    let missing = "'missing' does not exist on type 'Main'";
+    let (type_of_a, type_of_c) = ("on type '{ a: number; }'", "on type '{ a: number; c: number; }'");
+    let mut edit = |step: &str, path: &str, text: String, there: &[&str], gone: &[&str]| {
+        watched.write(path, text);
+        expect_codes(&watched.follow(step, &[path]), there, gone);
+    };
+    let of = "src/of.ts";
+    edit("a user", "src/main.ts", shows, &[type_of_a], &[missing]);
+    edit("another place in the file", of, directive(hidden, "const a = 1;"), &[type_of_a], &[]);
+    edit("an error at its end", of, directive(hidden, "const a = b;"), &["'b'", type_of_a], &[]);
+    let error = "TS1005";
+    edit("one in its syntax", of, directive(hidden, "const a = ;}"), &["TS1109"], &[type_of_a]);
+    edit("an open comment", of, directive(hidden, "/* a"), &["TS1010"], &[type_of_a, error]);
+    edit("no error", of, directive(hidden, "// a"), &[type_of_a], &["TS1010"]);
+    edit("a bound with a name", of, directive(exported, "// a"), &[type_of_a], &[]);
+    edit("one without a name", of, directive(hidden, "// a"), &[type_of_a], &[]);
+    let other = user("<p [of]=\"{ a: 1, c: 2 }\" #of=\"of\"></p>{{ of.of.b }}");
+    edit("another type", "src/main.ts", other, &[type_of_c], &[type_of_a]);
+    edit("no user", "src/main.ts", user("{{ missing }}"), &[missing], &[type_of_c]);
+}
+
 /// The libraries are those of the installed TypeScript, which also decides on what packages have for
 /// some versions only.
 #[test]

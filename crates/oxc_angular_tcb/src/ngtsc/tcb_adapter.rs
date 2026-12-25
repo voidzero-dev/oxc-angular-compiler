@@ -18,14 +18,14 @@ use oxc_angular_project::registry::{Deferral, Emitted};
 use oxc_angular_project::scope::TypeCheckScope;
 use rustc_hash::FxHashMap;
 
-use super::environment::Environment;
-use super::reference_emit_environment::{FatalError, can_reference_type};
+use super::environment::{Environment, TypeCtorMember};
+use super::reference_emit_environment::{FatalError, ReferenceEmitEnvironment, can_reference_type};
 use super::reference_emitter::{EmitFlags, TransformType};
 use super::tcb_util::{finish_type_parameter, generate_tcb_type_parameters};
 use super::type_constructor::requires_inline_type_ctor;
 use super::type_parameter_emitter::{can_emit_type_parameters, emit_type_parameter};
 use crate::api::{
-    TcbComponentMetadata, TcbDirectiveMetadata, TcbEnvironment, TcbInputMapping, TcbPipeMetadata,
+    AddedTypeCtor, TcbComponentMetadata, TcbDirectiveMetadata, TcbEnvironment, TcbInputMapping, TcbPipeMetadata,
     TcbReferenceMetadata, TcbTypeCheckBlockMetadata, TcbTypeParameter, TemplateGuardMeta,
     TemplateGuardType, TypeCheckId, TypeCheckingConfig,
 };
@@ -210,6 +210,12 @@ impl<'t, 'r: 't> BlockEnvironment<'_, 't, '_, 'r> {
             EmitFlags::TypeOrGlobal
         };
         let type_parameters = self.adapt_generics(class, generic_context_behavior, bounds);
+        let inputs = ClassPropertyMapping::new(inputs);
+        let requires_inline_type_ctor =
+            requires_inline_type_ctor(services.emitter, class, into, bounds);
+        let added_type_ctor = requires_inline_type_ctor
+            .then(|| self.add_type_ctor(class, &inputs, &flat.coerced_input_fields))
+            .flatten();
         let guards = own.ng_template_guards.iter().map(|guard| TemplateGuardMeta {
             input_name: &guard.input_name,
             guard_type: match guard.kind {
@@ -233,14 +239,10 @@ impl<'t, 'r: 't> BlockEnvironment<'_, 't, '_, 'r> {
             export_as: meta.export_as.clone(),
             match_source: meta.match_source,
             type_parameters: type_parameters.map(|(parameters, _)| parameters),
-            inputs: ClassPropertyMapping::new(inputs),
+            inputs,
             outputs: meta.outputs.clone(),
-            requires_inline_type_ctor: requires_inline_type_ctor(
-                services.emitter,
-                class,
-                into,
-                bounds,
-            ),
+            requires_inline_type_ctor,
+            added_type_ctor,
             ng_template_guards: guards.collect(),
             has_ng_template_context_guard: own.has_ng_template_context_guard,
             has_ng_field_directive: own.has_ng_field_directive,
@@ -252,6 +254,35 @@ impl<'t, 'r: 't> BlockEnvironment<'_, 't, '_, 'r> {
             ng_content_selectors: meta.ng_content_selectors.clone(),
             animation_trigger_names: meta.animation_trigger_names.clone(),
         }
+    }
+
+    /// Finds a place for the type constructor of a directive whose bounds cannot be named here, and
+    /// makes sure that it is written there.
+    fn add_type_ctor(
+        &mut self,
+        class: ClassId,
+        inputs: &ClassPropertyMapping<TcbInputMapping<'t>>,
+        coerced_input_fields: &[&'t str],
+    ) -> Option<AddedTypeCtor<'t>> {
+        let ReferenceEmitEnvironment { services, context_file, .. } = self.env.base;
+        let added = self.env.added_type_ctors.as_deref_mut()?;
+        if self.env.copied_source_origin == Some(class.file) {
+            if added.members.iter().all(|member| member.class != class) {
+                added.members.push(TypeCtorMember {
+                    class,
+                    inputs: inputs.clone(),
+                    coerced_input_fields: coerced_input_fields.to_vec(),
+                });
+            }
+            return Some(AddedTypeCtor::Member);
+        }
+        let place = services.emitter.added_type_ctor(class, context_file.into);
+        let Some((module, name)) = place else { return Some(AddedTypeCtor::Impossible) };
+        if !added.exports.contains(&class) {
+            added.exports.push(class);
+        }
+        let [module, name] = [module, name].map(|text| &*services.allocator.alloc_str(&text));
+        Some(AddedTypeCtor::Export { module, name })
     }
 
     fn print_transform_type(&mut self, ty: TransformType<'r>) -> &'t str {

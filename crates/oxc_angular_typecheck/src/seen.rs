@@ -15,6 +15,7 @@ use tsrs_core::collections::SyncMap;
 use tsrs_core::tspath;
 use tsrs_vfs::{Entries, FS, FileInfo};
 
+use crate::additions::Additions;
 use crate::library::LibraryFs;
 use crate::overlay::{Overlay, OverlayFs, trimmed};
 use crate::session::on_workers;
@@ -152,6 +153,7 @@ impl Seen {
 pub(crate) struct SeenFs {
     pub overlay: Arc<Overlay>,
     pub inner: LibraryFs,
+    pub additions: Arc<Additions>,
     pub seen: Arc<Seen>,
 }
 
@@ -185,7 +187,7 @@ impl FS for SeenFs {
         self.seen.answer(&self.seen.real_paths, path, || self.inner.realpath(path))
     }
     fn read_file(&self, path: &str) -> Option<String> {
-        self.inner.read_file(path)
+        Some(self.additions.add_to(path, self.inner.read_file(path)?))
     }
     fn write_file(&self, path: &str, data: &str) -> Result<(), String> {
         self.inner.write_file(path, data)
@@ -213,6 +215,7 @@ mod tests {
     use tsrs_vfs::FS;
 
     use super::{Seen, SeenFs};
+    use crate::additions::Additions;
     use crate::library::LibraryFs;
     use crate::overlay::Overlay;
 
@@ -222,7 +225,13 @@ mod tests {
         overlay.set("/a/b.ts", "");
         let seen = Arc::new(Seen::new(true));
         let inner = LibraryFs::new(&overlay, None);
-        let fs = SeenFs { overlay: Arc::clone(&overlay), inner, seen: Arc::clone(&seen) };
+        let additions = Arc::new(Additions::new(true));
+        let fs = SeenFs {
+            overlay: Arc::clone(&overlay),
+            inner,
+            additions: Arc::clone(&additions),
+            seen: Arc::clone(&seen),
+        };
         assert!(fs.file_exists("/a/b.ts") && !fs.file_exists("/a/c.ts"));
         assert!(!fs.directory_exists("/a/node_modules/"));
         assert_eq!(fs.get_accessible_entries("/a/").files, ["b.ts"]);

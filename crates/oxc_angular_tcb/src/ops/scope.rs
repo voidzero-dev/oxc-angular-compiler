@@ -43,7 +43,7 @@ use super::signal_forms::{
 use super::switch_block::TcbSwitchOp;
 use super::template::{TcbTemplateBodyOp, TcbTemplateContextOp};
 use super::variables::{TcbBlockImplicitVariableOp, TcbBlockVariableOp, TcbTemplateVariableOp};
-use crate::api::{DiagnosticSeverity, TcbDirectiveMetadata};
+use crate::api::{AddedTypeCtor, DiagnosticSeverity, TcbDirectiveMetadata};
 use crate::oob::NamedDependencyNode;
 
 /// Local scope within the type check block for a particular template.
@@ -1025,8 +1025,11 @@ fn directive_op<'t, 'a>(
     custom_form_control_type: Option<CustomFormControlType>,
     directive_index: Option<u32>,
 ) -> AnyOp<'t, 'a> {
-    if dir.is_generic && (!dir.requires_inline_type_ctor || tcb.config.use_inline_type_constructors)
-    {
+    let is_added = |added| matches!(added, AddedTypeCtor::Member | AddedTypeCtor::Export { .. });
+    let has_type_ctor = !dir.requires_inline_type_ctor
+        || tcb.config.use_inline_type_constructors
+        || dir.added_type_ctor.is_some_and(is_added);
+    if dir.is_generic && has_type_ctor {
         // For generic directives, we use a type constructor to infer types. If a directive requires
         // an inline type constructor, then inlining must be available to use the
         // `TcbDirectiveCtorOp`. If not we, we fallback to using `any` – see below.

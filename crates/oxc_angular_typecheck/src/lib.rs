@@ -13,6 +13,7 @@
 //! Nothing of tsrs runs before the first [`config::Config`] is read: no thread is started and no
 //! memory is reserved.
 
+mod additions;
 pub mod check_file;
 pub mod checker;
 pub mod command_line;

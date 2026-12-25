@@ -545,9 +545,16 @@ impl NgProgram {
         let changed: Vec<(&str, &str)> =
             changed.map(|file| (file.path.as_str(), file.text.as_str())).collect();
         let removed: Vec<&str> = changes.removed.iter().map(String::as_str).collect();
+        // The end of a file with an error in its syntax can be anywhere. Nobody asks for the
+        // templates then.
+        let additions = changes.additions.iter();
+        let additions = additions.map(|(path, text)| (path.as_str(), text.as_str()));
+        let is_complete = |path: &str| session.file(path).is_some_and(|it| it.diagnostics().is_empty());
+        let additions: Vec<_> = additions.filter(|(path, _)| is_complete(path)).collect();
         session.update_held(ProgramChanges {
             check_files: &changed,
             removed_check_files: &removed,
+            additions: Some(&additions),
             ..ProgramChanges::default()
         });
     }

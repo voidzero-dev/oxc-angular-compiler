@@ -16,7 +16,9 @@ use oxc_angular_project::scope::TypeCheckScopes;
 use oxc_angular_tcb::api::DiagnosticSeverity;
 use oxc_angular_tcb::ngtsc::check_file as tcb;
 use oxc_angular_tcb::ngtsc::diagnostics as tcb_diagnostics;
-use oxc_angular_tcb::ngtsc::project::{BoundClass, CheckFiles, CheckOptions, CheckedFile};
+use oxc_angular_tcb::ngtsc::project::{
+    BoundClass, CheckFiles, CheckOptions, CheckedFile, added_type_ctors,
+};
 use oxc_angular_tcb::ngtsc::shim::shim_for;
 use rayon::prelude::*;
 use rustc_hash::{FxHashMap, FxHashSet};
@@ -118,6 +120,10 @@ struct Made {
     fatal: Option<Diagnostic>,
     /// The other files that an error in a template points to.
     places: FxHashSet<FileId>,
+    /// The directives that its type-check file needs a type constructor of ([`Additions`]).
+    ///
+    /// [`Additions`]: crate::additions::Additions
+    added_type_ctors: Vec<ClassId>,
     /// The errors in the decorators of its classes, if they are known.
     classes: Option<ClassDiagnostics>,
 }
@@ -177,6 +183,8 @@ pub struct CheckFileChanges {
     pub changed: Vec<usize>,
     /// The paths of those that there are no longer.
     pub removed: Vec<String>,
+    /// All that is added to the texts of source files, by path.
+    pub additions: Vec<(String, String)>,
 }
 
 impl Checks {
@@ -256,6 +264,14 @@ impl Checks {
                     sources.iter().map(|&source| project.path(source)).collect();
                 compilation.validation.retain(|path, _| paths.contains(path.as_str()));
             }
+            let wanted = self.made.values().flat_map(|made| &made.added_type_ctors);
+            let mut wanted: Vec<ClassId> = wanted.copied().collect();
+            wanted.sort_unstable();
+            wanted.dedup();
+            changes.additions.extend(wanted.chunk_by(|a, b| a.file == b.file).map(|classes| {
+                let path = project.path(classes[0].file).to_string();
+                (path, added_type_ctors(registry, classes.iter().copied()))
+            }));
             // ngtsc stops at the first one.
             let mut made = project.sources().iter().filter_map(|source| self.made.get(source));
             compilation.fatal_error = made.find_map(|made| made.fatal.clone());
@@ -384,7 +400,8 @@ fn make<'r>(
         let places = errors.flat_map(|error| error.related.iter().map(|related| related.file));
         let places = places.filter(|&file| file != source).collect();
         let mut made = Made { template_errors, places, ..Made::default() };
-        let check_file = check_file.map(|file| {
+        let check_file = check_file.map(|mut file| {
+            made.added_type_ctors = std::mem::take(&mut file.added_type_ctors);
             if let Some((_, error)) = &file.error {
                 let location = if error.is_in_check_file {
                     // The file is empty at that time.

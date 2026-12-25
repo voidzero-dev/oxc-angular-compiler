@@ -26,7 +26,10 @@ pub fn generate_type_ctor_declaration_fn<'t, 'r: 't>(
     source.push_str(meta.fn_name);
     source.push_str(if meta.body { ": " } else { "" });
     push_type_parameters_with_default_types(&mut source, type_params);
-    push_type_ctor_parameter(env, meta, node_type_ref, &type_ref_with_generics, &mut source);
+    let unwrap_ref = || unwrap_directive_signal_inputs(env);
+    push_type_ctor_parameter(
+        unwrap_ref, meta, node_type_ref, &type_ref_with_generics, &mut source,
+    );
     source.push_str(if meta.body { " => " } else { ": " });
     source.push_str(&type_ref_with_generics);
     source.push_str(if meta.body { " = null!" } else { "" });
@@ -61,16 +64,45 @@ pub fn generate_inline_type_ctor<'t, 'r: 't>(
     let mut source = String::from("static ");
     source.push_str(meta.fn_name);
     push_type_parameters_with_default_types(&mut source, type_params);
-    push_type_ctor_parameter(env, meta, name, &type_ref_with_generics, &mut source);
+    let unwrap_ref = || unwrap_directive_signal_inputs(env);
+    push_type_ctor_parameter(unwrap_ref, meta, name, &type_ref_with_generics, &mut source);
     source.push_str(": ");
     source.push_str(&type_ref_with_generics);
     source.push_str(" { return null!; }");
     source
 }
 
-/// Appends the parameter list: `(init: …)`.
-fn push_type_ctor_parameter<'t, 'r: 't>(
-    env: &mut ReferenceEmitEnvironment<'_, 't, 'r>,
+/// Generates the function that the file of a directive gets for the type checker, see
+/// [`AddedTypeCtor::Export`](crate::api::AddedTypeCtor::Export). `name` is that of the class.
+///
+/// It does the same as [`generate_inline_type_ctor`]. As it comes after all that is in the file and
+/// needs no import, everything there stays where it is.
+pub fn generate_added_type_ctor<'t>(
+    name: &str,
+    meta: &TypeCtorMetadata<'_, 't>,
+    type_params: &[TcbTypeParameter<'t>],
+) -> String {
+    let type_ref_with_generics = with_generic_args(name, type_params);
+    let mut source = String::from("export declare function ");
+    source.push_str(meta.fn_name);
+    push_type_parameters_with_default_types(&mut source, type_params);
+    let (module, symbol) = UNWRAP_DIRECTIVE_SIGNAL_INPUTS;
+    let unwrap_ref = || format!("import(\"{module}\").{symbol}");
+    push_type_ctor_parameter(unwrap_ref, meta, name, &type_ref_with_generics, &mut source);
+    source.push_str(": ");
+    source.push_str(&type_ref_with_generics);
+    source.push(';');
+    source
+}
+
+fn unwrap_directive_signal_inputs(env: &mut ReferenceEmitEnvironment<'_, '_, '_>) -> String {
+    let (module, name) = UNWRAP_DIRECTIVE_SIGNAL_INPUTS;
+    env.reference_external_symbol(module, name).into_string()
+}
+
+/// Appends the parameter list: `(init: …)`. `unwrap_ref` refers to `ɵUnwrapDirectiveSignalInputs`.
+fn push_type_ctor_parameter<'t>(
+    unwrap_ref: impl FnOnce() -> String,
     meta: &TypeCtorMetadata<'_, 't>,
     type_ref: &str,
     type_ref_with_generics: &str,
@@ -142,11 +174,9 @@ fn push_type_ctor_parameter<'t, 'r: 't>(
     if let Some(first) = signal_input_keys.next() {
         out.push_str(separator);
         // Construct the UnwrapDirectiveSignalInputs<rawType, keyTypeUnion>.
-        let (module, name) = UNWRAP_DIRECTIVE_SIGNAL_INPUTS;
-        let unwrap_ref = env.reference_external_symbol(module, name).into_string();
         let keys = std::iter::once(first).chain(signal_input_keys);
         let keys = keys.map(|input| input.binding.class_property_name);
-        push_keys(out, &unwrap_ref, type_ref_with_generics, keys);
+        push_keys(out, &unwrap_ref(), type_ref_with_generics, keys);
     }
 
     if out.len() == start {

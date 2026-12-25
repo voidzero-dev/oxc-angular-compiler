@@ -284,7 +284,7 @@ fn run_file<'t>(
     classes: &'t [CheckedClass<'t, '_, 't>],
 ) -> Texts {
     let (mut dom, mut oob) = (Vec::new(), Vec::new());
-    let mut file = TypeCheckFile::new(services, FileId(0));
+    let mut file = TypeCheckFile::new(services, FileId(0), false);
     for class in classes {
         let mut dom =
             RegistryDomSchemaChecker { diagnostics: &mut dom, block: 0, changes: Changes::NEWEST };

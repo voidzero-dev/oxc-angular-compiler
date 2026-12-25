@@ -3,7 +3,7 @@
 use oxc_angular_project::ids::FileId;
 use oxc_angular_project::registry::EmitInto;
 
-use super::environment::{Environment, EnvironmentState};
+use super::environment::{AddedTypeCtors, Environment, EnvironmentState};
 use super::import_manager::ImportManager;
 use super::reference_emit_environment::{
     ContextFile, FatalError, ReferenceEmitEnvironment, Services,
@@ -29,6 +29,8 @@ pub struct TypeCheckFile<'t, 'r> {
     /// The imports.
     pub import_manager: ImportManager<'t>,
     state: EnvironmentState<'t>,
+    /// What its blocks need besides.
+    pub added_type_ctors: Option<AddedTypeCtors<'t>>,
     copied_source_origin: Option<FileId>,
     next_tcb_id: u32,
     /// The blocks, each with a line break after it.
@@ -37,13 +39,15 @@ pub struct TypeCheckFile<'t, 'r> {
 }
 
 impl<'t, 'r: 't> TypeCheckFile<'t, 'r> {
-    /// The check file of a source file.
-    pub fn new(services: Services<'t, 'r>, source: FileId) -> Self {
+    /// The check file of a source file. `adds_type_ctors` is whether there are
+    /// [`AddedTypeCtors`].
+    pub fn new(services: Services<'t, 'r>, source: FileId, adds_type_ctors: bool) -> Self {
         Self {
             services,
             context_file: ContextFile { into: EmitInto::CheckFile(source), source: None },
             import_manager: ImportManager::new(services.allocator),
             state: EnvironmentState::default(),
+            added_type_ctors: adds_type_ctors.then(AddedTypeCtors::default),
             copied_source_origin: None,
             next_tcb_id: 1,
             tcb_statements: String::new(),
@@ -91,6 +95,7 @@ impl<'t, 'r: 't> TypeCheckFile<'t, 'r> {
                 error: None,
             },
             state: &mut self.state,
+            added_type_ctors: self.added_type_ctors.as_mut(),
             copied_source_origin: self.copied_source_origin,
             is_type_check_file: true,
         };
