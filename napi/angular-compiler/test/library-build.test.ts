@@ -369,7 +369,7 @@ export class A {
       expect(app).not.toContain('ngDevMode')
       expect(app).not.toContain('ngServerMode')
       expect(app).toContain('@__PURE__')
-      expect(app.includes('async load() {')).toBe(ssr)
+      expect(app).not.toContain('async load() {')
     },
     60_000,
   )
@@ -534,14 +534,14 @@ export class A {}
     await vi.waitFor(() => expect(runningProcesses()).toEqual([]), 10_000)
   }, 60_000)
 
-  it('compiles again in watch mode', async () => {
-    const root = createProject({ ...library("template: '', styleUrl: './a.scss'"), ...styles })
+  /** Builds the library in `root` in watch mode. The function has the styles of the next build. */
+  function watchStyles(root: string, options: PluginOptions = {}) {
     const watcher = watch({
       input: join(root, 'src/public-api.ts'),
       cwd: root,
       external,
       logLevel: 'silent',
-      plugins: angular({ compilationMode: 'partial' }),
+      plugins: angular({ compilationMode: 'partial', ...options }),
       output: { dir: join(root, 'dist') },
     })
     const built = () =>
@@ -554,6 +554,12 @@ export class A {}
         }
         watcher.on('event', listener)
       })
+    return { watcher, built }
+  }
+
+  it('compiles again in watch mode', async () => {
+    const root = createProject({ ...library("template: '', styleUrl: './a.scss'"), ...styles })
+    const { watcher, built } = watchStyles(root)
     try {
       expect(await built()).toContain('p b{color:#00f}')
       let next = built()
@@ -570,5 +576,30 @@ export class A {}
       await watcher.close()
     }
     expect(runningProcesses()).toEqual([])
+  }, 60_000)
+
+  it('inlines a file again that changed in watch mode', async () => {
+    const root = createProject({
+      ...library("template: '', styleUrl: './a.scss', styles: 'u { background: url(./u.png) }'"),
+      ...styles,
+      'src/u.png': 'u',
+    })
+    const inlined = (text: string) => `base64,${Buffer.from(text).toString('base64')}"`
+    const { watcher, built } = watchStyles(root)
+    try {
+      expect(await built()).toContain(inlined('png'))
+      // Of the stylesheet, of a partial, and of an inline style.
+      for (const [file, text] of [
+        ['src/d.svg', '<svg xmlns="http://www.w3.org/2000/svg"><g/></svg>'],
+        ['src/theme/e.png', 'other png'],
+        ['src/u.png', 'other u'],
+      ] as const) {
+        const next = built()
+        writeFileSync(join(root, file), text)
+        expect(await next).toContain(inlined(text))
+      }
+    } finally {
+      await watcher.close()
+    }
   }, 60_000)
 })

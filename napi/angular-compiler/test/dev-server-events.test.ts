@@ -791,6 +791,123 @@ describe('a file that is emptied before it is written', () => {
   })
 })
 
+describe('a file that is emptied for good', () => {
+  const files = {
+    'a.ts': component("templateUrl: './a.html', styleUrl: './a.css'"),
+    'a.html': '<b>text-1</b>',
+    'a.css': 'b { top: 0 }',
+  }
+
+  it('gives the component an empty template', async () => {
+    const { code, edit, names, update } = await start(files)
+    await code('/a.ts')
+    expect(await edit('a.html', '')).toContain(UPDATE)
+    const updated = await update('a.ts@A')
+    // Like a page that is loaded now.
+    const templateOf = (js: string) =>
+      /template:\s*function A_Template[^]*?\}/.exec(js)?.[0].replace(/\s+/g, '')
+    expect(updated).toContain('ɵɵdefineComponent')
+    expect(templateOf(updated)).toBeDefined()
+    expect(templateOf(updated)).toBe(templateOf(await code('/a.ts')))
+    expect(updated).toContain('b[_ngcontent-%COMP%]')
+    // The page has it now, so there is nothing to do for the same text.
+    expect(await edit('a.html', '')).not.toContain(UPDATE)
+    expect(await edit('a.html', '<b>text-2</b>')).toContain(UPDATE)
+    expect(await update('a.ts@A')).toContain('text-2')
+    expect(names()).not.toContain('full-reload')
+  })
+})
+
+// As by an editor that saves a file, and formats it. The watcher drops the event of a change that
+// is less than 50 ms after another one of the file.
+describe('a file that is saved twice in a moment', () => {
+  const files = {
+    'a.ts': component(
+      "templateUrl: './a.html', styleUrl: './a.scss', styles: ['.i { top: 1px }']",
+      "import { value } from './value';\nvalue();",
+    ),
+    'a.html': 'text-1',
+    'a.scss': '@use "./partial"; .a { left: partial.$left }',
+    '_partial.scss': '$left: 1px;',
+    'value.ts': "export const value = () => 'text-1';",
+  }
+  const started = async ({ jit = false, files: other = {} } = {}) => {
+    const project = await start({ ...files, ...other }, { inlineStylesExtension: 'scss', jit })
+    await project.code('/a.ts')
+    await project.code('/value.ts')
+    vi.useFakeTimers({ toFake: ['setTimeout'] })
+    cleanups.push(() => vi.useRealTimers())
+    return {
+      ...project,
+      /** Writes `content`, after which the watcher is silent. Returns what the page is told. */
+      writeAgain: async (file: string, content: string) => {
+        writeFileSync(project.path(file), content)
+        const known = project.names().length
+        await vi.advanceTimersByTimeAsync(100)
+        vi.useRealTimers()
+        await vi.waitFor(() => expect(project.names().length).toBeGreaterThan(known), 10_000)
+        return project.names().slice(known)
+      },
+    }
+  }
+
+  it.each([
+    ['a.html', '<b', 'text-2', 'text-2'],
+    ['a.scss', '.a { left: $nope }', '.b { top: 0 }', '.b[_ngcontent-%COMP%]'],
+    ['_partial.scss', '$right: 1px;', '$left: 2px;', 'left: 2px'],
+    ['a.ts', files['a.ts'].replace('1px', '$nope'), files['a.ts'].replace('1px', '2px'), 'top: 2'],
+  ])('has no error of the first time: %s', async (file, first, second, text) => {
+    const { edit, code, names, update, writeAgain } = await started()
+    expect(await edit(file, first)).toContain(UPDATE)
+    expect(await update('a.ts@A')).toBe('')
+    expect(names()).toContain('error')
+
+    const messages = await writeAgain(file, second)
+    expect(messages).toContain(UPDATE)
+    expect(messages).not.toContain('full-reload')
+    expect(await update('a.ts@A')).toContain(text)
+    // Vite's client removes the error.
+    expect(names().at(-1)).toBe('update')
+    expect(await code('/a.ts')).toContain(text)
+  })
+
+  it('reloads the page for the second time, too', async () => {
+    const { edit, code, writeAgain } = await started()
+    expect(await edit('value.ts', files['value.ts'].replace('1', '2'))).toEqual(['full-reload'])
+    expect(await code('/value.ts')).toContain('text-2')
+    expect(await writeAgain('value.ts', files['value.ts'].replace('1', '3'))).toEqual([
+      'full-reload',
+    ])
+    expect(await code('/value.ts')).toContain('text-3')
+  })
+
+  it('has no error of the first time in JIT mode', async () => {
+    const { edit, jitResource, writeAgain } = await started({
+      jit: true,
+      files: { 'a.ts': component("template: '', styleUrl: './a.scss'") },
+    })
+    expect(await jitResource()).toContain('left: 1px')
+    expect(await edit('a.scss', '.a { left: $nope }')).toEqual(['full-reload'])
+    await expect(jitResource()).rejects.toThrow('Undefined variable')
+    const messages = await writeAgain('a.scss', '.a { left: 2px }')
+    expect(new Set(messages)).toEqual(new Set(['full-reload']))
+    expect(await jitResource()).toContain('left: 2px')
+  })
+
+  it('is not reported again when it did not change', async () => {
+    const { server, edit, names } = await started()
+    const changes = vi.fn()
+    server.watcher.on('change', changes)
+    await edit('a.html', 'text-2')
+    await edit('a.html', 'text-3')
+    await vi.advanceTimersByTimeAsync(100)
+    vi.useRealTimers()
+    await new Promise((resolve) => setTimeout(resolve, 100))
+    expect(changes).toHaveBeenCalledTimes(2)
+    expect(names().filter((name) => name === UPDATE)).toHaveLength(1)
+  })
+})
+
 describe('a file that is saved while a component is compiled', () => {
   it('is in what the component gives after that', async () => {
     let started = () => {}

@@ -1266,7 +1266,7 @@ describe('angular() dts plugin (#104)', () => {
 
     it('does nothing when tsdown generates the declarations', async () => {
       const { dts, writeBundle } = await setup()
-      hookOf(dts, 'tsdownConfigResolved')({ dts: {} })
+      await hookOf(dts, 'tsdownConfigResolved')({ dts: {} })
       write('dist/b/card.component.d.ts', dtsCode)
       await writeBundle({ dir: join(root, 'dist') })
       expect(read('dist/b/card.component.d.ts')).toBe(dtsCode)
@@ -1274,7 +1274,7 @@ describe('angular() dts plugin (#104)', () => {
 
     it('does nothing in a tsdown without plugin hooks (< 0.21.9)', async () => {
       const { dts, writeBundle, warnings } = await setup()
-      hookOf(dts, 'options')({ plugins: [{ name: 'other' }, [[{ name: 'tsdown:shebang' }]]] })
+      await hookOf(dts, 'options')({ plugins: [{ name: 'other' }, [[{ name: 'tsdown:shebang' }]]] })
       write('dist/b/card.component.d.ts', dtsCode)
       write('dist/index.d.cts', dtsCode)
       await writeBundle({ dir: join(root, 'dist') })
@@ -1283,9 +1283,9 @@ describe('angular() dts plugin (#104)', () => {
 
       // A newer tsdown without `dts`: other generators still get the pass.
       const newer = await setup()
-      hookOf(newer.dts, 'options')({ plugins: [{ name: 'tsdown:shebang' }] })
+      await hookOf(newer.dts, 'options')({ plugins: [{ name: 'tsdown:shebang' }] })
       await hookOf(newer.dts, 'tsdownConfig')({})
-      hookOf(newer.dts, 'tsdownConfigResolved')({ dts: false })
+      await hookOf(newer.dts, 'tsdownConfigResolved')({ dts: false })
       await newer.writeBundle({ dir: join(root, 'dist') })
       expect(read('dist/b/card.component.d.ts')).toContain('"b-card"')
     })

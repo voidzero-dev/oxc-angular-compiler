@@ -98,38 +98,51 @@ async function findEntry(entries: ServerEntry[]): Promise<ServerEntry | undefine
 }
 
 /**
- * The middleware that has the `reqHandler` of the server entry answer what Vite
- * did not, instead of the page of the client. Undefined without a server entry.
+ * Has the `reqHandler` of the server entry answer what Vite did not, instead of
+ * the page of the client. Undefined without a server entry, else what adds the
+ * middleware after the ones of Vite that serve files.
  */
-export function ssrMiddleware(server: ViteDevServer): Connect.NextHandleFunction | undefined {
-  const { config } = server
+export function ssrMiddleware(server: ViteDevServer): (() => void) | undefined {
+  const { config, middlewares } = server
   const entries = serverEntries(server)
   if (!entries.length) return undefined
   let warned = false
+
+  /** What answers a request, if the server entry has a request handler. */
+  async function loadHandler() {
+    const entry = await findEntry(entries)
+    if (!entry) return undefined
+    const { runner } = entry.environment
+    const { reqHandler } = await runner.import<{ reqHandler?: unknown }>(entry.file)
+    const has = (mark: string) => typeof reqHandler === 'function' && mark in reqHandler
+    if (has('__ng_node_request_handler__')) return reqHandler as NodeHandler
+    if (has('__ng_request_handler__')) {
+      return async (req: Connect.IncomingMessage, res: ServerResponse, next: Next) => {
+        const { createWebRequestFromNodeRequest, writeResponseToNodeResponse } =
+          await runner.import<AngularSsrNode>('@angular/ssr/node')
+        const response = await (reqHandler as WebHandler)(createWebRequestFromNodeRequest(req))
+        if (!response) return next()
+        await writeResponseToNodeResponse(response, res)
+      }
+    }
+    if (!warned) {
+      warned = true
+      config.logger.warn(
+        `The 'reqHandler' export of ${normalizePath(relative(config.root, entry.file))} is not a ` +
+          'request handler of @angular/ssr (see `createNodeRequestHandler` and ' +
+          '`createRequestHandler`), so the dev server does not render on the server.',
+      )
+    }
+    return undefined
+  }
 
   async function handle(req: Connect.IncomingMessage, res: ServerResponse, next: Next) {
     // Vite's htmlFallbackMiddleware made it the path of an HTML file: another
     // page of the project, or index.html.
     const page = config.appType !== 'custom' && /^[^?#]*\.html(?:[?#]|$)/.test(req.url ?? '')
     if (res.writableEnded || (page && !/^\/index\.html(?:[?#]|$)/.test(req.url!))) return next()
-    const entry = await findEntry(entries)
-    if (!entry) return next()
-
-    const { runner } = entry.environment
-    const { reqHandler } = await runner.import<{ reqHandler?: unknown }>(entry.file)
-    const has = (mark: string) => typeof reqHandler === 'function' && mark in reqHandler
-    const isNodeHandler = has('__ng_node_request_handler__')
-    if (!isNodeHandler && !has('__ng_request_handler__')) {
-      if (!warned) {
-        warned = true
-        config.logger.warn(
-          `The 'reqHandler' export of ${normalizePath(relative(config.root, entry.file))} is not a ` +
-            'request handler of @angular/ssr (see `createNodeRequestHandler` and ' +
-            '`createRequestHandler`), so the dev server does not render on the server.',
-        )
-      }
-      return next()
-    }
+    const handler = await loadHandler()
+    if (!handler) return next()
 
     // The URL before htmlFallbackMiddleware, without the base, as in `ng serve`.
     // What the server does not answer is a 404 then, not the client's page.
@@ -138,18 +151,34 @@ export function ssrMiddleware(server: ViteDevServer): Connect.NextHandleFunction
     for (const [name, value] of Object.entries(config.server.headers ?? {})) {
       if (value !== undefined) res.setHeader(name, value)
     }
-    if (isNodeHandler) {
-      await (reqHandler as NodeHandler)(req, res, next)
-      return
-    }
-    const { createWebRequestFromNodeRequest, writeResponseToNodeResponse } =
-      await runner.import<AngularSsrNode>('@angular/ssr/node')
-    const response = await (reqHandler as WebHandler)(createWebRequestFromNodeRequest(req))
-    if (!response) return next()
-    await writeResponseToNodeResponse(response, res)
+    await handler(req, res, next)
   }
 
-  return function angularSsrMiddleware(req, res, next) {
-    handle(req, res, next).catch(next)
+  /**
+   * Vite answers what is outside the base itself: a 404, or for the root, the way
+   * to the base. The server may have routes there, so the Angular CLI leaves only
+   * the root to Vite's middleware (`patchBaseMiddleware` of @angular/build).
+   */
+  function leaveBaseToServer(): void {
+    const layer = middlewares.stack.find(
+      ({ handle }) => typeof handle === 'function' && handle.name === 'viteBaseMiddleware',
+    )
+    if (!layer) return
+    const viteBase = layer.handle as Connect.NextHandleFunction
+    layer.handle = function angularBaseMiddleware(req, res, next) {
+      const url = req.url ?? '/'
+      if (url.startsWith(config.base) || /^\/(?:index\.html)?(?:[?#]|$)/.test(url)) {
+        viteBase(req, res, next)
+        return
+      }
+      loadHandler().then((handler) => (handler ? next() : viteBase(req, res, next)), next)
+    } satisfies Connect.NextHandleFunction
+  }
+
+  return () => {
+    leaveBaseToServer()
+    middlewares.use(function angularSsrMiddleware(req, res, next) {
+      handle(req, res, next).catch(next)
+    })
   }
 }

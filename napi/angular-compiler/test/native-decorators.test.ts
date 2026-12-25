@@ -177,6 +177,36 @@ describe('without experimentalDecorators', () => {
     expect((entry as { originalSource: string }).originalSource).toMatch(/src\/main\.ts$/)
   }, 60_000)
 
+  it('lowers one that directly follows a keyword or an operator', async () => {
+    const forms = {
+      default: "import { cls } from '../deco';\nexport default@cls('a') class {}",
+      return:
+        "import { cls } from '../deco';\nexport const f = () => { return@cls('b') class {} };",
+      spread: "import { cls } from '../deco';\nexport const list = [...[1],@cls('c') class {}];",
+      yield: "import { cls } from '../deco';\nexport function* g() { yield@cls('d') class {} }",
+    }
+    const names = Object.keys(forms)
+    const root = createProject({
+      ...Object.fromEntries(
+        Object.entries(forms).map(([name, code]) => [`src/forms/${name}.ts`, code]),
+      ),
+      'src/main.ts': `${names.map((name) => `import * as _${name} from './forms/${name}';`).join('\n')}
+import { calls } from './deco';
+_return.f();
+[..._yield.g()];
+export { calls, _default, _spread };`,
+    })
+    const { code } = await buildApp(root)
+    expect(code).not.toMatch(/@cls/)
+    const { calls } = await import(/* @vite-ignore */ pathToFileURL(join(root, 'dist/out.js')).href)
+    expect(calls.map(([name, kind]: string[]) => `${name} ${kind}`).sort()).toEqual([
+      'a class',
+      'b class',
+      'c class',
+      'd class',
+    ])
+  }, 60_000)
+
   it('does so in JIT mode', async () => {
     const root = createProject()
     const { code } = await buildApp(root, { jit: true })
@@ -367,6 +397,14 @@ describe('mayHaveDecorator', () => {
     '@/* a */ dec class {}',
     '@ // a\n  dec class {}',
     '@\\u0064ec class {}',
+    // Without a space, after a word or an operator that an expression can follow.
+    'export default@dec class {}',
+    'function f() { return@dec class {} }',
+    'function* f() { yield*@dec class {} }',
+    'f(...@dec class {})',
+    'const A = -@dec class {}',
+    'class A extends@dec class {} {}',
+    'const a = 2\n  * @dec class {}',
   ])('finds the one of %j', (code) => {
     expect(mayHaveDecorator(code)).toBe(true)
     const imports = "import { type B, Input, Component as A } from '@angular/core';\n"
@@ -381,6 +419,9 @@ describe('mayHaveDecorator', () => {
     'f(/* @ts-ignore */\n a);',
     '// a @ b\nf(a);',
     'const a = /*@__PURE__*/ f();',
+    '/**@internal */ f();',
+    "const a = '**/*.ts';\n/**\n * @param a\n */\nf(a);",
+    "f('user@host');",
     'const a = `a@b.c`;',
     'const template = `\n  @if (a) { @for (b of c; track b) {} } @else {}`;',
   ])('finds none in %j', (code) => {

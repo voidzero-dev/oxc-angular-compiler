@@ -291,7 +291,8 @@ async function invokeAngularMiddleware(
 }
 
 describe('pendingHmrUpdates race condition', () => {
-  it('preserves pending entry when template file is transiently empty (truncate-then-write race)', async () => {
+  // `ng serve` updates the page with an empty template then, and again when the file has text.
+  it('serves the template of a file that is empty for longer than a save takes, then its text', async () => {
     const plugin = getAngularPlugin()
     const mockServer = await setupPluginWithServer(plugin)
     await transformComponent(plugin)
@@ -312,20 +313,19 @@ describe('pendingHmrUpdates race condition', () => {
     const middleware = (mockServer.middlewares.use as ReturnType<typeof vi.fn>).mock.calls[0]?.[0]
     expect(middleware, 'expected middleware to be registered').toBeDefined()
 
-    // Simulate the truncate phase: file is transiently empty
+    // The truncate phase of a save that takes long.
     writeFileSync(templatePath, '')
-
-    // First HTTP request — file is empty, must return '' but MUST NOT consume
-    // the pending entry so the next request can serve real content.
     const firstBody = await invokeAngularMiddleware(middleware, componentId)
-    expect(firstBody).toBe('')
+    expect(firstBody).toContain('decls:0,vars:0')
 
-    // Restore real content (simulates the second write completing)
+    // The second write, with its event.
     writeFileSync(templatePath, '<h1>Hello</h1>')
-
-    // Second HTTP request — pending entry must still be present → HMR module returned
+    await callHandleHotUpdate(
+      plugin,
+      createMockHmrContext(componentHtmlFile, [{ id: componentHtmlFile }], mockServer),
+    )
     const secondBody = await invokeAngularMiddleware(middleware, componentId)
-    expect(secondBody, 'expected HMR module to be returned on second request').not.toBe('')
+    expect(secondBody, 'expected HMR module to be returned on second request').toContain('Hello')
 
     // Third request — pending entry must have been consumed by the second request
     const thirdBody = await invokeAngularMiddleware(middleware, componentId)
