@@ -14,7 +14,7 @@ use oxc_ast::ast::{
 use oxc_span::GetSpan;
 
 use super::members::core_decorator;
-use super::names::{ClassNode, Names};
+use super::names::{Bound, ClassNode, Meaning, Names, ScopeId};
 use crate::ids::{ClassId, FileId};
 use crate::parsed::ParsedFile;
 use crate::project::{Project, Symbol, SymbolKind};
@@ -137,7 +137,11 @@ pub(super) fn missing_token(
         match project.resolve_with(class.file, &injected.symbol, &mut |_| {}) {
             // It is a type, or a member of something with a value.
             Some((Symbol { kind: SymbolKind::Declaration(declaration), file, .. }, []))
-                if matches!(declaration.kind, DeclarationKind::Type) =>
+                if match declaration.kind {
+                    DeclarationKind::Type => true,
+                    DeclarationKind::Enum(_) => is_const_enum(project, file, &declaration.name),
+                    _ => false,
+                } =>
             {
                 let place =
                     declaration_place(project, file, first, &injected.symbol, &declaration.name);
@@ -163,6 +167,20 @@ pub(super) fn missing_token(
             related: explained.into(),
         })
     })
+}
+
+/// Whether an enum is a `const enum`, which has no value. The record of its file does not say so:
+/// hardly any constructor takes an enum.
+fn is_const_enum(project: &Project, file: FileId, name: &str) -> bool {
+    let path = project.path(file);
+    let Some(text) = project.host().read(path) else { return false };
+    let allocator = Allocator::default();
+    let Some(parsed) = ParsedFile::parse(path, &text, &allocator) else { return false };
+    let names = Names::new(&parsed, false);
+    match names.value(ScopeId::FILE, name) {
+        Meaning::Bound(_, Bound::Enum(declaration)) => declaration.r#const,
+        _ => false,
+    }
 }
 
 /// Where a type is declared. The record of its file does not say so, and only an error needs it.

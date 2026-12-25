@@ -3,6 +3,7 @@
 
 mod errors;
 mod golden;
+mod injection;
 mod random;
 mod resources;
 mod support;
