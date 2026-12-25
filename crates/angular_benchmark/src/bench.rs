@@ -280,7 +280,7 @@ fn hmr_updates(
         }
         let mut text = String::new();
         for class_name in class_names(&input.text) {
-            let update = compile_component_hmr_update(
+            let mut update = compile_component_hmr_update(
                 &Allocator::default(),
                 &input.path,
                 &input.text,
@@ -288,6 +288,10 @@ fn hmr_updates(
                 Some(&options),
                 Some(&input.resources),
             );
+            // Escaping the long texts would take a tenth of the time.
+            text.extend(update.module.take());
+            text.push_str(&std::mem::take(&mut update.template_js));
+            text.extend(update.styles.iter_mut().flatten().map(std::mem::take));
             writeln!(text, "{update:?}").expect("a String takes it");
         }
         Output::Text(text)

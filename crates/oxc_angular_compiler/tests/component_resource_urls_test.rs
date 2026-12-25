@@ -333,6 +333,73 @@ export class B {}
         );
     }
 
+    /// The other files are only looked at when a URL or style needs one, however it names it.
+    #[test]
+    fn every_way_to_name_an_imported_url_or_style_is_read() {
+        let dir = TempDir::new().unwrap();
+        write(
+            dir.path(),
+            "app/shared.ts",
+            "export const URL = './x.html';
+             export const DIR = './';
+             export const CSS = ['.x {}'];
+             export const NAMES = { url: './x.html' };
+             export class Paths { static readonly url = './x.html'; }
+             export function html(name: string) { return './' + name + '.html'; }
+             export default './x.html';
+",
+        );
+        write(dir.path(), "app/barrel.ts", "export * from './shared';\n");
+        let options = TransformOptions { resolve_imported_values: true, ..Default::default() };
+        for (import, before, fields) in [
+            ("{ URL }", "", "templateUrl: URL"),
+            ("{ URL as URI }", "", "templateUrl: URI"),
+            ("HTML", "", "templateUrl: HTML"),
+            ("{ DIR }", "", "templateUrl: `${DIR}x.html`"),
+            ("{ DIR }", "", "templateUrl: DIR + 'x.html'"),
+            ("{ DIR }", "const X = DIR + 'x.html';", "templateUrl: X"),
+            ("{ NAMES }", "", "templateUrl: NAMES.url"),
+            ("{ NAMES }", "const { url } = NAMES;", "templateUrl: url"),
+            ("{ NAMES }", "const ALL = { ...NAMES };", "templateUrl: ALL.url"),
+            ("{ Paths }", "", "templateUrl: Paths.url"),
+            ("{ html }", "", "templateUrl: html('x')"),
+            ("* as shared", "", "templateUrl: shared.URL"),
+            ("* as shared", "", "templateUrl: shared.html('x')"),
+            ("* as shared", "const ALL = { ...shared };", "templateUrl: ALL.URL"),
+            ("{ CSS }", "", "templateUrl: './x.html', styles: CSS"),
+            ("{ CSS }", "", "templateUrl: './x.html', styles: [...CSS]"),
+        ] {
+            for module in ["./shared", "./barrel"] {
+                if import == "HTML" && module == "./barrel" {
+                    continue; // `export *` leaves the default export out.
+                }
+                let source = format!(
+                    "import {{ Component }} from '@angular/core';
+import {import} from '{module}';
+{before}
+@Component({{ selector: 'x', {fields} }})
+export class X {{}}
+"
+                );
+                let path = write(dir.path(), "app/x.component.ts", &source);
+                let allocator = Allocator::default();
+                let urls =
+                    extract_component_resources(&allocator, &path, &source, Some(&options), true);
+                assert_eq!(urls.template_urls, ["./x.html"], "{source}");
+                let styles = if import == "{ CSS }" { vec![".x {}"] } else { vec![] };
+                assert_eq!(urls.inline_styles, styles, "{source}");
+                let read: Vec<_> = urls
+                    .value_dependencies
+                    .iter()
+                    .filter_map(|file| std::path::Path::new(file).file_name()?.to_str())
+                    .collect();
+                let expected: &[&str] =
+                    if module == "./barrel" { &["barrel.ts", "shared.ts"] } else { &["shared.ts"] };
+                assert_eq!(read, expected, "{source}");
+            }
+        }
+    }
+
     /// Without the resolver the extractor and the transform agree that the
     /// imported URLs are unknown.
     #[test]

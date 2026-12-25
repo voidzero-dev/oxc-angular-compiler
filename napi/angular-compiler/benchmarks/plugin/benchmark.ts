@@ -119,7 +119,7 @@ async function run(
         plugin.configureServer,
         {},
         {
-          watcher: { add() {}, on() {} },
+          watcher: { add() {}, on() {}, prependListener() {} },
           ws: { send() {}, on() {} },
           moduleGraph: { getModuleById() {}, invalidateModule() {} },
           middlewares: { use() {} },
