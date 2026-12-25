@@ -3476,6 +3476,11 @@ function pluginsOfBuild(options: PluginOptions, shared: SharedState): Plugin[] {
           if (stylesChanged) {
             result = await transformFile(code, id, transformOptions, resources)
           }
+          if (styleContext.errors.length > 0) {
+            // As in `registerFailedStyle`: the error may be fixed in a partial.
+            const known = styleDepsCache.get(inlineStylesKey(id)) ?? []
+            for (const dep of known) inlineStyleDeps.add(dep)
+          }
           registerStyleDeps(inlineStylesKey(id), inlineStyleDeps)
 
           // Resource deps (templates/styles) plus files the compiler read to

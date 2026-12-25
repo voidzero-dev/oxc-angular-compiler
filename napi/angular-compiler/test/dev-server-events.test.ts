@@ -381,6 +381,27 @@ export class Derived extends Base {}
     await code(`/${failing}`)
   })
 
+  // Sass finds the error in the style, not in the partial that lacks the variable.
+  it.each([
+    ['a stylesheet', "styleUrl: './a.scss'"],
+    ['an inline style', `styles: '@use "./partial"; .a { left: partial.$left }'`],
+  ])('reloads the page: a partial of %s', async (_, styles) => {
+    const { code, edit } = await start(
+      {
+        'a.ts': component(`template: '', ${styles}`),
+        'a.scss': '@use "./partial"; .a { left: partial.$left }',
+        '_partial.scss': '$left: 1px;',
+      },
+      { inlineStylesExtension: 'scss' },
+    )
+    await code('/a.ts')
+    expect(await edit('_partial.scss', '$right: 1px;')).toEqual([UPDATE])
+    await expect(code('/a.ts')).rejects.toThrow('Undefined variable')
+
+    expect(await edit('_partial.scss', '$left: 2px;')).toEqual(['full-reload'])
+    expect(await code('/a.ts')).toContain('left: 2px')
+  })
+
   it('reloads the page for an edit that is undone at once', async () => {
     const { code, edit } = await start(files)
     await code('/a.ts')
