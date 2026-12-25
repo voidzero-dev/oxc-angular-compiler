@@ -1183,6 +1183,26 @@ describe('while a component is compiled', () => {
     },
   )
 
+  it('a page that gets the old one is updated by the next save', async () => {
+    const { code, edit, update, hold } = await startSlow(component("templateUrl: './a.html'"))
+    await code('/a.ts')
+    const { isStarted, end } = hold()
+    // The page has not asked for the update yet when a second one loads the component.
+    const using = component("templateUrl: './a.html', styleUrl: './a.scss'")
+    expect(await edit('a.ts', using)).toEqual([UPDATE])
+    const second = code('/a.ts')
+    await isStarted
+    expect(await edit('a.html', 'text-2')).toContain(UPDATE)
+    end()
+    expect(await second).toContain('text-1')
+    // That is the first page. The second one had no component yet when the update was sent.
+    expect(await update('a.ts@A')).toContain('text-2')
+
+    expect(await edit('a.html', 'text-2')).toContain(UPDATE)
+    expect(await update('a.ts@A')).toContain('text-2')
+    expect(await edit('a.html', 'text-2')).not.toContain(UPDATE)
+  })
+
   // It is not reported if Vite's watcher is told to watch it just before it would find it.
   describe.each([['reported'], ['not reported']])('a file that is created and %s', (how) => {
     const create = async (project: Awaited<ReturnType<typeof startSlow>>, content: string) => {

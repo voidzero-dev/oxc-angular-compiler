@@ -553,6 +553,8 @@ interface LiveComponent {
   fingerprint: string | undefined
   /** The text of each template, and the CSS of each stylesheet, by the path. */
   resources: Map<string, string | undefined>
+  /** The timestamp of the last update that was sent before a page loaded it. */
+  loadedAfter?: number
 }
 
 /** A build outside Vite: what its plugin hooks tell that Vite has in its config. */
@@ -1732,7 +1734,7 @@ function pluginsOfBuild(options: PluginOptions, shared: SharedState): Plugin[] {
         if (live.resources.get(path) !== text) loaded.resources.set(path, undefined)
       }
     }
-    liveComponents.set(componentId, loaded)
+    liveComponents.set(componentId, { ...loaded, loadedAfter: lastTimestamp })
   }
 
   // Angular Ivy `.d.ts` static member declarations collected across the build,
@@ -3018,7 +3020,11 @@ function pluginsOfBuild(options: PluginOptions, shared: SharedState): Plugin[] {
               if (pendingHmrUpdates.get(componentId) !== timestamp) return
               pendingHmrUpdates.delete(componentId)
               servedHmrUpdates.set(componentId, { timestamp, hmrModule })
-              if (live) liveComponents.set(componentId, live)
+              if (!live) return
+              // A page may have loaded an older one since the update was sent.
+              const { loadedAfter = 0 } = liveComponents.get(componentId) ?? {}
+              if (loadedAfter >= timestamp) loadComponent(componentId, live)
+              else liveComponents.set(componentId, live)
             }
 
             // Show the errors in the page, which goes on with the component it
