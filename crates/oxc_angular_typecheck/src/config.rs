@@ -28,6 +28,7 @@ use crate::entry_point::find_flat_index_entry_point;
 use crate::errors::{code, doc_page_base_url};
 use crate::extended;
 use crate::overlay::{Overlay, OverlayFs};
+use crate::own_parsing::OwnParsing;
 
 /// Reads the tsconfig and the files that it extends.
 pub(crate) struct ConfigHost {
@@ -96,6 +97,8 @@ pub struct Config {
     pub(crate) options: CompilerOptions,
     /// The options as TypeScript 7 reads them, and what it says about the tsconfig.
     parsed: (CompilerOptions, Vec<Diagnostic>),
+    /// What there is in the tsconfig that only other versions of TypeScript know.
+    parsing: OwnParsing,
     /// The version of the TypeScript that a compilation next to the tsconfig would use.
     installed_typescript: Option<TypeScriptVersion>,
     /// Whether `import * as f` of a function can be called, as without `esModuleInterop`.
@@ -109,9 +112,9 @@ pub struct Config {
 }
 
 /// The major and minor version of a TypeScript.
-type TypeScriptVersion = (u32, u32);
+pub(crate) type TypeScriptVersion = (u32, u32);
 
-type Object = OrderedMap<String, CompilerOptionsValue>;
+pub(crate) type Object = OrderedMap<String, CompilerOptionsValue>;
 
 impl Config {
     /// Reads the tsconfig at `project`, which can also be the path of its directory.
@@ -143,8 +146,8 @@ impl Config {
                 .install(|| read_config(&project, &base_path, existing_options, &host))
         };
         let mut flags = Vec::new();
-        let (command_line, angular, errors) = match result {
-            Ok((mut command_line, angular, parsing)) => {
+        let (command_line, angular, errors, parsing) = match result {
+            Ok((mut command_line, angular, mut parsing)) => {
                 flags.extend(angular.iter().filter_map(|(name, value)| {
                     let is_flag = matches!(value, CompilerOptionsValue::Bool(_));
                     let is_paths =
@@ -155,10 +158,13 @@ impl Config {
                 let errors = std::mem::take(&mut command_line.errors);
                 let mut errors = errors.iter().map(|error| without_place(error)).collect();
                 parsing.apply(&mut errors);
-                (command_line, angular, errors)
+                (command_line, angular, errors, parsing)
             }
             // No program is made after this, so what is left out does not matter.
-            Err(error) => (ParsedCommandLine::empty(), NgCompilerOptions::default(), vec![error]),
+            Err(error) => {
+                let angular = NgCompilerOptions::default();
+                (ParsedCommandLine::empty(), angular, vec![error], OwnParsing::default())
+            }
         };
         let mut options =
             command_line.compiler_options().map_or_default(|options| (*options).clone());
@@ -183,6 +189,7 @@ impl Config {
             command_line,
             options: CompilerOptions::default(),
             parsed: (options, errors),
+            parsing,
             installed_typescript,
             calls_namespace_imports: false,
             toggled: Vec::new(),
@@ -263,14 +270,11 @@ impl Config {
         self.options.clone_from(parsed_options);
         let options = &mut self.options;
 
-        self.errors.clear();
-        self.removed_options.clear();
-        for error in parsed_errors {
-            match removed_in_5_5(error) {
-                Some(diagnostic) => self.removed_options.push(diagnostic),
-                None => self.errors.push(error.clone()),
-            }
-        }
+        self.errors.clone_from(parsed_errors);
+        // The newest that the version of Angular can have.
+        let version = self.installed_typescript.unwrap_or(if is_6 { (6, 0) } else { (5, 9) });
+        self.parsing.follow(version, &mut self.errors);
+        self.removed_options.clone_from(&self.parsing.removed_options);
         if !is_6 {
             use_defaults_of_typescript_5(options, &self.project);
         }
@@ -285,7 +289,7 @@ impl Config {
             deprecations.add("target", Some("ES5"), false);
             options.target = ScriptTarget::ES2015;
             if options.lib.is_none() && !options.no_lib.is_true() {
-                options.lib = Some(vec!["lib.d.ts".to_string()]);
+                options.lib = Some(LIBRARIES_OF_ES5.map(str::to_string).to_vec());
             }
         } else if options.target == ScriptTarget::NONE {
             // The default of TypeScript 6, which decides on the default `lib`.
@@ -335,6 +339,16 @@ impl Config {
         }
         if !options.out_file.is_empty() {
             deprecations.add("outFile", None, false);
+            if !matches!(options.module, ModuleKind::NONE | ModuleKind::AMD | ModuleKind::SYSTEM)
+                && !options.emit_declaration_only.is_true()
+                && self.parsed.0.module != ModuleKind::NONE
+            {
+                deprecations.other.push(Diagnostic::global(
+                    6082,
+                    Category::Error,
+                    "Only 'amd' and 'system' modules are supported alongside --outFile.",
+                ));
+            }
             options.out_file.clear();
         }
         let module = match options.module {
@@ -360,6 +374,10 @@ impl Config {
         sort_and_deduplicate(&mut self.removed_options);
     }
 }
+
+/// What `lib.d.ts` refers to, the default for `target: ES5`. No value of `lib` has that name.
+const LIBRARIES_OF_ES5: [&str; 4] =
+    ["lib.es5.d.ts", "lib.dom.d.ts", "lib.webworker.importscripts.d.ts", "lib.scripthost.d.ts"];
 
 /// Names of removed options, for a program that TypeScript 6 would have accepted.
 #[derive(Default)]
@@ -465,32 +483,6 @@ fn use_defaults_of_typescript_5(options: &mut CompilerOptions, tsconfig: &str) {
     }
 }
 
-/// Options that TypeScript 6 still knows, to say that they are gone; TypeScript 7 does not know
-/// them (TS5023).
-fn removed_in_5_5(error: &Diagnostic) -> Option<Diagnostic> {
-    if error.code != 5023 {
-        return None;
-    }
-    let name = error.message.text.split('\'').nth(1)?;
-    let instead = match name {
-        "charset"
-        | "keyofStringsOnly"
-        | "noImplicitUseStrict"
-        | "noStrictGenericChecks"
-        | "out"
-        | "suppressExcessPropertyErrors"
-        | "suppressImplicitAnyIndexErrors" => None,
-        "importsNotUsedAsValues" | "preserveValueImports" => {
-            Some("Use 'verbatimModuleSyntax' instead.".into())
-        }
-        _ => return None,
-    };
-    let text =
-        format!("Option '{name}' has been removed. Please remove it from your configuration.");
-    let next = instead.into_iter().collect();
-    Some(Diagnostic::global(5102, Category::Error, MessageChain { text, next }))
-}
-
 /// Writes `baseUrl` into `paths`, which is all that is left of it in TypeScript 7.
 ///
 /// `paths` start at `baseUrl`, and a name that no pattern matches is looked up there before it is
@@ -557,48 +549,7 @@ fn read_config(
     Ok((command_line, angular, parsing))
 }
 
-/// What TypeScript 5 and 6 say about a tsconfig and those that it extends, and 7 does not.
-#[derive(Default)]
-struct OwnParsing {
-    /// How many of the files have `"extends": ""`.
-    empty_extends: usize,
-    /// How many of the files have the target `ES3`, which 7 does not know.
-    es3_targets: usize,
-    /// Whether that is the target in the end.
-    is_es3: bool,
-}
-
-impl OwnParsing {
-    /// Puts it into the errors of TypeScript 7.
-    fn apply(&self, errors: &mut Vec<Diagnostic>) {
-        for error in &mut *errors {
-            // The host of ngc fails to read a file that is not there.
-            let path = error.message.text.split('\'').nth(1);
-            if let (5083, Some(path)) = (error.code, path) {
-                *error = cannot_read_file(path);
-            }
-        }
-        let mut es3_targets = self.es3_targets;
-        errors.retain(|error| {
-            let is_target =
-                error.code == 6046 && error.message.text.contains("'--target'") && es3_targets > 0;
-            es3_targets -= usize::from(is_target);
-            !is_target
-        });
-        if self.is_es3 {
-            errors.push(Diagnostic::global(
-                5108,
-                Category::Error,
-                "Option 'target=ES3' has been removed. Please remove it from your configuration.",
-            ));
-        }
-        let empty = "Compiler option 'extends' cannot be given an empty string.";
-        let empty = Diagnostic::global(18051, Category::Error, empty);
-        errors.splice(..0, std::iter::repeat_n(empty, self.empty_extends));
-    }
-}
-
-fn cannot_read_file(path: &str) -> Diagnostic {
+pub(crate) fn cannot_read_file(path: &str) -> Diagnostic {
     // The second part is the message of Node.
     let text =
         format!("Cannot read file '{path}': ENOENT: no such file or directory, open '{path}'.");
@@ -665,6 +616,10 @@ fn read_angular_compiler_options(
         return own.cloned().unwrap_or_default();
     }
     parents.push(path);
+    let options = config.get("compilerOptions").and_then(CompilerOptionsValue::as_object);
+    if let Some(options) = options {
+        parsing.read(options);
+    }
     let mut merged = Object::default();
     // Recursively merge extended configurations from base to leaf (left-to-right).
     for extended in extends {
@@ -674,11 +629,8 @@ fn read_angular_compiler_options(
         merged.extend(read_angular_compiler_options(&path, config, host, parents, parsing));
     }
     parents.pop();
-    let target = config.get("compilerOptions").and_then(CompilerOptionsValue::as_object);
-    let target = target.and_then(|options| options.get("target"));
-    if let Some(target) = target.and_then(CompilerOptionsValue::as_str) {
-        parsing.is_es3 = target.eq_ignore_ascii_case("es3");
-        parsing.es3_targets += usize::from(parsing.is_es3);
+    if let Some(options) = options {
+        parsing.assign(options);
     }
     if let Some(own) = own {
         merged.extend(own.iter().map(|(name, value)| (name.clone(), value.clone())));

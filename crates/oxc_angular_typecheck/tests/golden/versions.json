@@ -253,6 +253,42 @@
    ]
  },
  {
+  "name": "options and values of a newer TypeScript",
+  "changes": [],
+  "hasTypeScript": true,
+  "tsconfig": "{\"compilerOptions\":{\"target\":\"es2024\",\"module\":\"node18\",\"strict\":true,\"noLib\":true,\"experimentalDecorators\":true,\"types\":[],\"noUncheckedSideEffectImports\":true,\"rewriteRelativeImportExtensions\":true,\"erasableSyntaxOnly\":true,\"stableTypeOrdering\":true,\"deduplicatePackages\":true},\"angularCompilerOptions\":{\"strictTemplates\":true},\"files\":[\"lib.d.ts\"]}",
+  "files": [],
+  "reports": [
+    {
+     "from": "19.0.7",
+     "to": "19.0.7",
+     "diagnostics": [
+      {"code":6046,"category":"Error","message":"Argument for '--target' option must be: 'es5', 'es6', 'es2015', 'es2016', 'es2017', 'es2018', 'es2019', 'es2020', 'es2021', 'es2022', 'es2023', 'esnext'."},
+      {"code":6046,"category":"Error","message":"Argument for '--module' option must be: 'none', 'commonjs', 'amd', 'system', 'umd', 'es6', 'es2015', 'es2020', 'es2022', 'esnext', 'node16', 'nodenext', 'preserve'."},
+      {"code":5023,"category":"Error","message":"Unknown compiler option 'rewriteRelativeImportExtensions'."},
+      {"code":5023,"category":"Error","message":"Unknown compiler option 'erasableSyntaxOnly'."},
+      {"code":5023,"category":"Error","message":"Unknown compiler option 'stableTypeOrdering'."},
+      {"code":5023,"category":"Error","message":"Unknown compiler option 'deduplicatePackages'."}
+     ]
+    },
+    {
+     "from": "19.2.25",
+     "to": "21.2.28",
+     "diagnostics": [
+      {"code":5023,"category":"Error","message":"Unknown compiler option 'stableTypeOrdering'."},
+      {"code":5023,"category":"Error","message":"Unknown compiler option 'deduplicatePackages'."}
+     ]
+    },
+    {
+     "from": "22.0.8",
+     "to": "22.3.4",
+     "diagnostics": [
+      {"code":5023,"category":"Error","message":"Unknown compiler option 'deduplicatePackages'."}
+     ]
+    }
+   ]
+ },
+ {
   "name": "missing pipes and directives",
   "changes": ["PipeSuggestions","GuideLinks"],
   "tsconfig": "{\"compilerOptions\":{\"target\":\"es2022\",\"module\":\"es2022\",\"moduleResolution\":\"bundler\",\"strict\":true,\"noLib\":true,\"experimentalDecorators\":true,\"types\":[]},\"angularCompilerOptions\":{\"strictTemplates\":true},\"files\":[\"lib.d.ts\",\"main.ts\"]}",

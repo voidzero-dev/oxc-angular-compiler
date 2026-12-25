@@ -94,12 +94,13 @@ function print(golden) {
       Object.entries(files).map((file) => JSON.stringify(file)),
       indent,
     )
-  const cases = golden.cases.map(({ name, changes, project, tsconfig, files, reports }) =>
+  const cases = golden.cases.map(({ name, changes, project, hasTypeScript, tsconfig, files, reports }) =>
     table(
       {
         name: JSON.stringify(name),
         changes: JSON.stringify(changes),
         ...(project && { project: JSON.stringify(project) }),
+        ...(hasTypeScript && { hasTypeScript }),
         tsconfig: JSON.stringify(tsconfig),
         files: texts(files, '   '),
         reports: list(
@@ -157,8 +158,8 @@ function recordVersions(directories, file) {
       if (last !== undefined && JSON.stringify(last.diagnostics) === text) last.to = angular
       else reports.push({ from: angular, to: angular, diagnostics: all[index] })
     }
-    const { name, changes, project, files } = test
-    return { name, changes, project, tsconfig: tsconfig(test), files, reports }
+    const { name, changes, project, hasTypeScript, files } = test
+    return { name, changes, project, hasTypeScript, tsconfig: tsconfig(test), files, reports }
   })
   const versions = found.map(({ angular, typescript }) => [angular, typescript])
   fs.writeFileSync(file, print({ versions, library: FILES, cases }))

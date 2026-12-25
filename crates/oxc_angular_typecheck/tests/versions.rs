@@ -26,6 +26,9 @@ struct Case {
     /// Where the tsconfig is.
     #[serde(default = "project")]
     project: String,
+    /// Whether the TypeScript of the version is there. Its version is that of Angular otherwise.
+    #[serde(default, rename = "hasTypeScript")]
+    has_typescript: bool,
     tsconfig: String,
     files: Vec<(String, String)>,
     reports: Vec<Reported>,
@@ -52,6 +55,11 @@ impl File {
         let tsconfig = (case.project.clone(), case.tsconfig.clone());
         for (name, text) in self.library.iter().chain(&case.files).chain([&tsconfig]) {
             overlay.set(&format!("/{name}"), text.as_str());
+        }
+        if case.has_typescript {
+            let known = self.versions.iter().find(|(angular, _)| angular == version);
+            let manifest = format!(r#"{{ "version": "{}" }}"#, known.unwrap().1);
+            overlay.set("/node_modules/typescript/package.json", manifest);
         }
         let mut config = read_configuration(&case.project, "/", &overlay);
         if let Some(change) = toggled {

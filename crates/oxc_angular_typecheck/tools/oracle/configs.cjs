@@ -298,11 +298,44 @@ export const values: boolean[] = [from, deep];
     { target: 'es5' },
     { 'main.ts': 'export const a: Document = 1;\nexport const b = new Map<string, string>();\n' },
   ),
+  'target ES5 without the error': options(
+    { target: 'es5', module: 'esnext', ignoreDeprecations: '6.0' },
+    {
+      'main.ts': `export const document: Document = 1;
+export const texts: string = [1].map((it) => it);
+export const inWorker: string = importScripts('a');
+export const host: string = WScript.Echo('a');
+export const after: Map<string, string> = 1;
+`,
+    },
+  ),
   'target ES3': options({ target: 'es3' }),
   'module AMD': options({ module: 'amd' }),
   'module UMD': options({ module: 'umd', ignoreDeprecations: '6.0' }),
   'module System': options({ module: 'system' }),
   outFile: options({ outFile: './all.js', module: 'amd' }),
+  'outFile with another module': options({
+    outFile: './all.js',
+    module: 'es2022',
+    ignoreDeprecations: '6.0',
+  }),
+  'outFile with declarations of another module': options({
+    outFile: './all.js',
+    module: 'es2022',
+    declaration: true,
+    emitDeclarationOnly: true,
+    ignoreDeprecations: '6.0',
+  }),
+  'outFile with declarations of another module and the option for it': angular(
+    { _experimentalAllowEmitDeclarationOnly: true },
+    {
+      outFile: './all.js',
+      module: 'es2022',
+      declaration: true,
+      emitDeclarationOnly: true,
+      ignoreDeprecations: '6.0',
+    },
+  ),
   'other removed options': options({
     alwaysStrict: false,
     esModuleInterop: false,
@@ -329,6 +362,45 @@ export const values: boolean[] = [from, deep];
     importsNotUsedAsValues: 'error',
     preserveValueImports: true,
   }),
+
+  'options that TypeScript 5.5 removed without an effect': options({
+    charset: '',
+    keyofStringsOnly: false,
+    noImplicitUseStrict: false,
+    noStrictGenericChecks: false,
+    out: null,
+    suppressExcessPropertyErrors: false,
+    suppressImplicitAnyIndexErrors: false,
+    importsNotUsedAsValues: 'remove',
+    preserveValueImports: null,
+  }),
+  'options that TypeScript 5.5 removed with wrong values': options({
+    charset: 1,
+    keyofStringsOnly: 'true',
+    importsNotUsedAsValues: 'all',
+    preserveValueImports: 1,
+  }),
+  'options that TypeScript 5.5 removed in a file that is extended': {
+    'tsconfig.json': {
+      extends: ['./base.json', './other.json'],
+      compilerOptions: { suppressImplicitAnyIndexErrors: false, preserveValueImports: true },
+      files: ['main.ts'],
+    },
+    'base.json': {
+      compilerOptions: {
+        suppressImplicitAnyIndexErrors: true,
+        keyofStringsOnly: true,
+        noStrictGenericChecks: true,
+        importsNotUsedAsValues: 'error',
+      },
+    },
+    'other.json': {
+      compilerOptions: { keyofStringsOnly: false, importsNotUsedAsValues: 'Preserve' },
+    },
+    ...MAIN,
+  },
+  'options of TypeScript 7': options({ deduplicatePackages: true, stableTypeOrdering: true }),
+  'values of TypeScript 7': options({ target: 'es2026', lib: ['dom', 'es2026', 'es2026.math'] }),
 
   // --------------------------------------------------------------------- the program
   'project references': {

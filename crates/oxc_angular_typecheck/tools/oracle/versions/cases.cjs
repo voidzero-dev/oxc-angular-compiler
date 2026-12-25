@@ -132,6 +132,25 @@ module.exports = [
     files: main('', { metadata: " host: { '[title]': 'missing', '(click)': 'also()' }," }),
   },
 
+  {
+    name: 'options and values of a newer TypeScript',
+    changes: [],
+    hasTypeScript: true,
+    options: {
+      compilerOptions: {
+        target: 'es2024',
+        module: 'node18',
+        moduleResolution: undefined,
+        noUncheckedSideEffectImports: true,
+        rewriteRelativeImportExtensions: true,
+        erasableSyntaxOnly: true,
+        stableTypeOrdering: true,
+        deduplicatePackages: true,
+      },
+    },
+    files: {},
+  },
+
   // Links and texts.
   {
     name: 'missing pipes and directives',
