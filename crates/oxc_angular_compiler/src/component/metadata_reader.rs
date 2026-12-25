@@ -82,6 +82,11 @@ impl Resolver<'_> {
 }
 
 impl ImportValueResolver for Resolver<'_> {
+    /// The index asks again once it knows the other files, and decides what is an error then.
+    fn is_final(&self) -> bool {
+        false
+    }
+
     fn resolve(&self, module: &str, name: &str) -> Option<StaticValue> {
         self.ask(|files| files.export(module, name))
     }
@@ -117,7 +122,8 @@ pub struct ClassError {
     pub span: Span,
     /// The message. Those of a chain are on lines of their own.
     pub message: String,
-    /// Other nodes that explain it.
+    /// Other nodes that explain it. Why a value is dynamic is not among them: that can take other
+    /// files, and is for the one who has them.
     pub related: Vec<(Span, String)>,
 }
 
@@ -213,14 +219,18 @@ impl ClassError {
             message = format!("{message}\n  {help}");
         }
         let is_warning = error.severity != Severity::Error;
-        Self { code, is_warning, span, message, related: labels.collect() }
+        let is_dynamic = error.message.ends_with(DYNAMIC);
+        let related = if is_dynamic { Vec::new() } else { labels.collect() };
+        Self { code, is_warning, span, message, related }
     }
 }
+
+/// Ends the message about a value that is dynamic.
+const DYNAMIC: &str = " Value could not be determined statically.";
 
 /// A message with its chain on lines of their own, as TypeScript prints one. The compiler has what
 /// the wrong value is in the same line.
 fn chained(message: &str) -> String {
-    const DYNAMIC: &str = " Value could not be determined statically.";
     const PRIVATE_MEMBER: &str = "\nUpdate the class field to be either: ";
     let wrong = message.rfind(" Value is of type '");
     let wrong = wrong.or_else(|| message.rfind(" Value is a reference to '"));

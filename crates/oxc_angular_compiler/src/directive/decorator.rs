@@ -430,7 +430,7 @@ impl<'a> StringConsts<'a> {
     /// Whether the values of other files are read.
     pub(crate) fn reads_imports(&self) -> bool {
         #[cfg(feature = "cross_file_elision")]
-        return self.resolver.is_some();
+        return self.resolver.as_deref().is_some_and(|resolver| resolver.is_final());
         #[cfg(not(feature = "cross_file_elision"))]
         false
     }

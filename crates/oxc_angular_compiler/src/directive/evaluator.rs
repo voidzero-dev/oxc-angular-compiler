@@ -1877,6 +1877,12 @@ pub(crate) trait ImportValueResolver {
     /// it can't be resolved or read statically.
     fn resolve(&self, module: &str, name: &str) -> Option<StaticValue>;
 
+    /// Whether nothing can read a value that this has none for. Else the value may only not be
+    /// known yet.
+    fn is_final(&self) -> bool {
+        true
+    }
+
     /// Whether `module` was read and exports no `name`.
     fn lacks(&self, module: &str, name: &str) -> bool {
         let _ = (module, name);
