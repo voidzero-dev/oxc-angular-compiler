@@ -95,6 +95,11 @@ It does not look at the disk again: call its `evict(path)` when the content of a
 script changes, and its `clear()` when a file is created or deleted, or for a
 `package.json`.
 
+It follows the `import` and `export` declarations of ES modules. Two kinds of constants
+that Angular's compiler reads are an error (NG1010) where it needs the value: one that a
+module gets from `import x = require('./y')`, and a global one (`declare const` in a
+`.d.ts` file that is not imported), which only the whole program has.
+
 #### Errors
 
 Compile errors are in the `errors` of a result (`OxcError[]`), not thrown. The
