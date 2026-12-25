@@ -9317,6 +9317,52 @@ pub struct ComponentResourceUrls {
     pub value_dependencies: Vec<String>,
 }
 
+/// Tells whether the value of an import was asked for, which it doesn't know.
+#[cfg(feature = "cross_file_elision")]
+#[derive(Default)]
+struct AskedForImports(std::cell::Cell<bool>);
+
+#[cfg(feature = "cross_file_elision")]
+impl AskedForImports {
+    fn unknown<T>(&self) -> Option<T> {
+        self.0.set(true);
+        None
+    }
+}
+
+/// The methods an evaluation can call first: the others take what these give.
+#[cfg(feature = "cross_file_elision")]
+impl crate::directive::ImportValueResolver for AskedForImports {
+    fn resolve(&self, _module: &str, _name: &str) -> Option<crate::directive::StaticValue> {
+        self.unknown()
+    }
+
+    fn lacks(&self, _module: &str, _name: &str) -> bool {
+        self.0.set(true);
+        false
+    }
+
+    fn module(&self, _module: &str) -> Option<crate::directive::ForeignRef> {
+        self.unknown()
+    }
+
+    fn module_call(
+        &self,
+        _module: &str,
+        _path: &[&str],
+        _modules: bool,
+    ) -> Option<crate::ng_module::module_with_providers::OutsideCall> {
+        self.unknown()
+    }
+
+    fn exports(
+        &self,
+        _module: &str,
+    ) -> Option<std::vec::Vec<(String, Option<crate::directive::StaticValue>)>> {
+        self.unknown()
+    }
+}
+
 /// The `templateUrl` and `styleUrl(s)` of every `@Component` class in a file:
 /// the files a build tool reads and passes to [`transform_angular_file`] as
 /// [`ResolvedResources`], keyed by these same strings.
@@ -9365,20 +9411,43 @@ pub fn extract_component_resources(
     let parser_ret = Parser::new(allocator, source, source_type).parse();
     let program = &parser_ret.program;
 
-    #[cfg(feature = "cross_file_elision")]
-    let analyzer =
-        if options.resolve_imported_values { new_cross_file_analyzer(path, options) } else { None };
     let string_consts = collect_string_consts(allocator, program);
-    #[cfg(feature = "cross_file_elision")]
-    let string_consts = with_imported_values(string_consts, analyzer.as_ref(), path, options);
+    let classes = crate::util::declared_classes(program);
 
+    #[cfg(feature = "cross_file_elision")]
+    if options.resolve_imported_values && project_file(path, options).is_some() {
+        // Most URLs are literals. The tsconfig is only looked up for one that is not.
+        let asked = std::rc::Rc::<AskedForImports>::default();
+        let string_consts = string_consts.with_resolver(asked.clone());
+        let urls = resource_urls_of(allocator, &classes, &string_consts, with_styles);
+        if !asked.0.get() {
+            return urls;
+        }
+        let analyzer = new_cross_file_analyzer(path, options);
+        let string_consts = with_imported_values(string_consts, analyzer.as_ref(), path, options);
+        let mut urls = resource_urls_of(allocator, &classes, &string_consts, with_styles);
+        if let Some(analyzer) = &analyzer {
+            urls.value_dependencies.extend(analyzer.take_value_dependencies());
+        }
+        return urls;
+    }
+    resource_urls_of(allocator, &classes, &string_consts, with_styles)
+}
+
+/// The resources that `classes` name, nested classes included: the transform
+/// compiles those too.
+fn resource_urls_of<'a>(
+    allocator: &'a Allocator,
+    classes: &[crate::util::DeclaredClass<'a, 'a>],
+    string_consts: &crate::directive::StringConsts<'a>,
+    with_styles: bool,
+) -> ComponentResourceUrls {
     let mut urls = ComponentResourceUrls::default();
-    // Nested classes too: the transform compiles those.
-    for declared in crate::util::declared_classes(program) {
+    for declared in classes {
         let Some((template_url, style_urls)) = super::decorator::extract_component_resource_urls_of(
             allocator,
             declared.class,
-            &string_consts,
+            string_consts,
             with_styles.then_some(&mut urls.inline_styles),
         ) else {
             continue;
@@ -9387,11 +9456,6 @@ pub fn extract_component_resources(
             urls.template_urls.push(template_url.to_string());
         }
         urls.style_urls.extend(style_urls.iter().map(ToString::to_string));
-    }
-    #[cfg(feature = "cross_file_elision")]
-    if let Some(analyzer) = &analyzer {
-        urls.value_dependencies.extend(analyzer.take_value_dependencies());
-        urls.value_dependencies.sort_unstable();
     }
     urls
 }
