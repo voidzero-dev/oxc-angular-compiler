@@ -1,8 +1,9 @@
 //! A source file that code is written into, or whose text a check file gets a copy of.
 //!
 //! Stands for the parts of a `ts.SourceFile` that the import manager reads: the import declarations
-//! and the names that the file already has (`identifiers`). The file is only parsed if someone asks
-//! for these, which is never for a check file without a copied source.
+//! and the names that the file already has (`identifiers`). It also knows what a copy may not have.
+//! The file is only parsed if someone asks for these, which is never for a check file without a copied
+//! source.
 
 use std::cell::OnceCell;
 
@@ -32,6 +33,8 @@ struct Parsed<'t> {
     imports: &'t [ImportDeclaration<'t>],
     /// Sorted.
     identifiers: &'t [&'t str],
+    /// See [`SourceFile::declarations_for_others`].
+    declarations_for_others: &'t [Span],
 }
 
 /// An import declaration that a name can be added to or taken from: it binds names, and not only
@@ -101,6 +104,13 @@ impl<'t> SourceFile<'t> {
         self.parsed().imports
     }
 
+    /// The bytes of the declarations at the top level that are for the whole program or for another
+    /// module: `declare global { … }` and `declare module './other' { … }`. A second one like it would
+    /// declare the same things again, and the file itself sees those of the first one.
+    pub fn declarations_for_others(&self) -> &[Span] {
+        self.parsed().declarations_for_others
+    }
+
     /// Whether the file has an identifier with this name (`sourceFile.identifiers`). A name in a
     /// JSDoc comment is also one for TypeScript; here it is not.
     pub fn has_identifier(&self, name: &str) -> bool {
@@ -122,9 +132,19 @@ impl<'t> SourceFile<'t> {
                 _ => None,
             });
             let imports = self.allocator.alloc_slice_copy(&imports.collect::<Vec<_>>());
+            let for_others = program.body.iter().filter_map(|statement| match statement {
+                Statement::TSGlobalDeclaration(node) => Some(node.span),
+                Statement::TSExternalModuleDeclaration(node) => Some(node.span),
+                _ => None,
+            });
+            let for_others = self.allocator.alloc_slice_copy(&for_others.collect::<Vec<_>>());
             let mut names: Vec<_> = identifiers.names.into_iter().collect();
             names.sort_unstable();
-            Parsed { imports, identifiers: self.allocator.alloc_slice_copy(&names) }
+            Parsed {
+                imports,
+                identifiers: self.allocator.alloc_slice_copy(&names),
+                declarations_for_others: for_others,
+            }
         })
     }
 }

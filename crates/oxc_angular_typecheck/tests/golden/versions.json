@@ -1172,6 +1172,32 @@
    ]
  },
  {
+  "name": "a class that no other file can name next to declarations for others",
+  "changes": [],
+  "tsconfig": "{\"compilerOptions\":{\"target\":\"es2022\",\"module\":\"es2022\",\"moduleResolution\":\"bundler\",\"strict\":true,\"noLib\":true,\"experimentalDecorators\":true,\"types\":[]},\"angularCompilerOptions\":{\"strictTemplates\":true},\"files\":[\"lib.d.ts\",\"other.ts\",\"named.ts\",\"all.ts\",\"first.ts\",\"main.ts\"]}",
+  "files": [
+   ["other.ts","export class Other { one = 1; }\n"],
+   ["named.ts","import { Directive, Input } from '@angular/core';\n@Directive({ selector: '[named]' })\nexport class Named { @Input() named!: string; }\n"],
+   ["all.ts","import { Named } from './named';\nexport const all = [Named];\n"],
+   ["first.ts","declare global { type First = string }\nimport { Component } from '@angular/core';\nimport { all } from './all';\n@Component({ selector: 'app-first', imports: [all], template: '<p [named]=\"1\">{{ first.b }}</p>' })\nclass Main { first!: First; }\nexport const main = Main;\n"],
+   ["main.ts","import { Component } from '@angular/core';\nimport { Other } from './other';\ninterface Hidden { a: number }\ndeclare global {\n  type GlobalAlias = string;\n  const globalConst: number;\n  class GlobalClass { private a; b: GlobalAlias; }\n  enum GlobalEnum { A }\n  namespace GlobalNamespace { const a: 1; type T = 2; }\n}\ndeclare module './other' {\n  interface Other { two: string }\n  type OtherAlias = string;\n  const otherConst: number;\n}\nnamespace Own { export const a = 1; }\n@Component({\n  selector: 'app-main',\n  template: '{{ data.b }}{{ global.b.b }}{{ other.two.b }}{{ own.b }}',\n})\nexport class Main<T extends Hidden> { data!: T; global!: GlobalClass; other!: Other; own = Own; }\n"]
+  ],
+  "reports": [
+    {
+     "from": "19.0.5",
+     "to": "22.3.4",
+     "diagnostics": [
+      {"code":2322,"category":"Error","file":"/first.ts","span":[178,5],"message":"Type 'number' is not assignable to type 'string'."},
+      {"code":2339,"category":"Error","file":"/first.ts","span":[198,1],"message":"Property 'b' does not exist on type 'string'."},
+      {"code":2339,"category":"Error","file":"/main.ts","span":[530,1],"message":"Property 'b' does not exist on type 'T'."},
+      {"code":2339,"category":"Error","file":"/main.ts","span":[546,1],"message":"Property 'b' does not exist on type 'string'."},
+      {"code":2339,"category":"Error","file":"/main.ts","span":[563,1],"message":"Property 'b' does not exist on type 'string'."},
+      {"code":2339,"category":"Error","file":"/main.ts","span":[574,1],"message":"Property 'b' does not exist on type 'typeof Own'."}
+     ]
+    }
+   ]
+ },
+ {
   "name": "directives of classes that no file can name",
   "changes": [],
   "tsconfig": "{\"compilerOptions\":{\"target\":\"es2022\",\"module\":\"es2022\",\"moduleResolution\":\"bundler\",\"strict\":true,\"noLib\":true,\"experimentalDecorators\":true,\"types\":[]},\"angularCompilerOptions\":{\"strictTemplates\":true},\"files\":[\"lib.d.ts\",\"pick.d.ts\",\"main.ts\"]}",

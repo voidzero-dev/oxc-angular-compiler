@@ -37,7 +37,8 @@ pub enum InliningMode {
     InlineOps,
     /// Produce diagnostics if an operation would require inlining.
     Error,
-    /// Copy the entire source file into the check file, and make the operations there.
+    /// Copy the entire source file into the check file, and make the operations there. What the
+    /// source declares for others is not in the copy ([`SourceFile::declarations_for_others`]).
     ///
     /// ngtsc needs [`TypeCheckingConfig::use_inline_type_constructors`] for the first mode and also
     /// sets it for this one, although nothing writes the constructors then: a block with a directive
@@ -384,6 +385,12 @@ impl<'t, 'a, 'r: 't> TypeCheckContext<'t, 'a, 'r> {
             .collect();
 
         if let EmitInto::CheckFile(file) = context_file.into {
+            // ngtsc has the errors of the sources from a program without the copies.
+            updates.extend(source.declarations_for_others().iter().map(|span| Update {
+                pos: span.start as usize,
+                delete_pos: span.end as usize,
+                text: String::new(),
+            }));
             // The copies of the directives that the blocks need a type constructor for.
             let pending = &mut self.files[self.file_map[&file]].file;
             let members = pending.added_type_ctors.as_mut();
@@ -537,9 +544,10 @@ fn type_ctor<'t, 'r: 't>(
     generate_inline_type_ctor(env, &services.emitter.class(class).name, &meta, &type_params)
 }
 
-/// Makes the changes to a text. Of several at one place, the first one comes first.
+/// Makes the changes to a text. Of several at one place, the first one comes first, but what is only
+/// inserted there comes before what goes away.
 fn apply(source: &str, mut updates: Vec<Update>) -> String {
-    updates.sort_by_key(|update| update.pos);
+    updates.sort_by_key(|update| (update.pos, update.delete_pos));
     let added: usize = updates.iter().map(|update| update.text.len()).sum();
     let mut result = String::with_capacity(source.len() + added);
     let mut end = 0;

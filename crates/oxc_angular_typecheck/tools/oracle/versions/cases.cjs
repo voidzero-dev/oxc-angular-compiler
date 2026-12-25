@@ -593,6 +593,47 @@ export class Main {}
     },
   },
   {
+    name: 'a class that no other file can name next to declarations for others',
+    changes: [],
+    files: {
+      'other.ts': `export class Other { one = 1; }\n`,
+      'named.ts': `import { Directive, Input } from '@angular/core';
+@Directive({ selector: '[named]' })
+export class Named { @Input() named!: string; }
+`,
+      'all.ts': `import { Named } from './named';\nexport const all = [Named];\n`,
+      'first.ts': `declare global { type First = string }
+import { Component } from '@angular/core';
+import { all } from './all';
+@Component({ selector: 'app-first', imports: [all], template: '<p [named]="1">{{ first.b }}</p>' })
+class Main { first!: First; }
+export const main = Main;
+`,
+      'main.ts': `import { Component } from '@angular/core';
+import { Other } from './other';
+interface Hidden { a: number }
+declare global {
+  type GlobalAlias = string;
+  const globalConst: number;
+  class GlobalClass { private a; b: GlobalAlias; }
+  enum GlobalEnum { A }
+  namespace GlobalNamespace { const a: 1; type T = 2; }
+}
+declare module './other' {
+  interface Other { two: string }
+  type OtherAlias = string;
+  const otherConst: number;
+}
+namespace Own { export const a = 1; }
+@Component({
+  selector: 'app-main',
+  template: '{{ data.b }}{{ global.b.b }}{{ other.two.b }}{{ own.b }}',
+})
+export class Main<T extends Hidden> { data!: T; global!: GlobalClass; other!: Other; own = Own; }
+`,
+    },
+  },
+  {
     name: 'directives of classes that no file can name',
     changes: [],
     files: {
