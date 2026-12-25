@@ -399,7 +399,8 @@ fn thrown_errors() {
                   @Component({selector: 'cmp', template: '{{ missing }}'}) export class Cmp {}\n";
     programs.overlay().set("/test.ts", source);
     let found = programs.compile(config).stages().gather();
-    let found = format_diagnostics(&found, &FormatHost::without_options("/"));
+    // The lines end as the platform's do.
+    let found = format_diagnostics(&found, &FormatHost::without_options("/")).replace("\r\n", "\n");
     let (thrown, others) = found.split_once('\n').expect("two lines");
     let message = "Error: Nesting :not in a selector is not allowed";
     assert_eq!(thrown, format!("test.ts(2,23): error TS500: {message}"));
