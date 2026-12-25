@@ -1807,6 +1807,15 @@ pub enum StaticValue {
     Unknown,
 }
 
+/// What a function of another file is called with, which what it returns can have (see
+/// [`ForeignRef::argument`]), with the expression for it (as in [`Prop`]).
+#[cfg(feature = "cross_file_elision")]
+struct Passed<'a> {
+    value: Value<'a>,
+    expr: Option<&'a Expression<'a>>,
+    origin: Option<&'a Expression<'a>>,
+}
+
 /// A class, function or static method, or a module, of another file.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ForeignRef {
@@ -1911,23 +1920,36 @@ impl StaticValue {
         }
     }
 
-    /// An argument for a function of another file, whose references go to `references` (see
-    /// [`ForeignRef::argument`]).
+    /// An argument for a function of another file, whose references and function expressions go to
+    /// `passed` (see [`ForeignRef::argument`]).
     fn to_argument<'a>(
-        value: &Value<'a>,
-        references: &mut Vec<Value<'a>>,
+        argument: Passed<'a>,
+        passed: &mut Vec<Passed<'a>>,
         consts: &super::StringConsts<'_>,
     ) -> Self {
-        let mut part = |value: &Value<'a>| Self::to_argument(value, references, consts);
+        let mut part = |value: &Value<'a>| {
+            let part = Passed { value: value.clone(), expr: None, origin: None };
+            Self::to_argument(part, passed, consts)
+        };
+        let value = &argument.value;
         match value {
             Value::Array(items) => Self::Array(items.iter().map(part).collect()),
             Value::Object(props) => {
-                Self::Object(props.iter().map(|p| (p.key.clone(), part(&p.value))).collect())
+                let props = props.iter().map(|prop| {
+                    let value =
+                        Passed { value: prop.value.clone(), expr: prop.expr, origin: prop.origin };
+                    (prop.key.clone(), Self::to_argument(value, passed, consts))
+                });
+                Self::Object(props.collect())
             }
             Value::Forward(value) => match part(value) {
                 Self::Reference(target) => Self::Forward(target),
                 _ => Self::Unknown,
             },
+            Value::Function(_) => {
+                passed.push(argument);
+                Self::Function(TransformFunction::Argument(passed.len() - 1))
+            }
             Value::Reference { name, .. } if !value.is_unread_import() => {
                 let target = match Self::to_static(value, None, consts) {
                     Self::Reference(target) => ForeignRef::clone(&target),
@@ -1939,8 +1961,8 @@ impl StaticValue {
                         argument: None,
                     },
                 };
-                references.push(value.clone());
-                let argument = Some(references.len() - 1);
+                passed.push(argument);
+                let argument = Some(passed.len() - 1);
                 Self::Reference(std::sync::Arc::new(ForeignRef { argument, ..target }))
             }
             value => Self::to_static(value, None, consts),
@@ -2233,21 +2255,33 @@ impl<'a> Value<'a> {
         }
     }
 
-    /// Puts the references that a function of another file was called with in the place of what
-    /// it returns for them.
+    /// Puts what a function of another file was called with in the place of what it returns for it.
     #[cfg(feature = "cross_file_elision")]
-    fn restore_arguments(&mut self, references: &[Value<'a>]) {
+    fn restore_arguments(&mut self, passed: &[Passed<'a>]) {
         match self {
             Value::Array(items) => {
-                items.iter_mut().for_each(|item| item.restore_arguments(references));
+                items.iter_mut().for_each(|item| item.restore_arguments(passed));
             }
             Value::Object(props) => {
-                props.iter_mut().for_each(|prop| prop.value.restore_arguments(references));
+                for prop in props {
+                    if let Value::ForeignFunction(TransformFunction::Argument(place)) = prop.value
+                        && let Some(function) = passed.get(place)
+                    {
+                        prop.expr = function.expr;
+                        prop.origin = function.origin;
+                    }
+                    prop.value.restore_arguments(passed);
+                }
             }
-            Value::Forward(value) => value.restore_arguments(references),
+            Value::Forward(value) => value.restore_arguments(passed),
+            Value::ForeignFunction(TransformFunction::Argument(place)) => {
+                if let Some(function) = passed.get(*place) {
+                    *self = function.value.clone();
+                }
+            }
             Value::Reference { kind: RefKind::Import { target: Some(target), .. }, .. } => {
-                if let Some(reference) = target.argument.and_then(|place| references.get(place)) {
-                    *self = reference.clone();
+                if let Some(reference) = target.argument.and_then(|place| passed.get(place)) {
+                    *self = reference.value.clone();
                 }
             }
             _ => {}
@@ -3865,13 +3899,13 @@ impl<'s, 'a> Evaluator<'s, 'a> {
                 if let Some(resolver) = self.resolver() =>
             {
                 let own_file = resolver.own_file();
-                let mut references = std::vec::Vec::new();
+                let mut passed = std::vec::Vec::new();
                 let args: std::vec::Vec<_> = self
-                    .arguments(call, depth, frame)
-                    .iter()
+                    .passed(call, depth, frame)
+                    .into_iter()
                     .map(|arg| match own_file {
-                        Some(_) => StaticValue::to_static(arg, own_file, self.consts),
-                        None => StaticValue::to_argument(arg, &mut references, self.consts),
+                        Some(_) => StaticValue::to_static(&arg.value, own_file, self.consts),
+                        None => StaticValue::to_argument(arg, &mut passed, self.consts),
                     })
                     .collect();
                 let budget = Budget { depth, fuel: Cell::new(self.fuel.get()) };
@@ -3881,7 +3915,7 @@ impl<'s, 'a> Evaluator<'s, 'a> {
                     || foreign_value(&name, None),
                     |value| {
                         let mut value = value.to_value_of(&name, self.forward_refs);
-                        value.restore_arguments(&references);
+                        value.restore_arguments(&passed);
                         value
                     },
                 );
@@ -4028,6 +4062,31 @@ impl<'s, 'a> Evaluator<'s, 'a> {
                 }
                 _ => args.push(self.eval(arg.to_expression(), depth, frame)),
             }
+        }
+        args
+    }
+
+    /// The arguments for a function of another file. As in [`Self::call`], a function expression
+    /// stays one in the parameter.
+    #[cfg(feature = "cross_file_elision")]
+    fn passed(
+        &self,
+        call: &'a CallExpression<'a>,
+        depth: u16,
+        frame: &Frame<'a>,
+    ) -> std::vec::Vec<Passed<'a>> {
+        let mut args = std::vec::Vec::new();
+        for arg in &call.arguments {
+            if let Argument::SpreadElement(spread) = arg {
+                let values = self.spread(&spread.argument, depth, frame).into_iter();
+                args.extend(values.map(|value| Passed { value, expr: None, origin: None }));
+                continue;
+            }
+            let expr = arg.to_expression();
+            args.push(match function_value(expr) {
+                Some(value) => Passed { value, expr: Some(expr), origin: self.origin(expr, frame) },
+                None => Passed { value: self.eval(expr, depth, frame), expr: None, origin: None },
+            });
         }
         args
     }
@@ -4257,6 +4316,10 @@ pub enum TransformFunction {
     /// function doesn't export. Only for a function of another file.
     #[cfg(feature = "cross_file_elision")]
     UnexportedType(String),
+    /// A function expression in the arguments of a function of another file, by its place among
+    /// them (see [`ForeignRef::argument`]).
+    #[cfg(feature = "cross_file_elision")]
+    Argument(usize),
     /// One that ngtsc takes.
     Valid,
 }
@@ -4325,7 +4388,7 @@ impl TransformFunction {
                 ("Input transform function first parameter cannot be a spread parameter", false)
             }
             #[cfg(feature = "cross_file_elision")]
-            Self::UnexportedType(_) => return None,
+            Self::UnexportedType(_) | Self::Argument(_) => return None,
             Self::Valid => return None,
         })
     }

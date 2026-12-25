@@ -626,6 +626,52 @@ export function mine(p: any): any {{ return p; }}
     }
 }
 
+/// `{ transform }` in a function of another file is the function expression that it is called with:
+/// ngtsc looks up a shorthand by its declaration. The name in `{ transform: transform }` is opaque.
+#[test]
+fn functions_of_other_files_get_function_expressions() {
+    let dir = TempDir::new().unwrap();
+    create_test_file(
+        dir.path(),
+        "app/lib.ts",
+        "export function own(p: any): any { return p; }
+export function short(alias: string, transform: any): any { return { alias, transform }; }
+export function named(transform: any): any { return { transform: transform }; }
+export function all(...options: any): any { return { ...options[0], alias: 'z' }; }
+export function again(transform: any): any { return short('a', transform); }
+",
+    );
+    let source = |option: &str| {
+        format!(
+            "import {{ Directive, Input }} from '@angular/core';
+import {{ own, short, named, all, again }} from './lib';
+@Directive({{ selector: 'a' }}) export class A {{ @Input({option}) x: any }}
+"
+        )
+    };
+    for (option, input) in [
+        ("short('y', (v: string) => v.length)", r#"x:[2,"y","x",(v)=>v.length]"#),
+        ("short('y', function (v: string) { return v })", r#"x:[2,"y","x",function(v){returnv}]"#),
+        ("{ ...short('y', (v: string) => v), alias: 'w' }", r#"x:[2,"w","x",(v)=>v]"#),
+        ("all({ transform: (v: string) => v })", r#"x:[2,"z","x",(v)=>v]"#),
+    ] {
+        let result = transform(&dir, &source(option), &resolve_options());
+        assert_eq!(error_messages(&result), "", "{option}");
+        let code = define_call(&result.code, "A");
+        assert!(code.replace([' ', '\n', '\t', ';'], "").contains(input), "{option}: {code}");
+    }
+    for option in [
+        "named((v: string) => v)",
+        "again((v: string) => v)",
+        "{ transform: own((v: string) => v) }",
+        "short('y', 'text')",
+    ] {
+        let result = transform(&dir, &source(option), &resolve_options());
+        let message = error_messages(&result);
+        assert!(message.starts_with("Input transform must be a function"), "{option}: {message}");
+    }
+}
+
 /// ngtsc reads what is in `forwardRef` before it asks what an import is.
 #[test]
 fn calls_in_a_forward_ref_of_imports_are_read() {
