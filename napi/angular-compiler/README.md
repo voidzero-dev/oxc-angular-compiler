@@ -119,8 +119,9 @@ can't be told, and the class is compiled as if the field was not there:
 - the file neither declares nor imports a name: another script of the program can;
 - the value is too large, or a text that is no valid Unicode (`'\uD800'`).
 
-Without `resolveImportedValues`, an import in such a field is an error that names the
-option.
+Without `resolveImportedValues`, this can't be told of any import. The warning names the
+option then. In `styles`, and in what describes inputs, outputs, queries, host bindings and
+host listeners, it is an error.
 
 A constant or function that needs its own value, like `const LIST = [A, ...LIST]`, ends
 Angular's compiler with a `RangeError`. Here the decorator that reads it has that error
@@ -135,6 +136,7 @@ the `ReferenceError` or `RangeError` of the engine.
 Each file is compiled on its own. These errors of Angular's compiler are missing when
 what a decorator lists comes from another file:
 
+- NG1010 for `schemas`, and in most cases for what is no class in a list of classes;
 - NG2011 (a class in the `imports` of a component is not standalone) and NG2012 (it is
   none that can be imported). The first one tells which NgModule declares the class, and
   any file of the program can be that one;
