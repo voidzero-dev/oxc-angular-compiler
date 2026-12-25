@@ -222,6 +222,9 @@ changes! {
     /// A component without the file of its template is a component with an empty one, and has its
     /// other errors too (a1cacc5b1).
     ComponentsWithoutTemplate: next(20, 0, 2);
+    /// `compileNonExportedClasses: false` leaves out classes that are not standalone, and only after
+    /// their decorators were read.
+    StandaloneClassesAreExported: next(22, 1, 0);
 
     // Declaration files.
 

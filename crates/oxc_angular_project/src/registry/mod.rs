@@ -29,6 +29,7 @@
 
 use std::sync::{Arc, OnceLock};
 
+use oxc_angular_binder::changes::Change;
 use oxc_angular_compiler::pipeline::selector::CssSelector;
 
 use crate::ids::{ClassId, FileId};
@@ -127,7 +128,11 @@ impl<'p> Registry<'p> {
     /// directive for anything that uses it. The code that resolves the lists has to use the record.
     pub fn own_directive(&self, class: ClassId) -> Option<&'p DirectiveRecord> {
         let directive = self.class(class).directive.as_deref()?;
+        if self.is_left_out(class, directive.is_standalone) {
+            return None;
+        }
         let is_unreadable = directive.host_directives.is_some()
+            && !self.project.options().is_local
             && !self.is_in_declaration_file(class)
             && self.directive_lists(class).has_host_directive_errors;
         (!is_unreadable).then_some(directive)
@@ -135,7 +140,8 @@ impl<'p> Registry<'p> {
 
     /// The metadata of a pipe (`getPipeMetadata`).
     pub fn pipe(&self, class: ClassId) -> Option<&'p PipeRecord> {
-        self.class(class).pipe.as_deref()
+        let pipe = self.class(class).pipe.as_deref()?;
+        (!self.is_left_out(class, pipe.is_standalone)).then_some(pipe)
     }
 
     /// The metadata of an NgModule (`getNgModuleMetadata`).
@@ -144,11 +150,31 @@ impl<'p> Registry<'p> {
     /// anything that uses it. The code that resolves the lists has to use the record.
     pub fn ng_module(&self, class: ClassId) -> Option<&'p NgModuleRecord> {
         let ng_module = self.class(class).ng_module.as_deref()?;
+        if self.is_left_out(class, false) {
+            return None;
+        }
         let is_unreadable = !self.is_in_declaration_file(class) && {
             let lists = self.ng_module_lists(class);
             lists.reference_error.is_some() || lists.all().iter().any(|list| list.has_errors)
         };
         (!is_unreadable).then_some(ng_module)
+    }
+
+    /// Whether ngtsc does not know a class with a decorator because no file can import it
+    /// (`compileNonExportedClasses: false`). `is_standalone` is about the decorator.
+    pub fn is_left_out(&self, class: ClassId, is_standalone: bool) -> bool {
+        let options = self.project.options();
+        options.skips_non_exported_classes
+            && !(options.changes.has(Change::StandaloneClassesAreExported) && is_standalone)
+            && !self.is_in_declaration_file(class)
+            && !self.is_statically_exported(class)
+    }
+
+    /// `ReflectionHost.isStaticallyExported`
+    fn is_statically_exported(&self, class: ClassId) -> bool {
+        let record = self.class(class);
+        record.is_top_level
+            && self.project.exports(class.file).name_of(class.file, &record.name).is_some()
     }
 
     /// Whether a directive or component has an error in its own decorator, or in a list of it. A

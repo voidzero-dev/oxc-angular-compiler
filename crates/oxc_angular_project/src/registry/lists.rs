@@ -520,6 +520,8 @@ pub(super) fn ng_module_lists<'p>(registry: &Registry<'p>, class: ClassId) -> Ng
         let of = format!("the NgModule.{name} of {}", record.name);
         let result = match value {
             Resolved::List(values) => type_list(&origin, &of, 0, values, &mut list.references),
+            // `allowUnresolvedReferences`
+            _ if project.options().is_local => Ok(()),
             value => {
                 let message = format!("Expected array when reading {of}");
                 Err(Box::new(origin.wrong_type(origin.place.0, &value, &message)))
@@ -649,6 +651,8 @@ fn type_list<'p>(
                 references.push(class);
                 place += 1;
             }
+            // `allowUnresolvedReferences`
+            Resolved::Dynamic(_) if origin.project.options().is_local => {}
             value => {
                 let is_reference = matches!(value, Resolved::Declaration { .. });
                 let what = if is_reference { "a class" } else { "a reference" };

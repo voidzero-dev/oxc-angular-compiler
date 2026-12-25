@@ -800,6 +800,11 @@ impl NgCompilerOptions {
                 .unwrap_or(self.changes.has(Change::HostBindingTypeCheckByDefault))
     }
 
+    /// `CompilationMode.LOCAL`: nobody looks into other files, so types and templates are not checked.
+    pub fn is_local(&self) -> bool {
+        self.compilation_mode.as_deref() == Some("experimental-local")
+    }
+
     /// Whether the project is a library with one file for all that it exports.
     pub fn has_flat_module(&self) -> bool {
         self.flat_module_out_file.as_deref().is_some_and(|file| !file.is_empty())

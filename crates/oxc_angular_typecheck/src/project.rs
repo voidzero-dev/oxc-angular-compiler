@@ -61,6 +61,8 @@ impl Config {
             strict_injection_parameters: self.angular.strict_injection_parameters == Some(true),
             strict_standalone: self.angular.strict_standalone == Some(true),
             is_partial: self.angular.compilation_mode.as_deref() == Some("partial"),
+            is_local: self.angular.is_local(),
+            skips_non_exported_classes: self.angular.compile_non_exported_classes == Some(false),
             generates_deep_reexports: self.angular.generate_deep_reexports == Some(true)
                 && !self.angular.has_flat_module(),
             enable_selectorless: self.angular.enable_selectorless == Some(true)

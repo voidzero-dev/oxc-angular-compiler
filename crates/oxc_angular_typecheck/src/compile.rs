@@ -13,6 +13,7 @@ use crate::diagnostic::{Category, Diagnostic, Source};
 use crate::entry_point::{ReferenceGraph, check_for_private_exports, find_flat_index_entry_point};
 use crate::errors::{UNKNOWN_ERROR_CODE, add_message_text_details, doc_page_base_url};
 use crate::session::Session;
+use crate::template_diagnostic::get_template_diagnostics;
 
 /// What ngtsc knows about a project that is not in this crate, or cannot be asked of a program.
 #[derive(Clone, Debug)]
@@ -140,7 +141,7 @@ impl<'s> Stages<'s> {
     pub fn semantic(&self) -> Vec<Diagnostic> {
         // No TS semantic check should be done in local compilation mode, as it is always full of
         // errors due to cross file imports.
-        if self.angular.compilation_mode.as_deref() == Some("experimental-local") {
+        if self.angular.is_local() {
             return Vec::new();
         }
         self.session.semantic_diagnostics().into_iter().flatten().collect()
@@ -153,9 +154,10 @@ impl<'s> Stages<'s> {
         if let Some((entry_point, graph)) = &compilation.entry_point {
             diagnostics.extend(check_for_private_exports(self.session, entry_point, graph));
         }
+        let fatal_error = compilation.fatal_error.as_ref();
         // If a fatal diagnostic is raised, do not repeat the same diagnostics by running the
         // extended template checking code.
-        if let Some(error) = &compilation.fatal_error {
+        if let Some(error) = fatal_error.filter(|_| !self.angular.is_local()) {
             diagnostics.push(error.clone());
         } else {
             self.templates(&mut diagnostics);
@@ -173,6 +175,14 @@ impl<'s> Stages<'s> {
     /// `getTemplateDiagnostics` and `runAdditionalChecks`.
     fn templates(&self, diagnostics: &mut Vec<Diagnostic>) {
         let compilation = self.compilation;
+        if self.angular.is_local() {
+            // The analysis has those of the parser already then.
+            for file in compilation.check_files.iter() {
+                let errors = file.classes.iter();
+                diagnostics.extend(errors.flat_map(|it| get_template_diagnostics(file, it)));
+            }
+            return;
+        }
         let mut templates = self.session.known_template_diagnostics(&compilation.check_files);
         let check_files: FxHashMap<&str, usize> = compilation
             .check_files

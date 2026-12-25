@@ -238,8 +238,17 @@ impl<'p> Registry<'p> {
     /// `found` is what its template has shown.
     pub fn class_diagnostics(&self, class: ClassId, found: TemplateErrors) -> Vec<Diagnostic> {
         let mut diagnostics = Vec::new();
+        let options = self.project().options();
+        if options.skips_non_exported_classes
+            && !options.changes.has(Change::StandaloneClassesAreExported)
+            && !self.is_statically_exported(class)
+        {
+            return diagnostics;
+        }
         self.add_analysis_diagnostics(class, &mut diagnostics);
-        self.add_resolve_diagnostics(class, found, &mut diagnostics);
+        if !options.is_local {
+            self.add_resolve_diagnostics(class, found, &mut diagnostics);
+        }
         self.add_injectable_diagnostics(class, &mut diagnostics);
         self.add_ng_module_diagnostics(class, &mut diagnostics);
         diagnostics
@@ -249,7 +258,14 @@ impl<'p> Registry<'p> {
     /// error: it is a component or directive, and nothing that was found so far is wrong with it.
     /// A component with [`TemplateErrors`] is not checked either.
     pub fn is_checked(&self, class: ClassId) -> bool {
-        if self.own_directive(class).is_none() || self.is_poisoned(class) {
+        if self.own_directive(class).is_none() {
+            return false;
+        }
+        // Only for the errors of the parser.
+        if self.project().options().is_local {
+            return true;
+        }
+        if self.is_poisoned(class) {
             return false;
         }
         // `TraitCompiler.typeCheck` needs the resolution, which there is none of with an error.
@@ -427,6 +443,9 @@ impl<'p> Registry<'p> {
     fn add_injectable_diagnostics(&self, class: ClassId, diagnostics: &mut Vec<Diagnostic>) {
         let Some(injectable) = self.class(class).injectable.as_deref() else { return };
         self.add_errors(class, &injectable.errors.0, diagnostics);
+        if self.project().options().is_local || self.is_left_out(class, false) {
+            return;
+        }
         if injectable.is_service && self.has_constructor_parameters(class) {
             let message = "@Service class cannot use constructor dependency injection. Use the \
                            `inject` function instead.";
@@ -479,6 +498,9 @@ impl<'p> Registry<'p> {
         diagnostics.extend(list.into_iter().flat_map(|list| &list.errors).cloned());
         diagnostics.extend(lists.reference_error.clone());
         let Some(ng_module) = self.ng_module(class) else { return };
+        if self.project().options().is_local {
+            return;
+        }
         if let Some(bootstrap) = &ng_module.bootstrap {
             self.validate_bootstrap(class, bootstrap, diagnostics);
         }
@@ -581,6 +603,10 @@ impl<'p> Registry<'p> {
         }
         if record.directive.is_some() {
             let lists = self.directive_lists(class);
+            if self.project().options().is_local {
+                diagnostics.extend(missing_resources(self.project(), class));
+                return;
+            }
             // It stops at an unreadable host directive.
             if let Some(error) = &lists.host_directive_error {
                 diagnostics.push(error.clone());
@@ -723,6 +749,10 @@ impl<'p> Registry<'p> {
             (record.directive.is_none() || self.own_directive(class).is_some())
                 && (record.ng_module.is_none() || self.ng_module(class).is_some())
         };
+        if self.is_left_out(class, false) {
+            // What is left is a standalone class.
+            return record.is_injectable && self.is_standalone(class).is_some();
+        }
         let injectable = record.injectable.as_deref();
         record.is_injectable && (injectable.is_some_and(|it| it.is_registered) || is_read())
     }

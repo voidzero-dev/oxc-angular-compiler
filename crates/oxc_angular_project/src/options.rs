@@ -24,6 +24,10 @@ pub struct Options {
     /// `compilationMode: 'partial'`: the files of NgModules cannot set what a component uses, so a
     /// cycle of imports is an error.
     pub is_partial: bool,
+    /// `compilationMode: 'experimental-local'`: nothing that needs other files is looked at.
+    pub is_local: bool,
+    /// `compileNonExportedClasses: false`
+    pub skips_non_exported_classes: bool,
     /// `generateDeepReexports` without an entry point: the file of an NgModule exports what the
     /// NgModule exports.
     pub generates_deep_reexports: bool,

@@ -556,6 +556,76 @@
    ]
  },
  {
+  "name": "classes that are not exported, with compileNonExportedClasses: false",
+  "changes": ["StandaloneClassesAreExported"],
+  "tsconfig": "{\"compilerOptions\":{\"target\":\"es2022\",\"module\":\"es2022\",\"moduleResolution\":\"bundler\",\"strict\":true,\"noLib\":true,\"experimentalDecorators\":true,\"types\":[]},\"angularCompilerOptions\":{\"strictTemplates\":true,\"compileNonExportedClasses\":false},\"files\":[\"lib.d.ts\",\"main.ts\"]}",
+  "files": [
+   ["main.ts","import { Component, NgModule, Directive, Input, Pipe } from '@angular/core';\nclass NoClass { @Input() a = 1; }\n@Directive({ selector: '[dir]', standalone: false }) class Dir {}\n@Pipe({ name: 'pipe', standalone: false }) class APipe { transform(a: string) { return a; } }\n@Pipe({ name: 'alone' }) class Alone { transform(a: string) { return a; } }\n@Component({ selector: 'c-c', template: '{{ nope }}' }) class C { @Input() c!: string; }\n@Component({ selector: 'd-d', template: '{{ nope }}', standalone: false, imports: [C] }) class D {}\n@Component({ selector: 'e-e', template: '{{ nope }}', standalone: false }) class E {}\n@Component({ selector: 'f-f', template: '{{ nope }}<c-c [c]=\"1\" />', standalone: false }) class F {}\n@Component({ selector: 'g-g', template: '{{ nope }}', standalone: false }) export class G {}\n@NgModule({ declarations: [F, G, APipe] }) export class M {}\n@NgModule({ declarations: [G, APipe, M] }) class M2 {}\n@Component({ selector: 'h-h', template: '{{ nope }}', imports: [C, Alone, E, M2] }) export class H {}\n@Component({ selector: 'i-i', template: '<c-c [c]=\"1\" />{{ 1 | alone }}', imports: [C, Alone] })\nexport class I {}\nexport { E as E2 };\n"]
+  ],
+  "reports": [
+    {
+     "from": "19.0.7",
+     "to": "22.0.8",
+     "diagnostics": [
+      {"code":"NG6001","category":"Error","file":"/main.ts","span":[843,1],"message":"The class 'F' is listed in the declarations of the NgModule 'M', but is not a directive, a component, or a pipe. Either remove it from the NgModule's declarations, or add an appropriate Angular decorator.","related":[{"code":0,"category":"Message","file":"/main.ts","span":[718,1],"message":"'F' is declared here."}]},
+      {"code":"NG6001","category":"Error","file":"/main.ts","span":[849,5],"message":"The class 'APipe' is listed in the declarations of the NgModule 'M', but is not a directive, a component, or a pipe. Either remove it from the NgModule's declarations, or add an appropriate Angular decorator.","related":[{"code":0,"category":"Message","file":"/main.ts","span":[226,5],"message":"'APipe' is declared here."}]},
+      {"code":"NG2012","category":"Error","file":"/main.ts","span":[996,1],"message":"Component imports must be standalone components, directives, pipes, or must be NgModules."},
+      {"code":"NG2012","category":"Error","file":"/main.ts","span":[999,5],"message":"Component imports must be standalone components, directives, pipes, or must be NgModules."},
+      {"code":"NG2011","category":"Error","file":"/main.ts","span":[1006,1],"message":"The component 'E' appears in 'imports', but is not standalone and cannot be imported directly. It must be imported via an NgModule."},
+      {"code":"NG2012","category":"Error","file":"/main.ts","span":[1009,2],"message":"Component imports must be standalone components, directives, pipes, or must be NgModules."},
+      {"code":"NG2012","category":"Error","file":"/main.ts","span":[1118,1],"message":"Component imports must be standalone components, directives, pipes, or must be NgModules."},
+      {"code":"NG2012","category":"Error","file":"/main.ts","span":[1121,5],"message":"Component imports must be standalone components, directives, pipes, or must be NgModules."},
+      {"code":2339,"category":"Error","file":"/main.ts","span":[580,4],"message":"Property 'nope' does not exist on type 'E'."}
+     ]
+    },
+    {
+     "from": "22.2.2",
+     "to": "22.3.4",
+     "diagnostics": [
+      {"code":"NG2007","category":"Error","file":"/main.ts","span":[83,7],"message":"Class is using Angular features but is not decorated. Please add an explicit Angular decorator."},
+      {"code":"NG2010","category":"Error","file":"/main.ts","span":[518,3],"message":"'imports' is only valid on a component that is standalone.","related":[{"code":0,"category":"Message","file":"/main.ts","span":[531,1],"message":"Did you forget to add 'standalone: true' to this @Component?"}]},
+      {"code":"NG6001","category":"Error","file":"/main.ts","span":[843,1],"message":"The class 'F' is listed in the declarations of the NgModule 'M', but is not a directive, a component, or a pipe. Either remove it from the NgModule's declarations, or add an appropriate Angular decorator.","related":[{"code":0,"category":"Message","file":"/main.ts","span":[718,1],"message":"'F' is declared here."}]},
+      {"code":"NG6001","category":"Error","file":"/main.ts","span":[849,5],"message":"The class 'APipe' is listed in the declarations of the NgModule 'M', but is not a directive, a component, or a pipe. Either remove it from the NgModule's declarations, or add an appropriate Angular decorator.","related":[{"code":0,"category":"Message","file":"/main.ts","span":[226,5],"message":"'APipe' is declared here."}]},
+      {"code":"NG2011","category":"Error","file":"/main.ts","span":[1006,1],"message":"The component 'E' appears in 'imports', but is not standalone and cannot be imported directly. It must be imported via an NgModule."},
+      {"code":"NG2012","category":"Error","file":"/main.ts","span":[1009,2],"message":"Component imports must be standalone components, directives, pipes, or must be NgModules."},
+      {"code":2339,"category":"Error","file":"/main.ts","span":[391,4],"message":"Property 'nope' does not exist on type 'C'."},
+      {"code":2322,"category":"Error","file":"/main.ts","span":[1081,1],"message":"Type 'number' is not assignable to type 'string'."},
+      {"code":2345,"category":"Error","file":"/main.ts","span":[1093,1],"message":"Argument of type 'number' is not assignable to parameter of type 'string'."},
+      {"code":2339,"category":"Error","file":"/main.ts","span":[580,4],"message":"Property 'nope' does not exist on type 'E'."}
+     ]
+    }
+   ]
+ },
+ {
+  "name": "local compilation",
+  "changes": [],
+  "tsconfig": "{\"compilerOptions\":{\"target\":\"es2022\",\"module\":\"es2022\",\"moduleResolution\":\"bundler\",\"strict\":true,\"noLib\":true,\"experimentalDecorators\":true,\"types\":[]},\"angularCompilerOptions\":{\"strictTemplates\":true,\"compilationMode\":\"experimental-local\"},\"files\":[\"lib.d.ts\",\"other.ts\",\"main.ts\"]}",
+  "files": [
+   ["other.ts","export const NAME = 1;\nexport const LIST: any = 1;\nexport class Other {}\n"],
+   ["main.ts","import { Component, NgModule, Directive, Pipe } from '@angular/core';\nimport { LIST, NAME, Other } from './other';\nconst wrong: number = 'a';\n@Component({ selector: 'a-a', imports: [Other], template: '<p [title]=\"1\">{{ nope }}</p>' })\nexport class A {}\n@Component({ selector: 'b-b', hostDirectives: [Other], template: '{{ nope }}' })\nexport class B {}\n@NgModule({ declarations: [A, B], imports: LIST, bootstrap: [A], schemas: LIST })\nexport class M {}\n@Directive({ selector: '' }) export class D {}\n@Pipe({ name: 1 }) export class P {}\n@Component({ selector: 'c-c', template: '{{ a b }}' }) export class C {}\n"]
+  ],
+  "reports": [
+    {
+     "from": "19.0.7",
+     "to": "20.0.7",
+     "diagnostics": [
+      {"code":"NG2004","category":"Error","file":"/main.ts","span":[475,2],"message":"Directive D has no selector, please add it!"},
+      {"code":"NG1010","category":"Error","file":"/main.ts","span":[513,1],"message":"@Pipe.name must be a string\n  Value is of type 'number'."},
+      {"code":"NG5002","category":"Error","file":"/main.ts","span":[577,9],"message":"Parser Error: Unexpected token 'b' at column 4 in [{{ a b }}] in /main.ts@11:41"}
+     ]
+    },
+    {
+     "from": "20.3.36",
+     "to": "22.3.4",
+     "diagnostics": [
+      {"code":"NG2004","category":"Error","file":"/main.ts","span":[475,2],"message":"Directive D has no selector, please add it!"},
+      {"code":"NG1010","category":"Error","file":"/main.ts","span":[513,1],"message":"@Pipe.name must be a string\n  Value is of type 'number'."},
+      {"code":"NG5002","category":"Error","file":"/main.ts","span":[577,9],"message":"Parser Error: Unexpected token 'b' at column 4 in [ a b ] in /main.ts@11:41"}
+     ]
+    }
+   ]
+ },
+ {
   "name": "missing pipes and directives",
   "changes": ["PipeSuggestions","GuideLinks"],
   "tsconfig": "{\"compilerOptions\":{\"target\":\"es2022\",\"module\":\"es2022\",\"moduleResolution\":\"bundler\",\"strict\":true,\"noLib\":true,\"experimentalDecorators\":true,\"types\":[]},\"angularCompilerOptions\":{\"strictTemplates\":true},\"files\":[\"lib.d.ts\",\"main.ts\"]}",

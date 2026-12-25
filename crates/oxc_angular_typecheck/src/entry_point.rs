@@ -58,11 +58,12 @@ impl ReferenceGraph {
         for class in project.sources().iter().flat_map(|&file| project.classes(file)) {
             let record = registry.class(class);
             let mut references = Vec::new();
-            if record.directive.is_some() {
+            let directive = record.directive.as_deref();
+            if directive.is_some_and(|it| !registry.is_left_out(class, it.is_standalone)) {
                 let host_directives = &registry.directive_lists(class).host_directives;
                 references.extend(host_directives.iter().flatten().map(|it| it.directive.class));
             }
-            if record.ng_module.is_some() {
+            if record.ng_module.is_some() && !registry.is_left_out(class, false) {
                 let lists = registry.ng_module_lists(class);
                 // An error in one of these ends the analysis of the NgModule.
                 if ![&lists.declarations, &lists.imports, &lists.exports]

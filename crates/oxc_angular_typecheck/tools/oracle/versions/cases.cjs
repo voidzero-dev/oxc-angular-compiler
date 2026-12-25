@@ -421,6 +421,53 @@ export class Main {}
     },
   },
 
+  // Options that leave something out.
+  {
+    name: 'classes that are not exported, with compileNonExportedClasses: false',
+    changes: ['StandaloneClassesAreExported'],
+    options: { angularCompilerOptions: { compileNonExportedClasses: false } },
+    files: {
+      'main.ts': `import { Component, NgModule, Directive, Input, Pipe } from '@angular/core';
+class NoClass { @Input() a = 1; }
+@Directive({ selector: '[dir]', standalone: false }) class Dir {}
+@Pipe({ name: 'pipe', standalone: false }) class APipe { transform(a: string) { return a; } }
+@Pipe({ name: 'alone' }) class Alone { transform(a: string) { return a; } }
+@Component({ selector: 'c-c', template: '{{ nope }}' }) class C { @Input() c!: string; }
+@Component({ selector: 'd-d', template: '{{ nope }}', standalone: false, imports: [C] }) class D {}
+@Component({ selector: 'e-e', template: '{{ nope }}', standalone: false }) class E {}
+@Component({ selector: 'f-f', template: '{{ nope }}<c-c [c]="1" />', standalone: false }) class F {}
+@Component({ selector: 'g-g', template: '{{ nope }}', standalone: false }) export class G {}
+@NgModule({ declarations: [F, G, APipe] }) export class M {}
+@NgModule({ declarations: [G, APipe, M] }) class M2 {}
+@Component({ selector: 'h-h', template: '{{ nope }}', imports: [C, Alone, E, M2] }) export class H {}
+@Component({ selector: 'i-i', template: '<c-c [c]="1" />{{ 1 | alone }}', imports: [C, Alone] })
+export class I {}
+export { E as E2 };
+`,
+    },
+  },
+  {
+    name: 'local compilation',
+    changes: [],
+    options: { angularCompilerOptions: { compilationMode: 'experimental-local' } },
+    files: {
+      'other.ts': 'export const NAME = 1;\nexport const LIST: any = 1;\nexport class Other {}\n',
+      'main.ts': `import { Component, NgModule, Directive, Pipe } from '@angular/core';
+import { LIST, NAME, Other } from './other';
+const wrong: number = 'a';
+@Component({ selector: 'a-a', imports: [Other], template: '<p [title]="1">{{ nope }}</p>' })
+export class A {}
+@Component({ selector: 'b-b', hostDirectives: [Other], template: '{{ nope }}' })
+export class B {}
+@NgModule({ declarations: [A, B], imports: LIST, bootstrap: [A], schemas: LIST })
+export class M {}
+@Directive({ selector: '' }) export class D {}
+@Pipe({ name: 1 }) export class P {}
+@Component({ selector: 'c-c', template: '{{ a b }}' }) export class C {}
+`,
+    },
+  },
+
   // Links and texts.
   {
     name: 'missing pipes and directives',
