@@ -1013,6 +1013,15 @@ impl AngularVersion {
         self.cmp_release(&Self::new(20, 0, 0).with_prerelease(Prerelease::Rc(1))).is_ge()
     }
 
+    /// Check if a component imports the pipes of its template after all else (v20.0.0-next.9+).
+    /// Before, they came in the order of its scope. It decides which one ngtsc reports if it can
+    /// import neither a pipe nor a directive.
+    ///
+    /// Verified against the published `@angular/compiler-cli@20.0.0-next.8` and `@20.0.0-next.9`.
+    pub fn imports_pipes_last(&self) -> bool {
+        self.cmp_release(&Self::new(20, 0, 0).with_prerelease(Prerelease::Next(9))).is_ge()
+    }
+
     /// Check if this version keeps the metadata of a class with
     /// `standalone: false` under `strictStandalone`. Before, the error is
     /// fatal, and an NgModule that lists the class has errors too.

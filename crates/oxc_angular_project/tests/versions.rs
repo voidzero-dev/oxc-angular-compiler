@@ -12,7 +12,9 @@ use oxc_angular_project::registry::{Registry, TemplateErrors};
 
 use crate::random::RandomProject;
 
-const FILES: [(&str, &str); 3] = [
+type Texts = &'static [(&'static str, &'static str)];
+
+const FILES: Texts = &[
     (
         "/a.ts",
         "import { Component, NgModule } from '@angular/core';
@@ -39,14 +41,18 @@ export {};
     ("/other.d.ts", "export declare const X: 1;\n"),
 ];
 
-struct Files(String);
+struct Files {
+    core: String,
+    texts: Texts,
+}
 
 impl Host for Files {
     fn read(&self, path: &str) -> Option<Cow<'_, str>> {
         if path == "/core.d.ts" {
-            return Some(Cow::Borrowed(&self.0));
+            return Some(Cow::Borrowed(&self.core));
         }
-        FILES.iter().find(|(name, _)| *name == path).map(|(_, text)| Cow::Borrowed(*text))
+        let mut texts = self.texts.iter();
+        texts.find(|(name, _)| *name == path).map(|(_, text)| Cow::Borrowed(*text))
     }
 
     fn resolve_module(&self, specifier: &str, _from: &str) -> Option<String> {
@@ -57,14 +63,18 @@ impl Host for Files {
     }
 }
 
-/// Each error with its place, and the last of its related messages.
-fn errors(version: &str) -> Vec<String> {
+fn open(version: &str, texts: Texts) -> Project {
     let core = "node_modules/@angular/core/types/core.d.ts";
     let core = RandomProject::new(0, 1, true).texts()[core].clone();
     let angular_version = AngularVersion::parse(version);
     let changes = Changes::of(angular_version);
     let options = Options { angular_version, changes, ..Options::default() };
-    let project = Project::open(Box::new(Files(core)), options, &["/a.ts".to_owned()]);
+    Project::open(Box::new(Files { core, texts }), options, &["/a.ts".to_owned()])
+}
+
+/// Each error with its place, and the last of its related messages.
+fn errors(version: &str) -> Vec<String> {
+    let project = open(version, FILES);
     let registry = Registry::new(&project);
     let classes = project.classes(project.file("/a.ts"));
     let errors = classes.flat_map(|it| registry.class_diagnostics(it, TemplateErrors::default()));
@@ -119,4 +129,44 @@ fn an_error_ends_the_analysis_before_it_was_recovered_from() {
     let last = [&recovered[..], &[read, unnamed]].concat();
     assert_eq!(errors("21.2.28"), last);
     assert_eq!(errors("22.3.4"), last);
+}
+
+#[test]
+fn a_pipe_is_imported_after_the_directives() {
+    // Until 20.0.0-next.9 a pipe had its place between them.
+    let texts: Texts = &[
+        (
+            "/a.ts",
+            "import { Component } from '@angular/core';
+import { LIST } from './types';
+@Component({ template: '{{ 1 | p }}<i d></i>', imports: [LIST] }) export class Uses {}
+",
+        ),
+        (
+            "/types.d.ts",
+            "import * as i0 from '@angular/core';
+declare class P {
+  static ɵpipe: i0.ɵɵPipeDeclaration<P, \"p\", true>;
+}
+declare class D {
+  static ɵdir: i0.ɵɵDirectiveDeclaration<D, \"[d]\", never, {}, {}, never, never, true, never>;
+}
+export declare const LIST: [typeof P, typeof D];
+export {};
+",
+        ),
+    ];
+    let error = |version: &str| {
+        let project = open(version, texts);
+        let class = project.classes(project.file("/a.ts")).next().expect("there is one");
+        let error = Registry::new(&project).import_error(class, &|_| true);
+        error.map(|error| error.message.lines().next().unwrap_or_default().to_owned())
+    };
+    let is = |error: Option<String>, name: &str| {
+        assert_eq!(error, Some(format!("Unable to import {name}.")));
+    };
+    is(error("19.2.25"), "pipe P");
+    is(error("20.0.0-next.8"), "pipe P");
+    is(error("20.0.0-next.9"), "directive D");
+    is(error("22.3.4"), "directive D");
 }

@@ -295,7 +295,11 @@ impl<'p> Registry<'p> {
                 scope.dependencies.iter().map(|(_, dependency)| dependency).collect()
             }
         };
-        let is_pipe = |dependency: &&Dependency<'p>| dependency.kind == DependencyKind::Pipe;
+        let version = self.project.options().angular_version;
+        let are_pipes_last = version.is_none_or(|version| version.imports_pipes_last());
+        let is_pipe = |dependency: &&Dependency<'p>| {
+            are_pipes_last && dependency.kind == DependencyKind::Pipe
+        };
         let (pipes, others): (Vec<_>, Vec<_>) = scope.into_iter().partition(is_pipe);
         others.into_iter().chain(pipes).find_map(|dependency| {
             let class = dependency.reference.class;
