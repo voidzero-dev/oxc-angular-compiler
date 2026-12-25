@@ -869,7 +869,7 @@ pub fn schemas_error<'a>(
     context: &str,
     consts: &StringConsts<'a>,
 ) -> Option<FatalError> {
-    if consts.skips_schemas() {
+    if consts.is_local() {
         return None;
     }
     let evaluator = Evaluator::new(consts);

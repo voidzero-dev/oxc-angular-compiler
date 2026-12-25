@@ -916,8 +916,7 @@ says. Besides that:
 - **Local compilation.** With `compilationMode: experimental-local`, `ngc` has an error of
   its own (NG11001) for some values in decorators that come from a file that does not
   exist, such as a selector. `oxc-ngc` has the one of a full compilation (NG1010), but
-  none for `hostDirectives`. It also reports a wrong `changeDetection` or
-  `encapsulation`, which `ngc` does not.
+  none for `hostDirectives`.
 - **Values that only a global has.** A selector, `host` or `imports` with a value of
   `declare module 'name'`, or of a declaration file without `import` and `export`, is
   taken for one that cannot be evaluated: `selector: NAME` with

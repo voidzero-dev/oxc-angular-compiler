@@ -79,6 +79,34 @@ fn schemas_of_local_compilations() {
     assert_eq!(errors(&files), expected);
 }
 
+/// Upstream does not look at the function of a `transform` in the local compilation mode, or at the
+/// members of enums.
+#[test]
+fn values_of_local_compilations() {
+    let own = "import {Nope} from './none';\nimport {NUMBER, make} from './b';\n\
+         @Component({changeDetection: Nope.x, encapsulation: Nope.y, template: ''})\
+         export class One {}\n\
+         @Component({changeDetection: 7, template: ''}) export class Two {}\n\
+         @Component({encapsulation: 'a', template: ''}) export class Three {}\n\
+         @Directive({inputs: [{name: 'a', transform: Nope.t}]}) export class Four { a = 1; }\n\
+         @Directive() export class Five { @Input({transform: Nope}) a = 1; }\n\
+         @Directive() export class Six { @Input({transform: One}) a = 1; }\n\
+         @Directive() export class Seven { @Input({transform: make}) a = 1; }\n\
+         @Directive() export class Eight { @Input({transform: <T>(a: T) => a}) a = 1; }\n\
+         @Directive() export class Nine { @Input({transform: (a) => a}) a = 1;\
+         static ngAcceptInputType_a: number; }\n\
+         @Directive() export class Ten { @Input({transform: NUMBER}) a = 1; }\n\
+         @Directive({inputs: [{name: 'a', transform: 1}]}) export class Eleven { a = 1; }\n";
+    let other = "export const NUMBER = 1;\nexport function make<T>(a: T) { return a; }\n";
+    let local = Options { is_local: true, ..Options::default() };
+    let expected = [
+        "a.ts: 1010 `{transform: NUMBER}` Input transform must be a function",
+        "a.ts: 1010 `[{name: 'a', transform: 1}]` Transform of value at position 0 of \
+         @Directive.inputs array must be a function",
+    ];
+    assert_eq!(errors_with(&local, &[("a.ts", own), ("b.ts", other)]), expected);
+}
+
 /// A `forwardRef` has no value in what lists no classes. The outer one of a query has.
 #[test]
 fn forward_refs_in_other_fields() {

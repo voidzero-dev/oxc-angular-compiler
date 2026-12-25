@@ -369,8 +369,8 @@ pub struct StringConsts<'a> {
     pub(crate) angular_version: Option<AngularVersion>,
     /// Whether the `.d.ts` of the classes is written, not only their JavaScript.
     writes_dts: bool,
-    /// Whether nobody looks at `schemas` (see [`Self::skips_schemas`]).
-    skips_schemas: bool,
+    /// Whether it is ngtsc's local compilation mode (see [`Self::is_local`]).
+    is_local: bool,
     /// `host:` expressions already run through [`parse_host_metadata`],
     /// keyed by the expression's address and the decorator's name: the
     /// diagnostic pass (`decorator_io_errors`) and the metadata extraction
@@ -486,7 +486,7 @@ impl<'a> StringConsts<'a> {
             iterator_value_known: false,
             angular_version: None,
             writes_dts: true,
-            skips_schemas: false,
+            is_local: false,
             host_values: std::cell::RefCell::new(HashMap::default()),
             failed_classes: std::rc::Rc::default(),
             circular: std::rc::Rc::default(),
@@ -528,7 +528,7 @@ impl<'a> StringConsts<'a> {
             iterator_value_known: self.iterator_value_known,
             angular_version: self.angular_version,
             writes_dts: self.writes_dts,
-            skips_schemas: self.skips_schemas,
+            is_local: self.is_local,
             host_values: std::cell::RefCell::default(),
             failed_classes: std::rc::Rc::clone(&self.failed_classes),
             circular: std::rc::Rc::clone(&self.circular),
@@ -682,13 +682,14 @@ impl<'a> StringConsts<'a> {
 
     /// Set whether it is ngtsc's local compilation mode.
     pub(crate) fn with_local_compilation(mut self, is_local: bool) -> Self {
-        self.skips_schemas = is_local;
+        self.is_local = is_local;
         self
     }
 
-    /// Whether nobody looks at `schemas`, as in ngtsc's local compilation mode.
-    pub(crate) fn skips_schemas(&self) -> bool {
-        self.skips_schemas
+    /// Whether it is ngtsc's local compilation mode, in which nobody looks at `schemas`, at the
+    /// members of enums or at the function of a `transform`.
+    pub(crate) fn is_local(&self) -> bool {
+        self.is_local
     }
 
     /// Set the path of the file.
@@ -816,7 +817,7 @@ pub fn collect_string_consts<'a>(
         iterator_value_known: false,
         angular_version: None,
         writes_dts: true,
-        skips_schemas: false,
+        is_local: false,
         host_values: std::cell::RefCell::new(HashMap::default()),
         failed_classes: std::rc::Rc::default(),
         circular: std::rc::Rc::default(),

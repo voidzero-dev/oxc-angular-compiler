@@ -4734,6 +4734,18 @@ pub(crate) fn transform_error<'a>(
         ),
         None => NO_FUNCTION.to_string(),
     };
+    if consts.is_local()
+        && !value.is_foreign_module()
+        && matches!(
+            value,
+            Value::Function(_)
+                | Value::ForeignFunction(_)
+                | Value::Reference { .. }
+                | Value::Dynamic
+        )
+    {
+        return None;
+    }
     let def = match value {
         Value::Function(def) => *def,
         Value::ForeignFunction(function) => {

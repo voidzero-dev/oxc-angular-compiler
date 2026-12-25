@@ -957,6 +957,7 @@ pub fn component_errors<'a>(
             Ok(member) => {
                 is_shadow_dom |= matches!(member, "ShadowDom" | "ExperimentalIsolatedShadowDom");
             }
+            Err(_) if consts.is_local() => {}
             Err(value) => {
                 let message = format!("{name} must be a member of {of} enum from @angular/core");
                 return ComponentErrors::fatal(wrong_type(expr, name, &message, &value));
