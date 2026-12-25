@@ -7,10 +7,10 @@
 //! declares is checked: a class or value of another file is taken to be right.
 
 use oxc_ast::ast::{
-    ArrayExpressionElement, CallExpression, Class, ClassElement, Expression, ObjectExpression,
-    ObjectPropertyKind,
+    Argument, ArrayExpression, ArrayExpressionElement, CallExpression, Class, ClassElement,
+    Decorator, Expression, ObjectExpression, ObjectPropertyKind, Program,
 };
-use oxc_diagnostics::OxcDiagnostic;
+use oxc_diagnostics::{OxcDiagnostic, Severity};
 use oxc_span::{GetSpan, Span};
 
 use super::metadata::AngularVersion;
@@ -21,7 +21,8 @@ use crate::directive::{
     forward_ref_target,
 };
 use crate::ng_module::module_with_providers::OutsideCall;
-use crate::util::DeclaredClass;
+use crate::parser::MAX_CALL_STACK_ERROR;
+use crate::util::{DeclaredClass, declared_classes};
 
 /// A class of this file that `imports` or another list names, and where.
 #[derive(Clone, Copy)]
@@ -371,13 +372,142 @@ pub(super) fn outside_call<'a>(
     Some((call, OutsideCall::read(call, modules, consts)?))
 }
 
+/// An error for each class of `classes` that has none in `diagnostics` yet and whose decorators give
+/// a value that needs itself, as in `const A = [...A]`. ngtsc ends with this error there.
+#[cold]
+fn circular_errors(
+    found: &[Span],
+    diagnostics: &[OxcDiagnostic],
+    classes: &[DeclaredClass<'_, '_>],
+) -> std::vec::Vec<OxcDiagnostic> {
+    let has_error = |around: Span| {
+        diagnostics.iter().filter(|diagnostic| diagnostic.severity == Severity::Error).any(
+            |error| {
+                let mut spans = error.labels.iter().map(oxc_diagnostics::LabeledSpan::span);
+                spans.any(|span| around.contains_inclusive(span))
+            },
+        )
+    };
+    let mut reported: std::vec::Vec<Span> = std::vec::Vec::new();
+    let mut errors = std::vec::Vec::new();
+    for span in found {
+        let around = classes
+            .iter()
+            .map(|declared| {
+                let first = declared.class.decorators.first();
+                let start = first.map_or(declared.class.span.start, |first| first.span.start);
+                Span::new(start.min(declared.class.span.start), declared.class.span.end)
+            })
+            .filter(|class| class.contains_inclusive(*span))
+            .min_by_key(|class| class.size());
+        let around = around.unwrap_or(*span);
+        if !reported.contains(&around) && !has_error(around) {
+            reported.push(around);
+            errors.push(
+                OxcDiagnostic::error(MAX_CALL_STACK_ERROR)
+                    .with_help(
+                        "The value of this expression can't be told: a constant, function or class \
+                         that it names needs its own value.",
+                    )
+                    .with_label(*span),
+            );
+        }
+    }
+    errors
+}
+
+/// Evaluates what the decorators of `class` and its members are called with, for
+/// [`report_circular`], as far as it names variables or functions of the file: JIT output has the
+/// decorators as they are written, and nothing else reads them.
+pub(super) fn evaluate_decorators<'a>(class: &'a Class<'a>, consts: &StringConsts<'a>) {
+    let mut decorators = DecoratorArguments { consts, evaluator: None };
+    decorators.read(&class.decorators);
+    for element in &class.body.body {
+        match element {
+            ClassElement::MethodDefinition(method) => {
+                decorators.read(&method.decorators);
+                if method.kind.is_constructor() {
+                    let params = method.value.params.items.iter();
+                    params.for_each(|param| decorators.read(&param.decorators));
+                }
+            }
+            ClassElement::PropertyDefinition(property) => decorators.read(&property.decorators),
+            ClassElement::AccessorProperty(property) => decorators.read(&property.decorators),
+            ClassElement::StaticBlock(_) | ClassElement::TSIndexSignature(_) => {}
+        }
+    }
+}
+
+struct DecoratorArguments<'s, 'a> {
+    consts: &'s StringConsts<'a>,
+    evaluator: Option<Evaluator<'s, 'a>>,
+}
+
+impl<'a> DecoratorArguments<'_, 'a> {
+    fn read(&mut self, decorators: &'a [Decorator<'a>]) {
+        for decorator in decorators {
+            if let Expression::CallExpression(call) = &decorator.expression {
+                self.evaluate(&call.arguments);
+                // The evaluator doesn't know `new`: `queries: {q: new ViewChild(X)}`.
+                if let Some(Expression::ObjectExpression(config)) =
+                    call.arguments.first().and_then(Argument::as_expression)
+                    && let Some(Expression::ObjectExpression(queries)) =
+                        config_property(config, "queries")
+                {
+                    for query in &queries.properties {
+                        if let ObjectPropertyKind::ObjectProperty(query) = query
+                            && let Expression::NewExpression(query) = &query.value
+                        {
+                            self.evaluate(&query.arguments);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    fn evaluate(&mut self, arguments: &'a [Argument<'a>]) {
+        for argument in arguments.iter().filter_map(Argument::as_expression) {
+            if self.consts.scope().names_value(argument) {
+                let consts = self.consts;
+                self.evaluator
+                    .get_or_insert_with(|| Evaluator::this_file(consts))
+                    .evaluate(argument);
+            }
+        }
+    }
+}
+
+/// Adds [`circular_errors`] for what the evaluators of the file have found: as warnings unless
+/// `is_error`, where ngtsc doesn't evaluate the decorators.
+pub(super) fn report_circular(
+    diagnostics: &mut std::vec::Vec<OxcDiagnostic>,
+    program: &Program<'_>,
+    consts: &StringConsts<'_>,
+    is_error: bool,
+) {
+    let found = consts.take_circular();
+    if !found.is_empty() {
+        let severity = if is_error { Severity::Error } else { Severity::Warning };
+        let errors = circular_errors(&found, diagnostics, &declared_classes(program));
+        diagnostics.extend(errors.into_iter().map(|error| error.with_severity(severity)));
+    }
+}
+
 /// How each value of the array `expr` is written in it: `None` for one that
 /// comes from elsewhere (`...LIST`).
 pub(super) fn written_elements<'a>(
     expr: &'a Expression<'a>,
     evaluator: &Evaluator<'_, 'a>,
 ) -> std::vec::Vec<Option<&'a Expression<'a>>> {
-    expressions(elements_with(expr, evaluator, &unwrapped))
+    expressions(
+        ElementReader {
+            evaluator,
+            read: &unwrapped,
+            take: &|element| Some(Node::of_element(element)),
+        }
+        .elements(expr, None),
+    )
 }
 
 /// How each value of the array `expr` is written, there or in the constants of
@@ -396,7 +526,12 @@ fn source_nodes<'a>(
     evaluator: &Evaluator<'_, 'a>,
     consts: &StringConsts<'a>,
 ) -> std::vec::Vec<Option<Node<'a>>> {
-    elements_with(expr, evaluator, &|expr| source(expr, consts))
+    ElementReader {
+        evaluator,
+        read: &|expr| source(expr, consts),
+        take: &|element| Some(Node::of_element(element)),
+    }
+    .elements(expr, None)
 }
 
 fn expressions<'a>(
@@ -412,51 +547,72 @@ pub(super) fn spread_sources<'a>(
     evaluator: &Evaluator<'_, 'a>,
     consts: &StringConsts<'a>,
 ) -> std::vec::Vec<Option<&'a Expression<'a>>> {
-    let Expression::ArrayExpression(array) = source(expr, consts) else {
-        return std::vec::Vec::new();
+    let take = |element: &'a ArrayExpressionElement<'a>| match element {
+        ArrayExpressionElement::SpreadElement(spread) => Some(&spread.argument),
+        _ => None,
     };
-    let mut sources = std::vec::Vec::with_capacity(array.elements.len());
-    for element in &array.elements {
-        let ArrayExpressionElement::SpreadElement(spread) = element else {
-            sources.push(None);
-            continue;
-        };
-        match evaluator.evaluate(&spread.argument) {
-            Value::Array(values) => {
-                let mut inner = spread_sources(&spread.argument, evaluator, consts);
-                inner.resize(values.len(), None);
-                sources.extend(inner);
-            }
-            _ => sources.push(Some(&spread.argument)),
-        }
-    }
-    sources
+    ElementReader { evaluator, read: &|expr| source(expr, consts), take: &take }
+        .elements(expr, None)
 }
 
-fn elements_with<'a>(
-    expr: &'a Expression<'a>,
-    evaluator: &Evaluator<'_, 'a>,
-    read: &dyn Fn(&'a Expression<'a>) -> &'a Expression<'a>,
-) -> std::vec::Vec<Option<Node<'a>>> {
-    let Expression::ArrayExpression(array) = read(expr) else { return std::vec::Vec::new() };
-    let elements = &array.elements;
-    let mut written = std::vec::Vec::with_capacity(elements.len());
-    for element in elements {
-        match element {
-            ArrayExpressionElement::SpreadElement(spread) => {
-                match evaluator.evaluate(&spread.argument) {
-                    Value::Array(values) => {
-                        let mut inner = elements_with(&spread.argument, evaluator, read);
-                        inner.resize(values.len(), None);
-                        written.extend(inner);
-                    }
-                    _ => written.push(Some(Node::of_element(element))),
-                }
-            }
-            element => written.push(Some(Node::of_element(element))),
+/// Finds the element of an array literal that gives each value of an array.
+struct ElementReader<'r, 's, 'a, T> {
+    evaluator: &'r Evaluator<'s, 'a>,
+    /// Where the value of an expression is written.
+    read: &'r dyn Fn(&'a Expression<'a>) -> &'a Expression<'a>,
+    /// What is told of an element.
+    take: &'r dyn Fn(&'a ArrayExpressionElement<'a>) -> Option<T>,
+}
+
+/// An array that is being read, and the one that spreads it.
+#[derive(Clone, Copy)]
+struct Reading<'r, 'a> {
+    array: &'a ArrayExpression<'a>,
+    around: Option<&'r Self>,
+    depth: u32,
+}
+
+/// How many arrays that spread each other are read: each takes a part of the stack.
+const SPREAD_LIMIT: u32 = 200;
+
+impl<'a, T: Copy> ElementReader<'_, '_, 'a, T> {
+    /// What [`Self::take`] gives for each value of `expr`: nothing when no array is written there.
+    fn elements(
+        &self,
+        expr: &'a Expression<'a>,
+        around: Option<&Reading<'_, 'a>>,
+    ) -> std::vec::Vec<Option<T>> {
+        let depth = around.map_or(0, |around| around.depth + 1);
+        let Expression::ArrayExpression(array) = (self.read)(expr) else {
+            return std::vec::Vec::new();
+        };
+        if depth > SPREAD_LIMIT {
+            return std::vec::Vec::new();
         }
+        let reading = Reading { array, around, depth };
+        // The evaluator has one dynamic value for an array in itself (`const A = [...A]`).
+        let is_open = |spread: &'a Expression<'a>| {
+            let Expression::ArrayExpression(inner) = (self.read)(spread) else { return false };
+            std::iter::successors(Some(&reading), |reading| reading.around)
+                .any(|reading| std::ptr::eq(reading.array, &raw const **inner))
+        };
+        let mut elements = std::vec::Vec::with_capacity(array.elements.len());
+        for element in &array.elements {
+            if let ArrayExpressionElement::SpreadElement(spread) = element
+                && let Value::Array(values) = self.evaluator.evaluate(&spread.argument)
+                && !is_open(&spread.argument)
+            {
+                if !values.is_empty() {
+                    let mut inner = self.elements(&spread.argument, Some(&reading));
+                    inner.resize(values.len(), None);
+                    elements.extend(inner);
+                }
+            } else {
+                elements.push((self.take)(element));
+            }
+        }
+        elements
     }
-    written
 }
 
 /// `expr` without what ngtsc evaluates as the expression inside it.

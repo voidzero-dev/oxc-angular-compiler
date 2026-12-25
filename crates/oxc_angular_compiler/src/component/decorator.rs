@@ -239,6 +239,10 @@ pub fn extract_component_metadata<'a>(
                 // Handles both identifier references and complex array expressions
                 metadata.animations = convert_oxc_expression(allocator, &prop.value, source_text);
                 metadata.animations_span = Some(prop.value.span());
+                // For a value that needs itself: nothing else here evaluates them, but ngtsc does.
+                if consts.scope().names_value(&prop.value) {
+                    Evaluator::this_file(consts).without_forward_refs().evaluate(&prop.value);
+                }
             }
             "schemas" => {
                 // Extract schemas identifiers (e.g., [CUSTOM_ELEMENTS_SCHEMA, NO_ERRORS_SCHEMA])

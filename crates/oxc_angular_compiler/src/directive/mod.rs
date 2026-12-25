@@ -65,7 +65,7 @@ pub use definition::{DirectiveDefinitions, generate_directive_definitions};
 pub(crate) use dts_type::{quote as ts_string_literal, quote_literal as quote_string_literal};
 #[cfg(feature = "cross_file_elision")]
 pub(crate) use evaluator::{
-    Budget, DeclarationKind, ImportValueResolver, StaticValue, TransformFunction,
+    Budget, DeclarationKind, ImportValueResolver, MAX_DEPTH, StaticValue, TransformFunction,
     imported_transform_type, is_es_global,
 };
 pub(crate) use evaluator::{

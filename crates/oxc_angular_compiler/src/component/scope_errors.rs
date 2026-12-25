@@ -555,7 +555,7 @@ pub(super) fn provider_errors<'a>(
             );
         }
     }
-    let evaluator = Evaluator::this_file(consts);
+    let evaluator = Evaluator::this_file(consts).without_forward_refs();
     let value = evaluator.evaluate(expr);
     if !matches!(value, Value::Array(_)) {
         return std::vec::Vec::new();

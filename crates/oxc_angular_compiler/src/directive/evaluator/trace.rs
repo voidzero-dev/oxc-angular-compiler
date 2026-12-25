@@ -20,7 +20,8 @@ use oxc_span::{GetSpan, Span};
 use oxc_syntax::operator::{BinaryOperator, LogicalOperator, UnaryOperator};
 
 use super::{
-    Builtin, Evaluator, Frame, Key, PathKey, RefKind, Value, Variable, returned, value_node_span,
+    Builtin, Evaluator, Frame, Key, NamespaceBlock, PathKey, RefKind, Value, Variable, returned,
+    value_node_span,
 };
 use crate::diagnostics::FatalError;
 use crate::ng_module::module_with_providers::{OutsideCall, evaluated, has_module_type};
@@ -373,11 +374,27 @@ impl<'a> Tracer<'_, '_, 'a> {
         place: &Rc<Place<'a>>,
         depth: u16,
     ) -> Option<Why> {
+        if let Some(mut blocks) = self.valueless_namespace(name, &place.frame) {
+            // Next to types only, TypeScript has no value for the name.
+            let has_alias = blocks.any(|block| !block.scope.aliases.is_empty());
+            return (!has_alias).then(|| Why::new(span, "Unknown reference."));
+        }
+        let scope = self.consts.scope();
+        let block = place.frame.block.and_then(|from| scope.declaring_block(from, name));
+        if !place.frame.bindings.contains_key(name)
+            && let Some(reference) = scope.declarations(block).aliases.get(name)
+            && scope.is_circular_alias(block, reference)
+        {
+            return Some(Why::new(span, "Unknown reference."));
+        }
         Some(self.why_part(&self.behind(name, place, depth)?, depth)?.within(span))
     }
 
     /// What `name` stands for: the initializer of a variable, or the argument of a call.
     fn behind(&self, name: &'a str, place: &Rc<Place<'a>>, depth: u16) -> Option<Part<'a>> {
+        if depth > DEPTH {
+            return None;
+        }
         if place.frame.bindings.contains_key(name) {
             let (call, function, caller) = place.call.as_ref()?;
             let index = function.params.items.iter().position(|param| {
@@ -451,6 +468,10 @@ impl<'a> Tracer<'_, '_, 'a> {
     ) -> Option<Why> {
         let value = self.eval(object, 0, &place.frame);
         match &value {
+            // ngtsc reads no member of a namespace.
+            value if is_dynamic(value) && self.has_only_aliases(object, &place.frame) => {
+                Some(Why::unknown(span))
+            }
             value if is_dynamic(value) => Some(self.why(object, place, depth)?.within(span)),
             // The name is of TypeScript's library, or of nothing: only what the
             // library declares has a place there.
@@ -496,6 +517,30 @@ impl<'a> Tracer<'_, '_, 'a> {
         }
     }
 
+    /// Whether `expr` names a namespace of this file that declares import-equals aliases, but no
+    /// value.
+    fn has_only_aliases(&self, expr: &Expression<'a>, frame: &Frame<'a>) -> bool {
+        let Expression::Identifier(id) = evaluated(expr) else { return false };
+        self.valueless_namespace(&id.name, frame)
+            .is_some_and(|mut blocks| blocks.any(|block| !block.scope.aliases.is_empty()))
+    }
+
+    /// The blocks of the namespace `name` of this file when it declares no value.
+    fn valueless_namespace(
+        &self,
+        name: &str,
+        frame: &Frame<'a>,
+    ) -> Option<impl Iterator<Item = &NamespaceBlock<'a>>> {
+        let scope = self.consts.scope();
+        let is_declared = frame.bindings.contains_key(name)
+            || frame.block.is_some_and(|from| scope.declaring_block(from, name).is_some());
+        let id = scope
+            .namespace_ids
+            .get(name)
+            .filter(|id| !is_declared && !scope.instantiated.contains(id))?;
+        Some(scope.blocks.iter().filter(move |block| block.namespace == *id))
+    }
+
     /// The member `key` of `object`, as written where this file declares it.
     fn part(
         &self,
@@ -536,7 +581,7 @@ impl<'a> Tracer<'_, '_, 'a> {
                     // ngtsc reads the declaration a shorthand names.
                     return match &p.value {
                         Expression::Identifier(id) if p.shorthand => {
-                            self.behind(id.name.as_str(), &place, depth)
+                            self.behind(id.name.as_str(), &place, depth + 1)
                         }
                         expr => Some(Part { expr, place, spread: None }),
                     };
@@ -555,6 +600,9 @@ impl<'a> Tracer<'_, '_, 'a> {
         place: &Rc<Place<'a>>,
         depth: u16,
     ) -> Option<Part<'a>> {
+        if depth > DEPTH {
+            return None;
+        }
         let mut index = index;
         for element in &array.elements {
             let count = match element {
@@ -564,7 +612,7 @@ impl<'a> Tracer<'_, '_, 'a> {
                         Value::Array(items) if index < items.len() => {
                             let (literal, place) = self.literal(expr, place, depth)?;
                             let Expression::ArrayExpression(array) = literal else { return None };
-                            return self.element(array, index, &place, depth);
+                            return self.element(array, index, &place, depth + 1);
                         }
                         Value::Array(items) => items.len(),
                         _ if index == 0 => {

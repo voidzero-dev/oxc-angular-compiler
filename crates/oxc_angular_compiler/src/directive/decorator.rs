@@ -379,6 +379,8 @@ pub struct StringConsts<'a> {
     /// The classes of the file whose decorators have an error (see
     /// [`FailedClasses`]).
     failed_classes: std::rc::Rc<FailedClasses>,
+    /// See [`Self::take_circular`].
+    circular: std::rc::Rc<std::cell::RefCell<std::vec::Vec<Span>>>,
 }
 
 /// The classes of a file whose decorators ngtsc can't analyze, by their spans.
@@ -469,6 +471,21 @@ impl<'a> StringConsts<'a> {
             writes_dts: true,
             host_values: std::cell::RefCell::new(HashMap::default()),
             failed_classes: std::rc::Rc::default(),
+            circular: std::rc::Rc::default(),
+        }
+    }
+
+    /// Where the expressions of the file are that were evaluated and whose value needs itself (see
+    /// [`Evaluator::is_circular`]).
+    pub(crate) fn take_circular(&self) -> std::vec::Vec<Span> {
+        self.circular.take()
+    }
+
+    #[cold]
+    pub(super) fn found_circular(&self, span: Span) {
+        let mut circular = self.circular.borrow_mut();
+        if !circular.contains(&span) {
+            circular.push(span);
         }
     }
 
@@ -495,6 +512,7 @@ impl<'a> StringConsts<'a> {
             writes_dts: self.writes_dts,
             host_values: std::cell::RefCell::default(),
             failed_classes: std::rc::Rc::clone(&self.failed_classes),
+            circular: std::rc::Rc::clone(&self.circular),
         }
     }
 
@@ -770,6 +788,7 @@ pub fn collect_string_consts<'a>(
         writes_dts: true,
         host_values: std::cell::RefCell::new(HashMap::default()),
         failed_classes: std::rc::Rc::default(),
+        circular: std::rc::Rc::default(),
     };
     loop {
         let before = map.strings.len();

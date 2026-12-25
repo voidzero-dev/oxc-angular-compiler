@@ -35,8 +35,8 @@ use rustc_hash::{FxHashMap, FxHashSet};
 use super::defer_resolver::{ClassUse, declared_class_selector, decorated_class_selector};
 use super::{AngularVersion, FileInfo, ImportedName};
 use crate::directive::{
-    Budget, DeclarationKind, Evaluator, ForeignRef, ImportValueResolver, RefKind, StaticValue,
-    StringConsts, TransformFunction, Value,
+    Budget, DeclarationKind, Evaluator, ForeignRef, ImportValueResolver, MAX_DEPTH, RefKind,
+    StaticValue, StringConsts, TransformFunction, Value,
 };
 use crate::ng_module::module_with_providers::OutsideCall;
 use crate::util::exports_every_declaration;
@@ -224,11 +224,13 @@ struct Inner {
     /// [`Self::standalone_directive_selector`]).
     selector_memo: RefCell<SelectorMemo>,
     /// Exports whose evaluation is in progress (circular `const` chains —
-    /// `a.A = b.B; b.B = a.A` — resolve the cycle edge to opaque).
+    /// `a.A = b.B; b.B = a.A`).
     evaluating_values: RefCell<FxHashSet<(String, String)>>,
     /// The address on the stack where [`Self::within_stack`] was called first,
     /// while that call lasts.
     stack_start: Cell<Option<usize>>,
+    /// How many calls of functions of other files are being evaluated, each in the one before.
+    calls: Cell<u16>,
     /// Files read to resolve exported values, so build tools can watch them.
     value_dependencies: RefCell<FxHashSet<String>>,
     /// The same, for the files [`Self::resolve_types`] gave (those of packages
@@ -779,6 +781,7 @@ impl CrossFileAnalyzer {
                 selector_memo: RefCell::new(FxHashMap::default()),
                 evaluating_values: RefCell::new(FxHashSet::default()),
                 stack_start: Cell::new(None),
+                calls: Cell::new(0),
                 value_dependencies: RefCell::new(FxHashSet::default()),
                 resolved_files: RefCell::new(FileSet::default()),
                 this: this.clone(),
@@ -1285,7 +1288,6 @@ impl Inner {
     /// The value `name` binds to in `file`, direct or through re-exports.
     fn export_value_at(&self, file: &str, name: &str) -> Option<StaticValue> {
         let (mut file, mut name) = (file.to_string(), name.to_string());
-        // A circular chain has no value.
         let mut seen = FxHashSet::default();
         while seen.insert((file.clone(), name.clone())) {
             let (exporting, export) = self.value_export(&file, &name)?;
@@ -1318,7 +1320,8 @@ impl Inner {
                 None => return Some(reference(next, Vec::new())),
             }
         }
-        None
+        // `export {a} from './b'` in `a.ts`, and `export {a} from './a'` in `b.ts`.
+        Some(StaticValue::Circular)
     }
 
     /// How `file` exports `name`: itself, or the first `export *` that has it,
@@ -1343,7 +1346,7 @@ impl Inner {
     }
 
     /// The value `name` of `file_path` has, from [`Self::value_memo`] or from
-    /// `evaluate`. `None` when evaluating it needs the value itself.
+    /// `evaluate`.
     fn memoized(
         &self,
         file_path: &str,
@@ -1360,9 +1363,9 @@ impl Inner {
             return cached.clone();
         }
         if !self.evaluating_values.borrow_mut().insert(key.clone()) {
-            return None; // const cycle back to this export
+            return Some(StaticValue::Circular);
         }
-        let evaluate = || self.within_stack(evaluate);
+        let evaluate = || self.value_within_stack(evaluate);
         let (value, package) = match package {
             Some(file) => {
                 let (value, is_fixed) = self.read_of_package(evaluate);
@@ -1370,7 +1373,16 @@ impl Inner {
             }
             None => (evaluate(), None),
         };
-        self.evaluating_values.borrow_mut().remove(&key);
+        let is_outermost = {
+            let mut evaluating = self.evaluating_values.borrow_mut();
+            evaluating.remove(&key);
+            evaluating.is_empty()
+        };
+        // What needs one of the others that are being evaluated may still have a value when nothing
+        // needs it for theirs.
+        if matches!(value, Some(StaticValue::Circular)) && !is_outermost {
+            return value;
+        }
         match package {
             Some(file) => self.modules.add_value(file, &key.1, value.as_ref()),
             None => {
@@ -1396,6 +1408,15 @@ impl Inner {
         let found = read();
         self.stack_start.set(outermost);
         found
+    }
+
+    /// [`Self::within_stack`] for a value: ngtsc's evaluator recurses there too, and overflows its
+    /// stack on far fewer files.
+    fn value_within_stack(
+        &self,
+        read: impl FnOnce() -> Option<StaticValue>,
+    ) -> Option<StaticValue> {
+        self.within_stack(|| Some(read())).unwrap_or(Some(StaticValue::Circular))
     }
 
     /// What `read` gives of a package, and whether that is the same for all
@@ -1439,7 +1460,7 @@ impl Inner {
             self.parsed_file(&target.file)?.with(|allocator, program, consts| {
                 let evaluator = Evaluator::with_forward_refs(consts);
                 let object = declaration_value(&evaluator, allocator, program, &target.path)?;
-                evaluator.follow(object, [key]).as_static(&target.file, consts)
+                evaluator.to_static(&evaluator.follow(object, [key]), &target.file)
             })
         })
     }
@@ -1451,13 +1472,20 @@ impl Inner {
         args: &[StaticValue],
         budget: &Budget,
     ) -> Option<StaticValue> {
-        self.within_stack(|| {
+        let calls = self.calls.get();
+        if calls > MAX_DEPTH {
+            return Some(StaticValue::Circular);
+        }
+        self.calls.set(calls + 1);
+        let value = self.value_within_stack(|| {
             self.parsed_file(&target.file)?.with(|allocator, program, consts| {
                 let evaluator = Evaluator::with_forward_refs(consts);
                 let callee = declaration_value(&evaluator, allocator, program, &target.path)?;
-                evaluator.call_with(&callee, args, budget).as_static(&target.file, consts)
+                evaluator.to_static(&evaluator.call_with(&callee, args, budget), &target.file)
             })
-        })
+        });
+        self.calls.set(calls);
+        value
     }
 
     /// See [`ImportValueResolver::transform_function`].
@@ -1505,9 +1533,9 @@ impl Inner {
             if local == "default" {
                 return self
                     .find_default_expr(&program.body)
-                    .and_then(|expr| evaluator.evaluate(expr).as_static(file_path, consts));
+                    .and_then(|expr| evaluator.to_static(&evaluator.evaluate(expr), file_path));
             }
-            evaluator.evaluate_name(allocator.alloc_str(local)).as_static(file_path, consts)
+            evaluator.to_static(&evaluator.evaluate_name(allocator.alloc_str(local)), file_path)
         })
     }
 
