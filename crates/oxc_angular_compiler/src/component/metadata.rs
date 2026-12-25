@@ -346,9 +346,12 @@ impl AngularVersion {
 
     /// Check if `extends A` is a use of an import that `deferredImports` names,
     /// so the import stays (`DeferredSymbolTracker` in compiler-cli): since
-    /// 22.1.2.
+    /// 22.1.2 and 22.2.0-next.2.
     pub fn tracks_extends_of_deferred_imports(&self) -> bool {
-        self.cmp_release(&Self::new(22, 1, 2)).is_ge()
+        self.fixed_since(&[
+            Self::new(22, 1, 2),
+            Self::new(22, 2, 0).with_prerelease(Prerelease::Next(2)),
+        ])
     }
 
     /// Check if a constructor parameter's type is written through the file's own
@@ -409,9 +412,12 @@ impl AngularVersion {
     }
 
     /// Check if an enum member without an initializer has its index for a
-    /// value in decorator metadata, not `undefined` (v19.1.5+).
+    /// value in decorator metadata, not `undefined` (v19.1.5+ / v19.2.0-next.2+).
     pub(crate) fn numbers_enum_members(&self) -> bool {
-        self.cmp_release(&Self::new(19, 1, 5)).is_ge()
+        self.fixed_since(&[
+            Self::new(19, 1, 5),
+            Self::new(19, 2, 0).with_prerelease(Prerelease::Next(2)),
+        ])
     }
 
     /// Check if the type of a `declare const X: typeof ns.Y` is read
@@ -1169,9 +1175,12 @@ impl AngularVersion {
 
     /// Check if a definition lists `ɵɵInputTransformsFeature` for an input with
     /// a transform. The runtime of these versions runs the transforms only
-    /// through it. Removed in 19.1.7.
+    /// through it. Removed in 19.1.7 and 19.2.0-rc.0.
     pub fn needs_input_transforms_feature(&self) -> bool {
-        self.cmp_release(&Self::new(19, 1, 7)).is_lt()
+        !self.fixed_since(&[
+            Self::new(19, 1, 7),
+            Self::new(19, 2, 0).with_prerelease(Prerelease::Rc(0)),
+        ])
     }
 
     /// Check if a directive with a `ɵngControlCreate` method gets

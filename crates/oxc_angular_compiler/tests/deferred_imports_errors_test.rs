@@ -148,8 +148,12 @@ fn extends_uses_an_import_since_22_1_2() {
     let import = "import {A} from './a';";
     let source =
         app(import, "deferredImports: [A]", "@defer {<a-cmp/>}") + "class X extends A {}\n";
-    assert_eq!(errors_with(&source, &version("22.1.0")), Vec::<String>::new());
-    assert_eq!(errors_with(&source, &version("22.1.8")), [stays(import)]);
+    for before in ["22.1.0", "22.2.0-next.1"] {
+        assert_eq!(errors_with(&source, &version(before)), Vec::<String>::new(), "{before}");
+    }
+    for since in ["22.1.8", "22.2.0-next.2"] {
+        assert_eq!(errors_with(&source, &version(since)), [stays(import)], "{since}");
+    }
 }
 
 #[test]

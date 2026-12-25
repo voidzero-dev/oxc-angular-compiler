@@ -388,14 +388,15 @@ fn definitions(source: &str, version: &str) -> String {
 
 /// Up to 19.1.6 the runtime runs a decorator input's transform only with
 /// `ɵɵInputTransformsFeature`. Compared with @angular/compiler-cli@19.0.0 and
-/// 19.2.17; the published compilers drop it between 19.1.6 and 19.1.7.
+/// 19.2.17; the published compilers drop it between 19.1.6 and 19.1.7, and between
+/// 19.2.0-next.3 and 19.2.0-rc.0.
 #[test]
 fn input_transforms_feature_before_19_1_7() {
     let source = "import { Component, Directive, Input, booleanAttribute } from '@angular/core';
 @Directive({ selector: '[a]' }) export class A { @Input({ transform: booleanAttribute }) b: any; }
 @Component({ selector: 'b-b', template: '' }) export class B { @Input({ transform: booleanAttribute }) b: any; ngOnChanges() {} }
 @Directive({ selector: '[c]' }) export class C { @Input() b: any; }";
-    for version in ["19.0.0", "19.1.6"] {
+    for version in ["19.0.0", "19.1.6", "19.2.0-next.3"] {
         let code = definitions(source, version);
         assert_has(
             &code,
@@ -404,7 +405,7 @@ fn input_transforms_feature_before_19_1_7() {
         assert_has(&code, "features:[i0.ɵɵInputTransformsFeature,i0.ɵɵNgOnChangesFeature]");
         assert_has(&code, r#"type:C,selectors:[["","c",""]],inputs:{b:"b"}}"#);
     }
-    for version in ["19.1.7", "22.3.3"] {
+    for version in ["19.1.7", "19.2.0-rc.0", "22.3.3"] {
         assert_lacks(&definitions(source, version), "InputTransformsFeature");
     }
 }

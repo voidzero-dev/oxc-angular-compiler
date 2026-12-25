@@ -211,7 +211,7 @@ fn a_declaration_with_no_value_is_a_reference_to_it() {
 /// `visitType` learned to read `typeof ns.X` in 21.0.7 and 21.1.0-rc.0,
 /// references to classes and `import('...')` in 22.0.0-rc.2, and types in
 /// parentheses and intersections in 22.3.0-next.0. An enum member without an
-/// initializer has a value since 19.1.5.
+/// initializer has a value since 19.1.5 and 19.2.0-next.2.
 #[test]
 fn the_types_that_a_version_reads() {
     let dir = consts();
@@ -228,6 +228,8 @@ fn the_types_that_a_version_reads() {
         ("21.2.0", "TQ2", Ok("ns-in")),
         ("21.0.0", "TQ2", Err("Value is a reference to 'TQ2'.")),
         ("19.2.17", "`a-${N.D}`", Ok("a-3")),
+        ("19.2.0-next.2", "`a-${N.D}`", Ok("a-3")),
+        ("19.2.0-next.1", "`a-${N.D}`", Ok("a-undefined")),
         ("19.0.0", "`a-${N.D}`", Ok("a-undefined")),
         ("19.0.0", "TYPED", Ok("lib-t")),
         ("19.0.0", "TUPN[1]", Ok("n-two")),
