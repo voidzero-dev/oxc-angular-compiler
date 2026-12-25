@@ -41,13 +41,19 @@ struct DeferInfo {
 /// Resolves target names for defer blocks.
 ///
 /// This phase:
-/// 1. Collects all local references (#refName) from elements in each view
+/// 1. Collects all local references (#refName) from elements, containers and templates in each view
 /// 2. For each DeferOnOp with a target_name, resolves it to a target_xref
 /// 3. For null target_name, defaults to first element in placeholder/main view
 /// 4. Handles HYDRATE modifier by searching main view instead of placeholder
 pub fn resolve_defer_target_names(job: &mut ComponentCompilationJob<'_>) {
+    let has_defer =
+        job.all_views().any(|view| view.create.iter().any(|op| matches!(op, CreateOp::Defer(_))));
+    if !has_defer {
+        return;
+    }
+
     let mut diagnostics = Vec::new();
-    // Collect local refs per view - maps ref name to (xref, slot)
+    // Collect local refs per view - maps ref name to its element, container or template
     // Only include refs with empty target (matching TS: if (ref.target !== "") continue;)
     let view_refs: FxHashMap<XrefId, FxHashMap<String, TargetInfo>> = job
         .all_views()
@@ -55,23 +61,12 @@ pub fn resolve_defer_target_names(job: &mut ComponentCompilationJob<'_>) {
             let refs: FxHashMap<String, TargetInfo> = view
                 .create
                 .iter()
-                .flat_map(|op| -> Vec<(String, TargetInfo)> {
-                    // Extract local refs from elements - only those with empty target
-                    match op {
-                        CreateOp::ElementStart(el) => el
-                            .local_refs
-                            .iter()
-                            .filter(|lr| lr.target.is_empty())
-                            .map(|lr| (lr.name.to_string(), TargetInfo { xref: el.xref }))
-                            .collect(),
-                        CreateOp::Element(el) => el
-                            .local_refs
-                            .iter()
-                            .filter(|lr| lr.target.is_empty())
-                            .map(|lr| (lr.name.to_string(), TargetInfo { xref: el.xref }))
-                            .collect(),
-                        _ => vec![],
-                    }
+                .filter_map(CreateOp::element_or_container)
+                .flat_map(|(xref, local_refs)| {
+                    local_refs
+                        .iter()
+                        .filter(|lr| lr.target.is_empty())
+                        .map(move |lr| (lr.name.to_string(), TargetInfo { xref }))
                 })
                 .collect();
             (view.xref, refs)
@@ -83,38 +78,16 @@ pub fn resolve_defer_target_names(job: &mut ComponentCompilationJob<'_>) {
         job.views.iter().filter_map(|(xref, view)| view.parent.map(|p| (*xref, p))).collect();
 
     // Collect first element/container in each view for null target_name handling.
-    // Angular checks `hasConsumesSlotTrait(op) && (isElementOrContainerOp(op) || op.kind === Projection)`.
-    // The consumes_slot_trait check ensures we only target ops that actually consume a slot.
+    // Angular checks `hasConsumesSlotTrait(op) && (isElementOrContainerOp(op) || op.kind === Projection)`;
+    // all of these ops consume a slot.
     let first_elements: FxHashMap<XrefId, TargetInfo> = job
         .all_views()
         .filter_map(|view| {
-            for op in view.create.iter() {
-                // Check both consumes_slot_trait AND is element/container/projection
-                // This matches Angular's: hasConsumesSlotTrait(placeholderOp) &&
-                //   (isElementOrContainerOp(placeholderOp) || placeholderOp.kind === OpKind.Projection)
-                if !has_consumes_slot_trait(op) {
-                    continue;
-                }
-                match op {
-                    CreateOp::ElementStart(el) => {
-                        return Some((view.xref, TargetInfo { xref: el.xref }));
-                    }
-                    CreateOp::Element(el) => {
-                        return Some((view.xref, TargetInfo { xref: el.xref }));
-                    }
-                    CreateOp::ContainerStart(c) => {
-                        return Some((view.xref, TargetInfo { xref: c.xref }));
-                    }
-                    CreateOp::Container(c) => {
-                        return Some((view.xref, TargetInfo { xref: c.xref }));
-                    }
-                    CreateOp::Projection(p) => {
-                        return Some((view.xref, TargetInfo { xref: p.xref }));
-                    }
-                    _ => {}
-                }
-            }
-            None
+            let xref = view.create.iter().find_map(|op| match op {
+                CreateOp::Projection(projection) => Some(projection.xref),
+                _ => op.element_or_container_xref(),
+            })?;
+            Some((view.xref, TargetInfo { xref }))
         })
         .collect();
 
@@ -219,26 +192,4 @@ pub fn resolve_defer_target_names(job: &mut ComponentCompilationJob<'_>) {
     }
 
     job.diagnostics.extend(diagnostics);
-}
-
-/// Checks if a create op consumes a slot.
-///
-/// This matches Angular's `hasConsumesSlotTrait` which is used when finding
-/// the first element in a placeholder view for null target_name handling.
-fn has_consumes_slot_trait(op: &CreateOp<'_>) -> bool {
-    matches!(
-        op,
-        CreateOp::ElementStart(_)
-            | CreateOp::Element(_)
-            | CreateOp::Template(_)
-            | CreateOp::Text(_)
-            | CreateOp::Pipe(_)
-            | CreateOp::Projection(_)
-            | CreateOp::RepeaterCreate(_)
-            | CreateOp::Defer(_)
-            | CreateOp::I18nStart(_)
-            | CreateOp::DeclareLet(_)
-            | CreateOp::ContainerStart(_)
-            | CreateOp::Container(_)
-    )
 }

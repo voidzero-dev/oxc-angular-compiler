@@ -11,7 +11,7 @@ use crate::ast::expression::AngularExpression;
 use crate::ast::html::HtmlBlockParameter;
 use crate::ast::r3::R3Variable;
 use crate::parser::expression::BindingParser;
-use crate::util::chars::is_js_whitespace;
+use crate::util::chars::{is_js_whitespace, js_trim};
 
 /// An error reported while parsing `@error` block parameters.
 pub struct BoundaryParamError {
@@ -34,13 +34,8 @@ pub struct BoundaryErrorParams<'a> {
     pub expression_errors: std::vec::Vec<BoundaryParamError>,
 }
 
-/// `String.prototype.trim`.
-fn js_trim(s: &str) -> &str {
-    s.trim_matches(is_js_whitespace)
-}
-
 /// Matches `IDENTIFIER_PATTERN` (`/^[$A-Z_][0-9A-Z_$]*$/i`).
-fn is_identifier(s: &str) -> bool {
+pub(super) fn is_identifier(s: &str) -> bool {
     let mut chars = s.chars();
     matches!(chars.next(), Some(c) if c.is_ascii_alphabetic() || c == '_' || c == '$')
         && chars.all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '$')
@@ -48,7 +43,7 @@ fn is_identifier(s: &str) -> bool {
 
 /// Matches `LET_PATTERN` (`/^let\s+([\S\s]*)/`), returning the offset and text of the
 /// captured group.
-fn match_let(s: &str) -> Option<(usize, &str)> {
+pub(super) fn match_let(s: &str) -> Option<(usize, &str)> {
     let rest = s.strip_prefix("let")?;
     let trimmed = rest.trim_start_matches(is_js_whitespace);
     if trimmed.len() == rest.len() {

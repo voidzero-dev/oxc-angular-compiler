@@ -12,17 +12,13 @@
 //! whitespace and parentheses, which the two emitters place differently) and
 //! its `.d.ts` members (ignoring whitespace, whose layout TypeScript's printer
 //! derives from source positions).
-//!
-//! One deliberate difference: when ngtsc types an `ngAcceptInputType_*` with a
-//! type from another module (`i1.Foo`, plus an `import * as i1` it adds to the
-//! `.d.ts`), oxc writes `unknown`. Aliases numbered per source file can't be
-//! merged safely into bundled declaration files; `i0` (`@angular/core`) is
-//! always imported, so those types are kept.
 
 use std::collections::{BTreeMap, HashMap};
 
 use oxc_allocator::Allocator;
-use oxc_angular_compiler::{TransformOptions, TransformResult, transform_angular_file};
+use oxc_angular_compiler::{
+    AngularVersion, TransformOptions, TransformResult, transform_angular_file,
+};
 use serde_json::Value;
 
 const FIXTURES: &str = include_str!("fixtures/decorator_metadata_ngtsc.json");
@@ -175,24 +171,16 @@ fn oxc_classes(
     classes
 }
 
-/// `staticngAcceptInputType_x:<type>;` becomes `...:unknown;` when `<type>`
-/// references a module other than `@angular/core` (see the module docs).
-fn accept_type_without_other_modules(key: &str, expected: &str) -> String {
-    let other_module = expected.match_indices('i').any(|(at, _)| {
-        let before = expected[..at].chars().last();
-        let digits: String = expected[at + 1..].chars().take_while(char::is_ascii_digit).collect();
-        !before.is_some_and(|c| c.is_alphanumeric() || c == '_' || c == '$')
-            && !digits.is_empty()
-            && digits != "0"
-            && expected[at + 1 + digits.len()..].starts_with('.')
-    });
-    if key.starts_with("dts:ngAcceptInputType_") && other_module {
-        let colon = expected.find(':').unwrap();
-        format!("{}:unknown;", &expected[..colon])
-    } else {
-        expected.to_string()
-    }
-}
+/// Fixtures with a name that no file of ngtsc's program declares, or that another file declares as
+/// a namespace. As a variable of another script it has a value, so that there is no error for it
+/// where only this file is read. What is told instead, if anything.
+const DECLARED_ELSEWHERE: [(&str, Option<(&str, &str)>); 5] = [
+    ("eval-unknownName", Some(("@Directive.inputs", "FOO"))),
+    ("eval-unknownNameElem", Some(("@Directive.inputs", "FOO"))),
+    ("shorthandRef-globalShorthandMissing", None),
+    ("transform-global-projectNamespaceMember", Some(("@Input", "AmbNs"))),
+    ("transform-global-member-undeclaredName_foo", Some(("@Input", "undeclaredName"))),
+];
 
 #[test]
 fn decorator_metadata_matches_ngtsc() {
@@ -212,9 +200,27 @@ fn decorator_metadata_matches_ngtsc() {
             &allocator,
             "test.ts",
             source,
-            Some(&TransformOptions::default()),
+            // The version the snapshot was taken with.
+            Some(&TransformOptions {
+                angular_version: Some(AngularVersion::new(22, 1, 7)),
+                ..TransformOptions::default()
+            }),
             None,
         );
+
+        let probe = name.strip_prefix("probe: ").unwrap_or(name);
+        if let Some((_, told)) = DECLARED_ELSEWHERE.iter().find(|(name, _)| *name == probe) {
+            let warnings: Vec<_> =
+                result.diagnostics.iter().map(|d| (d.severity, d.message.to_string())).collect();
+            let told = told.map(|(subject, name)| {
+                let message = format!(
+                    "{subject} depends on '{name}', which is declared outside of the file."
+                );
+                (oxc_diagnostics::Severity::Warning, message)
+            });
+            assert_eq!(warnings, Vec::from_iter(told), "{name}");
+            continue;
+        }
 
         let expected: Vec<&str> = fixture["diagnostics"]
             .as_array()
@@ -226,7 +232,7 @@ fn decorator_metadata_matches_ngtsc() {
             .diagnostics
             .iter()
             .filter(|d| d.severity == oxc_diagnostics::Severity::Error)
-            .map(|d| d.message.to_string())
+            .map(|d| without_docs_link(&d.message).to_string())
             .collect();
         if actual != expected {
             failures.push(format!(
@@ -300,8 +306,7 @@ fn decorator_metadata_matches_ngtsc() {
                 {
                     continue;
                 }
-                let expected = accept_type_without_other_modules(key, value.as_str().unwrap());
-                let expected = expected.as_str();
+                let expected = value.as_str().unwrap();
                 let actual =
                     oxc.get(class).and_then(|m| m.get(key)).map_or("<missing>", String::as_str);
                 let same = if key.starts_with("dts:") {
@@ -328,8 +333,13 @@ fn decorator_metadata_matches_ngtsc() {
 }
 
 fn transform(source: &str) -> TransformResult {
+    transform_for(source, None)
+}
+
+fn transform_for(source: &str, angular_version: Option<AngularVersion>) -> TransformResult {
     let allocator = Allocator::default();
-    transform_angular_file(&allocator, "test.ts", source, Some(&TransformOptions::default()), None)
+    let options = TransformOptions { angular_version, ..TransformOptions::default() };
+    transform_angular_file(&allocator, "test.ts", source, Some(&options), None)
 }
 
 /// Each error's message and the source text it points at.
@@ -386,7 +396,7 @@ export class Dir {{}}
         let result = transform(&source);
         let message = format!(
             "@Directive.{field} depends on '{name}', which is imported from another module. \
-             OXC compiles one file at a time and cannot evaluate values from other files."
+             OXC reads the values of other files only with `resolveImportedValues`."
         );
         assert_eq!(errors(&result, &source), vec![(message, span.to_string())], "{meta}");
     }
@@ -442,7 +452,7 @@ export class Dir {{
             );
             let message = format!(
                 "{subject} depends on '{name}', which is imported from another module. \
-                 OXC compiles one file at a time and cannot evaluate values from other files."
+                 OXC reads the values of other files only with `resolveImportedValues`."
             );
             assert_eq!(errors(&transform(&source), &source), vec![(message, span)], "{source}");
         }
@@ -498,7 +508,7 @@ export class Dir {{
         );
         let message = format!(
             "@Input depends on '{name}', which is imported from another module. \
-             OXC compiles one file at a time and cannot evaluate values from other files."
+             OXC reads the values of other files only with `resolveImportedValues`."
         );
         assert_eq!(
             errors(&transform(&source), &source),
@@ -547,7 +557,45 @@ export class Dir {{
         );
         let message = format!(
             "@Output depends on '{name}', which is imported from another module. \
-             OXC compiles one file at a time and cannot evaluate values from other files."
+             OXC reads the values of other files only with `resolveImportedValues`."
+        );
+        assert_eq!(
+            errors(&transform(&source), &source),
+            vec![(message, span.to_string())],
+            "{member}"
+        );
+    }
+}
+
+/// The same for what `@HostBinding(...)` and `@HostListener(...)` bind, as in `host`.
+#[test]
+fn host_decorator_arguments_imported_from_another_module_are_reported() {
+    let cases = [
+        ("@HostBinding(NAME) x: any;", "@HostBinding", "NAME", "@HostBinding(NAME)"),
+        (
+            "@HostBinding(`attr.${NAME}`) x: any;",
+            "@HostBinding",
+            "NAME",
+            "@HostBinding(`attr.${NAME}`)",
+        ),
+        ("@HostListener(NAME) x() {}", "@HostListener", "NAME", "NAME"),
+        ("@HostListener('click', ARGS) x(a: any) {}", "@HostListener", "ARGS", "ARGS"),
+        ("@HostListener('click', [ns.NAME]) x(a: any) {}", "@HostListener", "NAME", "[ns.NAME]"),
+    ];
+    for (member, subject, name, span) in cases {
+        let source = format!(
+            "import {{Directive, HostBinding, HostListener}} from '@angular/core';
+import {{NAME, ARGS}} from './shared';
+import * as ns from './shared';
+@Directive({{selector: '[d]'}})
+export class Dir {{
+  {member}
+}}
+"
+        );
+        let message = format!(
+            "{subject} depends on '{name}', which is imported from another module. \
+             OXC reads the values of other files only with `resolveImportedValues`."
         );
         assert_eq!(
             errors(&transform(&source), &source),
@@ -830,8 +878,7 @@ fn evaluation_is_bounded() {
         }
         source + &class(&format!("X{}", n - 1))
     };
-    let unreadable =
-        "Failed to resolve @Directive.inputs to an array Value could not be determined statically.";
+    let overflow = "RangeError: Maximum call stack size exceeded";
     let cases = [
         // Long chains are evaluated one link at a time.
         (chain(3000, &|prev| format!("X{prev}")), None),
@@ -854,19 +901,16 @@ fn evaluation_is_bounded() {
             None,
         ),
         // Cycles and recursion.
-        (format!("{header}const A: any = B;\nconst B: any = A;\n{}", class("A")), Some(unreadable)),
-        (
-            format!("{header}function f(): any {{ return f(); }}\n{}", class("f()")),
-            Some(unreadable),
-        ),
+        (format!("{header}const A: any = B;\nconst B: any = A;\n{}", class("A")), Some(overflow)),
+        (format!("{header}function f(): any {{ return f(); }}\n{}", class("f()")), Some(overflow)),
         (
             format!(
                 "{header}function f(x: any): any {{ return x ? f(x) : f(x); }}\n{}",
                 class("f(1)")
             ),
-            Some(unreadable),
+            Some(overflow),
         ),
-        (format!("{header}class U {{ static a: any = U.a; }}\n{}", class("U.a")), Some(unreadable)),
+        (format!("{header}class U {{ static a: any = U.a; }}\n{}", class("U.a")), Some(overflow)),
         (format!("{header}enum E {{ A = E.A }}\n{}", class("[`${E.A}`]")), None),
         // ... also where a spread argument's elements were written.
         (
@@ -885,7 +929,7 @@ fn evaluation_is_bounded() {
                     .collect::<String>(),
                 class("A63")
             ),
-            Some(unreadable),
+            None,
         ),
         (
             format!(
@@ -914,6 +958,14 @@ fn evaluation_is_bounded() {
             None => assert!(messages.len() <= 1, "{messages:?}"),
         }
     }
+
+    // What is too large to be written has no error, but isn't left out silently.
+    let list: String =
+        (1..64).map(|i| format!("const A{i} = [...A{0}, ...A{0}];\n", i - 1)).collect();
+    let result = transform(&format!("{header}const A0 = ['a'];\n{list}{}", class("A63")));
+    let [warning] = &result.diagnostics[..] else { panic!("{:?}", result.diagnostics) };
+    assert_eq!(warning.severity, oxc_diagnostics::Severity::Warning);
+    assert_eq!(warning.message, "@Directive.inputs has a value that OXC can't evaluate.");
 }
 
 /// ngtsc emits the method's bare name for `transform: Utils.coerce` (a static
@@ -934,22 +986,51 @@ export class Dir { @Input({transform: Utils.coerce}) x: any; }";
 }
 
 /// A transform read through a namespace import (`core.booleanAttribute`):
-/// ngtsc 22.1.7 reports that it can't reference it, at the declaration in
-/// @angular/core's `.d.ts`, which the snapshot can't record (see
+/// before 22.3.2 ngtsc reports that it can't reference it, at the declaration
+/// in @angular/core's `.d.ts`, which the snapshot can't record (see
 /// `probe: eval-nsImportMember`). oxc reports it on the expression.
+///
+/// Since 22.3.2 `ns.f` itself is a name for it, wherever in the file it is
+/// written. `f['x']` and a member of a variable that holds the module aren't,
+/// but a variable that holds the function is one in every version.
 #[test]
-fn namespace_imported_transform_cannot_be_referenced() {
-    let source = "import {Directive, Input} from '@angular/core';
+fn namespace_imported_transform_is_referenced_by_its_expression() {
+    let error = |at: &str| {
+        let message = "Input transform function could not be referenced \
+                       Value is a reference to 'booleanAttribute'.";
+        vec![(message.to_string(), at.to_string())]
+    };
+    for (before, transform, compiled, old, new) in [
+        ("", "core.booleanAttribute", "core.booleanAttribute", true, false),
+        ("", "core['booleanAttribute']", "", true, true),
+        ("const o = { f: core.booleanAttribute };", "o.f", "o.f", true, false),
+        ("const n = core;", "n.booleanAttribute", "", true, true),
+        ("const t = core.booleanAttribute;", "t", "t", false, false),
+        ("const n = core, t = n['booleanAttribute'];", "t", "t", false, false),
+    ] {
+        let source = format!(
+            "import {{Directive, Input}} from '@angular/core';
 import * as core from '@angular/core';
-@Directive({selector: '[d]'})
-export class Dir { @Input({transform: core.booleanAttribute}) v: any; }
-";
-    let message = "Input transform function could not be referenced \
-                   Value is a reference to 'booleanAttribute'.";
-    assert_eq!(
-        errors(&transform(source), source),
-        vec![(message.to_string(), "core.booleanAttribute".to_string())]
-    );
+{before}
+@Directive({{selector: '[d]'}})
+export class Dir {{ @Input({{transform: {transform}}}) v: any; }}
+"
+        );
+        for (version, fails) in [
+            (Some(AngularVersion::new(22, 2, 0)), old),
+            (Some(AngularVersion::new(22, 3, 2)), new),
+            (None, new),
+        ] {
+            let result = transform_for(&source, version);
+            if fails {
+                assert_eq!(errors(&result, &source), error(transform), "{version:?} {source}");
+            } else {
+                assert_eq!(errors(&result, &source), vec![], "{version:?} {source}");
+                let inputs = format!(r#"inputs:{{v:[2,"v","v",{compiled}]}}"#);
+                assert!(strip(&result.code).contains(&inputs), "{}", result.code);
+            }
+        }
+    }
 }
 
 /// A transform declared in another file (an import, a namespace member or a
@@ -1022,28 +1103,22 @@ fn file_namespaces_and_aliases_are_not_assumed_to_be_global_functions() {
     assert!(strip(&result.code).contains(r#"inputs:{x:[2,"x","x",f]}"#), "{}", result.code);
 }
 
-/// A shorthand `{ transform }` naming a global is looked up through
-/// TypeScript's shorthand symbol, which ngtsc 22.1.7 never accepts as a
-/// transform: "could not be determined statically" when nothing declares
-/// it, and an error about the declaration when a lib or `.d.ts` does (at
-/// that declaration). So unlike `transform: atob`, it isn't assumed to be a
-/// function.
+/// A shorthand `{ transform }` naming a global is assumed to be a function, like
+/// `transform: atob`: with `declare function transform(value: string): number;`
+/// in another file, ngtsc 19.2.17, 20.3.0, 21.2.0 and 22.3.4 compile it to
+/// `[2, "x", "x", transform]`. When nothing declares it, they have an error.
 #[test]
-fn shorthand_transform_naming_a_global_is_rejected() {
+fn shorthand_transform_naming_a_global_is_taken_for_a_function() {
     let source = "import {Directive} from '@angular/core';
 @Directive({selector: '[d]', inputs: [{name: 'x', transform}]})
 export class Dir {
   x!: any;
 }
 ";
-    assert_eq!(
-        errors(&transform(source), source),
-        vec![(
-            "Input transform must be a function Value could not be determined statically."
-                .to_string(),
-            "transform".to_string()
-        )]
-    );
+    let result = transform(source);
+    assert!(result.diagnostics.is_empty(), "{:?}", result.diagnostics);
+    let code = strip(&result.code);
+    assert!(code.contains(r#"inputs:{x:[2,"x","x",transform]}"#), "{code}");
 }
 
 /// A global declared outside the file (`window`, `atob`, `document`, ... from
@@ -1290,7 +1365,7 @@ export class Cmp {{
         );
         let message = format!(
             "{subject} depends on '{name}', which is imported from another module. \
-             OXC compiles one file at a time and cannot evaluate values from other files."
+             OXC reads the values of other files only with `resolveImportedValues`."
         );
         assert_eq!(
             errors(&transform(&source), &source),
@@ -1330,7 +1405,7 @@ export class Cmp {{
         let name = if subject.ends_with("predicate") { "SEL" } else { "FLAG" };
         let message = format!(
             "{subject} depends on '{name}', which is imported from another module. \
-             OXC compiles one file at a time and cannot evaluate values from other files."
+             OXC reads the values of other files only with `resolveImportedValues`."
         );
         assert_eq!(
             errors(&transform(&source), &source),
@@ -1448,6 +1523,11 @@ export class C {
 ";
     assert_eq!(
         errors(&transform(source), source),
-        vec![("@ViewChild options must be an object literal".to_string(), "OPTS".to_string())]
+        vec![(
+            "@ViewChild options must be an object literal. \
+             Find more at https://angular.dev/errors/NG1001"
+                .to_string(),
+            "OPTS".to_string()
+        )]
     );
 }

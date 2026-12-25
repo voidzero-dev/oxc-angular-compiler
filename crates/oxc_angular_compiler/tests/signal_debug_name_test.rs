@@ -5,7 +5,7 @@
 //! file. Expected texts are ngtsc 22.2.3's output, printed on one line.
 
 use oxc_allocator::Allocator;
-use oxc_angular_compiler::{TransformOptions, transform_angular_file};
+use oxc_angular_compiler::{AngularVersion, Prerelease, TransformOptions, transform_angular_file};
 
 fn transform(source: &str) -> String {
     transform_with(source, &TransformOptions::default())
@@ -326,10 +326,11 @@ export class Y {}
     assert_eq!(code.matches(&expected).count(), 2, "{code}");
 }
 
+/// The JIT `signalInputsTransform` keeps the name of the field, for its `debugName`, since
+/// 22.3.0-next.3. Compared with ngtsc 22.3.0-next.2, 22.3.0-next.3 and 22.3.4.
 #[test]
 fn jit_forced_class() {
-    let code = transform(
-        r"
+    let source = r"
 import { Component, ElementRef, Input, input, model, viewChild, signal } from '@angular/core';
 @Component({ jit: true, selector: 'x', template: '', providers: [{ provide: 'k', useFactory: () => { const fromJit = signal(0); return fromJit; } }] })
 export class X {
@@ -344,8 +345,19 @@ export class X {
 export default class {
   anon = input('a');
 }
-",
-    );
+";
+    let transform_for = |version: &str| {
+        let angular_version = AngularVersion::parse(version);
+        transform_with(source, &TransformOptions { angular_version, ..Default::default() })
+    };
+    for code in [transform(source), transform_for("22.3.0-next.3"), transform_for("22.3.4")] {
+        assert!(code.contains(&format!("name = input('a', {});", spread("name"))), "{code}");
+        assert!(
+            code.contains(&format!("req = input.required<string>({});", spread("req"))),
+            "{code}"
+        );
+    }
+    let code = transform_for("22.3.0-next.2");
     assert_parses(&code);
     // The decorator moves into `__decorate` with its debugName.
     let from_jit = format!("const fromJit = signal(0, {});", spread("fromJit"));
@@ -411,4 +423,149 @@ export class L { [/* c */ k] = signal(0); [ k2 // x
     // `node.name.getText()` keeps the comments inside the brackets.
     assert!(code.contains(&format!("signal(0, {})", spread("[/* c */ k]"))), "{code}");
     assert!(code.contains(&format!("signal(1, {})", spread("[ k2 // x\\n]"))), "{code}");
+}
+
+/// Before v21.0.1 the options of a signal are written twice.
+#[test]
+fn versions_that_write_the_options_twice() {
+    let source = "import { Component, computed, input, linkedSignal, signal } from '@angular/core';
+export const a = signal(0, {});
+export const b = linkedSignal({ source: a, computation: () => 1 });
+@Component({ selector: 'x-x', template: '', providers: [{ provide: a, useFactory: () => { const p = signal(1, { equal: eq }); return p; } }] })
+export class X {
+  d = input(0, { alias: 'dd' });
+  e = input.required({ alias: 'ee' });
+  f = input.required();
+  g = computed(() => 1, { equal: eq },);
+  h = signal();
+}
+";
+    let code = |version| {
+        let options = TransformOptions { angular_version: Some(version), ..Default::default() };
+        let code = transform_with(source, &options);
+        assert_parses(&code);
+        code.replace("/* @ts-ignore */ ", "").replace("/* istanbul ignore next */ ", "")
+    };
+    let expected = [
+        "a = signal(0, ...(ngDevMode ? [{ debugName: \"a\"}] : [{}]));".to_string(),
+        "b = linkedSignal(...(ngDevMode ? [{ debugName: \"b\", source: a, computation: () => 1 }] : [{ source: a, computation: () => 1 }]));".to_string(),
+        "const p = signal(1, ...(ngDevMode ? [{ debugName: \"p\", equal: eq }] : [{ equal: eq }])); return p;".to_string(),
+        "d = input(0, ...(ngDevMode ? [{ debugName: \"d\", alias: 'dd' }] : [{ alias: 'dd' }]));".to_string(),
+        "e = input.required(...(ngDevMode ? [{ debugName: \"e\", alias: 'ee' }] : [{ alias: 'ee' }]));".to_string(),
+        "f = input.required(...(ngDevMode ? [{ debugName: \"f\" }] : []));".to_string(),
+        "g = computed(() => 1, ...(ngDevMode ? [{ debugName: \"g\", equal: eq }] : [{ equal: eq }]),);".to_string(),
+        "h = signal(...(ngDevMode ? [undefined, { debugName: \"h\" }] : []));".to_string(),
+    ];
+    for version in [AngularVersion::new(20, 3, 36), AngularVersion::new(21, 0, 0)] {
+        let code = code(version);
+        for expected in &expected {
+            assert!(code.contains(expected), "expected `{expected}` in:\n{code}");
+        }
+    }
+    // Both take the other edits of the text.
+    #[cfg(feature = "cross_file_elision")]
+    {
+        let dir = tempfile::TempDir::new().unwrap();
+        let file = |name: &str| dir.path().join(name).to_str().unwrap().to_string();
+        std::fs::write(file("e.d.ts"), "export declare const enum E { One = 1 }\n").unwrap();
+        let source = "import { signal } from '@angular/core';
+import { E } from './e';
+export const a = signal(0, { equal: () => E.One });
+";
+        std::fs::write(file("a.ts"), source).unwrap();
+        let options = TransformOptions {
+            angular_version: Some(AngularVersion::new(21, 0, 0)),
+            resolve_imported_values: true,
+            ..Default::default()
+        };
+        let allocator = Allocator::default();
+        let result =
+            transform_angular_file(&allocator, &file("a.ts"), source, Some(&options), None);
+        let call = "signal(0, ...(ngDevMode ? [{ debugName: \"a\", equal: () => 1 /* E.One */ }] : \
+                    [{ equal: () => 1 /* E.One */ }]))";
+        assert!(result.code.contains(call), "{}", result.code);
+    }
+    // The next two gave a signal without options an object in production too.
+    let two = code(AngularVersion::new(21, 0, 2));
+    for expected in [
+        "a = signal(0, { ...(ngDevMode ? { debugName: \"a\" } : {}) });",
+        "d = input(0, { ...(ngDevMode ? { debugName: \"d\" } : {}), alias: 'dd' });",
+        "f = input.required({ ...(ngDevMode ? { debugName: \"f\" } : {}) });",
+        "h = signal(undefined, { ...(ngDevMode ? { debugName: \"h\" } : {}) });",
+    ] {
+        assert!(two.contains(expected), "expected `{expected}` in:\n{two}");
+    }
+    let three = code(AngularVersion::new(21, 0, 3));
+    assert!(three.contains("h = signal(...(ngDevMode ? [undefined, { debugName: \"h\" }] : []));"));
+    assert!(
+        three
+            .contains("d = input(0, { ...(ngDevMode ? { debugName: \"d\" } : {}), alias: 'dd' });")
+    );
+}
+
+/// The transform came with v20.1.0-next.0, and learned `linkedSignal`,
+/// `resource`, `httpResource`, required queries and `afterRenderEffect` later.
+/// Checked against the `@angular/compiler-cli` of each version.
+#[test]
+fn each_version_names_what_its_transform_knows() {
+    let source = "import { signal, linkedSignal, resource, viewChild, input, afterRenderEffect, Directive } from '@angular/core';
+import { httpResource } from '@angular/common/http';
+const a = signal(0);
+const b = linkedSignal(() => 1);
+const c = resource({ loader });
+const d = httpResource(() => '/x');
+const e = afterRenderEffect(() => {});
+@Directive({}) class C {
+  f = viewChild.required('x');
+  g = input.required();
+}
+";
+    let release = AngularVersion::new;
+    let next =
+        |major, minor, n| AngularVersion::new(major, minor, 0).with_prerelease(Prerelease::Next(n));
+    for (version, names) in [
+        (release(19, 2, 25), ""),
+        (release(20, 0, 7), ""),
+        (next(20, 1, 0), "ag"),
+        (release(20, 3, 2), "ag"),
+        (release(20, 3, 3), "abg"),
+        (next(21, 0, 5), "ag"),
+        (next(21, 0, 6), "abg"),
+        (release(21, 0, 0), "abg"),
+        (release(21, 0, 1), "abcdg"),
+        (next(21, 1, 0), "abcdg"),
+        (release(22, 0, 5), "abcdg"),
+        (release(22, 0, 6), "abcdfg"),
+        (next(22, 1, 4), "abcdg"),
+        (next(22, 1, 5), "abcdfg"),
+        (release(22, 2, 0), "abcdfg"),
+        (release(22, 2, 1), "abcdefg"),
+        (next(22, 3, 0), "abcdefg"),
+    ] {
+        let options =
+            TransformOptions { angular_version: Some(version), ..TransformOptions::default() };
+        let code = transform_with(source, &options);
+        let named: String =
+            ('a'..='g').filter(|name| code.contains(&format!("debugName: \"{name}\""))).collect();
+        assert_eq!(named, names, "{version:?}\n{code}");
+    }
+}
+
+/// ngtsc looks the function up by its source text to compare the module since
+/// 21.0.1, so a name written with an escape gets no `debugName`.
+#[test]
+fn a_function_name_with_an_escape_gets_no_debug_name() {
+    let source = r"
+import { signal, computed } from '@angular/core';
+const a = \u0073ignal(1);
+const b = computed(() => 2);
+";
+    let named = |version| {
+        let options = TransformOptions { angular_version: version, ..TransformOptions::default() };
+        let code = transform_with(source, &options);
+        ["a", "b"].map(|name| code.contains(&format!("debugName: \"{name}\"")))
+    };
+    assert_eq!(named(None), [false, true]);
+    assert_eq!(named(Some(AngularVersion::new(21, 0, 1))), [false, true]);
+    assert_eq!(named(Some(AngularVersion::new(21, 0, 0))), [true, true]);
 }

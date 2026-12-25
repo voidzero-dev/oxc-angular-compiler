@@ -110,8 +110,9 @@ pub fn generate_conditional_expressions(job: &mut ComponentCompilationJob<'_>) {
                         cond.context_value = context_value;
                     }
 
-                    // Clear the original conditions array, since we no longer need it, and don't
-                    // want it to affect subsequent phases (e.g. pipe creation).
+                    // Clear the original test and conditions, since we no longer need them, and
+                    // don't want them to affect subsequent phases (e.g. pipe creation).
+                    cond.test = None;
                     cond.conditions.clear();
                 }
             }

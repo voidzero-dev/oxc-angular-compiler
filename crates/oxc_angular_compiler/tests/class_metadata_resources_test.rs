@@ -9,7 +9,9 @@
 //! becomes `template: "<span>Test template</span>\n"`).
 
 use oxc_allocator::Allocator;
-use oxc_angular_compiler::{ResolvedResources, TransformOptions, transform_angular_file};
+use oxc_angular_compiler::{
+    AngularVersion, Prerelease, ResolvedResources, TransformOptions, transform_angular_file,
+};
 use std::collections::HashMap;
 
 /// Extract the `args` payload of the first `ɵsetClassMetadata` call.
@@ -714,18 +716,12 @@ export class CtorComponent {
     );
 }
 
-/// Spread elements in the source decorator literal (`@Component({ ...config, … })`)
-/// pass through verbatim to `setClassMetadata`. This is a known limitation: OXC
-/// doesn't statically evaluate the spread argument, so resource fields living
-/// inside the spread can leak past `componentNeedsResolution` at runtime.
-///
-/// Angular's reference impl operates on a `Map<string, ts.Expression>` already
-/// produced by the annotation handler, which has resolved spreads upstream.
-/// Until OXC has equivalent pre-extraction spread resolution, the safe behavior
-/// is "preserve unchanged" — anything else would risk losing genuine user data.
-/// This test locks that in so a future change can't silently regress it.
+/// ngtsc reads the metadata without its spreads (`reflectObjectLiteral`), for
+/// the compiled definition too, and rebuilds the decorator's argument from what
+/// it read when the component has resources. Without any, the argument is copied
+/// as written. Checked against `@angular/compiler-cli` 19.2.17 and 22.3.4.
 #[test]
-fn spread_elements_in_component_decorator_pass_through_unchanged() {
+fn spread_elements_are_dropped_next_to_resources() {
     let source = r#"
 import { Component } from '@angular/core';
 
@@ -747,17 +743,42 @@ export class SpreadComponent {}
     let metadata = extract_metadata_args(&code);
 
     assert!(
-        metadata.contains("...baseConfig"),
-        "Spread element must be preserved verbatim. Got:\n{metadata}"
+        metadata.contains("args:[{selector:\"test-cmp\",template:\"<p></p>\"}]"),
+        "Got:\n{metadata}"
     );
+
+    let source = source.replace("templateUrl: './tmpl.html'", "template: ''");
+    let resources = ResolvedResources { templates: HashMap::new(), styles: HashMap::new() };
+    let metadata = extract_metadata_args(&run_with_resources(&source, resources));
     assert!(
-        !metadata.contains("templateUrl"),
-        "templateUrl outside the spread must still be inlined. Got:\n{metadata}"
+        metadata.contains("args:[{...baseConfig,selector:\"test-cmp\",template:\"\"}]"),
+        "Got:\n{metadata}"
     );
-    assert!(
-        metadata.contains("template:\"<p></p>\""),
-        "Resolved template content must be present. Got:\n{metadata}"
-    );
+}
+
+/// ngtsc's `unwrapExpression`: the argument may be in parentheses or in an `as`
+/// cast.
+#[test]
+fn inlines_resources_of_a_wrapped_argument() {
+    for (before, after) in [("(", ")"), ("", " as any"), ("((", " as any) as Component)")] {
+        let source = format!(
+            "import {{ Component }} from '@angular/core';
+@Component({before}{{ selector: 'a', templateUrl: 'a.html', styleUrl: 'a.css' }}{after})
+export class A {{}}
+"
+        );
+        let resources = ResolvedResources {
+            templates: HashMap::from([("a.html".to_string(), "<b>hi</b>".to_string())]),
+            styles: HashMap::from([("a.css".to_string(), vec!["b{color:red}".to_string()])]),
+        };
+        let metadata = extract_metadata_args(&run_with_resources(&source, resources));
+        assert!(
+            metadata.contains(
+                "args:[{selector:\"a\",template:\"<b>hi</b>\",styles:[\"b{color:red}\"]}]"
+            ),
+            "{metadata}"
+        );
+    }
 }
 
 /// An unresolved `templateUrl` must produce a hard error (ngc parity:
@@ -792,13 +813,10 @@ export class ExternalComponent {}
         result.diagnostics
     );
     let rendered = format!("{:?}", result.diagnostics);
+    assert_eq!(result.diagnostics[0].code.to_string(), "NG2008");
     assert!(
-        rendered.contains("COMPONENT_RESOURCE_NOT_FOUND"),
-        "Error should carry the ngc-style code. Got: {rendered}"
-    );
-    assert!(
-        rendered.contains("ExternalComponent") && rendered.contains("./missing.component.html"),
-        "Error should name the component and the resource. Got: {rendered}"
+        rendered.contains("Could not find template file './missing.component.html'."),
+        "Error should name the resource. Got: {rendered}"
     );
 }
 
@@ -838,13 +856,10 @@ export class ExternalComponent {}
         "Inline template must not be used to compile the component"
     );
     let rendered = format!("{:?}", result.diagnostics);
+    assert_eq!(result.diagnostics[0].code.to_string(), "NG2008");
     assert!(
-        rendered.contains("COMPONENT_RESOURCE_NOT_FOUND"),
-        "Error should carry the ngc-style code. Got: {rendered}"
-    );
-    assert!(
-        rendered.contains("ExternalComponent") && rendered.contains("./missing.component.html"),
-        "Error should name the component and the resource. Got: {rendered}"
+        rendered.contains("Could not find template file './missing.component.html'."),
+        "Error should name the resource. Got: {rendered}"
     );
 }
 
@@ -876,43 +891,53 @@ export class StyledComponent {}
 
     assert!(result.has_errors(), "Unresolved styleUrl must error. Got: {:?}", result.diagnostics);
     let rendered = format!("{:?}", result.diagnostics);
+    assert_eq!(result.diagnostics[0].code.to_string(), "NG2008");
     assert!(
-        rendered.contains("COMPONENT_RESOURCE_NOT_FOUND") && rendered.contains("./missing.css"),
-        "Error should carry the code and the resource. Got: {rendered}"
+        rendered.contains("Could not find stylesheet file './missing.css'."),
+        "Error should name the resource. Got: {rendered}"
     );
 }
 
-/// An aliased `@Component` (`import { Component as Cmp }`) is compiled, but
-/// like ngtsc (`transformDecoratorResources` checks `dec.name`, the name it's
-/// written with) its `setClassMetadata` keeps `templateUrl` / `styleUrls`. A
-/// namespaced `@ng.Component` is named `Component`, so its resources are
-/// inlined. Checked against `@angular/compiler-cli` 22.1.7.
+/// An aliased `@Component` (`import { Component as Cmp }`) gets its resources
+/// inlined since 22.3.4: before, `transformDecoratorResources` compares the name
+/// as written, and `setClassMetadata` keeps `templateUrl` / `styleUrls`. A
+/// namespaced `@ng.Component` is always named `Component`. Checked against
+/// `@angular/compiler-cli` 22.1.7, 22.3.3 and 22.3.4.
 #[test]
-fn only_a_decorator_written_as_component_gets_its_resources_inlined() {
-    let resources = || ResolvedResources {
-        templates: HashMap::from([("a.html".to_string(), "<b>hi</b>".to_string())]),
-        styles: HashMap::from([("a.css".to_string(), vec!["b{color:red}".to_string()])]),
-    };
-    let source = |import: &str, decorator: &str| {
-        format!(
+fn an_aliased_component_gets_its_resources_inlined_since_22_3_4() {
+    let compile = |import: &str, decorator: &str, version: Option<AngularVersion>| {
+        let source = format!(
             "{import}\n@{decorator}({{selector: 'a-c', templateUrl: 'a.html', styleUrls: ['a.css']}})\nexport class A {{}}\n"
-        )
+        );
+        let resources = ResolvedResources {
+            templates: HashMap::from([("a.html".to_string(), "<b>hi</b>".to_string())]),
+            styles: HashMap::from([("a.css".to_string(), vec!["b{color:red}".to_string()])]),
+        };
+        let allocator = Allocator::default();
+        let options = TransformOptions { angular_version: version, ..TransformOptions::default() };
+        let result =
+            transform_angular_file(&allocator, "a.ts", &source, Some(&options), Some(&resources));
+        assert!(result.diagnostics.is_empty(), "{:?}", result.diagnostics);
+        extract_metadata_args(&result.code)
     };
+    let as_written = "args:[{selector:\"a-c\",templateUrl:\"a.html\",styleUrls:[\"a.css\"]}]";
+    let inlined = "args:[{selector:\"a-c\",template:\"<b>hi</b>\",styles:[\"b{color:red}\"]}]";
+    let next = |n| AngularVersion::new(22, 4, 0).with_prerelease(Prerelease::Next(n));
 
-    let aliased = extract_metadata_args(&run_with_resources(
-        &source("import { Component as Cmp } from '@angular/core';", "Cmp"),
-        resources(),
-    ));
-    assert!(aliased.contains("type:Cmp"), "{aliased}");
-    assert!(aliased.contains("templateUrl:\"a.html\""), "{aliased}");
-    assert!(aliased.contains("styleUrls:[\"a.css\"]"), "{aliased}");
+    for (version, args) in [
+        (Some(AngularVersion::new(19, 2, 17)), as_written),
+        (Some(AngularVersion::new(22, 3, 3)), as_written),
+        (Some(next(1)), as_written),
+        (Some(AngularVersion::new(22, 3, 4)), inlined),
+        (Some(next(2)), inlined),
+        (None, inlined),
+    ] {
+        let aliased = compile("import { Component as Cmp } from '@angular/core';", "Cmp", version);
+        assert!(aliased.contains("type:Cmp"), "{aliased}");
+        assert!(aliased.replace("\n      ", "").contains(args), "{version:?}: {aliased}");
 
-    let namespaced = extract_metadata_args(&run_with_resources(
-        &source("import * as ng from '@angular/core';", "ng.Component"),
-        resources(),
-    ));
-    assert!(namespaced.contains("type:ng.Component"), "{namespaced}");
-    assert!(namespaced.contains("template:\"<b>hi</b>\""), "{namespaced}");
-    assert!(namespaced.contains("styles:[\"b{color:red}\"]"), "{namespaced}");
-    assert!(!namespaced.contains("templateUrl"), "{namespaced}");
+        let namespaced = compile("import * as ng from '@angular/core';", "ng.Component", version);
+        assert!(namespaced.contains("type:ng.Component"), "{namespaced}");
+        assert!(namespaced.replace("\n      ", "").contains(inlined), "{version:?}: {namespaced}");
+    }
 }

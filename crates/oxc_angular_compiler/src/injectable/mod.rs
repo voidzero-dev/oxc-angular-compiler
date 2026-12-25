@@ -16,10 +16,12 @@ mod decorator;
 mod definition;
 mod metadata;
 
+pub(crate) use compiler::create_use_factory_wrapper;
 pub use compiler::{InjectableCompileResult, compile_injectable, compile_injectable_from_metadata};
 pub use decorator::{
     DependencyMetadata, InjectableMetadata, ProvidedInValue, UseClassMetadata, UseExistingMetadata,
-    UseFactoryMetadata, extract_injectable_metadata, find_injectable_decorator_span,
+    UseFactoryMetadata, UseValueMetadata, extract_injectable_metadata,
+    find_injectable_decorator_span,
 };
 pub(crate) use decorator::{extract_injectable_metadata_in, find_injectable_decorator};
 pub use definition::{

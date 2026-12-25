@@ -21,8 +21,11 @@
 
 #![cfg(feature = "cross_file_elision")]
 
+use std::collections::HashMap;
+
 use oxc_allocator::Allocator;
-use oxc_angular_compiler::{CompilationMode, TransformOptions, TransformResult};
+use oxc_angular_compiler::parser::{DepthLimits, with_depth_limits};
+use oxc_angular_compiler::{CompilationMode, ModuleCache, TransformOptions, TransformResult};
 use tempfile::TempDir;
 
 const MODES: [CompilationMode; 2] = [CompilationMode::Full, CompilationMode::Partial];
@@ -257,7 +260,10 @@ fn imported_interface_token_reports_ng2003() {
     let result = transform(&files, &aot(CompilationMode::Full, true));
     let messages: Vec<String> = result.diagnostics.iter().map(ToString::to_string).collect();
     for class in ["Cmp", "Dir", "P", "M"] {
-        let expected = format!("No suitable injection token for parameter 'a' of class '{class}'.");
+        let expected = format!(
+            "No suitable injection token for parameter 'a' of class '{class}'. \
+             Find more at https://angular.dev/errors/NG2003"
+        );
         assert!(messages.contains(&expected), "{expected} not in {messages:?}");
     }
     assert!(
@@ -748,7 +754,7 @@ fn alias_skips_hidden_names_of_other_blocks() {
     let code = compile(&files, &jit(true));
     assert_contains(&code, "a=1;");
     assert_eq!(param_types(&code), ["P2.T", "undefined", "undefined"]);
-    assert_contains(&code, "import{P2,P3}from\"./types\";");
+    assert_contains(&code, "import{P2}from\"./types\";");
 }
 
 /// ngtsc 22.3.0 (full and partial): a `jit: true` class keeps
@@ -964,36 +970,25 @@ import { M1, U } from './m';
 export class B { f?: M1; g = U.x(); }";
 
 /// ngtsc 22.3.2 (full, partial and JIT): `import { U } from './m'`. A name
-/// used only in a type is elided in AOT output whatever it names, and
-/// `U.x()` is a call, never a `const enum` read: `m.ts` can't change the
-/// AOT output, so it is not read and not reported as a dependency. JIT
-/// output keeps a plain import unless the other file shows it has no
-/// value, so it reads `m.ts`.
+/// used only in a type is elided whatever it names, and `U.x()` is a call,
+/// never a `const enum` read: `m.ts` can't change the output, so it is not
+/// read and not reported as a dependency.
 #[test]
 fn imports_that_cannot_change_the_output_are_not_read() {
     let files = [("m.ts", TYPE_AND_STATIC), ("a.ts", TYPE_AND_STATIC_USES)];
-    for mode in MODES {
-        let result = transform(&files, &aot(mode, true));
+    for options in MODES.map(|mode| aot(mode, true)).into_iter().chain([jit(true)]) {
+        let result = transform(&files, &options);
         assert!(!result.has_errors(), "{:?}", result.diagnostics);
-        assert!(result.dependencies.is_empty(), "{mode:?}: {:?}", result.dependencies);
+        assert!(result.dependencies.is_empty(), "{:?}", result.dependencies);
         let code: String = result.code.chars().filter(|c| !c.is_whitespace()).collect();
         assert_contains(&code, "import{U}from\"./m\";");
         assert_contains(&code, "g=U.x();");
     }
-    let result = transform(&files, &jit(true));
-    let code: String = result.code.chars().filter(|c| !c.is_whitespace()).collect();
-    assert_contains(&code, "import{U}from\"./m\";");
-    assert!(
-        result.dependencies.iter().any(|dep| dep.ends_with("m.ts")),
-        "{:?}",
-        result.dependencies
-    );
 }
 
 /// A constructor of a class with no decorator, on the class or a parameter,
 /// is not read by ngtsc (22.3.2 output is the same whether `m.ts` exports
-/// `interface M1` or `class M1`, and the import goes), so AOT does not read
-/// `m.ts`. (JIT reads it to drop the import, see the test above.)
+/// `interface M1` or `class M1`, and the import goes), so `m.ts` is not read.
 #[test]
 fn undecorated_class_ctor_types_are_not_read() {
     let files = [
@@ -1007,10 +1002,10 @@ export class Plain { constructor(a: M1) {} }
 export class B {}",
         ),
     ];
-    for mode in MODES {
-        let result = transform(&files, &aot(mode, true));
+    for options in MODES.map(|mode| aot(mode, true)).into_iter().chain([jit(true)]) {
+        let result = transform(&files, &options);
         assert!(!result.has_errors(), "{:?}", result.diagnostics);
-        assert!(result.dependencies.is_empty(), "{mode:?}: {:?}", result.dependencies);
+        assert!(result.dependencies.is_empty(), "{:?}", result.dependencies);
         assert_not_contains(&result.code, "./m");
     }
 }
@@ -1051,6 +1046,177 @@ export class Cmp { v = E.A; }";
     assert_contains(&compile_now(), "v=33/*E.A*/;");
 }
 
+/// Files compiled with one `ModuleCache` share what they read, so a change on
+/// disk shows only after `clear`. Without one, it shows at once.
+#[test]
+fn module_cache_is_believed_until_cleared() {
+    const SOURCE: &str = "import { Component } from '@angular/core';\n\
+         import { E } from './e';\n\
+         @Component({ template: '' }) export class A { v = E.A; }\n";
+    let dir = TempDir::new().unwrap();
+    let paths = [write(&dir, "a.ts", SOURCE), write(&dir, "b.ts", SOURCE)];
+    let other = write(&dir, "other.ts", "export const enum E { A = 9 }\n");
+    let e = dir.path().join("e.ts");
+    let cache = ModuleCache::default();
+    let compile = |path: &str, cache: Option<&ModuleCache>, replaced: bool| {
+        let options = TransformOptions {
+            resolve_imported_values: true,
+            module_cache: cache.cloned(),
+            file_replacements: replaced
+                .then(|| HashMap::from([(e.clone(), std::path::PathBuf::from(&other))])),
+            ..Default::default()
+        };
+        let allocator = Allocator::default();
+        let result = oxc_angular_compiler::transform_angular_file(
+            &allocator,
+            path,
+            SOURCE,
+            Some(&options),
+            None,
+        );
+        assert!(!result.has_errors(), "{:?}", result.diagnostics);
+        result.code.chars().filter(|c| !c.is_whitespace()).collect::<String>()
+    };
+    let [a, b] = &paths;
+    // Not there yet: the import stays as written.
+    assert_contains(&compile(a, Some(&cache), false), "v=E.A;");
+    write(&dir, "e.ts", "export const enum E { A = 1 }\n");
+    assert_contains(&compile(a, None, false), "v=1/*E.A*/;");
+    assert_contains(&compile(b, Some(&cache), false), "v=E.A;");
+    cache.clear();
+    assert_contains(&compile(b, Some(&cache), false), "v=1/*E.A*/;");
+    write(&dir, "e.ts", "export const enum E { A = 22 }\n");
+    assert_contains(&compile(a, None, false), "v=22/*E.A*/;");
+    assert_contains(&compile(a, Some(&cache), false), "v=1/*E.A*/;");
+    // Other `file_replacements` are looked up apart.
+    assert_contains(&compile(a, Some(&cache), true), "v=9/*E.A*/;");
+    assert_contains(&compile(a, Some(&cache), false), "v=1/*E.A*/;");
+    cache.clear();
+    assert_contains(&compile(a, Some(&cache), false), "v=22/*E.A*/;");
+}
+
+/// The files read come in one order, whichever way the compiler is called and
+/// wherever the project is.
+#[test]
+fn dependencies_are_sorted() {
+    let names = ["v2", "v0", "v5", "v3", "v1", "v4"];
+    let imports: String =
+        names.iter().map(|name| format!("import {{ {name} }} from './{name}';\n")).collect();
+    let main = format!(
+        "import {{ Component, Input }} from '@angular/core';\n{imports}\
+         @Component({{ selector: v0 + v1 + v2, template: v3 + v4 + v5 }}) export class A {{}}\n"
+    );
+    let contents = names.map(|name| format!("export const {name} = '{name}';\n"));
+    let paths = names.map(|name| format!("{name}.ts"));
+    let mut files = vec![("a.ts", main.as_str())];
+    files.extend(paths.iter().map(String::as_str).zip(contents.iter().map(String::as_str)));
+    for jit in [false, true] {
+        for module_cache in [None, Some(ModuleCache::default())] {
+            let options = TransformOptions { module_cache, ..aot(CompilationMode::Full, true) };
+            let result = transform(&files, &TransformOptions { jit, ..options });
+            let read: Vec<_> = result
+                .dependencies
+                .iter()
+                .map(|path| std::path::Path::new(path).file_name().unwrap().to_str().unwrap())
+                .collect();
+            if !jit {
+                assert_eq!(read, ["v0.ts", "v1.ts", "v2.ts", "v3.ts", "v4.ts", "v5.ts"]);
+            }
+            assert!(read.is_sorted(), "{read:?}");
+        }
+    }
+}
+
+/// A tool can write a file with another content of the same size and set the
+/// modification time back.
+#[test]
+fn a_change_that_keeps_size_and_time_is_seen() {
+    const SOURCE: &str = "import { Component } from '@angular/core';\n\
+         import { E } from './e';\n\
+         @Component({ template: '' }) export class A { v = E.A; }\n";
+    let dir = TempDir::new().unwrap();
+    let main = write(&dir, "a.ts", SOURCE);
+    let cache = ModuleCache::default();
+    let compile = |cache: Option<&ModuleCache>| {
+        let options = TransformOptions {
+            resolve_imported_values: true,
+            module_cache: cache.cloned(),
+            ..Default::default()
+        };
+        let allocator = Allocator::default();
+        oxc_angular_compiler::transform_angular_file(
+            &allocator,
+            &main,
+            SOURCE,
+            Some(&options),
+            None,
+        )
+        .code
+    };
+    let time = std::time::SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(1_700_000_000);
+    let write_at_time = |value: u32| {
+        let path = write(&dir, "e.ts", &format!("export const enum E {{ A = {value} }}\n"));
+        std::fs::File::options().write(true).open(path).unwrap().set_modified(time).unwrap();
+    };
+    write_at_time(1);
+    assert_contains(&compile(Some(&cache)), "v = 1");
+    write_at_time(2);
+    // The change time of the file tells it, where there is one.
+    #[cfg(unix)]
+    assert_contains(&compile(None), "v = 2");
+    // A caller that knows says so.
+    cache.clear();
+    assert_contains(&compile(Some(&cache)), "v = 2");
+}
+
+/// A caller first compiles with low depth limits, on a small stack, and only when
+/// something nests deeper again without them (as the NAPI binding does). When an
+/// imported file is what nests deeper, the first try must not leave it unread in
+/// the `ModuleCache`.
+#[test]
+fn a_deep_imported_file_is_read_without_the_lower_limits() {
+    let deep = format!("export const deep = {}{};\n", "[".repeat(40), "]".repeat(40));
+    let dep = format!(
+        "{deep}import {{ Component, Injectable }} from '@angular/core';\n\
+         export const NAME = 'x-dep';\n\
+         export const enum E {{ A = 7 }}\n\
+         @Injectable() export class Base {{ constructor(b: B) {{}} }}\nclass B {{}}\n\
+         @Component({{ selector: 'x-d', template: '' }}) export class D {{}}\n"
+    );
+    let main = "import { Component, NgModule } from '@angular/core';\n\
+                import { Base, D, E, NAME } from './dep';\n\
+                @Component({ selector: NAME, template: '' })\n\
+                export class A extends Base { v = E.A; }\n\
+                @NgModule({ imports: [D] }) export class N {}\n";
+    let dir = TempDir::new().unwrap();
+    write(&dir, "dep.ts", &dep);
+    let path = write(&dir, "a.ts", main);
+    let compile = |cache: &ModuleCache| {
+        let options = TransformOptions {
+            module_cache: Some(cache.clone()),
+            ..aot(CompilationMode::Full, true)
+        };
+        let allocator = Allocator::default();
+        let result = oxc_angular_compiler::transform_angular_file(
+            &allocator,
+            &path,
+            main,
+            Some(&options),
+            None,
+        );
+        (result.diagnostics.iter().map(ToString::to_string).collect::<Vec<_>>(), result.code)
+    };
+    let expected = compile(&ModuleCache::default());
+    assert_eq!(expected.0, Vec::<String>::new());
+    for read in ["\"x-dep\"", "ɵɵInheritDefinitionFeature", "v = 7", "defineInjector({})"] {
+        assert_contains(&expected.1, read);
+    }
+    let limits = DepthLimits { source: 32, ..DepthLimits::MAX };
+    let cache = ModuleCache::default();
+    assert!(with_depth_limits(limits, || compile(&cache)).is_err());
+    assert_eq!(compile(&cache), expected);
+}
+
 /// The tsconfig's `lib` is read through its `extends` chain each time a
 /// file of the chain changes: editing only the base config, in the same
 /// process, turns `type: undefined` (ES2022) into `type: Iterator` (ESNext),
@@ -1085,4 +1251,26 @@ fn edited_tsconfig_base_is_read_again() {
     assert_eq!(first_type(), "undefined");
     write(&dir, "base.json", r#"{ "compilerOptions": { "lib": ["esnext"] } }"#);
     assert_eq!(first_type(), "Iterator");
+}
+
+/// An import that has only `type` names left once the interface is dropped goes
+/// as a whole, like the one with an interface alone.
+#[test]
+fn an_import_with_only_types_left_is_removed_in_jit_mode() {
+    let source = "import { Component } from '@angular/core';
+import { type Dep, Api } from './dep';
+import { type Dep as Other, Used } from './used';
+@Component({ selector: 'a', template: '' })
+export class A { constructor(dep: Dep, api: Api, other: Other, used: Used) {} }";
+    let code = compile(
+        &[
+            ("dep.ts", "export class Dep {} export interface Api {}"),
+            ("used.ts", "export class Dep {} export class Used {}"),
+            ("a.ts", source),
+        ],
+        &jit(true),
+    );
+    assert_eq!(param_types(&code), ["undefined", "undefined", "undefined", "Used"]);
+    assert!(!code.contains("./dep"), "{code}");
+    assert!(code.contains("import{Used}from\"./used\";"), "{code}");
 }

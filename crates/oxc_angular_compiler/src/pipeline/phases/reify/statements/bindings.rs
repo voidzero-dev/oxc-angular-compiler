@@ -12,7 +12,7 @@ use crate::r3::{
     get_style_prop_interpolate_instruction, get_text_interpolate_instruction,
 };
 
-use super::super::utils::create_instruction_call_stmt;
+use super::super::utils::{create_instruction_call_stmt, create_variadic_interpolation_args};
 
 /// The prefix for ARIA attributes.
 const ARIA_PREFIX: &str = "aria-";
@@ -307,6 +307,7 @@ pub fn create_text_interpolate_stmt_with_args<'a>(
     } else {
         get_text_interpolate_instruction(expr_count)
     };
+    let args = create_variadic_interpolation_args(allocator, args, expr_count);
     create_instruction_call_stmt(allocator, core_namespace, instruction, args)
 }
 
@@ -337,9 +338,7 @@ pub fn create_property_interpolate_stmt<'a>(
         &allocator,
     )));
     // Then interleaved strings and expressions
-    for arg in interp_args {
-        args.push(arg);
-    }
+    args.extend(create_variadic_interpolation_args(allocator, interp_args, expr_count));
     // Optional sanitizer
     if let Some(san) = sanitizer {
         args.push(create_sanitizer_expr(allocator, core_namespace, san));
@@ -379,9 +378,7 @@ pub fn create_attribute_interpolate_stmt<'a>(
         &allocator,
     )));
     // Then interleaved strings and expressions
-    for arg in interp_args {
-        args.push(arg);
-    }
+    args.extend(create_variadic_interpolation_args(allocator, interp_args, expr_count));
     // Optional sanitizer
     if let Some(san) = sanitizer {
         args.push(create_sanitizer_expr(allocator, core_namespace, san));
@@ -441,9 +438,7 @@ pub fn create_style_prop_interpolate_stmt<'a>(
         &allocator,
     )));
     // Then interleaved strings and expressions
-    for arg in interp_args {
-        args.push(arg);
-    }
+    args.extend(create_variadic_interpolation_args(allocator, interp_args, expr_count));
     // Optional unit suffix (valueSuffix)
     if let Some(unit_val) = unit {
         args.push(OutputExpression::Literal(Box::new_in(
@@ -478,7 +473,8 @@ pub fn create_style_map_interpolate_stmt<'a>(
     } else {
         get_style_map_interpolate_instruction(expr_count)
     };
-    create_instruction_call_stmt(allocator, core_namespace, instruction, interp_args)
+    let args = create_variadic_interpolation_args(allocator, interp_args, expr_count);
+    create_instruction_call_stmt(allocator, core_namespace, instruction, args)
 }
 
 /// Creates an ɵɵclassMapInterpolate*() call statement (Angular 19).
@@ -500,5 +496,6 @@ pub fn create_class_map_interpolate_stmt<'a>(
     } else {
         get_class_map_interpolate_instruction(expr_count)
     };
-    create_instruction_call_stmt(allocator, core_namespace, instruction, interp_args)
+    let args = create_variadic_interpolation_args(allocator, interp_args, expr_count);
+    create_instruction_call_stmt(allocator, core_namespace, instruction, args)
 }

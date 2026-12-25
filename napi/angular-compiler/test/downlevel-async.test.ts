@@ -23,7 +23,9 @@ export const g = async () => 1;
 `
 
 const roots: string[] = []
-afterAll(() => roots.forEach((root) => rmSync(root, { recursive: true, force: true })))
+afterAll(() =>
+  roots.forEach((root) => rmSync(root, { recursive: true, force: true, maxRetries: 5 })),
+)
 
 function tempRoot(withZoneJs: boolean): string {
   // realpath.native: the dev server only serves files under the real root, and
@@ -681,8 +683,32 @@ describe('async downleveling for zone.js', () => {
     expect(await transform({ zoneless: true })).toBeUndefined()
   })
 
-  it('keeps async native in server (SSR) transforms', async () => {
-    expect(await transform({ zoneless: false }, { ssr: true })).toBeUndefined()
+  it('downlevels server (SSR) transforms, too', async () => {
+    // As the CLI: `polyfills.server.mjs` loads `zone.js/node`, and esbuild gets
+    // the same `supported: { 'async-await': false }` for `main.server.mjs`.
+    expect(await transform({ zoneless: false }, { ssr: true })).toContain('_asyncToGenerator')
+
+    // The dev server finds the helper, also when the app has no such package.
+    const root = appWithDep(true)
+    const server = await createServer({
+      root,
+      configFile: false,
+      logLevel: 'silent',
+      server: { middlewareMode: true, ws: false },
+      plugins: [angular({ liveReload: false })],
+      ssr: { noExternal: ['dep'] },
+    })
+    try {
+      writeFileSync(
+        join(root, 'src/all.ts'),
+        "import { f as dep } from 'dep'\nimport { f } from './main'\nexport { f, dep }\n",
+      )
+      const { f, dep } = await server.ssrLoadModule('/src/all.ts')
+      expect([await f(), await dep()]).toEqual([1, 1])
+      for (const fn of [f, dep]) expect(String(fn)).not.toMatch(NATIVE)
+    } finally {
+      await server.close()
+    }
   })
 
   it('defaults to downleveling when zone.js resolves from the root, and to native otherwise', async () => {
@@ -690,27 +716,34 @@ describe('async downleveling for zone.js', () => {
     expect(await transform({}, { root: tempRoot(false) })).toBeUndefined()
   })
 
-  it('runs after Vitest hoists vi.mock, so an async mock factory still finds its helper', async () => {
-    const vitest = await startVitest(
-      'test',
-      [],
-      {
-        root: fixtureRoot,
-        config: false,
-        include: ['*.check.ts'],
-        environment: './client-environment.ts',
-        watch: false,
-        reporters: [],
-      },
-      { plugins: [angular({ zoneless: false, liveReload: false })] },
-    )
-    const files = vitest.state.getFiles()
-    await vitest.close()
-    const errors = files.flatMap((file) => [
-      ...(file.result?.errors ?? []),
-      ...file.tasks.flatMap((task) => task.result?.errors ?? []),
-    ])
-    expect(errors.map((error) => error.message)).toEqual([])
-    expect(files.map((file) => file.result?.state)).toEqual(['pass'])
-  }, 60_000)
+  it.each([
+    ['like client code', './client-environment.ts'],
+    ['like server code', 'node'],
+  ])(
+    'runs after Vitest hoists vi.mock, so an async mock factory still finds its helper, in tests %s',
+    async (_, environment) => {
+      const vitest = await startVitest(
+        'test',
+        [],
+        {
+          root: fixtureRoot,
+          config: false,
+          include: ['*.check.ts'],
+          environment,
+          watch: false,
+          reporters: [],
+        },
+        { plugins: [angular({ zoneless: false, liveReload: false })] },
+      )
+      const files = vitest.state.getFiles()
+      await vitest.close()
+      const errors = files.flatMap((file) => [
+        ...(file.result?.errors ?? []),
+        ...file.tasks.flatMap((task) => task.result?.errors ?? []),
+      ])
+      expect(errors.map((error) => error.message)).toEqual([])
+      expect(files.map((file) => file.result?.state)).toEqual(['pass'])
+    },
+    60_000,
+  )
 })

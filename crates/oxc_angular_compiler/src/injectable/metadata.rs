@@ -38,6 +38,8 @@ pub enum InjectableProvider<'a> {
     UseValue {
         /// The value expression.
         value: OutputExpression<'a>,
+        /// Whether this is a forward reference.
+        is_forward_ref: bool,
     },
 
     /// Use an existing token (alias).
@@ -60,6 +62,9 @@ pub enum ProvidedIn<'a> {
     Root,
     /// Provided in a specific module.
     Module(OutputExpression<'a>),
+    /// Provided in a module named through `forwardRef(() => X)`; the expression is `X`.
+    /// `ɵprov` is a static field, so `X` may not exist yet and stays in a `forwardRef`.
+    ForwardRef(OutputExpression<'a>),
     /// Provided in the platform injector.
     Platform,
     /// Provided in any injector (creates new instance per injector).
@@ -154,6 +159,13 @@ impl<'a> R3InjectableMetadataBuilder<'a> {
         self
     }
 
+    /// Set providedIn to a module named through `forwardRef`.
+    #[must_use]
+    pub fn provided_in_forward_ref(mut self, module: OutputExpression<'a>) -> Self {
+        self.provided_in = ProvidedIn::ForwardRef(module);
+        self
+    }
+
     /// Set providedIn to 'platform'.
     pub fn provided_in_platform(mut self) -> Self {
         self.provided_in = ProvidedIn::Platform;
@@ -189,7 +201,14 @@ impl<'a> R3InjectableMetadataBuilder<'a> {
 
     /// Set provider to useValue.
     pub fn use_value(mut self, value: OutputExpression<'a>) -> Self {
-        self.provider = InjectableProvider::UseValue { value };
+        self.provider = InjectableProvider::UseValue { value, is_forward_ref: false };
+        self
+    }
+
+    /// Set provider to useValue, with a value unwrapped from `forwardRef`.
+    #[must_use]
+    pub fn use_value_forward_ref(mut self, value: OutputExpression<'a>) -> Self {
+        self.provider = InjectableProvider::UseValue { value, is_forward_ref: true };
         self
     }
 

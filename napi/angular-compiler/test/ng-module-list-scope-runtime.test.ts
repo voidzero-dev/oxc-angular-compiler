@@ -15,9 +15,13 @@ import { mkdirSync, rmSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { fileURLToPath, pathToFileURL } from 'node:url'
 
-import { afterAll, beforeAll, describe, expect, it } from 'vitest'
+import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest'
 
 import { transformAngularFileSync } from '../index.js'
+
+// Each test starts processes that load Angular, which takes seconds on a busy
+// machine.
+vi.setConfig({ testTimeout: 60_000 })
 
 const TMP = join(fileURLToPath(new URL('.', import.meta.url)), '.ng-module-list-scope-tmp')
 let nextCase = 0
@@ -27,7 +31,7 @@ beforeAll(() => {
 })
 
 afterAll(() => {
-  rmSync(TMP, { recursive: true, force: true })
+  rmSync(TMP, { recursive: true, force: true, maxRetries: 5 })
 })
 
 /**
@@ -122,20 +126,47 @@ describe('NgModule scope read across files, with ngJitMode = false', () => {
   })
 
   it('keeps a list with an entry it cannot read as written, next to a read one', () => {
+    // ngtsc has an error for a function of a file it reads with more than a `return` (NG1010).
+    // `plain.mjs` is missing when the file is compiled.
     const { dir, code } = build({
       dep: DEP,
       app: `
         import { Component, Directive, NgModule } from '@angular/core';
         import * as dep from './dep';
-        function other() { return dep.OtherModule; }
+        import { other } from './plain.mjs';
         @Component({ selector: 'c', template: '<i d o l></i>', standalone: false }) export class C {}
         @NgModule({ declarations: [C, Later], imports: [...dep.DEP_LIST, other()] })
         export class M {}
         @Directive({ selector: '[l]', standalone: false }) export class Later {}
       `,
     })
+    writeFileSync(
+      join(dir, 'plain.mjs'),
+      `import { OtherModule } from './dep.mjs'; export function other() { return OtherModule; }`,
+    )
     expect(code.app.replace(/\s+/g, '')).toContain(
       'ɵɵsetNgModuleScope(M,{declarations:()=>[C,Later],imports:[...dep.DEP_LIST,other()]})',
+    )
+    expect(directiveNames(dir, 'app')).toBe('C,D,Later,O')
+  })
+
+  it("reads what a function returns, as ngtsc's evaluator does", () => {
+    const { dir, code } = build({
+      dep: `${DEP}
+        export function first() { return DepModule; }`,
+      app: `
+        import { Component, Directive, NgModule } from '@angular/core';
+        import * as dep from './dep';
+        function other() { return dep.OtherModule; }
+        @Component({ selector: 'c', template: '<i d o l></i>', standalone: false }) export class C {}
+        @NgModule({ declarations: [C, Later], imports: [dep.first(), other()] })
+        export class M {}
+        @Directive({ selector: '[l]', standalone: false }) export class Later {}
+      `,
+    })
+    // ngtsc writes `[i1.DepModule, dep.OtherModule]`.
+    expect(code.app.replace(/\s+/g, '')).toContain(
+      'ɵɵsetNgModuleScope(M,{declarations:()=>[C,Later],imports:()=>[i1.DepModule,i1.OtherModule]})',
     )
     expect(directiveNames(dir, 'app')).toBe('C,D,Later,O')
   })

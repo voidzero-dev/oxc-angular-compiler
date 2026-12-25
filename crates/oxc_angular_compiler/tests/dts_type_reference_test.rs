@@ -8,18 +8,27 @@
 //! Expected text is what `@angular/compiler-cli` 22.2.3 writes for the same
 //! sources, except that a barrel is kept as written.
 
-use std::collections::HashMap;
+use indexmap::IndexMap;
 
 use oxc_allocator::Allocator;
 use oxc_angular_compiler::{
-    CompilationMode, TransformOptions, TransformResult, transform_angular_file,
+    AngularVersion, CompilationMode, TransformOptions, TransformResult, transform_angular_file,
 };
 
 const MODES: [CompilationMode; 2] = [CompilationMode::Full, CompilationMode::Partial];
 
 fn transform(source: &str, mode: CompilationMode) -> TransformResult {
+    transform_for(source, mode, None)
+}
+
+fn transform_for(
+    source: &str,
+    mode: CompilationMode,
+    angular_version: Option<AngularVersion>,
+) -> TransformResult {
     let allocator = Allocator::default();
-    let options = TransformOptions { compilation_mode: mode, ..Default::default() };
+    let options =
+        TransformOptions { compilation_mode: mode, angular_version, ..Default::default() };
     let result = transform_angular_file(&allocator, "src/test.ts", source, Some(&options), None);
     assert!(!result.has_errors(), "{:?}", result.diagnostics);
     result
@@ -29,7 +38,7 @@ fn transform(source: &str, mode: CompilationMode) -> TransformResult {
 fn dts<'r>(
     result: &'r TransformResult,
     class_name: &str,
-) -> (&'r str, &'r HashMap<String, String>) {
+) -> (&'r str, &'r IndexMap<String, String>) {
     let decl = result
         .dts_declarations
         .iter()
@@ -38,7 +47,7 @@ fn dts<'r>(
     (&decl.members, &decl.namespace_imports)
 }
 
-fn map(entries: &[(&str, &str)]) -> HashMap<String, String> {
+fn map(entries: &[(&str, &str)]) -> IndexMap<String, String> {
     entries.iter().map(|(alias, module)| ((*alias).to_string(), (*module).to_string())).collect()
 }
 
@@ -150,7 +159,8 @@ export class HostCmp {}
     }
 }
 
-/// The JS names `./svc` first (`i1`), the `.d.ts` only the host directive.
+/// The JS names `./svc` first (`i1`), the `.d.ts` only the host directive. Since 22.3.2, the JS
+/// names the class as the file does, for which its import stays.
 #[test]
 fn directive_host_directives_use_their_own_namespaces() {
     let source = r"
@@ -163,8 +173,11 @@ export class CDir {
   constructor(@Optional() s: Svc) {}
 }
 ";
-    for mode in MODES {
-        let result = transform(source, mode);
+    for (mode, version) in MODES.map(|mode| (mode, None)).into_iter().chain([
+        (CompilationMode::Full, Some(AngularVersion::new(22, 3, 0))),
+        (CompilationMode::Partial, Some(AngularVersion::new(22, 3, 0))),
+    ]) {
+        let result = transform_for(source, mode, version);
         let (members, imports) = dts(&result, "CDir");
         assert!(
             members.contains(
@@ -177,10 +190,20 @@ export class CDir {
             &map(&[("i0", "@angular/core"), ("i1", "./highlight.directive")]),
             "{mode:?}"
         );
-        assert!(result.code.contains("i2.HighlightDirective"), "{mode:?}:\n{}", result.code);
+        let (name, modules): (&str, &[&str]) = if version.is_some() {
+            ("i2.HighlightDirective", &["'./svc';", "'./highlight.directive';"])
+        } else {
+            ("HD", &["'./svc';"])
+        };
+        assert!(
+            result.code.contains(&format!("i0.ɵɵHostDirectivesFeature([{name}])"))
+                || result.code.contains(&format!("hostDirectives:[{{directive:{name}}}]")),
+            "{mode:?}:\n{}",
+            result.code
+        );
         assert_eq!(
             js_namespace_imports(&result.code),
-            ["'@angular/core';", "'./svc';", "'./highlight.directive';"],
+            [&["'@angular/core';"], modules].concat(),
             "{mode:?}"
         );
     }
@@ -447,4 +470,21 @@ export class XM {}
             );
         }
     }
+}
+
+/// ngtsc writes the bare `Generic`, which doesn't type-check ("requires 2 type
+/// argument(s)"), while it writes the arguments for every other class.
+#[test]
+fn a_generic_ng_module_has_type_arguments() {
+    let source = "import { NgModule } from '@angular/core';
+@NgModule({}) export class Generic<A, B = A> {}
+";
+    let result = transform(source, CompilationMode::Full);
+    let (members, _) = dts(&result, "Generic");
+    assert_eq!(
+        members,
+        "static ɵfac: i0.ɵɵFactoryDeclaration<Generic<any, any>, never>;
+static ɵmod: i0.ɵɵNgModuleDeclaration<Generic<any, any>, never, never, never>;
+static ɵinj: i0.ɵɵInjectorDeclaration<Generic<any, any>>;"
+    );
 }

@@ -906,6 +906,7 @@ if (!nativeBinding) {
 }
 
 const {
+  ModuleCache,
   compileClassMetadata,
   compileComponentHmrUpdate,
   compileComponentHmrUpdateSync,
@@ -927,6 +928,7 @@ const {
   injectDtsDeclarationsWithMap,
   linkAngularPackage,
   linkAngularPackageSync,
+  minifyComponentStyle,
   optimizeAngularPackage,
   parseComponentId,
   transformAngularFile,
@@ -935,6 +937,7 @@ const {
   transformForBrowserSync,
   Severity,
 } = nativeBinding
+export { ModuleCache }
 export { compileClassMetadata }
 export { compileComponentHmrUpdate }
 export { compileComponentHmrUpdateSync }
@@ -956,6 +959,7 @@ export { injectDtsDeclarationsWithIdentityMap }
 export { injectDtsDeclarationsWithMap }
 export { linkAngularPackage }
 export { linkAngularPackageSync }
+export { minifyComponentStyle }
 export { optimizeAngularPackage }
 export { parseComponentId }
 export { transformAngularFile }

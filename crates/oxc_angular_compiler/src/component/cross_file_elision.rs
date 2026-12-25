@@ -7,37 +7,69 @@
 //!   type aliases) or have runtime values, improving `ImportElisionAnalyzer`'s
 //!   accuracy — compare-test machinery, since bundlers handle elision in
 //!   production.
-//! - `resolve_export_value` evaluates exported `const` initializers the way
-//!   ngtsc's program-wide checker does, feeding the decorator metadata
-//!   evaluator (`TransformOptions::resolve_imported_values`). A value that
-//!   can't be resolved or read statically resolves to `None`, and the caller
-//!   falls back to the opaque import reference — unchanged behavior.
+//! - `resolve_export_value` evaluates exported `const` initializers, and the
+//!   types of what a declaration file declares, the way ngtsc's program-wide
+//!   checker does, feeding the decorator metadata evaluator
+//!   (`TransformOptions::resolve_imported_values`). A value that can't be
+//!   resolved or read statically resolves to `None`, and the caller falls back
+//!   to the opaque import reference.
 
 use std::borrow::Cow;
-use std::cell::RefCell;
+use std::cell::{Cell, OnceCell, RefCell};
+use std::collections::HashMap;
+use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
 use std::rc::{Rc, Weak};
 use std::sync::Arc;
 
 use oxc_allocator::Allocator;
 use oxc_ast::ast::{
-    BindingPattern, Class, Declaration, ExportDefaultDeclarationKind, Expression,
-    ImportDeclarationSpecifier, Program, Statement, TSNamespaceDeclarationBody,
+    Class, Declaration, ExportDefaultDeclarationKind, Expression, ImportDeclarationSpecifier,
+    Program, Statement, TSNamespaceDeclarationBody,
 };
 use oxc_parser::Parser;
-use oxc_resolver::{Resolution, ResolveError, ResolveOptions, Resolver, TsConfig};
+use oxc_semantic::{Scoping, SemanticBuilder};
 use oxc_span::SourceType;
 use rustc_hash::{FxHashMap, FxHashSet};
 
 use super::defer_resolver::{ClassUse, declared_class_selector, decorated_class_selector};
-use crate::directive::{ImportValueResolver, StringConsts};
+use super::{AngularVersion, FileInfo, ImportedName};
+use crate::directive::{
+    Budget, DeclarationKind, Evaluator, ForeignRef, ImportValueResolver, MAX_DEPTH, RefKind,
+    StaticValue, StringConsts, TransformFunction, Value,
+};
+use crate::ng_module::module_with_providers::OutsideCall;
+use crate::util::exports_every_declaration;
+use crate::util::read_text::read_text;
+pub use modules::ModuleCache;
+use modules::{FileFacts, FileId, FileSet, Modules};
+use ng_module_scope::in_node_modules;
 
 mod const_enums;
 mod inherited_ctor;
+mod input_transform;
+mod modules;
 mod ng_module_scope;
 mod project_tsconfig;
 
-pub(crate) use const_enums::PathEnd;
+pub(crate) use ng_module_scope::{CompiledFile, ImportedClass, ImportedKind};
+
+pub(crate) use const_enums::{ExportedType, PathEnd, TypeDeclaration, can_be_called};
+
+/// `replacements` as [`Modules`] looks them up: with the real path of each
+/// file, and the replaced ones also as given.
+fn replacement_map<K: AsRef<Path>, V: AsRef<Path>>(
+    replacements: impl IntoIterator<Item = (K, V)>,
+) -> FxHashMap<PathBuf, PathBuf> {
+    let mut map = FxHashMap::default();
+    for (from, to) in replacements {
+        let (from, to) = (from.as_ref(), to.as_ref());
+        let to = PathBuf::from(real_path(to));
+        map.insert(PathBuf::from(real_path(from)), to.clone());
+        map.insert(from.to_path_buf(), to);
+    }
+    map
+}
 
 /// The tsconfig file `file` is compiled with under the tsconfig at
 /// `tsconfig_path` (the referenced project that includes it, else the
@@ -47,6 +79,10 @@ pub(crate) fn project_tsconfig_file(tsconfig_path: &Path, file: &Path) -> Option
     project_tsconfig::tsconfig_for(tsconfig_path, file)
         .map(|tsconfig| tsconfig.path().to_path_buf())
 }
+
+type FxIndexSet<T> = indexmap::IndexSet<T, rustc_hash::FxBuildHasher>;
+/// The names a module exports, in the order it writes them.
+type FxIndexMap<K, V> = indexmap::IndexMap<K, V, rustc_hash::FxBuildHasher>;
 
 /// `(file, exported_name, local_name, implicit_standalone)` -> how a
 /// template uses the class (see `Inner::selector_memo`).
@@ -65,13 +101,11 @@ pub struct ExportInfo {
     /// `evaluate_name("default")` can't). `None` for types and re-exports.
     ///
     /// Values are evaluated on demand in [`Inner::eval_export`] rather than
-    /// during `analyze_file`: eager evaluation cached `None` for exports that
-    /// hit a file already in `analyzing`, making the result depend on which
-    /// file happened to be read first.
+    /// when the file is read: what they are can depend on the files it
+    /// imports.
     pub(crate) value_local: Option<String>,
-    /// A top-level `export class` or `export function`: the evaluator reads
-    /// it as a reference, which `StaticValue` can't hold, so
-    /// [`Inner::export_value_at`] answers `None` without evaluating it.
+    /// A top-level class or function: a reference to it, which
+    /// [`Inner::export_value_at`] answers without evaluating it.
     pub(crate) never_static: bool,
 }
 
@@ -79,7 +113,12 @@ pub struct ExportInfo {
 /// and on Windows without the `\\?\` prefix `canonicalize` adds.
 fn real_path(file: &Path) -> String {
     let path = std::fs::canonicalize(file).unwrap_or_else(|_| file.to_path_buf());
-    without_verbatim_prefix(&path.to_string_lossy()).into_owned()
+    without_verbatim_prefix(&path_text(&path)).into_owned()
+}
+
+/// `path.to_string_lossy()`, which looks at each character even when all are valid.
+fn path_text(path: &Path) -> Cow<'_, str> {
+    path.to_str().map_or_else(|| path.to_string_lossy(), Cow::Borrowed)
 }
 
 /// `path` without the `\\?\` prefix of a Windows verbatim path
@@ -108,9 +147,52 @@ fn dts_lookup(target: &Path) -> Option<(PathBuf, String)> {
     Some((parent.join("_"), format!("./{name}")))
 }
 
+/// What `program` exports, by name (`*:<source>` for an `export *`).
+fn exports_of(program: &Program<'_>) -> FxIndexMap<String, ExportInfo> {
+    let mut exports = FxIndexMap::default();
+    let every_declaration = exports_every_declaration(program);
+    // What a namespace or an augmented module holds is exported by the file only with
+    // `export = N`, or as the ambient module that is imported.
+    let has_inner_exports = program.source_type.is_script()
+        || program.body.iter().any(|stmt| matches!(stmt, Statement::TSExportAssignment(_)));
+    // TypeScript binds the functions of a file first (`bindEachFunctionsFirst`).
+    for functions in [true, false] {
+        for stmt in program.body.iter().filter(|stmt| declares_function(stmt) == functions) {
+            match stmt.as_declaration() {
+                Some(declaration) if every_declaration => {
+                    Inner::analyze_declaration(declaration, &mut exports, true);
+                }
+                Some(_) if !has_inner_exports => {}
+                _ => Inner::analyze_statement(stmt, &mut exports, true),
+            }
+        }
+    }
+    Inner::mark_references(program, &mut exports);
+    exports
+}
+
+/// Whether `stmt` declares a function, exported or not.
+fn declares_function(stmt: &Statement<'_>) -> bool {
+    match stmt {
+        Statement::FunctionDeclaration(_) => true,
+        Statement::ExportDeclaration(decl) => {
+            matches!(decl.declaration, Declaration::FunctionDeclaration(_))
+        }
+        Statement::ExportDefaultDeclaration(decl) => {
+            matches!(decl.declaration, ExportDefaultDeclarationKind::FunctionDeclaration(_))
+        }
+        _ => false,
+    }
+}
+
 /// Bounds a re-export chain (`export { X } from ...`, `export *`) followed
 /// while resolving a value; deeper chains stay opaque.
 const MAX_EXPORT_CHAIN: u16 = 64;
+
+/// The functions of `@angular/core` that most metadata names, and that need no
+/// look at its large declaration files: neither is generic or overloaded.
+/// Their [`ForeignRef::file`] is empty.
+const CORE_FUNCTIONS: [&str; 2] = ["booleanAttribute", "numberAttribute"];
 
 /// Cross-file analyzer for detecting type-only exports and reading exported
 /// values.
@@ -127,50 +209,42 @@ pub struct CrossFileAnalyzer {
 }
 
 struct Inner {
-    /// Resolves modules, with `tsconfig`'s aliases: see [`Self::resolve`].
-    resolver: Resolver,
-    /// Resolves modules as TypeScript does (`Resolver::resolve_dts`, i.e.
-    /// `ts.resolveModuleName` with `moduleResolution: "bundler"`): a module
-    /// that resolves to a `.d.ts` is compiled, and the selector of a class it
-    /// exports is read from the `.d.ts`, as ngtsc's `DtsMetadataReader` does.
-    /// With `tsconfig`'s aliases: see [`Self::resolve_dts`].
-    dts_resolver: Resolver,
-    /// The tsconfig of the compiled file, loaded once per process (see
-    /// [`project_tsconfig`]); `None` without one, or when it can't be read.
-    tsconfig: Option<Arc<TsConfig>>,
+    /// Where modules lead, and what the files they lead to hold.
+    modules: Arc<Modules>,
     /// Cache of file path -> export analysis
-    cache: RefCell<FxHashMap<String, FxHashMap<String, ExportInfo>>>,
-    /// Files currently being analyzed (for circular import detection)
-    analyzing: RefCell<FxHashSet<String>>,
-    /// Files parsed for `eval_export` and `class_selector`, so each is
-    /// parsed once, on first use. `analyze_file` doesn't keep its parse.
+    cache: RefCell<FxHashMap<String, Arc<FileFacts>>>,
+    /// Files parsed for what their facts don't have, or for the facts by
+    /// [`Self::facts`], so that a file is mostly parsed once.
     parsed: RefCell<FxHashMap<String, Rc<ParsedFile>>>,
     /// Memoized per-export value evaluations: `(file, local_name)` -> value.
     /// `None` means evaluated-but-opaque.
-    value_memo: RefCell<FxHashMap<(String, String), Option<crate::directive::StaticValue>>>,
+    value_memo: RefCell<FxHashMap<(String, String), Option<StaticValue>>>,
     /// Memoized standalone class selectors: `(file, exported_name, local_name,
     /// implicit_standalone)` -> selector (see
     /// [`Self::standalone_directive_selector`]).
     selector_memo: RefCell<SelectorMemo>,
     /// Exports whose evaluation is in progress (circular `const` chains —
-    /// `a.A = b.B; b.B = a.A` — resolve the cycle edge to opaque, like
-    /// `analyzing` does for files).
+    /// `a.A = b.B; b.B = a.A`).
     evaluating_values: RefCell<FxHashSet<(String, String)>>,
+    /// The address on the stack where [`Self::within_stack`] was called first,
+    /// while that call lasts.
+    stack_start: Cell<Option<usize>>,
+    /// How many calls of functions of other files are being evaluated, each in the one before.
+    calls: Cell<u16>,
     /// Files read to resolve exported values, so build tools can watch them.
     value_dependencies: RefCell<FxHashSet<String>>,
+    /// The files whose functions were called from another file.
+    called_files: RefCell<FxHashSet<String>>,
+    /// The same, for the files [`Self::resolve_types`] gave (those of packages
+    /// too, which are left out in the end).
+    resolved_files: RefCell<FileSet>,
     /// Handle to this state, for the resolvers of the files in `parsed`
     /// (`parse_file` only sees `&self`).
     this: Weak<Inner>,
     /// Memoized NgModule scope reads (see [`ng_module_scope`]).
     scope: ng_module_scope::ScopeState,
-    /// Memoized NG2016 verdicts of imported bases (see [`inherited_ctor`]).
+    /// Memoized constructors of imported bases (see [`inherited_ctor`]).
     ctor: inherited_ctor::CtorState,
-    /// File path -> what the `const enum` lookups read of it (see
-    /// [`const_enums`]).
-    enum_shapes: RefCell<FxHashMap<String, std::sync::Arc<const_enums::EnumShape>>>,
-    /// `fileReplacements`: a file a module resolves to -> the file read in
-    /// its place (see [`CrossFileAnalyzer::with_file_replacements`]).
-    replacements: RefCell<FxHashMap<PathBuf, PathBuf>>,
 }
 
 /// A file parsed once per analyzer: its program, and the consts the
@@ -183,6 +257,10 @@ struct ParsedFile {
     consts: StringConsts<'static>,
     program: &'static Program<'static>,
     allocator: Box<Allocator>,
+    /// Whether the text can't be parsed.
+    is_broken: bool,
+    /// Its scopes and the values of its enums: see [`Self::scoping`].
+    scoping: OnceCell<Scoping>,
 }
 
 impl ParsedFile {
@@ -200,6 +278,15 @@ impl ParsedFile {
         let consts = unsafe { &*std::ptr::from_ref(&self.consts).cast::<StringConsts<'_>>() };
         f(&self.allocator, self.program, consts)
     }
+
+    /// Its scopes and the values of its enums, built for the first type of it
+    /// that `emitDecoratorMetadata` describes.
+    fn scoping(&self) -> &Scoping {
+        self.scoping.get_or_init(|| {
+            let builder = SemanticBuilder::new().with_enum_eval(true);
+            builder.build(self.program).semantic.into_scoping()
+        })
+    }
 }
 
 /// The [`ImportValueResolver`] of a file in [`Inner::parsed`]: a
@@ -211,15 +298,81 @@ struct ParsedFileResolver {
 }
 
 impl ImportValueResolver for ParsedFileResolver {
-    fn resolve(&self, module: &str, name: &str) -> Option<crate::directive::StaticValue> {
-        self.inner.upgrade()?.resolve_export_value(module, name, &self.from_file)
+    fn module_call(&self, module: &str, path: &[&str], modules: bool) -> Option<OutsideCall> {
+        self.inner.upgrade()?.module_call(&self.from_file, module, path, modules)
     }
 
-    fn exports(
+    fn resolve(&self, module: &str, name: &str) -> Option<StaticValue> {
+        let value = self.inner.upgrade()?.resolve_export_value(module, name, &self.from_file)?;
+        Some(reached_through(value, Some(module)))
+    }
+
+    fn exports(&self, module: &ForeignRef) -> Option<Vec<(String, Option<StaticValue>)>> {
+        self.inner.upgrade()?.export_values_of(module)
+    }
+
+    fn own_file(&self) -> Option<String> {
+        Some(self.inner.upgrade()?.own_file(&self.from_file))
+    }
+
+    fn reads_own_file(&self) -> bool {
+        self.inner.upgrade().is_some_and(|inner| inner.reads_own_file(&self.from_file))
+    }
+
+    fn lacks(&self, module: &str, name: &str) -> bool {
+        self.inner.upgrade().is_some_and(|inner| inner.lacks(module, name, &self.from_file))
+    }
+
+    fn assigned(&self, module: &str) -> Option<StaticValue> {
+        self.inner.upgrade()?.assigned(module, &self.from_file)
+    }
+
+    fn is_module(&self, module: &str) -> bool {
+        self.inner.upgrade().is_some_and(|inner| inner.has_exports(module, &self.from_file))
+    }
+
+    fn member(&self, target: &ForeignRef, key: &str) -> Option<StaticValue> {
+        let value = self.inner.upgrade()?.foreign_member(target, key)?;
+        Some(reached_through(value, target.owner.as_deref()))
+    }
+
+    fn call(
         &self,
-        module: &str,
-    ) -> Option<Vec<(String, Option<crate::directive::StaticValue>)>> {
-        self.inner.upgrade()?.export_values_of(module, &self.from_file)
+        target: &ForeignRef,
+        args: &[StaticValue],
+        budget: &Budget,
+    ) -> Option<StaticValue> {
+        let value = self.inner.upgrade()?.foreign_call(target, args, budget)?;
+        Some(reached_through(value, target.owner.as_deref()))
+    }
+
+    fn module(&self, module: &str) -> Option<ForeignRef> {
+        self.inner.upgrade()?.foreign_module(module, &self.from_file)
+    }
+
+    fn imported_name(&self, target: &ForeignRef, source: &str) -> Option<ImportedName> {
+        self.inner.upgrade()?.foreign_name(target, &self.from_file, source)
+    }
+
+    fn host_directive(
+        &self,
+        target: &ForeignRef,
+        implicit_standalone: bool,
+        depth: u32,
+    ) -> Option<super::HostDirective> {
+        self.inner.upgrade()?.host_directive(target, implicit_standalone, depth)
+    }
+
+    fn is_circular_host(&self, target: &ForeignRef, walk: &mut super::HostDirectiveWalk) -> bool {
+        self.inner.upgrade().is_some_and(|inner| inner.is_circular_host(target, walk))
+    }
+
+    fn transform_function(&self, target: &ForeignRef) -> Option<TransformFunction> {
+        self.inner.upgrade()?.transform_function(target)
+    }
+
+    fn declaration_kind(&self, target: &ForeignRef) -> Option<DeclarationKind> {
+        self.inner.upgrade()?.declaration_kind(target)
     }
 }
 
@@ -232,20 +385,146 @@ pub(crate) struct CrossFileResolver {
 }
 
 impl ImportValueResolver for CrossFileResolver {
-    fn resolve(&self, module: &str, name: &str) -> Option<crate::directive::StaticValue> {
-        self.inner.resolve_export_value(module, name, &self.from_file)
+    fn module_call(&self, module: &str, path: &[&str], modules: bool) -> Option<OutsideCall> {
+        self.inner.module_call(&self.from_file, module, path, modules)
     }
 
-    fn exports(
+    fn resolve(&self, module: &str, name: &str) -> Option<StaticValue> {
+        let value = self.inner.resolve_export_value(module, name, &self.from_file)?;
+        Some(reached_through(value, Some(module)))
+    }
+
+    fn exports(&self, module: &ForeignRef) -> Option<Vec<(String, Option<StaticValue>)>> {
+        self.inner.export_values_of(module)
+    }
+
+    fn own_file(&self) -> Option<String> {
+        Some(self.inner.own_file(&self.from_file))
+    }
+
+    fn reads_own_file(&self) -> bool {
+        self.inner.reads_own_file(&self.from_file)
+    }
+
+    fn lacks(&self, module: &str, name: &str) -> bool {
+        self.inner.lacks(module, name, &self.from_file)
+    }
+
+    fn assigned(&self, module: &str) -> Option<StaticValue> {
+        self.inner.assigned(module, &self.from_file)
+    }
+
+    fn is_module(&self, module: &str) -> bool {
+        self.inner.has_exports(module, &self.from_file)
+    }
+
+    fn member(&self, target: &ForeignRef, key: &str) -> Option<StaticValue> {
+        let value = self.inner.foreign_member(target, key)?;
+        Some(reached_through(value, target.owner.as_deref()))
+    }
+
+    fn call(
         &self,
-        module: &str,
-    ) -> Option<Vec<(String, Option<crate::directive::StaticValue>)>> {
-        self.inner.export_values_of(module, &self.from_file)
+        target: &ForeignRef,
+        args: &[StaticValue],
+        budget: &Budget,
+    ) -> Option<StaticValue> {
+        let value = self.inner.foreign_call(target, args, budget)?;
+        Some(reached_through(value, target.owner.as_deref()))
+    }
+
+    fn module(&self, module: &str) -> Option<ForeignRef> {
+        self.inner.foreign_module(module, &self.from_file)
+    }
+
+    fn imported_name(&self, target: &ForeignRef, source: &str) -> Option<ImportedName> {
+        self.inner.foreign_name(target, &self.from_file, source)
+    }
+
+    fn import_failure(&self, target: &ForeignRef) -> Option<(String, String)> {
+        self.inner.import_failure(target, &self.from_file)
+    }
+
+    fn host_directive(
+        &self,
+        target: &ForeignRef,
+        implicit_standalone: bool,
+        depth: u32,
+    ) -> Option<super::HostDirective> {
+        self.inner.host_directive(target, implicit_standalone, depth)
+    }
+
+    fn is_circular_host(&self, target: &ForeignRef, walk: &mut super::HostDirectiveWalk) -> bool {
+        self.inner.is_circular_host(target, walk)
+    }
+
+    fn transform_function(&self, target: &ForeignRef) -> Option<TransformFunction> {
+        self.inner.transform_function(target)
+    }
+
+    fn declaration_kind(&self, target: &ForeignRef) -> Option<DeclarationKind> {
+        self.inner.declaration_kind(target)
     }
 }
 
+/// A reference to what `path` names in `file` (see [`ForeignRef`]).
+fn reference(file: String, path: Vec<String>) -> StaticValue {
+    StaticValue::Reference(Arc::new(ForeignRef { file, path, owner: None }))
+}
+
+/// `value`, read through an import of `module`, which is the owner of its
+/// references (see [`ForeignRef::owner`]) when it isn't a relative path.
+fn reached_through(mut value: StaticValue, module: Option<&str>) -> StaticValue {
+    if let Some(module) = module.filter(|module| !ng_module_scope::is_relative(module)) {
+        value.set_owner(module);
+    }
+    value
+}
+
+/// The value of `path` (see [`ForeignRef::path`]) in the file `program`, whose
+/// consts `evaluator` has.
+fn declaration_value<'a>(
+    evaluator: &Evaluator<'_, 'a>,
+    allocator: &'a Allocator,
+    program: &'a Program<'a>,
+    path: &[String],
+) -> Option<Value<'a>> {
+    let (name, members) = path.split_first()?;
+    let value = if name == "default" {
+        let kind = program.body.iter().find_map(|stmt| match stmt {
+            Statement::ExportDefaultDeclaration(decl) => match &decl.declaration {
+                ExportDefaultDeclarationKind::ClassDeclaration(class) => {
+                    Some(RefKind::Class(class))
+                }
+                ExportDefaultDeclarationKind::FunctionDeclaration(function) => {
+                    Some(RefKind::Function(function, 0))
+                }
+                _ => None,
+            },
+            _ => None,
+        })?;
+        Value::Reference { name: name.clone(), kind }
+    } else {
+        evaluator.evaluate_name(allocator.alloc_str(name))
+    };
+    Some(evaluator.follow(value, members.iter().map(String::as_str)))
+}
+
+/// The class `name` of `program`, or the one it exports by default for `"default"`.
+fn class_or_default<'a>(program: &'a Program<'a>, name: &str) -> Option<&'a Class<'a>> {
+    ng_module_scope::find_class(program, name).or_else(|| {
+        program.body.iter().filter(|_| name == "default").find_map(|stmt| match stmt {
+            Statement::ExportDefaultDeclaration(decl) => match &decl.declaration {
+                ExportDefaultDeclarationKind::ClassDeclaration(class) => Some(&**class),
+                _ => None,
+            },
+            _ => None,
+        })
+    })
+}
+
 /// The [`ClassUse`] of the class `local` declares in `program` (`"default"`
-/// for `export default class`) and exports as `exported`, when it is a
+/// for `export default class {}`) and exports as `exported`, when it is a
 /// standalone `@Component`, `@Directive` or `@Pipe` whose `selector` (or
 /// `name`) and `standalone` are literals. `consts` are the program's.
 fn standalone_class_selector<'a>(
@@ -276,12 +555,14 @@ fn standalone_class_selector<'a>(
             Declaration::ClassDeclaration(class) if is_local(class) => Some(&**class),
             _ => None,
         },
-        Statement::ExportDefaultDeclaration(decl) if local == "default" => {
-            match &decl.declaration {
-                ExportDefaultDeclarationKind::ClassDeclaration(class) => Some(&**class),
-                _ => None,
+        Statement::ExportDefaultDeclaration(decl) => match &decl.declaration {
+            ExportDefaultDeclarationKind::ClassDeclaration(class)
+                if is_local(class) || (local == "default" && class.id.is_none()) =>
+            {
+                Some(&**class)
             }
-        }
+            _ => None,
+        },
         _ => None,
     })?;
     decorated_class_selector(class, consts, implicit_standalone)
@@ -461,10 +742,9 @@ enum DeclaredLookup {
     Found(Option<(ClassUse, (String, String))>),
 }
 
-/// Whether `path` is a TypeScript declaration file.
+/// Whether `path` is a TypeScript declaration file: `a.d.ts`, `a.d.css.ts`.
 fn is_declaration_file(path: &Path) -> bool {
-    let path = path.as_os_str().as_encoded_bytes();
-    [b".d.ts".as_slice(), b".d.mts", b".d.cts"].iter().any(|ext| path.ends_with(ext))
+    SourceType::from_path(path).is_ok_and(SourceType::is_typescript_definition)
 }
 
 impl CrossFileAnalyzer {
@@ -480,54 +760,81 @@ impl CrossFileAnalyzer {
         Self::for_file(base_dir, tsconfig_path)
     }
 
+    /// Whether the project of the compiled file sets `verbatimModuleSyntax`:
+    /// TypeScript then keeps every import and specifier without `type`.
+    pub(crate) fn verbatim_module_syntax(&self) -> bool {
+        self.inner
+            .modules
+            .tsconfig()
+            .is_some_and(|tsconfig| tsconfig.compiler_options.verbatim_module_syntax == Some(true))
+    }
+
+    /// Whether the project of the compiled file sets `emitDecoratorMetadata`, and then whether it
+    /// has `strictNullChecks`, by default `strict_by_default`.
+    pub(crate) fn emits_decorator_metadata(&self, strict_by_default: bool) -> Option<bool> {
+        let options = &self.inner.modules.tsconfig()?.compiler_options;
+        (options.emit_decorator_metadata == Some(true))
+            .then(|| options.strict_null_checks.or(options.strict).unwrap_or(strict_by_default))
+    }
+
+    /// Whether each file is compiled on its own (`getIsolatedModules`):
+    /// TypeScript then inlines no read of another file's `const enum`.
+    pub(crate) fn isolated_modules(&self) -> bool {
+        self.verbatim_module_syntax()
+            || self
+                .inner
+                .modules
+                .tsconfig()
+                .is_some_and(|tsconfig| super::tsconfig_lib::isolated_modules(tsconfig.path()))
+    }
+
     /// A cross-file analyzer for compiling `file`, with the aliases of the
     /// project `file` belongs to under `tsconfig_path` (the tsconfig itself,
     /// or the project it references whose `include` lists `file`, as for
     /// the solution-style `tsconfig.json` of `ng new`). A tsconfig that can't
     /// be found, read or parsed is not used.
     pub fn for_file(file: &Path, tsconfig_path: Option<&Path>) -> Self {
+        Self::for_compilation(file, tsconfig_path, None, None, None)
+    }
+
+    /// [`Self::for_file`] with [`Self::with_file_replacements`], evaluating
+    /// for `angular_version`, and sharing what it finds with the other
+    /// analyzers of `cache`.
+    pub(crate) fn for_compilation(
+        file: &Path,
+        tsconfig_path: Option<&Path>,
+        replacements: Option<&HashMap<PathBuf, PathBuf>>,
+        angular_version: Option<AngularVersion>,
+        cache: Option<&ModuleCache>,
+    ) -> Self {
         let tsconfig = tsconfig_path.and_then(|path| project_tsconfig::tsconfig_for(path, file));
-        // The tsconfig's `customConditions`, which TypeScript adds to the
-        // conditions of a package's `exports`.
-        let custom_conditions: Vec<String> = tsconfig
-            .as_ref()
-            .and_then(|tsconfig| tsconfig.compiler_options.custom_conditions.clone())
-            .unwrap_or_default();
-        // No tsconfig in the options: the resolver would read it from disk
-        // again for each transform. [`Inner::resolve`] and
-        // [`Inner::resolve_dts`] map its aliases instead.
-        let options = ResolveOptions {
-            extensions: vec![".ts".into(), ".tsx".into(), ".js".into(), ".jsx".into()],
-            condition_names: custom_conditions.clone(),
-            ..Default::default()
+        let new = || {
+            let replacements = replacements.map(replacement_map).unwrap_or_default();
+            Modules::new(tsconfig.clone(), replacements, angular_version)
         };
+        Self::over(match cache {
+            Some(cache) => cache.modules(tsconfig.as_ref(), replacements, angular_version, new),
+            None => Arc::new(new()),
+        })
+    }
 
-        let resolver = Resolver::new(options.clone());
-        // `resolve_dts` adds `types` to these, as `moduleResolution:
-        // "bundler"` does for an `import`. No tsconfig either, so it shares
-        // `resolver`'s cache.
-        let condition_names =
-            std::iter::once("import".to_string()).chain(custom_conditions).collect();
-        let dts_resolver =
-            resolver.clone_with_options(ResolveOptions { condition_names, ..options });
-
+    fn over(modules: Arc<Modules>) -> Self {
         Self {
             inner: Rc::new_cyclic(|this| Inner {
-                resolver,
-                dts_resolver,
-                tsconfig,
+                modules,
                 cache: RefCell::new(FxHashMap::default()),
-                analyzing: RefCell::new(FxHashSet::default()),
                 parsed: RefCell::new(FxHashMap::default()),
                 value_memo: RefCell::new(FxHashMap::default()),
                 selector_memo: RefCell::new(FxHashMap::default()),
                 evaluating_values: RefCell::new(FxHashSet::default()),
+                stack_start: Cell::new(None),
+                calls: Cell::new(0),
                 value_dependencies: RefCell::new(FxHashSet::default()),
+                called_files: RefCell::new(FxHashSet::default()),
+                resolved_files: RefCell::new(FileSet::default()),
                 this: this.clone(),
                 scope: ng_module_scope::ScopeState::default(),
                 ctor: inherited_ctor::CtorState::default(),
-                enum_shapes: RefCell::new(FxHashMap::default()),
-                replacements: RefCell::new(FxHashMap::default()),
             }),
         }
     }
@@ -546,16 +853,10 @@ impl CrossFileAnalyzer {
         self,
         replacements: impl IntoIterator<Item = (K, V)>,
     ) -> Self {
-        {
-            let mut map = self.inner.replacements.borrow_mut();
-            for (from, to) in replacements {
-                let (from, to) = (from.as_ref(), to.as_ref());
-                let to = PathBuf::from(real_path(to));
-                map.insert(PathBuf::from(real_path(from)), to.clone());
-                map.insert(from.to_path_buf(), to);
-            }
-        }
-        self
+        let map = replacement_map(replacements);
+        let modules = &self.inner.modules;
+        let tsconfig = modules.tsconfig().cloned();
+        Self::over(Arc::new(Modules::new(tsconfig, map, modules.angular_version())))
     }
 
     /// Check if an import is type-only by analyzing the source file.
@@ -597,7 +898,7 @@ impl CrossFileAnalyzer {
         import_source: &str,
         import_name: &str,
         from_file: &Path,
-    ) -> Option<crate::directive::StaticValue> {
+    ) -> Option<StaticValue> {
         self.inner.resolve_export_value(import_source, import_name, from_file)
     }
 
@@ -641,15 +942,36 @@ impl CrossFileAnalyzer {
         CrossFileResolver { inner: Rc::clone(&self.inner), from_file }
     }
 
+    /// What `describe` says of the type `declaration`, given the scopes, the
+    /// consts and the path of the file that declares it.
+    pub(crate) fn described_type(
+        &self,
+        declaration: &TypeDeclaration,
+        describe: impl FnOnce(&Scoping, &StringConsts<'_>, &Path) -> Option<String>,
+    ) -> Option<String> {
+        let modules = &self.inner.modules;
+        let path = modules.path(declaration.file);
+        let read = || {
+            let file = self.inner.parsed_file(&path)?;
+            file.with(|_, _, consts| describe(file.scoping(), consts, Path::new(&path)))
+        };
+        if in_node_modules(&path) {
+            let read = || self.inner.read_of_package(read);
+            return modules.runtime_type_of(declaration.file, &declaration.path, read);
+        }
+        read()
+    }
+
     /// The files read to resolve exported values since the last call, for
-    /// `TransformResult::dependencies` / watch wiring.
-    pub(crate) fn take_value_dependencies(&self) -> FxHashSet<String> {
+    /// `TransformResult::dependencies` / watch wiring: each once, sorted.
+    pub(crate) fn take_value_dependencies(&self) -> Vec<String> {
         self.inner.take_value_dependencies()
     }
 
     /// Clear the analysis cache.
     pub fn clear_cache(&mut self) {
-        self.inner.clear_cache();
+        let modules = self.inner.modules.emptied();
+        *self = Self::over(Arc::new(modules));
     }
 
     /// Get the number of cached files.
@@ -659,82 +981,6 @@ impl CrossFileAnalyzer {
 }
 
 impl Inner {
-    /// `path`, or the file that replaces it (see
-    /// [`CrossFileAnalyzer::with_file_replacements`]).
-    ///
-    /// Looked up as written, then as a real path: an absolute specifier is
-    /// no resolver's output, and the resolver keeps its base directory's
-    /// spelling (a macOS `/var` link, a Windows 8.3 short name).
-    fn replace(&self, path: &Path) -> PathBuf {
-        let map = self.replacements.borrow();
-        if map.is_empty() {
-            return path.to_path_buf();
-        }
-        map.get(path)
-            .or_else(|| map.get(Path::new(&real_path(path))))
-            .cloned()
-            .unwrap_or_else(|| path.to_path_buf())
-    }
-
-    /// Resolve `spec` from `dir`, with the tsconfig's `paths` and `baseUrl`
-    /// (not for an import in `node_modules`).
-    fn resolve(&self, dir: &Path, spec: &str) -> Result<Resolution, ResolveError> {
-        if !dir.components().any(|c| c.as_os_str() == "node_modules") {
-            for candidate in self.alias_targets(spec) {
-                if let Ok(resolution) = self.resolver.resolve(dir, &candidate) {
-                    return Ok(resolution);
-                }
-            }
-        }
-        self.resolver.resolve(dir, spec)
-    }
-
-    /// `resolver.resolve_dts`, with the tsconfig's `paths` and `baseUrl`.
-    fn resolve_dts(
-        &self,
-        resolver: &Resolver,
-        containing_file: &Path,
-        spec: &str,
-    ) -> Result<Resolution, ResolveError> {
-        for candidate in self.alias_targets(spec) {
-            // The dts resolver has no tsconfig, so the file it resolves from
-            // only gives the directory.
-            let Some((from, specifier)) = dts_lookup(Path::new(&candidate)) else { continue };
-            if let Ok(resolution) = resolver.resolve_dts(&from, &specifier) {
-                return Ok(resolution);
-            }
-        }
-        resolver.resolve_dts(containing_file, spec)
-    }
-
-    /// Where the tsconfig's `paths` map the non-relative `spec`, in order,
-    /// else where its `baseUrl` does: each is looked up as a file or
-    /// directory before `spec` is looked up as a package, as TypeScript
-    /// does.
-    fn alias_targets(&self, spec: &str) -> Vec<String> {
-        let Some(tsconfig) = &self.tsconfig else { return Vec::new() };
-        if spec.starts_with('.') || Path::new(spec).is_absolute() {
-            return Vec::new();
-        }
-        tsconfig
-            .resolve_path_alias_or_base_url(spec)
-            .into_iter()
-            .filter_map(|target| target.into_os_string().into_string().ok())
-            .collect()
-    }
-
-    /// The file `resolution` names, replaced, with its `?query#fragment`.
-    fn resolved_path(&self, resolution: &Resolution) -> PathBuf {
-        let mut path = self.replace(resolution.path()).into_os_string();
-        if let Some(query) = resolution.query() {
-            path.push(query);
-        }
-        if let Some(fragment) = resolution.fragment() {
-            path.push(fragment);
-        }
-        PathBuf::from(path)
-    }
-
     /// Check if an import is type-only by analyzing the source file.
     ///
     /// Returns `true` if the export is definitely type-only (interface, type alias).
@@ -753,29 +999,22 @@ impl Inner {
     ) -> bool {
         // Resolve the import path to a file
         let resolved = match from_file.parent() {
-            Some(parent) => match self.resolve(parent, import_source) {
-                Ok(resolution) => {
-                    let full_path = self.resolved_path(&resolution);
+            Some(parent) => match self.modules.resolve(parent, import_source) {
+                Some(resolution) => {
+                    let full_path = &resolution.path;
                     // Skip node_modules - pre-compiled packages don't have interface
                     // declarations visible in their source. Assume value (conservative).
-                    if full_path.components().any(|c| c.as_os_str() == "node_modules") {
+                    if in_node_modules(&path_text(full_path)) {
                         return false;
                     }
                     full_path.to_string_lossy().to_string()
                 }
-                Err(_) => return false, // Cannot resolve - assume value (conservative)
+                None => return false, // Cannot resolve - assume value (conservative)
             },
             None => return false,
         };
 
-        // Ensure the file is analyzed (if not already cached)
-        if !self.cache.borrow().contains_key(&resolved) {
-            // Circular import protection
-            if self.analyzing.borrow().contains(&resolved) {
-                return false;
-            }
-            self.analyze_file(&resolved);
-        }
+        self.analyze_file(&resolved);
 
         // Check the result from cache
         self.check_export_is_type_only(&resolved, import_name)
@@ -812,21 +1051,13 @@ impl Inner {
         }
 
         // Resolve the initial import path to a file
-        let resolved = from_file.parent().and_then(|parent| {
-            self.resolve(parent, import_source).ok().map(|r| self.resolved_path(&r))
-        })?;
+        let resolved = &self.modules.resolve(from_file.parent()?, import_source)?.path;
 
-        // Ensure the file is analyzed
         let resolved_str = resolved.to_string_lossy().to_string();
-        if !self.cache.borrow().contains_key(&resolved_str) {
-            if self.analyzing.borrow().contains(&resolved_str) {
-                return None; // Circular import
-            }
-            self.analyze_file(&resolved_str);
-        }
+        self.analyze_file(&resolved_str);
 
         // Trace through re-exports to find the actual source
-        let source_path = self.trace_export_source(&resolved, import_name)?;
+        let source_path = self.trace_export_source(resolved, import_name)?;
 
         // Calculate relative path from from_file's directory to the source
         let from_dir = from_file.parent()?;
@@ -845,24 +1076,58 @@ impl Inner {
         import_source: &str,
         import_name: &str,
         from_file: &Path,
-    ) -> Option<crate::directive::StaticValue> {
-        // Pre-compiled packages and files without a parent directory stay
-        // opaque, like `is_type_only_import`.
-        let parent = from_file.parent()?;
-        let resolved = self.resolve(parent, import_source).ok()?;
-        let resolved_path = self.resolved_path(&resolved);
-        if resolved_path.components().any(|c| c.as_os_str() == "node_modules") {
-            return None;
+    ) -> Option<StaticValue> {
+        if import_source == "@angular/core" && CORE_FUNCTIONS.contains(&import_name) {
+            return Some(reference(String::new(), vec![import_name.to_string()]));
         }
-        let resolved = resolved_path.to_string_lossy().to_string();
-        self.value_dependencies.borrow_mut().insert(resolved.clone());
-        if !self.cache.borrow().contains_key(&resolved) {
-            if self.analyzing.borrow().contains(&resolved) {
-                return None; // Circular import
-            }
-            self.analyze_file(&resolved);
+        match self.value_module(&path_text(from_file), import_source) {
+            Some(file) => self.export_value_at(&file, import_name),
+            None => self.no_module(from_file, import_source),
         }
-        self.export_value_at(&resolved, import_name, 0)
+    }
+
+    /// The file that the module `spec`, as the file `from` writes it, has its
+    /// values in: its source, or what TypeScript reads for a compiled module
+    /// (a package, a `.js` file next to a `.d.ts`): the declaration file.
+    fn value_module(&self, from: &str, spec: &str) -> Option<String> {
+        let is_typescript = |file: &str| {
+            let extension = Path::new(file).extension().and_then(OsStr::to_str);
+            matches!(extension, Some("ts" | "tsx" | "mts" | "cts"))
+        };
+        let source = if is_declaration_file(Path::new(from)) {
+            None
+        } else {
+            self.resolve_module_spec(Path::new(from).parent()?, spec)
+                .filter(|file| !in_node_modules(file))
+        };
+        if source.as_deref().is_some_and(is_typescript) {
+            return source;
+        }
+        let types = self.modules.types_from(self.modules.id(from), spec);
+        types.map(|file| self.modules.path(file)).filter(|file| is_typescript(file)).or(source)
+    }
+
+    /// The facts of `file`, whose exported values are read: it's watched,
+    /// unless a package has it.
+    fn value_facts(&self, file: &str) -> Option<Arc<FileFacts>> {
+        self.value_facts_for(file, |_| false)
+    }
+
+    /// [`Self::value_facts`], with `is_read_next` as in [`Self::facts`].
+    fn value_facts_for(
+        &self,
+        file: &str,
+        is_read_next: impl FnOnce(&FileFacts) -> bool,
+    ) -> Option<Arc<FileFacts>> {
+        if !in_node_modules(file) {
+            self.value_dependencies.borrow_mut().insert(file.to_string());
+        }
+        if let Some(facts) = self.cache.borrow().get(file) {
+            return Some(Arc::clone(facts));
+        }
+        let facts = self.facts(self.modules.id(file), is_read_next)?;
+        self.cache.borrow_mut().insert(file.to_string(), Arc::clone(&facts));
+        Some(facts)
     }
 
     fn standalone_directive_selector(
@@ -887,17 +1152,12 @@ impl Inner {
                 };
             }
             let file = self.resolve_module_spec(from.parent()?, &spec)?;
-            if Path::new(&file).components().any(|c| c.as_os_str() == "node_modules") {
+            if in_node_modules(&file) {
                 return None;
             }
             self.value_dependencies.borrow_mut().insert(file.clone());
-            if !self.cache.borrow().contains_key(&file) {
-                if self.analyzing.borrow().contains(&file) {
-                    return None; // Circular import
-                }
-                self.analyze_file(&file);
-            }
-            let info = self.cache.borrow().get(&file)?.get(&name).cloned()?;
+            self.analyze_file(&file);
+            let info = self.cache.borrow().get(&file)?.exports.get(&name).cloned()?;
             match info.re_export_source {
                 None => {
                     let local = info.value_local?;
@@ -922,8 +1182,7 @@ impl Inner {
     /// resolves it and replaced (`file_replacements`): `None` unless that is
     /// a declaration file.
     fn resolve_declaration(&self, containing_file: &Path, spec: &str) -> Option<String> {
-        let resolved = self.resolve_dts(&self.dts_resolver, containing_file, spec).ok()?;
-        let path = self.replace(resolved.path());
+        let path = self.modules.declaration(containing_file, spec)?;
         is_declaration_file(&path).then(|| path.to_string_lossy().into_owned())
     }
 
@@ -948,7 +1207,7 @@ impl Inner {
         }
         // A library outside `node_modules` (linked into it, or a tsconfig
         // `paths` entry) is rebuilt while the app is watched.
-        if !Path::new(&file).components().any(|c| c.as_os_str() == "node_modules") {
+        if !in_node_modules(&file) {
             self.value_dependencies.borrow_mut().insert(file.clone());
         }
         let Some(parsed) = self.parsed_file(&file) else { return DeclaredLookup::Missing };
@@ -1005,137 +1264,140 @@ impl Inner {
         selector
     }
 
-    /// Every value `import_source` exports, for `{ ...ns }` with
-    /// `import * as ns` (ngtsc's `ResolvedModule.getExports()`): each name
-    /// with the value it resolves to, or `None` for one that can't be read
-    /// statically — ngtsc keeps those as `DynamicValue`s in the object rather
-    /// than dropping the key. `None` for the whole map when the module can't
-    /// be resolved, like [`Self::resolve_export_value`].
-    fn export_values_of(
-        &self,
-        import_source: &str,
-        from_file: &Path,
-    ) -> Option<Vec<(String, Option<crate::directive::StaticValue>)>> {
-        let parent = from_file.parent()?;
-        let resolved = self.resolve(parent, import_source).ok()?;
-        let resolved_path = self.resolved_path(&resolved);
-        if resolved_path.components().any(|c| c.as_os_str() == "node_modules") {
+    /// Every value `module` exports, for `{ ...ns }` (ngtsc's
+    /// `ResolvedModule.getExports()`): each name with the value it resolves
+    /// to, or `None` for one that can't be read statically — ngtsc keeps those
+    /// as `DynamicValue`s in the object rather than dropping the key. `None` for a
+    /// file without exports that is no ES module, or when not all of them can be read
+    /// (see [`Self::has_every_export`]).
+    fn export_values_of(&self, module: &ForeignRef) -> Option<Vec<(String, Option<StaticValue>)>> {
+        let names = self.export_names_at(&module.file);
+        if !self.has_every_export(&module.file)
+            || (names.is_empty() && !self.is_module(&module.file)?)
+        {
             return None;
         }
-        let resolved = resolved_path.to_string_lossy().to_string();
-        self.value_dependencies.borrow_mut().insert(resolved.clone());
-        if !self.cache.borrow().contains_key(&resolved) {
-            if self.analyzing.borrow().contains(&resolved) {
-                return None; // Circular import
-            }
-            self.analyze_file(&resolved);
-        }
-        let mut names = Vec::new();
-        self.export_names_at(&resolved, &mut FxHashSet::default(), &mut names);
-        Some(
-            names
-                .into_iter()
-                .map(|name| {
-                    let value = self.export_value_at(&resolved, &name, 0);
-                    (name, value)
-                })
-                .collect(),
-        )
+        let values = names.into_iter().map(|name| {
+            let value = self.export_value_at(&module.file, &name);
+            (name, value.map(|value| reached_through(value, module.owner.as_deref())))
+        });
+        Some(values.collect())
     }
 
-    /// The names `file_path` exports, direct ones first — the first wins when
+    /// The names `file` exports, direct ones first — the first wins when
     /// an `export *` re-exports a name the file also has (`getExportsOfModule`
-    /// answers one symbol per name) — then each star export's. `visited`
-    /// guards circular `export *` chains.
-    fn export_names_at(
-        &self,
-        file_path: &str,
-        visited: &mut FxHashSet<String>,
-        names: &mut Vec<String>,
-    ) {
-        if !visited.insert(file_path.to_string()) {
-            return;
+    /// answers one symbol per name) — then each star export's, which has no
+    /// `default`.
+    fn export_names_at(&self, file: &str) -> FxIndexSet<String> {
+        let mut names = FxIndexSet::default();
+        for (at, (_, facts)) in self.export_files(file, |_| false).enumerate() {
+            let own = facts.exports.keys().filter(|name| !name.starts_with("*:"));
+            names.extend(own.filter(|name| at == 0 || *name != "default").cloned());
         }
-        let Some(exports) = self.cache.borrow().get(file_path).cloned() else {
-            return;
-        };
-        // `export *` sources, stored under their `*:` keys (see
-        // `find_in_star_exports_inner`). `export * as ns` carries the same
-        // `(source, "*")` marker but exports `ns` as one name — it isn't
-        // enumerated flat.
-        let star_sources: Vec<String> = exports
-            .iter()
-            .filter(|(key, _)| key.starts_with("*:"))
-            .filter_map(|(_, info)| {
-                info.re_export_source.as_ref().map(|(source, _)| source.clone())
-            })
-            .collect();
-        for name in exports.keys() {
-            if !name.starts_with("*:") && !names.contains(name) {
-                names.push(name.clone());
-            }
-        }
-        let Some(file_parent) = Path::new(file_path).parent() else {
-            return;
-        };
-        for source in star_sources {
-            let Some(resolved) = self.resolve_module_spec(file_parent, &source) else {
-                continue;
-            };
-            self.value_dependencies.borrow_mut().insert(resolved.clone());
-            if !self.cache.borrow().contains_key(&resolved) {
-                if self.analyzing.borrow().contains(&resolved) {
-                    continue;
-                }
-                self.analyze_file(&resolved);
-            }
-            self.export_names_at(&resolved, visited, names);
-        }
+        names
     }
 
-    /// The value `export_name` binds to in `file_path`, direct or through
-    /// re-exports. Bounded by [`MAX_EXPORT_CHAIN`] for circular chains.
-    fn export_value_at(
-        &self,
-        file_path: &str,
-        export_name: &str,
-        depth: u16,
-    ) -> Option<crate::directive::StaticValue> {
-        if depth > MAX_EXPORT_CHAIN {
-            return None;
-        }
-        let export_info = {
-            let cache = self.cache.borrow();
-            cache.get(file_path)?.get(export_name).cloned()
-        };
-        let export_info =
-            export_info.or_else(|| self.find_in_star_exports(file_path, export_name))?;
-
-        // A re-export (`export { X } from`, `export *`): follow the chain in
-        // the file it points at, like `check_export_is_type_only` does.
-        if let Some((source_module, original_name)) = export_info.re_export_source {
-            // `export * as ns`/`export *` entries can't name one value.
-            if original_name == "*" {
-                return None;
-            }
-            let parent = Path::new(file_path).parent()?;
-            let resolved = self.resolve_module_spec(parent, &source_module)?;
-            self.value_dependencies.borrow_mut().insert(resolved.clone());
-            if !self.cache.borrow().contains_key(&resolved) {
-                if self.analyzing.borrow().contains(&resolved) {
-                    return None;
+    /// The files that `file` has its exports from, each once: itself, then those of its
+    /// `export *`, each before the ones that it has an `export *` of. `is_read_next` as in
+    /// [`Self::facts`].
+    fn export_files<'f>(
+        &'f self,
+        file: &str,
+        is_read_next: impl Fn(&FileFacts) -> bool + 'f,
+    ) -> impl Iterator<Item = (Rc<str>, Arc<FileFacts>)> + 'f {
+        let mut next = Some(file.to_string());
+        let mut seen = FxHashSet::default();
+        // The files whose `export *`s are being read, and how many of them are.
+        let mut open: Vec<(Rc<str>, Arc<FileFacts>, usize)> = Vec::new();
+        std::iter::from_fn(move || {
+            loop {
+                if let Some(file) = next.take().map(Rc::<str>::from)
+                    && seen.insert(Rc::clone(&file))
+                    && let Some(facts) = self.value_facts_for(&file, &is_read_next)
+                {
+                    open.push((Rc::clone(&file), Arc::clone(&facts), 0));
+                    return Some((file, facts));
                 }
-                self.analyze_file(&resolved);
+                let (file, facts, read) = open.last_mut()?;
+                match facts.bindings.stars.get(*read) {
+                    Some(source) => {
+                        *read += 1;
+                        next = self.value_module(file, source);
+                    }
+                    None => {
+                        open.pop();
+                    }
+                }
             }
-            return self.export_value_at(&resolved, &original_name, depth + 1);
-        }
+        })
+    }
 
-        // A local export: evaluate its binding lazily. `local` is `"default"`
-        // for `export default <expr>`.
-        if export_info.never_static {
-            return None;
+    /// What `from_file` imports from `import_source`, for which no file was found: nothing that has
+    /// a value, or `None` when TypeScript can find one.
+    fn no_module(&self, from_file: &Path, import_source: &str) -> Option<StaticValue> {
+        self.modules.finds_all(from_file.parent()?, import_source).then_some(StaticValue::Dynamic)
+    }
+
+    /// The value `name` binds to in `file`, direct or through re-exports.
+    fn export_value_at(&self, file: &str, name: &str) -> Option<StaticValue> {
+        let (mut file, mut name) = (file.to_string(), name.to_string());
+        let mut seen = FxHashSet::default();
+        while seen.insert((file.clone(), name.clone())) {
+            if self.value_facts(&file)?.is_assigned() || file.ends_with(".json") {
+                // The import of a default is `export = X` itself with `esModuleInterop`.
+                return self.assigned_in(&file).filter(|_| name == "default");
+            }
+            let (exporting, export) = self.value_export(&file, &name)?;
+            let (source, original) = match export.re_export_source {
+                // `export * as ns`: an object of the module's exports.
+                Some((source, original)) => (source, (original != "*").then_some(original)),
+                None => {
+                    // A local export: evaluate its binding lazily. `local` is
+                    // `"default"` for `export default <expr>`.
+                    let local = export.value_local?;
+                    if export.never_static {
+                        return Some(reference(exporting, vec![local]));
+                    }
+                    // `import { X } from './chunk'; export { X }`, as bundled
+                    // typings have it: no need to parse the file for that.
+                    let imported = if is_declaration_file(Path::new(&exporting)) {
+                        self.value_facts(&exporting)?.bindings.imported(&local)
+                    } else {
+                        None
+                    };
+                    match imported {
+                        Some(imported) => imported,
+                        None => return self.eval_export(&exporting, &local),
+                    }
+                }
+            };
+            let Some(next) = self.value_module(&exporting, &source) else {
+                return self.no_module(Path::new(&exporting), &source);
+            };
+            match original {
+                Some(original) => (file, name) = (next, original),
+                None => {
+                    return Some(
+                        self.assigned_in(&next).unwrap_or_else(|| reference(next, Vec::new())),
+                    );
+                }
+            }
         }
-        self.eval_export(file_path, &export_info.value_local?)
+        // `export {a} from './b'` in `a.ts`, and `export {a} from './a'` in `b.ts`: TypeScript finds
+        // nothing for the name.
+        Some(StaticValue::Dynamic)
+    }
+
+    /// How `file` exports `name`: itself, or the first `export *` that has it,
+    /// with the file it leads to.
+    fn value_export(&self, file: &str, name: &str) -> Option<(String, ExportInfo)> {
+        let is_evaluated = |facts: &FileFacts| {
+            let export = facts.exports.get(name);
+            export.is_some_and(|export| export.value_local.is_some() && !export.never_static)
+        };
+        self.export_files(file, is_evaluated)
+            .take(if name == "default" { 1 } else { usize::MAX })
+            .find_map(|(file, facts)| Some((file.to_string(), facts.exports.get(name)?.clone())))
     }
 
     /// The static value `local` is defined with in `file_path`, evaluating
@@ -1143,46 +1405,340 @@ impl Inner {
     /// `const` chains end at the [`Self::evaluating_values`] edge instead of
     /// making earlier exports opaque, which is why evaluation happens here
     /// and not eagerly in `analyze_file`.
-    fn eval_export(&self, file_path: &str, local: &str) -> Option<crate::directive::StaticValue> {
-        let key = (file_path.to_string(), local.to_string());
+    fn eval_export(&self, file_path: &str, local: &str) -> Option<StaticValue> {
+        self.memoized(file_path, local.to_string(), || self.eval_export_uncached(file_path, local))
+    }
+
+    /// The value `name` of `file_path` has, from [`Self::value_memo`] or from
+    /// `evaluate`.
+    fn memoized(
+        &self,
+        file_path: &str,
+        name: String,
+        evaluate: impl FnOnce() -> Option<StaticValue>,
+    ) -> Option<StaticValue> {
+        let package = in_node_modules(file_path);
+        let package = package.then(|| self.modules.id(file_path));
+        if let Some(known) = package.and_then(|file| self.modules.value_of(file, &name)) {
+            return known;
+        }
+        let key = (file_path.to_string(), name);
         if let Some(cached) = self.value_memo.borrow().get(&key) {
             return cached.clone();
         }
         if !self.evaluating_values.borrow_mut().insert(key.clone()) {
-            return None; // const cycle back to this export
+            return Some(StaticValue::Circular);
         }
-        let value = self.eval_export_uncached(file_path, local);
-        self.evaluating_values.borrow_mut().remove(&key);
-        self.value_memo.borrow_mut().insert(key, value.clone());
+        let evaluate = || self.value_within_stack(evaluate);
+        let (value, package) = match package {
+            Some(file) => {
+                let (value, is_fixed) = self.read_of_package(evaluate);
+                (value, is_fixed.then_some(file))
+            }
+            None => (evaluate(), None),
+        };
+        let is_outermost = {
+            let mut evaluating = self.evaluating_values.borrow_mut();
+            evaluating.remove(&key);
+            evaluating.is_empty()
+        };
+        // What needs one of the others that are being evaluated may still have a value when nothing
+        // needs it for theirs.
+        if matches!(value, Some(StaticValue::Circular)) && !is_outermost {
+            return value;
+        }
+        match package {
+            Some(file) => self.modules.add_value(file, &key.1, value.as_ref()),
+            None => {
+                self.value_memo.borrow_mut().insert(key, value.clone());
+            }
+        }
         value
+    }
+
+    /// What `read` finds, `None` when it is called too deep in reads that lead
+    /// from file to file: each takes a part of the stack (see
+    /// [`DepthLimits::value_stack`](crate::parser::DepthLimits::value_stack)).
+    fn within_stack<T>(&self, read: impl FnOnce() -> Option<T>) -> Option<T> {
+        let marker = 0_u8;
+        let here = std::ptr::from_ref(&marker).addr();
+        let outermost = self.stack_start.get();
+        let start = outermost.unwrap_or(here);
+        if start.abs_diff(here) > crate::parser::depth_limits().value_stack {
+            crate::parser::depth_limit_reached();
+            return None;
+        }
+        self.stack_start.set(Some(start));
+        let found = read();
+        self.stack_start.set(outermost);
+        found
+    }
+
+    /// [`Self::within_stack`] for a value: ngtsc's evaluator recurses there too, and overflows its
+    /// stack on far fewer files.
+    fn value_within_stack(
+        &self,
+        read: impl FnOnce() -> Option<StaticValue>,
+    ) -> Option<StaticValue> {
+        self.within_stack(|| Some(read())).unwrap_or(Some(StaticValue::Circular))
+    }
+
+    /// What `read` gives of a package, and whether that is the same for all
+    /// files of a build: whether it took no file of the workspace, to which
+    /// the `paths` of the tsconfig can lead from a package, too, and nothing
+    /// was too deep to be read here.
+    fn read_of_package<T>(&self, read: impl FnOnce() -> T) -> (T, bool) {
+        let (found, values, files) = self.recorded(read);
+        let is_fixed = values.is_empty()
+            && self.modules.workspace_paths(&files).is_empty()
+            && !crate::parser::is_depth_limit_reached();
+        self.value_dependencies.borrow_mut().extend(values);
+        self.resolved_files.borrow_mut().extend(&files);
+        (found, is_fixed)
+    }
+
+    /// See [`ImportValueResolver::own_file`].
+    fn own_file(&self, from_file: &Path) -> String {
+        self.modules.real_path(&path_text(from_file))
+    }
+
+    /// See [`ImportValueResolver::reads_own_file`].
+    fn reads_own_file(&self, from_file: &Path) -> bool {
+        let file = self.own_file(from_file);
+        self.value_dependencies.borrow().contains(&file)
+            || self.called_files.borrow().contains(&file)
+    }
+
+    /// See [`ImportValueResolver::lacks`].
+    fn lacks(&self, import_source: &str, name: &str, from_file: &Path) -> bool {
+        self.value_module(&path_text(from_file), import_source)
+            .is_some_and(|file| self.file_lacks(&file, name))
+    }
+
+    /// Whether `file` exports no value `name`, as it and the files that it has an `export *` of
+    /// tell: `false` when one of them can't be read, or has an `export =`.
+    fn file_lacks(&self, file: &str, name: &str) -> bool {
+        self.has_every_export(file)
+            && self.value_export(file, name).is_none_or(|(_, export)| {
+                export.value_local.is_none() && export.re_export_source.is_none()
+            })
+    }
+
+    /// Whether `file` and the files that it has an `export *` of can be read, and none has an
+    /// `export =`. A file that isn't there has no exports (see [`Modules::finds_all`]).
+    fn has_every_export(&self, file: &str) -> bool {
+        self.value_facts(file).is_some()
+            && self.export_files(file, |_| false).all(|(file, facts)| {
+                !file.ends_with(".json")
+                    && facts.shape.is_some()
+                    && !facts.is_assigned()
+                    && facts.bindings.stars.iter().all(|source| {
+                        self.value_module(&file, source).map_or_else(
+                            || self.no_module(Path::new(&*file), source).is_some(),
+                            |file| self.value_facts(&file).is_some(),
+                        )
+                    })
+            })
+    }
+
+    /// See [`ImportValueResolver::assigned`].
+    fn assigned(&self, import_source: &str, from_file: &Path) -> Option<StaticValue> {
+        match self.value_module(&path_text(from_file), import_source) {
+            Some(file) => self.assigned_in(&file),
+            None => self.no_module(from_file, import_source),
+        }
+    }
+
+    /// [`Self::assigned`] for the module `file`.
+    fn assigned_in(&self, file: &str) -> Option<StaticValue> {
+        if file.ends_with(".json") {
+            return Some(StaticValue::Dynamic);
+        }
+        let facts = self.value_facts(file)?;
+        if facts.is_assigned() {
+            return self.memoized(file, "export =".to_string(), || {
+                self.parsed_file(file)?.with(|_, program, consts| {
+                    let assigned = program.body.iter().find_map(|stmt| match stmt {
+                        Statement::TSExportAssignment(assigned) => Some(&assigned.expression),
+                        _ => None,
+                    })?;
+                    let evaluator = Evaluator::with_forward_refs(consts).reads_modules();
+                    evaluator.to_static(&evaluator.evaluate(assigned), file)
+                })
+            });
+        }
+        // Declaration files have `declare module`.
+        let has_exports = !facts.exports.is_empty() || !facts.bindings.stars.is_empty();
+        (!has_exports && !is_declaration_file(Path::new(file)) && !self.is_module(file)?)
+            .then_some(StaticValue::Dynamic)
+    }
+
+    /// See [`ImportValueResolver::is_module`].
+    fn has_exports(&self, import_source: &str, from_file: &Path) -> bool {
+        self.value_module(&path_text(from_file), import_source).is_some_and(|file| {
+            !file.ends_with(".json")
+                && self.value_facts(&file).is_some_and(|facts| !facts.is_assigned())
+                && self.is_module(&file) == Some(true)
+        })
+    }
+
+    /// Whether `file` is an ES module.
+    fn is_module(&self, file: &str) -> Option<bool> {
+        self.parsed_file(file)?.with(|_, program, _| {
+            Some(program.body.iter().any(|stmt| {
+                stmt.is_module_declaration() && !matches!(stmt, Statement::TSExportAssignment(_))
+            }))
+        })
+    }
+
+    /// See [`ImportValueResolver::member`].
+    fn foreign_member(&self, target: &ForeignRef, key: &str) -> Option<StaticValue> {
+        if target.path.is_empty() {
+            return self
+                .export_value_at(&target.file, key)
+                .or_else(|| self.file_lacks(&target.file, key).then_some(StaticValue::Undefined));
+        }
+        self.memoized(&target.file, format!("{}.{key}", target.path.join(".")), || {
+            self.parsed_file(&target.file)?.with(|allocator, program, consts| {
+                let evaluator = Evaluator::with_forward_refs(consts).reads_modules();
+                let object = declaration_value(&evaluator, allocator, program, &target.path)?;
+                evaluator.to_static(&evaluator.follow(object, [key]), &target.file)
+            })
+        })
+    }
+
+    /// See [`ImportValueResolver::call`].
+    fn foreign_call(
+        &self,
+        target: &ForeignRef,
+        args: &[StaticValue],
+        budget: &Budget,
+    ) -> Option<StaticValue> {
+        let calls = self.calls.get();
+        if calls > MAX_DEPTH {
+            return Some(StaticValue::Circular);
+        }
+        if calls > 0 && !self.called_files.borrow().contains(&target.file) {
+            self.called_files.borrow_mut().insert(target.file.clone());
+        }
+        self.calls.set(calls + 1);
+        let value = self.value_within_stack(|| {
+            self.parsed_file(&target.file)?.with(|allocator, program, consts| {
+                let evaluator = Evaluator::with_forward_refs(consts).reads_modules();
+                let callee = declaration_value(&evaluator, allocator, program, &target.path)?;
+                evaluator.to_static(&evaluator.call_with(&callee, args, budget), &target.file)
+            })
+        });
+        self.calls.set(calls);
+        value
+    }
+
+    /// See [`ImportValueResolver::transform_function`].
+    fn transform_function(&self, target: &ForeignRef) -> Option<TransformFunction> {
+        if target.file.is_empty() {
+            return Some(TransformFunction::Valid);
+        }
+        let read = || {
+            self.parsed_file(&target.file)?.with(|allocator, program, consts| {
+                let evaluator = Evaluator::new(consts);
+                let value = declaration_value(&evaluator, allocator, program, &target.path)?;
+                TransformFunction::of(&value, consts)
+            })
+        };
+        if in_node_modules(&target.file) {
+            let read = || self.read_of_package(read);
+            return self.modules.function_of(self.modules.id(&target.file), &target.path, read);
+        }
+        read()
+    }
+
+    /// See [`ImportValueResolver::declaration_kind`].
+    fn declaration_kind(&self, target: &ForeignRef) -> Option<DeclarationKind> {
+        self.parsed_file(&target.file)?.with(|allocator, program, consts| {
+            let evaluator = Evaluator::with_forward_refs(consts);
+            let value = declaration_value(&evaluator, allocator, program, &target.path)?;
+            evaluator.declaration_kind(&value)
+        })
+    }
+
+    /// See [`ImportValueResolver::module`].
+    fn foreign_module(&self, module: &str, from_file: &Path) -> Option<ForeignRef> {
+        let file = self.value_module(&path_text(from_file), module)?;
+        self.value_facts(&file)?;
+        let owner = (!ng_module_scope::is_relative(module)).then(|| module.to_string());
+        Some(ForeignRef { file, path: Vec::new(), owner })
     }
 
     /// [`Self::eval_export`] without the memo: evaluate the named binding in
     /// the parsed file.
-    fn eval_export_uncached(
-        &self,
-        file_path: &str,
-        local: &str,
-    ) -> Option<crate::directive::StaticValue> {
+    fn eval_export_uncached(&self, file_path: &str, local: &str) -> Option<StaticValue> {
         let file = self.parsed_file(file_path)?;
         file.with(|allocator, program, consts| {
-            let evaluator = crate::directive::Evaluator::new(consts);
+            let evaluator = Evaluator::with_forward_refs(consts).reads_modules();
             if local == "default" {
                 return self
                     .find_default_expr(&program.body)
-                    .and_then(|expr| evaluator.evaluate(expr).as_static());
+                    .and_then(|expr| evaluator.to_static(&evaluator.evaluate(expr), file_path));
             }
-            evaluator.evaluate_name(allocator.alloc_str(local)).as_static()
+            evaluator.to_static(&evaluator.evaluate_name(allocator.alloc_str(local)), file_path)
+        })
+    }
+
+    /// See [`ImportValueResolver::host_directive`].
+    fn host_directive(
+        &self,
+        target: &ForeignRef,
+        implicit_standalone: bool,
+        depth: u32,
+    ) -> Option<super::HostDirective> {
+        // ngtsc reads a compiled one from its typings, which oxc does not.
+        if is_declaration_file(Path::new(&target.file)) || in_node_modules(&target.file) {
+            return None;
+        }
+        let [name] = target.path.as_slice() else { return None };
+        self.value_dependencies.borrow_mut().insert(target.file.clone());
+        self.parsed_file(&target.file)?.with(|allocator, program, consts| {
+            let class = class_or_default(program, name)?;
+            let source = program.source_text;
+            let file = FileInfo { allocator, source, consts, implicit_standalone };
+            super::host_directive(class, file, depth)
+        })
+    }
+
+    /// See [`ImportValueResolver::is_circular_host`].
+    fn is_circular_host(&self, target: &ForeignRef, walk: &mut super::HostDirectiveWalk) -> bool {
+        let ForeignRef { file, path, .. } = target;
+        let [name] = path.as_slice() else { return false };
+        if is_declaration_file(Path::new(file)) || in_node_modules(file) {
+            return false;
+        }
+        let leads_on = |facts: &FileFacts| facts.leads_to_directives;
+        // The facts are those of the file on disk.
+        if !self.value_facts_for(file, leads_on).is_some_and(|facts| leads_on(&facts))
+            && self.compiled_source(file).is_none()
+        {
+            return false;
+        }
+        self.parsed_file(file).is_some_and(|parsed| {
+            parsed.with(|_, program, consts| {
+                class_or_default(program, name).is_some_and(|class| walk.is_circular(class, consts))
+            })
         })
     }
 
     /// `file_path` parsed, from [`Self::parsed`], or read and parsed now.
-    /// `None` when the file can't be read.
+    /// `None` when the file can't be read, or nests too deep to parse.
     fn parsed_file(&self, file_path: &str) -> Option<Rc<ParsedFile>> {
         if let Some(file) = self.parsed.borrow().get(file_path) {
             return Some(Rc::clone(file));
         }
-        let source = std::fs::read_to_string(file_path).ok()?;
+        let source = match self.compiled_source(file_path) {
+            Some(source) => source,
+            None => read_text(file_path).ok()?,
+        };
+        if !crate::parser::source_fits(&source) {
+            return None;
+        }
         let file = Rc::new(self.parse_file(file_path, &source));
         self.parsed.borrow_mut().insert(file_path.to_string(), Rc::clone(&file));
         Some(file)
@@ -1198,14 +1754,34 @@ impl Inner {
         let arena: &'static Allocator = unsafe { &*std::ptr::from_ref::<Allocator>(&*allocator) };
         let source = arena.alloc_str(source);
         let source_type = SourceType::from_path(file_path).unwrap_or_default();
-        let program = arena.alloc(Parser::new(arena, source, source_type).parse().program);
+        let parsed = Parser::new(arena, source, source_type).parse();
+        let program = arena.alloc(parsed.program);
         let resolver = ParsedFileResolver {
             inner: Weak::clone(&self.this),
             from_file: Path::new(file_path).to_path_buf(),
         };
         let consts = crate::directive::collect_string_consts(arena, program)
+            .with_angular_version(self.modules.angular_version())
             .with_resolver(Rc::new(resolver));
-        ParsedFile { consts, program, allocator }
+        let is_broken = parsed.fatal_error;
+        ParsedFile { consts, program, allocator, is_broken, scoping: OnceCell::new() }
+    }
+
+    /// The facts of `file`. When this reads it, the parse stays in
+    /// [`Self::parsed`] if `is_read_next` says so of the facts.
+    fn facts(
+        &self,
+        file: FileId,
+        is_read_next: impl FnOnce(&FileFacts) -> bool,
+    ) -> Option<Arc<FileFacts>> {
+        self.modules.facts_or(file, |path, source| {
+            let parsed = self.parse_file(path, source);
+            let facts = parsed.with(|_, program, _| FileFacts::of(program, parsed.is_broken));
+            if is_read_next(&facts) {
+                self.parsed.borrow_mut().insert(path.to_string(), Rc::new(parsed));
+            }
+            facts
+        })
     }
 
     /// The initializer expression of `export default <expr>`, searching the
@@ -1240,130 +1816,73 @@ impl Inner {
     /// file, not the file the consumer is looking at.
     fn resolve_module_spec(&self, parent: &Path, spec: &str) -> Option<String> {
         if Path::new(spec).is_absolute() {
-            return Some(self.replace(Path::new(spec)).to_string_lossy().into_owned());
+            return Some(self.modules.replace(Path::new(spec)).to_string_lossy().into_owned());
         }
-        self.resolve(parent, spec)
-            .ok()
-            .map(|r| self.resolved_path(&r).to_string_lossy().to_string())
+        self.modules.resolve(parent, spec).map(|r| r.path.to_string_lossy().to_string())
     }
 
-    /// The files [`Self::resolve_export_value`] has read since the last call.
-    pub(crate) fn take_value_dependencies(&self) -> FxHashSet<String> {
-        std::mem::take(&mut *self.value_dependencies.borrow_mut())
+    /// The files [`Self::resolve_export_value`] has read since the last call,
+    /// each once, sorted.
+    pub(crate) fn take_value_dependencies(&self) -> Vec<String> {
+        self.called_files.take();
+        let mut files = self.modules.workspace_paths(&self.resolved_files.take());
+        files.extend(self.value_dependencies.take());
+        files.sort_unstable();
+        files.dedup();
+        files
     }
 
     /// Trace an export through re-export chains to find its original source file.
     ///
-    /// Returns the absolute path to the file where the export is actually defined.
+    /// Returns the absolute path to the file where the export is actually defined, or as far as
+    /// the chain can be followed.
     fn trace_export_source(&self, file_path: &Path, export_name: &str) -> Option<PathBuf> {
-        let file_str = file_path.to_string_lossy().to_string();
-
-        // Get export info from cache
-        let export_info = {
-            let cache = self.cache.borrow();
-            cache.get(&file_str)?.get(export_name).cloned()
-        };
-
-        // Check for star exports if we don't find the export directly
-        let export_info = export_info.or_else(|| self.find_in_star_exports(&file_str, export_name));
-
-        // If export not found, return None
-        let export_info = export_info?;
-
-        // If no re-export, this file is the source
-        let Some((source_module, original_name)) = export_info.re_export_source else {
-            // Direct export - this file is the source
-            return Some(file_path.to_path_buf());
-        };
-
-        // It's a re-export - resolve and follow the chain
-        let parent = file_path.parent()?;
-        let next_file = PathBuf::from(self.resolve_module_spec(parent, &source_module)?);
-
-        // Analyze the next file if needed
-        let next_file_str = next_file.to_string_lossy().to_string();
-        if !self.cache.borrow().contains_key(&next_file_str) {
-            if self.analyzing.borrow().contains(&next_file_str) {
-                return Some(next_file); // Circular - return current file
-            }
-            self.analyze_file(&next_file_str);
+        let (mut file, mut name) = (path_text(file_path).into_owned(), export_name.to_string());
+        let mut followed = None;
+        let mut seen = FxHashSet::default();
+        while seen.insert((file.clone(), name.clone())) {
+            let own = match self.cache.borrow().get(&file) {
+                Some(facts) => facts.exports.get(&name).cloned(),
+                None => break,
+            };
+            let Some(export) = own.or_else(|| self.find_in_star_exports(&file, &name)) else {
+                break;
+            };
+            let Some((source, original)) = export.re_export_source else {
+                return Some(PathBuf::from(file));
+            };
+            let parent = Path::new(&file).parent()?;
+            let Some(next) = self.resolve_module_spec(parent, &source) else { break };
+            self.analyze_file(&next);
+            followed = Some(PathBuf::from(&next));
+            (file, name) = (next, original);
         }
-
-        // Recursively trace the export
-        self.trace_export_source(&next_file, &original_name).or(Some(next_file))
+        followed
     }
 
-    /// Search for an export in star exports (`export * from './other'`).
-    ///
-    /// When we encounter a file with star exports and don't find the export directly,
-    /// we need to check each star export source to find where the export comes from.
-    /// `visited` guards circular `export *` chains (`a.ts` <-> `b.ts`) — the
-    /// `analyzing` set doesn't cover them because it empties once a file is
-    /// cached.
+    /// The export `export_name` that `file_path` has of an `export * from './other'`, as a
+    /// re-export of the file that has it.
     fn find_in_star_exports(&self, file_path: &str, export_name: &str) -> Option<ExportInfo> {
         let mut visited = FxHashSet::default();
         visited.insert(file_path.to_string());
-        self.find_in_star_exports_inner(file_path, export_name, &mut visited)
-    }
-
-    fn find_in_star_exports_inner(
-        &self,
-        file_path: &str,
-        export_name: &str,
-        visited: &mut FxHashSet<String>,
-    ) -> Option<ExportInfo> {
-        // Collect star export sources first to avoid borrow issues
-        // Star exports are stored with keys like "*:./module"
-        let star_sources: Vec<String> = {
-            let cache = self.cache.borrow();
-            let exports = cache.get(file_path)?;
-            exports
-                .iter()
-                .filter_map(|(key, info)| {
-                    // Check for "*:source" keys (plain star exports)
-                    if key.starts_with("*:") {
-                        return info.re_export_source.as_ref().map(|(source, _)| source.clone());
-                    }
-                    // Also check for "export * as X" entries
-                    info.re_export_source.as_ref().and_then(|(source, name)| {
-                        if name == "*" { Some(source.clone()) } else { None }
-                    })
-                })
-                .collect()
-        };
-
-        let file_parent = Path::new(file_path).parent()?;
-
-        for source in star_sources {
-            // Resolve the star export source. `re_export_source` keeps the path
-            // before its replacement: consumers pass it to `resolve_module_spec`,
-            // which replaces it, and a replaced path must not be replaced again.
-            let (resolved, unreplaced) = match self.resolve(file_parent, &source) {
-                Ok(r) => (
-                    self.resolved_path(&r).to_string_lossy().to_string(),
-                    r.full_path().to_string_lossy().to_string(),
-                ),
-                Err(_) => continue,
-            };
+        let mut stars = self.star_sources(file_path);
+        while let Some((from, source)) = stars.pop() {
+            // `re_export_source` keeps the path before its replacement:
+            // consumers pass it to `resolve_module_spec`, which replaces it,
+            // and a replaced path must not be replaced again.
+            let found =
+                Path::new(&*from).parent().and_then(|dir| self.modules.resolve(dir, &source));
+            let Some(found) = found else { continue };
+            let resolved = found.path.to_string_lossy().to_string();
             if !visited.insert(resolved.clone()) {
                 continue;
             }
             self.value_dependencies.borrow_mut().insert(resolved.clone());
-
-            // Analyze if needed
-            if !self.cache.borrow().contains_key(&resolved) {
-                if self.analyzing.borrow().contains(&resolved) {
-                    continue;
-                }
-                self.analyze_file(&resolved);
-            }
-
-            // Check if this file exports the name we're looking for
-            if let Some(info) = self.cache.borrow().get(&resolved).and_then(|e| e.get(export_name))
+            self.analyze_file(&resolved);
+            if let Some(info) =
+                self.cache.borrow().get(&resolved).and_then(|facts| facts.exports.get(export_name))
             {
-                // Found it! Point at the resolved file — `source` is written
-                // relative to `file_path`, but consumers resolve
-                // `re_export_source` against the outer file's parent.
+                let unreplaced = found.unreplaced.to_string_lossy().to_string();
                 return Some(ExportInfo {
                     is_type_only: info.is_type_only,
                     re_export_source: Some((unreplaced, export_name.to_string())),
@@ -1371,19 +1890,28 @@ impl Inner {
                     never_static: false,
                 });
             }
-
-            // Recursively check star exports in the resolved file
-            if let Some(info) = self.find_in_star_exports_inner(&resolved, export_name, visited) {
-                return Some(ExportInfo {
-                    is_type_only: info.is_type_only,
-                    re_export_source: Some((unreplaced, export_name.to_string())),
-                    value_local: None,
-                    never_static: false,
-                });
-            }
+            stars.extend(self.star_sources(&resolved));
         }
-
         None
+    }
+
+    /// The modules that `file_path` has an `export *` of, as it writes them, with its path: the
+    /// last one is to be looked at first.
+    fn star_sources(&self, file_path: &str) -> Vec<(Rc<str>, String)> {
+        let cache = self.cache.borrow();
+        let Some(facts) = cache.get(file_path) else { return Vec::new() };
+        let from = Rc::<str>::from(file_path);
+        let mut sources: Vec<_> = facts
+            .exports
+            .iter()
+            .filter_map(|(key, info)| {
+                let (source, name) = info.re_export_source.as_ref()?;
+                // "*:./module", or `export * as X`.
+                (key.starts_with("*:") || name == "*").then(|| (Rc::clone(&from), source.clone()))
+            })
+            .collect();
+        sources.reverse();
+        sources
     }
 
     /// Convert an absolute path to a relative path from the given base directory.
@@ -1417,10 +1945,10 @@ impl Inner {
         // Get export info from cache (clone to avoid borrow issues)
         let export_info = {
             let cache = self.cache.borrow();
-            let Some(exports) = cache.get(file_path) else {
+            let Some(facts) = cache.get(file_path) else {
                 return false;
             };
-            exports.get(export_name).cloned()
+            facts.exports.get(export_name).cloned()
         };
 
         // If not found directly, check star exports (export * from './other')
@@ -1445,86 +1973,76 @@ impl Inner {
             return export_info.is_type_only; // Cannot resolve - use direct info
         };
 
-        // Analyze the re-export source if not cached
-        if !self.cache.borrow().contains_key(&resolved) {
-            if self.analyzing.borrow().contains(&resolved) {
-                return export_info.is_type_only; // Circular - use direct info
-            }
-            self.analyze_file(&resolved);
-        }
+        self.analyze_file(&resolved);
 
         // Check the re-export source recursively
         let source_is_type_only = {
             let cache = self.cache.borrow();
-            let Some(source_exports) = cache.get(&resolved) else {
+            let Some(source) = cache.get(&resolved) else {
                 return export_info.is_type_only;
             };
-            source_exports.get(&original_name).map(|info| info.is_type_only)
+            source.exports.get(&original_name).map(|info| info.is_type_only)
         };
 
         source_is_type_only.unwrap_or(export_info.is_type_only)
     }
 
-    /// Analyze a file and cache its export information.
+    /// Read the exports of `file_path` into [`Self::cache`], unless they are
+    /// there.
     fn analyze_file(&self, file_path: &str) {
-        self.analyzing.borrow_mut().insert(file_path.to_string());
-
-        let source = match std::fs::read_to_string(file_path) {
-            Ok(s) => s,
-            Err(_) => {
-                self.analyzing.borrow_mut().remove(file_path);
-                return;
-            }
-        };
-
-        // Keep only the export map: the full parse (AST and consts) is built
-        // lazily by `parsed_file` for the few files that are evaluated or
-        // whose selector is read, so a wide `export *` barrel doesn't hold
-        // every analyzed file's AST until the analyzer is dropped.
-        let mut exports = FxHashMap::default();
-        let allocator = Allocator::default();
-        let source_type = SourceType::from_path(file_path).unwrap_or_default();
-        let parser_ret = Parser::new(&allocator, &source, source_type).parse();
-        self.analyze_program(&parser_ret.program, &mut exports);
-
-        self.cache.borrow_mut().insert(file_path.to_string(), exports);
-        self.analyzing.borrow_mut().remove(file_path);
-    }
-
-    /// Collect `program`'s exports into `exports`.
-    fn analyze_program(&self, program: &Program, exports: &mut FxHashMap<String, ExportInfo>) {
-        for stmt in &program.body {
-            self.analyze_statement(stmt, exports, true);
-        }
-        // A top-level variable or enum shadows a class or function of the
-        // same name for the evaluator (a duplicate declaration TypeScript
-        // rejects): evaluate those exports as before.
-        if !exports.values().any(|info| info.never_static) {
+        if self.cache.borrow().contains_key(file_path) {
             return;
         }
+        if let Some(facts) = self.modules.facts(self.modules.id(file_path)) {
+            self.cache.borrow_mut().insert(file_path.to_string(), facts);
+        }
+    }
+
+    /// Sets [`ExportInfo::never_static`] of `exports`, those of `program`: for its classes and
+    /// functions at the top level, unless a variable or enum of the same name (a duplicate
+    /// declaration TypeScript rejects) shadows them for the evaluator.
+    fn mark_references(program: &Program, exports: &mut FxIndexMap<String, ExportInfo>) {
+        let mut references = FxHashSet::default();
+        let mut shadowed = Vec::new();
         for stmt in &program.body {
-            let decl = match stmt {
-                Statement::ExportDeclaration(decl) => &decl.declaration,
-                _ => match stmt.as_declaration() {
-                    Some(decl) => decl,
-                    None => continue,
-                },
-            };
-            let mut shadow = |name: &str| {
-                if let Some(info) = exports.get_mut(name) {
-                    info.never_static = false;
-                }
-            };
-            match decl {
-                Declaration::VariableDeclaration(vars) => {
-                    for var in &vars.declarations {
-                        for id in var.id.get_binding_identifiers() {
-                            shadow(&id.name);
+            let declaration = match stmt {
+                Statement::ExportDeclaration(decl) => Some(&decl.declaration),
+                Statement::ExportDefaultDeclaration(decl) => {
+                    references.extend(match &decl.declaration {
+                        ExportDefaultDeclarationKind::ClassDeclaration(class) => {
+                            class.id.as_ref().map(|id| id.name.as_str())
                         }
-                    }
+                        ExportDefaultDeclarationKind::FunctionDeclaration(function) => {
+                            function.id.as_ref().map(|id| id.name.as_str())
+                        }
+                        _ => None,
+                    });
+                    None
                 }
-                Declaration::TSEnumDeclaration(e) => shadow(&e.id.name),
+                _ => stmt.as_declaration(),
+            };
+            match declaration {
+                Some(Declaration::ClassDeclaration(class)) => {
+                    references.extend(class.id.as_ref().map(|id| id.name.as_str()));
+                }
+                Some(Declaration::FunctionDeclaration(function)) => {
+                    references.extend(function.id.as_ref().map(|id| id.name.as_str()));
+                }
+                Some(Declaration::VariableDeclaration(vars)) => {
+                    let names =
+                        vars.declarations.iter().flat_map(|var| var.id.get_binding_identifiers());
+                    shadowed.extend(names.map(|id| id.name.as_str()));
+                }
+                Some(Declaration::TSEnumDeclaration(e)) => shadowed.push(e.id.name.as_str()),
                 _ => {}
+            }
+        }
+        for name in shadowed {
+            references.remove(name);
+        }
+        for export in exports.values_mut() {
+            if let Some(local) = export.value_local.as_deref().filter(|local| *local != "default") {
+                export.never_static = references.contains(local);
             }
         }
     }
@@ -1532,21 +2050,20 @@ impl Inner {
     /// Analyze a statement for export information. `top_level` is whether
     /// `stmt` is in the program body rather than a namespace or module block.
     fn analyze_statement(
-        &self,
         stmt: &Statement,
-        exports: &mut FxHashMap<String, ExportInfo>,
+        exports: &mut FxIndexMap<String, ExportInfo>,
         top_level: bool,
     ) {
         match stmt {
             // export class/function/const/interface/type Foo { ... }
             Statement::ExportDeclaration(decl) => {
-                self.analyze_declaration(&decl.declaration, exports, top_level);
+                Self::analyze_declaration(&decl.declaration, exports, top_level);
             }
             // Local named export: export { X, Y } / export type { X }
             Statement::ExportNamedDeclaration(decl) => {
                 if decl.export_kind.is_type() {
                     for spec in &decl.specifiers {
-                        let name = spec.exported.name().to_string();
+                        let name = spec.exported.name().into_string();
                         exports.insert(
                             name,
                             ExportInfo {
@@ -1565,9 +2082,9 @@ impl Inner {
                 // (`export { A }` of an imported `A` resolves through the
                 // evaluator's resolver at `eval_export` time).
                 for spec in &decl.specifiers {
-                    let name = spec.exported.name().to_string();
+                    let name = spec.exported.name().into_string();
                     let is_type_only = spec.export_kind.is_type();
-                    let value_local = (!is_type_only).then(|| spec.local.name().to_string());
+                    let value_local = (!is_type_only).then(|| spec.local.name().into_string());
                     exports.insert(
                         name,
                         ExportInfo {
@@ -1586,7 +2103,7 @@ impl Inner {
                 // before looking at source).
                 if decl.export_kind.is_type() {
                     for spec in &decl.specifiers {
-                        let name = spec.exported.name().to_string();
+                        let name = spec.exported.name().into_string();
                         exports.insert(
                             name,
                             ExportInfo {
@@ -1604,8 +2121,8 @@ impl Inner {
                 // resolved: keep the specifier's own info, unchased.
                 let source = decl.source.value.as_str();
                 for spec in &decl.specifiers {
-                    let exported_name = spec.exported.name().to_string();
-                    let local_name = spec.local.name().to_string();
+                    let exported_name = spec.exported.name().into_string();
+                    let local_name = spec.local.name().into_string();
                     exports.insert(
                         exported_name,
                         ExportInfo {
@@ -1622,17 +2139,27 @@ impl Inner {
                     &decl.declaration,
                     ExportDefaultDeclarationKind::TSInterfaceDeclaration(_)
                 );
+                let (declares, id) = match &decl.declaration {
+                    ExportDefaultDeclarationKind::ClassDeclaration(class) => (true, &class.id),
+                    ExportDefaultDeclarationKind::FunctionDeclaration(f) => (true, &f.id),
+                    _ => (false, &None),
+                };
+                let never_static = top_level && declares;
                 // `export default <expr>` is evaluated lazily; the `"default"`
                 // local tells `eval_export` to look for the declaration.
-                exports.insert(
-                    "default".to_string(),
-                    ExportInfo {
-                        is_type_only,
-                        re_export_source: None,
-                        value_local: (!is_type_only).then(|| "default".to_string()),
-                        never_static: false,
-                    },
-                );
+                let local = id.as_ref().map_or("default", |id| id.name.as_str());
+                let info = ExportInfo {
+                    is_type_only,
+                    re_export_source: None,
+                    value_local: (!is_type_only).then(|| local.to_string()),
+                    never_static,
+                };
+                // Like a type, a default interface doesn't replace a class.
+                if is_type_only {
+                    exports.entry("default".to_string()).or_insert(info);
+                } else {
+                    exports.insert("default".to_string(), info);
+                }
             }
             Statement::ExportAllDeclaration(decl) => {
                 // A source with a lone surrogate (`'\uD800'`) can't be resolved.
@@ -1641,7 +2168,7 @@ impl Inner {
                 if let Some(exported) = &decl.exported {
                     // export * as X from './other'
                     exports.insert(
-                        exported.name().to_string(),
+                        exported.name().into_string(),
                         ExportInfo {
                             is_type_only: false, // Namespace re-export - assume value
                             re_export_source: Some((source_module, "*".to_string())),
@@ -1668,18 +2195,18 @@ impl Inner {
             Statement::TSExternalModuleDeclaration(module_decl) => {
                 if let Some(block) = &module_decl.body {
                     for inner_stmt in &block.body {
-                        self.analyze_statement(inner_stmt, exports, false);
+                        Self::analyze_statement(inner_stmt, exports, false);
                     }
                 }
             }
             // namespace Foo { ... } / module Foo { ... } (and nested Foo.Bar)
             Statement::TSNamespaceDeclaration(ns_decl) => {
-                self.analyze_namespace_body(&ns_decl.body, exports);
+                Self::analyze_namespace_body(&ns_decl.body, exports);
             }
             // declare global { ... }
             Statement::TSGlobalDeclaration(global_decl) => {
                 for inner_stmt in &global_decl.body.body {
-                    self.analyze_statement(inner_stmt, exports, false);
+                    Self::analyze_statement(inner_stmt, exports, false);
                 }
             }
             _ => {}
@@ -1688,18 +2215,17 @@ impl Inner {
 
     /// Walk a namespace body, recursing through nested `namespace A.B` forms.
     fn analyze_namespace_body(
-        &self,
         body: &TSNamespaceDeclarationBody,
-        exports: &mut FxHashMap<String, ExportInfo>,
+        exports: &mut FxIndexMap<String, ExportInfo>,
     ) {
         match body {
             TSNamespaceDeclarationBody::TSModuleBlock(block) => {
                 for inner_stmt in &block.body {
-                    self.analyze_statement(inner_stmt, exports, false);
+                    Self::analyze_statement(inner_stmt, exports, false);
                 }
             }
             TSNamespaceDeclarationBody::TSNamespaceDeclaration(nested) => {
-                self.analyze_namespace_body(&nested.body, exports);
+                Self::analyze_namespace_body(&nested.body, exports);
             }
         }
     }
@@ -1708,9 +2234,8 @@ impl Inner {
     /// whether it's declared in the program body (see
     /// [`ExportInfo::never_static`]).
     fn analyze_declaration(
-        &self,
         decl: &Declaration,
-        exports: &mut FxHashMap<String, ExportInfo>,
+        exports: &mut FxIndexMap<String, ExportInfo>,
         top_level: bool,
     ) {
         // A runtime export binds the declared name; its value is evaluated
@@ -1724,54 +2249,51 @@ impl Inner {
         // A class or function evaluates to a reference to itself.
         let reference_info =
             |name: &str| ExportInfo { never_static: top_level, ..value_info(name, false) };
+        // A value of the same name is the export's value, whichever comes
+        // first (`export const X` and `export type X`).
+        let declare_type = |exports: &mut FxIndexMap<String, ExportInfo>, name: &str| {
+            exports.entry(name.to_string()).or_insert_with(|| value_info(name, true));
+        };
         match decl {
-            Declaration::TSInterfaceDeclaration(d) => {
-                exports.insert(d.id.name.to_string(), value_info(&d.id.name, true));
-            }
-            Declaration::TSTypeAliasDeclaration(d) => {
-                exports.insert(d.id.name.to_string(), value_info(&d.id.name, true));
-            }
+            Declaration::TSInterfaceDeclaration(d) => declare_type(exports, &d.id.name),
+            Declaration::TSTypeAliasDeclaration(d) => declare_type(exports, &d.id.name),
             Declaration::ClassDeclaration(d) => {
                 if let Some(id) = &d.id {
-                    exports.insert(id.name.to_string(), reference_info(&id.name));
+                    exports.insert(id.name.into_string(), reference_info(&id.name));
                 }
             }
             Declaration::FunctionDeclaration(d) => {
                 if let Some(id) = &d.id {
-                    exports.insert(id.name.to_string(), reference_info(&id.name));
+                    exports.insert(id.name.into_string(), reference_info(&id.name));
                 }
             }
             Declaration::VariableDeclaration(d) => {
                 // Extract names from variable declarations
                 for declarator in &d.declarations {
-                    if let BindingPattern::BindingIdentifier(id) = &declarator.id {
-                        exports.insert(id.name.to_string(), value_info(&id.name, false));
+                    for id in declarator.id.get_binding_identifiers() {
+                        exports.insert(id.name.into_string(), value_info(&id.name, false));
                     }
                 }
             }
             Declaration::TSEnumDeclaration(d) => {
                 // Enums have runtime value (unless const enum with isolatedModules)
-                exports.insert(d.id.name.to_string(), value_info(&d.id.name, false));
+                exports.insert(d.id.name.into_string(), value_info(&d.id.name, false));
             }
             Declaration::TSNamespaceDeclaration(d) => {
                 // Namespaces can have runtime value; `id` is a BindingIdentifier
-                exports.insert(d.id.name.to_string(), value_info(&d.id.name, false));
+                exports.insert(d.id.name.into_string(), value_info(&d.id.name, false));
             }
-            Declaration::TSExternalModuleDeclaration(_)
-            | Declaration::TSImportEqualsDeclaration(_)
-            | Declaration::TSGlobalDeclaration(_) => {
-                // External modules (string id), import equals, and global — skip
+            // It can stand for a type: an alias is never elided for this.
+            Declaration::TSImportEqualsDeclaration(d) => {
+                let is_type_only = d.import_kind.is_type();
+                exports
+                    .entry(d.id.name.into_string())
+                    .or_insert_with(|| value_info(&d.id.name, is_type_only));
+            }
+            Declaration::TSExternalModuleDeclaration(_) | Declaration::TSGlobalDeclaration(_) => {
+                // External modules (string id) and global — skip
             }
         }
-    }
-
-    /// Clear the analysis cache.
-    pub fn clear_cache(&self) {
-        self.cache.borrow_mut().clear();
-        self.parsed.borrow_mut().clear();
-        self.value_memo.borrow_mut().clear();
-        self.selector_memo.borrow_mut().clear();
-        self.enum_shapes.borrow_mut().clear();
     }
 
     /// Get the number of cached files.
@@ -2235,8 +2757,6 @@ export { doSomething } from './utils';
 
     // ---- resolve_export_value (imported decorator metadata values) ----
 
-    use crate::directive::StaticValue;
-
     fn resolve(
         analyzer: &CrossFileAnalyzer,
         from: &Path,
@@ -2396,20 +2916,26 @@ export { doSomething } from './utils';
             dir.path(),
             "other.ts",
             "export declare const DECLARED: string;\n\
-             export const FN = () => 1;\n\
-             export function f() {}",
+             export const FN = () => 1;",
         );
         let main_file = dir.path().join("main.ts");
         let analyzer = CrossFileAnalyzer::new(dir.path(), None, true);
 
-        // Missing file, missing export, declare-only, function values, and
-        // package imports all stay opaque (None → the import-reference error).
+        // Missing file, missing export and missing packages all
+        // stay opaque (None → the import-reference error).
         assert!(resolve(&analyzer, &main_file, "./missing", "X").is_none());
         assert!(resolve(&analyzer, &main_file, "./other", "NOPE").is_none());
-        assert!(resolve(&analyzer, &main_file, "./other", "DECLARED").is_none());
-        assert!(resolve(&analyzer, &main_file, "./other", "FN").is_none());
-        assert!(resolve(&analyzer, &main_file, "./other", "f").is_none());
         assert!(resolve(&analyzer, &main_file, "rxjs", "of").is_none());
+        // A type that is no literal: ngtsc has a reference to the declaration.
+        let declared = resolve(&analyzer, &main_file, "./other", "DECLARED");
+        assert!(
+            matches!(&declared, Some(StaticValue::Reference(target))
+            if target.path == ["DECLARED"]),
+            "{declared:?}"
+        );
+        // ngtsc finds the function and has no value for it.
+        let function = resolve(&analyzer, &main_file, "./other", "FN");
+        assert!(matches!(function, Some(StaticValue::Dynamic)), "{function:?}");
     }
 
     #[test]
@@ -2486,6 +3012,19 @@ export { doSomething } from './utils';
         assert!(deps.iter().next().unwrap().ends_with("other.ts"));
         // Taken deps don't repeat.
         assert!(analyzer.take_value_dependencies().is_empty());
+    }
+
+    /// A name that two files only pass to each other is found in neither.
+    #[test]
+    fn test_source_of_circular_re_exports() {
+        let dir = TempDir::new().unwrap();
+        create_test_file(dir.path(), "a.ts", "export { X } from './b';");
+        create_test_file(dir.path(), "b.ts", "export { X } from './a';");
+        let main = dir.path().join("main.ts");
+        let analyzer = CrossFileAnalyzer::new(dir.path(), None, true);
+        let path = analyzer.resolve_import_source_path("./a", "X", &main);
+        assert_eq!(path.as_deref(), Some("./a"));
+        assert!(!analyzer.is_type_only_import("./a", "X", &main));
     }
 
     #[test]
@@ -2616,9 +3155,9 @@ export { doSomething } from './utils';
     }
 
     #[test]
-    fn test_value_class_and_function_exports_are_opaque() {
-        // Top-level classes and functions resolve to `None` without being
-        // evaluated; the export map still gives their local for selectors.
+    fn test_value_class_and_function_exports_are_references() {
+        // Top-level classes and functions resolve to a reference without
+        // being evaluated.
         let dir = TempDir::new().unwrap();
         create_test_file(
             dir.path(),
@@ -2628,8 +3167,13 @@ export { doSomething } from './utils';
         let main_file = dir.path().join("main.ts");
         let analyzer = CrossFileAnalyzer::new(dir.path(), None, true);
 
-        assert!(resolve(&analyzer, &main_file, "./decls", "C").is_none());
-        assert!(resolve(&analyzer, &main_file, "./decls", "f").is_none());
+        for name in ["C", "f"] {
+            assert!(matches!(
+                resolve(&analyzer, &main_file, "./decls", name),
+                Some(StaticValue::Reference(target))
+                    if target.path == [name] && target.file.ends_with("decls.ts")
+            ));
+        }
         assert!(analyzer.inner.value_memo.borrow().is_empty());
         assert!(matches!(
             resolve(&analyzer, &main_file, "./decls", "V"),

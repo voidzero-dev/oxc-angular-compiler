@@ -8,12 +8,14 @@
 use oxc_allocator::{Allocator, Box, Vec};
 use oxc_str::Ident;
 
-use super::dependencies::HmrMetadata;
+use super::dependencies::{HmrMetadata, HmrNamespaceDependency};
+use super::form::HmrForm;
 use crate::output::ast::{
     ArrowFunctionBody, ArrowFunctionExpr, BinaryOperator, BinaryOperatorExpr, DeclareFunctionStmt,
     DeclareVarStmt, DynamicImportExpr, DynamicImportUrl, ExpressionStatement, FnParam,
-    InvokeFunctionExpr, LiteralArrayExpr, LiteralExpr, LiteralValue, OutputExpression,
-    OutputStatement, ReadKeyExpr, ReadPropExpr, ReadVarExpr, StmtModifier, TypeofExpr,
+    InstantiateExpr, InvokeFunctionExpr, LiteralArrayExpr, LiteralExpr, LiteralValue,
+    OutputExpression, OutputStatement, ReadKeyExpr, ReadPropExpr, ReadVarExpr, StmtModifier,
+    TypeofExpr,
 };
 use crate::r3::Identifiers;
 
@@ -28,6 +30,8 @@ use crate::r3::Identifiers;
 /// 2. Creates a load function (`Cmp_HmrLoad`) that dynamically imports the update module
 /// 3. Sets up a hot module listener for component updates
 ///
+/// What they look like depends on [`HmrMetadata::form`].
+///
 /// See: `packages/compiler/src/render3/r3_hmr_compiler.ts:55-157`
 pub fn compile_hmr_initializer<'a>(
     allocator: &'a Allocator,
@@ -39,21 +43,16 @@ pub fn compile_hmr_initializer<'a>(
     let id_name = "id";
     let import_callback_name = format!("{}_HmrLoad", meta.class_name);
 
-    // Build namespace array from dependencies
-    // Each namespace dependency has an assigned_name (like "i0") that we use as a variable reference
-    let namespaces: Vec<'a, OutputExpression<'a>> = Vec::from_iter_in(
-        meta.namespace_dependencies.iter().map(|dep| {
-            // Use the assigned_name (e.g., "i0") as a variable reference
-            read_var(allocator, &dep.assigned_name)
-        }),
-        &allocator,
-    );
-
-    // Build local dependencies array
-    let locals: Vec<'a, OutputExpression<'a>> = Vec::from_iter_in(
-        meta.local_dependencies.iter().map(|l| l.runtime_representation.clone_in(allocator)),
-        &allocator,
-    );
+    // Build the component ID - matches TypeScript's:
+    // o.literal(encodeURIComponent(`${meta.filePath}@${meta.className}`))
+    let component_id = encode_uri_component(&format!("{}@{}", meta.file_path, meta.class_name));
+    let form = meta.form;
+    // The ID in the code: `id`, or its value.
+    let id = if form >= HmrForm::Invalidate {
+        read_var(allocator, id_name)
+    } else {
+        literal_str(allocator, &component_id)
+    };
 
     // m.default
     let default_read = read_prop(allocator, read_var(allocator, module_name), "default");
@@ -68,18 +67,37 @@ pub fn compile_hmr_initializer<'a>(
         .map(|dep| dep.assigned_name)
         .unwrap_or_else(|| Ident::from(crate::r3::CORE_ALIAS));
 
+    // Each namespace dependency has an assigned_name (like "i0") that we use as a variable
+    // reference: `[i0, i1]`, or `i0` alone and the others after the locals.
+    let namespace = |dep: &HmrNamespaceDependency<'a>| read_var(allocator, &dep.assigned_name);
+    let mut locals: Vec<'a, OutputExpression<'a>> = Vec::from_iter_in(
+        meta.local_dependencies.iter().map(|l| l.runtime_representation.clone_in(allocator)),
+        &allocator,
+    );
+    let environment = if form.core_name().is_some() {
+        locals.extend(modules_after_core(meta).map(namespace));
+        read_var_ident(allocator, core_ns)
+    } else {
+        let namespaces = meta.namespace_dependencies.iter().map(namespace);
+        literal_arr(allocator, Vec::from_iter_in(namespaces, &allocator))
+    };
+
+    let import_meta = || read_prop(allocator, read_var(allocator, "import"), "meta");
+    let mut replace_args = vec![
+        meta.component_type.clone_in(allocator),
+        default_read.clone_in(allocator),
+        environment,
+        literal_arr(allocator, locals),
+    ];
+    if form >= HmrForm::Invalidate {
+        replace_args.extend([import_meta(), id.clone_in(allocator)]);
+    }
+
     // i0.ɵɵreplaceMetadata(Comp, m.default, [...namespaces], [...locals], import.meta, id)
     let replace_call = invoke_fn(
         &allocator,
         read_prop(allocator, read_var_ident(allocator, core_ns), Identifiers::REPLACE_METADATA),
-        vec![
-            meta.component_type.clone_in(allocator),
-            default_read.clone_in(allocator),
-            literal_arr(allocator, namespaces),
-            literal_arr(allocator, locals),
-            read_prop(allocator, read_var(allocator, "import"), "meta"),
-            read_var(allocator, id_name),
-        ],
+        replace_args,
     );
 
     // (m) => m.default && ɵɵreplaceMetadata(...)
@@ -95,24 +113,49 @@ pub fn compile_hmr_initializer<'a>(
         &allocator,
     ));
 
-    // i0.ɵɵgetReplaceMetadataURL(id, timestamp, import.meta.url)
-    let url = invoke_fn(
-        &allocator,
-        read_prop(
-            allocator,
-            read_var_ident(allocator, core_ns),
-            Identifiers::GET_REPLACE_METADATA_URL,
-        ),
-        vec![
-            read_var(allocator, id_name),
-            read_var(allocator, timestamp_name),
+    let module_url = || read_prop(allocator, import_meta(), "url");
+    let url = if form >= HmrForm::UrlFunction {
+        // i0.ɵɵgetReplaceMetadataURL(id, timestamp, import.meta.url)
+        invoke_fn(
+            &allocator,
             read_prop(
-                &allocator,
-                read_prop(allocator, read_var(allocator, "import"), "meta"),
-                "url",
+                allocator,
+                read_var_ident(allocator, core_ns),
+                Identifiers::GET_REPLACE_METADATA_URL,
             ),
-        ],
-    );
+            vec![id.clone_in(allocator), read_var(allocator, timestamp_name), module_url()],
+        )
+    } else {
+        // "/@ng/component?c=<id>&t=" + encodeURIComponent(t)
+        let concat = |lhs, rhs| binary_op(allocator, BinaryOperator::Plus, lhs, rhs);
+        let route = if form >= HmrForm::RelativeUrl { "./@ng/component" } else { "/@ng/component" };
+        let start = if form >= HmrForm::Invalidate {
+            let start = literal_str(allocator, &format!("{route}?c="));
+            concat(concat(start, id.clone_in(allocator)), literal_str(allocator, "&t="))
+        } else {
+            literal_str(allocator, &format!("{route}?c={component_id}&t="))
+        };
+        let timestamp = invoke_fn(
+            allocator,
+            read_var(allocator, "encodeURIComponent"),
+            vec![read_var(allocator, timestamp_name)],
+        );
+        let url = concat(start, timestamp);
+        if form >= HmrForm::ResolvedUrl {
+            // new URL(url, import.meta.url).href
+            let url = OutputExpression::Instantiate(Box::new_in(
+                InstantiateExpr {
+                    class_expr: Box::new_in(read_var(allocator, "URL"), &allocator),
+                    args: Vec::from_iter_in([url, module_url()], &allocator),
+                    source_span: None,
+                },
+                &allocator,
+            ));
+            read_prop(allocator, url, "href")
+        } else {
+            url
+        }
+    };
 
     // import(/* @vite-ignore */ url).then((m) => ...)
     let dynamic_import = OutputExpression::DynamicImport(Box::new_in(
@@ -151,7 +194,7 @@ pub fn compile_hmr_initializer<'a>(
                         &allocator,
                         BinaryOperator::Identical,
                         read_prop(allocator, read_var(allocator, data_name), "id"),
-                        read_var(allocator, id_name),
+                        id.clone_in(allocator),
                     ),
                     invoke_fn(
                         &allocator,
@@ -201,7 +244,7 @@ pub fn compile_hmr_initializer<'a>(
                         &allocator,
                         BinaryOperator::Identical,
                         read_prop(allocator, read_var(allocator, data_name), "id"),
-                        read_var(allocator, id_name),
+                        id,
                     ),
                     invoke_fn(
                         &allocator,
@@ -222,10 +265,6 @@ pub fn compile_hmr_initializer<'a>(
         read_prop(allocator, hot_read.clone_in(allocator), "on"),
         vec![literal_str(allocator, "angular:invalidate"), invalidate_callback],
     );
-
-    // Build the component ID - matches TypeScript's:
-    // o.literal(encodeURIComponent(`${meta.filePath}@${meta.className}`))
-    let component_id = encode_uri_component(&format!("{}@{}", meta.file_path, meta.class_name));
 
     // const id = '<encoded-id>';
     let id_decl = var_decl(allocator, id_name, literal_str(allocator, &component_id), true);
@@ -271,17 +310,19 @@ pub fn compile_hmr_initializer<'a>(
     );
 
     // Build the IIFE: (() => { ... })()
-    let body: Vec<'a, OutputStatement<'a>> = Vec::from_iter_in(
+    let mut body: Vec<'a, OutputStatement<'a>> = Vec::from_iter_in(
         [
-            id_decl,
             import_callback,
             expr_stmt(allocator, guarded_initial_call),
             expr_stmt(allocator, guarded_accept),
             expr_stmt(allocator, guarded_listener),
-            expr_stmt(allocator, guarded_invalidate_listener),
         ],
         &allocator,
     );
+    if form >= HmrForm::Invalidate {
+        body.insert(0, id_decl);
+        body.push(expr_stmt(allocator, guarded_invalidate_listener));
+    }
 
     let iife = OutputExpression::ArrowFunction(Box::new_in(
         ArrowFunctionExpr {
@@ -318,6 +359,8 @@ pub struct HmrDefinition<'a> {
 /// 2. An array of namespace modules (`ɵɵnamespaces`)
 /// 3. Any local dependencies
 ///
+/// ([`HmrForm::Core`]: the class, `@angular/core`, the local dependencies and the other modules.)
+///
 /// It then extracts the individual namespaces and re-assigns the component definitions.
 ///
 /// See: `packages/compiler/src/render3/r3_hmr_compiler.ts:166-210`
@@ -332,17 +375,22 @@ pub fn compile_hmr_update_callback<'a>(
     // Build function parameters: [className, ɵɵnamespaces, ...locals]
     let mut params: Vec<'a, FnParam<'a>> = Vec::new_in(&allocator);
     params.push(FnParam { name: meta.class_name.clone() });
-    params.push(FnParam { name: Ident::from(namespaces_param) });
+    let core_param = meta.form.core_name();
+    params.push(FnParam { name: Ident::from(core_param.unwrap_or(namespaces_param)) });
     for local in &meta.local_dependencies {
         params.push(FnParam { name: local.name.clone() });
     }
 
     let mut body: Vec<'a, OutputStatement<'a>> = Vec::new_in(&allocator);
 
+    if core_param.is_some() {
+        params.extend(modules_after_core(meta).map(|dep| FnParam { name: dep.assigned_name }));
+    }
     // Declare variables that read out the individual namespaces
     // const i0 = ɵɵnamespaces[0];
     // const i1 = ɵɵnamespaces[1];
-    for (i, dep) in meta.namespace_dependencies.iter().enumerate() {
+    let namespaces = if core_param.is_some() { &[][..] } else { &meta.namespace_dependencies };
+    for (i, dep) in namespaces.iter().enumerate() {
         let namespace_read = OutputExpression::ReadKey(Box::new_in(
             ReadKeyExpr {
                 receiver: Box::new_in(read_var(allocator, namespaces_param), &allocator),
@@ -399,6 +447,13 @@ pub fn compile_hmr_update_callback<'a>(
 // ============================================================================
 // Helper Functions
 // ============================================================================
+
+/// The modules of an update function that gets `@angular/core` on its own ([`HmrForm::Core`]).
+fn modules_after_core<'m, 'a>(
+    meta: &'m HmrMetadata<'a>,
+) -> impl Iterator<Item = &'m HmrNamespaceDependency<'a>> {
+    meta.namespace_dependencies.iter().filter(|dep| dep.module_name.as_str() != crate::r3::CORE)
+}
 
 /// Create a read variable expression.
 fn read_var<'a>(allocator: &'a Allocator, name: &str) -> OutputExpression<'a> {

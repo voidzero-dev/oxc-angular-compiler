@@ -2,27 +2,63 @@
 
 pub mod chars;
 mod deferred_time;
+#[cfg(feature = "cross_file_elision")]
+pub mod file_stamp;
 pub(crate) mod legacy_animation;
+mod line_index;
 pub(crate) mod lone_surrogate;
 mod parse_util;
+#[cfg(feature = "cross_file_elision")]
+pub(crate) mod read_text;
 mod type_extract;
 
 pub use deferred_time::*;
+pub use line_index::LineIndex;
 pub use parse_util::*;
 pub use type_extract::*;
+
+/// How many bytes at the start of `text` are ASCII characters that end no line.
+pub fn plain_run(text: &[u8]) -> usize {
+    const ONES: u64 = u64::MAX / 0xFF;
+    const HIGH_BITS: u64 = ONES * 0x80;
+    // The high bit of the first byte that is 0 (and maybe of ones after it), in little endian order
+    let first_zero = |word: u64| word.wrapping_sub(ONES) & !word & HIGH_BITS;
+    // Lines are too short for vector code
+    let (words, rest) = text.as_chunks::<8>();
+    for (index, bytes) in words.iter().enumerate() {
+        let word = u64::from_le_bytes(*bytes);
+        let ends = word & HIGH_BITS
+            | first_zero(word ^ (ONES * b'\n' as u64))
+            | first_zero(word ^ (ONES * b'\r' as u64));
+        if ends != 0 {
+            return index * 8 + ends.trailing_zeros() as usize / 8;
+        }
+    }
+    let is_plain = |byte: &&u8| byte.is_ascii() && !matches!(byte, b'\n' | b'\r');
+    words.len() * 8 + rest.iter().take_while(is_plain).count()
+}
+
+/// Whether `ch`, followed by `next`, ends a line. Lines end where a JS engine ends
+/// them (ECMAScript `LineTerminatorSequence`): at `\n`, `\r`, U+2028 and U+2029, with
+/// `\r\n` ending one line, at its `\n`.
+pub fn is_line_break(ch: char, next: Option<char>) -> bool {
+    match ch {
+        '\n' | '\u{2028}' | '\u{2029}' => true,
+        '\r' => next != Some('\n'),
+        _ => false,
+    }
+}
 
 /// The 1-based line and column of a byte offset in `text`, as TypeScript's
 /// `getLineAndCharacterOfPosition` (which `ngc` reports) and Babel count them: a
 /// column counts UTF-16 code units, and a line ends at LF, CR, CRLF, U+2028 or U+2029.
 pub fn line_and_column(text: &str, offset: u32) -> (usize, usize) {
-    let end = (offset as usize).min(text.len());
     let (mut line, mut column) = (1, 1);
-    for (i, ch) in text[..end].char_indices() {
-        match ch {
-            // The LF of a CRLF ends the line.
-            '\r' if text[i + 1..].starts_with('\n') => column += 1,
-            '\n' | '\r' | '\u{2028}' | '\u{2029}' => (line, column) = (line + 1, 1),
-            _ => column += ch.len_utf16(),
+    for (start, ch) in text[..(offset as usize).min(text.len())].char_indices() {
+        if is_line_break(ch, text[start + ch.len_utf8()..].chars().next()) {
+            (line, column) = (line + 1, 1);
+        } else {
+            column += ch.len_utf16();
         }
     }
     (line, column)
@@ -39,6 +75,25 @@ pub fn file_line_and_column(text: &str, offset: u32) -> (usize, usize) {
     // An offset inside the BOM (only 0 is a char boundary there) is at line 1, column 1.
     let skip = if text.starts_with('\u{FEFF}') { 3.min(end) } else { 0 };
     line_and_column(&text[skip..], u32::try_from(end - skip).unwrap_or(u32::MAX))
+}
+
+/// Whether `program` exports its top-level declarations even without `export`
+/// (TypeScript's `ExportContext`): a declaration file that is a module does,
+/// without `export {}`, `export ... from`, `export *`, `export =` or
+/// `export default <expr>`.
+#[cfg(feature = "cross_file_elision")]
+pub(crate) fn exports_every_declaration(program: &oxc_ast::ast::Program<'_>) -> bool {
+    use oxc_ast::ast::Statement;
+    program.source_type.is_typescript_definition()
+        && !program.source_type.is_script()
+        && !program.body.iter().any(|stmt| match stmt {
+            Statement::ExportNamedDeclaration(_)
+            | Statement::ExportFromDeclaration(_)
+            | Statement::ExportAllDeclaration(_)
+            | Statement::TSExportAssignment(_) => true,
+            Statement::ExportDefaultDeclaration(export) => export.declaration.is_expression(),
+            _ => false,
+        })
 }
 
 /// The class's constructor implementation: the one with a body. Overload
@@ -70,6 +125,7 @@ pub struct CtorParam<'c, 'a> {
     /// The parameter's type annotation.
     pub type_annotation: Option<&'c oxc_ast::ast::TSTypeAnnotation<'a>>,
     /// Whether this is the rest parameter (`...args`).
+    #[cfg(feature = "cross_file_elision")]
     pub is_rest: bool,
     /// The parameter's name or pattern (`xs` for `...xs`).
     pub pattern: &'c oxc_ast::ast::BindingPattern<'a>,
@@ -86,12 +142,14 @@ pub fn ctor_params<'c, 'a>(
     let items = params.items.iter().map(|param| CtorParam {
         decorators: &param.decorators,
         type_annotation: param.type_annotation.as_deref(),
+        #[cfg(feature = "cross_file_elision")]
         is_rest: false,
         pattern: &param.pattern,
     });
     let rest = params.rest.iter().map(|rest| CtorParam {
         decorators: &rest.decorators,
         type_annotation: rest.type_annotation.as_deref(),
+        #[cfg(feature = "cross_file_elision")]
         is_rest: true,
         pattern: &rest.rest.argument,
     });
@@ -115,6 +173,17 @@ pub struct DeclaredClass<'p, 'a> {
     /// block or the file, so this one gets no class metadata, debug info or
     /// HMR code. It is in the `.d.ts`.
     pub namespace: Option<std::string::String>,
+    /// Declared directly in a `case` or `default` clause. ngtsc adds no
+    /// statements there either.
+    pub in_switch_case: bool,
+}
+
+impl DeclaredClass<'_, '_> {
+    /// Whether ngtsc adds statements next to the class: class metadata, debug
+    /// info, HMR code.
+    pub fn takes_statements(&self) -> bool {
+        self.namespace.is_none() && !self.in_switch_case
+    }
 }
 
 /// Every class declaration of `program`, top-level and nested alike, in the
@@ -130,20 +199,31 @@ pub fn declared_classes<'p, 'a>(
 
     #[derive(Default)]
     struct Nested<'a> {
-        classes: std::vec::Vec<(*const Class<'a>, Option<std::string::String>)>,
+        classes: std::vec::Vec<(*const Class<'a>, Option<std::string::String>, bool)>,
         // The classes declared directly in a `namespace` body, with its
         // dotted name.
         namespace_members: rustc_hash::FxHashMap<*const Class<'a>, std::string::String>,
         // The names of the namespaces being walked, outermost first.
         namespaces: std::vec::Vec<&'a str>,
+        // The classes declared directly in a `case` clause.
+        switch_case_members: rustc_hash::FxHashSet<*const Class<'a>>,
     }
     impl<'a> Visit<'a> for Nested<'a> {
         fn visit_class(&mut self, class: &Class<'a>) {
             oxc_ast_visit::walk::walk_class(self, class);
             if class.is_declaration() && !class.declare {
                 let namespace = self.namespace_members.remove(&std::ptr::from_ref(class));
-                self.classes.push((class, namespace));
+                let in_switch_case = self.switch_case_members.remove(&std::ptr::from_ref(class));
+                self.classes.push((class, namespace, in_switch_case));
             }
+        }
+        fn visit_switch_case(&mut self, case: &oxc_ast::ast::SwitchCase<'a>) {
+            for stmt in &case.consequent {
+                if let Statement::ClassDeclaration(class) = stmt {
+                    self.switch_case_members.insert(std::ptr::from_ref(&**class));
+                }
+            }
+            oxc_ast_visit::walk::walk_switch_case(self, case);
         }
         fn visit_ts_namespace_declaration(
             &mut self,
@@ -197,14 +277,26 @@ pub fn declared_classes<'p, 'a>(
             Some(class) => oxc_ast_visit::walk::walk_class(&mut nested, class),
             None => nested.visit_statement(stmt),
         }
-        for (class, namespace) in nested.classes {
+        for (class, namespace, in_switch_case) in nested.classes {
             // SAFETY: the visitor saw `class` while walking `stmt`, which is
             // borrowed from `program` for `'p` and not mutated meanwhile.
             let class = unsafe { &*class };
-            classes.push(DeclaredClass { class, top_level: stmt, nested: true, namespace });
+            classes.push(DeclaredClass {
+                class,
+                top_level: stmt,
+                nested: true,
+                namespace,
+                in_switch_case,
+            });
         }
         if let Some(class) = class {
-            classes.push(DeclaredClass { class, top_level: stmt, nested: false, namespace: None });
+            classes.push(DeclaredClass {
+                class,
+                top_level: stmt,
+                nested: false,
+                namespace: None,
+                in_switch_case: false,
+            });
         }
     }
     classes

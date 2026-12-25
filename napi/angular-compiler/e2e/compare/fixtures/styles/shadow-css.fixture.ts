@@ -1896,6 +1896,26 @@ export class NestingSelectorComponent {}
   },
 
   {
+    name: 'shadow-css-newline-combinator',
+    category: 'styles',
+    description: 'A line break between two compounds of a selector',
+    className: 'NewlineCombinatorComponent',
+    type: 'full-transform',
+    sourceCode: `
+import { Component } from '@angular/core';
+
+@Component({
+  selector: 'app-shadow-css-newline-combinator',
+  standalone: true,
+  template: \`<div class="one"><b class="two"></b></div>\`,
+  styles: [\`.one\n.two {color: red;}\`],
+})
+export class NewlineCombinatorComponent {}
+    `.trim(),
+    expectedFeatures: ['styles:'],
+  },
+
+  {
     name: 'css-variable-namespacing',
     category: 'styles',
     description:

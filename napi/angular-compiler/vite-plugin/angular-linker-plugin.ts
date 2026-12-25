@@ -1,5 +1,5 @@
 import { createHash } from 'node:crypto'
-import { existsSync, readFileSync } from 'node:fs'
+import { existsSync } from 'node:fs'
 import { homedir } from 'node:os'
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path'
 
@@ -7,6 +7,8 @@ import { linkAngularPackage, type AngularVersion, type LinkResult } from '#bindi
 import type { DevEnvironment, EnvironmentModuleNode, Plugin, ViteDevServer } from 'vite'
 
 import { describeDiagnostic } from './utils/diagnostic.js'
+import { readPackageJson } from './utils/package-json.js'
+import { readsSourcemap } from './utils/sourcemap.js'
 
 /**
  * Angular Linker plugin for Vite.
@@ -98,14 +100,10 @@ function createPackageNameResolver(): {
     name = null
     const pkgPath = join(dir, 'package.json')
     if (existsSync(pkgPath)) {
-      try {
-        const raw = readFileSync(pkgPath, 'utf-8')
-        const value: unknown = JSON.parse(raw.charCodeAt(0) === 0xfeff ? raw.slice(1) : raw).name
-        if (typeof value === 'string' && value !== '') {
-          name = value
-        }
-      } catch {
-        // Not readable or not JSON: look further up.
+      // Not readable or not JSON: look further up.
+      const value = readPackageJson(pkgPath)?.name
+      if (typeof value === 'string' && value !== '') {
+        name = value
       }
     }
     cache.set(dir, name)
@@ -262,8 +260,13 @@ async function linkCode(
   id: string,
   angularVersion: AngularVersion | undefined,
   sourcemap: boolean,
+  linkerJitMode: boolean,
 ): Promise<{ code: string; map: string | null; linked: boolean; errors: LinkResult['errors'] }> {
-  const result = await linkAngularPackage(code, id, { angularVersion, sourcemap })
+  const result = await linkAngularPackage(code, id, {
+    angularVersion,
+    sourcemap,
+    linkerJitMode,
+  })
   return {
     code: result.linked ? result.code : code,
     map: result.map ?? null,
@@ -274,7 +277,7 @@ async function linkCode(
 
 /**
  * The message to fail the build with when a declaration cannot be linked, as Angular's linker
- * throws for a component whose template has errors. `undefined` when there is none.
+ * throws for what it cannot read, such as a template with errors. `undefined` when there is none.
  */
 function linkErrorMessage(errors: LinkResult['errors']): string | undefined {
   if (errors.length === 0) return undefined
@@ -304,6 +307,11 @@ export interface AngularLinkerPluginOptions {
    */
   partial?: boolean
   /**
+   * The application compiles its components at run time (`jit: true`): NgModules
+   * are linked for that, too, like the Angular CLI's `linkerJitMode`. Default: false
+   */
+  jit?: boolean
+  /**
    * Packages to leave unlinked, in dev and in builds: see `linkerExclude` in
    * the `angular()` options. Default: none
    */
@@ -317,17 +325,18 @@ export interface AngularLinkerPluginOptions {
  * re-links prebundled deps instead of reusing ones linked for another version.
  * The source map options change what the transform hook returns, so they add a
  * suffix: `+map` when node_modules files get maps too, `+map-local` when only
- * files outside node_modules do, none when `sourcemap` is off. So does the
- * `exclude` option: `+exclude-` and a short hash of its packages (sorted, so
+ * files outside node_modules do, none when `sourcemap` is off. So do the `jit`
+ * option (`+jit`) and the `exclude` option: `+exclude-` and a short hash of its packages (sorted, so
  * the order of the entries does not matter), none when it is empty.
  */
 function optimizerPluginName(
   angularVersion: AngularVersion | undefined,
   sourcemap: boolean,
   thirdPartySourcemaps: boolean,
+  jit: boolean,
   exclude: readonly string[],
 ): string {
-  const map = !sourcemap ? '' : thirdPartySourcemaps ? '+map' : '+map-local'
+  const map = `${!sourcemap ? '' : thirdPartySourcemaps ? '+map' : '+map-local'}${jit ? '+jit' : ''}`
   const skip =
     exclude.length === 0
       ? ''
@@ -345,6 +354,7 @@ export function angularLinkerPlugin({
   sourcemap = false,
   thirdPartySourcemaps = false,
   partial = false,
+  jit = false,
   exclude = [],
 }: AngularLinkerPluginOptions = {}): Plugin {
   // The `exclude` option, by path or package.json name, in dev and builds.
@@ -466,13 +476,19 @@ export function angularLinkerPlugin({
           userConfig.root ? resolve(userConfig.root) : process.cwd(),
         )
       }
-      optimizerName = optimizerPluginName(angularVersion, sourcemap, thirdPartySourcemaps, exclude)
+      optimizerName = optimizerPluginName(
+        angularVersion,
+        sourcemap,
+        thirdPartySourcemaps,
+        jit,
+        exclude,
+      )
       return {
         optimizeDeps: {
           rolldownOptions: {
             transform: {
               define: {
-                ngJitMode: 'false',
+                ngJitMode: jit ? 'true' : 'false',
                 ngI18nClosureMode: 'false',
                 ...(command === 'serve' ? {} : { ngDevMode: 'false' }),
               },
@@ -509,7 +525,7 @@ export function angularLinkerPlugin({
                       return
                     }
 
-                    const result = await linkCode(code, id, angularVersion, wantsMap(id))
+                    const result = await linkCode(code, id, angularVersion, wantsMap(id), jit)
 
                     const error = linkErrorMessage(result.errors)
                     if (error) this.error(error)
@@ -525,6 +541,13 @@ export function angularLinkerPlugin({
             ],
           },
         },
+      }
+    },
+
+    // Outside Vite, which has called `config` before.
+    options({ cwd }) {
+      if (optimizerName === undefined && typeof angularVersionOption === 'function') {
+        angularVersion = angularVersionOption(resolve(cwd ?? '.'))
       }
     },
 
@@ -607,7 +630,13 @@ export function angularLinkerPlugin({
           return
         }
 
-        const result = await linkCode(code, id, angularVersion, wantsMap(id))
+        const result = await linkCode(
+          code,
+          id,
+          angularVersion,
+          wantsMap(id) && readsSourcemap(this),
+          jit,
+        )
 
         const error = linkErrorMessage(result.errors)
         if (error) this.error(error)

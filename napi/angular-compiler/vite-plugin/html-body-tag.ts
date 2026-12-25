@@ -24,6 +24,8 @@ export interface BodyStartTag {
    * since an attribute there would become that value.
    */
   attrsEnd: number
+  /** Where the content of the element starts: after the `>` of the tag. */
+  end: number
   /** Whether the tag has an `ngcm` attribute. */
   hasNgcm: boolean
 }
@@ -40,6 +42,8 @@ export interface StartTag {
   attrs: ReadonlyMap<string, string>
   /** Where an attribute added to the tag goes (see BodyStartTag). */
   attrsEnd: number
+  /** After the `>` of the tag. */
+  end: number
 }
 
 /**
@@ -51,7 +55,7 @@ export function bodyStartTag(html: string): BodyStartTag | undefined {
   let body: BodyStartTag | undefined
   forEachStartTag(html, (tag) => {
     if (tag.name !== 'body') return false
-    body = { attrsEnd: tag.attrsEnd, hasNgcm: tag.attrs.has('ngcm') }
+    body = { attrsEnd: tag.attrsEnd, end: tag.end, hasNgcm: tag.attrs.has('ngcm') }
     return true
   })
   return body
@@ -564,7 +568,9 @@ export function forEachStartTag(html: string, visit: (tag: StartTag) => boolean 
       if (!isStartTag) {
         feedback.onEndTag(tagName)
       } else {
-        if (visit({ name: tagName, attrs, attrsEnd: missingValue ? nameEnd : attrsEnd })) return
+        // `i` is past the `>` that emits the tag.
+        const tag = { name: tagName, attrs, attrsEnd: missingValue ? nameEnd : attrsEnd, end: i }
+        if (visit(tag)) return
         lastStartTagName = tagName
         state = feedback.onStartTag(tagName, attrs, selfClosing) ?? state
       }

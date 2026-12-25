@@ -10,6 +10,7 @@
 //!   picks a file's project;
 //! - `customConditions` for the `.d.ts` a `const enum` is read from;
 //! - a `paths` alias to a `.d.ts`, wherever the project is;
+//! - `moduleSuffixes` and `rootDirs`;
 //! - a tsconfig that can't be read or parsed, or that does not exist, is not
 //!   used: relative imports are still read, and nothing fails or panics;
 //! - a tsconfig reached through a symlinked directory works like its real
@@ -76,7 +77,7 @@ fn reads(root: &Path, spec: &str, tsconfig: Option<&Path>) -> bool {
     let result = compile(&file, &source, tsconfig);
     let code: String = result.code.chars().filter(|c| !c.is_whitespace()).collect();
     let read = code.contains(r#"selectors:[["app-x"]]"#) && code.contains("c=2/*Color.Green*/");
-    assert_eq!(read, !result.has_errors(), "{:?}\n{}", result.diagnostics, result.code);
+    assert_eq!(read, result.diagnostics.is_empty(), "{:?}\n{}", result.diagnostics, result.code);
     read
 }
 
@@ -378,6 +379,130 @@ fn custom_conditions_pick_the_declaration_file() {
     );
     assert_eq!(inlined(Some(&tsconfig)).as_deref(), Some("7"));
     assert_eq!(inlined(None).as_deref(), Some("1"));
+}
+
+/// `./values` is `values.ios.ts` where that exists, with the suffixes in their order.
+#[test]
+fn module_suffixes_pick_the_file() {
+    let config = |suffixes: &str| {
+        format!(
+            r#"{{ "compilerOptions": {{ "moduleSuffixes": {suffixes}, "paths": {{ "@app/*": ["./src/app/*"] }} }} }}"#
+        )
+    };
+    let (_dir, root) = real_dir();
+    let other = VALUES.replace("app-x", "app-y");
+    write(&root, "src/app/shared/values.ts", &other);
+    write(&root, "src/app/shared/values.ios.ts", VALUES);
+    write(&root, "src/app/shared/plain.ts", VALUES);
+    write(&root, "src/app/shared/dir/index.ios.ts", VALUES);
+    let tsconfig = write(&root, "tsconfig.json", &config(r#"[".ios", ""]"#));
+    for spec in [
+        "./shared/values",
+        "./shared/values.js",
+        "@app/shared/values",
+        "./shared/plain",
+        "./shared/dir",
+    ] {
+        assert!(reads(&root, spec, Some(&tsconfig)), "{spec}");
+    }
+    // TypeScript finds no file without a suffix then.
+    let (_dir, root) = real_dir();
+    write(&root, "src/app/shared/plain.ts", VALUES);
+    let tsconfig = write(&root, "tsconfig.json", &config(r#"[".ios"]"#));
+    assert!(!reads(&root, "./shared/plain", Some(&tsconfig)));
+}
+
+/// TypeScript takes a file that a package.json names with its extension by that name, also when it
+/// has a `moduleSuffixes` sibling, and one that it finds by its name without it by the suffix.
+#[test]
+fn a_package_names_its_file_without_a_module_suffix() {
+    for (package, file, spec, takes_suffix) in [
+        (r#""types": "./t.d.ts""#, "t", "lib", false),
+        (r#""typings": "t.d.ts""#, "t", "lib", false),
+        (r#""main": "./t.d.ts""#, "t", "lib", false),
+        (r#""exports": { ".": { "types": "./dist/t.d.ts" } }"#, "dist/t", "lib", false),
+        (r#""exports": { "./*": ["./dist/*.d.ts"] }"#, "dist/a/t", "lib/a/t", false),
+        (r#""types": "./t""#, "t", "lib", true),
+        (r#""main": "./t.js""#, "t", "lib", true),
+        (r#""exports": "./t.js""#, "t", "lib", true),
+        (r#""files": ["index.d.ts"]"#, "index", "lib", true),
+        (r#""types": "./other.d.ts""#, "t", "lib/t", true),
+    ] {
+        let (_dir, root) = real_dir();
+        let json = format!(r#"{{ "name": "lib", {package} }}"#);
+        write(&root, "node_modules/lib/package.json", &json);
+        let text = |value: &str| format!("export declare const enum E {{ A = {value} }}\n");
+        write(&root, &format!("node_modules/lib/{file}.d.ts"), &text("1"));
+        write(&root, &format!("node_modules/lib/{file}.ios.d.ts"), &text("7"));
+        let source = format!(
+            "import {{ Component }} from '@angular/core';\nimport {{ E }} from '{spec}';\n\
+             @Component({{ selector: 'x', template: '' }})\nexport class X {{ e = E.A; }}\n"
+        );
+        let app = write(&root, "src/app/x.ts", &source);
+        let config = r#"{ "compilerOptions": { "moduleSuffixes": [".ios", ""] } }"#;
+        let tsconfig = write(&root, "tsconfig.json", config);
+        let code = compile(&app, &source, Some(&tsconfig)).code;
+        let value = if takes_suffix { "7" } else { "1" };
+        assert!(code.contains(&format!("e = {value}")), "{package}\n{code}");
+    }
+}
+
+/// A relative path is looked up in each of the `rootDirs`.
+#[test]
+fn root_dirs_are_one_directory() {
+    let (_dir, root) = real_dir();
+    write(&root, "generated/app/shared/values.ts", VALUES);
+    let tsconfig = write(
+        &root,
+        "tsconfig.json",
+        r#"{ "compilerOptions": { "rootDirs": ["./src", "./generated"] } }"#,
+    );
+    assert!(reads(&root, "./shared/values", Some(&tsconfig)));
+    write(&root, "generated/other/values.ts", VALUES);
+    assert!(reads(&root, "../other/values.js", Some(&tsconfig)));
+    // The file beside the importing one comes first.
+    write(&root, "src/other/values.ts", VALUES);
+    write(&root, "generated/other/values.ts", "export {};");
+    assert!(reads(&root, "../other/values", Some(&tsconfig)));
+}
+
+/// ngtsc has no value for an import when no root has the file. An importing file that isn't in the
+/// `rootDirs` as they are written can be in one that is reached by a link.
+#[test]
+fn a_file_that_no_root_has_is_an_error() {
+    let (_dir, root) = real_dir();
+    let tsconfig = write(
+        &root,
+        "tsconfig.json",
+        r#"{ "compilerOptions": { "rootDirs": ["./src", "./generated"] } }"#,
+    );
+    let source = component("./values");
+    for (importing, is_error) in [("src/app/x.ts", true), ("other/app/x.ts", false)] {
+        let file = write(&root, importing, &source);
+        let result = compile(&file, &source, Some(&tsconfig));
+        assert_eq!(result.has_errors(), is_error, "{:?}", result.diagnostics);
+        let message = if is_error {
+            "selector must be a string Value could not be determined statically."
+        } else {
+            "@Component.selector depends on 'SELECTOR', whose value could not be read from the \
+             module it is imported from."
+        };
+        assert_eq!(result.diagnostics[0].message, message);
+    }
+}
+
+/// `..` isn't in the root that it names, `../` is.
+#[test]
+fn a_root_itself_is_not_in_the_root_dirs() {
+    let (_dir, root) = real_dir();
+    write(&root, "generated/index.ts", VALUES);
+    write(&root, "generated/app/index.ts", VALUES);
+    let config = r#"{ "compilerOptions": { "rootDirs": ["./src", "./generated"] } }"#;
+    let tsconfig = write(&root, "tsconfig.json", config);
+    assert!(!reads(&root, "..", Some(&tsconfig)));
+    assert!(reads(&root, "../", Some(&tsconfig)));
+    // The directory `app` in both roots.
+    assert!(reads(&root, ".", Some(&tsconfig)));
 }
 
 /// A `paths` alias to a `.d.ts` (a library built to `dist`, as `ng g

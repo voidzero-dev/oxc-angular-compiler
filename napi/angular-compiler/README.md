@@ -8,7 +8,7 @@ A high-performance, Rust-based Angular compiler for Node.js. Provides both a sta
 - **Vite integration** - Full-featured Vite plugin with HMR support
 - **Template compilation** - Angular template to JavaScript transformation
 - **Style encapsulation** - ViewEncapsulation.Emulated support
-- **Cross-file elision** - Type-only import detection and removal
+- **Cross-file elision** - Type-only import and export detection and removal
 - **Drop-in replacement** - Compatible API with @angular/compiler-cli
 
 ## Installation
@@ -26,7 +26,7 @@ pnpm add @oxc-angular/vite
 ```typescript
 // vite.config.ts
 
-import { angular } from '@oxc-angular/vite/vite-plugin'
+import { angular } from '@oxc-angular/vite'
 import { defineConfig } from 'vite'
 
 export default defineConfig({
@@ -42,7 +42,7 @@ export default defineConfig({
 ### Standalone Transformer
 
 ```typescript
-import { transformAngularFile, compileTemplateSync, extractComponentUrls } from '@oxc-angular/vite'
+import { compileTemplate, transformAngularFile } from '@oxc-angular/vite/api'
 
 // Transform an entire Angular file
 const result = await transformAngularFile(sourceCode, 'app.component.ts', {
@@ -50,7 +50,7 @@ const result = await transformAngularFile(sourceCode, 'app.component.ts', {
 })
 
 // Compile a template only
-const template = compileTemplateSync('<div>{{ title }}</div>', 'AppComponent', 'app.component.ts')
+const template = await compileTemplate('<div>{{ title }}</div>', 'AppComponent', 'app.component.ts')
 ```
 
 ## API Reference
@@ -73,7 +73,7 @@ compileTemplate(
   template: string,
   componentName: string,
   filePath: string,
-  options?: TemplateCompileOptions
+  options?: TransformOptions
 ): Promise<TemplateCompileResult>
 ```
 
@@ -84,20 +84,80 @@ transformAngularFile(
   source: string,
   filename: string,
   options?: TransformOptions,
-  resolvedResources?: ResolvedResources
+  resolvedResources?: ResolvedResources,
+  moduleCache?: ModuleCache
 ): Promise<TransformResult>
 ```
+
+With `resolveImportedValues`, a `ModuleCache` keeps what the compiler finds out
+about the imports of a file for the next ones, and for `compileComponentHmrUpdate`.
+It does not look at the disk again: call its `evict(path)` when the content of a
+script changes, and its `clear()` when a file is created or deleted, or for a
+`package.json`.
+
+It follows the `import` and `export` declarations of ES modules, `export =` and
+`import x = require('./y')`. See [Errors](#errors) for what it can't tell.
+
+#### Errors
+
+Compile errors are in the `errors` of a result (`OxcError[]`), not thrown. The
+`start` and `end` (exclusive) of a label are indexes into the source string
+(UTF-16 units).
+
+An error that Angular's compiler has a code for carries it: `code.name` is
+`NG2008` for a template or stylesheet that is not found. It is `null` for others,
+like syntax errors.
+
+A value of a wrong type, and one that can't be determined statically, are errors
+(NG1010) when they are for Angular's compiler, whatever the other files of the program
+are. A field that needs one value, like `selector` or `inputs`, gets a warning when this
+can't be told, and the class is compiled as if the field was not there:
+
+- the module that the value is imported from is not found, or can't be read. With a
+  `tsconfigPath`, an import of a relative path that has no file is an error;
+- the value is a function in an object or list of another module;
+- the file neither declares nor imports a name: another script of the program can;
+- the value is too large, or a text that is no valid Unicode (`'\uD800'`).
+
+Without `resolveImportedValues`, this can't be told of any import. The warning names the
+option then. In `styles`, and in what describes inputs, outputs, queries, host bindings and
+host listeners, it is an error.
+
+A constant or function that needs its own value, like `const LIST = [A, ...LIST]`, ends
+Angular's compiler with a `RangeError`. Here the decorator that reads it has that error
+(`RangeError: Maximum call stack size exceeded`). `extractComponentUrls` has no place for
+it and gives no URL. A function that calls itself more than about 150 levels deep has the
+error too: Angular's compiler gets to about 1,000.
+
+In JIT mode the JavaScript engine evaluates the decorators, and not Angular's compiler.
+There is a warning when a value of the same file fails then because it needs itself, with
+the `ReferenceError` or `RangeError` of the engine.
+
+Each file is compiled on its own. These errors of Angular's compiler are missing when
+what a decorator lists comes from another file:
+
+- NG1010 for `schemas`, and in most cases for what is no class in a list of classes;
+- NG2011 (a class in the `imports` of a component is not standalone) and NG2012 (it is
+  none that can be imported). The first one tells which NgModule declares the class, and
+  any file of the program can be that one;
+- NG6002 and NG6003 for an NgModule that imports or exports itself through other files;
+- the `RangeError` above for a list in `schemas`, `providers`, `viewProviders` or
+  `animations`, and for one inside of the list that a component `imports`
+  (`imports: [LIST]`, but not `imports: LIST`).
 
 #### Component Metadata Extraction
 
 ```typescript
 // Extract templateUrl and styleUrls. Pass the options the file is transformed
 // with (`resolveImportedValues`, `baseDir`, `tsconfigPath`) so the URLs are
-// evaluated the same way, imported constants included.
+// evaluated the same way, imported constants included. `withStyles` also gives
+// the inline styles, to process before the first transform of the file.
 extractComponentUrls(
   source: string,
   filename: string,
-  options?: TransformOptions
+  options?: TransformOptions,
+  moduleCache?: ModuleCache,
+  withStyles?: boolean
 ): Promise<ComponentUrls>
 ```
 
@@ -107,7 +167,8 @@ extractComponentUrls(
 // Apply ViewEncapsulation.Emulated
 encapsulateStyle(
   css: string,
-  componentId: string
+  componentId: string,
+  angularVersion?: AngularVersion // default: the latest
 ): string
 ```
 
@@ -118,32 +179,56 @@ encapsulateStyle(
 generateHmrModule(
   componentId: string,
   templateJs: string,
-  styles: string[],
-  declarationsJs: string,
-  constsJs: string
+  styles?: string[],
+  declarationsJs?: string,
+  constsJs?: string,
+  angularVersion?: AngularVersion // default: the latest
 ): string
 ```
 
 ##### HMR + reload behavior matrix
 
 The Vite plugin's `handleHotUpdate` hook dispatches every file change
-into one of these branches, mirroring Angular CLI's official behavior
-(`@angular/build` esbuild dev server):
+into one of these branches. It decides like Angular CLI's dev server
+(`@angular/build`), with the differences below:
 
-| File                                                                 | Change                                    | Action                                    |
-| -------------------------------------------------------------------- | ----------------------------------------- | ----------------------------------------- |
-| External `.html` (templateUrl)                                       | any                                       | `angular:component-update` HMR, no reload |
-| External `.css/.scss/.sass/.less` (styleUrl)                         | any                                       | `angular:component-update` HMR, no reload |
-| Component `.ts`                                                      | inline template only                      | `angular:component-update` HMR, no reload |
-| Component `.ts`                                                      | inline `styles: [...]` only               | `angular:component-update` HMR, no reload |
-| Component `.ts`                                                      | both inline template and styles           | `angular:component-update` HMR, no reload |
-| Component `.ts`                                                      | class body / imports / decorator metadata | full reload                               |
-| Non-component `.ts` (utils, services, constants, lazy `*.routes.ts`) | any                                       | full reload                               |
-| Global stylesheet (no `styleUrl` owner)                              | any                                       | Vite default style HMR                    |
-| Anything in `node_modules/` or `*.spec.ts`                           | any                                       | ignore                                    |
+| File                                                                 | Change                                                                                  | Action                                    |
+| -------------------------------------------------------------------- | --------------------------------------------------------------------------------------- | ----------------------------------------- |
+| External `.html` (templateUrl)                                       | any                                                                                     | `angular:component-update` HMR, no reload |
+| External `.css/.scss/.sass/.less` (styleUrl)                         | any                                                                                     | `angular:component-update` HMR, no reload |
+| Component `.ts`                                                      | `template`, `templateUrl`, `styles`, `styleUrl` or `styleUrls` edited, added or removed | `angular:component-update` HMR, no reload |
+| Component `.ts`                                                      | class body, imports, other decorator metadata                                           | full reload                               |
+| Non-component `.ts` (utils, services, constants, lazy `*.routes.ts`) | any                                                                                     | full reload                               |
+| Other file a component imports (`.json`, `.js`, `?raw`, a library)   | any                                                                                     | full reload                               |
+| Global stylesheet (no `styleUrl` owner)                              | any                                                                                     | Vite default style HMR                    |
+| Anything in `node_modules/` or `*.spec.ts`                           | any                                                                                     | ignore                                    |
 
-Set `liveReload: false` to disable both HMR and reloads — the plugin
-returns from `handleHotUpdate` without sending any event.
+An update creates the views of its component again, so what is in them loses its
+state. Only the components that an edit changes something of are updated: none if
+a file is saved as it was, one if only its template is edited in a file with
+several components, and all that have a shared template or stylesheet. A file that
+the inline styles of a component import (a Sass partial) can update all
+components of the component's file.
+
+Angular CLI reloads the page for a change of `styleUrls`, and for one of a
+component whose decorator has a spread or a method, or that has a second
+decorator.
+
+A template, stylesheet or script of the page that is created or deleted counts
+as an edit of it. Module runners of server environments (SSR) take no component
+updates: they load the app again for each of these changes. After one,
+`vite.ssrLoadModule` evaluates the changed modules, the ones that import them
+and all components again.
+
+An update with an error (in the template, a stylesheet or a file they need)
+changes nothing on the page: it keeps the component as it is and shows Vite's
+error overlay, until an update succeeds. A page that is loaded with an error is
+reloaded when the error is fixed.
+
+Set `liveReload: false` to disable both HMR and reloads: the plugin sends no
+event, and an edit that Vite would reload the page for is not reported to it.
+The next page load gets the new code. Vite still updates what accepts its
+updates, such as a global stylesheet.
 
 "No reload" means no reload is requested. Vite full-reloads any changed
 `.html` whose module list is empty or holds no `js` module, so the plugin
@@ -156,10 +241,20 @@ payload because the path does not match `location.pathname` — but in
 
 `index.html` is not a component template, so it still triggers a full reload.
 
+The code for these updates is in the form of the installed Angular version. A
+component that this version can't update gets none, and each edit of it reloads
+the page: all components with 19.0.0, and before 19.1.2 those with a shadow root
+(`ViewEncapsulation.ShadowDom`). The same goes for all components of a library
+that the dev server compiles in `'partial'` mode.
+
 ### Transform Options
 
 ```typescript
 interface TransformOptions {
+  // Version of the Angular runtime that the output is for (default: the latest).
+  // For a prerelease, also set `prerelease` ('next.0')
+  angularVersion?: AngularVersion
+
   // Output
   sourcemap?: boolean
 
@@ -167,21 +262,34 @@ interface TransformOptions {
   jit?: boolean
   hmr?: boolean
   advancedOptimizations?: boolean
+  // 'partial' is for a library: ɵɵngDeclareComponent, ... (default: 'full')
+  compilationMode?: 'full' | 'partial'
+  // ɵsetClassMetadata() for TestBed, guarded by `ngDevMode` (default: true)
+  emitClassMetadata?: boolean
 
   // i18n (note the capital N, as the N-API bindings generate it)
   i18NUseExternalIds?: boolean
   enableI18nLegacyMessageIdFormat?: boolean
+  i18nPreserveWhitespaceForLegacyExtraction?: boolean // default: true
+  i18nNormalizeLineEndingsInICUs?: boolean
 
   // Final component style output
   minifyComponentStyles?: boolean
+  // Browsers the minified styles have to work in, as Lightning CSS targets
+  componentStyleTargets?: StyleTargets
 
-  // Component metadata
-  selector?: string
-  standalone?: boolean
-  encapsulation?: 'Emulated' | 'None' | 'ShadowDom'
-  changeDetection?: 'Default' | 'OnPush'
   // Default for components that do not set their own (project-wide option)
   preserveWhitespaces?: boolean
+
+  // Component metadata. transformAngularFile reads it from the decorator and
+  // ignores these. compileTemplate only takes `host`, and compileForHmr only
+  // `encapsulation` (default: 'Emulated')
+  host?: HostMetadataInput
+  encapsulation?: 'Emulated' | 'None' | 'ShadowDom' | 'ExperimentalIsolatedShadowDom'
+  // Have no effect
+  selector?: string
+  standalone?: boolean
+  changeDetection?: 'OnPush' | 'Eager' | 'Default'
 
   // Angular compiler options of the same name (default: false / unset)
   forbidOrphanComponents?: boolean
@@ -191,7 +299,39 @@ interface TransformOptions {
   // from a base class in the same file, or in another file with
   // resolveImportedValues (not from a .d.ts or node_modules)
   strictInjectionParameters?: boolean
-  // Roots that ɵsetClassDebugInfo's filePath and source locations are relative to
+  // NG2023 for a component, directive or pipe with `standalone: false`
+  strictStandalone?: boolean
+  // Whether NG8012 and NG8013 (a class of `deferredImports` used outside of
+  // `@defer`) look into `<ng-template>` and control flow blocks, as in ngtsc.
+  // Nothing else of a template is type-checked
+  strictTemplates?: boolean // default: true since Angular 22
+  fullTemplateTypeCheck?: boolean // before Angular 22
+  // In full mode, read the typings of packages for the types in dtsDeclarations
+  declaration?: boolean
+  // `@defer` loads only the classes of `deferredImports` lazily, none of `imports`
+  onlyExplicitDeferDependencyImports?: boolean
+  // Name the files of styleUrls and stylesheet `<link>`s in ɵɵExternalStylesFeature
+  // instead of inlining them, for a dev server that serves component styles
+  externalRuntimeStyles?: boolean
+  // false leaves a class the file doesn't export as written, unless it is
+  // standalone (default: true)
+  compileNonExportedClasses?: boolean
+  // `a?.b` in a template gives null for a missing `a`, not undefined
+  // (default: true before Angular 22 and without an angularVersion, else false)
+  legacyOptionalChaining?: boolean
+  // TypeScript's option, for the classes of JIT mode and those with `jit: true`:
+  // import __decorate, __param and __metadata from tslib, not declare them in each file
+  // (default: the tsconfig's value where other files are read, else false)
+  importHelpers?: boolean
+  // TypeScript's option, for JIT mode, whose output is JavaScript: false runs the
+  // field initializers after the parameter properties are assigned (default: the
+  // tsconfig's value where other files are read, else true)
+  useDefineForClassFields?: boolean
+  // TypeScript's `experimentalDecorators`. When `false`, JIT mode and classes with `jit: true` keep
+  // the decorators of other packages, for TypeScript to lower (default: the tsconfig's, else true)
+  experimentalDecorators?: boolean
+  // Roots that ɵsetClassDebugInfo's filePath, source locations and the component
+  // IDs of HMR (`path@Class`, the keys of `templateUpdates`) are relative to
   rootDirs?: string[]
   // ts.sys.useCaseSensitiveFileNames; false lowercases those paths, like ngtsc
   // (default: true)
@@ -199,10 +339,18 @@ interface TransformOptions {
 
   // Cross-file elision
   crossFileElision?: boolean
-  // Evaluate decorator metadata imported from other files (as ngtsc does)
+  // Evaluate decorator metadata imported from other files (as ngtsc does), also
+  // the constants and enums of a package's .d.ts files
   resolveImportedValues?: boolean
   baseDir?: string
+  // Used where other files are read: `paths`, `baseUrl`, `customConditions`,
+  // `lib`, and for the classes of JIT mode `emitDecoratorMetadata`
   tsconfigPath?: string
+  // The absolute path of a file that is read -> of the one to read instead
+  fileReplacements?: Record<string, string>
+  // The name of an import, such as a host directive -> the path of the module that
+  // declares it, to import it from there and not from a barrel
+  resolvedImports?: Map<string, string>
 }
 ```
 
@@ -213,19 +361,31 @@ interface PluginOptions {
   // Project configuration
   // The app's tsconfig (relative to the working directory), also used by
   // Vite to strip TypeScript (its `tsconfig` option, Vite 8.3+), so
-  // `useDefineForClassFields: false` applies. Its angularCompilerOptions are
-  // not applied; see strictInjectionParameters below.
+  // `useDefineForClassFields: false` applies. Of its angularCompilerOptions,
+  // only strictTemplates and fullTemplateTypeCheck are applied (see above); see
+  // strictInjectionParameters and strictStandalone below.
+  // What ngtsc reports for them (NG4002 to NG4005) fails the build.
   // The compiler reads values from other files (decorator metadata, const
   // enum members, base classes) through its `paths`, `baseUrl` and
   // `customConditions`, from the referenced project that includes the file
   // when it only lists `references` (as ng new's tsconfig.json). Without
   // this option: Vite's `tsconfig`, else tsconfig.json in Vite's root when
   // it exists (Vite's own tsconfig is then left as it is)
+  // The dev server restarts when a value that the output depends on changes in
+  // that tsconfig, a config it extends or one it references: `paths`,
+  // `customConditions`, `target`, `strict`, `angularCompilerOptions`, ...
+  // `vite build --watch` builds again with the new `paths`, but Vite's
+  // TypeScript transform keeps options such as `verbatimModuleSyntax` or
+  // `useDefineForClassFields` until you start the build again (with a warning)
   tsconfig?: string
+  // Default: the working directory, or the `cwd` of a build without Vite
   workspaceRoot?: string
   // Application's Angular version, used for app code and linked libraries
   // (default: the installed @angular/core version, else latest)
-  angularVersion?: { major: number; minor: number; patch: number }
+  angularVersion?: AngularVersion // { major, minor, patch, prerelease? }
+
+  // 'partial' for a library build (default: 'full'), see "Library builds"
+  compilationMode?: 'full' | 'partial'
 
   // Features
   // JIT: components compiled at run time. Each app module first imports
@@ -235,9 +395,15 @@ interface PluginOptions {
   liveReload?: boolean
   // Default: zoneless unless zone.js is installed (see below)
   zoneless?: boolean
+  // Source maps of application code (`scripts`, default: true), and with `vendor`,
+  // also of the packages that the linker and the build optimizer change
   sourceMap?: boolean | { scripts?: boolean; vendor?: boolean }
+  // ɵsetClassMetadata() for TestBed; a production build leaves it out (default: true)
+  emitClassMetadata?: boolean
 
   // Style processing
+  // The language of inline `styles` and of `<style>` in inline templates
+  // (default: 'css'), like the Angular CLI's inlineStyleLanguage
   inlineStylesExtension?: string
   minifyComponentStyles?: boolean | 'auto'
 
@@ -255,6 +421,11 @@ interface PluginOptions {
   // critical CSS of each server-rendered page (default: true, like the
   // Angular CLI's production builds; see below)
   inlineCriticalCss?: boolean
+  // What a build prerenders, like the Angular CLI's `outputMode`: see
+  // "Prerendering" below (default: the `RenderMode.Prerender` routes)
+  outputMode?: 'server' | 'static'
+  // false: render `RenderMode.Prerender` routes on request (default: true)
+  prerender?: boolean
 
   // Template hook, applied during both the initial build and HMR
   templateTransform?: (content: string, filePath: string) => string
@@ -263,17 +434,32 @@ interface PluginOptions {
   // a component's own `preserveWhitespaces` wins (default: false)
   preserveWhitespaces?: boolean
 
-  // Angular compiler options of the same name (default: false)
+  // How the message IDs of translations are computed, see "i18n" below
+  enableI18nLegacyMessageIdFormat?: boolean // default: false
+  i18nPreserveWhitespaceForLegacyExtraction?: boolean // default: true
+  i18nNormalizeLineEndingsInICUs?: boolean // default: false
+
+  // Angular compiler options of the same name (default: false). These values
+  // are used, not the tsconfig's: when angularCompilerOptions (also from the
+  // configs it extends) set another one, the plugin warns once per build or
+  // dev server start; set the plugin option to match. The tsconfig read:
+  // `tsconfig`, else Vite's `tsconfig`, else tsconfig.json in Vite's root
   forbidOrphanComponents?: boolean
   enableTemplateSourceLocations?: boolean
+  // NG2023 for a component, directive or pipe with `standalone: false`
+  strictStandalone?: boolean
+  // `@defer` loads only the classes of `deferredImports` lazily, none of `imports`
+  onlyExplicitDeferDependencyImports?: boolean
+  // false leaves a class its file doesn't export as written, unless it is
+  // standalone (default: true)
+  compileNonExportedClasses?: boolean
   // NG2003 for an @Injectable whose constructor has a parameter with no DI
   // token, NG2016 for an @Injectable/@Component/@Directive inheriting one
-  // from a base class in this or another file (not from a .d.ts or node_modules).
-  // This value is used, not the tsconfig's: when angularCompilerOptions (also
-  // from the configs it extends) set another value, the plugin warns once per
-  // build or dev server start; set it to match. The tsconfig read: `tsconfig`,
-  // else Vite's `tsconfig`, else tsconfig.json in Vite's root
+  // from a base class in this or another file (not from a .d.ts or node_modules)
   strictInjectionParameters?: boolean
+  // `a?.b` in a template gives null for a missing `a`, not undefined
+  // (default: true before Angular 22, false since)
+  legacyOptionalChaining?: boolean
   // Roots for ɵsetClassDebugInfo's filePath and source locations,
   // resolved against workspaceRoot (default: [workspaceRoot], like ngtsc)
   rootDirs?: string[]
@@ -293,9 +479,132 @@ interface PluginOptions {
 
 - `true`: always minify component styles
 - `false`: never minify component styles
-- `"auto"` or `undefined`: follow the resolved Vite minification settings
+- `"auto"` or `undefined`: follow the resolved Vite minification settings (without Vite, see [Rolldown and tsdown](#rolldown-and-tsdown-without-vite))
 
 For `"auto"`, the plugin uses `build.cssMinify` when it is set, otherwise it falls back to `build.minify`. In dev, `"auto"` defaults to `false`.
+
+Minified component styles only use syntax the browsers of `build.cssTarget` support, like the CSS that Vite minifies.
+
+Files that component styles refer to with a relative `url()` are emitted or inlined like Vite's other assets. The URL is relative to the file that contains it, which can be one that the stylesheet imports. In `compilationMode: 'partial'` they are always inlined, as ng-packagr does, and so is a file with a `#` or `?` in its path, which Vite cannot import.
+
+### Decorators without `experimentalDecorators`
+
+In a project whose tsconfig does not set `experimentalDecorators`, the decorators of other packages
+are those of JavaScript, which TypeScript transforms, as no browser supports them. ngtsc leaves them
+to TypeScript, and so does the plugin: a file that still has a decorator after the compiler, or that
+the compiler has nothing to do with, goes through the TypeScript of the project (`transpileModule`,
+target ES2022). `typescript` must be installed for that. It is loaded for the first such file, and not
+at all in a project without one. A decorator of a parameter is an error, as in TypeScript.
+
+Whether a file has `experimentalDecorators` is up to whatever strips its types: Vite and Rolldown
+read the nearest tsconfig, or the one of their `tsconfig` option, and `oxc.decorator.legacy`.
+
+### Server environments (SSR)
+
+Like the Angular CLI, the plugin defines `ngServerMode` as `true` in server
+environments, in dev and in builds. It adds `@angular/core` and the installed
+packages that depend on it to their `resolve.noExternal`: loaded by Node.js, they
+would lack the linker, `ngServerMode` and the other defines. Other dependencies
+stay external, unless you set `ssr.noExternal`. An entry of `ssr.external` wins.
+In Vitest, the plugin sets neither: use `test.server.deps.inline` there.
+
+The file with the `AngularAppEngine`, `AngularNodeAppEngine` or `CommonEngine` of
+`@angular/ssr` first loads what the CLI's `polyfills.server.mjs` has: `zone.js/node`
+(`zone.js` when Rolldown's `platform` is not `node`), unless the app is
+[zoneless](#zonejs-and-asyncawait), and `@angular/platform-server/init`, which defines
+the DOM types, such as `HTMLElement`. An app with `$localize` imports
+`@angular/localize/init` itself, in `src/server.ts` as in `src/main.ts`.
+
+### `src/server.ts` in the dev server
+
+Like `ng serve`, `vite` renders the pages of the app with its server: the
+`reqHandler` that `src/server.ts` exports (see `createNodeRequestHandler` and
+`createRequestHandler` of `@angular/ssr`) answers each request that Vite does not
+answer itself, API routes included, also outside Vite's `base`: only `/` is
+redirected to it. The pages have Vite's client and hot updates, and an edit of
+the server, the app or `index.html` is in the next page.
+Routes with `RenderMode.Prerender` are rendered on request.
+
+```typescript
+// vite.config.ts
+export default defineConfig({
+  plugins: [angular()],
+  environments: {
+    ssr: { build: { rolldownOptions: { input: { server: 'src/server.ts' } } } },
+  },
+})
+```
+
+- The server entry is the `rolldownOptions.input` (or `build.ssr`) of a server
+  environment. An entry that does not name `reqHandler` is not loaded, and the
+  client renders the pages. To keep it so with a `reqHandler`, set the input for
+  builds only (`command === 'build'` in the config).
+- `@angular/ssr` answers the hosts of `server.allowedHosts` and of the dev server.
+- `OPTIONS` requests reach the server too, unless the config sets `server.cors`.
+- A server in middleware mode, or a plugin that answers the page requests itself,
+  works as without this. It can load `src/server.ts` too, for example with
+  `server.ssrLoadModule('/src/server.ts')`, and call its `reqHandler`.
+- Not in Vitest: a test of `src/server.ts` has to set the manifests itself.
+
+### Prerendering
+
+Like `ng build` with an `outputMode`, a build of the server prerenders the
+routes that the app's server routes give `RenderMode.Prerender`. It loads the
+built server in a worker thread, calls each `getPrerenderParams`, renders the
+routes and writes each page to `<route>/index.html` in the output directory of
+the client. The server serves these pages too, and has the routes of the app, so
+it does not look for them on its first request.
+
+- `outputMode: 'server'` does this for any app with `AngularAppEngine` or
+  `AngularNodeAppEngine`. Without the option, only an app that uses
+  `RenderMode.Prerender` in its own code is prerendered.
+- `outputMode: 'static'` is for a site without a server: redirects get a page,
+  and a route with `RenderMode.Server` fails the build. The server is still
+  built, since it renders the pages; do not deploy it.
+- The client's own page is also written as `index.csr.html`, the CLI's name for
+  it, since the page of `/` takes the place of `index.html`. A static site needs
+  it for its client-rendered routes, as the fallback page of the host. With
+  `withAppShell()` a server gives the app shell for those routes, and it is the
+  `index.html` of a static site that does not prerender `/`.
+- As with the CLI, an error in a route fails the build (one of the router only
+  since Angular 22.2; before, the page is left out, with a warning),
+  `PrerenderFallback` says what the server does with other parameters of a
+  route, and other URLs that only a `**` prerender route matches are a 404. The
+  app can `fetch` its API routes when `src/server.ts` exports `reqHandler`, and
+  the files of the client build.
+- The client must be built first: `vite build --app` with `client` before the
+  server in `environments`, or `vite build` and then `vite build --ssr` with the
+  same `environments.client.build.outDir`.
+- The pages render in worker threads: one for every 20 routes, up to one less
+  than the number of cores. `NG_BUILD_MAX_WORKERS` sets another limit.
+
+The server renders these routes on request, and other URLs of a `**` route with
+them, when nothing was prerendered: with `prerender: false`, in watch mode, and,
+with a warning, when Node.js cannot load the server (for example one for an edge
+runtime) or there is no client build. With `outputMode` set, the last two fail
+the build instead.
+
+Unlike the CLI, the plugin does not build a server per locale, and it writes no
+`prerendered-routes.json`.
+
+### Event replay and incremental hydration
+
+Like the Angular CLI, the plugin puts the event dispatch contract of the
+installed `@angular/core` at the start of the `<body>` of the page the server
+renders. This small inline script records events until the app hydrates:
+`withEventReplay()`, `@defer (hydrate on interaction)` and
+`@defer (hydrate on hover)` do not work without it. `@angular/ssr` removes it
+from the page when the app uses neither. It gets the page's `ngCspNonce` as
+`nonce`. `index.csr.html`, which has nothing to hydrate, does not have it, and
+neither has a page whose `index.html` has no `<body>` tag.
+
+### Content Security Policy
+
+With `ngCspNonce` on an element of `index.html` (usually the app root), the page
+gets its value as the `nonce` of each `<script>` and `<style>`, and of links to
+stylesheets and module preloads, like in the Angular CLI: also of the tags that
+Vite adds, and in dev. A tag that has a `nonce` keeps it. With Vite's
+`html.cspNonce`, Vite does that with its own value.
 
 ### Critical CSS in SSR
 
@@ -348,9 +657,8 @@ CLI does for apps with `zone.js` in their polyfills, so `fakeAsync` with
 `tick()`/`flushMicrotasks()` drives code that awaits, and change detection runs
 after an `await`. The helpers are imported from `@oxc-project/runtime`, which
 Vite resolves. A dependency file that cannot be parsed is left as it is, with a
-warning. Server (SSR) transforms are left as they are. Vitest's `node`
-environment transforms as SSR, so run zone.js specs in `jsdom`, `happy-dom` or
-the browser.
+warning. The same on the server, where a page waits for what the app does after
+an `await`; packages that Node.js loads itself (external ones) stay as they are.
 
 Without `zoneless`, an app is taken to be zoneless when no `node_modules` above
 the Vite root contains `zone.js`. Set `zoneless: true` to keep `async` native in a
@@ -366,16 +674,54 @@ plugin also augments the emitted `.d.ts` with Angular's Ivy type declarations
 (`static ɵfac`, `static ɵcmp`, …) so downstream consumers get full template
 type-checking against your library.
 
+Such a build leaves to the app what only the app
+knows, as ng-packagr does: `ngDevMode`, `ngJitMode`, `ngServerMode` and
+`ngI18nClosureMode` stay in the code, the build optimizer does not run, and
+`async` is not downleveled.
+
 ```typescript
-// vite.config.ts — Angular library build
+// tsdown.config.ts — Angular library build
 import { angular } from '@oxc-angular/vite'
-import { dts } from 'rolldown-plugin-dts'
+import { defineConfig } from 'tsdown'
 
 export default defineConfig({
-  plugins: [angular({ compilationMode: 'partial' }), dts()],
-  build: { lib: { entry: 'src/public-api.ts', formats: ['es'] } },
+  entry: 'src/public-api.ts',
+  tsconfig: 'tsconfig.lib.json',
+  platform: 'neutral',
+  dts: true,
+  plugins: [angular({ compilationMode: 'partial' })],
 })
 ```
+
+It also works with plain Rolldown and `rolldown-plugin-dts`, and with
+`vite build` (`build.lib`) and a generator that supports Vite, such as
+`vite-plugin-dts`. `rolldown-plugin-dts` does not work in Vite. With
+`isolatedDeclarations`, list `rolldown-plugin-dts` before `angular()`, as tsdown
+does: it reads the code that the plugins before it have made of a file.
+
+The partial declaration of a component lists the directives and pipes that its
+template uses, as ngtsc writes them, when the component is standalone or its
+NgModule is in the same file. Oxc compiles one file at a time, so it does not
+know the NgModule of a component that is declared in **another** file. The file
+of the NgModule then gives the component its directives and pipes when it runs
+(`ɵɵsetComponentScope`). Such a component works, but a library bundled to one
+file is not tree-shakable there: an application keeps the component, and what
+its NgModule imports, also when it uses neither. Standalone components, or an
+NgModule in the file of its components, avoid that.
+
+The partial declaration of a component whose NgModule is in a function
+(`function f() { @NgModule({…}) class M {} … }`) lists no directives or pipes, unless
+the component is standalone: the library has to have the NgModule at the top level of
+the file.
+
+For the same reason, NG3003 (the template uses a class whose file imports the
+component's file, so that its import would close a cycle) is an error only when
+the NgModule is in the same file as the component. The cycle has to be in the
+imports as they are written: Angular's compiler also counts the ones that it
+adds itself to files it has compiled before.
+
+What `imports` names has to be readable from its source or declaration file.
+Oxc warns about an entry that it can't read, and lists it as one directive.
 
 The plugin does **not** generate the base `.d.ts` itself — a declaration
 generator must write them. Like ngtsc, the plugin then adds to each
@@ -421,6 +767,35 @@ Not covered:
 Files written by another generator (`vite-plugin-dts`) are patched after they
 are written, so a tool that reads them earlier in the same build sees them
 without the members.
+
+### Rolldown and tsdown, without Vite
+
+There, the plugin has no Vite config to read:
+
+- `workspaceRoot`, by default the `cwd` of the build (tsdown's `cwd`), stands
+  for Vite's root: the installed `@angular/core` is looked up from there, and
+  `tsconfig.json`, unless the plugin or Rolldown has a `tsconfig`. A relative
+  `tsconfig` of the plugin is relative to that `cwd`. The plugin gives it to
+  Rolldown, too, unless Rolldown has its own.
+- One `angular()` can be for several builds, also at the same time: the root
+  config of a tsdown workspace, a list of configs, several formats. Each build
+  has its own `cwd`, and so its own `tsconfig.json`, aliases and Angular
+  version. A `workspaceRoot` or `tsconfig` given to `angular()` is for all of
+  them. The same holds for Vite servers and the `test.projects` of Vitest.
+- A library declares the version of `@angular/core` it is built with, as ngtsc
+  does, since the linker of an app reads defaults from it. The build warns when
+  it does not find one.
+- Component styles are compiled as in Vite, with Vite's defaults: Sass, Less and
+  Stylus when they are installed, the PostCSS config found from `workspaceRoot`,
+  and no `css` options. Files of relative `url()`s are inlined.
+- `minifyComponentStyles: 'auto'` minifies the styles of a library, as
+  ng-packagr does. In `'full'` mode it follows Rolldown's `output.minify`. The
+  browsers are those of Vite's default `build.cssTarget`.
+
+What an application needs from Vite is missing: `ngDevMode`, `ngJitMode`,
+`ngI18nClosureMode` and `ngServerMode` are not defined, the build optimizer does
+not run, `async` stays native with zone.js, and there is no SSR manifest. Build
+applications with Vite.
 
 ### Declarations from a `tsc` run
 
@@ -486,19 +861,31 @@ is `never`, where ngc lists the selectors.
 
 ## Vite Plugin Architecture
 
-The Vite plugin consists of these sub-plugins:
+The Vite plugin consists of these sub-plugins (all named `@oxc-angular/...`):
 
-1. **Transform Plugin** - Transforms Angular TypeScript files
-2. **HMR Plugin** - Handles hot module replacement for templates and styles
-3. **Styles Plugin** - Processes and encapsulates component styles
-4. **Dts Plugin** - Augments library `.d.ts` with Ivy type declarations (partial mode)
+- **`vite`** - Transforms Angular TypeScript files with their templates and styles, and handles HMR
+- **`vite-native-decorators`** - Lowers the decorators of a project without `experimentalDecorators`
+- **`vite-file-events`** - Handles files that are created or deleted in dev
+- **`vite-glob`** - Reloads the page in dev for a new or deleted file that the `import.meta.glob` of a component finds
+- **`vite-dts`** - Augments library `.d.ts` with Ivy type declarations (partial mode)
+- **`vite-file-replacements`** - Applies `fileReplacements`
+- **`vite-linker`** - Links partially compiled libraries
+- **`vite-jit`** - Serves the templates and styles of classes for JIT, `jit: true` ones too
+- **`vite-jit-compiler`** - Serves the runtime compiler in JIT mode
+- **`vite-server`** - Sets up server environments (SSR)
+- **`vite-optimizer`** - Applies the Angular build optimizer to production builds
+- **`vite-csp-nonce`** - Gives the tags of `index.html` the nonce of its `ngCspNonce`
+- **`vite-ssr-manifest`** - Provides the manifests of `@angular/ssr`
+- **`vite-downlevel-async`** - Downlevels `async` for zone.js
 
-### HMR Routes
+### HMR Route
 
-| Route                | Description                      |
-| -------------------- | -------------------------------- |
-| `/@ng/component/:id` | Serves compiled template updates |
-| `/@ng/styles/:id`    | Serves style updates             |
+`/@ng/component?c=<component ID>&t=<timestamp>` serves the module of the update
+that the event `angular:component-update` announced with this ID and timestamp:
+the compiled template and styles. It is empty when there is none, as when the
+page loads the component. The ID is `<path relative to the root>@<class name>`,
+encoded with `encodeURIComponent`. From Angular 19.1.2 on, the URL is relative
+to the one of the component's file (`/src/app/@ng/component?...`).
 
 ## Supported Angular Features
 
@@ -511,6 +898,9 @@ The Vite plugin consists of these sub-plugins:
 - Content projection (ng-content)
 - Structural directives
 
+A class that `imports` lists under two names (`import {A, A as B}`) is loaded with the
+component, not with the `@defer` block that uses it.
+
 ### Components
 
 - Standalone components
@@ -519,6 +909,9 @@ The Vite plugin consists of these sub-plugins:
 - Query decorators (ViewChild, ContentChild, etc.)
 - View encapsulation modes
 - Change detection strategies
+
+Not supported: `foreignImports` (components of other frameworks in a template). It is internal to
+Angular, and the types of `@angular/core` do not have it. A component that uses it is an error.
 
 ### Styles
 
@@ -535,8 +928,10 @@ The Vite plugin consists of these sub-plugins:
 - Legacy message IDs: `enableI18nLegacyMessageIdFormat: true` (also a Vite plugin option) makes
   `$localize` messages carry them, for translation files keyed by legacy IDs. Off by default, as
   in the `tsconfig.json` that `ng new` generates.
-
-Not supported: `i18nNormalizeLineEndingsInICUs`.
+- `i18nPreserveWhitespaceForLegacyExtraction: false` (also a Vite plugin option) computes message
+  IDs without insignificant whitespace, for translations extracted with that option.
+- `i18nNormalizeLineEndingsInICUs: true` (also a Vite plugin option) reads CRLF in the switch value
+  of an ICU of a `templateUrl` file as LF, for translations extracted with that option.
 
 ## Platform Support
 
@@ -556,7 +951,7 @@ Pre-built binaries for:
 ## Requirements
 
 - Node.js 20.19.0+ or 22.12.0+
-- Vite 6.0.0+ (for Vite plugin)
+- Vite 8.0.0+ (for Vite plugin)
 
 ## Development
 
@@ -592,17 +987,17 @@ pnpm run build-dev --features allocator,cross_file_elision --release
 napi/angular-compiler/
 ├── src/
 │   └── lib.rs              # NAPI bindings (Rust)
-├── core/                    # TypeScript utilities
-│   ├── index.ts            # Main exports
-│   ├── program.ts          # OxcNgtscProgram
-│   ├── compiler.ts         # OxcAngularCompiler
-│   └── config.ts           # Configuration reader
-├── vite-plugin/            # Vite plugin
-│   ├── index.ts            # Main plugin
-│   ├── angular-jit-plugin.ts
-│   └── angular-build-optimizer-plugin.ts
+├── index.js, index.d.ts    # Generated bindings (`@oxc-angular/vite/api`)
+├── vite-plugin/
+│   ├── index.ts            # Main plugin (`@oxc-angular/vite`)
+│   ├── dts-augment.ts      # `@oxc-angular/vite/dts`
+│   ├── angular-*-plugin.ts # Sub-plugins
+│   └── utils/
+├── test/                   # Vitest tests
 ├── e2e/
-│   └── compare/            # Comparison test runner
+│   ├── app/, tests/        # Playwright tests
+│   ├── compare/            # Comparison test runner
+│   └── ngtsc-specs/        # Specs of ngtsc
 └── package.json
 ```
 

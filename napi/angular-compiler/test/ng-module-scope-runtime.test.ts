@@ -13,6 +13,7 @@ import { mkdirSync, rmSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { fileURLToPath, pathToFileURL } from 'node:url'
 
+import { transformWithOxc } from 'vite'
 import { afterAll, beforeAll, describe, expect, it } from 'vitest'
 
 import { transformAngularFileSync } from '../index.js'
@@ -29,7 +30,7 @@ beforeAll(() => {
 
 afterAll(() => {
   ;(globalThis as any).ngJitMode = previousJitMode
-  rmSync(TMP, { recursive: true, force: true })
+  rmSync(TMP, { recursive: true, force: true, maxRetries: 5 })
 })
 
 /** Compiles `source` and loads it as a module. */
@@ -38,7 +39,7 @@ async function load(source: string): Promise<Record<string, any>> {
   expect(result.errors).toEqual([])
   expect(result.code).not.toContain('ngJitMode')
   const file = join(TMP, `module-${nextFile++}.mjs`)
-  writeFileSync(file, result.code)
+  writeFileSync(file, (await transformWithOxc(result.code, '/x/a.ts', { tsconfig: false })).code)
   return import(/* @vite-ignore */ pathToFileURL(file).href)
 }
 
@@ -80,5 +81,23 @@ describe('NgModule scope with ngJitMode = false', () => {
     `)
     expect(directiveNames(m.C)).toEqual(['C', 'D'])
     expect(directiveNames(m.S)).toEqual(['S', 'D'])
+  })
+
+  // ngtsc adds no `ɵɵsetNgModuleScope` in a namespace; without it nothing
+  // tells a component there what the NgModule exports from other files.
+  it('gives the components of a namespace the directives of its NgModules', async () => {
+    const m = await load(`
+      import { Component, Directive, NgModule } from '@angular/core';
+      @Directive({ selector: '[d]' }) export class D {}
+      const directives = { D };
+      export namespace NS {
+        @NgModule({ imports: [directives.D], exports: [directives.D] }) export class M {}
+        @Component({ selector: 's', template: '<i d></i>', imports: [M] }) export class S {}
+        @Component({ selector: 'c', template: '<i d></i>', standalone: false }) export class C {}
+        @NgModule({ declarations: [C], imports: [M] }) export class N {}
+      }
+    `)
+    expect(directiveNames(m.NS.S)).toEqual(['S', 'D'])
+    expect(directiveNames(m.NS.C)).toEqual(['D', 'C'])
   })
 })

@@ -993,7 +993,7 @@ describe('angular() dts plugin (#104)', () => {
     })
 
     it('compares real paths when a map source goes through a symlink', () => {
-      const dir = realpathSync(mkdtempSync(join(tmpdir(), 'dts-link-')))
+      const dir = realpathSync.native(mkdtempSync(join(tmpdir(), 'dts-link-')))
       try {
         mkdirSync(join(dir, 'real/src'), { recursive: true })
         writeFileSync(join(dir, 'real/src/a.ts'), '')
@@ -1007,7 +1007,7 @@ describe('angular() dts plugin (#104)', () => {
         const other = [{ fileName: 'b.d.ts', mapSource: join(dir, 'link/src/b.ts') }]
         expect(matchDtsSources(other, [join(dir, 'real/src/a.ts')])).toEqual([undefined])
       } finally {
-        rmSync(dir, { recursive: true, force: true })
+        rmSync(dir, { recursive: true, force: true, maxRetries: 5 })
       }
     })
 
@@ -1033,21 +1033,39 @@ describe('angular() dts plugin (#104)', () => {
 
     it('handles thousands of files quickly', async () => {
       const { transform, dts } = getPlugins('partial')
-      const n = 2000
-      const ids = Array.from({ length: n }, (_, i) => `/p/src/d${i % 40}/file${i}.ts`)
-      await runTransform(transform, cardSource('x-card'), ids[n - 1])
       const code = 'export declare class Card {\n}\n'
-      const bundle = Object.fromEntries(
-        ids.map((id) => {
-          const fileName = `types/${id.slice('/p/src/'.length, -3)}.d.ts`
-          return [fileName, asset(fileName, code)]
-        }),
-      )
-      const start = performance.now()
-      await runGenerateBundle(dts, bundle, ids)
-      expect(performance.now() - start).toBeLessThan(500)
-      expect(bundle[`types/d39/file${n - 1}.d.ts`].source).toContain('"x-card"')
+      const last = 'types/d39/file1999.d.ts'
+      const allIds = Array.from({ length: 2000 }, (_, i) => `/p/src/d${i % 40}/file${i}.ts`)
+      await runTransform(transform, cardSource('x-card'), allIds[1999])
+      const run = async (from: number, to: number) => {
+        const ids = allIds.slice(from, to)
+        const bundle = Object.fromEntries(
+          ids.map((id) => {
+            const fileName = `types/${id.slice('/p/src/'.length, -3)}.d.ts`
+            return [fileName, asset(fileName, code)]
+          }),
+        )
+        const start = performance.now()
+        await runGenerateBundle(dts, bundle, ids)
+        return { time: performance.now() - start, bundle }
+      }
+
+      const { bundle } = await run(0, 2000)
+      expect(bundle[last].source).toContain('"x-card"')
       expect(bundle['types/d0/file0.d.ts'].source).toBe(code)
+
+      // All the files at once against the same files in 4 parts: the same time
+      // on any machine, and 4 times as long for a cost that grows with the
+      // square. Other programs only make a run slower, so the fastest of a few
+      // attempts counts.
+      let [atOnce, apart] = [Infinity, Infinity]
+      for (let attempt = 0; attempt < 8 && atOnce >= 2 * apart; attempt++) {
+        let parts = 0
+        for (let from = 0; from < 2000; from += 500) parts += (await run(from, from + 500)).time
+        apart = Math.min(apart, parts)
+        atOnce = Math.min(atOnce, (await run(0, 2000)).time)
+      }
+      expect(atOnce).toBeLessThan(2 * apart)
     })
   })
 
@@ -1056,10 +1074,10 @@ describe('angular() dts plugin (#104)', () => {
     let root: string
 
     beforeEach(() => {
-      root = realpathSync(mkdtempSync(join(tmpdir(), 'oxc-angular-dts-')))
+      root = realpathSync.native(mkdtempSync(join(tmpdir(), 'oxc-angular-dts-')))
     })
     afterEach(() => {
-      rmSync(root, { recursive: true, force: true })
+      rmSync(root, { recursive: true, force: true, maxRetries: 5 })
     })
 
     function write(file: string, content: string) {
@@ -1248,7 +1266,7 @@ describe('angular() dts plugin (#104)', () => {
 
     it('does nothing when tsdown generates the declarations', async () => {
       const { dts, writeBundle } = await setup()
-      hookOf(dts, 'tsdownConfigResolved')({ dts: {} })
+      await hookOf(dts, 'tsdownConfigResolved')({ dts: {} })
       write('dist/b/card.component.d.ts', dtsCode)
       await writeBundle({ dir: join(root, 'dist') })
       expect(read('dist/b/card.component.d.ts')).toBe(dtsCode)
@@ -1256,7 +1274,7 @@ describe('angular() dts plugin (#104)', () => {
 
     it('does nothing in a tsdown without plugin hooks (< 0.21.9)', async () => {
       const { dts, writeBundle, warnings } = await setup()
-      hookOf(dts, 'options')({ plugins: [{ name: 'other' }, [[{ name: 'tsdown:shebang' }]]] })
+      await hookOf(dts, 'options')({ plugins: [{ name: 'other' }, [[{ name: 'tsdown:shebang' }]]] })
       write('dist/b/card.component.d.ts', dtsCode)
       write('dist/index.d.cts', dtsCode)
       await writeBundle({ dir: join(root, 'dist') })
@@ -1265,9 +1283,9 @@ describe('angular() dts plugin (#104)', () => {
 
       // A newer tsdown without `dts`: other generators still get the pass.
       const newer = await setup()
-      hookOf(newer.dts, 'options')({ plugins: [{ name: 'tsdown:shebang' }] })
+      await hookOf(newer.dts, 'options')({ plugins: [{ name: 'tsdown:shebang' }] })
       await hookOf(newer.dts, 'tsdownConfig')({})
-      hookOf(newer.dts, 'tsdownConfigResolved')({ dts: false })
+      await hookOf(newer.dts, 'tsdownConfigResolved')({ dts: false })
       await newer.writeBundle({ dir: join(root, 'dist') })
       expect(read('dist/b/card.component.d.ts')).toContain('"b-card"')
     })
@@ -1336,10 +1354,10 @@ describe('angular() dts plugin (#104)', () => {
     describe('object inputOptions', () => {
       let cwd: string
       beforeEach(() => {
-        cwd = realpathSync(mkdtempSync(join(tmpdir(), 'oxc-angular-tsdown-')))
+        cwd = realpathSync.native(mkdtempSync(join(tmpdir(), 'oxc-angular-tsdown-')))
       })
       afterEach(() => {
-        rmSync(cwd, { recursive: true, force: true })
+        rmSync(cwd, { recursive: true, force: true, maxRetries: 5 })
       })
 
       // A tsdown whose `mergeConfig` follows tsdown 0.23: `plugins` are

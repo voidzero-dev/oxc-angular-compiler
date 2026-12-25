@@ -3,9 +3,7 @@ source: crates/oxc_angular_compiler/tests/integration_test.rs
 expression: js
 ---
 const _forTrack0 = ($index,$item) =>$item.id;
-function _forTrack1($index,$item) {
-  return this.group.id;
-}
+const _forTrack1 = ($index,$item) =>i0.ɵɵinvalid().id;
 function TestComponent_For_1_For_2_Template(rf,ctx) {
   if ((rf & 1)) {
     i0.ɵɵtext(0," ");
@@ -23,8 +21,7 @@ function TestComponent_For_1_For_2_Template(rf,ctx) {
 function TestComponent_For_1_Template(rf,ctx) {
   if ((rf & 1)) {
     i0.ɵɵtext(0," ");
-    i0.ɵɵrepeaterCreate(1,TestComponent_For_1_For_2_Template,4,1,null,null,_forTrack1,
-        true);
+    i0.ɵɵrepeaterCreate(1,TestComponent_For_1_For_2_Template,4,1,null,null,_forTrack1);
   }
   if ((rf & 2)) {
     const group_r2 = ctx.$implicit;

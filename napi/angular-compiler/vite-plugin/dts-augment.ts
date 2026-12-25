@@ -435,6 +435,10 @@ async function augmentTarget(
   }
 }
 
+/** Starts the warning for a value that can't be read and that a `.d.ts` member has. */
+const UNREAD_MEMBER =
+  /^@(?:(?:Component|Directive)\.(?:selector|exportAs|inputs|outputs|standalone|signals|hostDirectives)|Pipe\.(?:name|standalone)|Input|Output)[^ ]*(?: depends on | has a value )/
+
 /**
  * The `.d.ts` members of the Angular classes in `source`, compiled as the
  * Vite plugin compiles a library (`compilationMode: 'partial'`), or
@@ -484,8 +488,13 @@ async function compile(
     for (const url of output.missingLinkUrls) styles[url] = ['']
     output = await transformAngularFile(code, source, options, resources)
   }
-  if (output.errors.length > 0) {
-    for (const error of output.errors) {
+  // Without a value that can't be read, the class compiles, but its members would be wrong.
+  const failures = [
+    ...output.errors,
+    ...output.warnings.filter((warning) => UNREAD_MEMBER.test(warning.message)),
+  ]
+  if (failures.length > 0) {
+    for (const error of failures) {
       errors.push({
         file: source,
         message: error.helpMessage ? `${error.message}\n${error.helpMessage}` : error.message,

@@ -102,18 +102,6 @@ fn transform_track_expression<'a>(
                         return;
                     }
                 }
-
-                // Also check for $implicit directly
-                if lexical.name.as_str() == "$implicit" {
-                    *inner_expr = IrExpression::OutputExpr(Box::new_in(
-                        OutputExpression::ReadVar(Box::new_in(
-                            ReadVarExpr { name: Ident::from("$item"), source_span: None },
-                            &allocator,
-                        )),
-                        &allocator,
-                    ));
-                    return;
-                }
             }
 
             // Handle Ast expressions that contain PropertyRead
@@ -189,17 +177,6 @@ fn transform_angular_expression_for_track<'a>(
                         &allocator,
                     )));
                 }
-            }
-
-            // Check for $implicit directly
-            if name.as_str() == "$implicit" {
-                return Some(IrExpression::OutputExpr(Box::new_in(
-                    OutputExpression::ReadVar(Box::new_in(
-                        ReadVarExpr { name: Ident::from("$item"), source_span: None },
-                        &allocator,
-                    )),
-                    &allocator,
-                )));
             }
 
             None

@@ -284,14 +284,15 @@ var SingleEnum;
 }
 
 #[test]
-fn test_handles_empty_enum() {
+fn test_does_not_wrap_empty_enum() {
     let input = r"
 var EmptyEnum;
 (function (EmptyEnum) {
 })(EmptyEnum || (EmptyEnum = {}));
 ";
 
-    test_adjust_enums(input, &["var EmptyEnum = /* @__PURE__ */ (", "return EmptyEnum;"], &[]);
+    // The CLI leaves a function without assignments alone.
+    test_no_change(input);
 }
 
 #[test]
@@ -316,5 +317,99 @@ var EnumB;
             "return EnumB;",
         ],
         &[],
+    );
+}
+
+fn adjust_enums(input: &str) -> String {
+    let options = OptimizeOptions { adjust_enums: true, ..OptimizeOptions::default() };
+    optimize(&Allocator::default(), input, "test.js", options).code
+}
+
+/// The output of a minifier, and of a formatter that leaves semicolons out, has no `;` after the
+/// last assignment.
+#[test]
+fn test_body_without_trailing_semicolon() {
+    for (input, expected) in [
+        (
+            r#"var X; (function (X) { X["A"] = 1; X["B"] = 2 })(X || (X = {}));"#,
+            r#"var X = /* @__PURE__ */ (function (X) { X["A"] = 1; X["B"] = 2 ; return X;})(X || {});"#,
+        ),
+        (
+            r#"var X;(function(X){X[X.A=0]="A"})(X||(X={}));foo()"#,
+            r#"var X = /* @__PURE__ */ (function(X){X[X.A=0]="A"; return X;})(X||{});foo()"#,
+        ),
+        (
+            "var X; (function (X) { X.A = 1 // last\n})(X || (X = {}));",
+            "var X = /* @__PURE__ */ (function (X) { X.A = 1 // last\n; return X;})(X || {});",
+        ),
+        (
+            "var X\n(function (X) {\n  X.A = 0\n})(X || (X = {}))\nconst y = 1",
+            "var X = /* @__PURE__ */ (function (X) {\n  X.A = 0\n; return X;})(X || {});\nconst y = 1",
+        ),
+    ] {
+        assert_eq!(adjust_enums(input), expected);
+    }
+}
+
+/// A namespace compiles to a function call much like an enum, but runs any code.
+#[test]
+fn test_does_not_wrap_functions_with_side_effects() {
+    for input in [
+        "export var Utils; (function (Utils) { const c = globalThis.register('x'); Utils.c = c; })(Utils || (Utils = {}));",
+        "var Utils; (function (Utils) { if (globalThis.flag) { globalThis.sideEffect(); } Utils.a = 1; })(Utils || (Utils = {}));",
+        r#"var X; (function (X) { X["A"] = 1; function f() {} X.f = f; })(X || (X = {}));"#,
+        r#"var X; (function (X) { X["A"] = Y[foo()]; })(X || (X = {}));"#,
+        r#"var X; (function (X) { X["A"] = X["B"] = foo(); })(X || (X = {}));"#,
+        r#"var X; (function (X) { "a"; X["A"] = 1; })(X || (X = {}));"#,
+        r#"var X; (function (X) { X["A"] = `a`; })(X || (X = {}));"#,
+    ] {
+        assert_eq!(adjust_enums(input), input);
+    }
+}
+
+#[test]
+fn test_wraps_other_enum_shapes() {
+    for (input, expected) in [
+        // merged with a namespace
+        (
+            "var X; (function (X) { X.A = 1; })(X || (X = NS.X || (NS.X = {})));",
+            "var X = /* @__PURE__ */ (function (X) { X.A = 1; ; return X;})(X || NS.X || (NS.X = {}));",
+        ),
+        (
+            "var X; (function (X) { X.A = 1; })(X || (NS.X = {}));",
+            "var X = /* @__PURE__ */ (function (X) { X.A = 1; ; return X;})(X || (NS.X = {}));",
+        ),
+        // the call inside the parentheses
+        (
+            "var X; (function (X) { X.A = 1; }(X || (X = {})));",
+            "var X = /* @__PURE__ */ function (X) { X.A = 1; ; return X;}(X || {});",
+        ),
+        // any name for the parameter
+        (
+            "var Foo$2a; (function (Foo) { Foo.N = 1; })(Foo$2a || (Foo$2a = {}));",
+            "var Foo$2a = /* @__PURE__ */ (function (Foo) { Foo.N = 1; ; return Foo;})(Foo$2a || {});",
+        ),
+        // in a function
+        (
+            "function f() { var X; (function (X) { X.A = 1; })(X || (X = {})); return X; }",
+            "function f() { var X = /* @__PURE__ */ (function (X) { X.A = 1; ; return X;})(X || {}); return X; }",
+        ),
+        // a comment between the two statements stays
+        (
+            "var X; // the X\n(function (X) { X.A = 1; })(X || (X = {}));",
+            "var X = /* @__PURE__ */ (function (X) { X.A = 1; ; return X;})(X || {}); // the X\n",
+        ),
+    ] {
+        assert_eq!(adjust_enums(input), expected);
+    }
+}
+
+/// The other transformations still apply inside an enum's function call and its argument.
+#[test]
+fn test_enum_with_other_transformations() {
+    let input = "var X; (function (X) { X.A = 1; })(X || (X = foo()));";
+    assert_eq!(
+        optimize(&Allocator::default(), input, "test.js", OptimizeOptions::all()).code,
+        "var X = /* @__PURE__ */ (function (X) { X.A = 1; ; return X;})(X || /* @__PURE__ */ foo());"
     );
 }

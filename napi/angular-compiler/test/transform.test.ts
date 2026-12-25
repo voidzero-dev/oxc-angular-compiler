@@ -30,7 +30,7 @@ describe('transformAngularFile', () => {
     expect(Object.keys(result.templateUpdates).length).toBeGreaterThan(0)
   })
 
-  it('should handle components without templates', async () => {
+  it('should report components without templates', async () => {
     const source = `
       import { Component } from '@angular/core';
 
@@ -42,9 +42,11 @@ describe('transformAngularFile', () => {
 
     const result = await transformAngularFile(source, 'app.component.ts', {})
 
-    // Should complete without errors
-    expect(result.errors).toHaveLength(0)
-    expect(result.code).toContain('AppComponent')
+    // NG2001, as in ngtsc, which doesn't compile the class
+    expect(result.errors.map((error) => error.message)).toEqual([
+      '@Component is missing a template. Add either a `template` or `templateUrl`',
+    ])
+    expect(result.code).not.toContain('ɵcmp')
   })
 
   it('should handle external template URLs with warning', async () => {

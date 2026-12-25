@@ -3,11 +3,15 @@
 //! the parser reports each one when it reaches it, as Angular's does (so the count and
 //! the order follow the parse). Numbers and strings read as Angular reads them.
 
+#[path = "utils/parser_error.rs"]
+mod parser_error;
+
 use std::collections::HashMap;
 
 use oxc_allocator::Allocator;
 use oxc_angular_compiler::parser::expression::{Lexer, TokenType};
 use oxc_angular_compiler::{ResolvedResources, TransformOptions, transform_angular_file};
+use parser_error::without_parser_position;
 
 /// A template and each error it gives: the message (without Angular's `Parser Error: `
 /// prefix and ` in file@line:col` suffix) and the `line:column` in the `templateUrl` file.
@@ -681,6 +685,13 @@ const ANGULAR_ERRORS: &[Case] = &[
     ("@defer (on timer(~ 1)) {x}", &[("Could not parse time value of trigger \"timer\"", "1:12")]),
     ("@defer (on timer(é 1)) {x}", &[("Could not parse time value of trigger \"timer\"", "1:12")]),
     ("@defer (on idle(~ 1)) {x}", &[("Could not parse time value of trigger \"idle\"", "1:12")]),
+    // The parser does not check that `u` and `v` go together, and reads a line break inside
+    // a regex as part of it, although neither is valid JavaScript.
+    ("<p [x]=\"/a/uv\"></p>", &[]),
+    ("<p [x]=\"/a/uv + b\"></p>", &[]),
+    ("<p [x]=\"/a\nb/\"></p>", &[]),
+    ("<p [x]=\"/a\\\r\nb/\"></p>", &[]),
+    ("<p [x]=\"/[a\u{2028}]/\"></p>", &[]),
 ];
 
 /// Templates where ours knowingly differs from Angular 22.3.0, with what ours reports.
@@ -758,68 +769,6 @@ const KNOWN_DIFFERENCES: &[Case] = &[
         &[("Unexpected token \"\u{fffd}\"", "1:13"), ("Unexpected token \"\u{fffd}\"", "1:13")],
     ),
     ("@defer (on '\\uD83D'+) {x}", &[("Unexpected token \"\u{fffd}\"", "1:12")]),
-    // Angular's parser does not check that `u` and `v` go together; ours keeps the
-    // error it reported before.
-    (
-        "<p [x]=\"/a/uv\"></p>",
-        &[(
-            "Regular expression flags 'u' and 'v' cannot be used together at column 4 in [/a/uv]",
-            "1:9",
-        )],
-    ),
-    (
-        "<p [x]=\"/a/uv + b\"></p>",
-        &[(
-            "Regular expression flags 'u' and 'v' cannot be used together at column 4 in [/a/uv + b]",
-            "1:9",
-        )],
-    ),
-    // Angular reads a line break inside a regex as part of it, and ngc then emits
-    // invalid JavaScript (`/a\nb/`) with no error. We report the regex as unterminated,
-    // as we did before. The HTML parser turns CRLF into LF first.
-    (
-        "<p [x]=\"/a\nb/\"></p>",
-        &[
-            (
-                "Unexpected token Lexer Error: Unterminated regular expression at column 2 in expression [/a\nb/] at column 3 in [/a\nb/]",
-                "1:9",
-            ),
-            (
-                "Lexer Error: Unterminated regular expression at column 2 in expression [/a\nb/] at column 5 in [/a\nb/]",
-                "1:9",
-            ),
-        ],
-    ),
-    (
-        "<p [x]=\"/a\\\r\nb/\"></p>",
-        &[
-            (
-                "Unexpected token Lexer Error: Unterminated regular expression at column 3 in expression [/a\\\nb/] at column 4 in [/a\\\nb/]",
-                "1:9",
-            ),
-            (
-                "Lexer Error: Unterminated regular expression at column 3 in expression [/a\\\nb/] at the end of the expression [/a\\\nb/]",
-                "1:9",
-            ),
-        ],
-    ),
-    (
-        "<p [x]=\"/[a\u{2028}]/\"></p>",
-        &[
-            (
-                "Unexpected token Lexer Error: Unterminated regular expression at column 3 in expression [/[a\u{2028}]/] at column 4 in [/[a\u{2028}]/]",
-                "1:9",
-            ),
-            (
-                "Lexer Error: Unterminated regular expression at column 3 in expression [/[a\u{2028}]/] at column 6 in [/[a\u{2028}]/]",
-                "1:9",
-            ),
-            (
-                "Lexer Error: Unexpected character [\u{2028}] at column 4 in expression [/[a\u{2028}]/] at the end of the expression [/[a\u{2028}]/]",
-                "1:9",
-            ),
-        ],
-    ),
 ];
 
 /// Each error `template` gives through a `templateUrl`: its message and `line:column`.
@@ -839,7 +788,7 @@ export class Cut { value = 1 }
         .map(|diagnostic| {
             let help = diagnostic.help.as_deref().unwrap_or_default();
             let position = help.strip_prefix("./cut.html:").unwrap_or(help);
-            (diagnostic.message.to_string(), position.to_string())
+            (without_parser_position(&diagnostic.message), position.to_string())
         })
         .collect()
 }
@@ -992,7 +941,7 @@ fn literals_compile_like_ngc() {
         (r"`A${a}\uD83D`", "`A${ctx.a}\u{fffd}`"),
         (r"a`\uD83D`", "ctx.a`\u{fffd}`"),
         (r"a`a${a}\uD83D`", "ctx.a`a${ctx.a}\u{fffd}`"),
-        ("a ? /x/ : 1", "(ctx.a? /x/: 1)"),
+        ("a ? /x/ : 1", "(ctx.a? _c0: 1)"),
     ] {
         let code = compiled(&format!("<p [x]=\"{expression}\"></p>"));
         let expected = format!("\u{275}\u{275}domProperty(\"x\",{value})");

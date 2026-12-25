@@ -12,10 +12,10 @@
 //!   version: "0.0.0-PLACEHOLDER",
 //!   ngImport: i0,
 //!   type: MyService,
-//!   providedIn?: "root" | "platform" | "any" | <Expr>,
-//!   useClass?: <Expr> | i0.forwardRef(function() { return X; }),
+//!   providedIn?: <Expr> | i0.forwardRef(() => X),
+//!   useClass?: <Expr> | i0.forwardRef(() => X),
 //!   useExisting?: <Expr> | i0.forwardRef(...),
-//!   useValue?: <Expr>,
+//!   useValue?: <Expr> | i0.forwardRef(...),
 //!   useFactory?: <Expr>,
 //!   deps?: [<dep map>]
 //! })
@@ -62,7 +62,7 @@ pub fn compile_declare_injectable_from_metadata<'a>(
     entries.push(LiteralMapEntry::new(Ident::from("type"), meta.r#type.clone_in(allocator), false));
 
     // providedIn — only emit when set. ProvidedIn::None is the "omit" case.
-    if let Some(expr) = provided_in_expr(allocator, &meta.provided_in) {
+    if let Some(expr) = provided_in_expr(allocator, core_namespace, &meta.provided_in) {
         entries.push(LiteralMapEntry::new(Ident::from("providedIn"), expr, false));
     }
 
@@ -92,10 +92,15 @@ pub fn compile_declare_injectable_from_metadata<'a>(
                 false,
             ));
         }
-        InjectableProvider::UseValue { value } => {
+        InjectableProvider::UseValue { value, is_forward_ref } => {
             entries.push(LiteralMapEntry::new(
                 Ident::from("useValue"),
-                value.clone_in(allocator),
+                maybe_forward_ref(
+                    allocator,
+                    core_namespace,
+                    value.clone_in(allocator),
+                    *is_forward_ref,
+                ),
                 false,
             ));
         }
@@ -222,6 +227,7 @@ fn maybe_forward_ref<'a>(
 
 fn provided_in_expr<'a>(
     allocator: &'a Allocator,
+    core_namespace: &'a str,
     provided_in: &ProvidedIn<'a>,
 ) -> Option<OutputExpression<'a>> {
     match provided_in {
@@ -230,6 +236,9 @@ fn provided_in_expr<'a>(
         ProvidedIn::Platform => Some(string_literal(allocator, "platform")),
         ProvidedIn::Any => Some(string_literal(allocator, "any")),
         ProvidedIn::Module(expr) => Some(expr.clone_in(allocator)),
+        ProvidedIn::ForwardRef(expr) => {
+            Some(wrap_forward_ref(allocator, core_namespace, expr.clone_in(allocator)))
+        }
     }
 }
 

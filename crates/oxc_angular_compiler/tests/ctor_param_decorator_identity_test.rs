@@ -245,7 +245,8 @@ fn foreign_param_decorators_keep_their_imports() {
 /// decorator with it.
 #[test]
 fn jit_imports_param_helper_only_when_used() {
-    let options = TransformOptions { jit: true, ..TransformOptions::default() };
+    let options =
+        TransformOptions { jit: true, import_helpers: Some(true), ..TransformOptions::default() };
     let angular = transform(
         "import {Component, Optional} from '@angular/core';\n@Component({selector: 'a-c', template: ''})\nexport class A {\n  constructor(@Optional() a: Dep) {}\n}\n",
         &options,

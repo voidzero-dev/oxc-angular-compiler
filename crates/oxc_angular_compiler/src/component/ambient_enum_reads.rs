@@ -15,8 +15,11 @@
 //!   file's `const enum` (`D.X`, `ns.D.X`, a re-export), whose import is
 //!   then dropped when nothing else uses it. An ambient one has no runtime
 //!   `D` at all. A `const enum` with a body keeps its object in oxc's output
-//!   of its own file, as under `isolatedModules`, but its reads in other
-//!   files are inlined, as ngtsc (without `isolatedModules`) writes them.
+//!   of its own file, as under `isolatedModules`. Its reads in other files
+//!   are inlined, unless the project sets `isolatedModules` or
+//!   `verbatimModuleSyntax`: ngtsc then writes them, and the import, as they
+//!   are. TypeScript rejects a read of an ambient one there (TS2748), which
+//!   is still inlined.
 //!
 //! The AOT output is edited as text, the way TypeScript prints an inlined
 //! read: `5 /* NS.E.K */`, `"a\tb" /* E.S */`, `(-1 /* D.N */).toFixed()`.
@@ -29,10 +32,12 @@
 use oxc_allocator::TakeIn;
 use oxc_ast::ast::{
     BinaryExpression, BinaryOperator, CallExpression, ComputedMemberExpression, Declaration,
-    Expression, IdentifierReference, ImportDeclarationSpecifier, ImportOrExportKind, NewExpression,
+    ExportDefaultDeclarationKind, Expression, IdentifierReference, NewExpression,
     PrivateFieldExpression, Program, Statement, StaticMemberExpression, TSEnumDeclaration,
     TSNamespaceDeclarationBody, TaggedTemplateExpression, UnaryOperator,
 };
+#[cfg(feature = "cross_file_elision")]
+use oxc_ast::ast::{Class, ClassElement, ImportDeclarationSpecifier};
 use oxc_ast_visit::Visit;
 use oxc_semantic::Scoping;
 use oxc_span::{GetSpan, Span};
@@ -65,8 +70,16 @@ pub(crate) struct ImportedEnumReads {
     /// output names none of them, also in a `jit: true` class.
     ///
     /// The imports with no value use whose drop needs another file read are
-    /// added by [`Self::drop_valueless`].
+    /// added by [`Self::drop_valueless`]. JIT mode needs neither: its output
+    /// has the imports with a value use left.
+    #[cfg_attr(not(feature = "cross_file_elision"), expect(dead_code))]
     pub(crate) dropped_imports: FxHashSet<String>,
+    /// The exports that name no runtime value, which TypeScript leaves out:
+    /// the other module exports only an interface, a type alias or an ambient
+    /// `const enum` under that name, so a kept one fails to link. By the
+    /// module and its export for `export { I } from './t'`, and by `None` and
+    /// the import's local name for `export { I }` and `export default I`.
+    pub(crate) dropped_exports: FxHashSet<(Option<String>, String)>,
     /// The imports with no value use left and no inlined read: dropped when
     /// the other file shows no runtime value for them (see
     /// [`Self::drop_valueless`]).
@@ -110,16 +123,7 @@ impl ImportedEnumReads {
                 continue;
             }
             let no_value = match imported.name {
-                Some(name) => {
-                    let export_path = [name];
-                    match analyzer.type_path_end(imported.module, &export_path, from) {
-                        PathEnd::NoValue => true,
-                        PathEnd::ConstEnum => analyzer
-                            .const_enum_members(imported.module, &export_path, from, true)
-                            .is_some(),
-                        PathEnd::Unknown => false,
-                    }
-                }
+                Some(name) => has_no_value(analyzer, imported.module, name, from),
                 // `import * as t` used only in types: dropped when constructor
                 // parameter types name it, all with no value (`a: t.I1`).
                 None => param_types == ParamTypes::NoValue,
@@ -128,6 +132,25 @@ impl ImportedEnumReads {
                 self.dropped_imports.insert(import.local);
             }
         }
+    }
+}
+
+/// Whether `module`, as `from` writes it, exports `name` with no runtime value:
+/// an interface, a type alias or an ambient `const enum`, or anything exported
+/// with `export type`.
+#[cfg(feature = "cross_file_elision")]
+fn has_no_value(
+    analyzer: &super::CrossFileAnalyzer,
+    module: &str,
+    name: &str,
+    from: &std::path::Path,
+) -> bool {
+    match analyzer.export_end(module, &[name], from) {
+        (_, true) | (PathEnd::NoValue, _) => true,
+        (PathEnd::ConstEnum, _) => {
+            analyzer.const_enum_members(module, &[name], from, true).is_some()
+        }
+        (PathEnd::Value | PathEnd::Unknown, _) => false,
     }
 }
 
@@ -493,7 +516,7 @@ fn reference_symbol(id: &IdentifierReference<'_>, scoping: &Scoping) -> Option<S
 
 /// The members of `e` whose value `scoping` (built with enum evaluation)
 /// holds.
-fn enum_members(e: &TSEnumDeclaration<'_>, scoping: &Scoping) -> EnumMembers {
+pub(super) fn enum_members(e: &TSEnumDeclaration<'_>, scoping: &Scoping) -> EnumMembers {
     let mut members = EnumMembers::default();
     let Some(scope) = e.body.scope_id.get() else { return members };
     for member in &e.body.members {
@@ -837,34 +860,41 @@ impl<'s, 'a> InlineAmbientEnumReads<'s, 'a> {
         }
     }
 
-    /// Drop the imports of [`ImportedEnumReads::dropped_imports`]: each
-    /// specifier becomes `type`, which the transformer removes.
-    pub(crate) fn drop_imports(&self, program: &mut Program<'a>) {
-        let Some(imported) = self.resolver.imported else { return };
-        if imported.dropped_imports.is_empty() {
-            return;
-        }
-        for stmt in &mut program.body {
-            let Statement::ImportDeclaration(import) = stmt else { continue };
-            let Some(specifiers) = &mut import.specifiers else { continue };
-            let before = specifiers.len();
-            specifiers.retain(|spec| match spec {
-                ImportDeclarationSpecifier::ImportSpecifier(spec) => {
-                    !imported.dropped_imports.contains(spec.local.name.as_str())
-                }
-                ImportDeclarationSpecifier::ImportDefaultSpecifier(spec) => {
-                    !imported.dropped_imports.contains(spec.local.name.as_str())
-                }
-                ImportDeclarationSpecifier::ImportNamespaceSpecifier(spec) => {
-                    !imported.dropped_imports.contains(spec.local.name.as_str())
-                }
-            });
-            // Nothing left: the import goes, like TypeScript's elision.
-            if specifiers.is_empty() && before > 0 {
-                import.import_kind = ImportOrExportKind::Type;
-            }
+    /// Drop the exports of [`ImportedEnumReads::dropped_exports`].
+    pub(crate) fn drop_exports(&self, program: &mut Program<'a>) {
+        if let Some(imported) = self.resolver.imported
+            && !imported.dropped_exports.is_empty()
+        {
+            drop_exports(program, &imported.dropped_exports);
         }
     }
+}
+
+/// Remove the exports `dropped` names (see [`ImportedEnumReads::dropped_exports`]).
+fn drop_exports(program: &mut Program<'_>, dropped: &FxHashSet<(Option<String>, String)>) {
+    let is_dropped = |module: Option<&str>, name: &str| {
+        dropped.contains(&(module.map(str::to_string), name.to_string()))
+    };
+    program.body.retain_mut(|stmt| match stmt {
+        Statement::ExportNamedDeclaration(export) => {
+            let before = export.specifiers.len();
+            export.specifiers.retain(|spec| !is_dropped(None, spec.local.name().as_str()));
+            before == export.specifiers.len() || !export.specifiers.is_empty()
+        }
+        Statement::ExportFromDeclaration(export) => {
+            let before = export.specifiers.len();
+            let module = export.source.value.as_str();
+            export
+                .specifiers
+                .retain(|spec| module.is_none() || !is_dropped(module, spec.local.name().as_str()));
+            before == export.specifiers.len() || !export.specifiers.is_empty()
+        }
+        Statement::ExportDefaultDeclaration(export) => !matches!(
+            &export.declaration,
+            ExportDefaultDeclarationKind::Identifier(id) if is_dropped(None, id.name.as_str())
+        ),
+        _ => true,
+    });
 }
 
 impl<'a> oxc_ast_visit::VisitMut<'a> for InlineAmbientEnumReads<'_, 'a> {
@@ -905,9 +935,14 @@ struct Found {
 /// imports, with `analyzer` resolving them from `path`, and the imports
 /// to drop (see [`ImportedEnumReads::dropped_imports`]): TypeScript elides
 /// them, and oxc's JIT output keeps imports otherwise.
+///
+/// Only the reads that the definitions of the class `only` can print, for an
+/// HMR update of it. It has no imports to drop.
 #[cfg(feature = "cross_file_elision")]
-pub(crate) fn collect_imported_reads(
-    program: &Program<'_>,
+pub(crate) fn collect_imported_reads<'a>(
+    program: &Program<'a>,
+    classes: &[crate::util::DeclaredClass<'_, 'a>],
+    only: Option<&Class<'a>>,
     scoping: &Scoping,
     analyzer: &super::CrossFileAnalyzer,
     path: &str,
@@ -937,8 +972,15 @@ pub(crate) fn collect_imported_reads(
             imports.insert(local, Imported { module, name });
         }
     }
+    let from = std::path::Path::new(path);
+    let mut result = ImportedEnumReads::default();
+    // The reads that get inlined, by their heads, and the exports left out.
+    let mut inlined: FxHashSet<ReferenceId> = FxHashSet::default();
+    if only.is_none() {
+        drop_valueless_exports(program, &imports, analyzer, from, &mut result, &mut inlined);
+    }
     if imports.is_empty() {
-        return ImportedEnumReads::default();
+        return result;
     }
 
     // Every member chain from an import, outer ones first: `D.N.toFixed`,
@@ -967,19 +1009,19 @@ pub(crate) fn collect_imported_reads(
             false
         },
     };
-    visitor.visit_program(program);
+    match only {
+        Some(class) => visit_printed(&mut visitor, class),
+        None => visitor.visit_program(program),
+    }
     // A chain that is called (`U.x()`, `new U.x()`, `` U.x`t` ``) is no
     // enum member read: a member's value can't be called. Its file is not
     // read for it. (`D.N.toFixed()` still reads `D.N`, found on its own.)
-    let callees = if found.is_empty() { FxHashSet::default() } else { callee_spans(program) };
+    let callees = if found.is_empty() { FxHashSet::default() } else { callee_spans(program, only) };
 
-    let from = std::path::Path::new(path);
-    let mut result = ImportedEnumReads::default();
-    // The heads of the reads that get inlined.
-    let mut inlined: FxHashSet<ReferenceId> = FxHashSet::default();
     let mut inlined_locals: FxHashSet<String> = FxHashSet::default();
     let mut members_of: FxHashMap<(String, Vec<String>), Option<EnumMembers>> =
         FxHashMap::default();
+    let isolated_modules = std::cell::OnceCell::new();
     for Found { reference, span, operand, after_statement, local, path } in found {
         // Inside a read already inlined.
         if inlined.contains(&reference) || callees.contains(&span) {
@@ -996,7 +1038,14 @@ pub(crate) fn collect_imported_reads(
             continue;
         }
         let members = members_of.entry((local.clone(), enum_path.to_vec())).or_insert_with(|| {
-            analyzer.const_enum_members(imported.module, &export_path, from, false)
+            let members = |ambient_only| {
+                analyzer.const_enum_members(imported.module, &export_path, from, ambient_only)
+            };
+            let found = members(false)?;
+            if *isolated_modules.get_or_init(|| analyzer.isolated_modules()) {
+                return members(true);
+            }
+            Some(found)
         });
         if let Some(value) = members.as_ref().and_then(|members| members.get(member)) {
             inlined.insert(reference);
@@ -1008,13 +1057,17 @@ pub(crate) fn collect_imported_reads(
         }
     }
 
+    if only.is_some() {
+        return result;
+    }
+
     // An import with no value use left: dropped when every value use was an
     // inlined read, or when the other file shows no runtime value for it
     // (looked up by [`ImportedEnumReads::drop_valueless`], only where the
     // output could still name it). A constructor parameter type that names
     // it and has a value keeps it: `ctorParameters` (JIT, a `jit: true`
     // class) and the class metadata write `type: P2.T`.
-    let param_paths = ctor_param_type_paths(program);
+    let param_paths = ctor_param_type_paths(classes);
     for (local, imported) in &imports {
         let Some(symbol) = scoping.get_root_binding((*local).into()) else { continue };
         let value_uses_left = scoping.get_resolved_reference_ids(symbol).iter().any(|id| {
@@ -1045,10 +1098,61 @@ pub(crate) fn collect_imported_reads(
     result
 }
 
+/// Collect [`ImportedEnumReads::dropped_exports`], and the references to
+/// `imports` in them into `dropped`: they no longer keep the import.
+#[cfg(feature = "cross_file_elision")]
+fn drop_valueless_exports(
+    program: &Program<'_>,
+    imports: &FxHashMap<&str, Imported<'_>>,
+    analyzer: &super::CrossFileAnalyzer,
+    from: &std::path::Path,
+    result: &mut ImportedEnumReads,
+    dropped: &mut FxHashSet<ReferenceId>,
+) {
+    let mut drop_local = |id: &IdentifierReference<'_>| {
+        if let Some(&Imported { module, name: Some(name) }) = imports.get(id.name.as_str())
+            && has_no_value(analyzer, module, name, from)
+        {
+            dropped.extend(id.reference_id.get());
+            result.dropped_exports.insert((None, id.name.to_string()));
+        }
+    };
+    for stmt in &program.body {
+        match stmt {
+            Statement::ExportNamedDeclaration(export) if !export.export_kind.is_type() => {
+                for spec in export.specifiers.iter().filter(|spec| !spec.export_kind.is_type()) {
+                    if let oxc_ast::ast::ModuleExportName::IdentifierReference(id) = &spec.local {
+                        drop_local(id);
+                    }
+                }
+            }
+            Statement::ExportDefaultDeclaration(export) => {
+                if let ExportDefaultDeclarationKind::Identifier(id) = &export.declaration {
+                    drop_local(id);
+                }
+            }
+            _ => {}
+        }
+    }
+    for stmt in &program.body {
+        let Statement::ExportFromDeclaration(export) = stmt else { continue };
+        let Some(module) = export.source.value.as_str().filter(|_| !export.export_kind.is_type())
+        else {
+            continue;
+        };
+        for spec in export.specifiers.iter().filter(|spec| !spec.export_kind.is_type()) {
+            let name = spec.local.name();
+            if has_no_value(analyzer, module, name.as_str(), from) {
+                result.dropped_exports.insert((Some(module.to_string()), name.to_string()));
+            }
+        }
+    }
+}
+
 /// The spans of the callees of the calls, `new` expressions and tagged
 /// templates in `program`, without their parentheses.
 #[cfg(feature = "cross_file_elision")]
-fn callee_spans(program: &Program<'_>) -> FxHashSet<Span> {
+fn callee_spans<'a>(program: &Program<'a>, only: Option<&Class<'a>>) -> FxHashSet<Span> {
     #[derive(Default)]
     struct Callees(FxHashSet<Span>);
     impl<'a> Visit<'a> for Callees {
@@ -1069,8 +1173,29 @@ fn callee_spans(program: &Program<'_>) -> FxHashSet<Span> {
         }
     }
     let mut callees = Callees::default();
-    callees.visit_program(program);
+    match only {
+        Some(class) => visit_printed(&mut callees, class),
+        None => callees.visit_program(program),
+    }
     callees.0
+}
+
+/// Visits what the definitions of `class` can print of it: its decorators, and
+/// the initializers of its fields (`viewChild(TOKEN)`), but no method bodies.
+#[cfg(feature = "cross_file_elision")]
+fn visit_printed<'a>(visitor: &mut impl Visit<'a>, class: &Class<'a>) {
+    visitor.visit_decorators(&class.decorators);
+    for element in &class.body.body {
+        match element {
+            ClassElement::MethodDefinition(method) => {
+                visitor.visit_decorators(&method.decorators);
+                for param in &method.value.params.items {
+                    visitor.visit_decorators(&param.decorators);
+                }
+            }
+            _ => visitor.visit_class_element(element),
+        }
+    }
 }
 
 /// What the constructor parameter types that name an import end at.
@@ -1086,12 +1211,14 @@ enum ParamTypes {
     Value,
 }
 
-/// The constructor parameter types of the file's classes, as names
+/// The constructor parameter types of the file's `classes`, as names
 /// (`["t", "I1"]` for `a: t.I1`, after `T | null` narrowing).
 #[cfg(feature = "cross_file_elision")]
-fn ctor_param_type_paths<'a>(program: &Program<'a>) -> Vec<Vec<oxc_str::Ident<'a>>> {
+fn ctor_param_type_paths<'a>(
+    classes: &[crate::util::DeclaredClass<'_, 'a>],
+) -> Vec<Vec<oxc_str::Ident<'a>>> {
     let mut paths = Vec::new();
-    for site in crate::util::declared_classes(program) {
+    for site in classes {
         let Some(ctor) = crate::util::find_constructor(site.class) else { continue };
         for param in &ctor.value.params.items {
             paths.extend(
@@ -1122,7 +1249,10 @@ fn param_types_of(
         let export_path: Vec<&str> =
             imported.name.into_iter().chain(type_path[1..].iter().map(String::as_str)).collect();
         if export_path.is_empty()
-            || analyzer.type_path_end(imported.module, &export_path, from) == PathEnd::Unknown
+            || matches!(
+                analyzer.type_path_end(imported.module, &export_path, from),
+                PathEnd::Value | PathEnd::Unknown
+            )
         {
             return ParamTypes::Value;
         }
