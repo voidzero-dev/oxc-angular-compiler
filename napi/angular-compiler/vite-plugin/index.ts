@@ -3015,6 +3015,10 @@ function pluginsOfBuild(options: PluginOptions, shared: SharedState): Plugin[] {
               return
             }
 
+            // The page has the result of an edit since then: it must not get
+            // this one, which is from before that, on top of it.
+            const isOutdated = () => (servedHmrUpdates.get(componentId)?.timestamp ?? 0) > timestamp
+
             // Not one of an edit since then: this may be from before it.
             const consume = (hmrModule: string, live?: LiveComponent) => {
               if (pendingHmrUpdates.get(componentId) !== timestamp) return
@@ -3031,6 +3035,10 @@ function pluginsOfBuild(options: PluginOptions, shared: SharedState): Plugin[] {
             // has, like the Angular CLI's. Consume the pending slot to prevent
             // repeated failed compilations on every subsequent browser request.
             const fail = (errors: ReportedError[]) => {
+              if (isOutdated()) {
+                send('')
+                return
+              }
               consume('')
               failUpdate(server, componentId, errors)
               fileChanges.addFailure(fileId, startedAt, server)
@@ -3205,7 +3213,7 @@ function pluginsOfBuild(options: PluginOptions, shared: SharedState): Plugin[] {
                 return
               }
 
-              if (result.hmrModule) {
+              if (result.hmrModule && !isOutdated()) {
                 consume(result.hmrModule, {
                   fingerprint: result.componentFingerprint ?? undefined,
                   resources: resourceTexts(fileId, urls, resources),

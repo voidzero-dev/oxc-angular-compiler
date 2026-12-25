@@ -1205,6 +1205,24 @@ describe('while a component is compiled', () => {
     expect(await edit('a.html', 'text-2')).not.toContain(UPDATE)
   })
 
+  it.each([
+    ["template: '</i>'", "template: 'text-2'", 'text-2', [UPDATE]],
+    ["template: 'text-1'", "template: 'text-2'", 'text-2', [UPDATE]],
+    ["template: 'text-1'", "template: '</i>'", '', [UPDATE, 'error']],
+  ])('an update that is later than the next one is dropped: %s', async (slow, next, text, told) => {
+    const { code, edit, names, update, hold } = await startSlow(component("template: ''"))
+    await code('/a.ts')
+    const { isStarted, end } = hold()
+    await edit('a.ts', component(`${slow}, styleUrl: './a.scss'`))
+    const first = update('a.ts@A')
+    await isStarted
+    expect(await edit('a.ts', component(next))).toEqual([UPDATE])
+    expect(await update('a.ts@A')).toContain(text)
+    end()
+    expect(await first).toBe('')
+    expect(names()).toEqual(told)
+  })
+
   // An update does not help the page that has only the error.
   it.each([
     ['a.ts', component("template: '</i>', styleUrl: './a.scss'"), component("template: 'text-2'")],
