@@ -20,6 +20,10 @@ use crate::sources::{is_circular, needs_itself, needs_others};
 /// How many values of other files are followed, each from the one before.
 const MAX_DEPTH: usize = 500;
 
+/// How many values are looked at for one. Lists that have another one twice, and so on, would
+/// become too large for the memory.
+const MAX_STEPS: u32 = 1 << 18;
+
 /// A value without anything that another file decides (`ResolvedValue`).
 #[derive(Clone, Debug)]
 pub(super) enum Resolved<'p> {
@@ -70,13 +74,15 @@ pub(super) struct Evaluator<'p> {
     path: Vec<&'p Value>,
     /// Whether the value that is being evaluated needs itself.
     is_circular: bool,
+    /// How many more values can be looked at.
+    steps: u32,
 }
 
 impl<'p> Evaluator<'p> {
     pub fn new(project: &'p Project) -> Self {
         let modules_with_providers = ModulesWithProviders::Unknown;
         let (files, path) = (Vec::new(), Vec::new());
-        Self { project, modules_with_providers, files, path, is_circular: false }
+        Self { project, modules_with_providers, files, path, is_circular: false, steps: MAX_STEPS }
     }
 
     /// The files whose records were used, with that of the list, sorted.
@@ -89,15 +95,20 @@ impl<'p> Evaluator<'p> {
 
     /// Evaluates a value of a file. `owner` is the module by which the file is known.
     pub fn evaluate(&mut self, file: FileId, value: &'p Value, owner: Owner<'p>) -> Resolved<'p> {
-        self.is_circular = false;
+        (self.is_circular, self.steps) = (false, MAX_STEPS);
         let value = self.visit(file, value, owner);
-        if self.is_circular { Resolved::Circular } else { value }
+        match value {
+            _ if self.is_circular => Resolved::Circular,
+            _ if self.steps == 0 => Resolved::Dynamic(None),
+            value => value,
+        }
     }
 
     fn visit(&mut self, file: FileId, value: &'p Value, owner: Owner<'p>) -> Resolved<'p> {
+        self.steps = self.steps.saturating_sub(1);
         match value {
             // Each part of it can need itself several times.
-            _ if self.is_circular => Resolved::Dynamic(None),
+            _ if self.is_circular || self.steps == 0 => Resolved::Dynamic(None),
             Value::Null => Resolved::Other("null"),
             Value::Undefined => Resolved::Other("undefined"),
             Value::Boolean(_) => Resolved::Other("boolean"),
