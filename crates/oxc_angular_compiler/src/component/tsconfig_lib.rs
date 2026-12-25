@@ -28,7 +28,7 @@ use oxc_span::SourceType;
 use rustc_hash::FxHashMap;
 
 use crate::util::file_stamp::FileStamp;
-use crate::util::read_text::read_text;
+use crate::util::read_text::{Resolver, read_text};
 
 /// The libs in which `Iterator` has a value (TypeScript 6.0.3's `libMap`
 /// maps `esnext.iterator` to `lib.es2025.iterator.d.ts`).
@@ -365,7 +365,7 @@ fn resolve_extends(dir: &Path, spec: &str) -> Option<PathBuf> {
         let with_json = dir.join(format!("{spec}.json"));
         return with_json.is_file().then_some(with_json);
     }
-    let resolver = oxc_resolver::Resolver::new(oxc_resolver::ResolveOptions {
+    let resolver = Resolver::new(oxc_resolver::ResolveOptions {
         extensions: vec![".json".into()],
         main_fields: vec!["tsconfig".into()],
         main_files: vec!["tsconfig".into()],

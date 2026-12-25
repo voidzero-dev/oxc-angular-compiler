@@ -25,8 +25,8 @@ use oxc_allocator::Allocator;
 use oxc_ast::ast::Program;
 use oxc_parser::Parser;
 use oxc_resolver::{
-    Resolution, ResolveError, ResolveOptions, Resolver, TsConfig, TsconfigDiscovery,
-    TsconfigOptions, TsconfigReferences,
+    Resolution, ResolveError, ResolveOptions, TsConfig, TsconfigDiscovery, TsconfigOptions,
+    TsconfigReferences,
 };
 use oxc_span::SourceType;
 use rustc_hash::FxHashMap;
@@ -41,7 +41,7 @@ use super::{
 use crate::component::AngularVersion;
 use crate::directive::{StaticValue, TransformFunction};
 use crate::util::file_stamp::FileStamp;
-use crate::util::read_text::read_text;
+use crate::util::read_text::{Resolver, read_text};
 
 /// The facts of the files (package and project files alike) any analyzer
 /// has read, by the path the resolver gives (a real path), with the

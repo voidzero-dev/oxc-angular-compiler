@@ -1,7 +1,9 @@
-//! Reading a source file like TypeScript does.
+//! Reading files like TypeScript does.
 
 use std::io;
-use std::path::Path;
+use std::path::{Path, PathBuf};
+
+use oxc_resolver::{FileMetadata, FileSystem, FileSystemOs, ResolveError, ResolverGeneric};
 
 /// The text of the file at `path` as TypeScript's `sys.readFile` reads it: UTF-16 with a
 /// byte order mark, else UTF-8 with U+FFFD for what is none, like a comment with an umlaut
@@ -22,5 +24,43 @@ fn decode(bytes: &[u8]) -> String {
         [0xFE, 0xFF, text @ ..] => utf_16(text, u16::from_be_bytes),
         [0xFF, 0xFE, text @ ..] => utf_16(text, u16::from_le_bytes),
         _ => String::from_utf8_lossy(bytes).into_owned(),
+    }
+}
+
+/// The resolver of `oxc_resolver`, which reads a `tsconfig.json` and a
+/// `package.json` with [`read_text`]. Its own takes only UTF-8.
+pub(crate) type Resolver = ResolverGeneric<Files>;
+
+/// The files on disk. (`FileSystem::new` has an argument when `oxc_resolver` is built with its
+/// feature `yarn_pnp`, which nothing here enables.)
+pub(crate) struct Files;
+
+impl FileSystem for Files {
+    fn new() -> Self {
+        Self
+    }
+
+    fn read(&self, path: &Path) -> io::Result<Vec<u8>> {
+        read_text(path).map(String::into_bytes)
+    }
+
+    fn read_to_string(&self, path: &Path) -> io::Result<String> {
+        read_text(path)
+    }
+
+    fn metadata(&self, path: &Path) -> io::Result<FileMetadata> {
+        FileSystemOs::metadata(path)
+    }
+
+    fn symlink_metadata(&self, path: &Path) -> io::Result<FileMetadata> {
+        FileSystemOs::symlink_metadata(path)
+    }
+
+    fn read_link(&self, path: &Path) -> Result<PathBuf, ResolveError> {
+        FileSystemOs::read_link(path)
+    }
+
+    fn canonicalize(&self, path: &Path) -> io::Result<PathBuf> {
+        FileSystemOs::canonicalize(path)
     }
 }

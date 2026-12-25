@@ -1021,6 +1021,42 @@ import { TEXT } from './size';
     }
 }
 
+/// The same for the JSON files that say where a module is.
+#[test]
+fn a_config_that_is_not_utf_8_is_read() {
+    let dir = TempDir::new().unwrap();
+    for (name, bytes) in [
+        ("tsconfig.json", b"{ /* gr\xf6\xdfe */ \"extends\": \"./base.json\" }".as_slice()),
+        (
+            "base.json",
+            b"{ // gr\xf6\xdfe\n\"compilerOptions\": { \"paths\": { \"@l/*\": [\"./lib/*\"] } } }",
+        ),
+        ("lib/s.ts", b"export const S = 'a-b';"),
+        (
+            "node_modules/pkg/package.json",
+            b"{ \"name\": \"pkg\", \"author\": \"M\xfcller\", \"types\": \"t.d.ts\" }",
+        ),
+        ("node_modules/pkg/t.d.ts", b"export declare const T: 'c-d';"),
+    ] {
+        let file = create_test_file(dir.path(), name, "");
+        std::fs::write(&file, bytes).unwrap();
+    }
+    let tsconfig = Some(dir.path().join("tsconfig.json"));
+    let result = transform(
+        &dir,
+        "import { Component } from '@angular/core';
+import { S } from '@l/s';
+import { T } from 'pkg';
+@Component({ selector: S, template: T }) export class A {}
+",
+        &TransformOptions { tsconfig_path: tsconfig, ..resolve_options() },
+    );
+    assert!(!result.has_errors(), "{}", error_messages(&result));
+    let call = define_call(&result.code, "A");
+    assert!(call.contains(r#"selectors:[["a-b"]]"#), "{call}");
+    assert!(call.contains(r#"ɵɵtext(0,"c-d")"#), "{call}");
+}
+
 /// The selector that `v` of the first of `count` files gives a component. Each file has it from
 /// the next one, as `link` writes that; the last one declares it.
 fn value_through(count: usize, link: &str, last: &str, read: &str) -> TransformResult {
