@@ -48,15 +48,16 @@ export class PropertyHost {}
 export class Listener {}
 
 /** Both sides have to be known, also if the first one is the value. */
-@Directive({ selector: '[wrong-2]', outputs: ['one'] || [LOADED] })
+const ONE = ['one'];
+@Directive({ selector: '[wrong-2]', outputs: ONE || [LOADED] })
 export class KnownList {
   @Input() one = 1;
 }
-@Directive({ selector: '[wrong-3]', outputs: ['one'] || LOADED })
+@Directive({ selector: '[wrong-3]', outputs: ONE || LOADED })
 export class UnknownOutputs {}
-@Directive({ selector: '[wrong-4]', outputs: ['one'] || `${LOADED}` })
+@Directive({ selector: '[wrong-4]', outputs: ONE || `${LOADED}` })
 export class ComputedOutputs {}
-@Component({ selector: 'wrong-5', template: '', styles: ['p {}'] || (LOADED as any) })
+@Component({ selector: 'wrong-5', template: '', styles: ONE || LOADED })
 export class UnknownStyles {}
 
 @Component({
