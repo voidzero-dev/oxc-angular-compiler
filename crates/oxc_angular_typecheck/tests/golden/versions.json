@@ -1563,6 +1563,38 @@
    ]
  },
  {
+  "name": "syntax of templates in local compilations",
+  "changes": [],
+  "tsconfig": "{\"compilerOptions\":{\"target\":\"es2022\",\"module\":\"es2022\",\"moduleResolution\":\"bundler\",\"strict\":true,\"noLib\":true,\"experimentalDecorators\":true,\"types\":[]},\"angularCompilerOptions\":{\"strictTemplates\":true,\"compilationMode\":\"experimental-local\"},\"files\":[\"lib.d.ts\",\"main.ts\"]}",
+  "files": [
+   ["main.ts","import { Component, Directive } from '@angular/core';\nimport { Nope } from './nope';\n@Component({ selector: 'a-a', imports: [Nope], template: '{{ 1 + }}' }) export class A {}\n@Component({ selector: 'b-b', imports: Nope, template: '</b>{{ nope }}' }) export class B {}\n@Component({ selector: 'c-c', hostDirectives: [Nope], template: '@for (a of b) {}' })\nexport class C {}\n@Component({ selector: 'd-d', imports: [A, B], template: '<a-a [x]=\"1\"/>{{ | }}' })\nexport class D {}\n"]
+  ],
+  "reports": [
+    {
+     "from": "19.0.5",
+     "to": "20.0.7",
+     "diagnostics": [
+      {"code":"NG5002","category":"Error","file":"/main.ts","span":[143,9],"message":"Parser Error: Unexpected end of expression: {{ 1 + }} at the end of the expression [{{ 1 + }}] in /main.ts@2:58"},
+      {"code":"NG5002","category":"Error","file":"/main.ts","span":[231,4],"message":"Unexpected closing tag \"b\". It may happen when the tag has already been closed by another tag. For more info see https://www.w3.org/TR/html5/syntax.html#closing-elements-that-have-implied-end-tags"},
+      {"code":"NG5002","category":"Error","file":"/main.ts","span":[333,15],"message":"@for loop must have a \"track\" expression"},
+      {"code":"NG5002","category":"Error","file":"/main.ts","span":[444,7],"message":"Parser Error: Unexpected token | at column 2 in [{{ | }}] in /main.ts@6:72"},
+      {"code":"NG5002","category":"Error","file":"/main.ts","span":[444,7],"message":"Parser Error: Unexpected end of input, expected identifier or keyword at the end of the expression [{{ | }}] in /main.ts@6:72"}
+     ]
+    },
+    {
+     "from": "20.3.36",
+     "to": "22.3.4",
+     "diagnostics": [
+      {"code":"NG5002","category":"Error","file":"/main.ts","span":[143,9],"message":"Parser Error: Unexpected end of expression:  1 +  at the end of the expression [ 1 + ] in /main.ts@2:58"},
+      {"code":"NG5002","category":"Error","file":"/main.ts","span":[231,4],"message":"Unexpected closing tag \"b\". It may happen when the tag has already been closed by another tag. For more info see https://www.w3.org/TR/html5/syntax.html#closing-elements-that-have-implied-end-tags"},
+      {"code":"NG5002","category":"Error","file":"/main.ts","span":[333,15],"message":"@for loop must have a \"track\" expression"},
+      {"code":"NG5002","category":"Error","file":"/main.ts","span":[444,7],"message":"Parser Error: Unexpected token | at column 2 in [ | ] in /main.ts@6:72"},
+      {"code":"NG5002","category":"Error","file":"/main.ts","span":[444,7],"message":"Parser Error: Unexpected end of input, expected identifier or keyword at the end of the expression [ | ] in /main.ts@6:72"}
+     ]
+    }
+   ]
+ },
+ {
   "name": "local compilation",
   "changes": [],
   "tsconfig": "{\"compilerOptions\":{\"target\":\"es2022\",\"module\":\"es2022\",\"moduleResolution\":\"bundler\",\"strict\":true,\"noLib\":true,\"experimentalDecorators\":true,\"types\":[]},\"angularCompilerOptions\":{\"strictTemplates\":true,\"compilationMode\":\"experimental-local\"},\"files\":[\"lib.d.ts\",\"other.ts\",\"main.ts\"]}",

@@ -835,6 +835,22 @@ export { E as E2 };
     },
   },
   {
+    name: 'syntax of templates in local compilations',
+    changes: [],
+    options: { angularCompilerOptions: { compilationMode: 'experimental-local' } },
+    files: {
+      'main.ts': `import { Component, Directive } from '@angular/core';
+import { Nope } from './nope';
+@Component({ selector: 'a-a', imports: [Nope], template: '{{ 1 + }}' }) export class A {}
+@Component({ selector: 'b-b', imports: Nope, template: '</b>{{ nope }}' }) export class B {}
+@Component({ selector: 'c-c', hostDirectives: [Nope], template: '@for (a of b) {}' })
+export class C {}
+@Component({ selector: 'd-d', imports: [A, B], template: '<a-a [x]="1"/>{{ | }}' })
+export class D {}
+`,
+    },
+  },
+  {
     name: 'local compilation',
     changes: [],
     options: { angularCompilerOptions: { compilationMode: 'experimental-local' } },

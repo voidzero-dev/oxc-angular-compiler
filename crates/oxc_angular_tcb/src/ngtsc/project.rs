@@ -387,8 +387,9 @@ impl<'o, 'r> CheckFiles<'o, 'r> {
             let entries_to_defer = entries.collect();
             let found = TemplateErrors { deferred_entries, ..TemplateErrors::default() };
             let is_bound = !has_failed && self.registry.is_bound(class, &found);
-            let is_checked =
-                !has_failed && !scope.is_poisoned && self.registry.is_checked(class, found);
+            // There are no scopes in the local compilation mode, only errors of the parser.
+            let has_scope = project.options().is_local || !scope.is_poisoned;
+            let is_checked = !has_failed && has_scope && self.registry.is_checked(class, found);
             if !is_checked && !is_bound {
                 continue;
             }
