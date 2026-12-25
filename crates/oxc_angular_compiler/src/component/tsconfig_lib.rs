@@ -336,7 +336,10 @@ fn normalize_lib(lib: &str) -> String {
 }
 
 /// The value of the last property `name` of `object`.
-fn property<'b, 'a>(object: &'b ObjectExpression<'a>, name: &str) -> Option<&'b Expression<'a>> {
+pub(super) fn property<'b, 'a>(
+    object: &'b ObjectExpression<'a>,
+    name: &str,
+) -> Option<&'b Expression<'a>> {
     object.properties.iter().rev().find_map(|property| match property {
         ObjectPropertyKind::ObjectProperty(property) => {
             let key = match &property.key {

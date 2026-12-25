@@ -412,6 +412,41 @@ fn module_suffixes_pick_the_file() {
     assert!(!reads(&root, "./shared/plain", Some(&tsconfig)));
 }
 
+/// TypeScript takes a file that a package.json names with its extension by that name, also when it
+/// has a `moduleSuffixes` sibling, and one that it finds by its name without it by the suffix.
+#[test]
+fn a_package_names_its_file_without_a_module_suffix() {
+    for (package, file, spec, takes_suffix) in [
+        (r#""types": "./t.d.ts""#, "t", "lib", false),
+        (r#""typings": "t.d.ts""#, "t", "lib", false),
+        (r#""main": "./t.d.ts""#, "t", "lib", false),
+        (r#""exports": { ".": { "types": "./dist/t.d.ts" } }"#, "dist/t", "lib", false),
+        (r#""exports": { "./*": ["./dist/*.d.ts"] }"#, "dist/a/t", "lib/a/t", false),
+        (r#""types": "./t""#, "t", "lib", true),
+        (r#""main": "./t.js""#, "t", "lib", true),
+        (r#""exports": "./t.js""#, "t", "lib", true),
+        (r#""files": ["index.d.ts"]"#, "index", "lib", true),
+        (r#""types": "./other.d.ts""#, "t", "lib/t", true),
+    ] {
+        let (_dir, root) = real_dir();
+        let json = format!(r#"{{ "name": "lib", {package} }}"#);
+        write(&root, "node_modules/lib/package.json", &json);
+        let text = |value: &str| format!("export declare const enum E {{ A = {value} }}\n");
+        write(&root, &format!("node_modules/lib/{file}.d.ts"), &text("1"));
+        write(&root, &format!("node_modules/lib/{file}.ios.d.ts"), &text("7"));
+        let source = format!(
+            "import {{ Component }} from '@angular/core';\nimport {{ E }} from '{spec}';\n\
+             @Component({{ selector: 'x', template: '' }})\nexport class X {{ e = E.A; }}\n"
+        );
+        let app = write(&root, "src/app/x.ts", &source);
+        let config = r#"{ "compilerOptions": { "moduleSuffixes": [".ios", ""] } }"#;
+        let tsconfig = write(&root, "tsconfig.json", config);
+        let code = compile(&app, &source, Some(&tsconfig)).code;
+        let value = if takes_suffix { "7" } else { "1" };
+        assert!(code.contains(&format!("e = {value}")), "{package}\n{code}");
+    }
+}
+
 /// A relative path is looked up in each of the `rootDirs`.
 #[test]
 fn root_dirs_are_one_directory() {

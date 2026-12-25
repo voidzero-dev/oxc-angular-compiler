@@ -16,17 +16,19 @@
 //! that knows when files change can share one between the files of a build
 //! (see [`ModuleCache`]).
 
+use std::borrow::Cow;
 use std::collections::HashMap;
 use std::ffi::OsStr;
 use std::path::{Component, Path, PathBuf};
 use std::sync::{Arc, LazyLock, Mutex, OnceLock, PoisonError, RwLock};
 
 use oxc_allocator::Allocator;
-use oxc_ast::ast::Program;
+use oxc_ast::ast::{Expression, Program, PropertyKey, StringLiteral};
+use oxc_ast_visit::Visit;
 use oxc_parser::Parser;
 use oxc_resolver::{
-    Resolution, ResolveError, ResolveOptions, TsConfig, TsconfigDiscovery, TsconfigOptions,
-    TsconfigReferences,
+    PackageJson, Resolution, ResolveError, ResolveOptions, TsConfig, TsconfigDiscovery,
+    TsconfigOptions, TsconfigReferences,
 };
 use oxc_span::SourceType;
 use rustc_hash::FxHashMap;
@@ -40,6 +42,7 @@ use super::{
     path_text, real_path,
 };
 use crate::component::AngularVersion;
+use crate::component::tsconfig_lib::property;
 use crate::directive::{StaticValue, TransformFunction};
 use crate::util::file_stamp::FileStamp;
 use crate::util::read_text::{Resolver, read_text};
@@ -468,13 +471,36 @@ impl Modules {
         })
     }
 
+    /// The file of `resolution`. TypeScript looks for a file that a package.json names with a
+    /// TypeScript extension under the `moduleSuffixes` too, but takes the name that is written
+    /// there (`loadFileNameFromPackageJsonField`); the resolver gives the file it found.
+    fn named_by_package<'r>(&self, resolution: &'r Resolution) -> Cow<'r, Path> {
+        let path = resolution.path();
+        let suffixes = self
+            .tsconfig
+            .as_ref()
+            .and_then(|tsconfig| tsconfig.compiler_options.module_suffixes.as_deref())
+            .unwrap_or_default();
+        let named = suffixes.iter().filter(|suffix| !suffix.is_empty()).find_map(|suffix| {
+            let name = path.file_name()?.to_str()?;
+            let (stem, extension) = name.rsplit_once(suffix.as_str())?;
+            let extensions = [".d.ts", ".d.mts", ".d.cts", ".ts", ".tsx", ".mts", ".cts"];
+            let file = path.with_file_name(format!("{stem}{extension}"));
+            let is_named = extensions.contains(&extension)
+                && file.is_file()
+                && names_file(resolution.package_json()?, &file);
+            is_named.then_some(file)
+        });
+        named.map_or(Cow::Borrowed(path), Cow::Owned)
+    }
+
     /// The file `spec`, as written in `containing_file`, names as TypeScript
     /// resolves it, replaced: a declaration file or a source.
     pub(super) fn declaration(&self, containing_file: &Path, spec: &str) -> Option<PathBuf> {
         let dir = containing_file.parent().unwrap_or(containing_file);
         find_once(&self.dir(dir).declarations, spec, || {
             let resolved = self.resolve_dts(&self.dts_resolver, dir, spec).ok()?;
-            Some(self.replace(resolved.path()))
+            Some(self.replace(&self.named_by_package(&resolved)))
         })
     }
 
@@ -496,7 +522,7 @@ impl Modules {
             let path = Path::new(&*file.path);
             let dir = path.parent().unwrap_or(path);
             let resolved = self.resolve_dts(resolver, dir, spec).ok()?;
-            Some(self.id(&path_text(&self.replace(resolved.path()))))
+            Some(self.id(&path_text(&self.replace(&self.named_by_package(&resolved)))))
         })
     }
 
@@ -940,6 +966,46 @@ impl Searched {
         self.0.push((path.iter().map(ToString::to_string).collect(), files));
         true
     }
+}
+
+/// Whether a field that gives the entries of `package` names `file` with its extension.
+#[cold]
+fn names_file(package: &PackageJson, file: &Path) -> bool {
+    struct Names<'p> {
+        /// `file` in the package.
+        file: &'p str,
+        is_named: bool,
+    }
+    impl<'a> Visit<'a> for Names<'_> {
+        fn visit_property_key(&mut self, _: &PropertyKey<'a>) {}
+
+        fn visit_string_literal(&mut self, literal: &StringLiteral<'a>) {
+            let name = literal.value.as_str().unwrap_or_default();
+            let name = name.strip_prefix("./").unwrap_or(name);
+            self.is_named |= match name.split_once('*') {
+                Some((start, end)) => {
+                    let inner = self.file.strip_prefix(start);
+                    inner.and_then(|inner| inner.strip_suffix(end)).is_some()
+                }
+                None => name == self.file,
+            };
+        }
+    }
+    let Ok(inner) = file.strip_prefix(package.directory()) else { return false };
+    let Ok(text) = std::fs::read_to_string(package.realpath()) else { return false };
+    let allocator = Allocator::default();
+    let text = format!("({text}\n)");
+    let Ok(json) = Parser::new(&allocator, &text, SourceType::mjs()).parse_expression() else {
+        return false;
+    };
+    let Expression::ObjectExpression(json) = json.without_parentheses() else { return false };
+    let mut names = Names { file: &path_text(inner).replace('\\', "/"), is_named: false };
+    for field in ["typings", "types", "main", "exports", "imports"] {
+        if let Some(value) = property(json, field) {
+            names.visit_expression(value);
+        }
+    }
+    names.is_named
 }
 
 #[cfg(test)]
