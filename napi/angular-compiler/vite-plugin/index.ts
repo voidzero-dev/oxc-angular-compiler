@@ -924,13 +924,6 @@ function pluginsOfBuild(options: PluginOptions, shared: SharedState): Plugin[] {
   // one it is compiled from, may fix the error and reloads the page.
   const failedFiles = new Set<string>()
 
-  // Reverse mapping: resource file path → component file path. Single-valued:
-  // the last transform to reference a resource owns the slot. Multiple
-  // components in the SAME file are covered by `componentsUsing`; a resource
-  // shared across component FILES is covered by the multi-valued owner maps
-  // (`templateComponentOwners`, `styleComponentOwners`).
-  const resourceToComponent = new Map<string, string>()
-
   // Cache for resolved resources
   const resourceCache = new Map<string, string>()
 
@@ -956,10 +949,10 @@ function pluginsOfBuild(options: PluginOptions, shared: SharedState): Plugin[] {
   const directTemplateUrls = new Set<string>()
 
   // Direct component owners of each compiled style (normalized style path →
-  // component files referencing it as a styleUrl). Unlike
-  // `resourceToComponent`, this is multi-valued: a style shared by several
+  // component files referencing it as a styleUrl). A style shared by several
   // components must dispatch HMR to every one of them when the style or one of
-  // its preprocessor deps changes.
+  // its preprocessor deps changes. Of the components in one file,
+  // `componentsUsing` tells which have it.
   const styleComponentOwners = new Map<string, Set<string>>()
 
   // Direct component owners of each external template (normalized template
@@ -969,11 +962,10 @@ function pluginsOfBuild(options: PluginOptions, shared: SharedState): Plugin[] {
   const templateComponentOwners = new Map<string, Set<string>>()
 
   // The resources (normalized) each component file was last registered for in
-  // the three maps above, to find its old entries by.
+  // the two maps above, to find its old entries by.
   const componentResources = new Map<string, Set<string>>()
 
   function ownResource(resource: string, owner: string): void {
-    resourceToComponent.set(resource, owner)
     let resources = componentResources.get(owner)
     if (!resources) componentResources.set(owner, (resources = new Set()))
     resources.add(resource)
@@ -1029,20 +1021,11 @@ function pluginsOfBuild(options: PluginOptions, shared: SharedState): Plugin[] {
       fresh.add(normalizedDep)
     }
     for (const oldDep of readerScriptDeps.get(reader) ?? []) {
-      if (fresh.has(oldDep)) continue
-      const readers = scriptDepReaders.get(oldDep)
-      if (readers) {
-        readers.delete(reader)
-        if (readers.size === 0) scriptDepReaders.delete(oldDep)
-      }
+      if (!fresh.has(oldDep)) removeOwner(scriptDepReaders, oldDep, reader)
     }
     if (fresh.size === 0) readerScriptDeps.delete(reader)
     else readerScriptDeps.set(reader, fresh)
-    for (const dep of fresh) {
-      let readers = scriptDepReaders.get(dep)
-      if (!readers) scriptDepReaders.set(dep, (readers = new Set()))
-      readers.add(reader)
-    }
+    for (const dep of fresh) addOwner(scriptDepReaders, dep, reader)
   }
 
   // The files that are compiled from `file`: the readers of a script file, and
@@ -1152,12 +1135,7 @@ function pluginsOfBuild(options: PluginOptions, shared: SharedState): Plugin[] {
 
     // Drop this style from its previously registered deps' owner sets.
     for (const oldDep of styleDepsCache.get(normalizedStylePath) ?? []) {
-      if (oldDep === normalizedStylePath) continue
-      const owners = styleDepOwners.get(oldDep)
-      if (owners) {
-        owners.delete(normalizedStylePath)
-        if (owners.size === 0) styleDepOwners.delete(oldDep)
-      }
+      removeOwner(styleDepOwners, oldDep, normalizedStylePath)
     }
 
     styleDepsCache.set(normalizedStylePath, fresh)
@@ -1626,7 +1604,6 @@ function pluginsOfBuild(options: PluginOptions, shared: SharedState): Plugin[] {
       if (!styles.has(path)) removeOwner(styleComponentOwners, path, file)
       if (templates.has(path) || styles.has(path)) continue
       componentResources.get(file)?.delete(path)
-      if (resourceToComponent.get(path) === file) resourceToComponent.delete(path)
       // Vite has the template as an import of the component until that is transformed again, and
       // would reload the page for it.
       for (const mod of viteServer.moduleGraph?.getModulesByFile(path) ?? []) {
@@ -1957,10 +1934,7 @@ function pluginsOfBuild(options: PluginOptions, shared: SharedState): Plugin[] {
     for (const file of files) addStyleDep(stylePath, file)
 
     // Watch each transitive dep (it may resolve outside the dev-server
-    // root, e.g. a shared monorepo package), but never register it in
-    // `resourceToComponent`: that map is single-owner per resource, and a
-    // transitive dep would clobber the direct styleUrl/templateUrl mapping
-    // of another component.
+    // root, e.g. a shared monorepo package). It is found by `styleDepOwners`.
     for (const dep of styleDepsCache.get(normalizedStylePath) ?? []) {
       if (dep === normalizedStylePath) continue
       if (watchMode && viteServer) watchFile(dep)
@@ -2025,12 +1999,12 @@ function pluginsOfBuild(options: PluginOptions, shared: SharedState): Plugin[] {
     }
     if (rolldownBuild) await rolldownStyles.load(workspaceRoot)
     const context = styleContextFor(source, plugin, true)
-    let css = source
+    let compiled = source
     if (context.config) {
       try {
-        const compiled = await compileStyle(stylePath, source, context.config)
-        for (const dep of compiled.deps ?? []) plugin.addWatchFile(dep)
-        css = compiled.code
+        const { code, deps } = await compileStyle(stylePath, source, context.config)
+        for (const dep of deps ?? []) plugin.addWatchFile(dep)
+        compiled = code
       } catch (e) {
         const error = styleError(e, stylePath, inline?.file)
         if (error.loc) plugin.addWatchFile(error.loc.file)
@@ -2038,13 +2012,14 @@ function pluginsOfBuild(options: PluginOptions, shared: SharedState): Plugin[] {
         plugin.error(combineErrors([error], errorModule(''))!)
       }
     }
-    if (context.assets) {
-      const rewritten = await context.assets.rewrite(css, stylePath)
-      for (const file of rewritten.files) plugin.addWatchFile(file)
-      css = rewritten.css
-    }
     const { minifyComponentStyles, componentStyleTargets } = minifyOptionsFor(plugin)
-    if (minifyComponentStyles) css = minifyComponentStyle(css, componentStyleTargets)
+    const { css, files } = await finishStyle(compiled, stylePath, {
+      ...context,
+      minify: minifyComponentStyles
+        ? (code) => minifyComponentStyle(code, componentStyleTargets)
+        : undefined,
+    })
+    for (const file of files) plugin.addWatchFile(file)
     const code = `export default ${JSON.stringify(css)};`
     return context.assets?.apply(code) ?? code
   }
@@ -2522,8 +2497,6 @@ function pluginsOfBuild(options: PluginOptions, shared: SharedState): Plugin[] {
         // partial switched a nested `@use`/`@import`, the newly loaded
         // file must be tracked here too.
         const css = await refreshStyleDeps(stylePath)
-        // A style shared by several components updates every one of
-        // them (resourceToComponent is single-valued).
         for (const owner of styleComponentOwners.get(normalizePath(stylePath)) ?? []) {
           if (dispatchOwner(owner, normalizePath(stylePath), css)) {
             debugHmr('style dep HMR: %s -> %s -> %s', normalizedFile, stylePath, owner)
@@ -2533,57 +2506,32 @@ function pluginsOfBuild(options: PluginOptions, shared: SharedState): Plugin[] {
     }
     // A changed file can be BOTH a shared dep of one component's style
     // and another component's direct templateUrl/styleUrl — process both
-    // roles before returning (no early return above). Direct styles and
-    // templates are also reachable via their owner maps alone: once the
-    // last resourceToComponent owner switches resources, its prune
-    // removes the single-valued entry while the remaining shared owners
-    // stay.
-    if (
-      resourceToComponent.has(normalizedFile) ||
-      styleComponentOwners.has(normalizedFile) ||
-      templateComponentOwners.has(normalizedFile)
-    ) {
-      // The two decorator roles are independent, not alternatives: one
-      // file can be a styleUrl of one component and a templateUrl of
-      // another, so both owner sets are dispatched (issue #450).
-      const isDirectStyle = directStyleUrls.has(normalizedFile)
-      const isDirectTemplate = directTemplateUrls.has(normalizedFile)
-      // Stylesheets that only appear as transitive deps of other styles
-      // (never used as a direct styleUrl or templateUrl) were already
-      // handled by the shared-dep branch; skip them here to avoid a
-      // duplicate update.
-      if (!(handled && !isDirectStyle && !isDirectTemplate)) {
-        resourceCache.delete(normalizedFile)
-        if (isDirectStyle) {
-          // Refresh dependency registration only for actual styles —
-          // never run HTML templates through the CSS preprocessor
-          // pipeline.
-          const css = await refreshStyleDeps(file)
-          // A style shared by several components updates every one of
-          // them (resourceToComponent is single-valued).
-          for (const owner of styleComponentOwners.get(normalizedFile) ?? []) {
-            if (dispatchOwner(owner, normalizedFile, css)) {
-              debugHmr('external resource HMR: %s -> %s', normalizedFile, owner)
-            }
-          }
+    // roles before returning (no early return above). The two decorator roles
+    // are independent, not alternatives: one file can be a styleUrl of one
+    // component and a templateUrl of another, so both owner sets are
+    // dispatched (issue #450).
+    if (styleComponentOwners.has(normalizedFile)) {
+      const css = await refreshStyleDeps(file)
+      for (const owner of styleComponentOwners.get(normalizedFile) ?? []) {
+        if (dispatchOwner(owner, normalizedFile, css)) {
+          debugHmr('external resource HMR: %s -> %s', normalizedFile, owner)
         }
-        if (isDirectTemplate) {
-          // A template shared by several component files updates every
-          // one of them (resourceToComponent is single-valued).
-          let text = content
-          if (text !== undefined && options.templateTransform) {
-            try {
-              text = options.templateTransform(text, resolve(file))
-            } catch {
-              // The update of the components reports it.
-              text = undefined
-            }
-          }
-          for (const owner of templateComponentOwners.get(normalizedFile) ?? []) {
-            if (dispatchOwner(owner, normalizedFile, text)) {
-              debugHmr('external resource HMR: %s -> %s', normalizedFile, owner)
-            }
-          }
+      }
+    }
+    const templateOwners = templateComponentOwners.get(normalizedFile)
+    if (templateOwners) {
+      let text = content
+      if (text !== undefined && options.templateTransform) {
+        try {
+          text = options.templateTransform(text, resolve(file))
+        } catch {
+          // The update of the components reports it.
+          text = undefined
+        }
+      }
+      for (const owner of templateOwners) {
+        if (dispatchOwner(owner, normalizedFile, text)) {
+          debugHmr('external resource HMR: %s -> %s', normalizedFile, owner)
         }
       }
     }
@@ -2939,9 +2887,8 @@ function pluginsOfBuild(options: PluginOptions, shared: SharedState): Plugin[] {
         restartOnTsconfigChange(server)
 
         // No custom file watcher — Vite's chokidar already watches every file
-        // it knows about, and `transform()` registers component templates and
-        // styles in `resourceToComponent` so they end up in Vite's module
-        // graph. All FS-event dispatch happens in `handleHotUpdate` below.
+        // it knows about, and `transform()` has it watch component templates and
+        // styles. All FS-event dispatch happens in `handleHotUpdate` below.
         //
         // Earlier versions of this plugin used `node:fs.watch(file, …)` per
         // resource and called `server.watcher.unwatch(file)` to suppress
@@ -2976,6 +2923,11 @@ function pluginsOfBuild(options: PluginOptions, shared: SharedState): Plugin[] {
             if (!req.url?.includes(ANGULAR_COMPONENT_PREFIX)) {
               next()
               return
+            }
+            const send = (hmrModule: string) => {
+              res.setHeader('Content-Type', 'text/javascript')
+              res.setHeader('Cache-Control', 'no-cache')
+              res.end(hmrModule)
             }
 
             const requestUrl = new URL(req.url, 'http://localhost')
@@ -3019,9 +2971,7 @@ function pluginsOfBuild(options: PluginOptions, shared: SharedState): Plugin[] {
             if (timestamp === undefined) {
               const served = servedHmrUpdates.get(componentId)
               const isServed = String(served?.timestamp) === requestUrl.searchParams.get('t')
-              res.setHeader('Content-Type', 'text/javascript')
-              res.setHeader('Cache-Control', 'no-cache')
-              res.end(isServed ? served!.hmrModule : '')
+              send(isServed ? served!.hmrModule : '')
               return
             }
 
@@ -3032,9 +2982,7 @@ function pluginsOfBuild(options: PluginOptions, shared: SharedState): Plugin[] {
             // and return empty.
             if (!componentsByFile.get(fileId)?.has(className)) {
               dropUpdate(componentId)
-              res.setHeader('Content-Type', 'text/javascript')
-              res.setHeader('Cache-Control', 'no-cache')
-              res.end('')
+              send('')
               return
             }
 
@@ -3052,9 +3000,7 @@ function pluginsOfBuild(options: PluginOptions, shared: SharedState): Plugin[] {
             const fail = (errors: ReportedError[]) => {
               consume('')
               failUpdate(server, componentId, errors)
-              res.setHeader('Content-Type', 'text/javascript')
-              res.setHeader('Cache-Control', 'no-cache')
-              res.end('')
+              send('')
             }
 
             try {
@@ -3238,9 +3184,7 @@ function pluginsOfBuild(options: PluginOptions, shared: SharedState): Plugin[] {
                   resources: resourceTexts(fileId, urls, resources),
                 })
                 clearUpdateError(server, componentId)
-                res.setHeader('Content-Type', 'text/javascript')
-                res.setHeader('Cache-Control', 'no-cache')
-                res.end(result.hmrModule)
+                send(result.hmrModule)
                 return
               }
             } catch (e) {
@@ -3251,9 +3195,7 @@ function pluginsOfBuild(options: PluginOptions, shared: SharedState): Plugin[] {
             // The file does not have the class, for longer than `readSource` waits
             // for a file that is being saved. The next event of the file decides:
             // the pending entry is for an update that this one may not have.
-            res.setHeader('Content-Type', 'text/javascript')
-            res.setHeader('Cache-Control', 'no-cache')
-            res.end('')
+            send('')
           }
 
           server.middlewares.use(angularComponentMiddleware)
@@ -3531,8 +3473,8 @@ function pluginsOfBuild(options: PluginOptions, shared: SharedState): Plugin[] {
           )
 
           // Track dependencies for resource cache invalidation and HMR.
-          // `handleHotUpdate` below dispatches based on `resourceToComponent`
-          // membership. Preprocessor deps can resolve outside the root
+          // `handleHotUpdate` below dispatches based on `templateComponentOwners`
+          // and `styleComponentOwners`. Preprocessor deps can resolve outside the root
           // (shared monorepo packages, configured include paths), so they are
           // registered with the watcher explicitly below.
           //
@@ -3561,7 +3503,6 @@ function pluginsOfBuild(options: PluginOptions, shared: SharedState): Plugin[] {
             for (const resource of oldResources ?? []) {
               if (newDeps.has(resource)) continue
               oldResources!.delete(resource)
-              if (resourceToComponent.get(resource) === id) resourceToComponent.delete(resource)
               removeOwner(styleComponentOwners, resource, id)
               removeOwner(templateComponentOwners, resource, id)
             }
@@ -3742,10 +3683,17 @@ function pluginsOfBuild(options: PluginOptions, shared: SharedState): Plugin[] {
             // it from its own parse when `hmr` is on; otherwise (`server.hmr`
             // is off) no class was compiled for HMR and nothing is left out. A
             // build has no updates to check, so it is spared the parse.
+            //
+            // Only the class names travel between saves, not the decorators:
+            // the new source is read through its own `@angular/core` imports,
+            // and a change that could find a different decorator (an import) is
+            // outside the left-out values, so it already makes the two
+            // fingerprints differ.
             if (watchMode) {
               componentFingerprintCache.set(
                 id,
-                result.hmrFingerprint ?? fingerprintOf(code, id, classNamesInFile),
+                result.hmrFingerprint ??
+                  componentHmrFingerprint(code, id, [...classNamesInFile]).fingerprint,
               )
             }
           }
@@ -4228,25 +4176,6 @@ function pluginsOfBuild(options: PluginOptions, shared: SharedState): Plugin[] {
       partial: pluginOptions.compilationMode === 'partial',
     }),
   ].filter(Boolean) as Plugin[]
-}
-
-/**
- * The HMR fingerprint of `code` for the components the transform compiled in
- * it (`classNames`): see `componentHmrFingerprint`. If the fingerprints of the
- * old and new source are equal, the diff is contained within those components'
- * templates and styles and we can dispatch HMR instead of a full reload.
- *
- * Only the class names travel between saves, not the decorators: the new
- * source is read through its own `@angular/core` imports, and a change that
- * could find a different decorator (an import) is outside the left-out values,
- * so it already makes the two fingerprints differ.
- */
-function fingerprintOf(
-  code: string,
-  fileId: string,
-  classNames: ReadonlySet<string> | undefined,
-): string {
-  return componentHmrFingerprint(code, fileId, classNames ? [...classNames] : []).fingerprint
 }
 
 /** The tsdown plugin hooks `dtsPlugin` uses (Vite and Rolldown ignore them). */
