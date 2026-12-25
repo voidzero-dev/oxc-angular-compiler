@@ -20,6 +20,8 @@ export class Plain {}
 export const LIST = [A, [B]];
 export const MIXED = [A, 1];
 export const MODULES = [M];
+export const VALUES = {of: A, text: 'a', list: [A]};
+export function use() { return 1; }
 ";
 
 fn compile(source: &str, options: &TransformOptions) -> TransformResult {
@@ -348,7 +350,7 @@ fn a_list_of_another_file_gives_its_block_the_classes_eagerly() {
     let source = app(
         "import {MORE} from './b';\nimport {P} from './a';",
         "deferredImports: {b: [...MORE, P]}",
-        template,
+        "@defer (name b) {<a-cmp>{{1 | p}}</a-cmp>}",
     );
     let code = code(&source, &TransformOptions::default());
     assert!(code.contains("()=>[i1.A,/*@ts-ignore*/import(\"./a\").then((m)=>m.P)]"), "{code}");
@@ -356,7 +358,7 @@ fn a_list_of_another_file_gives_its_block_the_classes_eagerly() {
 
 #[test]
 fn a_list_before_22_2_gives_each_block_the_classes_eagerly() {
-    let template = "@defer {<a-cmp/>} @defer {<i b-dir></i>}";
+    let template = "@defer {<a-cmp b-dir/>} @defer {<a-cmp b-dir></a-cmp>}";
     for (import, list, classes) in [
         ("import {LIST} from './a';", "LIST", "i1.A,i1.B"),
         ("import {LIST} from './a';", "[...LIST]", "i1.A,i1.B"),
@@ -400,6 +402,55 @@ fn what_a_list_of_another_file_has_wrong() {
             "@defer (name b) {<a-cmp/>}",
         );
         assert_eq!(errors(&source), [error]);
+    }
+}
+
+/// A class or another value of a file where ngtsc wants an array, also in `imports`.
+#[test]
+fn a_class_is_no_list() {
+    const IMPORTS: &str =
+        "'imports' must be an array of components, directives, pipes, or NgModules.";
+    const BLOCKS: &str =
+        "'deferredImports' must be an object mapping block names to dependency arrays.";
+    let import = "import {forwardRef} from '@angular/core';\nimport {A, Plain, use, VALUES} from \
+                  './a';\nimport * as a from './a';";
+    let error = |marked: &str, expected: &str, value: &str| {
+        format!("NG1010 {marked}: {expected} Value is {value}.")
+    };
+    for (value, is) in [
+        ("A", "a reference to 'A'"),
+        ("a.A", "a reference to 'A'"),
+        ("Plain", "a reference to 'Plain'"),
+        ("use", "a reference to 'use'"),
+        ("VALUES.of", "a reference to 'A'"),
+        ("forwardRef(() => A)", "a reference to 'A'"),
+        ("App", "a reference to 'App'"),
+        ("VALUES.text", "of type 'string'"),
+    ] {
+        let source = app(import, &format!("deferredImports: {value}"), "");
+        assert_eq!(errors(&source), [error(value, BLOCKS, is)]);
+        let older = "'deferredImports' must be an array of components, directives, or pipes.";
+        assert_eq!(errors_with(&source, &version("21.2.0")), [error(value, older, is)]);
+
+        let source =
+            app(import, &format!("deferredImports: {{b: {value}}}"), "@defer (name b) {<i></i>}");
+        assert_eq!(errors(&source), [error(value, IMPORTS, is)]);
+
+        let source = app(import, &format!("imports: {value}"), "");
+        assert_eq!(errors(&source), [error(value, IMPORTS, is)]);
+    }
+    // Inside of a value too, `forwardRef` is the class.
+    let source = app(import, "deferredImports: [forwardRef(() => A)]", "");
+    let is = "of type '[A]'";
+    assert_eq!(errors(&source), [error("[forwardRef(() => A)]", BLOCKS, is)]);
+    let source = app(import, "deferredImports: {b: forwardRef(() => A)}", "");
+    let older = "'deferredImports' must be an array of components, directives, or pipes.";
+    let is = "of type '{ b: A }'";
+    let expected = [error("{b: forwardRef(() => A)}", older, is)];
+    assert_eq!(errors_with(&source, &version("21.2.0")), expected);
+    for value in ["a.LIST", "LIST", "VALUES.list"] {
+        let import = "import {LIST, VALUES} from './a';\nimport * as a from './a';";
+        assert_eq!(errors(&app(import, &format!("imports: {value}"), "")), [""; 0]);
     }
 }
 

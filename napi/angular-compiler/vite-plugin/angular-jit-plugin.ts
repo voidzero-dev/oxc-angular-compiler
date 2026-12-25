@@ -40,6 +40,9 @@ export interface JitPluginOptions {
 /**
  * Serves the templates and styles that components import in JIT mode. Styles, inline ones too,
  * are compiled as in AOT mode (in the Angular CLI, `setupJitPluginCallbacks`).
+ *
+ * In AOT mode, a component with `jit: true` imports them as well. The CLI leaves its decorator as
+ * it is, so there the page shows such a component only when it has no `templateUrl` or `styleUrl`.
  */
 export function jitPlugin({
   inlineStylesExtension,

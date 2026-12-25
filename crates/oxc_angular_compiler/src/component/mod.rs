@@ -35,6 +35,8 @@ pub(crate) use source_locations::cook_literal;
 mod transform;
 #[cfg(feature = "cross_file_elision")]
 pub(crate) mod tsconfig_lib;
+#[cfg(feature = "cross_file_elision")]
+mod value_types;
 
 #[cfg(feature = "cross_file_elision")]
 pub use cross_file_elision::{CrossFileAnalyzer, ModuleCache};

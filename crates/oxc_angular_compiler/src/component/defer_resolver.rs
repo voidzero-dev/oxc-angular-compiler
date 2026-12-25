@@ -364,6 +364,19 @@ impl CandidateUse {
 /// An `imports` class `@defer` may lazy-load, by the name it is known by.
 pub(super) type Candidate<'a> = (Ident<'a>, CandidateUse);
 
+/// Orders `candidates` as ngc does: from v20.1 its declarations have the pipes after the directives
+/// (`componentDependenciesToDeclarations`). Returns whether it has.
+pub(super) fn order_candidates(
+    candidates: &mut [Candidate<'_>],
+    version: Option<super::metadata::AngularVersion>,
+) -> bool {
+    let has_pipes_last = version.is_none_or(|v| v.lists_pipes_after_directives());
+    if has_pipes_last {
+        candidates.sort_by_key(|(_, class_use)| matches!(class_use, CandidateUse::Pipe(_)));
+    }
+    has_pipes_last
+}
+
 /// The `candidates` matched only inside the main content of `@defer` blocks
 /// (`resolveDeferBlocks` in ngc's component `handler.ts`). `@placeholder`,
 /// `@loading` and `@error` count as eager. Selectorless templates return none.

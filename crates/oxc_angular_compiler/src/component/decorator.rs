@@ -653,7 +653,7 @@ impl<'a> DeferredReader<'_, 'a> {
     fn read(&mut self, value: &Value<'a>, classes: &mut Vec<'a, Ident<'a>>) {
         let allocator = self.allocator;
         let ident = |name: &str| Ident::from(allocator.alloc_str(name));
-        let (key, namespace, name) = match value {
+        let (value_name, kind) = match value {
             Value::Array(values) => {
                 for value in values {
                     self.read(value, classes);
@@ -661,26 +661,24 @@ impl<'a> DeferredReader<'_, 'a> {
                 return;
             }
             Value::Forward(value) => return self.read(value, classes),
-            Value::Reference { name, kind: RefKind::Class(_) } => (ident(name), None, ident(name)),
-            Value::Reference { name, kind: RefKind::Import { local, namespace, target, .. } } => {
-                match (namespace, local, target) {
-                    (Some(namespace), ..) => {
-                        (ident(&format!("{namespace}.{name}")), Some(ident(namespace)), ident(name))
-                    }
-                    (None, Some(local), _) => (ident(local), None, ident(local)),
-                    (None, None, Some(target)) => {
-                        // It gets its name with the import that the output needs for it.
-                        let key = ident(&format!("{}#{}", target.file, target.path.join(".")));
-                        if !classes.contains(&key) {
-                            classes.push(key);
-                            self.metadata.deferred_foreign_refs.push((key, (**target).clone()));
-                        }
-                        return;
-                    }
-                    (None, None, None) => return,
-                }
-            }
+            Value::Reference { name, kind } => (name, kind),
             _ => return,
+        };
+        let Some(key) = deferred_key(value) else { return };
+        let key = ident(&key);
+        let (namespace, name) = match kind {
+            RefKind::Import { namespace: Some(namespace), .. } => {
+                (Some(ident(namespace)), ident(value_name))
+            }
+            RefKind::Import { local: None, target: Some(target), .. } => {
+                // It gets its name with the import that the output needs for it.
+                if !classes.contains(&key) {
+                    classes.push(key);
+                    self.metadata.deferred_foreign_refs.push((key, (**target).clone()));
+                }
+                return;
+            }
+            _ => (None, key),
         };
         push_unique(classes, key);
         if self.written.contains(&key) {
@@ -695,6 +693,21 @@ impl<'a> DeferredReader<'_, 'a> {
                 is_forward_reference: false,
             }));
         }
+    }
+}
+
+/// What the metadata of a component calls the class `value` of its `deferredImports`: the name the
+/// file has for it, or its file and its name there.
+pub(super) fn deferred_key(value: &Value<'_>) -> Option<String> {
+    let Value::Reference { name, kind } = value else { return None };
+    match kind {
+        RefKind::Class(_) => Some(name.clone()),
+        RefKind::Import { namespace: Some(namespace), .. } => Some(format!("{namespace}.{name}")),
+        RefKind::Import { local: Some(local), .. } => Some((*local).to_string()),
+        RefKind::Import { target: Some(target), .. } => {
+            Some(format!("{}#{}", target.file, target.path.join(".")))
+        }
+        _ => None,
     }
 }
 

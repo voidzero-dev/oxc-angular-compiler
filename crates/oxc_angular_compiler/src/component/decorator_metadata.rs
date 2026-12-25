@@ -17,10 +17,10 @@ use oxc_ast::ast::{
     Class, ClassElement, Expression, FormalParameters, ImportDeclarationSpecifier,
     MethodDefinition, MethodDefinitionKind, Statement, TSEnumDeclaration, TSInterfaceDeclaration,
     TSLiteral, TSNamespaceDeclaration, TSType, TSTypeAliasDeclaration, TSTypeAnnotation,
-    TSTypeName, TSTypeOperatorOperator,
+    TSTypeName, TSTypeOperatorOperator, TSTypeQueryExprName, VariableDeclarator,
 };
 use oxc_ast_visit::Visit;
-use oxc_ast_visit::walk::walk_ts_namespace_declaration;
+use oxc_ast_visit::walk::{walk_ts_namespace_declaration, walk_variable_declarator};
 use oxc_semantic::{ScopeId, Scoping, SymbolId};
 use oxc_span::Span;
 use oxc_str::Ident;
@@ -30,6 +30,7 @@ use super::ambient_enum_reads::{EnumMembers, enum_members};
 use super::cross_file_elision::{CrossFileAnalyzer, ExportedType, PathEnd, can_be_called};
 use super::lib_type_names::is_unshadowed_lib_type;
 use super::transform::{MetadataCall, TypeMetadata};
+use super::value_types::{may_be_class, type_of_keys, type_of_values};
 use crate::directive::{StringConsts, is_es_global};
 use crate::util::{ctor_params, find_constructor};
 
@@ -162,6 +163,9 @@ impl<'s, 'a> DecoratorMetadata<'s, 'a> {
                 if operator.operator == TSTypeOperatorOperator::Readonly =>
             {
                 return self.of_type(&operator.type_annotation, at);
+            }
+            TSType::TSTypeOperatorType(_) | TSType::TSIndexedAccessType(_) if at.aliases > 0 => {
+                self.of_constant(ty).unwrap_or(OBJECT)
             }
             _ => OBJECT,
         }
@@ -304,6 +308,7 @@ impl<'s, 'a> DecoratorMetadata<'s, 'a> {
             OBJECT.into()
         } else if let Some(imported) = imported {
             match (imported.end, imported.type_only) {
+                (PathEnd::Value, _) if imported.is_type_first => OBJECT.into(),
                 // The class is there, but not its value.
                 (PathEnd::Value, true) => "Function".into(),
                 (PathEnd::Value, false) => path.join("."),
@@ -315,7 +320,7 @@ impl<'s, 'a> DecoratorMetadata<'s, 'a> {
             .is_some_and(|member| self.scoping.symbol_flags(member).is_class())
         {
             path.join(".")
-        } else if flags.can_be_referenced_by_value() {
+        } else if flags.can_be_referenced_by_value() && !self.is_type_first(symbol, &path[1..]) {
             guarded(&path)
         } else {
             OBJECT.into()
@@ -354,6 +359,58 @@ impl<'s, 'a> DecoratorMetadata<'s, 'a> {
             ty != OBJECT || !flags.is_type_alias() || !flags.can_be_referenced_by_value()
         };
         declaration.found.filter(is_known)
+    }
+
+    /// See [`ExportedType::is_type_first`].
+    fn is_type_first(&self, symbol: SymbolId, path: &[&str]) -> bool {
+        let Some(symbol) = self.member(symbol, path) else { return false };
+        let flags = self.scoping.symbol_flags(symbol);
+        (flags.is_interface() || flags.is_type_alias())
+            && !flags.is_class()
+            && !self.variable(symbol, |variable| may_be_class(variable)).unwrap_or(false)
+    }
+
+    /// What `read` says of the variable `symbol` of this file.
+    fn variable<T>(
+        &self,
+        symbol: SymbolId,
+        read: impl FnMut(&VariableDeclarator<'a>) -> T,
+    ) -> Option<T> {
+        let mut variable = Variable { symbol, read, found: None };
+        variable.visit_program(self.consts.program()?);
+        variable.found
+    }
+
+    /// The type of the values or the keys of a constant of this file (`keyof typeof X`, see
+    /// [`type_of_values`]), which only an alias of it shows to the checker.
+    fn of_constant(&self, ty: &TSType<'_>) -> Option<&'static str> {
+        let constant = |ty: &TSType<'_>| match ty.without_parenthesized() {
+            TSType::TSTypeQuery(query) => match &query.expr_name {
+                TSTypeQueryExprName::IdentifierReference(name) => {
+                    self.scoping.get_reference(name.reference_id.get()?).symbol_id()
+                }
+                _ => None,
+            },
+            _ => None,
+        };
+        let keys_of = |ty: &TSType<'_>| match ty.without_parenthesized() {
+            TSType::TSTypeOperatorType(operator)
+                if operator.operator == TSTypeOperatorOperator::Keyof =>
+            {
+                constant(&operator.type_annotation)
+            }
+            _ => None,
+        };
+        if let Some(symbol) = keys_of(ty) {
+            return self.variable(symbol, |variable| type_of_keys(variable))?;
+        }
+        let TSType::TSIndexedAccessType(access) = ty.without_parenthesized() else { return None };
+        let symbol = constant(&access.object_type)?;
+        let of_array = matches!(access.index_type, TSType::TSNumberKeyword(_));
+        if !of_array && keys_of(&access.index_type) != Some(symbol) {
+            return None;
+        }
+        self.variable(symbol, |variable| type_of_values(variable, of_array))?
     }
 
     /// The symbol `path`, read off the namespace `symbol` of this file, names.
@@ -571,6 +628,24 @@ impl<'a> Visit<'a> for Declaration<'_, '_, 'a> {
         let ty = of_enum(&members, declaration.body.members.len());
         let is_mixed = self.found.as_ref().is_some_and(|found| found != ty);
         self.found = Some(if is_mixed { OBJECT } else { ty }.into());
+    }
+}
+
+/// Reads the variable `symbol`.
+struct Variable<F, T> {
+    symbol: SymbolId,
+    read: F,
+    found: Option<T>,
+}
+
+impl<'a, T, F: FnMut(&VariableDeclarator<'a>) -> T> Visit<'a> for Variable<F, T> {
+    fn visit_variable_declarator(&mut self, variable: &VariableDeclarator<'a>) {
+        let mut names = variable.id.get_binding_identifiers().into_iter();
+        if names.any(|name| name.symbol_id.get() == Some(self.symbol)) {
+            self.found = Some((self.read)(variable));
+        } else if self.found.is_none() {
+            walk_variable_declarator(self, variable);
+        }
     }
 }
 

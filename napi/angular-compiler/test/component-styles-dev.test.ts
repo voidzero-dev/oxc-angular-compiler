@@ -155,15 +155,18 @@ describe('inline styles', () => {
   })
 })
 
-describe('JIT mode', () => {
-  it('compiles styles, and again after an edit', async () => {
+describe('JIT', () => {
+  it.each([
+    ['in JIT mode', { jit: true }, ''],
+    ['of a component with `jit: true`', {}, 'jit: true, '],
+  ])('compiles styles %s, and again after an edit', async (_, options, metadata) => {
     const { code, edit, load } = await start(
       {
-        'app/a.ts': component("styleUrl: './a.scss', styles: ['.i { .j { top: 0 } }']"),
+        'app/a.ts': component(`${metadata}styleUrl: './a.scss', styles: ['.i { .j { top: 0 } }']`),
         'app/a.scss': '@use "./partial"; .a { .b { color: partial.$c } }',
         'app/_partial.scss': '$c: red;',
       },
-      { jit: true, inlineStylesExtension: 'scss' },
+      { ...options, inlineStylesExtension: 'scss' },
     )
     const styleModules = async () => {
       const imports = (await code('/a.ts')).matchAll(/from "(\/@id\/[^"]*angular:jit:[^"]*)"/g)
@@ -209,6 +212,34 @@ describe('url()', () => {
       'app/c#/a.svg': '<svg/>',
     })
     expect(await code('/a.ts')).toContain('data:image/svg+xml;base64,PHN2Zy8+#id')
+  })
+
+  it('has an inlined file as it is after an edit', async () => {
+    const inlined = (text: string) => `base64,${Buffer.from(text).toString('base64')}`
+    const { code, edit, update } = await start({
+      'app/a.ts': component(
+        `styleUrl: './c#/a.css', styles: 'i { background: url("./c#/b.svg") }'`,
+      ),
+      'app/c#/a.css': '.a { background: url("./a.svg") }',
+      'app/c#/a.svg': '<svg>1</svg>',
+      'app/c#/b.svg': '<svg>2</svg>',
+    })
+    const both = async (js: Promise<string>, a: string, b: string) => {
+      const text = await js
+      expect(text).toContain(inlined(a))
+      expect(text).toContain(inlined(b))
+    }
+    await both(code('/a.ts'), '<svg>1</svg>', '<svg>2</svg>')
+    expect(await edit('app/c#/a.svg', '<svg>3</svg>')).toEqual(['angular:component-update'])
+    await both(update('app/a.ts@A'), '<svg>3</svg>', '<svg>2</svg>')
+    expect(await edit('app/c#/b.svg', '<svg>4</svg>')).toEqual(['angular:component-update'])
+    await both(update('app/a.ts@A'), '<svg>3</svg>', '<svg>4</svg>')
+
+    // One that the stylesheet has since an edit.
+    await edit('app/c#/a.css', '.a { background: url("./b.svg") }')
+    await both(update('app/a.ts@A'), '<svg>4</svg>', '<svg>4</svg>')
+    expect(await edit('app/c#/b.svg', '<svg>5</svg>')).toEqual(['angular:component-update'])
+    await both(update('app/a.ts@A'), '<svg>5</svg>', '<svg>5</svg>')
   })
 
   it('is relative to the imported stylesheet that has it', async () => {

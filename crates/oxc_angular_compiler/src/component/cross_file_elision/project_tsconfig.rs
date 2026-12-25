@@ -32,12 +32,12 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, LazyLock, Mutex, PoisonError};
 
 use oxc_resolver::{
-    ResolveError, ResolveOptions, Resolver, TsConfig, TsconfigDiscovery, TsconfigOptions,
-    TsconfigReferences,
+    ResolveError, ResolveOptions, TsConfig, TsconfigDiscovery, TsconfigOptions, TsconfigReferences,
 };
 use rustc_hash::{FxHashMap, FxHashSet};
 
 use crate::util::file_stamp::FileStamp;
+use crate::util::read_text::Resolver;
 
 /// A loaded tsconfig, with the resolver that loaded it: it finds the
 /// project a file belongs to among the tsconfigs already loaded.

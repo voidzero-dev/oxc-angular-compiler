@@ -61,6 +61,12 @@ impl<'a> From<&'a Expression<'a>> for Node<'a> {
     }
 }
 
+impl<'a> Node<'a> {
+    fn of_element(element: &'a ArrayExpressionElement<'a>) -> Self {
+        Self { span: element.span(), expr: element.as_expression() }
+    }
+}
+
 const IMPORTS_MESSAGE: &str =
     "'imports' must be an array of components, directives, pipes, or NgModules.";
 
@@ -111,19 +117,36 @@ impl<'a> ImportsCheck<'_, 'a> {
         self.field = Some(expr);
         match self.evaluator.evaluate(expr) {
             Value::Array(values) => self.check_array(&values, expr.into(), Some(expr), Some(expr)),
-            value if self.is_certain(&value) => {
-                self.wrong_type(&value, expr.span());
-            }
             value => {
-                if let Some((call, result)) = outside_call(&value, expr, true, self.consts)
-                    && let Some(error) = result.not_an_array(call, self.message, expr.span())
-                {
-                    self.fail(if result.is_dynamic() { self.traced(error) } else { error });
-                } else if self.is_dynamic_call(&value) {
-                    self.wrong_type(&Value::Dynamic, expr.span());
+                if !self.check_no_array(&value, expr) && self.consts.reads_imports() {
+                    // Most components write an array, for which no other file is read.
+                    let value = Evaluator::with_forward_refs(self.consts).evaluate(expr);
+                    if !value.is_array() {
+                        self.check_no_array(&value, expr);
+                    }
                 }
             }
         }
+    }
+
+    /// Reports the `value` of `expr`, where ngtsc wants another. Returns whether it is known to be
+    /// an error there.
+    fn check_no_array(&mut self, value: &Value<'a>, expr: &'a Expression<'a>) -> bool {
+        let value = if let Value::Forward(class) = value { class } else { value };
+        // Another file has the class or function.
+        let is_foreign = value.is_import() && !value.is_unread_import();
+        if is_foreign || self.is_certain(value) {
+            self.wrong_type(value, expr.span());
+        } else if let Some((call, result)) = outside_call(value, expr, true, self.consts)
+            && let Some(error) = result.not_an_array(call, self.message, expr.span())
+        {
+            self.fail(if result.is_dynamic() { self.traced(error) } else { error });
+        } else if self.is_dynamic_call(value) {
+            self.wrong_type(&Value::Dynamic, expr.span());
+        } else {
+            return false;
+        }
+        true
     }
 
     /// `deferredImports`. From v22.2 it maps the names of `@defer` blocks to
@@ -159,13 +182,9 @@ impl<'a> ImportsCheck<'_, 'a> {
                                 named.block = Some(block.key.clone());
                             }
                         }
-                        value if self.is_certain(value) => {
-                            self.wrong_type(value, written.span());
+                        value => {
+                            self.check_no_array(value, written);
                         }
-                        value if self.is_dynamic_call(value) => {
-                            self.wrong_type(&Value::Dynamic, written.span());
-                        }
-                        _ => {}
                     }
                 }
                 self.trail.block = None;
@@ -173,13 +192,9 @@ impl<'a> ImportsCheck<'_, 'a> {
             Value::Array(values) if !needs_blocks => {
                 self.check_array(&values, expr.into(), Some(expr), Some(expr));
             }
-            value if self.is_certain(&value) => {
-                self.wrong_type(&value, expr.span());
+            value => {
+                self.check_no_array(&value, expr);
             }
-            value if self.is_dynamic_call(&value) => {
-                self.wrong_type(&Value::Dynamic, expr.span());
-            }
-            _ => {}
         }
     }
 
@@ -192,16 +207,16 @@ impl<'a> ImportsCheck<'_, 'a> {
         written: Option<&'a Expression<'a>>,
         source: Option<&'a Expression<'a>>,
     ) {
-        let before =
-            |release| self.consts.angular_version().is_some_and(|v| (v.major, v.minor) < release);
-        // ngtsc reported all but calls at the outermost list until v20, and what is in a list of
-        // it as in it until v21.1.
-        let (is_v19, is_flat) = (before((20, 0)), before((21, 1)));
+        let version = self.consts.angular_version();
+        // ngtsc reported all but calls at the outermost list until v19.2.3, and what is in a list
+        // of it as in it until v21.0.7.
+        let names_entries = version.is_none_or(|v| v.is_at_least(19, 2, 3));
+        let is_flat = version.is_some_and(|v| !v.is_at_least(21, 0, 7));
         // The elements as written, when there's one for each value.
         let elements = match container.expr {
             Some(Expression::ArrayExpression(array))
                 if array.elements.len() == values.len()
-                    && !is_v19
+                    && names_entries
                     && !(is_flat && values.iter().any(Value::is_array)) =>
             {
                 Some(&array.elements)
@@ -223,18 +238,13 @@ impl<'a> ImportsCheck<'_, 'a> {
                     value.is_dynamic() || value.is_array() || value.is_computed_import()
                 })
             })
-            .map(|source| source_elements(source, &self.evaluator, self.consts))
+            .map(|source| source_nodes(source, &self.evaluator, self.consts))
             .filter(|sources| sources.len() == values.len());
         for (index, value) in values.iter().enumerate() {
             let written = written.as_ref().and_then(|written| written[index]);
-            let source = sources.as_ref().and_then(|sources| sources[index]);
-            let element = elements.map(|elements| match &elements[index] {
-                ArrayExpressionElement::SpreadElement(spread) => {
-                    Node { span: spread.span, expr: None }
-                }
-                ArrayExpressionElement::Elision(elision) => Node { span: elision.span, expr: None },
-                element => element.to_expression().into(),
-            });
+            let source_node = sources.as_ref().and_then(|sources| sources[index]);
+            let source = source_node.and_then(|node| node.expr);
+            let element = elements.map(|elements| Node::of_element(&elements[index]));
             let value = match value {
                 Value::Forward(class) => class,
                 value => value,
@@ -273,7 +283,11 @@ impl<'a> ImportsCheck<'_, 'a> {
                         named.push(NamedImport { value: value.clone(), origin, block: None });
                     }
                     match kind {
-                        RefKind::Import { .. } => {}
+                        RefKind::Import { .. } => {
+                            if let Some(value) = self.nameless_import(value, written) {
+                                self.wrong_type(&value, origin.unwrap_or(container.span));
+                            }
+                        }
                         RefKind::Class(class) => {
                             let field = self.field.map_or(container.span, GetSpan::span);
                             let origin = origin.unwrap_or(field);
@@ -286,17 +300,48 @@ impl<'a> ImportsCheck<'_, 'a> {
                     self.errors.push(module_with_providers_error(container.span));
                 }
                 value if !is_dynamic && !self.is_certain(value) => {}
-                // ngtsc knows where a dynamic value is written.
-                value => match (element, written.filter(|_| value.is_dynamic() && !is_v19)) {
-                    (_, Some(written)) => self.wrong_type(value, written.span()),
-                    (Some(element), None) => self.wrong_type(value, element.span),
-                    (None, None) => {
-                        self.wrong_type(&whole(values), container.span);
+                value => {
+                    // ngtsc knows where a dynamic value is written, and took any place until v21.0.7.
+                    let place = source_node.map(|node| node.span).filter(|place| {
+                        value.is_dynamic()
+                            && names_entries
+                            && (is_flat || container.span.contains_inclusive(*place))
+                    });
+                    match place.or(element.map(|element| element.span)) {
+                        Some(place) => self.wrong_type(value, place),
+                        None => self.wrong_type(&whole(values), container.span),
                     }
-                },
+                }
             }
             self.trail.indices.pop();
         }
+    }
+}
+
+impl<'a> ImportsCheck<'_, 'a> {
+    /// The class or function without a name that the import `value`, `written` in the list, is in
+    /// its file. Only a default export is one, so that no file is read for any other import.
+    fn nameless_import(
+        &self,
+        value: &Value<'a>,
+        written: Option<&'a Expression<'a>>,
+    ) -> Option<Value<'a>> {
+        let Value::Reference { name, kind: RefKind::Import { local, .. } } = value else {
+            return None;
+        };
+        let is_default = match local {
+            Some(local) => self.consts.scope().import(local)?.imported == Some("default"),
+            None => name == "default",
+        };
+        if !is_default || !self.consts.reads_imports() {
+            return None;
+        }
+        let evaluator = Evaluator::with_forward_refs(self.consts);
+        let value = match local {
+            Some(local) => evaluator.evaluate_name(local),
+            None => evaluator.evaluate(written?),
+        };
+        value.is_nameless_import().then_some(value)
     }
 }
 
@@ -332,7 +377,7 @@ pub(super) fn written_elements<'a>(
     expr: &'a Expression<'a>,
     evaluator: &Evaluator<'_, 'a>,
 ) -> std::vec::Vec<Option<&'a Expression<'a>>> {
-    elements_with(expr, evaluator, &unwrapped)
+    expressions(elements_with(expr, evaluator, &unwrapped))
 }
 
 /// How each value of the array `expr` is written, there or in the constants of
@@ -342,7 +387,22 @@ pub(super) fn source_elements<'a>(
     evaluator: &Evaluator<'_, 'a>,
     consts: &StringConsts<'a>,
 ) -> std::vec::Vec<Option<&'a Expression<'a>>> {
+    expressions(source_nodes(expr, evaluator, consts))
+}
+
+/// [`source_elements`], with the spreads whose value isn't an array.
+fn source_nodes<'a>(
+    expr: &'a Expression<'a>,
+    evaluator: &Evaluator<'_, 'a>,
+    consts: &StringConsts<'a>,
+) -> std::vec::Vec<Option<Node<'a>>> {
     elements_with(expr, evaluator, &|expr| source(expr, consts))
+}
+
+fn expressions<'a>(
+    nodes: std::vec::Vec<Option<Node<'a>>>,
+) -> std::vec::Vec<Option<&'a Expression<'a>>> {
+    nodes.into_iter().map(|node| node.and_then(|node| node.expr)).collect()
 }
 
 /// The expression that adds each value of the array `expr`, for a spread whose
@@ -377,7 +437,7 @@ fn elements_with<'a>(
     expr: &'a Expression<'a>,
     evaluator: &Evaluator<'_, 'a>,
     read: &dyn Fn(&'a Expression<'a>) -> &'a Expression<'a>,
-) -> std::vec::Vec<Option<&'a Expression<'a>>> {
+) -> std::vec::Vec<Option<Node<'a>>> {
     let Expression::ArrayExpression(array) = read(expr) else { return std::vec::Vec::new() };
     let elements = &array.elements;
     let mut written = std::vec::Vec::with_capacity(elements.len());
@@ -390,10 +450,10 @@ fn elements_with<'a>(
                         inner.resize(values.len(), None);
                         written.extend(inner);
                     }
-                    _ => written.push(None),
+                    _ => written.push(Some(Node::of_element(element))),
                 }
             }
-            element => written.push(element.as_expression()),
+            element => written.push(Some(Node::of_element(element))),
         }
     }
     written

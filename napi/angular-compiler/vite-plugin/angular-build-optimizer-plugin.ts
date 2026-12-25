@@ -1,10 +1,11 @@
-import { existsSync, readFileSync } from 'node:fs'
+import { existsSync } from 'node:fs'
 import { dirname, join } from 'node:path'
 
 import { optimizeAngularPackage } from '#binding'
 import { createFilter, type Plugin } from 'vite'
 
 import { isServerEnvironment } from './angular-server-plugin.js'
+import { readPackageJson } from './utils/package-json.js'
 import { readsSourcemap } from './utils/sourcemap.js'
 
 type SideEffectsFilter = (id: string) => boolean
@@ -24,13 +25,8 @@ function createSideEffectsResolver(): SideEffectsFilter {
     }
     const pkgPath = join(dir, 'package.json')
     if (existsSync(pkgPath)) {
-      let sideEffects: unknown
-      try {
-        const raw = readFileSync(pkgPath, 'utf-8')
-        sideEffects = JSON.parse(raw.charCodeAt(0) === 0xfeff ? raw.slice(1) : raw).sideEffects
-      } catch {
-        // A package.json we cannot read is treated as having side effects.
-      }
+      // A package.json we cannot read is treated as having side effects.
+      const sideEffects = readPackageJson(pkgPath)?.sideEffects
       if (typeof sideEffects === 'boolean') {
         filter = () => sideEffects
       } else if (Array.isArray(sideEffects)) {

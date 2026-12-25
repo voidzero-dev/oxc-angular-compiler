@@ -203,6 +203,53 @@ export const Both = 1;
 export { Num as default };
 ";
 
+/// Types that are merged with a value, and what TypeScript 6.0 writes for them.
+const MERGED: [(&str, &str); 28] = [
+    ("interface Token { a: 1 } export const Token = new InjectionToken<Token>('t');", "Object"),
+    ("interface TypedToken { a: 1 } export const TypedToken: InjectionToken<1> = t;", "Object"),
+    ("interface Instance { a: 1 } export const Instance = new Svc();", "Object"),
+    ("interface Made { a: 1 } export const Made = mixin(Svc);", "Made"),
+    ("interface Proxied { a: 1 } export const Proxied = new Proxy(Svc, {});", "Proxied"),
+    ("interface Same { a: 1 } export const Same = Svc;", "Same"),
+    ("interface Cls { a: 1 } export const Cls = class {};", "Cls"),
+    ("interface Ctor { a: 1 } export const Ctor: new () => Ctor = c;", "Ctor"),
+    ("interface Dom { a: 1 } export declare const Dom: { new (): Dom };", "Dom"),
+    ("interface Typed { a: 1 } export const Typed: { a: 1 } = { a: 1 };", "Object"),
+    ("interface Cast { a: 1 } export const Cast = {} as typeof Svc;", "Cast"),
+    ("interface Obj { a: 1 } export const Obj = { a: 1 } as const;", "Object"),
+    ("interface Arrow { a: 1 } export const Arrow = () => 1;", "Object"),
+    ("interface Key { a: 1 } export const Key = Symbol('key');", "Object"),
+    ("interface Func { a: 1 } export function Func() {}", "Object"),
+    ("interface Names { a: 1 } export namespace Names { export const a = 1 }", "Object"),
+    ("interface Merged { a: 1 } export class Merged {}", "Merged"),
+    (
+        "const Kind = { A: 'a', B: 'b' } as const; export type Kind = (typeof Kind)[keyof typeof Kind];",
+        "String",
+    ),
+    (
+        "const Level = { A: 1, B: -1 }; export type Level = (typeof Level)[keyof typeof Level];",
+        "Number",
+    ),
+    (
+        "const Mix = { A: 'a', B: 1 } as const; export type Mix = (typeof Mix)[keyof typeof Mix];",
+        "Object",
+    ),
+    (
+        "const Frozen = Object.freeze({ A: 'a' }); export type Frozen = (typeof Frozen)[keyof typeof Frozen];",
+        "String",
+    ),
+    ("const Keys = { A: 'a', 'b-c': 1 }; export type Keys = keyof typeof Keys;", "String"),
+    ("const LIST = ['a', `b`] as const; export type Entry = (typeof LIST)[number];", "String"),
+    ("const MIXED = ['a', 1] as const; export type MixedEntry = (typeof MIXED)[number];", "Object"),
+    ("const Self = { a: 1 }; export type Self = typeof Self;", "Object"),
+    ("interface Any { a: 1 } export let Any: any = Svc;", "Object"),
+    ("const Store = store(); export type Store = InstanceType<typeof Store>;", "Store"),
+    (
+        "interface Nested { a: 1 } export namespace Group { export interface Nested {} export const Nested = 1 }",
+        "Object",
+    ),
+];
+
 /// What TypeScript 5.8 and 6.0 write for them, except `Circle`: they report an
 /// error for that one.
 const DESCRIBED: [(&str, &str); 45] = [
@@ -328,6 +375,35 @@ fn assert_described(head: &str, prefix: &str) {
         assert_eq!(written, expected, "{ty}");
     }
     assert_eq!(written.len(), types.len());
+}
+
+#[test]
+fn a_type_merged_with_a_value_is_described_unless_that_is_a_class() {
+    let name = |text: &'static str| match text {
+        _ if text.contains("LIST") => "Entry",
+        _ if text.contains("MIXED") => "MixedEntry",
+        _ if text.contains("Group") => "Group.Nested",
+        _ => text.split(' ').nth(1).unwrap(),
+    };
+    let types = MERGED.map(|(text, _)| name(text));
+    let declared: String = MERGED.iter().map(|(text, _)| format!("export {text}\n")).collect();
+    let dir = tempfile::TempDir::new().unwrap();
+    std::fs::write(dir.path().join("merged.ts"), &declared).unwrap();
+    let merged = dir.path().join("merged");
+    let merged = merged.to_string_lossy().replace('\\', "/");
+    let imports: Vec<&str> = types.iter().map(|ty| ty.split('.').next().unwrap()).collect();
+    for head in [format!("import {{ {} }} from '{merged}';", imports.join(", ")), declared] {
+        let written = design_types_of(&head, &types, STRICT);
+        for ((ty, written), (_, expected)) in types.iter().zip(&written).zip(MERGED) {
+            // How a value of this file that may be no class is written.
+            let guarded = format!("typeof {ty} === \"undefined\" ? Object : {ty}");
+            assert!(
+                written == expected || expected == *ty && *written == guarded,
+                "{ty}: {written}"
+            );
+        }
+        assert_eq!(written.len(), types.len());
+    }
 }
 
 #[test]

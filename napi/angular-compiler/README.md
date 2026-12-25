@@ -95,6 +95,11 @@ It does not look at the disk again: call its `evict(path)` when the content of a
 script changes, and its `clear()` when a file is created or deleted, or for a
 `package.json`.
 
+It follows the `import` and `export` declarations of ES modules. Two kinds of constants
+that Angular's compiler reads are an error (NG1010) where it needs the value: one that a
+module gets from `import x = require('./y')`, and a global one (`declare const` in a
+`.d.ts` file that is not imported), which only the whole program has.
+
 #### Errors
 
 Compile errors are in the `errors` of a result (`OxcError[]`), not thrown. The
@@ -468,13 +473,21 @@ would lack the linker, `ngServerMode` and the other defines. Other dependencies
 stay external, unless you set `ssr.noExternal`. An entry of `ssr.external` wins.
 In Vitest, the plugin sets neither: use `test.server.deps.inline` there.
 
+The file with the `AngularAppEngine`, `AngularNodeAppEngine` or `CommonEngine` of
+`@angular/ssr` first loads what the CLI's `polyfills.server.mjs` has: `zone.js/node`
+(`zone.js` when Rolldown's `platform` is not `node`), unless the app is
+[zoneless](#zonejs-and-asyncawait), and `@angular/platform-server/init`, which defines
+the DOM types, such as `HTMLElement`. An app with `$localize` imports
+`@angular/localize/init` itself, in `src/server.ts` as in `src/main.ts`.
+
 ### `src/server.ts` in the dev server
 
 Like `ng serve`, `vite` renders the pages of the app with its server: the
 `reqHandler` that `src/server.ts` exports (see `createNodeRequestHandler` and
 `createRequestHandler` of `@angular/ssr`) answers each request that Vite does not
-answer itself, API routes included. The pages have Vite's client and hot
-updates, and an edit of the server, the app or `index.html` is in the next page.
+answer itself, API routes included, also outside Vite's `base`: only `/` is
+redirected to it. The pages have Vite's client and hot updates, and an edit of
+the server, the app or `index.html` is in the next page.
 Routes with `RenderMode.Prerender` are rendered on request.
 
 ```typescript
@@ -549,6 +562,14 @@ from the page when the app uses neither. It gets the page's `ngCspNonce` as
 `nonce`. `index.csr.html`, which has nothing to hydrate, does not have it, and
 neither has a page whose `index.html` has no `<body>` tag.
 
+### Content Security Policy
+
+With `ngCspNonce` on an element of `index.html` (usually the app root), the page
+gets its value as the `nonce` of each `<script>` and `<style>`, and of links to
+stylesheets and module preloads, like in the Angular CLI: also of the tags that
+Vite adds, and in dev. A tag that has a `nonce` keeps it. With Vite's
+`html.cspNonce`, Vite does that with its own value.
+
 ### Critical CSS in SSR
 
 Like the Angular CLI, the SSR manifest gives `@angular/ssr` the CSS files of
@@ -600,9 +621,8 @@ CLI does for apps with `zone.js` in their polyfills, so `fakeAsync` with
 `tick()`/`flushMicrotasks()` drives code that awaits, and change detection runs
 after an `await`. The helpers are imported from `@oxc-project/runtime`, which
 Vite resolves. A dependency file that cannot be parsed is left as it is, with a
-warning. Server (SSR) transforms are left as they are. Vitest's `node`
-environment transforms as SSR, so run zone.js specs in `jsdom`, `happy-dom` or
-the browser.
+warning. The same on the server, where a page waits for what the app does after
+an `await`; packages that Node.js loads itself (external ones) stay as they are.
 
 Without `zoneless`, an app is taken to be zoneless when no `node_modules` above
 the Vite root contains `zone.js`. Set `zoneless: true` to keep `async` native in a
@@ -652,6 +672,12 @@ of the NgModule then gives the component its directives and pipes when it runs
 file is not tree-shakable there: an application keeps the component, and what
 its NgModule imports, also when it uses neither. Standalone components, or an
 NgModule in the file of its components, avoid that.
+
+For the same reason, NG3003 (the template uses a class whose file imports the
+component's file, so that its import would close a cycle) is an error only when
+the NgModule is in the same file as the component. The cycle has to be in the
+imports as they are written: Angular's compiler also counts the ones that it
+adds itself to files it has compiled before.
 
 What `imports` names has to be readable from its source or declaration file.
 Oxc warns about an entry that it can't read, and lists it as one directive.
@@ -710,6 +736,11 @@ There, the plugin has no Vite config to read:
   `tsconfig.json`, unless the plugin or Rolldown has a `tsconfig`. A relative
   `tsconfig` of the plugin is relative to that `cwd`. The plugin gives it to
   Rolldown, too, unless Rolldown has its own.
+- One `angular()` can be for several builds, also at the same time: the root
+  config of a tsdown workspace, a list of configs, several formats. Each build
+  has its own `cwd`, and so its own `tsconfig.json`, aliases and Angular
+  version. A `workspaceRoot` or `tsconfig` given to `angular()` is for all of
+  them. The same holds for Vite servers and the `test.projects` of Vitest.
 - A library declares the version of `@angular/core` it is built with, as ngtsc
   does, since the linker of an app reads defaults from it. The build warns when
   it does not find one.
@@ -798,9 +829,11 @@ The Vite plugin consists of these sub-plugins (all named `@oxc-angular/...`):
 - **`vite-dts`** - Augments library `.d.ts` with Ivy type declarations (partial mode)
 - **`vite-file-replacements`** - Applies `fileReplacements`
 - **`vite-linker`** - Links partially compiled libraries
-- **`vite-jit`**, **`vite-jit-compiler`** - Serve templates, styles and the runtime compiler in JIT mode
+- **`vite-jit`** - Serves the templates and styles of classes for JIT, `jit: true` ones too
+- **`vite-jit-compiler`** - Serves the runtime compiler in JIT mode
 - **`vite-server`** - Sets up server environments (SSR)
 - **`vite-optimizer`** - Applies the Angular build optimizer to production builds
+- **`vite-csp-nonce`** - Gives the tags of `index.html` the nonce of its `ngCspNonce`
 - **`vite-ssr-manifest`** - Provides the manifests of `@angular/ssr`
 - **`vite-downlevel-async`** - Downlevels `async` for zone.js
 

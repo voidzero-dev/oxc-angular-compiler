@@ -5,13 +5,19 @@ import { transformWithOxc, type Plugin, type ResolvedConfig, type Rolldown } fro
 
 import { projectTypescript } from './utils/tsconfig.js'
 
+// The words that a decorator can follow: `export default @dec class {}`, and the ones before an
+// expression, such as `@dec class {}`. After any other word, `@` is in a string (`user@host`).
+const KEYWORDS =
+  'await|case|default|delete|export|extends|in|instanceof|new|of|return|throw|typeof|void|yield'
+// The token before a decorator: none, one of these, or punctuation. A string is none (`'@a/b'`), as
+// is the start of a comment (`/*@__PURE__*/`).
+const BEFORE_DECORATOR = `(?:^|[^\\w$*'"\`]|[^/*]\\*|\\b(?:${KEYWORDS}))`
 // `@` where a decorator can start. JSDoc tags match, too: see `mayHaveDecorator`. Rolldown runs it
 // on all TypeScript files.
-const DECORATOR_REGEX = /(?:^|[^\w$*'"`.-])@[^'"`]/m
-// What is before it, its name (or the parenthesis of `@(a.b)`, or an escape), and what is after it.
-// Not `/*@__PURE__*/`, `@ts-ignore` or `@angular/core`, nor the blocks of a template, which are
-// reserved words.
-const BEFORE_DECORATOR_REGEX = /[^\w$*'"`.-]/
+const DECORATOR_REGEX = new RegExp(`${BEFORE_DECORATOR}@[^'"\`]`, 'm')
+const DECORATOR_START_REGEX = new RegExp(`@(?<=${BEFORE_DECORATOR}@)`, 'g')
+// Its name (or the parenthesis of `@(a.b)`, or an escape), and what is after it. Not `@ts-ignore` or
+// `@angular/core`, nor the blocks of a template, which are reserved words.
 const DECORATOR_NAME_REGEX =
   /(?:\s|\/\*[^]*?\*\/|\/\/.*)*(?!(?:if|else|for|switch|case|default|import)\b)([\p{ID_Start}$_][\p{ID_Continue}$]*(?![\p{ID_Continue}$-]|\/[^*/])|[(\\])/uy
 const ANGULAR_IMPORT_REGEX = /\bimport\s*\{([^}]*)\}\s*from\s*['"]@angular\/core['"]/g
@@ -83,13 +89,16 @@ export class NativeDecorators {
  */
 export function mayHaveDecorator(code: string, ignoreAngular = false): boolean {
   let angularNames: Set<string> | undefined
-  for (let at = code.indexOf('@'); at !== -1; at = code.indexOf('@', at + 1)) {
-    if (at > 0 && !BEFORE_DECORATOR_REGEX.test(code[at - 1])) continue
+  for (const { index: at } of code.matchAll(DECORATOR_START_REGEX)) {
     DECORATOR_NAME_REGEX.lastIndex = at + 1
     const name = DECORATOR_NAME_REGEX.exec(code)?.[1]
     if (name === undefined) continue
     const line = code.slice(at === 0 ? 0 : code.lastIndexOf('\n', at - 1) + 1, at)
-    if (/^\s*(?:\*|\/\/|\/\*)/.test(line) && !line.includes('*/')) continue
+    if (/^\s*\/\//.test(line)) continue
+    // A line in a comment starts like a multiplication.
+    if (/^\s*\/?\*/.test(line) && code.lastIndexOf('/*', at) > code.lastIndexOf('*/', at)) {
+      continue
+    }
     if (!ignoreAngular) return true
     angularNames ??= new Set(
       [...code.matchAll(ANGULAR_IMPORT_REGEX)].flatMap(([, names]) =>

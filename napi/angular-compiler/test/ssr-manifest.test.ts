@@ -4,6 +4,7 @@ import {
   mkdtempSync,
   readFileSync,
   realpathSync,
+  renameSync,
   rmSync,
   statSync,
   symlinkSync,
@@ -532,6 +533,85 @@ describe('SSR Manifest Generation (Issue #60)', () => {
         },
       )
       expect(events).toEqual(['compiler', 'ssr', 'app manifest', 'engine manifest', 'engine'])
+    })
+
+    // The imports of `polyfills.server.mjs`, which each file of the CLI's server
+    // loads first (`createServerPolyfillBundleOptions` of @angular/build).
+    describe('the polyfills of the server', () => {
+      const push = (name: string) => `(globalThis.events ??= []).push('${name}')`
+      const zoneJs = {
+        'node_modules/zone.js/package.json':
+          '{ "name": "zone.js", "exports": { ".": "./zone.mjs", "./node": "./node.mjs", "./package.json": "./package.json" } }',
+        'node_modules/zone.js/zone.mjs': push('zone.js'),
+        'node_modules/zone.js/node.mjs': push('zone.js/node'),
+      }
+      const files = {
+        ...fakeSsrPackage('ssr'),
+        'node_modules/@angular/platform-server/package.json':
+          '{ "name": "@angular/platform-server", "type": "module", "exports": { "./init": "./init.mjs" } }',
+        'node_modules/@angular/platform-server/init.mjs': push('DOM types'),
+        'package.json': '{ "type": "module" }',
+        'first.ts': push('first import'),
+        'main.server.ts': 'export default () => {}',
+        'server.ts': `#!/usr/bin/env node
+          import './first'
+          class AngularAppEngine {}
+          new AngularAppEngine()
+          console.log(JSON.stringify(globalThis.events))
+        `,
+      }
+      it.each<
+        [string, string[], { files?: object; zoneless?: boolean; platform?: 'neutral' | 'node' }]
+      >([
+        ['zone.js, when it is installed', ['zone.js/node', 'DOM types'], { files: zoneJs }],
+        [
+          'zone.js of other runtimes',
+          ['zone.js', 'DOM types'],
+          { files: zoneJs, platform: 'neutral' },
+        ],
+        ['no zone.js of a zoneless app', ['DOM types'], { files: zoneJs, zoneless: true }],
+        ['no zone.js that is missing', ['DOM types'], {}],
+        ['no zone.js that is missing, but asked for', ['DOM types'], { zoneless: false }],
+      ])(
+        'come before all other code: %s',
+        async (_, first, { files: more, zoneless, platform }) => {
+          const events = await buildAndRun(
+            { ...files, ...more },
+            {
+              input: 'server.ts',
+              ssrEntry: 'main.server.ts',
+              config: () => ({
+                plugins: [ssrManifestPlugin({ ssrEntry: 'main.server.ts', zoneless })],
+                environments: { ssr: { build: { rolldownOptions: { platform } } } },
+              }),
+            },
+          )
+          // A package that Node.js loads comes before the code of the bundle.
+          const rest = ['ssr', 'first import', 'app manifest', 'engine manifest']
+          expect(events).toEqual([...first, ...rest])
+        },
+      )
+
+      it('come before the code of a server with the `CommonEngine`, which has no manifests', async () => {
+        const server = files['server.ts'].replaceAll('AngularAppEngine', 'CommonEngine')
+        const events = await buildAndRun(
+          { ...files, ...zoneJs, 'server.ts': server },
+          { input: 'server.ts', ssrEntry: 'main.server.ts' },
+        )
+        expect(events).toEqual(['zone.js/node', 'DOM types', 'first import'])
+      })
+
+      it('take a line of their own in the source map', () => {
+        const plugin = ssrManifestPlugin({})
+        ;(plugin.configResolved as Function)({ root: '/app', base: '/' })
+        const { code, map } = (plugin.transform as any).handler.call(
+          { environment: { config: { consumer: 'server' } } },
+          'new CommonEngine()',
+          '/app/src/server.ts',
+        )
+        expect(code).toBe('import "./server.ts?oxc-angular-ssr-polyfills";\nnew CommonEngine()')
+        expect(JSON.parse(map).mappings).toMatch(/^;AAAA/)
+      })
     })
 
     it('bundles the manifests when every bare import is external', async () => {
@@ -1513,6 +1593,23 @@ describe('SSR Manifest Generation (Issue #60)', () => {
         const plain = await manifest(newRoot(), page(CSS_PAGE))
         expect(plain.app).not.toHaveProperty('nonce')
         expect(plain.app).not.toHaveProperty('criticalCssPlans')
+      })
+
+      it('finds the beasties of an @angular/ssr that pnpm installed', async () => {
+        // pnpm links a package, and has its dependencies next to where it is.
+        const root = newRoot()
+        const link = join(root, 'node_modules/@angular/ssr')
+        const store = join(root, 'node_modules/.pnpm/@angular+ssr@22.2.0/node_modules')
+        mkdirSync(join(store, '@angular'), { recursive: true })
+        renameSync(join(link, 'node_modules/beasties'), join(store, 'beasties'))
+        renameSync(link, join(store, '@angular/ssr'))
+        symlinkSync(join(store, '@angular/ssr'), link, 'junction')
+        const { app, warnings } = await manifest(root, {
+          ...page(CSS_PAGE),
+          ...cssAsset('assets/index-abc.css', CSS),
+        })
+        expect(warnings).toEqual([])
+        expect(app.criticalCssPlans).toEqual([['plan', 'assets/index-abc.css', CSS]])
       })
 
       it.skipIf(!REAL_BEASTIES)('compiles plans with the real beasties', async () => {

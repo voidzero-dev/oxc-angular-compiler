@@ -614,7 +614,7 @@ mod cross_file {
     //! declaration files are read too.
 
     use oxc_allocator::Allocator;
-    use oxc_angular_compiler::{TransformOptions, transform_angular_file};
+    use oxc_angular_compiler::{CompilationMode, TransformOptions, transform_angular_file};
     use tempfile::TempDir;
 
     use super::{
@@ -1740,9 +1740,8 @@ import { L_CALL, L_LIT, L_CONST, L_NEST } from './dep';
     }
 
     #[test]
-    fn a_class_that_cannot_be_imported_keeps_its_list() {
-        // `Hidden` is not exported: ngtsc fails ("Unable to import class
-        // Hidden"). The list stays as written.
+    fn a_class_that_cannot_be_imported_is_an_error() {
+        // `Hidden` is not exported.
         let dir = TempDir::new().unwrap();
         write(
             &dir,
@@ -1755,15 +1754,24 @@ import { Directive, NgModule, Injectable } from '@angular/core';
 export const HID = [Dir, Hidden];
 ",
         );
-        check_modules(
-            &dir,
-            r"
-import { NgModule } from '@angular/core';
+        let source = "import { NgModule } from '@angular/core';
 import { HID } from './dep';
 @NgModule({ imports: [...HID] }) export class HidModule {}
-",
-            &[("HidModule", Some("...HID"))],
-        );
+";
+        let path = write(&dir, "src/app.ts", source);
+        for mode in [CompilationMode::Full, CompilationMode::Partial] {
+            let options = TransformOptions {
+                compilation_mode: mode,
+                resolve_imported_values: true,
+                ..Default::default()
+            };
+            let allocator = Allocator::default();
+            let path = path.to_str().unwrap();
+            let result = transform_angular_file(&allocator, path, source, Some(&options), None);
+            let [error] = &result.diagnostics[..] else { panic!("{:?}", result.diagnostics) };
+            assert_eq!(error.code.number.as_deref(), Some("NG3004"));
+            assert!(error.message.starts_with("Unable to import class Hidden."), "{error}");
+        }
     }
 
     #[test]

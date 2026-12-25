@@ -1,4 +1,4 @@
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 
@@ -71,6 +71,13 @@ describe('installedAngularVersion', () => {
     } finally {
       process.chdir(cwd)
     }
+  })
+
+  it('reads a package.json with a byte order mark', () => {
+    const root = project('21.2.1')
+    const file = join(root, 'node_modules/@angular/core/package.json')
+    writeFileSync(file, `\uFEFF${readFileSync(file, 'utf8')}`)
+    expect(installedAngularVersion(root)).toEqual({ major: 21, minor: 2, patch: 1 })
   })
 
   it('gives undefined without a readable package', () => {

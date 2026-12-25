@@ -208,6 +208,19 @@ pub fn project(label: &str, root: &std::path::Path, inputs: &Arc<[Input]>) -> Ve
             tsconfig.clone(),
         )),
     );
+    add(
+        "library-build+shared-modules",
+        transform_with(cross_file(
+            TransformOptions {
+                compilation_mode: CompilationMode::Partial,
+                emit_class_metadata: true,
+                resolve_imported_values: true,
+                module_cache: Some(ModuleCache::default()),
+                ..plain_options()
+            },
+            tsconfig.clone(),
+        )),
+    );
     add("vite-serve", transform_with(cross_file(plugin_options(root, true), tsconfig.clone())));
 
     let options = cross_file(plugin_options(root, true), tsconfig.clone());

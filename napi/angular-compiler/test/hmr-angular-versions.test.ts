@@ -43,7 +43,7 @@ async function serve(version: string) {
   const messages: any[] = []
   const middlewares: any[] = []
   const server = {
-    watcher: { unwatch() {}, on: vi.fn(), emit: vi.fn() },
+    watcher: { unwatch() {}, on: vi.fn(), prependListener: vi.fn(), emit: vi.fn() },
     ws: { send: (message: any) => messages.push(message), on: vi.fn() },
     moduleGraph: { getModuleById: () => null, invalidateModule() {} },
     middlewares: { use: (middleware: any) => middlewares.push(middleware) },

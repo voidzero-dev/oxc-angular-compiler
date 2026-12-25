@@ -6,12 +6,18 @@ import nodePath, { dirname, extname, isAbsolute, posix } from 'node:path'
 
 import { normalizePath, preprocessCSS, type ResolvedConfig } from 'vite'
 
+/** For a file whose contents become the URL. */
+export const INLINED = Symbol('inlined')
+
 /** Where `url()`s of component styles are looked up, and what becomes of them. */
 export interface StyleAssetHost {
   /** Resolves a URL that names no file next to the stylesheet (`@/logo.png`) to a file. */
   resolve(url: string, importer: string): Promise<string | undefined>
-  /** The text for the URL of `file`. Without it, the module imports the URL, see `apply`. */
-  urlOf?: (file: string) => string | Promise<string>
+  /**
+   * The URL of `file` in the page, or `INLINED` for a data URL. Without it, the module imports the
+   * URL, see `apply`.
+   */
+  urlOf?: (file: string) => string | typeof INLINED
   /** Called for a URL that names no file. It stays as it is. */
   warn?(message: string): void
 }
@@ -52,17 +58,23 @@ export class StyleAssets {
     private readonly source: string,
   ) {}
 
-  /** `css` of the stylesheet `importer` with its relative `url()`s replaced. */
-  async rewrite(css: string, importer: string): Promise<string> {
+  /**
+   * `css` of the stylesheet `importer` with its relative `url()`s replaced, and the `files` whose
+   * contents are in the output for it: in a data URL, or in what the module imports. A build in
+   * watch mode has to watch these, like the stylesheets that a stylesheet imports. Nor does Vite
+   * watch the file of an `import url from './logo.png?url'`.
+   */
+  async rewrite(css: string, importer: string): Promise<{ css: string; files: Set<string> }> {
+    const files = new Set<string>()
     let result = ''
     let end = 0
     for (const { text, index, length } of relativeUrls(css)) {
-      const url = await this.#urlFor(text, importer)
+      const url = await this.#urlFor(text, importer, files)
       if (url === undefined) continue
       result += `${css.slice(end, index)}url("${url}")`
       end = index + length
     }
-    return result + css.slice(end)
+    return { css: result + css.slice(end), files }
   }
 
   /** `code` of the module with the URLs it needs imported. */
@@ -100,7 +112,7 @@ export class StyleAssets {
     return applied + imports.join('')
   }
 
-  async #urlFor(url: string, importer: string): Promise<string | undefined> {
+  async #urlFor(url: string, importer: string, files: Set<string>): Promise<string | undefined> {
     // Like esbuild, first a file whose name has the `?` or `#`.
     const [, path = url, postfix = ''] = isFile(nodePath.resolve(dirname(importer), url))
       ? [url, url]
@@ -113,14 +125,12 @@ export class StyleAssets {
       return undefined
     }
     // Vite has no module for a file with a `?` or `#` in its path, and does not serve it, either.
-    const urlOf = /[?#]/.test(file) ? dataUrl : this.host.urlOf
-    if (urlOf) {
-      const text = await urlOf(file)
-      return (text.startsWith('data:') && !postfix.includes('#') ? text : text + postfix).replace(
-        /["\\\n]/g,
-        encodeURIComponent,
-      )
+    const urlInPage = /[?#]/.test(file) ? INLINED : this.host.urlOf?.(file)
+    if (urlInPage === undefined || urlInPage === INLINED) files.add(file)
+    if (urlInPage === INLINED) {
+      return (await dataUrl(file)) + (postfix.includes('#') ? encodedForCss(postfix) : '')
     }
+    if (urlInPage !== undefined) return encodedForCss(urlInPage + postfix)
     // Not inlined with a fragment (`sprite.svg#icon`), which a data URL cannot have in all browsers.
     // An inlined file has no use for a query either (`font.eot?v=1`).
     const hasFragment = postfix.includes('#')
@@ -366,6 +376,11 @@ function uniqueToken(source: string): string {
   return token
 }
 
+/** `url` without what would end a CSS string in double quotes. */
+function encodedForCss(url: string): string {
+  return url.replace(/["\\\n]/g, encodeURIComponent)
+}
+
 /** `text` for a CSS string in double quotes. */
 function escapeCssString(text: string): string {
   return text.replace(/["\\]/g, '\\$&').replace(/\n/g, '\\a ')
@@ -420,7 +435,7 @@ const MIME_TYPES: Record<string, string> = {
 }
 
 /** `file` as a data URL. */
-export async function dataUrl(file: string): Promise<string> {
+async function dataUrl(file: string): Promise<string> {
   const type = MIME_TYPES[extname(file).toLowerCase()] ?? 'application/octet-stream'
   return `data:${type};base64,${(await readFile(file)).toString('base64')}`
 }

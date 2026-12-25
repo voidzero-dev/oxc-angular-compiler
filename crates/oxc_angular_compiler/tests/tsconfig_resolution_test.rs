@@ -10,6 +10,7 @@
 //!   picks a file's project;
 //! - `customConditions` for the `.d.ts` a `const enum` is read from;
 //! - a `paths` alias to a `.d.ts`, wherever the project is;
+//! - `moduleSuffixes` and `rootDirs`;
 //! - a tsconfig that can't be read or parsed, or that does not exist, is not
 //!   used: relative imports are still read, and nothing fails or panics;
 //! - a tsconfig reached through a symlinked directory works like its real
@@ -378,6 +379,56 @@ fn custom_conditions_pick_the_declaration_file() {
     );
     assert_eq!(inlined(Some(&tsconfig)).as_deref(), Some("7"));
     assert_eq!(inlined(None).as_deref(), Some("1"));
+}
+
+/// `./values` is `values.ios.ts` where that exists, with the suffixes in their order.
+#[test]
+fn module_suffixes_pick_the_file() {
+    let config = |suffixes: &str| {
+        format!(
+            r#"{{ "compilerOptions": {{ "moduleSuffixes": {suffixes}, "paths": {{ "@app/*": ["./src/app/*"] }} }} }}"#
+        )
+    };
+    let (_dir, root) = real_dir();
+    let other = VALUES.replace("app-x", "app-y");
+    write(&root, "src/app/shared/values.ts", &other);
+    write(&root, "src/app/shared/values.ios.ts", VALUES);
+    write(&root, "src/app/shared/plain.ts", VALUES);
+    write(&root, "src/app/shared/dir/index.ios.ts", VALUES);
+    let tsconfig = write(&root, "tsconfig.json", &config(r#"[".ios", ""]"#));
+    for spec in [
+        "./shared/values",
+        "./shared/values.js",
+        "@app/shared/values",
+        "./shared/plain",
+        "./shared/dir",
+    ] {
+        assert!(reads(&root, spec, Some(&tsconfig)), "{spec}");
+    }
+    // TypeScript finds no file without a suffix then.
+    let (_dir, root) = real_dir();
+    write(&root, "src/app/shared/plain.ts", VALUES);
+    let tsconfig = write(&root, "tsconfig.json", &config(r#"[".ios"]"#));
+    assert!(!reads(&root, "./shared/plain", Some(&tsconfig)));
+}
+
+/// A relative path is looked up in each of the `rootDirs`.
+#[test]
+fn root_dirs_are_one_directory() {
+    let (_dir, root) = real_dir();
+    write(&root, "generated/app/shared/values.ts", VALUES);
+    let tsconfig = write(
+        &root,
+        "tsconfig.json",
+        r#"{ "compilerOptions": { "rootDirs": ["./src", "./generated"] } }"#,
+    );
+    assert!(reads(&root, "./shared/values", Some(&tsconfig)));
+    write(&root, "generated/other/values.ts", VALUES);
+    assert!(reads(&root, "../other/values.js", Some(&tsconfig)));
+    // The file beside the importing one comes first.
+    write(&root, "src/other/values.ts", VALUES);
+    write(&root, "generated/other/values.ts", "export {};");
+    assert!(reads(&root, "../other/values", Some(&tsconfig)));
 }
 
 /// A `paths` alias to a `.d.ts` (a library built to `dist`, as `ng g

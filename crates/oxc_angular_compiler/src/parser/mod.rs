@@ -62,12 +62,20 @@ pub const MAX_TEMPLATE_DEPTH: usize = 2000;
 /// they are, and an optimized build needs up to about 5 KiB of stack per level.
 pub const MAX_SOURCE_DEPTH: usize = 5000;
 
+/// How many bytes of stack a value may take that leads from file to file (`export const a = b`
+/// with an imported `b`, a call of an imported function, an NgModule that exports an imported
+/// one). A value that takes more can't be read, as one that isn't static.
+///
+/// An optimized build uses about 4 KiB per file, an unoptimized one about 16 KiB, so that this
+/// is enough for 8,000 files. ngc overflows its stack on constants of 1,200 to 2,000 files.
+pub const MAX_VALUE_STACK: usize = if cfg!(debug_assertions) { 128 << 20 } else { 32 << 20 };
+
 /// The error for an expression, template or source nested deeper than
 /// [`MAX_EXPRESSION_DEPTH`], [`MAX_TEMPLATE_DEPTH`] or [`MAX_SOURCE_DEPTH`]: the text of
 /// the error ngc reports when its stack overflows on one.
 pub const MAX_CALL_STACK_ERROR: &str = "RangeError: Maximum call stack size exceeded";
 
-/// How deep templates, expressions, CSS rules and sources may nest on a thread (see
+/// How deep templates, expressions, CSS rules, sources and values may nest on a thread (see
 /// [`with_depth_limits`]).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct DepthLimits {
@@ -80,6 +88,9 @@ pub struct DepthLimits {
     pub css: usize,
     /// How deep a TypeScript or JavaScript source may nest: [`MAX_SOURCE_DEPTH`] or less.
     pub source: usize,
+    /// How many bytes of stack a value may take that leads from file to file:
+    /// [`MAX_VALUE_STACK`] or less.
+    pub value_stack: usize,
 }
 
 impl DepthLimits {
@@ -89,6 +100,7 @@ impl DepthLimits {
         expression: MAX_EXPRESSION_DEPTH,
         css: MAX_NESTED_RULE_DEPTH,
         source: MAX_SOURCE_DEPTH,
+        value_stack: MAX_VALUE_STACK,
     };
 }
 
@@ -145,13 +157,19 @@ pub fn source_fits(source: &str) -> bool {
     fits
 }
 
-/// What `read` makes of a parse of `source`, on this thread or, if it nests deeper than the
-/// limit here, on one with a large stack. `None` when the source cannot be parsed there either.
+/// Whether `source` can be parsed on this thread. [`read_deep_source`] is for one that can't.
 #[cfg(feature = "cross_file_elision")]
-pub(crate) fn read_source<T: Send>(source: &str, read: impl FnOnce() -> T + Send) -> Option<T> {
-    if source_depth::nests_at_most(source, depth_limits().source) {
-        return Some(read());
-    }
+pub(crate) fn source_fits_here(source: &str) -> bool {
+    source_depth::nests_at_most(source, depth_limits().source)
+}
+
+/// What `read` makes of a parse of `source`, which nests deeper than the limit here, on a thread
+/// with a large stack. `None` when the source cannot be parsed there either.
+#[cfg(feature = "cross_file_elision")]
+pub(crate) fn read_deep_source<T: Send>(
+    source: &str,
+    read: impl FnOnce() -> T + Send,
+) -> Option<T> {
     source_depth::nests_at_most(source, MAX_SOURCE_DEPTH)
         .then(|| on_large_stack(read).ok())
         .flatten()
