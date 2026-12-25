@@ -138,6 +138,41 @@ export const all: string[] = [index, part, a];
     },
   },
   {
+    name: 'a package that imports itself with node10',
+    changes: [],
+    hasTypeScript: true,
+    options: { compilerOptions: { module: 'es2022', moduleResolution: 'node10' } },
+    files: {
+      'package.json': JSON.stringify({
+        name: 'mine',
+        exports: { '.': './index.ts', './deep': './deep.ts' },
+      }),
+      'index.ts': 'export const index = 1;\n',
+      'deep.ts': 'export const deep = 1;\n',
+      'main.ts': `import { index } from 'mine';
+import { deep } from 'mine/deep';
+import { a } from './node_modules/other';
+import { b } from './node_modules/plain';
+export const all: [string, string] = [a, b];
+export const own = [index, deep];
+`,
+      'node_modules/other/package.json': JSON.stringify({
+        name: 'other',
+        exports: { '.': { types: './index.d.ts' }, './deep': { types: './deep.d.ts' } },
+      }),
+      'node_modules/other/index.d.ts': `export { deep as a } from 'other/deep';\n`,
+      'node_modules/other/deep.d.ts': 'export declare const deep: number;\n',
+      'node_modules/plain/index.d.ts': `export { c as b } from 'inner';\n`,
+      'node_modules/inner/package.json': JSON.stringify({
+        name: 'inner',
+        types: './types.d.ts',
+        exports: { '.': { types: './other.d.ts' } },
+      }),
+      'node_modules/inner/types.d.ts': 'export declare const c: number;\n',
+      'node_modules/inner/other.d.ts': 'export declare const c: string;\n',
+    },
+  },
+  {
     name: 'emitDeclarationOnly',
     changes: ['RejectsEmitDeclarationOnly'],
     options: { compilerOptions: { declaration: true, emitDeclarationOnly: true } },

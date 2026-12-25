@@ -225,6 +225,44 @@
    ]
  },
  {
+  "name": "a package that imports itself with node10",
+  "changes": [],
+  "hasTypeScript": true,
+  "tsconfig": "{\"compilerOptions\":{\"target\":\"es2022\",\"module\":\"es2022\",\"moduleResolution\":\"node10\",\"strict\":true,\"noLib\":true,\"experimentalDecorators\":true,\"types\":[]},\"angularCompilerOptions\":{\"strictTemplates\":true},\"files\":[\"lib.d.ts\",\"index.ts\",\"deep.ts\",\"main.ts\",\"node_modules/other/index.d.ts\",\"node_modules/other/deep.d.ts\",\"node_modules/plain/index.d.ts\",\"node_modules/inner/types.d.ts\",\"node_modules/inner/other.d.ts\"]}",
+  "files": [
+   ["package.json","{\"name\":\"mine\",\"exports\":{\".\":\"./index.ts\",\"./deep\":\"./deep.ts\"}}"],
+   ["index.ts","export const index = 1;\n"],
+   ["deep.ts","export const deep = 1;\n"],
+   ["main.ts","import { index } from 'mine';\nimport { deep } from 'mine/deep';\nimport { a } from './node_modules/other';\nimport { b } from './node_modules/plain';\nexport const all: [string, string] = [a, b];\nexport const own = [index, deep];\n"],
+   ["node_modules/other/package.json","{\"name\":\"other\",\"exports\":{\".\":{\"types\":\"./index.d.ts\"},\"./deep\":{\"types\":\"./deep.d.ts\"}}}"],
+   ["node_modules/other/index.d.ts","export { deep as a } from 'other/deep';\n"],
+   ["node_modules/other/deep.d.ts","export declare const deep: number;\n"],
+   ["node_modules/plain/index.d.ts","export { c as b } from 'inner';\n"],
+   ["node_modules/inner/package.json","{\"name\":\"inner\",\"types\":\"./types.d.ts\",\"exports\":{\".\":{\"types\":\"./other.d.ts\"}}}"],
+   ["node_modules/inner/types.d.ts","export declare const c: number;\n"],
+   ["node_modules/inner/other.d.ts","export declare const c: string;\n"]
+  ],
+  "reports": [
+    {
+     "from": "19.0.5",
+     "to": "21.2.28",
+     "diagnostics": [
+      {"code":2307,"category":"Error","file":"/main.ts","span":[22,6],"message":"Cannot find module 'mine' or its corresponding type declarations."},
+      {"code":2307,"category":"Error","file":"/main.ts","span":[51,11],"message":"Cannot find module 'mine/deep' or its corresponding type declarations."},
+      {"code":2322,"category":"Error","file":"/main.ts","span":[186,1],"message":"Type 'number' is not assignable to type 'string'."},
+      {"code":2322,"category":"Error","file":"/main.ts","span":[189,1],"message":"Type 'number' is not assignable to type 'string'."}
+     ]
+    },
+    {
+     "from": "22.0.8",
+     "to": "22.3.4",
+     "diagnostics": [
+      {"code":5107,"category":"Error","message":"Option 'moduleResolution=node10' is deprecated and will stop functioning in TypeScript 7.0. Specify compilerOption '\"ignoreDeprecations\": \"6.0\"' to silence this error.\n  Visit https://aka.ms/ts6 for migration information."}
+     ]
+    }
+   ]
+ },
+ {
   "name": "emitDeclarationOnly",
   "changes": ["RejectsEmitDeclarationOnly"],
   "tsconfig": "{\"compilerOptions\":{\"target\":\"es2022\",\"module\":\"es2022\",\"moduleResolution\":\"bundler\",\"strict\":true,\"noLib\":true,\"experimentalDecorators\":true,\"types\":[],\"declaration\":true,\"emitDeclarationOnly\":true},\"angularCompilerOptions\":{\"strictTemplates\":true},\"files\":[\"lib.d.ts\",\"main.ts\"]}",

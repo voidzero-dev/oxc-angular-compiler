@@ -324,6 +324,9 @@ impl Config {
             ModuleResolutionKind::CLASSIC => Some(("classic", false)),
             _ => None,
         };
+        if let Some(typescript) = &mut self.installed_typescript {
+            Arc::make_mut(typescript).knows_exports = resolution.is_none();
+        }
         if let Some((name, migration)) = resolution {
             deprecations.add("moduleResolution", Some(name), migration);
             for (name, is_set) in [

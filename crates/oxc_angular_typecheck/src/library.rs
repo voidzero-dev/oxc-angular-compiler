@@ -36,6 +36,10 @@ pub(crate) struct InstalledTypeScript {
     pub version: TypeScriptVersion,
     /// The directory of its libraries, if a program is to have these.
     pub library: Option<String>,
+    /// Whether imports follow the `exports` of a package. They do not with `moduleResolution: node10`,
+    /// with which a package cannot import itself by its name either. The options of tsrs have no way to
+    /// say the latter.
+    pub knows_exports: bool,
 }
 
 impl InstalledTypeScript {
@@ -58,7 +62,7 @@ impl InstalledTypeScript {
         // Errors name the real path, as the one that Node.js runs.
         let library = format!("{}/lib", fs.realpath(&package));
         let has_library = version < (7, 0) && fs.file_exists(&format!("{library}/lib.d.ts"));
-        Some(Self { version, library: has_library.then_some(library) })
+        Some(Self { version, library: has_library.then_some(library), knows_exports: true })
     }
 }
 
@@ -192,6 +196,17 @@ fn package_json_for(version: TypeScriptVersion, mut text: String) -> String {
     text
 }
 
+/// Takes the `exports` out of a `package.json`.
+fn without_exports(mut text: String) -> String {
+    if text.contains("\"exports\"")
+        && let Some(end) = text.rfind('}')
+    {
+        // Of two members with one name, the last one counts.
+        text.insert_str(end, ", \"exports\": null");
+    }
+    text
+}
+
 /// The paths of a version as JSON, which are lists in an object. Other values mean nothing there.
 fn json_of(value: &JSONValue) -> String {
     let string = |text: &str| {
@@ -251,7 +266,8 @@ impl FS for LibraryFs {
         let text = self.inner.read_file(path)?;
         match &self.typescript {
             Some(typescript) if path.ends_with("/package.json") && typescript.version < (7, 0) => {
-                Some(package_json_for(typescript.version, text))
+                let text = package_json_for(typescript.version, text);
+                Some(if typescript.knows_exports { text } else { without_exports(text) })
             }
             _ => Some(text),
         }
