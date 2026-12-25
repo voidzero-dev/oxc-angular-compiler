@@ -579,6 +579,28 @@ export const after: Map<string, string> = 1;
   },
 
   // ---------------------------------------------------- the check files of components
+  'sources outside of rootDir that only declaration files import': {
+    'app/tsconfig.json': {
+      compilerOptions: { outDir: 'out', skipLibCheck: true, types: [] },
+      include: ['*'],
+    },
+    'app/main.ts': `import {Api} from './api';\nexport const text: string = {} as Api;\n`,
+    'app/api.d.ts': `import type {Lib} from '../lib/lib';\nexport interface Api { lib: Lib }\n`,
+    'lib/lib.ts': 'export interface Lib { a: 1 }\n',
+  },
+  'sources that only declaration files import, in a composite project': {
+    'app/tsconfig.json': {
+      compilerOptions: { composite: true, outDir: 'out', skipLibCheck: true, types: [] },
+      files: ['main.ts', 'api.d.ts'],
+    },
+    'app/main.ts': `import {Api} from './api';\nexport const text: string = {} as Api;\n`,
+    'app/api.d.ts': `import type {Lib} from '../lib/lib';
+import type {Own} from './own';
+export interface Api { lib: Lib; own: Own }
+`,
+    'app/own.ts': 'export interface Own { a: 1 }\n',
+    'lib/lib.ts': 'export interface Lib { a: 1 }\n',
+  },
   'components without rootDir': components({}),
   'components without rootDir and noEmit': components({ noEmit: true }),
   'components without rootDir and outDir': components({ outDir: '../dist' }),

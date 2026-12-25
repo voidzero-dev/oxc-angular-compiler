@@ -8,8 +8,8 @@
 use std::fmt::Display;
 
 use rustc_hash::{FxHashMap, FxHashSet};
-use tsrs_ast::Diagnostic as TsDiagnostic;
-use tsrs_core::P;
+use tsrs_ast::{Diagnostic as TsDiagnostic, new_compiler_diagnostic};
+use tsrs_core::{P, tspath};
 use tsrs_diagnostics::{self as messages, Message};
 
 use oxc_angular_tcb::ngtsc::shim::{replaces_source, shim_for};
@@ -32,7 +32,7 @@ fn misplaced_file(diagnostic: &TsDiagnostic) -> Option<&str> {
 }
 
 fn explanation(message: &'static Message, arguments: &[&dyn Display]) -> MessageChain {
-    message_of(&tsrs_ast::new_compiler_diagnostic(message, arguments))
+    message_of(&new_compiler_diagnostic(message, arguments))
 }
 
 impl Session {
@@ -89,6 +89,8 @@ impl Session {
         let mut diagnostics = program.get_options_diagnostics();
         diagnostics
             .extend(sources.flat_map(|&file| program.get_include_processor_diagnostics(file)));
+        // Those of sources that only declaration files import are not reported if these are not checked.
+        diagnostics.extend(self.unreported_misplaced_files());
         let mut roots: Option<FxHashSet<&String>> = None;
         for diagnostic in diagnostics {
             let Some(name) = misplaced_file(&diagnostic) else { continue };
@@ -98,6 +100,10 @@ impl Session {
                 continue;
             }
             let Some(file) = self.file(name) else { continue };
+            let known = result.entry(name.to_string()).or_default();
+            if known.iter().any(|known| known.code == diagnostic.code()) {
+                continue;
+            }
             let mut message = self.misplaced_message(&diagnostic, &check_file);
             let roots = roots.get_or_insert_with(|| self.root_files().iter().collect());
             if roots.contains(&name.to_string()) {
@@ -110,12 +116,57 @@ impl Session {
                     ..explanation(&messages::THE_FILE_IS_IN_THE_PROGRAM_BECAUSE_COLON, &[])
                 });
             }
-            result.entry(name.to_string()).or_default().push(Diagnostic {
+            known.push(Diagnostic {
                 location: Some(Location::new(&self.source_text(file), 0, 0)),
                 ..Diagnostic::global(diagnostic.code(), diagnostic.category().into(), message)
             });
         }
         result
+    }
+
+    /// An error for each source file that should not be in the program, if there can be some that
+    /// tsrs does not report.
+    fn unreported_misplaced_files(&self) -> Vec<P<TsDiagnostic>> {
+        let (program, options) = (self.program, self.options());
+        if !options.skip_lib_check.is_true() {
+            return Vec::new();
+        }
+        // `getCommonSourceDirectory`, which `verifyCompilerOptions` needs for these options.
+        let root = match (options.root_dir.as_str(), options.config_file_path.as_str()) {
+            ("", project) => tspath::get_directory_path(project),
+            (root, _) => root.to_string(),
+        };
+        let places = [&options.out_dir, &options.root_dir, &options.source_root, &options.map_root];
+        let has_place = places.iter().any(|place| !place.is_empty())
+            || options.get_emit_declarations() && !options.declaration_dir.is_empty();
+        let root = Some(root.as_str()).filter(|root| has_place && !root.is_empty());
+        let compare = tspath::ComparePathsOptions {
+            use_case_sensitive_file_names: program.use_case_sensitive_file_names(),
+            current_directory: program.get_current_directory().to_string(),
+        };
+        let listed: Option<FxHashSet<&String>> =
+            options.composite.is_true().then(|| self.root_files().iter().collect());
+        let mut found = Vec::new();
+        for file in program.get_source_files() {
+            let name = file.file_name().to_string();
+            let outside = root.filter(|root| !tspath::contains_path(root, &name, &compare));
+            let is_unlisted = listed.as_ref().is_some_and(|listed| !listed.contains(&name));
+            if outside.is_none() && !is_unlisted
+                || self.is_check_file(*file)
+                || !program.source_file_may_be_emitted(*file, false)
+            {
+                continue;
+            }
+            let [not_under_root, not_listed] = WRONG_PLACES;
+            if let Some(root) = outside {
+                found.push(new_compiler_diagnostic(not_under_root, &[&name, &root]));
+            }
+            if is_unlisted {
+                let project = &options.config_file_path;
+                found.push(new_compiler_diagnostic(not_listed, &[&name, project]));
+            }
+        }
+        found
     }
 
     /// Says of `name` what a diagnostic says of another file. tsrs does not have the name of the
