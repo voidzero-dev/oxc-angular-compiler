@@ -2336,7 +2336,13 @@ function pluginsOfBuild(options: PluginOptions, shared: SharedState): Plugin[] {
       | (Pick<Rolldown.PluginContext, 'addWatchFile' | 'meta' | 'warn'> & { environment?: unknown })
       | undefined,
   ): void {
-    if (!context?.meta?.watchMode || resolvedConfig?.command !== 'build') return
+    if (!context?.meta?.watchMode) return
+    if (rolldownBuild) {
+      // Each build of Rolldown reads it again, but Rolldown does not watch the ones that it extends.
+      for (const file of appTsconfigState().files) if (existsSync(file)) context.addWatchFile(file)
+      return
+    }
+    if (resolvedConfig?.command !== 'build') return
     if (!watchedTsconfig) {
       watchedTsconfig = { state: appTsconfigState(), environments: new Set() }
       try {

@@ -7,6 +7,7 @@ import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSy
 import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
 
+import { watch } from 'rolldown'
 import {
   build,
   createLogger,
@@ -293,9 +294,21 @@ export class Own {}`,
   })
 })
 
+/** Waits for a build with this constant, in the template and in the import. */
+function expectBuild(root: string, text: string): Promise<void> {
+  return vi.waitFor(
+    () => {
+      const code = readFileSync(join(root, 'dist/app.js'), 'utf-8')
+      const texts = [/compiled (\w+)/.exec(code)?.[1], /text = ['"](\w+)/i.exec(code)?.[1]]
+      expect(texts).toEqual([text, text])
+    },
+    { timeout: 20_000, interval: 50 },
+  )
+}
+
 describe('a changed tsconfig in `vite build --watch`', () => {
   /** Starts a watched build of the app in a new directory. */
-  async function watch(files: Record<string, string | Json>, tsconfig?: string) {
+  async function watchApp(files: Record<string, string | Json>, tsconfig?: string) {
     const { dir, write } = createProject(files)
     const root = join(dir, 'app')
     const messages: string[] = []
@@ -322,27 +335,13 @@ describe('a changed tsconfig in `vite build --watch`', () => {
       },
     })) as Rolldown.RolldownWatcher
     onTestFinished(() => watcher.close())
-    return {
-      write,
-      messages,
-      /** Waits for a build with this constant, in the template and in the import. */
-      builds: (text: string) =>
-        vi.waitFor(
-          () => {
-            const code = readFileSync(join(root, 'dist/app.js'), 'utf-8')
-            expect([/compiled (\w+)/.exec(code)?.[1], /text = ['"](\w+)/i.exec(code)?.[1]]).toEqual(
-              [text, text],
-            )
-          },
-          { timeout: 20_000, interval: 50 },
-        ),
-    }
+    return { write, messages, builds: (text: string) => expectBuild(root, text) }
   }
 
   it.each(Object.entries(cases))(
     'builds with the new `paths` of %s',
     async (_, { file, files, tsconfig }) => {
-      const app = await watch(files('one'), tsconfig)
+      const app = await watchApp(files('one'), tsconfig)
       await app.builds('ONE')
       app.write(file, files('two')[file]!)
       await app.builds('TWO')
@@ -353,7 +352,7 @@ describe('a changed tsconfig in `vite build --watch`', () => {
 
   it('warns about options that it cannot use', async () => {
     const config = { compilerOptions: { ...OPTIONS, ...paths('one') } }
-    const app = await watch({ 'app/tsconfig.json': config })
+    const app = await watchApp({ 'app/tsconfig.json': config })
     await app.builds('ONE')
     expect(app.messages).toEqual([])
     app.write('app/tsconfig.json', {
@@ -369,4 +368,28 @@ describe('a changed tsconfig in `vite build --watch`', () => {
       { timeout: 20_000, interval: 50 },
     )
   })
+})
+
+// Rolldown watches the tsconfig itself, but not the ones that it extends. tsdown does as Rolldown.
+describe('a changed tsconfig in the watch mode of Rolldown', () => {
+  it.each(Object.entries(cases))(
+    'builds with the new `paths` of %s',
+    async (_, { file, files, tsconfig }) => {
+      const { dir, write } = createProject(files('one'))
+      const cwd = join(dir, 'app')
+      const watcher = watch({
+        cwd,
+        input: 'src/app.ts',
+        external: [/^@angular\//, 'tslib'],
+        plugins: angular({ zoneless: true, ...(tsconfig && { tsconfig: join(dir, tsconfig) }) }),
+        output: { file: join(cwd, 'dist/app.js') },
+      })
+      onTestFinished(() => watcher.close())
+      await expectBuild(cwd, 'ONE')
+      write(file, files('two')[file]!)
+      await expectBuild(cwd, 'TWO')
+      write(file, files('one')[file]!)
+      await expectBuild(cwd, 'ONE')
+    },
+  )
 })
