@@ -249,6 +249,20 @@ fn a_sum_of_many_strings_is_a_value() {
     }
 }
 
+/// Code that nests deep needs nothing twice.
+#[test]
+fn a_deep_value_is_no_error() {
+    let deep = format!("const L: any = {}{};", "[".repeat(1_000), "]".repeat(1_000));
+    let calls = format!("declare const f: any;\nconst L = [f(1){}];", ".x(2)".repeat(400));
+    for declarations in [deep, calls] {
+        for jit in [false, true] {
+            let field = "template: '', providers: L";
+            let (found, _) = compile_component(&declarations, field, jit);
+            assert_eq!(found, [""; 0], "{}", &declarations[..80]);
+        }
+    }
+}
+
 /// These have no diagnostics of their own, or report what only the whole file tells elsewhere.
 #[test]
 fn the_other_entries_end_for_a_value_that_needs_itself() {

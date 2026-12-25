@@ -2542,6 +2542,15 @@ impl Frame<'_> {
     }
 }
 
+/// Counts one of [`Evaluator::entered`] while it lives.
+struct Entered<'e>(&'e Cell<u16>);
+
+impl Drop for Entered<'_> {
+    fn drop(&mut self) {
+        self.0.update(|entered| entered - 1);
+    }
+}
+
 /// A variable or enum the evaluator caches: the namespace block that declares
 /// it (`None`: the top level) and its name.
 type Slot<'a> = (Option<usize>, &'a str);
@@ -2597,6 +2606,8 @@ pub(crate) struct Evaluator<'s, 'a> {
     fuel: Cell<u32>,
     /// See [`Self::is_circular`].
     circular: Cell<bool>,
+    /// How many functions, static members and aliases are being evaluated, each in the one before.
+    entered: Cell<u16>,
     /// Whether `forwardRef(() => X)` is `X` (see [`Value::Forward`]).
     forward_refs: bool,
     /// Whether other files are read (see [`Evaluator::this_file`]).
@@ -2611,6 +2622,7 @@ impl<'s, 'a> Evaluator<'s, 'a> {
             variables: RefCell::default(),
             fuel: Cell::new(FUEL),
             circular: Cell::new(false),
+            entered: Cell::new(0),
             forward_refs: false,
             #[cfg(feature = "cross_file_elision")]
             reads_imports: true,
@@ -2664,7 +2676,8 @@ impl<'s, 'a> Evaluator<'s, 'a> {
     /// variables, functions, static members or files are in between. ngtsc overflows its stack
     /// there, and the circular part is a dynamic value here.
     ///
-    /// The same goes for calls nested more than [`MAX_DEPTH`] deep, which mostly never end.
+    /// The same goes for functions that call each other more than [`MAX_DEPTH`] deep, which mostly
+    /// never end.
     #[cfg(feature = "cross_file_elision")]
     pub(crate) fn is_circular(&self) -> bool {
         self.circular.get()
@@ -2677,6 +2690,20 @@ impl<'s, 'a> Evaluator<'s, 'a> {
         self.circular.set(true);
         self.fuel.set(0);
         Value::Dynamic
+    }
+
+    /// The value of something that is nested more than [`MAX_DEPTH`] deep: as code is written, or
+    /// because it is evaluated in itself.
+    #[cold]
+    fn too_deep(&self) -> Value<'a> {
+        if self.entered.get() > 1 { self.never_ends() } else { Value::Dynamic }
+    }
+
+    /// For what is evaluated while the result lives: it is written elsewhere, and only its depth
+    /// tells that it needs itself.
+    fn enter(&self) -> Entered<'_> {
+        self.entered.update(|entered| entered + 1);
+        Entered(&self.entered)
     }
 
     /// `value`, read from another file.
@@ -2840,7 +2867,7 @@ impl<'s, 'a> Evaluator<'s, 'a> {
     /// one's stack frame (paid on every level of nesting) stays small.
     fn eval(&self, expr: &'a Expression<'a>, depth: u16, frame: &Frame<'a>) -> Value<'a> {
         if depth > MAX_DEPTH {
-            return self.never_ends();
+            return self.too_deep();
         }
         if !self.spend(1) {
             return Value::Dynamic;
@@ -3327,7 +3354,7 @@ impl<'s, 'a> Evaluator<'s, 'a> {
         depth: u16,
     ) -> Value<'a> {
         if depth > MAX_DEPTH {
-            return self.never_ends();
+            return self.too_deep();
         }
         if !self.spend(1) {
             return Value::Dynamic;
@@ -3350,6 +3377,7 @@ impl<'s, 'a> Evaluator<'s, 'a> {
         };
         match parts.and_then(|parts| scope.qualified(block, &parts)) {
             Some(Qualified::Declared(b, member)) => {
+                let _entered = self.enter();
                 self.declared(Some(b), member, depth).unwrap_or(Value::Dynamic)
             }
             Some(Qualified::Namespace(name, id)) => scope.namespace_reference(name, id),
@@ -3552,7 +3580,7 @@ impl<'s, 'a> Evaluator<'s, 'a> {
     /// (`None`: at the top level).
     fn eval_type(&self, ty: &'a TSType<'a>, depth: u16, block: Option<usize>) -> Value<'a> {
         if depth > MAX_DEPTH {
-            return self.never_ends();
+            return self.too_deep();
         }
         if !self.spend(1) {
             return Value::Dynamic;
@@ -3824,6 +3852,7 @@ impl<'s, 'a> Evaluator<'s, 'a> {
         functions: &[Option<Value<'a>>],
         depth: u16,
     ) -> Value<'a> {
+        let _entered = self.enter();
         let frame = self.bound(function, args, origins, functions, depth);
         result.map_or(Value::Undefined, |e| self.eval(e, depth, &frame))
     }
@@ -4102,6 +4131,7 @@ impl<'s, 'a> Evaluator<'s, 'a> {
                     return match &p.value {
                         Some(value) => {
                             let block = self.consts.scope().block_of(class);
+                            let _entered = self.enter();
                             self.eval(value, depth, &Frame::at(block))
                         }
                         None => Value::Reference {

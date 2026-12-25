@@ -114,8 +114,10 @@ like syntax errors.
 A constant, function or alias that needs its own value, like
 `const LIST = [A, ...LIST]`, ends Angular's compiler with a `RangeError`. Here the
 decorator that reads it has that error (`RangeError: Maximum call stack size
-exceeded`), or in JIT mode a warning. `extractComponentUrls` has no place for it and
-gives no URL.
+exceeded`), or in JIT mode a warning if the value is of the same file.
+`extractComponentUrls` has no place for it and gives no URL. A function that calls
+itself more than about 150 levels deep has the error too: Angular's compiler gets to
+about 1,000.
 
 Each file is compiled on its own. These errors of Angular's compiler are missing when
 what a decorator lists comes from another file:
