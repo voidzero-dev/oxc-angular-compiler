@@ -166,7 +166,7 @@ pub(super) struct EnumShape {
     /// is an `export type *`.
     stars: Vec<(String, bool)>,
     /// `export =`: the module's exports can't be read.
-    opaque: bool,
+    pub(super) opaque: bool,
     /// The exports written with `type` (`export type { X }`): the module has
     /// no value under that name, whatever the name ends at.
     type_only_exports: FxHashSet<String>,

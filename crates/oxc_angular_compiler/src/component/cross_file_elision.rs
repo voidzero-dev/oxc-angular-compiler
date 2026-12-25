@@ -1336,9 +1336,13 @@ impl Inner {
             .is_some_and(|file| self.file_lacks(&file, name))
     }
 
-    /// Whether `file` can be read and exports no `name`.
+    /// Whether `file` can be read and exports no `name`. ngtsc can't tell for a module with an
+    /// `export =`, or of JSON.
     fn file_lacks(&self, file: &str, name: &str) -> bool {
-        self.value_facts(file).is_some()
+        !file.ends_with(".json")
+            && self
+                .value_facts(file)
+                .is_some_and(|facts| facts.shape.as_ref().is_none_or(|shape| !shape.opaque))
             && self.value_export(file, name, &mut FxHashSet::default()).is_none()
     }
 

@@ -393,3 +393,21 @@ fn a_declaration_file_exports_what_it_declares() {
         assert_eq!(errors(&result), expected.into_iter().collect::<Vec<_>>(), "{rest}");
     }
 }
+
+/// ngtsc can't tell what a module with `export =`, or of JSON, doesn't export.
+#[test]
+fn a_module_that_is_one_value_has_no_known_exports() {
+    let dir = consts();
+    let types = "declare namespace N { const Z: \"z-z\"; }\nexport = N;\n";
+    write(&dir, "node_modules/one/index.d.ts", types);
+    write(&dir, "src/value.json", r#"{"sel": "j-j"}"#);
+    write(&dir, "src/list.json", r#"["sel"]"#);
+    for module in ["one", "./value.json", "./list.json"] {
+        let source = format!(
+            "import * as one from '{module}';\n\
+             @Component({{selector: one.Z, template: ''}}) export class A {{}}"
+        );
+        let expected = [format!("selector must be a string {UNKNOWN}")];
+        assert_eq!(errors(&transform(&dir, None, &source)), expected, "{module}");
+    }
+}

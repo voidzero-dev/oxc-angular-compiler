@@ -2119,6 +2119,7 @@ impl<'a> Value<'a> {
                     .join(", ")
             ),
             Value::Module { .. } => "(module)".into(),
+            Value::Forward(value) => value.describe_to(depth),
             _ if self.is_foreign_module() => "(module)".into(),
             _ if self.is_dynamic() => "(not statically analyzable)".into(),
             Value::Reference { name, .. } => {
@@ -2126,15 +2127,14 @@ impl<'a> Value<'a> {
             }
             Value::Enum { name, .. } => name.clone(),
             Value::Builtin(_) => "Function".into(),
-            Value::Dynamic | Value::Forward(_) | Value::Function(_) => {
-                "(not statically analyzable)".into()
-            }
+            Value::Dynamic | Value::Function(_) => "(not statically analyzable)".into(),
         }
     }
 
     /// The chained line ngtsc's `createValueHasWrongTypeError` adds after a message.
     pub(crate) fn wrong_type_suffix(&self) -> String {
         match self {
+            Value::Forward(value) => value.wrong_type_suffix(),
             Value::Function(_) => " Value could not be determined statically.".into(),
             _ if self.is_dynamic() => " Value could not be determined statically.".into(),
             Value::Reference { name, .. } if !self.is_foreign_module() => {

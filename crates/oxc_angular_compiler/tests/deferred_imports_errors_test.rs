@@ -435,6 +435,15 @@ fn a_class_is_no_list() {
         let source = app(import, &format!("imports: {value}"), "");
         assert_eq!(errors(&source), [error(value, IMPORTS, is)]);
     }
+    // Inside of a value too, `forwardRef` is the class.
+    let source = app(import, "deferredImports: [forwardRef(() => A)]", "");
+    let is = "of type '[A]'";
+    assert_eq!(errors(&source), [error("[forwardRef(() => A)]", BLOCKS, is)]);
+    let source = app(import, "deferredImports: {b: forwardRef(() => A)}", "");
+    let older = "'deferredImports' must be an array of components, directives, or pipes.";
+    let is = "of type '{ b: A }'";
+    let expected = [error("{b: forwardRef(() => A)}", older, is)];
+    assert_eq!(errors_with(&source, &version("21.2.0")), expected);
     for value in ["a.LIST", "LIST", "VALUES.list"] {
         let import = "import {LIST, VALUES} from './a';\nimport * as a from './a';";
         assert_eq!(errors(&app(import, &format!("imports: {value}"), "")), [""; 0]);
