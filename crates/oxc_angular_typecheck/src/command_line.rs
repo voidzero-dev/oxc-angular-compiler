@@ -11,7 +11,9 @@ use tsrs_vfs::{FS, bundled};
 
 use crate::config::{ConfigHost, without_place};
 use crate::diagnostic::Diagnostic;
+use crate::library::InstalledTypeScript;
 use crate::overlay::{Overlay, OverlayFs};
+use crate::own_parsing::name_known_values;
 
 /// The options that ngc reads itself. What TypeScript says about them does not count.
 const NGC_OPTIONS: [&str; 5] = ["i18nFile", "i18nFormat", "locale", "missingTranslation", "watch"];
@@ -32,7 +34,7 @@ impl CommandLine {
     /// Reads arguments. Relative paths in them start at `current_directory`.
     pub fn parse(arguments: &[String], current_directory: &str, files: &Arc<Overlay>) -> Self {
         let fs: Arc<dyn FS> = Arc::new(bundled::wrap_fs(OverlayFs(Arc::clone(files))));
-        let host = ConfigHost::new(fs, current_directory);
+        let host = ConfigHost::new(Arc::clone(&fs), current_directory);
         let region = Region::new(64 << 10);
         // Nothing of the region is left in the result.
         let _scope = region.enter();
@@ -49,7 +51,24 @@ impl CommandLine {
             !error.message.next.is_empty()
                 || !NGC_OPTIONS.iter().any(|name| error.message.text.contains(name))
         });
-        Self { project: host.absolute_path(project), errors: errors.collect(), options }
+        let mut errors: Vec<_> = errors.collect();
+        let project = host.absolute_path(project);
+        if errors.iter().any(|error| error.code == 6046) {
+            let typescript = InstalledTypeScript::find(&project, &*fs);
+            name_known_values(typescript.map_or((6, 0), |it| it.version), &mut errors);
+        }
+        for error in errors.iter_mut().filter(|error| error.code == 5083) {
+            // As the argument names it.
+            let names = arguments.iter().filter_map(|argument| argument.strip_prefix('@'));
+            let is_missing = |name: &&str| {
+                let path = host.absolute_path(name);
+                error.message.text.split('\'').nth(1).is_some_and(|missing| missing == path)
+            };
+            if let Some(name) = names.into_iter().find(is_missing) {
+                error.message.text = format!("Cannot read file '{name}'.");
+            }
+        }
+        Self { project, errors, options }
     }
 
     /// The path of the tsconfig that [`Config::read`](crate::config::Config::read) reads for
@@ -72,6 +91,9 @@ mod tests {
         files.set("/work/app/tsconfig.json", "{}");
         files.set("/work/tsconfig.app.json", "{}");
         files.set("/work/args.txt", "--strict -p app");
+        files.set("/work/old/tsconfig.json", "{}");
+        let typescript = r#"{ "name": "typescript", "version": "5.6.3" }"#;
+        files.set("/work/old/node_modules/typescript/package.json", typescript);
         files
     }
 
@@ -109,11 +131,24 @@ mod tests {
     }
 
     #[test]
+    fn names_values_of_the_installed_typescript() {
+        let values = |project: &str| {
+            let mut errors = parse(&["-p", project, "--target", "es1"]).errors;
+            errors.remove(0).message.text
+        };
+        assert!(values("app").ends_with("'es2025', 'esnext'."), "{}", values("app"));
+        assert!(values("old").ends_with("'es2023', 'esnext'."), "{}", values("old"));
+    }
+
+    #[test]
     fn reports_what_ngc_reports() {
         const NONE: [i32; 0] = [];
         assert_eq!(codes(&["--strictTemplates"]), [5023]);
         assert_eq!(codes(&["--project"]), [6044]);
         assert_eq!(codes(&["--target", "es1"]), [6046]);
+        // As the argument names it.
+        let missing = &parse(&["@missing.txt"]).errors[0].message.text;
+        assert_eq!(missing, "Cannot read file 'missing.txt'.");
         // Those of ngc itself.
         assert_eq!(codes(&["-w", "--i18nFile", "a.xlf", "--missingTranslation=error"]), NONE);
         assert_eq!(codes(&["--watch=false", "--no-watch", "--locale"]), NONE);

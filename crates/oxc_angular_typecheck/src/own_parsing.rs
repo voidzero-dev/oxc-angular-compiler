@@ -74,15 +74,7 @@ impl OwnParsing {
     /// Makes the errors of TypeScript 7 about options and their values those of another version, which
     /// does not know all of them.
     pub fn follow(&self, version: TypeScriptVersion, errors: &mut Vec<Diagnostic>) {
-        for error in &mut *errors {
-            if let 6046 = error.code
-                && let Some(option) = error.message.text.split('\'').nth(1)
-                && let Some(option) = option.strip_prefix("--")
-                && let Some(option) = GrowingOption::ALL.into_iter().find(|it| it.name() == option)
-            {
-                *error = option.unknown_value(version);
-            }
-        }
+        name_known_values(version, errors);
         let unknown = self.newer.iter().filter(|(_, since)| version < *since);
         errors.extend(unknown.map(|(newer, _)| match newer {
             Newer::Option(name) => {
@@ -138,6 +130,19 @@ impl OwnParsing {
         let empty = "Compiler option 'extends' cannot be given an empty string.";
         let empty = Diagnostic::global(18051, Category::Error, empty);
         errors.splice(..0, std::iter::repeat_n(empty, self.empty_extends));
+    }
+}
+
+/// Names the values that a version knows in the errors about unknown values.
+pub fn name_known_values(version: TypeScriptVersion, errors: &mut [Diagnostic]) {
+    for error in errors {
+        if let 6046 = error.code
+            && let Some(option) = error.message.text.split('\'').nth(1)
+            && let Some(option) = option.strip_prefix("--")
+            && let Some(option) = GrowingOption::ALL.into_iter().find(|it| it.name() == option)
+        {
+            *error = option.unknown_value(version);
+        }
     }
 }
 
