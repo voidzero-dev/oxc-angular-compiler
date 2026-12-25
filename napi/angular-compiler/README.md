@@ -628,17 +628,25 @@ It checks like the `@angular/core` that is installed for the project does, from
 Angular 19 to 22. Files are never written, with or without `--noEmit`.
 
 For the sources of [angular/components](https://github.com/angular/components),
-`oxc-ngc` took 1.2 s of CPU time and 270 MiB of memory, `ngc` 15 s and 600 MiB, for
+`oxc-ngc` took 1.2 s of CPU time and 280 MiB of memory, `ngc` 14 s and 600 MiB, for
 the same text (Linux x64, Node.js 22, Angular 22.3).
 
 TypeScript 7 decides about types (the port [tsrs](https://crates.io/crates/tsrs_core),
 which is in the binding), not the `typescript` that is installed. Some messages
-have other words than those of TypeScript 6. Options that TypeScript 7 no longer
-has, such as `baseUrl`, `outFile`, `downlevelIteration`, `target: ES5`,
-`module: AMD` and `moduleResolution: node10`, are the errors that they are in
-TypeScript 6, unless the tsconfig has `"ignoreDeprecations": "6.0"`. With that they
-work as before, but `target: ES5` is checked as `ES2015`, and `alwaysStrict`,
-`esModuleInterop` and `allowSyntheticDefaultImports` as if they were `true`.
+have other words than those of TypeScript 5 and 6, and some code that passes there
+has an error in TypeScript 7. The defaults of options are those of the TypeScript
+that is installed.
+
+Options that TypeScript 7 no longer has, such as `baseUrl`, `outFile`,
+`downlevelIteration`, `target: ES5`, `module: AMD` and `moduleResolution: node10`,
+work as before if TypeScript 5 is installed. With TypeScript 6 they are the errors
+that they are there, unless the tsconfig has `"ignoreDeprecations": "6.0"`. But
+`target: ES5` is checked as `ES2015`, and `alwaysStrict`, `esModuleInterop` and
+`allowSyntheticDefaultImports` as if they were `true`: without `esModuleInterop`,
+what a call of an `import * as name` returns is `any`.
+
+A generic directive whose type parameter extends a type that its file does not
+export is checked with `any` for its type parameters.
 
 ### From JavaScript
 
