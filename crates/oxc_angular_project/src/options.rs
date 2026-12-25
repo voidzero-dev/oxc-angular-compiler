@@ -33,6 +33,8 @@ pub struct Options {
     pub generates_deep_reexports: bool,
     /// `_enableSelectorless`.
     pub enable_selectorless: bool,
+    /// `typeCheckHostBindings`: the type check looks at directives too, not only at components.
+    pub checks_host_bindings: bool,
     /// The absolute `rootDirs` of the tsconfig. If it has them, ngtsc writes the import of a file
     /// in one of them relative to these (`LogicalProjectStrategy`).
     pub root_dirs: Vec<String>,

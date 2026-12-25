@@ -6,7 +6,9 @@
 
 use std::fmt::Write as _;
 
-use crate::errors::errors;
+use oxc_angular_project::options::Options;
+
+use crate::errors::{errors, errors_with};
 
 /// The errors of a file.
 fn errors_of(text: &str) -> Vec<String> {
@@ -437,4 +439,71 @@ fn a_deep_value_does_not_need_itself() {
         let found = errors_of(&format!("@Directive() export class D {{}}\n{file}"));
         wrong.compare(&file[..60], &found, &[]);
     }
+}
+
+/// `HostDirectivesResolver` does not end for a directive that is its own host directive. The type
+/// check of a component asks for those that its template can use; with `typeCheckHostBindings`,
+/// which is on since version 21, that of each directive asks for its own.
+#[test]
+fn a_directive_can_be_its_own_host_directive() {
+    let mut wrong = Wrong::default();
+    let own =
+        "@Directive({selector: '[a]', hostDirectives: [forwardRef(() => A)]}) export class A {}";
+    let text = "[forwardRef(() => A)]";
+    let is_component = "a.ts: 2015 `C` Host directive C cannot be a component";
+    for (classes, of_directives, of_components) in [
+        (own.to_owned(), vec![text], vec![]),
+        (
+            format!("{own}\n@Component({{template: '', imports: [A]}}) export class C {{}}"),
+            vec![text],
+            vec!["C"],
+        ),
+        (
+            format!(
+                "{own}\n@NgModule({{imports: [A], exports: [A]}}) export class M {{}}\n\
+                     @Component({{template: '', imports: [M]}}) export class C {{}}"
+            ),
+            vec![text],
+            vec!["C"],
+        ),
+        (
+            "@Directive({hostDirectives: [forwardRef(() => B)]}) export class A {}\n\
+             @Directive({hostDirectives: [A]}) export class B {}"
+                .into(),
+            vec!["[forwardRef(() => B)]", "[A]"],
+            vec![],
+        ),
+        // It inherits them.
+        (
+            "@Directive({hostDirectives: [forwardRef(() => B)]}) export class A {}\n\
+             @Directive({}) export class B extends A {}"
+                .into(),
+            vec!["[forwardRef(() => B)]", "B"],
+            vec![],
+        ),
+        (
+            format!("{own}\n@Component({{template: '', hostDirectives: [A]}}) export class C {{}}"),
+            vec![text, "[A]"],
+            vec!["[A]"],
+        ),
+        // Twice is not in itself.
+        (
+            "@Directive({}) export class A {}\n\
+             @Directive({hostDirectives: [A]}) export class B {}\n\
+             @Directive({hostDirectives: [A, B]}) export class C {}"
+                .into(),
+            vec![],
+            vec![],
+        ),
+    ] {
+        for (checks_host_bindings, places) in [(true, of_directives), (false, of_components)] {
+            let options = Options { checks_host_bindings, ..Options::default() };
+            let found = errors_with(&options, &[("a.ts", &classes)]);
+            let expected: Vec<_> = places.iter().map(|place| circle("a.ts", place)).collect();
+            wrong.compare(&classes, &found, &expected);
+        }
+    }
+    let class =
+        "@Component({template: '', hostDirectives: [forwardRef(() => C)]}) export class C {}";
+    wrong.compare(class, &errors_of(class), &[is_component.to_owned()]);
 }

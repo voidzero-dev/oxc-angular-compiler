@@ -51,6 +51,24 @@ pub(super) fn resolve<'p>(
     results
 }
 
+/// Whether the host directives of a directive lead to one that is its own, directly or through
+/// others. `path` has the directives that lead here.
+pub(super) fn is_circular(
+    registry: &Registry<'_>,
+    class: ClassId,
+    path: &mut Vec<ClassId>,
+) -> bool {
+    let hosts = registry.directive(class).and_then(|meta| meta.host_directives.as_deref());
+    let Some(hosts) = hosts.filter(|hosts| !hosts.is_empty()) else { return false };
+    if path.contains(&class) {
+        return true;
+    }
+    path.push(class);
+    let is_circular = hosts.iter().any(|host| is_circular(registry, host.directive.class, path));
+    path.pop();
+    is_circular
+}
+
 /// `walkHostDirectives`. `path` has the directives that lead here. One that is its own host
 /// directive is left out the second time; upstream does not end.
 fn walk<'p>(

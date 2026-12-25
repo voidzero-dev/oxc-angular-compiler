@@ -17,7 +17,7 @@ use super::explained;
 use super::values::Resolved;
 use super::{
     ComponentScope, Dependency, DependencyKind, EmitInto, HostDirective, ImportFlags, NeededImport,
-    NgModuleScope, Registry, ResolvedBase,
+    NgModuleScope, Registry, ResolvedBase, host_directives,
 };
 use crate::diagnostics::{Diagnostic, RelatedInformation, UNKNOWN_ERROR_CODE};
 use crate::ids::{ClassId, FileId};
@@ -299,18 +299,7 @@ impl<'p> Registry<'p> {
         is_used: &dyn Fn(ClassId) -> bool,
     ) -> Option<Diagnostic> {
         let into = EmitInto::SourceFile(component.file);
-        let scope: Vec<&Dependency<'p>> = match self.component_scope(component)? {
-            ComponentScope::NgModule(ng_module) => {
-                let scope = self.ng_module_scope(*ng_module)?.compilation.as_ref()?;
-                scope.dependencies.iter().collect()
-            }
-            ComponentScope::Standalone(scope) => {
-                scope.deferred_dependencies.iter().chain(&scope.dependencies).collect()
-            }
-            ComponentScope::Selectorless(scope) => {
-                scope.dependencies.iter().map(|(_, dependency)| dependency).collect()
-            }
-        };
+        let scope = self.scope_dependencies(component)?;
         let is_pipe = |dependency: &&Dependency<'p>| dependency.kind == DependencyKind::Pipe;
         let (pipes, others): (Vec<_>, Vec<_>) = scope.into_iter().partition(is_pipe);
         others.into_iter().chain(pipes).find_map(|dependency| {
@@ -324,6 +313,22 @@ impl<'p> Registry<'p> {
             let kind = if is_ng_module { "NgModule" } else { ClassKind::of(self, class)?.name() };
             let range = self.class(component).place.0.name;
             Some(self.unable_to_import(class, kind, (component.file, range), &reason))
+        })
+    }
+
+    /// What a component has in its scope.
+    fn scope_dependencies(&self, component: ClassId) -> Option<Vec<&Dependency<'p>>> {
+        Some(match self.component_scope(component)? {
+            ComponentScope::NgModule(ng_module) => {
+                let scope = self.ng_module_scope(*ng_module)?.compilation.as_ref()?;
+                scope.dependencies.iter().collect()
+            }
+            ComponentScope::Standalone(scope) => {
+                scope.deferred_dependencies.iter().chain(&scope.dependencies).collect()
+            }
+            ComponentScope::Selectorless(scope) => {
+                scope.dependencies.iter().map(|(_, dependency)| dependency).collect()
+            }
         })
     }
 
@@ -708,10 +713,38 @@ impl<'p> Registry<'p> {
             {
                 self.validate_host_directives(class, origin, hosts, diagnostics);
             }
+            if diagnostics.is_empty() {
+                diagnostics.extend(self.circular_host_directive(class));
+            }
         }
         if !is_local && self.pipe(class).is_some() {
             diagnostics.extend(self.duplicate_declaration(class));
         }
+    }
+
+    /// The error if the type check of a class meets a directive that is its own host directive:
+    /// `HostDirectivesResolver` does not end. A component meets those that its template can use.
+    fn circular_host_directive(&self, class: ClassId) -> Option<Diagnostic> {
+        let is_circular = |class| host_directives::is_circular(self, class, &mut Vec::new());
+        let directive = self.class(class).directive.as_deref()?;
+        let checks_all = self.project().options().checks_host_bindings;
+        if (checks_all || directive.component.is_some()) && is_circular(class) {
+            let place = directive.host_directives.as_ref().map(|expression| expression.place.0);
+            let place = place.unwrap_or(self.class(class).place.0.name);
+            let error = self.at_name(class, UNKNOWN_ERROR_CODE, MAX_CALL_STACK_ERROR.to_owned());
+            return Some(Diagnostic { range: place, ..error });
+        }
+        // Otherwise the directive has the error.
+        if checks_all || directive.component.is_none() {
+            return None;
+        }
+        let mut dependencies = self.scope_dependencies(class)?.into_iter();
+        dependencies
+            .any(|dependency| {
+                dependency.kind == DependencyKind::Directive
+                    && is_circular(dependency.reference.class)
+            })
+            .then(|| self.at_name(class, UNKNOWN_ERROR_CODE, MAX_CALL_STACK_ERROR.to_owned()))
     }
 
     /// The error for a class that inherits a constructor with parameters that nobody can inject
