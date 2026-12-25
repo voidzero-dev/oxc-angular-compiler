@@ -25,9 +25,9 @@ use super::tcb_util::{finish_type_parameter, generate_tcb_type_parameters};
 use super::type_constructor::requires_inline_type_ctor;
 use super::type_parameter_emitter::{can_emit_type_parameters, emit_type_parameter};
 use crate::api::{
-    AddedTypeCtor, TcbComponentMetadata, TcbDirectiveMetadata, TcbEnvironment, TcbInputMapping, TcbPipeMetadata,
-    TcbReferenceMetadata, TcbTypeCheckBlockMetadata, TcbTypeParameter, TemplateGuardMeta,
-    TemplateGuardType, TypeCheckId, TypeCheckingConfig,
+    AddedTypeCtor, TcbComponentMetadata, TcbDirectiveMetadata, TcbEnvironment, TcbInputMapping,
+    TcbPipeMetadata, TcbReferenceMetadata, TcbTypeCheckBlockMetadata, TcbTypeParameter,
+    TemplateGuardMeta, TemplateGuardType, TypeCheckId, TypeCheckingConfig,
 };
 use crate::oob::OutOfBandDiagnosticRecorder;
 use crate::ops::codegen::TcbExpr;

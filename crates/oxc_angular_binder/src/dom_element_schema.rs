@@ -549,8 +549,19 @@ impl DomElementSchemaRegistry {
 
     /// Why a property may not be bound: the message for `on*` properties.
     pub fn validate_property(self, name: &str) -> Option<String> {
-        let is_known = self.changes.has(Change::EventPropertyErrors);
-        let event = is_known.then(|| event_of_handler(name))??;
+        if !self.changes.has(Change::EventPropertyErrors) {
+            return None;
+        }
+        let mut local_name = name;
+        if self.changes.has(Change::LocalNamesOfEventProperties) {
+            if name.starts_with(':') {
+                return Some(format!(
+                    "Invalid property name '{name}'. Property names cannot start with a colon."
+                ));
+            }
+            local_name = name.rsplit(':').next().unwrap_or(name);
+        }
+        let event = event_of_handler(local_name)?;
         Some(format!(
             "Binding to event property '{name}' is disallowed for security reasons, \
              please use ({event})=...\n\

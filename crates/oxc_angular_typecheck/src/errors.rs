@@ -74,9 +74,10 @@ pub mod code {
 /// Whether there is a guide for the error: its member of `ErrorCode` is negative.
 fn has_guide(code: u32, changes: Changes) -> bool {
     match code {
-        1001 | 2003 | 2009 | 3003 | 6100 | 8001 | 8002 | 8003 | 8011 | 8023 | 8024 => {
+        1001 | 2003 | 2009 | 3003 | 6100 | 8001 | 8002 | 8003 | 8023 | 8024 => {
             changes.has(Change::GuideLinks)
         }
+        8011 => changes.has(Change::GuideOfContentProjection),
         8022 => changes.has(Change::FormFieldGuide),
         _ => false,
     }

@@ -84,6 +84,8 @@ changes! {
     /// Most errors with a guide link to it. The codes of those have a sign since then, from which
     /// `ngErrorCode` made `-99` before (45ebb127e).
     GuideLinks: release(22, 1, 3), next(22, 2, 3);
+    /// And NG8011 has one.
+    GuideOfContentProjection: release(22, 2, 1), next(22, 3, 0);
     /// NG8022 has a guide (36f3bfab9).
     FormFieldGuide: rc(22, 3, 0);
     /// A name that a template cannot read is looked for in the file and the globals (d23638457).
@@ -182,6 +184,8 @@ changes! {
     SearchElement: release(19, 2, 7), next(20, 0, 7);
     /// `[onclick]` and the like are errors in the type check too (5b421c61c).
     EventPropertyErrors: release(20, 3, 20), release(21, 2, 13), next(22, 0, 12);
+    /// `[foo:onclick]` is such an error too.
+    LocalNamesOfEventProperties: rc(22, 3, 0);
     /// The namespace of a tag name is no part of it, except for `svg` and `math` (4d79a52b2).
     NamespacesOfTagNames: release(19, 2, 23), release(20, 3, 22), release(21, 2, 15), rc(22, 0, 2);
     /// `<geolocation>` (11834a427).
@@ -241,6 +245,8 @@ changes! {
 
     // Blocks of host bindings and events.
 
+    /// `[animate.enter]` and `(animate.enter)` in `host` are no property and no event.
+    AnimationsInHostBindings: next(20, 2, 2);
     /// `@HostListener` and `host` can listen to the outputs of the class itself (fb1fc823c).
     HostListenersOfOwnOutputs: release(20, 1, 5), next(20, 2, 4);
     /// The target of an event of a void element is that element (527bd778a).
@@ -273,6 +279,8 @@ changes! {
 
     // Blocks of templates.
 
+    /// The error of a wrong parameter of `@for` does not call it a "paramater".
+    SpellingOfLoopParameters: release(19, 0, 6);
     /// A pipe in the `track` expression of a loop is an error of the template, and not only of its
     /// instructions (62cda789a).
     RejectsPipesInTrack: release(20, 3, 5), next(21, 0, 8);

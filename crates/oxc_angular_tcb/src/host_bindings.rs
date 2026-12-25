@@ -212,7 +212,7 @@ impl<'a> NodeBuilder<'a> {
         };
 
         if let Some(name) = key.text.strip_prefix('[').and_then(|text| text.strip_suffix(']')) {
-            let (name, binding_type) = infer_bound_attribute(name);
+            let (name, binding_type) = infer_bound_attribute(name, self.changes);
             let text = self.allocator.alloc_str(value.text);
             let mut result = self.parser(value).parse_binding(text, value.source_span);
             if !result.errors.is_empty() || !SimpleExpressionChecker::check(&result.ast).is_empty()
@@ -252,7 +252,9 @@ impl<'a> NodeBuilder<'a> {
                 if let Some(name) = name.strip_prefix('@') {
                     key_span.start += 1;
                     (ParsedEventType::LegacyAnimation, parse_legacy_animation_event_name(name))
-                } else if name.starts_with(ANIMATION_PREFIX) {
+                } else if name.starts_with(ANIMATION_PREFIX)
+                    && self.changes.has(Change::AnimationsInHostBindings)
+                {
                     (ParsedEventType::Animation, parse_event_listener_name(name))
                 } else {
                     (ParsedEventType::Regular, parse_event_listener_name(name))
@@ -303,7 +305,7 @@ impl<'a> NodeBuilder<'a> {
             None => decorator.member_name,
             Some(argument) => *argument.as_string()?,
         };
-        let (name, binding_type) = infer_bound_attribute(name_node.text);
+        let (name, binding_type) = infer_bound_attribute(name_node.text, self.changes);
         let is_at_name = self.changes.has(Change::NamesOfHostBindingDecorators);
         let read_name = if is_at_name { name_node } else { decorator.member_name };
         Some(R3BoundAttribute {
@@ -478,14 +480,14 @@ fn parse_legacy_animation_event_name(name: &str) -> (&str, Option<String>) {
 const ANIMATION_PREFIX: &str = "animate.";
 
 /// Infers the attribute name and binding type of a bound attribute based on its raw name.
-fn infer_bound_attribute(name: &str) -> (&str, BindingType) {
+fn infer_bound_attribute(name: &str, changes: Changes) -> (&str, BindingType) {
     if let Some(name) = name.strip_prefix("attr.") {
         (name, BindingType::Attribute)
     } else if let Some(name) = name.strip_prefix("class.") {
         (name, BindingType::Class)
     } else if let Some(name) = name.strip_prefix("style.") {
         (name, BindingType::Style)
-    } else if name.starts_with(ANIMATION_PREFIX) {
+    } else if name.starts_with(ANIMATION_PREFIX) && changes.has(Change::AnimationsInHostBindings) {
         (name, BindingType::Animation)
     } else if let Some(name) = name.strip_prefix('@') {
         (name, BindingType::LegacyAnimation)

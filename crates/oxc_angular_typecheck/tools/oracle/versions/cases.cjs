@@ -131,6 +131,15 @@ module.exports = [
     options: { angularCompilerOptions: { typeCheckHostBindings: true } },
     files: main('', { metadata: " host: { '[title]': 'missing', '(click)': 'also()' }," }),
   },
+  {
+    name: 'animations in host bindings',
+    changes: ['AnimationsInHostBindings'],
+    options: { angularCompilerOptions: { typeCheckHostBindings: true } },
+    files: main('', {
+      metadata: " host: { '[animate.enter]': 'a', '(animate.leave)': 'b($event)' },",
+      body: "a = ''; b(event: { c: number }) {}",
+    }),
+  },
 
   {
     name: 'options and values of a newer TypeScript',
@@ -463,6 +472,9 @@ export class B {}
 export class M {}
 @Directive({ selector: '' }) export class D {}
 @Pipe({ name: 1 }) export class P {}
+@Component({ selector: 'e-e', template: '@defer (name a) {}', providers: [Other, D] }) export class E {}
+@NgModule({ declarations: [D, P] }) export class N {}
+@NgModule({ declarations: [D, P] }) export class O {}
 @Component({ selector: 'c-c', template: '{{ a b }}' }) export class C {}
 `,
     },
@@ -582,7 +594,7 @@ export class Blocks {}
   },
   {
     name: 'control flow and content projection',
-    changes: ['ContentProjectionByAttribute'],
+    changes: ['ContentProjectionByAttribute', 'GuideOfContentProjection'],
     files: main('<app-box>@if (true) { <b title="a"></b><i></i> }</app-box>', {
       imports: 'Box',
       before: `@Component({ selector: 'app-box', template: '<ng-content select="b"/><ng-content/>' })
@@ -1042,6 +1054,11 @@ export class Main { a = 1; }
     files: main('<b [onclick]="1"></b> <other:b [title]="1"></other:b> <svg:other/>'),
   },
   {
+    name: 'properties with a colon',
+    changes: ['LocalNamesOfEventProperties'],
+    files: main('<b [other:onclick]="1"></b> <b [other:title]="1"></b>'),
+  },
+  {
     name: 'safe navigation',
     changes: [
       'NativeSafeNavigation',
@@ -1097,6 +1114,31 @@ ${[
   })
   .join('')}`,
     },
+  },
+  {
+    name: 'entities',
+    changes: [],
+    files: main(
+      '&#x110041; &#; {{ first }} <b title="&#1114112;">&x1; &half2; {{ second }}</b> &sup2; &frac12;',
+    ),
+  },
+  {
+    name: 'variables of loops',
+    changes: [],
+    files: main(
+      `@for (a of [1]; track a; let b-c = $index) { {{ missing }} }
+@for (a of [1]; track a; let a = $index) { {{ a.toFixed() }} }`,
+    ),
+  },
+  {
+    name: 'unknown variables of loops',
+    changes: [],
+    files: main('@for (a of [1]; track a; let b = $other, c = $index) { {{ b }} {{ c }} }'),
+  },
+  {
+    name: 'parameters of loops',
+    changes: ['SpellingOfLoopParameters'],
+    files: main('@for (a of [1]; track a; track) {}'),
   },
   {
     name: 'syntax of blocks',

@@ -27,9 +27,7 @@ pub fn generate_type_ctor_declaration_fn<'t, 'r: 't>(
     source.push_str(if meta.body { ": " } else { "" });
     push_type_parameters_with_default_types(&mut source, type_params);
     let unwrap_ref = || unwrap_directive_signal_inputs(env);
-    push_type_ctor_parameter(
-        unwrap_ref, meta, node_type_ref, &type_ref_with_generics, &mut source,
-    );
+    push_type_ctor_parameter(unwrap_ref, meta, node_type_ref, &type_ref_with_generics, &mut source);
     source.push_str(if meta.body { " => " } else { ": " });
     source.push_str(&type_ref_with_generics);
     source.push_str(if meta.body { " = null!" } else { "" });

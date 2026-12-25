@@ -764,6 +764,13 @@ pub fn parse_template<'t>(
     if !options.changes.has(Change::RejectsPipesInTrack) {
         errors.retain(|error| error.msg != PIPES_IN_TRACK);
     }
+    if !options.changes.has(Change::SpellingOfLoopParameters) {
+        for error in &mut errors {
+            if let Some(rest) = error.msg.strip_prefix("Unrecognized @for loop parameter") {
+                error.msg = format!("Unrecognized @for loop paramater{rest}");
+            }
+        }
+    }
     let errors = errors.into_iter().map(|error| TemplateParseError {
         span: offsets.span(Span::new(error.span.start.offset, error.span.end.offset)),
         message: error.msg,
@@ -835,7 +842,8 @@ impl<'r> ReferenceEmitter<'r> for ProjectEmitter<'r> {
     fn added_type_ctor(&self, class: ClassId, into: EmitInto) -> Option<(String, String)> {
         let project = self.registry.project();
         let file = project.record(class.file)?;
-        let is_hidden = replaces_source(project.path(class.file)) && self.has_check_file(class.file);
+        let is_hidden =
+            replaces_source(project.path(class.file)) && self.has_check_file(class.file);
         // Next to an `export =` there can be no other export.
         let can_have_exports = file.is_module && file.exports.iter().all(|it| it.name != "export=");
         if is_hidden || !can_have_exports || !self.registry.class(class).is_top_level {
