@@ -152,6 +152,99 @@ module.exports = [
   },
 
   {
+    name: 'values without all properties of what is expected in a template',
+    changes: [],
+    files: {
+      'main.ts': `import { Component, Directive, input, Input } from '@angular/core';
+interface One { one: number }
+interface Many { a: string; b: string; c: string; d: string; e: string; f: string }
+@Directive({ selector: '[of]' })
+export class Of<T extends One> { @Input() of!: T; needs = input.required<One>(); @Input() many!: Many; }
+@Component({
+  selector: 'app-main',
+  imports: [Of],
+  template: \`
+    <p (keydown)="mouse($event)" (click)="one($event)" (input)="one({}); many({ a: '' })"></p>
+    <p [of]="none" [needs]="none" [many]="none" (click)="one((none)); has.call(); has[has.name]()"></p>
+    <p (click)="list(readonly); nested({ one: none }); two({ one: 1 }, none)"></p>
+  \`,
+})
+export class Main {
+  none = {};
+  readonly: readonly number[] = [];
+  has!: { name: 'call'; call(this: One): void };
+  mouse(event: MouseEvent) {}
+  one(value: One) {}
+  many(value: Many) {}
+  list(value: number[]) {}
+  nested(value: { one: One }) {}
+  two(...values: One[]) {}
+}
+`,
+    },
+  },
+
+  {
+    name: 'values without all properties of what is expected',
+    changes: [],
+    files: {
+      'types.ts': `interface One { one: number }
+interface Two { one: number; two: number }
+declare const none: {};
+declare const list: readonly number[];
+declare function one(value: One | undefined, ...others: One[]): void;
+declare function overloaded(value: One): void;
+declare function overloaded(value: One, other: number): void;
+declare function generic<T extends One>(value?: T): (value: T) => void;
+declare function numbers<T extends number[]>(value: T): void;
+declare function callback(value: { (): void; one: number }): void;
+declare function tag(texts: TemplateStringsArray, value: One, other: Two): void;
+declare const has: { call(this: One): void; self: { call(this: One): void } };
+class Made { constructor(value: One) {} }
+class More extends Made { constructor() { super({}); } }
+type Constrained<T extends One = {}, U extends Two = One> = T | U;
+
+one({});
+one(none, none, { one: none });
+one((none));
+one?.(none /* here */);
+one(...[none]);
+new Made({});
+new Made(none as {});
+overloaded({});
+overloaded({}, 1);
+generic<{}>();
+generic<{}>;
+generic<Two>()(none as One);
+numbers(list);
+numbers<readonly number[]>([]);
+callback(() => {});
+callback(() => {
+  return;
+});
+callback(function () {});
+tag\`\${none}\${{ one: 1 }}\`;
+has.call();
+has.self.call();
+has['call']();
+(has).call();
+const a: Constrained<{}> | import('./types').Exported<{}> | undefined = undefined;
+const b = {} satisfies One;
+const c = (none) satisfies Two;
+const d = list satisfies number[];
+const e: One = none;
+const f: number[] = list;
+const g = (): One => none;
+const h = none as One;
+class Kept implements One {}
+class Shown extends (null! as new <T extends One>() => T)<{}> {}
+export type Exported<T extends One> = T;
+export { a, b, c, d, e, f, g, h, More, Kept, Shown };
+`,
+    },
+  },
+
+  {
     // The check file of `main.mts` is `main.mts`, so what checks a template does not know its classes.
     name: 'components in modules with the extensions of Node.js',
     changes: [],

@@ -30,6 +30,7 @@ pub mod host;
 mod inclusion;
 mod kept;
 mod library;
+mod missing_heads;
 pub mod overlay;
 mod own_errors;
 mod own_parsing;

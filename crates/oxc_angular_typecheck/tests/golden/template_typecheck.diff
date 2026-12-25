@@ -11,15 +11,6 @@
 +    Type 'UnrelatedType & U' is not assignable to type 'ItemType'.
 +      Property 'id' is missing in type 'UnrelatedType' but required in type 'ItemType'.
 
-### template_typecheck: ngtsc type checking should report an error with pipe bindings
-@@ -1,5 +1,4 @@
--Error TS2345 at /test.ts:221+4: Argument of type '{ name: string; }' is not assignable to parameter of type 'unknown[]'.
--  Type '{ name: string; }' is missing the following properties from type 'unknown[]': length, pop, push, concat, and 25 more.
-+Error TS2740 at /test.ts:221+4: Type '{ name: string; }' is missing the following properties from type 'unknown[]': length, pop, push, concat, and 25 more.
- Error TS2339 at /test.ts:315+14: Property 'does_not_exist' does not exist on type '{ name: string; }'.
- Error TS2345 at /test.ts:394+6: Argument of type 'string' is not assignable to parameter of type 'number'.
- Error TS2554 at /test.ts:468+1: Expected 2 arguments, but got 3.
-
 ### template_typecheck: ngtsc type checking input coercion should type check inputs with transforms referring to an ambient type
 @@ -1,2 +1,2 @@
 -Error TS2322 at /test.ts:597+12: Type 'HTMLDivElement' is not assignable to type 'HTMLInputElement | ElementRef<HTMLInputElement>'.

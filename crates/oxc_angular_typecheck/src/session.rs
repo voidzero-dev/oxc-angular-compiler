@@ -29,6 +29,7 @@ use crate::diagnostic::{Diagnostic, SourceTexts, from_tsrs, sort_and_deduplicate
 use crate::host::{CurrentProgram, ProgramHost};
 use crate::kept::{Before, FileGraph, Found, Kept};
 use crate::library::{InstalledTypeScript, LibraryFs};
+use crate::missing_heads::with_head;
 use crate::overlay::Overlay;
 use crate::own_errors::own_errors;
 use crate::seen::{Seen, SeenFs};
@@ -856,6 +857,9 @@ impl Session {
                 related.any(|related| related.code() == TYPE_ORIGINATES_AT_THIS_IMPORT)
             };
             diagnostics.retain(|diagnostic| !is_call_of_import(diagnostic));
+        }
+        for diagnostic in &mut diagnostics {
+            *diagnostic = with_head(file, *diagnostic);
         }
         diagnostics
     }
