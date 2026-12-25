@@ -34,6 +34,8 @@ pub(crate) type TypeScriptVersion = (u32, u32);
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct InstalledTypeScript {
     pub version: TypeScriptVersion,
+    /// The version with all of its parts, for which packages can have files.
+    full_version: String,
     /// The directory of its libraries, if a program is to have these.
     pub library: Option<String>,
     /// Whether imports follow the `exports` of a package. They do not with `moduleResolution: node10`,
@@ -58,11 +60,13 @@ impl InstalledTypeScript {
             return None;
         };
         let mut numbers = version.split('.').map(str::parse);
+        let full_version = version.clone();
         let version = (numbers.next()?.ok()?, numbers.next()?.ok()?);
         // Errors name the real path, as the one that Node.js runs.
         let library = format!("{}/lib", fs.realpath(&package));
         let has_library = version < (7, 0) && fs.file_exists(&format!("{library}/lib.d.ts"));
-        Some(Self { version, library: has_library.then_some(library), knows_exports: true })
+        let library = has_library.then_some(library);
+        Some(Self { version, full_version, library, knows_exports: true })
     }
 }
 
@@ -162,13 +166,15 @@ fn feature_of(name: &str) -> Option<(&str, &str)> {
 }
 
 /// Writes into a `package.json` what of it is for a version of TypeScript.
-fn package_json_for(version: TypeScriptVersion, mut text: String) -> String {
+fn package_json_for(version: &str, mut text: String) -> String {
     let has_versions = text.contains("\"typesVersions\"");
     let has_conditions = text.contains("\"types@");
     if !has_versions && !has_conditions {
         return text;
     }
-    let version = semver::must_parse(&format!("{}.{}.0", version.0, version.1));
+    let Ok(version) = semver::try_parse_version(version) else {
+        return text;
+    };
     let is_for = |range: &str| {
         semver::try_parse_version_range(range).is_some_and(|range| range.test(&version))
     };
@@ -266,7 +272,7 @@ impl FS for LibraryFs {
         let text = self.inner.read_file(path)?;
         match &self.typescript {
             Some(typescript) if path.ends_with("/package.json") && typescript.version < (7, 0) => {
-                let text = package_json_for(typescript.version, text);
+                let text = package_json_for(&typescript.full_version, text);
                 Some(if typescript.knows_exports { text } else { without_exports(text) })
             }
             _ => Some(text),
@@ -385,16 +391,16 @@ interface Array<T> {
             let fields = tsrs_module::packagejson::parse(&text).unwrap();
             super::json_of(&fields.types_versions)
         };
-        assert_eq!(versions((5, 6)), r#"{ "*": { "*": ["ts5.6/*"] } }"#);
-        assert_eq!(versions((5, 7)), r#"{ "*": { "\"\\": ["b", null] } }"#);
-        assert_eq!(versions((5, 8)), "{  }");
+        assert_eq!(versions("5.6.3"), r#"{ "*": { "*": ["ts5.6/*"] } }"#);
+        assert_eq!(versions("5.7.0"), r#"{ "*": { "\"\\": ["b", null] } }"#);
+        assert_eq!(versions("5.8.0"), "{  }");
         let text = r#"{ "exports": { "types@<5.7": "a", "types@>=5.7": "b", "types": "c" } }"#;
         assert_eq!(
-            package_json_for((5, 6), text.to_string()),
+            package_json_for("5.6.3", text.to_string()),
             r#"{ "exports": { "types@*": "a", "types@<0": "b", "types": "c" } }"#
         );
         for text in [r#"{ "types": "a" }"#, r#"{ "typesVersions": 1 }"#, r#""typesVersions""#] {
-            assert_eq!(package_json_for((5, 6), text.to_string()), text);
+            assert_eq!(package_json_for("5.6.3", text.to_string()), text);
         }
     }
 }

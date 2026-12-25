@@ -1253,7 +1253,7 @@ export class Main { list = [some]; name: boolean = some; }
             ("src/main.ts", main),
             (
                 "node_modules/some/package.json",
-                r#"{ "types": "new.d.ts", "typesVersions": { "<5.7": { "*": ["old.d.ts"] } } }"#,
+                r#"{ "types": "new.d.ts", "typesVersions": { "<=5.7.2": { "*": ["old.d.ts"] } } }"#,
             ),
             ("node_modules/some/new.d.ts", "export declare const some: string;\n"),
             ("node_modules/some/old.d.ts", "export declare const some: number;\n"),
@@ -1274,7 +1274,7 @@ interface Array<T> { [index: number]: T; special: T }
     watched.write("node_modules/typescript/lib/lib.dom.d.ts", "");
     watched.write(library, types);
     watched.write(manifest, package("5.7.3"));
-    let found = watched.follow("the libraries of TypeScript 5.7", &["node_modules/typescript"]);
+    let found = watched.follow("the libraries of TypeScript 5.7.3", &["node_modules/typescript"]);
     expect_codes(&found, &["Type 'string' is not assignable"], &["TS2339", "TS2318"]);
     watched.write(library, types.replace("special", "other"));
     let found = watched.follow("a library", &[library]);
@@ -1283,8 +1283,8 @@ interface Array<T> { [index: number]: T; special: T }
     watched.follow("the library again", &[library]);
 
     // The same files, but for another version.
-    watched.write(manifest, package("5.6.3"));
-    let found = watched.follow("TypeScript 5.6", &[manifest]);
+    watched.write(manifest, package("5.7.2"));
+    let found = watched.follow("TypeScript 5.7.2", &[manifest]);
     expect_codes(&found, &["Type 'number' is not assignable"], &["TS2339", "TS2318"]);
     watched.write(manifest, package("7.0.2"));
     let found = watched.follow("TypeScript 7", &[manifest]);
