@@ -1007,7 +1007,7 @@ describe('angular() dts plugin (#104)', () => {
         const other = [{ fileName: 'b.d.ts', mapSource: join(dir, 'link/src/b.ts') }]
         expect(matchDtsSources(other, [join(dir, 'real/src/a.ts')])).toEqual([undefined])
       } finally {
-        rmSync(dir, { recursive: true, force: true })
+        rmSync(dir, { recursive: true, force: true, maxRetries: 5 })
       }
     })
 
@@ -1077,7 +1077,7 @@ describe('angular() dts plugin (#104)', () => {
       root = realpathSync.native(mkdtempSync(join(tmpdir(), 'oxc-angular-dts-')))
     })
     afterEach(() => {
-      rmSync(root, { recursive: true, force: true })
+      rmSync(root, { recursive: true, force: true, maxRetries: 5 })
     })
 
     function write(file: string, content: string) {
@@ -1357,7 +1357,7 @@ describe('angular() dts plugin (#104)', () => {
         cwd = realpathSync.native(mkdtempSync(join(tmpdir(), 'oxc-angular-tsdown-')))
       })
       afterEach(() => {
-        rmSync(cwd, { recursive: true, force: true })
+        rmSync(cwd, { recursive: true, force: true, maxRetries: 5 })
       })
 
       // A tsdown whose `mergeConfig` follows tsdown 0.23: `plugins` are

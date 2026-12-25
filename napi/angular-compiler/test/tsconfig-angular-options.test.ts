@@ -14,7 +14,9 @@ import { angularOptionErrors } from '../vite-plugin/utils/angular-options.js'
 import { readAngularCompilerOptions, stripJsonc } from '../vite-plugin/utils/tsconfig.js'
 
 const roots: string[] = []
-afterAll(() => roots.forEach((root) => rmSync(root, { recursive: true, force: true })))
+afterAll(() =>
+  roots.forEach((root) => rmSync(root, { recursive: true, force: true, maxRetries: 5 })),
+)
 
 /** A temp dir holding `files` (path -> contents; objects are written as JSON). */
 function tempRoot(files: Record<string, string | object>): string {

@@ -30,7 +30,7 @@ beforeAll(() => {
 
 afterAll(() => {
   ;(globalThis as any).ngJitMode = previousJitMode
-  rmSync(TMP, { recursive: true, force: true })
+  rmSync(TMP, { recursive: true, force: true, maxRetries: 5 })
 })
 
 /** Angular's linker, as the Angular CLI runs it on libraries. */

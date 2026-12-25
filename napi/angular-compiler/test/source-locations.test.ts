@@ -93,7 +93,7 @@ describe('@oxc-angular/vite project-relative paths', () => {
       const inSource = await transform({ ...options, rootDirs: ['src'] }, link, id)
       expect(inSource).toContain('filePath:"app.component.ts"')
     } finally {
-      rmSync(dir, { recursive: true, force: true })
+      rmSync(dir, { recursive: true, force: true, maxRetries: 5 })
     }
   })
 

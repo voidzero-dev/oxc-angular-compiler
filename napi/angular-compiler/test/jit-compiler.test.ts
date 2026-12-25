@@ -46,7 +46,9 @@ import { angular, type PluginOptions } from '../vite-plugin/index.js'
 const VIRTUAL_IMPORT = "import 'virtual:@oxc-angular/jit-compiler';"
 
 const roots: string[] = []
-afterAll(() => roots.forEach((root) => rmSync(root, { recursive: true, force: true })))
+afterAll(() =>
+  roots.forEach((root) => rmSync(root, { recursive: true, force: true, maxRetries: 5 })),
+)
 
 function tempRoot(prefix: string): string {
   // realpath.native: macOS /var -> /private/var, as Vite reports ids.

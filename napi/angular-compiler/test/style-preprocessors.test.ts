@@ -45,7 +45,7 @@ export class A {}
   }
 })
 
-afterEach(() => rmSync(root, { recursive: true, force: true }))
+afterEach(() => rmSync(root, { recursive: true, force: true, maxRetries: 5 }))
 
 function config(): InlineConfig {
   return {

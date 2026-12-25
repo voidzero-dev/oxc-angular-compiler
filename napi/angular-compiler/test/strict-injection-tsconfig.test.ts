@@ -15,7 +15,9 @@ import { afterAll, describe, expect, it, vi } from 'vitest'
 import { angular, type PluginOptions } from '../vite-plugin/index.js'
 
 const roots: string[] = []
-afterAll(() => roots.forEach((root) => rmSync(root, { recursive: true, force: true })))
+afterAll(() =>
+  roots.forEach((root) => rmSync(root, { recursive: true, force: true, maxRetries: 5 })),
+)
 
 function tempRoot(files: Record<string, object>): string {
   const root = realpathSync.native(mkdtempSync(join(tmpdir(), 'oxc-angular-strict-di-')))

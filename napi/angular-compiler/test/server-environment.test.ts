@@ -27,7 +27,7 @@ afterEach(async () => {
 /** Writes `files` into a new directory. A JSON one is given as its value. */
 function write(files: Record<string, string | object>): string {
   const root = realpathSync.native(mkdtempSync(join(tmpdir(), 'server-environment-')))
-  cleanups.push(() => rmSync(root, { recursive: true, force: true }))
+  cleanups.push(() => rmSync(root, { recursive: true, force: true, maxRetries: 5 }))
   for (const [file, content] of Object.entries(files)) {
     mkdirSync(dirname(join(root, file)), { recursive: true })
     writeFileSync(join(root, file), typeof content === 'string' ? content : JSON.stringify(content))

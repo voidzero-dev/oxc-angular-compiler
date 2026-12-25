@@ -31,7 +31,7 @@ import { angular, type PluginOptions } from '../vite-plugin/index.js'
 const roots: string[] = []
 
 afterEach(() => {
-  for (const root of roots.splice(0)) rmSync(root, { recursive: true, force: true })
+  for (const root of roots.splice(0)) rmSync(root, { recursive: true, force: true, maxRetries: 5 })
 })
 
 /** The installed directory of a package this package depends on. */

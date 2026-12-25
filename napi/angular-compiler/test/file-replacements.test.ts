@@ -13,7 +13,9 @@ import { angular, type PluginOptions } from '../vite-plugin/index.js'
 
 const roots: string[] = []
 // Newest first: a symlink goes before its target, which `rmSync` cannot remove once dangling.
-afterAll(() => roots.reverse().forEach((root) => rmSync(root, { recursive: true, force: true })))
+afterAll(() =>
+  roots.reverse().forEach((root) => rmSync(root, { recursive: true, force: true, maxRetries: 5 })),
+)
 
 /**
  * An app whose `main.ts` reads `environment.ts` (no decorator, like the CLI's

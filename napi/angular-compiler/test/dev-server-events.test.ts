@@ -47,7 +47,7 @@ async function start(
   config: InlineConfig = {},
 ) {
   const root = realpathSync.native(mkdtempSync(join(tmpdir(), 'dev-server-events-')))
-  cleanups.push(() => rmSync(root, { recursive: true, force: true }))
+  cleanups.push(() => rmSync(root, { recursive: true, force: true, maxRetries: 5 }))
   const path = (file: string) => join(root, file)
   const write = (file: string, content: string) => {
     mkdirSync(dirname(path(file)), { recursive: true })

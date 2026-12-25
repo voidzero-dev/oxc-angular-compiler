@@ -86,7 +86,7 @@ beforeAll(() => {
 })
 
 afterAll(() => {
-  rmSync(tempDir, { recursive: true, force: true })
+  rmSync(tempDir, { recursive: true, force: true, maxRetries: 5 })
 })
 
 beforeEach(() => {

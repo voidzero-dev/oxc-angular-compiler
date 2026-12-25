@@ -53,7 +53,7 @@ beforeAll(() => {
 })
 
 afterAll(() => {
-  rmSync(tempDir, { recursive: true, force: true })
+  rmSync(tempDir, { recursive: true, force: true, maxRetries: 5 })
 })
 
 function getAngularPlugin(options: Parameters<typeof angular>[0] = { liveReload: true }) {

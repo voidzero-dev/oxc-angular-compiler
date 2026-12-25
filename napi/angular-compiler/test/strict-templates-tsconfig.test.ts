@@ -13,7 +13,9 @@ import { afterAll, expect, it } from 'vitest'
 import { angular } from '../vite-plugin/index.js'
 
 const roots: string[] = []
-afterAll(() => roots.forEach((root) => rmSync(root, { recursive: true, force: true })))
+afterAll(() =>
+  roots.forEach((root) => rmSync(root, { recursive: true, force: true, maxRetries: 5 })),
+)
 
 const APP = `import {Component} from '@angular/core'
 @Component({selector: 'a-cmp', template: ''}) export class A {}
