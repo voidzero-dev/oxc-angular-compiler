@@ -1534,9 +1534,23 @@ function pluginsOfBuild(options: PluginOptions, shared: SharedState): Plugin[] {
     return (await compileComponentStyle(stylePath, content, styleContextFor(''))).css
   }
 
+  // The same for `stylePath`, a normalized path or `inlineStylesKey`, that a
+  // changed file is a dependency of. If that switched a nested `@use`/`@import`,
+  // the newly loaded file must be tracked, too. Returns whether the CSS of a
+  // component is another one now, or has an error.
+  async function refreshStyle(
+    stylePath: string,
+  ): Promise<(live: LiveComponent | undefined) => boolean> {
+    resourceCache.delete(stylePath)
+    if (stylePath.endsWith(INLINE_STYLES)) {
+      return refreshInlineStyles(stylePath.slice(0, -INLINE_STYLES.length))
+    }
+    const css = await refreshStyleDeps(stylePath)
+    return (live) => css === undefined || live?.resources.get(stylePath) !== css
+  }
+
   // The same for the inline styles that the pages have of the components in
-  // `file`. Returns whether the CSS of a component is another one now, or has an
-  // error.
+  // `file`.
   async function refreshInlineStyles(
     file: string,
   ): Promise<(live: LiveComponent | undefined) => boolean> {
@@ -2563,23 +2577,11 @@ function pluginsOfBuild(options: PluginOptions, shared: SharedState): Plugin[] {
       // Snapshot the owners: refreshStyleDeps mutates the owner sets via
       // registerStyleDeps, and a re-added style would otherwise be
       // visited again during live Set iteration.
-      for (const stylePath of Array.from(styleDepOwners.get(normalizedFile)!)) {
-        resourceCache.delete(stylePath)
-        if (stylePath.endsWith(INLINE_STYLES)) {
-          for (const owner of styleComponentOwners.get(stylePath) ?? []) {
-            if (dispatchChanged(owner, stylePath, await refreshInlineStyles(owner))) {
-              debugHmr('style dep HMR: %s -> inline styles of %s', normalizedFile, owner)
-            }
-          }
-          continue
-        }
-        // Rebuild the owning style's dependency registration: its dep
-        // list includes the edited partial transitively, and if that
-        // partial switched a nested `@use`/`@import`, the newly loaded
-        // file must be tracked here too.
-        const css = await refreshStyleDeps(stylePath)
-        for (const owner of styleComponentOwners.get(normalizePath(stylePath)) ?? []) {
-          if (dispatchOwner(owner, normalizePath(stylePath), css)) {
+      const styles = Array.from(styleDepOwners.get(normalizedFile)!)
+      const refreshed = await Promise.all(styles.map(refreshStyle))
+      for (const [index, stylePath] of styles.entries()) {
+        for (const owner of styleComponentOwners.get(stylePath) ?? []) {
+          if (dispatchChanged(owner, stylePath, refreshed[index]!)) {
             debugHmr('style dep HMR: %s -> %s -> %s', normalizedFile, stylePath, owner)
           }
         }

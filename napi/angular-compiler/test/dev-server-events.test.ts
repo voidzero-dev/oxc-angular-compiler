@@ -1654,6 +1654,49 @@ export class C {}
     expect(await edit('_partial.scss', '$left: 1px;')).toEqual([])
   })
 
+  it('compiles the styles that use a partial at the same time', async () => {
+    let compiling = 0
+    let most = 0
+    let isEdited = false
+    let allStarted = () => {}
+    const plugin = {
+      postcssPlugin: 'wait',
+      async Once() {
+        most = Math.max(most, ++compiling)
+        if (most === 4) allStarted()
+        // One after another, no other one starts.
+        if (isEdited) await Promise.race([started, new Promise((end) => setTimeout(end, 10_000))])
+        compiling--
+      },
+    }
+    const started = new Promise<void>((resolve) => (allStarted = resolve))
+    const style = (name: string) => `@use "./partial"; ${name} { left: partial.$left }`
+    const component = (name: string, styles: string) => `
+      import { Component } from '@angular/core'
+      @Component({ template: '', ${styles} })
+      export class ${name} {}
+    `
+    const { code, edit } = await start(
+      {
+        'a.ts': component('A', `styles: '${style('a')}'`),
+        'b.ts': component('B', `styles: '${style('b')}'`),
+        'c.ts': component('C', "styleUrl: './c.scss'"),
+        'd.ts': component('D', "styleUrl: './d.scss'"),
+        'c.scss': style('c'),
+        'd.scss': style('d'),
+        '_partial.scss': '$left: 1px;',
+      },
+      { inlineStylesExtension: 'scss' },
+      { css: { postcss: { plugins: [plugin] } } },
+    )
+    for (const name of ['a', 'b', 'c', 'd']) await code(`/${name}.ts`)
+    expect(most).toBe(1)
+
+    isEdited = true
+    await edit('_partial.scss', '$left: 2px;')
+    expect(most).toBe(4)
+  })
+
   it('knows what an inline style is built from after an edit that changes nothing', async () => {
     const styles =
       'styles: \'@use "./partial"; a { left: partial.$left; background: url(./b.svg) }\''
