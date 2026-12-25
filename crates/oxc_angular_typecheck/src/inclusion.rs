@@ -16,6 +16,7 @@ use tsrs_diagnostics::{self as messages, Message};
 
 use oxc_angular_tcb::ngtsc::shim::{replaces_source, shim_for};
 
+use crate::config::BUNDLER_FOR_OTHER_MODULES;
 use crate::diagnostic::{
     Category, Diagnostic, Location, MessageChain, SourceTexts, from_tsrs, message_of,
 };
@@ -45,7 +46,8 @@ impl Session {
         let packages = self.files_of_packages();
         // See `misplaced_check_files`.
         let is_kept = |it: &&P<TsDiagnostic>| {
-            !self.is_about_a_guess(it)
+            it.code() != BUNDLER_FOR_OTHER_MODULES
+                && !self.is_about_a_guess(it)
                 && misplaced_file(it).is_none_or(|name| {
                     !self.has_check_file(name) && !packages.contains(&self.path(name))
                 })

@@ -317,8 +317,12 @@ impl Config {
         // The newest that the version of Angular can have.
         let newest = if is_6 { (6, 0) } else { (5, 9) };
         let version = self.installed_typescript.as_ref().map_or(newest, |it| it.version);
-        self.removed_options.clone_from(&self.parsing.removed_options);
+        self.removed_options = self.parsing.removed_options(version);
         self.guesses_root_dir = false;
+        if self.parsing.is_module_none {
+            // It is `UMD` to all that comes, except for its name.
+            options.module = ModuleKind::UMD;
+        }
         if !is_6 {
             use_defaults_of_typescript_5(options);
             if options.root_dir.is_empty() && !options.composite.is_true() {
@@ -333,6 +337,7 @@ impl Config {
         if options.resolve_json_module.is_unknown() && !resolves_json {
             options.resolve_json_module = Tristate::False;
         }
+        verify_modules(options, is_6, self.parsing.is_module_none, &mut deprecations.other);
 
         // `verifyDeprecatedCompilerOptions`, in its order.
         if options.always_strict.is_false() {
@@ -405,6 +410,7 @@ impl Config {
         }
         let module = match options.module {
             ModuleKind::AMD => Some("AMD"),
+            ModuleKind::UMD if self.parsing.is_module_none => Some("None"),
             ModuleKind::UMD => Some("UMD"),
             ModuleKind::SYSTEM => Some("System"),
             _ => None,
@@ -472,6 +478,10 @@ impl Config {
         self.command_line.parsed_config.file_names = command_line.parsed_config.file_names;
     }
 }
+
+/// The error about `moduleResolution: bundler` for modules of a kind that no bundler knows. All of
+/// them are found here, since `bundler` also stands for other kinds of module resolution.
+pub(crate) const BUNDLER_FOR_OTHER_MODULES: i32 = 5095;
 
 /// What `lib.d.ts` refers to, the default for `target: ES5`. No value of `lib` has that name.
 const LIBRARIES_OF_ES5: [&str; 4] =
@@ -586,6 +596,57 @@ fn resolves_json_by_default(options: &CompilerOptions, version: TypeScriptVersio
                 && !(ModuleKind::NODE16..=ModuleKind::NODE_NEXT).contains(&module)
         }
         _ => false,
+    }
+}
+
+/// What `verifyCompilerOptions` says about the module kind and other options, where TypeScript 7 does
+/// not know the module kind or allows more.
+fn verify_modules(
+    options: &CompilerOptions,
+    is_6: bool,
+    is_none: bool,
+    errors: &mut Vec<Diagnostic>,
+) {
+    let mut add = |code, text: &str| errors.push(Diagnostic::global(code, Category::Error, text));
+    let module = options.module;
+    if !options.resolve_json_module.is_false() {
+        if has_classic_resolution(options) {
+            add(
+                5070,
+                "Option '--resolveJsonModule' cannot be specified when 'moduleResolution' is set to 'classic'.",
+            );
+        } else if matches!(module, ModuleKind::UMD | ModuleKind::SYSTEM) {
+            add(
+                5071,
+                "Option '--resolveJsonModule' cannot be specified when 'module' is set to 'none', 'system', or 'umd'.",
+            );
+        }
+    }
+    if options.verbatim_module_syntax.is_true()
+        && matches!(module, ModuleKind::AMD | ModuleKind::UMD | ModuleKind::SYSTEM)
+        && !is_none
+    {
+        add(
+            5105,
+            "Option 'verbatimModuleSyntax' cannot be used when 'module' is set to 'UMD', 'AMD', or 'System'.",
+        );
+    }
+    let bundles = match module {
+        // The default of TypeScript 6 is one of the next.
+        ModuleKind::NONE | ModuleKind::PRESERVE => true,
+        ModuleKind::COMMON_JS => is_6,
+        _ => (ModuleKind::ES2015..=ModuleKind::ES_NEXT).contains(&module),
+    };
+    if options.module_resolution == ModuleResolutionKind::BUNDLER && !bundles {
+        let kinds = if is_6 {
+            "'preserve', 'commonjs', or 'es2015' or later"
+        } else {
+            "'preserve' or to 'es2015' or later"
+        };
+        add(
+            BUNDLER_FOR_OTHER_MODULES,
+            &format!("Option 'bundler' can only be used when 'module' is set to {kinds}."),
+        );
     }
 }
 

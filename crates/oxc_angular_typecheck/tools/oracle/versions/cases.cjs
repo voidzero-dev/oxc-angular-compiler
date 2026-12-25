@@ -265,6 +265,46 @@ export const own = [index, deep];
     files: {},
   },
 
+  ...[
+    ['a bundler for CommonJS modules', { module: 'commonjs' }],
+    ['no kind of modules', { module: 'none' }],
+    [
+      'JSON files with classic resolution',
+      { moduleResolution: 'classic', resolveJsonModule: true },
+    ],
+    [
+      'UMD modules like those of ES2015',
+      {
+        module: 'umd',
+        moduleResolution: 'node10',
+        verbatimModuleSyntax: true,
+        resolveJsonModule: true,
+      },
+    ],
+    [
+      'no values for the options that take a word',
+      {
+        target: '',
+        module: '',
+        moduleResolution: '',
+        lib: [''],
+        jsx: '',
+        newLine: '',
+        moduleDetection: '',
+      },
+    ],
+    ['an unknown jsx', { jsx: 'none' }],
+    ['an unknown module resolution', { moduleResolution: 'webpack' }],
+    ['names of removed options with other letters', { KeyOfStringsOnly: true, charSet: 'a' }],
+    ['the removed option out', { out: 'main.js' }],
+  ].map(([name, compilerOptions]) => ({
+    name,
+    changes: [],
+    hasTypeScript: true,
+    isPrinted: true,
+    options: { compilerOptions },
+    files: { 'main.ts': 'export const main: string = 1;\n' },
+  })),
   {
     name: 'values without all properties of what is expected in a template',
     changes: [],

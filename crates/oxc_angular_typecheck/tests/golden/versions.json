@@ -609,6 +609,299 @@
    ]
  },
  {
+  "name": "a bundler for CommonJS modules",
+  "changes": [],
+  "hasTypeScript": true,
+  "isPrinted": true,
+  "tsconfig": "{\"compilerOptions\":{\"target\":\"es2022\",\"module\":\"commonjs\",\"moduleResolution\":\"bundler\",\"strict\":true,\"noLib\":true,\"experimentalDecorators\":true,\"types\":[]},\"angularCompilerOptions\":{\"strictTemplates\":true},\"files\":[\"lib.d.ts\",\"main.ts\"]}",
+  "files": [
+   ["main.ts","export const main: string = 1;\n"]
+  ],
+  "reports": [
+    {
+     "from": "19.0.5",
+     "to": "21.2.28",
+     "diagnostics": [
+      {"code":5095,"category":"Error","message":"Option 'bundler' can only be used when 'module' is set to 'preserve' or to 'es2015' or later."},
+      "\u001b[91merror\u001b[0m\u001b[90m TS5095: \u001b[0mOption 'bundler' can only be used when 'module' is set to 'preserve' or to 'es2015' or later.\n"
+     ]
+    },
+    {
+     "from": "22.0.8",
+     "to": "22.3.4",
+     "diagnostics": [
+      {"code":2322,"category":"Error","file":"/main.ts","span":[13,4],"message":"Type 'number' is not assignable to type 'string'."},
+      "\u001b[96mmain.ts\u001b[0m:\u001b[93m1\u001b[0m:\u001b[93m14\u001b[0m - \u001b[91merror\u001b[0m\u001b[90m TS2322: \u001b[0mType 'number' is not assignable to type 'string'.\n\n\u001b[7m1\u001b[0m export const main: string = 1;\n\u001b[7m \u001b[0m \u001b[91m             ~~~~\u001b[0m\n"
+     ]
+    }
+   ]
+ },
+ {
+  "name": "no kind of modules",
+  "changes": [],
+  "hasTypeScript": true,
+  "isPrinted": true,
+  "tsconfig": "{\"compilerOptions\":{\"target\":\"es2022\",\"module\":\"none\",\"moduleResolution\":\"bundler\",\"strict\":true,\"noLib\":true,\"experimentalDecorators\":true,\"types\":[]},\"angularCompilerOptions\":{\"strictTemplates\":true},\"files\":[\"lib.d.ts\",\"main.ts\"]}",
+  "files": [
+   ["main.ts","export const main: string = 1;\n"]
+  ],
+  "reports": [
+    {
+     "from": "19.0.5",
+     "to": "21.2.28",
+     "diagnostics": [
+      {"code":5071,"category":"Error","message":"Option '--resolveJsonModule' cannot be specified when 'module' is set to 'none', 'system', or 'umd'."},
+      {"code":5095,"category":"Error","message":"Option 'bundler' can only be used when 'module' is set to 'preserve' or to 'es2015' or later."},
+      "\u001b[91merror\u001b[0m\u001b[90m TS5071: \u001b[0mOption '--resolveJsonModule' cannot be specified when 'module' is set to 'none', 'system', or 'umd'.\n\u001b[91merror\u001b[0m\u001b[90m TS5095: \u001b[0mOption 'bundler' can only be used when 'module' is set to 'preserve' or to 'es2015' or later.\n"
+     ]
+    },
+    {
+     "from": "22.0.8",
+     "to": "22.3.4",
+     "diagnostics": [
+      {"code":5071,"category":"Error","message":"Option '--resolveJsonModule' cannot be specified when 'module' is set to 'none', 'system', or 'umd'."},
+      {"code":5095,"category":"Error","message":"Option 'bundler' can only be used when 'module' is set to 'preserve', 'commonjs', or 'es2015' or later."},
+      {"code":5107,"category":"Error","message":"Option 'module=None' is deprecated and will stop functioning in TypeScript 7.0. Specify compilerOption '\"ignoreDeprecations\": \"6.0\"' to silence this error."},
+      "\u001b[91merror\u001b[0m\u001b[90m TS5071: \u001b[0mOption '--resolveJsonModule' cannot be specified when 'module' is set to 'none', 'system', or 'umd'.\n\u001b[91merror\u001b[0m\u001b[90m TS5095: \u001b[0mOption 'bundler' can only be used when 'module' is set to 'preserve', 'commonjs', or 'es2015' or later.\n\u001b[91merror\u001b[0m\u001b[90m TS5107: \u001b[0mOption 'module=None' is deprecated and will stop functioning in TypeScript 7.0. Specify compilerOption '\"ignoreDeprecations\": \"6.0\"' to silence this error.\n"
+     ]
+    }
+   ]
+ },
+ {
+  "name": "JSON files with classic resolution",
+  "changes": [],
+  "hasTypeScript": true,
+  "isPrinted": true,
+  "tsconfig": "{\"compilerOptions\":{\"target\":\"es2022\",\"module\":\"es2022\",\"moduleResolution\":\"classic\",\"strict\":true,\"noLib\":true,\"experimentalDecorators\":true,\"types\":[],\"resolveJsonModule\":true},\"angularCompilerOptions\":{\"strictTemplates\":true},\"files\":[\"lib.d.ts\",\"main.ts\"]}",
+  "files": [
+   ["main.ts","export const main: string = 1;\n"]
+  ],
+  "reports": [
+    {
+     "from": "19.0.5",
+     "to": "21.2.28",
+     "diagnostics": [
+      {"code":5070,"category":"Error","message":"Option '--resolveJsonModule' cannot be specified when 'moduleResolution' is set to 'classic'."},
+      "\u001b[91merror\u001b[0m\u001b[90m TS5070: \u001b[0mOption '--resolveJsonModule' cannot be specified when 'moduleResolution' is set to 'classic'.\n"
+     ]
+    },
+    {
+     "from": "22.0.8",
+     "to": "22.3.4",
+     "diagnostics": [
+      {"code":5070,"category":"Error","message":"Option '--resolveJsonModule' cannot be specified when 'moduleResolution' is set to 'classic'."},
+      {"code":5107,"category":"Error","message":"Option 'moduleResolution=classic' is deprecated and will stop functioning in TypeScript 7.0. Specify compilerOption '\"ignoreDeprecations\": \"6.0\"' to silence this error."},
+      "\u001b[91merror\u001b[0m\u001b[90m TS5070: \u001b[0mOption '--resolveJsonModule' cannot be specified when 'moduleResolution' is set to 'classic'.\n\u001b[91merror\u001b[0m\u001b[90m TS5107: \u001b[0mOption 'moduleResolution=classic' is deprecated and will stop functioning in TypeScript 7.0. Specify compilerOption '\"ignoreDeprecations\": \"6.0\"' to silence this error.\n"
+     ]
+    }
+   ]
+ },
+ {
+  "name": "UMD modules like those of ES2015",
+  "changes": [],
+  "hasTypeScript": true,
+  "isPrinted": true,
+  "tsconfig": "{\"compilerOptions\":{\"target\":\"es2022\",\"module\":\"umd\",\"moduleResolution\":\"node10\",\"strict\":true,\"noLib\":true,\"experimentalDecorators\":true,\"types\":[],\"verbatimModuleSyntax\":true,\"resolveJsonModule\":true},\"angularCompilerOptions\":{\"strictTemplates\":true},\"files\":[\"lib.d.ts\",\"main.ts\"]}",
+  "files": [
+   ["main.ts","export const main: string = 1;\n"]
+  ],
+  "reports": [
+    {
+     "from": "19.0.5",
+     "to": "21.2.28",
+     "diagnostics": [
+      {"code":5071,"category":"Error","message":"Option '--resolveJsonModule' cannot be specified when 'module' is set to 'none', 'system', or 'umd'."},
+      {"code":5105,"category":"Error","message":"Option 'verbatimModuleSyntax' cannot be used when 'module' is set to 'UMD', 'AMD', or 'System'."},
+      "\u001b[91merror\u001b[0m\u001b[90m TS5071: \u001b[0mOption '--resolveJsonModule' cannot be specified when 'module' is set to 'none', 'system', or 'umd'.\n\u001b[91merror\u001b[0m\u001b[90m TS5105: \u001b[0mOption 'verbatimModuleSyntax' cannot be used when 'module' is set to 'UMD', 'AMD', or 'System'.\n"
+     ]
+    },
+    {
+     "from": "22.0.8",
+     "to": "22.3.4",
+     "diagnostics": [
+      {"code":5071,"category":"Error","message":"Option '--resolveJsonModule' cannot be specified when 'module' is set to 'none', 'system', or 'umd'."},
+      {"code":5105,"category":"Error","message":"Option 'verbatimModuleSyntax' cannot be used when 'module' is set to 'UMD', 'AMD', or 'System'."},
+      {"code":5107,"category":"Error","message":"Option 'module=UMD' is deprecated and will stop functioning in TypeScript 7.0. Specify compilerOption '\"ignoreDeprecations\": \"6.0\"' to silence this error."},
+      {"code":5107,"category":"Error","message":"Option 'moduleResolution=node10' is deprecated and will stop functioning in TypeScript 7.0. Specify compilerOption '\"ignoreDeprecations\": \"6.0\"' to silence this error.\n  Visit https://aka.ms/ts6 for migration information."},
+      "\u001b[91merror\u001b[0m\u001b[90m TS5071: \u001b[0mOption '--resolveJsonModule' cannot be specified when 'module' is set to 'none', 'system', or 'umd'.\n\u001b[91merror\u001b[0m\u001b[90m TS5105: \u001b[0mOption 'verbatimModuleSyntax' cannot be used when 'module' is set to 'UMD', 'AMD', or 'System'.\n\u001b[91merror\u001b[0m\u001b[90m TS5107: \u001b[0mOption 'module=UMD' is deprecated and will stop functioning in TypeScript 7.0. Specify compilerOption '\"ignoreDeprecations\": \"6.0\"' to silence this error.\n\u001b[91merror\u001b[0m\u001b[90m TS5107: \u001b[0mOption 'moduleResolution=node10' is deprecated and will stop functioning in TypeScript 7.0. Specify compilerOption '\"ignoreDeprecations\": \"6.0\"' to silence this error.\n  Visit https://aka.ms/ts6 for migration information.\n"
+     ]
+    }
+   ]
+ },
+ {
+  "name": "no values for the options that take a word",
+  "changes": [],
+  "hasTypeScript": true,
+  "isPrinted": true,
+  "tsconfig": "{\"compilerOptions\":{\"target\":\"\",\"module\":\"\",\"moduleResolution\":\"\",\"strict\":true,\"noLib\":true,\"experimentalDecorators\":true,\"types\":[],\"lib\":[\"\"],\"jsx\":\"\",\"newLine\":\"\",\"moduleDetection\":\"\"},\"angularCompilerOptions\":{\"strictTemplates\":true},\"files\":[\"lib.d.ts\",\"main.ts\"]}",
+  "files": [
+   ["main.ts","export const main: string = 1;\n"]
+  ],
+  "reports": [
+    {
+     "from": "19.0.5",
+     "to": "19.0.7",
+     "diagnostics": [
+      {"code":6046,"category":"Error","message":"Argument for '--target' option must be: 'es5', 'es6', 'es2015', 'es2016', 'es2017', 'es2018', 'es2019', 'es2020', 'es2021', 'es2022', 'es2023', 'esnext'."},
+      {"code":6046,"category":"Error","message":"Argument for '--module' option must be: 'none', 'commonjs', 'amd', 'system', 'umd', 'es6', 'es2015', 'es2020', 'es2022', 'esnext', 'node16', 'nodenext', 'preserve'."},
+      {"code":6046,"category":"Error","message":"Argument for '--moduleResolution' option must be: 'node10', 'classic', 'node16', 'nodenext', 'bundler'."},
+      {"code":6046,"category":"Error","message":"Argument for '--lib' option must be: 'es5', 'es6', 'es2015', 'es7', 'es2016', 'es2017', 'es2018', 'es2019', 'es2020', 'es2021', 'es2022', 'es2023', 'esnext', 'dom', 'dom.iterable', 'dom.asynciterable', 'webworker', 'webworker.importscripts', 'webworker.iterable', 'webworker.asynciterable', 'scripthost', 'es2015.core', 'es2015.collection', 'es2015.generator', 'es2015.iterable', 'es2015.promise', 'es2015.proxy', 'es2015.reflect', 'es2015.symbol', 'es2015.symbol.wellknown', 'es2016.array.include', 'es2016.intl', 'es2017.date', 'es2017.object', 'es2017.sharedmemory', 'es2017.string', 'es2017.intl', 'es2017.typedarrays', 'es2018.asyncgenerator', 'es2018.asynciterable', 'es2018.intl', 'es2018.promise', 'es2018.regexp', 'es2019.array', 'es2019.object', 'es2019.string', 'es2019.symbol', 'es2019.intl', 'es2020.bigint', 'es2020.date', 'es2020.promise', 'es2020.sharedmemory', 'es2020.string', 'es2020.symbol.wellknown', 'es2020.intl', 'es2020.number', 'es2021.promise', 'es2021.string', 'es2021.weakref', 'es2021.intl', 'es2022.array', 'es2022.error', 'es2022.intl', 'es2022.object', 'es2022.sharedmemory', 'es2022.string', 'es2022.regexp', 'es2023.array', 'es2023.collection', 'es2023.intl', 'esnext.array', 'esnext.collection', 'esnext.symbol', 'esnext.asynciterable', 'esnext.intl', 'esnext.disposable', 'esnext.bigint', 'esnext.string', 'esnext.promise', 'esnext.weakref', 'esnext.decorators', 'esnext.object', 'esnext.regexp', 'esnext.iterator', 'decorators', 'decorators.legacy'."},
+      {"code":6046,"category":"Error","message":"Argument for '--jsx' option must be: 'preserve', 'react-native', 'react', 'react-jsx', 'react-jsxdev'."},
+      {"code":6046,"category":"Error","message":"Argument for '--newLine' option must be: 'crlf', 'lf'."},
+      {"code":6046,"category":"Error","message":"Argument for '--moduleDetection' option must be: 'auto', 'legacy', 'force'."},
+      "\u001b[91merror\u001b[0m\u001b[90m TS6046: \u001b[0mArgument for '--target' option must be: 'es5', 'es6', 'es2015', 'es2016', 'es2017', 'es2018', 'es2019', 'es2020', 'es2021', 'es2022', 'es2023', 'esnext'.\n\u001b[91merror\u001b[0m\u001b[90m TS6046: \u001b[0mArgument for '--module' option must be: 'none', 'commonjs', 'amd', 'system', 'umd', 'es6', 'es2015', 'es2020', 'es2022', 'esnext', 'node16', 'nodenext', 'preserve'.\n\u001b[91merror\u001b[0m\u001b[90m TS6046: \u001b[0mArgument for '--moduleResolution' option must be: 'node10', 'classic', 'node16', 'nodenext', 'bundler'.\n\u001b[91merror\u001b[0m\u001b[90m TS6046: \u001b[0mArgument for '--lib' option must be: 'es5', 'es6', 'es2015', 'es7', 'es2016', 'es2017', 'es2018', 'es2019', 'es2020', 'es2021', 'es2022', 'es2023', 'esnext', 'dom', 'dom.iterable', 'dom.asynciterable', 'webworker', 'webworker.importscripts', 'webworker.iterable', 'webworker.asynciterable', 'scripthost', 'es2015.core', 'es2015.collection', 'es2015.generator', 'es2015.iterable', 'es2015.promise', 'es2015.proxy', 'es2015.reflect', 'es2015.symbol', 'es2015.symbol.wellknown', 'es2016.array.include', 'es2016.intl', 'es2017.date', 'es2017.object', 'es2017.sharedmemory', 'es2017.string', 'es2017.intl', 'es2017.typedarrays', 'es2018.asyncgenerator', 'es2018.asynciterable', 'es2018.intl', 'es2018.promise', 'es2018.regexp', 'es2019.array', 'es2019.object', 'es2019.string', 'es2019.symbol', 'es2019.intl', 'es2020.bigint', 'es2020.date', 'es2020.promise', 'es2020.sharedmemory', 'es2020.string', 'es2020.symbol.wellknown', 'es2020.intl', 'es2020.number', 'es2021.promise', 'es2021.string', 'es2021.weakref', 'es2021.intl', 'es2022.array', 'es2022.error', 'es2022.intl', 'es2022.object', 'es2022.sharedmemory', 'es2022.string', 'es2022.regexp', 'es2023.array', 'es2023.collection', 'es2023.intl', 'esnext.array', 'esnext.collection', 'esnext.symbol', 'esnext.asynciterable', 'esnext.intl', 'esnext.disposable', 'esnext.bigint', 'esnext.string', 'esnext.promise', 'esnext.weakref', 'esnext.decorators', 'esnext.object', 'esnext.regexp', 'esnext.iterator', 'decorators', 'decorators.legacy'.\n\u001b[91merror\u001b[0m\u001b[90m TS6046: \u001b[0mArgument for '--jsx' option must be: 'preserve', 'react-native', 'react', 'react-jsx', 'react-jsxdev'.\n\u001b[91merror\u001b[0m\u001b[90m TS6046: \u001b[0mArgument for '--newLine' option must be: 'crlf', 'lf'.\n\u001b[91merror\u001b[0m\u001b[90m TS6046: \u001b[0mArgument for '--moduleDetection' option must be: 'auto', 'legacy', 'force'.\n"
+     ]
+    },
+    {
+     "from": "19.2.25",
+     "to": "20.0.7",
+     "diagnostics": [
+      {"code":6046,"category":"Error","message":"Argument for '--target' option must be: 'es5', 'es6', 'es2015', 'es2016', 'es2017', 'es2018', 'es2019', 'es2020', 'es2021', 'es2022', 'es2023', 'es2024', 'esnext'."},
+      {"code":6046,"category":"Error","message":"Argument for '--module' option must be: 'none', 'commonjs', 'amd', 'system', 'umd', 'es6', 'es2015', 'es2020', 'es2022', 'esnext', 'node16', 'node18', 'nodenext', 'preserve'."},
+      {"code":6046,"category":"Error","message":"Argument for '--moduleResolution' option must be: 'node10', 'classic', 'node16', 'nodenext', 'bundler'."},
+      {"code":6046,"category":"Error","message":"Argument for '--lib' option must be: 'es5', 'es6', 'es2015', 'es7', 'es2016', 'es2017', 'es2018', 'es2019', 'es2020', 'es2021', 'es2022', 'es2023', 'es2024', 'esnext', 'dom', 'dom.iterable', 'dom.asynciterable', 'webworker', 'webworker.importscripts', 'webworker.iterable', 'webworker.asynciterable', 'scripthost', 'es2015.core', 'es2015.collection', 'es2015.generator', 'es2015.iterable', 'es2015.promise', 'es2015.proxy', 'es2015.reflect', 'es2015.symbol', 'es2015.symbol.wellknown', 'es2016.array.include', 'es2016.intl', 'es2017.arraybuffer', 'es2017.date', 'es2017.object', 'es2017.sharedmemory', 'es2017.string', 'es2017.intl', 'es2017.typedarrays', 'es2018.asyncgenerator', 'es2018.asynciterable', 'es2018.intl', 'es2018.promise', 'es2018.regexp', 'es2019.array', 'es2019.object', 'es2019.string', 'es2019.symbol', 'es2019.intl', 'es2020.bigint', 'es2020.date', 'es2020.promise', 'es2020.sharedmemory', 'es2020.string', 'es2020.symbol.wellknown', 'es2020.intl', 'es2020.number', 'es2021.promise', 'es2021.string', 'es2021.weakref', 'es2021.intl', 'es2022.array', 'es2022.error', 'es2022.intl', 'es2022.object', 'es2022.string', 'es2022.regexp', 'es2023.array', 'es2023.collection', 'es2023.intl', 'es2024.arraybuffer', 'es2024.collection', 'es2024.object', 'es2024.promise', 'es2024.regexp', 'es2024.sharedmemory', 'es2024.string', 'esnext.array', 'esnext.collection', 'esnext.symbol', 'esnext.asynciterable', 'esnext.intl', 'esnext.disposable', 'esnext.bigint', 'esnext.string', 'esnext.promise', 'esnext.weakref', 'esnext.decorators', 'esnext.object', 'esnext.regexp', 'esnext.iterator', 'esnext.float16', 'decorators', 'decorators.legacy'."},
+      {"code":6046,"category":"Error","message":"Argument for '--jsx' option must be: 'preserve', 'react-native', 'react', 'react-jsx', 'react-jsxdev'."},
+      {"code":6046,"category":"Error","message":"Argument for '--newLine' option must be: 'crlf', 'lf'."},
+      {"code":6046,"category":"Error","message":"Argument for '--moduleDetection' option must be: 'auto', 'legacy', 'force'."},
+      "\u001b[91merror\u001b[0m\u001b[90m TS6046: \u001b[0mArgument for '--target' option must be: 'es5', 'es6', 'es2015', 'es2016', 'es2017', 'es2018', 'es2019', 'es2020', 'es2021', 'es2022', 'es2023', 'es2024', 'esnext'.\n\u001b[91merror\u001b[0m\u001b[90m TS6046: \u001b[0mArgument for '--module' option must be: 'none', 'commonjs', 'amd', 'system', 'umd', 'es6', 'es2015', 'es2020', 'es2022', 'esnext', 'node16', 'node18', 'nodenext', 'preserve'.\n\u001b[91merror\u001b[0m\u001b[90m TS6046: \u001b[0mArgument for '--moduleResolution' option must be: 'node10', 'classic', 'node16', 'nodenext', 'bundler'.\n\u001b[91merror\u001b[0m\u001b[90m TS6046: \u001b[0mArgument for '--lib' option must be: 'es5', 'es6', 'es2015', 'es7', 'es2016', 'es2017', 'es2018', 'es2019', 'es2020', 'es2021', 'es2022', 'es2023', 'es2024', 'esnext', 'dom', 'dom.iterable', 'dom.asynciterable', 'webworker', 'webworker.importscripts', 'webworker.iterable', 'webworker.asynciterable', 'scripthost', 'es2015.core', 'es2015.collection', 'es2015.generator', 'es2015.iterable', 'es2015.promise', 'es2015.proxy', 'es2015.reflect', 'es2015.symbol', 'es2015.symbol.wellknown', 'es2016.array.include', 'es2016.intl', 'es2017.arraybuffer', 'es2017.date', 'es2017.object', 'es2017.sharedmemory', 'es2017.string', 'es2017.intl', 'es2017.typedarrays', 'es2018.asyncgenerator', 'es2018.asynciterable', 'es2018.intl', 'es2018.promise', 'es2018.regexp', 'es2019.array', 'es2019.object', 'es2019.string', 'es2019.symbol', 'es2019.intl', 'es2020.bigint', 'es2020.date', 'es2020.promise', 'es2020.sharedmemory', 'es2020.string', 'es2020.symbol.wellknown', 'es2020.intl', 'es2020.number', 'es2021.promise', 'es2021.string', 'es2021.weakref', 'es2021.intl', 'es2022.array', 'es2022.error', 'es2022.intl', 'es2022.object', 'es2022.string', 'es2022.regexp', 'es2023.array', 'es2023.collection', 'es2023.intl', 'es2024.arraybuffer', 'es2024.collection', 'es2024.object', 'es2024.promise', 'es2024.regexp', 'es2024.sharedmemory', 'es2024.string', 'esnext.array', 'esnext.collection', 'esnext.symbol', 'esnext.asynciterable', 'esnext.intl', 'esnext.disposable', 'esnext.bigint', 'esnext.string', 'esnext.promise', 'esnext.weakref', 'esnext.decorators', 'esnext.object', 'esnext.regexp', 'esnext.iterator', 'esnext.float16', 'decorators', 'decorators.legacy'.\n\u001b[91merror\u001b[0m\u001b[90m TS6046: \u001b[0mArgument for '--jsx' option must be: 'preserve', 'react-native', 'react', 'react-jsx', 'react-jsxdev'.\n\u001b[91merror\u001b[0m\u001b[90m TS6046: \u001b[0mArgument for '--newLine' option must be: 'crlf', 'lf'.\n\u001b[91merror\u001b[0m\u001b[90m TS6046: \u001b[0mArgument for '--moduleDetection' option must be: 'auto', 'legacy', 'force'.\n"
+     ]
+    },
+    {
+     "from": "20.3.36",
+     "to": "21.2.28",
+     "diagnostics": [
+      {"code":6046,"category":"Error","message":"Argument for '--target' option must be: 'es5', 'es6', 'es2015', 'es2016', 'es2017', 'es2018', 'es2019', 'es2020', 'es2021', 'es2022', 'es2023', 'es2024', 'esnext'."},
+      {"code":6046,"category":"Error","message":"Argument for '--module' option must be: 'none', 'commonjs', 'amd', 'system', 'umd', 'es6', 'es2015', 'es2020', 'es2022', 'esnext', 'node16', 'node18', 'node20', 'nodenext', 'preserve'."},
+      {"code":6046,"category":"Error","message":"Argument for '--moduleResolution' option must be: 'node10', 'classic', 'node16', 'nodenext', 'bundler'."},
+      {"code":6046,"category":"Error","message":"Argument for '--lib' option must be: 'es5', 'es6', 'es2015', 'es7', 'es2016', 'es2017', 'es2018', 'es2019', 'es2020', 'es2021', 'es2022', 'es2023', 'es2024', 'esnext', 'dom', 'dom.iterable', 'dom.asynciterable', 'webworker', 'webworker.importscripts', 'webworker.iterable', 'webworker.asynciterable', 'scripthost', 'es2015.core', 'es2015.collection', 'es2015.generator', 'es2015.iterable', 'es2015.promise', 'es2015.proxy', 'es2015.reflect', 'es2015.symbol', 'es2015.symbol.wellknown', 'es2016.array.include', 'es2016.intl', 'es2017.arraybuffer', 'es2017.date', 'es2017.object', 'es2017.sharedmemory', 'es2017.string', 'es2017.intl', 'es2017.typedarrays', 'es2018.asyncgenerator', 'es2018.asynciterable', 'es2018.intl', 'es2018.promise', 'es2018.regexp', 'es2019.array', 'es2019.object', 'es2019.string', 'es2019.symbol', 'es2019.intl', 'es2020.bigint', 'es2020.date', 'es2020.promise', 'es2020.sharedmemory', 'es2020.string', 'es2020.symbol.wellknown', 'es2020.intl', 'es2020.number', 'es2021.promise', 'es2021.string', 'es2021.weakref', 'es2021.intl', 'es2022.array', 'es2022.error', 'es2022.intl', 'es2022.object', 'es2022.string', 'es2022.regexp', 'es2023.array', 'es2023.collection', 'es2023.intl', 'es2024.arraybuffer', 'es2024.collection', 'es2024.object', 'es2024.promise', 'es2024.regexp', 'es2024.sharedmemory', 'es2024.string', 'esnext.array', 'esnext.collection', 'esnext.symbol', 'esnext.asynciterable', 'esnext.intl', 'esnext.disposable', 'esnext.bigint', 'esnext.string', 'esnext.promise', 'esnext.weakref', 'esnext.decorators', 'esnext.object', 'esnext.regexp', 'esnext.iterator', 'esnext.float16', 'esnext.error', 'esnext.sharedmemory', 'decorators', 'decorators.legacy'."},
+      {"code":6046,"category":"Error","message":"Argument for '--jsx' option must be: 'preserve', 'react-native', 'react-jsx', 'react-jsxdev', 'react'."},
+      {"code":6046,"category":"Error","message":"Argument for '--newLine' option must be: 'crlf', 'lf'."},
+      {"code":6046,"category":"Error","message":"Argument for '--moduleDetection' option must be: 'auto', 'legacy', 'force'."},
+      "\u001b[91merror\u001b[0m\u001b[90m TS6046: \u001b[0mArgument for '--target' option must be: 'es5', 'es6', 'es2015', 'es2016', 'es2017', 'es2018', 'es2019', 'es2020', 'es2021', 'es2022', 'es2023', 'es2024', 'esnext'.\n\u001b[91merror\u001b[0m\u001b[90m TS6046: \u001b[0mArgument for '--module' option must be: 'none', 'commonjs', 'amd', 'system', 'umd', 'es6', 'es2015', 'es2020', 'es2022', 'esnext', 'node16', 'node18', 'node20', 'nodenext', 'preserve'.\n\u001b[91merror\u001b[0m\u001b[90m TS6046: \u001b[0mArgument for '--moduleResolution' option must be: 'node10', 'classic', 'node16', 'nodenext', 'bundler'.\n\u001b[91merror\u001b[0m\u001b[90m TS6046: \u001b[0mArgument for '--lib' option must be: 'es5', 'es6', 'es2015', 'es7', 'es2016', 'es2017', 'es2018', 'es2019', 'es2020', 'es2021', 'es2022', 'es2023', 'es2024', 'esnext', 'dom', 'dom.iterable', 'dom.asynciterable', 'webworker', 'webworker.importscripts', 'webworker.iterable', 'webworker.asynciterable', 'scripthost', 'es2015.core', 'es2015.collection', 'es2015.generator', 'es2015.iterable', 'es2015.promise', 'es2015.proxy', 'es2015.reflect', 'es2015.symbol', 'es2015.symbol.wellknown', 'es2016.array.include', 'es2016.intl', 'es2017.arraybuffer', 'es2017.date', 'es2017.object', 'es2017.sharedmemory', 'es2017.string', 'es2017.intl', 'es2017.typedarrays', 'es2018.asyncgenerator', 'es2018.asynciterable', 'es2018.intl', 'es2018.promise', 'es2018.regexp', 'es2019.array', 'es2019.object', 'es2019.string', 'es2019.symbol', 'es2019.intl', 'es2020.bigint', 'es2020.date', 'es2020.promise', 'es2020.sharedmemory', 'es2020.string', 'es2020.symbol.wellknown', 'es2020.intl', 'es2020.number', 'es2021.promise', 'es2021.string', 'es2021.weakref', 'es2021.intl', 'es2022.array', 'es2022.error', 'es2022.intl', 'es2022.object', 'es2022.string', 'es2022.regexp', 'es2023.array', 'es2023.collection', 'es2023.intl', 'es2024.arraybuffer', 'es2024.collection', 'es2024.object', 'es2024.promise', 'es2024.regexp', 'es2024.sharedmemory', 'es2024.string', 'esnext.array', 'esnext.collection', 'esnext.symbol', 'esnext.asynciterable', 'esnext.intl', 'esnext.disposable', 'esnext.bigint', 'esnext.string', 'esnext.promise', 'esnext.weakref', 'esnext.decorators', 'esnext.object', 'esnext.regexp', 'esnext.iterator', 'esnext.float16', 'esnext.error', 'esnext.sharedmemory', 'decorators', 'decorators.legacy'.\n\u001b[91merror\u001b[0m\u001b[90m TS6046: \u001b[0mArgument for '--jsx' option must be: 'preserve', 'react-native', 'react-jsx', 'react-jsxdev', 'react'.\n\u001b[91merror\u001b[0m\u001b[90m TS6046: \u001b[0mArgument for '--newLine' option must be: 'crlf', 'lf'.\n\u001b[91merror\u001b[0m\u001b[90m TS6046: \u001b[0mArgument for '--moduleDetection' option must be: 'auto', 'legacy', 'force'.\n"
+     ]
+    },
+    {
+     "from": "22.0.8",
+     "to": "22.3.4",
+     "diagnostics": [
+      {"code":6046,"category":"Error","message":"Argument for '--target' option must be: 'es6', 'es2015', 'es2016', 'es2017', 'es2018', 'es2019', 'es2020', 'es2021', 'es2022', 'es2023', 'es2024', 'es2025', 'esnext'."},
+      {"code":6046,"category":"Error","message":"Argument for '--module' option must be: 'commonjs', 'es6', 'es2015', 'es2020', 'es2022', 'esnext', 'node16', 'node18', 'node20', 'nodenext', 'preserve'."},
+      {"code":6046,"category":"Error","message":"Argument for '--moduleResolution' option must be: 'node16', 'nodenext', 'bundler'."},
+      {"code":6046,"category":"Error","message":"Argument for '--lib' option must be: 'es5', 'es6', 'es2015', 'es7', 'es2016', 'es2017', 'es2018', 'es2019', 'es2020', 'es2021', 'es2022', 'es2023', 'es2024', 'es2025', 'esnext', 'dom', 'dom.iterable', 'dom.asynciterable', 'webworker', 'webworker.importscripts', 'webworker.iterable', 'webworker.asynciterable', 'scripthost', 'es2015.core', 'es2015.collection', 'es2015.generator', 'es2015.iterable', 'es2015.promise', 'es2015.proxy', 'es2015.reflect', 'es2015.symbol', 'es2015.symbol.wellknown', 'es2016.array.include', 'es2016.intl', 'es2017.arraybuffer', 'es2017.date', 'es2017.object', 'es2017.sharedmemory', 'es2017.string', 'es2017.intl', 'es2017.typedarrays', 'es2018.asyncgenerator', 'es2018.asynciterable', 'es2018.intl', 'es2018.promise', 'es2018.regexp', 'es2019.array', 'es2019.object', 'es2019.string', 'es2019.symbol', 'es2019.intl', 'es2020.bigint', 'es2020.date', 'es2020.promise', 'es2020.sharedmemory', 'es2020.string', 'es2020.symbol.wellknown', 'es2020.intl', 'es2020.number', 'es2021.promise', 'es2021.string', 'es2021.weakref', 'es2021.intl', 'es2022.array', 'es2022.error', 'es2022.intl', 'es2022.object', 'es2022.string', 'es2022.regexp', 'es2023.array', 'es2023.collection', 'es2023.intl', 'es2024.arraybuffer', 'es2024.collection', 'es2024.object', 'es2024.promise', 'es2024.regexp', 'es2024.sharedmemory', 'es2024.string', 'es2025.collection', 'es2025.float16', 'es2025.intl', 'es2025.iterator', 'es2025.promise', 'es2025.regexp', 'esnext.asynciterable', 'esnext.symbol', 'esnext.bigint', 'esnext.weakref', 'esnext.object', 'esnext.regexp', 'esnext.string', 'esnext.float16', 'esnext.iterator', 'esnext.promise', 'esnext.array', 'esnext.collection', 'esnext.date', 'esnext.decorators', 'esnext.disposable', 'esnext.error', 'esnext.intl', 'esnext.sharedmemory', 'esnext.temporal', 'esnext.typedarrays', 'decorators', 'decorators.legacy'."},
+      {"code":6046,"category":"Error","message":"Argument for '--jsx' option must be: 'preserve', 'react-native', 'react-jsx', 'react-jsxdev', 'react'."},
+      {"code":6046,"category":"Error","message":"Argument for '--newLine' option must be: 'crlf', 'lf'."},
+      {"code":6046,"category":"Error","message":"Argument for '--moduleDetection' option must be: 'auto', 'legacy', 'force'."},
+      "\u001b[91merror\u001b[0m\u001b[90m TS6046: \u001b[0mArgument for '--target' option must be: 'es6', 'es2015', 'es2016', 'es2017', 'es2018', 'es2019', 'es2020', 'es2021', 'es2022', 'es2023', 'es2024', 'es2025', 'esnext'.\n\u001b[91merror\u001b[0m\u001b[90m TS6046: \u001b[0mArgument for '--module' option must be: 'commonjs', 'es6', 'es2015', 'es2020', 'es2022', 'esnext', 'node16', 'node18', 'node20', 'nodenext', 'preserve'.\n\u001b[91merror\u001b[0m\u001b[90m TS6046: \u001b[0mArgument for '--moduleResolution' option must be: 'node16', 'nodenext', 'bundler'.\n\u001b[91merror\u001b[0m\u001b[90m TS6046: \u001b[0mArgument for '--lib' option must be: 'es5', 'es6', 'es2015', 'es7', 'es2016', 'es2017', 'es2018', 'es2019', 'es2020', 'es2021', 'es2022', 'es2023', 'es2024', 'es2025', 'esnext', 'dom', 'dom.iterable', 'dom.asynciterable', 'webworker', 'webworker.importscripts', 'webworker.iterable', 'webworker.asynciterable', 'scripthost', 'es2015.core', 'es2015.collection', 'es2015.generator', 'es2015.iterable', 'es2015.promise', 'es2015.proxy', 'es2015.reflect', 'es2015.symbol', 'es2015.symbol.wellknown', 'es2016.array.include', 'es2016.intl', 'es2017.arraybuffer', 'es2017.date', 'es2017.object', 'es2017.sharedmemory', 'es2017.string', 'es2017.intl', 'es2017.typedarrays', 'es2018.asyncgenerator', 'es2018.asynciterable', 'es2018.intl', 'es2018.promise', 'es2018.regexp', 'es2019.array', 'es2019.object', 'es2019.string', 'es2019.symbol', 'es2019.intl', 'es2020.bigint', 'es2020.date', 'es2020.promise', 'es2020.sharedmemory', 'es2020.string', 'es2020.symbol.wellknown', 'es2020.intl', 'es2020.number', 'es2021.promise', 'es2021.string', 'es2021.weakref', 'es2021.intl', 'es2022.array', 'es2022.error', 'es2022.intl', 'es2022.object', 'es2022.string', 'es2022.regexp', 'es2023.array', 'es2023.collection', 'es2023.intl', 'es2024.arraybuffer', 'es2024.collection', 'es2024.object', 'es2024.promise', 'es2024.regexp', 'es2024.sharedmemory', 'es2024.string', 'es2025.collection', 'es2025.float16', 'es2025.intl', 'es2025.iterator', 'es2025.promise', 'es2025.regexp', 'esnext.asynciterable', 'esnext.symbol', 'esnext.bigint', 'esnext.weakref', 'esnext.object', 'esnext.regexp', 'esnext.string', 'esnext.float16', 'esnext.iterator', 'esnext.promise', 'esnext.array', 'esnext.collection', 'esnext.date', 'esnext.decorators', 'esnext.disposable', 'esnext.error', 'esnext.intl', 'esnext.sharedmemory', 'esnext.temporal', 'esnext.typedarrays', 'decorators', 'decorators.legacy'.\n\u001b[91merror\u001b[0m\u001b[90m TS6046: \u001b[0mArgument for '--jsx' option must be: 'preserve', 'react-native', 'react-jsx', 'react-jsxdev', 'react'.\n\u001b[91merror\u001b[0m\u001b[90m TS6046: \u001b[0mArgument for '--newLine' option must be: 'crlf', 'lf'.\n\u001b[91merror\u001b[0m\u001b[90m TS6046: \u001b[0mArgument for '--moduleDetection' option must be: 'auto', 'legacy', 'force'.\n"
+     ]
+    }
+   ]
+ },
+ {
+  "name": "an unknown jsx",
+  "changes": [],
+  "hasTypeScript": true,
+  "isPrinted": true,
+  "tsconfig": "{\"compilerOptions\":{\"target\":\"es2022\",\"module\":\"es2022\",\"moduleResolution\":\"bundler\",\"strict\":true,\"noLib\":true,\"experimentalDecorators\":true,\"types\":[],\"jsx\":\"none\"},\"angularCompilerOptions\":{\"strictTemplates\":true},\"files\":[\"lib.d.ts\",\"main.ts\"]}",
+  "files": [
+   ["main.ts","export const main: string = 1;\n"]
+  ],
+  "reports": [
+    {
+     "from": "19.0.5",
+     "to": "20.0.7",
+     "diagnostics": [
+      {"code":6046,"category":"Error","message":"Argument for '--jsx' option must be: 'preserve', 'react-native', 'react', 'react-jsx', 'react-jsxdev'."},
+      "\u001b[91merror\u001b[0m\u001b[90m TS6046: \u001b[0mArgument for '--jsx' option must be: 'preserve', 'react-native', 'react', 'react-jsx', 'react-jsxdev'.\n"
+     ]
+    },
+    {
+     "from": "20.3.36",
+     "to": "22.3.4",
+     "diagnostics": [
+      {"code":6046,"category":"Error","message":"Argument for '--jsx' option must be: 'preserve', 'react-native', 'react-jsx', 'react-jsxdev', 'react'."},
+      "\u001b[91merror\u001b[0m\u001b[90m TS6046: \u001b[0mArgument for '--jsx' option must be: 'preserve', 'react-native', 'react-jsx', 'react-jsxdev', 'react'.\n"
+     ]
+    }
+   ]
+ },
+ {
+  "name": "an unknown module resolution",
+  "changes": [],
+  "hasTypeScript": true,
+  "isPrinted": true,
+  "tsconfig": "{\"compilerOptions\":{\"target\":\"es2022\",\"module\":\"es2022\",\"moduleResolution\":\"webpack\",\"strict\":true,\"noLib\":true,\"experimentalDecorators\":true,\"types\":[]},\"angularCompilerOptions\":{\"strictTemplates\":true},\"files\":[\"lib.d.ts\",\"main.ts\"]}",
+  "files": [
+   ["main.ts","export const main: string = 1;\n"]
+  ],
+  "reports": [
+    {
+     "from": "19.0.5",
+     "to": "21.2.28",
+     "diagnostics": [
+      {"code":6046,"category":"Error","message":"Argument for '--moduleResolution' option must be: 'node10', 'classic', 'node16', 'nodenext', 'bundler'."},
+      "\u001b[91merror\u001b[0m\u001b[90m TS6046: \u001b[0mArgument for '--moduleResolution' option must be: 'node10', 'classic', 'node16', 'nodenext', 'bundler'.\n"
+     ]
+    },
+    {
+     "from": "22.0.8",
+     "to": "22.3.4",
+     "diagnostics": [
+      {"code":6046,"category":"Error","message":"Argument for '--moduleResolution' option must be: 'node16', 'nodenext', 'bundler'."},
+      "\u001b[91merror\u001b[0m\u001b[90m TS6046: \u001b[0mArgument for '--moduleResolution' option must be: 'node16', 'nodenext', 'bundler'.\n"
+     ]
+    }
+   ]
+ },
+ {
+  "name": "names of removed options with other letters",
+  "changes": [],
+  "hasTypeScript": true,
+  "isPrinted": true,
+  "tsconfig": "{\"compilerOptions\":{\"target\":\"es2022\",\"module\":\"es2022\",\"moduleResolution\":\"bundler\",\"strict\":true,\"noLib\":true,\"experimentalDecorators\":true,\"types\":[],\"KeyOfStringsOnly\":true,\"charSet\":\"a\"},\"angularCompilerOptions\":{\"strictTemplates\":true},\"files\":[\"lib.d.ts\",\"main.ts\"]}",
+  "files": [
+   ["main.ts","export const main: string = 1;\n"]
+  ],
+  "reports": [
+    {
+     "from": "19.0.5",
+     "to": "22.3.4",
+     "diagnostics": [
+      {"code":5025,"category":"Error","message":"Unknown compiler option 'KeyOfStringsOnly'. Did you mean 'keyofStringsOnly'?"},
+      {"code":5025,"category":"Error","message":"Unknown compiler option 'charSet'. Did you mean 'charset'?"},
+      "\u001b[91merror\u001b[0m\u001b[90m TS5025: \u001b[0mUnknown compiler option 'KeyOfStringsOnly'. Did you mean 'keyofStringsOnly'?\n\u001b[91merror\u001b[0m\u001b[90m TS5025: \u001b[0mUnknown compiler option 'charSet'. Did you mean 'charset'?\n"
+     ]
+    }
+   ]
+ },
+ {
+  "name": "the removed option out",
+  "changes": [],
+  "hasTypeScript": true,
+  "isPrinted": true,
+  "tsconfig": "{\"compilerOptions\":{\"target\":\"es2022\",\"module\":\"es2022\",\"moduleResolution\":\"bundler\",\"strict\":true,\"noLib\":true,\"experimentalDecorators\":true,\"types\":[],\"out\":\"main.js\"},\"angularCompilerOptions\":{\"strictTemplates\":true},\"files\":[\"lib.d.ts\",\"main.ts\"]}",
+  "files": [
+   ["main.ts","export const main: string = 1;\n"]
+  ],
+  "reports": [
+    {
+     "from": "19.0.5",
+     "to": "21.2.28",
+     "diagnostics": [
+      {"code":5102,"category":"Error","message":"Option 'out' has been removed. Please remove it from your configuration.\n  Use 'outFile' instead."},
+      "\u001b[91merror\u001b[0m\u001b[90m TS5102: \u001b[0mOption 'out' has been removed. Please remove it from your configuration.\n  Use 'outFile' instead.\n"
+     ]
+    },
+    {
+     "from": "22.0.8",
+     "to": "22.3.4",
+     "diagnostics": [
+      {"code":5102,"category":"Error","message":"Option 'out' has been removed. Please remove it from your configuration."},
+      "\u001b[91merror\u001b[0m\u001b[90m TS5102: \u001b[0mOption 'out' has been removed. Please remove it from your configuration.\n"
+     ]
+    }
+   ]
+ },
+ {
   "name": "values without all properties of what is expected in a template",
   "changes": [],
   "tsconfig": "{\"compilerOptions\":{\"target\":\"es2022\",\"module\":\"es2022\",\"moduleResolution\":\"bundler\",\"strict\":true,\"noLib\":true,\"experimentalDecorators\":true,\"types\":[]},\"angularCompilerOptions\":{\"strictTemplates\":true},\"files\":[\"lib.d.ts\",\"main.ts\"]}",

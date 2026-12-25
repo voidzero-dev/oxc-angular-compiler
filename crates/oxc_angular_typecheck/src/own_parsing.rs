@@ -1,6 +1,7 @@
 //! What TypeScript 5 and 6 say about the options of a tsconfig, where TypeScript 7 says something else:
 //! about those that they no longer have, and those that they do not have yet.
 
+use tsrs_core::get_spelling_suggestion_for_strings;
 use tsrs_tsoptions::CompilerOptionsValue;
 
 use crate::config::{Object, cannot_read_file};
@@ -16,13 +17,15 @@ pub struct OwnParsing {
     es3_targets: usize,
     /// Whether that is the target in the end.
     is_es3: bool,
+    /// How many of the files have the module kind `None`, which 7 does not know.
+    none_modules: usize,
+    /// Whether that is the module kind in the end.
+    pub is_module_none: bool,
     /// Each of [`REMOVED_OPTIONS`] in one of the files, with what is wrong with its value.
     removed: Vec<(&'static str, Option<Diagnostic>)>,
     /// Those that would do something, with the value that they have in the end.
     used: Vec<&'static str>,
-    /// What TypeScript 5 and 6 say about these, as errors of the program's options.
-    pub removed_options: Vec<Diagnostic>,
-    /// Each of [`NEW_OPTIONS`] and each value of a [`GrowingOption`] in one of the files, with the first
+    /// Each of [`NEW_OPTIONS`] and each value of a [`WordOption`] in one of the files, with the first
     /// version that knows it.
     newer: Vec<(Newer, TypeScriptVersion)>,
 }
@@ -30,7 +33,7 @@ pub struct OwnParsing {
 /// What another version of TypeScript may not know.
 enum Newer {
     Option(&'static str),
-    ValueOf(GrowingOption),
+    ValueOf(WordOption),
 }
 
 impl OwnParsing {
@@ -43,13 +46,13 @@ impl OwnParsing {
             if let Some(&(name, since)) = NEW_OPTIONS.iter().find(|(new, _)| new == name) {
                 self.newer.push((Newer::Option(name), since));
             }
-            if let Some(option) = GrowingOption::ALL.into_iter().find(|it| it.name() == name) {
+            if let Some(option) = WordOption::ALL.into_iter().find(|it| it.name() == name) {
                 let values = match value {
-                    CompilerOptionsValue::Array(values) if option == GrowingOption::Lib => values,
+                    CompilerOptionsValue::Array(values) if option == WordOption::Lib => values,
                     value => std::slice::from_ref(value),
                 };
                 self.newer.extend(values.iter().filter_map(|value| {
-                    let value = value.as_str()?.trim().to_lowercase();
+                    let value = value.as_str()?.to_lowercase();
                     Some((Newer::ValueOf(option), option.since(&value)))
                 }));
             }
@@ -61,6 +64,10 @@ impl OwnParsing {
         if let Some(target) = options.get("target").and_then(CompilerOptionsValue::as_str) {
             self.is_es3 = target.eq_ignore_ascii_case("es3");
             self.es3_targets += usize::from(self.is_es3);
+        }
+        if let Some(module) = options.get("module").and_then(CompilerOptionsValue::as_str) {
+            self.is_module_none = module.eq_ignore_ascii_case("none");
+            self.none_modules += usize::from(self.is_module_none);
         }
         for (name, value) in options {
             let Some(option) = RemovedOption::named(name) else { continue };
@@ -85,6 +92,13 @@ impl OwnParsing {
         }));
     }
 
+    /// What a version says about the [`REMOVED_OPTIONS`] that would do something, as errors of the
+    /// program's options.
+    pub fn removed_options(&self, version: TypeScriptVersion) -> Vec<Diagnostic> {
+        let used = REMOVED_OPTIONS.iter().filter(|option| self.used.contains(&option.name));
+        used.map(|option| option.diagnostic(version)).collect()
+    }
+
     /// Puts it into the errors of TypeScript 7.
     pub fn apply(&mut self, errors: &mut Vec<Diagnostic>) {
         let removed = &mut self.removed;
@@ -92,8 +106,16 @@ impl OwnParsing {
             if !matches!(error.code, 5023 | 5025) {
                 return true;
             }
-            let name = error.message.text.split('\'').nth(1);
-            let Some(option) = name.and_then(RemovedOption::named) else { return true };
+            let mut names = error.message.text.split('\'').skip(1).step_by(2);
+            let Some(name) = names.next() else { return true };
+            let Some(option) = RemovedOption::named(name) else {
+                let names = names.chain(REMOVED_OPTIONS.iter().map(|option| option.name));
+                if let Some(meant) = get_spelling_suggestion_for_strings(name, names) {
+                    let text = format!("Unknown compiler option '{name}'. Did you mean '{meant}'?");
+                    *error = Diagnostic::global(5025, Category::Error, text);
+                }
+                return true;
+            };
             let known = removed.iter().position(|(removed, _)| *removed == option.name);
             match known.and_then(|index| removed.remove(index).1) {
                 Some(wrong_value) => {
@@ -103,8 +125,6 @@ impl OwnParsing {
                 None => false,
             }
         });
-        let used = REMOVED_OPTIONS.iter().filter(|option| self.used.contains(&option.name));
-        self.removed_options = used.map(RemovedOption::diagnostic).collect();
 
         for error in &mut *errors {
             // The host of ngc fails to read a file that is not there.
@@ -113,13 +133,16 @@ impl OwnParsing {
                 *error = cannot_read_file(path);
             }
         }
-        let mut es3_targets = self.es3_targets;
-        errors.retain(|error| {
-            let is_target =
-                error.code == 6046 && error.message.text.contains("'--target'") && es3_targets > 0;
-            es3_targets -= usize::from(is_target);
-            !is_target
-        });
+        for (option, mut known) in
+            [("'--target'", self.es3_targets), ("'--module'", self.none_modules)]
+        {
+            errors.retain(|error| {
+                let is_known =
+                    error.code == 6046 && error.message.text.contains(option) && known > 0;
+                known -= usize::from(is_known);
+                !is_known
+            });
+        }
         if self.is_es3 {
             errors.push(Diagnostic::global(
                 5108,
@@ -139,7 +162,7 @@ pub fn name_known_values(version: TypeScriptVersion, errors: &mut [Diagnostic]) 
         if let 6046 = error.code
             && let Some(option) = error.message.text.split('\'').nth(1)
             && let Some(option) = option.strip_prefix("--")
-            && let Some(option) = GrowingOption::ALL.into_iter().find(|it| it.name() == option)
+            && let Some(option) = WordOption::ALL.into_iter().find(|it| it.name() == option)
         {
             *error = option.unknown_value(version);
         }
@@ -199,7 +222,7 @@ impl RemovedOption {
             (RemovedType::Boolean, _) => wrong_type("boolean"),
             (RemovedType::String, CompilerOptionsValue::String(value)) => Ok(!value.is_empty()),
             (RemovedType::OneOf(names), CompilerOptionsValue::String(value)) => {
-                let value = value.trim().to_lowercase();
+                let value = value.to_lowercase();
                 let known = names.iter().position(|name| *name == value);
                 known.map(|index| index > 0).ok_or_else(|| {
                     let names: Vec<_> = names.iter().map(|name| format!("'{name}'")).collect();
@@ -212,13 +235,17 @@ impl RemovedOption {
         }
     }
 
-    fn diagnostic(&self) -> Diagnostic {
+    fn diagnostic(&self, version: TypeScriptVersion) -> Diagnostic {
         let name = self.name;
         let text =
             format!("Option '{name}' has been removed. Please remove it from your configuration.");
-        let instead = matches!(name, "importsNotUsedAsValues" | "preserveValueImports")
-            .then(|| "Use 'verbatimModuleSyntax' instead.".into());
-        let next = instead.into_iter().collect();
+        let instead = match name {
+            "importsNotUsedAsValues" | "preserveValueImports" => Some("verbatimModuleSyntax"),
+            "out" if version < (6, 0) => Some("outFile"),
+            _ => None,
+        };
+        let next = instead.map(|instead| format!("Use '{instead}' instead.").into());
+        let next = next.into_iter().collect();
         Diagnostic::global(5102, Category::Error, MessageChain { text, next })
     }
 }
@@ -235,22 +262,41 @@ const NEW_OPTIONS: [(&str, TypeScriptVersion); 8] = [
     ("disableDynamicImportExtensionRewriting", (7, 0)),
 ];
 
-/// An option with values that not all versions know.
+/// An option that takes a word. Not all versions know the same ones.
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum GrowingOption {
+enum WordOption {
     Target,
     Module,
+    ModuleResolution,
     Lib,
+    Jsx,
+    NewLine,
+    ModuleDetection,
 }
 
-impl GrowingOption {
-    const ALL: [Self; 3] = [Self::Target, Self::Module, Self::Lib];
+/// For a value that no version knows.
+const NEVER: TypeScriptVersion = (u32::MAX, 0);
+
+impl WordOption {
+    const ALL: [Self; 7] = [
+        Self::Target,
+        Self::Module,
+        Self::ModuleResolution,
+        Self::Lib,
+        Self::Jsx,
+        Self::NewLine,
+        Self::ModuleDetection,
+    ];
 
     fn name(self) -> &'static str {
         match self {
             Self::Target => "target",
             Self::Module => "module",
+            Self::ModuleResolution => "moduleResolution",
             Self::Lib => "lib",
+            Self::Jsx => "jsx",
+            Self::NewLine => "newLine",
+            Self::ModuleDetection => "moduleDetection",
         }
     }
 
@@ -265,13 +311,19 @@ impl GrowingOption {
                 "none", "commonjs", "amd", "system", "umd", "es6", "es2015", "es2020", "es2022",
                 "esnext", "node16", "node18", "node20", "nodenext", "preserve",
             ],
+            Self::ModuleResolution => &["node10", "classic", "node16", "nodenext", "bundler"],
             Self::Lib => &tsrs_tsoptions::LIBS,
+            Self::Jsx => &["preserve", "react-native", "react-jsx", "react-jsxdev", "react"],
+            Self::NewLine => &["crlf", "lf"],
+            Self::ModuleDetection => &["auto", "legacy", "force"],
         }
     }
 
     /// The first version since 5.5 that has a value.
     fn since(self, value: &str) -> TypeScriptVersion {
         match (self, value) {
+            // TypeScript 7 takes it for no value.
+            (_, "") => NEVER,
             (Self::Module, "node18") => (5, 8),
             (Self::Module, "node20") => (5, 9),
             (Self::Module, _) => (5, 5),
@@ -293,7 +345,8 @@ impl GrowingOption {
         match self {
             Self::Target => value == "es5",
             Self::Module => matches!(value, "none" | "amd" | "system" | "umd"),
-            Self::Lib => false,
+            Self::ModuleResolution => matches!(value, "node10" | "classic"),
+            Self::Lib | Self::Jsx | Self::NewLine | Self::ModuleDetection => false,
         }
     }
 
@@ -302,26 +355,92 @@ impl GrowingOption {
         let values = self.values().iter().filter(|value| {
             self.since(value) <= version && !(version >= (6, 0) && self.is_deprecated(value))
         });
-        let values: Vec<_> = values.map(|value| format!("'{value}'")).collect();
-        let text =
-            format!("Argument for '--{}' option must be: {}.", self.name(), values.join(", "));
+        let mut values: Vec<_> = values.copied().collect();
+        match self {
+            Self::Jsx if version < (5, 9) => values[2..].rotate_right(1),
+            Self::Lib if version < (7, 0) => {
+                let order: &[_] = if version < (6, 0) { &NEXT_LIBS_OF_5 } else { &NEXT_LIBS_OF_6 };
+                let place = |value: &str| {
+                    let name = value.strip_prefix("esnext.")?;
+                    order.iter().position(|known| *known == name)
+                };
+                // They are next to each other.
+                if let Some(start) = values.iter().position(|value| place(value).is_some()) {
+                    let next = values[start..].iter().take_while(|value| place(value).is_some());
+                    let end = start + next.count();
+                    values[start..end].sort_by_key(|value| place(value));
+                }
+                if version < (5, 7)
+                    && let Some(next) = values.iter().position(|value| *value == "es2022.string")
+                {
+                    values.insert(next, "es2022.sharedmemory");
+                }
+            }
+            _ => {}
+        }
+        let (name, values) = (self.name(), values.join("', '"));
+        let text = format!("Argument for '--{name}' option must be: '{values}'.");
         Diagnostic::global(6046, Category::Error, text)
     }
 }
 
+/// The libraries `esnext.*` in the order of TypeScript 5, which TypeScript 6 and 7 have changed.
+const NEXT_LIBS_OF_5: [&str; 17] = [
+    "array",
+    "collection",
+    "symbol",
+    "asynciterable",
+    "intl",
+    "disposable",
+    "bigint",
+    "string",
+    "promise",
+    "weakref",
+    "decorators",
+    "object",
+    "regexp",
+    "iterator",
+    "float16",
+    "error",
+    "sharedmemory",
+];
+
+/// Those of TypeScript 6.
+const NEXT_LIBS_OF_6: [&str; 20] = [
+    "asynciterable",
+    "symbol",
+    "bigint",
+    "weakref",
+    "object",
+    "regexp",
+    "string",
+    "float16",
+    "iterator",
+    "promise",
+    "array",
+    "collection",
+    "date",
+    "decorators",
+    "disposable",
+    "error",
+    "intl",
+    "sharedmemory",
+    "temporal",
+    "typedarrays",
+];
+
 #[cfg(test)]
 mod tests {
-    use super::GrowingOption;
+    use super::WordOption;
 
     /// How many libraries each version of TypeScript names in its error.
     #[test]
     fn libraries_of_each_version() {
         let count = |version| {
-            let text = GrowingOption::Lib.unknown_value(version).message.text;
+            let text = WordOption::Lib.unknown_value(version).message.text;
             text.matches("', '").count() + 1
         };
-        // They also have `es2022.sharedmemory`, which later ones do not.
-        assert_eq!([(5, 5), (5, 6)].map(count), [85 - 1, 86 - 1]);
+        assert_eq!([(5, 5), (5, 6)].map(count), [85, 86]);
         assert_eq!([(5, 7), (5, 8), (5, 9), (6, 0)].map(count), [94, 95, 97, 107]);
         assert_eq!(count((7, 0)), tsrs_tsoptions::LIBS.len());
     }
