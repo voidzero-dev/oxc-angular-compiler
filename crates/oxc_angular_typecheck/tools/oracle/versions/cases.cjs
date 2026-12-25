@@ -1235,6 +1235,16 @@ export class Box {}`,
     }),
   },
   {
+    name: 'directives with bounds that are not exported',
+    changes: ['NoPlacesOfUnexportedClasses', 'InlinesForUnexportedDirectives'],
+    files: main('<b [value]="1"></b>', {
+      imports: 'Value',
+      before: `interface Bound { a: string }
+@Directive({ selector: '[value]' })
+class Value<T extends Bound> { @Input() value!: T; }`,
+    }),
+  },
+  {
     name: 'host directives that are on an element more than once',
     changes: ['ConflictingHostDirectiveBindings'],
     files: main(

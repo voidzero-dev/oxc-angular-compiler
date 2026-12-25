@@ -263,8 +263,8 @@ changes! {
     /// The block of a class is in its source file if its template has a directive that the file does
     /// not export. Before, that is an error (0a7701836).
     InlinesForUnexportedDirectives: release(22, 2, 3), next(22, 3, 2);
-    /// The error for a class that a check file cannot import does not say where the class is
-    /// (8217ef9b2).
+    /// The error for a class that a check file cannot import does not say where the class is, and
+    /// calls it a symbol also if the file needs a member of the class (8217ef9b2).
     NoPlacesOfUnexportedClasses: release(21, 2, 3), next(22, 0, 2);
     /// The block of a class that has to be in its source file starts in a line of its own
     /// (4f9c824dd). Without that ngtsc does not find the comment with the identifier of the block if

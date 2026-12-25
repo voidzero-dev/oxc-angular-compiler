@@ -83,11 +83,10 @@ impl<'t, 'r: 't> Environment<'_, 't, 'r> {
         if let Some(known) = self.state.type_ctors.get(key) {
             return TcbExpr::new(known.as_str());
         }
-        let node_type_ref = |env: &mut Self| env.base.reference_tcb_value(&dir.reference);
         let expression = if let Some(AddedTypeCtor::Export { module, name }) = dir.added_type_ctor {
             if dir.reference.unexported_diagnostic.is_some() {
                 // It is an error all the same that the class cannot be named.
-                let _ = node_type_ref(self);
+                let _ = self.base.reference_class(&dir.reference);
             }
             let fn_name = self.state.next_type_ctor();
             let mut statement = format!("const {fn_name}: ");
@@ -98,12 +97,12 @@ impl<'t, 'r: 't> Environment<'_, 't, 'r> {
         } else if dir.requires_inline_type_ctor {
             // The constructor has already been created inline, we just need to construct a
             // reference to it.
-            let mut expression = node_type_ref(self).into_string();
+            let mut expression = self.base.reference_class(&dir.reference).into_string();
             expression.push_str(".ngTypeCtor");
             expression
         } else {
             let fn_name = self.state.next_type_ctor();
-            let node_type_ref = node_type_ref(self).into_string();
+            let node_type_ref = self.base.reference_tcb_value(&dir.reference).into_string();
             let meta = TypeCtorMetadata {
                 fn_name: &fn_name,
                 body: true,

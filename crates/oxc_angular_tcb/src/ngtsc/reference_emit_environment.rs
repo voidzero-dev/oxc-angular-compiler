@@ -3,6 +3,7 @@
 use std::borrow::Cow;
 
 use oxc_allocator::Allocator;
+use oxc_angular_binder::changes::Change;
 use oxc_angular_project::ids::{ClassId, FileId};
 use oxc_angular_project::record::{TypeHole, TypeText};
 use oxc_angular_project::reference::{Owner, Reference};
@@ -46,6 +47,8 @@ pub struct FatalError {
     pub code: ErrorCode,
     /// The message. The messages of a chain are on lines of their own, each two spaces further in.
     pub message: String,
+    /// What cannot be imported.
+    pub kind: &'static str,
     /// The [key](TcbReferenceMetadata::key) of the class that cannot be imported.
     pub symbol: Option<String>,
     /// That class, if the version of Angular says where it is.
@@ -57,7 +60,7 @@ pub struct FatalError {
 impl FatalError {
     /// The error of `assertSuccessfulReferenceEmit`. `kind` is what `name` is.
     fn import_generation_failure(
-        kind: &str,
+        kind: &'static str,
         name: &str,
         reason: &str,
         symbol: Option<&str>,
@@ -65,6 +68,7 @@ impl FatalError {
         Self {
             code: ErrorCode::ImportGenerationFailure,
             message: format!("Unable to import {kind} {name}.\n  {reason}"),
+            kind,
             symbol: symbol.map(str::to_owned),
             declaration: None,
             is_in_check_file: false,
@@ -99,8 +103,22 @@ pub fn can_reference_type<'r>(
 impl<'t, 'r: 't> ReferenceEmitEnvironment<'_, 't, 'r> {
     /// Writes a reference to a class as a value.
     pub fn reference_tcb_value(&mut self, reference: &TcbReferenceMetadata<'t>) -> TcbExpr {
+        self.reference_kind("symbol", reference)
+    }
+
+    /// Writes a reference to a class for one of its members (`reference`).
+    pub fn reference_class(&mut self, reference: &TcbReferenceMetadata<'t>) -> TcbExpr {
+        let is_symbol = self.services.config.changes.has(Change::NoPlacesOfUnexportedClasses);
+        self.reference_kind(if is_symbol { "symbol" } else { "class" }, reference)
+    }
+
+    fn reference_kind(
+        &mut self,
+        kind: &'static str,
+        reference: &TcbReferenceMetadata<'t>,
+    ) -> TcbExpr {
         if let Some(reason) = reference.unexported_diagnostic {
-            self.fail("symbol", reference.name, reason, Some(reference.key));
+            self.fail(kind, reference.name, reason, Some(reference.key));
         }
         match reference.module_name {
             Some(module) if !reference.is_local && reference.unexported_diagnostic.is_none() => {
@@ -158,7 +176,7 @@ impl<'t, 'r: 't> ReferenceEmitEnvironment<'_, 't, 'r> {
         out.push_str(&ty.text[end..]);
     }
 
-    fn fail(&mut self, kind: &str, name: &str, reason: &str, symbol: Option<&str>) {
+    fn fail(&mut self, kind: &'static str, name: &str, reason: &str, symbol: Option<&str>) {
         self.error.get_or_insert_with(|| {
             FatalError::import_generation_failure(kind, name, reason, symbol)
         });

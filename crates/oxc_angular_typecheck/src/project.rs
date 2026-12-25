@@ -419,7 +419,7 @@ fn make<'r>(
                         let range = registry.class(class).place.0.class;
                         Some(Location::new(&texts.get(class.file), range.start, range.end))
                     },
-                    message: "The symbol is declared here.".into(),
+                    message: format!("The {} is declared here.", error.kind).into(),
                 });
                 made.places.extend(error.declaration.map(|class| class.file));
                 made.fatal = Some(Diagnostic {
