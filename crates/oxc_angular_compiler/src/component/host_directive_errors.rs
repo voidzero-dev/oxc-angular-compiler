@@ -14,7 +14,7 @@ use super::class_errors::{LocalKind, local_kind, reference_origin};
 use crate::diagnostics::{ErrorCode, ng_error};
 use crate::directive::{
     Evaluator, HostDirectiveDeclaration, RefKind, StringConsts, Value, angular_decorator_config,
-    config_property, declared_bindings, evaluate_host_directives,
+    config_property, declared_bindings, evaluate_host_directives, soften_error,
 };
 use crate::parser::MAX_CALL_STACK_ERROR;
 
@@ -70,7 +70,7 @@ pub fn host_directive<'a>(
         LocalKind::Declarable { kind: kind @ ("component" | "directive"), standalone } => {
             Some(DirectiveInfo {
                 is_component: kind == "component",
-                is_standalone: standalone,
+                is_standalone: standalone.unwrap_or(true),
                 bindings: Bindings::of(class, file, depth),
             })
         }
@@ -191,13 +191,39 @@ impl HostDirectiveWalk {
     }
 }
 
+/// Whether the entry `value` of a `hostDirectives` array is for the class of `declaration`.
+fn names(value: &Value<'_>, declaration: &HostDirectiveDeclaration<'_>) -> bool {
+    let class = value.prop("directive").map_or(value, |prop| &prop.value);
+    let class = if let Value::Forward(class) = class { class } else { class };
+    match (class, declaration) {
+        (
+            Value::Reference { kind: RefKind::Class(class), .. },
+            HostDirectiveDeclaration::Local(other),
+        ) => class.span == other.span,
+        #[cfg(feature = "cross_file_elision")]
+        (
+            Value::Reference { kind: RefKind::Import { target: Some(target), .. }, .. },
+            HostDirectiveDeclaration::Imported(other),
+        ) => target.file == other.file && target.path == other.path,
+        _ => false,
+    }
+}
+
 /// The errors of the `hostDirectives` array `expr`.
 pub(super) fn host_directive_errors<'a>(
     expr: &'a Expression<'a>,
     file: FileInfo<'_, 'a>,
 ) -> std::vec::Vec<OxcDiagnostic> {
     let mut errors = std::vec::Vec::new();
-    for entry in evaluate_host_directives(file.allocator, expr, file.consts) {
+    let entries = evaluate_host_directives(file.allocator, expr, file.consts);
+    // What ngtsc has for sure, when a part of the array is a guess or isn't known.
+    let certain = file.consts.is_guess(expr.span()).then(|| {
+        match Evaluator::with_forward_refs(file.consts).without_guesses().evaluate(expr) {
+            Value::Array(entries) => entries,
+            _ => std::vec::Vec::new(),
+        }
+    });
+    for entry in entries {
         let found = match &entry.declaration {
             Some(HostDirectiveDeclaration::Local(class)) => host_directive(class, file, 0),
             #[cfg(feature = "cross_file_elision")]
@@ -210,8 +236,23 @@ pub(super) fn host_directive_errors<'a>(
         let Some(HostDirective { name, metadata }) = found else { continue };
         let origin = entry.written.and_then(|written| reference_origin(written, file.consts));
         let origin = origin.unwrap_or_else(|| expr.span());
+        let certain = certain.as_ref().zip(entry.declaration.as_ref()).map(|(entries, class)| {
+            let mut same = entries.iter().filter(|other| names(other, class)).peekable();
+            (same.peek().is_some(), same.all(|entry| entry.unread_part().is_none()))
+        });
+        let (is_known, has_known_mappings) = certain.unwrap_or((true, true));
         let mut report = |code, message: String| {
-            errors.push(ng_error(code, message).with_label(origin));
+            let is_about_class = matches!(
+                code,
+                ErrorCode::HostDirectiveInvalid
+                    | ErrorCode::HostDirectiveNotStandalone
+                    | ErrorCode::HostDirectiveComponent
+            );
+            let mut error = ng_error(code, message).with_label(origin);
+            if !is_known || !is_about_class && !has_known_mappings {
+                soften_error(&mut error);
+            }
+            errors.push(error);
         };
         let Some(DirectiveInfo { is_component, is_standalone, bindings }) = metadata else {
             report(

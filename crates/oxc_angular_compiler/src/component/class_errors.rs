@@ -950,7 +950,8 @@ pub(super) enum LocalKind {
     /// A component or directive, by its name in messages, or a pipe.
     Declarable {
         kind: &'static str,
-        standalone: bool,
+        /// `None` when that isn't known.
+        standalone: Option<bool>,
     },
     NgModule,
     /// A class without any of those decorators.
@@ -988,8 +989,12 @@ pub(super) fn local_kind<'a>(
             }
             let standalone = config.and_then(|config| config_property(config, "standalone"));
             let standalone = match standalone {
-                Some(expr) => evaluate_boolean(expr, consts).ok()?,
-                None => implicit_standalone,
+                Some(expr) => match evaluate_boolean(expr, consts) {
+                    Ok(standalone) => Some(standalone).filter(|_| !consts.is_guess(expr.span())),
+                    Err(value) if value.is_known() => return None,
+                    Err(_) => None,
+                },
+                None => Some(implicit_standalone),
             };
             LocalKind::Declarable { kind, standalone }
         };
@@ -997,7 +1002,8 @@ pub(super) fn local_kind<'a>(
     Some(found)
 }
 
-/// Whether `class` is a standalone component, directive or pipe, as far as this file shows.
+/// Whether `class` is a standalone component, directive or pipe, or can be one: another script may
+/// decide it.
 pub(super) fn is_standalone_declarable<'a>(
     class: &'a Class<'a>,
     consts: &StringConsts<'a>,
@@ -1005,7 +1011,7 @@ pub(super) fn is_standalone_declarable<'a>(
 ) -> bool {
     matches!(
         local_kind(class, consts, implicit_standalone),
-        Some(LocalKind::Declarable { standalone: true, .. })
+        Some(LocalKind::Declarable { standalone: Some(true) | None, .. })
     )
 }
 
@@ -1017,7 +1023,7 @@ pub(super) fn is_standalone_component<'a>(
 ) -> bool {
     matches!(
         local_kind(class, consts, implicit_standalone),
-        Some(LocalKind::Declarable { kind: "component", standalone: true })
+        Some(LocalKind::Declarable { kind: "component", standalone: Some(true) })
     )
 }
 
@@ -1104,8 +1110,8 @@ pub fn standalone_import_errors<'a>(
         .filter_map(|(import, is_deferred)| {
             let class = import.class;
             let kind = match local_kind(class, consts_of(class), implicit_standalone)? {
-                LocalKind::Declarable { standalone: true, .. } => return None,
-                LocalKind::Declarable { kind, .. } => kind,
+                LocalKind::Declarable { kind, standalone: Some(false) } => kind,
+                LocalKind::Declarable { .. } => return None,
                 LocalKind::NgModule if !is_deferred => return None,
                 _ => {
                     let (code, message) = if is_deferred {

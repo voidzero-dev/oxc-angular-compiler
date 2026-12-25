@@ -10,7 +10,7 @@ use oxc_ast::ast::{
     ObjectExpression, ObjectProperty, ObjectPropertyKind, Program, PropertyKey, Statement,
     TSLiteral, TSType, TemplateLiteral, VariableDeclarationKind,
 };
-use oxc_diagnostics::OxcDiagnostic;
+use oxc_diagnostics::{LabeledSpan, OxcDiagnostic, Severity};
 use oxc_span::{GetSpan, Span};
 use oxc_str::Ident;
 use rustc_hash::FxHashMap as HashMap;
@@ -511,13 +511,70 @@ impl<'a> StringConsts<'a> {
             )
     }
 
-    /// Whether the value of an expression at `span`, or of one that has it, is a guess (see
-    /// [`Evaluator::is_guess`]).
-    fn is_guess(&self, span: Span) -> bool {
+    /// Whether there is any value that is a guess or isn't known here (see [`Self::is_guess`]).
+    pub(crate) fn has_guesses(&self) -> bool {
+        !self.guesses.borrow().is_empty()
+    }
+
+    /// Whether the value of an expression at `span`, of one that has it or of one in it, is a guess
+    /// (see [`Evaluator::is_guess`]), or isn't known here.
+    pub(crate) fn is_guess(&self, span: Span) -> bool {
         self.guesses
             .borrow()
             .iter()
             .any(|guess| guess.contains_inclusive(span) || span.contains_inclusive(*guess))
+    }
+
+    /// Makes the errors at a value that is a guess (see [`Evaluator::is_guess`]), or in it, like
+    /// one of a template, a warning: ngtsc may have another value.
+    pub(crate) fn soften_guessed_errors(&self, diagnostics: &mut [OxcDiagnostic]) {
+        let guesses = self.guesses.borrow();
+        if guesses.is_empty() {
+            return;
+        }
+        for error in diagnostics.iter_mut().filter(|error| error.severity == Severity::Error) {
+            let place = error.labels.first().map(LabeledSpan::span);
+            if place.is_some_and(|place| guesses.iter().any(|g| g.contains_inclusive(place)))
+                && !error.code.number.as_deref().is_some_and(is_found_without_guesses)
+            {
+                soften_error(error);
+            }
+        }
+    }
+
+    /// The same for the errors of the template of a component, which have no place in the source
+    /// when `template` isn't one literal, for those about how it uses `deferredImports`, and for
+    /// the type of that field.
+    pub(crate) fn soften_template_errors(
+        &self,
+        template: impl FnOnce() -> Option<Span>,
+        diagnostics: &mut [OxcDiagnostic],
+    ) {
+        if !self.has_guesses() {
+            return;
+        }
+        let is_guess = template().is_some_and(|template| self.is_guess(template));
+        for error in diagnostics.iter_mut().filter(|error| error.severity == Severity::Error) {
+            let code = error.code.number.as_deref();
+            let has_code =
+                |codes: &[ErrorCode]| codes.iter().any(|other| code == Some(other.as_str()));
+            let is_softened = if has_code(&[ErrorCode::ValueHasWrongType]) {
+                error.labels.first().is_some_and(|label| self.is_guess(label.span()))
+            } else {
+                is_guess
+                    && (error.labels.is_empty()
+                        || has_code(&[
+                            ErrorCode::DeferredPipeUsedEagerly,
+                            ErrorCode::DeferredDirectiveUsedEagerly,
+                            ErrorCode::DeferBlockMissingNameParameter,
+                            ErrorCode::DeferBlockUnknownNameParameter,
+                            ErrorCode::DeferBlockInvalidNameParameter,
+                        ]))
+            };
+            if is_softened {
+                soften_error(error);
+            }
+        }
     }
 
     #[cold]
@@ -1036,6 +1093,27 @@ pub fn config_property<'a>(
     options.find(|(key, _)| *key == name).map(|(_, prop)| &prop.value)
 }
 
+/// Makes `error`, about what a guess gives, a warning.
+pub(crate) fn soften_error(error: &mut OxcDiagnostic) {
+    error.severity = Severity::Warning;
+    error.help.get_or_insert_with(|| "It depends on a value that isn't known here.".into());
+}
+
+/// Whether the errors with `code` are only for what is known without a guess (see
+/// [`Evaluator::is_guess`]): those of [`value_error`], and of the classes that `imports`,
+/// `hostDirectives` (NG2010 to NG2019) and the lists of an NgModule (NG6001 to NG6009) name.
+fn is_found_without_guesses(code: &str) -> bool {
+    [
+        ErrorCode::ValueHasWrongType,
+        ErrorCode::ComponentUnknownDeferredImport,
+        ErrorCode::DeferredDependencyImportedEagerly,
+    ]
+    .iter()
+    .any(|known| known.as_str() == code)
+        || code.starts_with("NG201")
+        || code.starts_with("NG600")
+}
+
 /// ngtsc's error at `span` for a `value` of the wrong type (see
 /// [`Value::wrong_type_error`]). When this file and what is read of others
 /// don't tell the value, ngtsc may have a right one: `subject` is compiled as
@@ -1095,6 +1173,7 @@ fn unread_binding_error(
 fn warn_unread(subject: &str, value: &Value<'_>, span: Span, consts: &StringConsts<'_>) {
     let warning = FatalError::without_code(unread_message(subject, value, consts), span)
         .with_help("The class is compiled as if it was not there.".to_string());
+    consts.found_guess(span);
     let mut unread = consts.unread.borrow_mut();
     if !unread.contains(&warning) {
         unread.push(warning);
@@ -1499,6 +1578,10 @@ pub fn declared_bindings<'a>(
         inputs = merge_by_class_property(io.inputs, inputs, |i| i.class_property_name);
         outputs = merge_by_class_property(io.outputs, outputs, |o| o.0);
     }
+    let fields = ["inputs", "outputs"].iter().filter_map(|name| config_property(config?, name));
+    if consts.is_guess(class.body.span) || fields.into_iter().any(|e| consts.is_guess(e.span())) {
+        return None;
+    }
     let inputs = inputs
         .iter()
         .map(|input| (input.class_property_name, input.binding_property_name, input.required));
@@ -1698,7 +1781,9 @@ pub fn decorator_io_errors<'a>(
                 None
             };
             if let Some(binding_name) = binding_name {
-                if let Some((first_name, first_span)) = input_bindings.get(&binding_name) {
+                if let Some((first_name, first_span)) = input_bindings.get(&binding_name)
+                    && ![element.span(), *first_span].into_iter().any(|span| consts.is_guess(span))
+                {
                     let message = format!(
                         "Input '{binding_name}' is bound to both '{first_name}' and \
                          '{member_name}'."
@@ -1875,7 +1960,9 @@ pub fn decorator_io_errors<'a>(
                 None
             };
             if let Some(binding_name) = binding_name {
-                if let Some((first_name, first_span)) = output_bindings.get(&binding_name) {
+                if let Some((first_name, first_span)) = output_bindings.get(&binding_name)
+                    && ![element.span(), *first_span].into_iter().any(|span| consts.is_guess(span))
+                {
                     let message = format!(
                         "Output '{binding_name}' is bound to both '{first_name}' and \
                          '{member_name}'."

@@ -464,6 +464,24 @@ pub fn extract_component_resource_urls_of<'a>(
     Some((template_url, style_urls))
 }
 
+/// Where `class`'s `@Component` has the `templateUrl`, or else the `template`.
+pub(crate) fn template_span<'a>(class: &'a Class<'a>, consts: &StringConsts<'a>) -> Option<Span> {
+    let config = component_config(class, consts)?;
+    let template = config_property(config, "templateUrl");
+    Some(template.or_else(|| config_property(config, "template"))?.span())
+}
+
+/// Whether one of the `fields` of `class`'s `@Component` has a guess (see
+/// [`StringConsts::is_guess`]).
+#[cfg(feature = "cross_file_elision")]
+pub(super) fn has_guess(class: &Class<'_>, fields: &[&str], consts: &StringConsts<'_>) -> bool {
+    consts.has_guesses()
+        && component_config(class, consts).is_some_and(|config| {
+            let mut fields = fields.iter().filter_map(|name| config_property(config, name));
+            fields.any(|expr| consts.is_guess(expr.span()))
+        })
+}
+
 /// A file that a component names and `ResolvedResources` doesn't have.
 pub enum MissingResource<'u> {
     Template(&'u str),
@@ -952,7 +970,8 @@ pub fn component_errors<'a>(
         let Some(expr) = property(name) else { continue };
         match evaluate_core_enum(expr, of, consts) {
             Ok(member) => {
-                is_shadow_dom |= matches!(member, "ShadowDom" | "ExperimentalIsolatedShadowDom");
+                is_shadow_dom |= matches!(member, "ShadowDom" | "ExperimentalIsolatedShadowDom")
+                    && !consts.is_guess(expr.span());
             }
             Err(value) => {
                 let message = format!("{name} must be a member of {of} enum from @angular/core");
@@ -966,7 +985,9 @@ pub fn component_errors<'a>(
     let mut found = ComponentErrors::default();
     // `standalone` has been checked to be a boolean.
     let is_standalone = match property("standalone") {
-        Some(expr) => evaluate_boolean(expr, consts).unwrap_or(true),
+        Some(expr) => {
+            evaluate_boolean(expr, consts).unwrap_or(true) || consts.is_guess(expr.span())
+        }
         None => angular_version.is_none_or(|v| v.supports_implicit_standalone()),
     };
     let imports = ["imports", "deferredImports"]

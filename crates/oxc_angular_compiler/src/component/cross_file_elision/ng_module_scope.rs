@@ -2298,10 +2298,11 @@ fn read_decorator<'a>(
         fields.push((property.key.static_name()?.into_cow_str()?, &property.value));
     }
     let field = |key: &str| fields.iter().rev().find(|(name, _)| name == key).map(|(_, v)| *v);
-    let string = |key: &str| {
-        field(key).and_then(|value| Evaluator::new(consts).evaluate(value).as_str().map(Into::into))
-    };
-    let standalone = || match field("standalone").map(|v| Evaluator::new(consts).evaluate(v)) {
+    // Errors depend on these: what a guess gives isn't known.
+    let evaluator = Evaluator::new(consts).without_guesses();
+    let string =
+        |key: &str| field(key).and_then(|value| evaluator.evaluate(value).as_str().map(Into::into));
+    let standalone = || match field("standalone").map(|value| evaluator.evaluate(value)) {
         _ if field("jit").is_some() => Standalone::Unknown,
         None => Standalone::Default,
         Some(Value::Bool(standalone)) => Standalone::Is(standalone),

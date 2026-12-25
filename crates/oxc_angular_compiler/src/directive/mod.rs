@@ -39,6 +39,7 @@ pub(crate) use decorator::{
 };
 pub(crate) use decorator::{
     HostDirectiveDeclaration, declared_bindings, evaluate_host_directives, host_directives_error,
+    soften_error,
 };
 pub(crate) use decorator::{
     HostKey, HostValue, angular_decorator_config, decorator_args, directive_flag_error,

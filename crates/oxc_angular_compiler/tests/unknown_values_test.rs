@@ -530,6 +530,243 @@ fn a_transform_that_a_function_of_this_file_returns_is_no_error() {
     }
 }
 
+/// `EXTRA` is taken for a truthy value. What is wrong with the text that this gives may not be
+/// wrong with the one that ngtsc has.
+#[test]
+fn an_error_in_the_text_of_a_condition_is_a_warning() {
+    for (class, message) in [
+        (
+            "@Component({templateUrl: `${EXTRA ? null : './a.'}html`}) export class A {}",
+            "Could not find template file 'nullhtml'.",
+        ),
+        (
+            "@Component({template: EXTRA ? '</i>' : ''}) export class A {}",
+            "Unexpected closing tag \"i\"",
+        ),
+        (
+            "@Directive({selector: EXTRA ? '' : 'a'}) export class A {}",
+            "Directive A has no selector",
+        ),
+    ] {
+        for options in modes() {
+            let files = [("dep.ts", DEP), ("a.html", "")];
+            let certain = class.replace("EXTRA", "ON");
+            for (class, severity) in [(class, Severity::Warning), (&certain, Severity::Error)] {
+                let result = transform(&files, &format!("{class}\n"), &options);
+                let found: Vec<_> =
+                    result.diagnostics.iter().map(|d| (d.severity, &d.message)).collect();
+                assert!(
+                    matches!(&found[..], [(found, text)]
+                        if *found == severity && text.contains(message)),
+                    "{class}: {found:?}"
+                );
+            }
+        }
+    }
+}
+
+/// Whether a class is standalone, its selector, inputs and outputs can depend on such a name too.
+/// What another class does with them is no error then.
+#[test]
+fn a_class_with_a_condition_is_no_error_elsewhere() {
+    let extra = "import {Directive, Input, Output} from '@angular/core';\n";
+    for (declared, used) in [
+        (
+            "@Directive({selector: '[u]', standalone: !EXTRA}) export class Used {}",
+            "@Component({template: '', imports: [Used]}) export class A {}",
+        ),
+        (
+            "@Directive({selector: '[u]', standalone: EXTRA ? true : false}) export class Used {}",
+            "@NgModule({declarations: [Used]}) export class A {}",
+        ),
+        (
+            "@Directive({selector: '[u]', standalone: !EXTRA}) export class Used {}",
+            "@Directive({hostDirectives: [Used]}) export class A {}",
+        ),
+        (
+            "@Directive({inputs: [EXTRA ? 'x' : 'y']}) export class Used { x: any; y: any; }",
+            "@Directive({hostDirectives: [{directive: Used, inputs: ['y']}]}) export class A {}",
+        ),
+        (
+            "@Directive({}) export class Used { @Output(EXTRA ? 'x' : 'y') a: any; }",
+            "@Directive({hostDirectives: [{directive: Used, outputs: ['y']}]}) export class A {}",
+        ),
+        (
+            "@Directive({}) export class Used { @Input({required: EXTRA ? true : false}) a: any; }",
+            "@Directive({hostDirectives: [Used]}) export class A {}",
+        ),
+        (
+            "@Directive({selector: EXTRA ? '[u]' : '[v]'}) export class Used {}",
+            "@Component({template: '<i u></i>@defer {<i v></i>}', deferredImports: [Used]}) \
+             export class A {}",
+        ),
+        (
+            "",
+            "@Directive({}) export class A { @Input(EXTRA ? 'x' : 'y') a: any; @Input('x') b: any; }",
+        ),
+        (
+            "",
+            "@Component({selector: 'a', template: '', encapsulation: EXTRA ? \
+             ViewEncapsulation.ShadowDom : ViewEncapsulation.None}) export class A {}",
+        ),
+        ("", "@Component({template: '', standalone: !EXTRA, imports: [Dep]}) export class A {}"),
+    ] {
+        let core = "import {Output, ViewEncapsulation} from '@angular/core';\n";
+        let used_here = format!("{core}{declared}\n{used}\n");
+        let imported = format!("{core}import {{Used}} from './used';\n{used}\n");
+        let declared = format!("{extra}{declared}\n");
+        for options in modes() {
+            let version = Some(AngularVersion::new(21, 2, 0));
+            let options = TransformOptions { angular_version: version, ..options };
+            for source in [&used_here, &imported] {
+                let result =
+                    transform(&[("dep.ts", DEP), ("used.ts", &declared)], source, &options);
+                assert!(!result.has_errors(), "{source}{:?}", result.diagnostics);
+            }
+        }
+    }
+}
+
+/// Whether an import of `deferredImports` is used elsewhere in the file depends on the templates of
+/// its components, and on the selector of the class.
+#[test]
+fn an_import_that_another_component_may_defer_is_no_error() {
+    let in_use = "This import contains symbols that are used both inside and outside of";
+    for (selector, other, is_error) in [
+        ("'[u]'", "template: '<i u></i>', imports: [Used]", true),
+        ("'[u]'", "template: '@defer {<i u></i>}', imports: [Used]", false),
+        ("'[u]'", "template: EXTRA ? '<i u></i>' : '@defer {<i u></i>}', imports: [Used]", false),
+        ("'[u]'", "template: '@defer {<i u></i>}', standalone: !EXTRA, imports: [Used]", false),
+        ("'[u]'", "template: '', standalone: !EXTRA, deferredImports: [Used]", false),
+        ("EXTRA ? '[v]' : '[u]'", "template: '<i u></i>', imports: [Used]", true),
+        ("EXTRA ? '[v]' : '[u]'", "template: '@defer {<i u></i>}', imports: [Used]", false),
+    ] {
+        let used = format!(
+            "import {{Directive}} from '@angular/core';\n\
+             @Directive({{selector: {selector}}}) export class Used {{}}\n"
+        );
+        let source = format!(
+            "import {{Used}} from './used';\n\
+             @Component({{{other}}}) export class Other {{}}\n\
+             @Component({{template: '@defer {{<i u></i>}}', deferredImports: [Used]}}) \
+             export class A {{}}\n"
+        );
+        for options in modes() {
+            let version = Some(AngularVersion::new(21, 2, 0));
+            let options = TransformOptions { angular_version: version, ..options };
+            for reads_files in [true, false] {
+                let options =
+                    TransformOptions { resolve_imported_values: reads_files, ..options.clone() };
+                let result = transform(&[("dep.ts", DEP), ("used.ts", &used)], &source, &options);
+                let errors = result.diagnostics.iter().filter(|d| d.severity == Severity::Error);
+                let found: Vec<_> = errors.map(|d| d.message.starts_with(in_use)).collect();
+                let expected = if is_error { &[true][..] } else { &[] };
+                assert_eq!(found, expected, "{source}{:?}", result.diagnostics);
+            }
+        }
+    }
+}
+
+/// So does what `@defer (name x)` needs of `deferredImports`, and the type of that field.
+#[test]
+fn deferred_blocks_of_a_condition_are_no_error() {
+    for (component, message) in [
+        (
+            "{template: EXTRA ? '@defer (name b) {}' : ''}",
+            "The 'name' parameter can only be used when '@Component.deferredImports' is defined.",
+        ),
+        (
+            "{template: EXTRA ? '@defer {}' : '', deferredImports: {b: [Dep]}}",
+            "@defer block must specify a 'name' parameter",
+        ),
+        (
+            "{template: EXTRA ? '@defer (name c) {}' : '', deferredImports: {b: [Dep]}}",
+            "The 'name' parameter references block 'c' which is missing from",
+        ),
+        (
+            "{template: '', deferredImports: EXTRA ? [Dep] : {b: [Dep]}}",
+            "'deferredImports' must be an object mapping block names to dependency arrays.",
+        ),
+    ] {
+        for options in modes() {
+            let version = Some(AngularVersion::new(22, 3, 4));
+            let options = TransformOptions { angular_version: version, ..options };
+            let certain = component.replace("EXTRA", "ON");
+            for (component, severity) in
+                [(component, Severity::Warning), (&certain, Severity::Error)]
+            {
+                let source = format!(
+                    "import {{Dep as First}} from './more';\n\
+                     @Component({}) export class A {{}}\n",
+                    component.replace("Dep", "First")
+                );
+                let result = transform(&[("dep.ts", DEP), ("more.ts", DEP)], &source, &options);
+                let found: Vec<_> =
+                    result.diagnostics.iter().map(|d| (d.severity, &d.message)).collect();
+                assert!(
+                    matches!(&found[..], [(found, text)]
+                        if *found == severity && text.starts_with(message)),
+                    "{source}{found:?}"
+                );
+            }
+        }
+    }
+}
+
+/// What is wrong whatever the name stands for is an error still.
+#[test]
+fn an_error_next_to_a_condition_is_an_error() {
+    let warning = |code, message| (Severity::Warning, code, message);
+    let error = |code, message| (Severity::Error, code, message);
+    let not_standalone = error("NG2014", "Host directive Used must be standalone");
+    let no_input = "Directive Used does not have an input with a public name of y.";
+    for (used, class, expected) in [
+        (
+            "@Directive({standalone: false}) export class Used { x: any; }",
+            "@Directive({hostDirectives: [Used, ...(EXTRA ? [Dep] : [])]}) export class A {}",
+            not_standalone,
+        ),
+        (
+            "@Directive({standalone: false}) export class Used { x: any; }",
+            "@Directive({hostDirectives: EXTRA ? [Used] : []}) export class A {}",
+            warning("NG2014", "Host directive Used must be standalone"),
+        ),
+        (
+            "@Directive({}) export class Used { x: any; }",
+            "@Directive({hostDirectives: [{directive: Used, inputs: ['y']}, \
+             ...(EXTRA ? [Dep] : [])]}) export class A {}",
+            error("NG2017", no_input),
+        ),
+        (
+            "@Directive({}) export class Used { x: any; }",
+            "@Directive({hostDirectives: [{directive: Used, inputs: [EXTRA ? 'y' : 'x']}]}) \
+             export class A {}",
+            warning("NG2017", no_input),
+        ),
+        (
+            "@Component({template: '', standalone: EXTRA ? true : false}) export class Used {}",
+            "@Directive({hostDirectives: [Used]}) export class A {}",
+            error("NG2015", "Host directive Used cannot be a component"),
+        ),
+        (
+            "@Directive({standalone: false}) export class Used { x: any; }",
+            "@Component({template: '', imports: EXTRA ? [Dep] : [], standalone: false}) \
+             export class A {}",
+            error("NG2010", "'imports' is only valid on a component that is standalone."),
+        ),
+    ] {
+        for options in modes() {
+            let result = transform(&[("dep.ts", DEP)], &format!("{used}\n{class}\n"), &options);
+            let found: Vec<_> = result
+                .diagnostics
+                .iter()
+                .map(|d| (d.severity, d.code.number.as_deref().unwrap_or(""), d.message.as_ref()))
+                .collect();
+            assert_eq!(found, [expected], "{class}");
+        }
+    }
+}
+
 /// `EXTRA` is taken for a truthy value, but nothing is reported for it.
 #[test]
 fn deferred_classes_of_a_condition_are_known() {
@@ -554,6 +791,27 @@ fn deferred_classes_of_a_condition_are_known() {
         assert!(result.diagnostics.is_empty(), "{source}: {:?}", result.diagnostics);
         let code: String = result.code.chars().filter(|c| !c.is_whitespace()).collect();
         assert!(code.contains(loaded), "{loaded}\n{code}");
+    }
+}
+
+/// For a class in `deferredImports` that isn't standalone ngtsc has an error. One that a name of
+/// another script decides is loaded.
+#[test]
+fn a_deferred_class_with_a_condition_is_loaded() {
+    let options = TransformOptions {
+        angular_version: Some(AngularVersion::new(21, 2, 0)),
+        ..modes()[0].clone()
+    };
+    for standalone in ["true", "FLAG", "(FLAG ? true : false) || true", "!FLAG"] {
+        let source = format!(
+            "@Directive({{selector: '[d]', standalone: {standalone}}}) export class D {{}}
+@Component({{template: '@defer {{<i d></i>}}', deferredImports: [D]}}) export class A {{}}
+"
+        );
+        let result = transform(&[], &source, &options);
+        assert!(!result.has_errors(), "{source}: {:?}", result.diagnostics);
+        let code: String = result.code.chars().filter(|c| !c.is_whitespace()).collect();
+        assert!(code.contains("DepsFn=()=>[D];"), "{code}");
     }
 }
 

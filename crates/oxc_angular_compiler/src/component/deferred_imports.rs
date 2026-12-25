@@ -32,7 +32,7 @@ use oxc_semantic::{Scoping, SymbolId};
 use oxc_span::{GetSpan, Span};
 use oxc_str::Ident;
 
-use super::class_errors::{ConstsOf, LocalKind, NamedImports, is_standalone_component, local_kind};
+use super::class_errors::{ConstsOf, LocalKind, NamedImports, local_kind};
 #[cfg(feature = "cross_file_elision")]
 use super::cross_file_elision::{CrossFileAnalyzer, ImportedClass, ImportedKind};
 use super::decorator::deferred_key;
@@ -169,7 +169,7 @@ pub(super) struct DeferredFile<'s, 'a> {
 }
 
 /// Tells how often the components of the file before this one use an import in the entries of their
-/// `imports` that only `@defer` blocks need: ngtsc doesn't count those either.
+/// `imports` that only `@defer` blocks need, or may need: ngtsc doesn't count those either.
 pub(super) type EarlierMarks<'s> = &'s dyn Fn(&str) -> usize;
 
 /// NG8014 for each entry of the `deferredImports` of the component `class` whose import
@@ -212,7 +212,8 @@ fn non_removable_imports<'a>(
     errors
 }
 
-/// What the `deferredImports` of the file's standalone components name, each time they do.
+/// What the `deferredImports` of the file's standalone components name, each time they do. Those
+/// of a component of which that isn't known count too: there is no error for a guess.
 fn marked_symbols(file: &DeferredFile<'_, '_>) -> std::vec::Vec<SymbolId> {
     let mut symbols = std::vec::Vec::new();
     for declared in file.classes {
@@ -221,7 +222,10 @@ fn marked_symbols(file: &DeferredFile<'_, '_>) -> std::vec::Vec<SymbolId> {
         let config = find_angular_class_decorator(&class.decorators, "Component", consts)
             .and_then(class_decorator_config);
         if let Some(config) = config
-            && is_standalone_component(class, consts, file.implicit_standalone)
+            && matches!(
+                local_kind(class, consts, file.implicit_standalone),
+                Some(LocalKind::Declarable { standalone: Some(true) | None, .. })
+            )
         {
             let ids = deferred_identifiers(config, consts, file.version);
             symbols.extend(ids.into_iter().filter_map(|id| symbol_of(id, file.scoping)));
@@ -366,12 +370,13 @@ impl<'a> DeferredFile<'_, 'a> {
                     .and_then(class_decorator_config)
                     .and_then(|config| config_property(config, field))
                     .and_then(|expr| {
-                        Evaluator::new(consts).evaluate(expr).as_str().map(Into::into)
+                        let value = Evaluator::new(consts).evaluate(expr).as_str().map(Into::into);
+                        value.filter(|_| !consts.is_guess(expr.span()))
                     });
                 ScopeClassKind::Declarable {
                     used_by: used_by(value, kind == "pipe"),
                     is_component: kind == "component",
-                    standalone: Some(standalone),
+                    standalone,
                 }
             }
             LocalKind::NgModule => ScopeClassKind::NgModule(self.local_module_exports(entry)),
@@ -495,8 +500,8 @@ pub(super) fn deferred_scope<'a>(
     let field = config_property(config, "deferredImports").map_or(class.span, GetSpan::span);
     let mut errors = std::vec::Vec::new();
     let mut classes: std::vec::Vec<(ClassId, DeferredClass)> = std::vec::Vec::new();
-    // ngtsc has the classes `imports` brings in before it looks for one of `deferredImports`.
     let mut guessed: std::vec::Vec<(ClassId, DeferredClass)> = std::vec::Vec::new();
+    // ngtsc has the classes `imports` brings in before it looks for one of `deferredImports`.
     let eager: std::vec::Vec<ClassId> = named
         .imports
         .iter()
@@ -523,12 +528,15 @@ pub(super) fn deferred_scope<'a>(
                 continue;
             }
             let (used_by, is_component) = match class.kind {
-                ScopeClassKind::Declarable { standalone: Some(true), used_by, is_component } => {
-                    (used_by, is_component)
-                }
+                // One that isn't known here is, or ngtsc has an error for the class.
+                ScopeClassKind::Declarable {
+                    standalone: Some(true) | None,
+                    used_by,
+                    is_component,
+                } => (used_by, is_component),
                 ScopeClassKind::Unread => (None, false),
-                // For a class of another file ngtsc names the NgModule that declares it, which
                 _ if entry.is_guess => continue,
+                // For a class of another file ngtsc names the NgModule that declares it, which
                 // the project's index will tell.
                 ScopeClassKind::Declarable { .. } => {
                     is_known = false;

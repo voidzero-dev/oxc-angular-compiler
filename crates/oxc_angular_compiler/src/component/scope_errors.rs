@@ -203,11 +203,11 @@ impl<'a> ModuleScopes<'a> {
             return Entry::Module(*index);
         }
         match local_kind(class, consts_of(class), implicit_standalone) {
-            Some(LocalKind::Declarable { kind, standalone }) => {
+            Some(LocalKind::Declarable { kind, standalone: Some(standalone) }) => {
                 Entry::Declarable { kind, standalone }
             }
             Some(LocalKind::None) => Entry::Plain,
-            Some(LocalKind::NgModule) | None => Entry::Unknown,
+            Some(LocalKind::Declarable { .. } | LocalKind::NgModule) | None => Entry::Unknown,
         }
     }
 

@@ -38,7 +38,7 @@ use super::class_errors::{
 use super::cross_file_elision::{CompiledFile, CrossFileAnalyzer};
 use super::decorator::{
     MissingResource, collect_angular_decorator_spans, component_errors, extract_component_metadata,
-    find_component_decorator, resource_not_found_errors,
+    find_component_decorator, resource_not_found_errors, template_span,
 };
 #[cfg(feature = "cross_file_elision")]
 use super::decorator_errors::ListEntry;
@@ -6444,7 +6444,7 @@ fn transform_angular_file_aot(
     // any compiles. The `imports` entries another component marks are found
     // the first time a decision needs them, by class span.
     #[cfg(feature = "cross_file_elision")]
-    let deferrable_marks: std::cell::RefCell<FxHashMap<Span, std::vec::Vec<Ident<'_>>>> =
+    let deferrable_marks: std::cell::RefCell<FxHashMap<Span, DeferrableMarks<'_>>> =
         std::cell::RefCell::default();
 
     // The checks of a constructor follow an `extends` clause to a class
@@ -7011,7 +7011,9 @@ fn transform_angular_file_aot(
                 let deferred = local_imports.named.as_ref().and_then(|named| {
                     #[cfg(feature = "cross_file_elision")]
                     let earlier_marks = |name: &str| -> usize {
-                        let Some(import_selector) = &import_selector else { return 0 };
+                        let import_selector = import_selector
+                            .as_ref()
+                            .map_or(&local_selector as ImportSelector<'_>, |f| f);
                         let mut deferrable_marks = deferrable_marks.borrow_mut();
                         let mut marks = 0;
                         for other in &declared_classes {
@@ -7034,7 +7036,8 @@ fn transform_angular_file_aot(
                                     import_selector,
                                 )
                             });
-                            marks += marked.iter().filter(|m| m.as_str() == name).count();
+                            let marked = marked.known.iter().chain(&marked.possible);
+                            marks += marked.filter(|m| m.as_str() == name).count();
                         }
                         marks
                     };
@@ -7282,7 +7285,7 @@ fn transform_angular_file_aot(
                                     if other.span == class.span {
                                         continue;
                                     }
-                                    marks += marks_of(
+                                    let marked =
                                         deferrable_marks.entry(other.span).or_insert_with(|| {
                                             component_deferrable_marks(
                                                 allocator,
@@ -7295,8 +7298,8 @@ fn transform_angular_file_aot(
                                                 resolved_resources,
                                                 import_selector,
                                             )
-                                        }),
-                                    );
+                                        });
+                                    marks += marks_of(&marked.known);
                                 }
                             }
                             marks > 0 && marks >= references
@@ -7396,7 +7399,12 @@ fn transform_angular_file_aot(
                                 &mut compilation_result.declarations_js,
                             );
 
-                            result.diagnostics.append(&mut compilation_result.warnings);
+                            let warnings = &mut compilation_result.warnings;
+                            string_consts.soften_template_errors(
+                                || template_span(class, string_consts),
+                                warnings,
+                            );
+                            result.diagnostics.append(warnings);
 
                             // `@defer` loads these with a dynamic `import()` now.
                             for name in &compilation_result.implicitly_deferred_imports {
@@ -7668,7 +7676,11 @@ fn transform_angular_file_aot(
 
                             result.component_count += 1;
                         }
-                        Err(diags) => {
+                        Err(mut diags) => {
+                            string_consts.soften_template_errors(
+                                || template_span(class, string_consts),
+                                &mut diags,
+                            );
                             result.diagnostics.extend(diags);
                         }
                     }
@@ -8418,6 +8430,7 @@ fn transform_angular_file_aot(
         }
     }
 
+    string_consts.soften_guessed_errors(&mut result.diagnostics);
     report_circular(&mut result.diagnostics, &parser_ret.program, &string_consts);
     let unread = string_consts.take_unread().into_iter().map(OxcDiagnostic::from);
     result
@@ -10543,8 +10556,18 @@ pub(super) fn ambiguous_class_names<'a>(
     ambiguous
 }
 
-/// The `imports` entries another component of the file marks as deferrable
-/// candidates ([`DeferCandidates::marked`]); empty for any other class. Its
+/// The `imports` entries that a component marks as deferrable candidates.
+#[cfg(feature = "cross_file_elision")]
+#[derive(Default)]
+struct DeferrableMarks<'a> {
+    /// See [`DeferCandidates::marked`].
+    known: std::vec::Vec<Ident<'a>>,
+    /// Others that ngtsc may mark: the selector of the class isn't known here, or the component
+    /// has a guess (see [`crate::directive::StringConsts::is_guess`]).
+    possible: std::vec::Vec<Ident<'a>>,
+}
+
+/// The [`DeferrableMarks`] of another component of the file; none for any other class. Its
 /// template is parsed, as `compile_component_full` does, only when it may
 /// hold a `@defer` block. One that fails to parse fails to compile too.
 #[cfg(feature = "cross_file_elision")]
@@ -10559,9 +10582,9 @@ fn component_deferrable_marks<'a>(
     string_consts: &crate::directive::StringConsts<'a>,
     resolved_resources: Option<&ResolvedResources>,
     import_selector: ImportSelector<'_>,
-) -> std::vec::Vec<Ident<'a>> {
+) -> DeferrableMarks<'a> {
     if find_jit_forced_decorator(class, string_consts).is_some() {
-        return std::vec::Vec::new();
+        return DeferrableMarks::default();
     }
     let Some(metadata) = extract_component_metadata(
         allocator,
@@ -10571,10 +10594,17 @@ fn component_deferrable_marks<'a>(
         Some(source),
         string_consts,
     ) else {
-        return std::vec::Vec::new();
+        return DeferrableMarks::default();
     };
+    let fields = ["template", "templateUrl", "imports", "standalone", "deferredImports"];
+    let has_guess = super::decorator::has_guess(class, &fields, string_consts);
+    let mut marks = DeferrableMarks::default();
+    let entries = metadata.import_entry_classes.iter().flatten().map(|(name, _)| *name);
+    if has_guess {
+        marks.possible.extend(entries.clone());
+    }
     let (Some(template), _) = resolve_template(&metadata, resolved_resources) else {
-        return std::vec::Vec::new();
+        return marks;
     };
     // With block names, no `imports` entry is deferred (`resolve_implicit_defer`
     // is skipped): each stays a static reference.
@@ -10582,7 +10612,7 @@ fn component_deferrable_marks<'a>(
         || !template.contains("@defer")
         || metadata.deferred_imports_form == Some(super::metadata::DeferredImportsForm::Object)
     {
-        return std::vec::Vec::new();
+        return marks;
     }
     let template = allocator.alloc_str(&template);
 
@@ -10600,7 +10630,7 @@ fn component_deferrable_marks<'a>(
     };
     let html_result = HtmlParser::with_options(allocator, template, path, &parse_options).parse();
     if !html_result.errors.is_empty() {
-        return std::vec::Vec::new();
+        return marks;
     }
     let untrimmed: &'a [crate::ast::html::HtmlNode<'a>] = allocator.alloc(html_result.nodes);
     let nodes = if parse_options.preserve_whitespaces {
@@ -10620,17 +10650,32 @@ fn component_deferrable_marks<'a>(
         .with_untrimmed_nodes(untrimmed)
         .transform(nodes);
     if !r3_result.errors.is_empty() {
-        return std::vec::Vec::new();
+        return marks;
     }
-    implicit_defer_candidates(
+    let candidates = implicit_defer_candidates(
         &metadata,
         &r3_result.nodes,
         std::vec::Vec::new(),
         None,
         options.angular_version,
         import_selector,
-    )
-    .map_or_else(std::vec::Vec::new, |candidates| candidates.marked)
+    );
+    if has_guess {
+        // Every entry is there already.
+        marks.possible.retain(|name| {
+            candidates.as_ref().is_none_or(|candidates| !candidates.marked.contains(name))
+        });
+    } else if super::defer_resolver::template_has_defer_block(&r3_result.nodes) {
+        let is_unknown = |name: &Ident<'_>| {
+            metadata
+                .import_refs
+                .iter()
+                .any(|import| import.key == *name && import_selector(import).is_none())
+        };
+        marks.possible.extend(entries.filter(is_unknown));
+    }
+    marks.known = candidates.map_or_else(std::vec::Vec::new, |candidates| candidates.marked);
+    marks
 }
 
 /// What each `@defer` block uses, with the block's span.
