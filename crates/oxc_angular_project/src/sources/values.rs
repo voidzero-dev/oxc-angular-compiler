@@ -1141,7 +1141,11 @@ impl<'n, 'f, 'a> Interpreter<'n, 'f, 'a> {
     }
 
     /// `ReturnType<typeof function>` of a function with the type `ModuleWithProviders<T>`: `T`.
-    fn return_type(&self, function: Referenced, context: Context<'_, 'a>) -> Option<Value> {
+    fn return_type(&self, mut function: Referenced, context: Context<'_, 'a>) -> Option<Value> {
+        // It can be a static member of an imported class.
+        if let Root::Alias(symbol) = function.symbol.root {
+            function.symbol = *symbol;
+        }
         if function.symbol.root.is_imported() {
             return Some(open(Open::ReturnType(function)));
         }

@@ -1,4 +1,6 @@
 import { ChangeDetectionStrategy, Component, Directive } from '@angular/core';
+import { LibModule } from 'lib';
+import { CallingModule } from 'lib/members';
 
 import assigned = require('./assigned');
 import required = require('./library');
@@ -104,3 +106,11 @@ export class OfClass {}
 export class WithStrategy {}
 @Component({ template: '', changeDetection: TheirStrategy.OnPush })
 export class WithTheirStrategy {}
+
+/** The package names the import of the NgModule by the type of what the call returns. */
+@Component({
+  selector: 'app-calling',
+  template: '<lib-panel title="a" /><b [libTooltip]="1"></b>',
+  imports: [LibModule, CallingModule],
+})
+export class Calling {}
