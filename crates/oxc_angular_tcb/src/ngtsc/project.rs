@@ -38,6 +38,7 @@ use super::check_file::{BlockSource, CheckFile, TemplateMapping, TemplateParseEr
 use super::context::{InliningMode, Output, TypeCheckContext};
 use super::reference_emit_environment::Services;
 use super::reference_emitter::{EmitFlags, ReferenceEmitter, TransformType};
+use super::shim::{replaces_source, shim_for};
 use super::tcb_adapter::{CheckedClass, Conversions};
 use crate::api::{TypeCheckId, TypeCheckingConfig};
 use crate::host_bindings::{
@@ -262,7 +263,10 @@ impl<'o, 'r> CheckFiles<'o, 'r> {
             })
             .collect();
 
-        let emitter = &ProjectEmitter(self.registry);
+        let emitter = &ProjectEmitter {
+            registry: self.registry,
+            type_check_host_bindings: self.options.type_check_host_bindings,
+        };
         let CheckOptions { config, inlining, doc_page_base_url, .. } = self.options;
         let services = Services { config, emitter, doc_page_base_url, allocator };
         let mut context = TypeCheckContext::new(services, inlining);
@@ -719,7 +723,37 @@ pub fn parse_template<'t>(
 }
 
 /// Answers with the registry of the project.
-struct ProjectEmitter<'r>(&'r Registry<'r>);
+struct ProjectEmitter<'r> {
+    registry: &'r Registry<'r>,
+    type_check_host_bindings: bool,
+}
+
+impl<'r> ProjectEmitter<'r> {
+    /// Leads to the check file of a source file that ngtsc has it in place of. The check file does
+    /// not export the name, so nothing is known of it, and nothing wrong with a use of it is found.
+    fn behind_check_file(&self, file: FileId, emitted: Emitted<'r>) -> Emitted<'r> {
+        let Emitted::Imported { module, name } = &emitted else { return emitted };
+        // The specifiers of other files have no extension, or that of the output (`.mjs`).
+        if !replaces_source(module) || !self.has_check_file(file) {
+            return emitted;
+        }
+        Emitted::Imported { module: shim_for(module).into(), name }
+    }
+
+    /// Whether a source file has a class that is checked, unless there is an error in it.
+    fn has_check_file(&self, file: FileId) -> bool {
+        let record = self.registry.project().record(file);
+        record.is_some_and(|record| {
+            record.classes.iter().any(|class| {
+                class.directive.as_ref().is_some_and(|directive| {
+                    !record.is_declaration_file
+                        && (directive.component.is_some()
+                            || self.type_check_host_bindings && directive.host.0.is_some())
+                })
+            })
+        })
+    }
+}
 
 fn import_flags(flags: EmitFlags) -> ImportFlags {
     match flags {
@@ -733,20 +767,20 @@ fn import_flags(flags: EmitFlags) -> ImportFlags {
 
 impl<'r> ReferenceEmitter<'r> for ProjectEmitter<'r> {
     fn class(&self, class: ClassId) -> &'r ClassRecord {
-        self.0.class(class)
+        self.registry.class(class)
     }
 
     fn path(&self, file: FileId) -> &'r str {
-        self.0.project().path(file)
+        self.registry.project().path(file)
     }
 
     fn source_text(&self, file: FileId) -> Option<Cow<'r, str>> {
-        let project = self.0.project();
+        let project = self.registry.project();
         project.host().read(project.path(file))
     }
 
     fn is_declaration_file(&self, file: FileId) -> bool {
-        self.0.project().record(file).is_some_and(|record| record.is_declaration_file)
+        self.registry.project().record(file).is_some_and(|record| record.is_declaration_file)
     }
 
     fn transform_type(&self, input: &FlatInput<'r>) -> Option<TransformType<'r>> {
@@ -757,7 +791,7 @@ impl<'r> ReferenceEmitter<'r> for ProjectEmitter<'r> {
             }
             InputTransform::Function(function) => &function.symbol,
         };
-        let symbol = self.0.project().resolve(input.file, function)?;
+        let symbol = self.registry.project().resolve(input.file, function)?;
         let SymbolKind::Declaration(declaration) = symbol.kind else { return None };
         let DeclarationKind::Function(function) = &declaration.kind else { return None };
         match &function.transform {
@@ -776,7 +810,8 @@ impl<'r> ReferenceEmitter<'r> for ProjectEmitter<'r> {
         into: EmitInto,
         flags: EmitFlags,
     ) -> Result<Emitted<'r>, String> {
-        self.0.emit_class(reference, into, import_flags(flags))
+        let emitted = self.registry.emit_class(reference, into, import_flags(flags))?;
+        Ok(self.behind_check_file(reference.class.file, emitted))
     }
 
     fn emit_type(
@@ -788,7 +823,7 @@ impl<'r> ReferenceEmitter<'r> for ProjectEmitter<'r> {
         flags: EmitFlags,
     ) -> Result<Emitted<'r>, String> {
         if flags == EmitFlags::Transform && !matches!(name.root, Root::TypeParameter(_)) {
-            match self.0.project().resolve(file, name) {
+            match self.registry.project().resolve(file, name) {
                 Some(Symbol { kind: SymbolKind::Global(name), .. }) => {
                     return Ok(Emitted::Local(name));
                 }
@@ -802,11 +837,16 @@ impl<'r> ReferenceEmitter<'r> for ProjectEmitter<'r> {
         }
         if flags == EmitFlags::TypeOrGlobal
             && let Some(Symbol { kind: SymbolKind::Global(name), .. }) =
-                self.0.project().resolve(file, name)
-            && !self.0.project().record(into.file()).is_some_and(|record| record.binds(name))
+                self.registry.project().resolve(file, name)
+            && !self.registry.project().record(into.file()).is_some_and(|record| record.binds(name))
         {
             return Ok(Emitted::Local(name));
         }
-        self.0.emit_type_from(file, name, owner, into, import_flags(flags))
+        let flags = import_flags(flags);
+        let emitted = self.registry.emit_type_from(file, name, owner, into, flags)?;
+        Ok(match self.registry.project().resolve(file, name) {
+            Some(symbol) => self.behind_check_file(symbol.file, emitted),
+            None => emitted,
+        })
     }
 }

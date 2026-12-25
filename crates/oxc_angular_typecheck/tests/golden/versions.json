@@ -289,6 +289,93 @@
    ]
  },
  {
+  "name": "components in modules with the extensions of Node.js",
+  "changes": [],
+  "tsconfig": "{\"compilerOptions\":{\"target\":\"es2022\",\"module\":\"es2022\",\"moduleResolution\":\"bundler\",\"strict\":true,\"noLib\":true,\"experimentalDecorators\":true,\"types\":[]},\"angularCompilerOptions\":{\"strictTemplates\":true,\"typeCheckHostBindings\":true},\"files\":[\"lib.d.ts\",\"main.mts\",\"alone.mts\",\"host.cts\",\"user.ts\"]}",
+  "files": [
+   ["main.mts","import { Component, Directive, Input } from '@angular/core';\nimport { Alone } from './alone.mjs';\nimport { Host } from './host.cjs';\nexport interface Data { text: string }\n@Directive({ selector: '[own]' })\nexport class Own { @Input() own = 0; }\n@Component({\n  selector: 'app-main',\n  imports: [Own, Alone, Host],\n  template: '{{ missing }} {{ a b }}',\n})\nexport class Main {}\n@Component({\n  selector: 'app-other',\n  imports: [Own, Alone, Host],\n  template: '{{ missing }}<b [own]=\"true\"></b><b [alone]=\"true\"></b><b [host]=\"true\"></b><missing></missing>',\n})\nexport class Other { @Input({ required: true }) data!: Data; }\n"],
+   ["alone.mts","import { Directive, Input } from '@angular/core';\n@Directive({ selector: '[alone]' })\nexport class Alone { @Input() alone = 0; }\n"],
+   ["host.cts","import { Directive, Input } from '@angular/core';\n@Directive({ selector: '[host]', host: { '[title]': 'missing' } })\nexport class Host { @Input() host = 0; }\n"],
+   ["user.ts","import { Component } from '@angular/core';\nimport { Alone } from './alone.mjs';\nimport { Host } from './host.cjs';\nimport { Data, Other, Own } from './main.mjs';\n@Component({\n  selector: 'app-user',\n  imports: [Own, Alone, Host, Other],\n  template: '{{ missing }}<b [own]=\"true\"></b><b [alone]=\"true\"></b><b [host]=\"true\"></b><app-other /><app-other [data]=\"1\" />',\n})\nexport class User {}\n"]
+  ],
+  "reports": [
+    {
+     "from": "19.0.7",
+     "to": "19.2.25",
+     "diagnostics": [
+      {"code":2322,"category":"Error","file":"/main.mts","span":[495,5],"message":"Type 'boolean' is not assignable to type 'number'."},
+      {"code":2322,"category":"Error","file":"/main.mts","span":[517,4],"message":"Type 'boolean' is not assignable to type 'number'."},
+      {"code":"NG8001","category":"Error","file":"/main.mts","span":[534,9],"message":"'missing' is not a known element:\n1. If 'missing' is an Angular component, then verify that it is included in the '@Component.imports' of this component.\n2. To allow any element add 'NO_ERRORS_SCHEMA' to the '@Component.schemas' of this component."},
+      {"code":"NG5002","category":"Error","file":"/main.mts","span":[326,23],"message":"Parser Error: Unexpected token 'b' at column 4 in [{{ missing }} {{ a b }}] in /main.mts@9:13"},
+      {"code":2339,"category":"Error","file":"/user.ts","span":[253,7],"message":"Property 'missing' does not exist on type 'User'."},
+      {"code":2322,"category":"Error","file":"/user.ts","span":[287,5],"message":"Type 'boolean' is not assignable to type 'number'."},
+      {"code":2322,"category":"Error","file":"/user.ts","span":[309,4],"message":"Type 'boolean' is not assignable to type 'number'."},
+      {"code":"NG8008","category":"Error","file":"/user.ts","span":[326,13],"message":"Required input 'data' from component Other must be specified."},
+      {"code":"NG8113","category":"Warning","file":"/main.mts","span":[284,7],"message":"All imports are unused"}
+     ]
+    },
+    {
+     "from": "20.0.7",
+     "to": "20.0.7",
+     "diagnostics": [
+      {"code":2322,"category":"Error","file":"/main.mts","span":[495,5],"message":"Type 'boolean' is not assignable to type 'number'."},
+      {"code":"NG8001","category":"Error","file":"/main.mts","span":[534,9],"message":"'missing' is not a known element:\n1. If 'missing' is an Angular component, then verify that it is included in the '@Component.imports' of this component.\n2. To allow any element add 'NO_ERRORS_SCHEMA' to the '@Component.schemas' of this component."},
+      {"code":"NG5002","category":"Error","file":"/main.mts","span":[326,23],"message":"Parser Error: Unexpected token 'b' at column 4 in [{{ missing }} {{ a b }}] in /main.mts@9:13"},
+      {"code":2339,"category":"Error","file":"/user.ts","span":[253,7],"message":"Property 'missing' does not exist on type 'User'."},
+      {"code":2322,"category":"Error","file":"/user.ts","span":[287,5],"message":"Type 'boolean' is not assignable to type 'number'."},
+      {"code":"NG8008","category":"Error","file":"/user.ts","span":[326,13],"message":"Required input 'data' from component Other must be specified."},
+      {"code":"NG8113","category":"Warning","file":"/main.mts","span":[284,7],"message":"All imports are unused"}
+     ]
+    },
+    {
+     "from": "20.3.36",
+     "to": "22.0.8",
+     "diagnostics": [
+      {"code":2322,"category":"Error","file":"/main.mts","span":[495,5],"message":"Type 'boolean' is not assignable to type 'number'."},
+      {"code":"NG8001","category":"Error","file":"/main.mts","span":[534,9],"message":"'missing' is not a known element:\n1. If 'missing' is an Angular component, then verify that it is included in the '@Component.imports' of this component.\n2. To allow any element add 'NO_ERRORS_SCHEMA' to the '@Component.schemas' of this component."},
+      {"code":"NG5002","category":"Error","file":"/main.mts","span":[340,9],"message":"Parser Error: Unexpected token 'b' at column 4 in [ a b ] in /main.mts@9:27"},
+      {"code":2339,"category":"Error","file":"/user.ts","span":[253,7],"message":"Property 'missing' does not exist on type 'User'."},
+      {"code":2322,"category":"Error","file":"/user.ts","span":[287,5],"message":"Type 'boolean' is not assignable to type 'number'."},
+      {"code":"NG8008","category":"Error","file":"/user.ts","span":[327,9],"message":"Required input 'data' from component Other must be specified."},
+      {"code":"NG8113","category":"Warning","file":"/main.mts","span":[284,7],"message":"All imports are unused"}
+     ]
+    },
+    {
+     "from": "22.2.2",
+     "to": "22.3.4",
+     "diagnostics": [
+      {"code":2322,"category":"Error","file":"/main.mts","span":[495,5],"message":"Type 'boolean' is not assignable to type 'number'."},
+      {"code":"NG8001","category":"Error","file":"/main.mts","span":[534,9],"message":"'missing' is not a known element:\n1. If 'missing' is an Angular component, then verify that it is included in the '@Component.imports' of this component.\n2. To allow any element add 'NO_ERRORS_SCHEMA' to the '@Component.schemas' of this component. Find more at https://next.angular.dev/errors/NG8001"},
+      {"code":"NG5002","category":"Error","file":"/main.mts","span":[340,9],"message":"Parser Error: Unexpected token 'b' at column 4 in [ a b ] in /main.mts@9:27"},
+      {"code":2339,"category":"Error","file":"/user.ts","span":[253,7],"message":"Property 'missing' does not exist on type 'User'."},
+      {"code":2322,"category":"Error","file":"/user.ts","span":[287,5],"message":"Type 'boolean' is not assignable to type 'number'."},
+      {"code":"NG8008","category":"Error","file":"/user.ts","span":[327,9],"message":"Required input 'data' from component Other must be specified."},
+      {"code":"NG8113","category":"Warning","file":"/main.mts","span":[284,7],"message":"All imports are unused"}
+     ]
+    }
+   ]
+ },
+ {
+  "name": "errors in a module with the extension of Node.js that has a component",
+  "changes": [],
+  "tsconfig": "{\"compilerOptions\":{\"target\":\"es2022\",\"module\":\"es2022\",\"moduleResolution\":\"bundler\",\"strict\":true,\"noLib\":true,\"experimentalDecorators\":true,\"types\":[]},\"angularCompilerOptions\":{\"strictTemplates\":true},\"files\":[\"lib.d.ts\",\"main.mts\",\"user.ts\"]}",
+  "files": [
+   ["main.mts","import { Component } from '@angular/core';\nconst wrong: number = 'a';\n@Component({ selector: 'app-main', template: '' })\nexport class Main { also: number = 'a'; }\n"],
+   ["user.ts","import { Main } from './main.mjs';\nexport const user: string = new Main().also;\n"]
+  ],
+  "reports": [
+    {
+     "from": "19.0.7",
+     "to": "22.3.4",
+     "diagnostics": [
+      {"code":2322,"category":"Error","file":"/main.mts","span":[49,5],"message":"Type 'string' is not assignable to type 'number'."},
+      {"code":2322,"category":"Error","file":"/main.mts","span":[141,4],"message":"Type 'string' is not assignable to type 'number'."},
+      {"code":2322,"category":"Error","file":"/user.ts","span":[48,4],"message":"Type 'number' is not assignable to type 'string'."}
+     ]
+    }
+   ]
+ },
+ {
   "name": "missing pipes and directives",
   "changes": ["PipeSuggestions","GuideLinks"],
   "tsconfig": "{\"compilerOptions\":{\"target\":\"es2022\",\"module\":\"es2022\",\"moduleResolution\":\"bundler\",\"strict\":true,\"noLib\":true,\"experimentalDecorators\":true,\"types\":[]},\"angularCompilerOptions\":{\"strictTemplates\":true},\"files\":[\"lib.d.ts\",\"main.ts\"]}",

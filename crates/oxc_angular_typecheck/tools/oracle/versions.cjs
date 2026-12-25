@@ -31,7 +31,7 @@ const PROJECT = 'tsconfig.json'
 /** The tsconfig of a case. An option that is `undefined` is not set. */
 function tsconfig({ files, options = {}, project = PROJECT }) {
   const { compilerOptions, angularCompilerOptions } = options
-  const sources = ['lib.d.ts', ...Object.keys(files).filter((name) => name.endsWith('.ts'))]
+  const sources = ['lib.d.ts', ...Object.keys(files).filter((name) => /\.[mc]?ts$/.test(name))]
   return JSON.stringify({
     compilerOptions: { ...COMPILER_OPTIONS, ...compilerOptions },
     angularCompilerOptions: { strictTemplates: true, ...angularCompilerOptions },

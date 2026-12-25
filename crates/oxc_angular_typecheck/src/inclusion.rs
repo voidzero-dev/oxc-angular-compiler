@@ -12,7 +12,7 @@ use tsrs_ast::Diagnostic as TsDiagnostic;
 use tsrs_core::P;
 use tsrs_diagnostics::{self as messages, Message};
 
-use oxc_angular_tcb::ngtsc::shim::shim_for;
+use oxc_angular_tcb::ngtsc::shim::{replaces_source, shim_for};
 
 use crate::diagnostic::{Diagnostic, Location, MessageChain, SourceTexts, from_tsrs, message_of};
 use crate::session::Session;
@@ -71,8 +71,8 @@ impl Session {
         for diagnostic in diagnostics {
             let Some(name) = misplaced_file(&diagnostic) else { continue };
             let check_file = shim_for(name);
-            // Only TypeScript files have one.
-            if check_file == name || self.has_check_file(name) {
+            // Only TypeScript files have one, but for those of which it takes the place.
+            if check_file == name || replaces_source(name) || self.has_check_file(name) {
                 continue;
             }
             let Some(file) = self.file(name) else { continue };

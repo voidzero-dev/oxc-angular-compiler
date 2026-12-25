@@ -151,6 +151,65 @@ module.exports = [
     files: {},
   },
 
+  {
+    // The check file of `main.mts` is `main.mts`, so what checks a template does not know its classes.
+    name: 'components in modules with the extensions of Node.js',
+    changes: [],
+    options: { angularCompilerOptions: { typeCheckHostBindings: true } },
+    files: {
+      'main.mts': `import { Component, Directive, Input } from '@angular/core';
+import { Alone } from './alone.mjs';
+import { Host } from './host.cjs';
+export interface Data { text: string }
+@Directive({ selector: '[own]' })
+export class Own { @Input() own = 0; }
+@Component({
+  selector: 'app-main',
+  imports: [Own, Alone, Host],
+  template: '{{ missing }} {{ a b }}',
+})
+export class Main {}
+@Component({
+  selector: 'app-other',
+  imports: [Own, Alone, Host],
+  template: '{{ missing }}<b [own]="true"></b><b [alone]="true"></b><b [host]="true"></b><missing></missing>',
+})
+export class Other { @Input({ required: true }) data!: Data; }
+`,
+      'alone.mts': `import { Directive, Input } from '@angular/core';
+@Directive({ selector: '[alone]' })
+export class Alone { @Input() alone = 0; }
+`,
+      'host.cts': `import { Directive, Input } from '@angular/core';
+@Directive({ selector: '[host]', host: { '[title]': 'missing' } })
+export class Host { @Input() host = 0; }
+`,
+      'user.ts': `import { Component } from '@angular/core';
+import { Alone } from './alone.mjs';
+import { Host } from './host.cjs';
+import { Data, Other, Own } from './main.mjs';
+@Component({
+  selector: 'app-user',
+  imports: [Own, Alone, Host, Other],
+  template: '{{ missing }}<b [own]="true"></b><b [alone]="true"></b><b [host]="true"></b><app-other /><app-other [data]="1" />',
+})
+export class User {}
+`,
+    },
+  },
+  {
+    name: 'errors in a module with the extension of Node.js that has a component',
+    changes: [],
+    files: {
+      'main.mts': `import { Component } from '@angular/core';
+const wrong: number = 'a';
+@Component({ selector: 'app-main', template: '' })
+export class Main { also: number = 'a'; }
+`,
+      'user.ts': `import { Main } from './main.mjs';\nexport const user: string = new Main().also;\n`,
+    },
+  },
+
   // Links and texts.
   {
     name: 'missing pipes and directives',
