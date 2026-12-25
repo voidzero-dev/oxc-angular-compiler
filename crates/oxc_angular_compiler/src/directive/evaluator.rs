@@ -2036,13 +2036,12 @@ pub(crate) trait ImportValueResolver {
         None
     }
 
-    /// Every value `module` exports, like `ResolvedModule.getExports()`: the
-    /// only way `{ ...ns }` (`import * as ns`) can be evaluated, since
-    /// [`Self::resolve`] answers per-name lookups. `None` for an export whose
-    /// value can't be read statically (what ngtsc keeps as a `DynamicValue` in
-    /// the object), and for the whole module when its exports can't be
-    /// enumerated.
-    fn exports(&self, module: &str) -> Option<Vec<(String, Option<StaticValue>)>> {
+    /// Every value the module `module` (see [`Self::module`]) exports, like
+    /// `ResolvedModule.getExports()`: the only way `{ ...ns }` (`import * as
+    /// ns`) can be evaluated, since [`Self::resolve`] answers per-name lookups.
+    /// `None` for an export whose value can't be read statically (what ngtsc
+    /// keeps as a `DynamicValue` in the object).
+    fn exports(&self, module: &ForeignRef) -> Option<Vec<(String, Option<StaticValue>)>> {
         let _ = module;
         None
     }
@@ -2979,19 +2978,20 @@ impl<'s, 'a> Evaluator<'s, 'a> {
                         Value::Object(inner) if self.spend(inner.len() as u32) => {
                             props.extend(inner);
                         }
+                        value if value.is_unread_import() => return value.computed(),
                         // `{ ...ns }` (`import * as ns`): ngtsc merges every
                         // export of the `ResolvedModule` into the object's map
                         // (interpreter.ts's `visitObjectLiteralExpression`).
                         // The resolver enumerates them; an export it can't
                         // read stands for ngtsc's `DynamicValue`.
                         #[cfg(feature = "cross_file_elision")]
-                        Value::Module { specifier, .. } => match self.module_exports(specifier) {
+                        value => match self.module_exports(&value) {
                             Some(exports) if self.spend(exports.len() as u32) => {
                                 props.extend(exports);
                             }
                             _ => return Value::Dynamic,
                         },
-                        value if value.is_unread_import() => return value.computed(),
+                        #[cfg(not(feature = "cross_file_elision"))]
                         _ => return Value::Dynamic,
                     }
                 }
@@ -3128,12 +3128,22 @@ impl<'s, 'a> Evaluator<'s, 'a> {
         }
     }
 
-    /// The exports of `import * as ns from 'module'` as object properties, for
-    /// `{ ...ns }` (see [`Evaluator::object`]). `None` when no resolver is
-    /// attached or the module's exports can't be enumerated.
+    /// The exports of the module `value` as object properties, for `{ ...ns }`
+    /// (see [`Evaluator::object`]): of `import * as ns from 'module'`, or a
+    /// namespace that another file exports. `None` when it is none, no resolver
+    /// is attached or the module can't be read.
     #[cfg(feature = "cross_file_elision")]
-    fn module_exports(&self, module: &str) -> Option<std::vec::Vec<Prop<'a>>> {
-        let exports = self.resolver()?.exports(module)?;
+    fn module_exports(&self, value: &Value<'a>) -> Option<std::vec::Vec<Prop<'a>>> {
+        let resolver = self.resolver()?;
+        let exports = match value {
+            Value::Module { specifier, .. } => resolver.exports(&resolver.module(specifier)?)?,
+            Value::Reference { kind: RefKind::Import { target: Some(module), .. }, .. }
+                if module.path.is_empty() =>
+            {
+                resolver.exports(module)?
+            }
+            _ => return None,
+        };
         Some(
             exports
                 .into_iter()

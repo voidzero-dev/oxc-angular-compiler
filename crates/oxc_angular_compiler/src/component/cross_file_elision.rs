@@ -305,12 +305,8 @@ impl ImportValueResolver for ParsedFileResolver {
         Some(reached_through(value, Some(module)))
     }
 
-    fn exports(&self, module: &str) -> Option<Vec<(String, Option<StaticValue>)>> {
-        let mut exports = self.inner.upgrade()?.export_values_of(module, &self.from_file)?;
-        for (_, value) in &mut exports {
-            *value = value.take().map(|value| reached_through(value, Some(module)));
-        }
-        Some(exports)
+    fn exports(&self, module: &ForeignRef) -> Option<Vec<(String, Option<StaticValue>)>> {
+        self.inner.upgrade()?.export_values_of(module)
     }
 
     fn lacks(&self, module: &str, name: &str) -> bool {
@@ -380,12 +376,8 @@ impl ImportValueResolver for CrossFileResolver {
         Some(reached_through(value, Some(module)))
     }
 
-    fn exports(&self, module: &str) -> Option<Vec<(String, Option<StaticValue>)>> {
-        let mut exports = self.inner.export_values_of(module, &self.from_file)?;
-        for (_, value) in &mut exports {
-            *value = value.take().map(|value| reached_through(value, Some(module)));
-        }
-        Some(exports)
+    fn exports(&self, module: &ForeignRef) -> Option<Vec<(String, Option<StaticValue>)>> {
+        self.inner.export_values_of(module)
     }
 
     fn lacks(&self, module: &str, name: &str) -> bool {
@@ -1235,27 +1227,30 @@ impl Inner {
         selector
     }
 
-    /// Every value `import_source` exports, for `{ ...ns }` with
-    /// `import * as ns` (ngtsc's `ResolvedModule.getExports()`): each name
-    /// with the value it resolves to, or `None` for one that can't be read
-    /// statically — ngtsc keeps those as `DynamicValue`s in the object rather
-    /// than dropping the key. `None` for the whole map when the module can't
-    /// be resolved, like [`Self::resolve_export_value`].
-    fn export_values_of(
-        &self,
-        import_source: &str,
-        from_file: &Path,
-    ) -> Option<Vec<(String, Option<StaticValue>)>> {
-        let file = self.value_module(&path_text(from_file), import_source)?;
-        Some(
-            self.export_names_at(&file)
-                .into_iter()
-                .map(|name| {
-                    let value = self.export_value_at(&file, &name);
-                    (name, value)
+    /// Every value `module` exports, for `{ ...ns }` (ngtsc's
+    /// `ResolvedModule.getExports()`): each name with the value it resolves
+    /// to, or `None` for one that can't be read statically — ngtsc keeps those
+    /// as `DynamicValue`s in the object rather than dropping the key. `None` for a
+    /// file without exports that is no ES module, or that has an `export =`.
+    fn export_values_of(&self, module: &ForeignRef) -> Option<Vec<(String, Option<StaticValue>)>> {
+        let names = self.export_names_at(&module.file);
+        if names.is_empty() {
+            let is_module = self.parsed_file(&module.file)?.with(|_, program, _| {
+                let mut body = program.body.iter();
+                body.any(|stmt| {
+                    stmt.is_module_declaration()
+                        && !matches!(stmt, Statement::TSExportAssignment(_))
                 })
-                .collect(),
-        )
+            });
+            if !is_module {
+                return None;
+            }
+        }
+        let values = names.into_iter().map(|name| {
+            let value = self.export_value_at(&module.file, &name);
+            (name, value.map(|value| reached_through(value, module.owner.as_deref())))
+        });
+        Some(values.collect())
     }
 
     /// The names `file` exports, direct ones first — the first wins when

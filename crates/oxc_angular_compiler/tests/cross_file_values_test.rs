@@ -376,6 +376,12 @@ fn namespace_import_spreads_into_host() {
         "app/meta.ts",
         "export const ROLE = 'button';\nexport const TITLE = 't';",
     );
+    create_test_file(
+        dir.path(),
+        "app/outer.ts",
+        "import * as inner from './meta';\nimport * as barrel from './barrel';\n\
+         export { inner };\nexport * as star from './meta';\nexport const OBJECT = { barrel: barrel };",
+    );
     for (source, want) in [
         (
             r#"import { Directive } from '@angular/core';
@@ -392,6 +398,23 @@ import * as barrel from './barrel';
 export class A { go() {} }
 "#,
             [r#""VIA","v""#].as_slice(),
+        ),
+        // A namespace that another file exports.
+        (
+            r"import { Directive } from '@angular/core';
+import { inner } from './outer';
+@Directive({ selector: '[a]', host: { ...inner } })
+export class A { go() {} }
+",
+            [r#""ROLE","button""#, r#""TITLE","t""#].as_slice(),
+        ),
+        (
+            r"import { Directive } from '@angular/core';
+import * as outer from './outer';
+@Directive({ selector: '[a]', host: { ...outer.star, ...outer.OBJECT.barrel } })
+export class A { go() {} }
+",
+            [r#""ROLE","button""#, r#""TITLE","t""#, r#""VIA","v""#].as_slice(),
         ),
     ] {
         let result = transform(&dir, source, &resolve_options());
@@ -424,6 +447,24 @@ export class A { go() {} }
         "{}",
         error_messages(&result)
     );
+}
+
+/// A file that is no ES module has no exports that could be told (`getExportsOfModule`).
+#[test]
+fn a_spread_namespace_of_a_file_without_exports() {
+    let dir = TempDir::new().unwrap();
+    let source = "import { Directive } from '@angular/core';\nimport * as ns from './other';\n\
+                  @Directive({ selector: '[a]', host: { ...ns } })\nexport class A {}\n";
+    for (other, is_known) in [
+        ("export {};", true),
+        ("const a = '1';", false),
+        // ngtsc reads this one.
+        ("const o = { a: '1' };\nexport = o;", false),
+    ] {
+        create_test_file(dir.path(), "app/other.ts", other);
+        let result = transform(&dir, source, &resolve_options());
+        assert_eq!(result.has_errors(), !is_known, "{other}: {}", error_messages(&result));
+    }
 }
 
 /// Where a same-file enum member acts as its value (a string operand of

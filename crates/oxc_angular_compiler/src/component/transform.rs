@@ -9364,13 +9364,6 @@ impl crate::directive::ImportValueResolver for AskedForImports {
     ) -> Option<crate::ng_module::module_with_providers::OutsideCall> {
         self.unknown()
     }
-
-    fn exports(
-        &self,
-        _module: &str,
-    ) -> Option<std::vec::Vec<(String, Option<crate::directive::StaticValue>)>> {
-        self.unknown()
-    }
 }
 
 /// The `templateUrl` and `styleUrl(s)` of every `@Component` class in a file:
