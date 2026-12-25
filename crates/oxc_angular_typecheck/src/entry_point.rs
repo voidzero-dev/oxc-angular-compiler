@@ -7,7 +7,7 @@ use oxc_angular_project::ids::ClassId;
 use oxc_angular_project::registry::Registry;
 use rustc_hash::{FxHashMap, FxHashSet};
 
-use crate::compile::unknown_error;
+use crate::compile::thrown_error;
 use crate::diagnostic::{Category, Diagnostic, Location, SourceTexts, ng_error_code};
 use crate::errors::code;
 use crate::session::Session;
@@ -173,7 +173,7 @@ pub fn check_for_private_exports(
         Some(exported)
     });
     let Some(exported) = exported.into_iter().flatten().next() else {
-        return vec![unknown_error(
+        return vec![thrown_error(
             "Error: Internal error: failed to get symbol for entrypoint".to_string(),
         )];
     };

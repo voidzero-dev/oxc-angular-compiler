@@ -232,8 +232,14 @@ pub fn gather_diagnostics(stages: impl IntoIterator<Item = Vec<Diagnostic>>) -> 
     all
 }
 
-/// The diagnostic for an error of the compiler itself, which ends a compilation with exit code 2
-/// (`UNKNOWN_ERROR_CODE`).
+/// The diagnostic for what throws in a compilation of ngtsc (`performCompilation`). It ends with
+/// the exit code of an error in the project.
+pub fn thrown_error(message: impl Into<String>) -> Diagnostic {
+    Diagnostic::global(UNKNOWN_ERROR_CODE, Category::Error, message.into())
+}
+
+/// The diagnostic for an error of the compiler itself before a compilation, which ends it with exit
+/// code 2 (`UNKNOWN_ERROR_CODE`).
 pub fn unknown_error(message: impl Into<String>) -> Diagnostic {
     Diagnostic {
         source: Source::Angular,

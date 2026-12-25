@@ -28,7 +28,7 @@ use crate::check_file::{
     CheckFile, CheckedClass, FindingPlace, ParseError, RelatedMessage, TemplateFinding,
     TemplateMapping,
 };
-use crate::compile::{Compilation, unknown_error};
+use crate::compile::{Compilation, thrown_error};
 use crate::config::Config;
 use crate::diagnostic::{
     Category, Diagnostic, Location, MessageChain, RelatedInformation, ng_error_code,
@@ -435,7 +435,7 @@ fn make<'r>(
             convert(file, sources, found, text, texts, registry, &mut made)
         });
         if let Some((_, error)) = bind_errors.first() {
-            made.fatal = Some(unknown_error(format!("Error: {error}")));
+            made.fatal = Some(thrown_error(format!("Error: {error}")));
         }
         NewFile { source, made, check_file, validation }
     };

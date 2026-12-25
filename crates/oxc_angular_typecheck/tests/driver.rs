@@ -123,3 +123,27 @@ fn finds_the_project() {
         "Error TS500 at : Error: ENOENT: no such file or directory, lstat '/nowhere.json'\n"
     );
 }
+
+/// ngc prints what its compiler throws, and ends as for an error in the project.
+#[test]
+fn a_crash_of_ngtsc() {
+    let overlay = Overlay::in_memory();
+    overlay.set(
+        "/tsconfig.json",
+        r#"{ "files": ["main.ts"], "compilerOptions": { "lib": ["es2022"], "experimentalDecorators": true } }"#,
+    );
+    overlay.set(
+        "/node_modules/@angular/core/index.d.ts",
+        "export declare function Component(options: object): (type: Function) => void;\n",
+    );
+    overlay.set(
+        "/main.ts",
+        "import { Component } from '@angular/core';
+        @Component({ selector: 'a-a', template: '<div [:x]=\"1\"></div>' }) export class A {}\n",
+    );
+    let compiled = perform_compilation("/", "/", &overlay, cases::one_checker());
+    let found: String = compiled.diagnostics.iter().map(cases::lines).collect();
+    let message = r#"Unsupported format ":x" expecting ":namespace:name""#;
+    assert_eq!(found, format!("Error TS500 at : Error: {message}\n"));
+    assert_eq!(compiled.exit_code(), 1);
+}
