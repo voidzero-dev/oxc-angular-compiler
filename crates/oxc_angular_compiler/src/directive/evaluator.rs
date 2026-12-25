@@ -1724,7 +1724,8 @@ pub enum StaticValue {
     /// A function expression that is an input `transform` (see
     /// [`ImportValueResolver::checks_only`]). For anything else it is dynamic.
     Function(TransformFunction),
-    /// A standard global that isn't a function (`Boolean`), by its name.
+    /// A standard global that isn't a function (`Boolean`), by its name. Any
+    /// global where the classes are only checked.
     Global(String),
     /// A part the reader's file can't evaluate.
     Unknown,
@@ -1810,6 +1811,12 @@ impl StaticValue {
             {
                 Self::Global(name.clone())
             }
+            // The index has the same names, and nothing to write into the file.
+            Value::Reference { name, kind: RefKind::Global | RefKind::Ambient }
+                if consts.checks_only() =>
+            {
+                Self::Global(name.clone())
+            }
             _ => file
                 .zip(consts.scope().path_of(value))
                 .map(|(file, path)| ForeignRef {
@@ -1886,7 +1893,10 @@ impl StaticValue {
             )),
             Self::Dynamic => Value::Dynamic,
             Self::Function(function) => Value::ForeignFunction(function.clone()),
-            Self::Global(name) => Value::Reference { name: name.clone(), kind: RefKind::Global },
+            Self::Global(name) => {
+                let kind = if is_es_global(name) { RefKind::Global } else { RefKind::Ambient };
+                Value::Reference { name: name.clone(), kind }
+            }
             Self::Unknown => foreign_value(name, None),
         }
     }

@@ -3337,7 +3337,10 @@ fn evaluate_host_metadata_uncached<'a>(
         let is_unread = value.is_unread_import() && !consts.reads_imports();
         let names_import =
             || consts.checks_only() || last.origin.is_some_and(|o| consts.scope().names_import(o));
-        let dynamic = value.is_dynamic()
+        // A global is a `Reference` too, and one that is nowhere is an error of
+        // TypeScript already.
+        let is_global = matches!(value, Value::Reference { kind: RefKind::Ambient, .. });
+        let dynamic = (value.is_dynamic() && !(is_global && consts.checks_only()))
             || (value.is_unread_import() && !(is_unread && names_import()))
             || matches!(value, Value::Function(_) | Value::ForeignFunction(_));
         match value {

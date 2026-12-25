@@ -266,7 +266,8 @@ impl<'a> Reader<'_, '_, '_, 'a> {
         match declared.value {
             Some(Bound::Class(class)) => DeclarationKind::Class(class),
             Some(Bound::Variable { declarator, is_declared }) => {
-                DeclarationKind::Variable(if is_visible {
+                // Without a value of its own a constant is a reference to itself, also here.
+                DeclarationKind::Variable(if is_visible || is_declared {
                     self.values.evaluate_variable(name, declarator, is_declared, scope)
                 } else {
                     Value::UNKNOWN
