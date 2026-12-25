@@ -812,28 +812,61 @@ What is reported:
 - the errors and warnings of Angular itself, with the extended diagnostics
 
 It checks like the `@angular/core` that is installed for the project does, from
-Angular 19 to 22. Files are never written, with or without `--noEmit`.
+Angular 19 to 22: an error, a check or a syntax that came with a later version is
+not there. Files are never written, with or without `--noEmit`.
+
+With `--watch` it checks again after every change of a file that the project is made
+of, a link that leads to one, or a tsconfig, and a second time only what the change can
+have an effect on.
 
 For the sources of [angular/components](https://github.com/angular/components),
 `oxc-ngc` took 1.2 s of CPU time and 280 MiB of memory, `ngc` 14 s and 600 MiB, for
 the same text (Linux x64, Node.js 22, Angular 22.3).
 
 TypeScript 7 decides about types (the port [tsrs](https://crates.io/crates/tsrs_core),
-which is in the binding), not the `typescript` that is installed. Some messages
-have other words than those of TypeScript 5 and 6, and some code that passes there
-has an error in TypeScript 7. The defaults of options are those of the TypeScript
-that is installed.
+which is in the binding), not the `typescript` that is installed. But what the project
+sees of its TypeScript, 5.5 to 6.0, is that of the installed one:
 
-Options that TypeScript 7 no longer has, such as `baseUrl`, `outFile`,
-`downlevelIteration`, `target: ES5`, `module: AMD` and `moduleResolution: node10`,
-work as before if TypeScript 5 is installed. With TypeScript 6 they are the errors
-that they are there, unless the tsconfig has `"ignoreDeprecations": "6.0"`. But
-`target: ES5` is checked as `ES2015`, and `alwaysStrict`, `esModuleInterop` and
-`allowSyntheticDefaultImports` as if they were `true`: without `esModuleInterop`,
-what a call of an `import * as name` returns is `any`.
+- its libraries (`lib.*.d.ts`), so `Uint8Array` or a member of the DOM is what `ngc`
+  takes it for
+- the options that it has, their defaults and their values. Those that TypeScript 7 no
+  longer has, such as `baseUrl`, `outFile`, `downlevelIteration`, `module: AMD` and
+  `moduleResolution: node10`, work as before with TypeScript 5. With TypeScript 6 they
+  are the errors that they are there, unless the tsconfig has
+  `"ignoreDeprecations": "6.0"`
+- the parts of a package that are for some versions of TypeScript (`typesVersions`,
+  `types@<5.7`)
+- what `import * as name` of a CommonJS module is without `esModuleInterop`
 
-A generic directive whose type parameter extends a type that its file does not
-export is checked with `any` for its type parameters.
+### Differences from `ngc`
+
+Some code is an error in TypeScript 7 and not before, or the other way around, as the
+[list of its changes](https://github.com/microsoft/typescript-go/blob/main/CHANGES.md)
+says. Besides that:
+
+- **Texts.** Some messages of TypeScript have other words, and the members of a union or
+  the properties of an object are listed in another order. With Angular 19.0 to 20.0,
+  which repeat an error in the syntax of an expression at later ones, it is reported
+  once.
+- **Options.** `target: ES5` is checked as `ES2015`, and `alwaysStrict` and
+  `allowSyntheticDefaultImports` as if they were `true`. If neither of
+  `esModuleInterop` and `allowSyntheticDefaultImports` is on, a call of what
+  `await import('name')` returns is an error, though TypeScript 5 allows it if the
+  module has a function as its `export =`.
+- **Crashes.** Where `ngc` runs out of stack (TS500), as for tsconfigs that extend each
+  other or very long expressions, `oxc-ngc` reports what it finds. If the compiler of
+  Angular throws an error, the message is there without the stack trace.
+- **Libraries.** With `flatModuleOutFile`, `ngc` does not report the errors in the
+  `index.ts` of the library. `oxc-ngc` does.
+- **Arguments.** `--help` and `--version` have texts of their own, also as `-h` and `-v`.
+  `--checkers <n>` and `--singleThreaded` say how much is done at the same time, as in
+  TypeScript 7.
+- **Watch mode.** Changes in `.angular`, `.git`, `.hg`, `.nx` and `.svn` are not
+  followed. Other directories and files that start with a dot are.
+- **Memory.** The type checker reserves about 40 GiB of addresses, not of memory. If a
+  limit of the system (`ulimit -v`, `-d` or `-u`) forbids that, `oxc-ngc` says so and
+  ends with the exit code 2. `--checkers 1`, with `RAYON_NUM_THREADS=1` in the
+  environment, needs less.
 
 ### From JavaScript
 
