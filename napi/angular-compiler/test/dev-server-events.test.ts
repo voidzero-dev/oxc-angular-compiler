@@ -233,6 +233,7 @@ const { template, styles, hostAttrs } = (A as any).ɵcmp;
   // The compile for the page does not find the file that the server has a value of.
   it('is compiled again for a server when a script that was deleted is there again', async () => {
     const { code, create, path, report } = await start({
+      'tsconfig.json': '{}',
       'a.ts': component('template: ID', "import { ID } from './id';"),
       'id.ts': "export const ID = 'id-1';",
     })
@@ -769,6 +770,7 @@ describe('a file that is created or deleted', () => {
   it('reloads a page with an error for a script that was missing for a moment', async () => {
     const using = (value: string) => `import { ID } from './id'\n${component(`template: ${value}`)}`
     const { code, create, edit, path } = await start({
+      'tsconfig.json': '{}',
       'a.ts': using('ID'),
       'id.ts': "export const ID = 'id-1'",
     })
