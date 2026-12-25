@@ -2692,6 +2692,8 @@ function pluginsOfBuild(options: PluginOptions, shared: SharedState): Plugin[] {
    */
   async function updateMissed({ files, modules }: MissedEvents, server: ViteDevServer) {
     debugHmr('%o missed the change of %o, or a new file', modules, files)
+    // As in `watchChange`, where it was not known yet that something would fail.
+    renewImports?.()
     invalidateModules(modules, server)
     const all = [...files, ...modules]
     const servers = serversWith(all, server)
@@ -3902,7 +3904,10 @@ function pluginsOfBuild(options: PluginOptions, shared: SharedState): Plugin[] {
           onWatchedTsconfigChange(id, (message) => this.warn(message))
         }
         invalidateCachedFile(id, change?.event === 'update')
-        if (change?.event !== 'update') renewImports?.()
+        // The watcher reports a file as edited that is deleted and created again within 100 ms.
+        // Something may have failed as it was missing.
+        const hasError = failedFiles.size + updateErrors.size + failedJitResources.size > 0
+        if (change?.event !== 'update' || hasError) renewImports?.()
         // Also the files compiled from the changed one. `handleHotUpdate` only
         // does that for an edit, not for a new or a deleted file. The
         // module-graph edge of a reader to it (see `addScriptDepEdges`) only

@@ -724,6 +724,30 @@ describe('a file that is created or deleted', () => {
     expect(await code('/a.ts')).toContain('text-1')
   })
 
+  // The watcher reports it as edited if it is created again within 100 ms. Not found, and not only
+  // not read, if another file is created in between.
+  it.each([{ jit: false }, { jit: true }])(
+    'reloads a page with an error for a partial that was missing for a moment: %j',
+    async (options) => {
+      const { code, create, edit, jitResource, path } = await start(
+        {
+          'a.ts': component("template: '', styleUrl: './a.scss'"),
+          'a.scss': '@use "./partial"; .a { left: partial.$left }',
+          '_partial.scss': '$left: 1px;',
+        },
+        options,
+      )
+      const style = () => (options.jit ? jitResource() : code('/a.ts'))
+      expect(await style()).toContain('left: 1px')
+      unlinkSync(path('_partial.scss'))
+      await create('other.txt', '')
+      await edit('a.scss', '@use "./partial"; .b { left: partial.$left }')
+      await expect(style()).rejects.toThrow("Can't find")
+      expect(await edit('_partial.scss', '$left: 2px;')).toEqual(['full-reload'])
+      expect(await style()).toContain('left: 2px')
+    },
+  )
+
   // There, templates and styles are modules of their own.
   it.each([
     ['a template', "templateUrl: './b.html'", 'b.html', 'text-1'],
@@ -1535,6 +1559,25 @@ describe('while a component is compiled', () => {
       expect(await update('a.ts@A')).toContain('top: 2px')
       expect(names().at(-1)).toBe('update')
     })
+  })
+
+  it('a partial that is missing for a moment and reported as edited is found', async () => {
+    const using = (styles: string) => component(`template: '', styleUrls: [${styles}]`)
+    const { code, create, edit, names, path, hold } = await startSlow(using("'./a.scss'"))
+    expect(await code('/a.ts')).toContain('left: 1px')
+    unlinkSync(path('_partial.scss'))
+    await create('other.txt', '')
+    await edit('a.scss', '@use "./partial"; .b { left: partial.$left }')
+    writeFileSync(path('b.css'), '')
+    await edit('a.ts', using("'./a.scss', './b.css'"))
+    const { isStarted, end } = hold()
+    const failed = expect(code('/a.ts')).rejects.toThrow('./partial')
+    await isStarted
+    await edit('_partial.scss', '$left: 2px;')
+    end()
+    await failed
+    await vi.waitFor(() => expect(names()).toContain('full-reload'), 10_000)
+    expect(await code('/a.ts')).toContain('left: 2px')
   })
 
   // Only the preprocessor knows which file it did not find.
