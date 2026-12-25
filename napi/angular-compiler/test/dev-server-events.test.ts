@@ -831,8 +831,9 @@ describe('a file that is saved twice in a moment', () => {
     '_partial.scss': '$left: 1px;',
     'value.ts': "export const value = () => 'text-1';",
   }
-  const started = async ({ jit = false, files: other = {} } = {}) => {
-    const project = await start({ ...files, ...other }, { inlineStylesExtension: 'scss', jit })
+  const started = async ({ jit = false, files: other = {}, plugins = [] as Plugin[] } = {}) => {
+    const options = { inlineStylesExtension: 'scss' as const, jit }
+    const project = await start({ ...files, ...other }, options, { plugins })
     await project.code('/a.ts')
     await project.code('/value.ts')
     vi.useFakeTimers({ toFake: ['setTimeout'] })
@@ -905,6 +906,24 @@ describe('a file that is saved twice in a moment', () => {
     await new Promise((resolve) => setTimeout(resolve, 100))
     expect(changes).toHaveBeenCalledTimes(2)
     expect(names().filter((name) => name === UPDATE)).toHaveLength(1)
+  })
+
+  it('is not reported again when Vite is about to handle the second time', async () => {
+    let handles = Promise.resolve()
+    const plugin: Plugin = { name: 'slow', watchChange: () => handles }
+    const { server, edit } = await started({ plugins: [plugin] })
+    const changes = vi.fn()
+    server.watcher.on('change', changes)
+    await edit('a.html', 'text-2')
+    let handle = () => {}
+    handles = new Promise((resolve) => (handle = resolve))
+    const edited = edit('a.html', 'text-3')
+    await vi.advanceTimersByTimeAsync(100)
+    vi.useRealTimers()
+    await new Promise((resolve) => setTimeout(resolve, 100))
+    handle()
+    await edited
+    expect(changes).toHaveBeenCalledTimes(2)
   })
 })
 

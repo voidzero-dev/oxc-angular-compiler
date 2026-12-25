@@ -84,6 +84,7 @@ function createMockServer() {
       add: vi.fn(),
       unwatch: vi.fn(),
       on: vi.fn(),
+      prependListener: vi.fn(),
       emit: vi.fn(),
     },
     ws: {

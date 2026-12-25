@@ -2885,6 +2885,7 @@ function pluginsOfBuild(options: PluginOptions, shared: SharedState): Plugin[] {
         viteServer = server
         watchedFiles.clear()
         restartOnTsconfigChange(server)
+        server.watcher.prependListener('change', (file) => lastChanges.delete(normalizePath(file)))
 
         // No custom file watcher — Vite's chokidar already watches every file
         // it knows about, and `transform()` has it watch component templates and
@@ -3783,7 +3784,7 @@ function pluginsOfBuild(options: PluginOptions, shared: SharedState): Plugin[] {
     }
   }
 
-  // The last change that Vite's watcher reported of each file.
+  // The last change of each file, if it was handled and the watcher reported no other one since.
   const lastChanges = new Map<string, object>()
 
   /**
@@ -3793,11 +3794,13 @@ function pluginsOfBuild(options: PluginOptions, shared: SharedState): Plugin[] {
    */
   function reportLostChange({ file, server }: HmrContext, change: object, text: string): void {
     const key = normalizePath(file)
+    const isLast = () => lastChanges.get(key) === change
     const check = async () => {
-      if (lastChanges.get(key) !== change) return
-      lastChanges.delete(key)
+      if (!isLast()) return
       const now = await readSource(file).catch(() => text)
-      if (now !== text && !lastChanges.has(key)) server.watcher.emit('change', file)
+      if (!isLast()) return
+      lastChanges.delete(key)
+      if (now !== text) server.watcher.emit('change', file)
     }
     setTimeout(() => void check(), WATCHER_THROTTLE_MS + 10).unref?.()
   }

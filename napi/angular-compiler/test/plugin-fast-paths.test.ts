@@ -105,7 +105,13 @@ function getAngularPlugin(options: Parameters<typeof angular>[0] = { liveReload:
 function createMockServer() {
   const wsMessages: any[] = []
   return {
-    watcher: { add: vi.fn(), unwatch: vi.fn(), on: vi.fn(), emit: vi.fn() },
+    watcher: {
+      add: vi.fn(),
+      unwatch: vi.fn(),
+      on: vi.fn(),
+      prependListener: vi.fn(),
+      emit: vi.fn(),
+    },
     ws: {
       send(msg: any) {
         wsMessages.push(msg)

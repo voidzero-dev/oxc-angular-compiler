@@ -61,7 +61,13 @@ function getAngularPlugin(options: PluginOptions = {}) {
 
 function createMockServer() {
   return {
-    watcher: { add: vi.fn(), unwatch: vi.fn(), on: vi.fn(), emit: vi.fn() },
+    watcher: {
+      add: vi.fn(),
+      unwatch: vi.fn(),
+      on: vi.fn(),
+      prependListener: vi.fn(),
+      emit: vi.fn(),
+    },
     ws: { send: vi.fn(), on: vi.fn() },
     moduleGraph: { getModuleById: vi.fn(() => null), invalidateModule: vi.fn() },
     middlewares: { use: vi.fn() },

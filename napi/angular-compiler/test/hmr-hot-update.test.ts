@@ -79,6 +79,7 @@ function createMockServer() {
         unwatchedFiles.add(file)
       },
       on: vi.fn(),
+      prependListener: vi.fn(),
       emit: vi.fn(),
     },
     ws: {
