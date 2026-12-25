@@ -464,15 +464,8 @@ impl<'p> ProjectValues<'p> {
                     // `{ ...namespace }`, also of one that another file exports.
                     let exports = self.project.exports(found.file);
                     let values = exports.ordered_names().map(|name| {
-                        let value = match &exports.by_name[name] {
-                            ExportedSymbol::Declaration { file, name } => {
-                                let specifier = specifier.clone();
-                                let (file, name) = (*file, name.clone());
-                                let root = Root::Foreign { file, name, specifier };
-                                self.value_in(self.file, &SymbolRef::new(root))
-                            }
-                            ExportedSymbol::Namespace(_) => None,
-                        };
+                        let symbol = exported(&exports.by_name[name], specifier.as_ref());
+                        let value = symbol.and_then(|symbol| self.value_in(self.file, &symbol));
                         (name.clone(), value.unwrap_or_else(dynamic))
                     });
                     Value::Object(values.collect())
@@ -682,6 +675,13 @@ impl OtherValues for Nested<'_, '_> {
     }
 }
 
+/// An export of a file, by the declaration that it is.
+fn exported(export: &ExportedSymbol, specifier: Option<&Name>) -> Option<SymbolRef> {
+    let ExportedSymbol::Declaration { file, name } = export else { return None };
+    let specifier = specifier.cloned();
+    Some(SymbolRef::new(Root::Foreign { file: *file, name: name.clone(), specifier }))
+}
+
 fn dynamic() -> Value {
     Value::Dynamic(Place::new(0, 0))
 }
@@ -721,6 +721,10 @@ impl OtherFiles for ProjectValues<'_> {
     }
 
     fn member(&self, class: &ForeignRef, name: &str) -> Option<StaticValue> {
+        if class.path.is_empty() {
+            let exports = self.project.exports(self.project.file(&class.file));
+            return self.exported(exports.by_name.get(name)?, class.owner.as_deref());
+        }
         let mut symbol = self.symbol(class)?;
         symbol.path = symbol.path.iter().cloned().chain([Name::from(name)]).collect();
         Some(self.to_static(self.value(&symbol)?))
@@ -729,6 +733,25 @@ impl OtherFiles for ProjectValues<'_> {
     fn call(&self, function: &ForeignRef) -> Option<StaticValue> {
         let value = OtherValues::call(self, &self.symbol(function)?, &[])?;
         Some(self.to_static(value))
+    }
+
+    fn module(&self, module: &str) -> Option<ForeignRef> {
+        let mut modules = (0..).zip(&self.project.record(self.file)?.modules);
+        let index = modules.find_map(|(index, known)| (known == module).then_some(index))?;
+        let file = self.project.path(self.project.module(self.file, index)?).to_string();
+        let owner = (!module.starts_with('.')).then(|| module.to_string());
+        Some(ForeignRef { file, path: Vec::new(), owner })
+    }
+
+    fn exports(&self, module: &ForeignRef) -> Option<Vec<(String, Option<StaticValue>)>> {
+        let file = self.project.file(&module.file);
+        self.project.record(file)?;
+        let exports = self.project.exports(file);
+        let values = exports.ordered_names().map(|name| {
+            let value = self.exported(&exports.by_name[name], module.owner.as_deref());
+            (name.to_string(), value.filter(|value| !matches!(value, StaticValue::Dynamic)))
+        });
+        Some(values.collect())
     }
 }
 
@@ -742,6 +765,17 @@ impl ProjectValues<'_> {
         };
         let path = path.iter().map(|name| Name::from(name.as_str())).collect();
         Some(SymbolRef { root, path })
+    }
+
+    /// The value of an export of a module that has an owner, as the compiler has it.
+    fn exported(&self, export: &ExportedSymbol, owner: Option<&str>) -> Option<StaticValue> {
+        if let ExportedSymbol::Namespace(file) = export {
+            let (file, owner) = (self.project.path(*file).to_owned(), owner.map(str::to_owned));
+            let module = ForeignRef { file, path: Vec::new(), owner };
+            return Some(StaticValue::Reference(Arc::new(module)));
+        }
+        let symbol = exported(export, owner.map(Name::from).as_ref())?;
+        Some(self.to_static(self.value(&symbol)?))
     }
 
     /// A value as the compiler has it.

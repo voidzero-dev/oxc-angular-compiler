@@ -55,6 +55,12 @@ pub trait OtherFiles {
 
     /// What a function returns, unless that depends on its arguments.
     fn call(&self, function: &ForeignRef) -> Option<StaticValue>;
+
+    /// A module, by the specifier that the file has: a reference without a path.
+    fn module(&self, module: &str) -> Option<ForeignRef>;
+
+    /// All exports of such a module, each with its value unless that is dynamic.
+    fn exports(&self, module: &ForeignRef) -> Option<Vec<(String, Option<StaticValue>)>>;
 }
 
 /// Asks [`OtherFiles`], and remembers if something is not known.
@@ -64,10 +70,7 @@ struct Resolver<'f> {
 }
 
 impl Resolver<'_> {
-    fn ask(
-        &self,
-        value: impl FnOnce(&dyn OtherFiles) -> Option<StaticValue>,
-    ) -> Option<StaticValue> {
+    fn ask<T>(&self, value: impl FnOnce(&dyn OtherFiles) -> Option<T>) -> Option<T> {
         let value = self.files.as_deref().and_then(value);
         if value.is_none() {
             self.has_unknown.set(true);
@@ -92,6 +95,14 @@ impl ImportValueResolver for Resolver<'_> {
 
     fn call(&self, target: &ForeignRef, _: &[StaticValue], _: &Budget) -> Option<StaticValue> {
         self.ask(|files| files.call(target))
+    }
+
+    fn module(&self, module: &str) -> Option<ForeignRef> {
+        self.ask(|files| files.module(module))
+    }
+
+    fn exports(&self, module: &ForeignRef) -> Option<Vec<(String, Option<StaticValue>)>> {
+        self.ask(|files| files.exports(module))
     }
 }
 
