@@ -155,15 +155,18 @@ pub(super) fn directive_lists<'p>(registry: &Registry<'p>, class: ClassId) -> Di
     // A list with an error is read again, to say where it is and why. Without `@angular/core` a
     // `forwardRef` is an error too.
     let lacks_core = lacks_core(project, class.file);
-    let explained = |mut list: ClassList<'p>, expression: &Expression, message: &str| {
+    let explained_of = |mut list: ClassList<'p>, place, block: Option<&str>, message: &str| {
         if list.has_errors || lacks_core {
-            let errors = explained::component_imports(project, class, expression.place, message);
+            let errors = explained::component_imports(project, class, place, block, message);
             if !errors.is_empty() {
                 list.has_errors = true;
                 list.errors = errors;
             }
         }
         list
+    };
+    let explained = |list, expression: &Expression, message: &str| {
+        explained_of(list, expression.place, None, message)
     };
     lists.imports = component.imports.as_ref().map(|expression| {
         let mut list = ComponentImports::new(origin(expression), IMPORTS);
@@ -175,21 +178,28 @@ pub(super) fn directive_lists<'p>(registry: &Registry<'p>, class: ClassId) -> Di
     let by_block = version.is_none_or(|it| it.requires_named_deferred_imports());
     match &component.deferred_imports {
         None => {}
-        Some(DeferredImports::List(expression)) if !by_block => {
+        Some(DeferredImports::List { list: expression, .. }) if !by_block => {
             let mut list = ComponentImports::new(origin(expression), DEFERRED_IMPORT_LIST);
             list.add(&expression.value);
             let list = explained(list.finish(), expression, DEFERRED_IMPORT_LIST);
             lists.deferred_imports = Some(list);
         }
-        Some(DeferredImports::List(expression)) => {
+        Some(DeferredImports::List { list: expression, blocks: places }) => {
             let mut list = ComponentImports::new(origin(expression), DEFERRED_IMPORTS);
             let value = list.evaluator.evaluate(class.file, &expression.value, Owner::None);
             if let Resolved::Object(blocks) = value {
                 let mut all = ClassList { files: list.finish().files, ..ClassList::default() };
                 let blocks = blocks.into_iter().map(|(block, value)| {
-                    let mut list = ComponentImports::new(origin(expression), IMPORTS);
+                    let place = places.0.iter().find(|(name, _)| *name == block);
+                    let place = place.map(|(_, place)| *place);
+                    // Without an assignment the error is at the whole object.
+                    let in_object = place.is_none().then_some(block.as_str());
+                    let place = place.unwrap_or(expression.place);
+                    let origin = Origin { project, file: class.file, place };
+                    let mut list = ComponentImports::new(origin, IMPORTS);
                     list.add_resolved(value);
-                    (project.keep(&block), add_block(&mut all, list.finish()))
+                    let list = explained_of(list.finish(), place, in_object, IMPORTS);
+                    (project.keep(&block), add_block(&mut all, list))
                 });
                 lists.deferred_imports_by_block = Some(blocks.collect());
                 lists.deferred_imports = Some(all);
@@ -211,12 +221,13 @@ pub(super) fn directive_lists<'p>(registry: &Registry<'p>, class: ClassId) -> Di
                 ..ClassList::default()
             });
         }
-        Some(DeferredImports::ByBlock { blocks, .. }) => {
+        Some(DeferredImports::ByBlock { blocks, place }) => {
             let mut all = ClassList::default();
             let blocks = blocks.iter().map(|(block, expression)| {
                 let mut list = ComponentImports::new(origin(expression), IMPORTS);
                 list.add(&expression.value);
-                let list = explained(list.finish(), expression, IMPORTS);
+                let in_object = (expression.place.0 == place.0).then_some(block.as_str());
+                let list = explained_of(list.finish(), expression.place, in_object, IMPORTS);
                 (block.as_str(), add_block(&mut all, list))
             });
             lists.deferred_imports_by_block = Some(blocks.collect());

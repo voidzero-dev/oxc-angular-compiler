@@ -3,7 +3,7 @@
 use oxc_angular_binder::dom_element_schema::SchemaMetadata;
 use oxc_span::Span;
 
-use super::{Expression, Local, Name, Place, SymbolRef, TypeText};
+use super::{Expression, Local, Name, Place, SymbolRef, TypeText, Value};
 
 /// The metadata of a directive (`DirectiveMeta`).
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -29,6 +29,9 @@ pub struct DirectiveRecord {
     pub input_fields_from_metadata_array: Box<[Name]>,
     /// The class properties of the queries.
     pub queries: Box<[Name]>,
+    /// What the queries look for, if other files say what that is. Most are classes. The index only
+    /// has to know if one is a value that no query can look for.
+    pub open_predicates: Local<Box<[Value]>>,
     /// `hostDirectives`: an array of references and objects.
     pub host_directives: Option<Expression>,
     /// The template guards.
@@ -250,8 +253,13 @@ pub enum StyleSource {
 /// `@defer` block, from there on.
 #[derive(Clone, Debug, PartialEq)]
 pub enum DeferredImports {
-    /// The array.
-    List(Expression),
+    /// The array, or an object with something of another file in it.
+    List {
+        /// What it is.
+        list: Expression,
+        /// The places of the blocks that are written in it, by their names.
+        blocks: Local<Box<[(Name, Place)]>>,
+    },
     /// An object.
     ByBlock {
         /// The names of the blocks, with the array of each.
@@ -265,7 +273,7 @@ impl DeferredImports {
     /// Where the expression is.
     pub fn place(&self) -> Place {
         match self {
-            Self::List(expression) => expression.place,
+            Self::List { list, .. } => list.place,
             Self::ByBlock { place, .. } => *place,
         }
     }

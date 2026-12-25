@@ -121,7 +121,8 @@ where
                         matches!(input.transform.as_deref(), Some(InputTransform::Function(..)))
                     };
                     record.needs_others = component.is_some_and(|it| it.core_enum.0.is_some())
-                        || directive.members.inputs.iter().any(is_function);
+                        || directive.members.inputs.iter().any(is_function)
+                        || !directive.open_predicates.0.is_empty();
                     record.directive = Some(Box::new(directive));
                 }
             }
@@ -264,17 +265,21 @@ fn may_have_metadata(class: &Class<'_>) -> bool {
         return true;
     }
     class.body.body.iter().any(|element| {
-        let decorators = match element {
-            ClassElement::PropertyDefinition(member) => &member.decorators,
-            ClassElement::AccessorProperty(member) => &member.decorators,
-            ClassElement::MethodDefinition(member) => &member.decorators,
-            _ => return false,
-        };
-        !decorators.is_empty()
+        !decorators_of(element).is_empty()
             || Member::of(element).is_some_and(|member| {
                 member.kind == MemberKind::Method && member.name.starts_with("ng")
             })
     })
+}
+
+/// The decorators of a member.
+fn decorators_of<'m, 'a>(member: &'m ClassElement<'a>) -> &'m [Decorator<'a>] {
+    match member {
+        ClassElement::PropertyDefinition(member) => &member.decorators,
+        ClassElement::AccessorProperty(member) => &member.decorators,
+        ClassElement::MethodDefinition(member) => &member.decorators,
+        _ => &[],
+    }
 }
 
 /// The properties of the object that a decorator has (`reflectObjectLiteral`).
@@ -287,17 +292,20 @@ fn fields<'a>(decorator: &'a Decorator<'a>) -> Vec<(&'a str, &'a Expression<'a>)
     }
 }
 
+fn key_name<'a>(key: &'a PropertyKey<'a>) -> Option<&'a str> {
+    match key {
+        PropertyKey::StaticIdentifier(id) => Some(id.name.as_str()),
+        PropertyKey::StaticStringLiteral(literal) => literal.value.as_str(),
+        _ => None,
+    }
+}
+
 fn properties<'a>(
     object: &'a ObjectExpression<'a>,
 ) -> impl Iterator<Item = (&'a str, &'a Expression<'a>)> {
     object.properties.iter().filter_map(|property| {
         let ObjectPropertyKind::ObjectProperty(property) = property else { return None };
-        let name = match &property.key {
-            PropertyKey::StaticIdentifier(id) => id.name.as_str(),
-            PropertyKey::StaticStringLiteral(literal) => literal.value.as_str()?,
-            _ => return None,
-        };
-        Some((name, &property.value))
+        Some((key_name(&property.key)?, &property.value))
     })
 }
 
@@ -457,6 +465,7 @@ impl<'a> DecoratedClass<'_, '_, '_, 'a> {
             stops_at_component: analysis.stops_at_component,
             input_fields_from_metadata_array: listed,
             queries: queries.map(|query| Name::from(query.as_str())).collect(),
+            open_predicates: Local(self.open_predicates()),
             host_directives: self.list("hostDirectives"),
             providers: self.list("providers"),
             host: Local(read_host_bindings(names, self.scope, self.class, self.field("host"))),
@@ -546,16 +555,44 @@ impl<'a> DecoratedClass<'_, '_, '_, 'a> {
         inputs.into_boxed_slice()
     }
 
+    /// The predicates of the queries that need other files (`extractDecoratorQueryMetadata`).
+    fn open_predicates(&self) -> Box<[Value]> {
+        if self.reader.others.is_some() {
+            return Box::default();
+        }
+        let names = self.reader.names;
+        let is_query = |callee: &Expression<'_>| {
+            let name = core_decorator(names, self.scope, callee);
+            matches!(name, Some("ViewChild" | "ViewChildren" | "ContentChild" | "ContentChildren"))
+        };
+        let of_members = self.class.body.body.iter().flat_map(decorators_of);
+        let of_members = of_members.filter_map(|decorator| match &decorator.expression {
+            Expression::CallExpression(call) => Some((&call.callee, &call.arguments)),
+            _ => None,
+        });
+        let listed = match self.field("queries").map(unwrap_expression) {
+            Some(Expression::ObjectExpression(queries)) => &queries.properties[..],
+            _ => &[],
+        };
+        let listed = listed.iter().filter_map(|query| match query {
+            ObjectPropertyKind::ObjectProperty(query) => match unwrap_expression(&query.value) {
+                Expression::NewExpression(new) => Some((&new.callee, &new.arguments)),
+                _ => None,
+            },
+            _ => None,
+        });
+        let queries = of_members.chain(listed).filter(|(callee, _)| is_query(callee));
+        let predicates = queries.filter_map(|(_, arguments)| arguments.first()?.as_expression());
+        let values =
+            predicates.map(|predicate| self.reader.values.evaluate(predicate, self.scope).value);
+        values.filter(is_open).collect()
+    }
+
     /// The members with an `@Input`, and its argument.
     fn input_options(&self) -> FxHashMap<&'a str, Option<&'a Expression<'a>>> {
         let mut members = FxHashMap::default();
         for element in &self.class.body.body {
-            let decorators = match element {
-                ClassElement::PropertyDefinition(member) => &member.decorators,
-                ClassElement::AccessorProperty(member) => &member.decorators,
-                ClassElement::MethodDefinition(member) => &member.decorators,
-                _ => continue,
-            };
+            let decorators = decorators_of(element);
             if decorators.is_empty() {
                 continue;
             }
@@ -789,18 +826,24 @@ impl<'a> DecoratedClass<'_, '_, '_, 'a> {
     fn deferred_imports(&self) -> Option<DeferredImports> {
         let expression = self.field("deferredImports")?;
         let evaluated = self.evaluate(expression);
-        let Value::Object(blocks) = evaluated.value else {
-            return Some(DeferredImports::List(evaluated));
+        let properties = match expression {
+            Expression::ObjectExpression(object) => &object.properties[..],
+            _ => &[],
         };
-        let places = match expression {
-            Expression::ObjectExpression(object) => {
-                let places = properties(object).map(|(name, value)| (name, value.span()));
-                places.collect::<FxHashMap<_, _>>()
+        // Upstream looks for an assignment, which `{ block }` is not.
+        let places = properties.iter().filter_map(|property| match property {
+            ObjectPropertyKind::ObjectProperty(block) if !block.shorthand => {
+                Some((Name::from(key_name(&block.key)?), self.place(block.value.span())))
             }
-            _ => FxHashMap::default(),
+            _ => None,
+        });
+        let places = places.collect::<Vec<_>>();
+        let Value::Object(blocks) = evaluated.value else {
+            let blocks = Local(places.into_boxed_slice());
+            return Some(DeferredImports::List { list: evaluated, blocks });
         };
         let blocks = blocks.into_iter().map(|(name, value)| {
-            let place = places.get(name.as_str()).map(|span| self.place(*span));
+            let place = places.iter().find(|(block, _)| *block == name).map(|(_, place)| *place);
             let place = place.unwrap_or(evaluated.place);
             (name, Evaluated { value, place })
         });

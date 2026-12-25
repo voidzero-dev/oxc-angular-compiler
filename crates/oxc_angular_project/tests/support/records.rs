@@ -448,6 +448,7 @@ impl File<'_, '_> {
             is_signal: flag(&directive["isSignal"]),
             is_poisoned: flag(&directive["isPoisoned"]),
             stops_at_component: false,
+            open_predicates: Local::default(),
             members: members(directive),
             input_fields_from_metadata_array: strings(
                 &directive["inputFieldNamesFromMetadataArray"],
@@ -505,7 +506,9 @@ impl File<'_, '_> {
                     place: Place::new(0, 0),
                 })
             }
-            None => self.list(&component["deferredImports"], None).map(DeferredImports::List),
+            None => self
+                .list(&component["deferredImports"], None)
+                .map(|list| DeferredImports::List { list, blocks: Local::default() }),
         };
         // What is no list is an error, which the recording only has as poisoned.
         let nothing = raw_imports.map(|place| Expression { value: Value::Array([].into()), place });

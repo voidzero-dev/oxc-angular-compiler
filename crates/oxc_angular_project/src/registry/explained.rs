@@ -18,11 +18,12 @@ use crate::sources::explain::{Explained, Node, Resolver, Shape, Target, explain}
 use crate::sources::transforms::{IMPORT_GENERATION_FAILURE, hidden_type};
 
 /// The errors in the `imports` of a component, or in those of a block of its `deferredImports`.
-/// None if there are none after all.
+/// None if there are none after all. `block` is given if the place is that of the whole object.
 pub(super) fn component_imports(
     project: &Project,
     class: ClassId,
     place: Place,
+    block: Option<&str>,
     message: &str,
 ) -> Vec<Diagnostic> {
     let resolver = Resolver::ModuleWithProviders;
@@ -32,6 +33,13 @@ pub(super) fn component_imports(
         Ok(value) => {
             let mut diagnostics = Vec::new();
             let changes = project.options().changes;
+            let value = match (value, block) {
+                (Explained::Object(blocks), Some(block)) => {
+                    let value = blocks.iter().find(|(name, _)| *name == block);
+                    value.map_or(&Explained::Undefined, |(_, value)| value)
+                }
+                (value, _) => value,
+            };
             flatten(value, &explanation.shape, message, changes, &mut diagnostics);
             diagnostics
         }

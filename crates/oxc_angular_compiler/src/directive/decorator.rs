@@ -3332,11 +3332,13 @@ fn evaluate_host_metadata_uncached<'a>(
         // has no readable value, and what could not be read from that file. An
         // import named itself (`SHARED`, `ns.SHARED`) may be a `Reference`
         // ngtsc rejects ("found unparseable value"), and is reported as
-        // imported below when other files are not read.
+        // imported below when other files are not read. The index waits for them
+        // with a computed one too.
         let is_unread = value.is_unread_import() && !consts.reads_imports();
+        let names_import =
+            || consts.checks_only() || last.origin.is_some_and(|o| consts.scope().names_import(o));
         let dynamic = value.is_dynamic()
-            || (value.is_unread_import()
-                && !(is_unread && last.origin.is_some_and(|o| consts.scope().names_import(o))))
+            || (value.is_unread_import() && !(is_unread && names_import()))
             || matches!(value, Value::Function(_) | Value::ForeignFunction(_));
         match value {
             Value::String(s) => entries.push((alloc(&prop.key), HostValue::String(alloc(s)))),

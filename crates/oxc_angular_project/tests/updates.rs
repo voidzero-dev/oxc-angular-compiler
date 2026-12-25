@@ -292,60 +292,126 @@ fn a_file_depends_on_the_values_of_others() {
         ("a value that comes", "export {};", "export const X = 'b';", "X"),
         ("a value that goes", "export const X = 'a';", "export {};", "X"),
     ];
-    let core = "node_modules/@angular/core/types/core.d.ts";
-    let core_text = RandomProject::new(0, 1, true).texts()[core].clone();
     for (what, before, after, selector) in cases {
-        let main = format!(
-            "import {{ Component }} from '@angular/core';
-            import {{ E, f, K, L, O, X }} from './values';
-            import * as middle from './middle';
-            @Component({{ selector: {selector}, template: '' }}) export class Main {{}}"
-        );
-        let user = "import { Component } from '@angular/core';
-            import { Main } from './main';
-            @Component({ selector: 'user', imports: [Main], template: '' }) export class User {}";
-        let middle = "import { f } from './values';
-            export * from './values';
-            export * as values from './values';
-            export { Y as Renamed } from './values';
-            export function calls() { return f(); }
-            export function through<T>(value: T) { return value; }";
-        let texts = |values: &str| {
-            BTreeMap::from([
-                (core.to_owned(), core_text.clone()),
-                ("src/main.ts".to_owned(), main.clone()),
-                ("src/user.ts".to_owned(), user.to_owned()),
-                ("src/other.ts".to_owned(), "export const other = 1;".to_owned()),
-                ("src/middle.ts".to_owned(), middle.to_owned()),
-                ("src/values.ts".to_owned(), values.to_owned()),
-            ])
-        };
-        let sources = ["main", "user", "other", "middle", "values"];
-        let sources = sources.map(|name| format!("{ROOT}src/{name}.ts"));
-        let open = |values: &str| {
-            let host = Memory::default();
-            host.set(&texts(values));
-            (Project::open(Box::new(host.clone()), Options::default(), &sources), host)
-        };
+        let class = format!("@Component({{ selector: {selector}, template: '' }}) class Main {{}}");
+        let [first, second] = edit_values(what, &class, before, after, &["main", "user"]);
         let selector_of = |known: &Known| {
-            let class = &known.files[&sources[0]]["classes"][0];
+            let class = &known.files["/project/src/main.ts"]["classes"][0];
             (class["own"]["selector"].clone(), known.all["structuralDiagnostics"].clone())
         };
-        let (mut project, host) = open(before);
-        let first = known(&project, project.sources());
-        host.set(&texts(after));
-        let affected = project.update(&[&sources[4]]).affected;
-        let affected_paths: Vec<_> = affected.iter().map(|&file| project.path(file)).collect();
-        for path in &sources[..2] {
-            assert!(affected_paths.contains(&path.as_str()), "{what}: {path} is not affected");
-        }
-        assert!(!affected_paths.contains(&sources[2].as_str()), "{what}: everything is affected");
-        let second = known(&project, &affected);
         assert_ne!(selector_of(&first), selector_of(&second), "{what}: the edit has no effect");
-        let new = known(&open(after).0, &[]);
-        check(&format!("{what}: the project"), &second.all, &new.all);
-        for (path, expected) in &new.files {
-            check(&format!("{what}: {path}"), &second.files[path], expected);
-        }
     }
+}
+
+/// The same with a value that is only an error in its class, both ways.
+#[test]
+fn an_error_depends_on_the_values_of_others() {
+    let cases = [
+        (
+            "the predicate of a query",
+            "export const X: any = 'a';",
+            "export const X: any = 1;",
+            "@Component({ selector: 'a', template: '' }) class Main { @ViewChild(X) x: any; }",
+        ),
+        (
+            "a predicate that is a class",
+            "export class X {}",
+            "export const X: any = 1;",
+            "@Component({ selector: 'a', template: '' }) class Main { @ViewChildren(X) x: any; }",
+        ),
+        (
+            "a predicate that a function returns",
+            "export function f(x: any) { return x; }",
+            "export function f(x: any): any { return [x, 1]; }",
+            "@Component({ selector: 'a', template: '' })
+            class Main { @ContentChildren(f('b')) x: any; }",
+        ),
+        (
+            "a computed host value",
+            "export function f(x: any) { return x; }",
+            "export function f(x: any): any { return 1; }",
+            "@Component({ selector: 'a', template: '', host: { a: f('b') } }) class Main {}",
+        ),
+        (
+            "a block of deferred imports",
+            "export const O: any = { x: [] };",
+            "export const O: any = { x: [1] };",
+            "@Component({ selector: 'a', template: '', deferredImports: { ...O } }) class Main {}",
+        ),
+    ];
+    for (what, right, wrong, class) in cases {
+        let errors = |known: &Known| {
+            let errors = known.all["structuralDiagnostics"].as_array().into_iter().flatten();
+            let files = errors.filter_map(|error| error["file"].as_str());
+            files.filter(|file| file.ends_with("src/main.ts")).count()
+        };
+        let [first, second] = edit_values(what, class, right, wrong, &["main"]);
+        assert_eq!((errors(&first), errors(&second)), (0, 1), "{what}");
+        let [first, second] = edit_values(what, class, wrong, right, &["main"]);
+        assert_eq!((errors(&first), errors(&second)), (1, 0), "{what}");
+    }
+}
+
+/// What a project says before and after the values that a class takes from another file change.
+/// These files have to be checked again, and the updated project is the same as a new one.
+fn edit_values(
+    what: &str,
+    class: &str,
+    before: &str,
+    after: &str,
+    expected: &[&str],
+) -> [Known; 2] {
+    let core = "node_modules/@angular/core/types/core.d.ts";
+    let core_text = RandomProject::new(0, 1, true).texts()[core].clone();
+    let main = format!(
+        "import {{ Component, ContentChildren, ViewChild, ViewChildren }} from '@angular/core';
+        import {{ E, f, K, L, O, X }} from './values';
+        import * as middle from './middle';
+        {class}
+        export {{ Main }};"
+    );
+    let user = "import { Component } from '@angular/core';
+        import { Main } from './main';
+        @Component({ selector: 'user', imports: [Main], template: '' }) export class User {}";
+    let middle = "import { f } from './values';
+        export * from './values';
+        export * as values from './values';
+        export { Y as Renamed } from './values';
+        export function calls() { return f(); }
+        export function through<T>(value: T) { return value; }";
+    let texts = |values: &str| {
+        BTreeMap::from([
+            (core.to_owned(), core_text.clone()),
+            ("src/main.ts".to_owned(), main.clone()),
+            ("src/user.ts".to_owned(), user.to_owned()),
+            ("src/other.ts".to_owned(), "export const other = 1;".to_owned()),
+            ("src/middle.ts".to_owned(), middle.to_owned()),
+            ("src/values.ts".to_owned(), values.to_owned()),
+        ])
+    };
+    let path = |name: &str| format!("{ROOT}src/{name}.ts");
+    let sources = ["main", "user", "other", "middle", "values"].map(path);
+    let open = |values: &str| {
+        let host = Memory::default();
+        host.set(&texts(values));
+        (Project::open(Box::new(host.clone()), Options::default(), &sources), host)
+    };
+    let (mut project, host) = open(before);
+    let first = known(&project, project.sources());
+    host.set(&texts(after));
+    let affected = project.update(&[path("values").as_str()]).affected;
+    let affected_paths: Vec<_> = affected.iter().map(|&file| project.path(file)).collect();
+    for name in expected {
+        let path = path(name);
+        assert!(affected_paths.contains(&path.as_str()), "{what}: {path} is not affected");
+    }
+    let other = path("other");
+    assert!(!affected_paths.contains(&other.as_str()), "{what}: everything is affected");
+    let second = known(&project, &affected);
+    let new = known(&open(after).0, &[]);
+    check(&format!("{what}: the project"), &second.all, &new.all);
+    for (path, expected) in &new.files {
+        check(&format!("{what}: {path}"), &second.files[path], expected);
+    }
+    [first, second]
 }

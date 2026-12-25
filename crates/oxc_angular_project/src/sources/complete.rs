@@ -30,9 +30,9 @@ use crate::operators::Entries;
 use crate::parsed::ParsedFile;
 use crate::project::Project;
 use crate::record::{
-    ClassError, ClassRecord, Declaration, DeclarationKind, Expression, Foreign, ForeignFile,
-    FunctionExpression, InputTransform, Local, Name, Place, Referenced, Root, SymbolRef,
-    TemplateRecord, TransformParameter, Value, WrongValue,
+    ClassError, ClassRecord, Declaration, DeclarationKind, DirectiveRecord, Expression, Foreign,
+    ForeignFile, FunctionExpression, InputTransform, Local, Name, Place, Referenced, Root,
+    SymbolRef, TemplateRecord, TransformParameter, Value, WrongValue,
 };
 use crate::reference::{Owner, Reference};
 
@@ -43,7 +43,12 @@ pub fn complete_class(project: &Project, class: ClassId) -> Option<ClassRecord> 
     let incomplete = project.incomplete_class(class);
     let directive = incomplete.directive.as_deref();
     // The reader finds the error, and what comes before it.
-    let has_errors = || directive.is_some_and(|it| has_wrong_transform(project, class.file, it));
+    let has_errors = || {
+        directive.is_some_and(|directive| {
+            has_wrong_transform(project, class.file, directive)
+                || has_wrong_predicate(project, class.file, directive)
+        })
+    };
     let needs_values = incomplete.is_pending || has_errors();
     let mut record = needs_values.then(|| read_again(project, class));
     if let Some(directive) = &record.as_ref().unwrap_or(incomplete).directive {
@@ -93,6 +98,24 @@ pub fn complete_class(project: &Project, class: ClassId) -> Option<ClassRecord> 
         record.errors = Local(Box::new([error]));
     }
     Some(record)
+}
+
+/// Whether a query looks for a value of another file that it can't look for
+/// (`extractDecoratorQueryMetadata`).
+fn has_wrong_predicate(project: &Project, file: FileId, directive: &DirectiveRecord) -> bool {
+    directive.open_predicates.0.iter().any(|predicate| {
+        match Evaluator::new(project).evaluate(file, predicate, Owner::None) {
+            Resolved::String(_)
+            | Resolved::Class(_)
+            | Resolved::Declaration(_)
+            | Resolved::Function(_)
+            | Resolved::Dynamic(_) => false,
+            Resolved::List(selectors) => {
+                !selectors.iter().all(|selector| matches!(selector, Resolved::String(_)))
+            }
+            _ => true,
+        }
+    })
 }
 
 /// Whether a file imports `@angular/core`, and that is not there. Then nothing of it has a value.
