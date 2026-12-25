@@ -292,7 +292,8 @@ impl<'n, 'f, 'a> Interpreter<'n, 'f, 'a> {
         }
     }
 
-    /// The value of a property or argument. A function in it keeps what a `transform` needs.
+    /// The value of a property, an argument or a constant. A function there keeps what a
+    /// `transform` needs, which `{ ...ns }` also gets from the constants of a module.
     fn visit_direct(&self, expression: &'a Expression<'a>, context: Context<'_, 'a>) -> Value {
         let (type_parameters, parameters) = match expression {
             Expression::ArrowFunctionExpression(function) => {
@@ -613,7 +614,9 @@ impl<'n, 'f, 'a> Interpreter<'n, 'f, 'a> {
         let context = Context { parameters: None, is_in_list: false, ..context };
         self.path.borrow_mut().push(start);
         let value = match (&declarator.id, &declarator.init) {
-            (BindingPattern::BindingIdentifier(_), Some(value)) => self.visit(value, context),
+            (BindingPattern::BindingIdentifier(_), Some(value)) => {
+                self.visit_direct(value, context)
+            }
             (BindingPattern::BindingIdentifier(id), None) if is_declared => {
                 let annotation = declarator.type_annotation.as_ref();
                 let value = annotation.map(|ty| self.visit_type(&ty.type_annotation, context));
