@@ -1031,7 +1031,10 @@ function pluginsOfBuild(options: PluginOptions, shared: SharedState): Plugin[] {
       fresh.add(normalizedDep)
     }
     for (const oldDep of readerScriptDeps.get(reader) ?? []) {
-      if (!fresh.has(oldDep)) removeOwner(scriptDepReaders, oldDep, reader)
+      if (fresh.has(oldDep)) continue
+      // Not found this time. The code for another environment may still have a value of it.
+      if (existsSync(oldDep)) removeOwner(scriptDepReaders, oldDep, reader)
+      else fresh.add(oldDep)
     }
     if (fresh.size === 0) readerScriptDeps.delete(reader)
     else readerScriptDeps.set(reader, fresh)

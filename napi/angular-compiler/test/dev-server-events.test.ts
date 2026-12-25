@@ -230,6 +230,23 @@ const { template, styles, hostAttrs } = (A as any).ɵcmp;
     }
   })
 
+  // The compile for the page does not find the file that the server has a value of.
+  it('is compiled again for a server when a script that was deleted is there again', async () => {
+    const { code, create, path, report } = await start({
+      'a.ts': component('template: ID', "import { ID } from './id';"),
+      'id.ts': "export const ID = 'id-1';",
+    })
+    expect(await code('/a.ts', 'ssr')).toContain('id-1')
+    unlinkSync(path('id.ts'))
+    // What is known of other files is dropped.
+    await create('other.txt', '')
+    await expect(code('/a.ts')).rejects.toThrow('template must be a string')
+    await report('unlink', 'id.ts')
+    await create('id.ts', "export const ID = 'id-2';")
+    expect(await code('/a.ts')).toContain('id-2')
+    expect(await code('/a.ts', 'ssr')).toContain('id-2')
+  })
+
   // A page with an error loads again at once: its request must not reach a runner that still has
   // the modules from before the edit.
   it('is loaded again by the module runner before the page is told', async () => {
