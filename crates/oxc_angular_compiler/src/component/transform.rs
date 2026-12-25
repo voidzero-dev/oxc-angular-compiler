@@ -10909,7 +10909,8 @@ fn name_foreign_deferred<'a>(
             let span = metadata.deferred_imports_span.unwrap_or_default();
             ImportRef { key, namespace, name, span, is_forward_reference: false }
         });
-        for name in deferred.classes.iter_mut().flat_map(|class| &mut class.keys) {
+        let classes = deferred.classes.iter_mut().chain(&mut deferred.guessed);
+        for name in classes.flat_map(|class| &mut class.keys) {
             if let Some(import) = &import
                 && *name == key.as_str()
             {
@@ -11180,7 +11181,8 @@ fn compile_component_full<'a>(
     // source cannot tell which of them it is passed, so it has no functions: the live
     // `dependencies` hold every class.
     let has_defer_functions = hmr_update.unwrap_or(true);
-    let classes = std::mem::take(&mut resolved.classes);
+    let mut classes = std::mem::take(&mut resolved.classes);
+    classes.append(&mut resolved.guessed);
     let mut deferred_uses = if options.jit || !has_defer_functions || defer_blocks.is_empty() {
         DeferredUses::default()
     } else {

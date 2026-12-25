@@ -7,7 +7,7 @@
 
 use oxc_allocator::Allocator;
 use oxc_angular_compiler::{
-    CompilationMode, TransformOptions, TransformResult, transform_angular_file,
+    AngularVersion, CompilationMode, TransformOptions, TransformResult, transform_angular_file,
 };
 use oxc_diagnostics::Severity;
 use tempfile::TempDir;
@@ -527,6 +527,33 @@ fn a_transform_that_a_function_of_this_file_returns_is_no_error() {
         let files = [("dep.ts", DEP), ("more.ts", more), ("names.ts", names)];
         let result = transform(&files, source, &options);
         assert!(!result.has_errors(), "{:?}", result.diagnostics);
+    }
+}
+
+/// `EXTRA` is taken for a truthy value, but nothing is reported for it.
+#[test]
+fn deferred_classes_of_a_condition_are_known() {
+    for (template, listed, loaded) in [
+        ("@defer {<i d></i>}", "EXTRA && [First, Other]", "()=>[First]"),
+        (
+            "@defer {<i d></i>}",
+            "[First, ...(EXTRA ? [Other] : [])]",
+            "()=>[import(\"./dep\").then((m)=>m.Dep)]",
+        ),
+        ("<i d></i>@defer {<i d></i>}", "EXTRA && [First]", "()=>[First]"),
+    ] {
+        let source = format!(
+            "import {{Dep as First}} from './dep';\n\
+             @Component({{template: '{template}', deferredImports: {listed}}}) export class A {{}}"
+        );
+        let options = TransformOptions {
+            angular_version: Some(AngularVersion::new(21, 2, 0)),
+            ..modes()[0].clone()
+        };
+        let result = transform(&[("dep.ts", DEP)], &source, &options);
+        assert!(result.diagnostics.is_empty(), "{source}: {:?}", result.diagnostics);
+        let code: String = result.code.chars().filter(|c| !c.is_whitespace()).collect();
+        assert!(code.contains(loaded), "{loaded}\n{code}");
     }
 }
 
