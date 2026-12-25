@@ -15,6 +15,8 @@ A high-performance Angular template compiler written in Rust, leveraging the [Ox
 - **Style Encapsulation** - ViewEncapsulation.Emulated, None, and ShadowDom support
 - **i18n Ready** - Message extraction with XLIFF 1.2/2.0, XMB, and XTB formats
 - **Build Optimizations** - Constant folding, pure function extraction, unused code removal
+- **Type Checking** - `oxc-ngc` reports what `ngc --noEmit` reports, templates included
+  ([more](napi/angular-compiler/README.md#type-checking))
 
 ## Installation
 
@@ -243,6 +245,11 @@ pnpm playground
 oxc-angular-compiler/
 ├── crates/
 │   ├── oxc_angular_compiler/     # Core Rust compiler
+│   ├── oxc_angular_typecheck/    # Type checking of a project (`oxc-ngc`)
+│   ├── oxc_angular_project/      # Index of the classes of a project
+│   ├── oxc_angular_tcb/          # The code whose types are checked for templates
+│   ├── oxc_angular_binder/       # What the names of a template stand for
+│   ├── angular_benchmark/        # Benchmarks
 │   └── angular_conformance/      # Conformance testing
 ├── napi/
 │   └── angular-compiler/

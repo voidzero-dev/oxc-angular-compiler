@@ -122,7 +122,8 @@ itself more than about 150 levels deep has the error too: Angular's compiler get
 about 1,000.
 
 Each file is compiled on its own. These errors of Angular's compiler are missing when
-what a decorator lists comes from another file:
+what a decorator lists comes from another file. `oxc-ngc` reports them, as it reads the
+whole program ([Type Checking](#type-checking)):
 
 - NG2011 (a class in the `imports` of a component is not standalone) and NG2012 (it is
   none that can be imported). The first one tells which NgModule declares the class, and
@@ -910,7 +911,8 @@ says. Besides that:
   `esModuleInterop` and `allowSyntheticDefaultImports` is on, a call of what
   `await import('name')` returns is an error, though TypeScript 5 allows it if the
   module has a function as its `export =`. With `moduleResolution: classic`, packages
-  in `node_modules` are found.
+  in `node_modules` are found. `moduleSuffixes` are also tried for a file that a
+  `package.json` names with its extension (`"types": "./index.d.ts"`).
 - **Local compilation.** With `compilationMode: experimental-local`, `ngc` reports a
   value in a decorator that comes from a file that does not exist, and no wrong
   `changeDetection`. `oxc-ngc` does the opposite.
@@ -920,9 +922,10 @@ says. Besides that:
 - **Crashes.** Where `ngc` runs out of stack, it prints only that (TS500). For a value
   or a base class that needs itself, like `const LIST = [A, ...LIST]`, and for a directive
   that is its own host directive, `oxc-ngc` has the error at the place in the class that
-  reads it, and still checks the other classes. For tsconfigs that extend each other or
-  very long expressions it reports what it finds. If the compiler of Angular throws an
-  error, the message is there without the stack trace.
+  reads it, and still checks the other classes. So has a function that calls itself more
+  than about 150 levels deep. For tsconfigs that extend each other or very long
+  expressions it reports what it finds. If the compiler of Angular throws an error, the
+  message is there without the stack trace.
 - **Libraries.** With `flatModuleOutFile`, `ngc` does not report the errors in the
   `index.ts` of the library. `oxc-ngc` does. `/// <reference no-default-lib="true" />`
   does not keep the libraries of TypeScript 5 out.
