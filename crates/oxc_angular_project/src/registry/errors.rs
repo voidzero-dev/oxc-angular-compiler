@@ -481,19 +481,20 @@ impl<'p> Registry<'p> {
         if record.ng_module.is_none() {
             return;
         }
-        // It stops at the first list with an error, which has all foreign declarations, and at a
-        // class that cannot be imported. Then it does not say what else it has found.
+        // It stops at the first list with an error, which has all foreign declarations, before
+        // Angular 20 at wrong `schemas`, and at a class that cannot be imported. Then it does not
+        // say what else it has found.
         let lists = self.ng_module_lists(class);
         if let Some(list) = lists.all().into_iter().find(|list| list.has_errors) {
             diagnostics.extend_from_slice(&list.errors);
             return;
         }
-        if let Some(error) = &lists.reference_error {
-            diagnostics.push(error.clone());
-            return;
-        }
         if let Some(error) = self.schemas_error(class) {
             self.add_errors(class, [error], diagnostics);
+            return;
+        }
+        if let Some(error) = &lists.reference_error {
+            diagnostics.push(error.clone());
             return;
         }
         let ng_module = self.ng_module(class);

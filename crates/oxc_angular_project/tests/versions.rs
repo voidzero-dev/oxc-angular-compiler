@@ -24,11 +24,17 @@ const s: any = 's';
 @NgModule({ schemas: n, bootstrap: [Template] }) export class Schemas {}
 @NgModule({ imports: [Schemas] }) export class UsesSchemas {}
 @Component({ selector: 'c', template: '', imports: [types.LIST] }) export class Typed {}
+@NgModule({ schemas: n, exports: types.HIDDEN }) export class Unnamed {}
 ",
     ),
     (
         "/types.d.ts",
-        "import * as other from './other';\nexport declare const LIST: [typeof other.X];\n",
+        "import * as other from './other';
+export declare const LIST: [typeof other.X];
+declare class Hidden {}
+export declare const HIDDEN: [typeof Hidden];
+export {};
+",
     ),
     ("/other.d.ts", "export declare const X: 1;\n"),
 ];
@@ -80,7 +86,8 @@ const LIST: &str = "'imports' must be an array of components,";
 #[test]
 fn an_error_ends_the_analysis_before_it_was_recovered_from() {
     // An error in a template lost those before it and the metadata until 20.0.0-next.2, and one in
-    // the `schemas` of an NgModule until 20.0.0-rc.1. `typeof ns.X` was read later.
+    // the `schemas` of an NgModule until 20.0.0-rc.1. Since then a class that has no name is what
+    // ends the analysis. `typeof ns.X` was read later.
     let recovered = [
         format!("/a.ts s NG1010: {LIST}  Value is of type 'string'."),
         "/a.ts n NG1010: template must be a string  Value is of type 'number'.".to_owned(),
@@ -102,10 +109,14 @@ fn an_error_ends_the_analysis_before_it_was_recovered_from() {
          an @NgModule annotation?"
             .to_owned(),
         unread.clone(),
+        recovered[3].clone(),
     ];
+    let unnamed = "/a.ts Unnamed NG3004: Unable to import class Hidden.  The symbol is not \
+                   exported from /types.d.ts. The class is declared here.";
+    let unnamed = unnamed.to_owned();
     assert_eq!(errors("19.2.25"), fatal);
-    assert_eq!(errors("20.3.36"), [&recovered[..], &[unread]].concat());
-    let last = [&recovered[..], &[read]].concat();
+    assert_eq!(errors("20.3.36"), [&recovered[..], &[unread, unnamed.clone()]].concat());
+    let last = [&recovered[..], &[read, unnamed]].concat();
     assert_eq!(errors("21.2.28"), last);
     assert_eq!(errors("22.3.4"), last);
 }
