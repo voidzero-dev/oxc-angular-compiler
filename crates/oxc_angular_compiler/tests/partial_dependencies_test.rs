@@ -680,6 +680,8 @@ import {{ Component, Pipe }} from '@angular/core';
         ),
     );
     write("c.ts", format!("{}\nexport const c = 1;\n", imports[1]));
+    // It loads nothing, and ngtsc's graph has no declaration files.
+    write("d.d.ts", "export * from './app';\nexport declare const d: 1;\n".to_string());
     write(
         "bm.ts",
         "import { NgModule } from '@angular/core';
@@ -724,6 +726,9 @@ fn an_import_that_would_close_a_cycle_is_an_error() {
         ("<b-b/>", ["import { type A } from './app';", ""]),
         ("<b-b/>", ["import {} from './app';", ""]),
         ("<b-b/>", ["import './c';", ""]),
+        ("<b-b/>", ["import { d } from './d';", ""]),
+        ("<b-b/>", ["export * from './d';", ""]),
+        ("<b-b/>", ["import './c';", "import { d } from './d';"]),
         // Nothing is imported.
         ("<i></i>", ["import './app';", ""]),
         ("@defer { <b-b/> }", ["import './app';", ""]),

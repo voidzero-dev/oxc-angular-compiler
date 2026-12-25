@@ -979,7 +979,9 @@ impl Inner {
         let imports = |file: FileId| {
             let exports = self.exports_of(file)?;
             let imports = exports.loads.iter().filter(|load| load.is_in_graph);
-            Some(imports.filter_map(|load| modules.types_from(file, &load.spec)).collect())
+            let imported = imports.filter_map(|load| modules.types_from(file, &load.spec));
+            // `ImportGraph` records no import of a declaration file.
+            Some(imported.filter(|file| !modules.is_declaration(*file)).collect())
         };
         let mut read = FileSet::default();
         let is_cycle = modules.loads(

@@ -36,7 +36,8 @@ use super::ng_module_scope::{
     ExportNames, FileExports, ReadBindings, ReadDeclaration, collect_file_exports, in_node_modules,
 };
 use super::{
-    CrossFileAnalyzer, ExportInfo, FxIndexMap, dts_lookup, exports_of, path_text, real_path,
+    CrossFileAnalyzer, ExportInfo, FxIndexMap, dts_lookup, exports_of, is_declaration_file,
+    path_text, real_path,
 };
 use crate::component::AngularVersion;
 use crate::directive::{StaticValue, TransformFunction};
@@ -544,6 +545,11 @@ impl Modules {
 
     pub(super) fn path(&self, id: FileId) -> String {
         self.file(id).path.to_string()
+    }
+
+    /// Whether it is a `.d.ts` file.
+    pub(super) fn is_declaration(&self, id: FileId) -> bool {
+        is_declaration_file(Path::new(&*self.file(id).path))
     }
 
     /// What `file` holds. `None` when it can't be read.
