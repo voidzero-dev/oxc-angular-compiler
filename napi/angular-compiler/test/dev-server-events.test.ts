@@ -381,6 +381,27 @@ export class Derived extends Base {}
     await code(`/${failing}`)
   })
 
+  // Sass finds the error in the style, not in the partial that lacks the variable.
+  it.each([
+    ['a stylesheet', "styleUrl: './a.scss'"],
+    ['an inline style', `styles: '@use "./partial"; .a { left: partial.$left }'`],
+  ])('reloads the page: a partial of %s', async (_, styles) => {
+    const { code, edit } = await start(
+      {
+        'a.ts': component(`template: '', ${styles}`),
+        'a.scss': '@use "./partial"; .a { left: partial.$left }',
+        '_partial.scss': '$left: 1px;',
+      },
+      { inlineStylesExtension: 'scss' },
+    )
+    await code('/a.ts')
+    expect(await edit('_partial.scss', '$right: 1px;')).toEqual([UPDATE])
+    await expect(code('/a.ts')).rejects.toThrow('Undefined variable')
+
+    expect(await edit('_partial.scss', '$left: 2px;')).toEqual(['full-reload'])
+    expect(await code('/a.ts')).toContain('left: 2px')
+  })
+
   it('reloads the page for an edit that is undone at once', async () => {
     const { code, edit } = await start(files)
     await code('/a.ts')
@@ -589,7 +610,10 @@ describe('an update', () => {
       const first = await update('a.ts@A', timestamp)
       expect(first).toContain(text)
       expect(await update('a.ts@A', timestamp)).toBe(first)
+      // A page that has the module from before it, and asks when it runs that.
+      expect(await update('a.ts@A', timestamp + 1000)).toBe(first)
       // A page that is opened after it has the new code already.
+      expect(await code('/a.ts')).toContain(text)
       expect(await update('a.ts@A', timestamp + 1000)).toBe('')
     }
   })
@@ -755,6 +779,30 @@ describe('a file that is created or deleted', () => {
     expect(await remove('late.ts')).not.toContain('full-reload')
   })
 
+  it('is a file of the component after that, too', async () => {
+    const { code, edit, create, update } = await start(
+      {
+        'a.ts': component("template: '', styleUrl: './a.scss', styles: ['.b { top: 0 }']"),
+        'a.scss': '.a { top: 0 }',
+      },
+      { inlineStylesExtension: 'scss' },
+    )
+    await code('/a.ts')
+    // First a partial of a stylesheet, then one of an inline style.
+    const inline = component(`template: '', styleUrl: './a.scss', styles: ['@use "./inline";']`)
+    for (const [user, use, partial] of [
+      ['a.scss', '@use "./partial";', '_partial.scss'],
+      ['a.ts', inline, '_inline.scss'],
+    ] as const) {
+      expect(await edit(user, use)).toContain(UPDATE)
+      expect(await update('a.ts@A')).toBe('')
+      expect(await create(partial, '.c { left: 1px }')).toContain(UPDATE)
+      expect(await update('a.ts@A')).toContain('left: 1px')
+      expect(await edit(partial, '.c { left: 2px }')).toContain(UPDATE)
+      expect(await update('a.ts@A')).toContain('left: 2px')
+    }
+  })
+
   it('does nothing for one that no component uses', async () => {
     const { code, create, remove } = await start({ 'a.ts': component("template: ''") })
     await code('/a.ts')
@@ -836,10 +884,23 @@ describe('a file that is saved twice in a moment', () => {
     const project = await start({ ...files, ...other }, options, { plugins })
     await project.code('/a.ts')
     await project.code('/value.ts')
-    vi.useFakeTimers({ toFake: ['setTimeout'] })
+    // The time of the steps of a test does not count, however long they take.
+    vi.useFakeTimers({ toFake: ['setTimeout', 'performance'] })
     cleanups.push(() => vi.useRealTimers())
     return {
       ...project,
+      /** The number of changes that the watcher reports. */
+      countChanges: () => {
+        const changes = vi.fn()
+        project.server.watcher.on('change', changes)
+        return () => changes.mock.calls.length
+      },
+      /** Lets the time pass in which the watcher drops changes, and what comes of that. */
+      settle: async () => {
+        await vi.advanceTimersByTimeAsync(100)
+        vi.useRealTimers()
+        await new Promise((resolve) => setTimeout(resolve, 100))
+      },
       /** Writes `content`, after which the watcher is silent. Returns what the page is told. */
       writeAgain: async (file: string, content: string) => {
         writeFileSync(project.path(file), content)
@@ -895,73 +956,156 @@ describe('a file that is saved twice in a moment', () => {
     expect(await jitResource()).toContain('left: 2px')
   })
 
+  // By the time the file changes, no component is known to be compiled from it.
+  it.each([
+    ['a.html', 'a.ts', "template: ''", "templateUrl: './a.html'", (text: string) => text],
+    [
+      'a.css',
+      'a.ts',
+      "template: '<b></b>'",
+      "template: '<b></b>', styleUrl: './a.css'",
+      (text: string) => `.${text} { top: 0 }`,
+    ],
+    [
+      '_new.scss',
+      'a.ts',
+      "template: '<b></b>', styles: 'b { left: 0 }'",
+      "template: '<b></b>', styles: '@use \"./new\"; b { left: 0 }'",
+      (text: string) => `.${text} { top: 0 }`,
+    ],
+    [
+      '_new.scss',
+      'b.scss',
+      'b { left: 0 }',
+      '@use "./new"; b { left: 0 }',
+      (text: string) => `.${text} { top: 0 }`,
+    ],
+    [
+      'text.js',
+      'a.ts',
+      "template: ''",
+      'template: TEXT',
+      (text: string) => `export const TEXT = '${text}'`,
+    ],
+  ])(
+    'is read again by a component that has just started to use it: %s in %s',
+    async (file, user, without, using, content) => {
+      const source = (text: string) =>
+        user === 'a.ts' ? component(text, "import { TEXT } from './text.js';\nTEXT;") : text
+      const { edit, code, names, countChanges, writeAgain } = await started({
+        files: {
+          'text.js': "export const TEXT = 'text-0'",
+          'a.ts': component("template: '<b></b>', styleUrl: './b.scss'"),
+          'b.scss': 'b { left: 1px }',
+          [file]: content('text-0'),
+          [user]: source(without),
+        },
+      })
+      const count = countChanges()
+      await edit(file, content('text-1'))
+      vi.advanceTimersByTime(1)
+      await edit(user, source(using))
+      expect(await code('/a.ts')).toContain('text-1')
+
+      const messages = await writeAgain(file, content('text-2'))
+      expect(messages[0]).toBe(file === 'text.js' ? 'full-reload' : UPDATE)
+      expect(await code('/a.ts')).toContain('text-2')
+      expect(count()).toBe(3)
+      expect(names()).not.toContain('error')
+    },
+  )
+
   it('is not reported again when it did not change', async () => {
-    const { server, edit, names } = await started()
-    const changes = vi.fn()
-    server.watcher.on('change', changes)
+    const { edit, names, countChanges, settle } = await started()
+    const count = countChanges()
     await edit('a.html', 'text-2')
     await edit('a.html', 'text-3')
-    await vi.advanceTimersByTimeAsync(100)
-    vi.useRealTimers()
-    await new Promise((resolve) => setTimeout(resolve, 100))
-    expect(changes).toHaveBeenCalledTimes(2)
+    await settle()
+    expect(count()).toBe(2)
     expect(names().filter((name) => name === UPDATE)).toHaveLength(1)
+  })
+
+  it('is not reported again when it did not change for a component that has just started to use it', async () => {
+    const { edit, code, countChanges, settle } = await started({
+      files: { 'a.ts': component("template: ''") },
+    })
+    const count = countChanges()
+    await edit('a.html', 'text-2')
+    vi.advanceTimersByTime(1)
+    await edit('a.ts', component("templateUrl: './a.html'"))
+    expect(await code('/a.ts')).toContain('text-2')
+    await settle()
+    expect(count()).toBe(2)
+  })
+
+  it('is left to the watcher if no component uses it', async () => {
+    const { edit, path, countChanges, settle } = await started({ files: { 'b.html': '' } })
+    const count = countChanges()
+    await edit('b.html', 'text-1')
+    writeFileSync(path('b.html'), 'text-2')
+    await settle()
+    expect(count()).toBe(1)
   })
 
   it('is not reported again when Vite is about to handle the second time', async () => {
     let handles = Promise.resolve()
     const plugin: Plugin = { name: 'slow', watchChange: () => handles }
-    const { server, edit } = await started({ plugins: [plugin] })
-    const changes = vi.fn()
-    server.watcher.on('change', changes)
+    const { edit, countChanges, settle } = await started({ plugins: [plugin] })
+    const count = countChanges()
     await edit('a.html', 'text-2')
     let handle = () => {}
     handles = new Promise((resolve) => (handle = resolve))
     const edited = edit('a.html', 'text-3')
-    await vi.advanceTimersByTimeAsync(100)
-    vi.useRealTimers()
-    await new Promise((resolve) => setTimeout(resolve, 100))
+    await settle()
     handle()
     await edited
-    expect(changes).toHaveBeenCalledTimes(2)
+    expect(count()).toBe(2)
   })
 })
 
-describe('a file that is saved while a component is compiled', () => {
-  it('is in what the component gives after that', async () => {
+describe('while a component is compiled', () => {
+  /** A project in which a stylesheet waits after Sass has read it, once `hold` was called. */
+  const startSlow = async (component: string, options: PluginOptions = {}) => {
     let started = () => {}
     let wait: Promise<void> | undefined
-    const { code, edit } = await start(
+    const plugin = {
+      postcssPlugin: 'wait',
+      async Once() {
+        started()
+        await wait
+      },
+    }
+    const project = await start(
       {
-        'a.ts': component("template: '', styleUrl: './a.scss'"),
+        'a.ts': component,
         'a.scss': '@use "./partial"; .a { left: partial.$left }',
         '_partial.scss': '$left: 1px;',
+        'a.html': 'text-1',
       },
-      // The update of an open page would compile the styles before the test does.
-      { liveReload: false },
-      {
-        css: {
-          postcss: {
-            plugins: [
-              {
-                postcssPlugin: 'wait',
-                async Once() {
-                  started()
-                  await wait
-                },
-              },
-            ],
-          },
-        },
-      },
+      options,
+      { css: { postcss: { plugins: [plugin] } } },
     )
+    return {
+      ...project,
+      hold: () => {
+        let end = () => {}
+        wait = new Promise((resolve) => (end = resolve))
+        const isStarted = new Promise<void>((resolve) => (started = resolve))
+        return { isStarted, end }
+      },
+    }
+  }
+
+  it('a file that is saved is in what the component gives after that', async () => {
+    // The update of an open page would compile the styles before the test does.
+    const { code, edit, hold } = await startSlow(component("template: '', styleUrl: './a.scss'"), {
+      liveReload: false,
+    })
     await code('/a.ts')
     await edit('_partial.scss', '$left: 2px;')
 
     // The partial is read, but the stylesheet not compiled yet.
-    let end = () => {}
-    wait = new Promise((resolve) => (end = resolve))
-    const isStarted = new Promise<void>((resolve) => (started = resolve))
+    const { isStarted, end } = hold()
     const first = code('/a.ts')
     await isStarted
     const edited = edit('_partial.scss', '$left: 3px;')
@@ -970,6 +1114,218 @@ describe('a file that is saved while a component is compiled', () => {
     await first
     await edited
     expect(await code('/a.ts')).toContain('left: 3px')
+  })
+
+  // Until it is compiled, nothing tells that the component has the file.
+  it.each([
+    ['_partial.scss', '$left: 2px;', 'left: 1px', 'left: 2px'],
+    ['a.scss', '.a { left: 2px }', 'left: 1px', 'left: 2px'],
+    ['a.html', 'text-2', 'text-1', 'text-2'],
+  ])(
+    'a file that is saved updates a component that is new: %s',
+    async (file, content, before, after) => {
+      const { code, edit, names, update, hold } = await startSlow(
+        component("templateUrl: './a.html', styleUrl: './a.scss'"),
+      )
+      const { isStarted, end } = hold()
+      const first = code('/a.ts')
+      await isStarted
+      expect(await edit(file, content)).not.toContain(UPDATE)
+      end()
+      expect(await first).toContain(before)
+      await vi.waitFor(() => expect(names()).toContain(UPDATE), 10_000)
+      expect(await update('a.ts@A')).toContain(after)
+      expect(await code('/a.ts')).toContain(after)
+    },
+  )
+
+  it('a file that is saved is not reported again for each component', async () => {
+    const { server, code, edit, hold, path } = await startSlow('')
+    const changes = vi.fn()
+    server.watcher.on('change', changes)
+    const compile = async (name: string) => {
+      const using = component(`templateUrl: './a.html', styleUrl: './${name}.css'`)
+      writeFileSync(path(`${name}.ts`), using)
+      writeFileSync(path(`${name}.css`), `.${name} { top: 0 }`)
+      const { isStarted, end } = hold()
+      const result = code(`/${name}.ts`)
+      await isStarted
+      return { result, end }
+    }
+
+    const early = [await compile('b'), await compile('c')]
+    await edit('a.html', 'text-2')
+    // This one has the new text.
+    const late = await compile('d')
+    for (const { end } of early) end()
+    for (const { result } of early) expect(await result).toContain('text-1')
+    await vi.waitFor(() => expect(changes).toHaveBeenCalledTimes(2), 10_000)
+    late.end()
+    expect(await late.result).toContain('text-2')
+    await new Promise((resolve) => setTimeout(resolve, 200))
+    expect(changes).toHaveBeenCalledTimes(2)
+  })
+
+  it.each([
+    ['_partial.scss', '$left: 2px;', 'left: 1px', 'left: 2px'],
+    ['a.html', 'text-2', 'text-1', 'text-2'],
+  ])(
+    'a file that is saved updates one that is about to use it: %s',
+    async (file, content, before, after) => {
+      const { code, edit, names, update, hold } = await startSlow(component("template: ''"))
+      await code('/a.ts')
+      const { isStarted, end } = hold()
+      const use = component("templateUrl: './a.html', styleUrl: './a.scss'")
+      expect(await edit('a.ts', use)).toEqual([UPDATE])
+      const first = update('a.ts@A')
+      await isStarted
+      expect(await edit(file, content)).not.toContain(UPDATE)
+      end()
+      expect(await first).toContain(before)
+      await vi.waitFor(() => expect(names()).toContain(UPDATE), 10_000)
+      expect(await update('a.ts@A')).toContain(after)
+      expect(await code('/a.ts')).toContain(after)
+    },
+  )
+
+  it('a page that gets the old one is updated by the next save', async () => {
+    const { code, edit, update, hold } = await startSlow(component("templateUrl: './a.html'"))
+    await code('/a.ts')
+    const { isStarted, end } = hold()
+    // The page has not asked for the update yet when a second one loads the component.
+    const using = component("templateUrl: './a.html', styleUrl: './a.scss'")
+    expect(await edit('a.ts', using)).toEqual([UPDATE])
+    const second = code('/a.ts')
+    await isStarted
+    expect(await edit('a.html', 'text-2')).toContain(UPDATE)
+    end()
+    expect(await second).toContain('text-1')
+    // That is the first page. The second one had no component yet when the update was sent.
+    expect(await update('a.ts@A')).toContain('text-2')
+
+    expect(await edit('a.html', 'text-2')).toContain(UPDATE)
+    expect(await update('a.ts@A')).toContain('text-2')
+    expect(await edit('a.html', 'text-2')).not.toContain(UPDATE)
+  })
+
+  it.each([
+    ["template: '</i>'", "template: 'text-2'", 'text-2', [UPDATE]],
+    ["template: 'text-1'", "template: 'text-2'", 'text-2', [UPDATE]],
+    ["template: 'text-1'", "template: '</i>'", '', [UPDATE, 'error']],
+  ])('an update that is later than the next one is dropped: %s', async (slow, next, text, told) => {
+    const { code, edit, names, update, hold } = await startSlow(component("template: ''"))
+    await code('/a.ts')
+    const { isStarted, end } = hold()
+    await edit('a.ts', component(`${slow}, styleUrl: './a.scss'`))
+    const first = update('a.ts@A')
+    await isStarted
+    expect(await edit('a.ts', component(next))).toEqual([UPDATE])
+    expect(await update('a.ts@A')).toContain(text)
+    end()
+    expect(await first).toBe('')
+    expect(names()).toEqual(told)
+  })
+
+  // An update does not help the page that has only the error.
+  it.each([
+    ['a.ts', component("template: '</i>', styleUrl: './a.scss'"), component("template: 'text-2'")],
+    ['a.html', '</i>', 'text-2'],
+  ])('a page that gets the error of the old one is reloaded: %s', async (file, broken, fixed) => {
+    const { code, edit, names, hold } = await startSlow(
+      component(file === 'a.ts' ? "template: ''" : "templateUrl: './a.html'"),
+    )
+    await code('/a.ts')
+    const { isStarted, end } = hold()
+    if (file !== 'a.ts') {
+      await edit('a.ts', component("templateUrl: './a.html', styleUrl: './a.scss'"))
+    }
+    await edit(file, broken)
+    const second = expect(code('/a.ts')).rejects.toThrow('Unexpected closing tag')
+    await isStarted
+    expect(await edit(file, fixed)).toContain(UPDATE)
+    end()
+    await second
+    await vi.waitFor(() => expect(names()).toContain('full-reload'), 10_000)
+    expect(await code('/a.ts')).toContain('text-2')
+  })
+
+  // It is not reported if Vite's watcher is told to watch it just before it would find it.
+  describe.each([['reported'], ['not reported']])('a file that is created and %s', (how) => {
+    const create = async (project: Awaited<ReturnType<typeof startSlow>>, content: string) => {
+      if (how === 'reported') await project.create('b.css', content)
+      else writeFileSync(project.path('b.css'), content)
+    }
+    const using = component("template: '<b></b>', styleUrls: ['./b.css', './a.scss']")
+
+    it('is found by a component of a new page', async () => {
+      const project = await startSlow(using)
+      vi.spyOn(console, 'warn').mockImplementation(() => {})
+      const { isStarted, end } = project.hold()
+      const failed = expect(project.code('/a.ts')).rejects.toThrow('b.css')
+      await isStarted
+      await create(project, '.b { top: 2px }')
+      expect(project.names()).not.toContain('full-reload')
+      end()
+      await failed
+      await vi.waitFor(() => expect(project.names()).toContain('full-reload'), 10_000)
+      expect(await project.code('/a.ts')).toContain('top: 2px')
+    })
+
+    it('is found by the update of a component', async () => {
+      const project = await startSlow(component("template: ''"))
+      const { code, edit, names, update, hold } = project
+      await code('/a.ts')
+      const { isStarted, end } = hold()
+      expect(await edit('a.ts', using)).toEqual([UPDATE])
+      const failed = update('a.ts@A')
+      await isStarted
+      await create(project, '.b { top: 2px }')
+      const known = names().length
+      end()
+      expect(await failed).toBe('')
+      await vi.waitFor(() => expect(names().slice(known)).toContain(UPDATE), 10_000)
+      expect(await update('a.ts@A')).toContain('top: 2px')
+      expect(names().at(-1)).toBe('update')
+    })
+  })
+
+  it('a file that is created is not reported again for each component', async () => {
+    const { server, code, create, hold, path } = await startSlow('')
+    const created = vi.fn()
+    server.watcher.on('add', created)
+    const fail = async (name: string) => {
+      writeFileSync(path(`${name}.ts`), component(`template: '</i>', styleUrl: './${name}.css'`))
+      writeFileSync(path(`${name}.css`), `.${name} { top: 0 }`)
+      const { isStarted, end } = hold()
+      const failed = expect(code(`/${name}.ts`)).rejects.toThrow('Unexpected closing tag')
+      await isStarted
+      return { failed, end }
+    }
+
+    const early = await fail('b')
+    await create('new.txt', '')
+    // Not of what began since then, or the page is loaded again and again.
+    const late = await fail('c')
+    early.end()
+    await early.failed
+    await vi.waitFor(() => expect(created).toHaveBeenCalledTimes(2), 10_000)
+    await new Promise((resolve) => setTimeout(resolve, 50))
+    late.end()
+    await late.failed
+    await new Promise((resolve) => setTimeout(resolve, 50))
+    expect(created).toHaveBeenCalledTimes(2)
+  })
+
+  it('a file that cannot be read is no reason to compile it again', async () => {
+    const { code, edit, path, server, update } = await start({ 'a.ts': component("template: ''") })
+    await code('/a.ts')
+    mkdirSync(path('b.html'))
+    const changes = vi.fn()
+    server.watcher.on('add', changes)
+    await edit('a.ts', component("templateUrl: './b.html'"))
+    expect(await update('a.ts@A')).toBe('')
+    await new Promise((resolve) => setTimeout(resolve, 100))
+    expect(changes).not.toHaveBeenCalled()
   })
 })
 
@@ -1275,15 +1631,91 @@ export class C {}
     expect(await edit('_partial.scss', '$left: 1px;')).toEqual(['B'])
   })
 
-  it('updates all of them for a partial of an inline style', async () => {
+  it('updates those with inline styles that a partial changes something of', async () => {
     const { code, edit, update } = await open()
-    const inline = source(A.replace("['", '[\'@use "./partial"; '))
+    const inline = source(A.replace("['", '[\'@use "./partial"; ').replace('1px', 'partial.$left'))
     expect(await edit('a.ts', inline)).toEqual(['A'])
     expect(await update('A')).toContain('top: 1px')
-    expect(await edit('_partial.scss', '$left: 1px; // edited')).toEqual(['A', 'B', 'C'])
+    expect(await edit('_partial.scss', '$left: 1px;')).toEqual([])
+    expect(await edit('_partial.scss', '$left: 1px; // edited')).toEqual([])
+    expect(await edit('_partial.scss', '$left: 2px;')).toEqual(['A', 'B'])
+    for (const [name, text] of [
+      ['A', 'top: 2px'],
+      ['B', 'left: 2px'],
+    ]) {
+      expect(await update(name!)).toContain(text)
+    }
 
+    // The styles of the file are not known to be of one of its components.
     await code('/a.ts')
+    expect(await edit('_partial.scss', '$left: 2px;')).toEqual([])
     expect(await edit('_partial.scss', '$left: 1px;')).toEqual(['A', 'B', 'C'])
+    for (const name of ['A', 'B', 'C']) expect(await update(name)).toContain('1px')
+    expect(await edit('_partial.scss', '$left: 1px;')).toEqual([])
+  })
+
+  it('compiles the styles that use a partial at the same time', async () => {
+    let compiling = 0
+    let most = 0
+    let isEdited = false
+    let allStarted = () => {}
+    const plugin = {
+      postcssPlugin: 'wait',
+      async Once() {
+        most = Math.max(most, ++compiling)
+        if (most === 4) allStarted()
+        // One after another, no other one starts.
+        if (isEdited) await Promise.race([started, new Promise((end) => setTimeout(end, 10_000))])
+        compiling--
+      },
+    }
+    const started = new Promise<void>((resolve) => (allStarted = resolve))
+    const style = (name: string) => `@use "./partial"; ${name} { left: partial.$left }`
+    const component = (name: string, styles: string) => `
+      import { Component } from '@angular/core'
+      @Component({ template: '', ${styles} })
+      export class ${name} {}
+    `
+    const { code, edit } = await start(
+      {
+        'a.ts': component('A', `styles: '${style('a')}'`),
+        'b.ts': component('B', `styles: '${style('b')}'`),
+        'c.ts': component('C', "styleUrl: './c.scss'"),
+        'd.ts': component('D', "styleUrl: './d.scss'"),
+        'c.scss': style('c'),
+        'd.scss': style('d'),
+        '_partial.scss': '$left: 1px;',
+      },
+      { inlineStylesExtension: 'scss' },
+      { css: { postcss: { plugins: [plugin] } } },
+    )
+    for (const name of ['a', 'b', 'c', 'd']) await code(`/${name}.ts`)
+    expect(most).toBe(1)
+
+    isEdited = true
+    await edit('_partial.scss', '$left: 2px;')
+    expect(most).toBe(4)
+  })
+
+  it('knows what an inline style is built from after an edit that changes nothing', async () => {
+    const styles =
+      'styles: \'@use "./partial"; a { left: partial.$left; background: url(./b.svg) }\''
+    const { create, edit, update } = await open(undefined, {
+      ...files,
+      'b.svg': '<svg xmlns="http://www.w3.org/2000/svg"/>',
+      'a.ts': source(`template: '', ${styles}`, "template: ''", "template: ''"),
+    })
+    expect(await create('_nested.scss', '$left: 1px;')).toEqual([])
+    expect(await edit('_partial.scss', '@forward "./nested";')).toEqual([])
+    expect(await edit('_nested.scss', '$left: 2px;')).toEqual(['A', 'B', 'C'])
+    expect(await update('A')).toContain('left: 2px')
+
+    // An error is shown, and gone when it is fixed.
+    expect(await edit('_nested.scss', '$right: 2px;')).toEqual(['A', 'B', 'C'])
+    expect(await update('A')).toBe('')
+    expect(await edit('_nested.scss', '$left: 2px;')).toContain('A')
+    expect(await update('A')).toContain('left: 2px')
+    expect(await edit('_nested.scss', '$left: 2px;')).not.toContain('A')
   })
 
   it('updates what still waits for an update, or failed to', async () => {
@@ -1314,6 +1746,17 @@ export class C {}
     expect(await update('A')).toContain('a-2')
     expect(await edit('a.ts', after)).toEqual([])
     expect(await edit('a.ts', before)).toEqual(['A'])
+  })
+
+  it('updates none that a page loaded after its update was sent', async () => {
+    const { code, edit, update } = await open()
+    const edited = A.replace('a-1', 'a-2')
+    expect(await edit('a.ts', source(edited))).toEqual(['A'])
+    expect(await code('/a.ts')).toContain('a-2')
+    // The page that was open before that.
+    expect(await update('A')).toContain('a-2')
+    expect(await update('A')).toBe('')
+    expect(await edit('a.ts', source(edited, "template: 'b-2'"))).toEqual(['B'])
   })
 
   it.each([

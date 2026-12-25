@@ -360,6 +360,63 @@ describe('Vite projects that share the plugins', () => {
     }
   }, 60_000)
 
+  describe('and have an index.html with a nonce', () => {
+    /** Vite adds the nonce of `html.cspNonce` itself, but only in the second project. */
+    const configsOf = (plugins: Plugin[]): InlineConfig[] =>
+      [undefined, 'vite'].map((cspNonce, index) => {
+        const { root, name } = packages[index]!
+        const page = `<app-root ngCspNonce="${name}"></app-root><script type="module" src="/main.js"></script>`
+        writeFileSync(join(root, 'index.html'), `<html><body>${page}</body></html>`)
+        writeFileSync(join(root, 'main.js'), `console.log('${name}')`)
+        return { root, configFile: false, logLevel: 'silent', plugins, html: { cspNonce } }
+      })
+    const noncesOf = (html: string) => [
+      ...new Set(
+        Array.from(html.matchAll(/<script\b[^>]*>/g), ([tag]) => / nonce="(.*?)"/.exec(tag)?.[1]),
+      ),
+    ]
+    const expected = [['one'], ['vite']]
+
+    // Whichever starts last.
+    it.each([
+      [0, 1],
+      [1, 0],
+    ])('serve it as the one of their project (%i, %i)', async (...order) => {
+      const configs = configsOf(angular())
+      const servers: ViteDevServer[] = []
+      try {
+        for (const index of order) {
+          servers[index] = await createServer({
+            ...configs[index],
+            appType: 'custom',
+            optimizeDeps: { noDiscovery: true, include: [] },
+            server: { middlewareMode: true, ws: false, watch: null },
+          })
+        }
+        const pages = servers.map((server) =>
+          server.transformIndexHtml(
+            '/index.html',
+            readFileSync(join(server.config.root, 'index.html'), 'utf-8'),
+          ),
+        )
+        expect((await Promise.all(pages)).map(noncesOf)).toEqual(expected)
+      } finally {
+        await Promise.all(servers.map((server) => server?.close()))
+      }
+    })
+
+    it('build it as the one of their project', async () => {
+      const outputs = (await Promise.all(
+        configsOf(angular()).map((config) => build({ ...config, build: { write: false } })),
+      )) as Rolldown.RolldownOutput[]
+      const pages = outputs.map(({ output }) => {
+        const page = output.find(({ fileName }) => fileName === 'index.html')
+        return String((page as Rolldown.OutputAsset).source)
+      })
+      expect(pages.map(noncesOf)).toEqual(expected)
+    })
+  })
+
   it('share it for the environments of one app build', async () => {
     // Vite resolves the config again for each environment, with the same plugins.
     const { root } = packages[0]!

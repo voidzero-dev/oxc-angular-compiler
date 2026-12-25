@@ -190,8 +190,8 @@ An update creates the views of its component again, so what is in them loses its
 state. Only the components that an edit changes something of are updated: none if
 a file is saved as it was, one if only its template is edited in a file with
 several components, and all that have a shared template or stylesheet. A file that
-the inline styles of a component import (a Sass partial) updates all components
-of the component's file.
+the inline styles of a component import (a Sass partial) can update all
+components of the component's file.
 
 Angular CLI reloads the page for a change of `styleUrls`, and for one of a
 component whose decorator has a spread or a method, or that has a second
@@ -523,6 +523,7 @@ export default defineConfig({
   client renders the pages. To keep it so with a `reqHandler`, set the input for
   builds only (`command === 'build'` in the config).
 - `@angular/ssr` answers the hosts of `server.allowedHosts` and of the dev server.
+- `OPTIONS` requests reach the server too, unless the config sets `server.cors`.
 - A server in middleware mode, or a plugin that answers the page requests itself,
   works as without this. It can load `src/server.ts` too, for example with
   `server.ssrLoadModule('/src/server.ts')`, and call its `reqHandler`.

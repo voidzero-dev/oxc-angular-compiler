@@ -100,13 +100,25 @@ async function findEntry(entries: ServerEntry[]): Promise<ServerEntry | undefine
 /**
  * Has the `reqHandler` of the server entry answer what Vite did not, instead of
  * the page of the client. Undefined without a server entry, else what adds the
- * middleware after the ones of Vite that serve files.
+ * middleware after the ones of Vite that serve files. `hasOwnCors`: the project
+ * has set `server.cors`.
  */
-export function ssrMiddleware(server: ViteDevServer): (() => void) | undefined {
+export async function ssrMiddleware(
+  server: ViteDevServer,
+  hasOwnCors: boolean,
+): Promise<(() => void) | undefined> {
   const { config, middlewares } = server
   const entries = serverEntries(server)
   if (!entries.length) return undefined
   let warned = false
+
+  // Vite answers each OPTIONS request itself, but the server may have routes for
+  // them, so `ng serve` sets this. Vite's middleware is there already: it reads
+  // the options for each request.
+  const { cors } = config.server
+  if (!hasOwnCors && typeof cors === 'object' && (await findEntry(entries))) {
+    cors.preflightContinue ??= true
+  }
 
   /** What answers a request, if the server entry has a request handler. */
   async function loadHandler() {

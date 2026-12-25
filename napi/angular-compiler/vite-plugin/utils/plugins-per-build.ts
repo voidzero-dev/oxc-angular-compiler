@@ -163,7 +163,7 @@ export function pluginsPerBuild(create: () => Plugin[], tsdownConfig?: TsdownCon
       // Vite asks it before the build has started.
       if (name === 'apply' || !handlerOf(hook)) continue
       const own: Hook = function (...args) {
-        const config = CONFIG_OF_ARGUMENT[name]?.(args[0])
+        const config = CONFIG_OF_ARGUMENTS[name]?.(...args)
         const build = environmentBuild(this) ?? (config && builds.get(config)) ?? current
         return call(build, index, name, this, args)
       }
@@ -201,11 +201,13 @@ const originOf = (plugin: unknown): Origin | undefined =>
 /** The key of what a config has from the hook `config` until it is resolved. */
 const CONFIG_KEY = '@oxc-angular/vite:'
 
-/** The resolved config of what a hook of Vite is called with, when it has no environment. */
-const CONFIG_OF_ARGUMENT: Record<string, (argument: any) => object | undefined> = {
+/** The resolved config in what a hook of Vite is called with, when it has no environment. */
+const CONFIG_OF_ARGUMENTS: Record<string, (...args: any[]) => object | undefined> = {
   configureServer: (server) => server.config,
   configurePreviewServer: (server) => server.config,
   handleHotUpdate: ({ server }) => server.config,
+  // Only in a dev server: that of a build has an environment.
+  transformIndexHtml: (_html, context) => context?.server?.config,
   buildApp: (builder) => builder.config,
   configureVitest: ({ project }) => project?.vite?.config,
 }
