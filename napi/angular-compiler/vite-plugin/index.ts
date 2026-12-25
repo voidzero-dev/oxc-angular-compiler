@@ -3033,7 +3033,7 @@ function pluginsOfBuild(options: PluginOptions, shared: SharedState): Plugin[] {
             const fail = (errors: ReportedError[]) => {
               consume('')
               failUpdate(server, componentId, errors)
-              fileChanges.addFailure(startedAt, server)
+              fileChanges.addFailure(fileId, startedAt, server)
               send('')
             }
 
@@ -3357,7 +3357,7 @@ function pluginsOfBuild(options: PluginOptions, shared: SharedState): Plugin[] {
             )
             if (error) {
               failedFiles.add(id)
-              if (viteServer) fileChanges.addFailure(startedAt, viteServer)
+              if (viteServer) fileChanges.addFailure(id, startedAt, viteServer)
               this.error(error)
             }
             failedFiles.delete(id)
@@ -3625,7 +3625,7 @@ function pluginsOfBuild(options: PluginOptions, shared: SharedState): Plugin[] {
           )
           if (error) {
             failedFiles.add(id)
-            if (viteServer) fileChanges.addFailure(startedAt, viteServer)
+            if (viteServer) fileChanges.addFailure(id, startedAt, viteServer)
             watchForMissing(dependencies, this)
             this.error(error)
           }

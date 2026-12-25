@@ -1205,6 +1205,29 @@ describe('while a component is compiled', () => {
     expect(await edit('a.html', 'text-2')).not.toContain(UPDATE)
   })
 
+  // An update does not help the page that has only the error.
+  it.each([
+    ['a.ts', component("template: '</i>', styleUrl: './a.scss'"), component("template: 'text-2'")],
+    ['a.html', '</i>', 'text-2'],
+  ])('a page that gets the error of the old one is reloaded: %s', async (file, broken, fixed) => {
+    const { code, edit, names, hold } = await startSlow(
+      component(file === 'a.ts' ? "template: ''" : "templateUrl: './a.html'"),
+    )
+    await code('/a.ts')
+    const { isStarted, end } = hold()
+    if (file !== 'a.ts') {
+      await edit('a.ts', component("templateUrl: './a.html', styleUrl: './a.scss'"))
+    }
+    await edit(file, broken)
+    const second = expect(code('/a.ts')).rejects.toThrow('Unexpected closing tag')
+    await isStarted
+    expect(await edit(file, fixed)).toContain(UPDATE)
+    end()
+    await second
+    await vi.waitFor(() => expect(names()).toContain('full-reload'), 10_000)
+    expect(await code('/a.ts')).toContain('text-2')
+  })
+
   // It is not reported if Vite's watcher is told to watch it just before it would find it.
   describe.each([['reported'], ['not reported']])('a file that is created and %s', (how) => {
     const create = async (project: Awaited<ReturnType<typeof startSlow>>, content: string) => {

@@ -1,7 +1,7 @@
 import { existsSync } from 'node:fs'
 import { stat } from 'node:fs/promises'
 
-import type { ViteDevServer } from 'vite'
+import { normalizePath, type ViteDevServer } from 'vite'
 
 import { readModifiedFile } from './read-file.js'
 
@@ -27,9 +27,10 @@ interface FileChange {
  *   formats a file it saved, or when an error is undone.
  * - The plugin tells about the modules that it knows to be compiled from the file. It learns that
  *   of a new one when that is compiled, which may have read the file before the change.
- * - It tells about a file that is created if a module failed to compile. One may fail after that
- *   which did not find the file. And the watcher does not report the file when it was told to
- *   watch it, as one of the component, just before it noticed.
+ * - It sends an update of a component, or tells about a file that is created, by what it knows
+ *   then. A component may fail to compile after that, with what the files were before: a page that
+ *   loads it has only the error, which an update does not help. And the watcher does not report a
+ *   new file when it was told to watch it, as one of the component, just before it noticed.
  *
  * They are reported through the watcher, so that Vite and all caches learn of them.
  */
@@ -74,15 +75,20 @@ export class FileChanges {
   }
 
   /**
-   * A module failed to compile, which began at `startedAt`. Reports the creation of a file that
-   * it may have missed.
+   * `module` failed to compile, which began at `startedAt`. Reports a change of one of its files
+   * since then, or the creation of a file that it may have missed.
    */
-  addFailure(startedAt: number, server: ViteDevServer): void {
-    let file = [...this.missing].find((name) => existsSync(name))
-    if (file !== undefined) this.missing.delete(file)
-    else if (this.#created && this.#created.at >= startedAt) file = this.#created.file
+  addFailure(module: string, startedAt: number, server: ViteDevServer): void {
+    for (const [file, change] of this.#changes) {
+      if (startedAt > change.at) continue
+      if (file !== normalizePath(module) && !this.#readersOf(file).has(module)) continue
+      this.#check(file, change, server, performance.now(), true)
+    }
+    let created = [...this.missing].find((name) => existsSync(name))
+    if (created !== undefined) this.missing.delete(created)
+    else if (this.#created && this.#created.at >= startedAt) created = this.#created.file
     // After the caller has recorded the failure.
-    if (file !== undefined) setTimeout(() => server.watcher.emit('add', file)).unref?.()
+    if (created !== undefined) setTimeout(() => server.watcher.emit('add', created)).unref?.()
   }
 
   /** Reports a change of `file` that the watcher dropped after the last one. */
