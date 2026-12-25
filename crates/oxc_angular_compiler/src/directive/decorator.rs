@@ -16,7 +16,7 @@ use oxc_str::Ident;
 use rustc_hash::FxHashMap as HashMap;
 
 use super::evaluator::{
-    Evaluator, FileScope, NamedBy, Prop, RefKind, Value, evaluate_boolean, transform_error,
+    Evaluator, FileScope, NamedBy, Prop, RefKind, Unread, Value, evaluate_boolean, transform_error,
 };
 use super::metadata::{
     ControlCreate, NameInFile, R3DirectiveMetadata, R3DirectiveMetadataBuilder,
@@ -381,6 +381,10 @@ pub struct StringConsts<'a> {
     failed_classes: std::rc::Rc<FailedClasses>,
     /// See [`Self::take_circular`].
     circular: std::rc::Rc<std::cell::RefCell<std::vec::Vec<Span>>>,
+    /// See [`Self::is_guess`].
+    guesses: std::rc::Rc<std::cell::RefCell<std::vec::Vec<Span>>>,
+    /// See [`Self::take_unread`].
+    unread: std::rc::Rc<std::cell::RefCell<std::vec::Vec<FatalError>>>,
 }
 
 /// The classes of a file whose decorators ngtsc can't analyze, by their spans.
@@ -472,6 +476,8 @@ impl<'a> StringConsts<'a> {
             host_values: std::cell::RefCell::new(HashMap::default()),
             failed_classes: std::rc::Rc::default(),
             circular: std::rc::Rc::default(),
+            guesses: std::rc::Rc::default(),
+            unread: std::rc::Rc::default(),
         }
     }
 
@@ -487,6 +493,45 @@ impl<'a> StringConsts<'a> {
         if !circular.contains(&span) {
             circular.push(span);
         }
+    }
+
+    /// Whether `value` is what a `.json` file has (`import data from './data.json'`, or `data.x`
+    /// with `import * as data`). ngtsc evaluates none of it, and has no string, boolean or array
+    /// for what a project declares such files to be.
+    pub(super) fn is_json(&self, value: &Value<'_>) -> bool {
+        let Value::Reference { kind: RefKind::Import { local, namespace, .. }, .. } = value else {
+            return false;
+        };
+        self.reads_imports()
+            && local.or(*namespace).and_then(|name| self.scope().import(name)).is_some_and(
+                |import| {
+                    import.module.ends_with(".json")
+                        && import.imported.is_none_or(|name| name == "default")
+                },
+            )
+    }
+
+    /// Whether the value of an expression at `span`, or of one that has it, is a guess (see
+    /// [`Evaluator::is_guess`]).
+    fn is_guess(&self, span: Span) -> bool {
+        self.guesses
+            .borrow()
+            .iter()
+            .any(|guess| guess.contains_inclusive(span) || span.contains_inclusive(*guess))
+    }
+
+    #[cold]
+    pub(super) fn found_guess(&self, span: Span) {
+        let mut guesses = self.guesses.borrow_mut();
+        if !guesses.contains(&span) {
+            guesses.push(span);
+        }
+    }
+
+    /// The warnings about the fields that the classes are compiled without, because their values
+    /// aren't known here (see [`value_error`]).
+    pub(crate) fn take_unread(&self) -> std::vec::Vec<FatalError> {
+        self.unread.take()
     }
 
     /// These consts for the classes whose names resolve from `scope`, which is
@@ -513,6 +558,8 @@ impl<'a> StringConsts<'a> {
             host_values: std::cell::RefCell::default(),
             failed_classes: std::rc::Rc::clone(&self.failed_classes),
             circular: std::rc::Rc::clone(&self.circular),
+            guesses: std::rc::Rc::clone(&self.guesses),
+            unread: std::rc::Rc::clone(&self.unread),
         }
     }
 
@@ -789,6 +836,8 @@ pub fn collect_string_consts<'a>(
         host_values: std::cell::RefCell::new(HashMap::default()),
         failed_classes: std::rc::Rc::default(),
         circular: std::rc::Rc::default(),
+        guesses: std::rc::Rc::default(),
+        unread: std::rc::Rc::default(),
     };
     loop {
         let before = map.strings.len();
@@ -988,56 +1037,111 @@ pub fn config_property<'a>(
 }
 
 /// ngtsc's error at `span` for a `value` of the wrong type (see
-/// [`Value::wrong_type_error`]). What comes from another module is only known
-/// with a resolver, and `subject` depends on it: without one oxc can't tell
-/// (see [`unread_error`]). What a resolver can't read either is a value that
-/// can't be determined statically.
+/// [`Value::wrong_type_error`]). When this file and what is read of others
+/// don't tell the value, ngtsc may have a right one: `subject` is compiled as
+/// if it was not there then, with a warning.
 pub fn value_error(
     subject: &str,
     message: impl FnOnce() -> String,
     value: &Value<'_>,
     span: Span,
     consts: &StringConsts<'_>,
-) -> FatalError {
-    if !value.is_unread_import() {
-        value.wrong_type_error(&message(), span, consts.scope())
-    } else if consts.reads_imports() {
-        Value::Dynamic.wrong_type_error(&message(), span, consts.scope())
-    } else {
-        unread_error(subject, value, span, consts)
+) -> Option<FatalError> {
+    if consts.is_json(value) {
+        return Some(Value::Dynamic.wrong_type_error(&message(), span, consts.scope()));
     }
+    if !value.is_known() || consts.is_guess(span) {
+        warn_unread(subject, value, span, consts);
+        return None;
+    }
+    Some(value.wrong_type_error(&message(), span, consts.scope()))
+}
+
+/// [`value_error`] for what names the inputs, outputs, host bindings, queries
+/// and styles of the class, which need the values of the modules they are
+/// imported from: without a resolver that is an error (see
+/// [`unread_binding_error`]).
+pub fn binding_error(
+    subject: &str,
+    message: impl FnOnce() -> String,
+    value: &Value<'_>,
+    span: Span,
+    consts: &StringConsts<'_>,
+) -> Option<FatalError> {
+    if value.is_unread() && !consts.is_json(value) {
+        return unread_binding_error(subject, value, span, consts);
+    }
+    value_error(subject, message, value, span, consts)
 }
 
 /// Why oxc can't compile `subject`, which depends on `value`: another module
-/// has it, and nothing read it from there.
-fn unread_error(
+/// has it, and no other file is read. With a resolver, or for a value that is
+/// unknown for another reason, it is a warning.
+fn unread_binding_error(
     subject: &str,
     value: &Value<'_>,
     span: Span,
     consts: &StringConsts<'_>,
-) -> FatalError {
-    let name = match value {
-        Value::Reference { name, .. } => name.as_str(),
-        _ => "",
-    };
-    let reason = if consts.reads_imports() {
-        "whose value could not be read from the module it is imported from."
-    } else {
-        "which is imported from another module. OXC reads the values of other files only with \
-         `resolveImportedValues`."
-    };
-    FatalError::without_code(format!("{subject} depends on '{name}', {reason}"), span)
+) -> Option<FatalError> {
+    if value.is_import() && !consts.reads_imports() {
+        return Some(FatalError::without_code(unread_message(subject, value, consts), span));
+    }
+    warn_unread(subject, value, span, consts);
+    None
 }
 
-/// [`value_error`] for `value` in `@Directive.{field}`.
+/// Adds a warning that `subject`, which depends on `value`, is left out.
+#[cold]
+fn warn_unread(subject: &str, value: &Value<'_>, span: Span, consts: &StringConsts<'_>) {
+    let warning = FatalError::without_code(unread_message(subject, value, consts), span)
+        .with_help("The class is compiled as if it was not there.".to_string());
+    let mut unread = consts.unread.borrow_mut();
+    if !unread.contains(&warning) {
+        unread.push(warning);
+    }
+}
+
+/// Why `value`, which `subject` depends on, isn't known.
+fn unread_message(subject: &str, value: &Value<'_>, consts: &StringConsts<'_>) -> String {
+    let (name, cause) = match value {
+        Value::Reference { name, kind: RefKind::Unknown { cause, .. } } => (name.as_str(), *cause),
+        Value::Reference { name, kind: RefKind::Import { .. } } => (name.as_str(), Unread::Import),
+        Value::Module { local, .. } => (*local, Unread::Import),
+        Value::Reference { name, .. } => (name.as_str(), Unread::Global),
+        _ => ("", Unread::Global),
+    };
+    match cause {
+        Unread::Import if consts.reads_imports() => format!(
+            "{subject} depends on '{name}', whose value could not be read from the module it is \
+             imported from."
+        ),
+        Unread::Function => format!(
+            "{subject} depends on '{name}', which has a function expression that OXC can't copy \
+             from the module it is imported from."
+        ),
+        Unread::Import => format!(
+            "{subject} depends on '{name}', which is imported from another module. OXC reads the \
+             values of other files only with `resolveImportedValues`."
+        ),
+        Unread::Global if name.is_empty() => {
+            format!("{subject} depends on a name that is declared outside of the file.")
+        }
+        Unread::Global => {
+            format!("{subject} depends on '{name}', which is declared outside of the file.")
+        }
+        Unread::Limit => format!("{subject} has a value that OXC can't evaluate."),
+    }
+}
+
+/// [`binding_error`] for `value` in `@Directive.{field}`.
 fn io_error(
     field: &str,
     message: impl FnOnce() -> String,
     value: &Value<'_>,
     span: Span,
     consts: &StringConsts<'_>,
-) -> FatalError {
-    value_error(&format!("@Directive.{field}"), message, value, span, consts)
+) -> Option<FatalError> {
+    binding_error(&format!("@Directive.{field}"), message, value, span, consts)
 }
 
 /// oxc's error for a transform written inside a function that the metadata
@@ -1068,30 +1172,19 @@ fn scoped_transform_error(
     }
 }
 
-/// oxc's error for a transform computed from an import (`!FLAG`, `make()`,
-/// `FLAG && fn`, `Helpers.fn`) that no resolver found: ngtsc evaluates it with
-/// the import's file, oxc can't (see [`unread_error`]). An imported function named directly
+/// Whether a transform is computed from an import (`!FLAG`, `make()`,
+/// `FLAG && fn`, `Helpers.fn`) that no resolver found, or from another value
+/// that isn't known: ngtsc evaluates it, oxc can't (see
+/// [`unread_binding_error`]). An imported function named directly
 /// (`transform: fn`) needs no evaluating: it's assumed to be a function.
-fn imported_transform_error(
-    subject: &str,
-    transform: &Prop<'_>,
-    span: Span,
-    consts: &StringConsts<'_>,
-) -> Option<FatalError> {
-    let computed = matches!(
-        transform.value,
-        Value::Reference {
-            kind: RefKind::Import { namespace_member: false, local: None, target: None, .. },
-            ..
-        }
-    );
-    computed.then(|| unread_error(subject, &transform.value, span, consts))
+fn is_unread_transform(transform: &Prop<'_>) -> bool {
+    transform.value.is_computed_unread()
 }
 
 /// Whether [`transform_expression`] has no expression to emit for a transform
 /// it was given, because it uses the parameters of the function it's written
 /// in (see [`scoped_transform_error`]).
-fn is_out_of_scope(transform: &Prop<'_>, consts: &StringConsts<'_>) -> bool {
+fn is_out_of_scope<'a>(transform: &Prop<'a>, consts: &StringConsts<'a>) -> bool {
     transform.expr.is_some()
         && transform.origin.is_none()
         && reference_identity(transform, consts).is_none()
@@ -1103,13 +1196,21 @@ fn is_out_of_scope(transform: &Prop<'_>, consts: &StringConsts<'_>) -> bool {
 /// imported function or a global (including one declared outside the file,
 /// like `atob`) was first reached by, through any variables
 /// (`booleanAttribute` for `const t = booleanAttribute` and `transform: t`).
-fn reference_identity<'p>(transform: &'p Prop<'_>, consts: &StringConsts<'_>) -> Option<&'p str> {
+fn reference_identity<'p, 'a>(
+    transform: &'p Prop<'a>,
+    consts: &StringConsts<'a>,
+) -> Option<&'p str> {
     match &transform.value {
         Value::Reference { name, kind: RefKind::Function(function, _) }
             if consts.scope().is_named_function(name, function) =>
         {
             Some(name)
         }
+        #[cfg(feature = "cross_file_elision")]
+        Value::Reference {
+            kind: RefKind::Import { namespace_member: false, local: None, target, .. },
+            ..
+        } => super::evaluator::name_in_file(target.as_ref()?, consts),
         Value::Reference {
             kind: RefKind::Import { namespace_member: false, local, .. }, ..
         } => *local,
@@ -1162,7 +1263,7 @@ pub(crate) fn parse_decorator_io<'a>(
                             source_text,
                             consts,
                         ),
-                        other => Some(io_error(
+                        other => io_error(
                             "inputs",
                             || {
                                 "@Directive.inputs array can only contain strings or object literals"
@@ -1172,23 +1273,23 @@ pub(crate) fn parse_decorator_io<'a>(
                             span,
                             consts,
                         )
-                        .traced_part(other, expr, &[&i.to_string()], &evaluator)),
+                        .map(|error| {
+                            error.traced_part(other, expr, &[&i.to_string()], &evaluator)
+                        }),
                     };
                     io.input_error = io.input_error.take().or(error);
                 }
                 io.inputs = assigned_to_object(allocator, io.inputs, |i| i.class_property_name);
             }
             other => {
-                io.input_error = Some(
-                    io_error(
-                        "inputs",
-                        || "Failed to resolve @Directive.inputs to an array".into(),
-                        &other,
-                        span,
-                        consts,
-                    )
-                    .traced(&other, expr, &evaluator),
-                );
+                io.input_error = io_error(
+                    "inputs",
+                    || "Failed to resolve @Directive.inputs to an array".into(),
+                    &other,
+                    span,
+                    consts,
+                )
+                .map(|error| error.traced(&other, expr, &evaluator));
             }
         }
     }
@@ -1208,7 +1309,7 @@ pub(crate) fn parse_decorator_io<'a>(
                                 let message = || {
                                     format!("Failed to resolve outputs at position {i} to a string")
                                 };
-                                let error = io_error("outputs", message, other, span, consts);
+                                let error = io_error("outputs", message, other, span, consts)?;
                                 Some(error.traced_part(other, expr, &[&i.to_string()], &evaluator))
                             });
                         }
@@ -1217,16 +1318,14 @@ pub(crate) fn parse_decorator_io<'a>(
                 io.outputs = assigned_to_object(allocator, io.outputs, |o| o.0);
             }
             other => {
-                io.output_error = Some(
-                    io_error(
-                        "outputs",
-                        || "Failed to resolve @Directive.outputs to a string array".into(),
-                        &other,
-                        span,
-                        consts,
-                    )
-                    .traced(&other, expr, &evaluator),
-                );
+                io.output_error = io_error(
+                    "outputs",
+                    || "Failed to resolve @Directive.outputs to a string array".into(),
+                    &other,
+                    span,
+                    consts,
+                )
+                .map(|error| error.traced(&other, expr, &evaluator));
             }
         }
     }
@@ -1265,18 +1364,18 @@ fn parse_input_object<'a>(
                 )
             };
             let value = other.unwrap_or(&Value::Undefined);
-            let error = io_error("inputs", message, value, span, consts);
+            let error = io_error("inputs", message, value, span, consts)?;
             return Some(match prop.and_then(|prop| prop.expr) {
                 Some(expr) => error.traced(value, expr, &Evaluator::new(consts)),
                 None => error,
             });
         }
     };
-    // An imported alias or `required` flag that could not be read: guessing
-    // would compile the wrong binding.
-    for key in ["alias", "required"] {
-        if let Some(value) = item.prop(key).map(|p| &p.value).filter(|v| v.is_unread_import()) {
-            return Some(unread_error("@Directive.inputs", value, span, consts));
+    // An alias or `required` flag that could not be read.
+    for value in unread_options(item) {
+        let error = unread_binding_error("@Directive.inputs", value, span, consts);
+        if error.is_some() {
+            return error;
         }
     }
     let alias = item.prop("alias").and_then(|p| p.value.as_str()).unwrap_or(name);
@@ -1284,16 +1383,19 @@ fn parse_input_object<'a>(
     let (transform_function, error) = match item.prop("transform") {
         Some(transform) => {
             let expr = transform_expression(allocator, transform, source_text, consts);
-            let error = imported_transform_error("@Directive.inputs", transform, span, consts)
-                .or_else(|| transform_error(transform, Some(position), name, class, consts, span))
-                .or_else(|| match transform {
-                    Prop { expr: Some(written), .. } if is_out_of_scope(transform, consts) => {
-                        let message =
-                            scoped_transform_error("@Directive.inputs", name, written, consts);
-                        Some(FatalError::without_code(message, span))
-                    }
-                    _ => None,
-                });
+            let error = if is_unread_transform(transform) {
+                unread_binding_error("@Directive.inputs", &transform.value, span, consts)
+            } else {
+                transform_error(transform, Some(position), name, class, consts, span)
+            };
+            let error = error.or_else(|| match transform {
+                Prop { expr: Some(written), .. } if is_out_of_scope(transform, consts) => {
+                    let message =
+                        scoped_transform_error("@Directive.inputs", name, written, consts);
+                    Some(FatalError::without_code(message, span))
+                }
+                _ => None,
+            });
             (expr, error)
         }
         None => (None, None),
@@ -1306,6 +1408,14 @@ fn parse_input_object<'a>(
         transform_function,
     });
     error
+}
+
+/// The alias and the `required` flag in the `options` of an input that aren't known.
+fn unread_options<'v, 'a>(options: &'v Value<'a>) -> impl Iterator<Item = &'v Value<'a>> {
+    ["alias", "required"]
+        .into_iter()
+        .filter_map(|key| options.prop(key).map(|prop| &prop.value))
+        .filter(|value| value.is_unread() || value.is_ambient())
 }
 
 /// The expression ngtsc emits for a transform: a function written in place, or
@@ -1788,12 +1898,12 @@ pub fn decorator_io_errors<'a>(
         let expr = config_property(config?, "exportAs")?;
         let value = match evaluator.evaluate(expr) {
             Value::String(name) if !has_lone_surrogate(&name) => return None,
-            Value::String(_) => Value::Dynamic,
+            Value::String(_) => Value::beyond_limits(),
             value => value,
         };
         let subject = format!("@{decorator_name}.exportAs");
         let message = || "exportAs must be a string".to_string();
-        let error = value_error(&subject, message, &value, expr.span(), consts);
+        let error = value_error(&subject, message, &value, expr.span(), consts)?;
         Some(error.traced(&value, expr, &evaluator))
     };
 
@@ -1856,17 +1966,12 @@ fn directive_selector_error<'a>(
         _ => None,
     };
     let Some(selector) = readable else {
-        let value = if matches!(resolved, Value::String(_)) { &Value::Dynamic } else { &resolved };
-        return Some(
-            value_error(
-                &format!("@{decorator_name}.selector"),
-                || "selector must be a string".to_string(),
-                value,
-                expr.span(),
-                consts,
-            )
-            .traced(&resolved, expr, evaluator),
-        );
+        let unreadable = Value::beyond_limits();
+        let value = if matches!(resolved, Value::String(_)) { &unreadable } else { &resolved };
+        let subject = format!("@{decorator_name}.selector");
+        let message = || "selector must be a string".to_string();
+        let error = value_error(&subject, message, value, expr.span(), consts)?;
+        return Some(error.traced(&resolved, expr, evaluator));
     };
     if selector.is_empty() && decorator_name == "Directive" {
         return Some(FatalError::new(
@@ -1894,7 +1999,7 @@ pub fn directive_flag_error<'a>(
         let value = evaluate_boolean(expr, consts).err()?;
         let subject = format!("@{decorator_name}.{name}");
         let message = || format!("{name} flag must be a boolean");
-        let error = value_error(&subject, message, &value, expr.span(), consts);
+        let error = value_error(&subject, message, &value, expr.span(), consts)?;
         Some(error.traced(&value, expr, &Evaluator::new(consts)).into())
     })
 }
@@ -1916,8 +2021,8 @@ pub fn styles_error<'a>(class: &'a Class<'a>, consts: &StringConsts<'a>) -> Opti
 
 /// ngtsc's `parseDirectiveStyles`: the `styles` of a `@Component`, evaluated
 /// statically. A string is one style, and every entry of an array must be a
-/// string (`isStringArrayOrDie`). Anything else is ngtsc's error for it, or,
-/// for a value from another module, the one of [`value_error`].
+/// string (`isStringArrayOrDie`). Anything else is ngtsc's error for it, or it
+/// isn't known (see [`binding_error`]).
 pub(crate) fn evaluate_styles<'a>(
     expr: &'a Expression<'a>,
     consts: &StringConsts<'a>,
@@ -1929,26 +2034,31 @@ pub(crate) fn evaluate_styles<'a>(
         Value::Array(entries) => entries
             .into_iter()
             .enumerate()
-            .map(|(position, entry)| match entry {
-                Value::String(style) => Ok(style),
-                entry => Err(value_error(
+            .filter_map(|(position, entry)| match entry {
+                Value::String(style) => Some(Ok(style)),
+                entry => binding_error(
                     SUBJECT,
                     || format!("Failed to resolve styles at position {position} to a string"),
                     &entry,
                     expr.span(),
                     consts,
                 )
-                .traced_part(&entry, expr, &[&position.to_string()], &evaluator)),
+                .map(|error| {
+                    Err(error.traced_part(&entry, expr, &[&position.to_string()], &evaluator))
+                }),
             })
             .collect(),
-        value => Err(value_error(
+        value => binding_error(
             SUBJECT,
             || format!("Failed to resolve {SUBJECT} to a string or an array of strings"),
             &value,
             expr.span(),
             consts,
         )
-        .traced(&value, expr, &evaluator)),
+        .map_or_else(
+            || Ok(std::vec::Vec::new()),
+            |error| Err(error.traced(&value, expr, &evaluator)),
+        ),
     }
 }
 
@@ -3002,27 +3112,31 @@ fn input_decorator_error<'a>(
     let written = super::property_decorators::decorator_argument(decorator)?;
     let span = written.span();
     let options = evaluator.evaluate(written);
-    // Imported options (or an imported alias or `required`) that could not be
-    // read: compiling the input without them would be a different binding.
-    let imported = std::iter::once(&options)
-        .filter(|_| !consts.reads_imports())
-        .chain(["alias", "required"].iter().filter_map(|k| Some(&options.prop(k)?.value)))
-        .find(|value| value.is_unread_import());
-    if let Some(value) = imported {
-        return Some(unread_error(&subject, value, span, consts));
+    // Options (or an alias or `required` flag) that could not be read.
+    let unread = std::iter::once(&options).filter(|options| options.is_unread());
+    for value in unread.chain(unread_options(&options)) {
+        let error = unread_binding_error(&subject, value, span, consts);
+        if error.is_some() {
+            return error;
+        }
+    }
+    if options.is_unread() {
+        return None;
     }
     if !matches!(options, Value::Null | Value::String(_) | Value::Object(_)) {
         let message = || {
             format!("{subject} decorator argument must resolve to a string or an object literal")
         };
-        let error = value_error(&subject, message, &options, decorator.span, consts);
+        let error = binding_error(&subject, message, &options, decorator.span, consts)?;
         return Some(error.traced(&options, written, evaluator));
     }
     let transform = options.prop("transform")?;
-    if let Some(error) = imported_transform_error(&subject, transform, span, consts) {
-        return Some(error);
-    }
-    transform_error(transform, None, name, class, consts, span).or_else(|| match transform {
+    let error = if is_unread_transform(transform) {
+        unread_binding_error(&subject, &transform.value, span, consts)
+    } else {
+        transform_error(transform, None, name, class, consts, span)
+    };
+    error.or_else(|| match transform {
         Prop { expr: Some(written), .. } if is_out_of_scope(transform, consts) => {
             let message = scoped_transform_error("@Input", name, written, consts);
             Some(FatalError::without_code(message, span))
@@ -3071,12 +3185,12 @@ fn output_decorator_error<'a>(
     let argument = super::property_decorators::decorator_argument(decorator)?;
     match evaluator.evaluate(argument) {
         Value::String(_) => None,
-        value if value.is_unread_import() && !consts.reads_imports() => {
-            Some(unread_error("@Output", &value, argument.span(), consts))
+        value if value.is_unread() => {
+            unread_binding_error("@Output", &value, argument.span(), consts)
         }
         value => {
             let message = || MESSAGE.to_string();
-            let error = value_error("@Output", message, &value, decorator.span, consts);
+            let error = binding_error("@Output", message, &value, decorator.span, consts)?;
             Some(error.traced(&value, argument, evaluator))
         }
     }
@@ -3290,14 +3404,17 @@ fn evaluate_host_metadata_uncached<'a>(
     let evaluator = Evaluator::new(consts);
     let host = evaluator.evaluate(expr);
     let Value::Object(props) = &host else {
-        return Err(value_error(
+        return binding_error(
             &subject,
             || "Decorator host metadata must be an object".to_string(),
             &host,
             expr.span(),
             consts,
         )
-        .traced(&host, expr, &evaluator));
+        .map_or_else(
+            || Ok(std::vec::Vec::new()),
+            |error| Err(error.traced(&host, expr, &evaluator)),
+        );
     };
 
     let alloc = |s: &str| Ident::from(allocator.alloc_str(s));
@@ -3322,22 +3439,20 @@ fn evaluate_host_metadata_uncached<'a>(
             Value::Enum { value, .. } => value,
             value => value,
         };
-        // ngtsc's `DynamicValue`. So is a value computed from an import
-        // (`foo.bar()`), which ngtsc can't evaluate either when the other file
-        // has no readable value, and what could not be read from that file. An
-        // import named itself (`SHARED`, `ns.SHARED`) may be a `Reference`
-        // ngtsc rejects ("found unparseable value"), and is reported as
-        // imported below when other files are not read.
-        let is_unread = value.is_unread_import() && !consts.reads_imports();
-        let dynamic = value.is_dynamic()
-            || (value.is_unread_import()
-                && !(is_unread && last.origin.is_some_and(|o| consts.scope().names_import(o))))
-            || matches!(value, Value::Function(_));
+        // A plain attribute's value that isn't known (`foo.bar()`) is emitted like
+        // ngtsc's `DynamicValue`. An import named itself (`SHARED`, `ns.SHARED`)
+        // may be a `Reference` ngtsc rejects ("found unparseable value"), and is
+        // reported as imported below when other files are not read.
+        let is_unread = value.is_unread() || value.is_ambient();
+        let is_named_import = value.is_unread()
+            && !consts.reads_imports()
+            && last.origin.is_some_and(|origin| consts.scope().names_import(origin));
+        let dynamic = value.is_dynamic() || matches!(value, Value::Function(_));
         match value {
             Value::String(s) => entries.push((alloc(&prop.key), HostValue::String(alloc(s)))),
             // A plain attribute's dynamic value is emitted as it is written
             // (`hostAttrs: ["role", make()]`).
-            _ if dynamic
+            _ if (dynamic || is_unread && !is_named_import)
                 && matches!(
                     HostKey::of(&prop.key, consts.angular_version).0,
                     HostKey::Attribute
@@ -3348,7 +3463,7 @@ fn evaluate_host_metadata_uncached<'a>(
             }
             // `parseHostBindings` rejects a dynamic value for everything but a
             // plain attribute, on the host expression.
-            _ if dynamic && !is_unread => {
+            _ if dynamic && !is_unread && !consts.is_guess(expr.span()) => {
                 if parse_error.is_none() {
                     let error = |message: &str| {
                         FatalError::new(ErrorCode::HostBindingParseError, message, expr.span())
@@ -3375,7 +3490,7 @@ fn evaluate_host_metadata_uncached<'a>(
                 }
             }
             _ => {
-                return Err(value_error(
+                let error = binding_error(
                     &subject,
                     || {
                         "Decorator host metadata must be a string -> string object, but found \
@@ -3385,7 +3500,10 @@ fn evaluate_host_metadata_uncached<'a>(
                     value,
                     expr.span(),
                     consts,
-                ));
+                );
+                if let Some(error) = error {
+                    return Err(error);
+                }
             }
         }
     }
@@ -3820,7 +3938,7 @@ fn read_host_directives<'a>(
     let error = |message: &str, value: &Value<'a>, path: &[&str]| {
         let subject = format!("@{decorator_name}.hostDirectives");
         value_error(&subject, || message.to_string(), value, expr.span(), consts)
-            .traced_part(value, expr, path, &evaluator)
+            .map(|error| error.traced_part(value, expr, path, &evaluator))
     };
     let array = |expr| match evaluator.evaluate(expr) {
         Value::Array(values) => Ok(values.into_iter().map(|value| (value, None)).collect()),
@@ -3837,10 +3955,10 @@ fn read_host_directives<'a>(
                     ArrayExpressionElement::SpreadElement(spread) => {
                         match array(&spread.argument) {
                             Ok(values) => elements.extend::<std::vec::Vec<_>>(values),
-                            Err(value) if value.is_unread_import() => {
-                                elements.push((value.computed(), None));
+                            Err(value) => {
+                                elements
+                                    .push((value.unread_spread().unwrap_or(Value::Dynamic), None));
                             }
-                            Err(_) => elements.push((Value::Dynamic, None)),
                         }
                     }
                     ArrayExpressionElement::Elision(_) => elements.push((Value::Undefined, None)),
@@ -3851,16 +3969,19 @@ fn read_host_directives<'a>(
                 }
             }
         }
-        _ => {
-            elements = array(expr)
-                .map_err(|value| error("hostDirectives must be an array", &value, &[]))?;
-        }
+        _ => match array(expr) {
+            Ok(values) => elements = values,
+            Err(value) => {
+                return error("hostDirectives must be an array", &value, &[])
+                    .map_or_else(|| Ok(std::vec::Vec::new()), Err);
+            }
+        },
     }
 
     elements
         .into_iter()
         .enumerate()
-        .map(|(index, (value, written))| {
+        .map(|(index, (value, written))| -> Result<Option<HostDirectiveEntry<'a>>, FatalError> {
             let is_literal = written.is_some_and(|written| {
                 matches!(unwrap_expression(written), Expression::ObjectExpression(_))
             });
@@ -3874,54 +3995,61 @@ fn read_host_directives<'a>(
                 Value::Forward(class) => (&**class, true),
                 class => (class, false),
             };
-            let mut entry = Some(class)
+            let entry = Some(class)
                 .filter(|class| !class.is_nameless_import())
-                .and_then(|class| host_directive_class(allocator, class, written, consts))
-                .ok_or_else(|| {
-                    // A class in a list of a package that doesn't export the class.
-                    #[cfg(feature = "cross_file_elision")]
-                    if let Value::Reference {
-                        kind: RefKind::Import { target: Some(target), .. },
-                        ..
-                    } = class
-                        && let span = written.map_or_else(|| expr.span(), GetSpan::span)
-                        && let Some(error) = import_failure(target, span, consts)
-                    {
-                        return error;
-                    }
-                    let message =
-                        if matches!(class, Value::Reference { .. }) && !class.is_unread_import() {
-                            "Host directive reference must be a class"
-                        } else {
-                            "Host directive must be a reference"
-                        };
-                    let index = index.to_string();
-                    match &value {
-                        Value::Object(_) => error(message, class, &[&index, "directive"]),
-                        _ => error(message, class, &[&index]),
-                    }
-                })?;
+                .and_then(|class| host_directive_class(allocator, class, written, consts));
+            let Some(mut entry) = entry else {
+                // A class in a list of a package that doesn't export the class.
+                #[cfg(feature = "cross_file_elision")]
+                if let Value::Reference {
+                    kind: RefKind::Import { target: Some(target), .. }, ..
+                } = class
+                    && let span = written.map_or_else(|| expr.span(), GetSpan::span)
+                    && let Some(error) = import_failure(target, span, consts)
+                {
+                    return Err(error);
+                }
+                let message = if matches!(class, Value::Reference { .. }) {
+                    "Host directive reference must be a class"
+                } else {
+                    "Host directive must be a reference"
+                };
+                let index = index.to_string();
+                let error = match &value {
+                    Value::Object(_) => error(message, class, &[&index, "directive"]),
+                    _ => error(message, class, &[&index]),
+                };
+                return error.map_or(Ok(None), Err);
+            };
             let mappings = |key: &str| {
                 // As in ngtsc, a value that isn't an array names no mappings.
-                let Some(Value::Array(values)) = value.prop(key).map(|prop| &prop.value) else {
+                let Some(prop) = value.prop(key) else { return Ok(None) };
+                let subject = format!(
+                    "@Directive.hostDirectives.{}.{}",
+                    entry.name,
+                    key.trim_end_matches('s')
+                );
+                let Value::Array(values) = &prop.value else {
+                    if prop.value.is_unread() || prop.value.is_ambient() {
+                        warn_unread(&subject, &prop.value, expr.span(), consts);
+                    }
                     return Ok(None);
                 };
-                if let Some(at) = values.iter().position(|mapping| mapping.as_str().is_none()) {
-                    let subject = format!(
-                        "@Directive.hostDirectives.{}.{}",
-                        entry.name,
-                        key.trim_end_matches('s')
-                    );
+                for (at, value) in values.iter().enumerate() {
+                    if value.as_str().is_some() {
+                        continue;
+                    }
                     let message =
                         || format!("Failed to resolve {subject} at position {at} to a string");
-                    let value = &values[at];
-                    return Err(value_error(&subject, message, value, expr.span(), consts)
-                        .traced_part(
+                    let error = value_error(&subject, message, value, expr.span(), consts);
+                    if let Some(error) = error {
+                        return Err(error.traced_part(
                             value,
                             expr,
                             &[&index.to_string(), key, &at.to_string()],
                             &evaluator,
                         ));
+                    }
                 }
                 Ok(Some(host_directive_mappings(allocator, values)))
             };
@@ -3941,8 +4069,9 @@ fn read_host_directives<'a>(
             };
             let is_written = is_literal || !matches!(value, Value::Object(_));
             entry.written = written.filter(|_| is_written);
-            Ok(entry)
+            Ok(Some(entry))
         })
+        .filter_map(Result::transpose)
         .collect()
 }
 
@@ -4010,20 +4139,23 @@ fn host_directive_class<'a>(
                 entry.name = alloc(name);
                 entry.namespace = Some(alloc(namespace));
             } else {
-                // A member of something imported. As ngtsc's local compilation
-                // does, trust that it's a class and refer to it as it's written.
-                let written = written?;
-                let written = try_unwrap_forward_ref(written, Some(consts)).unwrap_or(written);
-                let (root, mut members) = member_path(written)?;
-                let import = consts.scope().import(root)?;
-                if import.imported.is_some() {
-                    entry.name = alloc(root);
-                } else {
-                    entry.name = alloc(members.remove(0));
-                    entry.namespace = Some(alloc(root));
-                }
-                entry.members = members.into_iter().map(alloc).collect();
+                return None;
             }
+        }
+        // A member of something imported. As ngtsc's local compilation does,
+        // trust that it's a class and refer to it as it's written.
+        RefKind::Unknown { .. } => {
+            let written = written?;
+            let written = try_unwrap_forward_ref(written, Some(consts)).unwrap_or(written);
+            let (root, mut members) = member_path(written)?;
+            let import = consts.scope().import(root)?;
+            if import.imported.is_some() {
+                entry.name = alloc(root);
+            } else {
+                entry.name = alloc(members.remove(0));
+                entry.namespace = Some(alloc(root));
+            }
+            entry.members = members.into_iter().map(alloc).collect();
         }
         _ => return None,
     }

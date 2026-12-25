@@ -8419,6 +8419,10 @@ fn transform_angular_file_aot(
     }
 
     report_circular(&mut result.diagnostics, &parser_ret.program, &string_consts);
+    let unread = string_consts.take_unread().into_iter().map(OxcDiagnostic::from);
+    result
+        .diagnostics
+        .extend(unread.map(|warning| warning.with_severity(oxc_diagnostics::Severity::Warning)));
 
     // The update is written: nothing reads the code of the file.
     if is_update {
@@ -9346,6 +9350,11 @@ impl crate::directive::ImportValueResolver for AskedForImports {
     }
 
     fn lacks(&self, _module: &str, _name: &str) -> bool {
+        self.0.set(true);
+        false
+    }
+
+    fn is_module(&self, _module: &str) -> bool {
         self.0.set(true);
         false
     }

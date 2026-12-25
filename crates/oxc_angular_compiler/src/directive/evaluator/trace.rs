@@ -110,7 +110,7 @@ impl FatalError {
         if !is_dynamic(value) {
             return self;
         }
-        let trace = Tracer { evaluator, modules: false }.trace(expr, path, self.span);
+        let trace = Tracer { evaluator }.trace(expr, path, self.span);
         self.with_related(trace)
     }
 }
@@ -129,9 +129,6 @@ const DEPTH: u16 = 32;
 /// ngtsc's `traceDynamicValue`, for the values `evaluator` gives.
 pub(crate) struct Tracer<'e, 's, 'a> {
     pub evaluator: &'e Evaluator<'s, 'a>,
-    /// Whether ngtsc takes a call to give a `ModuleWithProviders` when the type
-    /// of the function says so, which is no dynamic value.
-    pub modules: bool,
 }
 
 impl<'s, 'a> Deref for Tracer<'_, 's, 'a> {
@@ -153,13 +150,6 @@ impl<'a> Tracer<'_, '_, 'a> {
         at: Span,
     ) -> std::vec::Vec<(Span, String)> {
         self.why_at(expr, path).map_or_else(std::vec::Vec::new, |why| self.lines(why, at))
-    }
-
-    /// Whether what is at `path` in `expr`, which has a dynamic value here, has
-    /// one whatever the other files are.
-    #[cold]
-    pub(crate) fn is_certain(&self, expr: &'a Expression<'a>, path: &[&str]) -> bool {
-        self.why_at(expr, path).is_some_and(|why| !why.reasons.is_empty())
     }
 
     fn why_at(&self, expr: &'a Expression<'a>, path: &[&str]) -> Option<Why> {
@@ -239,7 +229,7 @@ impl<'a> Tracer<'_, '_, 'a> {
             Expression::CallExpression(call) => self.why_call(call, place, depth),
             Expression::ConditionalExpression(c) => match self.eval(&c.test, 0, &place.frame) {
                 test if is_dynamic(&test) => within(&c.test),
-                test if test.is_unread_import() => None,
+                test if test.is_unread() => None,
                 test if test.truthy() => within(&c.consequent),
                 _ => within(&c.alternate),
             },
@@ -297,7 +287,7 @@ impl<'a> Tracer<'_, '_, 'a> {
             | Value::String(_) => None,
             Value::Enum { value, .. } if !is_dynamic(&value) => None,
             Value::Enum { .. } => Some(None),
-            value if value.is_unread_import() || value.is_dynamic() => Some(None),
+            value if value.is_unread() || value.is_dynamic() => Some(None),
             _ => Some(Some(other(expr.span()))),
         }
     }
@@ -306,12 +296,10 @@ impl<'a> Tracer<'_, '_, 'a> {
         let Part { expr, place, spread } = part;
         let Some(spread) = *spread else { return self.why(expr, place, depth) };
         match self.eval(expr, 0, &place.frame) {
-            value if is_dynamic(&value) || value.is_unread_import() => {
-                match self.outside_module(expr) {
-                    Some(_) => Some(Why::invalid(spread)),
-                    None => Some(self.why(expr, place, depth)?.within(spread)),
-                }
-            }
+            value if is_dynamic(&value) || value.is_unread() => match self.outside_module(expr) {
+                Some(_) => Some(Why::invalid(spread)),
+                None => Some(self.why(expr, place, depth)?.within(spread)),
+            },
             value if value.is_dynamic() => None,
             _ => Some(Why::invalid(spread)),
         }
@@ -321,7 +309,7 @@ impl<'a> Tracer<'_, '_, 'a> {
     /// ngtsc has only the type of that.
     fn outside_module(&self, expr: &'a Expression<'a>) -> Option<bool> {
         let Expression::CallExpression(call) = evaluated(expr) else { return None };
-        match OutsideCall::read(call, self.modules, self.consts)? {
+        match OutsideCall::read(call, self.calls.modules, self.consts)? {
             OutsideCall::Module { is_typed } => Some(is_typed),
             _ => None,
         }
@@ -340,7 +328,7 @@ impl<'a> Tracer<'_, '_, 'a> {
                     let is_computed = p.key.is_computed();
                     match self.property_key(&p.key, is_computed, 0, &place.frame) {
                         Ok(_) => continue,
-                        Err(value) if value.is_unread_import() => return None,
+                        Err(value) if value.is_unread() => return None,
                         Err(_) => {}
                     }
                     let source = self.consts.program()?.source_text;
@@ -356,7 +344,7 @@ impl<'a> Tracer<'_, '_, 'a> {
                             let why = self.why(&spread.argument, place, depth)?;
                             return Some(why.within(object.span));
                         }
-                        value if value.is_unread_import() || value.is_dynamic() => return None,
+                        value if value.is_unread() || value.is_dynamic() => return None,
                         value if value.is_foreign_module() => return None,
                         Value::Module { .. } => return None,
                         _ => return Some(Why::invalid(spread.span).within(object.span)),
@@ -452,7 +440,7 @@ impl<'a> Tracer<'_, '_, 'a> {
                 self.why_member(object, &key, span, place, depth)
             }
             value if is_dynamic(&value) => Some(self.why(key, place, depth)?.within(span)),
-            value if value.is_unread_import() || value.is_dynamic() => None,
+            value if value.is_unread() || value.is_dynamic() => None,
             _ => Some(Why::invalid(span)),
         }
     }
@@ -478,14 +466,13 @@ impl<'a> Tracer<'_, '_, 'a> {
             Value::Reference { kind: RefKind::Global | RefKind::Ambient, .. } => {
                 Some(Why::default().within(span))
             }
-            Value::Reference { kind: RefKind::Import { .. }, .. } => {
-                match self.outside_module(object) {
-                    Some(true) => {
-                        Some(Why::new(span, "Unable to evaluate this expression further."))
-                    }
-                    _ => Some(self.why(object, place, depth)?.within(span)),
-                }
-            }
+            Value::Reference {
+                kind: RefKind::Import { .. } | RefKind::Unknown { .. } | RefKind::TypedModule,
+                ..
+            } => match self.outside_module(object) {
+                Some(true) => Some(Why::new(span, "Unable to evaluate this expression further.")),
+                _ => Some(self.why(object, place, depth)?.within(span)),
+            },
             Value::Module { .. } => None,
             Value::Array(items)
                 if !matches!(
@@ -684,7 +671,7 @@ impl<'a> Tracer<'_, '_, 'a> {
         depth: u16,
     ) -> Option<Why> {
         let span = call.span;
-        if self.forward_refs
+        if self.calls.forward_refs
             && let Some(inner) =
                 crate::directive::property_decorators::forward_ref_target(call, self.consts)
         {
@@ -699,9 +686,9 @@ impl<'a> Tracer<'_, '_, 'a> {
             Value::Builtin(_) => return Some(Why::unknown(span)),
             // A name of TypeScript's library, or of nothing.
             Value::Reference { kind: RefKind::Global | RefKind::Ambient, .. } => Why::default(),
-            Value::Reference { kind: RefKind::Import { .. }, .. } => {
-                match OutsideCall::read(call, self.modules, self.consts)? {
-                    OutsideCall::External { .. } if !self.forward_refs => {
+            Value::Reference { kind: RefKind::Import { .. } | RefKind::Unknown { .. }, .. } => {
+                match OutsideCall::read(call, self.calls.modules, self.consts)? {
+                    OutsideCall::External { .. } if !self.calls.forward_refs => {
                         return Some(Why::unknown(span));
                     }
                     OutsideCall::External { name } => Why::external(at, &name),
@@ -711,7 +698,7 @@ impl<'a> Tracer<'_, '_, 'a> {
             }
             // ngtsc reads the type when it has no value of the body.
             Value::Reference { name, kind: RefKind::Function(function, _) }
-                if self.modules
+                if self.calls.modules
                     && has_module_type(scope.first_declaration(name, function), self.consts) =>
             {
                 return None;
@@ -719,11 +706,11 @@ impl<'a> Tracer<'_, '_, 'a> {
             Value::Reference { name, kind: RefKind::Function(function, overloads) } => {
                 let has_body = scope.first_declaration(name, function).body.is_some();
                 match returned(function, *overloads) {
-                    _ if !has_body && self.forward_refs => Why::external(at, name),
+                    _ if !has_body && self.calls.forward_refs => Why::external(at, name),
                     _ if !has_body => return Some(Why::unknown(span)),
                     // With a resolver for functions of other files, ngtsc asks it about any
                     // function, and has no value of the body left then.
-                    Some(Some(result)) if !self.forward_refs => {
+                    Some(Some(result)) if !self.calls.forward_refs => {
                         let args = self.arguments(call, 0, &place.frame);
                         let frame = self.bound(function, &args, &[], &[], 0);
                         let call = Some((call, *function, Rc::clone(place)));

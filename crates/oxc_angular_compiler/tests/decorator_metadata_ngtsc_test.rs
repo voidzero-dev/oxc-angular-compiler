@@ -171,6 +171,17 @@ fn oxc_classes(
     classes
 }
 
+/// Fixtures with a name that no file of ngtsc's program declares, or that another file declares as
+/// a namespace. As a variable of another script it has a value, so that there is no error for it
+/// where only this file is read. What is told instead, if anything.
+const DECLARED_ELSEWHERE: [(&str, Option<(&str, &str)>); 5] = [
+    ("eval-unknownName", Some(("@Directive.inputs", "FOO"))),
+    ("eval-unknownNameElem", Some(("@Directive.inputs", "FOO"))),
+    ("shorthandRef-globalShorthandMissing", None),
+    ("transform-global-projectNamespaceMember", Some(("@Input", "AmbNs"))),
+    ("transform-global-member-undeclaredName_foo", Some(("@Input", "undeclaredName"))),
+];
+
 #[test]
 fn decorator_metadata_matches_ngtsc() {
     let fixtures: Value = serde_json::from_str(FIXTURES).unwrap();
@@ -196,6 +207,20 @@ fn decorator_metadata_matches_ngtsc() {
             }),
             None,
         );
+
+        let probe = name.strip_prefix("probe: ").unwrap_or(name);
+        if let Some((_, told)) = DECLARED_ELSEWHERE.iter().find(|(name, _)| *name == probe) {
+            let warnings: Vec<_> =
+                result.diagnostics.iter().map(|d| (d.severity, d.message.to_string())).collect();
+            let told = told.map(|(subject, name)| {
+                let message = format!(
+                    "{subject} depends on '{name}', which is declared outside of the file."
+                );
+                (oxc_diagnostics::Severity::Warning, message)
+            });
+            assert_eq!(warnings, Vec::from_iter(told), "{name}");
+            continue;
+        }
 
         let expected: Vec<&str> = fixture["diagnostics"]
             .as_array()
@@ -870,7 +895,7 @@ fn evaluation_is_bounded() {
                     .collect::<String>(),
                 class("A63")
             ),
-            Some(unreadable),
+            None,
         ),
         (
             format!(
@@ -899,6 +924,14 @@ fn evaluation_is_bounded() {
             None => assert!(messages.len() <= 1, "{messages:?}"),
         }
     }
+
+    // What is too large to be written has no error, but isn't left out silently.
+    let list: String =
+        (1..64).map(|i| format!("const A{i} = [...A{0}, ...A{0}];\n", i - 1)).collect();
+    let result = transform(&format!("{header}const A0 = ['a'];\n{list}{}", class("A63")));
+    let [warning] = &result.diagnostics[..] else { panic!("{:?}", result.diagnostics) };
+    assert_eq!(warning.severity, oxc_diagnostics::Severity::Warning);
+    assert_eq!(warning.message, "@Directive.inputs has a value that OXC can't evaluate.");
 }
 
 /// ngtsc emits the method's bare name for `transform: Utils.coerce` (a static
@@ -1036,28 +1069,22 @@ fn file_namespaces_and_aliases_are_not_assumed_to_be_global_functions() {
     assert!(strip(&result.code).contains(r#"inputs:{x:[2,"x","x",f]}"#), "{}", result.code);
 }
 
-/// A shorthand `{ transform }` naming a global is looked up through
-/// TypeScript's shorthand symbol, which ngtsc 22.1.7 never accepts as a
-/// transform: "could not be determined statically" when nothing declares
-/// it, and an error about the declaration when a lib or `.d.ts` does (at
-/// that declaration). So unlike `transform: atob`, it isn't assumed to be a
-/// function.
+/// A shorthand `{ transform }` naming a global is assumed to be a function, like
+/// `transform: atob`: with `declare function transform(value: string): number;`
+/// in another file, ngtsc 19.2.17, 20.3.0, 21.2.0 and 22.3.4 compile it to
+/// `[2, "x", "x", transform]`. When nothing declares it, they have an error.
 #[test]
-fn shorthand_transform_naming_a_global_is_rejected() {
+fn shorthand_transform_naming_a_global_is_taken_for_a_function() {
     let source = "import {Directive} from '@angular/core';
 @Directive({selector: '[d]', inputs: [{name: 'x', transform}]})
 export class Dir {
   x!: any;
 }
 ";
-    assert_eq!(
-        errors(&transform(source), source),
-        vec![(
-            "Input transform must be a function Value could not be determined statically."
-                .to_string(),
-            "transform".to_string()
-        )]
-    );
+    let result = transform(source);
+    assert!(result.diagnostics.is_empty(), "{:?}", result.diagnostics);
+    let code = strip(&result.code);
+    assert!(code.contains(r#"inputs:{x:[2,"x","x",transform]}"#), "{code}");
 }
 
 /// A global declared outside the file (`window`, `atob`, `document`, ... from

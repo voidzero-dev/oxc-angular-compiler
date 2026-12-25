@@ -425,7 +425,7 @@ export class A {}
 export class B {}
 @Component({ selector: 'c', template: '', styles: ['.old {}'], 'styles': ['.new {}'] })
 export class C {}
-@Component({ selector: 'd', template: '', styles: ['.d {}', unknown()] })
+@Component({ selector: 'd', template: '', styles: ['.d {}', Math.random()] })
 export class D {}
 @Directive({ selector: 'e', styles: ['.e {}'] })
 export class E {}

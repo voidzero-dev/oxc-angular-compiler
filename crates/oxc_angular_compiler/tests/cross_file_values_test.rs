@@ -44,6 +44,20 @@ fn error_messages(result: &TransformResult) -> String {
     result.diagnostics.iter().map(|d| d.to_string()).collect::<Vec<_>>().join("\n")
 }
 
+/// Whether the only diagnostic is the warning that `inputs` depends on `name`, whose file isn't
+/// found.
+fn assert_inputs_not_found(result: &TransformResult, name: &str) {
+    let [warning] = &result.diagnostics[..] else { panic!("{}", error_messages(result)) };
+    assert_eq!(warning.severity, oxc_diagnostics::Severity::Warning);
+    assert_eq!(
+        warning.message,
+        format!(
+            "@Directive.inputs depends on '{name}', whose value could not be read from the module \
+             it is imported from."
+        )
+    );
+}
+
 /// ngtsc's error for `inputs` that no declaration is found for.
 const UNKNOWN_INPUTS: &str =
     "Failed to resolve @Directive.inputs to an array Value could not be determined statically.";
@@ -164,27 +178,79 @@ export class A {}
     );
 }
 
+/// `./other` doesn't exist. Without a tsconfig, ngtsc can have `rootDirs` that find it.
 #[test]
 fn an_unresolvable_import_is_not_statically_known() {
     let dir = TempDir::new().unwrap();
-    // `./other` doesn't exist, so the import stays opaque.
-    create_test_file(
-        dir.path(),
-        "app/meta.ts",
-        "import { OTHER } from './other';\nexport const INPUTS = OTHER;",
-    );
-    let result = transform(
-        &dir,
-        r#"import { Directive } from '@angular/core';
-import { INPUTS } from './meta';
-@Directive({ selector: 'a', inputs: INPUTS })
-export class A {}
-"#,
-        &resolve_options(),
-    );
-    assert!(result.has_errors());
-    let errors = error_messages(&result);
-    assert!(errors.contains(UNKNOWN_INPUTS), "{errors}");
+    let tsconfig = create_test_file(dir.path(), "tsconfig.json", "{}");
+    for (meta, import) in [
+        ("import { OTHER } from './other';\nexport const INPUTS = OTHER;", "{ INPUTS }"),
+        ("export { INPUTS } from './other';", "{ INPUTS }"),
+        ("export * from './other';", "{ INPUTS }"),
+        ("export { default } from './other.js';", "INPUTS"),
+    ] {
+        create_test_file(dir.path(), "app/meta.ts", meta);
+        let source = format!(
+            "import {{ Directive }} from '@angular/core';
+import {import} from './meta';
+@Directive({{ selector: 'a', inputs: INPUTS }})
+export class A {{}}
+"
+        );
+        let result = transform(&dir, &source, &resolve_options());
+        assert_inputs_not_found(&result, "INPUTS");
+        let options =
+            TransformOptions { tsconfig_path: Some(tsconfig.clone()), ..resolve_options() };
+        assert_eq!(error_messages(&transform(&dir, &source, &options)), UNKNOWN_INPUTS, "{meta}");
+    }
+}
+
+/// The imports of a file that isn't there, and of what another file of the program can declare.
+#[test]
+fn an_import_without_a_file_has_no_value() {
+    let dir = TempDir::new().unwrap();
+    let tsconfig = create_test_file(dir.path(), "tsconfig.json", "{}");
+    let options = TransformOptions { tsconfig_path: Some(tsconfig), ..resolve_options() };
+    let compile = |import: &str, value: &str| {
+        let source = format!(
+            "import {{ Directive }} from '@angular/core';
+{import};
+@Directive({{ selector: 'x', exportAs: {value} }})
+export class A {{}}
+"
+        );
+        transform(&dir, &source, &options)
+    };
+    for (import, value) in [
+        ("import { a } from './other'", "a"),
+        ("import a from '../other/other'", "a"),
+        ("import { a } from './other.js'", "a"),
+        ("import { a } from './other'", "a()"),
+        ("import * as ns from './other'", "ns"),
+        ("import * as ns from './other'", "ns.a"),
+        ("import ns = require('./other')", "ns.a"),
+    ] {
+        assert_eq!(
+            error_messages(&compile(import, value)),
+            "exportAs must be a string Value could not be determined statically.",
+            "{import}"
+        );
+    }
+    // `declare module 'other' { export const a = 'x'; }`, and the same for `*.svg` and `*?raw`.
+    for import in [
+        "import { a } from 'other'",
+        "import { a } from './other.svg'",
+        "import { a } from './other?raw'",
+    ] {
+        let result = compile(import, "a");
+        assert_eq!(
+            error_messages(&result),
+            "@Directive.exportAs depends on 'a', whose value could not be read from the module it \
+             is imported from.",
+            "{import}"
+        );
+        assert!(!result.has_errors(), "{import}");
+    }
 }
 
 #[test]
@@ -226,7 +292,7 @@ export class A {}
 }
 
 #[test]
-fn a_missing_package_is_not_statically_known() {
+fn a_missing_package_is_told() {
     let dir = TempDir::new().unwrap();
     let result = transform(
         &dir,
@@ -237,8 +303,7 @@ export class A {}
 "#,
         &resolve_options(),
     );
-    assert!(result.has_errors());
-    assert!(error_messages(&result).contains(UNKNOWN_INPUTS), "{}", error_messages(&result));
+    assert_inputs_not_found(&result, "INPUTS");
 }
 
 // `styles` in `@Component` resolves through the same imported bindings.
@@ -343,8 +408,7 @@ export class A { go() {} }
         error_messages(&result)
     );
 
-    // A namespace spread can't even be named: `import * as ns` has no one
-    // binding to point at, so it reports like any unresolvable host.
+    // All exports of a module.
     let result = transform(
         &dir,
         r#"import { Directive } from '@angular/core';
@@ -356,7 +420,7 @@ export class A { go() {} }
     );
     assert!(
         error_messages(&result)
-            .contains("Decorator host metadata must be an object Value could not be determined"),
+            .contains("@Directive.host depends on 'meta', which is imported from another module."),
         "{}",
         error_messages(&result)
     );
@@ -449,7 +513,8 @@ export class A { go() {} }
     );
 }
 
-/// A file that is no ES module has no exports that could be told (`getExportsOfModule`).
+/// A file that is no ES module has no exports that could be told (`getExportsOfModule`). With
+/// `export =`, the namespace is that value.
 #[test]
 fn a_spread_namespace_of_a_file_without_exports() {
     let dir = TempDir::new().unwrap();
@@ -458,8 +523,7 @@ fn a_spread_namespace_of_a_file_without_exports() {
     for (other, is_known) in [
         ("export {};", true),
         ("const a = '1';", false),
-        // ngtsc reads this one.
-        ("const o = { a: '1' };\nexport = o;", false),
+        ("const o = { a: '1' };\nexport = o;", true),
     ] {
         create_test_file(dir.path(), "app/other.ts", other);
         let result = transform(&dir, source, &resolve_options());

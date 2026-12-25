@@ -287,11 +287,20 @@ fn calls_ngtsc_takes_have_no_error() {
     let source = "import {fn as broken} from './broken';\nimport {gone} from './gone';\n\
                   declare function mwp(): ModuleWithProviders<M>;\nconst ONE = Router.forRoot();\n\
                   @NgModule({imports: [Router.forRoot([]), fn(), lib.fn(), literal(), M.forRoot(), make(), \
-                  mwp(), M.typed(null), M.multi(true), ONE, broken(), gone(), gone.forRoot()], \
+                  mwp(), M.typed(M.forRoot()), M.multi(true), ONE, broken(), gone(), \
+                  gone.forRoot()], \
                   exports: [Router, M]}) export class App {}\n\
                   @Component({template: '', imports: [broken(), gone(), gone.forRoot()]})\n\
                   export class Unreadable {}\n";
     assert_eq!(errors(source), [String::new(); 0]);
+}
+
+/// ngtsc reads the body before the type.
+#[test]
+fn a_function_that_returns_its_argument_gives_the_argument() {
+    let expected = "NG1010 [M.typed(null)]: Value at position 0 in the NgModule.imports of App is \
+                    not a reference Value is of type 'null'.";
+    assert_eq!(module("imports", "[M.typed(null)]"), [expected]);
 }
 
 /// The line for an expression around the one that ngtsc has no value for. It has one for each

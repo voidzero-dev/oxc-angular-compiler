@@ -96,14 +96,6 @@ impl<'a> ImportsCheck<'_, 'a> {
         self.fail(if value.is_dynamic() { self.traced(error) } else { error });
     }
 
-    fn is_certain(&self, value: &Value<'a>) -> bool {
-        self.field.is_some_and(|field| self.trail.is_certain(value, field, &self.evaluator))
-    }
-
-    fn is_dynamic_call(&self, value: &Value<'a>) -> bool {
-        self.field.is_some_and(|field| self.trail.is_dynamic_call(value, field, &self.evaluator))
-    }
-
     fn fail(&mut self, error: FatalError) {
         self.errors.push(error.into());
     }
@@ -119,38 +111,29 @@ impl<'a> ImportsCheck<'_, 'a> {
 
     fn check(&mut self, expr: &'a Expression<'a>) {
         self.field = Some(expr);
-        match self.evaluator.evaluate(expr) {
+        // Most components write an array, for which no other file is read.
+        let mut value = self.evaluator.evaluate(expr);
+        let class = if let Value::Forward(class) = &value { class } else { &value };
+        if class.is_unread() || depends_on_imports(&value, expr, &self.evaluator, self.consts) {
+            self.evaluator = with_other_files(self.consts, true);
+            value = self.evaluator.evaluate(expr);
+        }
+        match value {
             Value::Array(values) => self.check_array(&values, expr.into(), Some(expr), Some(expr)),
-            value => {
-                if !self.check_no_array(&value, expr) && self.consts.reads_imports() {
-                    // Most components write an array, for which no other file is read.
-                    let value = Evaluator::with_forward_refs(self.consts).evaluate(expr);
-                    if !value.is_array() {
-                        self.check_no_array(&value, expr);
-                    }
-                }
-            }
+            value => self.check_no_array(&value, expr),
         }
     }
 
-    /// Reports the `value` of `expr`, where ngtsc wants another. Returns whether it is known to be
-    /// an error there.
-    fn check_no_array(&mut self, value: &Value<'a>, expr: &'a Expression<'a>) -> bool {
+    /// Reports the `value` of `expr`, where ngtsc wants another.
+    fn check_no_array(&mut self, value: &Value<'a>, expr: &'a Expression<'a>) {
         let value = if let Value::Forward(class) = value { class } else { value };
-        // Another file has the class or function.
-        let is_foreign = value.is_import() && !value.is_unread_import();
-        if is_foreign || self.is_certain(value) {
+        if let Some((call, result)) = outside_call(value, expr, true, self.consts) {
+            if let Some(error) = result.not_an_array(call, self.message, expr.span()) {
+                self.fail(if result.is_dynamic() { self.traced(error) } else { error });
+            }
+        } else if value.is_known() {
             self.wrong_type(value, expr.span());
-        } else if let Some((call, result)) = outside_call(value, expr, true, self.consts)
-            && let Some(error) = result.not_an_array(call, self.message, expr.span())
-        {
-            self.fail(if result.is_dynamic() { self.traced(error) } else { error });
-        } else if self.is_dynamic_call(value) {
-            self.wrong_type(&Value::Dynamic, expr.span());
-        } else {
-            return false;
         }
-        true
     }
 
     /// `deferredImports`. From v22.2 it maps the names of `@defer` blocks to
@@ -164,7 +147,7 @@ impl<'a> ImportsCheck<'_, 'a> {
         self.message = if needs_blocks { OBJECT } else { ARRAY };
         self.field = Some(expr);
         // Few components have the field, and its classes can't be told without their files.
-        self.evaluator = Evaluator::with_forward_refs(self.consts);
+        self.evaluator = with_other_files(self.consts, true);
         match self.evaluator.evaluate(expr) {
             Value::Object(blocks)
                 if version.is_none_or(|v| v.supports_named_deferred_imports()) =>
@@ -227,21 +210,11 @@ impl<'a> ImportsCheck<'_, 'a> {
             }
             _ => None,
         };
-        let whole = |values: &[Value<'a>]| {
-            let known = |value: &Value<'a>| {
-                if value.is_computed_import() { Value::Dynamic } else { value.clone() }
-            };
-            Value::Array(values.iter().map(known).collect())
-        };
         let written = written
             .map(|written| written_elements(written, &self.evaluator))
             .filter(|written| written.len() == values.len());
         let sources = source
-            .filter(|_| {
-                values.iter().any(|value| {
-                    value.is_dynamic() || value.is_array() || value.is_computed_import()
-                })
-            })
+            .filter(|_| values.iter().any(|value| value.is_array() || is_no_reference(value)))
             .map(|source| source_nodes(source, &self.evaluator, self.consts))
             .filter(|sources| sources.len() == values.len());
         for (index, value) in values.iter().enumerate() {
@@ -255,10 +228,7 @@ impl<'a> ImportsCheck<'_, 'a> {
             };
             self.trail.indices.push(index);
             let call = source.and_then(|source| outside_call(value, source, true, self.consts));
-            let is_dynamic = match &call {
-                Some((_, result)) => result.is_dynamic(),
-                None => self.is_dynamic_call(value),
-            };
+            let is_dynamic = call.as_ref().is_some_and(|(_, result)| result.is_dynamic());
             let (value, call) =
                 if is_dynamic { (&Value::Dynamic, None) } else { (value, call.as_ref()) };
             match value {
@@ -266,7 +236,6 @@ impl<'a> ImportsCheck<'_, 'a> {
                     let list = element.filter(|_| !is_flat).unwrap_or(container);
                     self.check_array(values, list, written, source);
                 }
-                Value::Reference { kind: RefKind::Ambient, .. } => {}
                 _ if let Some((call, result)) = call => {
                     let span = element.map_or(container.span, |element| element.span);
                     if let Some(error) = result.error(call, self.message, span) {
@@ -279,6 +248,10 @@ impl<'a> ImportsCheck<'_, 'a> {
                         self.errors.push(module_with_providers_error(span));
                     }
                 }
+                Value::Reference { kind: RefKind::TypedModule, .. } => {
+                    self.errors.push(module_with_providers_error(container.span));
+                }
+                value if value.is_computed_unread() || value.is_ambient() => {}
                 Value::Reference { kind, .. } => {
                     let origin = written.and_then(|written| reference_origin(written, self.consts));
                     if let Some(named) = &mut self.named
@@ -303,7 +276,6 @@ impl<'a> ImportsCheck<'_, 'a> {
                 value if value.prop("ngModule").is_some() => {
                     self.errors.push(module_with_providers_error(container.span));
                 }
-                value if !is_dynamic && !self.is_certain(value) => {}
                 value => {
                     // ngtsc knows where a dynamic value is written, and took any place until v21.0.7.
                     let place = source_node.map(|node| node.span).filter(|place| {
@@ -313,7 +285,7 @@ impl<'a> ImportsCheck<'_, 'a> {
                     });
                     match place.or(element.map(|element| element.span)) {
                         Some(place) => self.wrong_type(value, place),
-                        None => self.wrong_type(&whole(values), container.span),
+                        None => self.wrong_type(&Value::Array(values.to_vec()), container.span),
                     }
                 }
             }
@@ -360,6 +332,77 @@ fn module_with_providers_error(span: Span) -> OxcDiagnostic {
     .with_label(span)
 }
 
+/// The evaluator of what a list of classes has, when that depends on the other files. It takes
+/// nothing for granted that they don't tell. `modules`: where a `ModuleWithProviders` can be.
+pub(super) fn with_other_files<'s, 'a>(
+    consts: &'s StringConsts<'a>,
+    modules: bool,
+) -> Evaluator<'s, 'a> {
+    let evaluator = Evaluator::with_forward_refs(consts).without_guesses();
+    if modules { evaluator.reads_modules() } else { evaluator }
+}
+
+/// The same for what this file alone tells of the list: most lists name their classes, and other
+/// lists, and call functions like `RouterModule.forRoot()`, for which it doesn't need more (see
+/// [`depends_on_imports`]).
+pub(super) fn with_this_file<'s, 'a>(
+    consts: &'s StringConsts<'a>,
+    modules: bool,
+) -> Evaluator<'s, 'a> {
+    let evaluator = Evaluator::this_file(consts).without_guesses();
+    if modules { evaluator.reads_modules() } else { evaluator }
+}
+
+/// Whether `value`, which `list` has for an `evaluator` that reads no other file, needs their
+/// values: something is computed from an import, like `f()`, `X.y` or `[...f()]`. The classes of
+/// `X` and `...X` are found by the name.
+pub(super) fn depends_on_imports<'a>(
+    value: &Value<'a>,
+    list: &'a Expression<'a>,
+    evaluator: &Evaluator<'_, 'a>,
+    consts: &StringConsts<'a>,
+) -> bool {
+    let is_computed = |value: &Value<'a>| value.is_computed_unread() && value.is_import();
+    if !consts.reads_imports() {
+        return false;
+    }
+    let Value::Array(values) = value else {
+        return is_computed(value) && outside_call(value, list, true, consts).is_none();
+    };
+    fn has_part<'a>(value: &Value<'a>, is_computed: &dyn Fn(&Value<'a>) -> bool) -> bool {
+        match value {
+            Value::Array(values) => values.iter().any(|value| has_part(value, is_computed)),
+            Value::Forward(value) => has_part(value, is_computed),
+            Value::Object(_) => {
+                value.prop("ngModule").is_some_and(|module| has_part(&module.value, is_computed))
+            }
+            value => is_computed(value),
+        }
+    }
+    if !values.iter().any(|value| has_part(value, &is_computed)) {
+        return false;
+    }
+    let spreads = spread_sources(list, evaluator, consts);
+    let sources = source_elements(list, evaluator, consts);
+    if spreads.len() != values.len() || sources.len() != values.len() {
+        return true;
+    }
+    values.iter().enumerate().any(|(index, value)| {
+        let is_found = is_computed(value)
+            && (spreads[index].is_some_and(|spread| consts.scope().names_import(spread))
+                || sources[index]
+                    .is_some_and(|source| outside_call(value, source, true, consts).is_some()));
+        !is_found && has_part(value, &is_computed)
+    })
+}
+
+/// Whether `value` names no declaration: what isn't known, a call, or a dynamic value.
+pub(super) fn is_no_reference(value: &Value<'_>) -> bool {
+    value.is_dynamic()
+        || value.is_computed_unread()
+        || matches!(value, Value::Reference { kind: RefKind::TypedModule, .. })
+}
+
 /// The call `source` of a function whose `value` this file doesn't show, and
 /// what ngtsc takes it to give. `modules`: where a `ModuleWithProviders` can be.
 pub(super) fn outside_call<'a>(
@@ -368,7 +411,7 @@ pub(super) fn outside_call<'a>(
     modules: bool,
     consts: &StringConsts<'a>,
 ) -> Option<(&'a CallExpression<'a>, OutsideCall)> {
-    if !value.is_dynamic() && !value.is_computed_import() {
+    if !is_no_reference(value) {
         return None;
     }
     let Expression::CallExpression(call) = self::source(source, consts) else { return None };
@@ -732,41 +775,9 @@ fn block_dependencies<'a>(expr: &'a Expression<'a>, name: &str) -> Option<&'a Ex
 pub(super) struct Trail {
     pub block: Option<String>,
     pub indices: std::vec::Vec<usize>,
-    /// Whether the list can have a `ModuleWithProviders`, which ngtsc then reads from the type of
-    /// a function.
-    pub modules: bool,
 }
 
 impl Trail {
-    /// Whether ngtsc has the same `value` here in `list`, whatever the other
-    /// files are. The evaluator gives a dynamic value to what it can't read,
-    /// which ngtsc may; only what ngtsc can't read either is one there too.
-    pub fn is_certain<'a>(
-        &self,
-        value: &Value<'a>,
-        list: &'a Expression<'a>,
-        evaluator: &Evaluator<'_, 'a>,
-    ) -> bool {
-        match value {
-            Value::Dynamic | Value::Function(_) | Value::Forward(_) => {
-                self.with_keys(|keys| self.tracer(evaluator).is_certain(list, keys))
-            }
-            value => !value.is_dynamic() && !value.is_import(),
-        }
-    }
-
-    /// Whether ngtsc has no value here in `list` for `value`, which a call of a function of another
-    /// file gives, as in `f().x` or `...f()`.
-    pub fn is_dynamic_call<'a>(
-        &self,
-        value: &Value<'a>,
-        list: &'a Expression<'a>,
-        evaluator: &Evaluator<'_, 'a>,
-    ) -> bool {
-        value.is_computed_import()
-            && self.with_keys(|keys| self.tracer(evaluator).is_certain(list, keys))
-    }
-
     /// `error` with why ngtsc can't tell the value here in `list`.
     #[cold]
     pub fn traced<'a>(
@@ -775,18 +786,11 @@ impl Trail {
         list: &'a Expression<'a>,
         evaluator: &Evaluator<'_, 'a>,
     ) -> FatalError {
-        let trace = self.with_keys(|keys| self.tracer(evaluator).trace(list, keys, error.span));
-        error.with_related(trace)
-    }
-
-    fn with_keys<T>(&self, read: impl FnOnce(&[&str]) -> T) -> T {
         let indices: std::vec::Vec<_> = self.indices.iter().map(ToString::to_string).collect();
-        let keys = self.block.iter().chain(&indices).map(String::as_str);
-        read(&keys.collect::<std::vec::Vec<_>>())
-    }
-
-    fn tracer<'e, 's, 'a>(&self, evaluator: &'e Evaluator<'s, 'a>) -> Tracer<'e, 's, 'a> {
-        Tracer { evaluator, modules: self.modules }
+        let keys: std::vec::Vec<_> =
+            self.block.iter().chain(&indices).map(String::as_str).collect();
+        let trace = Tracer { evaluator }.trace(list, &keys, error.span);
+        error.with_related(trace)
     }
 }
 
@@ -818,14 +822,14 @@ pub fn component_import_errors<'a>(
 ) -> (std::vec::Vec<OxcDiagnostic>, LocalImports<'a>) {
     let deferred = config_property(config, "deferredImports");
     let mut check = ImportsCheck {
-        evaluator: Evaluator::this_file(consts),
+        evaluator: with_this_file(consts, true),
         consts,
         message: IMPORTS_MESSAGE,
         errors: std::vec::Vec::new(),
         classes: std::vec::Vec::new(),
         named: deferred.map(|_| std::vec::Vec::new()),
         field: None,
-        trail: Trail { modules: true, ..Trail::default() },
+        trail: Trail::default(),
     };
     if let Some(imports) = config_property(config, "imports") {
         check.check(imports);
@@ -864,7 +868,7 @@ pub fn schemas_error<'a>(
     context: &str,
     consts: &StringConsts<'a>,
 ) -> Option<FatalError> {
-    let evaluator = Evaluator::this_file(consts);
+    let evaluator = Evaluator::this_file(consts).without_guesses();
     let value = evaluator.evaluate(expr);
     let whole = &value;
     let error = |message: &str, value: &Value<'a>| {
@@ -881,13 +885,13 @@ pub fn schemas_error<'a>(
             Value::Reference { kind: RefKind::Import { local, namespace, .. }, .. } => {
                 is_angular(local.or(*namespace))
             }
-            value => Trail::default().is_certain(value, expr, &evaluator),
+            value => value.is_known(),
         };
         return is_known
             .then(|| error(&format!("{context}.schemas must be an array"), &value))
             .flatten();
     };
-    for (index, schema) in schemas.iter().enumerate() {
+    for schema in schemas {
         match schema {
             Value::Reference { name, kind: RefKind::Import { local, namespace, .. } } => {
                 // Another file may export one of Angular's.
@@ -899,13 +903,7 @@ pub fn schemas_error<'a>(
                     return error(&message, schema);
                 }
             }
-            schema
-                if schema.is_dynamic()
-                    && !(Trail { indices: vec![index], ..Trail::default() })
-                        .is_certain(schema, expr, &evaluator) =>
-            {
-                return None;
-            }
+            schema if !schema.is_known() => return None,
             _ => return error(&format!("{context}.schemas must be an array of schemas"), &value),
         }
     }

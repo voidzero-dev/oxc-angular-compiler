@@ -1,0 +1,512 @@
+//! Metadata that is computed from what other files have. ngtsc reads the whole program, and has an
+//! error for a value of a wrong type and for one that it can't tell. One file doesn't show what an
+//! import is, and what a function, spread or condition makes of it: an error is only right here when
+//! ngtsc has it whatever the other files are. The programs without an error are those of ngtsc
+//! 19.2.17, 20.3.0, 21.2.0 and 22.3.4.
+#![cfg(feature = "cross_file_elision")]
+
+use oxc_allocator::Allocator;
+use oxc_angular_compiler::{
+    CompilationMode, TransformOptions, TransformResult, transform_angular_file,
+};
+use oxc_diagnostics::Severity;
+use tempfile::TempDir;
+
+const ANGULAR: &str = "import {Component, Directive, HostBinding, HostListener, Input, NgModule, \
+                       Pipe, ViewChild, forwardRef} from '@angular/core';\n";
+
+const DEP: &str = "import {Directive, NgModule, forwardRef} from '@angular/core';
+@Directive({selector: '[d]'}) export class Dep {}
+@Directive({selector: '[o]'}) export class Other {}
+@NgModule({}) export class Mod { static forRoot(): any { return {ngModule: Mod, providers: []}; } }
+@NgModule({}) export class Plain {}
+export const LIST = [Dep, Other], MODS = [Mod, Plain], NAMES = ['x', 'y'], NAME = 'x', ON = true;
+export const OBJ = {list: LIST, dep: Dep, mods: {all: MODS}, name: NAME, names: NAMES};
+export const LAZY = forwardRef(() => Dep), HOST = {title: 'x'};
+export function num(value: string): number { return Number(value); }
+export enum Text { A = 'x', B = 'y' }
+export class Base { static list = LIST; static mods() { return MODS; } static names = NAMES; }
+export function id(value: any): any { return value; }
+export function list() { return LIST; }
+export function listOf(...values: any[]): any[] { return [...values]; }
+export function pick(which: boolean, a: any, b: any = Other): any { return which ? a : b; }
+";
+
+const NAMES_IN_DEP: &str = "Dep, Other, Mod, Plain, LIST, MODS, NAMES, NAME, ON, OBJ, LAZY, HOST, \
+                            num, Text, Base, id, list, listOf, pick";
+
+/// Classes with a selector, for `imports: $` of a component and `declarations: $` of a module.
+const CLASSES: [(&str, &str); 39] = [
+    ("", "LIST"),
+    ("", "[LIST, Dep]"),
+    ("", "[...LIST, Dep]"),
+    ("", "[...LIST, ...[Dep, [...LIST]]]"),
+    ("", "OBJ.list"),
+    ("", "OBJ['list']"),
+    ("", "[OBJ.dep, LIST[1]]"),
+    ("", "[...OBJ.list]"),
+    ("", "Base.list"),
+    ("", "[...Base.list]"),
+    ("", "list()"),
+    ("", "[list()]"),
+    ("", "[...list(), Dep]"),
+    ("", "id(LIST)"),
+    ("", "[id(Dep), ...id([Other])]"),
+    ("", "[id(id)(Dep)]"),
+    ("", "listOf(Dep, ...LIST)"),
+    ("", "[pick(true, Dep), pick(false, Dep)]"),
+    ("", "ON ? LIST : []"),
+    ("", "ON && LIST"),
+    ("", "[ON ? Dep : Other]"),
+    ("", "[...(ON ? LIST : [Dep])]"),
+    ("", "[...(ON && LIST)]"),
+    ("", "[LAZY]"),
+    ("", "[forwardRef(() => OBJ.dep)]"),
+    ("", "[...{...OBJ}.list]"),
+    ("", "LIST.slice()"),
+    ("", "LIST.concat(OBJ.list)"),
+    ("", "[...LIST.concat([Dep])]"),
+    ("", "(LIST as any)!"),
+    ("const L = [Dep, ...LIST];", "[L, ...L]"),
+    ("const L = {...OBJ, more: LIST};", "[...L.list, L.more]"),
+    ("const {list: L, dep} = OBJ;", "[...L, dep]"),
+    ("const [first, ...rest] = [LIST, Dep];", "[first]"),
+    ("function f(): any { return LIST; }", "[f(), ...f()]"),
+    ("function f(l: any = LIST): any { return [...l, Dep]; }", "[...f(), ...f([Dep])]"),
+    ("function f(...l: any[]): any { return ON ? [...l, id(l)] : LIST; }", "f(Dep, Other)"),
+    ("class K { static l = [...LIST]; static m() { return K.l; } }", "[K.l, ...K.m()]"),
+    ("enum E { A = 1 }", "E.A === 1 ? [...LIST] : [Dep]"),
+];
+
+/// NgModules, for `imports: $` and `exports: $` of a module.
+const MODULES: [(&str, &str); 12] = [
+    ("", "MODS"),
+    ("", "[...MODS]"),
+    ("", "[Mod.forRoot(), Plain]"),
+    ("", "[id(Mod.forRoot())]"),
+    ("", "[id(Mod).forRoot()]"),
+    ("", "[...Base.mods()]"),
+    ("", "[OBJ.mods.all]"),
+    ("", "[{ngModule: Mod}, {...{ngModule: Plain}}]"),
+    ("", "[{ngModule: id(Mod)}]"),
+    ("", "[ON ? Mod.forRoot() : Plain]"),
+    ("function f(): any { return Mod.forRoot(); }", "[f()]"),
+    ("function f(m: any): any { return {ngModule: m, providers: []}; }", "[f(Mod), f(id(Plain))]"),
+];
+
+/// A string.
+const STRINGS: [(&str, &str); 12] = [
+    ("", "NAME"),
+    ("", "`${NAME}-y`"),
+    ("", "NAME + 'y'"),
+    ("", "NAMES[0]"),
+    ("", "OBJ.name"),
+    ("", "Text.A + Text.B"),
+    ("", "id(NAME)"),
+    ("", "id({n: `${NAME}`}).n"),
+    ("", "ON ? NAME : 'y'"),
+    ("", "ON && NAME"),
+    (
+        "function f(n = NAME): string { return `${n}${f2(NAME)}`; }\nfunction f2(n: any) { return n; }",
+        "f()",
+    ),
+    ("class K { static n = NAME; }", "K.n"),
+];
+
+/// Names of inputs, for `inputs: $`.
+const LISTS_OF_NAMES: [(&str, &str); 10] = [
+    ("", "NAMES"),
+    ("", "[...NAMES]"),
+    ("", "[NAME, `${NAMES[1]}`]"),
+    ("", "[{name: NAME, transform: num}, {name: 'y', alias: id('z')}]"),
+    ("", "[{...{name: 'x'}, required: ON}]"),
+    ("", "OBJ.names"),
+    ("", "listOf(...NAMES)"),
+    ("", "Base.names.concat(id(['z']))"),
+    ("function f(): any { return [...NAMES]; }", "f()"),
+    ("const L = ON ? NAMES : [];", "[...L]"),
+];
+
+/// Every field with every value for it: the source after the imports.
+fn programs() -> Vec<String> {
+    let mut programs = Vec::new();
+    let mut add = |values: &[(&str, &str)], fields: &[&str]| {
+        for (declarations, value) in values {
+            for field in fields {
+                programs.push(format!("{declarations}\n{}\n", field.replace('$', value)));
+            }
+        }
+    };
+    add(
+        &CLASSES,
+        &[
+            "@Component({selector: 'a', template: '<i d></i>', imports: $}) export class A {}",
+            "@Component({selector: 'a', template: '', providers: $}) export class A {}",
+        ],
+    );
+    add(
+        &MODULES,
+        &["@NgModule({imports: $}) export class A {}", "@NgModule({exports: $}) export class A {}"],
+    );
+    add(
+        &STRINGS,
+        &[
+            "@Directive({selector: $, exportAs: $}) export class A {}",
+            "@Component({selector: 'a', template: $, styles: [$]}) export class A {}",
+            "@Directive({selector: 'a', host: {title: $, [$]: 'z'}}) export class A {}",
+            "@Pipe({name: $}) export class A { transform() {} }",
+            "@Directive({selector: 'a'}) export class A { @Input($) a: any; @HostBinding($) b: any; }",
+            "@Directive({selector: 'a'}) export class A { @HostListener($, [$]) a() {} @ViewChild($) b: any; }",
+        ],
+    );
+    add(
+        &LISTS_OF_NAMES,
+        &["@Directive({selector: 'a', inputs: $}) export class A { x: any; y: any; z: any; }"],
+    );
+    programs
+}
+
+/// The result for `source` as `a.ts`, next to `files`, with the names that `dep.ts` exports.
+fn transform(files: &[(&str, &str)], source: &str, options: &TransformOptions) -> TransformResult {
+    let dir = TempDir::new().unwrap();
+    for (name, text) in files {
+        std::fs::write(dir.path().join(name), text).unwrap();
+    }
+    let source = format!("{ANGULAR}import {{{NAMES_IN_DEP}}} from './dep';\n{source}");
+    let path = dir.path().join("a.ts");
+    let allocator = Allocator::default();
+    transform_angular_file(&allocator, path.to_str().unwrap(), &source, Some(options), None)
+}
+
+fn modes() -> [TransformOptions; 2] {
+    [CompilationMode::Full, CompilationMode::Partial].map(|compilation_mode| TransformOptions {
+        compilation_mode,
+        resolve_imported_values: true,
+        ..Default::default()
+    })
+}
+
+#[test]
+fn what_is_computed_from_other_files_is_read() {
+    for source in programs() {
+        for options in modes() {
+            let result = transform(&[("dep.ts", DEP)], &source, &options);
+            // A partial declaration can miss what a class is.
+            let is_fine = match options.compilation_mode {
+                CompilationMode::Full => result.diagnostics.is_empty(),
+                CompilationMode::Partial => !result.has_errors(),
+            };
+            assert!(is_fine, "{source}{:?}", result.diagnostics);
+        }
+    }
+}
+
+/// The same when the file isn't found, for example since only ngtsc is told where it is.
+#[test]
+fn what_is_computed_from_a_file_that_is_not_found_is_no_error() {
+    for source in programs() {
+        for options in modes() {
+            let result = transform(&[], &source, &options);
+            assert!(!result.has_errors(), "{source}{:?}", result.diagnostics);
+        }
+    }
+}
+
+const MORE: &str = "export const arrow = (): any => 1;
+export function two(): any { const a = 1; return a; }
+export namespace Space { export const list = [1]; }
+export declare const typed: string;
+export interface Shape {}
+";
+
+/// Values that ngtsc 22.3.4 has these errors for: a class with `$`, and for each value the error,
+/// without what is the same for all.
+const INVALID: [(&str, &str, &[(&str, &str)]); 4] = [
+    (
+        "@Component({selector: 'a', template: '', imports: $}) export class A {}",
+        "'imports' must be an array of components, directives, pipes, or NgModules. Value ",
+        &[
+            ("two()", "could not be determined statically."),
+            ("[two()]", "could not be determined statically."),
+            ("[...two()]", "could not be determined statically."),
+            ("[arrow()]", "could not be determined statically."),
+            ("gone", "could not be determined statically."),
+            ("[OBJ.gone]", "is of type 'undefined'."),
+            ("[id(NAME)]", "is of type 'string'."),
+            ("[id(1)]", "is of type 'number'."),
+            ("LIST.length", "is of type 'number'."),
+            ("data", "could not be determined statically."),
+            ("[Space.list]", "could not be determined statically."),
+            ("[ON ? NAME : Dep]", "is of type 'string'."),
+            ("pick(false, LIST)", "is a reference to 'Other'."),
+            ("Dep", "is a reference to 'Dep'."),
+            ("Base.gone", "is of type 'undefined'."),
+            ("[LIST[2]]", "is of type 'undefined'."),
+        ],
+    ),
+    (
+        "@NgModule({imports: $}) export class A {}",
+        "",
+        &[
+            (
+                "two()",
+                "Expected array when reading the NgModule.imports of A Value could not be determined statically.",
+            ),
+            (
+                "[id(NAME)]",
+                "Value at position 0 in the NgModule.imports of A is not a reference Value is of type 'string'.",
+            ),
+            (
+                "[pick(true, NAME)]",
+                "Value at position 0 in the NgModule.imports of A is not a reference Value is of type 'string'.",
+            ),
+            (
+                "gone",
+                "Expected array when reading the NgModule.imports of A Value could not be determined statically.",
+            ),
+            (
+                "[Space.list]",
+                "Value at position 0 in the NgModule.imports of A is not a reference Value could not be determined statically.",
+            ),
+            (
+                "OBJ.mods",
+                "Expected array when reading the NgModule.imports of A Value is of type '{ all: Array }'.",
+            ),
+        ],
+    ),
+    (
+        "@Directive({selector: $}) export class A {}",
+        "selector must be a string Value ",
+        &[
+            ("NAMES", "is of type '[string, string]'."),
+            ("id(Dep)", "is a reference to 'Dep'."),
+            ("two()", "could not be determined statically."),
+            ("`${two()}`", "could not be determined statically."),
+            ("`${LIST}`", "could not be determined statically."),
+            ("NAME + OBJ", "could not be determined statically."),
+            ("gone", "could not be determined statically."),
+            ("more.gone", "is of type 'undefined'."),
+            ("goneToo", "could not be determined statically."),
+            ("typed", "is a reference to 'typed'."),
+            ("Text.A || arrow()", "could not be determined statically."),
+            ("ON", "is of type 'boolean'."),
+            ("data.x", "could not be determined statically."),
+            ("Text", "is of type '{ A: Text; B: Text }'."),
+        ],
+    ),
+    (
+        "@Directive({selector: 'a', inputs: $}) export class A { x: any; }",
+        "",
+        &[
+            (
+                "two()",
+                "Failed to resolve @Directive.inputs to an array Value could not be determined statically.",
+            ),
+            (
+                "[...NAME]",
+                "@Directive.inputs array can only contain strings or object literals Value could not be determined statically.",
+            ),
+            (
+                "[{name: 1}]",
+                "Value at position 0 of @Directive.inputs array must have a \"name\" property Value is of type 'number'.",
+            ),
+            (
+                "[{name: NAME, transform: arrow}]",
+                "Input transform must be a function Value could not be determined statically.",
+            ),
+            (
+                "[{name: NAME, transform: OBJ.gone}]",
+                "Transform of value at position 0 of @Directive.inputs array must be a function Value is of type 'undefined'.",
+            ),
+            (
+                "[Dep]",
+                "@Directive.inputs array can only contain strings or object literals Value is a reference to 'Dep'.",
+            ),
+            (
+                "[...two()]",
+                "@Directive.inputs array can only contain strings or object literals Value could not be determined statically.",
+            ),
+            (
+                "gone",
+                "Failed to resolve @Directive.inputs to an array Value could not be determined statically.",
+            ),
+            ("NAME", "Failed to resolve @Directive.inputs to an array Value is of type 'string'."),
+            (
+                "[LIST]",
+                "@Directive.inputs array can only contain strings or object literals Value is of type '[Dep, Other]'.",
+            ),
+            (
+                "Space.list",
+                "Failed to resolve @Directive.inputs to an array Value could not be determined statically.",
+            ),
+            (
+                "[typed]",
+                "@Directive.inputs array can only contain strings or object literals Value is a reference to 'typed'.",
+            ),
+        ],
+    ),
+];
+
+#[test]
+fn a_value_that_ngtsc_has_an_error_for_is_an_error() {
+    let files = [("dep.ts", DEP), ("more.ts", MORE), ("data.json", r#"{"x": "y"}"#)];
+    for (class, prefix, values) in INVALID {
+        for (value, error) in values {
+            let source = format!(
+                "import {{arrow, two, Space, typed, gone, Shape}} from './more';\n\
+                 import * as more from './more';\nimport goneToo = more.goneToo;\n\
+                 import data from './data.json';\n{}\n",
+                class.replace('$', value)
+            );
+            for options in modes() {
+                let result = transform(&files, &source, &options);
+                let [found] = &result.diagnostics[..] else {
+                    panic!("{source}{:?}", result.diagnostics)
+                };
+                assert_eq!(found.severity, Severity::Error, "{source}");
+                assert_eq!(found.message, format!("{prefix}{error}"), "{source}");
+            }
+        }
+    }
+}
+
+/// The ways to a value of `b.ts`: what it has, the import, and an expression for the value `'z'`
+/// of ngtsc 22.3.4, with `esModuleInterop`.
+const WAYS: [(&str, &str, &str); 24] = [
+    ("const o = {a: 'z'}; export = o;", "import * as b from './b';", "b.a"),
+    ("const o = {a: 'z'}; export = o;", "import * as b from './b';", "{...b}.a"),
+    ("const o = {a: 'z'}; export = o;", "import b from './b';", "b.a"),
+    ("const o = {a: 'z'}; export = o;", "import b = require('./b');", "b.a"),
+    ("const s = 'z'; export = s;", "import * as b from './b';", "b"),
+    ("const s = 'z'; export = s;", "import * as b from './b';", "`${b}`"),
+    ("const s = 'z'; export = s;", "import b = require('./b'); const c = {d: b};", "c.d"),
+    ("const l = ['z']; export = l;", "import b = require('./b');", "b[0]"),
+    ("const l = ['z']; export = l;", "import * as b from './b';", "[...b][0]"),
+    ("function f(a: any) { return a; } export = f;", "import * as b from './b';", "b('z')"),
+    ("class N { static a = 'z'; } export = N;", "import * as b from './b';", "b.a"),
+    ("enum N { A = 'z' } export = N;", "import * as b from './b';", "`${b.A}`"),
+    ("export const a = 'z';", "import b = require('./b');", "b.a"),
+    ("export const o = {a: 'z'};", "import b = require('./b');", "{...b}.o.a"),
+    ("export const a = 'z';", "import * as b from './b'; import a = b.a;", "a"),
+    ("export const a = 'z';", "import b = require('./b'); import a = b.a;", "a"),
+    ("export class K { static a = 'z'; }", "import * as b from './b'; import K = b.K;", "K.a"),
+    (
+        "export function f(a: any) { return a; }",
+        "import * as b from './b'; import f = b.f;",
+        "f('z')",
+    ),
+    ("export * as b from './b'; export const a = 'z';", "import {b} from './b';", "b.a"),
+    (
+        "export * as b from './b'; export const a = 'z';",
+        "import * as c from './b'; import a = c.b.a;",
+        "a",
+    ),
+    ("namespace N { export const c = 'z'; } export import a = N.c;", "import {a} from './b';", "a"),
+    ("export const a = () => 'z', o = {a: 'z', f: a};", "import {o} from './b';", "o.a"),
+    ("export const l = ['z', () => 1];", "import {l} from './b';", "[...l][0]"),
+    ("const a = 'z'; export {a as default};", "import {default as b} from './b';", "b"),
+];
+
+#[test]
+fn a_value_is_read_however_its_module_is_written() {
+    for (module, import, value) in WAYS {
+        let source = format!("{import}\n@Directive({{exportAs: {value}}}) export class A {{}}\n");
+        for options in modes() {
+            let result = transform(&[("b.ts", module), ("dep.ts", DEP)], &source, &options);
+            assert!(result.diagnostics.is_empty(), "{module}\n{source}{:?}", result.diagnostics);
+            let code: String = result.code.chars().filter(|c| !c.is_whitespace()).collect();
+            assert!(code.contains(r#"exportAs:["z"]"#), "{module}\n{source}{code}");
+        }
+        // One that isn't found.
+        for options in modes() {
+            let result = transform(&[], &source, &options);
+            assert!(!result.has_errors(), "{module}\n{source}{:?}", result.diagnostics);
+        }
+    }
+}
+
+/// A function of another file returns what this one passes: its classes keep their names.
+#[test]
+fn a_class_that_another_file_returns_has_its_name() {
+    let source = "@Directive({selector: '[l]'}) export class Local {}\n\
+                  @Directive({selector: '[h]', hostDirectives: [id(Local), ...listOf(Dep)]}) \
+                  export class Host {}\n\
+                  @Component({selector: 'a', template: '<i l></i>', imports: [id(Local), \
+                  listOf([Local])]}) export class A {}\n\
+                  @NgModule({imports: listOf(id(Local), A), exports: [id(A)]}) export class M {}\n";
+    for options in modes() {
+        let result = transform(&[("dep.ts", DEP)], source, &options);
+        assert!(result.diagnostics.is_empty(), "{:?}", result.diagnostics);
+        let code: String = result.code.chars().filter(|c| !c.is_whitespace()).collect();
+        let expected = match options.compilation_mode {
+            CompilationMode::Full => [
+                "ɵɵHostDirectivesFeature([Local,Dep])",
+                "dependencies:i0.ɵɵgetComponentDepsFactory(A,[id(Local),listOf([Local])])",
+                "ɵɵdefineInjector({})",
+                "{imports:[Local,A],exports:[A]}",
+            ],
+            CompilationMode::Partial => [
+                "hostDirectives:[{directive:Local},{directive:Dep}]",
+                "dependencies:[{kind:\"directive\",type:Local,selector:\"[l]\"}]",
+                "ngImport:i0,type:M});}",
+                "type:M,imports:[Local,A],exports:[A]",
+            ],
+        };
+        for expected in expected {
+            assert!(code.contains(expected), "{expected}\n{code}");
+        }
+    }
+}
+
+/// A name that this file doesn't declare can be a variable of another script, with any value.
+#[test]
+fn a_name_of_another_script_is_no_error() {
+    for (class, field) in [
+        ("@Component({selector: 'a', template: '', imports: EXPR}) export class A {}", None),
+        ("@NgModule({imports: EXPR, declarations: EXPR, schemas: EXPR}) export class A {}", None),
+        (
+            "@Directive({selector: 'a', hostDirectives: EXPR}) export class A {}",
+            Some("@Directive.hostDirectives"),
+        ),
+        ("@Directive({selector: 'a', inputs: EXPR}) export class A {}", Some("@Directive.inputs")),
+        (
+            "@Directive({selector: 'a', outputs: EXPR}) export class A {}",
+            Some("@Directive.outputs"),
+        ),
+        ("@Directive({selector: 'a', host: {...EXPR}}) export class A {}", Some("@Directive.host")),
+        ("@Directive({selector: `${EXPR}`}) export class A {}", Some("@Directive.selector")),
+        ("@Component({template: EXPR.t}) export class A {}", Some("@Component.template")),
+        (
+            "@Component({template: '', styles: [EXPR()]}) export class A {}",
+            Some("@Component.styles"),
+        ),
+        (
+            "@Component({template: '', encapsulation: EXPR.x}) export class A {}",
+            Some("@Component.encapsulation"),
+        ),
+        ("@Pipe({name: EXPR + 'x'}) export class A { transform() {} }", Some("@Pipe.name")),
+        ("@Directive({}) export class A { @Input(EXPR) a: any; }", Some("@Input")),
+        ("@Directive({}) export class A { @HostBinding(EXPR.x) a: any; }", Some("@HostBinding")),
+        ("@Directive({}) export class A { @HostListener(EXPR()) a() {} }", Some("@HostListener")),
+    ] {
+        let source = format!("{}\n", class.replace("EXPR", "EXTRA"));
+        for options in modes() {
+            let result = transform(&[("dep.ts", DEP)], &source, &options);
+            // A partial declaration tells what a class is.
+            let found = result.diagnostics.iter().map(|d| (d.severity, d.message.to_string()));
+            let found: Vec<_> = found
+                .filter(|(severity, message)| {
+                    options.compilation_mode == CompilationMode::Full
+                        || *severity == Severity::Error
+                        || !message.starts_with("Could not read what ")
+                })
+                .collect();
+            let expected = field.map(|field| {
+                let message =
+                    format!("{field} depends on 'EXTRA', which is declared outside of the file.");
+                (Severity::Warning, message)
+            });
+            assert_eq!(found, Vec::from_iter(expected), "{source}");
+        }
+    }
+}

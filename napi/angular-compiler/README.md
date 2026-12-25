@@ -95,11 +95,8 @@ It does not look at the disk again: call its `evict(path)` when the content of a
 script changes, and its `clear()` when a file is created or deleted, or for a
 `package.json`.
 
-It follows the `import` and `export` declarations of ES modules. Three kinds of constants
-that Angular's compiler reads are an error (NG1010) where it needs the value: one that a
-module gets from `import x = require('./y')`, the object that `import * as x` gets from
-a file with `export =`, and a global one (`declare const` in a `.d.ts` file that is not
-imported), which only the whole program has.
+It follows the `import` and `export` declarations of ES modules, `export =` and
+`import x = require('./y')`. See [Errors](#errors) for what it can't tell.
 
 #### Errors
 
@@ -110,6 +107,20 @@ Compile errors are in the `errors` of a result (`OxcError[]`), not thrown. The
 An error that Angular's compiler has a code for carries it: `code.name` is
 `NG2008` for a template or stylesheet that is not found. It is `null` for others,
 like syntax errors.
+
+A value of a wrong type, and one that can't be determined statically, are errors
+(NG1010) when they are for Angular's compiler, whatever the other files of the program
+are. A field that needs one value, like `selector` or `inputs`, gets a warning when this
+can't be told, and the class is compiled as if the field was not there:
+
+- the module that the value is imported from is not found, or can't be read. With a
+  `tsconfigPath`, an import of a relative path that has no file is an error;
+- the value is a function in an object or list of another module;
+- the file neither declares nor imports a name: another script of the program can;
+- the value is too large, or a text that is no valid Unicode (`'\uD800'`).
+
+Without `resolveImportedValues`, an import in such a field is an error that names the
+option.
 
 A constant or function that needs its own value, like `const LIST = [A, ...LIST]`, ends
 Angular's compiler with a `RangeError`. Here the decorator that reads it has that error

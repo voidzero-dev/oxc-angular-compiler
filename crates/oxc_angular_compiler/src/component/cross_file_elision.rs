@@ -309,8 +309,24 @@ impl ImportValueResolver for ParsedFileResolver {
         self.inner.upgrade()?.export_values_of(module)
     }
 
+    fn own_file(&self) -> Option<String> {
+        Some(self.inner.upgrade()?.own_file(&self.from_file))
+    }
+
+    fn reads_own_file(&self) -> bool {
+        self.inner.upgrade().is_some_and(|inner| inner.reads_own_file(&self.from_file))
+    }
+
     fn lacks(&self, module: &str, name: &str) -> bool {
         self.inner.upgrade().is_some_and(|inner| inner.lacks(module, name, &self.from_file))
+    }
+
+    fn assigned(&self, module: &str) -> Option<StaticValue> {
+        self.inner.upgrade()?.assigned(module, &self.from_file)
+    }
+
+    fn is_module(&self, module: &str) -> bool {
+        self.inner.upgrade().is_some_and(|inner| inner.has_exports(module, &self.from_file))
     }
 
     fn member(&self, target: &ForeignRef, key: &str) -> Option<StaticValue> {
@@ -380,8 +396,24 @@ impl ImportValueResolver for CrossFileResolver {
         self.inner.export_values_of(module)
     }
 
+    fn own_file(&self) -> Option<String> {
+        Some(self.inner.own_file(&self.from_file))
+    }
+
+    fn reads_own_file(&self) -> bool {
+        self.inner.reads_own_file(&self.from_file)
+    }
+
     fn lacks(&self, module: &str, name: &str) -> bool {
         self.inner.lacks(module, name, &self.from_file)
+    }
+
+    fn assigned(&self, module: &str) -> Option<StaticValue> {
+        self.inner.assigned(module, &self.from_file)
+    }
+
+    fn is_module(&self, module: &str) -> bool {
+        self.inner.has_exports(module, &self.from_file)
     }
 
     fn member(&self, target: &ForeignRef, key: &str) -> Option<StaticValue> {
@@ -1045,8 +1077,10 @@ impl Inner {
         if import_source == "@angular/core" && CORE_FUNCTIONS.contains(&import_name) {
             return Some(reference(String::new(), vec![import_name.to_string()]));
         }
-        let file = self.value_module(&path_text(from_file), import_source)?;
-        self.export_value_at(&file, import_name)
+        match self.value_module(&path_text(from_file), import_source) {
+            Some(file) => self.export_value_at(&file, import_name),
+            None => self.no_module(from_file, import_source),
+        }
     }
 
     /// The file that the module `spec`, as the file `from` writes it, has its
@@ -1231,20 +1265,14 @@ impl Inner {
     /// `ResolvedModule.getExports()`): each name with the value it resolves
     /// to, or `None` for one that can't be read statically — ngtsc keeps those
     /// as `DynamicValue`s in the object rather than dropping the key. `None` for a
-    /// file without exports that is no ES module, or that has an `export =`.
+    /// file without exports that is no ES module, or when not all of them can be read
+    /// (see [`Self::has_every_export`]).
     fn export_values_of(&self, module: &ForeignRef) -> Option<Vec<(String, Option<StaticValue>)>> {
         let names = self.export_names_at(&module.file);
-        if names.is_empty() {
-            let is_module = self.parsed_file(&module.file)?.with(|_, program, _| {
-                let mut body = program.body.iter();
-                body.any(|stmt| {
-                    stmt.is_module_declaration()
-                        && !matches!(stmt, Statement::TSExportAssignment(_))
-                })
-            });
-            if !is_module {
-                return None;
-            }
+        if !self.has_every_export(&module.file)
+            || (names.is_empty() && !self.is_module(&module.file)?)
+        {
+            return None;
         }
         let values = names.into_iter().map(|name| {
             let value = self.export_value_at(&module.file, &name);
@@ -1301,11 +1329,21 @@ impl Inner {
         })
     }
 
+    /// What `from_file` imports from `import_source`, for which no file was found: nothing that has
+    /// a value, or `None` when TypeScript can find one.
+    fn no_module(&self, from_file: &Path, import_source: &str) -> Option<StaticValue> {
+        self.modules.finds_all(from_file.parent()?, import_source).then_some(StaticValue::Dynamic)
+    }
+
     /// The value `name` binds to in `file`, direct or through re-exports.
     fn export_value_at(&self, file: &str, name: &str) -> Option<StaticValue> {
         let (mut file, mut name) = (file.to_string(), name.to_string());
         let mut seen = FxHashSet::default();
         while seen.insert((file.clone(), name.clone())) {
+            if self.value_facts(&file)?.is_assigned() || file.ends_with(".json") {
+                // The import of a default is `export = X` itself with `esModuleInterop`.
+                return self.assigned_in(&file).filter(|_| name == "default");
+            }
             let (exporting, export) = self.value_export(&file, &name)?;
             let (source, original) = match export.re_export_source {
                 // `export * as ns`: an object of the module's exports.
@@ -1330,14 +1368,21 @@ impl Inner {
                     }
                 }
             };
-            let next = self.value_module(&exporting, &source)?;
+            let Some(next) = self.value_module(&exporting, &source) else {
+                return self.no_module(Path::new(&exporting), &source);
+            };
             match original {
                 Some(original) => (file, name) = (next, original),
-                None => return Some(reference(next, Vec::new())),
+                None => {
+                    return Some(
+                        self.assigned_in(&next).unwrap_or_else(|| reference(next, Vec::new())),
+                    );
+                }
             }
         }
-        // `export {a} from './b'` in `a.ts`, and `export {a} from './a'` in `b.ts`.
-        Some(StaticValue::Circular)
+        // `export {a} from './b'` in `a.ts`, and `export {a} from './a'` in `b.ts`: TypeScript finds
+        // nothing for the name.
+        Some(StaticValue::Dynamic)
     }
 
     /// How `file` exports `name`: itself, or the first `export *` that has it,
@@ -1449,20 +1494,96 @@ impl Inner {
         (found, is_fixed)
     }
 
+    /// See [`ImportValueResolver::own_file`].
+    fn own_file(&self, from_file: &Path) -> String {
+        self.modules.real_path(&path_text(from_file))
+    }
+
+    /// See [`ImportValueResolver::reads_own_file`].
+    fn reads_own_file(&self, from_file: &Path) -> bool {
+        self.value_dependencies.borrow().contains(&self.own_file(from_file))
+    }
+
     /// See [`ImportValueResolver::lacks`].
     fn lacks(&self, import_source: &str, name: &str, from_file: &Path) -> bool {
         self.value_module(&path_text(from_file), import_source)
             .is_some_and(|file| self.file_lacks(&file, name))
     }
 
-    /// Whether `file` can be read and exports no `name`. ngtsc can't tell for a module with an
-    /// `export =`, or of JSON.
+    /// Whether `file` exports no value `name`, as it and the files that it has an `export *` of
+    /// tell: `false` when one of them can't be read, or has an `export =`.
     fn file_lacks(&self, file: &str, name: &str) -> bool {
-        !file.ends_with(".json")
-            && self
-                .value_facts(file)
-                .is_some_and(|facts| facts.shape.as_ref().is_none_or(|shape| !shape.opaque))
-            && self.value_export(file, name).is_none()
+        self.has_every_export(file)
+            && self.value_export(file, name).is_none_or(|(_, export)| {
+                export.value_local.is_none() && export.re_export_source.is_none()
+            })
+    }
+
+    /// Whether `file` and the files that it has an `export *` of can be read, and none has an
+    /// `export =`. A file that isn't there has no exports (see [`Modules::finds_all`]).
+    fn has_every_export(&self, file: &str) -> bool {
+        self.value_facts(file).is_some()
+            && self.export_files(file, |_| false).all(|(file, facts)| {
+                !file.ends_with(".json")
+                    && facts.shape.is_some()
+                    && !facts.is_assigned()
+                    && facts.bindings.stars.iter().all(|source| {
+                        self.value_module(&file, source).map_or_else(
+                            || self.no_module(Path::new(&*file), source).is_some(),
+                            |file| self.value_facts(&file).is_some(),
+                        )
+                    })
+            })
+    }
+
+    /// See [`ImportValueResolver::assigned`].
+    fn assigned(&self, import_source: &str, from_file: &Path) -> Option<StaticValue> {
+        match self.value_module(&path_text(from_file), import_source) {
+            Some(file) => self.assigned_in(&file),
+            None => self.no_module(from_file, import_source),
+        }
+    }
+
+    /// [`Self::assigned`] for the module `file`.
+    fn assigned_in(&self, file: &str) -> Option<StaticValue> {
+        if file.ends_with(".json") {
+            return Some(StaticValue::Dynamic);
+        }
+        let facts = self.value_facts(file)?;
+        if facts.is_assigned() {
+            return self.memoized(file, "export =".to_string(), || {
+                self.parsed_file(file)?.with(|_, program, consts| {
+                    let assigned = program.body.iter().find_map(|stmt| match stmt {
+                        Statement::TSExportAssignment(assigned) => Some(&assigned.expression),
+                        _ => None,
+                    })?;
+                    let evaluator = Evaluator::with_forward_refs(consts).reads_modules();
+                    evaluator.to_static(&evaluator.evaluate(assigned), file)
+                })
+            });
+        }
+        // Declaration files have `declare module`.
+        let has_exports = !facts.exports.is_empty() || !facts.bindings.stars.is_empty();
+        (!has_exports && !is_declaration_file(Path::new(file)) && !self.is_module(file)?)
+            .then_some(StaticValue::Dynamic)
+    }
+
+    /// See [`ImportValueResolver::is_module`].
+    fn has_exports(&self, import_source: &str, from_file: &Path) -> bool {
+        self.value_module(&path_text(from_file), import_source).is_some_and(|file| {
+            !file.ends_with(".json")
+                && self.value_facts(&file).is_some_and(|facts| !facts.is_assigned())
+                && self.is_module(&file) == Some(true)
+        })
+    }
+
+    /// Whether `file` is an ES module.
+    fn is_module(&self, file: &str) -> Option<bool> {
+        self.parsed_file(file)?.with(|_, program, _| {
+            Some(program.body.iter().any(|stmt| {
+                stmt.is_module_declaration() && !matches!(stmt, Statement::TSExportAssignment(_))
+            }))
+        })
     }
 
     /// See [`ImportValueResolver::member`].
@@ -1474,7 +1595,7 @@ impl Inner {
         }
         self.memoized(&target.file, format!("{}.{key}", target.path.join(".")), || {
             self.parsed_file(&target.file)?.with(|allocator, program, consts| {
-                let evaluator = Evaluator::with_forward_refs(consts);
+                let evaluator = Evaluator::with_forward_refs(consts).reads_modules();
                 let object = declaration_value(&evaluator, allocator, program, &target.path)?;
                 evaluator.to_static(&evaluator.follow(object, [key]), &target.file)
             })
@@ -1495,7 +1616,7 @@ impl Inner {
         self.calls.set(calls + 1);
         let value = self.value_within_stack(|| {
             self.parsed_file(&target.file)?.with(|allocator, program, consts| {
-                let evaluator = Evaluator::with_forward_refs(consts);
+                let evaluator = Evaluator::with_forward_refs(consts).reads_modules();
                 let callee = declaration_value(&evaluator, allocator, program, &target.path)?;
                 evaluator.to_static(&evaluator.call_with(&callee, args, budget), &target.file)
             })
@@ -1545,7 +1666,7 @@ impl Inner {
     fn eval_export_uncached(&self, file_path: &str, local: &str) -> Option<StaticValue> {
         let file = self.parsed_file(file_path)?;
         file.with(|allocator, program, consts| {
-            let evaluator = Evaluator::with_forward_refs(consts);
+            let evaluator = Evaluator::with_forward_refs(consts).reads_modules();
             if local == "default" {
                 return self
                     .find_default_expr(&program.body)
@@ -2153,10 +2274,15 @@ impl Inner {
                 // Namespaces can have runtime value; `id` is a BindingIdentifier
                 exports.insert(d.id.name.into_string(), value_info(&d.id.name, false));
             }
-            Declaration::TSExternalModuleDeclaration(_)
-            | Declaration::TSImportEqualsDeclaration(_)
-            | Declaration::TSGlobalDeclaration(_) => {
-                // External modules (string id), import equals, and global — skip
+            // It can stand for a type: an alias is never elided for this.
+            Declaration::TSImportEqualsDeclaration(d) => {
+                let is_type_only = d.import_kind.is_type();
+                exports
+                    .entry(d.id.name.into_string())
+                    .or_insert_with(|| value_info(&d.id.name, is_type_only));
+            }
+            Declaration::TSExternalModuleDeclaration(_) | Declaration::TSGlobalDeclaration(_) => {
+                // External modules (string id) and global — skip
             }
         }
     }

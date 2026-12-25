@@ -942,11 +942,8 @@ pub fn component_errors<'a>(
     let property = |name: &str| config_property(config, name);
     let wrong_type = |expr: &'a Expression<'a>, name: &str, message: &str, value: &Value<'a>| {
         let subject = format!("@Component.{name}");
-        value_error(&subject, || message.to_string(), value, expr.span(), consts).traced(
-            value,
-            expr,
-            &Evaluator::new(consts),
-        )
+        value_error(&subject, || message.to_string(), value, expr.span(), consts)
+            .map(|error| error.traced(value, expr, &Evaluator::new(consts)))
     };
     let mut is_shadow_dom = false;
     for (name, of) in
@@ -959,7 +956,9 @@ pub fn component_errors<'a>(
             }
             Err(value) => {
                 let message = format!("{name} must be a member of {of} enum from @angular/core");
-                return ComponentErrors::fatal(wrong_type(expr, name, &message, &value));
+                if let Some(error) = wrong_type(expr, name, &message, &value) {
+                    return ComponentErrors::fatal(error);
+                }
             }
         }
     }
@@ -998,19 +997,24 @@ pub fn component_errors<'a>(
     let template_error = || -> Option<OxcDiagnostic> {
         if let Some(expr) = property("preserveWhitespaces")
             && let Err(value) = evaluate_boolean(expr, consts)
+            && let message = "preserveWhitespaces must be a boolean"
+            && let Some(error) = wrong_type(expr, "preserveWhitespaces", message, &value)
         {
-            let message = "preserveWhitespaces must be a boolean";
-            return Some(wrong_type(expr, "preserveWhitespaces", message, &value).into());
+            return Some(error.into());
         }
         if let Some(expr) = property("interpolation") {
             let value = Evaluator::new(consts).evaluate(expr);
-            let Some(markers) = interpolation_markers(&value) else {
+            let markers = interpolation_markers(&value);
+            if markers.is_none() {
                 let message = "interpolation must be an array with 2 elements of string type";
-                return Some(wrong_type(expr, "interpolation", message, &value).into());
-            };
+                let value = value.unread_part().unwrap_or(&value);
+                if let Some(error) = wrong_type(expr, "interpolation", message, value) {
+                    return Some(error.into());
+                }
+            }
             // ngtsc throws this instead of reporting it.
             if angular_version.is_some_and(|v| v.reads_interpolation_markers())
-                && let Some(message) = markers.error()
+                && let Some(message) = markers.and_then(|markers| markers.error())
             {
                 return Some(OxcDiagnostic::error(message).with_label(expr.span()));
             }
@@ -1029,7 +1033,7 @@ pub fn component_errors<'a>(
         match Evaluator::new(consts).evaluate(expr) {
             Value::String(_) => None,
             value => {
-                Some(wrong_type(expr, name, &format!("{name} must be a string"), &value).into())
+                wrong_type(expr, name, &format!("{name} must be a string"), &value).map(Into::into)
             }
         }
     };
@@ -1049,7 +1053,7 @@ pub fn component_errors<'a>(
         (Some(expr), None) => style_urls_error(expr, consts),
         (None, Some(expr)) => match Evaluator::new(consts).evaluate(expr) {
             Value::String(_) => None,
-            value => Some(wrong_type(expr, "styleUrl", "styleUrl must be a string", &value)),
+            value => wrong_type(expr, "styleUrl", "styleUrl must be a string", &value),
         },
         (None, None) => None,
     };
@@ -1102,16 +1106,19 @@ fn style_urls_error<'a>(expr: &'a Expression<'a>, consts: &StringConsts<'a>) -> 
     let evaluator = Evaluator::new(consts);
     let error = |expr: &'a Expression<'a>, message: &str, value: &Value<'a>| {
         value_error("@Component.styleUrls", || message.to_string(), value, expr.span(), consts)
-            .traced(value, expr, &evaluator)
+            .map(|error| error.traced(value, expr, &evaluator))
     };
     let Expression::ArrayExpression(array) = expr else {
-        let value = evaluator.evaluate(expr);
-        let is_string_array = matches!(
-            &value,
-            Value::Array(entries) if entries.iter().all(|entry| matches!(entry, Value::String(_)))
-        );
-        return (!is_string_array)
-            .then(|| error(expr, "styleUrls must be an array of strings", &value));
+        let whole = evaluator.evaluate(expr);
+        let mut value = &whole;
+        if let Value::Array(entries) = &whole {
+            let is_wrong = |entry: &Value<'a>| entry.is_known() && entry.as_str().is_none();
+            // With a wrong entry, the value is wrong whatever the unread ones are.
+            if !entries.iter().any(is_wrong) {
+                value = entries.iter().find(|entry| !entry.is_known())?;
+            }
+        }
+        return error(expr, "styleUrls must be an array of strings", value);
     };
     array.elements.iter().find_map(|element| {
         if let ArrayExpressionElement::SpreadElement(spread) = element {
@@ -1120,7 +1127,7 @@ fn style_urls_error<'a>(expr: &'a Expression<'a>, consts: &StringConsts<'a>) -> 
         let element = element.as_expression()?;
         match evaluator.evaluate(element) {
             Value::String(_) => None,
-            value => Some(error(element, "styleUrl must be a string", &value)),
+            value => error(element, "styleUrl must be a string", &value),
         }
     })
 }

@@ -46,16 +46,16 @@ export class CCmp {
 #[test]
 fn an_unreadable_argument_on_a_later_stacked_decorator_is_reported() {
     // A lone surrogate (`'\uD800'`) can't be read. Like on the first decorator, it is
-    // reported instead of compiling a fallback (the member name, no listener, no args).
+    // reported instead of compiling a fallback (the member name, no listener, no args). ngtsc
+    // can read it, so that it is no error, but fails when it writes such an argument.
     for (member, expected) in [
         (
             r"@HostBinding('title') @HostBinding('\uD800') v = 'a';",
-            "@HostBinding's argument must be a string Value could not be determined statically.",
+            "@HostBinding has a value that OXC can't evaluate.",
         ),
         (
             r"@HostListener('click') @HostListener('\uD800') a() {}",
-            "@HostListener's event name argument must be a string Value could not be \
-             determined statically.",
+            "@HostListener has a value that OXC can't evaluate.",
         ),
         (
             r"@HostListener('click') @HostListener('x', ['\uD800']) a(x: any) {}",
@@ -78,5 +78,6 @@ fn an_unreadable_argument_on_a_later_stacked_decorator_is_reported() {
         );
         let messages: Vec<String> = result.diagnostics.iter().map(|d| format!("{d}")).collect();
         assert_eq!(messages, [expected], "`{member}`");
+        assert_eq!(result.has_errors(), expected.starts_with("Failed"), "`{member}`");
     }
 }

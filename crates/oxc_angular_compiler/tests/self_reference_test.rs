@@ -144,24 +144,29 @@ fn diagnostics(path: &str, source: &str, options: &TransformOptions) -> Vec<(Sev
     result.diagnostics.into_iter().map(|d| (d.severity, d.message.to_string())).collect()
 }
 
-/// All shapes of 2 steps, and those that `is_known` takes of 1, 3 and 4, but not what waits in a
-/// `forwardRef` that is not looked into.
+/// All shapes of 2 steps, and those that `is_known` takes of 1, 3 and 4, but not what ngtsc has no
+/// error for, like what waits in a `forwardRef` that is not looked into.
 fn all_cases(is_known: impl Fn(&str) -> bool) -> impl Iterator<Item = (String, String)> {
     let others = [1, 3, 4].into_iter().flat_map(cases).filter(move |(name, _)| is_known(name));
-    cases(2).chain(others).filter(|(name, _)| !waits(name))
+    cases(2).chain(others).filter(|(name, _)| !is_fine(name))
 }
 
-/// ngtsc evaluates these fields without its forward-ref resolver.
-fn waits(name: &str) -> bool {
-    let fields = ["providers: ", "viewProviders: ", "animations: "];
-    name.starts_with("forwardRef,")
+/// ngtsc evaluates `providers` without its forward-ref resolver. An alias of itself ends, with no
+/// value (TypeScript has TS2303 for it), which these fields can have.
+fn is_fine(name: &str) -> bool {
+    let is_alias = name.starts_with("alias of a namespace,");
+    let mut fields = vec!["providers: ", "viewProviders: ", "animations: "];
+    if is_alias {
+        fields.push("ViewChild($)");
+    }
+    (is_alias || name.starts_with("forwardRef,"))
         && fields.iter().any(|field| name.contains(field))
         && !name.contains("schemas: ")
 }
 
 #[test]
-fn a_forward_ref_in_providers_is_not_looked_into() {
-    for (name, source) in cases(2).filter(|(name, _)| waits(name)) {
+fn a_value_that_ngtsc_does_not_need_is_no_error() {
+    for (name, source) in cases(2).filter(|(name, _)| is_fine(name)) {
         let found = diagnostics("a.ts", &source, &TransformOptions::default());
         assert!(found.is_empty(), "{name}: {found:?}");
     }
@@ -350,7 +355,7 @@ fn the_other_entries_end_for_a_value_that_needs_itself() {
         let allocator = Allocator::default();
         extract_component_resource_urls(&allocator, "a.ts", &source, None);
         let update = compile_component_hmr_update(&allocator, "a.ts", &source, &input, None, None);
-        if source.contains("@Component") && !waits(&name) {
+        if source.contains("@Component") && !is_fine(&name) {
             assert!(!update.diagnostics.is_empty(), "{source}");
         }
     }
@@ -631,7 +636,10 @@ mod files {
                     let source = format!("{IMPORTS}import {{T}} from './t';\n{import}\n{class}\n");
                     let found = compile(&files, &source, CompilationMode::Full);
                     let name = format!("{steps} steps of {}\n{source}", module(1, item));
-                    assert!(!found.is_empty(), "{name}");
+                    // Names that lead to each other have no value, which `providers` can have.
+                    let is_fine =
+                        module(1, item).starts_with("export {") && field.contains("roviders: $");
+                    assert_eq!(found.is_empty(), is_fine, "{name}");
                 }
             }
         }

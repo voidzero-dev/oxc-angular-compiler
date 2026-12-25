@@ -657,6 +657,7 @@ describe('an update', () => {
 describe('a file that is created or deleted', () => {
   it('is read again by the components compiled from it', async () => {
     const { code, create, remove, update } = await start({
+      'tsconfig.json': '{}',
       'a.ts': component(
         "templateUrl: './a.html', styleUrl: './a.scss', exportAs: ID",
         "import { ID } from './id';",

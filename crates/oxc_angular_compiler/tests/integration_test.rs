@@ -13883,26 +13883,35 @@ export class D {}
     );
 }
 
-/// An unresolved identifier in a computed host key makes the host impossible to
-/// evaluate. ngtsc reports it; the entry is not silently dropped.
+/// A computed host key whose value is never known makes the host impossible to
+/// evaluate. ngtsc reports it; the entry is not silently dropped. An identifier
+/// that the file doesn't declare can be a constant of another script.
 #[test]
 fn host_attribute_unknown_identifier_is_reported() {
-    let allocator = Allocator::default();
-    let source = r#"
-import { Directive } from '@angular/core';
-
-@Directive({
+    for (declaration, message) in [
+        (
+            "declare const UNRESOLVED: string;",
+            "Decorator host metadata must be an object Value could not be determined statically.",
+        ),
+        ("", "@Directive.host depends on 'UNRESOLVED', which is declared outside of the file."),
+    ] {
+        let allocator = Allocator::default();
+        let source = format!(
+            r#"
+import {{ Directive }} from '@angular/core';
+{declaration}
+@Directive({{
     selector: '[d]',
-    host: { [UNRESOLVED]: '' },
-})
-export class D {}
-"#;
-    let result = transform_angular_file(&allocator, "d.ts", source, None, None);
-    let messages: Vec<&str> = result.diagnostics.iter().map(|d| &*d.message).collect();
-    assert_eq!(
-        messages,
-        ["Decorator host metadata must be an object Value could not be determined statically."]
-    );
+    host: {{ [UNRESOLVED]: '' }},
+}})
+export class D {{}}
+"#
+        );
+        let result = transform_angular_file(&allocator, "d.ts", &source, None, None);
+        let messages: Vec<&str> = result.diagnostics.iter().map(|d| &*d.message).collect();
+        assert_eq!(messages, [message]);
+        assert_eq!(result.has_errors(), !declaration.is_empty());
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -14265,15 +14274,17 @@ export class AppComponent {}
     );
 }
 
-/// An interpolated `${...}` whose identifier is NOT a known const is a
+/// An interpolated `${...}` whose value is never known is a
 /// non-string selector upstream (`createValueHasWrongTypeError`, shared.ts:
 /// `selector must be a string` for components too), so ngc doesn't compile the
 /// class.
 #[test]
-fn component_template_literal_unresolved_identifier_is_an_error() {
+fn component_template_literal_unresolved_value_is_an_error() {
     let allocator = Allocator::default();
     let source = r#"
 import { Component } from '@angular/core';
+
+declare const UNRESOLVED: string;
 
 @Component({
     selector: `${UNRESOLVED}-tag`,
@@ -14291,6 +14302,27 @@ export class UnresolvedComponent {}
     );
 
     assert!(!result.code.contains("ɵcmp"), "ɵcmp:\n{}", result.code);
+}
+
+/// An identifier that the file doesn't declare can be a constant of another
+/// script, which ngtsc reads.
+#[test]
+fn component_template_literal_with_an_identifier_of_another_file_is_no_error() {
+    let allocator = Allocator::default();
+    let source = r#"
+import { Component } from '@angular/core';
+
+@Component({ selector: `${UNRESOLVED}-tag`, template: '' })
+export class UnresolvedComponent {}
+"#;
+    let result = transform_angular_file(&allocator, "u.component.ts", source, None, None);
+    let messages: Vec<&str> = result.diagnostics.iter().map(|d| &*d.message).collect();
+    assert_eq!(
+        messages,
+        ["@Component.selector depends on 'UNRESOLVED', which is declared outside of the file."]
+    );
+    assert!(!result.has_errors());
+    assert!(result.code.contains("ɵcmp"), "{}", result.code);
 }
 
 /// The same `selector must be a string` check for a resolved non-string:
@@ -19090,7 +19122,7 @@ fn test_directive_selector_diagnostics() {
     // `extractDirectiveMetadata` runs the same check for @Component: an
     // unresolved or non-string selector is an error there too (the emitted
     // `ɵcmp` still falls back to `ng-component`).
-    for extra in ["selector: 42", "selector: `${UNRESOLVED}-tag`"] {
+    for extra in ["selector: 42", "selector: `${Math.random()}-tag`"] {
         let source = format!(
             "import {{ Component }} from '@angular/core';\n\
              @Component({{ {extra}, template: '' }})\n\
@@ -19645,9 +19677,18 @@ fn test_lone_surrogate_input_alias_is_compiled() {
     let diagnostics = expect_diagnostics(
         "import { Directive, Input } from '@angular/core';\n\
          @Directive({ selector: '[d]' })\n\
-         export class D {\n  @Input({ alias: y }) value: any;\n}",
+         export class D {\n  @Input({ alias: Math.random() }) value: any;\n}",
     );
     assert!(diagnostics.is_empty(), "{diagnostics:?}");
+    // An identifier that the file doesn't declare can be a constant of another script.
+    let result = expect_result(
+        "import { Directive, Input } from '@angular/core';\n\
+         @Directive({ selector: '[d]' })\n\
+         export class D {\n  @Input({ alias: y }) value: any;\n}",
+    );
+    let messages: Vec<String> = result.diagnostics.iter().map(|d| format!("{d}")).collect();
+    assert_eq!(messages, ["@Input depends on 'y', which is declared outside of the file."]);
+    assert!(!result.has_errors());
 }
 
 #[test]
@@ -19672,23 +19713,20 @@ fn test_lone_surrogate_host_listener_argument_is_diagnostic() {
     );
     assert!(!result.code.contains("ctx.onClick("), "{}", result.code);
 
+    // ngtsc compiles these.
     for (member, expected) in [
-        (
-            r"@HostBinding('\uD800') b = 1;",
-            "@HostBinding's argument must be a string Value could not be determined statically.",
-        ),
-        (
-            r"@HostListener('\uD800') onX() {}",
-            "@HostListener's event name argument must be a string Value could not be \
-             determined statically.",
-        ),
+        (r"@HostBinding('\uD800') b = 1;", "@HostBinding has a value that OXC can't evaluate."),
+        (r"@HostListener('\uD800') onX() {}", "@HostListener has a value that OXC can't evaluate."),
     ] {
         let source = format!(
             "import {{ Directive, HostBinding, HostListener }} from '@angular/core';\n\
              @Directive({{ selector: '[d]' }})\n\
              export class D {{\n  {member}\n}}"
         );
-        assert_eq!(expect_diagnostics(&source), [expected], "`{member}`");
+        let result = expect_result(&source);
+        let messages: Vec<String> = result.diagnostics.iter().map(|d| format!("{d}")).collect();
+        assert_eq!(messages, [expected], "`{member}`");
+        assert!(!result.has_errors(), "`{member}`");
     }
 }
 

@@ -957,9 +957,9 @@ export class M {}
 
     #[test]
     fn exports_stay_when_the_scope_cannot_be_read() {
-        // Oxc can't read `list()`, so it doesn't know whether `CmpA` is in the
-        // module's scope: `...EXP` stays as written. ngtsc can't either
-        // (NG1010). It reads `decls()`.
+        // Oxc can't read `list()`, whose file isn't there, so it doesn't know
+        // whether `CmpA` is in the module's scope: `...EXP` stays as written.
+        // It reads `decls()`.
         let dir = TempDir::new().unwrap();
         write(
             &dir,
@@ -972,8 +972,8 @@ import { Component, Directive, NgModule } from '@angular/core';
 @NgModule({}) export class SharedModule {}
 export const DECLS = [CmpA, DirB];
 export function decls() { return [CmpB]; }
-export function list() { return [CmpB] satisfies any[]; }
 export const EXP = [CmpA, DirB, SharedModule];
+export { list } from './missing';
 ",
         );
         for (call, imports) in [("list", "...EXP"), ("decls", "i1.SharedModule")] {
