@@ -113,6 +113,9 @@ pub struct SignalDebugNames {
     /// The span of the declaration (variable declarator, `a.b = call()`
     /// statement or field) and the edit to its call.
     edits: Vec<(Span, Edit)>,
+    /// The declarations with options that are written twice
+    /// ([`AngularVersion::spreads_debug_name`]), and the span of the options.
+    copied_options: Vec<(Span, Span)>,
     /// The reads of another file's ambient `const enum` that TypeScript
     /// inlines (`D.X` -> `5 /* D.X */`), by span, with their value for the
     /// metadata printed from the AST (see [`inlined_const_enum`]).
@@ -155,24 +158,35 @@ impl SignalDebugNames {
     }
 
     /// The edits of the declarations inside `span`, relative to its start.
-    fn edits_within(&self, span: Span) -> Vec<Edit> {
-        self.edits
-            .iter()
-            .filter(|(owner, _)| span.start <= owner.start && owner.end <= span.end)
-            .map(|(_, edit)| Edit {
-                start: edit.start - span.start,
-                end: edit.end - span.start,
-                ..edit.clone()
-            })
+    fn edits_within(&self, source: &str, span: Span) -> Vec<Edit> {
+        let is_within = |owner: &Span| span.start <= owner.start && owner.end <= span.end;
+        let edits = self.edits.iter().filter(|(owner, _)| is_within(owner));
+        let copies = self.copied_options.iter().filter(|(owner, _)| is_within(owner));
+        edits
+            .map(|(_, edit)| edit.clone())
+            .chain(copies.map(|(_, options)| self.production_options(source, *options)))
+            .map(|edit| Edit { start: edit.start - span.start, end: edit.end - span.start, ..edit })
             .collect()
+    }
+
+    /// The end of a call whose `options` are written twice: they are the ones
+    /// of dev mode in their place, and follow for production.
+    fn production_options(&self, source: &str, options: Span) -> Edit {
+        let text = &source[options.start as usize..options.end as usize];
+        let text = crate::optimizer::apply_edits(text, self.edits_within(source, options));
+        Edit::insert(options.end, format!("] : [{text}])"))
     }
 
     /// The edits the file itself takes: those in text another edit removes
     /// or replaces (a decorator, a hoisted statement) are left out, since
     /// that text is printed again from [`source_text`] where it is kept.
-    pub fn into_file_edits(self, edits: &[Edit]) -> Vec<Edit> {
+    pub fn into_file_edits(mut self, source: &str, edits: &[Edit]) -> Vec<Edit> {
         if self.edits.is_empty() {
             return Vec::new();
+        }
+        for (owner, options) in std::mem::take(&mut self.copied_options).into_iter().rev() {
+            let edit = self.production_options(source, options);
+            self.edits.push((owner, edit));
         }
         // The removed ranges by start, each with the furthest end so far
         let mut removed: Vec<(u32, u32)> =
@@ -253,7 +267,7 @@ pub fn source_text(source: &str, span: Span) -> Cow<'_, str> {
 /// for a caller that edits the slice itself.
 pub fn source_edits(source: &str, span: Span) -> Vec<Edit> {
     FILE_DEBUG_NAMES.with(|file| match &*file.borrow() {
-        Some((key, names)) if *key == source_key(source) => names.edits_within(span),
+        Some((key, names)) if *key == source_key(source) => names.edits_within(source, span),
         _ => Vec::new(),
     })
 }
@@ -420,10 +434,13 @@ impl SignalDebugNameVisitor<'_> {
         {
             return;
         }
-        if let Some(edit) =
-            insert_debug_name_into_call_expression(self.source, call, debug_name, self.version)
-        {
-            self.names.edits.push((declaration, edit));
+        match insert_debug_name_into_call_expression(self.source, call, debug_name, self.version) {
+            Some(DebugName::Edit(edit)) => self.names.edits.push((declaration, edit)),
+            Some(DebugName::Copy { options, edits }) => {
+                self.names.edits.extend(edits.map(|edit| (declaration, edit)));
+                self.names.copied_options.push((declaration, options));
+            }
+            None => {}
         }
     }
 }
@@ -505,6 +522,16 @@ fn signal_function_reference<'b, 'a>(
     signal_function_package(&id.name, version).map(|_| id.as_ref())
 }
 
+/// How a call gets its `debugName`.
+enum DebugName {
+    Edit(Edit),
+    /// The arguments from the options object on are written twice.
+    Copy {
+        options: Span,
+        edits: [Edit; 2],
+    },
+}
+
 /// `insertDebugNameIntoCallExpression`: the edit that passes `debugName` to
 /// the call, or `None` when it is left as is.
 ///
@@ -519,7 +546,7 @@ fn insert_debug_name_into_call_expression(
     call: &CallExpression<'_>,
     debug_name: &str,
     version: Option<AngularVersion>,
-) -> Option<Edit> {
+) -> Option<DebugName> {
     let is_required_input = is_required_input_function(&call.callee, version);
     let has_no_args = call.arguments.is_empty();
     let options_first =
@@ -539,32 +566,47 @@ fn insert_debug_name_into_call_expression(
             if has_debug_name {
                 return None;
             }
-            let spread = format!(
-                "...{}",
-                ng_dev_mode_conditional(&format!("{{ {debug_name_property} }}"), "{}")
-            );
-            Some(if object.properties.is_empty() {
+            if version.is_some_and(|version| !version.spreads_debug_name()) {
+                let start = object.span.start;
+                let options = Span::new(
+                    start,
+                    call.arguments.last().map_or(object.span.end, |a| a.span().end),
+                );
+                let comma = if object.properties.is_empty() { "" } else { "," };
+                let edits = [
+                    Edit::insert(start, "...(ngDevMode ? [".to_string()),
+                    Edit::insert(start + 1, format!(" {debug_name_property}{comma}")),
+                ];
+                return Some(DebugName::Copy { options, edits });
+            }
+            let spread = spread_property(&debug_name_property);
+            Some(DebugName::Edit(if object.properties.is_empty() {
                 Edit::replace(object.span.start, object.span.end, format!("{{ {spread} }}"))
             } else {
                 Edit::insert(object.span.start + 1, format!(" {spread},"))
-            })
+            }))
         }
         Some(_) => None,
         None => {
-            let spread_args = if has_no_args && !is_required_input {
-                format!("[undefined, {{ {debug_name_property} }}]")
+            let value = if has_no_args && !is_required_input { "undefined, " } else { "" };
+            let spread = if version.is_none_or(|version| version.adds_no_empty_signal_options()) {
+                let dev_mode = format!("[{value}{{ {debug_name_property} }}]");
+                format!("/* @ts-ignore */ ...{}", ng_dev_mode_conditional(&dev_mode, "[]"))
             } else {
-                format!("[{{ {debug_name_property} }}]")
+                format!("{value}{{ {} }}", spread_property(&debug_name_property))
             };
-            let spread =
-                format!("/* @ts-ignore */ ...{}", ng_dev_mode_conditional(&spread_args, "[]"));
-            Some(match call.arguments.last() {
+            Some(DebugName::Edit(match call.arguments.last() {
                 Some(last) => Edit::insert(last.span().end, format!(", {spread}")),
                 // Just inside the closing parenthesis.
                 None => Edit::insert(call.span.end - 1, spread),
-            })
+            }))
         }
     }
+}
+
+/// `property` in an object literal, for dev mode only.
+fn spread_property(property: &str) -> String {
+    format!("...{}", ng_dev_mode_conditional(&format!("{{ {property} }}"), "{}"))
 }
 
 /// `createNgDevModeConditional`

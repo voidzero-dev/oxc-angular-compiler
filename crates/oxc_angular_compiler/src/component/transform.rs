@@ -5762,7 +5762,7 @@ fn transform_angular_file_jit(
             exports.elide_exports(reads.dropped_exports);
             edits.extend(import_elision_edits(source, &parser_ret.program, &exports));
         }
-        edits.extend(scope.finish().into_file_edits(&edits));
+        edits.extend(scope.finish().into_file_edits(source, &edits));
         let edited = EditedSource::new(source, edits, options.sourcemap.then_some(path));
         result.code = edited.code;
         result.map = edited.map.map(|map| map.to_json_string());
@@ -8707,7 +8707,7 @@ fn transform_angular_file_aot(
     }
 
     // 5g. The signal `debugName` edits of the text the file keeps.
-    let debug_name_edits = debug_names_scope.finish().into_file_edits(&edits);
+    let debug_name_edits = debug_names_scope.finish().into_file_edits(source, &edits);
     edits.extend(debug_name_edits);
 
     // Members can reference namespace aliases the `.d.ts` registry assigned

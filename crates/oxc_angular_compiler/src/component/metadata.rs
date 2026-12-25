@@ -492,6 +492,24 @@ impl AngularVersion {
         self.is_at_least(21, 0, 1)
     }
 
+    /// Check if ngtsc's `signalMetadataTransform` gives the options of a signal
+    /// the `debugName` as a property for dev mode only (v21.0.1+). Before, it
+    /// wrote them twice: `...(ngDevMode ? [{ debugName: "x", …o }] : [{ …o }])`.
+    pub fn spreads_debug_name(&self) -> bool {
+        self.is_at_least(21, 0, 1)
+    }
+
+    /// Check if ngtsc's `signalMetadataTransform` adds no argument in
+    /// production to a signal without options: `...(ngDevMode ? [{ … }] : [])`.
+    /// v21.0.1, v21.0.2 and v21.1.0-next.0 gave it an empty object.
+    pub fn adds_no_empty_signal_options(&self) -> bool {
+        !self.spreads_debug_name()
+            || self.fixed_since(&[
+                Self::new(21, 0, 3),
+                Self::new(21, 1, 0).with_prerelease(Prerelease::Next(1)),
+            ])
+    }
+
     /// Check if ngtsc's `signalMetadataTransform` also names a required query
     /// (`viewChild.required('x')`; v22.0.6+ / v22.1.0-next.5+). Before, it
     /// took the locator for the options of the call and left it alone.
