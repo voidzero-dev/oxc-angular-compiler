@@ -21,8 +21,8 @@ use oxc_angular_compiler::component::metadata_reader::{
 };
 use oxc_ast::AstKind;
 use oxc_ast::ast::{
-    Argument, ArrayExpressionElement, BindingPattern, CallExpression, ChainElement, Expression,
-    Function, LogicalOperator, ObjectPropertyKind, PropertyKey, Statement,
+    Argument, ArrayExpressionElement, BindingPattern, CallExpression, ChainElement, Class,
+    Expression, Function, LogicalOperator, ObjectPropertyKind, PropertyKey, Statement,
     TSImportEqualsDeclaration, TSLiteral, TSSignature, TSType, TSTypeName, TSTypeOperatorOperator,
     TSTypeQueryExprName, UnaryOperator, VariableDeclarator,
 };
@@ -897,7 +897,14 @@ impl Frame<'_, '_, '_, '_> {
             Meaning::Bound(scope, Bound::Variable { declarator, .. }) => {
                 declarator.init.as_ref().and_then(|value| self.property(value, path, scope))
             }
-            Meaning::Bound(_, Bound::Class(index)) => self.property_of_class(index, path),
+            Meaning::Bound(scope, Bound::Expression(value)) => self.property(value, path, scope),
+            Meaning::Bound(scope, Bound::UnnamedClass(class)) => {
+                self.property_of_class(class, path, scope)
+            }
+            Meaning::Bound(_, Bound::Class(index)) => {
+                let node = self.names.classes.get(index as usize);
+                node.and_then(|node| self.property_of_class(node.class, path, node.scope))
+            }
             Meaning::Bound(_, Bound::Enum(declaration)) => {
                 let mut members = declaration.body.members.iter();
                 let member = members.find(|member| enum_member_name(&member.id) == Some(*name));
@@ -927,10 +934,14 @@ impl Frame<'_, '_, '_, '_> {
         found
     }
 
-    fn property_of_class(&self, class: u32, path: &[&str]) -> Option<(Node, Node)> {
+    fn property_of_class(
+        &self,
+        class: &Class<'_>,
+        path: &[&str],
+        scope: ScopeId,
+    ) -> Option<(Node, Node)> {
         let (name, rest) = path.split_first()?;
-        let node = self.names.classes.get(class as usize)?;
-        let mut elements = node.class.body.body.iter().filter(|it| it.r#static());
+        let mut elements = class.body.body.iter().filter(|it| it.r#static());
         let element = elements.find(|element| {
             let key = element.property_key().and_then(PropertyKey::static_name);
             key.is_some_and(|key| key == *name)
@@ -939,8 +950,8 @@ impl Frame<'_, '_, '_, '_> {
             let key = element.property_key()?;
             return Some((self.node(element.span()), self.node(key.span())));
         }
-        match static_members(node.class).into_iter().find(|(known, _)| known == name)? {
-            (_, StaticNode::Value(value)) => self.property(value, rest, node.scope),
+        match static_members(class).into_iter().find(|(known, _)| known == name)? {
+            (_, StaticNode::Value(value)) => self.property(value, rest, scope),
             _ => None,
         }
     }
@@ -962,7 +973,11 @@ impl Frame<'_, '_, '_, '_> {
                     self.explainer.in_file(found.file, find)?
                 }
                 SymbolKind::Class(ClassId { file, index }) => {
-                    self.explainer.in_file(file, |frame| frame.property_of_class(index, rest))?
+                    let find = |frame: &Frame<'_, '_, '_, '_>| {
+                        let node = frame.names.classes.get(index as usize)?;
+                        frame.property_of_class(node.class, rest, node.scope)
+                    };
+                    self.explainer.in_file(file, find)?
                 }
                 SymbolKind::Member(..) | SymbolKind::Global(_) => None,
             };

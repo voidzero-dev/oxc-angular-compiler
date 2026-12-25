@@ -21,11 +21,13 @@ import ownSpace from './of/own_space';
 import parentheses from './of/parentheses';
 import property from './of/property';
 import propertyInSpace from './of/property_in_space';
+import ofUnnamed from './of/property_of_unnamed';
 import satisfied from './of/satisfied';
 import space from './of/space';
 import first, * as whole from './of/static';
 import staticInSpace from './of/static_in_space';
 import staticOfAlias from './of/static_of_alias';
+import staticOfUnnamed from './of/static_of_unnamed';
 import through from './of/through';
 import variable from './of/variable';
 
@@ -90,6 +92,10 @@ export class StaticOfAlias {}
 export class MemberOfAlias {}
 @Directive({ selector: ownAlias })
 export class OwnAlias {}
+@Directive({ selector: ofUnnamed })
+export class OfUnnamed {}
+@Directive({ selector: staticOfUnnamed })
+export class StaticOfUnnamed {}
 
 /** ngtsc does not know this syntax. */
 @Directive({ selector: assertion })
