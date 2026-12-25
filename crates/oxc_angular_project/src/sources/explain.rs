@@ -31,6 +31,7 @@ use oxc_span::{GetSpan, Span};
 use oxc_str::JSStr;
 use rustc_hash::FxHashMap;
 
+use super::declarations::assigned_exports;
 use super::host_bindings::computed_name;
 use super::names::{
     AliasTarget, Bound, CORE, ElementKey, Meaning, Names, ScopeId, StaticNode, add_names,
@@ -978,6 +979,19 @@ impl Frame<'_, '_, '_, '_> {
                     || matches!(bound, Bound::UnnamedClass(_)) =>
             {
                 self.bound(name, bound, program.span, &Context { scope, ..context })
+            }
+            _ if name == "export="
+                && let Some(assignment) = program.body.iter().find_map(assigned_exports) =>
+            {
+                let node = self.node(assignment.span);
+                Explained::Reference(Reference {
+                    name: None,
+                    node,
+                    identifier: node,
+                    target: Target::Node,
+                    named_by: Vec::new(),
+                    owner: owner.map(str::to_owned),
+                })
             }
             _ => {
                 let span = type_declaration(program, &[name]).unwrap_or(program.span);

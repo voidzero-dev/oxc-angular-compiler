@@ -178,9 +178,14 @@ impl<'g> Loader<'g> {
                     let index = classes.iter().position(|(name, _)| *name == declared);
                     let declared: Name = class_name(declared).into();
                     if declarations.iter().all(|known| known.name != declared) {
-                        let kind = index.map_or(DeclarationKind::Type, |index| {
-                            DeclarationKind::Class(u32::try_from(index).unwrap())
-                        });
+                        let kind = match index {
+                            Some(index) => DeclarationKind::Class(u32::try_from(index).unwrap()),
+                            // `exports.default = value`
+                            None if declared == "default" => {
+                                DeclarationKind::Property(Place::new(0, 0))
+                            }
+                            None => DeclarationKind::Type,
+                        };
                         declarations.push(Declaration { name: declared.clone(), kind });
                     }
                     ExportTarget::Local(declared)

@@ -2049,6 +2049,12 @@ pub(crate) trait ImportValueResolver {
     /// it can't be resolved or read statically.
     fn resolve(&self, module: &str, name: &str) -> Option<StaticValue>;
 
+    /// What an import binds that has the name there. For ngtsc it can be another
+    /// value than that of the export: `default` of a CommonJS module is all of it.
+    fn resolve_import(&self, module: &str, name: &str) -> Option<StaticValue> {
+        self.resolve(module, name)
+    }
+
     /// Whether nothing can read a value that this has none for. Else the value may only not be
     /// known yet.
     fn is_final(&self) -> bool {
@@ -3309,7 +3315,7 @@ impl<'s, 'a> Evaluator<'s, 'a> {
                     let target = match self
                         .resolver()
                         .filter(|_| core_enum(import.module, imported).is_none())
-                        .and_then(|resolver| resolver.resolve(import.module, imported))
+                        .and_then(|resolver| resolver.resolve_import(import.module, imported))
                     {
                         Some(StaticValue::Reference(target)) => Some(target),
                         Some(value) => return value.to_value_of(name, self.forward_refs),

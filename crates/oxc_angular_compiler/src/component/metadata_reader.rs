@@ -57,6 +57,10 @@ pub trait OtherFiles {
     /// The value of an export of a module. `None` if it is not known.
     fn export(&self, module: &str, name: &str) -> Option<StaticValue>;
 
+    /// What an import of a module binds by a name. The same, but that `default` can be all of the
+    /// module.
+    fn import(&self, module: &str, name: &str) -> Option<StaticValue>;
+
     /// The file itself, as [`ForeignRef::file`] names it.
     fn own_file(&self) -> &str;
 
@@ -128,6 +132,10 @@ impl ImportValueResolver for Resolver<'_> {
 
     fn resolve(&self, module: &str, name: &str) -> Option<StaticValue> {
         self.ask(|files| files.export(module, name))
+    }
+
+    fn resolve_import(&self, module: &str, name: &str) -> Option<StaticValue> {
+        self.ask(|files| files.import(module, name))
     }
 
     fn lacks(&self, module: &str, name: &str) -> bool {

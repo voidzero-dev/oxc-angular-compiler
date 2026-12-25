@@ -106,6 +106,9 @@ pub struct FileRecord {
     pub json: Option<Place>,
     /// Whether it has an import or export. The names of a file without one are global.
     pub is_module: bool,
+    /// Whether its default export is all of it for those that import it
+    /// (`canHaveSyntheticDefault`).
+    pub is_own_default: bool,
     /// The specifiers of the import and export declarations, each once. They are resolved when
     /// one is first needed ([`Project::module`](crate::project::Project::module)).
     pub modules: Box<[Name]>,

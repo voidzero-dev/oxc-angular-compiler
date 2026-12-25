@@ -714,6 +714,7 @@ impl<'r> Describer<'r> {
                                 "FunctionDeclaration"
                             }
                             ("default", Some(DeclarationKind::Type)) => "ClassDeclaration",
+                            ("default", Some(DeclarationKind::Property(_))) => "default",
                             ("default", _) => "ExportAssignment",
                             ("export=", _) => "BinaryExpression",
                             (name, _) => name,

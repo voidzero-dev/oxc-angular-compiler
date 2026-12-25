@@ -27,6 +27,10 @@
 //! | has an `export = X`                         | what `X` is                        | a member of it |
 //! | is a JSON file                              | dynamic, with the file as reason   | dynamic      |
 //! | is no module, not there, or without types   | dynamic; nothing in an `export`    | dynamic      |
+//!
+//! `import name from` gets the same from a CommonJS module, even if that has a `default`, and from a
+//! declaration file without a `default`, unless one of them has a `__esModule`
+//! ([`FileRecord::is_own_default`]). `ns.default` is only what a file exports by that name.
 
 use rustc_hash::{FxHashMap, FxHashSet};
 
@@ -271,7 +275,7 @@ impl Project {
     ) -> Option<ExportedSymbol> {
         if let Some((module, name)) = re_exported(record, target) {
             let target = self.module(file, module)?;
-            return match name {
+            return match name.filter(|name| !self.is_all_of(target, name)) {
                 Some(name) => match self.find_export(target, name, trail) {
                     Export::Symbol(symbol) => Some(symbol),
                     Export::None | Export::Dangling => None,
@@ -429,9 +433,19 @@ impl Project {
         };
         let module = Symbol { file: target, kind: SymbolKind::Module, owner };
         match &binding.imported {
+            Some(name) if self.is_all_of(target, name) => {
+                let found = self.whole(target, owner)?;
+                visit(found.file);
+                Some(found)
+            }
             Some(name) => self.exported(module, name, visit),
             None => Some(module),
         }
+    }
+
+    /// Whether all of a file is what an import or `export from` with this name gets.
+    pub(crate) fn is_all_of(&self, file: FileId, name: &str) -> bool {
+        name == "default" && self.record(file).is_some_and(|record| record.is_own_default)
     }
 
     /// The member of a symbol. `None` if there is none, and `Some(None)` if only the value of the

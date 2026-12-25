@@ -6,10 +6,10 @@
 use oxc_allocator::Box as ArenaBox;
 use oxc_angular_binder::offsets::SourceRange;
 use oxc_ast::ast::{
-    AssignmentTarget, Class, Declaration as DeclarationNode, ExportDefaultDeclarationKind,
-    Expression, FormalParameters, Function, IdentifierReference, ObjectExpression,
-    ObjectPropertyKind, PropertyKey, Statement, TSImportEqualsDeclaration, TSModuleReference,
-    TSTypeParameterDeclaration,
+    AssignmentExpression, AssignmentTarget, Class, Declaration as DeclarationNode,
+    ExportDefaultDeclarationKind, Expression, FormalParameters, Function, IdentifierReference,
+    ObjectExpression, ObjectPropertyKind, PropertyKey, Statement, StaticMemberExpression,
+    TSImportEqualsDeclaration, TSModuleReference, TSTypeParameterDeclaration,
 };
 use oxc_span::Span;
 use rustc_hash::FxHashSet;
@@ -63,6 +63,7 @@ pub fn read_names<'a>(
         is_declaration_file: names.is_declaration_file,
         json: None,
         is_module: exports.is_module,
+        is_own_default: exports.is_own_default,
         modules: names.modules.clone().into_boxed_slice(),
         imports: names.imports.clone().into_boxed_slice(),
         exports: exports.named.into_boxed_slice(),
@@ -77,6 +78,8 @@ pub fn read_names<'a>(
 struct Exports<'a> {
     /// Whether the file has an import or export (`externalModuleIndicator`).
     is_module: bool,
+    /// Whether an import of its default export gets all of it.
+    is_own_default: bool,
     named: Vec<Export>,
     /// The modules of each `export *`.
     stars: Vec<u32>,
@@ -187,9 +190,18 @@ impl<'a> Exports<'a> {
         if has_aliases {
             self.follow_aliases(names);
         }
-        if !self.is_module && is_script(names.file.path) {
+        let is_common_js = !self.is_module && is_script(names.file.path);
+        if is_common_js {
             self.read_common_js(names);
         }
+        let has = |name| self.named.iter().any(|export| export.name == name);
+        // For a package it depends on its `package.json`: that of Angular has modules.
+        let can_be = is_common_js
+            || names.is_declaration_file
+                && !names.file.path.contains("/node_modules/")
+                && !names.file.path.ends_with(".d.mts")
+                && !has("default");
+        self.is_own_default = self.is_module && can_be && !has("__esModule");
     }
 
     /// Reads `exports.name = value` and `module.exports = value` of a file without an import or
@@ -207,20 +219,12 @@ impl<'a> Exports<'a> {
             _ => false,
         };
         for statement in &names.file.program.body {
-            let Statement::ExpressionStatement(statement) = statement else { continue };
-            let Expression::AssignmentExpression(assignment) = &statement.expression else {
-                continue;
-            };
-            let AssignmentTarget::StaticMemberExpression(target) = &assignment.left else {
-                continue;
-            };
-            let name = target.property.name.as_str();
+            let Some((target, assignment)) = assigned_property(statement) else { continue };
             if is_exports(&target.object) {
                 self.is_module = true;
-                self.add_property(names, name, &assignment.right, target.property.span);
-            } else if name == "exports"
-                && matches!(&target.object, Expression::Identifier(id) if id.name == "module")
-            {
+                let name = &target.property;
+                self.add_property(names, name.name.as_str(), &assignment.right, name.span);
+            } else if assigned_exports(statement).is_some() {
                 self.is_module = true;
                 let Expression::ObjectExpression(object) = &assignment.right else {
                     self.add_expression("export=", &assignment.right);
@@ -362,6 +366,25 @@ impl<'a> Exports<'a> {
             self.add(Name::from(name), ExportTarget::Local(Name::from(target)));
         }
     }
+}
+
+/// `object.name = value`
+fn assigned_property<'n, 'a>(
+    statement: &'n Statement<'a>,
+) -> Option<(&'n StaticMemberExpression<'a>, &'n AssignmentExpression<'a>)> {
+    let Statement::ExpressionStatement(statement) = statement else { return None };
+    let Expression::AssignmentExpression(assignment) = &statement.expression else { return None };
+    let AssignmentTarget::StaticMemberExpression(target) = &assignment.left else { return None };
+    Some((target, assignment))
+}
+
+/// `module.exports = value`
+pub(super) fn assigned_exports<'n, 'a>(
+    statement: &'n Statement<'a>,
+) -> Option<&'n AssignmentExpression<'a>> {
+    let (target, assignment) = assigned_property(statement)?;
+    let is_module = matches!(&target.object, Expression::Identifier(id) if id.name == "module");
+    (is_module && target.property.name == "exports").then_some(assignment)
 }
 
 /// Whether a path is that of a JavaScript file.

@@ -536,11 +536,12 @@ fn edit_values(
 #[test]
 fn a_file_depends_on_what_is_no_module() {
     let through = "import * as ns from './FILE'; import { x } from './FILE';
-        export const NS = ns; export const X = x; export const OF = ns.x;
+        export { default as all } from './FILE'; export const NS = ns; export const X = x; export const OF = ns.x;
         export * as star from './FILE'; export { x as re } from './FILE';";
     let main = "import { Component } from '@angular/core'; import * as through from './through';
         import * as ns from './FILE'; import { x } from './FILE';
-        const { NS, X, OF, star, re } = through;
+        import d from './FILE';
+        const { NS, X, OF, star, re, all: OfDefault } = through;
         @Component({ selector: 'a-1', template: '', host: { a: ns.x } }) class A {}
         @Component({ selector: 'a-2', template: '', host: { a: x } }) class B {}
         @Component({ selector: 'a-3', template: '', host: { a: ns } }) class C {}
@@ -550,7 +551,10 @@ fn a_file_depends_on_what_is_no_module() {
         @Component({ selector: 'c-1', template: '', host: { a: star.x } }) class G {}
         @Component({ selector: 'c-2', template: '', host: { a: re } }) class H {}
         @Component({ selector: 'c-3', template: '', host: { a: star } }) class I {}
-        export const all = [A, B, C, D, E, F, G, H, I];";
+        @Component({ selector: 'd-1', template: '', host: { a: d } }) class J {}
+        @Component({ selector: 'd-2', template: '', host: { a: d.x } }) class K {}
+        @Component({ selector: 'd-3', template: '', host: { a: OfDefault } }) class L {}
+        export const all = [A, B, C, D, E, F, G, H, I, J, K, L];";
     let cases = [
         ("a property is added", "of.json", r#"{ "y": 1 }"#, r#"{ "y": 1, "x": 1 }"#),
         ("a property has another name", "of.json", r#"{ "x": 1 }"#, r#"{ "x1": 1 }"#),
@@ -562,6 +566,12 @@ fn a_file_depends_on_what_is_no_module() {
             "of.d.ts",
             "export declare const x: string;",
             "declare const y: { x: string }; export = y;",
+        ),
+        (
+            "a default export of its own",
+            "of.d.ts",
+            "export declare const x: string;",
+            "export declare const x: string; declare const y: number; export default y;",
         ),
     ];
     for (what, file, before, after) in cases {

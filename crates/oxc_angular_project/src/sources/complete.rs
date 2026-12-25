@@ -315,6 +315,15 @@ impl OtherFiles for ProjectFiles<'_> {
         Some(self.to_static(&value))
     }
 
+    fn import(&self, module: &str, name: &str) -> Option<StaticValue> {
+        let (file, owner) = self.target(module)?;
+        if !self.project.is_all_of(file, name) {
+            return self.export(module, name);
+        }
+        let value = Evaluator::new(self.project).whole(file, owner)?;
+        Some(self.to_static(&value))
+    }
+
     fn own_file(&self) -> &str {
         self.project.path(self.file)
     }

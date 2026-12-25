@@ -605,7 +605,8 @@ impl<'p> Evaluator<'p> {
                 } else {
                     Owner::Module { specifier, from: file }
                 };
-                match &binding.imported {
+                let imported = binding.imported.as_ref();
+                match imported.filter(|name| !self.project.is_all_of(target, name)) {
                     Some(name) => self.export(target, name, owner, &mut path)?,
                     None => self.whole(target, owner)?,
                 }
