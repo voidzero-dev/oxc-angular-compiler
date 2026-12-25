@@ -6987,6 +6987,13 @@ fn transform_angular_file_aot(
             is_analyzed &= !is_left_as_written;
             result.diagnostics.extend(ctor_errors);
             if result.diagnostics.len() > errors_before {
+                let errors = &mut result.diagnostics[errors_before..];
+                string_consts.soften_guessed_errors(errors);
+                // An error without a code is OXC's own: ngtsc reads the class.
+                primary_failed &= errors.iter().any(|error| {
+                    error.severity == oxc_diagnostics::Severity::Error
+                        && error.code.number.is_some()
+                });
                 if primary_failed {
                     found_failed.primary.insert(class.span);
                 }

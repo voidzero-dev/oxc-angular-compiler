@@ -867,3 +867,72 @@ fn a_name_of_another_script_is_no_error() {
         }
     }
 }
+
+/// Without a resolver only the class with a name of another file has an error, and it is a
+/// directive for the others, as for ngtsc.
+#[test]
+fn a_class_that_needs_other_files_is_a_directive() {
+    let options = TransformOptions {
+        angular_version: Some(AngularVersion::new(21, 2, 0)),
+        ..Default::default()
+    };
+    for (field, member) in [
+        ("inputs: [NAME]", "x: any;"),
+        ("outputs: NAMES", "x: any; y: any;"),
+        ("host: {[NAME]: 'x'}", ""),
+        ("", "@Input({alias: NAME}) x: any;"),
+        ("", "@HostBinding(NAME) x: any;"),
+    ] {
+        let source = format!(
+            "@Directive({{selector: '[u]', {field}}}) export class U {{ {member} }}
+@Directive({{selector: '[v]', hostDirectives: [U]}}) export class V {{}}
+@Component({{selector: 'c', template: '@defer {{<i u></i>}}', deferredImports: [U]}})
+export class C {{}}
+@Component({{selector: 'e', template: '<i u></i>', imports: [U]}}) export class E {{}}
+@NgModule({{imports: [U], exports: [U]}}) export class M {{}}
+"
+        );
+        let result = transform(&[("dep.ts", DEP)], &source, &options);
+        let found: Vec<_> = result.diagnostics.iter().map(|d| d.message.to_string()).collect();
+        assert!(
+            matches!(&found[..], [only] if only.ends_with("only with `resolveImportedValues`.")),
+            "{source}{found:#?}"
+        );
+    }
+    let source = "@Directive({selector: 1 as any}) export class U {}
+@Directive({selector: '[v]', hostDirectives: [U]}) export class V {}
+";
+    let result = transform(&[("dep.ts", DEP)], source, &options);
+    let found = result.diagnostics.iter().map(|d| d.message.to_string()).collect::<Vec<_>>();
+    let of_ngtsc = [
+        "selector must be a string Value is of type 'number'.",
+        "U must be a standalone directive to be used as a host directive",
+    ];
+    assert_eq!(found, of_ngtsc);
+}
+
+/// The same for a class with an error that the value of a name of another script decides. ngtsc
+/// compiles all of it with `declare const FLAG: false`.
+#[test]
+fn a_class_with_an_error_of_a_condition_is_a_directive() {
+    for field in [
+        "host: {'(click)': FLAG ? '1 +' : 'x()'}",
+        "host: {'[a]': FLAG ? 'a b' : 'x'}",
+        "selector: FLAG ? ':not(:not(a))' : '[u]'",
+        "selector: FLAG ? '' : '[u]'",
+    ] {
+        let source = format!(
+            "@Directive({{{field}}}) export class U {{ x: any; }}
+@Directive({{selector: '[v]', hostDirectives: [U]}}) export class V {{}}
+@Component({{selector: 'e', template: '<i u></i>', imports: [U]}}) export class E {{}}
+@NgModule({{imports: [U], exports: [U]}}) export class M {{}}
+"
+        );
+        for options in modes() {
+            let result = transform(&[], &source, &options);
+            let errors: Vec<_> = result.diagnostics.iter().map(|d| d.message.to_string()).collect();
+            assert!(!result.has_errors(), "{source}{errors:#?}");
+            assert_eq!(errors.len(), 1, "{source}{errors:#?}");
+        }
+    }
+}
