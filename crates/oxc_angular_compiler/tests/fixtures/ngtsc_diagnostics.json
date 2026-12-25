@@ -4018,6 +4018,54 @@
           ]
         }
       ]
+    },
+    {
+      "name": "schemas_with_forward_refs",
+      "files": {
+        "schemas_with_forward_refs.ts": "import { Component, NgModule, NO_ERRORS_SCHEMA, forwardRef } from '@angular/core';\n// ngtsc reads `forwardRef` in lists of classes only.\n@Component({ template: '', schemas: forwardRef(() => []) }) export class C1 {}\n@Component({ template: '', schemas: forwardRef(() => [NO_ERRORS_SCHEMA]) }) export class C2 {}\n@Component({ template: '', schemas: [forwardRef(() => NO_ERRORS_SCHEMA)] }) export class C3 {}\n@NgModule({ schemas: forwardRef(() => []) }) export class M1 {}\n@NgModule({ schemas: [forwardRef(() => NO_ERRORS_SCHEMA)] }) export class M2 {}\n// So these don't need themselves.\nconst LATER: any = forwardRef(() => OTHER);\nconst OTHER: any = forwardRef(() => LATER);\n@Component({ template: '', schemas: LATER }) export class C4 {}\n@NgModule({ schemas: LATER }) export class M3 {}\n"
+      },
+      "errors": [
+        {
+          "code": "NG1010",
+          "at": "3:37+20",
+          "message": "Component.schemas must be an array Value could not be determined statically",
+          "related": ["3:37+20 Unable to evaluate statically"]
+        },
+        {
+          "code": "NG1010",
+          "at": "4:37+36",
+          "message": "Component.schemas must be an array Value could not be determined statically",
+          "related": ["4:37+36 Unable to evaluate statically"]
+        },
+        {
+          "code": "NG1010",
+          "at": "5:37+36",
+          "message": "Component.schemas must be an array of schemas Value is of type '[(not statically analyzable)]'"
+        },
+        {
+          "code": "NG1010",
+          "at": "6:22+20",
+          "message": "NgModule.schemas must be an array Value could not be determined statically",
+          "related": ["6:22+20 Unable to evaluate statically"]
+        },
+        {
+          "code": "NG1010",
+          "at": "7:22+36",
+          "message": "NgModule.schemas must be an array of schemas Value is of type '[(not statically analyzable)]'"
+        },
+        {
+          "code": "NG1010",
+          "at": "11:37+5",
+          "message": "Component.schemas must be an array Value could not be determined statically",
+          "related": ["9:20+23 Unable to evaluate statically"]
+        },
+        {
+          "code": "NG1010",
+          "at": "12:22+5",
+          "message": "NgModule.schemas must be an array Value could not be determined statically",
+          "related": ["9:20+23 Unable to evaluate statically"]
+        }
+      ]
     }
   ]
 }

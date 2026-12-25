@@ -902,7 +902,7 @@ pub fn schemas_error<'a>(
     context: &str,
     consts: &StringConsts<'a>,
 ) -> Option<FatalError> {
-    let evaluator = Evaluator::this_file(consts).without_guesses();
+    let evaluator = Evaluator::this_file(consts).without_forward_refs().without_guesses();
     let value = evaluator.evaluate(expr);
     let whole = &value;
     let error = |message: &str, value: &Value<'a>| {
