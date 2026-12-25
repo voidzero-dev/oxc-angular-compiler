@@ -555,10 +555,10 @@ interface LiveComponent {
   resources: Map<string, string | undefined>
   /** The CSS of its inline styles, or of all in its file. Unset when the pages can have another. */
   inlineStyles: (InlineStyle & { css: string | undefined })[]
-  /** The timestamp of the last update that was sent before a page loaded it. */
-  loadedAfter?: number
-  /** The timestamp of the last one before the compile of that began. */
+  /** The timestamp of the last update that was sent before what a page loaded was compiled. */
   compiledAfter?: number
+  /** Of one that was sent while that was compiled: the page may have what was before the edit. */
+  outdatedBy?: number
 }
 
 const findStyle = <T extends InlineStyle>(styles: T[], { source, templateUrl }: InlineStyle) =>
@@ -1755,23 +1755,26 @@ function pluginsOfBuild(options: PluginOptions, shared: SharedState): Plugin[] {
     ])
   }
 
-  // A page loads a component. Another one can still have it from before an edit
-  // that is not dispatched yet.
-  function loadComponent(componentId: string, loaded: LiveComponent): void {
+  // A page has `added` of a component from now on. Another one can still have
+  // it from before an edit that is not dispatched yet.
+  function addLiveComponent(componentId: string, added: LiveComponent): void {
     const live = liveComponents.get(componentId)
     if (live) {
-      if (live.fingerprint !== loaded.fingerprint) loaded.fingerprint = undefined
-      for (const [path, text] of loaded.resources) {
-        if (live.resources.get(path) !== text) loaded.resources.set(path, undefined)
+      if (live.fingerprint !== added.fingerprint) added.fingerprint = undefined
+      for (const [path, text] of added.resources) {
+        if (live.resources.get(path) !== text) added.resources.set(path, undefined)
       }
-      loaded.inlineStyles = loaded.inlineStyles.map((style) => {
+      added.inlineStyles = added.inlineStyles.map((style) => {
         const known = findStyle(live.inlineStyles, style)
         return known && known.css !== style.css ? { ...style, css: undefined } : style
       })
     }
-    const { compiledAfter } = { ...live, ...loaded }
-    liveComponents.set(componentId, { ...loaded, compiledAfter, loadedAfter: lastTimestamp })
+    liveComponents.set(componentId, { ...live, ...added })
   }
+
+  // The timestamp of the last update of a component that the pages were told of.
+  const updateOf = (componentId: string): number =>
+    pendingHmrUpdates.get(componentId) ?? servedHmrUpdates.get(componentId)?.timestamp ?? 0
 
   // Angular Ivy `.d.ts` static member declarations collected across the build,
   // keyed by module id. Populated during `transform` in `compilationMode:
@@ -3057,11 +3060,12 @@ function pluginsOfBuild(options: PluginOptions, shared: SharedState): Plugin[] {
                 return
               }
               // Another page got it. A page that loads the component asks with
-              // the current time: it needs the update, too, if the component was
-              // not compiled since then.
-              const { compiledAfter = 0 } = liveComponents.get(componentId) ?? {}
+              // the current time: it needs the update, too, if it can have what
+              // was compiled before that.
               const isTold = String(served.timestamp) === requestUrl.searchParams.get('t')
-              send(isTold || compiledAfter < served.timestamp ? served.hmrModule : '')
+              const { compiledAfter = 0, outdatedBy } = liveComponents.get(componentId) ?? {}
+              const isStale = compiledAfter < served.timestamp || outdatedBy === served.timestamp
+              send(isTold || isStale ? served.hmrModule : '')
               return
             }
 
@@ -3086,10 +3090,10 @@ function pluginsOfBuild(options: PluginOptions, shared: SharedState): Plugin[] {
               pendingHmrUpdates.delete(componentId)
               servedHmrUpdates.set(componentId, { timestamp, hmrModule })
               if (!live) return
-              // A page may have loaded an older one since the update was sent.
-              const { loadedAfter = 0 } = liveComponents.get(componentId) ?? {}
-              if (loadedAfter >= timestamp) loadComponent(componentId, live)
-              else liveComponents.set(componentId, live)
+              const known = liveComponents.get(componentId)
+              if (known?.outdatedBy === timestamp) addLiveComponent(componentId, live)
+              // Else all pages have it, or the same from a load since the edit.
+              else liveComponents.set(componentId, { ...known, ...live })
             }
 
             // Show the errors in the page, which goes on with the component it
@@ -3777,11 +3781,13 @@ function pluginsOfBuild(options: PluginOptions, shared: SharedState): Plugin[] {
                   styleUrls: component.styleUrls,
                 }
                 hmrResourceUrls.set(componentId, urls)
-                loadComponent(componentId, {
+                const update = updateOf(componentId)
+                addLiveComponent(componentId, {
                   fingerprint: component.fingerprint,
                   resources: resourceTexts(id, urls, plainResources(resources)),
                   inlineStyles: plainResources(resources).processedStyles ?? [],
                   compiledAfter,
+                  ...(update > compiledAfter && { outdatedBy: update }),
                 })
               }
             }

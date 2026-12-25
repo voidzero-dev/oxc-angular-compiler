@@ -1705,6 +1705,17 @@ export class C {}
     expect(await edit('a.ts', before)).toEqual(['A'])
   })
 
+  it('updates none that a page loaded after its update was sent', async () => {
+    const { code, edit, update } = await open()
+    const edited = A.replace('a-1', 'a-2')
+    expect(await edit('a.ts', source(edited))).toEqual(['A'])
+    expect(await code('/a.ts')).toContain('a-2')
+    // The page that was open before that.
+    expect(await update('A')).toContain('a-2')
+    expect(await update('A')).toBe('')
+    expect(await edit('a.ts', source(edited, "template: 'b-2'"))).toEqual(['B'])
+  })
+
   it.each([
     ['a stylesheet is added', source(`${A}, styleUrl: './other.scss'`), ['A'], '.other', 'a-1'],
     ['the styles are removed', source("template: 'a-1'"), ['A'], 'a-1', undefined],
