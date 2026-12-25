@@ -4,6 +4,7 @@
 //! where ngtsc doesn't evaluate the decorators, with a warning.
 
 use oxc_allocator::Allocator;
+use oxc_angular_compiler::parser::on_large_stack;
 use oxc_angular_compiler::{
     AngularVersion, CompilationMode, ComponentHmrUpdateInput, TransformOptions,
     compile_component_hmr_update, extract_component_resource_urls, transform_angular_file,
@@ -205,6 +206,49 @@ fn jit_mode_tells_of_a_value_that_needs_itself() {
     assert!(silent.is_empty(), "{silent:#?}");
 }
 
+/// Unoptimized, the default of a parameter needs a larger stack than the others.
+#[test]
+fn a_parameter_that_needs_itself_is_an_error() {
+    let functions = chain(2, |i, j| format!("function f{i}(x: any = f{j}()): any {{ return x; }}"));
+    let source = format!(
+        "{IMPORTS}{functions}@Component({{selector: 'a-a', template: '', providers: f1()}}) \
+         export class A {{}}\n"
+    );
+    let compile = || diagnostics("a.ts", &source, &TransformOptions::default());
+    let found = on_large_stack(compile).unwrap();
+    assert_eq!(found, [(Severity::Error, RANGE_ERROR.to_string())]);
+}
+
+/// The diagnostics and the code of a component with `field` after `declarations`.
+fn compile_component(declarations: &str, field: &str, jit: bool) -> (Vec<String>, String) {
+    let source = format!(
+        "{IMPORTS}{declarations}\n@Component({{selector: 'a-a', {field}}}) export class A {{}}\n"
+    );
+    let compile = || {
+        let options = TransformOptions { jit, ..Default::default() };
+        let allocator = Allocator::default();
+        let result = transform_angular_file(&allocator, "a.ts", &source, Some(&options), None);
+        (result.diagnostics.iter().map(ToString::to_string).collect(), result.code)
+    };
+    on_large_stack(compile).unwrap()
+}
+
+/// A template with a string for each line.
+#[test]
+fn a_sum_of_many_strings_is_a_value() {
+    const LINES: usize = 1_000;
+    let sum = vec!["'t'"; LINES].join(" + ");
+    for (declarations, field) in [
+        (format!("const T = {sum};"), "template: T"),
+        (String::new(), &*format!("template: {sum}")),
+    ] {
+        let (found, code) = compile_component(&declarations, field, false);
+        assert_eq!(found, [""; 0]);
+        assert!(code.contains(&"t".repeat(LINES)), "{code}");
+        assert_eq!(compile_component(&declarations, field, true).0, [""; 0]);
+    }
+}
+
 /// These have no diagnostics of their own, or report what only the whole file tells elsewhere.
 #[test]
 fn the_other_entries_end_for_a_value_that_needs_itself() {
@@ -328,7 +372,6 @@ fn a_list_behind_many_others_is_read() {
 #[cfg(feature = "cross_file_elision")]
 mod files {
     use super::*;
-    use oxc_angular_compiler::parser::on_large_stack;
     use tempfile::TempDir;
 
     /// What the decorators of `a.ts` and the module `i` of `steps` declare, where `j` is the

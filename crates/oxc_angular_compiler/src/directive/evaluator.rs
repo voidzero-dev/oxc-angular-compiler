@@ -3072,17 +3072,39 @@ impl<'s, 'a> Evaluator<'s, 'a> {
 
     #[inline(never)]
     fn binary_expr(&self, b: &'a BinaryExpression<'a>, depth: u16, frame: &Frame<'a>) -> Value<'a> {
-        if matches!(b.operator, BinaryOperator::In | BinaryOperator::Instanceof) {
+        let is_known = |b: &BinaryExpression<'a>| {
+            !matches!(b.operator, BinaryOperator::In | BinaryOperator::Instanceof)
+        };
+        if !is_known(b) {
             return Value::Dynamic;
         }
-        // Operands must be primitives (an enum member counts as its value).
-        let left = literal(self.eval(&b.left, depth, frame));
-        let right = literal(self.eval(&b.right, depth, frame));
-        match (left, right) {
-            (Value::Dynamic, _) | (_, Value::Dynamic) => Value::Dynamic,
-            (value, _) | (_, value) if value.is_unread_import() => value.computed(),
-            (left, right) => binary(b.operator, &left, &right),
+        // `a + b + c` is `(a + b) + c`: as deep as there are operands, such as the lines of a
+        // template.
+        let mut operations = std::vec::Vec::new();
+        let mut first = b;
+        while let Expression::BinaryExpression(left) = &first.left
+            && is_known(left)
+        {
+            operations.push(first);
+            first = left;
         }
+        // Operands must be primitives (an enum member counts as its value).
+        let mut left = literal(self.eval(&first.left, depth, frame));
+        let mut operation = Some(first);
+        while let Some(b) = operation {
+            let right = literal(self.eval(&b.right, depth, frame));
+            left = match (left, right) {
+                (Value::Dynamic, _) | (_, Value::Dynamic) => Value::Dynamic,
+                (value, _) | (_, value) if value.is_unread_import() => value.computed(),
+                (Value::String(mut text), right) if b.operator == BinaryOperator::Addition => {
+                    text.push_str(&to_js_string(&right));
+                    Value::String(text)
+                }
+                (left, right) => binary(b.operator, &left, &right),
+            };
+            operation = operations.pop();
+        }
+        left
     }
 
     #[inline(never)]
