@@ -1,8 +1,8 @@
-import { existsSync, readFileSync } from 'node:fs'
-import { createRequire } from 'node:module'
-import { dirname, join, resolve } from 'node:path'
+import { resolve } from 'node:path'
 
 import type { AngularVersion } from '#binding'
+
+import { findInstalledPackageJson, readPackageJson } from './package-json.js'
 
 /**
  * The version of `@angular/core` installed for the project at `root` (Vite's
@@ -12,13 +12,8 @@ import type { AngularVersion } from '#binding'
  */
 export function installedAngularVersion(root: string): AngularVersion | undefined {
   // A relative `dirname` chain would stop at `.`.
-  const file = findAngularCorePackageJson(resolve(root))
-  if (!file) return undefined
-  try {
-    return parseAngularVersion(JSON.parse(readFileSync(file, 'utf8')).version)
-  } catch {
-    return undefined
-  }
+  const file = findInstalledPackageJson('@angular/core', resolve(root))
+  return file === undefined ? undefined : parseAngularVersion(readPackageJson(file)?.version)
 }
 
 /** `22.1.0-next.3` as an `AngularVersion`; build metadata (`+...`) is dropped. */
@@ -33,25 +28,5 @@ export function parseAngularVersion(version: unknown): AngularVersion | undefine
     minor: Number(minor),
     patch: Number(patch),
     ...(prerelease ? { prerelease } : {}),
-  }
-}
-
-/**
- * Looked up in `node_modules` rather than with `require.resolve`, which also
- * follows `NODE_PATH` (set by pnpm to its hoisted store), like zone.js in
- * `angular-async-downlevel-plugin.ts`.
- */
-function findAngularCorePackageJson(root: string): string | undefined {
-  if (process.versions['pnp']) {
-    try {
-      return createRequire(join(root, 'package.json')).resolve('@angular/core/package.json')
-    } catch {
-      return undefined
-    }
-  }
-  for (let dir = root; ; dir = dirname(dir)) {
-    const file = join(dir, 'node_modules/@angular/core/package.json')
-    if (existsSync(file)) return file
-    if (dirname(dir) === dir) return undefined
   }
 }

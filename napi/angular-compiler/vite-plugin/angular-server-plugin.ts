@@ -1,7 +1,9 @@
-import { existsSync, readFileSync, realpathSync } from 'node:fs'
+import { realpathSync } from 'node:fs'
 import { dirname, join, resolve } from 'node:path'
 
 import type { EnvironmentOptions, Plugin } from 'vite'
+
+import { findPackageJson, readPackageJson } from './utils/package-json.js'
 
 /**
  * Sets up the environments whose modules run on a server (SSR), in dev and in builds, like the
@@ -55,7 +57,7 @@ export function hasVitestPlugin(plugins: unknown): boolean {
   return typeof name === 'string' && /^vitest(?::|$)/.test(name)
 }
 
-type PackageJson = Partial<
+type Dependencies = Partial<
   Record<
     'dependencies' | 'devDependencies' | 'optionalDependencies' | 'peerDependencies',
     Record<string, string>
@@ -71,7 +73,7 @@ export function angularPackages(root: string): string[] {
   const names = new Set<string>()
   const seen = new Set<string>()
 
-  function visit(dir: string, json: PackageJson | undefined, isProject = false): void {
+  function visit(dir: string, json: Dependencies | undefined, isProject = false): void {
     const { dependencies, devDependencies, optionalDependencies, peerDependencies } = json ?? {}
     for (const name of Object.keys({
       ...dependencies,
@@ -80,10 +82,10 @@ export function angularPackages(root: string): string[] {
       ...(isProject && devDependencies),
     })) {
       if (seen.has(name)) continue
-      const file = findPackageJson(dir, name)
+      const file = findPackageJson(name, dir)
       if (!file) continue
       seen.add(name)
-      const used = readJson(file)
+      const used: Dependencies | undefined = readPackageJson(file)
       const usesAngular =
         name === '@angular/core' ||
         used?.dependencies?.['@angular/core'] !== undefined ||
@@ -99,23 +101,7 @@ export function angularPackages(root: string): string[] {
 
   // An app of a workspace may leave its dependencies to the `package.json` of the workspace.
   for (let dir = root; ; dir = dirname(dir)) {
-    visit(dir, readJson(join(dir, 'package.json')), true)
+    visit(dir, readPackageJson(join(dir, 'package.json')), true)
     if (dirname(dir) === dir) return [...names]
-  }
-}
-
-function findPackageJson(from: string, name: string): string | undefined {
-  for (let dir = from; ; dir = dirname(dir)) {
-    const file = join(dir, 'node_modules', name, 'package.json')
-    if (existsSync(file)) return file
-    if (dirname(dir) === dir) return undefined
-  }
-}
-
-function readJson(file: string): PackageJson | undefined {
-  try {
-    return JSON.parse(readFileSync(file, 'utf8'))
-  } catch {
-    return undefined
   }
 }

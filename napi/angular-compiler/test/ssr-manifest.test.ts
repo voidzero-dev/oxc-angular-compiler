@@ -4,6 +4,7 @@ import {
   mkdtempSync,
   readFileSync,
   realpathSync,
+  renameSync,
   rmSync,
   statSync,
   symlinkSync,
@@ -1592,6 +1593,23 @@ describe('SSR Manifest Generation (Issue #60)', () => {
         const plain = await manifest(newRoot(), page(CSS_PAGE))
         expect(plain.app).not.toHaveProperty('nonce')
         expect(plain.app).not.toHaveProperty('criticalCssPlans')
+      })
+
+      it('finds the beasties of an @angular/ssr that pnpm installed', async () => {
+        // pnpm links a package, and has its dependencies next to where it is.
+        const root = newRoot()
+        const link = join(root, 'node_modules/@angular/ssr')
+        const store = join(root, 'node_modules/.pnpm/@angular+ssr@22.2.0/node_modules')
+        mkdirSync(join(store, '@angular'), { recursive: true })
+        renameSync(join(link, 'node_modules/beasties'), join(store, 'beasties'))
+        renameSync(link, join(store, '@angular/ssr'))
+        symlinkSync(join(store, '@angular/ssr'), link, 'junction')
+        const { app, warnings } = await manifest(root, {
+          ...page(CSS_PAGE),
+          ...cssAsset('assets/index-abc.css', CSS),
+        })
+        expect(warnings).toEqual([])
+        expect(app.criticalCssPlans).toEqual([['plan', 'assets/index-abc.css', CSS]])
       })
 
       it.skipIf(!REAL_BEASTIES)('compiles plans with the real beasties', async () => {

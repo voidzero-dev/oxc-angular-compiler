@@ -51,7 +51,6 @@ import {
   decodeAttributeValue,
   detectCriticalCss,
   findNonce,
-  findPackageJson,
   linkedCssFiles,
   linkedCssMedia,
   PLANS_KEEP_MEDIA,
@@ -60,6 +59,7 @@ import {
 import { bodyStartTag, forEachStartTag } from './html-body-tag.js'
 import { installedAngularVersion } from './utils/angular-version.js'
 import { identitySourceMap, prependImport } from './utils/jit-compiler-import.js'
+import { findPackageJson } from './utils/package-json.js'
 import { readsSourcemap } from './utils/sourcemap.js'
 
 /**
