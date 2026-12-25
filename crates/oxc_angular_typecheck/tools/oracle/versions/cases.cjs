@@ -470,6 +470,22 @@ export class M {}
 
   // Links and texts.
   {
+    name: 'what is printed for errors in templates',
+    changes: ['ListsOfRelatedInformation'],
+    isPrinted: true,
+    files: {
+      ...main('{{ inline }}{{ a b }}<unknown />', {
+        imports: 'External',
+        before: "import { External } from './external';",
+      }),
+      'external.html': '{{ external }}\n',
+      'external.ts': `import { Component } from '@angular/core';
+@Component({ selector: 'app-external', templateUrl: './external.html' })
+export class External {}
+`,
+    },
+  },
+  {
     name: 'missing pipes and directives',
     changes: ['PipeSuggestions', 'GuideLinks'],
     files: main(

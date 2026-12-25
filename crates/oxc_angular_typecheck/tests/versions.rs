@@ -3,7 +3,8 @@
 use oxc_angular_binder::changes::{Change, Changes};
 use oxc_angular_compiler::AngularVersion;
 use oxc_angular_typecheck::Overlay;
-use oxc_angular_typecheck::driver::{DriverOptions, NgProgram, read_configuration};
+use oxc_angular_typecheck::driver::{Compiled, DriverOptions, NgProgram, read_configuration};
+use oxc_angular_typecheck::format::{FormatHost, format_diagnostics_with_color_and_context};
 use serde::Deserialize;
 
 use crate::cases::{self, Expected, Report};
@@ -29,6 +30,9 @@ struct Case {
     /// Whether the TypeScript of the version is there. Its version is that of Angular otherwise.
     #[serde(default, rename = "hasTypeScript")]
     has_typescript: bool,
+    /// Whether the last item of a report is what is printed.
+    #[serde(default, rename = "isPrinted")]
+    is_printed: bool,
     tsconfig: String,
     files: Vec<(String, String)>,
     reports: Vec<Reported>,
@@ -44,7 +48,23 @@ struct Reported {
     from: String,
     to: String,
     /// Nothing if they crash.
-    diagnostics: Option<Vec<Expected>>,
+    diagnostics: Option<Vec<Item>>,
+}
+
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum Item {
+    Diagnostic(Expected),
+    Printed(String),
+}
+
+impl Item {
+    fn lines(&self) -> String {
+        match self {
+            Self::Diagnostic(diagnostic) => diagnostic.lines(),
+            Self::Printed(text) => text.clone(),
+        }
+    }
 }
 
 impl File {
@@ -70,7 +90,13 @@ impl File {
             ..cases::one_checker()
         };
         let program = NgProgram::open(config, &overlay, options);
-        program.compile().diagnostics.iter().map(cases::lines).collect()
+        let Compiled { diagnostics, format_host } = program.compile();
+        let mut report: String = diagnostics.iter().map(cases::lines).collect();
+        if case.is_printed {
+            let host = FormatHost { new_line: "\n", ..format_host };
+            report.push_str(&format_diagnostics_with_color_and_context(&diagnostics, &host));
+        }
+        report
     }
 }
 
@@ -93,7 +119,7 @@ fn versions() {
                 reported = reports.next().unwrap();
             }
             let Some(diagnostics) = &reported.diagnostics else { continue };
-            let expected: String = diagnostics.iter().map(Expected::lines).collect();
+            let expected: String = diagnostics.iter().map(Item::lines).collect();
             let actual = file.report(case, version, None);
             report.compare_text(&format!("{} ({version})", case.name), &expected, &actual);
         }

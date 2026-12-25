@@ -7,6 +7,8 @@ use std::fmt::Write as _;
 
 use rustc_hash::{FxHashMap, FxHashSet};
 
+use oxc_angular_binder::changes::{Change, Changes};
+
 use crate::config::Config;
 use crate::diagnostic::{Category, Diagnostic, Location, Source, code_text};
 use crate::errors::UNKNOWN_ERROR_CODE;
@@ -30,6 +32,8 @@ pub struct FormatHost {
     pub current_directory: String,
     /// What ends a line.
     pub new_line: &'static str,
+    /// What the version of Angular changed.
+    pub changes: Changes,
 }
 
 impl FormatHost {
@@ -41,12 +45,16 @@ impl FormatHost {
             NewLineKind::LF => "\n",
             NewLineKind::CRLF => "\r\n",
         };
-        Self { current_directory: config.base_path(), new_line }
+        Self { current_directory: config.base_path(), new_line, changes: config.angular.changes }
     }
 
     /// The host for errors of the configuration, which has no options then.
     pub fn without_options(current_directory: impl Into<String>) -> Self {
-        Self { current_directory: current_directory.into(), new_line: SYSTEM_NEW_LINE }
+        Self {
+            current_directory: current_directory.into(),
+            new_line: SYSTEM_NEW_LINE,
+            changes: Changes::NEWEST,
+        }
     }
 
     /// `convertToRelativePath`.
@@ -130,7 +138,9 @@ fn with_color_and_context(output: &mut String, diagnostic: &Diagnostic, host: &F
         format_code_span(output, location, "", color, new_line);
     }
     // TypeScript ends the line also before an empty list, which all diagnostics of templates have.
-    if !diagnostic.related.is_empty() || diagnostic.type_check_id.is_some() {
+    let has_list =
+        diagnostic.type_check_id.is_some() && host.changes.has(Change::ListsOfRelatedInformation);
+    if has_list || !diagnostic.related.is_empty() {
         output.push_str(new_line);
         for related in &diagnostic.related {
             if let Some(location) = &related.location {

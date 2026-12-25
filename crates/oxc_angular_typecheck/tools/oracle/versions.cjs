@@ -49,7 +49,10 @@ function writeCase(test, directory) {
   }
 }
 
-/** Prints what the packages of `ANGULAR_PACKAGES` report for each case, or `null` if they crash. */
+/**
+ * Prints what the packages of `ANGULAR_PACKAGES` report for each case, or `null` if they crash. For
+ * a case with `isPrinted`, what `ngc` prints comes last.
+ */
 async function printReports() {
   const { fromCompare, ts } = require('../../../oxc_angular_tcb/tools/oracle/upstream.cjs')
   const { Describer } = require('./describe.cjs')
@@ -69,7 +72,17 @@ async function printReports() {
       const { diagnostics } = config.errors.length > 0 ? config : ng.performCompilation(config)
       const all = config.errors.length > 0 ? config.errors : diagnostics
       if (all.some(({ code }) => code === ng.UNKNOWN_ERROR_CODE)) return null
-      return all.map((diagnostic) => compact(describer.diagnostic(diagnostic)))
+      const found = all.map((diagnostic) => compact(describer.diagnostic(diagnostic)))
+      if (test.isPrinted) {
+        found.push(
+          ng.formatDiagnostics(all, {
+            getCurrentDirectory: () => directory,
+            getCanonicalFileName: (file) => file,
+            getNewLine: () => '\n',
+          }),
+        )
+      }
+      return found
     } finally {
       fs.rmSync(directory, { recursive: true, force: true })
     }
@@ -94,13 +107,15 @@ function print(golden) {
       Object.entries(files).map((file) => JSON.stringify(file)),
       indent,
     )
-  const cases = golden.cases.map(({ name, changes, project, hasTypeScript, tsconfig, files, reports }) =>
-    table(
+  const cases = golden.cases.map((test) => {
+    const { name, changes, project, hasTypeScript, isPrinted, tsconfig, files, reports } = test
+    return table(
       {
         name: JSON.stringify(name),
         changes: JSON.stringify(changes),
         ...(project && { project: JSON.stringify(project) }),
         ...(hasTypeScript && { hasTypeScript }),
+        ...(isPrinted && { isPrinted }),
         tsconfig: JSON.stringify(tsconfig),
         files: texts(files, '   '),
         reports: list(
@@ -123,8 +138,8 @@ function print(golden) {
         ),
       },
       '  ',
-    ),
-  )
+    )
+  })
   return `${table(
     {
       versions: list(
@@ -158,8 +173,7 @@ function recordVersions(directories, file) {
       if (last !== undefined && JSON.stringify(last.diagnostics) === text) last.to = angular
       else reports.push({ from: angular, to: angular, diagnostics: all[index] })
     }
-    const { name, changes, project, hasTypeScript, files } = test
-    return { name, changes, project, hasTypeScript, tsconfig: tsconfig(test), files, reports }
+    return { ...test, tsconfig: tsconfig(test), reports }
   })
   const versions = found.map(({ angular, typescript }) => [angular, typescript])
   fs.writeFileSync(file, print({ versions, library: FILES, cases }))

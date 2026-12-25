@@ -626,6 +626,39 @@
    ]
  },
  {
+  "name": "what is printed for errors in templates",
+  "changes": ["ListsOfRelatedInformation"],
+  "isPrinted": true,
+  "tsconfig": "{\"compilerOptions\":{\"target\":\"es2022\",\"module\":\"es2022\",\"moduleResolution\":\"bundler\",\"strict\":true,\"noLib\":true,\"experimentalDecorators\":true,\"types\":[]},\"angularCompilerOptions\":{\"strictTemplates\":true},\"files\":[\"lib.d.ts\",\"main.ts\",\"external.ts\"]}",
+  "files": [
+   ["main.ts","import {\n  AnimationCallbackEvent, Component, CUSTOM_ELEMENTS_SCHEMA, Directive, EventEmitter, HostListener,\n  Input, Output, Pipe, TemplateRef, input, signal,\n} from '@angular/core';\nimport { NgForOf, NgIf } from '@angular/common';\nimport { External } from './external';\n@Component({\n  selector: 'app-main',\n  imports: [External],\n  template: `{{ inline }}{{ a b }}<unknown />`,\n})\nexport class Main {\n  \n}\n"],
+   ["external.html","{{ external }}\n"],
+   ["external.ts","import { Component } from '@angular/core';\n@Component({ selector: 'app-external', templateUrl: './external.html' })\nexport class External {}\n"]
+  ],
+  "reports": [
+    {
+     "from": "19.0.7",
+     "to": "20.0.7",
+     "diagnostics": [
+      {"code":2339,"category":"Error","file":"/external.html","span":[3,8],"message":"Property 'external' does not exist on type 'External'.","related":[{"code":0,"category":"Message","file":"/external.ts","span":[95,17],"message":"Error occurs in the template of component External."}]},
+      {"code":"NG5002","category":"Error","file":"/main.ts","span":[366,8],"message":"Only void, custom and foreign elements can be self closed \"unknown\""},
+      {"code":"NG8113","category":"Warning","file":"/main.ts","span":[311,7],"message":"All imports are unused"},
+      "\u001b[96mexternal.html\u001b[0m:\u001b[93m1\u001b[0m:\u001b[93m4\u001b[0m - \u001b[91merror\u001b[0m\u001b[90m TS2339: \u001b[0mProperty 'external' does not exist on type 'External'.\n\n\u001b[7m1\u001b[0m {{ external }}\n\u001b[7m \u001b[0m \u001b[91m   ~~~~~~~~\u001b[0m\n\n  \u001b[96mexternal.ts\u001b[0m:\u001b[93m2\u001b[0m:\u001b[93m53\u001b[0m\n    \u001b[7m2\u001b[0m @Component({ selector: 'app-external', templateUrl: './external.html' })\n    \u001b[7m \u001b[0m \u001b[96m                                                    ~~~~~~~~~~~~~~~~~\u001b[0m\n    Error occurs in the template of component External.\n\u001b[96mmain.ts\u001b[0m:\u001b[93m10\u001b[0m:\u001b[93m35\u001b[0m - \u001b[91merror\u001b[0m\u001b[90m NG5002: \u001b[0mOnly void, custom and foreign elements can be self closed \"unknown\"\n\n\u001b[7m10\u001b[0m   template: `{{ inline }}{{ a b }}<unknown />`,\n\u001b[7m  \u001b[0m \u001b[91m                                  ~~~~~~~~\u001b[0m\n\u001b[96mmain.ts\u001b[0m:\u001b[93m9\u001b[0m:\u001b[93m3\u001b[0m - \u001b[93mwarning\u001b[0m\u001b[90m NG8113: \u001b[0mAll imports are unused\n\n\u001b[7m9\u001b[0m   imports: [External],\n\u001b[7m \u001b[0m \u001b[93m  ~~~~~~~\u001b[0m\n"
+     ]
+    },
+    {
+     "from": "20.3.36",
+     "to": "22.3.4",
+     "diagnostics": [
+      {"code":2339,"category":"Error","file":"/external.html","span":[3,8],"message":"Property 'external' does not exist on type 'External'.","related":[{"code":0,"category":"Message","file":"/external.ts","span":[95,17],"message":"Error occurs in the template of component External."}]},
+      {"code":"NG5002","category":"Error","file":"/main.ts","span":[366,8],"message":"Only void, custom and foreign elements can be self closed \"unknown\""},
+      {"code":"NG8113","category":"Warning","file":"/main.ts","span":[311,7],"message":"All imports are unused"},
+      "\u001b[96mexternal.html\u001b[0m:\u001b[93m1\u001b[0m:\u001b[93m4\u001b[0m - \u001b[91merror\u001b[0m\u001b[90m TS2339: \u001b[0mProperty 'external' does not exist on type 'External'.\n\n\u001b[7m1\u001b[0m {{ external }}\n\u001b[7m \u001b[0m \u001b[91m   ~~~~~~~~\u001b[0m\n\n  \u001b[96mexternal.ts\u001b[0m:\u001b[93m2\u001b[0m:\u001b[93m53\u001b[0m\n    \u001b[7m2\u001b[0m @Component({ selector: 'app-external', templateUrl: './external.html' })\n    \u001b[7m \u001b[0m \u001b[96m                                                    ~~~~~~~~~~~~~~~~~\u001b[0m\n    Error occurs in the template of component External.\n\u001b[96mmain.ts\u001b[0m:\u001b[93m10\u001b[0m:\u001b[93m35\u001b[0m - \u001b[91merror\u001b[0m\u001b[90m NG5002: \u001b[0mOnly void, custom and foreign elements can be self closed \"unknown\"\n\n\u001b[7m10\u001b[0m   template: `{{ inline }}{{ a b }}<unknown />`,\n\u001b[7m  \u001b[0m \u001b[91m                                  ~~~~~~~~\u001b[0m\n\n\u001b[96mmain.ts\u001b[0m:\u001b[93m9\u001b[0m:\u001b[93m3\u001b[0m - \u001b[93mwarning\u001b[0m\u001b[90m NG8113: \u001b[0mAll imports are unused\n\n\u001b[7m9\u001b[0m   imports: [External],\n\u001b[7m \u001b[0m \u001b[93m  ~~~~~~~\u001b[0m\n"
+     ]
+    }
+   ]
+ },
+ {
   "name": "missing pipes and directives",
   "changes": ["PipeSuggestions","GuideLinks"],
   "tsconfig": "{\"compilerOptions\":{\"target\":\"es2022\",\"module\":\"es2022\",\"moduleResolution\":\"bundler\",\"strict\":true,\"noLib\":true,\"experimentalDecorators\":true,\"types\":[]},\"angularCompilerOptions\":{\"strictTemplates\":true},\"files\":[\"lib.d.ts\",\"main.ts\"]}",
