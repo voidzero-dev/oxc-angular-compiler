@@ -188,6 +188,43 @@
    ]
  },
  {
+  "name": "a package that imports its own outputs",
+  "changes": [],
+  "project": "app/tsconfig.json",
+  "tsconfig": "{\"compilerOptions\":{\"target\":\"es2022\",\"module\":\"es2022\",\"moduleResolution\":\"bundler\",\"strict\":true,\"noLib\":true,\"experimentalDecorators\":true,\"types\":[],\"outDir\":\"dist\"},\"angularCompilerOptions\":{\"strictTemplates\":true},\"files\":[\"../lib.d.ts\",\"index.ts\",\"src/part.ts\",\"main.ts\",\"../shared/a.ts\"]}",
+  "files": [
+   ["app/package.json","{\"name\":\"mine\",\"type\":\"module\",\"exports\":{\".\":\"./dist/index.js\",\"./deep\":\"./dist/part.js\"},\"imports\":{\"#part\":\"./dist/src/part.js\"}}"],
+   ["app/index.ts","export const index = 1;\n"],
+   ["app/src/part.ts","export const part = 1;\n"],
+   ["app/main.ts","import { index } from 'mine';\nimport { nothing } from 'mine/deep';\nimport { part } from '#part';\nimport { a } from '../shared/a';\nexport const all: string[] = [index, part, a];\n"],
+   ["shared/a.ts","export const a = 1;\n"]
+  ],
+  "reports": [
+    {
+     "from": "19.0.5",
+     "to": "21.2.28",
+     "diagnostics": [
+      {"code":2307,"category":"Error","file":"/app/main.ts","span":[54,11],"message":"Cannot find module 'mine/deep' or its corresponding type declarations."},
+      {"code":2322,"category":"Error","file":"/app/main.ts","span":[160,5],"message":"Type 'number' is not assignable to type 'string'.","related":[{"code":6501,"category":"Message","file":"/lib.d.ts","span":[37,19],"message":"The expected type comes from this index signature."}]},
+      {"code":2322,"category":"Error","file":"/app/main.ts","span":[167,4],"message":"Type 'number' is not assignable to type 'string'.","related":[{"code":6501,"category":"Message","file":"/lib.d.ts","span":[37,19],"message":"The expected type comes from this index signature."}]},
+      {"code":2322,"category":"Error","file":"/app/main.ts","span":[173,1],"message":"Type 'number' is not assignable to type 'string'.","related":[{"code":6501,"category":"Message","file":"/lib.d.ts","span":[37,19],"message":"The expected type comes from this index signature."}]}
+     ]
+    },
+    {
+     "from": "22.0.8",
+     "to": "22.3.4",
+     "diagnostics": [
+      {"code":6059,"category":"Error","file":"/shared/a.ts","span":[0,0],"message":"File '/shared/a.ngtypecheck.ts' is not under 'rootDir' '/app'. 'rootDir' is expected to contain all source files.\n  The file is in the program because:\n    Referenced via '' from file '/shared/a.ts'\n    Root file specified for compilation"},
+      {"code":2307,"category":"Error","file":"/app/main.ts","span":[54,11],"message":"Cannot find module 'mine/deep' or its corresponding type declarations."},
+      {"code":6059,"category":"Error","file":"/app/main.ts","span":[115,13],"message":"File '/shared/a.ts' is not under 'rootDir' '/app'. 'rootDir' is expected to contain all source files.\n  The file is in the program because:\n    Imported via '../shared/a' from file '/app/main.ts'\n    Root file specified for compilation"},
+      {"code":2322,"category":"Error","file":"/app/main.ts","span":[160,5],"message":"Type 'number' is not assignable to type 'string'.","related":[{"code":6501,"category":"Message","file":"/lib.d.ts","span":[37,19],"message":"The expected type comes from this index signature."}]},
+      {"code":2322,"category":"Error","file":"/app/main.ts","span":[167,4],"message":"Type 'number' is not assignable to type 'string'.","related":[{"code":6501,"category":"Message","file":"/lib.d.ts","span":[37,19],"message":"The expected type comes from this index signature."}]},
+      {"code":2322,"category":"Error","file":"/app/main.ts","span":[173,1],"message":"Type 'number' is not assignable to type 'string'.","related":[{"code":6501,"category":"Message","file":"/lib.d.ts","span":[37,19],"message":"The expected type comes from this index signature."}]}
+     ]
+    }
+   ]
+ },
+ {
   "name": "emitDeclarationOnly",
   "changes": ["RejectsEmitDeclarationOnly"],
   "tsconfig": "{\"compilerOptions\":{\"target\":\"es2022\",\"module\":\"es2022\",\"moduleResolution\":\"bundler\",\"strict\":true,\"noLib\":true,\"experimentalDecorators\":true,\"types\":[],\"declaration\":true,\"emitDeclarationOnly\":true},\"angularCompilerOptions\":{\"strictTemplates\":true},\"files\":[\"lib.d.ts\",\"main.ts\"]}",

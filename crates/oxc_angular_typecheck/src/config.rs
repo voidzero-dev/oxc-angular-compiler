@@ -104,6 +104,11 @@ pub struct Config {
     /// The TypeScript that a compilation next to the tsconfig would use.
     pub(crate) installed_typescript: Option<Arc<InstalledTypeScript>>,
     pub(crate) interop: Interop,
+    /// Whether the `rootDir` of the options is only for finding the source of an output, see
+    /// [`use_defaults_of_typescript_5`]. Then no file is outside of it.
+    pub(crate) guesses_root_dir: bool,
+    /// The directory of the `package.json` that the tsconfig belongs to.
+    package_directory: Option<String>,
     /// See [`Self::toggle_change`].
     toggled: Vec<Change>,
     /// The directory that relative paths start at.
@@ -182,9 +187,16 @@ impl Config {
         if let Some(existing_options) = existing_options {
             assign_options(&mut options, existing_options);
         }
-        let installed_typescript = {
+        let (installed_typescript, package_directory) = {
             let _scope = region.enter();
-            InstalledTypeScript::find(&base_path, &*host.fs).map(Arc::new)
+            let has_manifest = |directory: &str| {
+                let manifest = tspath::combine_paths(directory, &["package.json"]);
+                host.fs.file_exists(&manifest).then(|| directory.to_string())
+            };
+            (
+                InstalledTypeScript::find(&base_path, &*host.fs).map(Arc::new),
+                tspath::for_each_ancestor_directory(&base_path, has_manifest),
+            )
         };
         let mut config = Self {
             project,
@@ -197,6 +209,8 @@ impl Config {
             parsing,
             installed_typescript,
             interop: Interop::new(&CompilerOptions::default()),
+            guesses_root_dir: false,
+            package_directory,
             toggled: Vec::new(),
             current_directory: host.current_directory,
             region,
@@ -263,9 +277,8 @@ impl Config {
     ///
     /// Not the same as there (nothing in 7 can do it): the checks for `esModuleInterop: false` and
     /// `allowSyntheticDefaultImports: false` that a default import can fail; the checks for
-    /// `alwaysStrict: false`, and for iteration with `target: ES5`; the module resolution
-    /// `classic`, which does not find packages; and how TypeScript 5 guesses the source of a package
-    /// that imports its own output by name, with `outDir` but no `rootDir` (it also reports TS2209).
+    /// `alwaysStrict: false`, and for iteration with `target: ES5`; and the module resolution
+    /// `classic`, which does not find packages.
     fn follow_typescript(&mut self) {
         let is_6 = self.is_typescript_6();
         let mut deprecations = Deprecations::default();
@@ -279,8 +292,15 @@ impl Config {
         let version = self.installed_typescript.as_ref().map_or(newest, |it| it.version);
         self.parsing.follow(version, &mut self.errors);
         self.removed_options.clone_from(&self.parsing.removed_options);
+        self.guesses_root_dir = false;
         if !is_6 {
-            use_defaults_of_typescript_5(options, version, &self.project);
+            use_defaults_of_typescript_5(options, version);
+            if options.root_dir.is_empty() && !options.composite.is_true() {
+                self.guesses_root_dir = true;
+                options.root_dir = self.package_directory.clone().unwrap_or_else(|| {
+                    self.project[..tspath::get_root_length(&self.project)].to_string()
+                });
+            }
         }
         self.interop = Interop::new(options);
 
@@ -429,11 +449,7 @@ impl Deprecations {
 
 /// Sets the options that are not set to what they are by default in TypeScript 5, if that is
 /// something else than in TypeScript 7.
-fn use_defaults_of_typescript_5(
-    options: &mut CompilerOptions,
-    version: TypeScriptVersion,
-    tsconfig: &str,
-) {
+fn use_defaults_of_typescript_5(options: &mut CompilerOptions, version: TypeScriptVersion) {
     let set_default = |option: &mut Tristate, value: bool| {
         if option.is_unknown() {
             *option = if value { Tristate::True } else { Tristate::False };
@@ -471,11 +487,6 @@ fn use_defaults_of_typescript_5(
         set_default(&mut options.resolve_json_module, false);
     }
     options.types.get_or_insert_with(|| vec!["*".to_string()]);
-    // `getCommonSourceDirectory`: the directory that all files have in common, so that none is
-    // outside (TS6059).
-    if options.root_dir.is_empty() && !options.composite.is_true() {
-        options.root_dir = tsconfig[..tspath::get_root_length(tsconfig)].to_string();
-    }
 }
 
 /// Writes `baseUrl` into `paths`, which is all that is left of it in TypeScript 7.

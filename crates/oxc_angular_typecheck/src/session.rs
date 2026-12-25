@@ -326,6 +326,8 @@ struct ProgramConfig {
     original_options: CompilerOptions,
     current_directory: String,
     interop: Interop,
+    /// See [`Config::guesses_root_dir`].
+    guesses_root_dir: bool,
     /// What the version of Angular changed.
     changes: Changes,
     /// See [`LibraryFs`].
@@ -343,6 +345,7 @@ impl ProgramConfig {
             mut options,
             region,
             interop,
+            guesses_root_dir,
             installed_typescript: typescript,
             ..
         } = config;
@@ -362,6 +365,7 @@ impl ProgramConfig {
             original_options,
             current_directory,
             interop,
+            guesses_root_dir,
             changes: angular.changes,
             typescript,
             _region: region,
@@ -528,6 +532,11 @@ impl Session {
     /// What the version of Angular does like the newest one.
     pub fn changes(&self) -> Changes {
         self.config.changes
+    }
+
+    /// See [`Config::guesses_root_dir`].
+    pub(crate) fn guesses_root_dir(&self) -> bool {
+        self.config.guesses_root_dir
     }
 
     /// The options of the program.

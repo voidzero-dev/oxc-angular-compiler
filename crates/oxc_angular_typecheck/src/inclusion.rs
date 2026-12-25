@@ -41,7 +41,8 @@ impl Session {
         let diagnostics = self.program.get_options_diagnostics();
         // See `misplaced_check_files`.
         let is_kept = |it: &&P<TsDiagnostic>| {
-            misplaced_file(it).is_none_or(|name| !self.has_check_file(name))
+            !self.is_about_a_guess(it)
+                && misplaced_file(it).is_none_or(|name| !self.has_check_file(name))
         };
         let diagnostics = diagnostics.iter().filter(is_kept).map(|it| self.without_check_files(it));
         diagnostics.chain(self.unreadable_root_files()).collect()
@@ -66,11 +67,18 @@ impl Session {
         })
     }
 
+    /// Whether an error says that a file is outside of a `rootDir` that nobody has set.
+    fn is_about_a_guess(&self, diagnostic: &TsDiagnostic) -> bool {
+        let [not_under_root, _] = WRONG_PLACES;
+        self.guesses_root_dir() && diagnostic.code() == not_under_root.code()
+    }
+
     /// By the name of a file, the errors in it that say why another one is in the program.
     pub(crate) fn inclusion_diagnostics(&self) -> FxHashMap<String, Vec<Diagnostic>> {
         let mut result = FxHashMap::default();
         for &file in self.program.get_source_files() {
-            let found = self.program.get_include_processor_diagnostics(file);
+            let mut found = self.program.get_include_processor_diagnostics(file);
+            found.retain(|diagnostic| !self.is_about_a_guess(diagnostic));
             if !found.is_empty() && !self.is_check_file(file) {
                 let found = found.iter().map(|diagnostic| self.without_check_files(diagnostic));
                 result.insert(file.file_name().to_string(), found.collect());
@@ -94,6 +102,9 @@ impl Session {
         let mut roots: Option<FxHashSet<&String>> = None;
         for diagnostic in diagnostics {
             let Some(name) = misplaced_file(&diagnostic) else { continue };
+            if self.is_about_a_guess(&diagnostic) {
+                continue;
+            }
             let check_file = shim_for(name);
             // Only TypeScript files have one, but for those of which it takes the place.
             if check_file == name || replaces_source(name) || self.has_check_file(name) {
@@ -139,7 +150,8 @@ impl Session {
         let places = [&options.out_dir, &options.root_dir, &options.source_root, &options.map_root];
         let has_place = places.iter().any(|place| !place.is_empty())
             || options.get_emit_declarations() && !options.declaration_dir.is_empty();
-        let root = Some(root.as_str()).filter(|root| has_place && !root.is_empty());
+        let has_root = has_place && !root.is_empty() && !self.guesses_root_dir();
+        let root = Some(root.as_str()).filter(|_| has_root);
         let compare = tspath::ComparePathsOptions {
             use_case_sensitive_file_names: program.use_case_sensitive_file_names(),
             current_directory: program.get_current_directory().to_string(),

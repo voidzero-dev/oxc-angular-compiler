@@ -115,6 +115,29 @@ module.exports = [
     },
   },
   {
+    name: 'a package that imports its own outputs',
+    changes: [],
+    project: 'app/tsconfig.json',
+    options: { compilerOptions: { outDir: 'dist' } },
+    files: {
+      'app/package.json': JSON.stringify({
+        name: 'mine',
+        type: 'module',
+        exports: { '.': './dist/index.js', './deep': './dist/part.js' },
+        imports: { '#part': './dist/src/part.js' },
+      }),
+      'app/index.ts': `export const index = 1;\n`,
+      'app/src/part.ts': `export const part = 1;\n`,
+      'app/main.ts': `import { index } from 'mine';
+import { nothing } from 'mine/deep';
+import { part } from '#part';
+import { a } from '../shared/a';
+export const all: string[] = [index, part, a];
+`,
+      'shared/a.ts': 'export const a = 1;\n',
+    },
+  },
+  {
     name: 'emitDeclarationOnly',
     changes: ['RejectsEmitDeclarationOnly'],
     options: { compilerOptions: { declaration: true, emitDeclarationOnly: true } },
