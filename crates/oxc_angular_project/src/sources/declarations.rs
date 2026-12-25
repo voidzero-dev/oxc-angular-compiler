@@ -7,9 +7,9 @@ use oxc_allocator::Box as ArenaBox;
 use oxc_angular_binder::offsets::SourceRange;
 use oxc_ast::ast::{
     AssignmentExpression, AssignmentTarget, Class, Declaration as DeclarationNode,
-    ExportDefaultDeclarationKind, Expression, FormalParameters, Function, IdentifierReference,
-    ObjectExpression, ObjectPropertyKind, PropertyKey, Statement, StaticMemberExpression,
-    TSImportEqualsDeclaration, TSModuleReference, TSTypeParameterDeclaration,
+    ExportDefaultDeclarationKind, Expression, FormalParameters, Function, ObjectExpression,
+    ObjectPropertyKind, PropertyKey, Statement, StaticMemberExpression, TSImportEqualsDeclaration,
+    TSModuleReference, TSTypeParameterDeclaration,
 };
 use oxc_span::Span;
 use rustc_hash::FxHashSet;
@@ -354,8 +354,14 @@ impl<'a> Exports<'a> {
     }
 
     fn add_expression(&mut self, name: &'static str, expression: &'a Expression<'a>) {
-        let is_name = |id: &'a IdentifierReference<'a>| id.name.as_str();
-        self.add_default(name, expression.get_identifier_reference().map_or(name, is_name));
+        // `(name)` and `name as any` are values like any other (`exportAssignmentIsAlias`).
+        self.add_default(
+            name,
+            match expression {
+                Expression::Identifier(id) => id.name.as_str(),
+                _ => name,
+            },
+        );
     }
 
     /// Adds an export of something by the name that it has in the file.

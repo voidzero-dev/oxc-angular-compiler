@@ -22,7 +22,14 @@ export namespace Space {
   export enum Kind {
     One = 'app-kind',
   }
+  export class Inner {
+    static first = 'app-in-class';
+    static make() {
+      return 'app-in-space';
+    }
+  }
 }
+export import InnerAgain = Space.Inner;
 
 @Directive({ selector: '[known]' })
 export class Known {

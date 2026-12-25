@@ -43,7 +43,9 @@ use crate::ids::{ClassId, FileId};
 use crate::operators::{self, Evaluated, Operand, Outcome};
 use crate::parsed::ParsedFile;
 use crate::project::{Project, Symbol, SymbolKind};
-use crate::record::{Declaration, DeclarationKind, Local, Name, Place, Root, SymbolRef};
+use crate::record::{
+    Declaration, DeclarationKind, Local, Name, Place, Root, StaticMember, SymbolRef,
+};
 use crate::reference::Owner;
 
 /// How deep expressions are followed through constants, functions and files.
@@ -815,10 +817,14 @@ impl Frame<'_, '_, '_, '_> {
                 return Some(self.declared(name, span, &Context { scope, ..context.clone() }));
             }
             Some(AliasTarget::Symbol(symbol)) => {
-                if let Some(found) = project.aliased(self.file, &symbol, &mut |_| {})
-                    && let Some(value) = self.symbol(found, context.owner)
-                {
-                    return Some(value);
+                let found = project.aliased(self.file, &symbol, &mut |_| {});
+                match found.map(|found| (found, found.kind)) {
+                    Some((_, SymbolKind::Member(class, StaticMember::Method(_)))) => {
+                        return Some(self.static_member(class, name, context.owner));
+                    }
+                    Some((_, SymbolKind::Member(..))) => {}
+                    Some((found, _)) => return self.symbol(found, context.owner),
+                    None => {}
                 }
             }
             None => {}
@@ -891,25 +897,7 @@ impl Frame<'_, '_, '_, '_> {
             Meaning::Bound(scope, Bound::Variable { declarator, .. }) => {
                 declarator.init.as_ref().and_then(|value| self.property(value, path, scope))
             }
-            Meaning::Bound(_, Bound::Class(index)) => {
-                let node = self.names.classes.get(index as usize);
-                node.and_then(|node| {
-                    let mut elements = node.class.body.body.iter().filter(|it| it.r#static());
-                    let element = elements.find(|element| {
-                        let key = element.property_key().and_then(PropertyKey::static_name);
-                        key.is_some_and(|key| key == *name)
-                    })?;
-                    if rest.is_empty() {
-                        let key = element.property_key()?;
-                        return Some((self.node(element.span()), self.node(key.span())));
-                    }
-                    let members = static_members(node.class);
-                    match members.into_iter().find(|(known, _)| known == name)? {
-                        (_, StaticNode::Value(value)) => self.property(value, rest, node.scope),
-                        _ => None,
-                    }
-                })
-            }
+            Meaning::Bound(_, Bound::Class(index)) => self.property_of_class(index, path),
             Meaning::Bound(_, Bound::Enum(declaration)) => {
                 let mut members = declaration.body.members.iter();
                 let member = members.find(|member| enum_member_name(&member.id) == Some(*name));
@@ -920,11 +908,41 @@ impl Frame<'_, '_, '_, '_> {
                 let found = self.names.member_of_namespace(name, &blocks);
                 found.and_then(|(scope, name)| self.property_of(name, rest, scope))
             }
+            Meaning::Bound(scope, Bound::Alias(import)) => match self.names.alias(import, scope) {
+                Some(AliasTarget::Name(scope, name)) => self.property_of(name, path, scope),
+                Some(AliasTarget::Symbol(SymbolRef {
+                    root: Root::Import(import),
+                    path: names,
+                })) => {
+                    let names = names.iter().map(Name::as_str);
+                    let path = names.chain(path.iter().copied()).collect::<Vec<_>>();
+                    self.property_of_import(import, &path)
+                }
+                _ => None,
+            },
             Meaning::Import(import) => self.property_of_import(import, path),
             _ => None,
         };
         depth.set(depth.get() - 1);
         found
+    }
+
+    fn property_of_class(&self, class: u32, path: &[&str]) -> Option<(Node, Node)> {
+        let (name, rest) = path.split_first()?;
+        let node = self.names.classes.get(class as usize)?;
+        let mut elements = node.class.body.body.iter().filter(|it| it.r#static());
+        let element = elements.find(|element| {
+            let key = element.property_key().and_then(PropertyKey::static_name);
+            key.is_some_and(|key| key == *name)
+        })?;
+        if rest.is_empty() {
+            let key = element.property_key()?;
+            return Some((self.node(element.span()), self.node(key.span())));
+        }
+        match static_members(node.class).into_iter().find(|(known, _)| known == name)? {
+            (_, StaticNode::Value(value)) => self.property(value, rest, node.scope),
+            _ => None,
+        }
     }
 
     fn property_of_import(&self, import: u32, path: &[&str]) -> Option<(Node, Node)> {
@@ -935,14 +953,19 @@ impl Frame<'_, '_, '_, '_> {
             let modules = modules.iter().map(|&name| Name::from(name)).collect();
             let symbol = SymbolRef { root: Root::Import(import), path: modules };
             let (found, _) = project.resolve_with(self.file, &symbol, &mut |_| {})?;
-            let name = match found.kind {
+            return match found.kind {
                 SymbolKind::Module => continue,
-                SymbolKind::Declaration(declaration) => &declaration.name,
-                SymbolKind::Class(class) => &project.incomplete_class(class).name,
-                SymbolKind::Member(..) | SymbolKind::Global(_) => return None,
+                SymbolKind::Declaration(Declaration { name, .. }) => {
+                    let find = |frame: &Frame<'_, '_, '_, '_>| {
+                        frame.property_of(name, rest, ScopeId::FILE)
+                    };
+                    self.explainer.in_file(found.file, find)?
+                }
+                SymbolKind::Class(ClassId { file, index }) => {
+                    self.explainer.in_file(file, |frame| frame.property_of_class(index, rest))?
+                }
+                SymbolKind::Member(..) | SymbolKind::Global(_) => None,
             };
-            let find = |frame: &Frame<'_, '_, '_, '_>| frame.property_of(name, rest, ScopeId::FILE);
-            return self.explainer.in_file(found.file, find)?;
         }
         None
     }

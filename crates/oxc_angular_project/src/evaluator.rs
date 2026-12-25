@@ -734,34 +734,36 @@ impl<'p> Evaluator<'p> {
                 })
             }
             DeclarationKind::Entity(entity) => {
-                if let Some(symbol) = &entity.symbol {
-                    let files = &mut self.files;
-                    let found = self.project.aliased(file, symbol, &mut |file| files.push(file));
-                    if let Some(found) = found
-                        && !matches!(found.kind, SymbolKind::Member(..))
-                    {
-                        return self.declaration(found.file, found.kind, owner, path);
-                    }
-                }
+                let files = &mut self.files;
+                let found = entity.symbol.as_ref().and_then(|symbol| {
+                    self.project.aliased(file, symbol, &mut |file| files.push(file))
+                });
                 let is_it = |name: &Name| *name == entity.name;
-                match self.value(&entity.object, context) {
-                    Resolved::Object(entries) if entries.iter().any(|(name, _)| is_it(name)) => {
+                let class = match found {
+                    Some(Symbol { kind: SymbolKind::Member(class, _), .. }) => {
+                        Reference { owner, ..Reference::to(class) }
+                    }
+                    Some(found) => return self.declaration(found.file, found.kind, owner, path),
+                    None => match self.value(&entity.object, context) {
+                        Resolved::Class(class) => class,
+                        Resolved::Object(entries)
+                            if entries.iter().any(|(name, _)| is_it(name)) =>
+                        {
+                            return reference(None);
+                        }
+                        _ => return Resolved::Dynamic(None),
+                    },
+                };
+                let statics = &self.project.incomplete_class(class.class).statics;
+                match statics.iter().find(|(name, _)| is_it(name)) {
+                    Some((_, StaticMember::Method(_))) => {
+                        self.static_member(&class, &entity.name, context)
+                    }
+                    Some(_) => {
+                        self.files.push(class.class.file);
                         reference(None)
                     }
-                    Resolved::Class(class) => {
-                        let statics = &self.project.incomplete_class(class.class).statics;
-                        match statics.iter().find(|(name, _)| is_it(name)) {
-                            Some((_, StaticMember::Method(_))) => {
-                                self.static_member(&class, &entity.name, context)
-                            }
-                            Some(_) => {
-                                self.files.push(class.class.file);
-                                reference(None)
-                            }
-                            None => Resolved::Dynamic(None),
-                        }
-                    }
-                    _ => Resolved::Dynamic(None),
+                    None => Resolved::Dynamic(None),
                 }
             }
             DeclarationKind::Class(_)
