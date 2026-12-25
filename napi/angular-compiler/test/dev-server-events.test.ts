@@ -755,6 +755,30 @@ describe('a file that is created or deleted', () => {
     expect(await remove('late.ts')).not.toContain('full-reload')
   })
 
+  it('is a file of the component after that, too', async () => {
+    const { code, edit, create, update } = await start(
+      {
+        'a.ts': component("template: '', styleUrl: './a.scss', styles: ['.b { top: 0 }']"),
+        'a.scss': '.a { top: 0 }',
+      },
+      { inlineStylesExtension: 'scss' },
+    )
+    await code('/a.ts')
+    // First a partial of a stylesheet, then one of an inline style.
+    const inline = component(`template: '', styleUrl: './a.scss', styles: ['@use "./inline";']`)
+    for (const [user, use, partial] of [
+      ['a.scss', '@use "./partial";', '_partial.scss'],
+      ['a.ts', inline, '_inline.scss'],
+    ] as const) {
+      expect(await edit(user, use)).toContain(UPDATE)
+      expect(await update('a.ts@A')).toBe('')
+      expect(await create(partial, '.c { left: 1px }')).toContain(UPDATE)
+      expect(await update('a.ts@A')).toContain('left: 1px')
+      expect(await edit(partial, '.c { left: 2px }')).toContain(UPDATE)
+      expect(await update('a.ts@A')).toContain('left: 2px')
+    }
+  })
+
   it('does nothing for one that no component uses', async () => {
     const { code, create, remove } = await start({ 'a.ts': component("template: ''") })
     await code('/a.ts')

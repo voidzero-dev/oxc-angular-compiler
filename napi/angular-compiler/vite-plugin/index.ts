@@ -1502,19 +1502,29 @@ function pluginsOfBuild(options: PluginOptions, shared: SharedState): Plugin[] {
       return
     }
     if (!content.trim()) return content
+    // Whatever compiles the component next reports the error.
+    return (await compileComponentStyle(stylePath, content, styleContextFor(''))).css
+  }
+
+  // Compile the stylesheet of a component for an update, and register what it
+  // is built from: an edit can add files, which may lie outside the dev-server
+  // root, and so can the creation of one that was missing.
+  async function compileComponentStyle(
+    stylePath: string,
+    source: string,
+    context: StyleContext,
+  ): Promise<{ css: string } | { css?: undefined; error: ReportedError }> {
     try {
-      const processed = await compileStyle(stylePath, content)
-      const { css, files } = await finishStyle(processed.code, stylePath, styleContextFor(''))
-      const deps = [...(processed.deps ?? []), ...files]
+      const processed = resolvedConfig && (await compileStyle(stylePath, source))
+      const { css, files } = await finishStyle(processed?.code ?? source, stylePath, context)
+      const deps = [...(processed?.deps ?? []), ...files]
       registerStyleDeps(stylePath, deps)
-      // A style edited via HMR can pick up new deps (possibly outside the
-      // dev-server root); register them with the watcher so their edits reach
-      // `handleHotUpdate`.
       if (watchMode && viteServer) for (const dep of deps) watchFile(dep)
-      return css
+      return { css }
     } catch (e) {
-      // Whatever compiles the component next reports the error.
-      registerFailedStyle(stylePath, styleError(e, stylePath))
+      const error = styleError(e, stylePath)
+      registerFailedStyle(stylePath, error)
+      return { error }
     }
   }
 
@@ -1549,18 +1559,18 @@ function pluginsOfBuild(options: PluginOptions, shared: SharedState): Plugin[] {
 
   /**
    * Registers the resources that an update found in the source of a component, the way
-   * `transform` registers its dependencies: owner maps for `handleHotUpdate`, the watcher, and
-   * the preprocessor deps of a stylesheet. An edit can add, replace and remove a `templateUrl`,
-   * a `styleUrl` and a stylesheet `<link>`, and the endpoint is all that runs for it.
+   * `transform` registers its dependencies: owner maps for `handleHotUpdate`, and the watcher.
+   * An edit can add, replace and remove a `templateUrl`, a `styleUrl` and a stylesheet `<link>`,
+   * and the endpoint is all that runs for it.
    *
    * An update that failed may not have found them all: nothing is removed.
    */
-  async function updateResourceUrls(
+  function updateResourceUrls(
     file: string,
     className: string,
     urls: ResourceUrls,
     hasFailed: boolean,
-  ): Promise<void> {
+  ): void {
     const componentId = `${file}@${className}`
     const known = hmrResourceUrls.get(componentId) ?? { templateUrls: [], styleUrls: [] }
     const merge = (before: string[], now: string[]) =>
@@ -1587,7 +1597,6 @@ function pluginsOfBuild(options: PluginOptions, shared: SharedState): Plugin[] {
       ownResource(normalizedStylePath, file)
       addOwner(styleComponentOwners, normalizedStylePath, file)
       watchFile(stylePath)
-      await refreshStyleDeps(stylePath)
     }
     if (hasFailed) return
 
@@ -3059,17 +3068,9 @@ function pluginsOfBuild(options: PluginOptions, shared: SharedState): Plugin[] {
                 } catch {
                   return
                 }
-                try {
-                  if (resolvedConfig) {
-                    content = (await compileStyle(stylePath, content)).code
-                  }
-                  // `refreshStyleDeps` registers the files of its `url()`s.
-                  content = (await finishStyle(content, stylePath, styleContext)).css
-                } catch (e) {
-                  errors.push(styleError(e, stylePath))
-                  content = ''
-                }
-                resources.styles[url] = [content]
+                const compiled = await compileComponentStyle(stylePath, content, styleContext)
+                if (compiled.css === undefined) errors.push(compiled.error)
+                resources.styles[url] = [compiled.css ?? '']
               }
               const known = hmrResourceUrls.get(componentId)
               if (known) {
@@ -3174,7 +3175,7 @@ function pluginsOfBuild(options: PluginOptions, shared: SharedState): Plugin[] {
                 styleUrls: [...result.styleUrls, ...result.templateStyleUrls],
               }
               if (isLatest && (hasFailed || result.hmrModule)) {
-                await updateResourceUrls(fileId, className, urls, hasFailed)
+                updateResourceUrls(fileId, className, urls, hasFailed)
               }
               fileChanges.addReader(fileId, startedAt, server)
               // A failed compile must not be served as an (empty) update
