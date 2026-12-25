@@ -458,6 +458,78 @@ fn a_class_that_another_file_returns_has_its_name() {
     }
 }
 
+/// ngtsc writes the function that the value is, and not the expression.
+#[test]
+fn a_transform_that_another_file_returns_is_written() {
+    let more = "export function num(v: string): number { return 1; }\n\
+                export function input(transform: any): any { return [{name: 'p', transform}]; }\n\
+                export function first(x: any): any { return [{name: 'p', transform: x[0]}]; }";
+    let header = "import * as more from './more';\n\
+                  import {booleanAttribute} from '@angular/core';\n\
+                  export function here(v: string): number { return 1; }\n\
+                  class K { static make(v: string): number { return 1; } }\n";
+    let transform = |inputs: &str, member: &str, options: &TransformOptions| {
+        let class = format!("@Directive({{inputs: {inputs}}}) export class A {{ {member} }}\n");
+        let files = [("dep.ts", DEP), ("more.ts", more)];
+        transform(&files, &format!("{header}{class}"), options)
+    };
+    for options in modes() {
+        for (name, written) in [
+            ("more.num", "more.num"),
+            ("here", "here"),
+            ("K.make", "K.make"),
+            ("booleanAttribute", "booleanAttribute"),
+        ] {
+            let list = format!("[{{name: 'p', transform: {name}}}]");
+            for (inputs, member) in [
+                (list.clone(), String::new()),
+                (format!("id({list})"), String::new()),
+                (format!("['q', ...id({list})]"), String::new()),
+                (format!("more.input({name})"), String::new()),
+                ("[]".to_string(), format!("@Input(id({{transform: {name}}})) p: any;")),
+            ] {
+                let result = transform(&inputs, &member, &options);
+                assert!(
+                    result.diagnostics.is_empty(),
+                    "{inputs}{member}: {:?}",
+                    result.diagnostics
+                );
+                let code: String = result.code.chars().filter(|c| !c.is_whitespace()).collect();
+                let expected = [
+                    format!("[2,\"p\",\"p\",{written}]"),
+                    format!("transformFunction:{written}"),
+                    format!("[\"p\",\"p\",{written}]"),
+                ];
+                assert!(expected.iter().any(|text| code.contains(text)), "{written}\n{code}");
+            }
+        }
+        // Nothing says here how this one is written.
+        let result = transform("more.first([K.make])", "", &options);
+        let messages: Vec<_> =
+            result.diagnostics.iter().map(|d| (d.severity, d.message.as_ref())).collect();
+        let message = "@Directive.inputs has a value that OXC can't evaluate.";
+        assert_eq!(messages, [(Severity::Warning, message)]);
+    }
+}
+
+/// The other file calls a function of this one, whose name for the transform is its parameter.
+#[test]
+fn a_transform_that_a_function_of_this_file_returns_is_no_error() {
+    let more = "export function num(v: string): number { return 1; }\n\
+                export function apply(x: any): any { return x.f(x.v); }";
+    let names = "export * as names from './more';";
+    let source = "import {apply} from './more';\n\
+                  import {names} from './names';\n\
+                  export function same(x: any): any { return x; }\n\
+                  @Directive({}) export class A {\n\
+                  @Input({transform: apply({f: same, v: names.num})}) p: any; }\n";
+    for options in modes() {
+        let files = [("dep.ts", DEP), ("more.ts", more), ("names.ts", names)];
+        let result = transform(&files, source, &options);
+        assert!(!result.has_errors(), "{:?}", result.diagnostics);
+    }
+}
+
 /// A name that this file doesn't declare can be a variable of another script, with any value.
 #[test]
 fn a_name_of_another_script_is_no_error() {

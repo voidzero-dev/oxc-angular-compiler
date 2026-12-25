@@ -1844,27 +1844,42 @@ struct ReadCalls {
     modules: bool,
 }
 
-/// Adds the references in `arg`, each with what `passed`, the same value for another file, has for
-/// it.
+/// A reference that a function of another file is passed.
+#[cfg(feature = "cross_file_elision")]
+struct PassedReference<'v, 'a> {
+    /// What the other file has for it.
+    target: &'v ForeignRef,
+    value: &'v Value<'a>,
+    /// See [`Prop::origin`].
+    origin: Option<&'a Expression<'a>>,
+}
+
+/// Adds the references in `arg`, which is written as `origin`, with what `passed`, the same value
+/// for another file, has for them.
 #[cfg(feature = "cross_file_elision")]
 fn collect_references<'v, 'a>(
     arg: &'v Value<'a>,
+    origin: Option<&'a Expression<'a>>,
     passed: &'v StaticValue,
-    references: &mut Vec<(&'v ForeignRef, &'v Value<'a>)>,
+    references: &mut Vec<PassedReference<'v, 'a>>,
 ) {
     match (arg, passed) {
         (Value::Array(items), StaticValue::Array(passed)) => {
             for (item, passed) in items.iter().zip(passed) {
-                collect_references(item, passed, references);
+                collect_references(item, None, passed, references);
             }
         }
         (Value::Object(props), StaticValue::Object(passed)) => {
             for (prop, (_, passed)) in props.iter().zip(passed) {
-                collect_references(&prop.value, passed, references);
+                collect_references(&prop.value, prop.origin, passed, references);
             }
         }
-        (Value::Forward(value), StaticValue::Forward(target)) => references.push((target, value)),
-        (value, StaticValue::Reference(target)) => references.push((target, value)),
+        (Value::Forward(value), StaticValue::Forward(target)) => {
+            references.push(PassedReference { target, value, origin: None });
+        }
+        (value, StaticValue::Reference(target)) => {
+            references.push(PassedReference { target, value, origin });
+        }
         _ => {}
     }
 }
@@ -1872,26 +1887,35 @@ fn collect_references<'v, 'a>(
 /// `value`, which a function of another file has returned, with each of `references`, which it was
 /// passed, as this file has it.
 #[cfg(feature = "cross_file_elision")]
-fn returned_to<'a>(value: Value<'a>, references: &[(&ForeignRef, &Value<'a>)]) -> Value<'a> {
+fn returned_to<'a>(value: Value<'a>, references: &[PassedReference<'_, 'a>]) -> Value<'a> {
+    let passed = |value: &Value<'a>| {
+        let Value::Reference { kind: RefKind::Import { target: Some(target), .. }, .. } = value
+        else {
+            return None;
+        };
+        references
+            .iter()
+            .find(|known| known.target.file == target.file && known.target.path == target.path)
+    };
     match value {
         Value::Array(items) => {
             Value::Array(items.into_iter().map(|item| returned_to(item, references)).collect())
         }
         Value::Object(mut props) => {
             for prop in &mut props {
+                if let Some(passed) = passed(&prop.value) {
+                    prop.origin = passed.origin;
+                }
                 let value = std::mem::replace(&mut prop.value, Value::Dynamic);
                 prop.value = returned_to(value, references);
             }
             Value::Object(props)
         }
         Value::Forward(value) => Value::Forward(Box::new(returned_to(*value, references))),
-        Value::Reference { kind: RefKind::Import { target: Some(ref target), .. }, .. } => {
-            let is_target =
-                |known: &ForeignRef| known.file == target.file && known.path == target.path;
-            let passed = references.iter().find(|(known, _)| is_target(known));
-            passed.map_or(value.clone(), |(_, value)| (*value).clone())
-        }
-        value => value,
+        value => match passed(&value) {
+            Some(passed) => passed.value.clone(),
+            None => value,
+        },
     }
 }
 
@@ -2065,8 +2089,8 @@ pub(crate) trait ImportValueResolver {
         None
     }
 
-    /// Whether a value of another file was read that comes from [`Self::own_file`], which
-    /// imports that file.
+    /// Whether a value of another file was read that comes from [`Self::own_file`]: that file
+    /// imports this one, or calls a function that it was passed.
     fn reads_own_file(&self) -> bool {
         false
     }
@@ -4290,7 +4314,13 @@ impl<'s, 'a> Evaluator<'s, 'a> {
                 if let Some(resolver) = self.resolver() =>
             {
                 let args = self.arguments(call, depth, frame);
-                return self.call_foreign(resolver, &name, &target, &args);
+                let origins: std::vec::Vec<_> = call
+                    .arguments
+                    .iter()
+                    .map_while(Argument::as_expression)
+                    .map(|expr| self.origin(expr, frame))
+                    .collect();
+                return self.call_foreign(resolver, &name, &target, &args, &origins);
             }
             callee => return self.unread_call(&callee),
         };
@@ -4329,7 +4359,8 @@ impl<'s, 'a> Evaluator<'s, 'a> {
         }
     }
 
-    /// What the function `target` of another file, called `name`, returns for `args`.
+    /// What the function `target` of another file, called `name`, returns for `args`. `origins`:
+    /// see [`Self::origin`], for the arguments before a `...x`.
     #[cfg(feature = "cross_file_elision")]
     #[inline(never)]
     fn call_foreign(
@@ -4338,6 +4369,7 @@ impl<'s, 'a> Evaluator<'s, 'a> {
         name: &str,
         target: &ForeignRef,
         args: &[Value<'a>],
+        origins: &[Option<&'a Expression<'a>>],
     ) -> Value<'a> {
         let file = if args.is_empty() { None } else { resolver.own_file() };
         let passed: std::vec::Vec<_> = args
@@ -4349,8 +4381,9 @@ impl<'s, 'a> Evaluator<'s, 'a> {
         self.fuel.set(budget.fuel.get());
         let value = self.foreign_value(self.foreign(value).as_ref(), name);
         let mut references = std::vec::Vec::new();
-        for (arg, passed) in args.iter().zip(&passed) {
-            collect_references(arg, passed, &mut references);
+        for (i, (arg, passed)) in args.iter().zip(&passed).enumerate() {
+            let origin = origins.get(i).copied().flatten();
+            collect_references(arg, origin, passed, &mut references);
         }
         if references.is_empty() { value } else { returned_to(value, &references) }
     }
@@ -4910,8 +4943,14 @@ pub(crate) fn transform_error<'a>(
             if let Some((message, true)) = error {
                 return wrong_type(message, node());
             }
+            // A function of this file that another file has called: ngtsc names it like the
+            // parameter there, or not at all.
+            #[cfg(feature = "cross_file_elision")]
+            let can_be_named = consts.resolver().is_some_and(ImportValueResolver::reads_own_file);
+            #[cfg(not(feature = "cross_file_elision"))]
+            let can_be_named = false;
             return clash().or_else(|| {
-                if local.is_none() && matches!(named, NamedBy::Nothing) {
+                if local.is_none() && matches!(named, NamedBy::Nothing) && !can_be_named {
                     return wrong_type("Input transform function could not be referenced", node());
                 }
                 #[cfg(feature = "cross_file_elision")]

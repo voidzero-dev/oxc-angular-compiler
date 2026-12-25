@@ -1181,13 +1181,40 @@ fn is_unread_transform(transform: &Prop<'_>) -> bool {
     transform.value.is_computed_unread()
 }
 
-/// Whether [`transform_expression`] has no expression to emit for a transform
-/// it was given, because it uses the parameters of the function it's written
-/// in (see [`scoped_transform_error`]).
-fn is_out_of_scope<'a>(transform: &Prop<'a>, consts: &StringConsts<'a>) -> bool {
-    transform.expr.is_some()
-        && transform.origin.is_none()
-        && reference_identity(transform, consts).is_none()
+/// The error when [`transform_expression`] has no expression to emit for a
+/// `transform` of `subject` that ngtsc takes. It uses the parameters of the
+/// function it's written in (see [`scoped_transform_error`]), or a function of
+/// another file has returned it, and nothing in this one says how to write it.
+fn unwritable_transform_error<'a>(
+    subject: &str,
+    input: &str,
+    transform: &Prop<'a>,
+    span: Span,
+    consts: &StringConsts<'a>,
+) -> Option<FatalError> {
+    if transform.origin.is_some()
+        || reference_identity(transform, consts).is_some()
+        || namespace_member(&transform.value).is_some()
+        || transform.value.is_computed_unread()
+    {
+        return None;
+    }
+    let Some(written) = transform.expr else {
+        return unread_binding_error(subject, &Value::beyond_limits(), span, consts);
+    };
+    let message = scoped_transform_error(subject, input, written, consts);
+    Some(FatalError::without_code(message, span))
+}
+
+/// `ns` and `x` for a reference to `ns.x`, with `import * as ns`.
+fn namespace_member<'v, 'a>(value: &'v Value<'a>) -> Option<(&'a str, &'v str)> {
+    match value {
+        Value::Reference {
+            name,
+            kind: RefKind::Import { namespace_member: true, namespace: Some(namespace), .. },
+        } => Some((*namespace, name)),
+        _ => None,
+    }
 }
 
 /// The identifier ngtsc emits for a transform that resolves to a reference
@@ -1388,13 +1415,8 @@ fn parse_input_object<'a>(
             } else {
                 transform_error(transform, Some(position), name, class, consts, span)
             };
-            let error = error.or_else(|| match transform {
-                Prop { expr: Some(written), .. } if is_out_of_scope(transform, consts) => {
-                    let message =
-                        scoped_transform_error("@Directive.inputs", name, written, consts);
-                    Some(FatalError::without_code(message, span))
-                }
-                _ => None,
+            let error = error.or_else(|| {
+                unwritable_transform_error("@Directive.inputs", name, transform, span, consts)
             });
             (expr, error)
         }
@@ -1425,7 +1447,8 @@ fn unread_options<'v, 'a>(options: &'v Value<'a>) -> impl Iterator<Item = &'v Va
 /// `const transform = booleanAttribute` and `{ transform }`), see
 /// [`reference_identity`]. For a static method that identifier isn't in
 /// scope, so the written expression is kept there, as it can be written where
-/// the metadata is compiled (see [`Prop::origin`]): `None` when it can't.
+/// the metadata is compiled (see [`Prop::origin`]): `None` when it can't. The
+/// same for a member of an `import * as ns`, which can always be written.
 pub(crate) fn transform_expression<'a>(
     allocator: &'a Allocator,
     transform: &Prop<'a>,
@@ -1436,7 +1459,15 @@ pub(crate) fn transform_expression<'a>(
         Some(name) => {
             Some(OutputAstBuilder::variable(allocator, Ident::from(allocator.alloc_str(name))))
         }
-        None => convert_oxc_expression(allocator, transform.origin?, source_text),
+        None => match (transform.origin, namespace_member(&transform.value)) {
+            (Some(origin), _) => convert_oxc_expression(allocator, origin, source_text),
+            (None, Some((namespace, name))) => {
+                let namespace = OutputAstBuilder::variable(allocator, Ident::from(namespace));
+                let name = Ident::from(allocator.alloc_str(name));
+                Some(OutputAstBuilder::export_read(allocator, namespace, name))
+            }
+            (None, None) => None,
+        },
     }
 }
 
@@ -3136,13 +3167,7 @@ fn input_decorator_error<'a>(
     } else {
         transform_error(transform, None, name, class, consts, span)
     };
-    error.or_else(|| match transform {
-        Prop { expr: Some(written), .. } if is_out_of_scope(transform, consts) => {
-            let message = scoped_transform_error("@Input", name, written, consts);
-            Some(FatalError::without_code(message, span))
-        }
-        _ => None,
-    })
+    error.or_else(|| unwritable_transform_error("@Input", name, transform, span, consts))
 }
 
 /// Whether a `@X(...)` decorator call's first argument is a spread — the one

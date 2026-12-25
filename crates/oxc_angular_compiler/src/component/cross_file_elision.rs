@@ -233,6 +233,8 @@ struct Inner {
     calls: Cell<u16>,
     /// Files read to resolve exported values, so build tools can watch them.
     value_dependencies: RefCell<FxHashSet<String>>,
+    /// The files whose functions were called from another file.
+    called_files: RefCell<FxHashSet<String>>,
     /// The same, for the files [`Self::resolve_types`] gave (those of packages
     /// too, which are left out in the end).
     resolved_files: RefCell<FileSet>,
@@ -828,6 +830,7 @@ impl CrossFileAnalyzer {
                 stack_start: Cell::new(None),
                 calls: Cell::new(0),
                 value_dependencies: RefCell::new(FxHashSet::default()),
+                called_files: RefCell::new(FxHashSet::default()),
                 resolved_files: RefCell::new(FileSet::default()),
                 this: this.clone(),
                 scope: ng_module_scope::ScopeState::default(),
@@ -1501,7 +1504,9 @@ impl Inner {
 
     /// See [`ImportValueResolver::reads_own_file`].
     fn reads_own_file(&self, from_file: &Path) -> bool {
-        self.value_dependencies.borrow().contains(&self.own_file(from_file))
+        let file = self.own_file(from_file);
+        self.value_dependencies.borrow().contains(&file)
+            || self.called_files.borrow().contains(&file)
     }
 
     /// See [`ImportValueResolver::lacks`].
@@ -1612,6 +1617,9 @@ impl Inner {
         let calls = self.calls.get();
         if calls > MAX_DEPTH {
             return Some(StaticValue::Circular);
+        }
+        if calls > 0 && !self.called_files.borrow().contains(&target.file) {
+            self.called_files.borrow_mut().insert(target.file.clone());
         }
         self.calls.set(calls + 1);
         let value = self.value_within_stack(|| {
@@ -1816,6 +1824,7 @@ impl Inner {
     /// The files [`Self::resolve_export_value`] has read since the last call,
     /// each once, sorted.
     pub(crate) fn take_value_dependencies(&self) -> Vec<String> {
+        self.called_files.take();
         let mut files = self.modules.workspace_paths(&self.resolved_files.take());
         files.extend(self.value_dependencies.take());
         files.sort_unstable();
