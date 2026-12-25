@@ -30,9 +30,9 @@ use crate::operators::Entries;
 use crate::parsed::ParsedFile;
 use crate::project::{Project, SymbolKind};
 use crate::record::{
-    ClassError, ClassRecord, Declaration, DeclarationKind, DirectiveRecord, Expression, Foreign,
-    ForeignFile, FunctionExpression, InputTransform, Local, Name, Place, Referenced, Root,
-    SymbolRef, TemplateRecord, TransformParameter, Value, WrongValue,
+    ClassError, ClassRecord, Declaration, DeclarationKind, DirectiveRecord, EnumValue, Expression,
+    Foreign, ForeignFile, FunctionExpression, InputTransform, Local, Name, Place, Referenced, Root,
+    SymbolRef, TemplateRecord, Text, TransformParameter, Value, WrongValue,
 };
 use crate::reference::{Owner, Reference};
 
@@ -215,14 +215,14 @@ fn to_value(project: &Project, file: FileId, expression: Place, value: Resolved<
         Resolved::Undefined => Value::Undefined,
         Resolved::Boolean(value) => Value::Boolean(value),
         Resolved::Number(value) => Value::Number(value),
-        Resolved::String(value) => Value::String(value),
+        Resolved::String(value) => Value::String(Text::from(value)),
         Resolved::List(values) => Value::Array(values.into_iter().map(part).collect()),
         Resolved::Object(entries) => {
             Value::Object(entries.into_iter().map(|(name, value)| (name, part(value))).collect())
         }
         Resolved::EnumMember(member) => {
             let EnumMember { of, name, value, .. } = *member;
-            Value::EnumMember { of, name, value: Box::new(part(value)) }
+            Value::EnumMember(Box::new(EnumValue { of, name, value: part(value) }))
         }
         Resolved::Class(class) => {
             let ClassId { file: declaring, index } = class.class;

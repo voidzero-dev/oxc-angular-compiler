@@ -43,8 +43,8 @@ pub use directive::{
 };
 pub use types::{FunctionRecord, TransformParameter, TypeHole, TypeParameter, TypeText};
 pub use value::{
-    Expression, Foreign, ForeignFile, FunctionExpression, Open, OwningModule, Parameter, Property,
-    Referenced, Returned, Root, SymbolRef, Value,
+    EnumValue, Expression, Foreign, ForeignFile, FunctionExpression, Open, OwningModule, Parameter,
+    Property, Referenced, Returned, Root, SymbolRef, Text, Value,
 };
 
 /// A name or a short text that a record owns. Up to 24 bytes are stored in place.

@@ -1,5 +1,8 @@
 //! Values of metadata, as far as the file that has them decides.
 
+use std::ops::Deref;
+use std::sync::Arc;
+
 use oxc_angular_binder::offsets::SourceRange;
 use oxc_ast::ast::{BinaryOperator, UnaryOperator};
 
@@ -24,22 +27,15 @@ pub enum Value {
     /// A number.
     Number(f64),
     /// A string.
-    String(Name),
+    String(Text),
     /// An array, or a tuple type.
     Array(Box<[Value]>),
     /// `...value` in an array or in the arguments of a call, with an array of another file.
     Spread(Box<Expression>),
     /// An object literal, in the order of its keys.
     Object(Box<[(Name, Value)]>),
-    /// A member of an enum of this file (`EnumValue`).
-    EnumMember {
-        /// The enum.
-        of: Name,
-        /// The member.
-        name: Name,
-        /// Its value.
-        value: Box<Value>,
-    },
+    /// A member of an enum of this file.
+    EnumMember(Box<EnumValue>),
     /// A class or something of another file, that an expression names.
     Reference(Box<Referenced>),
     /// The NgModule of a `ModuleWithProviders<T>`: what a function of this type returns. Upstream's
@@ -57,6 +53,98 @@ pub enum Value {
     /// its stack there. It is all of the value, or something in an [`Open`] operation that upstream
     /// may not evaluate, such as `no` in `imported ? yes : no`.
     Circular,
+}
+
+/// The string that a [`Value`] is. The values of a file have those of its constants in them, so a
+/// long string can be in many of them. It is there once.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Text(TextStorage);
+
+/// The length alone decides which one it is.
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum TextStorage {
+    Short(Name),
+    Shared(Arc<str>),
+}
+
+impl Text {
+    /// From how many bytes on it is shared.
+    const SHARED: usize = 128;
+
+    /// The string.
+    pub fn as_str(&self) -> &str {
+        self
+    }
+
+    /// The string as a name.
+    pub fn to_name(&self) -> Name {
+        match &self.0 {
+            TextStorage::Short(text) => text.clone(),
+            TextStorage::Shared(text) => Name::from(&**text),
+        }
+    }
+
+    /// The string if it is shared with all copies of this value.
+    pub(crate) fn shared(&self) -> Option<&Arc<str>> {
+        match &self.0 {
+            TextStorage::Short(_) => None,
+            TextStorage::Shared(text) => Some(text),
+        }
+    }
+}
+
+impl From<Arc<str>> for Text {
+    fn from(text: Arc<str>) -> Self {
+        if text.len() < Self::SHARED { Self::from(&*text) } else { Self(TextStorage::Shared(text)) }
+    }
+}
+
+impl From<&str> for Text {
+    fn from(text: &str) -> Self {
+        Self(if text.len() < Self::SHARED {
+            TextStorage::Short(Name::from(text))
+        } else {
+            TextStorage::Shared(Arc::from(text))
+        })
+    }
+}
+
+impl From<String> for Text {
+    fn from(text: String) -> Self {
+        Self::from(text.as_str())
+    }
+}
+
+impl From<Name> for Text {
+    fn from(text: Name) -> Self {
+        if text.len() < Self::SHARED {
+            Self(TextStorage::Short(text))
+        } else {
+            Self::from(text.as_str())
+        }
+    }
+}
+
+impl Deref for Text {
+    type Target = str;
+
+    fn deref(&self) -> &str {
+        match &self.0 {
+            TextStorage::Short(text) => text,
+            TextStorage::Shared(text) => text,
+        }
+    }
+}
+
+/// A member of an enum (`EnumValue`).
+#[derive(Clone, Debug, PartialEq)]
+pub struct EnumValue {
+    /// The enum.
+    pub of: Name,
+    /// The member.
+    pub name: Name,
+    /// Its value.
+    pub value: Value,
 }
 
 /// An operation that waits for a value. Its operands are evaluated as far as the file goes.

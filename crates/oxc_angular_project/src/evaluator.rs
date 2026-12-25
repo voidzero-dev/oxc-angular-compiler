@@ -354,12 +354,12 @@ impl<'p> Evaluator<'p> {
             Value::Undefined => Resolved::Undefined,
             Value::Boolean(value) => Resolved::Boolean(*value),
             Value::Number(value) => Resolved::Number(*value),
-            Value::String(value) => Resolved::String(value.clone()),
-            Value::EnumMember { of, name, value } => Resolved::EnumMember(Box::new(EnumMember {
-                of: of.clone(),
+            Value::String(value) => Resolved::String(value.to_name()),
+            Value::EnumMember(member) => Resolved::EnumMember(Box::new(EnumMember {
+                of: member.of.clone(),
                 owner: context.owner,
-                name: name.clone(),
-                value: self.value(value, context),
+                name: member.name.clone(),
+                value: self.value(&member.value, context),
             })),
             Value::Array(values) => Resolved::List(self.list(values, context)),
             Value::Object(entries) => {
@@ -1134,7 +1134,7 @@ fn known<'p>(
             Value::Undefined => Resolved::Undefined,
             Value::Boolean(value) => Resolved::Boolean(value),
             Value::Number(value) => Resolved::Number(value),
-            Value::String(value) => Resolved::String(value),
+            Value::String(value) => Resolved::String(value.to_name()),
             _ => Resolved::Dynamic(None),
         },
         Outcome::Open | Outcome::Dynamic => Resolved::Dynamic(None),

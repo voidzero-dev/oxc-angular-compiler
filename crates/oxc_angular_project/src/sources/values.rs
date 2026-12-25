@@ -9,6 +9,7 @@
 //! functions of the file are applied. So a record only changes if the values in it do.
 
 use std::cell::{Cell, RefCell};
+use std::sync::Arc;
 
 use oxc_angular_binder::offsets::SourceRange;
 use oxc_angular_compiler::component::AngularVersion;
@@ -32,8 +33,8 @@ use super::names::{
 };
 use crate::operators::{self, Entries, Evaluated as _, Operand, Outcome};
 use crate::record::{
-    Expression as Evaluated, FunctionExpression, Local, Name, Open, Parameter, Place, Property,
-    Referenced, Returned, Root, SymbolRef, Value,
+    EnumValue, Expression as Evaluated, FunctionExpression, Local, Name, Open, Parameter, Place,
+    Property, Referenced, Returned, Root, SymbolRef, Text, Value,
 };
 
 /// How deep expressions, and the constants that they name, are followed.
@@ -74,6 +75,8 @@ pub struct Interpreter<'n, 'f, 'a> {
     calls: RefCell<Vec<u32>>,
     /// The functions of the file that values name, see [`Self::functions`].
     functions: RefCell<FxHashSet<&'a str>>,
+    /// The long texts of the values.
+    texts: RefCell<FxHashSet<Arc<str>>>,
 }
 
 /// A variable or alias that is being evaluated.
@@ -128,6 +131,7 @@ impl<'n, 'f, 'a> Interpreter<'n, 'f, 'a> {
             circular: Cell::new(None),
             calls: RefCell::default(),
             functions: RefCell::default(),
+            texts: RefCell::default(),
         }
     }
 
@@ -333,8 +337,20 @@ impl<'n, 'f, 'a> Interpreter<'n, 'f, 'a> {
         match self.visit_expression(expression, context) {
             // An expression with something dynamic in it is dynamic itself (`fromDynamicInput`).
             Value::Dynamic(_) | Value::Function(_) => dynamic,
+            Value::String(text) => Value::String(self.shared(text)),
             value => value,
         }
+    }
+
+    /// The one that is there for a long text already.
+    fn shared(&self, text: Text) -> Text {
+        let Some(new) = text.shared() else { return text };
+        let mut texts = self.texts.borrow_mut();
+        if let Some(known) = texts.get(new) {
+            return Text::from(Arc::clone(known));
+        }
+        texts.insert(Arc::clone(new));
+        text
     }
 
     fn visit_expression(&self, expression: &'a Expression<'a>, context: Context<'_, 'a>) -> Value {
@@ -491,7 +507,7 @@ impl<'n, 'f, 'a> Interpreter<'n, 'f, 'a> {
         }
         let end = Name::from(text);
         if parts.is_empty() {
-            return Value::String(end);
+            return Value::String(Text::from(end));
         }
         open(Open::Template { parts: parts.into_boxed_slice(), end })
     }
@@ -550,7 +566,7 @@ impl<'n, 'f, 'a> Interpreter<'n, 'f, 'a> {
                             self.shorthand(id.name.as_str(), property.span, context)
                         }
                         // Nobody asks for the parameters of another function.
-                        value if matches!(&key, Value::String(name) if name == "transform") => {
+                        value if matches!(&key, Value::String(name) if &**name == "transform") => {
                             self.visit_direct(value, context)
                         }
                         value => self.visit(value, context),
@@ -560,7 +576,7 @@ impl<'n, 'f, 'a> Interpreter<'n, 'f, 'a> {
                     let value = if is_decided { visit() } else { self.undecided(visit) };
                     match (&mut all, key) {
                         (Some(all), key) => all.push(Property::Entry { key, value }),
-                        (None, Value::String(name)) => entries.set(name, value),
+                        (None, Value::String(name)) => entries.set(name.to_name(), value),
                         (None, key) => {
                             let known = properties(std::mem::take(&mut entries));
                             let known = known.chain([Property::Entry { key, value }]);
@@ -597,10 +613,10 @@ impl<'n, 'f, 'a> Interpreter<'n, 'f, 'a> {
     /// The name of a property (`stringNameFromPropertyName`): a string, something open or dynamic.
     fn key(&self, key: &'a PropertyKey<'a>, context: Context<'_, 'a>) -> Value {
         match key {
-            PropertyKey::StaticIdentifier(id) => Value::String(Name::from(id.name.as_str())),
+            PropertyKey::StaticIdentifier(id) => string(Some(id.name.as_str())),
             PropertyKey::StaticStringLiteral(literal) => string(literal.value.as_str()),
             PropertyKey::StaticNumericLiteral(literal) => {
-                Value::String(Name::from(number_to_string(literal.value)))
+                Value::String(Text::from(number_to_string(literal.value)))
             }
             key => {
                 let Some(expression) = key.as_expression() else { return UNKNOWN };
@@ -819,11 +835,8 @@ impl<'n, 'f, 'a> Interpreter<'n, 'f, 'a> {
                 }
                 None => Value::Undefined,
             };
-            let value = Value::EnumMember {
-                of: Name::from(declaration.id.name.as_str()),
-                name: name.clone(),
-                value: Box::new(value),
-            };
+            let of = Name::from(declaration.id.name.as_str());
+            let value = Value::EnumMember(Box::new(EnumValue { of, name: name.clone(), value }));
             entries.set(name, value);
         }
         entries.finish().into_boxed_slice()
@@ -1395,7 +1408,7 @@ enum ModuleType<'a> {
 const UNKNOWN: Value = Value::UNKNOWN;
 
 fn string(text: Option<&str>) -> Value {
-    text.map_or(UNKNOWN, |text| Value::String(Name::from(text)))
+    text.map_or(UNKNOWN, |text| Value::String(Text::from(text)))
 }
 
 /// A primitive value.
@@ -1405,13 +1418,13 @@ pub fn from_primitive(value: Primitive) -> Value {
         Primitive::Undefined => Value::Undefined,
         Primitive::Bool(value) => Value::Boolean(value),
         Primitive::Number(value) => Value::Number(value),
-        Primitive::String(value) => Value::String(Name::from(value)),
+        Primitive::String(value) => Value::String(Text::from(value)),
     }
 }
 
 fn properties(entries: Entries<Value>) -> impl Iterator<Item = Property> {
     let entries = entries.finish().into_iter();
-    entries.map(|(name, value)| Property::Entry { key: Value::String(name), value })
+    entries.map(|(name, value)| Property::Entry { key: Value::String(Text::from(name)), value })
 }
 
 fn length<T>(values: &[T]) -> u32 {
@@ -1471,7 +1484,7 @@ fn call_of_known_function(object: &Value, name: &str, arguments: &[Value]) -> Op
             if has_open {
                 return None;
             }
-            Value::String(Name::from(text))
+            Value::String(Text::from(text))
         }
         _ => UNKNOWN,
     })
@@ -1520,7 +1533,7 @@ impl operators::Evaluated for Value {
             Self::Number(value) => Operand::Number(*value),
             Self::String(value) => Operand::String(value),
             Self::Array(values) => Operand::List(values),
-            Self::EnumMember { value, .. } => Operand::EnumMember(value),
+            Self::EnumMember(member) => Operand::EnumMember(&member.value),
             Self::Object(_) => Operand::Object,
             Self::Reference(referenced) if referenced.symbol.root.is_imported() => Operand::Open,
             Self::Reference(_) => Operand::Object,
@@ -1544,7 +1557,7 @@ pub fn has_open(value: &Value) -> bool {
     match value {
         Value::Array(values) => values.iter().any(has_open),
         Value::Object(entries) => entries.iter().any(|(_, value)| has_open(value)),
-        Value::EnumMember { value, .. } => has_open(value),
+        Value::EnumMember(member) => has_open(&member.value),
         value => is_open(value),
     }
 }
@@ -1560,7 +1573,7 @@ pub fn is_pending(value: &Value) -> bool {
         Value::Open(_) | Value::Spread(_) => is_open(value),
         Value::Array(values) => values.iter().any(is_pending),
         Value::Object(entries) => entries.iter().any(|(_, value)| is_pending(value)),
-        Value::EnumMember { value, .. } => is_pending(value),
+        Value::EnumMember(member) => is_pending(&member.value),
         _ => false,
     }
 }
@@ -1571,7 +1584,7 @@ fn has_parameter(value: &Value) -> bool {
         Value::Array(values) => values.iter().any(has_parameter),
         Value::Spread(spread) => has_parameter(&spread.value),
         Value::Object(entries) => entries.iter().any(|(_, value)| has_parameter(value)),
-        Value::EnumMember { value, .. } => has_parameter(value),
+        Value::EnumMember(member) => has_parameter(&member.value),
         Value::Open(operation) => match &**operation {
             Open::Parameter { .. } => true,
             Open::Member { object: value, .. }

@@ -1,8 +1,14 @@
 //! What the fields of a decorator are evaluated to.
 
+use std::collections::BTreeMap;
 use std::fmt::Write as _;
 
+use oxc_angular_project::options::Options;
+use oxc_angular_project::project::Project;
+use oxc_angular_project::record::{DeclarationKind, Open, Value};
+
 use crate::errors::errors;
+use crate::updates::Memory;
 
 /// `{ ...namespace }` has all exports of the file, whichever file imports the namespace.
 #[test]
@@ -107,4 +113,47 @@ fn the_size_of_a_value_has_a_bound() {
         let found = errors(&files);
         assert_eq!(found.is_empty(), is_known, "{level}: {found:?}");
     }
+}
+
+/// Where the long texts in a value are in the memory.
+fn long_texts(value: &Value, found: &mut Vec<*const u8>) {
+    match value {
+        Value::String(text) if text.len() > 1000 => found.push(text.as_str().as_ptr()),
+        Value::Array(values) => values.iter().for_each(|value| long_texts(value, found)),
+        Value::Open(operation) => match &**operation {
+            Open::Named { value, .. } => long_texts(value, found),
+            Open::Call { arguments, .. } => {
+                arguments.iter().for_each(|value| long_texts(value, found));
+            }
+            _ => {}
+        },
+        _ => {}
+    }
+}
+
+/// The code that is generated for a schema has the text of it once, and hundreds of constants that
+/// name it.
+#[test]
+fn values_share_a_long_text() {
+    let mut text = format!(
+        "import {{message, read}} from './b';\nconst SCHEMA = '{}', FILE = read(SCHEMA);\n",
+        "schema ".repeat(1000)
+    );
+    for index in 0..10 {
+        writeln!(text, "export const M{index} = message(FILE, {index}, [SCHEMA]);").unwrap();
+    }
+    let host = Memory::default();
+    host.set(&BTreeMap::from([("src/a.ts".to_owned(), text)]));
+    let sources = ["/project/src/a.ts".to_owned()];
+    let project = Project::open(Box::new(host), Options::default(), &sources);
+    let mut found = Vec::new();
+    for declaration in &project.record(project.sources()[0]).unwrap().declarations {
+        if let DeclarationKind::Variable(value) = &declaration.kind {
+            long_texts(value, &mut found);
+        }
+    }
+    assert!(found.len() >= 20, "{}", found.len());
+    assert!(found.iter().all(|text| *text == found[0]), "{found:?}");
+    // There are lists with thousands of values.
+    assert!(size_of::<Value>() <= 24, "{}", size_of::<Value>());
 }

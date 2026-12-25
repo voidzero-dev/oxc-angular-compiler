@@ -384,7 +384,7 @@ impl<'a> DecoratedClass<'_, '_, '_, 'a> {
 
     fn string(&mut self, field: &str) -> Option<Name> {
         match self.value(self.field(field)?) {
-            Value::String(text) => Some(text),
+            Value::String(text) => Some(text.to_name()),
             value => self.wrong(&value),
         }
     }
@@ -556,7 +556,7 @@ impl<'a> DecoratedClass<'_, '_, '_, 'a> {
                         }
                         self.is_pending |= is_open(&value);
                         if let ("name", Value::String(value)) = (key.as_str(), value) {
-                            name = Some(value);
+                            name = Some(value.to_name());
                         }
                     }
                     let Some(name) = name else { continue };
@@ -905,7 +905,7 @@ impl<'a> DecoratedClass<'_, '_, '_, 'a> {
         let Value::Array(markers) = self.value(markers) else { return None };
         match &*markers {
             [Value::String(start), Value::String(end)] => {
-                Some(Box::new(Interpolation { start: start.clone(), end: end.clone() }))
+                Some(Box::new(Interpolation { start: start.to_name(), end: end.to_name() }))
             }
             _ => None,
         }
@@ -966,7 +966,7 @@ impl<'a> DecoratedClass<'_, '_, '_, 'a> {
             Value::Object(entries) => {
                 match entries.into_iter().find(|(key, _)| key == "name").map(|(_, name)| name) {
                     Some(Value::String(name)) => {
-                        names.push(name);
+                        names.push(name.to_name());
                         true
                     }
                     Some(name) => {
@@ -1087,7 +1087,7 @@ impl<'a> DecoratedClass<'_, '_, '_, 'a> {
             value => Box::from([value]),
         };
         let strings = values.into_iter().filter_map(|value| match value {
-            Value::String(text) => Some(text),
+            Value::String(text) => Some(text.to_name()),
             _ => None,
         });
         strings.collect()

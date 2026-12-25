@@ -21,7 +21,7 @@ use crate::options::Options;
 use crate::parsed::ParsedFile;
 use crate::record::{
     BaseClass, ClassRecord, ComponentRecord, DirectiveRecord, Expression, FileRecord, InputRecord,
-    Local, Name, NgContentSelectors, NgModuleRecord, OutputRecord, PipeRecord, Value,
+    Local, Name, NgContentSelectors, NgModuleRecord, OutputRecord, PipeRecord, Text, Value,
 };
 use crate::sources::declarations::read_names;
 use crate::sources::members::read_type_check_members;
@@ -263,7 +263,7 @@ fn outputs(ty: &TSType<'_>) -> Box<[OutputRecord]> {
 fn bindings(ty: &TSType<'_>) -> Value {
     let bindings = properties(ty).filter_map(|(name, ty)| {
         let alias = string(ty)?;
-        Some((Name::from(name), Value::String(Name::from(alias))))
+        Some((Name::from(name), Value::String(Text::from(alias))))
     });
     Value::Object(bindings.collect())
 }
