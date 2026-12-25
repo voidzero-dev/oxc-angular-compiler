@@ -148,8 +148,12 @@ function record(tsconfig, { root, lenient, packages, compare }) {
       .map((specifier) => [specifier.text, resolve(specifier)])
       .map(([specifier, target]) => [specifier, target ? relative(target) : null])
     const symbol = checker.getSymbolAtLocation(file)
+    // The other names of a file with an `export =` are those that this has, and are only looked up
+    // by name. An `export *` has it too, of a JSON file, where nobody can name it.
+    const assigned = symbol?.exports?.get('export=')
+    const exported = symbol && checker.getExportsOfModule(symbol)
     const exports = symbol
-      ? checker.getExportsOfModule(symbol).map((exported) => {
+      ? (assigned ? [assigned] : exported.filter((it) => it.name !== 'export=')).map((exported) => {
           const target =
             exported.flags & ts.SymbolFlags.Alias ? checker.getAliasedSymbol(exported) : exported
           const declaration = target.valueDeclaration ?? target.declarations?.[0]

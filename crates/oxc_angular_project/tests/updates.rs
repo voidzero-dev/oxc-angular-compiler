@@ -41,7 +41,7 @@ impl Host for Memory {
             vec!["node_modules/@angular/core/types/core.d.ts".into()]
         } else if let Some(name) = specifier.strip_prefix("./") {
             let directory = from.strip_prefix(ROOT)?.rsplit_once('/')?.0;
-            vec![format!("{directory}/{name}.ts"), format!("{directory}/{name}.d.ts")]
+            [".ts", ".d.ts", ""].map(|end| format!("{directory}/{name}{end}")).to_vec()
         } else {
             vec![format!("node_modules/{specifier}/index.d.ts")]
         };
@@ -531,6 +531,52 @@ fn edit_values(
     known
 }
 
+/// What all of a file is changes with the file: a JSON file has other properties, and another one
+/// becomes a module or gets an `export =`.
+#[test]
+fn a_file_depends_on_what_is_no_module() {
+    let through = "import * as ns from './FILE'; import { x } from './FILE';
+        export const NS = ns; export const X = x; export const OF = ns.x;
+        export * as star from './FILE'; export { x as re } from './FILE';";
+    let main = "import { Component } from '@angular/core'; import * as through from './through';
+        import * as ns from './FILE'; import { x } from './FILE';
+        const { NS, X, OF, star, re } = through;
+        @Component({ selector: 'a-1', template: '', host: { a: ns.x } }) class A {}
+        @Component({ selector: 'a-2', template: '', host: { a: x } }) class B {}
+        @Component({ selector: 'a-3', template: '', host: { a: ns } }) class C {}
+        @Component({ selector: 'b-1', template: '', host: { a: OF } }) class D {}
+        @Component({ selector: 'b-2', template: '', host: { a: X } }) class E {}
+        @Component({ selector: 'b-3', template: '', host: { a: NS } }) class F {}
+        @Component({ selector: 'c-1', template: '', host: { a: star.x } }) class G {}
+        @Component({ selector: 'c-2', template: '', host: { a: re } }) class H {}
+        @Component({ selector: 'c-3', template: '', host: { a: star } }) class I {}
+        export const all = [A, B, C, D, E, F, G, H, I];";
+    let cases = [
+        ("a property is added", "of.json", r#"{ "y": 1 }"#, r#"{ "y": 1, "x": 1 }"#),
+        ("a property has another name", "of.json", r#"{ "x": 1 }"#, r#"{ "x1": 1 }"#),
+        ("JSON that is no object any more", "of.json", r#"{ "x": 1 }"#, "[1]"),
+        ("a script becomes a module", "of", "const x = 'a';", "export const x = 'a';"),
+        ("a declaration", "of.d.ts", "declare const x: string;", "export declare const x: string;"),
+        (
+            "an `export =`",
+            "of.d.ts",
+            "export declare const x: string;",
+            "declare const y: { x: string }; export = y;",
+        ),
+    ];
+    for (what, file, before, after) in cases {
+        let import = file.strip_suffix(".d.ts").unwrap_or(file);
+        let [through, main] = [through, main].map(|text| text.replace("FILE", import));
+        for [before, after] in [[before, after], [after, before]] {
+            let files = |of: &str| {
+                [("main", main.clone()), ("through", through.clone()), (file, of.to_owned())]
+            };
+            let [first, second] = edit_files(what, &files(before), &files(after), &["main"]);
+            assert_ne!(first.all, second.all, "{what}: the edit has no effect");
+        }
+    }
+}
+
 /// What a project says before and after some of its files change, all in one update. `expected` have
 /// to be checked again, and the updated project is the same as a new one.
 fn edit_files(
@@ -541,16 +587,17 @@ fn edit_files(
 ) -> [Known; 2] {
     let core = "node_modules/@angular/core/types/core.d.ts";
     let core_text = RandomProject::new(0, 1, true).texts()[core].clone();
+    let named = |name: &str| format!("src/{name}{}", if name.contains('.') { "" } else { ".ts" });
     let texts = |files: &[(&str, String)]| {
         let mut texts = BTreeMap::from([
             (core.to_owned(), core_text.clone()),
             ("src/other.ts".to_owned(), "export const other = 1;".to_owned()),
         ]);
-        texts.extend(files.iter().map(|(name, text)| (format!("src/{name}.ts"), text.clone())));
+        texts.extend(files.iter().map(|(name, text)| (named(name), text.clone())));
         texts
     };
-    let path = |name: &str| format!("{ROOT}src/{name}.ts");
-    let names = before.iter().map(|(name, _)| *name);
+    let path = |name: &str| format!("{ROOT}{}", named(name));
+    let names = before.iter().map(|(name, _)| *name).filter(|name| !name.ends_with(".d.ts"));
     let sources: Vec<_> = names.chain(["other"]).map(path).collect();
     let open = |files: &[(&str, String)]| {
         let host = Memory::default();

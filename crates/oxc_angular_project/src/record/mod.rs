@@ -76,7 +76,7 @@ impl Place {
 /// A file.
 #[derive(Clone, Debug, PartialEq)]
 pub enum FileContent {
-    /// A source file or a declaration file.
+    /// A source file, a declaration file or a JSON file.
     Module(Box<FileRecord>),
     /// A template in a file of its own.
     Template(TemplateRecord),
@@ -97,11 +97,13 @@ pub struct TemplateRecord {
     pub style_urls: Box<[Name]>,
 }
 
-/// A source file or a declaration file.
+/// A source file, a declaration file or a JSON file.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct FileRecord {
     /// Whether it is a declaration file.
     pub is_declaration_file: bool,
+    /// The whole file, if it is a JSON file. Its declarations are the properties.
+    pub json: Option<Place>,
     /// Whether it has an import or export. The names of a file without one are global.
     pub is_module: bool,
     /// The specifiers of the import and export declarations, each once. They are resolved when
@@ -137,7 +139,7 @@ impl FileRecord {
     /// Whether it exports something of a module, as its place in `modules`.
     pub fn exports_from(&self, module: u32) -> bool {
         let is_from = |export: &Export| match &export.target {
-            ExportTarget::Local(_) => false,
+            ExportTarget::Local(_) | ExportTarget::File => false,
             ExportTarget::From { module: from, .. } | ExportTarget::Namespace { module: from } => {
                 *from == module
             }
@@ -194,6 +196,8 @@ pub enum ExportTarget {
         /// The module, as its place in [`FileRecord::modules`].
         module: u32,
     },
+    /// This file as a whole: the default export of a JSON file.
+    File,
 }
 
 /// Something declared at the top level of a file or of a namespace.
@@ -220,4 +224,6 @@ pub enum DeclarationKind {
     Type,
     /// A namespace, with what it exports, sorted by name.
     Namespace(Box<[Declaration]>),
+    /// A property of a JSON file, and where it is.
+    Property(Place),
 }

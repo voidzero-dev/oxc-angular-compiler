@@ -41,8 +41,8 @@ use crate::diagnostics::{Diagnostic, RelatedInformation};
 use crate::ids::{ClassId, FileId};
 use crate::operators::{self, Evaluated, Operand, Outcome};
 use crate::parsed::ParsedFile;
-use crate::project::{Project, SymbolKind};
-use crate::record::{DeclarationKind, Name, Place, Root, SymbolRef};
+use crate::project::{Project, Symbol, SymbolKind};
+use crate::record::{Declaration, DeclarationKind, Local, Place, Root, SymbolRef};
 use crate::reference::Owner;
 
 /// How deep expressions are followed through constants, functions and files.
@@ -666,7 +666,7 @@ impl Frame<'_, '_, '_, '_> {
                 self.bound(name, bound, span, &Context { scope, ..context.clone() })
             }
             Meaning::Import(import) => {
-                let value = self.imported(import, &[], context);
+                let value = self.imported(import, context);
                 value.unwrap_or_else(|| self.dynamic(span, Reason::UnknownIdentifier))
             }
             Meaning::Parameter => {
@@ -710,10 +710,9 @@ impl Frame<'_, '_, '_, '_> {
         })
     }
 
-    /// What an import leads to, or an export of the module that is imported as a namespace. `None`
-    /// if there is no such thing.
-    fn imported(&self, import: u32, path: &[Name], context: &Context<'_>) -> Option<Explained> {
-        let symbol = SymbolRef { root: Root::Import(import), path: path.into() };
+    /// What an import leads to. `None` if there is no such thing.
+    fn imported(&self, import: u32, context: &Context<'_>) -> Option<Explained> {
+        let symbol = SymbolRef::new(Root::Import(import));
         let project = self.explainer.project;
         let (found, []) = project.resolve_with(self.file, &symbol, &mut |_| {})? else {
             return None;
@@ -723,13 +722,52 @@ impl Frame<'_, '_, '_, '_> {
             _ => context.owner,
         };
         match found.kind {
-            SymbolKind::Module => Some(Explained::Module(found.file, owner.map(str::to_owned))),
+            SymbolKind::Module => self.symbol(project.whole(found.file, found.owner)?, owner),
+            _ => self.symbol(found, owner),
+        }
+    }
+
+    /// The value of a declaration of another file (`visitDeclaration`).
+    fn symbol(&self, symbol: Symbol<'_>, owner: Option<&str>) -> Option<Explained> {
+        let file = symbol.file;
+        match symbol.kind {
+            SymbolKind::Module => {
+                let json = self.explainer.project.record(file).and_then(|record| record.json);
+                Some(match json {
+                    Some(Local(range)) => {
+                        let node = Node { file, range };
+                        let dynamic = Dynamic { node, container: range, reason: Reason::Unknown };
+                        Explained::Dynamic(Rc::new(dynamic))
+                    }
+                    None => Explained::Module(file, owner.map(str::to_owned)),
+                })
+            }
             SymbolKind::Class(class) => Some(self.class(class, owner)),
-            SymbolKind::Declaration(declaration) => self.explainer.in_file(found.file, |frame| {
-                frame.top_level(&declaration.name, &declaration.kind, owner)
-            }),
+            SymbolKind::Declaration(declaration) => self.declaration(file, declaration, owner),
             SymbolKind::Member(..) | SymbolKind::Global(_) => None,
         }
+    }
+
+    /// Something that a file declares at its top level.
+    fn declaration(
+        &self,
+        file: FileId,
+        declaration: &Declaration,
+        owner: Option<&str>,
+    ) -> Option<Explained> {
+        if let DeclarationKind::Property(Local(range)) = declaration.kind {
+            let node = Node { file, range };
+            return Some(Explained::Reference(Reference {
+                name: None,
+                node,
+                identifier: node,
+                target: Target::Node,
+                named_by: Vec::new(),
+                owner: owner.map(str::to_owned),
+            }));
+        }
+        self.explainer
+            .in_file(file, |frame| frame.top_level(&declaration.name, &declaration.kind, owner))
     }
 
     fn class(&self, class: ClassId, owner: Option<&str>) -> Explained {
@@ -919,18 +957,8 @@ impl Frame<'_, '_, '_, '_> {
     /// `ResolvedModule.getExport`
     fn export(&self, file: FileId, name: &str, owner: Option<&str>) -> Explained {
         let project = self.explainer.project;
-        let Some(found) = project.export(file, name) else { return Explained::Undefined };
-        match found.kind {
-            SymbolKind::Module => Explained::Module(found.file, owner.map(str::to_owned)),
-            SymbolKind::Class(class) => self.class(class, owner),
-            SymbolKind::Declaration(declaration) => {
-                let value = self.explainer.in_file(found.file, |frame| {
-                    frame.top_level(&declaration.name, &declaration.kind, owner)
-                });
-                value.unwrap_or(Explained::Undefined)
-            }
-            SymbolKind::Member(..) | SymbolKind::Global(_) => Explained::Undefined,
-        }
+        let value = project.export(file, name).and_then(|found| self.symbol(found, owner));
+        value.unwrap_or(Explained::Undefined)
     }
 
     /// A static member of a class.

@@ -599,7 +599,7 @@ impl<'p> Evaluator<'p> {
                 };
                 match &binding.imported {
                     Some(name) => self.export(target, name, owner, &mut path)?,
-                    None => Resolved::Module { file: target, owner },
+                    None => self.whole(target, owner)?,
                 }
             }
         };
@@ -613,6 +613,13 @@ impl<'p> Evaluator<'p> {
             };
         }
         Some(value)
+    }
+
+    /// What `import * as ns` of a file is. `None` if that is no module.
+    pub fn whole(&mut self, file: FileId, owner: Owner<'p>) -> Option<Resolved<'p>> {
+        let symbol = self.project.whole(file, owner)?;
+        self.files.push(symbol.file);
+        Some(self.declaration(symbol.file, symbol.kind, owner, &mut &[][..]))
     }
 
     /// An export of a file, with as many of the members in `path` as are read from it at once.
@@ -643,7 +650,14 @@ impl<'p> Evaluator<'p> {
             SymbolKind::Class(class) => {
                 return Resolved::Class(Reference { owner, ..Reference::to(class) });
             }
-            SymbolKind::Module => return Resolved::Module { file, owner },
+            SymbolKind::Module => {
+                let is_json = self.project.record(file).is_some_and(|it| it.json.is_some());
+                return if is_json {
+                    Resolved::Dynamic(None)
+                } else {
+                    Resolved::Module { file, owner }
+                };
+            }
             SymbolKind::Declaration(declaration) => declaration,
             SymbolKind::Member(..) | SymbolKind::Global(_) => return Resolved::Dynamic(None),
         };
@@ -710,9 +724,10 @@ impl<'p> Evaluator<'p> {
                     self.declaration(file, kind, owner, path)
                 })
             }
-            DeclarationKind::Class(_) | DeclarationKind::Type | DeclarationKind::Namespace(_) => {
-                reference(None)
-            }
+            DeclarationKind::Class(_)
+            | DeclarationKind::Type
+            | DeclarationKind::Namespace(_)
+            | DeclarationKind::Property(_) => reference(None),
         }
     }
 

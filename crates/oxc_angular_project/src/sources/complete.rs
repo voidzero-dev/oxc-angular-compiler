@@ -321,6 +321,15 @@ impl OtherFiles for ProjectFiles<'_> {
         Some(exports.collect())
     }
 
+    fn namespace(&self, module: &str) -> Option<StaticValue> {
+        let Some((file, owner)) = self.target(module) else { return Some(StaticValue::Dynamic) };
+        match Evaluator::new(self.project).whole(file, owner) {
+            Some(Resolved::Module { .. }) => None,
+            Some(value) => Some(self.to_static(&value)),
+            None => Some(StaticValue::Dynamic),
+        }
+    }
+
     fn module(&self, module: &str) -> Option<ForeignRef> {
         let (file, owner) = self.target(module)?;
         Some(self.foreign(file, Vec::new(), owner))

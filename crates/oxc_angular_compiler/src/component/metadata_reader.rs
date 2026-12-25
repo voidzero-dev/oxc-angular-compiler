@@ -67,6 +67,9 @@ pub trait OtherFiles {
     /// not there.
     fn exports(&self, module: &str) -> Option<Vec<(String, Option<StaticValue>)>>;
 
+    /// What `import * as namespace` is, if that is not the object of the exports of a module.
+    fn namespace(&self, module: &str) -> Option<StaticValue>;
+
     /// A module itself (`import * as namespace`).
     fn module(&self, module: &str) -> Option<ForeignRef>;
 
@@ -134,6 +137,14 @@ impl ImportValueResolver for Resolver<'_> {
             self.has_unknown.set(true);
         }
         exports
+    }
+
+    fn namespace(&self, module: &str) -> Option<StaticValue> {
+        let Some(files) = self.files.as_deref() else {
+            self.has_unknown.set(true);
+            return None;
+        };
+        files.namespace(module)
     }
 
     fn module(&self, module: &str) -> Option<ForeignRef> {
@@ -518,6 +529,7 @@ impl<'a> FileReader<'a> {
         if name != "Pipe" && config.is_some_and(|config| config_property(config, "jit").is_some()) {
             return analysis;
         }
+        analysis.decorator = Some((name, decorator.span));
         let mut module_errors = Vec::new();
         let fatal = match name {
             "Component" | "Directive" => directive_argument_error(decorator),
@@ -529,7 +541,6 @@ impl<'a> FileReader<'a> {
                     Ok(errors) => {
                         module_errors = errors;
                         None
-        analysis.decorator = Some((name, decorator.span));
                     }
                     Err(error) => {
                         // It looks at the lists first, and those of other files can be wrong.

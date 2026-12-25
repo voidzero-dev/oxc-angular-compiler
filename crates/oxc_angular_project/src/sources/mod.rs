@@ -15,6 +15,7 @@
 //! | [`members`]         | guards, coerced and restricted fields, public methods              |
 //! | `complete`          | classes that are computed with values of other files               |
 //! | `explain`           | why an expression cannot be evaluated, for an error                |
+//! | `json`              | the names that a JSON file has for others                          |
 //! | [`injection`]       | the types that the constructors inject by                          |
 //! | [`resources`]       | the files of a component that are not there                        |
 //! | `template`          | the `<ng-content>`s of a template, and the names it uses           |
@@ -41,6 +42,7 @@ pub mod decorators;
 pub(crate) mod explain;
 pub mod host_bindings;
 pub mod injection;
+mod json;
 pub mod members;
 pub mod names;
 pub mod resources;
@@ -65,6 +67,11 @@ pub fn read_source(path: &str, text: &str, options: &Options, allocator: &Alloca
             reader.read(index, record);
         }
     })
+}
+
+/// Reads a JSON file.
+pub fn read_json(text: &str, allocator: &Allocator) -> FileRecord {
+    json::read(text, allocator)
 }
 
 /// Reads a template that is in a file of its own.

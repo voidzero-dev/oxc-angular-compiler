@@ -55,7 +55,7 @@ use crate::record::{
 use crate::registry::declarations::Declarations;
 use crate::slots::Texts;
 use crate::sources::resources::resolve_resource;
-use crate::sources::{complete_class, read_source, read_template};
+use crate::sources::{complete_class, read_json, read_source, read_template};
 use crate::typings::read_typings;
 
 /// The files of a project; see the [module's documentation](self).
@@ -185,8 +185,8 @@ impl Project {
         self.files.path(file)
     }
 
-    /// The record of a source file or declaration file. `None` if there is no such file, or it is
-    /// a template.
+    /// The record of a source file, declaration file or JSON file. `None` if there is no such file,
+    /// or it is a template.
     pub fn record(&self, file: FileId) -> Option<&FileRecord> {
         match self.content(file)? {
             FileContent::Module(record) => Some(record),
@@ -319,6 +319,7 @@ impl Project {
             FileKind::Typings => {
                 FileContent::Module(Box::new(read_typings(path, &text, options, allocator)))
             }
+            FileKind::Json => FileContent::Module(Box::new(read_json(&text, allocator))),
             FileKind::Template => FileContent::Template(read_template(&text, options, allocator)),
         })
     }
@@ -329,6 +330,7 @@ impl Project {
 enum FileKind {
     Source,
     Typings,
+    Json,
     Template,
 }
 
@@ -340,6 +342,7 @@ impl FileKind {
             // `a.d.ts`, and `a.d.css.ts` for `a.css`.
             "ts" | "mts" | "cts" if format!("{stem}.").contains(".d.") => Self::Typings,
             "ts" | "tsx" | "mts" | "cts" => Self::Source,
+            "json" => Self::Json,
             _ => Self::Template,
         }
     }
@@ -371,6 +374,7 @@ mod tests {
             ("/a/b.d.ts", FileKind::Typings),
             ("/a/b.d.cts", FileKind::Typings),
             ("/a/b.d.html.ts", FileKind::Typings),
+            ("/a/b.json", FileKind::Json),
             ("/a/b.html", FileKind::Template),
             ("/a.ts/b", FileKind::Template),
         ] {

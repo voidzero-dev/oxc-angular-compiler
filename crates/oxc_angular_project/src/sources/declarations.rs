@@ -64,6 +64,7 @@ pub fn read_names<'a>(
     reader.add_named_functions(&mut declarations);
     FileRecord {
         is_declaration_file: names.is_declaration_file,
+        json: None,
         is_module: exports.is_module,
         modules: names.modules.clone().into_boxed_slice(),
         imports: names.imports.clone().into_boxed_slice(),

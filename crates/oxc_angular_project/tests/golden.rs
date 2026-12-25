@@ -132,7 +132,7 @@ macro_rules! projects {
     };
 }
 
-projects! { errors inheritance modules order references selectorless standalone typings values }
+projects! { errors foreign inheritance modules order references selectorless standalone typings values }
 
 /// The files that TypeScript finds for the specifiers of the projects.
 #[test]
@@ -140,6 +140,7 @@ fn resolves_modules() {
     let mut differences = String::new();
     for name in [
         "errors",
+        "foreign",
         "inheritance",
         "modules",
         "order",

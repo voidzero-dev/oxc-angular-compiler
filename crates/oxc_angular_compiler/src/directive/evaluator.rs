@@ -1974,6 +1974,13 @@ pub(crate) trait ImportValueResolver {
         None
     }
 
+    /// What `import * as ns` of `module` is, if that isn't the object of its exports: the value of
+    /// an `export =`, or dynamic for a JSON file and for what has no types.
+    fn namespace(&self, module: &str) -> Option<StaticValue> {
+        let _ = module;
+        None
+    }
+
     /// The module `module`, as an object of its exports.
     fn module(&self, module: &str) -> Option<ForeignRef> {
         let _ = module;
@@ -3175,6 +3182,24 @@ impl<'s, 'a> Evaluator<'s, 'a> {
                             named: NamedBy::Nothing,
                             target,
                         },
+                    }
+                }
+                #[cfg(feature = "cross_file_elision")]
+                None if let Some(value) =
+                    self.resolver().and_then(|resolver| resolver.namespace(import.module)) =>
+                {
+                    match value {
+                        StaticValue::Reference(target) => Value::Reference {
+                            name: target.declared_name().unwrap_or(name).into(),
+                            kind: RefKind::Import {
+                                namespace_member: false,
+                                local: Some(name),
+                                namespace: None,
+                                named: NamedBy::Nothing,
+                                target: Some(target),
+                            },
+                        },
+                        value => value.to_value_of(name, self.forward_refs),
                     }
                 }
                 None => Value::Module { specifier: import.module, local: name },

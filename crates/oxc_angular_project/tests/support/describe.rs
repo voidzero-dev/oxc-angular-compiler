@@ -700,7 +700,7 @@ impl<'r> Describer<'r> {
         json!({
             "imports": imports.collect::<Map<_, _>>(),
             "exports": record
-                .is_some_and(|record| record.is_module)
+                .is_some_and(|record| record.is_module && record.json.is_none())
                 .then(|| exports.collect::<Map<_, _>>()),
         })
     }

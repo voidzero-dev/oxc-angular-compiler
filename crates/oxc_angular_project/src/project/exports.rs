@@ -16,6 +16,17 @@
 //! Files that re-export all of each other are the exception: what TypeScript finds in such a cycle
 //! depends on where it starts. A map that was made in one is therefore only used for its own file
 //! ([`ExportMap::is_in_cycle`]).
+//!
+//! # What all of a file is
+//!
+//! `ns` of `import * as ns` and of `export * as ns` is not always a module:
+//!
+//! | the file                                    | `ns`, and a constant that has it   | `ns.x`       |
+//! | ------------------------------------------- | ---------------------------------- | ------------ |
+//! | has imports or exports                      | its exports                        | the export   |
+//! | has an `export = X`                         | what `X` is                        | a member of it |
+//! | is a JSON file                              | dynamic, with the file as reason   | dynamic      |
+//! | is no module, not there, or without types   | dynamic; nothing in an `export`    | dynamic      |
 
 use rustc_hash::{FxHashMap, FxHashSet};
 
@@ -82,7 +93,8 @@ pub enum SymbolKind<'p> {
     Declaration(&'p Declaration),
     /// A static member of a class.
     Member(ClassId, &'p StaticMember),
-    /// The file itself: `ns` of `import * as ns`.
+    /// The file itself: `ns` of `import * as ns`. It can be a JSON file, of which ngtsc knows no
+    /// exports then.
     Module,
     /// A name that no file of the project declares.
     Global(&'p str),
@@ -171,8 +183,7 @@ impl Project {
                 None => map.add_dangling(&export.name),
             }
         }
-        for &module in &record.star_exports {
-            let Some(target) = self.module(file, module) else { continue };
+        for target in self.star_exports(file, record) {
             if let Some(known) = self.complete_exports(target) {
                 map.add_all(known);
             } else if let Some(place) = path.iter().position(|known| *known == target) {
@@ -190,6 +201,36 @@ impl Project {
         map.is_in_cycle = leads_to != usize::MAX;
         // What leads back to this file or to one after it does not matter to those before.
         (map, if leads_to >= own_place { usize::MAX } else { leads_to })
+    }
+
+    /// The files of the `export * from` in a file. A JSON file has nothing for one: for TypeScript it
+    /// is an `export =` of its object.
+    fn star_exports(&self, file: FileId, record: &FileRecord) -> impl Iterator<Item = FileId> {
+        let files = record.star_exports.iter().filter_map(move |&module| self.module(file, module));
+        files.filter(|&file| self.record(file).is_none_or(|record| record.json.is_none()))
+    }
+
+    /// What `ns` of `import * as ns` is, if it leads to a file. `None` if the file is no module, or
+    /// not there.
+    pub(crate) fn whole<'p>(&'p self, file: FileId, owner: Owner<'p>) -> Option<Symbol<'p>> {
+        Some(match self.find_whole(file, &mut Vec::new())? {
+            ExportedSymbol::Namespace(file) => Symbol { file, kind: SymbolKind::Module, owner },
+            ExportedSymbol::Declaration { file, name } => {
+                Symbol { file, kind: self.declared(file, &name)?, owner }
+            }
+        })
+    }
+
+    /// `resolveESModuleSymbol`: the exports of the file, or what its `export =` names.
+    fn find_whole(&self, file: FileId, trail: &mut Vec<(FileId, Name)>) -> Option<ExportedSymbol> {
+        let record = self.record(file).filter(|record| record.is_module)?;
+        if record.exports.iter().all(|export| export.name != EXPORT_EQUALS) {
+            return Some(ExportedSymbol::Namespace(file));
+        }
+        match self.find_export(file, &Name::from(EXPORT_EQUALS), trail) {
+            Export::Symbol(symbol) => Some(symbol),
+            Export::None | Export::Dangling => None,
+        }
     }
 
     /// Makes the map of a file that another one re-exports a name of, so that names are looked up in
@@ -235,13 +276,14 @@ impl Project {
                     Export::Symbol(symbol) => Some(symbol),
                     Export::None | Export::Dangling => None,
                 },
-                None => Some(ExportedSymbol::Namespace(target)),
+                None => self.find_whole(target, trail),
             };
         }
         match target {
             ExportTarget::Local(name) if record.declaration(name).is_some() => {
                 Some(ExportedSymbol::Declaration { file, name: name.clone() })
             }
+            ExportTarget::File => Some(ExportedSymbol::Namespace(file)),
             _ => None,
         }
     }
@@ -267,8 +309,7 @@ impl Project {
         if name == "default" {
             return Export::None;
         }
-        for &module in &record.star_exports {
-            let Some(target) = self.module(file, module) else { continue };
+        for target in self.star_exports(file, record) {
             let found = self.find_export(target, name, trail);
             if !matches!(found, Export::None) {
                 return found;
@@ -455,6 +496,7 @@ fn re_exported<'r>(
     match target {
         ExportTarget::From { module, name } => Some((*module, Some(name))),
         ExportTarget::Namespace { module } => Some((*module, None)),
+        ExportTarget::File => None,
         ExportTarget::Local(name) => {
             if record.declaration(name).is_some() {
                 return None;

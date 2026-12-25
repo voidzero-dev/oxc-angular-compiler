@@ -6,6 +6,7 @@
 
 use std::cell::RefCell;
 
+use oxc_allocator::Allocator;
 use oxc_angular_binder::dom_element_schema::SchemaMetadata;
 use oxc_angular_binder::offsets::SourceRange;
 use oxc_angular_project::ids::FileId;
@@ -19,6 +20,7 @@ use oxc_angular_project::record::{
     OutputRecord, OwningModule, PipeRecord, Place, Referenced, Root, SymbolRef, TemplateGuard,
     TypeHole, TypeParameter, TypeText, Value,
 };
+use oxc_angular_project::sources::read_json;
 use oxc_span::Span;
 use rustc_hash::FxHashMap;
 use serde_json::Value as Json;
@@ -124,6 +126,11 @@ fn class_name(name: &str) -> &str {
 
 impl<'g> Loader<'g> {
     fn file(&self, project: &Project, name: &'g str) -> FileRecord {
+        // The recording says nothing of what a JSON file has.
+        if name.ends_with(".json") {
+            let text = project.host().read(&self.golden.path(name)).expect("the file is there");
+            return read_json(&text, &Allocator::default());
+        }
         let modules = RefCell::default();
         let file = File { loader: self, project, name, owner: None, modules: &modules };
         let classes = self.classes.get(name).map_or(&[][..], Vec::as_slice);
