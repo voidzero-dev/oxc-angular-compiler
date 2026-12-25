@@ -10,10 +10,13 @@ import { dirname, join } from 'node:path'
 
 import { afterAll, describe, expect, it } from 'vitest'
 
+import { angularOptionErrors } from '../vite-plugin/utils/angular-options.js'
 import { readAngularCompilerOptions, stripJsonc } from '../vite-plugin/utils/tsconfig.js'
 
 const roots: string[] = []
-afterAll(() => roots.forEach((root) => rmSync(root, { recursive: true, force: true })))
+afterAll(() =>
+  roots.forEach((root) => rmSync(root, { recursive: true, force: true, maxRetries: 5 })),
+)
 
 /** A temp dir holding `files` (path -> contents; objects are written as JSON). */
 function tempRoot(files: Record<string, string | object>): string {
@@ -284,11 +287,117 @@ describe('readAngularCompilerOptions', () => {
     const root = tempRoot({ 'tsconfig.json': { files: [], ...sip(false) } })
     expect(await option(root)).toBe(false)
   })
+
+  it('loads TypeScript only for a tsconfig that needs its parser', () => {
+    // Loading it takes some 200 ms, at every start.
+    const calls = '__oxcTypescriptReads'
+    const root = tempRoot({
+      'node_modules/typescript/package.json': { name: 'typescript', main: './index.js' },
+      'tsconfig.json': { extends: './base.json', files: [] },
+    })
+    writeFileSync(
+      join(root, 'node_modules/typescript/index.js'),
+      `globalThis.${calls} = []
+exports.parseConfigFileTextToJson = (file) => {
+  globalThis.${calls}.push(file)
+  return { config: { angularCompilerOptions: { strictInjectionParameters: false } } }
+}`,
+    )
+    const base = join(root, 'base.json')
+    const read = () =>
+      readAngularCompilerOptions(join(root, 'tsconfig.json'))?.strictInjectionParameters
+    const loaded = () => (globalThis as Record<string, unknown>)[calls]
+
+    writeFileSync(
+      base,
+      '\uFEFF// A comment\n{ "angularCompilerOptions": { "strictInjectionParameters": true, }, }',
+    )
+    expect(read()).toBe(true)
+    expect(loaded()).toBeUndefined()
+
+    // `JSON.parse` takes no tab in a string.
+    writeFileSync(base, '{ "display": "a\tb" }')
+    expect(read()).toBe(false)
+    expect(loaded()).toContain(base)
+    delete (globalThis as Record<string, unknown>)[calls]
+  })
 })
 
 describe('stripJsonc', () => {
   it('keeps strings, escapes and commas between values', () => {
     const text = '{"a": "x\\"//y", "b": [1, 2,], /* c */ "c": {"d": 1,},}'
     expect(JSON.parse(stripJsonc(text))).toEqual({ a: 'x"//y', b: [1, 2], c: { d: 1 } })
+  })
+
+  it.each(['{,}', '{"a": [,]}', '{"a": 1,,}', '{"a": 1} /* open'])(
+    'keeps what TypeScript reports: %s',
+    (text) => {
+      expect(() => JSON.parse(stripJsonc(text)) as unknown).toThrow()
+    },
+  )
+})
+
+/** ngtsc's own errors for `options`, as `angularOptionErrors` writes them. */
+async function ngtscOptionErrors(options: Record<string, unknown>) {
+  const { createCompilerHost, NgtscProgram } = await import('@angular/compiler-cli')
+  const compilerOptions = { ...options, noLib: true, types: [], experimentalDecorators: true }
+  const host = createCompilerHost({ options: compilerOptions })
+  const program = new NgtscProgram([], compilerOptions, host)
+  const errors = program.getNgOptionDiagnostics().map(({ code, messageText }) => ({
+    code: `NG${String(-code).replace(/^99/, '')}`,
+    message: messageText as string,
+  }))
+  try {
+    program.getNgSemanticDiagnostics()
+  } catch (error) {
+    return [...errors, { message: (error as Error).message }]
+  }
+  return errors
+}
+
+describe('angularOptionErrors', () => {
+  it.each([
+    [{}, []],
+    [{ strictTemplates: false }, []],
+    [{ extendedDiagnostics: {} }, []],
+    [{ extendedDiagnostics: { checks: {} }, strictTemplates: false }, ['NG4003']],
+    [{ extendedDiagnostics: { defaultCategory: 'nope' } }, ['NG4004']],
+    [
+      { extendedDiagnostics: { defaultCategory: 'suppress', checks: { nope: 'error' } } },
+      ['NG4005'],
+    ],
+    [{ extendedDiagnostics: { checks: { invalidBananaInBox: 'off' } } }, ['NG4004']],
+    [
+      { extendedDiagnostics: { checks: { a: 'b' }, defaultCategory: 'c' }, strictTemplates: false },
+      ['NG4003', 'NG4004', 'NG4005', 'NG4004'],
+    ],
+    [{ supportJitMode: false }, []],
+    [{ supportJitMode: false, forbidOrphanComponents: true }, [undefined]],
+    [{ supportJitMode: false, supportTestBed: false, compilationMode: 'partial' }, [undefined]],
+    [{ supportJitMode: false, compilationMode: 'partial' }, [undefined]],
+  ])('reports what ngtsc does: %j', async (options, codes) => {
+    const errors = angularOptionErrors(options)
+    expect(errors.map(({ code }) => code)).toEqual(codes)
+    expect(errors).toEqual(await ngtscOptionErrors(options))
+  })
+
+  it('knows the checks and options of older Angular versions', () => {
+    const check = (name: string, major: number, minor: number) =>
+      angularOptionErrors(
+        { extendedDiagnostics: { checks: { [name]: 'error' } } },
+        { major, minor, patch: 0 },
+      ).map(({ code }) => code)
+    expect(check('uninvokedFunctionInTextInterpolation', 20, 1)).toEqual(['NG4005'])
+    expect(check('uninvokedFunctionInTextInterpolation', 20, 2)).toEqual([])
+    expect(check('invalidBananaInBox', 19, 0)).toEqual([])
+    expect(check('nope', 22, 3)).toEqual(['NG4005'])
+    // Maybe a check of that version.
+    expect(check('nope', 22, 4)).toEqual([])
+
+    const options = { fullTemplateTypeCheck: false, strictTemplates: true }
+    expect(angularOptionErrors(options, { major: 21, minor: 2, patch: 0 })).toMatchObject([
+      { code: 'NG4002' },
+    ])
+    expect(angularOptionErrors(options)).toEqual([])
   })
 })

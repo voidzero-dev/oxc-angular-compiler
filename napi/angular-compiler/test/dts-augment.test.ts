@@ -242,7 +242,7 @@ beforeAll(() => {
 })
 
 afterAll(() => {
-  rmSync(root, { recursive: true, force: true })
+  rmSync(root, { recursive: true, force: true, maxRetries: 5 })
 })
 
 // Each test runs tsc (a separate process, often two or three times), which
@@ -523,7 +523,9 @@ describe('augmentDeclarations with a tsconfig', { timeout: 60_000 }, () => {
 
     expect(result.errors).toHaveLength(1)
     expect(result.errors[0].file).toBe(join(dir, 'src/lib/foo.component.ts'))
-    expect(result.errors[0].message).toContain('COMPONENT_RESOURCE_NOT_FOUND')
+    expect(result.errors[0].message).toContain(
+      "Could not find template file './foo.component.html'.",
+    )
     expect(read(join(dir, 'dist/lib/foo.component.d.ts'))).toBe(plain)
     expect(read(join(dir, 'dist/lib/bar.directive.d.ts'))).toBe(NGC['lib/bar.directive.d.ts'])
   })
@@ -601,7 +603,7 @@ describe('augmentDeclarations with sources', { timeout: 60_000 }, () => {
         augmentDeclarations({ declarationDir: 'dist', sources, cwd: dir }),
       ).rejects.toThrow(/holds no declaration files/)
     } finally {
-      rmSync(dir, { recursive: true, force: true })
+      rmSync(dir, { recursive: true, force: true, maxRetries: 5 })
     }
   })
 })

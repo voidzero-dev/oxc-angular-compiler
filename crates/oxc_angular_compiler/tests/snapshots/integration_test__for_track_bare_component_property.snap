@@ -3,7 +3,7 @@ source: crates/oxc_angular_compiler/tests/integration_test.rs
 expression: js
 ---
 function _forTrack0($index,$item) {
-  return this.id;
+  /* @ts-ignore */ return this.id;
 }
 function TestComponent_For_1_Template(rf,ctx) {
   if ((rf & 1)) {

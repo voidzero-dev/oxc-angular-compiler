@@ -12,62 +12,96 @@
 #[global_allocator]
 static ALLOC: mimalloc_safe::MiMalloc = mimalloc_safe::MiMalloc;
 
+mod one_of;
+mod utf16;
+
 use std::collections::HashMap;
 
-use napi::{
-    Task,
-    bindgen_prelude::{AsyncTask, Utf16String},
-};
+use indexmap::IndexMap;
+use napi::{Task, bindgen_prelude::AsyncTask};
 use napi_derive::napi;
 
 use oxc_allocator::Allocator;
-use oxc_angular_compiler::parser::{DepthLimits, with_depth_limits};
+use oxc_angular_compiler::linker::UnknownDeclarationVersionHandling;
+use oxc_angular_compiler::parser::{
+    DepthLimits, MAX_CALL_STACK_ERROR, on_large_stack, source_fits, with_depth_limits,
+};
 use oxc_angular_compiler::{
     AngularVersion as RustAngularVersion, ChangeDetectionStrategy as RustChangeDetectionStrategy,
-    HmrTemplateFields, HmrUpdateModuleOptions, HostMetadataInput as RustHostMetadataInput,
-    Prerelease as RustPrerelease, TransformOptions as RustTransformOptions,
-    ViewEncapsulation as RustViewEncapsulation,
+    CompilationMode, HmrForm, HmrTemplateFields, HmrUpdateModuleOptions,
+    HostMetadataInput as RustHostMetadataInput, LineIndex, Prerelease as RustPrerelease,
+    TransformOptions as RustTransformOptions, ViewEncapsulation as RustViewEncapsulation,
     build_ctor_params_metadata_in as core_build_ctor_params_metadata,
     build_decorator_metadata_array as core_build_decorator_metadata_array,
     build_prop_decorators_metadata_in as core_build_prop_decorators_metadata,
     compile_template_for_hmr, compile_template_to_js_with_options,
-    encapsulate_style_for_version as rust_encapsulate_style_for_version, file_line_and_column,
+    encapsulate_style_for_version as rust_encapsulate_style_for_version,
     generate_hmr_update_module, generate_hmr_update_module_from_js, generate_style_update_module,
-    line_and_column,
+    styles::minify_component_style as rust_minify_component_style,
 };
-use oxc_diagnostics::OxcDiagnostic;
-use oxc_napi::OxcError;
+use oxc_diagnostics::{
+    GraphicalReportHandler, GraphicalTheme, LabeledSpan, NamedSource, OxcDiagnostic,
+};
+use oxc_napi::{OxcError, Severity};
+use oxc_span::Span;
+
+use one_of::OneOf;
+use utf16::Utf16String;
 
 /// The depth limits a compilation first runs with, on the calling thread. At these
 /// limits it needs at most about 1 MiB of stack more than a flat template (about
 /// 10 KiB per template level and 2 KiB per expression level in an optimized build,
 /// 30 KiB and 120 KiB in an unoptimized one), which any thread that calls the
 /// binding has. Nested CSS rules need about 0.6 KiB per level (1.25 KiB in an
-/// unoptimized build). Real templates and stylesheets rarely nest deeper.
+/// unoptimized build). A TypeScript source needs 1 to 5 KiB per level (about 40 KiB in
+/// an unoptimized build). The values of about 100 files that lead to each other fit in
+/// the stack for those. Real templates, stylesheets, sources and values rarely nest deeper.
 const INLINE_DEPTH_LIMITS: DepthLimits = if cfg!(debug_assertions) {
-    DepthLimits { template: 8, expression: 8, css: 64 }
+    DepthLimits { template: 8, expression: 8, css: 64, source: 32, value_stack: 1 << 20 }
 } else {
-    DepthLimits { template: 32, expression: 64, css: 256 }
+    DepthLimits { template: 32, expression: 64, css: 256, source: 256, value_stack: 512 << 10 }
 };
 
-/// The stack size of the thread a compilation runs on when its input nests deeper
-/// than `INLINE_DEPTH_LIMITS`: enough for one nested as deep as the compiler allows
-/// (`MAX_TEMPLATE_DEPTH`, `MAX_EXPRESSION_DEPTH`; deeper ones are reported, not
-/// compiled; and `MAX_NESTED_RULE_DEPTH`, below which CSS rules are scoped). At
-/// those limits an optimized build uses up to about 20 MiB, an unoptimized one up
-/// to about 500 MiB. Only the part of the stack used is backed by memory.
-const COMPILE_STACK_SIZE: usize = if cfg!(debug_assertions) { 1 << 30 } else { 64 << 20 };
-
-/// Runs `compile` (a compilation of Angular templates) so that a deep template or
-/// expression cannot overflow the stack and abort the process.
+/// The text of a source, with U+FFFD for each lone surrogate.
 ///
-/// The compiler recurses over templates and expressions, and the stack of the
+/// The functions that compile on another thread take sources as a [`Utf16String`]
+/// and call this there. Node reads arguments on its main thread, and to get UTF-8
+/// it goes over each character of a string twice. UTF-16 it copies at once.
+fn utf8_text(source: &[u16]) -> String {
+    const BLOCK: usize = 64;
+    let mut text = String::with_capacity(source.len());
+    let mut rest = source;
+    while let Some((block, after)) = rest.split_first_chunk::<BLOCK>() {
+        #[expect(clippy::cast_possible_truncation)]
+        let bytes = block.map(|unit| unit as u8);
+        if block.iter().fold(0, |all, unit| all | unit) < 0x80
+            && let Ok(ascii) = std::str::from_utf8(&bytes)
+        {
+            text.push_str(ascii);
+            rest = after;
+        } else {
+            // Not between the two units of a character.
+            let is_cut = (0xD800..0xDC00).contains(&block[BLOCK - 1]);
+            let (block, after) = rest.split_at(BLOCK - usize::from(is_cut));
+            text.push_str(&String::from_utf16_lossy(block));
+            rest = after;
+        }
+    }
+    text.push_str(&String::from_utf16_lossy(rest));
+    text
+}
+
+/// Runs `compile` so that a deep template, expression or source cannot overflow the
+/// stack and abort the process.
+///
+/// The compiler recurses over templates, expressions and the source, and the stack of the
 /// thread that calls the binding is not ours to size (Node's main thread, a libuv
 /// worker, another runtime's thread). So `compile` first runs here with low depth
 /// limits (`INLINE_DEPTH_LIMITS`), which costs nothing. Only when its input nests
-/// deeper does it run again, on a new thread with a large stack and the compiler's
-/// own limits. (Handing every compilation to another thread made a compilation up
-/// to almost 3 times as slow on a busy machine.)
+/// deeper does it run again, on a new thread with a large stack ([`on_large_stack`]) and
+/// the compiler's own limits, beyond which the input is reported, not compiled. (Handing
+/// every compilation to another thread made a compilation up to almost 3 times as slow on
+/// a busy machine.)
 ///
 /// # Errors
 ///
@@ -80,26 +114,13 @@ fn compile_guarded<T: Send>(compile: impl Fn() -> T + Sync) -> Result<T, NoCompi
         Ok(value) => return Ok(value),
         Err(shallow) => shallow,
     };
-    std::thread::scope(|scope| {
-        let builder = std::thread::Builder::new()
-            .name("oxc-angular-compile".to_string())
-            .stack_size(COMPILE_STACK_SIZE);
-        // Tests make the spawn fail here, so the arm below is the one they check.
-        #[cfg(test)]
-        let thread = if tests::NO_COMPILE_THREAD.get() {
-            Err(std::io::Error::other("no thread in this test"))
-        } else {
-            builder.spawn_scoped(scope, &compile)
-        };
-        #[cfg(not(test))]
-        let thread = builder.spawn_scoped(scope, &compile);
-        match thread {
-            Ok(thread) => {
-                Ok(thread.join().unwrap_or_else(|panic| std::panic::resume_unwind(panic)))
-            }
-            Err(error) => Err(NoCompileThread { shallow, error }),
-        }
-    })
+    // Tests make the spawn fail here, so the arm below is the one they check.
+    #[cfg(test)]
+    if tests::NO_COMPILE_THREAD.get() {
+        let error = std::io::Error::other("no thread in this test");
+        return Err(NoCompileThread { shallow, error });
+    }
+    on_large_stack(&compile).map_err(|error| NoCompileThread { shallow, error })
 }
 
 /// A compilation that [`compile_guarded`] could not run on a thread with a large
@@ -124,6 +145,23 @@ impl<T> NoCompileThread<T> {
     fn diagnostic(&self) -> OxcDiagnostic {
         OxcDiagnostic::error(self.message())
     }
+}
+
+/// For a function whose result has no place for an error.
+impl<T> From<NoCompileThread<T>> for napi::Error {
+    fn from(no_thread: NoCompileThread<T>) -> Self {
+        Self::from_reason(no_thread.message())
+    }
+}
+
+/// [`compile_guarded`] for a function that parses `source` itself.
+///
+/// # Errors
+///
+/// Also when the source nests deeper than the compiler allows.
+fn read_guarded<T: Send>(source: &str, read: impl Fn() -> T + Sync) -> napi::Result<T> {
+    compile_guarded(|| source_fits(source).then(&read))?
+        .ok_or_else(|| napi::Error::from_reason(MAX_CALL_STACK_ERROR))
 }
 
 impl<O> NoCompileThread<Result<O, Vec<OxcDiagnostic>>> {
@@ -157,6 +195,39 @@ impl From<AngularVersion> for RustAngularVersion {
         match v.prerelease {
             Some(tag) => version.with_prerelease(RustPrerelease::parse(&tag)),
             None => version,
+        }
+    }
+}
+
+/// Browser versions, in the format of Lightning CSS's `targets`: the oldest
+/// version of each browser to support, as `major << 16 | minor << 8 | patch`.
+#[derive(Default)]
+#[napi(object)]
+pub struct StyleTargets {
+    pub android: Option<u32>,
+    pub chrome: Option<u32>,
+    pub edge: Option<u32>,
+    pub firefox: Option<u32>,
+    pub ie: Option<u32>,
+    #[napi(js_name = "ios_saf")]
+    pub ios_saf: Option<u32>,
+    pub opera: Option<u32>,
+    pub safari: Option<u32>,
+    pub samsung: Option<u32>,
+}
+
+impl From<StyleTargets> for oxc_angular_compiler::styles::StyleTargets {
+    fn from(targets: StyleTargets) -> Self {
+        Self {
+            android: targets.android,
+            chrome: targets.chrome,
+            edge: targets.edge,
+            firefox: targets.firefox,
+            ie: targets.ie,
+            ios_saf: targets.ios_saf,
+            opera: targets.opera,
+            safari: targets.safari,
+            samsung: targets.samsung,
         }
     }
 }
@@ -222,7 +293,7 @@ impl From<HostMetadataInput> for RustHostMetadataInput {
 
 /// Options for transforming an Angular component.
 #[derive(Default)]
-#[napi(object)]
+#[napi(object, object_to_js = false)]
 pub struct TransformOptions {
     /// Generate source maps.
     pub sourcemap: Option<bool>,
@@ -230,7 +301,9 @@ pub struct TransformOptions {
     /// Enable JIT (Just-In-Time) compilation mode.
     pub jit: Option<bool>,
 
-    /// Enable HMR (Hot Module Replacement) support.
+    /// Enable HMR (Hot Module Replacement) support. The code is in the form of
+    /// `angularVersion`. A component that this version can't update gets none
+    /// (19.0.0, and before 19.1.2 a component with a shadow root).
     pub hmr: Option<bool>,
 
     /// Enable advanced optimizations.
@@ -272,6 +345,36 @@ pub struct TransformOptions {
     #[napi(js_name = "enableI18nLegacyMessageIdFormat")]
     pub enable_i18n_legacy_message_id_format: Option<bool>,
 
+    /// The `i18nPreserveWhitespaceForLegacyExtraction` Angular compiler option.
+    ///
+    /// When `false`, message ids do not change with insignificant whitespace in the template.
+    /// Set it to the value that the translations were extracted with. Defaults to `true`.
+    #[napi(js_name = "i18nPreserveWhitespaceForLegacyExtraction")]
+    pub i18n_preserve_whitespace_for_legacy_extraction: Option<bool>,
+
+    /// The `i18nNormalizeLineEndingsInICUs` Angular compiler option.
+    ///
+    /// When `true`, `\r\n` in the switch value of an ICU of a `templateUrl` file is read as `\n`,
+    /// as everywhere else in a template, which changes the ids of the messages with such an ICU.
+    /// Set it to the value that the translations were extracted with. Defaults to `false`.
+    #[napi(js_name = "i18nNormalizeLineEndingsInICUs")]
+    pub i18n_normalize_line_endings_in_icus: Option<bool>,
+
+    /// The `externalRuntimeStyles` Angular compiler option, for a development server that serves
+    /// the stylesheets itself.
+    ///
+    /// When `true`, the files of `styleUrl`, `styleUrls` and the template's stylesheet `<link>`s
+    /// need no `resolvedResources`: the component names them, resolved against its file, in
+    /// `ɵɵExternalStylesFeature`, and the runtime loads them. Inline styles stay in the
+    /// component. Defaults to `false`.
+    pub external_runtime_styles: Option<bool>,
+
+    /// The `onlyExplicitDeferDependencyImports` Angular compiler option.
+    ///
+    /// When `true`, `@defer` loads only the classes of `deferredImports` with a dynamic
+    /// `import()`, none of `imports`. Defaults to `false`.
+    pub only_explicit_defer_dependency_imports: Option<bool>,
+
     /// The `forbidOrphanComponents` Angular compiler option
     /// (`angularCompilerOptions.forbidOrphanComponents` in `tsconfig.json`).
     ///
@@ -294,15 +397,17 @@ pub struct TransformOptions {
     /// resolve against the working directory.
     ///
     /// When set, `ɵsetClassDebugInfo`'s `filePath` is relative to the first
-    /// root that contains the file (and left out when none does). When unset,
-    /// `filePath` is the path given to the transform.
+    /// root that contains the file (and left out when none does), and so is the
+    /// path in the component IDs of HMR. The names of `goog.getMsg` messages
+    /// contain the shortest path relative to a root. When unset, all have the
+    /// path given to the transform.
     pub root_dirs: Option<Vec<String>>,
 
     /// TypeScript's `ts.sys.useCaseSensitiveFileNames`. When `false` (macOS
     /// and Windows by default), the paths made relative to `rootDirs` are
-    /// lowercased, like ngtsc does: `ɵsetClassDebugInfo`'s `filePath` and the
-    /// `ɵɵattachSourceLocations` path. The HMR id keeps its case. Defaults to
-    /// `true`.
+    /// lowercased, like ngtsc does: `ɵsetClassDebugInfo`'s `filePath`, the
+    /// `ɵɵattachSourceLocations` path and the component IDs of HMR. Defaults
+    /// to `true`.
     pub use_case_sensitive_file_names: Option<bool>,
 
     /// The `strictInjectionParameters` Angular compiler option
@@ -322,22 +427,103 @@ pub struct TransformOptions {
     /// turns it on in `tsconfig.json`).
     pub strict_injection_parameters: Option<bool>,
 
+    /// The `strictStandalone` Angular compiler option
+    /// (`angularCompilerOptions.strictStandalone` in `tsconfig.json`).
+    ///
+    /// When `true`, a component, directive or pipe with `standalone: false` is
+    /// an error (NG2023). Not used in JIT mode. Defaults to `false`, as in
+    /// ngtsc.
+    pub strict_standalone: Option<bool>,
+
+    /// The `strictTemplates` Angular compiler option
+    /// (`angularCompilerOptions.strictTemplates` in `tsconfig.json`).
+    ///
+    /// The compiler does not type-check templates. The option only tells
+    /// whether ngtsc looks into an `<ng-template>` and the blocks of the control
+    /// flow for a class of `deferredImports` that the template uses outside of
+    /// `@defer` (NG8012, NG8013). Defaults to `true` since Angular 22 and to
+    /// `false` before, as in ngtsc.
+    pub strict_templates: Option<bool>,
+
+    /// The `fullTemplateTypeCheck` Angular compiler option, which Angular 22
+    /// removed (`angularCompilerOptions.fullTemplateTypeCheck` in
+    /// `tsconfig.json`). Without `strictTemplates`, it does the same for these
+    /// errors. Defaults to `false`.
+    pub full_template_type_check: Option<bool>,
+
+    /// TypeScript's `declaration` compiler option: whether the `.d.ts` of the
+    /// file is written, with `dtsDeclarations`.
+    ///
+    /// In full mode, `static ngAcceptInputType_x` is `unknown` without it when
+    /// the transform function of the input comes from a package: the compiler
+    /// doesn't read the typings of the package then. Partial mode always reads
+    /// them. Needs `resolveImportedValues`. Defaults to `false`.
+    pub declaration: Option<bool>,
+
+    /// The `compileNonExportedClasses` Angular compiler option
+    /// (`angularCompilerOptions.compileNonExportedClasses` in `tsconfig.json`).
+    ///
+    /// When `false`, a class that the file doesn't export keeps its decorators
+    /// and is not compiled, unless it is a standalone component, directive or
+    /// pipe. Not used in JIT mode. Defaults to `true`, as in ngtsc.
+    pub compile_non_exported_classes: Option<bool>,
+
+    /// TypeScript's `importHelpers` compiler option.
+    ///
+    /// The helpers of lowered decorators (`__decorate`, `__param`,
+    /// `__metadata`) are imported from `tslib` when `true`, else declared in
+    /// each file. For the classes of JIT mode, and those with `jit: true`.
+    /// Defaults to the value in the tsconfig (`tsconfigPath`, with
+    /// `crossFileElision` or `resolveImportedValues`), else `false`, as in
+    /// TypeScript.
+    pub import_helpers: Option<bool>,
+
+    /// TypeScript's `useDefineForClassFields` compiler option.
+    ///
+    /// For JIT mode, whose output is JavaScript: when `false`, a field's
+    /// initializer runs in the constructor, after the parameter properties are
+    /// assigned, and a field without one is dropped, as `tsc` does. Else fields
+    /// stay class fields, whose initializers can't read a parameter property.
+    /// AOT output is TypeScript: the transform that strips the types lowers its
+    /// fields. For it, a derived class with fields gets the constructor `tsc`
+    /// writes, by which Angular knows that the dependencies are those of the
+    /// base class. Defaults to the value in the tsconfig (`tsconfigPath`, with
+    /// `crossFileElision` or `resolveImportedValues`; without it there, whether
+    /// its `target` is ES2022 or newer), else `true`.
+    pub use_define_for_class_fields: Option<bool>,
+
+    /// TypeScript's `experimentalDecorators` compiler option.
+    ///
+    /// When `false`, the decorators of other packages are those of JavaScript,
+    /// which take other arguments than `__decorate` passes. As in ngtsc,
+    /// TypeScript has to lower them: a file of JIT mode with such a decorator
+    /// is TypeScript, not JavaScript, and it and a class with `jit: true` keep
+    /// the decorators, except those of Angular on members and constructor
+    /// parameters. AOT output keeps them in any case. Defaults to the value in
+    /// the tsconfig (`tsconfigPath`, with `crossFileElision` or
+    /// `resolveImportedValues`), else `true`.
+    pub experimental_decorators: Option<bool>,
+
     // Component metadata fields for full compilation testing
     // These mirror Angular's @Component decorator options.
-    /// The CSS selector that identifies this component in a template.
+    /// Has no effect: the selector comes from the decorator.
     pub selector: Option<String>,
 
-    /// Whether this component is standalone.
-    /// When not set, defaults based on Angular version (true for v19+, false for v18-).
+    /// Has no effect: whether a component is standalone comes from its decorator,
+    /// else from `angularVersion` (true for v19+, false for v18-).
     pub standalone: Option<bool>,
 
-    /// View encapsulation mode: "Emulated" | "None" | "ShadowDom".
-    /// Defaults to "Emulated" if not specified.
-    pub encapsulation: Option<String>,
+    /// View encapsulation mode: "Emulated" | "None" | "ShadowDom" |
+    /// "ExperimentalIsolatedShadowDom". Defaults to "Emulated".
+    ///
+    /// Only for `compileForHmr`. `transformAngularFile` reads it from the
+    /// decorator, and `compileTemplate` compiles no styles.
+    #[napi(ts_type = "'Emulated' | 'None' | 'ShadowDom' | 'ExperimentalIsolatedShadowDom'")]
+    pub encapsulation: Option<OneOf<RustViewEncapsulation>>,
 
-    /// Change detection strategy: "Default" | "OnPush".
-    /// Defaults to "Default" if not specified.
-    pub change_detection: Option<String>,
+    /// Has no effect: the strategy comes from the decorator.
+    #[napi(ts_type = "'OnPush' | 'Eager' | 'Default'")]
+    pub change_detection: Option<OneOf<RustChangeDetectionStrategy>>,
 
     /// Project-wide `preserveWhitespaces` (`angularCompilerOptions`): the
     /// default for components whose decorator does not set it.
@@ -346,6 +532,8 @@ pub struct TransformOptions {
 
     /// Host bindings metadata for the component.
     /// Contains property bindings, attribute bindings, and event listeners.
+    ///
+    /// Only for `compileTemplate`. `transformAngularFile` reads it from the class.
     pub host: Option<HostMetadataInput>,
 
     /// Enable cross-file import elision analysis.
@@ -362,9 +550,11 @@ pub struct TransformOptions {
     /// program-wide checker does.
     ///
     /// When true, exported `const` initializers resolve through re-exports and
-    /// `export *` chains. Unresolvable values keep the
-    /// "cannot evaluate values from other files" diagnostic, and read files
-    /// appear in `TransformResult.dependencies`.
+    /// `export *` chains, and so does what a declaration file (`.d.ts`, of a
+    /// package too) declares: `declare const X = 'a'`, `declare const X: 'a'`,
+    /// enums. A value that can't be read gives ngtsc's error (`NG1010`). Without
+    /// this option, metadata that needs a value of another file is an error. Read
+    /// files outside `node_modules` appear in `TransformResult.dependencies`.
     ///
     /// Uses `baseDir`/`tsconfigPath` for module resolution.
     pub resolve_imported_values: Option<bool>,
@@ -381,8 +571,9 @@ pub struct TransformOptions {
     /// and to read `lib` / `target` (whether the global `Iterator` has a
     /// value), following `extends`; under a tsconfig that lists `references`,
     /// the referenced project that includes the file is used. A tsconfig that
-    /// can't be found, read or parsed is ignored. Read once per process and
-    /// again when one of its files changes.
+    /// can't be found, read or parsed is ignored. Its `emitDecoratorMetadata`
+    /// applies to the classes of JIT mode and those with `jit: true`. Read once
+    /// per process and again when one of its files changes.
     pub tsconfig_path: Option<String>,
 
     /// `fileReplacements`, as in `angular.json`: absolute path of a replaced
@@ -412,6 +603,13 @@ pub struct TransformOptions {
     /// final CSS strings that are embedded in generated component definitions.
     pub minify_component_styles: Option<bool>,
 
+    /// The browsers minified component styles have to work in.
+    ///
+    /// The minifier lowers syntax they do not support. By default it uses the
+    /// latest syntax, also where the CSS has an older equivalent
+    /// (`max-width: 1px` becomes `width<=1px`).
+    pub component_style_targets: Option<StyleTargets>,
+
     /// Compilation mode: `"full"` (default) or `"partial"`.
     ///
     /// - `"full"` emits fully-resolved Ivy definitions (`ɵɵdefineComponent`,
@@ -420,7 +618,8 @@ pub struct TransformOptions {
     ///   `ɵɵngDeclareDirective`, …) — library builds. Consumers run the
     ///   linker (also exposed by this package) to expand the declarations
     ///   into full Ivy form at their build time.
-    pub compilation_mode: Option<String>,
+    #[napi(ts_type = "'full' | 'partial'")]
+    pub compilation_mode: Option<OneOf<CompilationMode>>,
 
     /// Resolved import paths for host directives and other imports.
     ///
@@ -435,6 +634,7 @@ pub struct TransformOptions {
 }
 
 impl From<TransformOptions> for RustTransformOptions {
+    #[cfg_attr(feature = "cross_file_elision", expect(clippy::needless_update))]
     fn from(options: TransformOptions) -> Self {
         Self {
             sourcemap: options.sourcemap.unwrap_or(false),
@@ -447,6 +647,16 @@ impl From<TransformOptions> for RustTransformOptions {
             enable_i18n_legacy_message_id_format: options
                 .enable_i18n_legacy_message_id_format
                 .unwrap_or(false),
+            i18n_preserve_whitespace_for_legacy_extraction: options
+                .i18n_preserve_whitespace_for_legacy_extraction
+                .unwrap_or(true),
+            i18n_normalize_line_endings_in_icus: options
+                .i18n_normalize_line_endings_in_icus
+                .unwrap_or(false),
+            external_runtime_styles: options.external_runtime_styles.unwrap_or(false),
+            only_explicit_defer_dependency_imports: options
+                .only_explicit_defer_dependency_imports
+                .unwrap_or(false),
             forbid_orphan_components: options.forbid_orphan_components.unwrap_or(false),
             enable_template_source_locations: options
                 .enable_template_source_locations
@@ -454,13 +664,19 @@ impl From<TransformOptions> for RustTransformOptions {
             root_dirs: options.root_dirs,
             use_case_sensitive_file_names: options.use_case_sensitive_file_names.unwrap_or(true),
             strict_injection_parameters: options.strict_injection_parameters.unwrap_or(false),
+            strict_standalone: options.strict_standalone.unwrap_or(false),
+            strict_templates: options.strict_templates,
+            full_template_type_check: options.full_template_type_check.unwrap_or(false),
+            declaration: options.declaration.unwrap_or(false),
+            compile_non_exported_classes: options.compile_non_exported_classes.unwrap_or(true),
+            import_helpers: options.import_helpers,
+            use_define_for_class_fields: options.use_define_for_class_fields,
+            experimental_decorators: options.experimental_decorators,
             // Component metadata overrides
             selector: options.selector,
             standalone: options.standalone,
-            encapsulation: options.encapsulation.and_then(|s| parse_view_encapsulation(&s)),
-            change_detection: options
-                .change_detection
-                .and_then(|s| parse_change_detection_strategy(&s)),
+            encapsulation: options.encapsulation.map(|OneOf(encapsulation)| encapsulation),
+            change_detection: options.change_detection.map(|OneOf(strategy)| strategy),
             preserve_whitespaces: options.preserve_whitespaces,
             host: options.host.map(Into::into),
             // Cross-file elision options (feature-gated in Rust, always available via NAPI)
@@ -481,16 +697,19 @@ impl From<TransformOptions> for RustTransformOptions {
                     })
                     .collect()
             }),
+            #[cfg(feature = "cross_file_elision")]
+            module_cache: None,
             // Resolved imports for host directives
             resolved_imports: options.resolved_imports,
             // Class metadata for TestBed support
             emit_class_metadata: options.emit_class_metadata.unwrap_or(true),
             minify_component_styles: options.minify_component_styles.unwrap_or(false),
-            compilation_mode: options
-                .compilation_mode
-                .as_deref()
-                .and_then(parse_compilation_mode)
-                .unwrap_or_default(),
+            component_style_targets: options.component_style_targets.map(Into::into),
+            // In `resolvedResources` (see `convert_resources`)
+            processed_styles: None,
+            compilation_mode: options.compilation_mode.map_or_else(Default::default, |mode| mode.0),
+            // Another crate of the workspace may turn the compiler's feature on without ours.
+            ..Self::default()
         }
     }
 }
@@ -505,40 +724,211 @@ enum Source<'s> {
 }
 
 /// [`OxcError::from_diagnostics`], with each code frame header (`,-[file:L:C]`)
-/// giving the line and column in the units `helpMessage` and `ngc` use.
+/// giving the line and column in the units `helpMessage` and `ngc` use, and with
+/// an extract of a line longer than [`LONG_LINE`]. The time it takes is linear in
+/// the source and the number of errors.
 ///
 /// oxc_diagnostics prints the header column in UTF-8 bytes and ends lines only
 /// at `\n`, `\r` and `\r\n`. TypeScript (so `ngc`, and our `helpMessage` through
 /// [`line_and_column`]) counts the column in UTF-16 units and also ends lines at
 /// U+2028 and U+2029. So each header line is read back into the byte offset the
 /// renderer meant and printed again with [`line_and_column`]. The message, the
-/// snippet, the carets and the label offsets (still bytes) are not changed.
+/// snippet and the carets are not changed. The label offsets, which are bytes in
+/// oxc_diagnostics, are given in UTF-16 units: they index a JS string.
 ///
 /// `source` is a whole file ([`Source::File`]: a leading BOM takes no column, as
 /// TypeScript drops it) or a template string ([`Source::Template`]: it counts).
+///
+/// [`line_and_column`]: oxc_angular_compiler::line_and_column
 fn js_errors(
     filename: &str,
     source: Source<'_>,
     diagnostics: impl IntoIterator<Item = OxcDiagnostic>,
 ) -> Vec<OxcError> {
-    let (source, whole_file) = match source {
-        Source::File(text) => (text, true),
-        Source::Template(text) => (text, false),
-    };
-    let mut errors = OxcError::from_diagnostics(filename, source, diagnostics);
-    let mut line_starts = None;
-    for error in &mut errors {
-        let Some(frame) = error.codeframe.as_deref() else { continue };
-        if !frame.contains(",-[") {
-            continue;
-        }
-        let line_starts = line_starts.get_or_insert_with(|| renderer_line_starts(source));
-        let label_starts: Vec<u32> = error.labels.iter().map(|label| label.start).collect();
-        let fixed =
-            fix_codeframe_headers(frame, filename, source, whole_file, line_starts, &label_starts);
-        error.codeframe = Some(fixed);
+    let diagnostics: Vec<OxcDiagnostic> = diagnostics.into_iter().collect();
+    if diagnostics.is_empty() {
+        return Vec::new();
     }
+    let (source, lines) = match source {
+        Source::File(text) => (text, LineIndex::of_file(text)),
+        Source::Template(text) => (text, LineIndex::of_text(text)),
+    };
+    let mut errors: Vec<OxcError> = diagnostics.iter().map(OxcError::from).collect();
+    let line_starts = renderer_line_starts(source);
+    let extracts: Vec<Option<LineExtract>> = diagnostics
+        .iter()
+        .map(|diagnostic| LineExtract::of_diagnostic(diagnostic, source, &line_starts))
+        .collect();
+    let mut whole_line = Vec::with_capacity(diagnostics.len());
+    let mut frames: Vec<Option<String>> = Vec::with_capacity(diagnostics.len());
+    for (diagnostic, extract) in diagnostics.into_iter().zip(&extracts) {
+        frames.push(extract.as_ref().map(|extract| extract.render(filename, diagnostic.clone())));
+        if extract.is_none() {
+            whole_line.push(diagnostic);
+        }
+    }
+    let mut whole_line = render_codeframes(filename, source, whole_line).into_iter();
+    for ((error, frame), extract) in errors.iter_mut().zip(frames).zip(&extracts) {
+        let frame = frame.or_else(|| whole_line.next()).unwrap_or_default();
+        let label_starts: Vec<u32> = error.labels.iter().map(|label| label.start).collect();
+        let offset_of = |line, column| match extract {
+            Some(extract) => extract.source_offset(line, column),
+            None => renderer_offset(source, &line_starts, &label_starts, line, column),
+        };
+        error.codeframe = Some(if frame.contains(",-[") {
+            fix_codeframe_headers(&frame, filename, offset_of, &lines)
+        } else {
+            frame
+        });
+    }
+    label_offsets_to_utf16(&mut errors, source);
     errors
+}
+
+/// The style of [`OxcDiagnostic::render_with_source_code`].
+fn codeframe_renderer() -> GraphicalReportHandler {
+    GraphicalReportHandler::new_themed(GraphicalTheme::none()).with_width(80).with_links(false)
+}
+
+/// What [`OxcDiagnostic::render_with_source_code`] gives for each of `diagnostics`, but the
+/// source is read once for all of them.
+fn render_codeframes(filename: &str, source: &str, diagnostics: Vec<OxcDiagnostic>) -> Vec<String> {
+    let source = NamedSource::new(filename, source);
+    let diagnostics: Vec<_> =
+        diagnostics.into_iter().map(|diagnostic| diagnostic.with_source_code(&source)).collect();
+    let renderer = codeframe_renderer();
+    let mut frames: Vec<String> = Vec::with_capacity(diagnostics.len());
+    while frames.len() < diagnostics.len() {
+        let rest = diagnostics[frames.len()..].iter().map(|diagnostic| &**diagnostic as _);
+        let rendered = renderer.render_reports_until(rest, &mut |_, frame| {
+            frames.push(frame.to_string());
+            true
+        });
+        // It stops at a label outside of the source, where a single report is cut short.
+        if rendered.is_err() {
+            let mut frame = String::new();
+            let _ = renderer.render_report(&mut frame, &*diagnostics[frames.len()]);
+            frames.push(frame);
+        }
+    }
+    frames
+}
+
+/// The length in bytes from which a line is not shown as a whole in a code frame. Many errors
+/// in a template of a single line would otherwise each repeat all of it.
+const LONG_LINE: usize = 1000;
+
+/// The bytes a [`LineExtract`] shows before and after the label.
+const EXTRACT_CONTEXT: usize = 200;
+
+/// The part of a long line around a label, as the source to render the code frame with.
+struct LineExtract {
+    /// The extract in the place of its line, with the lines around it.
+    text: String,
+    /// The label in `text`.
+    label: Span,
+    /// The 0-based line.
+    line: usize,
+    /// The offset in the source of the first column of the line in `text`. It is less than 0
+    /// by the ellipsis if the extract starts there.
+    line_offset: i64,
+}
+
+impl LineExtract {
+    /// The extract for a diagnostic with a single label, on a single line longer than
+    /// [`LONG_LINE`].
+    fn of_diagnostic(
+        diagnostic: &OxcDiagnostic,
+        source: &str,
+        line_starts: &[usize],
+    ) -> Option<Self> {
+        let [label] = diagnostic.labels.as_slice() else { return None };
+        let start = label.offset() as usize;
+        let end = start + label.len() as usize;
+        let line = line_starts.partition_point(|line_start| *line_start <= start) - 1;
+        let line_range = |line: usize| -> Option<(usize, usize)> {
+            let start = *line_starts.get(line)?;
+            let end = line_starts.get(line + 1).copied().unwrap_or(source.len());
+            Some((start, start + source[start..end].trim_end_matches(['\r', '\n']).len()))
+        };
+        let (line_start, line_end) = line_range(line)?;
+        if line_end - line_start <= LONG_LINE || end > line_end {
+            return None;
+        }
+        let end = floor_char_boundary(source, end.min(start + LONG_LINE));
+        let from = floor_char_boundary(source, start.saturating_sub(EXTRACT_CONTEXT));
+        let from = from.max(line_start);
+        let to = floor_char_boundary(source, (end + EXTRACT_CONTEXT).min(line_end));
+
+        let mut text = "\n".repeat(line.saturating_sub(1));
+        // The start of a line around it.
+        let push_context = |text: &mut String, line: usize| {
+            let Some((start, end)) = line_range(line) else { return };
+            text.push_str(&source[start..floor_char_boundary(source, end.min(start + LONG_LINE))]);
+        };
+        if let Some(previous) = line.checked_sub(1) {
+            push_context(&mut text, previous);
+            text.push('\n');
+        }
+        let text_line_start = text.len();
+        if from > line_start {
+            text.push('…');
+        }
+        let label_start = text.len() + (start - from);
+        let line_offset = from as i64 - (text.len() - text_line_start) as i64;
+        text.push_str(&source[from..to]);
+        if to < line_end {
+            text.push('…');
+        }
+        text.push('\n');
+        push_context(&mut text, line + 1);
+        let label = Span::new(label_start as u32, (label_start + end - start) as u32);
+        Some(Self { text, label, line, line_offset })
+    }
+
+    fn render(&self, filename: &str, mut diagnostic: OxcDiagnostic) -> String {
+        let text = diagnostic.labels.first().and_then(|label| label.label()).map(str::to_string);
+        diagnostic.labels.clear();
+        diagnostic
+            .with_label(LabeledSpan::new_with_span(text, self.label))
+            .render_with_source_code(NamedSource::new(filename, self.text.as_str()))
+    }
+
+    /// The offset in the source of a 1-based line and column (in bytes) of the extract.
+    fn source_offset(&self, line: usize, column: usize) -> Option<u32> {
+        let offset = self.line_offset + i64::try_from(column).ok()? - 1;
+        (line == self.line + 1).then(|| u32::try_from(offset).ok()).flatten()
+    }
+}
+
+/// `offset`, or the start of the character of `text` it is in.
+fn floor_char_boundary(text: &str, mut offset: usize) -> usize {
+    while !text.is_char_boundary(offset) {
+        offset -= 1;
+    }
+    offset
+}
+
+/// Turns the label offsets of `errors` from UTF-8 bytes of `source` into UTF-16
+/// units, in one pass over `source`. Both are the same in ASCII.
+fn label_offsets_to_utf16(errors: &mut [OxcError], source: &str) {
+    if errors.iter().all(|error| error.labels.is_empty()) || source.is_ascii() {
+        return;
+    }
+    let labels = errors.iter_mut().flat_map(|error| &mut error.labels);
+    let mut offsets: Vec<&mut u32> =
+        labels.flat_map(|label| [&mut label.start, &mut label.end]).collect();
+    offsets.sort_unstable_by_key(|offset| **offset);
+    let (mut byte, mut units) = (0, 0);
+    for offset in offsets {
+        let mut end = (*offset as usize).min(source.len());
+        while !source.is_char_boundary(end) {
+            end -= 1;
+        }
+        units += source[byte..end].chars().map(char::len_utf16).sum::<usize>();
+        byte = end;
+        *offset = u32::try_from(units).unwrap_or(*offset);
+    }
 }
 
 /// The byte offset where each line of `source` starts, with lines split the
@@ -563,23 +953,18 @@ fn renderer_line_starts(source: &str) -> Vec<usize> {
 
 /// Rewrites every header line of `frame` on its own, in one pass, so a header
 /// already fixed is never matched again. Other lines are kept as they are.
+/// `offset_of` gives the offset in the source that a line and column of the
+/// renderer stand for.
 fn fix_codeframe_headers(
     frame: &str,
     filename: &str,
-    source: &str,
-    whole_file: bool,
-    line_starts: &[usize],
-    label_starts: &[u32],
+    offset_of: impl Fn(usize, usize) -> Option<u32>,
+    lines: &LineIndex<'_>,
 ) -> String {
     let mut out = String::with_capacity(frame.len());
     for line in frame.split_inclusive('\n') {
         let fixed = parse_codeframe_header(line, filename).and_then(|(prefix, l, c)| {
-            let offset = renderer_offset(source, line_starts, label_starts, l, c)?;
-            let (new_line, new_column) = if whole_file {
-                file_line_and_column(source, offset)
-            } else {
-                line_and_column(source, offset)
-            };
+            let (new_line, new_column) = lines.line_and_column(offset_of(l, c)?);
             Some(format!("{prefix}{new_line}:{new_column}]\n"))
         });
         out.push_str(fixed.as_deref().unwrap_or(line));
@@ -610,7 +995,7 @@ fn parse_codeframe_header<'a>(line: &'a str, filename: &str) -> Option<(&'a str,
 
 /// The byte offset the renderer printed as 1-based `(line, column)`, or `None`
 /// when that position is not in `source`. It is snapped down to a char
-/// boundary, so [`line_and_column`] can never panic on it.
+/// boundary.
 fn renderer_offset(
     source: &str,
     line_starts: &[usize],
@@ -640,42 +1025,6 @@ fn renderer_offset(
         }
     }
     u32::try_from(offset).ok()
-}
-
-/// Parse a CompilationMode string. Recognized values: `"full"`, `"partial"`
-/// (case-insensitive). Returns `None` on unrecognized input — callers fall
-/// back to the `Default` (Full).
-fn parse_compilation_mode(s: &str) -> Option<oxc_angular_compiler::CompilationMode> {
-    match s.to_ascii_lowercase().as_str() {
-        "full" => Some(oxc_angular_compiler::CompilationMode::Full),
-        "partial" => Some(oxc_angular_compiler::CompilationMode::Partial),
-        _ => None,
-    }
-}
-
-/// Parse a ViewEncapsulation string to the Rust enum.
-///
-/// Valid values: "Emulated", "None", "ShadowDom"
-fn parse_view_encapsulation(s: &str) -> Option<RustViewEncapsulation> {
-    match s {
-        "Emulated" => Some(RustViewEncapsulation::Emulated),
-        "None" => Some(RustViewEncapsulation::None),
-        "ShadowDom" => Some(RustViewEncapsulation::ShadowDom),
-        _ => None,
-    }
-}
-
-/// Parse a ChangeDetectionStrategy string to the Rust enum.
-///
-/// Valid values: "OnPush", "Eager", and "Default" (the pre-v22 spelling of
-/// "Eager", kept distinct so partial emit preserves the author's member).
-fn parse_change_detection_strategy(s: &str) -> Option<RustChangeDetectionStrategy> {
-    match s {
-        "OnPush" => Some(RustChangeDetectionStrategy::OnPush),
-        "Eager" => Some(RustChangeDetectionStrategy::Eager),
-        "Default" => Some(RustChangeDetectionStrategy::Default),
-        _ => None,
-    }
 }
 
 /// Result of compiling an Angular template.
@@ -709,7 +1058,7 @@ pub struct DtsDeclaration {
     /// `import * as <alias> from "<specifier>"` for each — or rewrite the
     /// member heads to their own canonical aliases.
     #[napi(ts_type = "Record<string, string>")]
-    pub namespace_imports: HashMap<String, String>,
+    pub namespace_imports: IndexMap<String, String>,
 }
 
 /// Result of transforming an Angular file.
@@ -727,11 +1076,11 @@ pub struct TransformResult {
 
     /// Template updates for HMR (component_id → compiled_template).
     #[napi(ts_type = "Map<string, string>")]
-    pub template_updates: HashMap<String, String>,
+    pub template_updates: IndexMap<String, String>,
 
     /// Style updates for HMR (component_id → styles).
     #[napi(ts_type = "Map<string, string[]>")]
-    pub style_updates: HashMap<String, Vec<String>>,
+    pub style_updates: IndexMap<String, Vec<String>>,
 
     /// For HMR: each compiled component's `@Component` decorator callee as
     /// written (component_id → `Component`, `Cmp`, `ng.Component`, ...).
@@ -740,14 +1089,23 @@ pub struct TransformResult {
     /// longer reads it. Use `hmrFingerprint` to decide between an HMR update
     /// and a full reload.
     #[napi(ts_type = "Record<string, string>")]
-    pub component_decorators: HashMap<String, String>,
+    pub component_decorators: IndexMap<String, String>,
 
-    /// For HMR (`hmr: true`): the fingerprint of the source with the inline
-    /// `template` / `styles` values of the compiled components left out.
+    /// For HMR (`hmr: true`): the fingerprint of the source with the templates
+    /// and styles of the compiled components left out.
     /// Compare it with `componentHmrFingerprint(newSource, filename,
     /// compiledClassNames).fingerprint` after an edit: equal means only those
-    /// values changed, so an HMR update is enough.
+    /// changed, so HMR updates are enough.
     pub hmr_fingerprint: Option<String>,
+
+    /// For HMR (`hmr: true`): whether a component of the file has no HMR code,
+    /// because the Angular version can't update it, it is a partial declaration,
+    /// or its place in the file has no room for it. A new template or stylesheet
+    /// of the file may be for this component, which takes a reload of the page.
+    pub has_component_without_hmr: bool,
+
+    /// For HMR (`hmr: true`): the compiled components, in source order.
+    pub hmr_components: Vec<HmrComponent>,
 
     /// Compilation errors.
     pub errors: Vec<OxcError>,
@@ -761,9 +1119,13 @@ pub struct TransformResult {
     /// ngtsc loads these like `styleUrls`, relative to the component file, but
     /// they are only known once the template is parsed. A build tool can read
     /// them, add them to `resolvedResources.styles` and transform again. Each
-    /// one also has a COMPONENT_RESOURCE_NOT_FOUND entry in `errors` (one per
-    /// component that links it).
+    /// one also has an error NG2008 ("Could not find stylesheet file") in
+    /// `errors` (one per component that links it).
     pub missing_link_urls: Vec<String>,
+
+    /// The inline styles that `resolvedResources.processedStyles` does not
+    /// have. They are compiled as written. Empty without that option.
+    pub unprocessed_styles: Vec<InlineStyle>,
 
     /// `.d.ts` type declarations for Angular classes.
     ///
@@ -805,9 +1167,18 @@ pub struct DtsInjectDeclaration {
 /// and emits the namespace imports they reference, canonicalized one alias
 /// per module identity. See `dts_inject` in `oxc_angular_compiler` for the
 /// full contract.
+///
+/// # Errors
+///
+/// Throws when the source nests too deep for the calling thread and a thread with a
+/// larger stack could not be started.
 #[napi]
-pub fn inject_dts_declarations(source: String, declarations: Vec<DtsInjectDeclaration>) -> String {
-    oxc_angular_compiler::inject_dts_declarations(&source, &to_core_dts_declarations(declarations))
+pub fn inject_dts_declarations(
+    source: String,
+    declarations: Vec<DtsInjectDeclaration>,
+) -> napi::Result<String> {
+    let declarations = to_core_dts_declarations(declarations);
+    Ok(compile_guarded(|| oxc_angular_compiler::inject_dts_declarations(&source, &declarations))?)
 }
 
 fn to_core_dts_declarations(
@@ -838,33 +1209,46 @@ pub struct DtsInjectResult {
 /// existing declaration map to fit the new code. Original tokens keep their
 /// mapping, injected text is unmapped. Nothing injected gives `mappings`
 /// back as is; bad VLQ gives no `mappings`.
+///
+/// # Errors
+///
+/// Throws when the source nests too deep for the calling thread and a thread with a
+/// larger stack could not be started.
 #[napi]
 pub fn inject_dts_declarations_with_map(
     source: String,
     declarations: Vec<DtsInjectDeclaration>,
     mappings: Option<String>,
-) -> DtsInjectResult {
-    let result = oxc_angular_compiler::inject_dts_declarations_with_map(
-        &source,
-        &to_core_dts_declarations(declarations),
-        mappings.as_deref(),
-    );
-    DtsInjectResult { code: result.code, mappings: result.mappings }
+) -> napi::Result<DtsInjectResult> {
+    let declarations = to_core_dts_declarations(declarations);
+    let result = compile_guarded(|| {
+        oxc_angular_compiler::inject_dts_declarations_with_map(
+            &source,
+            &declarations,
+            mappings.as_deref(),
+        )
+    })?;
+    Ok(DtsInjectResult { code: result.code, mappings: result.mappings })
 }
 
 /// [`inject_dts_declarations`], plus `mappings` from the new code back to
 /// `source` (source index 0), e.g. for a bundler `transform` hook. Injected
 /// text is unmapped. Nothing injected gives no `mappings`.
+///
+/// # Errors
+///
+/// Throws when the source nests too deep for the calling thread and a thread with a
+/// larger stack could not be started.
 #[napi]
 pub fn inject_dts_declarations_with_identity_map(
     source: String,
     declarations: Vec<DtsInjectDeclaration>,
-) -> DtsInjectResult {
-    let result = oxc_angular_compiler::inject_dts_declarations_with_identity_map(
-        &source,
-        &to_core_dts_declarations(declarations),
-    );
-    DtsInjectResult { code: result.code, mappings: result.mappings }
+) -> napi::Result<DtsInjectResult> {
+    let declarations = to_core_dts_declarations(declarations);
+    let result = compile_guarded(|| {
+        oxc_angular_compiler::inject_dts_declarations_with_identity_map(&source, &declarations)
+    })?;
+    Ok(DtsInjectResult { code: result.code, mappings: result.mappings })
 }
 
 /// Compile an Angular template to JavaScript.
@@ -942,8 +1326,7 @@ impl Task for CompileTemplateTask {
 
 /// Compile an Angular template to JavaScript (async).
 ///
-/// This is the async version of `compileTemplateSync`. Use this when
-/// compiling templates in a non-blocking context.
+/// Runs on a worker thread.
 #[napi]
 pub fn compile_template(
     template: String,
@@ -981,6 +1364,8 @@ pub fn compile_template(
 /// * `consts_js` - The new template's consts array as JavaScript. When
 ///   `template_js` is given, `None` emits `consts: null`, clearing the old
 ///   template's consts.
+/// * `angular_version` - The version of `@angular/core` that calls the module
+///   (default: the latest)
 ///
 /// # Returns
 ///
@@ -992,6 +1377,7 @@ pub fn generate_hmr_module(
     styles: Option<Vec<String>>,
     declarations_js: Option<String>,
     consts_js: Option<String>,
+    angular_version: Option<AngularVersion>,
 ) -> String {
     generate_hmr_update_module_from_js(
         &component_id,
@@ -999,6 +1385,7 @@ pub fn generate_hmr_module(
         styles.as_deref(),
         declarations_js.as_deref(),
         consts_js.as_deref(),
+        HmrForm::of(angular_version.map(Into::into)).unwrap_or_default(),
     )
 }
 
@@ -1088,6 +1475,7 @@ pub fn compile_for_hmr_sync(
                         "_ngcontent-%COMP%",
                         "_nghost-%COMP%",
                         opts.minify_component_styles,
+                        opts.component_style_targets,
                         opts.angular_version,
                     )
                 })
@@ -1125,19 +1513,25 @@ pub fn compile_for_hmr_sync(
                 };
 
             // Generate the HMR module from everything the new template decided
-            let hmr_module = generate_hmr_update_module(&HmrUpdateModuleOptions {
-                component_id: &component_id,
-                class_name: &component_name,
-                template: Some(HmrTemplateFields {
-                    template_js: &template_js,
-                    decls: output.decls,
-                    vars: output.vars,
-                    consts_js: output.consts_js.as_deref(),
-                    ng_content_selectors_js: output.ng_content_selectors_js.as_deref(),
-                    animations_feature: output.animations_feature,
-                }),
-                styles: encapsulated_styles.as_deref(),
-                declarations_js,
+            let encapsulation = opts.encapsulation.unwrap_or_default();
+            let form = HmrForm::of_component(opts.angular_version, encapsulation);
+            let hmr_module = form.map_or_else(String::new, |form| {
+                generate_hmr_update_module(&HmrUpdateModuleOptions {
+                    component_id: &component_id,
+                    class_name: &component_name,
+                    template: Some(HmrTemplateFields {
+                        template_js: &template_js,
+                        decls: output.decls,
+                        vars: output.vars,
+                        consts_js: output.consts_js.as_deref(),
+                        ng_content_selectors_js: output.ng_content_selectors_js.as_deref(),
+                        animations_feature: output.animations_feature,
+                    }),
+                    styles: encapsulated_styles.as_deref(),
+                    emulated_encapsulation: emulate,
+                    declarations_js,
+                    form,
+                })
             });
 
             HmrCompileResult {
@@ -1165,7 +1559,8 @@ pub fn compile_for_hmr_sync(
 #[derive(Default)]
 #[napi(object)]
 pub struct HmrCompileResult {
-    /// The complete HMR update module code.
+    /// The complete HMR update module code. Empty when compiling failed (see
+    /// `errors`) and when the Angular version can't update the component.
     pub hmr_module: String,
 
     /// The component ID (path@ClassName).
@@ -1257,9 +1652,10 @@ pub struct ComponentHmrUpdateOptions {
 #[napi(object)]
 pub struct ComponentHmrUpdateResult {
     /// The update module, or an empty string when there is nothing to send:
-    /// the class is not a compiled `@Component`, its template is empty, its
-    /// `templateUrl` is missing from the resources (see `missingTemplateUrl`),
-    /// or compiling failed (see `errors`).
+    /// the class is not a compiled `@Component`, its `templateUrl` is empty or
+    /// missing from the resources (see `missingTemplateUrl`),
+    /// compiling failed (see `errors`), or the Angular version can't update
+    /// it (19.0.0, and before 19.1.2 a component with a shadow root).
     pub hmr_module: String,
 
     /// The component ID (path@ClassName).
@@ -1289,10 +1685,17 @@ pub struct ComponentHmrUpdateResult {
     /// resources. Read the ones that can be read and call again.
     pub missing_style_urls: Vec<String>,
 
+    /// The inline styles that `resolvedResources.processedStyles` does not
+    /// have. Process them and call again.
+    pub unprocessed_styles: Vec<InlineStyle>,
+
     /// The HMR fingerprint of the source for `compiledClassNames` (as
     /// `componentHmrFingerprint` computes it), or `null` when it did not
     /// parse.
     pub fingerprint: Option<String>,
+
+    /// The `HmrComponent.fingerprint` of the class in this source.
+    pub component_fingerprint: Option<String>,
 
     /// Parse and compile errors (and other diagnostics).
     pub errors: Vec<OxcError>,
@@ -1303,7 +1706,7 @@ pub struct CompileComponentHmrUpdateTask {
     source: String,
     filename: String,
     class_name: String,
-    options: Option<TransformOptions>,
+    options: RustTransformOptions,
     resolved_resources: Option<ResolvedResources>,
     hmr_options: Option<ComponentHmrUpdateOptions>,
 }
@@ -1314,16 +1717,9 @@ impl Task for CompileComponentHmrUpdateTask {
     type Output = ComponentHmrUpdateResult;
 
     fn compute(&mut self) -> napi::Result<Self::Output> {
-        use oxc_angular_compiler::{
-            ComponentHmrUpdateInput, ResolvedResources as RustResolvedResources,
-            compile_component_hmr_update,
-        };
+        use oxc_angular_compiler::{ComponentHmrUpdateInput, compile_component_hmr_update};
 
-        let rust_options: RustTransformOptions = self.options.take().unwrap_or_default().into();
-        let rust_resources = self
-            .resolved_resources
-            .take()
-            .map(|r| RustResolvedResources { templates: r.templates, styles: r.styles });
+        let rust_resources = convert_resources(self.resolved_resources.take(), &mut self.options);
         let hmr_options = self.hmr_options.take().unwrap_or_default();
         let compiled_class_names: Option<Vec<&str>> = hmr_options
             .compiled_class_names
@@ -1341,7 +1737,7 @@ impl Task for CompileComponentHmrUpdateTask {
                 &self.filename,
                 &self.source,
                 &input,
-                Some(&rust_options),
+                Some(&self.options),
                 rust_resources.as_ref(),
             )
         })
@@ -1366,7 +1762,9 @@ impl Task for CompileComponentHmrUpdateTask {
             template_style_urls: update.template_style_urls,
             missing_template_url: update.missing_template_url,
             missing_style_urls: update.missing_style_urls,
+            unprocessed_styles: js_inline_styles(update.unprocessed_styles),
             fingerprint: update.fingerprint,
+            component_fingerprint: update.component_fingerprint,
             errors: js_errors(&self.filename, Source::File(&self.source), update.diagnostics),
         })
     }
@@ -1392,6 +1790,9 @@ impl Task for CompileComponentHmrUpdateTask {
 ///
 /// Resources the class needs but `resolvedResources` lacks come back in
 /// `missingTemplateUrl` / `missingStyleUrls`: read them and call again.
+///
+/// With the `moduleCache` of the transform, what that found out about the
+/// imports of the file is known already.
 #[napi]
 pub fn compile_component_hmr_update(
     source: String,
@@ -1400,7 +1801,9 @@ pub fn compile_component_hmr_update(
     options: Option<TransformOptions>,
     resolved_resources: Option<ResolvedResources>,
     hmr_options: Option<ComponentHmrUpdateOptions>,
+    module_cache: Option<&ModuleCache>,
 ) -> AsyncTask<CompileComponentHmrUpdateTask> {
+    let options = ModuleCache::compiler_options(options, module_cache);
     AsyncTask::new(CompileComponentHmrUpdateTask {
         source,
         filename,
@@ -1424,7 +1827,9 @@ pub fn compile_component_hmr_update_sync(
     options: Option<TransformOptions>,
     resolved_resources: Option<ResolvedResources>,
     hmr_options: Option<ComponentHmrUpdateOptions>,
+    module_cache: Option<&ModuleCache>,
 ) -> napi::Result<ComponentHmrUpdateResult> {
+    let options = ModuleCache::compiler_options(options, module_cache);
     CompileComponentHmrUpdateTask {
         source,
         filename,
@@ -1536,8 +1941,33 @@ pub fn encapsulate_style(
 ) -> napi::Result<String> {
     let angular_version = angular_version.map(Into::into);
     // Nested CSS rules are scoped recursively.
-    compile_guarded(|| rust_encapsulate_style_for_version(&css, &component_id, angular_version))
-        .map_err(|no_thread| napi::Error::from_reason(no_thread.message()))
+    Ok(compile_guarded(|| {
+        rust_encapsulate_style_for_version(&css, &component_id, angular_version)
+    })?)
+}
+
+/// Minify a component's stylesheet that is not compiled into a component definition: in JIT mode,
+/// the component imports it and Angular scopes it at run time.
+///
+/// # Arguments
+///
+/// * `css` - The CSS to minify
+/// * `targets` - The browsers to support, as in `TransformOptions.componentStyleTargets`
+///
+/// # Returns
+///
+/// The minified CSS, or `css` as it is when it cannot be parsed.
+///
+/// # Errors
+///
+/// Throws when the CSS nests too deep to minify on the calling thread and a
+/// thread with a larger stack could not be started.
+#[napi]
+pub fn minify_component_style(css: String, targets: Option<StyleTargets>) -> napi::Result<String> {
+    let targets = targets.map(Into::into);
+    // Nested CSS rules are minified recursively.
+    let minified = compile_guarded(|| rust_minify_component_style(&css, targets))?;
+    Ok(minified.unwrap_or(css))
 }
 
 /// URLs extracted from @Component decorators in a file.
@@ -1547,6 +1977,8 @@ pub struct ComponentUrls {
     pub template_urls: Vec<String>,
     /// Style URLs from styleUrl and styleUrls properties.
     pub style_urls: Vec<String>,
+    /// The styles from styles properties, when asked for.
+    pub inline_styles: Vec<String>,
 }
 
 /// Extract templateUrl and styleUrls from all @Component decorators in a file.
@@ -1562,31 +1994,38 @@ pub struct ComponentUrls {
 ///   decorator-evaluation ones matter (`resolveImportedValues`, `baseDir`,
 ///   `tsconfigPath`, `resolvedImports`): with them, a URL held in a `const`
 ///   imported from another file is found as the transform will look it up.
+/// * `with_styles` - Whether to read the `styles` of the components too
 ///
 /// # Returns
 ///
 /// A `ComponentUrls` containing all template and style URLs found.
 pub fn extract_component_urls_sync(
-    source: String,
-    filename: String,
-    options: Option<TransformOptions>,
+    source: &str,
+    filename: &str,
+    options: &RustTransformOptions,
+    with_styles: bool,
 ) -> ComponentUrls {
     let allocator = Allocator::default();
-    let rust_options: RustTransformOptions = options.unwrap_or_default().into();
-    let urls = oxc_angular_compiler::extract_component_resource_urls(
+    let urls = oxc_angular_compiler::extract_component_resources(
         &allocator,
-        &filename,
-        &source,
-        Some(&rust_options),
+        filename,
+        source,
+        Some(options),
+        with_styles,
     );
-    ComponentUrls { template_urls: urls.template_urls, style_urls: urls.style_urls }
+    ComponentUrls {
+        template_urls: urls.template_urls,
+        style_urls: urls.style_urls,
+        inline_styles: urls.inline_styles,
+    }
 }
 
 /// Async task for extracting component URLs.
 pub struct ExtractComponentUrlsTask {
-    source: String,
+    source: Utf16String,
     filename: String,
-    options: Option<TransformOptions>,
+    options: RustTransformOptions,
+    with_styles: bool,
 }
 
 #[napi]
@@ -1595,11 +2034,10 @@ impl Task for ExtractComponentUrlsTask {
     type Output = ComponentUrls;
 
     fn compute(&mut self) -> napi::Result<Self::Output> {
-        Ok(extract_component_urls_sync(
-            std::mem::take(&mut self.source),
-            std::mem::take(&mut self.filename),
-            self.options.take(),
-        ))
+        let source = utf8_text(&self.source);
+        Ok(compile_guarded(|| {
+            extract_component_urls_sync(&source, &self.filename, &self.options, self.with_styles)
+        })?)
     }
 
     fn resolve(&mut self, _: napi::Env, result: Self::Output) -> napi::Result<Self::JsValue> {
@@ -1609,54 +2047,92 @@ impl Task for ExtractComponentUrlsTask {
 
 /// Extract templateUrl and styleUrls from all @Component decorators in a file (async).
 ///
-/// This is the async version of `extractComponentUrlsSync`. Use this when
-/// extracting URLs in a non-blocking context. Pass the `TransformOptions` the
-/// file will be transformed with, so the URLs are read the same way.
+/// Runs on a worker thread. Pass the `TransformOptions` the file will be
+/// transformed with, so the URLs are read the same way, and the `ModuleCache`.
+///
+/// `withStyles` also gives the `styles` of the components (`inlineStyles`). A
+/// build tool that changes them can pass them processed to the first transform,
+/// as `ResolvedResources.processedStyles`, instead of transforming the file
+/// again for its `unprocessedStyles`.
 #[napi]
 pub fn extract_component_urls(
-    source: String,
+    source: Utf16String,
     filename: String,
     options: Option<TransformOptions>,
+    module_cache: Option<&ModuleCache>,
+    with_styles: Option<bool>,
 ) -> AsyncTask<ExtractComponentUrlsTask> {
-    AsyncTask::new(ExtractComponentUrlsTask { source, filename, options })
+    let options = ModuleCache::compiler_options(options, module_cache);
+    let with_styles = with_styles.unwrap_or(false);
+    AsyncTask::new(ExtractComponentUrlsTask { source, filename, options, with_styles })
 }
 
 /// The HMR fingerprint of a component file.
 #[napi(object)]
 pub struct ComponentHmrFingerprint {
-    /// Hash of the source with the inline `template` / `styles` values of the
-    /// named components left out (their quotes or brackets are kept).
+    /// Hash of the source with the templates and styles of the named components
+    /// left out.
     pub fingerprint: String,
     /// The named classes whose `@Component({...})` was read, in source order.
     pub components: Vec<String>,
+    /// For each of `components`, the hash of its templates and styles, as
+    /// written.
+    pub component_fingerprints: Vec<String>,
+}
+
+/// What a compiled component has that an HMR update can change.
+#[derive(Default)]
+#[napi(object)]
+pub struct HmrComponent {
+    /// The class name.
+    pub class_name: String,
+    /// The hash of its templates and styles, as written
+    /// (`ComponentHmrFingerprint.componentFingerprints`). After an edit, only a
+    /// component with another one needs an update.
+    pub fingerprint: String,
+    /// Its `templateUrl`, as written.
+    pub template_url: Option<String>,
+    /// Its `styleUrl` / `styleUrls` entries, then the `href` of each stylesheet
+    /// `<link>` in its template, as written.
+    pub style_urls: Vec<String>,
 }
 
 /// Take the HMR fingerprint of a component file, from one parse.
 ///
 /// Only `classNames` (the components `transformAngularFile` compiled) are
 /// read, through Angular's `@Component` found by its `@angular/core` import.
-/// A `template` / `styles` value is left out only when it is one string,
-/// template literal or (for `styles`) array literal. A source with syntax
-/// errors leaves nothing out.
+/// Their `template`, `templateUrl`, `styles`, `styleUrl` and `styleUrls` are
+/// left out, whether they are there or not. A source with syntax errors leaves
+/// nothing out.
 ///
 /// The result equals `TransformResult.hmrFingerprint` for the same source
 /// and class names, so a build tool can compare the two to decide between an
-/// HMR update (equal: only those values changed) and a full reload.
+/// HMR update (equal: only those fields changed) and a full reload.
+///
+/// # Errors
+///
+/// Throws when the source nests too deep for the calling thread and a thread with a
+/// larger stack could not be started.
 #[napi]
 pub fn component_hmr_fingerprint(
     source: String,
     filename: String,
     class_names: Vec<String>,
-) -> ComponentHmrFingerprint {
-    let allocator = Allocator::default();
+) -> napi::Result<ComponentHmrFingerprint> {
     let class_names: Vec<&str> = class_names.iter().map(String::as_str).collect();
-    let result = oxc_angular_compiler::component_hmr_fingerprint(
-        &allocator,
-        &filename,
-        &source,
-        &class_names,
-    );
-    ComponentHmrFingerprint { fingerprint: result.fingerprint, components: result.components }
+    let result = compile_guarded(|| {
+        oxc_angular_compiler::component_hmr_fingerprint(
+            &Allocator::default(),
+            &filename,
+            &source,
+            &class_names,
+        )
+    })?;
+    Ok(ComponentHmrFingerprint {
+        fingerprint: result.fingerprint,
+        components: result.components,
+        component_fingerprints: result.component_fingerprints,
+    })
 }
 
 /// Top-level declarations extracted from a TypeScript file for HMR.
@@ -1876,13 +2352,134 @@ pub struct ResolvedResources {
     /// Pass as a plain object: `{ './styles.scss': ['compiled css'] }`, not `new Map()`.
     #[napi(ts_type = "Record<string, string[]>")]
     pub styles: HashMap<String, Vec<String>>,
+
+    /// The CSS of inline styles, for a build tool that preprocesses those too.
+    ///
+    /// Only the compiler sees all of them (constants, `<style>` elements in
+    /// templates). Pass `[]` to get the ones to process in the result's
+    /// `unprocessedStyles`, then call again with their CSS. Without it,
+    /// inline styles are plain CSS.
+    pub processed_styles: Option<Vec<ProcessedStyle>>,
+}
+
+/// A style written in a component: in `styles`, or in a `<style>` element of
+/// its template.
+#[derive(Default)]
+#[napi(object)]
+pub struct InlineStyle {
+    /// The text, as the compiler reads it.
+    pub source: String,
+
+    /// The `templateUrl`, as written, of the template with the `<style>`
+    /// element. Not set for a style in the component's file.
+    pub template_url: Option<String>,
+}
+
+/// An inline style and the CSS to use for it.
+#[derive(Default)]
+#[napi(object)]
+pub struct ProcessedStyle {
+    /// `InlineStyle.source`.
+    pub source: String,
+
+    /// `InlineStyle.templateUrl`.
+    pub template_url: Option<String>,
+
+    /// The CSS.
+    pub css: String,
+}
+
+/// Converts resolved resources to Rust types. The inline styles are an option there.
+fn convert_resources(
+    resources: Option<ResolvedResources>,
+    options: &mut RustTransformOptions,
+) -> Option<oxc_angular_compiler::ResolvedResources> {
+    let ResolvedResources { templates, styles, processed_styles } = resources?;
+    options.processed_styles = processed_styles.map(|styles| {
+        styles
+            .into_iter()
+            .map(|style| oxc_angular_compiler::ProcessedStyle {
+                style: oxc_angular_compiler::InlineStyle {
+                    source: style.source,
+                    template_url: style.template_url,
+                },
+                css: style.css,
+            })
+            .collect()
+    });
+    Some(oxc_angular_compiler::ResolvedResources { templates, styles })
+}
+
+fn js_inline_styles(styles: Vec<oxc_angular_compiler::InlineStyle>) -> Vec<InlineStyle> {
+    styles
+        .into_iter()
+        .map(|style| InlineStyle { source: style.source, template_url: style.template_url })
+        .collect()
+}
+
+/// The files imports lead to and what they hold, kept for the next files.
+///
+/// With `resolveImportedValues`, the compiler looks up and reads the files the
+/// compiled file imports, directly or not. Files compiled with the same
+/// `ModuleCache` share that work; without one, each does it again.
+///
+/// It is believed as it is: call `evict` when the content of a file changes,
+/// and `clear` when one appears or goes away.
+#[napi]
+#[derive(Default)]
+pub struct ModuleCache {
+    #[cfg(feature = "cross_file_elision")]
+    modules: oxc_angular_compiler::ModuleCache,
+}
+
+#[napi]
+impl ModuleCache {
+    #[napi(constructor)]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Forget everything. A file being compiled meanwhile may still use what
+    /// was known before.
+    #[napi]
+    pub fn clear(&self) {
+        #[cfg(feature = "cross_file_elision")]
+        self.modules.clear();
+    }
+
+    /// Forget what the script at the absolute `path` held, whose content
+    /// changed, and what was found out with it. Where imports lead stays
+    /// known: for a `package.json`, as for a file that appeared or went away,
+    /// call `clear`.
+    #[napi]
+    #[cfg_attr(not(feature = "cross_file_elision"), expect(unused_variables))]
+    pub fn evict(&self, path: String) {
+        #[cfg(feature = "cross_file_elision")]
+        self.modules.evict(std::path::Path::new(&path));
+    }
+
+    /// `options` for the compiler, with `cache` when there is one.
+    fn compiler_options(
+        options: Option<TransformOptions>,
+        cache: Option<&Self>,
+    ) -> RustTransformOptions {
+        #[cfg_attr(not(feature = "cross_file_elision"), expect(unused_mut))]
+        let mut options: RustTransformOptions = options.unwrap_or_default().into();
+        #[cfg(feature = "cross_file_elision")]
+        {
+            options.module_cache = cache.map(|cache| cache.modules.clone());
+        }
+        #[cfg(not(feature = "cross_file_elision"))]
+        let _ = cache;
+        options
+    }
 }
 
 /// Async task for full Angular file transformation.
 pub struct TransformAngularFileTask {
-    source: String,
+    source: Utf16String,
     filename: String,
-    options: Option<TransformOptions>,
+    options: RustTransformOptions,
     resolved_resources: Option<ResolvedResources>,
 }
 
@@ -1892,24 +2489,17 @@ impl Task for TransformAngularFileTask {
     type Output = TransformResult;
 
     fn compute(&mut self) -> napi::Result<Self::Output> {
-        use oxc_angular_compiler::{
-            ResolvedResources as RustResolvedResources, transform_angular_file,
-        };
+        use oxc_angular_compiler::transform_angular_file;
 
-        let rust_options: RustTransformOptions = self.options.take().unwrap_or_default().into();
-
-        // Convert resolved resources to Rust types
-        let rust_resources = self
-            .resolved_resources
-            .take()
-            .map(|r| RustResolvedResources { templates: r.templates, styles: r.styles });
+        let source = utf8_text(&self.source);
+        let rust_resources = convert_resources(self.resolved_resources.take(), &mut self.options);
 
         let result = compile_guarded(|| {
             transform_angular_file(
                 &Allocator::default(),
                 &self.filename,
-                &self.source,
-                Some(&rust_options),
+                &source,
+                Some(&self.options),
                 rust_resources.as_ref(),
             )
         })
@@ -1926,11 +2516,11 @@ impl Task for TransformAngularFileTask {
             result
         });
 
-        // Convert diagnostics to errors (for simplicity, all diagnostics become
-        // errors — a warning-severity diagnostic would be promoted, and
-        // `warnings` stays empty, so the vite plugin's `result.warnings` arm is
-        // unreachable today)
-        let errors = js_errors(&self.filename, Source::File(&self.source), result.diagnostics);
+        // A warning does not fail a build, as with ngtsc.
+        let (errors, warnings) =
+            js_errors(&self.filename, Source::File(&source), result.diagnostics)
+                .into_iter()
+                .partition(|error| matches!(error.severity, Severity::Error));
 
         Ok(TransformResult {
             code: result.code,
@@ -1940,9 +2530,21 @@ impl Task for TransformAngularFileTask {
             style_updates: result.style_updates,
             component_decorators: result.component_decorators,
             hmr_fingerprint: result.hmr_fingerprint,
+            has_component_without_hmr: result.has_component_without_hmr,
+            hmr_components: result
+                .hmr_components
+                .into_iter()
+                .map(|component| HmrComponent {
+                    class_name: component.class_name,
+                    fingerprint: component.fingerprint,
+                    template_url: component.template_url,
+                    style_urls: component.style_urls,
+                })
+                .collect(),
             errors,
-            warnings: vec![],
+            warnings,
             missing_link_urls: result.missing_link_urls,
+            unprocessed_styles: js_inline_styles(result.unprocessed_styles),
             dts_declarations: result
                 .dts_declarations
                 .into_iter()
@@ -1975,27 +2577,33 @@ impl Task for TransformAngularFileTask {
 /// * `filename` - The file path (for source maps and error messages)
 /// * `options` - Transformation options
 /// * `resolved_resources` - Optional pre-resolved external resources
+/// * `module_cache` - Shares what is read of imported files with the other
+///   files compiled with it
 ///
 /// # Returns
 ///
 /// A `TransformResult` containing the transformed code, dependencies, and any errors.
 #[napi]
 pub fn transform_angular_file(
-    source: String,
+    source: Utf16String,
     filename: String,
     options: Option<TransformOptions>,
     resolved_resources: Option<ResolvedResources>,
+    module_cache: Option<&ModuleCache>,
 ) -> AsyncTask<TransformAngularFileTask> {
+    let options = ModuleCache::compiler_options(options, module_cache);
     AsyncTask::new(TransformAngularFileTask { source, filename, options, resolved_resources })
 }
 
 #[napi]
 pub fn transform_angular_file_sync(
-    source: String,
+    source: Utf16String,
     filename: String,
     options: Option<TransformOptions>,
     resolved_resources: Option<ResolvedResources>,
+    module_cache: Option<&ModuleCache>,
 ) -> napi::Result<TransformResult> {
+    let options = ModuleCache::compiler_options(options, module_cache);
     let mut result = TransformAngularFileTask { source, filename, options, resolved_resources };
     result.compute()
 }
@@ -2307,7 +2915,7 @@ pub struct ExtractedComponentMetadata {
     /// written with escapes is what Angular's `EscapedCharacterCursor` reads
     /// from its raw text (`'\400'` is `"Ā"`, `\` CR LF keeps the LF). A lone
     /// surrogate (`'\uD83D'`) is kept as that one code unit.
-    pub template: Option<Utf16String>,
+    pub template: Option<napi::bindgen_prelude::Utf16String>,
     /// URL to an external template file.
     pub template_url: Option<String>,
     /// Inline styles array.
@@ -2320,10 +2928,15 @@ pub struct ExtractedComponentMetadata {
     pub style_urls: Vec<String>,
     /// Whether this is a standalone component.
     pub standalone: bool,
-    /// View encapsulation mode: "Emulated" | "None" | "ShadowDom".
+    /// View encapsulation mode: "Emulated" | "None" | "ShadowDom" |
+    /// "ExperimentalIsolatedShadowDom".
+    #[napi(ts_type = "'Emulated' | 'None' | 'ShadowDom' | 'ExperimentalIsolatedShadowDom'")]
     pub encapsulation: String,
-    /// Change detection strategy: "Default" | "OnPush".
-    pub change_detection: String,
+    /// Change detection strategy the decorator sets: "OnPush" | "Eager" |
+    /// "Default" (the name of "Eager" before v22). Without one Angular uses
+    /// "OnPush" since v22, and "Default" before.
+    #[napi(ts_type = "'OnPush' | 'Eager' | 'Default'")]
+    pub change_detection: Option<String>,
     /// Host bindings and listeners.
     pub host: Option<ComponentHostMetadata>,
     /// Component imports (for standalone components).
@@ -2365,11 +2978,20 @@ pub struct ExtractedComponentMetadata {
 /// # Returns
 ///
 /// A vector of `ExtractedComponentMetadata` for each component found.
+///
+/// # Errors
+///
+/// Throws when the source nests deeper than 5000 levels, or too deep for the calling
+/// thread when a thread with a larger stack could not be started.
 #[napi]
 pub fn extract_component_metadata_sync(
     source: String,
     file_path: String,
-) -> Vec<ExtractedComponentMetadata> {
+) -> napi::Result<Vec<ExtractedComponentMetadata>> {
+    read_guarded(&source, || read_component_metadata(&source, &file_path))
+}
+
+fn read_component_metadata(source: &str, file_path: &str) -> Vec<ExtractedComponentMetadata> {
     use oxc_angular_compiler::output::ast::{LiteralValue, OutputExpression};
     use oxc_angular_compiler::output::emitter::JsEmitter;
     use oxc_angular_compiler::{
@@ -2383,11 +3005,11 @@ pub fn extract_component_metadata_sync(
     use oxc_span::SourceType;
 
     let allocator = Allocator::default();
-    let source_type = SourceType::from_path(&file_path).unwrap_or_default();
+    let source_type = SourceType::from_path(file_path).unwrap_or_default();
     // Use implicit_standalone=true (v19+ default)
     let implicit_standalone = true;
 
-    let parser_ret = Parser::new(&allocator, &source, source_type).parse();
+    let parser_ret = Parser::new(&allocator, source, source_type).parse();
     let program = &parser_ret.program;
 
     // Build import map for component metadata extraction
@@ -2419,7 +3041,7 @@ pub fn extract_component_metadata_sync(
                 class,
                 implicit_standalone,
                 &import_map,
-                Some(&source),
+                Some(source),
                 &string_consts,
             ) {
                 // Convert encapsulation to string
@@ -2427,19 +3049,20 @@ pub fn extract_component_metadata_sync(
                     RustViewEncapsulation::Emulated => "Emulated",
                     RustViewEncapsulation::None => "None",
                     RustViewEncapsulation::ShadowDom => "ShadowDom",
+                    RustViewEncapsulation::ExperimentalIsolatedShadowDom => {
+                        "ExperimentalIsolatedShadowDom"
+                    }
                 }
                 .to_string();
 
-                // Convert change detection to string. `None` (unspecified) maps
-                // to "" so it round-trips back to `None` via
-                // `parse_change_detection_strategy` on the HMR re-compile.
-                let change_detection = match metadata.change_detection {
-                    Some(RustChangeDetection::OnPush) => "OnPush",
-                    Some(RustChangeDetection::Eager) => "Eager",
-                    Some(RustChangeDetection::Default) => "Default",
-                    None => "",
-                }
-                .to_string();
+                let change_detection = metadata.change_detection.map(|strategy| {
+                    match strategy {
+                        RustChangeDetection::OnPush => "OnPush",
+                        RustChangeDetection::Eager => "Eager",
+                        RustChangeDetection::Default => "Default",
+                    }
+                    .to_string()
+                });
 
                 // Convert host metadata
                 let host = metadata.host.as_ref().map(|h| ComponentHostMetadata {
@@ -2504,7 +3127,7 @@ pub fn extract_component_metadata_sync(
                 let rust_inputs = extract_input_metadata_in(
                     &allocator,
                     class,
-                    Some(&source),
+                    Some(source),
                     Some(&string_consts),
                 );
                 let inputs: Option<Vec<ExtractedInputMetadata>> = if rust_inputs.is_empty() {
@@ -2563,7 +3186,7 @@ pub fn extract_component_metadata_sync(
                 // View and content queries exactly as the component is compiled
                 // (member queries, then `queries:` metadata).
                 let (rust_view_queries, rust_content_queries) =
-                    extract_class_queries(&allocator, class, Some(&source), &string_consts);
+                    extract_class_queries(&allocator, class, Some(source), &string_consts);
                 let view_queries: Option<Vec<ExtractedQueryMetadata>> =
                     if rust_view_queries.is_empty() {
                         None
@@ -2608,7 +3231,7 @@ pub fn extract_component_metadata_sync(
                     span_end: metadata.class_span.end,
                     selector: metadata.selector.as_ref().map(std::string::ToString::to_string),
                     template: metadata.template.as_ref().map(|template| {
-                        Utf16String::from(
+                        napi::bindgen_prelude::Utf16String::from(
                             oxc_angular_compiler::encode_utf16(template).collect::<Vec<u16>>(),
                         )
                     }),
@@ -2965,12 +3588,14 @@ impl Task for CompileClassMetadataTask {
     type Output = ClassMetadataNapiCompileResult;
 
     fn compute(&mut self) -> napi::Result<Self::Output> {
-        Ok(compile_class_metadata_sync(
-            self.source.clone(),
-            self.file_path.clone(),
-            self.class_name.clone(),
-            self.decorator_type.clone(),
-        ))
+        read_guarded(&self.source, || {
+            compile_class_metadata_sync(
+                self.source.clone(),
+                self.file_path.clone(),
+                self.class_name.clone(),
+                self.decorator_type.clone(),
+            )
+        })
     }
 
     fn resolve(&mut self, _: napi::Env, result: Self::Output) -> napi::Result<Self::JsValue> {
@@ -2980,8 +3605,7 @@ impl Task for CompileClassMetadataTask {
 
 /// Compile class metadata for an Angular decorated class (async).
 ///
-/// This is the async version of `compileClassMetadataSync`. Use this when
-/// compiling class metadata in a non-blocking context.
+/// Runs on a worker thread.
 #[napi]
 pub fn compile_class_metadata(
     source: String,
@@ -3272,11 +3896,20 @@ pub struct ComponentExtractionResult {
 /// # Returns
 ///
 /// A `ComponentExtractionResult` containing all found elements.
+///
+/// # Errors
+///
+/// Throws when the source nests deeper than 5000 levels, or too deep for the calling
+/// thread when a thread with a larger stack could not be started.
 #[napi]
 pub fn extract_angular_component_by_ast(
     source: String,
     class_name: String,
-) -> ComponentExtractionResult {
+) -> napi::Result<ComponentExtractionResult> {
+    read_guarded(&source, || read_component_definition(&source, &class_name))
+}
+
+fn read_component_definition(source: &str, class_name: &str) -> ComponentExtractionResult {
     use oxc_ast::ast::{
         AssignmentTarget, ClassElement, Expression, PropertyKey, Statement, VariableDeclarationKind,
     };
@@ -3297,7 +3930,7 @@ pub fn extract_angular_component_by_ast(
     // Parse as JavaScript module
     let source_type = SourceType::mjs();
 
-    let parser_ret = Parser::new(&allocator, &source, source_type).parse();
+    let parser_ret = Parser::new(&allocator, source, source_type).parse();
     let program = &parser_ret.program;
 
     let mut consts: Vec<String> = Vec::new();
@@ -3476,8 +4109,8 @@ pub fn extract_angular_component_by_ast(
 
 /// Options for the Angular build optimizer.
 ///
-/// The optimizer applies transformations to pre-compiled Angular packages
-/// (from node_modules/@angular/*) to enable better tree-shaking.
+/// The optimizer applies transformations to compiled Angular code (packages such
+/// as node_modules/@angular/*, and applications) to enable better tree-shaking.
 #[derive(Default)]
 #[napi(object)]
 pub struct OptimizeOptions {
@@ -3492,23 +4125,35 @@ pub struct OptimizeOptions {
     /// Default: true
     pub wrap_static_members: Option<bool>,
 
-    /// Add `@__PURE__` annotations to top-level calls.
+    /// Also wrap classes that TypeScript's `__decorate` helper is called for.
+    /// Decorators can have side effects, so set it only for files known to have
+    /// none (`sideEffects: false` in their `package.json`).
+    /// Default: false
+    pub wrap_decorators: Option<bool>,
+
+    /// Add `@__PURE__` annotations to top-level calls. Any call can have side
+    /// effects, so set it to false for files not known to have none.
     /// Default: true
     pub mark_pure: Option<bool>,
+
+    /// Add `@__PURE__` annotations to top-level `new InjectionToken()`
+    /// expressions, which have no side effects in any file.
+    /// Default: true
+    pub mark_injection_tokens: Option<bool>,
 
     /// Optimize TypeScript enum patterns to IIFEs.
     /// Default: true
     pub adjust_enums: Option<bool>,
 }
 
-/// Result of optimizing an Angular package file.
+/// Result of optimizing a compiled Angular file.
 #[derive(Default)]
 #[napi(object)]
 pub struct OptimizeResult {
     /// The optimized code.
     pub code: String,
 
-    /// Source map (if sourcemap option was enabled).
+    /// Source map (if sourcemap option was enabled and the code changed).
     pub map: Option<String>,
 }
 
@@ -3543,9 +4188,9 @@ pub struct OptimizeResult {
 /// # Example
 ///
 /// ```typescript
-/// import { optimizeAngularPackageSync } from '@oxc-angular/vite';
+/// import { optimizeAngularPackage } from '@oxc-angular/vite/api';
 ///
-/// const result = optimizeAngularPackageSync(
+/// const result = await optimizeAngularPackage(
 ///   `let MyComponent = class MyComponent {};
 ///    MyComponent.ɵcmp = ɵɵdefineComponent({...});`,
 ///   'component.js',
@@ -3553,9 +4198,9 @@ pub struct OptimizeResult {
 /// );
 /// ```
 pub fn optimize_angular_package_sync(
-    code: String,
-    filename: String,
-    options: OptimizeOptions,
+    code: &str,
+    filename: &str,
+    options: &OptimizeOptions,
 ) -> OptimizeResult {
     use oxc_angular_compiler::optimizer::{OptimizeOptions as RustOptimizeOptions, optimize};
 
@@ -3566,18 +4211,20 @@ pub fn optimize_angular_package_sync(
         sourcemap: options.sourcemap.unwrap_or(false),
         elide_metadata: options.elide_metadata.unwrap_or(true),
         wrap_static_members: options.wrap_static_members.unwrap_or(true),
+        wrap_decorators: options.wrap_decorators.unwrap_or(false),
         mark_pure: options.mark_pure.unwrap_or(true),
+        mark_injection_tokens: options.mark_injection_tokens.unwrap_or(true),
         adjust_enums: options.adjust_enums.unwrap_or(true),
     };
 
-    let result = optimize(&allocator, &code, &filename, rust_options);
+    let result = optimize(&allocator, code, filename, rust_options);
 
     OptimizeResult { code: result.code, map: result.map }
 }
 
 /// Async task for build optimization.
 pub struct OptimizeAngularPackageTask {
-    code: String,
+    code: Utf16String,
     filename: String,
     options: OptimizeOptions,
 }
@@ -3588,11 +4235,8 @@ impl Task for OptimizeAngularPackageTask {
     type Output = OptimizeResult;
 
     fn compute(&mut self) -> napi::Result<Self::Output> {
-        Ok(optimize_angular_package_sync(
-            std::mem::take(&mut self.code),
-            std::mem::take(&mut self.filename),
-            std::mem::take(&mut self.options),
-        ))
+        let code = utf8_text(&self.code);
+        Ok(compile_guarded(|| optimize_angular_package_sync(&code, &self.filename, &self.options))?)
     }
 
     fn resolve(&mut self, _: napi::Env, result: Self::Output) -> napi::Result<Self::JsValue> {
@@ -3602,11 +4246,10 @@ impl Task for OptimizeAngularPackageTask {
 
 /// Optimize an Angular package file for better tree-shaking (async).
 ///
-/// This is the async version of `optimizeAngularPackageSync`. Use this when
-/// optimizing packages in a non-blocking context.
+/// Runs on a worker thread.
 #[napi]
 pub fn optimize_angular_package(
-    code: String,
+    code: Utf16String,
     filename: String,
     options: OptimizeOptions,
 ) -> AsyncTask<OptimizeAngularPackageTask> {
@@ -3626,10 +4269,14 @@ pub struct LinkResult {
     pub map: Option<String>,
     /// Whether any declarations were linked.
     pub linked: bool,
-    /// The errors of each component whose template has errors. That component
-    /// is left as it is; a build should fail on them, as Angular's linker
-    /// throws for them.
+    /// The error of each declaration that can't be linked, such as a component
+    /// whose template has errors or one that needs a newer Angular. That
+    /// declaration is left as it is; a build should fail on them, as Angular's
+    /// linker throws for them.
     pub errors: Vec<OxcError>,
+    /// The declarations that need a newer Angular, with
+    /// `unknownDeclarationVersionHandling: 'warn'`. They are linked.
+    pub warnings: Vec<OxcError>,
 }
 
 /// Link Angular partial declarations in a JavaScript file (sync).
@@ -3651,7 +4298,7 @@ pub struct LinkResult {
 ///
 /// A `LinkResult` containing the linked code. If no partial declarations
 /// were found, the original code is returned with `linked: false`. A
-/// component whose template has errors is left as it is and reported in
+/// declaration that can't be linked is left as it is and reported in
 /// `errors`.
 #[napi]
 pub fn link_angular_package_sync(
@@ -3665,6 +4312,10 @@ pub fn link_angular_package_sync(
     let rust_options = RustLinkOptions {
         angular_version: options.angular_version.map(Into::into),
         sourcemap: options.sourcemap.unwrap_or(false),
+        linker_jit_mode: options.linker_jit_mode.unwrap_or(false),
+        unknown_declaration_version_handling: options
+            .unknown_declaration_version_handling
+            .map_or(UnknownDeclarationVersionHandling::Error, |OneOf(handling)| handling),
     };
     let result = compile_guarded(|| {
         link_with_options(&Allocator::default(), &code, &filename, &rust_options)
@@ -3682,12 +4333,13 @@ pub fn link_angular_package_sync(
     });
 
     let errors = js_errors(&filename, Source::File(&code), result.errors);
-    LinkResult { code: result.code, map: result.map, linked: result.linked, errors }
+    let warnings = js_errors(&filename, Source::File(&code), result.warnings);
+    LinkResult { code: result.code, map: result.map, linked: result.linked, errors, warnings }
 }
 
 /// Options for linking Angular partial declarations.
 #[derive(Default)]
-#[napi(object)]
+#[napi(object, object_to_js = false)]
 pub struct LinkOptions {
     /// Angular version of the consuming application.
     ///
@@ -3699,11 +4351,24 @@ pub struct LinkOptions {
     /// Generate a source map from the linked code back to the input.
     /// Default: false
     pub sourcemap: Option<bool>,
+
+    /// Write the lists of an NgModule for JIT compilation: `declarations`,
+    /// `imports` and `exports` as arrays, unless one of them holds a forward
+    /// declaration.
+    /// Default: false, which writes them as functions
+    pub linker_jit_mode: Option<bool>,
+
+    /// What to do about a declaration that needs a newer Angular than
+    /// `angularVersion` (its `minVersion`): report an error and leave it
+    /// unlinked, or link it, with a warning or without.
+    /// Default: `'error'`, as in Angular's linker
+    #[napi(ts_type = "'ignore' | 'warn' | 'error'")]
+    pub unknown_declaration_version_handling: Option<OneOf<UnknownDeclarationVersionHandling>>,
 }
 
 /// Async task for Angular linking.
 pub struct LinkAngularPackageTask {
-    code: String,
+    code: Utf16String,
     filename: String,
     options: Option<LinkOptions>,
 }
@@ -3715,7 +4380,7 @@ impl Task for LinkAngularPackageTask {
 
     fn compute(&mut self) -> napi::Result<Self::Output> {
         Ok(link_angular_package_sync(
-            std::mem::take(&mut self.code),
+            utf8_text(&self.code),
             std::mem::take(&mut self.filename),
             self.options.take(),
         ))
@@ -3732,7 +4397,7 @@ impl Task for LinkAngularPackageTask {
 /// linking packages in a non-blocking context.
 #[napi]
 pub fn link_angular_package(
-    code: String,
+    code: Utf16String,
     filename: String,
     options: Option<LinkOptions>,
 ) -> AsyncTask<LinkAngularPackageTask> {
@@ -3767,36 +4432,38 @@ pub struct BrowserTransformResult {
 /// TypeScript stripped as `tsc` does it with Angular's settings (`experimentalDecorators`,
 /// `useDefineForClassFields: false`, target ES2022) and `async` downleveled to generators, which zone.js needs;
 /// JavaScript gets only the downleveling. Runtime helpers are imported from `@oxc-project/runtime`.
+///
+/// # Errors
+///
+/// Throws when the source nests too deep for the calling thread and a thread with a
+/// larger stack could not be started.
 #[napi]
 pub fn transform_for_browser_sync(
     code: String,
     filename: String,
     options: Option<BrowserTransformOptions>,
-) -> BrowserTransformResult {
+) -> napi::Result<BrowserTransformResult> {
     use oxc_angular_compiler::browser::{
         BrowserTransformOptions as RustOptions, transform_for_browser,
     };
 
     let options = options.unwrap_or_default();
-    let allocator = Allocator::default();
-    let result = transform_for_browser(
-        &allocator,
-        &code,
-        &filename,
-        &RustOptions {
-            sourcemap: options.sourcemap.unwrap_or(false),
-            downlevel_async: options.downlevel_async.unwrap_or(true),
-        },
-    );
-    BrowserTransformResult {
+    let options = RustOptions {
+        sourcemap: options.sourcemap.unwrap_or(false),
+        downlevel_async: options.downlevel_async.unwrap_or(true),
+    };
+    let result = compile_guarded(|| {
+        transform_for_browser(&Allocator::default(), &code, &filename, &options)
+    })?;
+    Ok(BrowserTransformResult {
         code: result.code,
         map: result.map,
         errors: js_errors(&filename, Source::File(&code), result.errors),
-    }
+    })
 }
 
 pub struct TransformForBrowserTask {
-    code: String,
+    code: Utf16String,
     filename: String,
     options: Option<BrowserTransformOptions>,
 }
@@ -3807,11 +4474,11 @@ impl Task for TransformForBrowserTask {
     type Output = BrowserTransformResult;
 
     fn compute(&mut self) -> napi::Result<Self::Output> {
-        Ok(transform_for_browser_sync(
-            std::mem::take(&mut self.code),
+        transform_for_browser_sync(
+            utf8_text(&self.code),
             std::mem::take(&mut self.filename),
             self.options.take(),
-        ))
+        )
     }
 
     fn resolve(&mut self, _: napi::Env, result: Self::Output) -> napi::Result<Self::JsValue> {
@@ -3822,7 +4489,7 @@ impl Task for TransformForBrowserTask {
 /// `transformForBrowserSync` on a worker thread
 #[napi]
 pub fn transform_for_browser(
-    code: String,
+    code: Utf16String,
     filename: String,
     options: Option<BrowserTransformOptions>,
 ) -> AsyncTask<TransformForBrowserTask> {
@@ -3860,12 +4527,34 @@ mod tests {
              export class A {{}}\n"
         );
         let mut task = TransformAngularFileTask {
-            source,
+            source: Utf16String(source.into()),
             filename: "a.component.ts".to_string(),
-            options: None,
+            options: RustTransformOptions::default(),
             resolved_resources: None,
         };
         task.compute().unwrap()
+    }
+
+    #[test]
+    fn reads_utf16_as_utf8() {
+        // Each character at each place of a block, and across two of them.
+        for text in ["a", "é", "\u{275}", "😀", "a😀\u{275}b"] {
+            for before in 0..130 {
+                let text = "x".repeat(before) + &text.repeat(40) + &"y".repeat(70);
+                let units: Vec<u16> = text.encode_utf16().collect();
+                assert_eq!(utf8_text(&units), text);
+            }
+        }
+        // Lone surrogates, as V8 converts them.
+        for unit in [0xD83D, 0xDE00] {
+            for before in 0..70 {
+                let mut units = vec![u16::from(b'x'); before];
+                units.extend([unit; 3]);
+                units.extend([u16::from(b'y'); 70]);
+                let expected = "x".repeat(before) + "\u{FFFD}\u{FFFD}\u{FFFD}" + &"y".repeat(70);
+                assert_eq!(utf8_text(&units), expected);
+            }
+        }
     }
 
     #[test]
@@ -3883,6 +4572,14 @@ mod tests {
         let css = ".a { .b {} }".to_string();
         let shallow = without_compile_thread(|| encapsulate_style(css.clone(), "abc".into(), None));
         assert_eq!(shallow.unwrap(), rust_encapsulate_style_for_version(&css, "abc", None));
+    }
+
+    #[test]
+    fn minify_component_style_reports_a_missing_thread() {
+        let css = deep_css();
+        assert!(minify_component_style(css.clone(), None).is_ok());
+        let error = without_compile_thread(|| minify_component_style(css, None)).unwrap_err();
+        assert!(error.reason.contains(NO_THREAD), "{}", error.reason);
     }
 
     #[test]

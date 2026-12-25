@@ -23,3 +23,4 @@ pub use tags::{
     is_void_element, merge_ns_and_name, namespace_uri, split_ns_name,
 };
 pub use whitespace::{PRESERVE_WS_ATTR_NAME, WhitespaceVisitor, remove_whitespaces};
+pub(crate) use whitespace::{trim_icu_whitespace, trim_message_whitespace};

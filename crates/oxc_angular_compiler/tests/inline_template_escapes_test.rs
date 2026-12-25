@@ -7,8 +7,12 @@
 //! Every expected value is what ngtsc 22.3.0 emits or reports for the same file
 //! (full mode, with whitespace removed from the output).
 
+#[path = "utils/parser_error.rs"]
+mod parser_error;
+
 use oxc_allocator::Allocator;
 use oxc_angular_compiler::{TransformOptions, transform_angular_file};
+use parser_error::without_parser_position;
 
 fn source(literal: &str) -> String {
     format!(
@@ -27,7 +31,7 @@ fn compile_with(literal: &str, options: &TransformOptions) -> (String, Vec<Strin
         .diagnostics
         .iter()
         .map(|d| {
-            let message = d.message.lines().next().unwrap_or_default();
+            let message = without_parser_position(d.message.lines().next().unwrap_or_default());
             format!("{message} @{}", d.help.as_deref().unwrap_or_default())
         })
         .collect();

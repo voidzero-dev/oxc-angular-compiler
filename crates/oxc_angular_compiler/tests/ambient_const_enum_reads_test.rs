@@ -304,7 +304,7 @@ fn negative_members_are_inlined_where_they_parse() {
 /// is the number. ngtsc 22.3.0: full `ɵɵdirectiveInject(3 /* T.N */, 8)`,
 /// `ɵɵdirectiveInject((-1 /* T.M */))`, partial `deps: [{ token: "tok" /* T.A */ },
 /// { token: 3 /* T.N */, optional: true }, { token: (-1 /* T.M */) }]`. oxc
-/// leaves out the comments and parentheses, as for the string token.
+/// leaves out the comments.
 #[test]
 fn numeric_inject_token_of_a_declare_const_enum_is_inlined() {
     let source = "import { Component, Inject, Optional } from '@angular/core';
@@ -319,14 +319,14 @@ export class C {
     );
     assert_contains(
         &code,
-        "i0.ɵɵdirectiveInject(\"tok\"),i0.ɵɵdirectiveInject(3,8),i0.ɵɵdirectiveInject(-1)",
+        "i0.ɵɵdirectiveInject(\"tok\"),i0.ɵɵdirectiveInject(3,8),i0.ɵɵdirectiveInject((-1))",
     );
     assert!(!code.contains("Inject(T."), "{code}");
     let code = compile_source(
         source,
         &TransformOptions { compilation_mode: CompilationMode::Partial, ..Default::default() },
     );
-    assert_contains(&code, "deps:[{token:\"tok\"},{token:3,optional:true},{token:-1}]");
+    assert_contains(&code, "deps:[{token:\"tok\"},{token:3,optional:true},{token:(-1)}]");
 }
 
 /// Merged `declare const enum` blocks: the members of each are inlined.

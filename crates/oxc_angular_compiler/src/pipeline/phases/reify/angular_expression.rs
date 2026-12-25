@@ -122,47 +122,28 @@ fn convert_angular_expression_with_ctx<'a>(
                 crate::ast::expression::LiteralValue::Undefined => LiteralValue::Undefined,
             };
             OutputExpression::Literal(Box::new_in(
-                LiteralExpr { value, source_span: Some(lit.source_span.to_span()) },
+                LiteralExpr { value, source_span: lit.source_span.to_mapped_span() },
                 &allocator,
             ))
         }
 
-        AngularExpression::ImplicitReceiver(ir) => {
+        AngularExpression::ImplicitReceiver(_) => {
             // Implicit receiver becomes ctx
             OutputExpression::ReadVar(Box::new_in(
-                ReadVarExpr {
-                    name: Ident::from("ctx"),
-                    source_span: Some(ir.source_span.to_span()),
-                },
+                ReadVarExpr { name: Ident::from("ctx"), source_span: None },
                 &allocator,
             ))
         }
 
-        AngularExpression::ThisReceiver(tr) => {
+        AngularExpression::ThisReceiver(_) => {
             // This receiver becomes ctx
             OutputExpression::ReadVar(Box::new_in(
-                ReadVarExpr {
-                    name: Ident::from("ctx"),
-                    source_span: Some(tr.source_span.to_span()),
-                },
+                ReadVarExpr { name: Ident::from("ctx"), source_span: None },
                 &allocator,
             ))
         }
 
         AngularExpression::PropertyRead(prop) => {
-            // Special case: $event on implicit receiver becomes a local variable reference.
-            // This is used in event handlers where $event is the event parameter.
-            if prop.name.as_str() == "$event" {
-                if matches!(&prop.receiver, AngularExpression::ImplicitReceiver(_)) {
-                    return OutputExpression::ReadVar(Box::new_in(
-                        ReadVarExpr {
-                            name: Ident::from("$event"),
-                            source_span: Some(prop.source_span.to_span()),
-                        },
-                        &allocator,
-                    ));
-                }
-            }
             let receiver =
                 convert_angular_expression_with_ctx(allocator, &prop.receiver, root_xref, ctx);
             OutputExpression::ReadProp(Box::new_in(
@@ -876,7 +857,7 @@ fn convert_angular_expression_with_ctx<'a>(
                 RegularExpressionLiteralExpr {
                     body: re.body.clone(),
                     flags: re.flags.clone(),
-                    source_span: Some(re.source_span.to_span()),
+                    source_span: re.source_span.to_mapped_span(),
                 },
                 &allocator,
             ))

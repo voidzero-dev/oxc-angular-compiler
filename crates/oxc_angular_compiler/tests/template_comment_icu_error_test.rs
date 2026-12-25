@@ -956,7 +956,7 @@ export class Cut {}
         .map(|diagnostic| {
             let message = diagnostic.message.to_string();
             let message = message.strip_prefix("Parser Error: ").unwrap_or(&message);
-            let message = message.rsplit_once(" in ./cut.html@").map_or(message, |(m, _)| m);
+            let message = message.rsplit_once(" in /x/cut.html@").map_or(message, |(m, _)| m);
             let help = diagnostic.help.as_deref().unwrap_or_default();
             let position = help.strip_prefix("./cut.html:").unwrap_or(help);
             (message.to_string(), position.to_string())

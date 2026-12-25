@@ -22,9 +22,12 @@ pub fn wrap_i18n_icus(job: &mut ComponentCompilationJob<'_>) {
     }
 }
 
+/// The start of an ICU, its message, and its end once found.
+type IcuOps<'a> = (NonNull<CreateOp<'a>>, Option<u32>, Option<NonNull<CreateOp<'a>>>);
+
 fn wrap_icus_in_view(job: &mut ComponentCompilationJob<'_>, view_xref: XrefId) {
-    // First pass: collect information about ICUs that need wrapping
-    let mut icus_to_wrap: Vec<(NonNull<CreateOp<'_>>, Option<u32>)> = Vec::new();
+    // First pass: collect the start, the message and the end of the ICUs that need wrapping
+    let mut icus_to_wrap: Vec<IcuOps<'_>> = Vec::new();
 
     {
         let view = match job.view(view_xref) {
@@ -44,9 +47,12 @@ fn wrap_icus_in_view(job: &mut ComponentCompilationJob<'_>, view_xref: XrefId) {
                 }
                 CreateOp::IcuStart(icu_op) => {
                     if current_i18n_op.is_none() {
-                        // This ICU is not inside an i18n block, we need to wrap it
-                        // We can't get the pointer directly, so we'll record the xref
-                        icus_to_wrap.push((NonNull::from(op), icu_op.message));
+                        icus_to_wrap.push((NonNull::from(op), icu_op.message, None));
+                    }
+                }
+                CreateOp::IcuEnd(_) => {
+                    if let Some((_, _, end @ None)) = icus_to_wrap.last_mut() {
+                        *end = Some(NonNull::from(op));
                     }
                 }
                 _ => {}
@@ -55,7 +61,7 @@ fn wrap_icus_in_view(job: &mut ComponentCompilationJob<'_>, view_xref: XrefId) {
     }
 
     // Second pass: wrap each ICU
-    for (icu_ptr, message) in icus_to_wrap {
+    for (icu_ptr, message, icu_end_ptr) in icus_to_wrap {
         let i18n_xref = job.allocate_xref_id();
 
         // Create i18n start op
@@ -79,25 +85,7 @@ fn wrap_icus_in_view(job: &mut ComponentCompilationJob<'_>, view_xref: XrefId) {
             }
         }
 
-        // Find the matching IcuEnd and insert I18nEnd after it
-        let mut found_icu_end: Option<NonNull<CreateOp<'_>>> = None;
-        if let Some(view) = job.view(view_xref) {
-            let mut in_target_icu = false;
-            for op in view.create.iter() {
-                if std::ptr::eq(op, unsafe { icu_ptr.as_ref() }) {
-                    in_target_icu = true;
-                    continue;
-                }
-                if in_target_icu {
-                    if let CreateOp::IcuEnd(_) = op {
-                        found_icu_end = Some(NonNull::from(op));
-                        break;
-                    }
-                }
-            }
-        }
-
-        if let Some(icu_end_ptr) = found_icu_end {
+        if let Some(icu_end_ptr) = icu_end_ptr {
             let i18n_end =
                 CreateOp::I18nEnd(I18nEndOp { base: CreateOpBase::default(), xref: i18n_xref });
 

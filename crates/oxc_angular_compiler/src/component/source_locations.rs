@@ -59,12 +59,27 @@ fn project_relative_path_in(
     })
 }
 
+/// `file` relative to the root of `root_dirs` that gives the shortest path, which may be one
+/// outside of the root (`../x.ts`). `None` without roots.
+///
+/// Mirrors the `relativeContextFilePath` of ngtsc's `ComponentDecoratorHandler.analyze`. On a
+/// case-insensitive file system, ngtsc lowercases the roots but not the file, so its path there
+/// climbs to the directory whose name has a capital; this one compares both as given.
+pub(super) fn shortest_relative_path(file: &str, root_dirs: &[String]) -> Option<String> {
+    let cwd = || std::env::current_dir().ok().map(|cwd| cwd.to_string_lossy().into_owned());
+    let file = resolve(file, &cwd);
+    root_dirs
+        .iter()
+        .map(|root| relative(&resolve(root, &cwd), &file))
+        .min_by_key(|path| path.encode_utf16().count())
+}
+
 /// TypeScript's `toFileNameLowerCase`, the `getCanonicalFileName` of its
 /// compiler host on a case-insensitive file system. Only runs of characters
 /// other than `İ`, `ı`, `ß`, `a-z`, `0-9`, `\`, `/`, `:`, `-`, `_`, `.` and
 /// space are lowercased, each on its own: `İ` stays, and `ΑΣa` gives `αςa`
 /// (a final sigma), not `ασa`.
-fn to_file_name_lower_case(path: &str) -> String {
+pub(super) fn to_file_name_lower_case(path: &str) -> String {
     let kept = |c: char| {
         matches!(c, '\u{130}' | '\u{131}' | 'ß' | 'a'..='z' | '0'..='9')
             || matches!(c, '\\' | '/' | ':' | '-' | '_' | '.' | ' ')
@@ -80,6 +95,42 @@ fn to_file_name_lower_case(path: &str) -> String {
     }
     out.push_str(rest);
     out
+}
+
+/// The path of the resource `url` (a `templateUrl`, a `styleUrl`) of the component in `file`: next
+/// to `file`, or in the first of `root_dirs` for a rooted one, as ngtsc's
+/// `AdapterResourceLoader.fallbackResolve` looks for it. Whether it exists is not known here. It is
+/// relative if `file` is.
+pub(super) fn resource_path(file: &str, url: &str, root_dirs: Option<&[String]>) -> String {
+    let url = url.replace('\\', "/");
+    if url.get(1..3) == Some(":/") {
+        return url;
+    }
+    let base = if url.starts_with('/') {
+        Some(root_dirs.and_then(<[String]>::first).map_or("", String::as_str).replace('\\', "/"))
+    } else {
+        let file = file.replace('\\', "/");
+        file.rfind('/').map(|slash| file[..slash].to_string())
+    };
+    let mut segments: Vec<&str> = Vec::new();
+    let parts = base.iter().chain([&url]).flat_map(|path| path.split('/'));
+    for (index, segment) in parts.enumerate() {
+        match segment {
+            // An absolute path starts with a slash or a drive.
+            "" if index == 0 => segments.push(""),
+            "" | "." => {}
+            ".." => match segments.as_slice() {
+                // Above the root is the root; above a relative directory needs a `..`.
+                [root] if root.is_empty() || root.ends_with(':') => {}
+                [] | [.., ".."] => segments.push(".."),
+                _ => {
+                    segments.pop();
+                }
+            },
+            segment => segments.push(segment),
+        }
+    }
+    segments.join("/")
 }
 
 /// The path segments of `path` made absolute against the working directory
@@ -252,11 +303,7 @@ fn typescript_line_and_character(source: &str, offset: usize) -> (u32, u32) {
 ///
 /// `None` for text that is not valid JavaScript: an escape with bad hex
 /// digits, or a backslash at the end.
-pub(super) fn cook_literal(
-    raw: &str,
-    base: u32,
-    is_template_literal: bool,
-) -> Option<(String, Vec<u32>)> {
+pub fn cook_literal(raw: &str, base: u32, is_template_literal: bool) -> Option<(String, Vec<u32>)> {
     let mut out = Cooked {
         text: String::with_capacity(raw.len()),
         offsets: Vec::with_capacity(raw.len()),
@@ -388,6 +435,19 @@ mod tests {
     use super::*;
 
     #[test]
+    fn resources_are_next_to_the_component() {
+        let path = |url| resource_path("/w/src/a.ts", url, Some(&["/w".to_string()]));
+        assert_eq!(path("./a.css"), "/w/src/a.css");
+        assert_eq!(path("a.css"), "/w/src/a.css");
+        assert_eq!(path("../b/./a.css"), "/w/b/a.css");
+        assert_eq!(path("/styles/a.css"), "/w/styles/a.css");
+        assert_eq!(resource_path("/w/a.ts", "/a.css", None), "/a.css");
+        assert_eq!(resource_path("C:\\w\\a.ts", "..\\a.css", None), "C:/a.css");
+        assert_eq!(resource_path("a.ts", "./a.css", None), "a.css");
+        assert_eq!(resource_path("src/a.ts", "./a.css", None), "src/a.css");
+    }
+
+    #[test]
     fn relative_to_the_first_root_that_contains_the_file() {
         let roots = ["/w/lib".to_string(), "/w".to_string()];
         let rel = |file| project_relative_path(file, &roots, true);
@@ -399,6 +459,27 @@ mod tests {
             project_relative_path("C:\\w\\src\\a.ts", &["C:/w".to_string()], true).as_deref(),
             Some("src/a.ts")
         );
+    }
+
+    #[test]
+    fn a_url_is_relative_to_the_directory_of_its_file() {
+        for (file, url, expected) in [
+            ("/w/src/a.ts", "./a.html", "/w/src/a.html"),
+            ("/w/src/a.ts", "sub/a.html", "/w/src/sub/a.html"),
+            ("/w/src/a.ts", "../a.html", "/w/a.html"),
+            ("/a.ts", "../../a.html", "/a.html"),
+            ("/w/a.ts", "/x/a.html", "/x/a.html"),
+            ("a.ts", "./a.html", "a.html"),
+            ("a.ts", "../a.html", "../a.html"),
+            ("./src/a.ts", "../../a.html", "../a.html"),
+            ("../src/a.ts", "../../a.html", "../../a.html"),
+            ("C:\\w\\src\\a.ts", ".\\a.html", "C:/w/src/a.html"),
+            ("C:/w/a.ts", "D:/x/a.html", "D:/x/a.html"),
+            ("C:/a.ts", "../../a.html", "C:/a.html"),
+            ("/w/src/../a.ts", "./a.html", "/w/a.html"),
+        ] {
+            assert_eq!(resource_path(file, url, None), expected, "{url} in {file}");
+        }
     }
 
     /// `project_relative_path` on a case-insensitive file system, with the

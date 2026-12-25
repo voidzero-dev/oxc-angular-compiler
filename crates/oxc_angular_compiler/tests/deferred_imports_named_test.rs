@@ -56,8 +56,8 @@ fn component(config: &str, template: &str) -> String {
     )
 }
 
-const LAZY_A: &str = "import(\"./a\").then((m)=>m.A)";
-const LAZY_B: &str = "import(\"./b\").then((m)=>m.B)";
+const LAZY_A: &str = "/*@ts-ignore*/import(\"./a\").then((m)=>m.A)";
+const LAZY_B: &str = "/*@ts-ignore*/import(\"./b\").then((m)=>m.B)";
 
 #[test]
 fn each_named_block_gets_its_own_dependency_function() {
@@ -163,7 +163,7 @@ fn string_keys_and_forward_refs_are_read() {
 }
 
 #[test]
-fn import_used_elsewhere_in_the_file_stays() {
+fn import_used_elsewhere_in_the_file_is_an_error() {
     let source = "import { Component } from '@angular/core';\n\
                   import { A, X } from './a';\n\
                   console.log(X);\n\
@@ -174,11 +174,12 @@ fn import_used_elsewhere_in_the_file_stays() {
                   @Component({ selector: 'two', deferredImports: { blk: [B] }, \
                   template: '@defer (name blk) { <cmp-b /> }' })\n\
                   export class Two {}\n";
-    let code = compile(source, CompilationMode::Full, None);
-    // Only `X` keeps `./a`; `providers` keeps `B`.
-    assert!(code.contains("import { X } from \"./a\";"), "{code}");
-    assert!(code.contains("import { B } from './b';"), "{code}");
-    assert!(compact(&code).contains(LAZY_A) && compact(&code).contains(LAZY_B), "{code}");
+    // `X` keeps `./a`, and `providers` keeps `B`: NG8014 for both, once for each entry.
+    let errors = errors(source, None);
+    assert_eq!(errors.len(), 2, "{errors:?}");
+    for error in errors {
+        assert!(error.starts_with("This import contains symbols that are used both inside"));
+    }
 }
 
 #[test]
@@ -237,13 +238,12 @@ fn unknown_block_name_is_an_error() {
         ["The 'name' parameter references block 'nope' which is missing from \
           '@Component.deferredImports'."]
     );
-    // Like ngtsc's local compilation, a spread or a value other than an
-    // array literal gives no block.
+    // The blocks are those of the evaluated object.
     for config in
         ["deferredImports: { ...{ blk: [A] } }", "deferredImports: { blk: [A].concat([]) }"]
     {
         let source = component(config, "@defer (name blk) { <cmp-a /> }");
-        assert_eq!(errors(&source, None).len(), 1, "{config}");
+        assert_eq!(errors(&source, None), Vec::<String>::new(), "{config}");
     }
 }
 
@@ -258,22 +258,25 @@ fn name_without_deferred_imports_is_an_error() {
 
 #[test]
 fn bad_names_are_parse_errors() {
+    // ngtsc first reports that such a block has no name, and not the parse error then.
+    let unnamed = "@defer block must specify a 'name' parameter";
     for (template, error) in [
         ("@defer (name blk; name blk) {}", "Cannot specify multiple name parameters"),
-        ("@defer (name \"blk\") {}", "Block names cannot be quoted in @defer blocks"),
-        ("@defer (name 1x) {}", "Invalid block name \"1x\""),
-        ("@defer (name) {}", "Unrecognized trigger"),
+        ("@defer (name \"blk\") {}", unnamed),
+        ("@defer (name 1x) {}", unnamed),
+        ("@defer (name) {}", unnamed),
     ] {
         let source = component("deferredImports: { blk: [A] }", template);
         let errors = errors(&source, None);
-        assert!(errors.iter().any(|e| e.contains(error)), "{template}: {errors:?}");
+        assert!(matches!(&errors[..], [e] if e.contains(error)), "{template}: {errors:?}");
     }
 }
 
 #[test]
 fn array_is_an_error_from_v22_2_0_next_5() {
     let source = component("deferredImports: [A]", "@defer { <cmp-a /> }");
-    let error = "'deferredImports' must be an object mapping block names to dependency arrays.";
+    let error = "'deferredImports' must be an object mapping block names to dependency arrays. \
+                 Value is of type '[A]'.";
     for v in
         [None, Some(version("22.2.0-next.5")), Some(version("22.2.0")), Some(version("23.0.0"))]
     {
@@ -287,14 +290,16 @@ fn array_is_an_error_from_v22_2_0_next_5() {
 
 #[test]
 fn before_v22_2_name_is_an_unknown_trigger() {
-    let source = component("deferredImports: { blk: [A] }", "@defer (name blk) { <cmp-a /> }");
+    let source = component("deferredImports: [A]", "@defer (name blk) { <cmp-a /> }");
     for v in ["22.1.0", "22.2.0-next.3", "21.2.0"] {
         assert_eq!(errors(&source, Some(version(v))), ["Unrecognized trigger"], "{v}");
     }
-    let source = component("deferredImports: { blk: [A] }", "@defer { <cmp-a /> }");
+    // With another error in the decorator, ngtsc doesn't look at the template.
+    let source = component("deferredImports: { blk: [A] }", "@defer (name blk) { <cmp-a /> }");
     assert_eq!(
         errors(&source, Some(version("22.1.0"))),
-        ["'deferredImports' must be an array of components, directives, or pipes."]
+        ["'deferredImports' must be an array of components, directives, or pipes. \
+          Value is of type '{ blk: Array }'."]
     );
 }
 

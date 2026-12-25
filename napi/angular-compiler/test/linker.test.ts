@@ -278,7 +278,9 @@ describe('linker: libraries outside node_modules', () => {
 
   describe('in Vite', () => {
     const roots: string[] = []
-    afterAll(() => roots.forEach((root) => rmSync(root, { recursive: true, force: true })))
+    afterAll(() =>
+      roots.forEach((root) => rmSync(root, { recursive: true, force: true, maxRetries: 5 })),
+    )
 
     /**
      * A pnpm-style workspace: `node_modules/ui` links to `libs/ui`, whose dist
@@ -410,7 +412,7 @@ describe('linker: libraries outside node_modules', () => {
  */
 describe('linker: minified partial library round trip', () => {
   const root = realpathSync.native(mkdtempSync(join(tmpdir(), 'oxc-angular-linker-minified-')))
-  afterAll(() => rmSync(root, { recursive: true, force: true }))
+  afterAll(() => rmSync(root, { recursive: true, force: true, maxRetries: 5 }))
   writeFileSync(
     join(root, 'lib.ts'),
     `
@@ -685,6 +687,29 @@ describe('linker: sourcemap', () => {
     ).toBe('angular-linker@22.2.2+map')
   })
 
+  it('links NgModules for the runtime compiler in JIT mode, like Angular CLI', async () => {
+    const code = `import * as i0 from '@angular/core';
+export class M {}
+M.ɵmod = i0.ɵɵngDeclareNgModule({ minVersion: "14.0.0", version: "22.0.0", ngImport: i0, type: M, exports: [A] });`
+    for (const [jit, exports, name] of [
+      [false, 'exports: () => [A]', 'angular-linker@22.3.0'],
+      [true, 'exports: [A]', 'angular-linker@22.3.0+jit'],
+    ] as const) {
+      const angularVersion = { major: 22, minor: 3, patch: 0 }
+      const plugin = angular({ jit, angularVersion, sourceMap: false }).find(
+        ({ name }) => name === '@oxc-angular/vite-linker',
+      ) as any
+      const { rolldownOptions } = plugin.config({}, { command: 'serve' }).optimizeDeps
+      expect(rolldownOptions.plugins[0].name).toBe(name)
+      expect(rolldownOptions.transform.define.ngJitMode).toBe(String(jit))
+      const result = await plugin.transform.handler.call({}, code, id)
+      expect(result.code).toContain(exports)
+      expect(await rolldownOptions.plugins[0].transform.handler.call({}, code, id)).toContain(
+        exports,
+      )
+    }
+  })
+
   it('follows angular() sourceMap.vendor, like Angular CLI', async () => {
     const link = async (sourceMap: PluginOptions['sourceMap'], file = id) => {
       const plugin = angular({ sourceMap }).find(
@@ -723,7 +748,7 @@ describe('linker: template errors', () => {
   const id = 'node_modules/x-preview/fesm2022/x-preview.mjs'
   const v20_1_4 = { major: 20, minor: 1, patch: 4 }
   const message =
-    'Errors found in the template:\nUnsupported expression in a two-way binding (line 1, column 8 of the template)'
+    'Errors found in the template:\nUnsupported expression in a two-way binding ' + `(${id}:12:23)`
   // A Rollup plugin context whose `error` throws, as Rollup's does.
   const context = {
     fs: { readFile: async () => TWO_WAY_SAFE_READ_COMPONENT },
@@ -812,7 +837,9 @@ describe('linker: optimizeDeps.exclude (#695)', () => {
 
   describe('in Vite', () => {
     const roots: string[] = []
-    afterAll(() => roots.forEach((root) => rmSync(root, { recursive: true, force: true })))
+    afterAll(() =>
+      roots.forEach((root) => rmSync(root, { recursive: true, force: true, maxRetries: 5 })),
+    )
 
     /**
      * A root with fake `@angular/platform-server` and `fakelib` packages holding
@@ -893,7 +920,7 @@ describe('linker: linkerExclude', () => {
   // An ng-packagr dist outside node_modules: one `dist/package.json` with the
   // library's name, and every entry point's FESM in `dist/fesm2022`.
   const root = realpathSync.native(mkdtempSync(join(tmpdir(), 'oxc-angular-linker-name-')))
-  afterAll(() => rmSync(root, { recursive: true, force: true }))
+  afterAll(() => rmSync(root, { recursive: true, force: true, maxRetries: 5 }))
   const file = (path: string, content: string) => {
     mkdirSync(dirname(join(root, path)), { recursive: true })
     writeFileSync(join(root, path), content)
@@ -1099,7 +1126,9 @@ describe('linker: linkerExclude', () => {
 
   describe('in Vite', () => {
     const roots: string[] = []
-    afterAll(() => roots.forEach((dir) => rmSync(dir, { recursive: true, force: true })))
+    afterAll(() =>
+      roots.forEach((dir) => rmSync(dir, { recursive: true, force: true, maxRetries: 5 })),
+    )
 
     /**
      * A root with node_modules packages holding PIPE_CHUNK (the class renamed
@@ -1294,7 +1323,9 @@ describe('linker: linkerExclude', () => {
 
   describe('in the dev server', () => {
     const roots: string[] = []
-    afterAll(() => roots.forEach((dir) => rmSync(dir, { recursive: true, force: true })))
+    afterAll(() =>
+      roots.forEach((dir) => rmSync(dir, { recursive: true, force: true, maxRetries: 5 })),
+    )
 
     /**
      * A workspace with a root package.json (without a name when `rootName` is

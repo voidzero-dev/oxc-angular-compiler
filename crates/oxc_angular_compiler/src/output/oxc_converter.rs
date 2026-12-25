@@ -16,7 +16,7 @@ use oxc_ast::ast::{
     Argument, ArrayExpressionElement, BindingPattern, Expression, ObjectPropertyKind, PropertyKey,
     UnaryOperator as OxcUnaryOperator,
 };
-use oxc_span::Span;
+use oxc_span::{GetSpan, Span};
 use oxc_str::{Ident, JSStr};
 
 use super::ast::{
@@ -27,6 +27,7 @@ use super::ast::{
     SpreadElementExpr, TemplateLiteralElement, TemplateLiteralExpr, TypeofExpr, UnaryOperator,
     UnaryOperatorExpr, VoidExpr,
 };
+use super::source_map::file_span;
 use crate::directive::quote_string_literal;
 
 // ============================================================================
@@ -56,6 +57,7 @@ pub fn string_literal_expr<'a>(
         None => OutputExpression::RawSource(Box::new_in(
             RawSourceExpr {
                 source: Ident::from(allocator.alloc_str(&quote_string_literal(lit))),
+                is_copy: false,
                 source_span: None,
             },
             &allocator,
@@ -66,7 +68,7 @@ pub fn string_literal_expr<'a>(
 /// Source text printed as is.
 pub fn raw_source<'a>(allocator: &'a Allocator, source: Ident<'a>) -> OutputExpression<'a> {
     OutputExpression::RawSource(Box::new_in(
-        RawSourceExpr { source, source_span: None },
+        RawSourceExpr { source, is_copy: false, source_span: None },
         &allocator,
     ))
 }
@@ -155,6 +157,17 @@ pub fn convert_oxc_expression<'a>(
     expr: &Expression<'a>,
     source_text: Option<&'a str>,
 ) -> Option<OutputExpression<'a>> {
+    let mut converted = convert_expression_kind(allocator, expr, source_text)?;
+    converted.set_missing_source_span(file_span(expr.span()));
+    Some(converted)
+}
+
+/// [`convert_oxc_expression`] without the span of `expr` itself.
+fn convert_expression_kind<'a>(
+    allocator: &'a Allocator,
+    expr: &Expression<'a>,
+    source_text: Option<&'a str>,
+) -> Option<OutputExpression<'a>> {
     match expr {
         // Literals
         Expression::BooleanLiteral(lit) => Some(OutputExpression::Literal(Box::new_in(
@@ -175,10 +188,9 @@ pub fn convert_oxc_expression<'a>(
         Expression::StringLiteral(lit) => Some(string_literal_expr(allocator, lit)),
 
         // Identifiers
-        Expression::Identifier(id) => Some(OutputExpression::ReadVar(Box::new_in(
-            ReadVarExpr { name: id.name.clone().into(), source_span: None },
-            &allocator,
-        ))),
+        Expression::Identifier(id) => {
+            Some(crate::util::identifier_value(allocator, id, source_text))
+        }
 
         // Array expressions
         Expression::ArrayExpression(arr) => convert_array_expression(allocator, arr, source_text),
@@ -373,8 +385,10 @@ pub fn convert_oxc_expression<'a>(
             convert_oxc_expression(allocator, &ts_inst.expression, source_text)
         }
 
-        // Unsupported expressions - return None
-        _ => None,
+        // Anything else (a regular expression, a bigint, `import.meta`, a tagged
+        // template, `import()`, an assignment, ...) keeps its source text, as
+        // ngtsc's `WrappedNodeExpr` prints the source node.
+        _ => make_raw_source(allocator, source_text, expr.span()),
     }
 }
 
@@ -398,7 +412,7 @@ fn convert_array_expression<'a>(
                 let spread_expr = OutputExpression::SpreadElement(Box::new_in(
                     SpreadElementExpr {
                         expr: Box::new_in(inner_expr, &allocator),
-                        source_span: None,
+                        source_span: Some(file_span(spread.span)),
                     },
                     &allocator,
                 ));
@@ -446,6 +460,49 @@ fn convert_object_expression<'a>(
     convert_plain_properties(allocator, obj, source_text)
 }
 
+/// The comments of `gap`, the text between two properties of an object, or between one and a brace,
+/// as [`LiteralMapEntry::comments`] has those before a key. TypeScript prints them all, except
+/// those on the line of the opening brace when the first property is on another line.
+fn comments_in<'a>(
+    allocator: &'a Allocator,
+    source_text: Option<&'a str>,
+    gap: Span,
+    is_first: bool,
+) -> Option<(Ident<'a>, Ident<'a>)> {
+    let gap = source_text?.get(gap.start as usize..gap.end as usize)?;
+    let mut rest = &gap[gap.find('/')?..];
+    if is_first && gap.contains('\n') && !gap[..gap.len() - rest.len()].contains('\n') {
+        // Up to the first line break outside a comment.
+        while let Some(comment) = leading_comment(rest) {
+            rest = &rest[comment.len()..];
+            let blank = rest.find('/').unwrap_or(rest.len());
+            if rest[..blank].contains('\n') {
+                rest = &rest[blank..];
+                break;
+            }
+            rest = &rest[blank..];
+        }
+    }
+    let mut comments = std::string::String::new();
+    while let Some(comment) = leading_comment(rest) {
+        comments.push_str(comment.trim_end());
+        comments.push(if comment.starts_with("//") { '\n' } else { ' ' });
+        rest = &rest[comment.len()..];
+        rest = &rest[rest.find('/').unwrap_or(rest.len())..];
+    }
+    (!comments.is_empty()).then(|| (Ident::from(allocator.alloc_str(&comments)), Ident::from("")))
+}
+
+/// The comment `text` starts with, without the end of its line.
+fn leading_comment(text: &str) -> Option<&str> {
+    let end = if text.starts_with("//") {
+        text.find(['\n', '\r', '\u{2028}', '\u{2029}']).unwrap_or(text.len())
+    } else {
+        text.strip_prefix("/*")?.find("*/")? + 4
+    };
+    Some(&text[..end])
+}
+
 /// Whether a property is a `key: value` pair with an identifier, string or number key.
 pub fn is_plain_property(p: &oxc_ast::ast::ObjectProperty<'_>) -> bool {
     !p.key.is_computed()
@@ -468,8 +525,12 @@ pub fn convert_plain_properties<'a>(
     source_text: Option<&'a str>,
 ) -> Option<OutputExpression<'a>> {
     let mut entries = OxcVec::with_capacity_in(obj.properties.len(), &allocator);
+    // Where the comments before the next property start.
+    let mut start = obj.span.start + 1;
 
-    for prop in &obj.properties {
+    for (index, prop) in obj.properties.iter().enumerate() {
+        let gap = Span::new(start, prop.span().start);
+        start = prop.span().end;
         match prop {
             ObjectPropertyKind::ObjectProperty(p) => {
                 if !is_plain_property(p) {
@@ -483,7 +544,11 @@ pub fn convert_plain_properties<'a>(
                     && lit.value.as_str().is_some()
                 {
                     let value = convert_oxc_expression(allocator, &p.value, source_text)?;
-                    entries.push(LiteralMapEntry::with_key_as_written(key, value));
+                    entries.push(LiteralMapEntry {
+                        comments: comments_in(allocator, source_text, gap, index == 0),
+                        key_span: Some(file_span(p.key.span())),
+                        ..LiteralMapEntry::with_key_as_written(key, value)
+                    });
                     continue;
                 }
                 let (key, quoted) = match &p.key {
@@ -505,15 +570,30 @@ pub fn convert_plain_properties<'a>(
                 // Convert the value
                 let value = convert_oxc_expression(allocator, &p.value, source_text)?;
 
-                entries.push(LiteralMapEntry::new(key, value, quoted));
+                entries.push(LiteralMapEntry {
+                    shorthand: p.shorthand,
+                    comments: comments_in(allocator, source_text, gap, index == 0),
+                    key_span: Some(file_span(p.key.span())),
+                    ..LiteralMapEntry::new(key, value, quoted)
+                });
             }
             // Not a plain property, so left out like the ones above.
             ObjectPropertyKind::MethodProperty(_) => continue,
             ObjectPropertyKind::SpreadProperty(spread) => {
                 let value = convert_oxc_expression(allocator, &spread.argument, source_text)?;
-                entries.push(LiteralMapEntry::spread(value));
+                entries.push(LiteralMapEntry {
+                    comments: comments_in(allocator, source_text, gap, index == 0),
+                    key_span: Some(file_span(spread.span)),
+                    ..LiteralMapEntry::spread(value)
+                });
             }
         }
+    }
+    if let Some(last) = entries.last_mut()
+        && let Some((after, _)) =
+            comments_in(allocator, source_text, Span::new(start, obj.span.end - 1), false)
+    {
+        last.comments = Some((last.comments.map_or(Ident::from(""), |(before, _)| before), after));
     }
 
     Some(OutputExpression::LiteralMap(Box::new_in(
@@ -550,7 +630,10 @@ fn convert_call_expression_with_optional<'a>(
                 // Keep the spread — `f(...P)` is not `f(P)` (issue #511).
                 let expr = convert_oxc_expression(allocator, &spread.argument, source_text)?;
                 args.push(OutputExpression::SpreadElement(Box::new_in(
-                    SpreadElementExpr { expr: Box::new_in(expr, &allocator), source_span: None },
+                    SpreadElementExpr {
+                        expr: Box::new_in(expr, &allocator),
+                        source_span: Some(file_span(spread.span)),
+                    },
                     &allocator,
                 )));
             }
@@ -592,7 +675,10 @@ fn convert_new_expression<'a>(
                 // Keep the spread — `new X(...P)` is not `new X(P)` (#511).
                 let expr = convert_oxc_expression(allocator, &spread.argument, source_text)?;
                 args.push(OutputExpression::SpreadElement(Box::new_in(
-                    SpreadElementExpr { expr: Box::new_in(expr, &allocator), source_span: None },
+                    SpreadElementExpr {
+                        expr: Box::new_in(expr, &allocator),
+                        source_span: Some(file_span(spread.span)),
+                    },
                     &allocator,
                 )));
             }
@@ -691,17 +777,14 @@ fn convert_statement<'a>(
 ) -> Option<OutputStatement<'a>> {
     match stmt {
         oxc_ast::ast::Statement::ReturnStatement(ret) => {
-            // ReturnStatement.value is required, so we need to convert or use undefined
-            let value = ret
-                .argument
-                .as_ref()
-                .and_then(|expr| convert_oxc_expression(allocator, expr, source_text))
-                .unwrap_or_else(|| {
-                    OutputExpression::Literal(Box::new_in(
-                        LiteralExpr { value: LiteralValue::Undefined, source_span: None },
-                        &allocator,
-                    ))
-                });
+            // ReturnStatement.value is required, so a bare `return` gives undefined
+            let value = match &ret.argument {
+                Some(expr) => convert_oxc_expression(allocator, expr, source_text)?,
+                None => OutputExpression::Literal(Box::new_in(
+                    LiteralExpr { value: LiteralValue::Undefined, source_span: None },
+                    &allocator,
+                )),
+            };
             Some(OutputStatement::Return(Box::new_in(
                 ReturnStatement { value, source_span: None },
                 &allocator,
@@ -760,8 +843,10 @@ fn convert_unary_expression<'a>(
             },
             &allocator,
         ))),
-        // BitwiseNot and Delete operators not directly supported in OutputExpression
-        OxcUnaryOperator::BitwiseNot | OxcUnaryOperator::Delete => None,
+        // Not in the output AST
+        OxcUnaryOperator::BitwiseNot | OxcUnaryOperator::Delete => {
+            make_raw_source(allocator, source_text, unary.span)
+        }
     }
 }
 
@@ -896,7 +981,11 @@ pub(crate) fn make_raw_source<'a>(
     let raw = crate::component::signal_debug_name::source_text(source, span);
     let js = strip_expression_types(&raw);
     Some(OutputExpression::RawSource(Box::new_in(
-        RawSourceExpr { source: Ident::from(allocator.alloc_str(&js)), source_span: None },
+        RawSourceExpr {
+            source: Ident::from(allocator.alloc_str(&js)),
+            is_copy: js == source[span.start as usize..span.end as usize],
+            source_span: Some(file_span(span)),
+        },
         &allocator,
     )))
 }

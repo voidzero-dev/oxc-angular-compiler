@@ -15,7 +15,7 @@ use oxc_angular_compiler::{TransformOptions, transform_angular_file};
 
 fn transform_jit(source: &str) -> String {
     let allocator = Allocator::default();
-    let options = TransformOptions { jit: true, ..Default::default() };
+    let options = TransformOptions { jit: true, import_helpers: Some(true), ..Default::default() };
     let result = transform_angular_file(&allocator, "test.ts", source, Some(&options), None);
     assert!(result.diagnostics.is_empty(), "unexpected diagnostics: {:?}", result.diagnostics);
     result.code
@@ -24,7 +24,7 @@ fn transform_jit(source: &str) -> String {
 /// Like [`transform_jit`], for a source that also gets a diagnostic.
 fn transform_jit_with_diagnostics(source: &str) -> (String, usize) {
     let allocator = Allocator::default();
-    let options = TransformOptions { jit: true, ..Default::default() };
+    let options = TransformOptions { jit: true, import_helpers: Some(true), ..Default::default() };
     let result = transform_angular_file(&allocator, "test.ts", source, Some(&options), None);
     (compact(&result.code), result.diagnostics.len())
 }
@@ -99,14 +99,14 @@ export class PlainParam { constructor(@Inject(T) t: Dep, d: Dep) {} }
 
 /// Without an Angular class or parameter decorator, the constructor isn't
 /// listed; nor is a signal input given an `@Input` (ngtsc's initializer API
-/// transform only rewrites an `@Component`/`@Directive` class, and its
-/// validation reports the `input()` call, as ngtsc does).
+/// transform only rewrites an `@Component`/`@Directive` class). NG8110 for the
+/// `input()` call comes from ngtsc's type check, not from its JIT transform.
 #[test]
 fn undecorated_class_with_angular_member_decorators_gets_only_prop_decorators() {
     let (code, diagnostics) = transform_jit_with_diagnostics(&format!(
         "{PRELUDE}class PlainMember {{ @Input() a: string; @Output() b: any; s = input(0); constructor(d: Dep) {{}} }}\n"
     ));
-    assert_eq!(diagnostics, 1, "{code}");
+    assert_eq!(diagnostics, 0, "{code}");
     assert!(
         code.contains(
             "classPlainMember{a;b;s=input(0);constructor(d){}\
@@ -282,7 +282,7 @@ fn nested_angular_class_inside_a_lowered_class() {
         code.contains(
             "letNested=classNested{n;s2=input(1);constructor(t){}\
              staticctorParameters=()=>[{type:Dep,decorators:[{type:Inject,args:[T]}]}];\
-             staticpropDecorators={n:[{type:Input}],s2:[{type:i0.Input,args:[{isSignal:true,alias:\"s2\",required:false,"
+             staticpropDecorators={n:[{type:Input}],s2:[{type:i0.Input,args:[{isSignal:true,alias:\"s2\",required:false}"
         ),
         "{code}"
     );
@@ -456,7 +456,7 @@ fn initializer_apis_of_a_class_inside_a_rewritten_class_are_left_alone() {
     assert!(
         code.contains(
             "make(){letInner=classInner{u=input(2);\
-             staticpropDecorators={u:[{type:i0.Input,args:[{isSignal:true,alias:\"u\",required:false,transform:undefined}]}]};};\
+             staticpropDecorators={u:[{type:i0.Input,args:[{isSignal:true,alias:\"u\",required:false}]}]};};\
              Inner=__decorate([Directive({selector:\"[q]\"})],Inner);returnInner;}"
         ),
         "{code}"
@@ -1224,7 +1224,8 @@ class Dep {}
 export class C { constructor(@Foo() @Inject(T) t: Dep) {} }
 export function g(__decorate: any, __param: any) { return [__decorate, __param]; }
 ";
-    let result = transform_angular_file(&allocator, "c.component.ts", source, None, None);
+    let options = TransformOptions { import_helpers: Some(true), ..Default::default() };
+    let result = transform_angular_file(&allocator, "c.component.ts", source, Some(&options), None);
     assert!(result.diagnostics.is_empty(), "unexpected diagnostics: {:?}", result.diagnostics);
     let code = result.code;
     assert_eq!(
@@ -1243,4 +1244,126 @@ export function g(__decorate: any, __param: any) { return [__decorate, __param];
             .contains("exportfunctiong(__decorate:any,__param:any){return[__decorate,__param];}"),
         "{code}"
     );
+}
+
+/// Inside `class A {}`, `A` is the undecorated class. TypeScript reads the
+/// decorated one through `A_1`, which matters when a decorator returns another
+/// class. Checked against TypeScript's emit after ngtsc's JIT transform.
+#[test]
+fn a_class_with_a_custom_decorator_reads_itself_through_an_alias() {
+    let code = jit("const A_1 = 1;
+@Foo() @Component({template: '', providers: [forwardRef(() => A)]}) export class A {
+  static one = new A(null!); static make(): A { return new A(null!); }
+  @Input() x = A.one; o = {A}; t?: typeof A;
+  @Foo(A) m() { const A = 1; return A; }
+  constructor(@Inject(forwardRef(() => A)) p: A) {}
+}");
+    let expected = "letA=classA{static{A_2=this;}staticone=newA_2(null);\
+         staticmake(){returnnewA_2(null);}x=A_2.one;o={A};t;m(){constA=1;returnA;}constructor(p){}\
+         staticctorParameters=()=>[{type:A,decorators:[{type:Inject,args:[forwardRef(()=>A)]}]}];\
+         staticpropDecorators={x:[{type:Input}]};};\
+         varA_2;\
+         __decorate([Foo(A)],A.prototype,\"m\",null);\
+         A=A_2=__decorate([Foo(),Component({template:\"\",providers:[forwardRef(()=>A)]})],A);\
+         export{A};";
+    assert!(code.contains(expected), "{code}");
+
+    // No static initializer runs before the assignment. A class in the body
+    // reads the outer class the same way.
+    let code =
+        jit("@Foo() @Injectable() class B { m() { class C { @Input() x = B; } return C; } }");
+    let expected = "letB=B_1=classB{m(){classC{x=B_1;staticpropDecorators={x:[{type:Input}]};}\
+         returnC;}};varB_1;B=B_1=__decorate([Foo(),Injectable()],B);";
+    assert!(code.contains(expected), "{code}");
+
+    // Angular's decorators return the class itself, so its own name will do.
+    let code = jit("@Injectable() class D { m() { return D; } }");
+    assert!(code.contains("letD=classD{m(){returnD;}};D=__decorate([Injectable()],D);"), "{code}");
+}
+
+/// The same in an AOT file, for a class with `jit: true`.
+#[test]
+fn a_jit_forced_class_reads_itself_through_an_alias() {
+    let allocator = Allocator::default();
+    let result = transform_angular_file(
+        &allocator,
+        "test.ts",
+        &format!(
+            "{PRELUDE}@Foo() @Component({{jit: true, template: ''}}) class A {{ m() {{ return A; }} }}"
+        ),
+        Some(&TransformOptions::default()),
+        None,
+    );
+    assert!(result.diagnostics.is_empty(), "{:?}", result.diagnostics);
+    let code = compact(&result.code);
+    assert!(code.contains("letA=A_1=classA{m(){returnA_1;}};varA_1;A=A_1=__decorate(["), "{code}");
+}
+
+/// ngtsc leaves the decorators of a quoted member to TypeScript, which calls
+/// `__decorate`. Angular then ignores them if the class has `propDecorators`
+/// (`ReflectionCapabilities._ownPropMetadata`), so they go there with the others.
+#[test]
+fn quoted_members_are_listed_with_the_other_prop_decorators() {
+    let code = jit("@Directive({}) class A { @Input() x: any; @Input('q') 'a-b': any; }");
+    assert!(
+        code.contains(
+            "staticpropDecorators={x:[{type:Input}],\"a-b\":[{type:Input,args:[\"q\"]}]};"
+        ),
+        "{code}"
+    );
+}
+
+/// ngtsc leaves a class without Angular decorators to TypeScript, which lowers
+/// its decorators. The output is JavaScript, so Oxc does that too.
+#[test]
+fn a_class_without_angular_decorators_is_lowered_next_to_one_with() {
+    let code = jit(r"
+@Injectable() export class A {}
+@Foo() export class B { @Foo() x = 1; constructor(@Foo() a: Dep) {} }
+class C { @Foo() m() {} }
+");
+    for expected in [
+        "letB=classB{x=1;constructor(a){}};",
+        "__decorate([Foo()],B.prototype,\"x\",void0);",
+        "B=__decorate([Foo(),__param(0,Foo())],B);",
+        "__decorate([Foo()],C.prototype,\"m\",null);",
+    ] {
+        assert!(code.contains(expected), "missing `{expected}`:\n{code}");
+    }
+}
+
+/// A file without Angular classes is returned as it is written.
+#[test]
+fn a_file_without_angular_classes_is_left_alone() {
+    let source = "function Foo(): any {}\n@Foo() export class B { @Foo() x: number = 1; }\n";
+    assert_eq!(transform_jit(source), source);
+}
+
+/// Angular doesn't read the decorators of a method's parameters, Angular's own
+/// included: TypeScript lowers them. It drops those of a setter that has no
+/// other decorator, and of an overload.
+#[test]
+fn method_parameter_decorators_are_lowered() {
+    let code = jit(r"
+@Injectable() export class A {
+  m(@Foo() a: number, @Inject(T) @Foo() ...b: any[]) {}
+  @Foo() n(@Foo() a) {}
+  static s(@Foo() a) {}
+  set x(@Foo() v) {}
+  @Foo() set y(@Foo() v) {}
+  ['l'](@Foo() a) {}
+  o(@Foo() a); o(a, b?) {}
+}
+");
+    assert!(
+        code.contains(
+            "__decorate([__param(0,Foo()),__param(1,Inject(T)),__param(1,Foo())],A.prototype,\"m\",null);\
+             __decorate([Foo(),__param(0,Foo())],A.prototype,\"n\",null);\
+             __decorate([Foo(),__param(0,Foo())],A.prototype,\"y\",null);\
+             __decorate([__param(0,Foo())],A.prototype,\"l\",null);\
+             __decorate([__param(0,Foo())],A,\"s\",null);"
+        ),
+        "{code}"
+    );
+    assert!(!code.contains("@Foo"), "{code}");
 }

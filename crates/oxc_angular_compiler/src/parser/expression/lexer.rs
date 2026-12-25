@@ -7,6 +7,7 @@
 use oxc_allocator::{Allocator, FromIn};
 use oxc_str::Ident;
 
+use crate::parser::TemplateSyntax;
 use crate::util::chars;
 
 /// Token types for Angular expressions.
@@ -361,6 +362,19 @@ impl<'a> Token<'a> {
         self.token_type == TokenType::TemplateTail
     }
 
+    /// Check if a template literal ends with this part (Angular's `isTemplateLiteralEnd`): a whole
+    /// literal without `${`, or the part after the last `}`. After an error the parser can start
+    /// at the latter, and reads it like the former.
+    pub fn is_template_end(&self) -> bool {
+        self.is_no_substitution_template() || self.is_template_tail()
+    }
+
+    /// Check if a `${` follows this part of a template literal (Angular's
+    /// `isTemplateLiteralPart`).
+    pub fn is_template_part(&self) -> bool {
+        self.is_template_head() || self.is_template_middle()
+    }
+
     /// Returns true if this is a no-substitution template.
     pub fn is_no_substitution_template(&self) -> bool {
         self.token_type == TokenType::NoSubstitutionTemplate
@@ -405,23 +419,17 @@ impl<'a> Token<'a> {
     }
 }
 
-/// Keywords recognized by the Angular expression parser.
-const KEYWORDS: &[&str] = &[
-    "var",
-    "let",
-    "as",
-    "null",
-    "undefined",
-    "true",
-    "false",
-    "if",
-    "else",
-    "this",
-    "typeof",
-    "void",
-    "in",
-    "instanceof",
-];
+/// Whether `text` is a keyword of the Angular expression parser.
+pub(crate) fn is_keyword(text: &str, syntax: TemplateSyntax) -> bool {
+    match text {
+        "var" | "let" | "as" | "null" | "undefined" | "true" | "false" | "if" | "else" | "this"
+        | "typeof" => true,
+        "void" => syntax.exponentiation_and_void,
+        "in" => syntax.in_operator,
+        "instanceof" => syntax.arrow_functions_and_instanceof,
+        _ => false,
+    }
+}
 
 /// What a `{` on the lexer's brace stack opened: a plain brace (an object literal), or the
 /// `${` of a template literal, whose `}` resumes the template literal.
@@ -552,11 +560,18 @@ pub struct Lexer<'a> {
     tokens: std::vec::Vec<Token<'a>>,
     /// The braces open at the current position.
     brace_stack: std::vec::Vec<Brace>,
+    /// The syntax to read.
+    syntax: TemplateSyntax,
 }
 
 impl<'a> Lexer<'a> {
-    /// Creates a new lexer.
+    /// Creates a new lexer, for the syntax of the latest Angular version.
     pub fn new(allocator: &'a Allocator, input: &'a str) -> Self {
+        Self::with_syntax(allocator, input, TemplateSyntax::LATEST)
+    }
+
+    /// Creates a new lexer for the given syntax.
+    pub fn with_syntax(allocator: &'a Allocator, input: &'a str, syntax: TemplateSyntax) -> Self {
         Self {
             allocator,
             input,
@@ -565,6 +580,7 @@ impl<'a> Lexer<'a> {
             utf16: 0,
             tokens: std::vec::Vec::new(),
             brace_stack: std::vec::Vec::new(),
+            syntax,
         }
     }
 
@@ -650,7 +666,7 @@ impl<'a> Lexer<'a> {
                 if chars::is_digit(self.peek()) {
                     return Some(self.scan_number(start));
                 }
-                if self.peek() != chars::PERIOD {
+                if self.peek() != chars::PERIOD || !self.syntax.spread {
                     return Some(Token::new_character(start, self.index, ch, self.allocator));
                 }
                 self.advance();
@@ -667,22 +683,21 @@ impl<'a> Lexer<'a> {
             }
             chars::RBRACE => self.scan_close_brace(start),
             chars::SQ | chars::DQ => self.scan_string(),
-            chars::BT => {
+            chars::BT if self.syntax.template_literals => {
                 self.advance();
                 self.scan_template_literal_part(start, true)
             }
             chars::HASH => self.scan_private_identifier(),
             chars::PLUS | chars::MINUS => self.scan_plus_or_minus(start, ch),
             chars::SLASH => {
-                if self.is_start_of_regex() {
+                if self.syntax.regular_expressions && self.is_start_of_regex() {
                     self.scan_regex(start)
                 } else {
-                    self.scan_complex_operator(start, ch, chars::EQ, None)
+                    self.scan_arithmetic_operator(start, ch)
                 }
             }
-            chars::PERCENT | chars::LT | chars::GT => {
-                self.scan_complex_operator(start, ch, chars::EQ, None)
-            }
+            chars::PERCENT => self.scan_arithmetic_operator(start, ch),
+            chars::LT | chars::GT => self.scan_complex_operator(start, ch, chars::EQ, None),
             chars::CARET => {
                 self.advance();
                 Token::new_operator(start, self.index, "^", self.allocator)
@@ -692,7 +707,8 @@ impl<'a> Lexer<'a> {
             chars::BANG => self.scan_complex_operator(start, ch, chars::EQ, Some(chars::EQ)),
             chars::EQ => self.scan_equals(start),
             chars::AMPERSAND | chars::BAR => {
-                self.scan_complex_operator(start, ch, ch, Some(chars::EQ))
+                let assignment = self.syntax.compound_assignment.then_some(chars::EQ);
+                self.scan_complex_operator(start, ch, ch, assignment)
             }
             // A stored lone surrogate is one character, which a message shows as U+FFFD.
             _ if self.at_stored_lone_surrogate() => {
@@ -732,13 +748,21 @@ impl<'a> Lexer<'a> {
     /// character token, and the lexer goes on with the template literal.
     fn scan_close_brace(&mut self, start: u32) -> Token<'a> {
         self.advance();
-        if self.brace_stack.pop() == Some(Brace::Interpolation) {
-            self.tokens.push(Token::new_character(
-                start,
-                self.index,
-                chars::RBRACE,
-                self.allocator,
-            ));
+        // An older lexer counted the two kinds of brace apart, and took every `}` for a plain
+        // one while any was open.
+        let plain = (!self.syntax.nested_template_literals)
+            .then(|| self.brace_stack.iter().rposition(|brace| *brace == Brace::Expression))
+            .flatten();
+        let closed = match plain {
+            Some(index) => Some(self.brace_stack.remove(index)),
+            None => self.brace_stack.pop(),
+        };
+        if closed == Some(Brace::Interpolation) {
+            self.tokens.push(if self.syntax.recovers_at_template_braces {
+                Token::new_character(start, self.index, chars::RBRACE, self.allocator)
+            } else {
+                Token::new_operator(start, self.index, "}", self.allocator)
+            });
             return self.scan_template_literal_part(self.index, false);
         }
         Token::new_character(start, self.index, chars::RBRACE, self.allocator)
@@ -768,6 +792,15 @@ impl<'a> Lexer<'a> {
         Token::new_operator(start, self.index, &op, self.allocator)
     }
 
+    /// Scans `/` or `%`, or `/=` or `%=`.
+    fn scan_arithmetic_operator(&mut self, start: u32, ch: char) -> Token<'a> {
+        if self.syntax.compound_assignment {
+            return self.scan_complex_operator(start, ch, chars::EQ, None);
+        }
+        self.advance();
+        Token::new_operator(start, self.index, ch.encode_utf8(&mut [0; 4]), self.allocator)
+    }
+
     /// Angular's `scanEquals`: `=`, `==`, `===` or `=>`.
     fn scan_equals(&mut self, start: u32) -> Token<'a> {
         self.advance();
@@ -779,7 +812,7 @@ impl<'a> Lexer<'a> {
             } else {
                 "=="
             }
-        } else if self.peek() == chars::GT {
+        } else if self.peek() == chars::GT && self.syntax.arrow_functions_and_instanceof {
             self.advance();
             "=>"
         } else {
@@ -794,7 +827,7 @@ impl<'a> Lexer<'a> {
         self.advance();
         let op = if self.peek() == chars::QUESTION {
             self.advance();
-            if self.peek() == chars::EQ {
+            if self.peek() == chars::EQ && self.syntax.compound_assignment {
                 self.advance();
                 "??="
             } else {
@@ -812,15 +845,15 @@ impl<'a> Lexer<'a> {
     /// Angular's `scanStar`: `*`, `**`, `**=` or `*=`.
     fn scan_star(&mut self, start: u32) -> Token<'a> {
         self.advance();
-        let op = if self.peek() == chars::STAR {
+        let op = if self.peek() == chars::STAR && self.syntax.exponentiation_and_void {
             self.advance();
-            if self.peek() == chars::EQ {
+            if self.peek() == chars::EQ && self.syntax.compound_assignment {
                 self.advance();
                 "**="
             } else {
                 "**"
             }
-        } else if self.peek() == chars::EQ {
+        } else if self.peek() == chars::EQ && self.syntax.compound_assignment {
             self.advance();
             "*="
         } else {
@@ -832,10 +865,10 @@ impl<'a> Lexer<'a> {
     /// Scans `+`, `-`, `++`, `--`, `+=` or `-=`.
     fn scan_plus_or_minus(&mut self, start: u32, ch: char) -> Token<'a> {
         self.advance();
-        let op = if self.peek() == ch {
+        let op = if self.peek() == ch && self.syntax.increment_and_decrement {
             self.advance();
             if ch == chars::PLUS { "++" } else { "--" }
-        } else if self.peek() == chars::EQ {
+        } else if self.peek() == chars::EQ && self.syntax.compound_assignment {
             self.advance();
             if ch == chars::PLUS { "+=" } else { "-=" }
         } else if ch == chars::PLUS {
@@ -854,7 +887,7 @@ impl<'a> Lexer<'a> {
             self.advance();
         }
         let text = &self.input[start as usize..self.index as usize];
-        if KEYWORDS.contains(&text) {
+        if is_keyword(text, self.syntax) {
             Token::new_keyword(start, self.index, text, self.allocator)
         } else {
             Token::new_identifier(start, self.index, text, self.allocator)
@@ -1080,10 +1113,9 @@ impl<'a> Lexer<'a> {
         let mut in_character_class = false;
         loop {
             let ch = self.peek();
-            // Angular stops only at the end of the input, and then emits a regex with a
-            // line break in it, which is not valid JavaScript. We keep the error we gave
-            // before for a line terminator (also after a backslash or inside `[...]`).
-            if ch == chars::EOF || matches!(ch, '\n' | '\r' | '\u{2028}' | '\u{2029}') {
+            // As Angular, a line break is read as any character, although the regular
+            // expression is then no valid JavaScript.
+            if ch == chars::EOF {
                 return self.error("Unterminated regular expression", 0);
             }
             if in_escape {

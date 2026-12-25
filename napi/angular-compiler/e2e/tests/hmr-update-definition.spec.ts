@@ -1,6 +1,6 @@
 import type { Page } from '@playwright/test'
 
-import { test, expect } from '../fixtures/test-fixture.js'
+import { test, expect, WATCHER_THROTTLE_MS } from '../fixtures/test-fixture.js'
 
 /**
  * A template hot swap must leave the component with the definition a fresh
@@ -13,13 +13,6 @@ import { test, expect } from '../fixtures/test-fixture.js'
  * swap that added an element or binding rebuilt a view of the wrong size, and
  * it converted `outputs` a second time, turning them round.
  */
-
-/**
- * The dev server's watcher drops a change that follows another change to the
- * same file within 50ms, and a hot swap can be on screen sooner than that. Wait
- * this long before editing a file a second time.
- */
-const WATCHER_THROTTLE_MS = 200
 
 /** The parts of a rendered component's definition these tests care about. */
 async function definition(page: Page, selector: string) {

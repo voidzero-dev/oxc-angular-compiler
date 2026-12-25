@@ -1,7 +1,8 @@
-//! NgModule scopes in partial compilation (#655): a component an NgModule
-//! declares gets its compilation scope from `ɵɵsetComponentScope` in the
-//! module's file, and a standalone component's `dependencies` list what the
-//! NgModules it imports export, when cross-file analysis
+//! NgModule scopes in partial compilation (#655): a component of another file
+//! that an NgModule declares gets its compilation scope from
+//! `ɵɵsetComponentScope` in the module's file, one of the same file lists its
+//! scope in its `dependencies`, and a standalone component's `dependencies`
+//! list what the NgModules it imports export, when cross-file analysis
 //! (`TransformOptions::resolve_imported_values`) reads them.
 
 #![cfg(feature = "cross_file_elision")]
@@ -38,6 +39,19 @@ fn compile(dir: &TempDir, name: &str, source: &str, options: &TransformOptions) 
 
 fn compact(code: &str) -> String {
     code.chars().filter(|c| !c.is_whitespace()).collect()
+}
+
+/// `src/app.component.ts`: a component an NgModule of another file declares.
+fn app_component(dir: &TempDir) {
+    write(
+        dir,
+        "src/app.component.ts",
+        r"
+import { Component } from '@angular/core';
+@Component({ selector: 'app', template: '<div d>{{ 1 | p }}</div>', standalone: false })
+export class App {}
+",
+    );
 }
 
 /// `src/dep.ts`: a directive and a pipe its NgModule declares and exports.
@@ -107,14 +121,14 @@ export declare class InnerModule {
 fn module_sets_the_scope_of_the_component_it_declares() {
     let dir = TempDir::new().unwrap();
     dep_module(&dir);
+    app_component(&dir);
     let result = compile(
         &dir,
         "src/app.ts",
         r"
-import { Component, NgModule } from '@angular/core';
+import { NgModule } from '@angular/core';
 import { DepModule } from './dep.js';
-@Component({ selector: 'app', template: '<div d>{{ 1 | p }}</div>', standalone: false })
-export class App {}
+import { App } from './app.component';
 @NgModule({ declarations: [App], imports: [DepModule] })
 export class AppModule {}
 ",
@@ -122,14 +136,14 @@ export class AppModule {}
     );
     let code = compact(&result.code);
     // The file's own `./dep.js` import names the module the classes come from.
-    assert!(code.contains("import*asi1from'./dep.js';"), "{}", result.code);
+    assert!(code.contains("import*asi2from'./dep.js';"), "{}", result.code);
     assert!(
-        code.contains("i0.ɵɵsetComponentScope(App,()=>[i1.D,App],()=>[i1.P]);"),
+        code.contains("i0.ɵɵsetComponentScope(i1.App,()=>[i2.D,i1.App],()=>[i2.P]);"),
         "{}",
         result.code
     );
     // At the end of the file, once every class in it exists.
-    assert!(code.ends_with("()=>[i1.P]);"), "{}", result.code);
+    assert!(code.ends_with("()=>[i2.P]);"), "{}", result.code);
     // The files read are watched.
     assert!(
         result.dependencies.iter().any(|file| file.ends_with("dep.ts")),
@@ -142,14 +156,14 @@ export class AppModule {}
 fn declaration_file_scopes_are_read_through_the_entry_point() {
     let dir = TempDir::new().unwrap();
     ui_package(&dir);
+    app_component(&dir);
     let result = compile(
         &dir,
         "src/app.ts",
         r"
-import { Component, NgModule } from '@angular/core';
+import { NgModule } from '@angular/core';
 import { UiModule } from '@lib/ui';
-@Component({ selector: 'app', template: '<div ui inner></div>', standalone: false })
-export class App {}
+import { App } from './app.component';
 @NgModule({ declarations: [App], imports: [UiModule.forRoot()] })
 export class AppModule {}
 ",
@@ -172,6 +186,7 @@ export class AppModule {}
 fn declaration_file_scope_with_nested_module() {
     let dir = TempDir::new().unwrap();
     ui_package(&dir);
+    app_component(&dir);
     // The entry point exports the nested module's directive too.
     write(
         &dir,
@@ -182,10 +197,9 @@ fn declaration_file_scope_with_nested_module() {
         &dir,
         "src/app.ts",
         r"
-import { Component, NgModule } from '@angular/core';
+import { NgModule } from '@angular/core';
 import * as ui from '@lib/ui';
-@Component({ selector: 'app', template: '<div ui inner></div>', standalone: false })
-export class App {}
+import { App } from './app.component';
 @NgModule({ declarations: [App], imports: [ui.UiModule.forRoot()] })
 export class AppModule {}
 ",
@@ -194,7 +208,7 @@ export class AppModule {}
     let code = compact(&result.code);
     assert!(
         code.contains(
-            "i0.ɵɵsetComponentScope(App,()=>[i1.UiDir,i1.InnerDir,App],()=>[i1.UiPipe]);"
+            "i0.ɵɵsetComponentScope(i2.App,()=>[i1.UiDir,i1.InnerDir,i2.App],()=>[i1.UiPipe]);"
         ),
         "{}",
         result.code
@@ -208,6 +222,15 @@ fn lists_barrels_and_forward_refs_are_followed() {
     write(&dir, "src/index.ts", "export * from './dep';\nexport { SHARED } from './shared';\n");
     write(
         &dir,
+        "src/cmps.ts",
+        r"
+import { Component } from '@angular/core';
+@Component({ selector: 'a-cmp', template: '', standalone: false }) export class A {}
+@Component({ selector: 'b-cmp', template: '', standalone: false }) export class B {}
+",
+    );
+    write(
+        &dir,
         "src/shared.ts",
         r"
 import { DepModule } from './dep';
@@ -218,10 +241,9 @@ export const SHARED = [DepModule];
         &dir,
         "src/app.ts",
         r"
-import { Component, NgModule, forwardRef } from '@angular/core';
+import { NgModule, forwardRef } from '@angular/core';
 import { SHARED } from './index';
-@Component({ selector: 'a-cmp', template: '', standalone: false }) export class A {}
-@Component({ selector: 'b-cmp', template: '', standalone: false }) export class B {}
+import { A, B } from './cmps';
 const COMPONENTS = [A, forwardRef(() => B)];
 @NgModule({ declarations: [...COMPONENTS], imports: [SHARED] })
 export class AppModule {}
@@ -230,12 +252,12 @@ export class AppModule {}
     );
     let code = compact(&result.code);
     assert!(
-        code.contains("i0.ɵɵsetComponentScope(A,()=>[i1.D,A,B],()=>[i1.P]);"),
+        code.contains("i0.ɵɵsetComponentScope(i2.A,()=>[i1.D,i2.A,i2.B],()=>[i1.P]);"),
         "{}",
         result.code
     );
     assert!(
-        code.contains("i0.ɵɵsetComponentScope(B,()=>[i1.D,A,B],()=>[i1.P]);"),
+        code.contains("i0.ɵɵsetComponentScope(i2.B,()=>[i1.D,i2.A,i2.B],()=>[i1.P]);"),
         "{}",
         result.code
     );
@@ -245,14 +267,13 @@ export class AppModule {}
 #[test]
 fn an_unreadable_scope_leaves_the_module_as_before() {
     let dir = TempDir::new().unwrap();
-    for imports in ["[Missing]", "[makeModules()]", "[UnknownPkgModule]"] {
+    app_component(&dir);
+    for imports in ["[UNKNOWN]", "[makeModules()]", "[UnknownPkgModule]"] {
         let source = format!(
             r"
-import {{ Component, NgModule }} from '@angular/core';
-import {{ UnknownPkgModule }} from 'unknown-pkg';
-declare const Missing: any;
-declare function makeModules(): any[];
-@Component({{ selector: 'app', template: '', standalone: false }}) export class App {{}}
+import {{ NgModule }} from '@angular/core';
+import {{ UNKNOWN, UnknownPkgModule, makeModules }} from 'unknown-pkg';
+import {{ App }} from './app.component';
 @NgModule({{ declarations: [App], imports: {imports} }})
 export class AppModule {{}}
 "
@@ -265,6 +286,7 @@ export class AppModule {{}}
 #[test]
 fn a_module_cycle_leaves_the_module_as_before() {
     let dir = TempDir::new().unwrap();
+    app_component(&dir);
     write(
         &dir,
         "src/cycle.ts",
@@ -278,9 +300,9 @@ import { NgModule, forwardRef } from '@angular/core';
         &dir,
         "src/app.ts",
         r"
-import { Component, NgModule } from '@angular/core';
+import { NgModule } from '@angular/core';
 import { AModule } from './cycle';
-@Component({ selector: 'app', template: '', standalone: false }) export class App {}
+import { App } from './app.component';
 @NgModule({ declarations: [App], imports: [AModule] })
 export class AppModule {}
 ",
@@ -293,10 +315,11 @@ export class AppModule {}
 fn only_partial_compilation_with_imported_values_sets_scopes() {
     let dir = TempDir::new().unwrap();
     dep_module(&dir);
+    app_component(&dir);
     let source = r"
-import { Component, NgModule } from '@angular/core';
+import { NgModule } from '@angular/core';
 import { DepModule } from './dep';
-@Component({ selector: 'app', template: '<div d></div>', standalone: false }) export class App {}
+import { App } from './app.component';
 @NgModule({ declarations: [App], imports: [DepModule] })
 export class AppModule {}
 ";
@@ -371,8 +394,8 @@ export class App {}
     let result = compile(&dir, "src/app.ts", source, &v20);
     assert!(compact(&result.code).contains("version:\"20.1.4\""), "{}", result.code);
     assert!(!result.code.contains("22.2.3"), "{}", result.code);
-    assert!(!result.code.contains("isStandalone"), "{}", result.code);
-    // Angular's linker reads a missing `isStandalone` as `false` before v19.
+    // Every version writes `isStandalone`, whatever its linker's default is.
+    assert!(compact(&result.code).contains("isStandalone:true"), "{}", result.code);
     let v18 =
         TransformOptions { angular_version: Some(AngularVersion::new(18, 2, 0)), ..partial() };
     let standalone = source.replace("selector: 'app',", "selector: 'app', standalone: true,");
@@ -408,7 +431,7 @@ export class App {}
     let code = compact(&result.code);
     assert!(
         code.contains(
-            "dependencies:[{kind:\"directive\",type:S,selector:\"*\"},{kind:\"ngmodule\",type:AModule},{kind:\"pipe\",type:i1.Q,name:\"q\"},{kind:\"ngmodule\",type:BModule}]"
+            "dependencies:[{kind:\"directive\",type:S,selector:\"[s]\"},{kind:\"ngmodule\",type:AModule},{kind:\"ngmodule\",type:BModule},{kind:\"pipe\",type:i1.Q,name:\"q\"}]"
         ),
         "{}",
         result.code
@@ -484,16 +507,26 @@ fn export_star_cycles_end() {
         }
         write(&dir, &format!("src/f{i}.ts"), &source);
     }
+    app_component(&dir);
+    write(
+        &dir,
+        "src/other.ts",
+        r"
+import { Component } from '@angular/core';
+@Component({ selector: 'other', template: '', standalone: false }) export class Other {}
+",
+    );
     let source = r"
-import { Component, NgModule } from '@angular/core';
+import { NgModule } from '@angular/core';
 import { EndModule, Missing } from './f0';
-@Component({ selector: 'app', template: '', standalone: false }) export class App {}
+import { App } from './app.component';
+import { Other } from './other';
 @NgModule({ declarations: [App], imports: [EndModule] }) export class AModule {}
-@NgModule({ declarations: [App], imports: [Missing] }) export class BModule {}
+@NgModule({ declarations: [Other], imports: [Missing] }) export class BModule {}
 ";
     let result = compile(&dir, "src/app.ts", source, &partial());
     let code = compact(&result.code);
-    assert!(code.contains("ɵɵsetComponentScope(App,()=>[App],()=>[]);"), "{}", result.code);
+    assert!(code.contains("ɵɵsetComponentScope(i1.App,()=>[i1.App],()=>[]);"), "{}", result.code);
     assert_eq!(code.matches("ɵɵsetComponentScope").count(), 1, "{}", result.code);
 }
 
@@ -515,23 +548,24 @@ import { Directive, NgModule } from '@angular/core';
 @NgModule({ declarations: [LibDir], exports: [LibDir] }) export class LibModule {}
 ",
     );
+    app_component(&dir);
     let options =
         TransformOptions { tsconfig_path: Some(dir.path().join("tsconfig.json")), ..partial() };
     let result = compile(
         &dir,
         "src/app.ts",
         r"
-import { Component, NgModule } from '@angular/core';
+import { NgModule } from '@angular/core';
 import { LibModule } from '@ws/lib';
-@Component({ selector: 'app', template: '<i lib></i>', standalone: false }) export class App {}
+import { App } from './app.component';
 @NgModule({ declarations: [App], imports: [LibModule] }) export class AppModule {}
 ",
         &options,
     );
     let code = compact(&result.code);
-    assert!(code.contains("import*asi1from'../libs/lib/lib.module';"), "{}", result.code);
+    assert!(code.contains("import*asi2from'../libs/lib/lib.module';"), "{}", result.code);
     assert!(
-        code.contains("ɵɵsetComponentScope(App,()=>[i1.LibDir,App],()=>[]);"),
+        code.contains("ɵɵsetComponentScope(i1.App,()=>[i2.LibDir,i1.App],()=>[]);"),
         "{}",
         result.code
     );
@@ -566,7 +600,7 @@ export class App {}
     let code = compact(&result.code);
     assert!(
         code.contains(
-            "dependencies:[{kind:\"directive\",type:AModule,selector:\"*\"},{kind:\"ngmodule\",type:BModule},{kind:\"directive\",type:i1.S,selector:\"[s]\"}]"
+            "dependencies:[{kind:\"ngmodule\",type:AModule},{kind:\"directive\",type:i1.S,selector:\"[s]\"},{kind:\"directive\",type:i1.Q,selector:\"*\"},{kind:\"ngmodule\",type:BModule}]"
         ),
         "{}",
         result.code
@@ -679,7 +713,7 @@ export class App {}
     let code = compact(&result.code);
     assert!(
         code.contains(
-            "dependencies:[{kind:\"ngmodule\",type:M},{kind:\"directive\",type:Early,selector:\"[e]\"},{kind:\"directive\",type:i0.forwardRef(function(){returnLate;}),selector:\"[l]\"}]"
+            "dependencies:[{kind:\"ngmodule\",type:i0.forwardRef(()=>M)},{kind:\"directive\",type:i0.forwardRef(()=>Early),selector:\"[e]\"},{kind:\"directive\",type:i0.forwardRef(()=>Late),selector:\"[l]\"}]"
         ),
         "{}",
         result.code
@@ -724,9 +758,7 @@ export class App {}
     );
     let code = compact(&result.code);
     assert!(
-        code.contains(
-            "{kind:\"directive\",type:i0.forwardRef(function(){returni1.D;}),selector:\"[d]\"}"
-        ),
+        code.contains("{kind:\"directive\",type:i0.forwardRef(()=>i1.D),selector:\"[d]\"}"),
         "{}",
         result.code
     );
@@ -771,19 +803,19 @@ export class App {}
 fn scope_through_holder(holder: &str, call: &str) -> Option<String> {
     let dir = TempDir::new().unwrap();
     dep_module(&dir);
+    app_component(&dir);
     write(&dir, "src/holder.ts", holder);
     let source = format!(
         r"
-import {{ Component, NgModule }} from '@angular/core';
+import {{ NgModule }} from '@angular/core';
 import {{ Holder, EmptyModule }} from './holder.js';
-@Component({{ selector: 'app', template: '<div d></div>', standalone: false }})
-export class App {{}}
+import {{ App }} from './app.component';
 @NgModule({{ declarations: [App], imports: [{call}] }})
 export class AppModule {{}}
 "
     );
     let code = compact(&compile(&dir, "src/app.ts", &source, &partial()).code);
-    let start = code.find("i0.ɵɵsetComponentScope(App,")?;
+    let start = code.find("i0.ɵɵsetComponentScope(")?;
     Some(code[start..].split(';').next().unwrap().to_string())
 }
 
@@ -815,7 +847,7 @@ fn a_single_return_is_read_before_the_return_type() {
 }}"
     );
     let scope = scope_through_holder(&holder, "Holder.forRoot()");
-    assert_eq!(scope.as_deref(), Some("i0.ɵɵsetComponentScope(App,()=>[App],()=>[])"));
+    assert_eq!(scope.as_deref(), Some("i0.ɵɵsetComponentScope(i2.App,()=>[i2.App],()=>[])"));
 }
 
 #[test]
@@ -840,7 +872,10 @@ fn overloads_read_the_first_declaration() {
 }}"
     );
     let scope = scope_through_holder(&holder, "Holder.forRoot(1)");
-    assert_eq!(scope.as_deref(), Some("i0.ɵɵsetComponentScope(App,()=>[i1.D,App],()=>[i1.P])"));
+    assert_eq!(
+        scope.as_deref(),
+        Some("i0.ɵɵsetComponentScope(i2.App,()=>[i1.D,i2.App],()=>[i1.P])")
+    );
 }
 
 #[test]
@@ -855,7 +890,10 @@ export class Holder {{
 }}"
     );
     let scope = scope_through_holder(&holder, "Holder.forRoot()");
-    assert_eq!(scope.as_deref(), Some("i0.ɵɵsetComponentScope(App,()=>[i1.D,App],()=>[i1.P])"));
+    assert_eq!(
+        scope.as_deref(),
+        Some("i0.ɵɵsetComponentScope(i2.App,()=>[i1.D,i2.App],()=>[i1.P])")
+    );
 }
 
 #[test]
@@ -869,7 +907,10 @@ export class Holder {{
 }}"
     );
     let scope = scope_through_holder(&holder, "Holder.forRoot()");
-    assert_eq!(scope.as_deref(), Some("i0.ɵɵsetComponentScope(App,()=>[i1.D,App],()=>[i1.P])"));
+    assert_eq!(
+        scope.as_deref(),
+        Some("i0.ɵɵsetComponentScope(i2.App,()=>[i1.D,i2.App],()=>[i1.P])")
+    );
 }
 
 #[test]
@@ -887,7 +928,7 @@ fn a_body_ngtsc_cannot_evaluate_reads_the_return_type() {
         let scope = scope_through_holder(&holder, "Holder.forRoot()");
         assert_eq!(
             scope.as_deref(),
-            Some("i0.ɵɵsetComponentScope(App,()=>[i1.D,App],()=>[i1.P])"),
+            Some("i0.ɵɵsetComponentScope(i2.App,()=>[i1.D,i2.App],()=>[i1.P])"),
             "{body}"
         );
     }

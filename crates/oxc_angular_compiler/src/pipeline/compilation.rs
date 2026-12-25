@@ -6,19 +6,21 @@
 //!
 //! Ported from Angular's `template/pipeline/src/compilation.ts`.
 
+use std::hash::{Hash, Hasher};
+
 use indexmap::IndexMap;
 use oxc_allocator::{Allocator, Box, Vec};
 use oxc_diagnostics::OxcDiagnostic;
 use oxc_span::Span;
 use oxc_str::Ident;
-use rustc_hash::{FxBuildHasher, FxHashMap};
+use rustc_hash::{FxBuildHasher, FxHashMap, FxHasher};
 
 use crate::AngularVersion;
 use crate::ast::r3::I18nMessage;
 use crate::ir::enums::CompatibilityMode;
 use crate::ir::list::{CreateOpList, UpdateOpList};
 use crate::ir::ops::XrefId;
-use crate::output::ast::OutputStatement;
+use crate::output::ast::{OutputExpression, OutputStatement, hash_equivalent_number};
 
 use super::constant_pool::ConstantPool;
 use super::expression_store::ExpressionStore;
@@ -100,9 +102,14 @@ pub struct I18nMessageMetadata<'a> {
     /// The serialized message string for goog.getMsg and $localize.
     /// Contains the message text with placeholder markers like "{$interpolation}".
     pub message_string: Option<Ident<'a>>,
+    /// The name and template source of each placeholder.
+    pub placeholder_sources: Vec<'a, (Ident<'a>, Ident<'a>)>,
     /// For an ICU sub-message, its `$localize` id, written on the parent message's ICU
     /// placeholder (`:ICU@@<id>:`).
     pub associated_message_id: Option<Ident<'a>>,
+    /// The span of the message in the template and those of its pieces, as
+    /// [`crate::i18n::ast::localize_spans`] has them. Empty without a source map.
+    pub spans: Vec<'a, Span>,
 }
 
 impl<'a> I18nMessageMetadata<'a> {
@@ -111,6 +118,10 @@ impl<'a> I18nMessageMetadata<'a> {
         let non_empty = |value: &Ident<'a>| (!value.is_empty()).then_some(*value);
         let mut legacy_ids = Vec::new_in(&allocator);
         legacy_ids.extend(message.legacy_ids.iter().copied());
+        let mut placeholder_sources = Vec::new_in(&allocator);
+        placeholder_sources.extend(message.placeholder_sources.iter().copied());
+        let mut spans = Vec::new_in(&allocator);
+        spans.extend(message.spans.iter().copied());
         Self {
             message_id: non_empty(&message.id),
             custom_id: non_empty(&message.custom_id),
@@ -118,7 +129,9 @@ impl<'a> I18nMessageMetadata<'a> {
             description: non_empty(&message.description),
             legacy_ids,
             message_string: non_empty(&message.message_string),
+            placeholder_sources,
             associated_message_id: non_empty(&message.associated_message_id),
+            spans,
         }
     }
 }
@@ -151,8 +164,10 @@ pub struct ComponentCompilationJob<'a> {
     /// These statements are executed before the consts array is constructed.
     /// Used for i18n dual-mode (Closure + $localize) declarations.
     pub consts_initializers: Vec<'a, OutputStatement<'a>>,
+    /// The indices in `consts` of the values [`add_const`] added.
+    pub(super) const_indices: ConstIndices,
     /// Next cross-reference ID to allocate.
-    next_xref_id: u32,
+    pub(super) next_xref_id: u32,
     /// Compatibility mode for output.
     pub compatibility_mode: CompatibilityMode,
     /// Template compilation mode (Full or DomOnly).
@@ -193,6 +208,8 @@ pub struct ComponentCompilationJob<'a> {
     /// Required when `enable_debug_locations` is true.
     pub template_source:
         Option<crate::pipeline::phases::attach_source_locations::TemplateSource<'a>>,
+    /// The template, when a source map is wanted.
+    pub mapped_template: Option<&'a str>,
     /// Defer block metadata.
     ///
     /// Controls how defer block dependencies are emitted (per-block or per-component).
@@ -234,9 +251,10 @@ pub struct ComponentCompilationJob<'a> {
     /// No later phase creates hoisted arrow functions, so while this is `false`
     /// every view's `functions` list is empty and refreshing it can be skipped.
     pub has_hoisted_arrow_functions: bool,
-    /// Diagnostics collected during compilation.
+    /// Diagnostics collected during compilation. Angular throws where an error is added.
     pub diagnostics: std::vec::Vec<OxcDiagnostic>,
-    /// Errors that make the generated code unsafe to emit.
+    /// What Angular throws while it compiles the host bindings or the template, which makes the
+    /// generated code unsafe to emit. `compile_template` takes it from `diagnostics`.
     ///
     /// Unlike `diagnostics`, which full compilation drops, every entry point returns these as an
     /// error.
@@ -244,6 +262,12 @@ pub struct ComponentCompilationJob<'a> {
 }
 
 impl<'a> ComponentCompilationJob<'a> {
+    /// Records an error that Angular throws while it compiles the template. Only the first one
+    /// is reported, as Angular stops there.
+    pub(crate) fn emit_error(&mut self, message: impl Into<std::borrow::Cow<'static, str>>) {
+        self.diagnostics.push(OxcDiagnostic::error(message));
+    }
+
     /// Creates a new compilation job.
     pub fn new(allocator: &'a Allocator, component_name: Ident<'a>) -> Self {
         Self::with_pool_starting_index(allocator, component_name, 0)
@@ -274,6 +298,7 @@ impl<'a> ComponentCompilationJob<'a> {
             views: IndexMap::with_hasher(FxBuildHasher),
             consts: Vec::new_in(&allocator),
             consts_initializers: Vec::new_in(&allocator),
+            const_indices: FxHashMap::default(),
             next_xref_id: 1, // 0 is reserved for root
             compatibility_mode: CompatibilityMode::TemplateDefinitionBuilder,
             mode: TemplateCompilationMode::default(),
@@ -285,6 +310,7 @@ impl<'a> ComponentCompilationJob<'a> {
             enable_debug_locations: false,
             relative_template_path: None,
             template_source: None,
+            mapped_template: None,
             defer_meta: DeferMetadata::PerBlock { blocks: FxHashMap::default() },
             all_deferrable_deps_fn: None,
             content_selectors: None,
@@ -354,6 +380,24 @@ impl<'a> ComponentCompilationJob<'a> {
         })
     }
 
+    /// `span` without the white space it starts with, for the source map: ngtsc's lexer starts the
+    /// span of a text after it (`LEADING_TRIVIA_CHARS`).
+    pub fn skip_leading_trivia(&self, span: Span) -> Span {
+        let text = self
+            .mapped_template
+            .and_then(|template| template.get(span.start as usize..span.end as usize));
+        let Some(text) = text else { return span };
+        let trivia = text.bytes().take_while(|b| matches!(b, b' ' | b'\n' | b'\r' | b'\t')).count();
+        Span::new(span.start + trivia as u32, span.end)
+    }
+
+    /// Allocates `count` consecutive cross-reference IDs and returns the first.
+    pub fn allocate_xref_ids(&mut self, count: usize) -> XrefId {
+        let id = XrefId::new(self.next_xref_id);
+        self.next_xref_id += count as u32;
+        id
+    }
+
     /// Allocates a new cross-reference ID.
     pub fn allocate_xref_id(&mut self) -> XrefId {
         let id = XrefId::new(self.next_xref_id);
@@ -416,17 +460,7 @@ impl<'a> ComponentCompilationJob<'a> {
     ///
     /// Returns the index of the constant (either existing or newly added).
     pub fn add_const(&mut self, value: ConstValue<'a>) -> u32 {
-        // Check for existing equivalent constant
-        for (idx, existing) in self.consts.iter().enumerate() {
-            if existing.is_equivalent(&value) {
-                return idx as u32;
-            }
-        }
-
-        // No equivalent found, add new constant
-        let index = self.consts.len() as u32;
-        self.consts.push(value);
-        index
+        add_const(&mut self.consts, &mut self.const_indices, value)
     }
 
     /// Adds a constant to the consts array with optional initializer statements.
@@ -579,7 +613,33 @@ pub enum ConstValue<'a> {
     /// An external reference (e.g., to a directive).
     External(ExternalRef<'a>),
     /// An output expression (for complex const expressions).
-    Expression(crate::output::ast::OutputExpression<'a>),
+    Expression(OutputExpression<'a>),
+}
+
+/// The indices of the constants of a consts array, by [`ConstValue::hash_equivalent`].
+pub(super) type ConstIndices = FxHashMap<u64, std::vec::Vec<u32>>;
+
+/// Adds a constant to a consts array unless an equivalent one is there, and returns its index.
+pub(super) fn add_const<'a>(
+    consts: &mut Vec<'a, ConstValue<'a>>,
+    indices: &mut ConstIndices,
+    value: ConstValue<'a>,
+) -> u32 {
+    // Check for existing equivalent constant
+    let mut hasher = FxHasher::default();
+    value.hash_equivalent(&mut hasher);
+    let candidates = indices.entry(hasher.finish()).or_default();
+    for &index in &*candidates {
+        if consts[index as usize].is_equivalent(&value) {
+            return index;
+        }
+    }
+
+    // No equivalent found, add new constant
+    let index = consts.len() as u32;
+    consts.push(value);
+    candidates.push(index);
+    index
 }
 
 impl<'a> ConstValue<'a> {
@@ -603,6 +663,28 @@ impl<'a> ConstValue<'a> {
             }
             (ConstValue::Expression(a), ConstValue::Expression(b)) => a.is_equivalent(b),
             _ => false,
+        }
+    }
+
+    /// Hashes the value so that equivalent ones have the same hash.
+    fn hash_equivalent(&self, hasher: &mut FxHasher) {
+        std::mem::discriminant(self).hash(hasher);
+        match self {
+            ConstValue::String(value) => value.as_str().hash(hasher),
+            ConstValue::Number(value) => hash_equivalent_number(*value, hasher),
+            ConstValue::Boolean(value) => value.hash(hasher),
+            ConstValue::Expression(value) => value.hash_equivalent(hasher),
+            ConstValue::Null => {}
+            ConstValue::Array(values) => {
+                values.len().hash(hasher);
+                for value in values {
+                    value.hash_equivalent(hasher);
+                }
+            }
+            ConstValue::External(external) => {
+                external.module_name.as_str().hash(hasher);
+                external.name.as_str().hash(hasher);
+            }
         }
     }
 }
@@ -685,7 +767,7 @@ pub struct HostBindingCompilationJob<'a> {
     /// The root unit for host bindings.
     pub root: HostBindingCompilationUnit<'a>,
     /// Next cross-reference ID to allocate.
-    next_xref_id: u32,
+    pub(super) next_xref_id: u32,
     /// Compatibility mode for output.
     pub compatibility_mode: CompatibilityMode,
     /// Template compilation mode (always DomOnly for host bindings).

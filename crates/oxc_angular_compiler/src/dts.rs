@@ -17,15 +17,19 @@
 //! Reference: Angular's `IvyDeclarationDtsTransform` in
 //! `packages/compiler-cli/src/ngtsc/transform/src/declaration.ts`
 
-use crate::component::{ComponentMetadata, HostDirectiveMetadata, R3DependencyMetadata};
+use std::collections::HashMap;
+
+use crate::component::{
+    AngularVersion, ComponentMetadata, HostDirectiveMetadata, R3DependencyMetadata,
+};
 use crate::directive::{R3DirectiveMetadata, R3InputMetadata, ts_string_literal};
 use crate::injectable::InjectableMetadata;
 use crate::ng_module::NgModuleMetadata;
 use crate::pipe::PipeMetadata;
 use crate::service::ServiceMetadata;
 use crate::util::lone_surrogate::{Piece, has_lone_surrogate, pieces};
+use indexmap::IndexMap;
 use oxc_str::Ident;
-use std::collections::HashMap;
 
 /// A `.d.ts` type declaration for an Angular class.
 ///
@@ -54,7 +58,33 @@ pub struct DtsDeclaration {
     /// `IvyDeclarationDtsTransform` `ImportManager` produces.
     /// Populated by the transform, which knows each alias's module;
     /// empty when the members reference no namespace at all.
-    pub namespace_imports: HashMap<String, String>,
+    pub namespace_imports: IndexMap<String, String>,
+}
+
+/// The type argument of the `ɵɵInjectableDeclaration` that types `ɵprov`
+/// (compiler's `createInjectableType`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ProvType {
+    /// `any`, from v22.2.0-next.6 on.
+    Any,
+    /// The class, with `any` for each of its type parameters.
+    Class,
+}
+
+impl ProvType {
+    /// What `version` writes; an unknown one is taken for the latest.
+    pub fn of(version: Option<AngularVersion>) -> Self {
+        if version.is_none_or(|v| v.types_injectables_as_any()) { Self::Any } else { Self::Class }
+    }
+
+    /// The declaration of `ɵprov` for a class with the type `class_type`.
+    fn declaration(self, core_namespace: &str, class_type: &str) -> String {
+        let argument = match self {
+            Self::Any => "any",
+            Self::Class => class_type,
+        };
+        format!("static ɵprov: {core_namespace}.ɵɵInjectableDeclaration<{argument}>;")
+    }
 }
 
 // =============================================================================
@@ -71,7 +101,7 @@ pub fn generate_component_dts(
     metadata: &ComponentMetadata,
     type_argument_count: u32,
     content_query_names: &[String],
-    has_injectable: bool,
+    prov_type: Option<ProvType>,
     ng_content_selectors: &[String],
     accept_types: &HashMap<String, String>,
     host_directive_types: &[String],
@@ -176,10 +206,9 @@ pub fn generate_component_dts(
     let mut members = format!("{fac}\n{cmp}");
 
     // Add ɵprov if @Injectable is also present
-    if has_injectable {
-        members.push_str(&format!(
-            "\nstatic ɵprov: {core_namespace}.ɵɵInjectableDeclaration<{type_with_params}>;"
-        ));
+    if let Some(prov_type) = prov_type {
+        members.push('\n');
+        members.push_str(&prov_type.declaration(core_namespace, &type_with_params));
     }
 
     // Add ngAcceptInputType_* fields for non-signal inputs with transform functions
@@ -188,7 +217,7 @@ pub fn generate_component_dts(
     DtsDeclaration {
         class_name: class_name.to_string(),
         members,
-        namespace_imports: HashMap::new(),
+        namespace_imports: IndexMap::new(),
     }
 }
 
@@ -204,7 +233,7 @@ pub fn generate_component_dts(
 pub fn generate_directive_dts(
     core_namespace: &str,
     metadata: &R3DirectiveMetadata,
-    has_injectable: bool,
+    prov_type: Option<ProvType>,
     accept_types: &HashMap<String, String>,
     host_directive_types: &[String],
 ) -> DtsDeclaration {
@@ -295,10 +324,9 @@ pub fn generate_directive_dts(
 
     let mut members = format!("{fac}\n{dir}");
 
-    if has_injectable {
-        members.push_str(&format!(
-            "\nstatic ɵprov: {core_namespace}.ɵɵInjectableDeclaration<{type_with_params}>;"
-        ));
+    if let Some(prov_type) = prov_type {
+        members.push('\n');
+        members.push_str(&prov_type.declaration(core_namespace, &type_with_params));
     }
 
     // Add ngAcceptInputType_* fields for non-signal inputs with transform functions
@@ -307,7 +335,7 @@ pub fn generate_directive_dts(
     DtsDeclaration {
         class_name: class_name.to_string(),
         members,
-        namespace_imports: HashMap::new(),
+        namespace_imports: IndexMap::new(),
     }
 }
 
@@ -324,7 +352,7 @@ pub fn generate_pipe_dts(
     core_namespace: &str,
     metadata: &PipeMetadata,
     type_argument_count: u32,
-    has_injectable: bool,
+    prov_type: Option<ProvType>,
 ) -> DtsDeclaration {
     let class_name = metadata.class_name.as_str();
     let type_with_params = type_with_parameters(class_name, type_argument_count);
@@ -350,16 +378,15 @@ pub fn generate_pipe_dts(
 
     let mut members = format!("{fac}\n{pipe}");
 
-    if has_injectable {
-        members.push_str(&format!(
-            "\nstatic ɵprov: {core_namespace}.ɵɵInjectableDeclaration<{type_with_params}>;"
-        ));
+    if let Some(prov_type) = prov_type {
+        members.push('\n');
+        members.push_str(&prov_type.declaration(core_namespace, &type_with_params));
     }
 
     DtsDeclaration {
         class_name: class_name.to_string(),
         members,
-        namespace_imports: HashMap::new(),
+        namespace_imports: IndexMap::new(),
     }
 }
 
@@ -376,11 +403,15 @@ pub fn generate_pipe_dts(
 ///
 /// `lists` holds the type reference of each class in `declarations`,
 /// `imports` and `exports` (`Local`, `i1.Dep`).
+///
+/// `T` has the type arguments of a generic class (`Local<any>`), as in the
+/// other declarations. ngtsc writes the bare name for an NgModule
+/// (`typeArgumentCount: 0`), which doesn't type-check (TS2314).
 pub fn generate_ng_module_dts(
     core_namespace: &str,
     metadata: &NgModuleMetadata,
     type_argument_count: u32,
-    has_injectable: bool,
+    prov_type: Option<ProvType>,
     lists: [&[String]; 3],
 ) -> DtsDeclaration {
     let class_name = metadata.class_name.as_str();
@@ -406,16 +437,15 @@ pub fn generate_ng_module_dts(
 
     let mut members = format!("{fac}\n{mod_decl}\n{inj}");
 
-    if has_injectable {
-        members.push_str(&format!(
-            "\nstatic ɵprov: {core_namespace}.ɵɵInjectableDeclaration<{type_with_params}>;"
-        ));
+    if let Some(prov_type) = prov_type {
+        members.push('\n');
+        members.push_str(&prov_type.declaration(core_namespace, &type_with_params));
     }
 
     DtsDeclaration {
         class_name: class_name.to_string(),
         members,
-        namespace_imports: HashMap::new(),
+        namespace_imports: IndexMap::new(),
     }
 }
 
@@ -427,11 +457,12 @@ pub fn generate_ng_module_dts(
 ///
 /// Produces:
 /// - `static ɵfac: {core_namespace}.ɵɵFactoryDeclaration<T, CtorDeps>;`
-/// - `static ɵprov: {core_namespace}.ɵɵInjectableDeclaration<T>;`
+/// - `static ɵprov: {core_namespace}.ɵɵInjectableDeclaration<any>;` (see [`ProvType`])
 pub fn generate_injectable_dts(
     core_namespace: &str,
     metadata: &InjectableMetadata,
     type_argument_count: u32,
+    prov_type: ProvType,
 ) -> DtsDeclaration {
     let class_name = metadata.class_name.as_str();
     let type_with_params = type_with_parameters(class_name, type_argument_count);
@@ -444,15 +475,14 @@ pub fn generate_injectable_dts(
     );
 
     // ɵprov declaration
-    let prov =
-        format!("static ɵprov: {core_namespace}.ɵɵInjectableDeclaration<{type_with_params}>;");
+    let prov = prov_type.declaration(core_namespace, &type_with_params);
 
     let members = format!("{fac}\n{prov}");
 
     DtsDeclaration {
         class_name: class_name.to_string(),
         members,
-        namespace_imports: HashMap::new(),
+        namespace_imports: IndexMap::new(),
     }
 }
 
@@ -470,21 +500,21 @@ pub fn generate_service_dts(
     core_namespace: &str,
     metadata: &ServiceMetadata,
     type_argument_count: u32,
+    prov_type: ProvType,
 ) -> DtsDeclaration {
     let class_name = metadata.class_name.as_str();
     let type_with_params = type_with_parameters(class_name, type_argument_count);
 
     let fac =
         format!("static ɵfac: {core_namespace}.ɵɵFactoryDeclaration<{type_with_params}, never>;");
-    let prov =
-        format!("static ɵprov: {core_namespace}.ɵɵInjectableDeclaration<{type_with_params}>;");
+    let prov = prov_type.declaration(core_namespace, &type_with_params);
 
     let members = format!("{fac}\n{prov}");
 
     DtsDeclaration {
         class_name: class_name.to_string(),
         members,
-        namespace_imports: HashMap::new(),
+        namespace_imports: IndexMap::new(),
     }
 }
 
@@ -516,7 +546,7 @@ fn type_with_parameters(class_name: &str, count: u32) -> String {
 
 /// Shared helper: given an iterator of per-dependency info tuples, produce the
 /// constructor deps type string (`never` or a tuple type like
-/// `[null, {attribute: "title", optional: true}, null]`).
+/// `[null, { attribute: "title"; optional: true; }, null]`).
 ///
 /// Each tuple element is `(attribute_entry, optional, host, self_, skip_self)`.
 /// `attribute_entry` is the pre-formatted `attribute: …` string fragment when
@@ -543,7 +573,7 @@ fn generate_ctor_deps_type(
             if skip_self {
                 entries.push("skipSelf: true".to_string());
             }
-            if entries.is_empty() { None } else { Some(format!("{{ {} }}", entries.join(", "))) }
+            if entries.is_empty() { None } else { Some(format!("{{ {}; }}", entries.join("; "))) }
         })
         .collect();
 
@@ -560,15 +590,16 @@ fn generate_ctor_deps_type(
 /// Generate the constructor deps type parameter for `ɵɵFactoryDeclaration`.
 ///
 /// Returns `never` if no dependency has any special flags (attribute, optional, host, self, skipSelf).
-/// Otherwise returns a tuple type like `[null, {attribute: "title", optional: true}, null]`.
+/// Otherwise returns a tuple type like `[null, { attribute: "title"; optional: true; }, null]`.
 fn generate_ctor_deps_type_from_component_deps(deps: Option<&[R3DependencyMetadata]>) -> String {
     match deps {
         None => "never".to_string(),
         Some(deps) => generate_ctor_deps_type(deps.iter().map(|d| {
-            let attribute_entry = d
-                .attribute_name
-                .as_ref()
-                .map(|name| format!("attribute: \"{}\"", escape_dts_string(name.as_str())));
+            // As ngtsc's `createCtorDepType`: the attribute name's literal type.
+            let attribute_entry = d.is_attribute.then(|| match &d.attribute_name {
+                Some(name) => format!("attribute: \"{}\"", escape_dts_string(name.as_str())),
+                None => "attribute: unknown".to_string(),
+            });
             (attribute_entry, d.optional, d.host, d.self_, d.skip_self)
         })),
     }
@@ -579,14 +610,19 @@ fn generate_ctor_deps_type_from_component_deps(deps: Option<&[R3DependencyMetada
 /// Uses the factory module's `R3DependencyMetadata` which is used by directives,
 /// pipes, NgModules, and injectables.
 ///
-/// Returns `never` if no dependency has any special flags (attribute, optional, host, self, skipSelf).
-/// Otherwise returns a tuple type like `[null, {attribute: "title", optional: true}, null]`.
+/// Returns `never` if no dependency has any special flags (attribute, optional, host, self, skipSelf),
+/// or one has no usable token.
+/// Otherwise returns a tuple type like `[null, { attribute: "title"; optional: true; }, null]`.
 fn generate_ctor_deps_type_from_factory_deps(
     deps: Option<&[crate::factory::R3DependencyMetadata]>,
 ) -> String {
     use crate::output::ast::{LiteralValue, OutputExpression};
     match deps {
         None => "never".to_string(),
+        // The `'invalid'` deps of ngtsc, whose factory is `ɵɵinvalidFactory()`.
+        Some(deps) if deps.iter().any(crate::factory::R3DependencyMetadata::is_invalid) => {
+            "never".to_string()
+        }
         Some(deps) => generate_ctor_deps_type(deps.iter().map(|d| {
             // As ngtsc's `createCtorDepType`: the attribute name's literal type.
             let attribute_entry = d.attribute_name_type.as_ref().map(|name| match name {
@@ -614,9 +650,9 @@ fn generate_ctor_deps_type_from_factory_deps(
 ///
 /// Signal inputs do NOT generate these fields (they capture WriteT within the InputSignal type).
 ///
-/// `accept_types` maps input names to that type for transforms defined in the
-/// same file; the rest (imported transforms) fall back to `unknown`, since their
-/// signature isn't visible here.
+/// `accept_types` maps input names to that type (see
+/// `directive::input_transform_types`). A transform whose signature isn't known
+/// takes `unknown`.
 fn generate_input_transform_fields(
     inputs: &[R3InputMetadata],
     accept_types: &HashMap<String, String>,

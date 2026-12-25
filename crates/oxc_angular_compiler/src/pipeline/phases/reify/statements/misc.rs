@@ -1,9 +1,11 @@
 //! Miscellaneous statement generation (listener, animation, pipe, projection, etc.).
 
 use oxc_allocator::{Box, Vec as OxcVec};
+use oxc_diagnostics::OxcDiagnostic;
 use oxc_str::Ident;
 
 use crate::ir::enums::AnimationKind;
+use crate::ir::ops::ListenerOp;
 use crate::output::ast::{
     FnParam, FunctionExpr, LiteralExpr, LiteralValue, OutputExpression, OutputStatement,
 };
@@ -43,13 +45,25 @@ impl GlobalEventTarget {
     }
 }
 
+/// The error Angular's `reify` throws for a listener on a global target it does not know
+/// (`windows` in `(windows:resize)`). An empty target (`(:resize)`) is none.
+pub fn unknown_event_target_error(listener: &ListenerOp<'_>) -> Option<OxcDiagnostic> {
+    let target = listener.event_target.as_ref()?;
+    if target.is_empty() || GlobalEventTarget::from_str(target).is_some() {
+        return None;
+    }
+    Some(OxcDiagnostic::error(format!(
+        "Unexpected global target '{target}' defined for '{}' event. Supported list of global targets: window,document,body.",
+        listener.name
+    )))
+}
+
 /// Creates an ɵɵlistener() call statement with a handler function.
 ///
 /// If an `event_target` is provided (window, document, or body), the listener
 /// will include a resolver function as the third argument to target that global object.
-///
-/// The `use_capture` flag is used for legacy host animation listeners and adds
-/// a fourth boolean argument to the listener call.
+/// With `takes_use_capture` (before v20.0.0-next.3) the instruction has a `useCapture`
+/// argument there, always `false`, and the resolver is the fourth one.
 ///
 /// The `handler_fn_name` parameter sets the name of the handler function expression.
 /// The `consumes_dollar_event` parameter controls whether the `$event` parameter is included.
@@ -59,7 +73,7 @@ pub fn create_listener_stmt_with_handler<'a>(
     name: &Ident<'a>,
     handler_stmts: OxcVec<'a, OutputStatement<'a>>,
     event_target: Option<GlobalEventTarget>,
-    use_capture: bool,
+    takes_use_capture: bool,
     handler_fn_name: Option<&Ident<'a>>,
     consumes_dollar_event: bool,
 ) -> OutputStatement<'a> {
@@ -90,6 +104,12 @@ pub fn create_listener_stmt_with_handler<'a>(
     // Optional global target resolver (e.g., ɵɵresolveWindow, ɵɵresolveDocument, ɵɵresolveBody)
     // These are Angular runtime functions and need the i0. namespace prefix
     if let Some(target) = event_target {
+        if takes_use_capture {
+            args.push(OutputExpression::Literal(Box::new_in(
+                LiteralExpr { value: LiteralValue::Boolean(false), source_span: None },
+                &allocator,
+            )));
+        }
         args.push(OutputExpression::ReadProp(Box::new_in(
             crate::output::ast::ReadPropExpr {
                 receiver: Box::new_in(
@@ -106,20 +126,6 @@ pub fn create_listener_stmt_with_handler<'a>(
                 optional: false,
                 source_span: None,
             },
-            &allocator,
-        )));
-    } else if use_capture {
-        // If we need use_capture but no event_target, add null as placeholder
-        args.push(OutputExpression::Literal(Box::new_in(
-            LiteralExpr { value: LiteralValue::Null, source_span: None },
-            &allocator,
-        )));
-    }
-
-    // Add use_capture flag if true (for host animation listeners)
-    if use_capture {
-        args.push(OutputExpression::Literal(Box::new_in(
-            LiteralExpr { value: LiteralValue::Boolean(true), source_span: None },
             &allocator,
         )));
     }
@@ -425,19 +431,16 @@ pub fn create_animation_binding_stmt<'a>(
 
 /// Creates a control binding call statement (ɵɵcontrol).
 ///
-/// Angular's control update instruction takes no arguments. The `[formField]`
-/// value is written through the regular property instruction, and `ɵɵcontrol()`
-/// performs the form-control synchronization work separately.
+/// Angular's control update instruction takes no arguments since v21.2. The
+/// `[formField]` value is written through the regular property instruction, and
+/// `ɵɵcontrol()` performs the form-control synchronization work separately.
+/// Before, it had the value (see [`crate::ir::ops::ControlArguments`]).
 pub fn create_control_stmt<'a>(
     allocator: &'a oxc_allocator::Allocator,
     core_namespace: &'a str,
+    args: OxcVec<'a, OutputExpression<'a>>,
 ) -> OutputStatement<'a> {
-    create_instruction_call_stmt(
-        allocator,
-        core_namespace,
-        Identifiers::CONTROL,
-        OxcVec::new_in(&allocator),
-    )
+    create_instruction_call_stmt(allocator, core_namespace, Identifiers::CONTROL, args)
 }
 
 /// Creates an ɵɵprojectionDef() call statement from a pre-built R3 def expression.

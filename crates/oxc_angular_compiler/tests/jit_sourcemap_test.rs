@@ -205,3 +205,52 @@ fn jit_sourcemap_line_separator_in_a_template_literal() {
         assert_jit_maps_needles(&source, &["throw new Error", "return items.length"]);
     }
 }
+
+/// The helpers get into the code after it was printed, and the map moves the
+/// lines below them.
+#[test]
+fn jit_sourcemap_below_the_helpers() {
+    let component = component_with_separator("\n");
+    let with_param =
+        component.replace("total(items", "constructor(@Foo() foo: any) {} total(items");
+    for above in [
+        "",
+        "\u{FEFF}",
+        "#!/usr/bin/env node\n",
+        "'use strict';\n",
+        "#!/usr/bin/env node\n'use strict';\n\n",
+        "// detached\n\n",
+        "/* detached\u{2028}on\rfour\nlines */\n\n// not detached\n",
+        "#!/usr/bin/env node\n// detached\n\n",
+        "// not detached\n",
+    ] {
+        for (component, helpers) in [(&component, 1), (&with_param, 2)] {
+            let source = format!("{above}{component}");
+            assert_jit_maps_needles(&source, &["Component }", "throw new Error", NEEDLES[1]]);
+
+            let allocator = Allocator::default();
+            let options =
+                ComponentTransformOptions { sourcemap: true, jit: true, ..Default::default() };
+            let result = transform_angular_file(
+                &allocator,
+                "app.component.ts",
+                &source,
+                Some(&options),
+                None,
+            );
+            // Nothing in the helpers comes from the source.
+            let start = result.code.find("var __decorate = ").expect("the helper");
+            let end = result.code.find("import ").expect("the import");
+            assert_eq!(result.code[start..end].matches("var __").count(), helpers);
+            let lines = js_position(&result.code, start).0..js_position(&result.code, end).0;
+            let json = result.map.expect("map requested");
+            let map = oxc_sourcemap::SourceMap::from_json_string(&json).unwrap();
+            let mapped: Vec<_> = map
+                .get_tokens()
+                .filter(|token| lines.contains(&token.get_dst_line()))
+                .filter(|token| token.get_source_id().is_some())
+                .collect();
+            assert!(mapped.is_empty(), "{mapped:?}\nin\n{}", result.code);
+        }
+    }
+}

@@ -36,10 +36,6 @@ const DOM_ONLY =
   'templates use ɵɵelementStart/ɵɵlistener where a full ngtsc build of a standalone component without directive dependencies emits the DOM-only ɵɵdomElementStart/ɵɵdomListener'
 const COMPONENT_DEPS =
   'dependencies use the local-compilation ɵɵgetComponentDepsFactory(Cmp, imports) where a full ngtsc build lists the resolved dependencies'
-const SELF_DEPENDENCY =
-  'a standalone component without imports that uses its own selector in its template has no `dependencies` where a full ngtsc build lists the component itself (ngtsc local mode omits it too)'
-const SET_CLASS_METADATA_IMPORT =
-  'Oxc keeps the @Inject import because its setClassMetadata references it; ngtsc emits the same reference but TypeScript elision still drops the import (upstream emit bug)'
 const ALIASED_INJECTABLE =
   'an aliased @Injectable compiles to a broken ɵprov under ngtsc — its needsFactory check compares the written decorator name, so the factory (and setClassMetadata) are never emitted; Oxc emits a working ɵfac (issue #507, kept deliberately)'
 
@@ -48,6 +44,15 @@ const NG_MODULE_SCOPE =
 
 const INJECTOR_EXPORTS =
   'ɵinj leaves out an `exports` entry that `declarations` also lists, as a full ngtsc build does (a declaration is a component, directive or pipe, which gives no providers); ngtsc local mode keeps it'
+
+const NEWLINE_COMBINATOR =
+  'a line break in a selector separates two compounds, which are both scoped, where ngtsc scopes only the last one: it splits on spaces only. The Angular CLI prints the selector with a space before ngtsc reads it, so apps built with it have the same styles as with Oxc (issue #175, kept deliberately)'
+
+const ESCAPED_ICU_MARKUP =
+  "the markup in an ICU is the text of the template, where ngtsc takes it from the file: in a string literal with escapes it keeps their backslashes, and the element's title is \\'yes\\' instead of yes (upstream bug)"
+
+const MULTIPLICATION_GROUPING =
+  'the parentheses of `a * (b * c)` stay, where ngtsc loses them: the printer of TypeScript takes `*` for associative and writes `a * b * c`, which has other last digits (0.7 * (0.1 * 3) is 0.21000000000000002, 0.7 * 0.1 * 3 is 0.20999999999999996). It does the same with `&`, `|` and `^`, where the result is equal'
 
 /**
  * Differences every fixture may have, matched against the labels `KnownDifference` uses. A
@@ -60,6 +65,11 @@ export const KNOWN_DIFFERENCES: Record<string, KnownDifference> = {
   'class-metadata/class-metadata-ngmodule': {
     fields: [],
     statements: ['ɵɵsetNgModuleScope(TestableModule)'],
+    reasons: [NG_MODULE_SCOPE],
+  },
+  'providers/full-mode-declarations': {
+    fields: [],
+    statements: ['ɵɵsetNgModuleScope(HighlightModule)'],
     reasons: [NG_MODULE_SCOPE],
   },
   'injector/injector-with-both': {
@@ -86,54 +96,6 @@ export const KNOWN_DIFFERENCES: Record<string, KnownDifference> = {
     fields: ['AnimationsWithOnPushComponent.ɵcmp'],
     reasons: [DOM_ONLY, COMPONENT_DEPS],
   },
-  'class-metadata/class-metadata-injectable': {
-    fields: [],
-    importDiffs: [
-      {
-        type: 'different',
-        moduleSource: '@angular/core',
-        expected: ['Injectable', 'InjectionToken'],
-        actual: ['Inject', 'Injectable', 'InjectionToken'],
-      },
-    ],
-    reasons: [SET_CLASS_METADATA_IMPORT],
-  },
-  'class-metadata/class-metadata-with-inject': {
-    fields: [],
-    importDiffs: [
-      {
-        type: 'different',
-        moduleSource: '@angular/core',
-        expected: ['Component', 'InjectionToken'],
-        actual: ['Component', 'Inject', 'InjectionToken'],
-      },
-    ],
-    reasons: [SET_CLASS_METADATA_IMPORT],
-  },
-  'factory/component-inject-string-token': {
-    fields: [],
-    importDiffs: [
-      {
-        type: 'different',
-        moduleSource: '@angular/core',
-        expected: ['Component'],
-        actual: ['Component', 'Inject', 'Optional', 'Self'],
-      },
-    ],
-    reasons: [SET_CLASS_METADATA_IMPORT],
-  },
-  'full-file/component-with-services': {
-    fields: [],
-    importDiffs: [
-      {
-        type: 'different',
-        moduleSource: '@angular/core',
-        expected: ['Component', 'InjectionToken', 'inject'],
-        actual: ['Component', 'Inject', 'InjectionToken', 'inject'],
-      },
-    ],
-    reasons: [SET_CLASS_METADATA_IMPORT],
-  },
   'edge-cases/aliased-injectable': {
     fields: ['AliasedService.ɵfac'],
     metadataDiffs: ['AliasedService.setClassMetadata'],
@@ -159,20 +121,20 @@ export const KNOWN_DIFFERENCES: Record<string, KnownDifference> = {
     fields: ['HostDirectivesOnPushComponent.ɵcmp'],
     reasons: [DOM_ONLY, COMPONENT_DEPS],
   },
+  'i18n/i18n-icu-markup-in-escaped-literal': {
+    fields: ['I18nIcuEscapedMarkupComponent.ɵcmp'],
+    reasons: [ESCAPED_ICU_MARKUP],
+  },
   'regressions/formfield-alias-repro': {
     fields: ['AppComponent.ɵcmp'],
     reasons: [COMPONENT_DEPS],
   },
-  'templates/dom-only-empty-imports': {
-    fields: ['DomOnlyEmptyImportsComponent.ɵcmp'],
-    reasons: [COMPONENT_DEPS],
+  'regressions/multiplication-grouping': {
+    fields: ['MultiplicationGroupingComponent.ɵcmp'],
+    reasons: [MULTIPLICATION_GROUPING],
   },
-  'templates/dom-only-not-for-default-selector-self-reference': {
-    fields: ['DefaultSelectorComponent.ɵcmp'],
-    reasons: [SELF_DEPENDENCY],
-  },
-  'templates/dom-only-not-for-self-reference': {
-    fields: ['TreeComponent.ɵcmp'],
-    reasons: [SELF_DEPENDENCY],
+  'styles/shadow-css-newline-combinator': {
+    fields: ['NewlineCombinatorComponent.ɵcmp'],
+    reasons: [NEWLINE_COMBINATOR],
   },
 }

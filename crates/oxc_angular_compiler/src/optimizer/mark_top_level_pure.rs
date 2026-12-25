@@ -7,279 +7,95 @@
 //!
 //! ## What Gets Marked
 //!
-//! - Top-level function calls: `foo()`
-//! - Top-level `new` expressions: `new Foo()`
-//! - Variable initializers: `const x = foo()`
+//! Every call and every `new` expression that runs when the module does, at any depth:
+//! - `foo()` and `const x = foo()`
+//! - `const X = { provide: A, useExisting: forwardRef(() => B) }`
+//! - `const x = [bar(new Foo())]`
 //!
 //! ## What Gets Skipped
 //!
-//! - Calls inside functions (not top-level)
-//! - tslib helper calls (`__decorate`, `__param`, etc.)
-//! - Babel helper calls (`_classCallCheck`, etc.)
+//! - Calls inside functions and classes
+//! - tslib helper calls (`__decorate`, `__extends`, etc.), also with a suffix (`__decorate$1`)
+//! - The Babel helper `_defineProperty`
+//! - Calls of a function expression with arguments
 //! - Calls already marked with `/* @__PURE__ */`
 
-use oxc_ast::ast::{Declaration, Expression, Program, Statement, VariableDeclaration};
+use oxc_ast::ast::{CallExpression, Expression, NewExpression};
 
-use super::Edit;
-
-/// tslib helpers that should not be marked as pure.
-/// These are used by TypeScript for decorator metadata and async/await.
+/// The Angular CLI's `tslibHelpers`: TypeScript helpers that should not be marked as pure.
 const TSLIB_HELPERS: &[&str] = &[
+    "__extends",
+    "__assign",
+    "__rest",
     "__decorate",
     "__param",
+    "__esDecorate",
+    "__runInitializers",
+    "__propKey",
+    "__setFunctionName",
     "__metadata",
     "__awaiter",
     "__generator",
     "__exportStar",
     "__values",
     "__read",
-    "__spread",
-    "__spreadArrays",
-    "__spreadArray",
-    "__await",
-    "__asyncGenerator",
-    "__asyncDelegator",
-    "__asyncValues",
-    "__makeTemplateObject",
-    "__importStar",
-    "__importDefault",
-    "__classPrivateFieldGet",
-    "__classPrivateFieldSet",
-    "__classPrivateFieldIn",
-    "__createBinding",
-    "__esDecorate",
-    "__runInitializers",
+    "__privateGet",
+    "__privateSet",
+    "__privateMethod",
+    "__addDisposableResource",
+    "__disposeResources",
 ];
 
-/// Babel helpers that should not be marked as pure.
-const BABEL_HELPERS: &[&str] = &[
-    "_classCallCheck",
-    "_createClass",
-    "_defineProperty",
-    "_extends",
-    "_inherits",
-    "_possibleConstructorReturn",
-    "_getPrototypeOf",
-    "_setPrototypeOf",
-    "_slicedToArray",
-    "_toConsumableArray",
-    "_objectSpread",
-    "_objectSpread2",
-    "_objectWithoutProperties",
-    "_objectWithoutPropertiesLoose",
-    "_assertThisInitialized",
-    "_typeof",
-];
+/// The Angular CLI's `babelHelpers`: Babel helpers that are called for their side effects.
+const BABEL_HELPERS: &[&str] = &["_defineProperty"];
 
-/// The pure annotation string.
-const PURE_ANNOTATION: &str = "/* @__PURE__ */ ";
+/// The Angular CLI's `sideEffectFreeConstructors`: classes whose construction is pure in any
+/// file, also one that is not known to be free of side effects.
+const SIDE_EFFECT_FREE_CONSTRUCTORS: &[&str] = &["InjectionToken"];
 
-/// The pure annotation for IIFEs (uses #__PURE__ format to match Angular's output).
-const PURE_IIFE_ANNOTATION: &str = "/*#__PURE__*/";
-
-/// Transformer that marks top-level calls as pure.
-pub struct MarkTopLevelPureTransformer;
-
-impl MarkTopLevelPureTransformer {
-    /// Create a new pure annotation transformer.
-    pub fn new() -> Self {
-        Self
-    }
-
-    /// Transform the program by collecting edits to add pure annotations.
-    pub fn transform(&self, program: &Program<'_>, source: &str) -> Vec<Edit> {
-        let mut edits = Vec::new();
-
-        for stmt in &program.body {
-            self.visit_top_level_statement(stmt, source, &mut edits);
+/// Whether `name` is a tslib helper, with or without the `$<number>` suffix a bundler adds to a
+/// second copy of it.
+fn is_tslib_helper(name: &str) -> bool {
+    let name = match name.split_once('$') {
+        Some((name, suffix))
+            if !suffix.is_empty() && suffix.bytes().all(|byte| byte.is_ascii_digit()) =>
+        {
+            name
         }
+        Some(_) => return false,
+        None => name,
+    };
+    TSLIB_HELPERS.contains(&name)
+}
 
-        edits
-    }
-
-    /// Visit a top-level statement.
-    fn visit_top_level_statement(&self, stmt: &Statement<'_>, source: &str, edits: &mut Vec<Edit>) {
-        match stmt {
-            // Expression statement: foo();
-            Statement::ExpressionStatement(expr_stmt) => {
-                self.maybe_mark_expression(&expr_stmt.expression, source, edits);
-            }
-
-            // Variable declaration: const x = foo();
-            Statement::VariableDeclaration(var_decl) => {
-                self.visit_variable_declaration(var_decl, source, edits);
-            }
-
-            // Export default: export default foo();
-            Statement::ExportDefaultDeclaration(export) => {
-                if let oxc_ast::ast::ExportDefaultDeclarationKind::CallExpression(call) =
-                    &export.declaration
-                {
-                    self.maybe_mark_call_expression(call, source, edits);
-                }
-            }
-
-            // Export declaration: export const x = foo();
-            Statement::ExportDeclaration(export) => {
-                if let Declaration::VariableDeclaration(var_decl) = &export.declaration {
-                    self.visit_variable_declaration(var_decl, source, edits);
-                }
-            }
-
-            _ => {}
+/// Whether a call outside of any function or class may be marked as pure.
+pub(super) fn is_markable_call(call: &CallExpression<'_>) -> bool {
+    match call.callee.without_parentheses() {
+        // An IIFE with arguments fills them in, like the ones of enums and namespaces.
+        Expression::FunctionExpression(_) | Expression::ArrowFunctionExpression(_) => {
+            call.arguments.is_empty()
         }
-    }
-
-    /// Visit a variable declaration.
-    fn visit_variable_declaration(
-        &self,
-        var_decl: &VariableDeclaration<'_>,
-        source: &str,
-        edits: &mut Vec<Edit>,
-    ) {
-        for decl in &var_decl.declarations {
-            if let Some(init) = &decl.init {
-                self.maybe_mark_expression(init, source, edits);
-            }
+        Expression::Identifier(id) => {
+            !is_tslib_helper(&id.name) && !BABEL_HELPERS.contains(&id.name.as_str())
         }
-    }
-
-    /// Maybe mark an expression with a pure annotation.
-    fn maybe_mark_expression(&self, expr: &Expression<'_>, source: &str, edits: &mut Vec<Edit>) {
-        match expr {
-            Expression::CallExpression(call) => {
-                self.maybe_mark_call_expression(call, source, edits);
-            }
-            Expression::NewExpression(new_expr) => {
-                self.maybe_mark_new_expression(new_expr, source, edits);
-            }
-            Expression::ParenthesizedExpression(paren) => {
-                // Check inner expression
-                self.maybe_mark_expression(&paren.expression, source, edits);
-            }
-            Expression::SequenceExpression(seq) => {
-                // Mark the last expression in the sequence if it's a call/new
-                if let Some(last) = seq.expressions.last() {
-                    self.maybe_mark_expression(last, source, edits);
-                }
-            }
-            Expression::ConditionalExpression(cond) => {
-                // Mark both branches if they're calls
-                self.maybe_mark_expression(&cond.consequent, source, edits);
-                self.maybe_mark_expression(&cond.alternate, source, edits);
-            }
-            Expression::LogicalExpression(logical) => {
-                // Mark the right side if it's a call
-                self.maybe_mark_expression(&logical.right, source, edits);
-            }
-            _ => {}
-        }
-    }
-
-    /// Maybe mark a call expression with a pure annotation.
-    fn maybe_mark_call_expression(
-        &self,
-        call: &oxc_ast::ast::CallExpression<'_>,
-        source: &str,
-        edits: &mut Vec<Edit>,
-    ) {
-        // Skip if already marked as pure
-        if self.is_already_marked_pure(call.span.start, source) {
-            return;
-        }
-
-        // Skip helper functions
-        if let Some(name) = self.get_callee_name(call) {
-            if TSLIB_HELPERS.contains(&name) || BABEL_HELPERS.contains(&name) {
-                return;
-            }
-        }
-
-        // Check if this is an IIFE
-        if self.is_iife(call) {
-            // Only mark IIFEs with no arguments as pure
-            // IIFEs with arguments might have side effects via those arguments
-            if call.arguments.is_empty() {
-                edits.push(Edit::insert(call.span.start, PURE_IIFE_ANNOTATION.to_string()));
-            }
-            return;
-        }
-
-        // Add pure annotation
-        edits.push(Edit::insert(call.span.start, PURE_ANNOTATION.to_string()));
-    }
-
-    /// Maybe mark a new expression with a pure annotation.
-    fn maybe_mark_new_expression(
-        &self,
-        new_expr: &oxc_ast::ast::NewExpression<'_>,
-        source: &str,
-        edits: &mut Vec<Edit>,
-    ) {
-        // Skip if already marked as pure
-        if self.is_already_marked_pure(new_expr.span.start, source) {
-            return;
-        }
-
-        // Add pure annotation
-        edits.push(Edit::insert(new_expr.span.start, PURE_ANNOTATION.to_string()));
-    }
-
-    /// Check if a position is already marked with /* @__PURE__ */.
-    fn is_already_marked_pure(&self, position: u32, source: &str) -> bool {
-        let pos = position as usize;
-        if pos < 15 {
-            return false;
-        }
-
-        // Look backwards for the annotation
-        let before = &source[..pos];
-        let trimmed = before.trim_end();
-        trimmed.ends_with("/* @__PURE__ */") || trimmed.ends_with("/*@__PURE__*/")
-    }
-
-    /// Get the callee function name.
-    fn get_callee_name<'a>(&self, call: &'a oxc_ast::ast::CallExpression<'a>) -> Option<&'a str> {
-        match &call.callee {
-            Expression::Identifier(ident) => Some(ident.name.as_str()),
-            Expression::StaticMemberExpression(member) => Some(member.property.name.as_str()),
-            _ => None,
-        }
-    }
-
-    /// Check if a call is an IIFE.
-    fn is_iife(&self, call: &oxc_ast::ast::CallExpression<'_>) -> bool {
-        matches!(
-            &call.callee,
-            Expression::FunctionExpression(_)
-                | Expression::ArrowFunctionExpression(_)
-                | Expression::ParenthesizedExpression(_)
-        )
+        _ => true,
     }
 }
 
-impl Default for MarkTopLevelPureTransformer {
-    fn default() -> Self {
-        Self::new()
-    }
+/// Whether a `new` expression is pure whatever file it is in.
+pub(super) fn is_side_effect_free_constructor(expr: &NewExpression<'_>) -> bool {
+    matches!(&expr.callee, Expression::Identifier(id) if SIDE_EFFECT_FREE_CONSTRUCTORS.contains(&id.name.as_str()))
 }
 
 #[cfg(test)]
 mod tests {
     use oxc_allocator::Allocator;
-    use oxc_parser::Parser;
-    use oxc_span::SourceType;
 
-    use super::*;
-    use crate::optimizer::apply_edits;
+    use crate::optimizer::{OptimizeOptions, optimize};
 
     fn transform(code: &str) -> String {
-        let allocator = Allocator::default();
-        let source_type = SourceType::mjs();
-        let result = Parser::new(&allocator, code, source_type).parse();
-        let transformer = MarkTopLevelPureTransformer::new();
-        let edits = transformer.transform(&result.program, code);
-        apply_edits(code, edits)
+        let options = OptimizeOptions { mark_pure: true, ..OptimizeOptions::default() };
+        optimize(&Allocator::default(), code, "x.mjs", options).code
     }
 
     #[test]
@@ -324,5 +140,64 @@ mod tests {
         let code = "const x = i0.ɵɵdefineComponent({});";
         let result = transform(code);
         assert!(result.contains("/* @__PURE__ */"));
+    }
+
+    /// Every call and `new` that runs with the module, however deep: a `forwardRef()` in a
+    /// provider would otherwise keep the class it names.
+    #[test]
+    fn marks_nested_calls() {
+        for (code, expected) in [
+            (
+                "const X = { provide: A, useExisting: forwardRef(() => B) };",
+                "const X = { provide: A, useExisting: /* @__PURE__ */ forwardRef(() => B) };",
+            ),
+            (
+                "const y = [a().b(new C(`${d()}`))];",
+                "const y = [/* @__PURE__ */ a().b(/* @__PURE__ */ new C(`${/* @__PURE__ */ d()}`))];",
+            ),
+            ("if (e) { f(); }", "if (e) { /* @__PURE__ */ f(); }"),
+            ("export default new X();", "export default /* @__PURE__ */ new X();"),
+            ("const a = (0, foo)(b);", "const a = /* @__PURE__ */ (0, foo)(b);"),
+            ("(function (x) {})(foo());", "(function (x) {})(/* @__PURE__ */ foo());"),
+        ] {
+            assert_eq!(transform(code), expected);
+        }
+        for code in [
+            "const f = (x = foo()) => { bar(); };",
+            "class Z extends mixin() { [key()] = 1; static x = foo(); }",
+            "const o = { get a() { return foo(); } };",
+        ] {
+            assert_eq!(transform(code), code);
+        }
+    }
+
+    /// Called for their side effects, also under the name a bundler gives a second copy.
+    #[test]
+    fn keeps_helpers_impure() {
+        for code in [
+            "__extends(A, B);",
+            "__extends$1(A, B);",
+            "const r = __rest(a, ['b']);",
+            "__decorate$12([d], A.prototype, 'x', void 0);",
+            "__setFunctionName(A, 'x');",
+            "_defineProperty(A, 'x', 1);",
+        ] {
+            assert_eq!(transform(code), code);
+        }
+        // not suffixes of a second copy
+        for code in ["__extends$a(A, B);", "__extends$1$2(A, B);", "__extends$(A, B);"] {
+            assert_eq!(transform(code), format!("/* @__PURE__ */ {code}"));
+        }
+    }
+
+    /// `new InjectionToken()` is pure in any file, also one that may have side effects.
+    #[test]
+    fn marks_injection_tokens_in_any_file() {
+        let options = OptimizeOptions { mark_injection_tokens: true, ..OptimizeOptions::default() };
+        let code = "const t = new InjectionToken('a', { factory: () => new InjectionToken('b') }); const u = [new InjectionToken('c'), new Foo(), bar()];";
+        assert_eq!(
+            optimize(&Allocator::default(), code, "x.mjs", options).code,
+            "const t = /* @__PURE__ */ new InjectionToken('a', { factory: () => new InjectionToken('b') }); const u = [/* @__PURE__ */ new InjectionToken('c'), new Foo(), bar()];"
+        );
     }
 }

@@ -191,12 +191,28 @@ fn zero_width_space_and_next_line_between_tokens_are_errors() {
     }
 }
 
-/// ngtsc adds `import * as i1 from './other'` and writes `i1.Other`; oxc
-/// writes `unknown` for any type that names another module (see `dts_type.rs`).
+/// A type of another module is an export of `import * as i1`, which the
+/// declaration's namespace imports list.
 #[test]
-fn other_module_types_are_unknown() {
-    let cases: Vec<(&str, &str)> = OTHER_MODULE.iter().map(|(ty, _)| (*ty, "unknown")).collect();
-    check(&cases);
+fn other_module_types_are_imported() {
+    check(OTHER_MODULE);
+    let source = SOURCE.replace("%TYPE%", "Other | ToSignalOptions<S>");
+    let allocator = Allocator::default();
+    let result = transform_angular_file(&allocator, "t.ts", &source, None, None);
+    let imports = &result.dts_declarations.iter().find(|d| d.class_name == "T").unwrap();
+    let mut imports: Vec<_> =
+        imports.namespace_imports.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect();
+    imports.sort_unstable();
+    assert_eq!(
+        imports,
+        [("i0", "@angular/core"), ("i1", "./other"), ("i2", "@angular/core/rxjs-interop")]
+    );
+}
+
+/// ngtsc writes the value of a computed name as it is, without an import.
+#[test]
+fn a_member_named_by_a_value_of_another_module_is_unknown() {
+    check(&[("{ [Other.key]: 1 }", "unknown")]);
 }
 
 /// ngtsc throws "Unable to emit import type" and aborts the whole build.
@@ -413,8 +429,9 @@ export class Dir {{
 }
 
 /// An alias of another module (`import R = require('./other')`, or of an
-/// import) follows the rule for other modules: `unknown`. ngtsc 22.1.7 writes
-/// the bare name there (`Other`, `T`), which doesn't resolve in its `.d.ts`.
+/// import) is `i1.X` when it names an export of a namespace import, and
+/// `unknown` otherwise. ngtsc 22.1.7 writes the bare name there (`Other`,
+/// `T`), which doesn't resolve in its `.d.ts`.
 /// An alias of `@angular/core`, through a namespace import or
 /// `import Core = require('@angular/core')`, becomes `i0.X` (ngtsc: the bare
 /// `Signal<number>`, equally unresolved; it throws on a `require` declared in
@@ -431,7 +448,7 @@ fn import_equals_aliases_of_other_modules_and_globals() {
         (
             "import * as o from './other';\nimport {Inner} from './other';\nimport N = o.Inner;\nimport M = Inner;\nimport K = o;\n",
             &["N.T", "M.T", "K.Other", "K.Inner.T"],
-            &["unknown", "unknown", "unknown", "unknown"],
+            &["unknown", "unknown", "i1.Other", "unknown"],
         ),
         (
             "import * as ng from '@angular/core';\nimport S = ng.Signal;\nimport Core = ng;\n",
@@ -590,7 +607,7 @@ fn namespace_member_aliases_of_other_modules_and_globals() {
     let cases = [
         ("NS.Core.ElementRef", "i0.ElementRef"),
         ("NS.CoreE", "i0.ElementRef"),
-        ("NS.Oth.Foo", "unknown"),
+        ("NS.Oth.Foo", "i1.Foo"),
         ("NS.OthT", "unknown"),
         ("NS.NF", "Intl.NumberFormat"),
         ("NS.EA.A", "En.A"),

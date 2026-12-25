@@ -27,6 +27,15 @@ use crate::pipeline::compilation::{ComponentCompilationJob, HostBindingCompilati
 pub fn specialize_style_bindings(job: &mut ComponentCompilationJob<'_>) {
     let allocator = job.allocator;
 
+    // `class.foo="{{ x }}"`, which the parser accepts.
+    let has_interpolated_class = job.all_views().flat_map(|view| view.update.iter()).any(|op| {
+        matches!(op, UpdateOp::Binding(binding) if binding.kind == BindingKind::ClassName
+            && matches!(*binding.expression, IrExpression::Interpolation(_)))
+    });
+    if has_interpolated_class {
+        job.emit_error("Unexpected interpolation in ClassName binding");
+    }
+
     // Process root view
     specialize_in_view(&mut job.root.update, &allocator);
 

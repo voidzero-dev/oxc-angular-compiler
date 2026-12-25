@@ -407,7 +407,7 @@ fn generate_cmp_definition<'a>(
     // - For Emulated mode: apply CSS scoping via compileStyles/encapsulate_style
     // - For None/ShadowDom: use styles as-is
     // - If no styles and Emulated: downgrade encapsulation to None
-    let mut has_styles = false;
+    let mut has_styles = !metadata.external_styles.is_empty();
     let mut effective_encapsulation = metadata.encapsulation;
 
     // CSS scoping uses %COMP% as a placeholder that Angular's runtime replaces
@@ -425,6 +425,7 @@ fn generate_cmp_definition<'a>(
                 content_attr,
                 host_attr,
                 options.minify_component_styles,
+                options.component_style_targets,
                 options.angular_version,
             );
             if style.trim().is_empty() {
@@ -477,6 +478,7 @@ fn generate_cmp_definition<'a>(
             ViewEncapsulation::Emulated => 0, // Should not reach here
             ViewEncapsulation::None => 2,
             ViewEncapsulation::ShadowDom => 3,
+            ViewEncapsulation::ExperimentalIsolatedShadowDom => 4,
         };
         entries.push(LiteralMapEntry::new(
             Ident::from("encapsulation"),
@@ -696,6 +698,9 @@ fn generate_constructor_factory<'a>(
     ));
 
     // return new (__ngFactoryType__ || ComponentClass)(deps...);
+    if !deps.is_empty() {
+        statements.push(OutputStatement::TsIgnore);
+    }
     statements.push(OutputStatement::Return(Box::new_in(
         ReturnStatement { value: new_expr, source_span: None },
         &allocator,
@@ -1021,6 +1026,17 @@ fn generate_features_array<'a>(
         features.push(providers_feature);
     }
 
+    // InputTransformsFeature - before v19.1.7, when an input has a transform
+    if angular_version.is_some_and(|v| v.needs_input_transforms_feature())
+        && metadata.inputs.iter().any(|input| input.transform_function.is_some())
+    {
+        features.push(create_angular_fn_ref(
+            allocator,
+            core_namespace,
+            Identifiers::INPUT_TRANSFORMS_FEATURE,
+        ));
+    }
+
     // 2. HostDirectivesFeature - when hostDirectives are defined
     // Must come before InheritDefinitionFeature for correct execution order
     // Format: ɵɵHostDirectivesFeature([directives])
@@ -1052,6 +1068,25 @@ fn generate_features_array<'a>(
             core_namespace,
             Identifiers::NG_ON_CHANGES_FEATURE,
         ));
+    }
+
+    // ControlFeature - when `ɵngControlCreate` is implemented
+    // Format: ɵɵControlFeature('passThroughInput' | null)
+    if let Some(control_create) = &metadata.control_create {
+        let feature =
+            create_angular_fn_ref(allocator, core_namespace, Identifiers::CONTROL_FEATURE);
+        let mut args = OxcVec::new_in(&allocator);
+        args.push(control_create.pass_through_literal(allocator));
+        features.push(OutputExpression::InvokeFunction(Box::new_in(
+            InvokeFunctionExpr {
+                fn_expr: Box::new_in(feature, &allocator),
+                args,
+                pure: false,
+                optional: false,
+                source_span: None,
+            },
+            &allocator,
+        )));
     }
 
     // 5. ExternalStylesFeature - when external stylesheets need to be loaded
@@ -1188,7 +1223,8 @@ fn generate_host_directives_feature<'a>(
 /// references to the module's export, like ngtsc's `toR3Reference`:
 /// `i1.MyDirective` (also for `import { MyDirective as Alias }`), `i1.default`
 /// for a default import, and `i1["s-dir"]` for a string export name. For local
-/// directives, generates bare variable references like `MyDirective`.
+/// directives, generates bare variable references like `MyDirective`. Since
+/// 22.3.2, a class this file has a name for is referred to by it.
 ///
 /// See: packages/compiler/src/render3/view/compiler.ts:689-692
 pub(crate) fn create_directive_reference<'a>(
@@ -1196,26 +1232,29 @@ pub(crate) fn create_directive_reference<'a>(
     directive: &HostDirectiveMetadata<'a>,
     namespace_registry: &mut NamespaceRegistry<'a>,
 ) -> OutputExpression<'a> {
+    if let Some(name) = directive.name_in_file {
+        return name.to_expression(allocator);
+    }
     let export = directive.export_name.unwrap_or(directive.directive);
-    if let Some(ref source_module) = directive.source_module {
-        // Imported directive - use namespace.DirectiveName (e.g., i1.ExternalDir)
-        let namespace = namespace_registry.get_or_assign(source_module);
-        return OutputAstBuilder::export_read(
-            allocator,
-            OutputAstBuilder::variable(allocator, namespace),
-            export,
-        );
-    }
+    // Imported directive - use namespace.DirectiveName (e.g., i1.ExternalDir).
     // `ns.X` whose namespace import has no module to alias: as written.
-    if let Some(namespace) = directive.namespace {
-        return OutputAstBuilder::export_read(
+    let namespace = match &directive.source_module {
+        Some(source_module) => Some(namespace_registry.get_or_assign(source_module)),
+        None => directive.namespace,
+    };
+    let class = match namespace {
+        Some(namespace) => OutputAstBuilder::export_read(
             allocator,
             OutputAstBuilder::variable(allocator, namespace),
             export,
-        );
-    }
-    // No source module - use bare type name (local directive)
-    OutputAstBuilder::variable(allocator, directive.directive)
+        ),
+        // No source module - use bare type name (local directive)
+        None => OutputAstBuilder::variable(allocator, directive.directive),
+    };
+    directive
+        .members
+        .iter()
+        .fold(class, |object, member| OutputAstBuilder::export_read(allocator, object, *member))
 }
 
 /// Create the host directives argument array.
@@ -1236,6 +1275,7 @@ fn create_host_directives_arg<'a>(
         .iter()
         .map(|directive| R3HostDirectiveMetadata {
             directive: create_directive_reference(allocator, directive, namespace_registry),
+            name_in_file: None,
             is_forward_reference: directive.is_forward_reference,
             has_mapping_keys: directive.has_mapping_keys,
             inputs: OxcVec::from_iter_in(directive.inputs.iter().copied(), &allocator),

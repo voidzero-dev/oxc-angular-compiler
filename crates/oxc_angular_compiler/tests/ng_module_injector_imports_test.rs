@@ -46,6 +46,14 @@ fn compile_injectors(path: &str, source: &str, options: &TransformOptions) -> Ve
     injectors(&result.code)
 }
 
+/// The codes of the errors for `source`, whose module ngtsc doesn't compile.
+fn error_codes(source: &str) -> Vec<String> {
+    let allocator = Allocator::default();
+    let result = transform_angular_file(&allocator, "app.ts", source, None, None);
+    assert_eq!(injectors(&result.code), Vec::<String>::new());
+    result.diagnostics.iter().map(|d| d.code.to_string()).collect()
+}
+
 /// The full and the partial `ɵinj` of a module, from its `imports` list
 /// (`None` for no `imports` key).
 fn both(name: &str, imports: Option<&str>) -> [String; 2] {
@@ -213,53 +221,46 @@ export class AliasModule {}
 }
 
 #[test]
-fn an_exported_component_stays_unless_imported_or_declared() {
+fn an_exported_component_is_left_out() {
     // ngtsc drops `Cmp` from `exports` and, as it has no providers, from
     // `imports` too. A component exported without being imported or declared
-    // is an error in ngtsc; Oxc keeps it, as before.
-    assert_injectors(
-        r"
+    // is an error.
+    let source = r"
 import { Component, NgModule } from '@angular/core';
 @Component({ selector: 'c', template: '' }) export class Cmp {}
 @Component({ selector: 'o', template: '' }) export class Orphan {}
-@NgModule({ imports: [Cmp], exports: [Cmp, Orphan] }) export class M {}
-",
-        &[("M", Some("Orphan"))],
-        &TransformOptions::default(),
-    );
+@NgModule({ imports: [Cmp], exports: [Cmp] }) export class M {}
+";
+    assert_injectors(source, &[("M", None)], &TransformOptions::default());
+    assert_eq!(error_codes(&source.replace("exports: [Cmp]", "exports: [Orphan]")), ["NG6004"]);
 }
 
 #[test]
-fn a_component_that_is_not_standalone_stays() {
-    // ngtsc fails here (-992011: not standalone, can't be imported). Oxc
-    // keeps such a component, alone or in a list, as before. `Dir` is left
-    // out.
-    assert_injectors(
+fn a_component_that_is_not_standalone_is_an_error() {
+    // Alone or in a list.
+    let codes = error_codes(
         r"
 import { Component, Directive, NgModule } from '@angular/core';
 @Component({ selector: 'l', template: '', standalone: false }) export class LocalNonStd {}
 @Directive({ selector: '[d]' }) export class Dir {}
 @NgModule({ imports: [LocalNonStd, [Dir, LocalNonStd]] }) export class M {}
 ",
-        &[("M", Some("LocalNonStd,LocalNonStd"))],
-        &TransformOptions::default(),
     );
+    assert_eq!(codes, ["NG2011", "NG2011"]);
 }
 
 #[test]
 fn what_is_not_known_to_be_a_directive_or_pipe_stays() {
-    // A decorator not imported from `@angular/core`, an imported class (no
-    // cross-file analysis), a `forRoot()` call, a const list, a spread and
-    // a `forwardRef` that is not Angular's all stay as written.
+    // An imported class (no cross-file analysis), a `forRoot()` call, a const
+    // list, a spread and a `forwardRef` that is not Angular's all stay as
+    // written.
     assert_injectors(
         r"
 import { NgModule } from '@angular/core';
-import { Directive } from './my-decorators';
 import { forwardRef } from './my-forward-ref';
 import { ImportedDir, RouterModule, LIST } from './lib';
-@Directive({ selector: '[x]' }) export class NotAngular {}
 @NgModule({
-  imports: [NotAngular, ImportedDir, RouterModule.forRoot([]), LIST, ...LIST, forwardRef(() => NotAngular)],
+  imports: [ImportedDir, RouterModule.forRoot([]), LIST, ...LIST, forwardRef(() => ImportedDir)],
   exports: [ImportedDir, Unknown],
 })
 export class M {}
@@ -267,17 +268,67 @@ export class M {}
         &[(
             "M",
             Some(
-                "NotAngular,ImportedDir,RouterModule.forRoot([]),LIST,...LIST,forwardRef(()=>NotAngular),ImportedDir,Unknown",
+                "ImportedDir,RouterModule.forRoot([]),LIST,...LIST,forwardRef(()=>ImportedDir),ImportedDir,Unknown",
             ),
         )],
         &TransformOptions::default(),
     );
+    // A decorator not imported from `@angular/core` makes no directive.
+    let codes = error_codes(
+        r"
+import { NgModule } from '@angular/core';
+import { Directive } from './my-decorators';
+@Directive({ selector: '[x]' }) export class NotAngular {}
+@NgModule({ imports: [NotAngular] }) export class M {}
+",
+    );
+    assert_eq!(codes, ["NG6002"]);
 }
 
 #[test]
-fn a_module_in_a_function_keeps_its_lists() {
-    // A nested class could name a binding of its function, which the file's
-    // top-level classes don't show, so its lists stay as written.
+fn the_lists_of_a_module_in_a_function_or_namespace() {
+    // The names are those of the function or namespace.
+    let source = r"
+import { Component, Directive, NgModule, forwardRef } from '@angular/core';
+@Directive({ selector: '[d]' }) export class D {}
+@Component({ selector: 'c', template: '' }) export class Shadowed {}
+export function make() {
+  @Directive({ selector: '[a]' }) class A {}
+  @NgModule({}) class Shadowed {}
+  @NgModule({ providers: [] }) class Prov {}
+  @Component({ selector: 'n', template: '', imports: [A] }) class None {}
+  @Component({ selector: 'p', template: '', imports: [Prov] }) class Has {}
+  const PART = [A, Shadowed];
+  const ALL = [Shadowed, Prov];
+  @NgModule({ imports: [A, None, Has, Shadowed, D], exports: [A, None, Prov] }) class M1 {}
+  @NgModule({ imports: [...PART, ...ALL, ALL], exports: PART }) class M2 {}
+  @NgModule({ imports: [forwardRef(() => Later), forwardRef(() => LaterD)] }) class M3 {}
+  @NgModule({}) class Later {}
+  @Directive({}) class LaterD {}
+}
+export namespace N {
+  @NgModule({ imports: [D] }) export class M {}
+}
+";
+    assert_module_imports(
+        "app.ts",
+        source,
+        &[
+            ("Shadowed", None),
+            ("Prov", None),
+            ("M1", Some("Has,Shadowed,Prov")),
+            ("M2", Some("Shadowed,ALL,ALL,Shadowed")),
+            ("M3", Some("forwardRef(()=>Later)")),
+            ("Later", None),
+            ("M", None),
+        ],
+        &options(CompilationMode::Full),
+    );
+}
+
+#[test]
+fn a_module_in_a_function_leaves_out_a_directive() {
+    // As ngtsc 22.3.4 does.
     let got = compile_injectors(
         "app.ts",
         r"
@@ -290,7 +341,7 @@ export function make() {
 ",
         &options(CompilationMode::Full),
     );
-    assert_eq!(got, vec!["/*@__PURE__*/i0.ɵɵdefineInjector({imports:[D]})".to_string()]);
+    assert_eq!(got, vec!["/*@__PURE__*/i0.ɵɵdefineInjector({})".to_string()]);
 }
 
 /// The ngtsc case of standalone components with and without providers, in
@@ -465,27 +516,94 @@ const MODS2 = [StandaloneDir, LocalMod];
     );
 }
 
+/// ngtsc reads the metadata and its lists in parentheses and `as` casts too
+/// (`unwrapExpression`).
+#[test]
+fn wrapped_lists_are_read() {
+    assert_injectors(
+        r"
+import { Directive, NgModule } from '@angular/core';
+@Directive({ selector: '[d]' }) export class D {}
+@NgModule({}) export class M {}
+@NgModule({ imports: ([]), exports: [] as any }) export class A {}
+@NgModule({ imports: ([M, D]) }) export class B {}
+@NgModule({ imports: [M, D] as any }) export class C {}
+@NgModule({ imports: ([[M, D]]) } as any) export class E {}
+@NgModule({ exports: ([M] as any) }) export class F {}
+",
+        &[
+            ("M", None),
+            ("A", None),
+            ("B", Some("M")),
+            ("C", Some("M")),
+            ("E", Some("M")),
+            ("F", Some("M")),
+        ],
+        &TransformOptions::default(),
+    );
+}
+
+#[test]
+fn lists_with_a_value_are_written_like_ngtsc() {
+    // A member of an object or a condition, by the classes its value holds.
+    // `Early` exists when the injector is created, so it needs no `forwardRef`;
+    // for `Late` ngtsc writes `[Late]`, which reads it too early.
+    assert_module_imports(
+        "app.ts",
+        r"
+import { Component, Directive, NgModule, forwardRef } from '@angular/core';
+@NgModule({}) export class Early {}
+@NgModule({ providers: [] }) export class P {}
+@Component({ selector: 'a', template: '' }) export class Bare {}
+@Component({ selector: 'b', template: '', imports: [P] }) export class WithProviders {}
+@Directive({ selector: '[d]' }) export class Dir {}
+const OBJ = { list: [Early, Bare, Dir], M: Early, d: Dir, nested: { l: [WithProviders] } };
+const cond = true;
+@NgModule({ imports: [OBJ.list, OBJ.M, OBJ.d, OBJ.nested.l] }) export class M1 {}
+@NgModule({ imports: [...OBJ.list], exports: [OBJ.list] }) export class M2 {}
+@NgModule({ imports: [cond ? Early : P, cond && Bare, cond ? [Bare, Early] : []] }) export class M3 {}
+@NgModule({ imports: [cond ? Bare : Early] }) export class M4 {}
+@NgModule({ imports: [forwardRef(() => [Early, Dir])] }) export class M5 {}
+@NgModule({ imports: [forwardRef(() => [Late, Dir])] }) export class M6 {}
+@NgModule({}) export class Late {}
+",
+        &[
+            ("Early", None),
+            ("P", None),
+            ("M1", Some("Early,OBJ.M,OBJ.nested.l")),
+            ("M2", Some("Early,Early")),
+            ("M3", Some("(cond?Early:P),Early")),
+            ("M4", None),
+            ("M5", Some("Early")),
+            ("M6", Some("forwardRef(()=>[Late,Dir])")),
+            ("Late", None),
+        ],
+        &TransformOptions::default(),
+    );
+}
+
 #[test]
 fn a_component_whose_providers_cannot_be_read_keeps_its_entry() {
-    // ngtsc reads `mods()` and `FLAG`, finds no providers and leaves both
-    // lists out (`ɵinj` without `imports`). Oxc can't read either, so the
-    // lists stay as written rather than turning into `[UCmp]` / `[FCmp]`.
+    // ngtsc reads `mods()`, finds no providers and leaves the list out
+    // (`ɵinj` without `imports`). Oxc doesn't read a component of a file it
+    // wasn't given, so that list stays as written.
     assert_module_imports(
         "app.ts",
         r"
 import { Component, Directive, NgModule } from '@angular/core';
+import { Unknown } from './unknown';
 const FLAG = true;
 @Directive({ selector: '[d]' }) export class Dir {}
 @NgModule({}) export class PlainModule {}
 function mods() { return [PlainModule]; }
 @Component({ selector: 'u', template: '', imports: [mods()] }) export class UCmp {}
 @Component({ selector: 'f', template: '', standalone: FLAG }) export class FCmp {}
-const L = [Dir, UCmp];
-const LF = [Dir, FCmp];
-@NgModule({ imports: [...L] }) export class M1 {}
-@NgModule({ imports: [...LF] }) export class M2 {}
+@Component({ selector: 'i', template: '', imports: [Unknown] }) export class ICmp {}
+@NgModule({ imports: [...[Dir, UCmp]] }) export class M1 {}
+@NgModule({ imports: [...[Dir, FCmp]] }) export class M2 {}
+@NgModule({ imports: [...[Dir, ICmp]] }) export class M3 {}
 ",
-        &[("PlainModule", None), ("M1", Some("...L")), ("M2", Some("...LF"))],
+        &[("PlainModule", None), ("M1", None), ("M2", None), ("M3", Some("...[Dir,ICmp]"))],
         &TransformOptions::default(),
     );
 }
@@ -496,7 +614,7 @@ mod cross_file {
     //! declaration files are read too.
 
     use oxc_allocator::Allocator;
-    use oxc_angular_compiler::{TransformOptions, transform_angular_file};
+    use oxc_angular_compiler::{CompilationMode, TransformOptions, transform_angular_file};
     use tempfile::TempDir;
 
     use super::{
@@ -535,6 +653,36 @@ mod cross_file {
     ) -> [String; 2] {
         let path = write(dir, "src/app.ts", source);
         assert_module_imports(path.to_str().unwrap(), source, expected, &cross_file())
+    }
+
+    #[test]
+    fn a_module_in_a_function_leaves_out_imported_directives() {
+        let dir = TempDir::new().unwrap();
+        let far = "import { Directive, NgModule } from '@angular/core';
+@Directive({ selector: '[f]' }) export class FarDir {}
+@NgModule({}) export class FarModule {}
+export const LIST = [FarDir, FarModule];
+";
+        write(&dir, "src/far.ts", far);
+        let source = "import { NgModule } from '@angular/core';
+import { FarDir, FarModule, LIST } from './far';
+import * as far from './far';
+export function make() {
+  @NgModule({ imports: [FarDir, far.FarModule, far.FarDir], exports: [FarDir, FarModule] }) class M1 {}
+  @NgModule({ imports: LIST }) class M2 {}
+}
+export function other() {
+  @NgModule({}) class FarDir {}
+  @NgModule({ imports: [FarDir, far.FarDir] }) class M3 {}
+}
+";
+        let expected = [
+            ("M1", Some("far.FarModule,FarModule")),
+            ("M2", Some("i1.FarModule")),
+            ("FarDir", None),
+            ("M3", Some("FarDir")),
+        ];
+        check_modules(&dir, source, &expected);
     }
 
     /// `node_modules/fakelib`: a package's declaration file.
@@ -586,6 +734,48 @@ import { Directive, Pipe, NgModule, Component } from '@angular/core';
 export const DIRS = [StandaloneDir, StandalonePipe];
 export const MIXED = [StandaloneDir, PlainModule];
 ",
+        );
+    }
+
+    #[test]
+    fn member_lists_of_another_file_are_written_like_ngtsc() {
+        // The classes an object of the other file holds are imported from it,
+        // and `deep.Tip`, a directive read through a re-exported namespace, is
+        // left out.
+        let dir = TempDir::new().unwrap();
+        dep(&dir);
+        write(
+            &dir,
+            "src/objects.ts",
+            r"
+import { NonStdDir, PlainModule, StandaloneCmp, StandaloneDir } from './dep';
+import * as deep from './dep';
+export { deep };
+export const OBJ = { M: PlainModule, list: [PlainModule, StandaloneCmp], d: StandaloneDir };
+",
+        );
+        check_modules(
+            &dir,
+            r"
+import { NgModule, ModuleWithProviders } from '@angular/core';
+import { OBJ, deep } from './objects';
+import * as objects from './objects';
+@NgModule({}) export class Holder {
+  static forRoot(o: any): ModuleWithProviders<Holder> { return { ngModule: Holder, providers: [] }; }
+}
+@NgModule({ imports: [OBJ.M, OBJ.list, OBJ.d] }) export class M1 {}
+@NgModule({ imports: [...objects.OBJ.list] }) export class M2 {}
+@NgModule({ imports: [deep.StandaloneDir, deep.PlainModule], exports: [deep.StandaloneDir] })
+export class M3 {}
+@NgModule({ imports: [Holder.forRoot({ deep })] }) export class M4 {}
+",
+            &[
+                ("Holder", None),
+                ("M1", Some("OBJ.M,i1.PlainModule")),
+                ("M2", Some("i1.PlainModule")),
+                ("M3", Some("deep.PlainModule")),
+                ("M4", Some("Holder.forRoot({deep})")),
+            ],
         );
     }
 
@@ -767,9 +957,9 @@ export class M {}
 
     #[test]
     fn exports_stay_when_the_scope_cannot_be_read() {
-        // Oxc can't read `decls()`, so it doesn't know whether `CmpA` is in
-        // the module's scope: `...EXP` stays as written. ngtsc reads it and
-        // writes `[SharedModule, i1.SharedModule]`.
+        // Oxc can't read `list()`, so it doesn't know whether `CmpA` is in the
+        // module's scope: `...EXP` stays as written. ngtsc can't either
+        // (NG1010). It reads `decls()`.
         let dir = TempDir::new().unwrap();
         write(
             &dir,
@@ -782,25 +972,29 @@ import { Component, Directive, NgModule } from '@angular/core';
 @NgModule({}) export class SharedModule {}
 export const DECLS = [CmpA, DirB];
 export function decls() { return [CmpB]; }
+export function list() { return [CmpB] satisfies any[]; }
 export const EXP = [CmpA, DirB, SharedModule];
 ",
         );
-        check_modules(
-            &dir,
-            r"
-import { NgModule } from '@angular/core';
-import { DECLS, EXP, SharedModule, decls } from './dep';
-@NgModule({ declarations: [...DECLS, decls()], imports: [SharedModule], exports: [...EXP] })
-export class M {}
-",
-            &[("M", Some("SharedModule,...EXP"))],
-        );
+        for (call, imports) in [("list", "...EXP"), ("decls", "i1.SharedModule")] {
+            check_modules(
+                &dir,
+                &format!(
+                    "
+import {{ NgModule }} from '@angular/core';
+import {{ DECLS, EXP, SharedModule, {call} }} from './dep';
+@NgModule({{ declarations: [...DECLS, {call}()], imports: [SharedModule], exports: [...EXP] }})
+export class M {{}}
+"
+                ),
+                &[("M", Some(&format!("SharedModule,{imports}")))],
+            );
+        }
     }
 
     #[test]
-    fn a_component_whose_providers_cannot_be_read_keeps_its_list() {
-        // Oxc can't read `mods()`: `UCmp` may bring in providers, so `...L`
-        // stays as written. ngtsc reads it and leaves the list out.
+    fn a_component_whose_imports_a_function_returns_is_read() {
+        // ngtsc 22.3.3: `ɵɵdefineInjector({})`, as `PlainModule` has no providers.
         let dir = TempDir::new().unwrap();
         write(
             &dir,
@@ -810,6 +1004,36 @@ import { Component, Directive, NgModule } from '@angular/core';
 @Directive({ selector: '[d]' }) export class Dir {}
 @NgModule({}) export class PlainModule {}
 export function mods() { return [PlainModule]; }
+@Component({ selector: 'u', template: '', imports: [mods()] }) export class UCmp {}
+export const L = [Dir, UCmp];
+",
+        );
+        check_modules(
+            &dir,
+            r"
+import { NgModule } from '@angular/core';
+import { L, Dir, UCmp } from './dep';
+@NgModule({ imports: [...L] }) export class M {}
+@NgModule({ imports: [UCmp, Dir] }) export class N {}
+",
+            &[("M", None), ("N", None)],
+        );
+    }
+
+    #[test]
+    fn a_component_whose_providers_cannot_be_read_keeps_its_list() {
+        // Neither Oxc nor ngtsc (NG1010) can read `mods()`, a function with
+        // more than a `return`: `UCmp` may bring in providers, so `...L`
+        // stays as written.
+        let dir = TempDir::new().unwrap();
+        write(
+            &dir,
+            "src/dep.ts",
+            r"
+import { Component, Directive, NgModule } from '@angular/core';
+@Directive({ selector: '[d]' }) export class Dir {}
+@NgModule({}) export class PlainModule {}
+export function mods() { const list = [PlainModule]; return list; }
 @Component({ selector: 'u', template: '', imports: [mods()] }) export class UCmp {}
 export const L = [Dir, UCmp];
 ",
@@ -999,11 +1223,10 @@ export class AppModule {}
     #[test]
     fn components_that_are_not_standalone_stay() {
         // ngtsc fails here (-992011: not standalone, can't be imported). Oxc
-        // keeps such a component from another file, a package or a list, as
-        // before. The directives are left out.
+        // only reports a component of this file or a package. It keeps one
+        // from another file or a list. The directive is left out.
         let dir = TempDir::new().unwrap();
         dep(&dir);
-        fakelib(&dir);
         write(
             &dir,
             "src/list.ts",
@@ -1012,26 +1235,24 @@ export class AppModule {}
         check_modules(
             &dir,
             r"
-import { Component, Directive, NgModule } from '@angular/core';
+import { Directive, NgModule } from '@angular/core';
 import { NonStdCmp } from './dep';
 import { NL } from './list';
-import { LibNonStdCmp, LibDir } from 'fakelib';
-@Component({ selector: 'l', template: '', standalone: false }) export class LocalNonStd {}
 @Directive({ selector: '[d]' }) export class Dir {}
 @NgModule({
-  imports: [NonStdCmp, LibNonStdCmp, LocalNonStd, [Dir, LocalNonStd], [LibDir, LibNonStdCmp], ...NL],
+  imports: [NonStdCmp, [Dir, NonStdCmp], ...NL],
 })
 export class M {}
 ",
-            &[("M", Some("NonStdCmp,LibNonStdCmp,LocalNonStd,LocalNonStd,LibNonStdCmp,NL"))],
+            &[("M", Some("NonStdCmp,NonStdCmp,NL"))],
         );
     }
 
     #[test]
     fn a_component_with_imports_that_cannot_be_read_is_still_known() {
-        // Oxc can't read `mods()`, so `UCmp` stays in the `ɵinj` (ngtsc
-        // reads it and leaves `UCmp` out). `UCmp` is still a known
-        // component: `ACmp` gets its scope, as before.
+        // Neither Oxc nor ngtsc (NG1010) can read `mods()`, a function with
+        // more than a `return`, so `UCmp` stays in the `ɵinj`. `UCmp` is
+        // still a known component: `ACmp` gets its scope.
         let dir = TempDir::new().unwrap();
         write(
             &dir,
@@ -1040,7 +1261,7 @@ export class M {}
 import { Component, Directive, NgModule } from '@angular/core';
 @Directive({ selector: '[d]' }) export class Dir {}
 @NgModule({}) export class PlainModule {}
-export function mods() { return [PlainModule]; }
+export function mods() { const list = [PlainModule]; return list; }
 @Component({ selector: 'u', template: '', imports: [mods()] }) export class UCmp {}
 ",
         );
@@ -1054,9 +1275,9 @@ import { UCmp, Dir } from './dep';
 ",
             &[("M", Some("UCmp"))],
         );
+        let partial: String = partial.chars().filter(|c| !c.is_whitespace()).collect();
         assert!(
-            partial
-                .contains("i0.ɵɵsetComponentScope(ACmp, () => [i1.UCmp, i1.Dir, ACmp], () => []);"),
+            partial.contains(r#"dependencies:[{kind:"component",type:i1.UCmp,selector:"u"}]"#),
             "{partial}"
         );
     }
@@ -1519,9 +1740,8 @@ import { L_CALL, L_LIT, L_CONST, L_NEST } from './dep';
     }
 
     #[test]
-    fn a_class_that_cannot_be_imported_keeps_its_list() {
-        // `Hidden` is not exported: ngtsc fails ("Unable to import class
-        // Hidden"). The list stays as written.
+    fn a_class_that_cannot_be_imported_is_an_error() {
+        // `Hidden` is not exported.
         let dir = TempDir::new().unwrap();
         write(
             &dir,
@@ -1534,15 +1754,24 @@ import { Directive, NgModule, Injectable } from '@angular/core';
 export const HID = [Dir, Hidden];
 ",
         );
-        check_modules(
-            &dir,
-            r"
-import { NgModule } from '@angular/core';
+        let source = "import { NgModule } from '@angular/core';
 import { HID } from './dep';
 @NgModule({ imports: [...HID] }) export class HidModule {}
-",
-            &[("HidModule", Some("...HID"))],
-        );
+";
+        let path = write(&dir, "src/app.ts", source);
+        for mode in [CompilationMode::Full, CompilationMode::Partial] {
+            let options = TransformOptions {
+                compilation_mode: mode,
+                resolve_imported_values: true,
+                ..Default::default()
+            };
+            let allocator = Allocator::default();
+            let path = path.to_str().unwrap();
+            let result = transform_angular_file(&allocator, path, source, Some(&options), None);
+            let [error] = &result.diagnostics[..] else { panic!("{:?}", result.diagnostics) };
+            assert_eq!(error.code.number.as_deref(), Some("NG3004"));
+            assert!(error.message.starts_with("Unable to import class Hidden."), "{error}");
+        }
     }
 
     #[test]
@@ -1576,12 +1805,9 @@ export const i1 = 'user';
     #[test]
     fn a_library_class_is_named_through_its_entry_point() {
         // `@ws/lib` is a workspace library behind a tsconfig path. ngtsc
-        // names `InnerModule` through it, and fails ("Unable to import class
-        // InnerModule") when the entry point doesn't export it: the list
-        // stays as written then.
-        for (exports, expected) in
-            [("LIST, Dir, InnerModule", "i1.InnerModule"), ("LIST, Dir", "...LIST")]
-        {
+        // names `InnerModule` through it, and has an error when the entry
+        // point doesn't export it.
+        for (exports, is_exported) in [("LIST, Dir, InnerModule", true), ("LIST, Dir", false)] {
             let dir = TempDir::new().unwrap();
             write(
                 &dir,
@@ -1607,12 +1833,17 @@ import { LIST } from '@ws/lib';
 ";
             let path = write(&dir, "src/app.ts", source);
             let options = TransformOptions { tsconfig_path: Some(tsconfig), ..cross_file() };
-            assert_module_imports(
-                path.to_str().unwrap(),
-                source,
-                &[("M", Some(expected))],
-                &options,
-            );
+            let path = path.to_str().unwrap();
+            if is_exported {
+                let expected = &[("M", Some("i1.InnerModule"))];
+                assert_module_imports(path, source, expected, &options);
+                continue;
+            }
+            let allocator = Allocator::default();
+            let result = transform_angular_file(&allocator, path, source, Some(&options), None);
+            let errors: Vec<_> =
+                result.diagnostics.iter().map(|e| e.message.lines().next()).collect();
+            assert_eq!(errors, [Some("Unable to import class InnerModule.")]);
         }
     }
 
@@ -1685,5 +1916,44 @@ export class M {}
             .collect();
         assert!(names.contains(&"barrel.ts"), "{:?}", result.dependencies);
         assert!(names.contains(&"dep.ts"), "{:?}", result.dependencies);
+    }
+
+    /// Files compiled with one `ModuleCache` share what is on disk, not the
+    /// text of a file being compiled: `Cmp` brings in what `own.ts` provides,
+    /// which only its compiled text does.
+    #[test]
+    fn a_module_cache_holds_what_is_on_disk() {
+        let own = |provided: &str| {
+            format!(
+                "import {{ NgModule }} from '@angular/core';\n\
+                 import {{ Cmp }} from './cmp';\n\
+                 @NgModule({{ {provided} }}) export class Own {{}}\n\
+                 @NgModule({{ imports: [Cmp] }}) export class M {{}}\n"
+            )
+        };
+        let dir = TempDir::new().unwrap();
+        let own_path = write(&dir, "own.ts", &own(""));
+        write(
+            &dir,
+            "cmp.ts",
+            "import { Component } from '@angular/core';\n\
+             import { Own } from './own';\n\
+             @Component({ standalone: true, imports: [Own], template: '' }) export class Cmp {}\n",
+        );
+        let other = "import { NgModule } from '@angular/core';\n\
+                     import { Cmp } from './cmp';\n\
+                     @NgModule({ imports: [Cmp] }) export class Other {}\n";
+        let other_path = write(&dir, "other.ts", other);
+        let base = TransformOptions {
+            module_cache: Some(oxc_angular_compiler::ModuleCache::default()),
+            ..cross_file()
+        };
+        let check = |path: &std::path::Path, source: &str, expected: &[(&str, Option<&str>)]| {
+            assert_module_imports(path.to_str().unwrap(), source, expected, &base);
+        };
+        check(&other_path, other, &[("Other", None)]);
+        check(&own_path, &own("providers: []"), &[("Own", None), ("M", Some("Cmp"))]);
+        check(&other_path, other, &[("Other", None)]);
+        check(&own_path, &own(""), &[("Own", None), ("M", None)]);
     }
 }

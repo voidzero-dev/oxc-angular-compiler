@@ -6,12 +6,15 @@
  *   resource through an escaped key. Only a missing-resource error sends the
  *   file back through the full resolution; a template syntax error does not.
  * - A file without an Angular decorator is compiled only when it calls a
- *   signal API, which ngtsc gives a `debugName`.
+ *   signal API, which ngtsc gives a `debugName`, or has what a class needs a
+ *   decorator for (NG2007).
  * - JIT `transform` never reads external resources: its output imports them.
  * - The `@ng/component` endpoint compiles with the decorator's
  *   `preserveWhitespaces`, like the full transform.
  * - The first update of a component compiles once: `transform` hands the
  *   endpoint the template and stylesheet URLs it read.
+ * - A component file is compiled once when its inline styles are expected to
+ *   change in preprocessing: they are read and preprocessed first.
  * - One stylesheet edit is preprocessed once per HMR cycle, not once by
  *   `handleHotUpdate`, once by the endpoint, and once by the next transform.
  * - With Vite's `server.hmr: false` (set by Vitest), `transform` emits no HMR
@@ -26,15 +29,20 @@
  *   leaves no import of its file. Serve mode keeps them out of the graph,
  *   and `handleHotUpdate` invalidates every file that read an edited one.
  *   With `server.hmr: false` they join the graph as imports of their
- *   readers, and the watcher event invalidates the readers.
+ *   readers, and the watcher event invalidates the readers. What the compiler
+ *   found out about them is shared by the files compiled together, until one
+ *   changes or nothing is compiled any more.
+ * - No transform makes a source map in a build that writes none.
+ * - The hooks that run for each import or module have a filter, which the
+ *   bundler tests without a call into JavaScript.
  */
 import { EventEmitter } from 'node:events'
 import { mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 
-import type { HmrContext, ModuleNode, Plugin, ServerOptions } from 'vite'
-import { normalizePath, resolveConfig } from 'vite'
+import type { HmrContext, InlineConfig, ModuleNode, Plugin, ServerOptions } from 'vite'
+import { createServer, normalizePath, resolveConfig } from 'vite'
 import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest'
 
 import { angular } from '../vite-plugin/index.js'
@@ -72,13 +80,13 @@ let appDir: string
 
 beforeAll(() => {
   // realpath: Sass canonicalizes loaded URLs (macOS /var -> /private/var).
-  tempDir = realpathSync(mkdtempSync(join(tmpdir(), 'plugin-fast-paths-test-')))
+  tempDir = realpathSync.native(mkdtempSync(join(tmpdir(), 'plugin-fast-paths-test-')))
   appDir = join(tempDir, 'src', 'app')
   mkdirSync(appDir, { recursive: true })
 })
 
 afterAll(() => {
-  rmSync(tempDir, { recursive: true, force: true })
+  rmSync(tempDir, { recursive: true, force: true, maxRetries: 5 })
 })
 
 beforeEach(() => {
@@ -97,7 +105,13 @@ function getAngularPlugin(options: Parameters<typeof angular>[0] = { liveReload:
 function createMockServer() {
   const wsMessages: any[] = []
   return {
-    watcher: { add: vi.fn(), unwatch: vi.fn(), on: vi.fn(), emit: vi.fn() },
+    watcher: {
+      add: vi.fn(),
+      unwatch: vi.fn(),
+      on: vi.fn(),
+      prependListener: vi.fn(),
+      emit: vi.fn(),
+    },
     ws: {
       send(msg: any) {
         wsMessages.push(msg)
@@ -122,6 +136,7 @@ async function setupPlugin(
   plugin: Plugin,
   command: 'serve' | 'build' = 'serve',
   serverHmr?: ServerOptions['hmr'],
+  css?: InlineConfig['css'],
 ) {
   const mockServer = createMockServer()
   await callPluginHook(plugin.config, {}, { command, mode: 'development' })
@@ -132,6 +147,7 @@ async function setupPlugin(
       root: tempDir,
       logLevel: 'silent',
       ...(serverHmr !== undefined && { server: { hmr: serverHmr } }),
+      css,
     },
     command,
   )
@@ -142,7 +158,7 @@ async function setupPlugin(
   return mockServer
 }
 
-async function transform(plugin: Plugin, source: string, path: string) {
+async function transform(plugin: Plugin, source: string, path: string, context: object = {}) {
   if (!plugin.transform || typeof plugin.transform === 'function') {
     throw new Error('Expected plugin transform handler')
   }
@@ -153,7 +169,7 @@ async function transform(plugin: Plugin, source: string, path: string) {
   const watched: string[] = []
   const result = (await plugin.transform.handler.call(
     {
-      error(message: string) {
+      error({ message }: { message: string }) {
         errors.push(message)
       },
       warn(message: string) {
@@ -162,6 +178,7 @@ async function transform(plugin: Plugin, source: string, path: string) {
       addWatchFile(file: string) {
         watched.push(normalizePath(file))
       },
+      ...context,
     } as any,
     source,
     // Vite hands the plugin forward-slash module ids, also on Windows.
@@ -356,17 +373,19 @@ describe('watcher events with server.hmr false (Vitest watch)', () => {
   }
 
   it.each([
-    ['on', true, { template: true, styles: false }, undefined],
-    ['false (Vitest)', true, { template: true, styles: true }, false],
-    ['on', false, { template: false, styles: false }, undefined],
-    ['false (Vitest)', false, { template: true, styles: true }, false],
+    ['on', true, { styles: false }, undefined],
+    ['false (Vitest)', true, { styles: true }, false],
+    ['on', false, { styles: false }, undefined],
+    ['false (Vitest)', false, { styles: true }, false],
   ] as const)(
-    'with server.hmr %s and liveReload %s, the module graph gets %o',
+    'with server.hmr %s and liveReload %s, the module graph gets the template and %o',
     async (_, liveReload, inGraph, serverHmr) => {
       // Vitest finds the tests to re-run, and Vite the cached transforms to
       // drop, through the module graph. With HMR on, a style edge would make
-      // Vite re-execute the component on a style edit, and with liveReload
-      // off a template edge would turn a template edit into a full reload.
+      // Vite re-execute the component on a style edit. A template needs its
+      // edge: Vite reloads for an `.html` file that is no module, and
+      // `handleHotUpdate` ends the update at the template (with liveReload
+      // off, too: see 'should stop the update of a template').
       const { paths, source } = writeStyledComponent(
         appDir,
         `graph-hmr-${serverHmr ?? 'on'}-lr-${liveReload}`,
@@ -376,8 +395,7 @@ describe('watcher events with server.hmr false (Vitest watch)', () => {
       const { watched } = await transform(plugin, source, paths.component)
 
       const template = normalizePath(paths.template)
-      if (inGraph.template) expect(watched).toContain(template)
-      else expect(watched).not.toContain(template)
+      expect(watched).toContain(template)
       const styles = [paths.style, paths.partial].map((p) => normalizePath(p))
       for (const style of styles) {
         if (inGraph.styles) expect(watched).toContain(style)
@@ -499,7 +517,7 @@ describe('transform skips the resource URL parse when no URL is spelled', () => 
     )
 
     expect(errors.length).toBeGreaterThan(0)
-    expect(errors.join('\n')).not.toContain('COMPONENT_RESOURCE_NOT_FOUND')
+    expect(errors.join('\n')).not.toContain('Could not find')
     expect(spies.transformAngularFile).toHaveBeenCalledTimes(1)
     expect(spies.extractComponentUrls).not.toHaveBeenCalled()
   })
@@ -534,6 +552,96 @@ describe('files the compiler read from other modules', () => {
     expect(watched).toContain(normalizePath(join(dir, 'e.ts')))
   })
 
+  it('are not handed to the bundler when Vite builds once', async () => {
+    const dir = join(appDir, 'enum-build-once')
+    mkdirSync(dir, { recursive: true })
+    const enumPath = join(dir, 'e.ts')
+    writeFileSync(enumPath, enumFile)
+    const plugin = getAngularPlugin()
+    await setupPlugin(plugin, 'build')
+    const watchedWith = async (context: object) => {
+      const path = join(dir, 'enum.component.ts')
+      return (await transform(plugin, component, path, context)).watched
+    }
+
+    expect(await watchedWith({ environment: {}, meta: { watchMode: false } })).toEqual([])
+    // `vite build --watch`, and Rolldown without Vite
+    for (const context of [
+      { environment: {}, meta: { watchMode: true } },
+      { meta: { watchMode: false } },
+    ]) {
+      expect(await watchedWith(context)).toContain(normalizePath(enumPath))
+    }
+  })
+
+  describe('are looked up once for the files compiled together', () => {
+    async function setup(name: string, command: 'serve' | 'build') {
+      const dir = join(appDir, `enum-shared-${name}`)
+      mkdirSync(dir, { recursive: true })
+      writeFileSync(join(dir, 'e.ts'), enumFile)
+      const plugin = getAngularPlugin()
+      await setupPlugin(plugin, command)
+      const compile = async () =>
+        (await transform(plugin, component, join(dir, 'enum.component.ts'))).code
+      const edit = (value: number) =>
+        writeFileSync(join(dir, 'e.ts'), `export const enum E { A = ${value} }\n`)
+      const watchChange = () =>
+        callPluginHook(plugin.watchChange, normalizePath(join(dir, 'e.ts')), { event: 'update' })
+      return { plugin, compile, edit, watchChange }
+    }
+
+    it.each(['serve', 'build'] as const)('until one changes (%s)', async (command) => {
+      const { compile, edit, watchChange } = await setup(`change-${command}`, command)
+      expect(await compile()).toContain('v = 1 /* E.A */')
+      edit(22)
+      await watchChange()
+      expect(await compile()).toContain('v = 22 /* E.A */')
+    })
+
+    it('and compiles again what a change overtook', async () => {
+      const { compile, edit, watchChange } = await setup('overtaken', 'serve')
+      const compileFile = spies.transformAngularFile.getMockImplementation() as (
+        ...args: unknown[]
+      ) => Promise<unknown>
+      spies.transformAngularFile.mockImplementationOnce(async (...args: unknown[]) => {
+        const result = await compileFile(...args)
+        edit(22)
+        await watchChange()
+        return result
+      })
+      expect(await compile()).toContain('v = 22 /* E.A */')
+      expect(spies.transformAngularFile).toHaveBeenCalledTimes(2)
+    })
+
+    it('until nothing is compiled any more', async () => {
+      const { compile, edit } = await setup('idle', 'serve')
+      expect(await compile()).toContain('v = 1 /* E.A */')
+      edit(22)
+      // No event tells of the change.
+      await vi.waitFor(async () => expect(await compile()).toContain('v = 22 /* E.A */'), {
+        timeout: 5000,
+        interval: 400,
+      })
+    })
+
+    it('until the end of a build that Vite runs once', async () => {
+      const { compile, edit } = await setup('idle-build', 'build')
+      expect(await compile()).toContain('v = 1 /* E.A */')
+      edit(22)
+      // Longer than the dev server keeps them
+      await new Promise((resolve) => setTimeout(resolve, 600))
+      expect(await compile()).toContain('v = 1 /* E.A */')
+    })
+
+    it('until the next build starts', async () => {
+      const { plugin, compile, edit } = await setup('build-start', 'build')
+      expect(await compile()).toContain('v = 1 /* E.A */')
+      edit(22)
+      await callPluginHook(plugin.buildStart)
+      expect(await compile()).toContain('v = 22 /* E.A */')
+    })
+  })
+
   it('stay out of the module graph in serve mode', async () => {
     const dir = join(appDir, 'enum-serve')
     mkdirSync(dir, { recursive: true })
@@ -552,6 +660,26 @@ describe('files the compiler read from other modules', () => {
     expect(watched).toEqual([])
     const added = server.watcher.add.mock.calls.map(([file]) => normalizePath(file))
     expect(added).toContain(normalizePath(join(dir, 'e.ts')))
+  })
+
+  it('are handed to the watcher once, and again after an event for them', async () => {
+    const dir = join(appDir, 'enum-watch-once')
+    mkdirSync(dir, { recursive: true })
+    writeFileSync(join(dir, 'e.ts'), enumFile)
+    const file = normalizePath(join(dir, 'e.ts'))
+    const plugin = getAngularPlugin()
+    const server = await setupPlugin(plugin, 'serve')
+    const compile = (name: string) => transform(plugin, component, join(dir, name))
+    const added = () =>
+      server.watcher.add.mock.calls.filter(([path]) => normalizePath(path) === file).length
+
+    await compile('a.component.ts')
+    await compile('b.component.ts')
+    expect(added()).toBe(1)
+    // The file may have been deleted: the watcher then drops it.
+    await callPluginHook(plugin.watchChange, file, { event: 'delete' })
+    await compile('a.component.ts')
+    expect(added()).toBe(2)
   })
 
   describe('with server.hmr false (Vitest)', () => {
@@ -633,11 +761,14 @@ describe('files the compiler read from other modules', () => {
     const componentPath = normalizePath(join(dir, 'enum.component.ts'))
     const plugin = getAngularPlugin()
     const server = await setupPlugin(plugin, 'serve')
-    const graph = () => ({
-      getModuleById: vi.fn((id: string) => (id === componentPath ? { id } : null)),
-      invalidateModule: vi.fn(),
+    const environment = () => ({
+      config: {},
+      moduleGraph: {
+        getModuleById: vi.fn((id: string) => (id === componentPath ? { id } : null)),
+        invalidateModule: vi.fn(),
+      },
     })
-    const environments = { client: { moduleGraph: graph() }, edge: { moduleGraph: graph() } }
+    const environments = { client: environment(), edge: environment() }
     Object.assign(server, { environments })
     await transform(plugin, component, componentPath)
 
@@ -825,6 +956,108 @@ describe('files the compiler read from other modules', () => {
   })
 })
 
+describe('the hooks that run for each import or module', () => {
+  it('have a filter, so that the bundler does not call them for each', () => {
+    const unfiltered = angular({ workspaceRoot: tempDir }).flatMap((plugin) =>
+      (['resolveId', 'load', 'transform'] as const)
+        .filter((name) => {
+          const hook = plugin[name]
+          return hook && !(typeof hook === 'object' && 'filter' in hook && hook.filter)
+        })
+        .map((name) => `${plugin.name} ${name}`),
+    )
+    expect(unfiltered).toEqual([])
+  })
+
+  it('still get the update modules of components in a server environment', async () => {
+    const server = await createServer({
+      configFile: false,
+      root: tempDir,
+      logLevel: 'silent',
+      server: { middlewareMode: true, ws: false },
+      optimizeDeps: { noDiscovery: true },
+      plugins: [angular({ workspaceRoot: tempDir })],
+    })
+    try {
+      const { pluginContainer } = server.environments.ssr
+      const id = '/@ng/component?c=src%2Fapp.component.ts%40AppComponent&t=1'
+      const resolved = await pluginContainer.resolveId(id)
+      expect(resolved?.id).toBe(`\0${id}`)
+      expect(await pluginContainer.load(resolved!.id)).toBe('export default undefined;')
+    } finally {
+      await server.close()
+    }
+  })
+})
+
+describe('source maps', () => {
+  // A file for each plugin with a transform that makes a map.
+  const files: Record<string, string> = {
+    '@oxc-angular/vite': `
+      import { Component } from '@angular/core';
+      @Component({ selector: 'app-map', template: '' })
+      export class MapComponent {}
+    `,
+    '@oxc-angular/vite-linker': `
+      import * as i0 from '@angular/core';
+      export class Lib {}
+      Lib.ɵprov = i0.ɵɵngDeclareInjectable({
+        minVersion: '12.0.0', version: '19.0.0', ngImport: i0, type: Lib,
+      });
+    `,
+    '@oxc-angular/vite-optimizer': `export class A {}\nA.x = 1;\n`,
+    '@oxc-angular/vite-downlevel-async': 'export const f = async () => await 1;\n',
+  }
+
+  async function plugins(command: 'serve' | 'build', build: InlineConfig['build'] = {}) {
+    const resolved = await resolveConfig(
+      {
+        configFile: false,
+        root: tempDir,
+        // The optimizer only runs in production builds.
+        mode: 'production',
+        logLevel: 'silent',
+        plugins: [angular({ workspaceRoot: tempDir, zoneless: false })],
+        build,
+      },
+      command,
+    )
+    const environment = { mode: command === 'serve' ? 'dev' : 'build', config: resolved }
+    return Object.entries(files).flatMap(([name, code]) => {
+      const plugin = resolved.plugins.find((plugin) => plugin.name === name)
+      if (!plugin) return []
+      const { handler } = plugin.transform as { handler: Function }
+      const id = normalizePath(join(tempDir, name.endsWith('vite') ? 'map.ts' : 'map.js'))
+      return [Promise.resolve(handler.call({ environment, addWatchFile() {} }, code, id))]
+    })
+  }
+
+  /** The plugins' results: whether each changed the code, and whether it gave a map. */
+  async function maps(...options: Parameters<typeof plugins>) {
+    const results = await Promise.all(await plugins(...options))
+    expect(results.every((result) => typeof result?.code === 'string')).toBe(true)
+    return results.map((result) => !!result.map)
+  }
+
+  it('are not made in a build that writes none', async () => {
+    expect(await maps('build')).toEqual([false, false, false, false])
+    expect(await maps('build', { sourcemap: false })).toEqual([false, false, false, false])
+  })
+
+  it.each([
+    ['build.sourcemap', { sourcemap: true }],
+    ['a hidden map', { sourcemap: 'hidden' }],
+    ['an output of its own', { rolldownOptions: { output: { sourcemap: true } } }],
+    ['one of its outputs', { rolldownOptions: { output: [{}, { sourcemap: 'inline' }] } }],
+  ] as const)('are made in a build with %s', async (_, build) => {
+    expect(await maps('build', build as InlineConfig['build'])).toEqual([true, true, true, true])
+  })
+
+  it('are made by the dev server, whatever a build would write', async () => {
+    expect(await maps('serve')).toEqual([true, true, true])
+  })
+})
+
 describe('a file without an Angular decorator', () => {
   const store = `
     import { signal } from '@angular/core';
@@ -875,6 +1108,22 @@ describe('a file without an Angular decorator', () => {
     )
 
     expect(spies.transformAngularFile).not.toHaveBeenCalled()
+  })
+
+  it('has an undecorated class with Angular features reported', async () => {
+    const message = 'Class is using Angular features but is not decorated.'
+    const cases: [source: string, error: string | null][] = [
+      [`import { Input } from '@angular/core'; export class Base { @Input() a = 1 }`, message],
+      [`export class Base { ngOnInit() {} }`, message],
+      [`export class Base { static ngOnInit() {} }`, null],
+      [`import { Input } from './input'; export class Base { @Input() a = 1 }`, null],
+    ]
+    for (const [source, error] of cases) {
+      const plugin = getAngularPlugin()
+      await setupPlugin(plugin, 'build')
+      const { errors } = await transform(plugin, source, join(appDir, 'base.ts'))
+      expect(errors).toEqual(error === null ? [] : [expect.stringContaining(error)])
+    }
   })
 
   it('has the files the compiler read watched in a build', async () => {
@@ -970,6 +1219,7 @@ describe('@ng/component endpoint template options', () => {
     const server = await setupPlugin(plugin)
     const { code } = await transform(plugin, source, componentPath)
 
+    writeFileSync(templatePath, `${TEMPLATE}<i>c</i>`)
     await hotUpdate(plugin, templatePath, server)
     const body = await requestUpdateModule(server, `${componentPath}@WsComponent`)
     return { code, body }
@@ -1109,5 +1359,184 @@ describe('first HMR update of a component', () => {
     expect(body).toContain('FIRST_STYLE')
     expect(body).toContain('FIRST_LINK')
     expect(spies.compileComponentHmrUpdate).toHaveBeenCalledTimes(1)
+  })
+})
+
+describe('what an HMR update reads of other files', () => {
+  async function setup(name: string, files: Record<string, string>) {
+    const dir = join(appDir, `update-reads-${name}`)
+    mkdirSync(join(dir, 'e'), { recursive: true })
+    const write = (file: string, content: string) => writeFileSync(join(dir, file), content)
+    for (const [file, content] of Object.entries(files)) write(file, content)
+    write('read.component.html', '<p>0</p>')
+    const componentPath = join(dir, 'read.component.ts')
+    const source = `
+      import { Component } from '@angular/core';
+      import { E } from './e';
+      @Component({
+        selector: 'app-read',
+        templateUrl: './read.component.html',
+        providers: [{ provide: 'e', useValue: E.A }],
+      })
+      export class ReadComponent {}
+    `
+    writeFileSync(componentPath, source)
+
+    const plugin = getAngularPlugin()
+    const server = await setupPlugin(plugin)
+    const compile = async () => (await transform(plugin, source, componentPath)).code
+    let edits = 0
+    return {
+      write,
+      compile,
+      report: (file: string, event: 'create' | 'update' | 'delete') =>
+        callPluginHook(plugin.watchChange, normalizePath(join(dir, file)), { event }),
+      /** The update after an edit of the template. */
+      update: async () => {
+        write('read.component.html', `<p>${++edits}</p>`)
+        await hotUpdate(plugin, join(dir, 'read.component.html'), server)
+        const body = await requestUpdateModule(server, `${componentPath}@ReadComponent`)
+        expect(body).toContain(`${edits}`)
+        return body
+      },
+    }
+  }
+
+  const enumOf = (value: number) => `export const enum E { A = ${value} }\n`
+  const read = (value: number) => `useValue:${value}}`
+
+  it('is what the page was compiled with, until an event for one', async () => {
+    const { write, compile, report, update } = await setup('change', {
+      'e.ts': "export { E } from './e/value'\n",
+      'e/value.ts': enumOf(11),
+    })
+    expect(await compile()).toContain(read(11))
+
+    write('e/value.ts', enumOf(22))
+    // Longer than the files of a page load are apart
+    await new Promise((resolve) => setTimeout(resolve, 600))
+    expect(await update()).toContain(read(11))
+    await report('e/value.ts', 'update')
+    expect(await update()).toContain(read(22))
+
+    // The next page load looks at the files again.
+    write('e/value.ts', enumOf(33))
+    await vi.waitFor(async () => expect(await compile()).toContain(read(33)), {
+      timeout: 5000,
+      interval: 400,
+    })
+    expect(await update()).toContain(read(33))
+  })
+
+  it('is of the files that are there after one is created or deleted', async () => {
+    const { write, compile, report, update } = await setup('create', { 'e/index.ts': enumOf(11) })
+    expect(await compile()).toContain(read(11))
+
+    write('e.ts', enumOf(22))
+    await report('e.ts', 'create')
+    expect(await update()).toContain(read(22))
+    rmSync(join(appDir, 'update-reads-create', 'e.ts'))
+    await report('e.ts', 'delete')
+    expect(await update()).toContain(read(11))
+  })
+})
+
+describe('inline styles that preprocessing changes', () => {
+  const component = (name: string, styles: string, template = '<p>a</p>') => `
+import { Component } from '@angular/core';
+const COLOR = 'red';
+@Component({ selector: 'a-${name}', template: '${template}', styles: ${styles} })
+export class ${name} {}
+`
+
+  it('compiles a file with styles of another language once', async () => {
+    const plugin = getAngularPlugin({ inlineStylesExtension: 'scss' })
+    await setupPlugin(plugin, 'build')
+    const source = component(
+      'Nested',
+      "[`.a { .b { color: ${COLOR} } }`, '$c: 1px; .c { top: $c }']",
+      '<style>.t { .u { top: 0 } }</style>',
+    )
+    const path = join(appDir, 'nested-styles.component.ts')
+    const once = await transform(plugin, source, path)
+    expect(once.errors).toEqual([])
+    expect(once.code).toContain('.a[_ngcontent-%COMP%] .b[_ngcontent-%COMP%]')
+    // The styles of its template are only known once it is compiled.
+    expect(spies.transformAngularFile).toHaveBeenCalledTimes(2)
+
+    spies.transformAngularFile.mockClear()
+    const withoutTemplateStyle = source.replace(/<style>.*<\/style>/, '')
+    const first = await transform(plugin, withoutTemplateStyle, path)
+    expect(spies.transformAngularFile).toHaveBeenCalledTimes(1)
+
+    // The same as when the compiler lists the styles.
+    spies.extractComponentUrls.mockResolvedValueOnce({
+      templateUrls: [],
+      styleUrls: [],
+      inlineStyles: [],
+    })
+    const second = await transform(plugin, withoutTemplateStyle, path)
+    expect(spies.transformAngularFile).toHaveBeenCalledTimes(3)
+    expect(first.code).toBe(second.code)
+  })
+
+  it('reads the styles first once a file had some that changed', async () => {
+    const plugin = getAngularPlugin()
+    const prefix = {
+      postcssPlugin: 'prefix',
+      Once(root: any) {
+        root.walkDecls('user-select', (decl: any) => {
+          decl.cloneBefore({ prop: '-webkit-user-select' })
+        })
+      },
+    }
+    await setupPlugin(plugin, 'build', undefined, { postcss: { plugins: [prefix] } })
+    const run = async (name: string, styles: string) => {
+      spies.transformAngularFile.mockClear()
+      spies.extractComponentUrls.mockClear()
+      const { code } = await transform(
+        plugin,
+        component(name, styles),
+        join(appDir, `${name}.component.ts`),
+      )
+      return {
+        prefixed: code.includes('-webkit-user-select'),
+        reads: spies.extractComponentUrls.mock.calls.length,
+        compiles: spies.transformAngularFile.mock.calls.length,
+      }
+    }
+    // Files whose styles stay the same don't pay for the others.
+    expect(await run('Same', "'.a { color: red }'")).toEqual({
+      prefixed: false,
+      reads: 0,
+      compiles: 1,
+    })
+    expect(await run('First', "'.a { user-select: none }'")).toEqual({
+      prefixed: true,
+      reads: 0,
+      compiles: 2,
+    })
+    expect(await run('Second', "['.b { user-select: none }']")).toEqual({
+      prefixed: true,
+      reads: 1,
+      compiles: 1,
+    })
+    expect(await run('Third', "'.a { color: red }'")).toEqual({
+      prefixed: false,
+      reads: 1,
+      compiles: 1,
+    })
+  })
+
+  it('reports a style with an error once', async () => {
+    const plugin = getAngularPlugin({ inlineStylesExtension: 'scss' })
+    await setupPlugin(plugin, 'build')
+    const { errors } = await transform(
+      plugin,
+      component('Broken', "'.a { color: $nope }'"),
+      join(appDir, 'broken-styles.component.ts'),
+    )
+    expect(errors).toHaveLength(1)
+    expect(errors[0]!.match(/Undefined variable/g)).toHaveLength(1)
   })
 })

@@ -6,14 +6,16 @@
 use oxc_allocator::{Allocator, Box, Vec as AllocVec};
 use oxc_ast::ast::{
     BindingPattern, ChainElement, Class, ClassElement, Declaration, Decorator, Expression,
-    ForStatementInit, ForStatementLeft, ObjectPropertyKind, Program, PropertyKey, Statement,
-    TSNamespaceDeclarationBody, TSType, TSTypeName, VariableDeclaration,
+    ForStatementInit, ForStatementLeft, ObjectExpression, ObjectPropertyKind, Program, PropertyKey,
+    Statement, TSNamespaceDeclarationBody, TSType, TSTypeName, VariableDeclaration,
 };
+use oxc_diagnostics::OxcDiagnostic;
 use oxc_span::GetSpan;
 use oxc_str::Ident;
 use rustc_hash::{FxHashMap, FxHashSet};
 
 use crate::component::{ImportMap, NamespaceRegistry, R3DependencyMetadata};
+use crate::diagnostics::{ErrorCode, ng_error};
 use crate::directive::{
     QUERY_APIS, R3InputMetadata, StringConsts, evaluate_string_value, initializer_api_call,
     try_parse_signal_input, try_parse_signal_model, try_parse_signal_output,
@@ -25,6 +27,7 @@ use crate::output::ast::{
 use crate::output::oxc_converter::{
     convert_oxc_expression, convert_plain_properties, is_plain_property, make_raw_source,
 };
+use crate::output::source_map::file_span;
 use crate::util::lone_surrogate::js_str_to_ident;
 
 /// Build the decorators metadata array expression.
@@ -49,10 +52,11 @@ use crate::util::lone_surrogate::js_str_to_ident;
 /// reads (`component/src/handler.ts` passes the compiled `component` map), so
 /// it decides whether resource inlining applies. When its config object
 /// references external resources, upstream rewrites the `args` of EVERY
-/// class decorator literally named `Component` to that same transformed map —
-/// including a second `@Component` the compiler did not take (issue #521).
-/// Decorators spelled differently (`@Cmp` aliases) stay verbatim, matching
-/// upstream's `if (dec.name !== 'Component') return dec;`.
+/// `@Component` of the class to that same transformed map — including a second
+/// one the compiler did not take (issue #521). An alias (`@Cmp`) counts for a
+/// version that goes by the import (see
+/// [`AngularVersion::inlines_resources_of_an_aliased_component`](crate::AngularVersion::inlines_resources_of_an_aliased_component)),
+/// and stays verbatim before.
 pub fn build_decorator_metadata_array<'a>(
     allocator: &'a Allocator,
     decorators: &[&'a Decorator<'a>],
@@ -66,11 +70,14 @@ pub fn build_decorator_metadata_array<'a>(
     // named `Component`: the compiled decorator's config object references
     // external resources (component/src/resources.ts checks the evaluated
     // `component` map for `templateUrl`/`styleUrls`/`styleUrl`/`styles`).
-    let component_source_obj = component_decorator.and_then(|d| match &d.expression {
-        Expression::CallExpression(call) => call.arguments.first().and_then(|a| a.as_expression()),
-        _ => None,
+    let component_source_obj = component_decorator
+        .and_then(crate::directive::class_decorator_config)
+        .filter(|obj| has_resource_property(obj));
+    // The decorators named `Component` by their import, for a version that goes
+    // by it.
+    let imported_component = consts.filter(|consts| {
+        consts.angular_version().is_none_or(|v| v.inlines_resources_of_an_aliased_component())
     });
-    let transform_resources = matches!(component_source_obj, Some(Expression::ObjectExpression(obj)) if has_resource_property(obj));
 
     let mut decorator_entries = AllocVec::new_in(&allocator);
 
@@ -81,7 +88,7 @@ pub fn build_decorator_metadata_array<'a>(
         let type_expr = match &decorator.expression {
             Expression::CallExpression(call) => match &call.callee {
                 Expression::Identifier(id) => Some(OutputExpression::ReadVar(Box::new_in(
-                    ReadVarExpr { name: id.name.into(), source_span: None },
+                    ReadVarExpr { name: id.name.into(), source_span: Some(file_span(id.span)) },
                     &allocator,
                 ))),
                 Expression::StaticMemberExpression(member) => {
@@ -92,7 +99,7 @@ pub fn build_decorator_metadata_array<'a>(
                                 receiver: Box::new_in(receiver, &allocator),
                                 name: member.property.name.into(),
                                 optional: false,
-                                source_span: None,
+                                source_span: Some(file_span(member.span)),
                             },
                             &allocator,
                         ))
@@ -101,7 +108,7 @@ pub fn build_decorator_metadata_array<'a>(
                 _ => None,
             },
             Expression::Identifier(id) => Some(OutputExpression::ReadVar(Box::new_in(
-                ReadVarExpr { name: id.name.into(), source_span: None },
+                ReadVarExpr { name: id.name.into(), source_span: Some(file_span(id.span)) },
                 &allocator,
             ))),
             _ => None,
@@ -114,15 +121,17 @@ pub fn build_decorator_metadata_array<'a>(
         // Add "type" entry
         map_entries.push(LiteralMapEntry::new(Ident::from("type"), type_expr, false));
 
-        // Gate resource inlining on the decorator's written name, matching
-        // Angular's `if (dec.name !== 'Component') return dec;` at the top of
-        // `transformDecoratorResources` — an `@Cmp` alias stays verbatim even
-        // when the compiled decorator (resolved by import) has resources.
-        // Without this, other decorators that happen to use resource-shaped
-        // keys (e.g. `@Inject({ templateUrl: … })`, legal TS even if
-        // nonsensical) would get their literals stripped.
-        let is_component_decorator =
-            get_decorator_name(decorator).is_some_and(|n| n == "Component");
+        // Only a `@Component` gets the inlined resources, as the first check of
+        // Angular's `transformDecoratorResources` says. Without this, other
+        // decorators that happen to use resource-shaped keys (e.g.
+        // `@Inject({ templateUrl: … })`, legal TS even if nonsensical) would
+        // get their literals stripped.
+        let is_component_decorator = match imported_component {
+            Some(consts) => {
+                crate::directive::angular_class_decorator(decorator, consts) == Some("Component")
+            }
+            None => get_decorator_name(decorator).is_some_and(|n| n == "Component"),
+        };
 
         let mut args = AllocVec::new_in(&allocator);
         let mut args_emitted = false;
@@ -132,19 +141,21 @@ pub fn build_decorator_metadata_array<'a>(
         // single object literal rebuilt from the COMPILED decorator's metadata
         // map (`{...dec, args: [createObjectLiteralExpression(newMetadataFields)]}`)
         // — a duplicate `@Component` gets the same transformed args, not its own.
-        if transform_resources
-            && is_component_decorator
-            && let Some(obj) = component_source_obj
-        {
+        if is_component_decorator && let Some(obj) = component_source_obj {
             // ngtsc rebuilds the metadata from its plain properties when it
-            // inlines resources, so methods and accessors are dropped.
-            let mut converted = match obj {
-                Expression::ObjectExpression(o) => {
-                    convert_plain_properties(allocator, o, source_text)
-                }
-                _ => convert_oxc_expression(allocator, obj, source_text),
-            };
+            // inlines resources, so methods, accessors and spreads are dropped.
+            let mut converted = convert_plain_properties(allocator, obj, source_text);
             if let Some(converted) = &mut converted {
+                // They are new properties there: written out, without the comments of the source, and
+                // with keys that come from nowhere.
+                if let OutputExpression::LiteralMap(map) = converted {
+                    map.entries.retain(|entry| !entry.is_spread);
+                    for entry in &mut map.entries {
+                        entry.shorthand = false;
+                        entry.comments = None;
+                        entry.key_span = None;
+                    }
+                }
                 inline_component_resources(&allocator, converted, inlined_template, inlined_styles);
                 // Drop config fields whose value is a template literal with an
                 // unresolvable `${…}` interpolation, matching the AOT `ɵcmp` path
@@ -178,11 +189,12 @@ pub fn build_decorator_metadata_array<'a>(
                     if is_component_decorator
                         && arg_idx == 0
                         && let Some(consts) = consts
+                        && let Expression::ObjectExpression(obj) = expr
                     {
                         drop_unresolvable_template_literal_fields(
                             &allocator,
                             &mut converted,
-                            expr,
+                            obj,
                             consts,
                         );
                     }
@@ -217,7 +229,7 @@ pub fn build_decorator_metadata_array<'a>(
 
 /// Whether a `@Component` metadata object has a resource field that ngtsc
 /// inlines: `templateUrl`, `styleUrl`, `styleUrls` or `styles`.
-fn has_resource_property(obj: &oxc_ast::ast::ObjectExpression<'_>) -> bool {
+fn has_resource_property(obj: &ObjectExpression<'_>) -> bool {
     obj.properties.iter().any(|prop| {
         let ObjectPropertyKind::ObjectProperty(prop) = prop else { return false };
         is_plain_property(prop)
@@ -300,10 +312,10 @@ fn inline_component_resources<'a>(
         map_box.entries.push(build_template_entry(allocator, tpl));
     }
 
-    // Styles are *always* appended at the end (we always delete the pre-existing
-    // `styles`/`styleUrl(s)`, mirroring Angular's unconditional `metadata.delete`
-    // for all three keys before `metadata.set('styles', …)`).
-    if let Some(styles) = inlined_styles {
+    // For a component with `styles` or `styleUrl(s)` (a template's `<style>`
+    // alone sets none), `styles` is appended at the end: Angular deletes all
+    // three keys before `metadata.set('styles', …)`.
+    if let Some(styles) = inlined_styles.filter(|_| has_style_field) {
         let mut style_entries = AllocVec::new_in(&allocator);
         for style in styles {
             // Match Angular's `style.trim().length > 0` filter.
@@ -339,12 +351,9 @@ fn inline_component_resources<'a>(
 fn drop_unresolvable_template_literal_fields<'a>(
     allocator: &'a Allocator,
     converted: &mut OutputExpression<'a>,
-    source: &'a Expression<'a>,
+    obj: &'a ObjectExpression<'a>,
     consts: &StringConsts<'a>,
 ) {
-    let Expression::ObjectExpression(obj) = source else {
-        return;
-    };
     let OutputExpression::LiteralMap(map) = converted else {
         return;
     };
@@ -469,12 +478,14 @@ pub fn build_ctor_params_metadata_in<'a>(
         // references for imported types when constructor dependency info is available.
         let type_expr = build_param_type_expression(
             &allocator,
+            class,
             param,
             namespace_registry,
             import_map,
             &class_type_params,
             local_decls,
-            const_enums_visible.then_some(consts).flatten(),
+            consts,
+            const_enums_visible,
         )
         .unwrap_or_else(|| {
             OutputExpression::Literal(Box::new_in(
@@ -553,7 +564,10 @@ pub fn build_prop_decorators_metadata<'a>(
 /// imported from `@angular/core` by name, under any alias, or through a
 /// namespace import. A signal member (`input()`, `viewChild()`, ...) gets a
 /// synthetic decorator only when it calls Angular's function, imported the
-/// same way (`outputFromObservable` from `@angular/core/rxjs-interop`).
+/// same way (`outputFromObservable` from `@angular/core/rxjs-interop`), and
+/// only for a version that lists such members (see
+/// [`AngularVersion::lists_signal_members_in_class_metadata`](crate::AngularVersion::lists_signal_members_in_class_metadata)),
+/// in a `@Component` or `@Directive`.
 pub fn build_prop_decorators_metadata_in<'a>(
     allocator: &'a Allocator,
     class: &'a Class<'a>,
@@ -572,6 +586,18 @@ pub fn build_prop_decorators_metadata_in<'a>(
         "ContentChildren",
     ];
 
+    // Only the handlers of those two pass an `UndecoratedMetadataExtractor`.
+    let lists_signal_members = consts.is_none_or(|consts| {
+        consts
+            .angular_version()
+            .is_none_or(|version| version.lists_signal_members_in_class_metadata())
+            && class.decorators.iter().any(|decorator| {
+                matches!(
+                    crate::directive::angular_class_decorator(decorator, consts),
+                    Some("Component" | "Directive")
+                )
+            })
+    });
     let mut prop_entries = AllocVec::new_in(&allocator);
 
     for element in &class.body.body {
@@ -645,7 +671,8 @@ pub fn build_prop_decorators_metadata_in<'a>(
         // the AOT `ɵcmp`, which the JIT recompile discards. Mirrors Angular's
         // compiler-cli `initializer_api_transforms` (applied by the Angular CLI in test
         // builds); without it, `setInput`/router-binding fail with NG0315/NG0303/NG0950.
-        if let Some(value) = value
+        if lists_signal_members
+            && let Some(value) = value
             && let Some(decorators_array) = build_initializer_api_prop_decorators(
                 &allocator,
                 value,
@@ -969,19 +996,21 @@ fn string_literal<'a>(allocator: &'a Allocator, value: Ident<'a>) -> OutputExpre
 /// `noValueDeclaration` for a `ConstEnum` symbol, so `type:` is `undefined`.
 /// That holds for one declared in the file and for an import the cross-file
 /// analysis followed to one ([`crate::ImportInfo::is_const_enum`],
-/// [`StringConsts::is_imported_const_enum`]). `const_enum_scope` holds the
-/// file's consts when the class sees the file-scope names (`None` for a
-/// class nested in a function or block).
+/// [`StringConsts::is_imported_const_enum`]). `const_enums_visible` is whether
+/// the class sees the file-scope names (not one nested in a function or
+/// block).
 fn build_param_type_expression<'a>(
     allocator: &'a Allocator,
+    class: &Class<'_>,
     param: crate::util::CtorParam<'_, 'a>,
     namespace_registry: &mut NamespaceRegistry<'a>,
     import_map: &ImportMap<'a>,
     type_params: &FxHashSet<Ident<'a>>,
     local_decls: Option<&LocalDecls<'a>>,
-    const_enum_scope: Option<&StringConsts<'a>>,
+    consts: Option<&StringConsts<'a>>,
+    const_enums_visible: bool,
 ) -> Option<OutputExpression<'a>> {
-    let const_enums_visible = const_enum_scope.is_some();
+    let const_enum_scope = consts.filter(|_| const_enums_visible);
     // Upstream's getConstructorParameters first narrows `T | null` to `T`
     // (typescript.ts); `typeToValue` then requires a bare `TypeReferenceNode`
     // — `(X)`, `X | undefined`, `X | Y`, `typeof`, `this`, primitives are
@@ -1026,8 +1055,11 @@ fn build_param_type_expression<'a>(
         // `import Foo from 'm'`: upstream emits the local name itself (LOCAL
         // with a `defaultImportStatement`), never `i1.default`. The specifier
         // kind matters — `import { default as Foo }` is IMPORTED and emits
-        // `i1.default`, which the named-import path below produces.
-        if import_info.is_default_import {
+        // `i1.default`, which the named-import path below produces. A reused
+        // import is written as in the file too.
+        if import_info.is_default_import
+            || consts.is_some_and(|consts| consts.reuses_import(&path, class))
+        {
             return Some(read_prop_path(
                 allocator,
                 OutputExpression::ReadVar(Box::new_in(
@@ -1084,43 +1116,38 @@ fn build_param_type_expression<'a>(
     {
         return None;
     }
-    Some(read_prop_path(
-        allocator,
-        OutputExpression::ReadVar(Box::new_in(
-            ReadVarExpr { name: leftmost, source_span: None },
-            &allocator,
-        )),
-        &path[1..],
-    ))
+    let source_text = consts.and_then(StringConsts::program).map(|program| program.source_text);
+    crate::util::type_name_to_value_expr(allocator, &type_ref.type_name, source_text)
 }
 
 /// Whether `class` is declared in `program`'s body, not in a function, block
 /// or namespace.
 fn is_top_level_class(program: &Program<'_>, class: &Class<'_>) -> bool {
-    program.body.iter().any(|stmt| {
-        let top = match stmt {
-            Statement::ClassDeclaration(top) => top,
-            Statement::ExportDeclaration(export) => match &export.declaration {
-                Declaration::ClassDeclaration(top) => top,
-                _ => return false,
-            },
-            Statement::ExportDefaultDeclaration(export) => match &export.declaration {
-                oxc_ast::ast::ExportDefaultDeclarationKind::ClassDeclaration(top) => top,
-                _ => return false,
-            },
+    // The statement around the class, if any
+    let body = class.body.span.start;
+    let index = program.body.partition_point(|stmt| stmt.span().end <= body);
+    let top = match program.body.get(index) {
+        Some(Statement::ClassDeclaration(top)) => top,
+        Some(Statement::ExportDeclaration(export)) => match &export.declaration {
+            Declaration::ClassDeclaration(top) => top,
             _ => return false,
-        };
-        std::ptr::eq(top.as_ref(), class)
-    })
+        },
+        Some(Statement::ExportDefaultDeclaration(export)) => match &export.declaration {
+            oxc_ast::ast::ExportDefaultDeclarationKind::ClassDeclaration(top) => top,
+            _ => return false,
+        },
+        _ => return false,
+    };
+    std::ptr::eq(top.as_ref(), class)
 }
 
 /// The `TSTypeReference` a ctor-param annotation narrows to, mirroring
 /// `getConstructorParameters` (`typescript.ts`): `T | null` unions keep the
-/// single non-`null` member. Unlike `resolve_di_token_type` (DI tokens), this
-/// does NOT unwrap `TSParenthesizedType` — `typeToValue` sees the parenthesized
-/// node and rejects it, so `(X | null)` and `(X) | null` are `UNAVAILABLE`.
-/// Also `pub(crate)` for import elision, which needs the same narrowing to
-/// keep default imports that metadata `type:` emits by local name.
+/// single non-`null` member. It does NOT unwrap `TSParenthesizedType` —
+/// `typeToValue` sees the parenthesized node and rejects it, so `(X | null)`
+/// and `(X) | null` are `UNAVAILABLE`. The DI token of the parameter is read
+/// from it too, and import elision needs the same narrowing to keep default
+/// imports that metadata `type:` emits by local name.
 pub fn param_type_reference<'t, 'a>(
     ts_type: &'t TSType<'a>,
 ) -> Option<&'t oxc_ast::ast::TSTypeReference<'a>> {
@@ -1236,7 +1263,7 @@ pub(crate) fn declares_only_types(body: &TSNamespaceDeclarationBody<'_>) -> bool
 /// aliases; `namespaces` records namespace bodies recursively, needed for
 /// `ns.Interface` lookups and for the merged `interface I` + `namespace I`
 /// case — the merged symbol's valueDeclaration is the namespace, so it emits.
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub(crate) struct LocalDecls<'a> {
     type_decls: FxHashSet<&'a str>,
     /// Names with a runtime declaration — classes, enums, functions, vars,
@@ -1258,6 +1285,9 @@ pub(crate) struct LocalDecls<'a> {
     /// [`declares_only_types`]). A `const enum` merged with one of them is a
     /// TypeScript error, so [`Self::is_const_enum`] keeps today's output.
     instantiated_namespaces: FxHashSet<&'a str>,
+    /// For the declarations around a nested class, the file's: they count for
+    /// the names that nothing in between declares (see [`Self::declaring`]).
+    file: Option<std::rc::Rc<LocalDecls<'a>>>,
 }
 
 impl<'a> LocalDecls<'a> {
@@ -1288,6 +1318,70 @@ impl<'a> LocalDecls<'a> {
             decls.global_decls = Some(std::boxed::Box::new(global_decls));
         }
         decls
+    }
+
+    /// The declarations of a function or block: interfaces, type aliases and
+    /// type parameters in `types` (classes and enums may be there too), and
+    /// `values`, `const_enums` among them.
+    pub(crate) fn of_names(
+        types: impl Iterator<Item = &'a str>,
+        values: impl Iterator<Item = &'a str>,
+        const_enums: impl Iterator<Item = &'a str>,
+    ) -> Self {
+        let value_decls: FxHashSet<_> = values.collect();
+        LocalDecls {
+            type_decls: types.filter(|name| !value_decls.contains(name)).collect(),
+            value_decls,
+            const_enums: const_enums.collect(),
+            ..LocalDecls::default()
+        }
+    }
+
+    /// The declarations of the `file`, to [`Self::shadow`] with those around a
+    /// class.
+    pub(crate) fn inside(file: std::rc::Rc<LocalDecls<'a>>) -> Self {
+        LocalDecls { file: Some(file), ..LocalDecls::default() }
+    }
+
+    /// The declarations that say what `name` is: these, or the file's.
+    fn declaring(&self, name: &str) -> &Self {
+        match &self.file {
+            Some(file)
+                if !self.type_decls.contains(name)
+                    && !self.value_decls.contains(name)
+                    && !self.namespaces.contains_key(name) =>
+            {
+                file
+            }
+            _ => self,
+        }
+    }
+
+    /// Adds the declarations of a scope inside this one, whose names hide
+    /// this one's.
+    pub(crate) fn shadow(&mut self, inner: LocalDecls<'a>) {
+        let names =
+            inner.type_decls.iter().chain(&inner.value_decls).chain(inner.namespaces.keys());
+        for name in names {
+            self.type_decls.remove(name);
+            self.value_decls.remove(name);
+            self.namespaces.remove(name);
+            self.global_names.remove(name);
+            self.const_enums.remove(name);
+            self.instantiated_namespaces.remove(name);
+        }
+        self.type_decls.extend(inner.type_decls);
+        self.value_decls.extend(inner.value_decls);
+        self.namespaces.extend(inner.namespaces);
+        self.const_enums.extend(inner.const_enums);
+        self.instantiated_namespaces.extend(inner.instantiated_namespaces);
+    }
+
+    /// [`Self::shadow`] with the declarations of the namespace `name`.
+    pub(crate) fn enter_namespace(&mut self, name: &str) {
+        if let Some(namespace) = self.declaring(name).namespaces.get(name).cloned() {
+            self.shadow(namespace);
+        }
     }
 
     fn insert_all(
@@ -1600,13 +1694,16 @@ impl<'a> LocalDecls<'a> {
             // `class I` resolves to a symbol whose valueDeclaration is the
             // namespace or class → a value upstream.
             Some((name, [])) => {
-                self.type_decls.contains(name.as_str())
-                    && !self.namespaces.contains_key(name.as_str())
-                    && !self.value_decls.contains(name.as_str())
+                let decls = self.declaring(name);
+                decls.type_decls.contains(name.as_str())
+                    && !decls.namespaces.contains_key(name.as_str())
+                    && !decls.value_decls.contains(name.as_str())
             }
-            Some((name, rest)) => {
-                self.namespaces.get(name.as_str()).is_some_and(|nested| nested.is_type_only(rest))
-            }
+            Some((name, rest)) => self
+                .declaring(name)
+                .namespaces
+                .get(name.as_str())
+                .is_some_and(|nested| nested.is_type_only(rest)),
         }
     }
 
@@ -1624,14 +1721,16 @@ impl<'a> LocalDecls<'a> {
             None => false,
             Some((name, [])) => {
                 let name = name.as_str();
-                self.const_enums.contains(name)
-                    && !self.instantiated_namespaces.contains(name)
-                    && !self.type_decls.contains(name)
-                    && !self.global_names.contains(name)
+                let decls = self.declaring(name);
+                decls.const_enums.contains(name)
+                    && !decls.instantiated_namespaces.contains(name)
+                    && !decls.type_decls.contains(name)
+                    && !decls.global_names.contains(name)
             }
             Some((name, rest)) => {
-                !self.global_names.contains(name.as_str())
-                    && self
+                let decls = self.declaring(name);
+                !decls.global_names.contains(name.as_str())
+                    && decls
                         .namespaces
                         .get(name.as_str())
                         .is_some_and(|nested| nested.is_const_enum(rest))
@@ -1650,7 +1749,7 @@ impl<'a> LocalDecls<'a> {
     pub(crate) fn is_type_only_token(&self, path: &[Ident<'_>], class: &Class<'_>) -> bool {
         let Some(root) = path.first() else { return false };
         class.id.as_ref().is_none_or(|id| id.name.as_str() != root.as_str())
-            && !self.global_names.contains(root.as_str())
+            && !self.declaring(root).global_names.contains(root.as_str())
             && !self.merges_a_value(path)
             && self.is_type_only(path)
     }
@@ -1661,8 +1760,9 @@ impl<'a> LocalDecls<'a> {
     /// type. For `NS.Name` only the member counts: a value in `namespace NS`
     /// leaves `NS.Timeout` a lib interface.
     pub(crate) fn declares_global_value(&self, path: &[&str]) -> bool {
+        let file = self.file.as_deref().unwrap_or(self);
         let (Some((name, namespaces)), Some(mut decls)) =
-            (path.split_last(), self.global_decls.as_deref())
+            (path.split_last(), file.global_decls.as_deref())
         else {
             return false;
         };
@@ -1679,8 +1779,9 @@ impl<'a> LocalDecls<'a> {
     fn merges_a_value(&self, path: &[Ident<'_>]) -> bool {
         match path {
             [name, rest @ ..] if !rest.is_empty() => {
-                self.value_decls.contains(name.as_str())
-                    || self.namespaces.get(name.as_str()).is_some_and(|ns| ns.merges_a_value(rest))
+                let decls = self.declaring(name);
+                decls.value_decls.contains(name.as_str())
+                    || decls.namespaces.get(name.as_str()).is_some_and(|ns| ns.merges_a_value(rest))
             }
             _ => false,
         }
@@ -1752,26 +1853,58 @@ fn get_property_key_name<'a>(key: &PropertyKey<'a>) -> Option<Ident<'a>> {
     }
 }
 
+/// The error ngtsc's `extractClassMetadata` has for a class with two decorated
+/// members of one name, such as a getter and its setter: `propDecorators` can
+/// only list one.
+pub fn duplicate_decorated_members_error<'a>(
+    allocator: &'a Allocator,
+    class: &'a Class<'a>,
+) -> Option<OxcDiagnostic> {
+    let class_name = class.id.as_ref()?.name;
+    let mut seen = FxHashSet::default();
+    let mut duplicates = class
+        .body
+        .body
+        .iter()
+        .filter_map(|element| {
+            let (decorators, key, is_static) = match element {
+                ClassElement::PropertyDefinition(p) => (&p.decorators, &p.key, p.r#static),
+                ClassElement::MethodDefinition(m) => (&m.decorators, &m.key, m.r#static),
+                ClassElement::AccessorProperty(p) => (&p.decorators, &p.key, p.r#static),
+                _ => return None,
+            };
+            if is_static || !decorators.iter().any(is_reflectable_decorator) {
+                return None;
+            }
+            let name = member_key_name(allocator, key)?.0;
+            (!seen.insert(name)).then(|| (name, key.span()))
+        })
+        .peekable();
+    let (_, span) = *duplicates.peek()?;
+    let names: std::vec::Vec<_> = duplicates.map(|(name, _)| name.to_string()).collect();
+    let message = format!(
+        "Duplicate decorated properties found on class '{class_name}': {}",
+        names.join(", ")
+    );
+    Some(ng_error(ErrorCode::DuplicateDecoratedProperties, message).with_label(span))
+}
+
 /// A class member's `propDecorators` key and whether it's quoted.
 ///
 /// Like ngtsc's `shouldQuoteName` (`ts.isStringLiteralLike(nameNode)`), a
 /// string-literal key (`'x-y'`, `'x'`) is always quoted in the emitted object
-/// literal; a bare identifier is not. A no-substitution template literal
-/// counts too; private (`#x`), computed and numeric keys have no usable name
-/// and return `None`. A lone surrogate (`'\uD800'`) is stored as
+/// literal; a bare identifier is not. Private (`#x`), numeric and computed
+/// (`['x']`) keys return `None`: ngtsc's `reflectClassMember` names no member
+/// for the last two. A lone surrogate (`'\uD800'`) is stored as
 /// [`crate::util::lone_surrogate`] describes.
 fn member_key_name<'a>(
     allocator: &'a Allocator,
     key: &PropertyKey<'a>,
 ) -> Option<(Ident<'a>, bool)> {
-    let quoted = |value: oxc_str::JSStr<'a>| Some((js_str_to_ident(value, allocator), true));
     match key {
         PropertyKey::StaticIdentifier(id) => Some((id.name.into(), false)),
-        PropertyKey::StaticStringLiteral(lit) | PropertyKey::StringLiteral(lit) => {
-            quoted(lit.value)
-        }
-        PropertyKey::TemplateLiteral(tpl) if tpl.expressions.is_empty() => {
-            tpl.quasis.first().and_then(|q| q.value.cooked.and_then(quoted))
+        PropertyKey::StaticStringLiteral(lit) => {
+            Some((js_str_to_ident(lit.value, allocator), true))
         }
         _ => None,
     }

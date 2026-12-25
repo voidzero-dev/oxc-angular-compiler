@@ -12,17 +12,13 @@
 //! whitespace and parentheses, which the two emitters place differently) and
 //! its `.d.ts` members (ignoring whitespace, whose layout TypeScript's printer
 //! derives from source positions).
-//!
-//! One deliberate difference: when ngtsc types an `ngAcceptInputType_*` with a
-//! type from another module (`i1.Foo`, plus an `import * as i1` it adds to the
-//! `.d.ts`), oxc writes `unknown`. Aliases numbered per source file can't be
-//! merged safely into bundled declaration files; `i0` (`@angular/core`) is
-//! always imported, so those types are kept.
 
 use std::collections::{BTreeMap, HashMap};
 
 use oxc_allocator::Allocator;
-use oxc_angular_compiler::{TransformOptions, TransformResult, transform_angular_file};
+use oxc_angular_compiler::{
+    AngularVersion, TransformOptions, TransformResult, transform_angular_file,
+};
 use serde_json::Value;
 
 const FIXTURES: &str = include_str!("fixtures/decorator_metadata_ngtsc.json");
@@ -175,25 +171,6 @@ fn oxc_classes(
     classes
 }
 
-/// `staticngAcceptInputType_x:<type>;` becomes `...:unknown;` when `<type>`
-/// references a module other than `@angular/core` (see the module docs).
-fn accept_type_without_other_modules(key: &str, expected: &str) -> String {
-    let other_module = expected.match_indices('i').any(|(at, _)| {
-        let before = expected[..at].chars().last();
-        let digits: String = expected[at + 1..].chars().take_while(char::is_ascii_digit).collect();
-        !before.is_some_and(|c| c.is_alphanumeric() || c == '_' || c == '$')
-            && !digits.is_empty()
-            && digits != "0"
-            && expected[at + 1 + digits.len()..].starts_with('.')
-    });
-    if key.starts_with("dts:ngAcceptInputType_") && other_module {
-        let colon = expected.find(':').unwrap();
-        format!("{}:unknown;", &expected[..colon])
-    } else {
-        expected.to_string()
-    }
-}
-
 #[test]
 fn decorator_metadata_matches_ngtsc() {
     let fixtures: Value = serde_json::from_str(FIXTURES).unwrap();
@@ -212,7 +189,11 @@ fn decorator_metadata_matches_ngtsc() {
             &allocator,
             "test.ts",
             source,
-            Some(&TransformOptions::default()),
+            // The version the snapshot was taken with.
+            Some(&TransformOptions {
+                angular_version: Some(AngularVersion::new(22, 1, 7)),
+                ..TransformOptions::default()
+            }),
             None,
         );
 
@@ -226,7 +207,7 @@ fn decorator_metadata_matches_ngtsc() {
             .diagnostics
             .iter()
             .filter(|d| d.severity == oxc_diagnostics::Severity::Error)
-            .map(|d| d.message.to_string())
+            .map(|d| without_docs_link(&d.message).to_string())
             .collect();
         if actual != expected {
             failures.push(format!(
@@ -300,8 +281,7 @@ fn decorator_metadata_matches_ngtsc() {
                 {
                     continue;
                 }
-                let expected = accept_type_without_other_modules(key, value.as_str().unwrap());
-                let expected = expected.as_str();
+                let expected = value.as_str().unwrap();
                 let actual =
                     oxc.get(class).and_then(|m| m.get(key)).map_or("<missing>", String::as_str);
                 let same = if key.starts_with("dts:") {
@@ -328,8 +308,13 @@ fn decorator_metadata_matches_ngtsc() {
 }
 
 fn transform(source: &str) -> TransformResult {
+    transform_for(source, None)
+}
+
+fn transform_for(source: &str, angular_version: Option<AngularVersion>) -> TransformResult {
     let allocator = Allocator::default();
-    transform_angular_file(&allocator, "test.ts", source, Some(&TransformOptions::default()), None)
+    let options = TransformOptions { angular_version, ..TransformOptions::default() };
+    transform_angular_file(&allocator, "test.ts", source, Some(&options), None)
 }
 
 /// Each error's message and the source text it points at.
@@ -386,7 +371,7 @@ export class Dir {{}}
         let result = transform(&source);
         let message = format!(
             "@Directive.{field} depends on '{name}', which is imported from another module. \
-             OXC compiles one file at a time and cannot evaluate values from other files."
+             OXC reads the values of other files only with `resolveImportedValues`."
         );
         assert_eq!(errors(&result, &source), vec![(message, span.to_string())], "{meta}");
     }
@@ -442,7 +427,7 @@ export class Dir {{
             );
             let message = format!(
                 "{subject} depends on '{name}', which is imported from another module. \
-                 OXC compiles one file at a time and cannot evaluate values from other files."
+                 OXC reads the values of other files only with `resolveImportedValues`."
             );
             assert_eq!(errors(&transform(&source), &source), vec![(message, span)], "{source}");
         }
@@ -498,7 +483,7 @@ export class Dir {{
         );
         let message = format!(
             "@Input depends on '{name}', which is imported from another module. \
-             OXC compiles one file at a time and cannot evaluate values from other files."
+             OXC reads the values of other files only with `resolveImportedValues`."
         );
         assert_eq!(
             errors(&transform(&source), &source),
@@ -547,7 +532,7 @@ export class Dir {{
         );
         let message = format!(
             "@Output depends on '{name}', which is imported from another module. \
-             OXC compiles one file at a time and cannot evaluate values from other files."
+             OXC reads the values of other files only with `resolveImportedValues`."
         );
         assert_eq!(
             errors(&transform(&source), &source),
@@ -934,22 +919,51 @@ export class Dir { @Input({transform: Utils.coerce}) x: any; }";
 }
 
 /// A transform read through a namespace import (`core.booleanAttribute`):
-/// ngtsc 22.1.7 reports that it can't reference it, at the declaration in
-/// @angular/core's `.d.ts`, which the snapshot can't record (see
+/// before 22.3.2 ngtsc reports that it can't reference it, at the declaration
+/// in @angular/core's `.d.ts`, which the snapshot can't record (see
 /// `probe: eval-nsImportMember`). oxc reports it on the expression.
+///
+/// Since 22.3.2 `ns.f` itself is a name for it, wherever in the file it is
+/// written. `f['x']` and a member of a variable that holds the module aren't,
+/// but a variable that holds the function is one in every version.
 #[test]
-fn namespace_imported_transform_cannot_be_referenced() {
-    let source = "import {Directive, Input} from '@angular/core';
+fn namespace_imported_transform_is_referenced_by_its_expression() {
+    let error = |at: &str| {
+        let message = "Input transform function could not be referenced \
+                       Value is a reference to 'booleanAttribute'.";
+        vec![(message.to_string(), at.to_string())]
+    };
+    for (before, transform, compiled, old, new) in [
+        ("", "core.booleanAttribute", "core.booleanAttribute", true, false),
+        ("", "core['booleanAttribute']", "", true, true),
+        ("const o = { f: core.booleanAttribute };", "o.f", "o.f", true, false),
+        ("const n = core;", "n.booleanAttribute", "", true, true),
+        ("const t = core.booleanAttribute;", "t", "t", false, false),
+        ("const n = core, t = n['booleanAttribute'];", "t", "t", false, false),
+    ] {
+        let source = format!(
+            "import {{Directive, Input}} from '@angular/core';
 import * as core from '@angular/core';
-@Directive({selector: '[d]'})
-export class Dir { @Input({transform: core.booleanAttribute}) v: any; }
-";
-    let message = "Input transform function could not be referenced \
-                   Value is a reference to 'booleanAttribute'.";
-    assert_eq!(
-        errors(&transform(source), source),
-        vec![(message.to_string(), "core.booleanAttribute".to_string())]
-    );
+{before}
+@Directive({{selector: '[d]'}})
+export class Dir {{ @Input({{transform: {transform}}}) v: any; }}
+"
+        );
+        for (version, fails) in [
+            (Some(AngularVersion::new(22, 2, 0)), old),
+            (Some(AngularVersion::new(22, 3, 2)), new),
+            (None, new),
+        ] {
+            let result = transform_for(&source, version);
+            if fails {
+                assert_eq!(errors(&result, &source), error(transform), "{version:?} {source}");
+            } else {
+                assert_eq!(errors(&result, &source), vec![], "{version:?} {source}");
+                let inputs = format!(r#"inputs:{{v:[2,"v","v",{compiled}]}}"#);
+                assert!(strip(&result.code).contains(&inputs), "{}", result.code);
+            }
+        }
+    }
 }
 
 /// A transform declared in another file (an import, a namespace member or a
@@ -1290,7 +1304,7 @@ export class Cmp {{
         );
         let message = format!(
             "{subject} depends on '{name}', which is imported from another module. \
-             OXC compiles one file at a time and cannot evaluate values from other files."
+             OXC reads the values of other files only with `resolveImportedValues`."
         );
         assert_eq!(
             errors(&transform(&source), &source),
@@ -1330,7 +1344,7 @@ export class Cmp {{
         let name = if subject.ends_with("predicate") { "SEL" } else { "FLAG" };
         let message = format!(
             "{subject} depends on '{name}', which is imported from another module. \
-             OXC compiles one file at a time and cannot evaluate values from other files."
+             OXC reads the values of other files only with `resolveImportedValues`."
         );
         assert_eq!(
             errors(&transform(&source), &source),
@@ -1448,6 +1462,11 @@ export class C {
 ";
     assert_eq!(
         errors(&transform(source), source),
-        vec![("@ViewChild options must be an object literal".to_string(), "OPTS".to_string())]
+        vec![(
+            "@ViewChild options must be an object literal. \
+             Find more at https://angular.dev/errors/NG1001"
+                .to_string(),
+            "OPTS".to_string()
+        )]
     );
 }

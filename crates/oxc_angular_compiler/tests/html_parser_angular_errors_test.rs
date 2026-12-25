@@ -3,8 +3,12 @@
 //! text below is what `ngc` from `@angular/compiler-cli` 22.3.0 reports for the same
 //! inline template. An empty Angular span is widened to one character, as `ngc` does.
 
+#[path = "utils/parser_error.rs"]
+mod parser_error;
+
 use oxc_allocator::Allocator;
 use oxc_angular_compiler::{TransformOptions, compile_template_to_js, transform_angular_file};
+use parser_error::without_parser_position;
 
 fn inline_source(template: &str) -> String {
     format!(
@@ -26,7 +30,7 @@ fn errors(template: &str) -> Vec<(String, String)> {
             let label = d.labels.first().unwrap_or_else(|| panic!("expected a label: {d:?}"));
             let start = label.offset() as usize;
             let text = &source[start..start + label.len() as usize];
-            (d.message.to_string(), text.to_string())
+            (without_parser_position(&d.message), text.to_string())
         })
         .collect()
 }
@@ -172,6 +176,12 @@ const CASES: &[(&str, &[(&str, &str)])] = &[
     ("{a, select, x {a<b>b@iffy</b>}}", &[]),
     ("{a, select, x {a@error.com}}", &[]),
     ("{a, select, x {a@letter}}", &[]),
+    ("{n, plural, other {{{ name }}@forum.com}}", &[]),
+    ("{n, plural, other {{{ name }}@let c = 1; {{ c }}@if (a)}}", &[]),
+    (
+        "{n, plural, other {{{ name }}@if (a) {{{ b }}}<b></b>}",
+        &[("Invalid ICU message. Missing '}'.", "<b")],
+    ),
     (
         "{a, select, x {{b, select, y {</i>}}}}",
         &[(

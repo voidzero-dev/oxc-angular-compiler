@@ -12,13 +12,14 @@
  *   beasties that @angular/ssr depends on (see detectCriticalCss).
  */
 
-import { existsSync, realpathSync } from 'node:fs'
+import { realpathSync } from 'node:fs'
 import { readFile } from 'node:fs/promises'
 import { createRequire } from 'node:module'
-import { basename, dirname, isAbsolute, join, posix, relative, resolve } from 'node:path'
+import { dirname, isAbsolute, posix, relative, resolve } from 'node:path'
 import { pathToFileURL } from 'node:url'
 
 import { forEachStartTag } from './html-body-tag.js'
+import { findPackageJson } from './utils/package-json.js'
 
 /** A CSS file of the client build, by its path in the client outDir. */
 export interface CssFile {
@@ -53,8 +54,12 @@ export async function detectCriticalCss(fromFile: string): Promise<CriticalCssSu
   let dependencies: Record<string, unknown> | undefined
   let error: unknown = 'not found'
   try {
-    ssrPackage = findPackageJson('@angular/ssr', dirname(fromFile))
-    if (ssrPackage) dependencies = JSON.parse(await readFile(ssrPackage, 'utf-8')).dependencies
+    const installed = findPackageJson('@angular/ssr', dirname(fromFile))
+    if (installed) {
+      // pnpm has the dependencies of a package next to its real path.
+      ssrPackage = realpathSync(installed)
+      dependencies = JSON.parse(await readFile(ssrPackage, 'utf-8')).dependencies
+    }
   } catch (e) {
     error = e
     ssrPackage = undefined
@@ -94,22 +99,6 @@ export async function detectCriticalCss(fromFile: string): Promise<CriticalCssSu
         `could not load beasties/compiler next to ${ssrPackage} (${String(error)}), so ` +
         'rendered pages get no critical CSS.',
     }
-  }
-}
-
-/**
- * The real path of `<name>/package.json` in the nearest `node_modules` from
- * `fromDir` up, as ESM resolves a bare import: unlike `require.resolve`, not
- * from NODE_PATH (which pnpm sets for its scripts), where @angular/ssr's own
- * `import 'beasties/runtime'` does not look.
- */
-function findPackageJson(name: string, fromDir: string): string | undefined {
-  for (let dir = fromDir; ; dir = dirname(dir)) {
-    if (basename(dir) !== 'node_modules') {
-      const path = join(dir, 'node_modules', name, 'package.json')
-      if (existsSync(path)) return realpathSync(path)
-    }
-    if (dirname(dir) === dir) return undefined
   }
 }
 
@@ -390,7 +379,7 @@ function outDirFileName(href: string, base: string): string | undefined {
  * `&quot;`, `&apos;`. Other named references stay as written; a CSP nonce is
  * base64 and holds none.
  */
-function decodeAttributeValue(value: string): string {
+export function decodeAttributeValue(value: string): string {
   if (!value.includes('&')) return value
   return value.replace(
     /&(?:#[xX]([0-9a-fA-F]+);?|#([0-9]+);?|(amp|lt|gt|quot|apos);)/g,

@@ -1,54 +1,111 @@
-import { dirname, join, resolve } from 'node:path'
+import { createHash } from 'node:crypto'
+import { readFile } from 'node:fs/promises'
+import { dirname, join } from 'node:path'
 
-import { normalizePath, type Plugin, preprocessCSS, type ResolvedConfig, type Rolldown } from 'vite'
+import { normalizePath, type Plugin, type Rolldown } from 'vite'
 
 import { JIT_COMPILER_MODULE, RESOLVED_JIT_COMPILER_MODULE } from './utils/jit-compiler-import.js'
 
-export function jitPlugin({ inlineStylesExtension }: { inlineStylesExtension: string }): Plugin {
-  let config: ResolvedConfig
+/** The specifier of a resource in JIT output, as the Angular CLI's (its `parseJitUri`). */
+const JIT_RESOURCE_REGEX = /^angular:jit:(template|style):(file|inline);(.*)$/s
+
+/**
+ * The id of a style's module: the path of the stylesheet, or a hash for an inline style. It must
+ * not end like the file: Vite would take the module for CSS.
+ */
+const JIT_STYLE_REGEX = /^\0angular:jit:style:(file|inline);(.*);$/
+
+interface InlineStyle {
+  source: string
+  file: string
+}
+
+export interface JitPluginOptions {
+  /** The language of inline styles, as a file extension. */
+  inlineStylesExtension: string
+  /**
+   * The module `id` of the stylesheet `stylePath`, or of a style of the component file `inline.file`
+   * as if it were in the file `stylePath`.
+   */
+  loadStyle: (
+    plugin: Rolldown.PluginContext,
+    id: string,
+    stylePath: string,
+    inline: InlineStyle | undefined,
+  ) => Promise<string>
+  /** Called before the template `path`, the module `id`, is loaded. */
+  checkTemplate: (plugin: Rolldown.PluginContext, id: string, path: string) => void
+}
+
+/**
+ * Serves the templates and styles that components import in JIT mode. Styles, inline ones too,
+ * are compiled as in AOT mode (in the Angular CLI, `setupJitPluginCallbacks`).
+ *
+ * In AOT mode, a component with `jit: true` imports them as well. The CLI leaves its decorator as
+ * it is, so there the page shows such a component only when it has no `templateUrl` or `styleUrl`.
+ */
+export function jitPlugin({
+  inlineStylesExtension,
+  loadStyle,
+  checkTemplate,
+}: JitPluginOptions): Plugin {
+  // Not in the id, which is part of a URL in dev: too long for a large style.
+  const inlineStyles = new Map<string, InlineStyle>()
+  // The path of each template by its id, which Vite loads: other code may import it, too.
+  const templates = new Map<string, string>()
 
   return {
     name: '@oxc-angular/vite-jit',
-    configResolved(_config) {
-      config = _config
-    },
     resolveId: {
       filter: {
-        id: /^(virtual:angular|angular:jit:)/,
+        id: /^angular:jit:/,
       },
       handler(id, importer) {
-        if (id.startsWith('angular:jit:')) {
-          const path = id.split(';')[1]
-          return `${normalizePath(resolve(dirname(importer as string), path))}?raw`
+        const [, type, origin, specifier = ''] = JIT_RESOURCE_REGEX.exec(id) ?? []
+        if (!type || !importer) return
+        if (origin === 'inline') {
+          const file = normalizePath(importer)
+          const hash = createHash('sha256').update(`${file};${specifier}`).digest('hex')
+          inlineStyles.set(hash, { file, source: Buffer.from(specifier, 'base64').toString() })
+          return `\0angular:jit:style:inline;${hash};`
         }
-
-        // Otherwise starts with virtual:angular
-        return `\0${id}`
+        const path = normalizePath(join(dirname(importer), specifier))
+        if (type === 'style') return `\0angular:jit:style:file;${path};`
+        templates.set(`${path}?raw`, path)
+        return `${path}?raw`
       },
     },
     load: {
+      // Before Vite's.
+      order: 'pre',
       filter: {
-        id: /virtual:angular:jit:style:inline;/,
+        id: [JIT_STYLE_REGEX, /\?raw$/],
       },
       async handler(id: string) {
-        const styleId = id.split('style:inline;')[1]
-
-        const decodedStyles = Buffer.from(decodeURIComponent(styleId), 'base64').toString()
-
-        let styles: string | undefined = ''
-
-        try {
-          const compiled = await preprocessCSS(
-            decodedStyles,
-            `${styleId}.${inlineStylesExtension}?direct`,
-            config,
-          )
-          styles = compiled?.code
-        } catch (e) {
-          console.error(e)
+        const template = templates.get(id)
+        if (template !== undefined) {
+          checkTemplate(this, id, template)
+          if (this.environment) return
+          // Plain Rolldown and tsdown have no loader for `?raw`.
+          this.addWatchFile(template)
+          return {
+            code: `export default ${JSON.stringify(await readFile(template, 'utf-8'))};`,
+            map: { mappings: '' },
+            moduleType: 'js',
+          }
         }
-
-        return `export default \`${styles}\``
+        const style = JIT_STYLE_REGEX.exec(id)
+        // A file that the app itself imports with `?raw`.
+        if (!style) return
+        const [, origin, name = ''] = style
+        const inline = inlineStyles.get(name)
+        if (origin === 'inline' && !inline) return
+        const stylePath = inline ? `${inline.file}.${inlineStylesExtension}` : name
+        return {
+          code: await loadStyle(this, id, stylePath, inline),
+          map: { mappings: '' },
+          moduleType: 'js',
+        }
       },
     },
   }
@@ -92,13 +149,13 @@ function excludeOwnIds(external: Rolldown.ExternalOption): Rolldown.ExternalOpti
  * compiler, as when the app imported it itself. Outside Vite (plain
  * Rolldown, tsdown), which has no `root`, from `workspaceRoot`.
  */
-export function jitCompilerPlugin(workspaceRoot: string): Plugin {
-  let root = workspaceRoot
+export function jitCompilerPlugin(workspaceRoot: () => string): Plugin {
+  let viteRoot: string | undefined
 
   return {
     name: '@oxc-angular/vite-jit-compiler',
     configResolved(config) {
-      root = config.root
+      viteRoot = config.root
     },
     options(options) {
       if (options.external) return { ...options, external: excludeOwnIds(options.external) }
@@ -115,6 +172,7 @@ export function jitCompilerPlugin(workspaceRoot: string): Plugin {
         if (id === JIT_COMPILER_MODULE) {
           return { id: RESOLVED_JIT_COMPILER_MODULE, moduleSideEffects: true }
         }
+        const root = viteRoot ?? workspaceRoot()
         // An importer in the root: resolvers look from its directory.
         const resolved = await this.resolve('@angular/compiler', join(root, 'index.html'), {
           skipSelf: true,

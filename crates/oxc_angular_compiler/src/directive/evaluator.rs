@@ -9,8 +9,9 @@
 //! can't be seen into and are treated as opaque references; anything computed
 //! from one stays a reference to that import (see [`Value::is_import`]).
 
-use std::cell::{Cell, RefCell};
-use std::collections::{HashMap, HashSet};
+use std::cell::{Cell, OnceCell, RefCell};
+use std::ops::Deref;
+use std::rc::Rc;
 
 use oxc_ast::ast::{
     Argument, ArrayExpression, ArrayExpressionElement, ArrowFunctionBody, ArrowFunctionExpression,
@@ -22,25 +23,75 @@ use oxc_ast::ast::{
     MethodDefinitionKind, ModuleExportName, ObjectExpression, ObjectPropertyKind, Program,
     PropertyKey, Statement, StaticBlock, StaticMemberExpression, Super, SwitchStatement,
     TSCallSignatureDeclaration, TSConditionalType, TSConstructSignatureDeclaration,
-    TSConstructorType, TSEnumDeclaration, TSEnumMemberName, TSFunctionType, TSInferType,
-    TSInterfaceDeclaration, TSLiteral, TSMappedType, TSMethodSignature, TSModuleReference,
-    TSNamespaceDeclaration, TSNamespaceDeclarationBody, TSQualifiedName, TSTupleElement, TSType,
-    TSTypeAliasDeclaration, TSTypeName, TSTypeOperatorOperator, TSTypeParameterDeclaration,
-    TSTypeParameterInstantiation, TSTypeQueryExprName, TSTypeReference, TemplateLiteral,
-    ThisExpression, UnaryExpression, VariableDeclaration, VariableDeclarationKind,
+    TSConstructorType, TSEnumDeclaration, TSEnumMemberName, TSFunctionType, TSImportType,
+    TSImportTypeQualifier, TSInferType, TSInterfaceDeclaration, TSLiteral, TSMappedType,
+    TSMethodSignature, TSModuleReference, TSNamespaceDeclaration, TSNamespaceDeclarationBody,
+    TSQualifiedName, TSTupleElement, TSType, TSTypeAliasDeclaration, TSTypeName,
+    TSTypeOperatorOperator, TSTypeParameterDeclaration, TSTypeParameterInstantiation,
+    TSTypeQueryExprName, TSTypeReference, TemplateLiteral, ThisExpression, UnaryExpression,
+    VariableDeclaration, VariableDeclarationKind,
 };
 use oxc_ast_visit::{Visit, walk};
+use oxc_semantic::Scoping;
 use oxc_span::{GetSpan, Span};
-use oxc_str::JSStr;
+use oxc_str::{Ident, JSStr};
 use oxc_syntax::operator::{BinaryOperator, LogicalOperator, UnaryOperator};
-use oxc_syntax::scope::ScopeFlags;
+use oxc_syntax::scope::{ScopeFlags, ScopeId};
+use rustc_hash::{FxHashMap as HashMap, FxHashSet as HashSet};
 
+mod trace;
+pub(crate) use trace::Tracer;
+
+use super::enclosing::{
+    EnclosingBindings, LocalBinding, LocalDeclaration, LocalScope, enclosing_scopes,
+};
+use crate::class_metadata::LocalDecls;
+use crate::diagnostics::{ErrorCode, FatalError};
+#[cfg(feature = "cross_file_elision")]
+use crate::ng_module::module_with_providers::OutsideCall;
 use crate::output::emitter::format_number_like_js;
+use crate::r3::CORE;
 use crate::util::lone_surrogate::{encode_utf16, js_str_to_str};
 
-/// Everything declared at the top level of a file that the evaluator can resolve.
+/// What the metadata being compiled can name in its file: the file's
+/// [`Declarations`], from the place where the class is.
 #[derive(Default)]
 pub(crate) struct FileScope<'a> {
+    /// One for all classes of the file: a view of it costs no more than the
+    /// names around the class.
+    file: Rc<Declarations<'a>>,
+    /// The block the metadata being compiled is written in (`None`: the top
+    /// level), for a class nested in a function, block or namespace (see
+    /// [`Self::nested`]). Its names are in scope where the definitions go.
+    home: Option<usize>,
+    /// The names of the file's top level that a function, block or namespace
+    /// around the class binds too.
+    hidden: Rc<HashSet<&'a str>>,
+}
+
+impl<'a> Deref for FileScope<'a> {
+    type Target = Declarations<'a>;
+
+    fn deref(&self) -> &Self::Target {
+        &self.file
+    }
+}
+
+/// Where a type that the `.d.ts` names has to be exported.
+#[derive(Clone, Copy)]
+enum ExportedBy {
+    /// At its declaration, in the file that is compiled.
+    Itself,
+    /// By another module, whose top level is exported without `export` too when
+    /// `exports_all`.
+    #[cfg(feature = "cross_file_elision")]
+    Module { exports_all: bool },
+}
+
+/// Everything declared at the top level of a file that the evaluator can
+/// resolve, and in the namespaces, functions and blocks around its classes.
+#[derive(Default)]
+pub(crate) struct Declarations<'a> {
     /// `const`/`let`/`var` bindings. The first declaration of a name wins, as
     /// it's TypeScript's value declaration (`var X = ['a']; var X = ['b'];`).
     variables: HashMap<&'a str, Variable<'a>>,
@@ -58,8 +109,9 @@ pub(crate) struct FileScope<'a> {
     /// `export default name`).
     exported: HashSet<&'a str>,
     /// Interfaces, type aliases, classes and enums declared in the file, and
-    /// whether the first declaration of each is itself marked `export`.
-    types: HashMap<&'a str, bool>,
+    /// whether the first declaration of each is itself marked `export`, and
+    /// where it is.
+    types: HashMap<&'a str, (bool, Span)>,
     /// Namespaces (`namespace NS {}`, `declare namespace NS {}`, `module NS {}`),
     /// with every declaration of each (TypeScript merges them).
     namespaces: HashMap<&'a str, std::vec::Vec<&'a TSNamespaceDeclaration<'a>>>,
@@ -75,8 +127,11 @@ pub(crate) struct FileScope<'a> {
     /// Namespaces and `import x = ...` aliases: declared in the file, but not
     /// read by the evaluator (their values are dynamic).
     unread: HashSet<&'a str>,
+    /// [`Self::has_values`], once it is known.
+    has_values: OnceCell<bool>,
     /// The bodies of the file's namespaces (`namespace NS { ... }`, nested
-    /// ones included), which ngtsc reads through `typeof NS.X`.
+    /// ones included), which ngtsc reads through `typeof NS.X`, and the
+    /// functions and blocks around its nested classes.
     blocks: std::vec::Vec<NamespaceBlock<'a>>,
     /// The id of each top-level namespace (see [`NamespaceBlock::namespace`]).
     namespace_ids: HashMap<&'a str, usize>,
@@ -94,7 +149,8 @@ pub(crate) struct FileScope<'a> {
     instantiated: HashSet<usize>,
 }
 
-/// The body of a namespace declaration (`namespace NS { ... }`).
+/// The body of a namespace declaration (`namespace NS { ... }`), or a
+/// function or block around a nested class (see [`FileScope::nested`]).
 #[derive(Default)]
 struct NamespaceBlock<'a> {
     /// The namespace it belongs to. TypeScript merges namespaces declared with
@@ -106,7 +162,7 @@ struct NamespaceBlock<'a> {
     parent: Option<usize>,
     /// Its declarations, collected like the top level's (with `export`ed
     /// names in `exported`).
-    scope: FileScope<'a>,
+    scope: Declarations<'a>,
     /// The namespaces declared directly in it, with their ids.
     namespaces: HashMap<&'a str, usize>,
     /// The namespace's name, qualified from the top level (`A.B`).
@@ -115,6 +171,7 @@ struct NamespaceBlock<'a> {
     /// The statement that declares it (with `export`), where ngtsc's
     /// diagnostics point.
     statement: Span,
+    name_span: Span,
 }
 
 /// What `typeof A.B.X` names, for `A.B` a namespace the file declares.
@@ -290,6 +347,8 @@ enum Variable<'a> {
     Declared(Option<&'a TSType<'a>>),
     /// `let x;`: `undefined`.
     Uninitialized,
+    /// A name ngtsc finds no value for (in a destructured parameter).
+    Unknown,
 }
 
 /// A step into a destructured initializer, as ngtsc's `visitBindingElement` reads it.
@@ -311,6 +370,243 @@ pub(crate) struct Import<'a> {
 
 impl<'a> FileScope<'a> {
     pub(crate) fn collect(program: &'a Program<'a>) -> Self {
+        Self { file: Rc::new(Declarations::collect(program)), ..Self::default() }
+    }
+
+    /// The scope of each of `classes`, given by its span and the scope it's
+    /// declared in: classes nested in functions, blocks and namespaces, whose
+    /// names resolve from there.
+    pub(crate) fn nested(
+        program: &'a Program<'a>,
+        classes: &[(Span, ScopeId)],
+        scoping: &'a Scoping,
+    ) -> std::vec::Vec<Self> {
+        let bindings = EnclosingBindings::collect(program);
+        let mut file = Declarations::collect(program);
+        // The block the names in each function or block resolve from.
+        let mut blocks: HashMap<ScopeId, Option<usize>> = HashMap::default();
+        let homes: std::vec::Vec<_> = classes
+            .iter()
+            .map(|&(class, scope)| {
+                let mut added = std::vec::Vec::new();
+                let around = enclosing_scopes(scope, scoping).find_map(|id| {
+                    let block = blocks.get(&id).copied();
+                    if block.is_none() {
+                        added.push(id);
+                    }
+                    block
+                });
+                let mut home = around.unwrap_or_else(|| file.block_at(class));
+                for id in added.into_iter().rev() {
+                    if let Some(scope) = bindings.scope(id, scoping) {
+                        home = Some(file.nest(scope, home));
+                    }
+                    blocks.insert(id, home);
+                }
+                home
+            })
+            .collect();
+        let hidden = file.hidden_names(scoping);
+        let file = Rc::new(file);
+        homes
+            .into_iter()
+            .map(|home| Self {
+                file: Rc::clone(&file),
+                home,
+                hidden: home.map(|block| Rc::clone(&hidden[block])).unwrap_or_default(),
+            })
+            .collect()
+    }
+
+    /// The blocks around the class being compiled, innermost first.
+    fn home_chain(&self) -> impl Iterator<Item = &NamespaceBlock<'a>> {
+        std::iter::successors(self.home.map(|b| &self.blocks[b]), |block| {
+            block.parent.map(|b| &self.blocks[b])
+        })
+    }
+
+    /// Whether the class being compiled is nested in a function, block or
+    /// namespace whose names are known here.
+    pub(crate) fn is_nested(&self) -> bool {
+        self.home.is_some()
+    }
+
+    /// The names of the file's top level that something around the class being
+    /// compiled binds too, so they aren't the file's there.
+    pub(crate) fn hidden(&self) -> &HashSet<&'a str> {
+        &self.hidden
+    }
+
+    /// Whether a variable with an initializer called `name` is around the class
+    /// being compiled.
+    pub(crate) fn is_home_variable(&self, name: &str) -> bool {
+        self.home_chain()
+            .any(|block| matches!(block.scope.variables.get(name), Some(Variable::Init(..))))
+    }
+
+    /// The block whose declaration `name` refers to where the metadata being
+    /// compiled is written (`None`: the top level).
+    fn home_block(&self, name: &str) -> Option<usize> {
+        self.home.and_then(|home| self.declaring_block(home, name))
+    }
+
+    /// Whether a namespace around `span` declares the value `name`, in the body
+    /// `span` is in or as an export of another one.
+    pub(crate) fn is_exported_around(&self, span: Span, name: &str) -> bool {
+        self.declaration_around(span, name).is_some()
+    }
+
+    /// Where a namespace around `span` declares the value `name` (see
+    /// [`Self::is_exported_around`]).
+    pub(crate) fn declaration_around(&self, span: Span, name: &str) -> Option<Span> {
+        let block = self.declaring_block(self.block_at(span)?, name)?;
+        Some(self.blocks[block].scope.declaration_spans.get(name).copied().unwrap_or_default())
+    }
+
+    /// Where the type `name` is declared in the functions, blocks and
+    /// namespaces around the class being compiled.
+    pub(crate) fn home_type(&self, name: &str) -> Option<Span> {
+        self.home_chain().find_map(|block| block.scope.types.get(name)).map(|(_, span)| *span)
+    }
+
+    /// The type and value declarations the class being compiled sees: those of
+    /// the `file`, with those around the class before them.
+    pub(crate) fn home_decls(&self, file: Rc<LocalDecls<'a>>) -> LocalDecls<'a> {
+        let mut decls = LocalDecls::inside(file);
+        let blocks: std::vec::Vec<_> = self.home_chain().collect();
+        for block in blocks.into_iter().rev() {
+            // A namespace's name is its path from the top level.
+            if !block.name.is_empty() {
+                decls.enter_namespace(block.name.rsplit('.').next().unwrap_or(&block.name));
+                continue;
+            }
+            let scope = &block.scope;
+            let values = (scope.variables.keys())
+                .chain(scope.functions.keys())
+                .chain(scope.classes.keys())
+                .chain(scope.enums.keys())
+                .copied();
+            let const_enums = scope
+                .enum_declarations
+                .iter()
+                .filter(|(_, decls)| decls.iter().any(|e| e.r#const))
+                .map(|(name, _)| *name);
+            decls.shadow(LocalDecls::of_names(scope.types.keys().copied(), values, const_enums));
+        }
+        decls
+    }
+
+    /// Whether `function` is the function declaration that `name` is in scope
+    /// for where the metadata is compiled, rather than a static method.
+    pub(crate) fn is_named_function(&self, name: &str, function: &Function<'_>) -> bool {
+        self.declarations(self.home_block(name)).is_top_level_function(name, function)
+    }
+
+    /// The import `name` is bound by, unless something around the class being
+    /// compiled shadows it.
+    pub(crate) fn import(&self, name: &str) -> Option<Import<'a>> {
+        self.imports.get(name).filter(|_| !self.hidden.contains(name)).copied()
+    }
+
+    /// Whether `expr`, written in the metadata, names an import itself: the
+    /// binding (`X`), a member of a namespace import (`ns.X`), or a variable
+    /// initialized with one (`const R = X`). ngtsc resolves those to a
+    /// `Reference`, not to the `DynamicValue` of a value computed from an import
+    /// (`X.y`, `f()`).
+    pub(crate) fn names_import(&self, expr: &Expression<'_>) -> bool {
+        let mut expr = expr.get_inner_expression();
+        let mut block = self.home;
+        let import = |block: Option<usize>, name: &str| {
+            let declared = block.and_then(|from| self.declaring_block(from, name));
+            if declared.is_some() { None } else { self.imports.get(name) }
+        };
+        // A chain of variables, each initialized with the next.
+        for _ in 0..64 {
+            match expr {
+                Expression::Identifier(id) => {
+                    if let Some(import) = import(block, &id.name) {
+                        // A namespace import itself is the module, not a reference.
+                        return import.imported.is_some();
+                    }
+                    block = block.and_then(|from| self.declaring_block(from, &id.name));
+                    let Some(init) = self.declarations(block).own_initializer(&id.name) else {
+                        return false;
+                    };
+                    expr = init.get_inner_expression();
+                }
+                Expression::StaticMemberExpression(m) => {
+                    return matches!(m.object.get_inner_expression(), Expression::Identifier(ns)
+                        if import(block, &ns.name).is_some_and(|import| import.imported.is_none()));
+                }
+                _ => return false,
+            }
+        }
+        false
+    }
+
+    /// Whether `expr`, written in the metadata, names a variable, function or enum of the file, or
+    /// a member of a class of it.
+    pub(crate) fn names_value(&self, expr: &Expression<'a>) -> bool {
+        struct Names<'s, 'a>(&'s FileScope<'a>, bool);
+        impl<'a> Visit<'a> for Names<'_, 'a> {
+            fn visit_identifier_reference(&mut self, id: &IdentifierReference<'a>) {
+                let declared = self.0.declarations(self.0.home_block(&id.name));
+                let name = id.name.as_str();
+                self.1 |= declared.variables.contains_key(name)
+                    || declared.functions.contains_key(name)
+                    || declared.enums.contains_key(name)
+                    || declared.aliases.contains_key(name);
+            }
+
+            fn visit_static_member_expression(&mut self, member: &StaticMemberExpression<'a>) {
+                self.1 |= matches!(&member.object, Expression::Identifier(id)
+                    if self.0.declarations(self.0.home_block(&id.name))
+                        .classes.contains_key(id.name.as_str()));
+                walk::walk_static_member_expression(self, member);
+            }
+        }
+        let mut names = Names(self, false);
+        if self.has_values() {
+            names.visit_expression(expr);
+        }
+        names.1
+    }
+
+    /// [`Self::own_initializer`] of the variable `name` refers to where the
+    /// metadata is written.
+    pub(crate) fn initializer(&self, name: &str) -> Option<&'a Expression<'a>> {
+        self.declarations(self.home_block(name)).own_initializer(name)
+    }
+
+    /// The qualified name of the namespace `expr` is written in, when it uses
+    /// that namespace's declarations (or an enclosing one's), which don't
+    /// resolve at the top level.
+    pub(crate) fn namespace_used_by(&self, expr: &Expression<'a>) -> Option<&str> {
+        let block = self.block_at(expr.span())?;
+        let frame = Frame::at(Some(block));
+        let mut uses = UsesFrame::new(&frame, self);
+        uses.visit_expression(expr);
+        uses.found.then(|| self.blocks[block].name.as_str())
+    }
+}
+
+impl<'a> Declarations<'a> {
+    /// Whether the file declares more than classes without static members.
+    fn has_values(&self) -> bool {
+        *self.has_values.get_or_init(|| {
+            !(self.variables.is_empty()
+                && self.functions.is_empty()
+                && self.enums.is_empty()
+                && self.aliases.is_empty()
+                && self.blocks.is_empty())
+                || self
+                    .classes
+                    .values()
+                    .any(|class| class.body.body.iter().any(ClassElement::r#static))
+        })
+    }
+
+    fn collect(program: &'a Program<'a>) -> Self {
         let mut scope = Self::default();
         for stmt in &program.body {
             match stmt {
@@ -357,18 +653,17 @@ impl<'a> FileScope<'a> {
                         scope.function(function, true, export.span);
                     }
                     ExportDefaultDeclarationKind::TSInterfaceDeclaration(i) => {
-                        scope.types.entry(i.id.name.as_str()).or_insert(true);
+                        scope.types.entry(i.id.name.as_str()).or_insert((true, export.span));
                     }
                     ExportDefaultDeclarationKind::Identifier(id) => {
                         scope.exported.insert(id.name.as_str());
                     }
                     _ => {}
                 },
-                _ => {
-                    if let Some(decl) = stmt.as_declaration() {
-                        scope.declaration(decl, false, decl.span());
-                    }
-                }
+                _ => match stmt.as_declaration() {
+                    Some(decl) => scope.declaration(decl, false, decl.span()),
+                    None => HoistedVars(&mut scope).visit_statement(stmt),
+                },
             }
         }
         for stmt in &program.body {
@@ -440,6 +735,7 @@ impl<'a> FileScope<'a> {
             name: qualified,
             span: ns.span,
             statement,
+            name_span: ns.id.span,
             ..NamespaceBlock::default()
         });
         let statements = match &ns.body {
@@ -450,14 +746,17 @@ impl<'a> FileScope<'a> {
             }
             TSNamespaceDeclarationBody::TSModuleBlock(block) => &block.body,
         };
-        let mut scope = FileScope::default();
+        let mut scope = Declarations::default();
         let mut nested = std::vec::Vec::new();
         for stmt in statements {
             let (decl, exported, span) = match stmt {
                 Statement::ExportDeclaration(export) => (&export.declaration, true, export.span),
                 _ => match stmt.as_declaration() {
                     Some(decl) => (decl, false, decl.span()),
-                    None => continue,
+                    None => {
+                        HoistedVars(&mut scope).visit_statement(stmt);
+                        continue;
+                    }
                 },
             };
             scope.declaration(decl, exported, span);
@@ -471,15 +770,7 @@ impl<'a> FileScope<'a> {
                 Declaration::FunctionDeclaration(f) => {
                     self.declared_in.insert(std::ptr::from_ref::<Function>(f) as usize, index);
                 }
-                Declaration::ClassDeclaration(class) => {
-                    self.declared_in.insert(std::ptr::from_ref::<Class>(class) as usize, index);
-                    for element in &class.body.body {
-                        if let ClassElement::MethodDefinition(m) = element {
-                            let method = std::ptr::from_ref::<Function>(&m.value) as usize;
-                            self.declared_in.insert(method, index);
-                        }
-                    }
-                }
+                Declaration::ClassDeclaration(class) => self.declare_class_in(class, index),
                 Declaration::TSNamespaceDeclaration(inner) => {
                     nested.push((&**inner, exported, span));
                 }
@@ -489,6 +780,116 @@ impl<'a> FileScope<'a> {
         self.blocks[index].scope = scope;
         for (inner, exported, span) in nested {
             self.namespace(inner, Some(index), exported, ambient, span);
+        }
+    }
+
+    /// Adds a function or block around a class, itself in the block `parent`,
+    /// and gives its index.
+    fn nest(&mut self, around: LocalScope<'a>, parent: Option<usize>) -> usize {
+        let index = self.blocks.len();
+        let mut scope = Declarations::default();
+        for LocalBinding { name, declaration, span } in around.bindings {
+            let variable = match declaration {
+                LocalDeclaration::Variable(var) => {
+                    let mut names = std::vec::Vec::new();
+                    collect_bindings(&var.id, &mut std::vec::Vec::new(), &mut names);
+                    let path = names.into_iter().find(|(id, _)| *id == name);
+                    match (&var.init, path) {
+                        (Some(init), Some((_, path))) => Variable::Init(init, path),
+                        (None, Some((_, path))) if path.is_empty() => Variable::Uninitialized,
+                        _ => Variable::Unknown,
+                    }
+                }
+                LocalDeclaration::Parameter => Variable::Declared(None),
+                LocalDeclaration::Caught => Variable::Uninitialized,
+                LocalDeclaration::Unknown => Variable::Unknown,
+                LocalDeclaration::Function(function) => {
+                    self.declared_in
+                        .insert(std::ptr::from_ref::<Function>(function) as usize, index);
+                    scope.function(function, false, span);
+                    continue;
+                }
+                LocalDeclaration::Class(class) => {
+                    self.declare_class_in(class, index);
+                    scope.class(class, false, span);
+                    continue;
+                }
+                LocalDeclaration::Enum(e) => {
+                    scope.enums.entry(name).or_insert(e);
+                    scope.enum_declarations.entry(name).or_default().push(e);
+                    scope.types.entry(name).or_insert((false, span));
+                    continue;
+                }
+                LocalDeclaration::Type => {
+                    scope.types.entry(name).or_insert((false, span));
+                    continue;
+                }
+                // ngtsc never asks for a type parameter to be exported.
+                LocalDeclaration::TypeParameter => {
+                    scope.types.entry(name).or_insert((true, span));
+                    continue;
+                }
+            };
+            scope.variables.entry(name).or_insert(variable);
+            scope.declaration_spans.entry(name).or_insert(span);
+        }
+        // An id no namespace has.
+        let namespace = self.namespace_names.len();
+        self.namespace_names.push("");
+        self.blocks.push(NamespaceBlock {
+            namespace,
+            parent,
+            scope,
+            span: around.span,
+            ..NamespaceBlock::default()
+        });
+        index
+    }
+
+    /// The names of the file's top level that each block, or one around it,
+    /// binds too.
+    fn hidden_names(&self, scoping: &Scoping) -> std::vec::Vec<Rc<HashSet<&'a str>>> {
+        let hides = |name: &&'a str| scoping.get_root_binding(Ident::from(*name)).is_some();
+        // What each namespace exports is in scope in all its bodies.
+        let mut exported: HashMap<usize, std::vec::Vec<&'a str>> = HashMap::default();
+        for (index, block) in self.blocks.iter().enumerate() {
+            let names = block.scope.exported.iter().copied().filter(hides);
+            let names = names.filter(|name| self.block_declares(index, name));
+            exported.entry(block.namespace).or_default().extend(names);
+        }
+        let none = Rc::default();
+        let mut hidden: std::vec::Vec<Rc<HashSet<&'a str>>> =
+            std::vec::Vec::with_capacity(self.blocks.len());
+        for block in &self.blocks {
+            // A block comes after the one it's in.
+            let around = block.parent.map_or(&none, |parent| &hidden[parent]);
+            let scope = &block.scope;
+            let names: std::vec::Vec<_> = (scope.types.keys())
+                .chain(scope.variables.keys())
+                .chain(scope.functions.keys())
+                .chain(scope.aliases.keys())
+                .chain(block.namespaces.keys())
+                .copied()
+                .filter(hides)
+                .chain(exported[&block.namespace].iter().copied())
+                .collect();
+            hidden.push(if names.is_empty() {
+                Rc::clone(around)
+            } else {
+                Rc::new(around.iter().copied().chain(names).collect())
+            });
+        }
+        hidden
+    }
+
+    /// Records that `class` and its static methods are declared in `block`.
+    fn declare_class_in(&mut self, class: &Class<'_>, block: usize) {
+        self.declared_in.insert(std::ptr::from_ref::<Class>(class) as usize, block);
+        for element in &class.body.body {
+            if let ClassElement::MethodDefinition(m) = element {
+                let method = std::ptr::from_ref::<Function>(&m.value) as usize;
+                self.declared_in.insert(method, block);
+            }
         }
     }
 
@@ -523,10 +924,12 @@ impl<'a> FileScope<'a> {
     /// A reference to the (instantiated) namespace `name` with the id `id`,
     /// which ngtsc points at the first declaration of it that declares a value.
     fn namespace_reference<'v>(&self, name: &str, id: usize) -> Value<'v> {
-        let span = (0..self.blocks.len())
+        let (node, name_node) = (0..self.blocks.len())
             .find(|&b| self.blocks[b].namespace == id && self.block_has_values(b))
-            .map_or(Span::default(), |b| self.blocks[b].statement);
-        Value::Reference { name: name.into(), kind: RefKind::Namespace(span) }
+            .map_or_else(Default::default, |b| {
+                (self.blocks[b].statement, self.blocks[b].name_span)
+            });
+        Value::Reference { name: name.into(), kind: RefKind::Namespace(node, name_node) }
     }
 
     /// The innermost namespace block whose declaration contains `span`.
@@ -537,33 +940,47 @@ impl<'a> FileScope<'a> {
     }
 
     /// For a type named `name` in the namespace block `block` (`None`: at the
-    /// top level), whether ngtsc's `isStaticallyExported` holds for the
-    /// declaration it resolves to (see [`Self::type_is_exported`]): in a
-    /// namespace, whether it's marked `export`. `None` for a name the file
-    /// doesn't declare as a type.
-    fn type_is_exported_in(&self, block: Option<usize>, name: &str) -> Option<bool> {
+    /// top level), the declaration it resolves to when ngtsc's
+    /// `isStaticallyExported` doesn't hold for it (see
+    /// [`Self::type_is_exported`]): in a namespace, when it isn't marked
+    /// `export`. `None` too for a name the file doesn't declare as a type.
+    ///
+    /// [`ExportedBy::Module`]: when the module doesn't export it under any
+    /// name (`findExportedNameOfNode`).
+    fn unexported_type(
+        &self,
+        block: Option<usize>,
+        name: &str,
+        exported_by: ExportedBy,
+    ) -> Option<Span> {
         let mut current = block;
         while let Some(b) = current {
             let namespace = self.blocks[b].namespace;
-            if let Some(exported) = self.blocks[b].scope.types.get(name) {
-                return Some(*exported);
+            if let Some((exported, declaration)) = self.blocks[b].scope.types.get(name) {
+                let is_exported = *exported && matches!(exported_by, ExportedBy::Itself);
+                return (!is_exported).then_some(*declaration);
             }
             // Exported from another body of the namespace.
-            if self
-                .blocks
-                .iter()
-                .any(|o| o.namespace == namespace && o.scope.types.get(name) == Some(&true))
-            {
-                return Some(true);
+            if self.blocks.iter().any(|o| {
+                o.namespace == namespace
+                    && o.scope.types.get(name).is_some_and(|(exported, _)| *exported)
+            }) {
+                return None;
             }
             current = self.blocks[b].parent;
         }
-        self.type_is_exported(name)
+        let (_, declaration) = self.types.get(name)?;
+        let is_exported = match exported_by {
+            ExportedBy::Itself => self.type_is_exported(name) == Some(true),
+            #[cfg(feature = "cross_file_elision")]
+            ExportedBy::Module { exports_all } => exports_all || self.exported.contains(name),
+        };
+        (!is_exported).then_some(*declaration)
     }
 
     /// The declarations of the scope (a namespace block or the top level) the
     /// function, static method or class `node` is declared in.
-    fn scope_of<T>(&self, node: &T) -> &FileScope<'a> {
+    fn scope_of<T>(&self, node: &T) -> &Declarations<'a> {
         self.declarations(self.block_of(node))
     }
 
@@ -663,8 +1080,33 @@ impl<'a> FileScope<'a> {
         Some(id)
     }
 
+    /// Whether the import-equals alias `reference`, written in `block`, leads back to itself through
+    /// others: `import A = B; import B = A.C;`.
+    #[cold]
+    fn is_circular_alias(&self, block: Option<usize>, reference: &TSModuleReference<'_>) -> bool {
+        let mut seen = HashSet::default();
+        let mut next = Some((block, reference));
+        while let Some((block, reference)) = next {
+            if !seen.insert(std::ptr::from_ref(reference)) {
+                return true;
+            }
+            let head = match reference {
+                TSModuleReference::IdentifierReference(id) => Some(id.name.as_str()),
+                TSModuleReference::QualifiedName(q) => {
+                    qualified_parts(q).and_then(|parts| parts.first().copied())
+                }
+                TSModuleReference::ExternalModuleReference(_) => None,
+            };
+            next = head.and_then(|head| {
+                let block = block.and_then(|from| self.declaring_block(from, head));
+                Some((block, *self.declarations(block).aliases.get(head)?))
+            });
+        }
+        false
+    }
+
     /// The declarations of the block `block`, or of the top level for `None`.
-    fn declarations(&self, block: Option<usize>) -> &FileScope<'a> {
+    fn declarations(&self, block: Option<usize>) -> &Declarations<'a> {
         block.map_or(self, |b| &self.blocks[b].scope)
     }
 
@@ -699,17 +1141,6 @@ impl<'a> FileScope<'a> {
         })
     }
 
-    /// The qualified name of the namespace `expr` is written in, when it uses
-    /// that namespace's declarations (or an enclosing one's), which don't
-    /// resolve at the top level.
-    pub(crate) fn namespace_used_by(&self, expr: &Expression<'a>) -> Option<&str> {
-        let block = self.block_at(expr.span())?;
-        let frame = Frame::at(Some(block));
-        let mut uses = UsesFrame::new(&frame, self);
-        uses.visit_expression(expr);
-        uses.found.then(|| self.blocks[block].name.as_str())
-    }
-
     fn declaration(&mut self, decl: &'a Declaration<'a>, exported: bool, span: Span) {
         let name = |scope: &mut Self, name: &'a str| {
             if exported {
@@ -717,39 +1148,22 @@ impl<'a> FileScope<'a> {
             }
         };
         match decl {
-            Declaration::VariableDeclaration(vars) => {
-                for var in &vars.declarations {
-                    let mut bindings = std::vec::Vec::new();
-                    collect_bindings(&var.id, &mut std::vec::Vec::new(), &mut bindings);
-                    for (id, path) in bindings {
-                        let variable = match &var.init {
-                            Some(init) => Variable::Init(init, path),
-                            None if vars.declare => Variable::Declared(
-                                var.type_annotation.as_ref().map(|t| &t.type_annotation),
-                            ),
-                            None => Variable::Uninitialized,
-                        };
-                        self.variables.entry(id).or_insert(variable);
-                        self.declaration_spans.entry(id).or_insert(var.span);
-                        name(self, id);
-                    }
-                }
-            }
+            Declaration::VariableDeclaration(vars) => self.declare_variables(vars, exported),
             Declaration::FunctionDeclaration(function) => self.function(function, exported, span),
             Declaration::ClassDeclaration(class) => self.class(class, exported, span),
             Declaration::TSEnumDeclaration(e) => {
                 let id = e.id.name.as_str();
                 self.enums.entry(id).or_insert(e);
                 self.enum_declarations.entry(id).or_default().push(e);
-                self.types.entry(id).or_insert(exported);
+                self.types.entry(id).or_insert((exported, span));
                 name(self, id);
             }
             Declaration::TSInterfaceDeclaration(i) => {
-                self.types.entry(i.id.name.as_str()).or_insert(exported);
+                self.types.entry(i.id.name.as_str()).or_insert((exported, span));
                 name(self, i.id.name.as_str());
             }
             Declaration::TSTypeAliasDeclaration(t) => {
-                self.types.entry(t.id.name.as_str()).or_insert(exported);
+                self.types.entry(t.id.name.as_str()).or_insert((exported, span));
                 name(self, t.id.name.as_str());
             }
             Declaration::TSImportEqualsDeclaration(alias) => {
@@ -760,6 +1174,27 @@ impl<'a> FileScope<'a> {
                 self.namespaces.entry(ns.id.name.as_str()).or_default().push(ns);
             }
             _ => {}
+        }
+    }
+
+    fn declare_variables(&mut self, vars: &'a VariableDeclaration<'a>, exported: bool) {
+        for var in &vars.declarations {
+            let mut bindings = std::vec::Vec::new();
+            collect_bindings(&var.id, &mut std::vec::Vec::new(), &mut bindings);
+            for (id, path) in bindings {
+                let variable = match &var.init {
+                    Some(init) => Variable::Init(init, path),
+                    None if vars.declare => {
+                        Variable::Declared(var.type_annotation.as_ref().map(|t| &t.type_annotation))
+                    }
+                    None => Variable::Uninitialized,
+                };
+                self.variables.entry(id).or_insert(variable);
+                self.declaration_spans.entry(id).or_insert(var.span);
+                if exported {
+                    self.exported.insert(id);
+                }
+            }
         }
     }
 
@@ -852,17 +1287,20 @@ impl<'a> FileScope<'a> {
         None
     }
 
-    /// Whether `function` is the top-level function declaration called `name`
-    /// (whose name is in scope where the metadata is compiled), rather than a
-    /// static method.
-    pub(crate) fn is_top_level_function(&self, name: &str, function: &Function<'_>) -> bool {
+    /// Whether `function` is the function declaration called `name` of this
+    /// scope, rather than a static method.
+    fn is_top_level_function(&self, name: &str, function: &Function<'_>) -> bool {
         self.functions.get(name).is_some_and(|(f, _)| std::ptr::eq(*f, function))
     }
 
     /// The first declaration of the function or static method `name` whose
     /// implementation is `function`: its first overload, if any. That's
     /// TypeScript's value declaration, the one ngtsc checks as a transform.
-    fn first_declaration(&self, name: &str, function: &'a Function<'a>) -> &'a Function<'a> {
+    pub(crate) fn first_declaration(
+        &self,
+        name: &str,
+        function: &'a Function<'a>,
+    ) -> &'a Function<'a> {
         // In the namespace it's declared in, if any.
         let scope = self.scope_of(function);
         if scope.is_top_level_function(name, function) {
@@ -885,6 +1323,51 @@ impl<'a> FileScope<'a> {
             let name = method.key.static_name()?;
             methods().find(|m| m.key.static_name().is_some_and(|n| n == name))
         })
+    }
+
+    /// The names a reader in another file finds the declaration `value` by (see
+    /// [`ForeignRef::path`]), when it's at the top level or a static member of
+    /// a class there.
+    #[cfg(feature = "cross_file_elision")]
+    fn path_of(&self, value: &Value<'_>) -> Option<Vec<String>> {
+        let Value::Reference { name, kind } = value else { return None };
+        let static_member = |is_it: &dyn Fn(&ClassElement<'_>) -> bool| {
+            let (class, _) =
+                self.classes.iter().find(|(_, class)| class.body.body.iter().any(is_it))?;
+            Some(vec![(*class).to_string(), name.clone()])
+        };
+        match kind {
+            RefKind::Class(class) => {
+                let top_level = self.classes.get(name.as_str())?;
+                std::ptr::addr_eq(*top_level, *class).then(|| vec![name.clone()])
+            }
+            RefKind::Function(function, _) => {
+                if self.is_top_level_function(name, function) {
+                    return Some(vec![name.clone()]);
+                }
+                static_member(&|element| {
+                    matches!(element, ClassElement::MethodDefinition(m)
+                        if std::ptr::addr_eq(&raw const *m.value, *function))
+                })
+            }
+            RefKind::StaticMember(declaration, _) => {
+                static_member(&|element| element.span() == *declaration)
+            }
+            RefKind::Namespace(declaration, _) => {
+                let id = *self.namespace_ids.get(name.as_str())?;
+                let top_level = self.namespace_reference(name, id);
+                matches!(top_level, Value::Reference { kind: RefKind::Namespace(span, _), .. }
+                    if span == *declaration)
+                .then(|| vec![name.clone()])
+            }
+            // `declare const X: string`, or a member of an enum, which nothing
+            // finds by an empty name.
+            RefKind::Other => Some(match self.variables.get(name.as_str()) {
+                Some(Variable::Declared(_)) => vec![name.clone()],
+                _ => vec![String::new(), name.clone()],
+            }),
+            _ => None,
+        }
     }
 
     fn function(&mut self, function: &'a Function<'a>, exported: bool, span: Span) {
@@ -910,7 +1393,7 @@ impl<'a> FileScope<'a> {
         let id = id.name.as_str();
         self.classes.insert(id, class);
         self.declaration_spans.entry(id).or_insert(span);
-        self.types.entry(id).or_insert(exported);
+        self.types.entry(id).or_insert((exported, span));
         if exported {
             self.exported.insert(id);
         }
@@ -925,7 +1408,7 @@ impl<'a> FileScope<'a> {
     /// exported by `export { X }` or `export default X`. An interface or type
     /// alias has no value declaration: only its own `export` counts.
     fn type_is_exported(&self, name: &str) -> Option<bool> {
-        let exported_itself = *self.types.get(name)?;
+        let (exported_itself, _) = *self.types.get(name)?;
         let has_value = self.classes.contains_key(name)
             || self.enums.contains_key(name)
             || self.variables.contains_key(name)
@@ -933,42 +1416,10 @@ impl<'a> FileScope<'a> {
         Some(if has_value { self.exported.contains(name) } else { exported_itself })
     }
 
-    pub(crate) fn import(&self, name: &str) -> Option<Import<'a>> {
-        self.imports.get(name).copied()
-    }
-
-    /// Whether `expr`, written at the top level, names an import itself: the
-    /// binding (`X`), a member of a namespace import (`ns.X`), or a variable
-    /// initialized with one (`const R = X`). ngtsc resolves those to a
-    /// `Reference`, not to the `DynamicValue` of a value computed from an import
-    /// (`X.y`, `f()`).
-    pub(crate) fn names_import(&self, expr: &Expression<'_>) -> bool {
-        let mut expr = expr.get_inner_expression();
-        // A chain of variables, each initialized with the next.
-        for _ in 0..64 {
-            match expr {
-                Expression::Identifier(id) => {
-                    if let Some(import) = self.import(&id.name) {
-                        // A namespace import itself is the module, not a reference.
-                        return import.imported.is_some();
-                    }
-                    let Some(init) = self.initializer(&id.name) else { return false };
-                    expr = init.get_inner_expression();
-                }
-                Expression::StaticMemberExpression(m) => {
-                    return matches!(m.object.get_inner_expression(), Expression::Identifier(ns)
-                        if self.import(&ns.name).is_some_and(|import| import.imported.is_none()));
-                }
-                _ => return false,
-            }
-        }
-        false
-    }
-
-    /// The expression the top-level variable `name` is initialized with: its
+    /// The expression this scope's variable `name` is initialized with: its
     /// initializer or, destructured from an object or array literal, the part
     /// it binds (`transform` in `const { transform } = { transform: f }` is `f`).
-    pub(crate) fn initializer(&self, name: &str) -> Option<&'a Expression<'a>> {
+    fn own_initializer(&self, name: &str) -> Option<&'a Expression<'a>> {
         let Variable::Init(init, path) = self.variables.get(name)? else { return None };
         let mut init: &'a Expression<'a> = init;
         for key in path {
@@ -1165,6 +1616,34 @@ impl<'a> FnDef<'a> {
     }
 }
 
+/// What a file refers to a value of another file by, when it isn't the local
+/// name of an import (`Reference.getExpressionIn`).
+///
+/// It is small because every step of the recursive evaluator holds values.
+#[derive(Clone, Copy)]
+pub(crate) enum NamedBy {
+    /// Nothing: `OBJ.x`, or `ns.x` before 22.3.2.
+    Nothing,
+    /// `ns.x` itself (since 22.3.2).
+    Member,
+    /// The first variable that holds it: where the file reads it, and the
+    /// length of its name (see [`Self::variable`]).
+    Variable(u32, u16),
+}
+
+impl NamedBy {
+    fn read(id: &IdentifierReference<'_>) -> Self {
+        u16::try_from(id.span.size())
+            .map_or(Self::Nothing, |len| Self::Variable(id.span.start, len))
+    }
+
+    /// The name of the variable, as `source` has it.
+    pub(crate) fn variable(self, source: &str) -> Option<&str> {
+        let Self::Variable(start, len) = self else { return None };
+        Span::sized(start, u32::from(len)).source_text(source).into()
+    }
+}
+
 /// What a declaration reference resolves to.
 #[derive(Clone)]
 pub(crate) enum RefKind<'a> {
@@ -1185,6 +1664,10 @@ pub(crate) enum RefKind<'a> {
         /// `ns` of the `import * as ns` it is read off; the reference's name
         /// is then the export name `x`.
         namespace: Option<&'a str>,
+        /// What this file refers to it by when it has no `local`.
+        named: NamedBy,
+        /// The class, function or module it is, when the resolver found it.
+        target: Option<std::sync::Arc<ForeignRef>>,
     },
     /// An identifier with no declaration in this file that names a standard
     /// ECMAScript global (see [`ES_GLOBALS`]).
@@ -1199,12 +1682,21 @@ pub(crate) enum RefKind<'a> {
     /// calls, spreads, ..., see [`Value::is_dynamic`]).
     Ambient,
     /// A static getter or setter, or a static property without an
-    /// initializer, declared at the span.
-    StaticMember(Span),
-    /// A namespace that declares a value, whose first declaration that does
-    /// is at the span.
-    Namespace(Span),
+    /// initializer: the span of its declaration and of its name.
+    StaticMember(Span, Span),
+    /// A namespace that declares a value: the span of its first declaration
+    /// that does, and of the name there.
+    Namespace(Span, Span),
     /// Any other declaration (a `declare`d variable, an enum member, ...).
+    Other,
+}
+
+/// What the declaration that a reference leads to is.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum DeclarationKind {
+    Class,
+    /// `declare const X: string`
+    Variable,
     Other,
 }
 
@@ -1229,11 +1721,17 @@ pub(crate) enum Value<'a> {
         name: String,
         kind: RefKind<'a>,
     },
-    /// A member of an enum declared in this file (ngtsc's `EnumValue`): the
-    /// enum's name and the member's value.
+    /// `forwardRef(() => X)` with a reference `X`, in an evaluator that reads
+    /// it (ngtsc's synthetic reference; see [`Evaluator::with_forward_refs`]).
+    /// Anything else takes it for a dynamic value.
+    Forward(Box<Value<'a>>),
+    /// A member of an enum declared in this file, or of one of the
+    /// `@angular/core` enums in [`CORE_ENUMS`] (ngtsc's `EnumValue`): the enum's
+    /// name, the member's value, and for one of Angular's, the member's name.
     Enum {
         name: String,
         value: Box<Value<'a>>,
+        core_member: Option<&'static str>,
     },
     /// `array.slice`, `array.concat` or `string.concat`, which ngtsc can call.
     Builtin(Builtin<'a>),
@@ -1269,91 +1767,281 @@ pub(crate) enum StaticValue {
     Enum {
         name: String,
         value: Box<StaticValue>,
+        core_member: Option<&'static str>,
     },
+    /// A class, function or module: read or called in its own file.
+    Reference(std::sync::Arc<ForeignRef>),
+    /// `forwardRef(() => X)`, with the reference `X` (see [`Value::Forward`]).
+    Forward(std::sync::Arc<ForeignRef>),
+    /// A value ngtsc can't evaluate either (`DynamicValue`), such as an arrow
+    /// function.
+    Dynamic,
+    /// A standard global that isn't a function (`Boolean`), by its name.
+    Global(String),
+    /// A part the reader's file can't evaluate.
+    Unknown,
+    /// A value that needs itself (see [`Evaluator::is_circular`]): never a part of another one.
+    Circular,
 }
 
+/// A class, function or static method, or a module, of another file.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ForeignRef {
+    /// The file, as the resolver names it.
+    pub file: String,
+    /// The name the file declares it by at its top level, and for a static
+    /// method its own name (`["K", "make"]`). Empty for the module itself.
+    pub path: Vec<String>,
+    /// The non-relative module specifier it was reached through, if any
+    /// (ngtsc's `bestGuessOwningModule`).
+    pub owner: Option<String>,
+}
+
+impl ForeignRef {
+    /// The name in the declaration, if it's known.
+    fn declared_name(&self) -> Option<&str> {
+        self.path.last().map(String::as_str).filter(|name| *name != "default")
+    }
+}
+
+#[cfg(feature = "cross_file_elision")]
 impl StaticValue {
-    /// `value` as a [`StaticValue`], or `None` when any part of it can't leave
-    /// its file (references, functions, builtins, dynamic or partial members).
-    #[cfg(feature = "cross_file_elision")]
-    pub(crate) fn to_static(value: &Value<'_>) -> Option<Self> {
+    /// `value` as a [`StaticValue`]. A part that can't leave its file (a
+    /// global, a computed import) is [`Self::Unknown`]. `file` is the one
+    /// `consts` was collected from, when its name is known.
+    fn to_static(value: &Value<'_>, file: Option<&str>, consts: &super::StringConsts<'_>) -> Self {
+        let part = |value: &Value<'_>| Self::to_static(value, file, consts);
         match value {
-            Value::Null => Some(Self::Null),
-            Value::Undefined => Some(Self::Undefined),
-            Value::Bool(b) => Some(Self::Bool(*b)),
-            Value::Number(n) => Some(Self::Number(*n)),
-            Value::String(s) => Some(Self::String(s.clone())),
-            Value::Array(items) => {
-                items.iter().map(Self::to_static).collect::<Option<_>>().map(Self::Array)
+            Value::Null => Self::Null,
+            Value::Undefined => Self::Undefined,
+            Value::Bool(b) => Self::Bool(*b),
+            Value::Number(n) => Self::Number(*n),
+            Value::String(s) => Self::String(s.clone()),
+            Value::Array(items) => Self::Array(items.iter().map(part).collect()),
+            Value::Object(props) => {
+                Self::Object(props.iter().map(|p| (p.key.clone(), part(&p.value))).collect())
             }
-            Value::Object(props) => props
-                .iter()
-                .map(|p| Self::to_static(&p.value).map(|v| (p.key.clone(), v)))
-                .collect::<Option<_>>()
-                .map(Self::Object),
             // An enum member keeps its enum identity, like ngtsc's EnumValue
             // travelling across module resolution.
-            Value::Enum { name, value } => Self::to_static(value)
-                .map(|value| Self::Enum { name: name.clone(), value: Box::new(value) }),
-            _ => None,
+            Value::Enum { name, value, core_member } => match part(value) {
+                Self::Unknown => Self::Unknown,
+                value => Self::Enum {
+                    name: name.clone(),
+                    value: Box::new(value),
+                    core_member: *core_member,
+                },
+            },
+            Value::Reference { kind: RefKind::Import { target: Some(target), .. }, .. } => {
+                Self::Reference(std::sync::Arc::clone(target))
+            }
+            Value::Forward(value) => match part(value) {
+                Self::Reference(target) => Self::Forward(target),
+                _ => Self::Unknown,
+            },
+            Value::Module { specifier, .. } => consts
+                .resolver()
+                .and_then(|resolver| resolver.module(specifier))
+                .map_or(Self::Unknown, |target| Self::Reference(std::sync::Arc::new(target))),
+            Value::Function(_) | Value::Dynamic => Self::Dynamic,
+            Value::Reference { name, kind: RefKind::Global }
+                if es_global_function_param(name).is_none() =>
+            {
+                Self::Global(name.clone())
+            }
+            _ => file
+                .zip(consts.scope().path_of(value))
+                .map(|(file, path)| ForeignRef { file: file.to_string(), path, owner: None })
+                .map_or(Self::Unknown, |target| Self::Reference(std::sync::Arc::new(target))),
         }
     }
 
-    /// The [`Value`] an identifier bound to this import resolves to. Built
-    /// from owned data, so it fits any arena lifetime.
-    #[cfg(feature = "cross_file_elision")]
-    pub(crate) fn to_value(&self) -> Value<'static> {
+    /// Record that the references in this value that have no `owner` yet were
+    /// reached through the module specifier `owner`.
+    pub(crate) fn set_owner(&mut self, owner: &str) {
+        match self {
+            Self::Array(items) => items.iter_mut().for_each(|item| item.set_owner(owner)),
+            Self::Object(props) => props.iter_mut().for_each(|(_, value)| value.set_owner(owner)),
+            Self::Reference(target) | Self::Forward(target) if target.owner.is_none() => {
+                std::sync::Arc::make_mut(target).owner = Some(owner.to_string());
+            }
+            _ => {}
+        }
+    }
+
+    /// The [`Value`] an identifier bound to this import resolves to; `name`
+    /// stands for a part of it that isn't known. Built from owned data, so it
+    /// fits any arena lifetime.
+    fn to_value(&self, name: &str) -> Value<'static> {
         match self {
             Self::Null => Value::Null,
             Self::Undefined => Value::Undefined,
             Self::Bool(b) => Value::Bool(*b),
             Self::Number(n) => Value::Number(*n),
             Self::String(s) => Value::String(s.clone()),
-            Self::Array(items) => Value::Array(items.iter().map(Self::to_value).collect()),
+            Self::Array(items) => {
+                Value::Array(items.iter().map(|item| item.to_value(name)).collect())
+            }
             Self::Object(props) => Value::Object(
                 props
                     .iter()
                     .map(|(key, value)| Prop {
                         key: key.clone(),
-                        value: value.to_value(),
+                        value: value.to_value(name),
                         expr: None,
                         origin: None,
                     })
                     .collect(),
             ),
-            Self::Enum { name, value } => {
-                Value::Enum { name: name.clone(), value: Box::new(value.to_value()) }
-            }
+            Self::Enum { name, value, core_member } => Value::Enum {
+                name: name.clone(),
+                value: Box::new(value.to_value(name)),
+                core_member: *core_member,
+            },
+            Self::Reference(target) => foreign_value(
+                target.declared_name().unwrap_or(name),
+                Some(std::sync::Arc::clone(target)),
+            ),
+            Self::Forward(target) => Value::Forward(Box::new(
+                Self::Reference(std::sync::Arc::clone(target)).to_value(name),
+            )),
+            Self::Dynamic => Value::Dynamic,
+            Self::Global(name) => Value::Reference { name: name.clone(), kind: RefKind::Global },
+            Self::Unknown => foreign_value(name, None),
+            // [`Evaluator::foreign`] has told the evaluator.
+            Self::Circular => Value::Dynamic,
         }
+    }
+}
+
+/// A value from another file that has no name in this one.
+#[cfg(feature = "cross_file_elision")]
+fn foreign_value<'a>(name: &str, target: Option<std::sync::Arc<ForeignRef>>) -> Value<'a> {
+    Value::Reference {
+        name: name.into(),
+        kind: RefKind::Import {
+            namespace_member: false,
+            local: None,
+            namespace: None,
+            named: NamedBy::Nothing,
+            target,
+        },
     }
 }
 
 /// Answers the value an imported binding has in the file it's exported from.
 ///
-/// The evaluator consults it at the two places a [`Value`] is built from an
-/// `import`: the identifier itself, and a member of `import * as ns`. `None`
-/// falls back to the opaque import reference, so every diagnostic and emit a
-/// missing or unresolvable value produced before is unchanged.
+/// The evaluator consults it where a [`Value`] is built from an `import` (the
+/// identifier itself, and a member of `import * as ns`), and where a class,
+/// function or module of another file is read or called. `None` falls back to
+/// the opaque import reference, so every diagnostic and emit a missing or
+/// unresolvable value produced before is unchanged.
 #[cfg(feature = "cross_file_elision")]
 pub(crate) trait ImportValueResolver {
     /// The exported value of `name` in `module`, as `module` is written in
     /// the importing file (`import { name } from 'module'`), or `None` when
     /// it can't be resolved or read statically.
-    ///
-    /// `None` also covers what `StaticValue` can't hold: imported functions
-    /// and classes, which ngtsc's checker evaluates through (`{ role:
-    /// make() }` calls the foreign body, `role: Cls.STATIC` reads the static
-    /// member). Those keep the opaque-import diagnostic rather than the
-    /// value upstream computes.
     fn resolve(&self, module: &str, name: &str) -> Option<StaticValue>;
 
-    /// Every value `module` exports, like `ResolvedModule.getExports()`: the
-    /// only way `{ ...ns }` (`import * as ns`) can be evaluated, since
-    /// [`Self::resolve`] answers per-name lookups. `None` for an export whose
-    /// value can't be read statically (what ngtsc keeps as a `DynamicValue` in
-    /// the object), and for the whole module when its exports can't be
-    /// enumerated.
-    fn exports(&self, module: &str) -> Option<Vec<(String, Option<StaticValue>)>> {
+    /// Whether `module` was read and exports no `name`.
+    fn lacks(&self, module: &str, name: &str) -> bool {
+        let _ = (module, name);
+        false
+    }
+
+    /// The static member or export `key` of `target`, evaluated in its file.
+    fn member(&self, target: &ForeignRef, key: &str) -> Option<StaticValue> {
+        let _ = (target, key);
+        None
+    }
+
+    /// What the function `target` returns for `args`, evaluated in its file
+    /// within `budget`.
+    fn call(
+        &self,
+        target: &ForeignRef,
+        args: &[StaticValue],
+        budget: &Budget,
+    ) -> Option<StaticValue> {
+        let _ = (target, args, budget);
+        None
+    }
+
+    /// The module `module`, as an object of its exports.
+    fn module(&self, module: &str) -> Option<ForeignRef> {
+        let _ = module;
+        None
+    }
+
+    /// How the resolver's file, whose text is `source`, names the class
+    /// `target`: like ngtsc's `ReferenceEmitter`, by its export from the
+    /// file that declares it, or from the module it was reached through.
+    fn imported_name(
+        &self,
+        target: &ForeignRef,
+        source: &str,
+    ) -> Option<crate::component::ImportedName> {
+        let _ = (target, source);
+        None
+    }
+
+    /// The name of the class `target`, and why the output can't import it. `None` when it can.
+    fn import_failure(&self, target: &ForeignRef) -> Option<(String, String)> {
+        let _ = target;
+        None
+    }
+
+    /// What a `hostDirectives` that names the class `target` is checked with.
+    /// `depth` counts the classes that inherit from it.
+    fn host_directive(
+        &self,
+        target: &ForeignRef,
+        implicit_standalone: bool,
+        depth: u32,
+    ) -> Option<crate::component::HostDirective> {
+        let _ = (target, implicit_standalone, depth);
+        None
+    }
+
+    /// [`HostDirectiveWalk::is_circular`] for the class `target`.
+    ///
+    /// [`HostDirectiveWalk::is_circular`]: crate::component::HostDirectiveWalk::is_circular
+    fn is_circular_host(
+        &self,
+        target: &ForeignRef,
+        walk: &mut crate::component::HostDirectiveWalk,
+    ) -> bool {
+        let _ = (target, walk);
+        false
+    }
+
+    /// What the class or function `target` is to an input `transform`. `None`
+    /// when it can't be read.
+    fn transform_function(&self, target: &ForeignRef) -> Option<TransformFunction> {
+        let _ = target;
+        None
+    }
+
+    /// What a call of `path[0]`, an export of `module`, gives, or one of its
+    /// static method `path[1]`: when that is a `ModuleWithProviders` (if
+    /// `modules`), or what ngtsc has an error for. `None` for any other, and
+    /// one that can't be read.
+    fn module_call(&self, module: &str, path: &[&str], modules: bool) -> Option<OutsideCall> {
+        let _ = (module, path, modules);
+        None
+    }
+
+    /// What `target` is. `None` when its file can't be read.
+    fn declaration_kind(&self, target: &ForeignRef) -> Option<DeclarationKind> {
+        let _ = target;
+        None
+    }
+
+    /// Every value the module `module` (see [`Self::module`]) exports, like
+    /// `ResolvedModule.getExports()`: the only way `{ ...ns }` (`import * as
+    /// ns`) can be evaluated, since [`Self::resolve`] answers per-name lookups.
+    /// `None` for an export whose value can't be read statically (what ngtsc
+    /// keeps as a `DynamicValue` in the object).
+    fn exports(&self, module: &ForeignRef) -> Option<Vec<(String, Option<StaticValue>)>> {
         let _ = module;
         None
     }
@@ -1395,11 +2083,18 @@ impl<'a> Value<'a> {
         }
     }
 
-    /// This value in the owned form that crosses a file boundary
-    /// ([`StaticValue`]), or `None` when any part of it can't leave its file.
+    /// The value for a reader in another file, `None` when nothing of it is
+    /// known (see [`StaticValue::to_static`]).
     #[cfg(feature = "cross_file_elision")]
-    pub(crate) fn as_static(&self) -> Option<StaticValue> {
-        StaticValue::to_static(self)
+    pub(crate) fn as_static(
+        &self,
+        file: &str,
+        consts: &super::StringConsts<'_>,
+    ) -> Option<StaticValue> {
+        match StaticValue::to_static(self, Some(file), consts) {
+            StaticValue::Unknown => None,
+            value => Some(value),
+        }
     }
 
     /// Whether this is an imported binding (or a value computed from one), which
@@ -1408,18 +2103,51 @@ impl<'a> Value<'a> {
         matches!(self, Value::Reference { kind: RefKind::Import { .. }, .. })
     }
 
+    /// Whether this is a value from another file that no resolver found.
+    pub(crate) fn is_unread_import(&self) -> bool {
+        matches!(self, Value::Reference { kind: RefKind::Import { target: None, .. }, .. })
+    }
+
+    /// Whether this is computed from a value of another file, such as `x()`.
+    pub(crate) fn is_computed_import(&self) -> bool {
+        matches!(
+            self,
+            Value::Reference {
+                kind: RefKind::Import { local: None, namespace: None, target: None, .. },
+                ..
+            }
+        )
+    }
+
     /// A value computed from this one, when it's an import: it stands for
     /// something in another file that has no name here.
-    fn computed(self) -> Self {
+    pub(crate) fn computed(self) -> Self {
         match self {
             Value::Reference { name, kind: RefKind::Import { namespace_member, .. } } => {
                 Value::Reference {
                     name,
-                    kind: RefKind::Import { namespace_member, local: None, namespace: None },
+                    kind: RefKind::Import {
+                        namespace_member,
+                        local: None,
+                        namespace: None,
+                        named: NamedBy::Nothing,
+                        target: None,
+                    },
                 }
             }
             value => value,
         }
+    }
+
+    /// This value read by an expression that names it in this file. The first
+    /// identifier counts, and before `ns.x`.
+    fn with_name_in_file(mut self, by: NamedBy) -> Self {
+        if let Value::Reference { kind: RefKind::Import { named, .. }, .. } = &mut self
+            && !matches!(named, NamedBy::Variable(..))
+        {
+            *named = by;
+        }
+        self
     }
 
     /// Whether ngtsc's value is unknown: dynamic, or a name declared outside
@@ -1429,7 +2157,14 @@ impl<'a> Value<'a> {
     /// `||`, a transform) it's the truthy reference ngtsc resolves a global
     /// to; callers that read it as a value check `Value::Dynamic` instead.
     pub(crate) fn is_dynamic(&self) -> bool {
-        matches!(self, Value::Dynamic | Value::Reference { kind: RefKind::Ambient, .. })
+        matches!(
+            self,
+            Value::Dynamic | Value::Forward(_) | Value::Reference { kind: RefKind::Ambient, .. }
+        )
+    }
+
+    pub(crate) fn is_array(&self) -> bool {
+        matches!(self, Value::Array(_))
     }
 
     /// ngtsc's `describeResolvedType`, one level deep like its diagnostics.
@@ -1447,7 +2182,7 @@ impl<'a> Value<'a> {
             Value::Object(_) if depth == 0 => "object".into(),
             Value::Object(props) if props.is_empty() => "{}".into(),
             Value::Object(props) => {
-                let mut seen = HashSet::new();
+                let mut seen = HashSet::default();
                 // Later duplicates win but keep the first key's position, like a Map.
                 let entries: std::vec::Vec<String> = props
                     .iter()
@@ -1469,8 +2204,13 @@ impl<'a> Value<'a> {
                     .join(", ")
             ),
             Value::Module { .. } => "(module)".into(),
+            Value::Forward(value) => value.describe_to(depth),
+            _ if self.is_foreign_module() => "(module)".into(),
             _ if self.is_dynamic() => "(not statically analyzable)".into(),
-            Value::Reference { name, .. } | Value::Enum { name, .. } => name.clone(),
+            Value::Reference { name, .. } => {
+                self.foreign_name(name).unwrap_or("(anonymous)").to_string()
+            }
+            Value::Enum { name, .. } => name.clone(),
             Value::Builtin(_) => "Function".into(),
             Value::Dynamic | Value::Function(_) => "(not statically analyzable)".into(),
         }
@@ -1479,10 +2219,102 @@ impl<'a> Value<'a> {
     /// The chained line ngtsc's `createValueHasWrongTypeError` adds after a message.
     pub(crate) fn wrong_type_suffix(&self) -> String {
         match self {
+            Value::Forward(value) => value.wrong_type_suffix(),
             Value::Function(_) => " Value could not be determined statically.".into(),
             _ if self.is_dynamic() => " Value could not be determined statically.".into(),
-            Value::Reference { name, .. } => format!(" Value is a reference to '{name}'."),
+            Value::Reference { name, .. } if !self.is_foreign_module() => {
+                match self.foreign_name(name) {
+                    Some(name) => format!(" Value is a reference to '{name}'."),
+                    None => " Value is a reference to an anonymous declaration.".into(),
+                }
+            }
             _ => format!(" Value is of type '{}'.", self.describe()),
+        }
+    }
+
+    /// The declaration in another file that the value refers to.
+    #[cfg(feature = "cross_file_elision")]
+    fn foreign(&self) -> Option<&ForeignRef> {
+        match self {
+            Value::Reference { kind: RefKind::Import { target, .. }, .. } => target.as_deref(),
+            _ => None,
+        }
+    }
+
+    /// Whether this is a class or function of another file that has no name there.
+    pub(crate) fn is_nameless_import(&self) -> bool {
+        #[cfg(feature = "cross_file_elision")]
+        return self
+            .foreign()
+            .is_some_and(|target| !target.path.is_empty() && target.declared_name().is_none());
+        #[cfg(not(feature = "cross_file_elision"))]
+        false
+    }
+
+    /// Whether the value is another module as an object of its exports.
+    fn is_foreign_module(&self) -> bool {
+        #[cfg(feature = "cross_file_elision")]
+        return self.foreign().is_some_and(|target| target.path.is_empty());
+        #[cfg(not(feature = "cross_file_elision"))]
+        false
+    }
+
+    /// The name of the declaration that the value, a reference `name`, refers
+    /// to. `None` for one without a name.
+    fn foreign_name<'n>(&'n self, name: &'n str) -> Option<&'n str> {
+        #[cfg(feature = "cross_file_elision")]
+        if let Some(target) = self.foreign() {
+            return target.declared_name();
+        }
+        Some(name)
+    }
+
+    /// ngtsc's `createValueHasWrongTypeError`: `message`, reported at `span`,
+    /// and a line that describes the value. Where this file declares what the
+    /// value refers to, that declaration is related information.
+    #[cold]
+    pub(crate) fn wrong_type_error(
+        &self,
+        message: &str,
+        span: Span,
+        scope: &FileScope<'_>,
+    ) -> FatalError {
+        FatalError::new(
+            ErrorCode::ValueHasWrongType,
+            format!("{message}{}", self.wrong_type_suffix()),
+            span,
+        )
+        .with_related(
+            self.declaration_name(scope).map(|name| (name, "Reference is declared here.".into())),
+        )
+    }
+
+    /// The name in the declaration a reference resolves to (or the declaration,
+    /// when it has no identifier for a name), if this file has it.
+    fn declaration_name(&self, scope: &FileScope<'_>) -> Option<Span> {
+        let Value::Reference { name, kind } = self else { return None };
+        match kind {
+            RefKind::Function(function, _) => {
+                let scope = scope.scope_of(*function);
+                if scope.is_top_level_function(name, function) {
+                    let first = scope.first_functions.get(name.as_str())?;
+                    return first.id.as_ref().map(|id| id.span);
+                }
+                scope.first_static_method(function).map(|m| name_node(&m.key, m.span))
+            }
+            RefKind::Class(class) => Some(class.id.as_ref().map_or(class.span, |id| id.span)),
+            RefKind::StaticMember(_, name) | RefKind::Namespace(_, name) => Some(*name),
+            RefKind::Other => {
+                match scope.declarations(scope.home_block(name)).variables.get(name.as_str()) {
+                    Some(Variable::Declared(_)) => scope
+                        .declarations(scope.home_block(name))
+                        .declaration_spans
+                        .get(name.as_str())
+                        .map(|declarator| Span::sized(declarator.start, name.len() as u32)),
+                    _ => None,
+                }
+            }
+            RefKind::Import { .. } | RefKind::Global | RefKind::Ambient => None,
         }
     }
 
@@ -1495,6 +2327,11 @@ impl<'a> Value<'a> {
             Value::String(s) => !s.is_empty(),
             _ => true,
         }
+    }
+
+    /// Whether the value is truthy, when ngtsc can tell (a reference is).
+    pub(crate) fn known_truthy(&self) -> Option<bool> {
+        (!self.is_dynamic() && !self.is_unread_import()).then(|| self.truthy())
     }
 
     /// A rough size, to charge for copying the value.
@@ -1510,9 +2347,16 @@ impl<'a> Value<'a> {
             Value::Builtin(Builtin::ArraySlice(items) | Builtin::ArrayConcat(items)) => {
                 items.iter().fold(1u32, |sum, item| sum.saturating_add(item.weight()))
             }
+            Value::String(text) => u32::try_from(text.len() / 16).map_or(u32::MAX, |size| size + 1),
             _ => 1,
         }
     }
+}
+
+/// ngtsc's `identifierOfNode` for a class member at `span`: its name when
+/// that's an identifier, or else the member.
+fn name_node(key: &PropertyKey<'_>, span: Span) -> Span {
+    if matches!(key, PropertyKey::StaticIdentifier(_)) { key.span() } else { span }
 }
 
 fn quote_key(key: &str) -> String {
@@ -1520,6 +2364,55 @@ fn quote_key(key: &str) -> String {
         key.to_string()
     } else {
         format!("'{}'", key.replace('\'', "\\'"))
+    }
+}
+
+/// An enum's name, and the name and value of each member.
+type CoreEnum = (&'static str, &'static [(&'static str, f64)]);
+
+/// The enums of `@angular/core` that decorator metadata takes a member of.
+const CORE_ENUMS: &[CoreEnum] = &[
+    (
+        "ViewEncapsulation",
+        &[
+            ("Emulated", 0.0),
+            ("None", 2.0),
+            ("ShadowDom", 3.0),
+            ("ExperimentalIsolatedShadowDom", 4.0),
+        ],
+    ),
+    ("ChangeDetectionStrategy", &[("OnPush", 0.0), ("Default", 1.0), ("Eager", 1.0)]),
+];
+
+/// The enum in [`CORE_ENUMS`] that `module` exports as `name`.
+fn core_enum(module: &str, name: &str) -> Option<CoreEnum> {
+    CORE_ENUMS.iter().copied().find(|(core_enum, _)| module == CORE && *core_enum == name)
+}
+
+/// ngtsc's `resolveEnumValue`: the member of `@angular/core`'s enum `name` that
+/// `expr` evaluates to, or else its value.
+pub fn evaluate_core_enum<'a>(
+    expr: &'a Expression<'a>,
+    name: &str,
+    consts: &super::StringConsts<'a>,
+) -> Result<&'static str, Value<'a>> {
+    match Evaluator::new(consts).evaluate(expr) {
+        Value::Enum { name: of, core_member: Some(member), .. } if of == name => Ok(member),
+        value => Err(value),
+    }
+}
+
+/// `expr` as the boolean ngtsc's evaluator reads, or else its value.
+pub fn evaluate_boolean<'a>(
+    expr: &'a Expression<'a>,
+    consts: &super::StringConsts<'a>,
+) -> Result<bool, Value<'a>> {
+    if let Expression::BooleanLiteral(literal) = expr {
+        return Ok(literal.value);
+    }
+    match Evaluator::new(consts).evaluate(expr) {
+        Value::Bool(value) => Ok(value),
+        value => Err(value),
     }
 }
 
@@ -1589,6 +2482,11 @@ const ES_GLOBALS: &[&str] = &[
     "WeakSet",
 ];
 
+/// Whether `name` is a global of [`ES_GLOBALS`].
+pub(crate) fn is_es_global(name: &str) -> bool {
+    ES_GLOBALS.contains(&name)
+}
+
 /// The globals in [`ES_GLOBALS`] declared as functions (`declare function`),
 /// each with a single signature, and the type of its first parameter as
 /// TypeScript's `lib.es5.d.ts` declares it; the others are `declare var`s.
@@ -1617,10 +2515,11 @@ const MAX_ALIASES: u16 = 64;
 /// Bounds expression nesting (including calls), to keep deeply nested values
 /// off the end of the stack; a debug build uses about 2 KiB per level. Chains of
 /// consts don't nest (see [`Evaluator::evaluate_dependencies`]).
-const MAX_DEPTH: u16 = 500;
+pub const MAX_DEPTH: u16 = 500;
 
 /// Bounds the total work of one evaluator: values that grow exponentially
-/// (`const B = [...A, ...A]`, recursive calls) become dynamic instead of hanging.
+/// (`const B = [...A, ...A]`, `const B = A + A`, recursive calls) become dynamic
+/// instead of hanging or taking all memory.
 const FUEL: u32 = 1 << 22;
 
 /// Parameter bindings of the function being evaluated, or the members of the
@@ -1643,9 +2542,26 @@ impl Frame<'_> {
     }
 }
 
+/// Counts one of [`Evaluator::entered`] while it lives.
+struct Entered<'e>(&'e Cell<u16>);
+
+impl Drop for Entered<'_> {
+    fn drop(&mut self) {
+        self.0.update(|entered| entered - 1);
+    }
+}
+
 /// A variable or enum the evaluator caches: the namespace block that declares
 /// it (`None`: the top level) and its name.
 type Slot<'a> = (Option<usize>, &'a str);
+
+/// The value of a [`Slot`].
+struct Stored<'a> {
+    value: Value<'a>,
+    weight: u32,
+    /// Whether it needs itself (see [`Evaluator::is_circular`]).
+    is_circular: bool,
+}
 
 /// A name bound in a [`Frame`].
 #[derive(Clone)]
@@ -1672,6 +2588,13 @@ enum Key<'k> {
     Num(f64),
 }
 
+/// How much an evaluator has left for what it calls in another file. How deep
+/// it is counts anew there: the [`ImportValueResolver`] bounds the stack.
+#[cfg(feature = "cross_file_elision")]
+pub struct Budget {
+    fuel: Cell<u32>,
+}
+
 pub(crate) struct Evaluator<'s, 'a> {
     /// The file's declarations are only looked at when an identifier is resolved.
     consts: &'s super::StringConsts<'a>,
@@ -1679,13 +2602,59 @@ pub(crate) struct Evaluator<'s, 'a> {
     /// of consts that each reference the previous one several times stays
     /// linear. `None` while one is being evaluated, which makes a circular
     /// reference dynamic (ngtsc overflows its stack on those).
-    variables: RefCell<HashMap<Slot<'a>, Option<(Value<'a>, u32)>>>,
+    variables: RefCell<HashMap<Slot<'a>, Option<Stored<'a>>>>,
     fuel: Cell<u32>,
+    /// See [`Self::is_circular`].
+    circular: Cell<bool>,
+    /// How many functions, static members and aliases are being evaluated, each in the one before.
+    entered: Cell<u16>,
+    /// Whether `forwardRef(() => X)` is `X` (see [`Value::Forward`]).
+    forward_refs: bool,
+    /// Whether other files are read (see [`Evaluator::this_file`]).
+    #[cfg(feature = "cross_file_elision")]
+    reads_imports: bool,
 }
 
 impl<'s, 'a> Evaluator<'s, 'a> {
     pub(crate) fn new(consts: &'s super::StringConsts<'a>) -> Self {
-        Self { consts, variables: RefCell::default(), fuel: Cell::new(FUEL) }
+        Self {
+            consts,
+            variables: RefCell::default(),
+            fuel: Cell::new(FUEL),
+            circular: Cell::new(false),
+            entered: Cell::new(0),
+            forward_refs: false,
+            #[cfg(feature = "cross_file_elision")]
+            reads_imports: true,
+        }
+    }
+
+    /// An evaluator that reads no other file, for a check that only looks at
+    /// what this one declares: an import stays a reference to an unknown
+    /// value, whatever it is.
+    pub(crate) fn this_file(consts: &'s super::StringConsts<'a>) -> Self {
+        Self {
+            forward_refs: true,
+            #[cfg(feature = "cross_file_elision")]
+            reads_imports: false,
+            ..Self::new(consts)
+        }
+    }
+
+    /// This evaluator without ngtsc's forward-ref resolver.
+    pub(crate) fn without_forward_refs(self) -> Self {
+        Self { forward_refs: false, ..self }
+    }
+
+    #[cfg(feature = "cross_file_elision")]
+    fn resolver(&self) -> Option<&'s dyn ImportValueResolver> {
+        self.consts.resolver().filter(|_| self.reads_imports)
+    }
+
+    /// An evaluator with ngtsc's forward-ref resolver: `forwardRef(() => X)`
+    /// is a [`Value::Forward`] when `X` is a reference.
+    pub(crate) fn with_forward_refs(consts: &'s super::StringConsts<'a>) -> Self {
+        Self { forward_refs: true, ..Self::new(consts) }
     }
 
     /// A string value; a lone surrogate (`'\uD800'`) is stored as
@@ -1695,14 +2664,77 @@ impl<'s, 'a> Evaluator<'s, 'a> {
     }
 
     pub(crate) fn evaluate(&self, expr: &'a Expression<'a>) -> Value<'a> {
-        self.eval(expr, 0, &Frame::default())
+        self.circular.set(false);
+        let value = self.eval(expr, 0, &self.home());
+        if self.circular.get() {
+            self.consts.found_circular(expr.span());
+        }
+        value
     }
 
-    /// The value a top-level `name` resolves to where the metadata is read.
-    /// Used by cross-file value resolution to read an export by its name.
+    /// Whether what was evaluated last needs its own value, as in `const A = [...A]`, however many
+    /// variables, functions, static members or files are in between. ngtsc overflows its stack
+    /// there, and the circular part is a dynamic value here.
+    ///
+    /// The same goes for functions that call each other more than [`MAX_DEPTH`] deep, which mostly
+    /// never end.
     #[cfg(feature = "cross_file_elision")]
+    pub(crate) fn is_circular(&self) -> bool {
+        self.circular.get()
+    }
+
+    /// The value of something that can't be told since it needs itself. Nothing more is evaluated:
+    /// each part of it can need itself several times.
+    #[cold]
+    fn never_ends(&self) -> Value<'a> {
+        self.circular.set(true);
+        self.fuel.set(0);
+        Value::Dynamic
+    }
+
+    /// The value of something that is nested more than [`MAX_DEPTH`] deep: as code is written, or
+    /// because it is evaluated in itself.
+    #[cold]
+    fn too_deep(&self) -> Value<'a> {
+        if self.entered.get() > 1 { self.never_ends() } else { Value::Dynamic }
+    }
+
+    /// For what is evaluated while the result lives: it is written elsewhere, and only its depth
+    /// tells that it needs itself.
+    fn enter(&self) -> Entered<'_> {
+        self.entered.update(|entered| entered + 1);
+        Entered(&self.entered)
+    }
+
+    /// `value`, read from another file.
+    #[cfg(feature = "cross_file_elision")]
+    fn foreign(&self, value: Option<StaticValue>) -> Option<StaticValue> {
+        if matches!(value, Some(StaticValue::Circular)) {
+            self.never_ends();
+        }
+        value
+    }
+
+    /// `value`, which this has evaluated last, for a reader in another file (see
+    /// [`Value::as_static`]).
+    #[cfg(feature = "cross_file_elision")]
+    pub(crate) fn to_static(&self, value: &Value<'a>, file: &str) -> Option<StaticValue> {
+        if self.is_circular() {
+            return Some(StaticValue::Circular);
+        }
+        value.as_static(file, self.consts)
+    }
+
+    /// The value `name` resolves to where the metadata is read. Used by
+    /// cross-file value resolution to read an export by its name.
     pub(crate) fn evaluate_name(&self, name: &'a str) -> Value<'a> {
-        self.identifier(name, 0, &Frame::default())
+        self.circular.set(false);
+        self.identifier(name, 0, &self.home())
+    }
+
+    /// The frame for code written in the metadata.
+    fn home(&self) -> Frame<'a> {
+        Frame::at(self.consts.scope().home)
     }
 
     /// `expr` (evaluated in `frame`) as it can be written where the metadata is
@@ -1716,7 +2748,7 @@ impl<'s, 'a> Evaluator<'s, 'a> {
     /// if it doesn't use the namespace's declarations, which aren't in scope
     /// at the top level either.
     fn origin(&self, expr: &'a Expression<'a>, frame: &Frame<'a>) -> Option<&'a Expression<'a>> {
-        if !frame.in_call && frame.block.is_none() {
+        if !frame.in_call && (frame.block.is_none() || frame.block == self.consts.scope().home) {
             return Some(expr);
         }
         if let Expression::Identifier(id) = expr
@@ -1797,25 +2829,31 @@ impl<'s, 'a> Evaluator<'s, 'a> {
                     return match &binding.elements {
                         Some(elements) => Some(elements.clone()),
                         // An origin is written where the metadata is compiled.
-                        None => self.element_origins_at(binding.origin?, &Frame::default(), depth),
+                        None => self.element_origins_at(binding.origin?, &self.home(), depth),
                     };
                 }
                 let scope = self.consts.scope();
                 // A namespace's declarations are written where they don't
                 // resolve at the top level.
-                if frame.block.and_then(|from| scope.declaring_block(from, name)).is_some() {
+                let block = frame.block.and_then(|from| scope.declaring_block(from, name));
+                if block.is_some() && block != scope.home_block(name) {
                     return None;
                 }
-                match scope.variables.get(name)? {
+                match scope.declarations(block).variables.get(name)? {
                     // Top-level declarations don't see the caller's parameters.
                     Variable::Init(init, path) if path.is_empty() => {
-                        self.element_origins_at(init, &Frame::default(), depth)
+                        self.element_origins_at(init, &Frame::at(block), depth)
                     }
                     _ => None,
                 }
             }
             _ => None,
         }
+    }
+
+    /// `value`, a copy of one that can be read again, for what it takes of the fuel.
+    fn copy(&self, value: Value<'a>) -> Value<'a> {
+        if self.spend(value.weight()) { value } else { Value::Dynamic }
     }
 
     /// Use up `amount` of the fuel; `false` once it has run out.
@@ -1828,7 +2866,10 @@ impl<'s, 'a> Evaluator<'s, 'a> {
     /// Evaluates `expr`. Each kind of expression has its own function, so this
     /// one's stack frame (paid on every level of nesting) stays small.
     fn eval(&self, expr: &'a Expression<'a>, depth: u16, frame: &Frame<'a>) -> Value<'a> {
-        if depth > MAX_DEPTH || !self.spend(1) {
+        if depth > MAX_DEPTH {
+            return self.too_deep();
+        }
+        if !self.spend(1) {
             return Value::Dynamic;
         }
         let depth = depth + 1;
@@ -1838,7 +2879,9 @@ impl<'s, 'a> Evaluator<'s, 'a> {
             Expression::NumericLiteral(n) => Value::Number(n.value),
             Expression::StringLiteral(s) => self.string(s.value),
             Expression::TemplateLiteral(tpl) => self.template(tpl, depth, frame),
-            Expression::Identifier(id) => self.identifier(id.name.as_str(), depth, frame),
+            Expression::Identifier(id) => {
+                self.identifier(id.name.as_str(), depth, frame).with_name_in_file(NamedBy::read(id))
+            }
             Expression::ParenthesizedExpression(e) => self.eval(&e.expression, depth, frame),
             Expression::TSAsExpression(e) => self.eval(&e.expression, depth, frame),
             Expression::TSNonNullExpression(e) => self.eval(&e.expression, depth, frame),
@@ -1876,7 +2919,7 @@ impl<'s, 'a> Evaluator<'s, 'a> {
             if let Some(e) = tpl.expressions.get(i) {
                 match literal(self.eval(e, depth, frame)) {
                     Value::Dynamic => return Value::Dynamic,
-                    value if value.is_import() => return value.computed(),
+                    value if value.is_unread_import() => return value.computed(),
                     value => out.push_str(&to_js_string(&value)),
                 }
             }
@@ -1906,9 +2949,9 @@ impl<'s, 'a> Evaluator<'s, 'a> {
             match prop {
                 ObjectPropertyKind::MethodProperty(_) => return Value::Dynamic,
                 ObjectPropertyKind::ObjectProperty(p) => {
-                    let Some(key) = self.property_key(&p.key, p.key.is_computed(), depth, frame)
-                    else {
-                        return Value::Dynamic;
+                    let key = match self.property_key(&p.key, p.key.is_computed(), depth, frame) {
+                        Ok(key) => key,
+                        Err(unknown) => return unknown,
                     };
                     let value = match (&p.value, function_value(&p.value)) {
                         (_, Some(function)) => function,
@@ -1919,7 +2962,7 @@ impl<'s, 'a> Evaluator<'s, 'a> {
                         (Expression::Identifier(id), None) if p.shorthand => {
                             let name = id.name.as_str();
                             match frame.bindings.get(name) {
-                                Some(binding) => binding.value.clone(),
+                                Some(binding) => self.copy(binding.value.clone()),
                                 None => match self.slot(frame.block, name) {
                                     Some(slot) => self.stored(slot, depth),
                                     // An import has no value declaration for
@@ -1949,7 +2992,7 @@ impl<'s, 'a> Evaluator<'s, 'a> {
                         && !frame.bindings.contains_key(id.name.as_str())
                         && let Some((block, name)) = self.slot(frame.block, id.name.as_str())
                         && let Some(init) =
-                            self.consts.scope().declarations(block).initializer(name)
+                            self.consts.scope().declarations(block).own_initializer(name)
                         && matches!(value, Value::Function(_) | Value::Dynamic)
                     {
                         expr = init;
@@ -1962,19 +3005,20 @@ impl<'s, 'a> Evaluator<'s, 'a> {
                         Value::Object(inner) if self.spend(inner.len() as u32) => {
                             props.extend(inner);
                         }
+                        value if value.is_unread_import() => return value.computed(),
                         // `{ ...ns }` (`import * as ns`): ngtsc merges every
                         // export of the `ResolvedModule` into the object's map
                         // (interpreter.ts's `visitObjectLiteralExpression`).
                         // The resolver enumerates them; an export it can't
                         // read stands for ngtsc's `DynamicValue`.
                         #[cfg(feature = "cross_file_elision")]
-                        Value::Module { specifier, .. } => match self.module_exports(specifier) {
+                        value => match self.module_exports(&value) {
                             Some(exports) if self.spend(exports.len() as u32) => {
                                 props.extend(exports);
                             }
                             _ => return Value::Dynamic,
                         },
-                        value if value.is_import() => return value.computed(),
+                        #[cfg(not(feature = "cross_file_elision"))]
                         _ => return Value::Dynamic,
                     }
                 }
@@ -1991,7 +3035,13 @@ impl<'s, 'a> Evaluator<'s, 'a> {
         frame: &Frame<'a>,
     ) -> Value<'a> {
         let object = self.eval(&m.object, depth, frame);
-        self.member(object, Key::Str(m.property.name.as_str()), depth)
+        // Only a member read off the `import * as ns` binding itself is named
+        // `ns.x`, not one of a variable holding the module.
+        let named = matches!((&m.object, &object),
+            (Expression::Identifier(id), Value::Module { local, .. }) if id.name == *local)
+            && self.consts.names_namespace_members();
+        let value = self.member(object, Key::Str(m.property.name.as_str()), depth);
+        if named { value.with_name_in_file(NamedBy::Member) } else { value }
     }
 
     #[inline(never)]
@@ -2008,7 +3058,7 @@ impl<'s, 'a> Evaluator<'s, 'a> {
         match self.eval(&m.expression, depth, frame) {
             Value::String(key) => self.member(object, Key::Str(&key), depth),
             Value::Number(n) => self.member(object, Key::Num(n), depth),
-            key if key.is_import() => key.computed(),
+            key if key.is_unread_import() => key.computed(),
             _ => Value::Dynamic,
         }
     }
@@ -2023,7 +3073,7 @@ impl<'s, 'a> Evaluator<'s, 'a> {
         match self.eval(&c.test, depth, frame) {
             // A reference (a global included) is truthy: `window ? a : b` is `a`.
             Value::Dynamic => Value::Dynamic,
-            test if test.is_import() => test.computed(),
+            test if test.is_unread_import() => test.computed(),
             test if test.truthy() => self.eval(&c.consequent, depth, frame),
             _ => self.eval(&c.alternate, depth, frame),
         }
@@ -2042,24 +3092,46 @@ impl<'s, 'a> Evaluator<'s, 'a> {
         }
         match self.eval(&u.argument, depth, frame) {
             Value::Dynamic => Value::Dynamic,
-            value if value.is_import() => value.computed(),
+            value if value.is_unread_import() => value.computed(),
             value => unary(u.operator, &value),
         }
     }
 
     #[inline(never)]
     fn binary_expr(&self, b: &'a BinaryExpression<'a>, depth: u16, frame: &Frame<'a>) -> Value<'a> {
-        if matches!(b.operator, BinaryOperator::In | BinaryOperator::Instanceof) {
+        let is_known = |b: &BinaryExpression<'a>| {
+            !matches!(b.operator, BinaryOperator::In | BinaryOperator::Instanceof)
+        };
+        if !is_known(b) {
             return Value::Dynamic;
         }
-        // Operands must be primitives (an enum member counts as its value).
-        let left = literal(self.eval(&b.left, depth, frame));
-        let right = literal(self.eval(&b.right, depth, frame));
-        match (left, right) {
-            (Value::Dynamic, _) | (_, Value::Dynamic) => Value::Dynamic,
-            (value, _) | (_, value) if value.is_import() => value.computed(),
-            (left, right) => binary(b.operator, &left, &right),
+        // `a + b + c` is `(a + b) + c`: as deep as there are operands, such as the lines of a
+        // template.
+        let mut operations = std::vec::Vec::new();
+        let mut first = b;
+        while let Expression::BinaryExpression(left) = &first.left
+            && is_known(left)
+        {
+            operations.push(first);
+            first = left;
         }
+        // Operands must be primitives (an enum member counts as its value).
+        let mut left = literal(self.eval(&first.left, depth, frame));
+        let mut operation = Some(first);
+        while let Some(b) = operation {
+            let right = literal(self.eval(&b.right, depth, frame));
+            left = match (left, right) {
+                (Value::Dynamic, _) | (_, Value::Dynamic) => Value::Dynamic,
+                (value, _) | (_, value) if value.is_unread_import() => value.computed(),
+                (Value::String(mut text), right) if b.operator == BinaryOperator::Addition => {
+                    text.push_str(&to_js_string(&right));
+                    Value::String(text)
+                }
+                (left, right) => binary(b.operator, &left, &right),
+            };
+            operation = operations.pop();
+        }
+        left
     }
 
     #[inline(never)]
@@ -2082,7 +3154,7 @@ impl<'s, 'a> Evaluator<'s, 'a> {
         match (left, right) {
             // A reference (a global included) is truthy: `window && f` is `f`.
             (Value::Dynamic, _) | (_, Value::Dynamic) => Value::Dynamic,
-            (left, _) if left.is_import() => left.computed(),
+            (left, _) if left.is_unread_import() => left.computed(),
             (left, right) => match (l.operator, left.truthy()) {
                 (LogicalOperator::And, true) | (LogicalOperator::Or, false) => right,
                 _ => left,
@@ -2099,24 +3171,34 @@ impl<'s, 'a> Evaluator<'s, 'a> {
     ) -> std::vec::Vec<Value<'a>> {
         match self.eval(expr, depth, frame) {
             Value::Array(inner) if self.spend(inner.len() as u32) => inner,
-            value if value.is_import() => vec![value.computed()],
+            value if value.is_unread_import() => vec![value.computed()],
             // ngtsc marks only this element as dynamic, not the whole array.
             _ => vec![Value::Dynamic],
         }
     }
 
-    /// The exports of `import * as ns from 'module'` as object properties, for
-    /// `{ ...ns }` (see [`Evaluator::object`]). `None` when no resolver is
-    /// attached or the module's exports can't be enumerated.
+    /// The exports of the module `value` as object properties, for `{ ...ns }`
+    /// (see [`Evaluator::object`]): of `import * as ns from 'module'`, or a
+    /// namespace that another file exports. `None` when it is none, no resolver
+    /// is attached or the module can't be read.
     #[cfg(feature = "cross_file_elision")]
-    fn module_exports(&self, module: &str) -> Option<std::vec::Vec<Prop<'a>>> {
-        let exports = self.consts.resolver()?.exports(module)?;
+    fn module_exports(&self, value: &Value<'a>) -> Option<std::vec::Vec<Prop<'a>>> {
+        let resolver = self.resolver()?;
+        let exports = match value {
+            Value::Module { specifier, .. } => resolver.exports(&resolver.module(specifier)?)?,
+            Value::Reference { kind: RefKind::Import { target: Some(module), .. }, .. }
+                if module.path.is_empty() =>
+            {
+                resolver.exports(module)?
+            }
+            _ => return None,
+        };
         Some(
             exports
                 .into_iter()
                 .map(|(key, value)| Prop {
+                    value: self.foreign(value).map_or(Value::Dynamic, |value| value.to_value(&key)),
                     key,
-                    value: value.map_or(Value::Dynamic, |value| value.to_value()),
                     expr: None,
                     origin: None,
                 })
@@ -2124,21 +3206,24 @@ impl<'s, 'a> Evaluator<'s, 'a> {
         )
     }
 
+    /// The name of a property, or the value of the whole object when `key`
+    /// has none.
     fn property_key(
         &self,
         key: &'a PropertyKey<'a>,
         computed: bool,
         depth: u16,
         frame: &Frame<'a>,
-    ) -> Option<String> {
+    ) -> Result<String, Value<'a>> {
         if computed {
             // A computed key has to evaluate to a string (`{ [1]: x }` doesn't).
             return match self.eval(key.to_expression(), depth, frame) {
-                Value::String(s) => Some(s),
-                _ => None,
+                Value::String(s) => Ok(s),
+                value if value.is_unread_import() => Err(value.computed()),
+                _ => Err(Value::Dynamic),
             };
         }
-        match key {
+        let name = match key {
             PropertyKey::StaticIdentifier(id) => Some(id.name.to_string()),
             PropertyKey::StaticStringLiteral(s) | PropertyKey::StringLiteral(s) => {
                 s.value.as_str().map(str::to_string)
@@ -2147,7 +3232,8 @@ impl<'s, 'a> Evaluator<'s, 'a> {
                 Some(format_number_like_js(n.value))
             }
             _ => None,
-        }
+        };
+        name.ok_or(Value::Dynamic)
     }
 
     fn identifier(&self, name: &'a str, depth: u16, frame: &Frame<'a>) -> Value<'a> {
@@ -2157,7 +3243,7 @@ impl<'s, 'a> Evaluator<'s, 'a> {
                 // analyzable through the parameter's name (ngtsc wraps it in
                 // a dynamic value for that identifier).
                 Value::Function(_) => Value::Dynamic,
-                value => value.clone(),
+                value => self.copy(value.clone()),
             };
         }
         let scope = self.consts.scope();
@@ -2176,19 +3262,32 @@ impl<'s, 'a> Evaluator<'s, 'a> {
                     // reads its value across the file boundary like ngtsc's
                     // checker, and everything unresolvable keeps the opaque
                     // reference and its diagnostics.
+                    #[cfg(not(feature = "cross_file_elision"))]
+                    let target: Option<std::sync::Arc<ForeignRef>> = None;
                     #[cfg(feature = "cross_file_elision")]
-                    if let Some(resolver) = self.consts.resolver()
-                        && let Some(value) = resolver.resolve(import.module, imported)
-                    {
-                        return value.to_value();
-                    }
+                    let target = match self
+                        .resolver()
+                        .filter(|_| core_enum(import.module, imported).is_none())
+                        .and_then(|resolver| {
+                            self.foreign(resolver.resolve(import.module, imported))
+                        }) {
+                        Some(StaticValue::Reference(target)) => Some(target),
+                        Some(value) => return self.copy(value.to_value(name)),
+                        None => None,
+                    };
                     let declared = if imported == "default" { name } else { imported };
+                    let declared = match &target {
+                        Some(target) => target.declared_name().unwrap_or(declared),
+                        None => declared,
+                    };
                     Value::Reference {
                         name: declared.into(),
                         kind: RefKind::Import {
                             namespace_member: false,
                             local: Some(name),
                             namespace: None,
+                            named: NamedBy::Nothing,
+                            target,
                         },
                     }
                 }
@@ -2197,7 +3296,7 @@ impl<'s, 'a> Evaluator<'s, 'a> {
         }
         match name {
             "undefined" => Value::Undefined,
-            _ if ES_GLOBALS.contains(&name) => {
+            _ if is_es_global(name) => {
                 Value::Reference { name: name.into(), kind: RefKind::Global }
             }
             // TypeScript declares `globalThis` without a declaration ngtsc
@@ -2254,7 +3353,10 @@ impl<'s, 'a> Evaluator<'s, 'a> {
         reference: &'a TSModuleReference<'a>,
         depth: u16,
     ) -> Value<'a> {
-        if depth > MAX_DEPTH || !self.spend(1) {
+        if depth > MAX_DEPTH {
+            return self.too_deep();
+        }
+        if !self.spend(1) {
             return Value::Dynamic;
         }
         let depth = depth + 1;
@@ -2266,7 +3368,8 @@ impl<'s, 'a> Evaluator<'s, 'a> {
                     Some(ns) if scope.instantiated.contains(&ns) => {
                         scope.namespace_reference(scope.namespace_names[ns], ns)
                     }
-                    _ => Value::Dynamic,
+                    Some(_) => Value::Dynamic,
+                    None => self.unknown_alias(block, reference),
                 };
             }
             TSModuleReference::QualifiedName(q) => qualified_parts(q),
@@ -2274,18 +3377,37 @@ impl<'s, 'a> Evaluator<'s, 'a> {
         };
         match parts.and_then(|parts| scope.qualified(block, &parts)) {
             Some(Qualified::Declared(b, member)) => {
+                let _entered = self.enter();
                 self.declared(Some(b), member, depth).unwrap_or(Value::Dynamic)
             }
             Some(Qualified::Namespace(name, id)) => scope.namespace_reference(name, id),
-            _ => Value::Dynamic,
+            Some(_) => Value::Dynamic,
+            None => self.unknown_alias(block, reference),
         }
+    }
+
+    /// The value of an alias that names nothing this file declares, or itself.
+    #[cold]
+    fn unknown_alias(
+        &self,
+        block: Option<usize>,
+        reference: &'a TSModuleReference<'a>,
+    ) -> Value<'a> {
+        if self.consts.scope().is_circular_alias(block, reference) {
+            self.circular.set(true);
+        }
+        Value::Dynamic
     }
 
     /// A variable's or enum's value, evaluated once.
     fn stored(&self, slot: Slot<'a>, depth: u16) -> Value<'a> {
         if let Some(cached) = self.variables.borrow().get(&slot) {
+            let is_circular = cached.as_ref().is_none_or(|stored| stored.is_circular);
+            if is_circular {
+                self.circular.set(true);
+            }
             return match cached {
-                Some((value, weight)) if self.spend(*weight) => value.clone(),
+                Some(stored) if self.spend(stored.weight) => stored.value.clone(),
                 _ => Value::Dynamic,
             };
         }
@@ -2310,12 +3432,17 @@ impl<'s, 'a> Evaluator<'s, 'a> {
     fn evaluate_dependencies(&self, root: Slot<'a>, depth: u16) {
         let scope = self.consts.scope();
         let pending = |slot: &Slot<'a>| !self.variables.borrow().contains_key(slot);
-        let mut seen = HashSet::from([root]);
+        let mut seen = HashSet::from_iter([root]);
         let mut stack = vec![(root, false)];
         while let Some((slot, ready)) = stack.pop() {
             if ready {
                 if slot != root && pending(&slot) {
+                    // Nothing may need it, so it doesn't make anything else circular.
+                    let (is_circular, fuel) = (self.circular.get(), self.fuel.get());
                     self.evaluate_top_level(slot, depth);
+                    if self.circular.replace(is_circular) != is_circular {
+                        self.fuel.set(fuel);
+                    }
                 }
                 continue;
             }
@@ -2341,13 +3468,16 @@ impl<'s, 'a> Evaluator<'s, 'a> {
     fn evaluate_top_level(&self, slot: Slot<'a>, depth: u16) -> Value<'a> {
         let scope = self.consts.scope().declarations(slot.0);
         self.variables.borrow_mut().insert(slot, None);
+        let around = self.circular.replace(false);
         let value = match (scope.variables.get(slot.1), scope.enums.get(slot.1)) {
             (Some(variable), _) => self.variable(slot, variable, depth),
             (_, Some(e)) => self.enumeration(e, depth, slot.0),
             _ => Value::Dynamic,
         };
-        let weight = value.weight();
-        self.variables.borrow_mut().insert(slot, Some((value.clone(), weight)));
+        let is_circular = self.circular.get();
+        self.circular.set(around || is_circular);
+        let stored = Stored { value: value.clone(), weight: value.weight(), is_circular };
+        self.variables.borrow_mut().insert(slot, Some(stored));
         value
     }
 
@@ -2360,7 +3490,7 @@ impl<'s, 'a> Evaluator<'s, 'a> {
             // `identifier`), but a shorthand property doesn't (see `object`).
             Variable::Init(init, path) => {
                 let scope = self.consts.scope().declarations(block);
-                if let Some(function) = scope.initializer(name).and_then(function_value) {
+                if let Some(function) = scope.own_initializer(name).and_then(function_value) {
                     return function;
                 }
                 let mut value = self.eval(init, depth, &Frame::at(block));
@@ -2391,11 +3521,13 @@ impl<'s, 'a> Evaluator<'s, 'a> {
                 _ => Value::Reference { name: name.into(), kind: RefKind::Other },
             },
             Variable::Uninitialized => Value::Undefined,
+            Variable::Unknown => Value::Dynamic,
         }
     }
 
     /// ngtsc's `visitEnumDeclaration`: a map of members to enum values. A member
-    /// without an initializer is its index (not the previous member plus one).
+    /// without an initializer is its index (not the previous member plus one),
+    /// undefined before [`crate::component::AngularVersion::numbers_enum_members`].
     fn enumeration(
         &self,
         e: &'a TSEnumDeclaration<'a>,
@@ -2430,9 +3562,14 @@ impl<'s, 'a> Evaluator<'s, 'a> {
                 let key = name_of(&member.id)?;
                 let value = match &member.initializer {
                     Some(init) => self.eval(init, depth, &frame),
-                    None => Value::Number(index as f64),
+                    None if self.consts.numbers_enum_members() => Value::Number(index as f64),
+                    None => Value::Undefined,
                 };
-                let value = Value::Enum { name: e.id.name.to_string(), value: Box::new(value) };
+                let value = Value::Enum {
+                    name: e.id.name.to_string(),
+                    value: Box::new(value),
+                    core_member: None,
+                };
                 Some(Prop { key: key.to_string(), value, expr: None, origin: None })
             })
             .collect();
@@ -2442,7 +3579,10 @@ impl<'s, 'a> Evaluator<'s, 'a> {
     /// ngtsc's `visitType`, for `declare const X: T` written in `block`
     /// (`None`: at the top level).
     fn eval_type(&self, ty: &'a TSType<'a>, depth: u16, block: Option<usize>) -> Value<'a> {
-        if depth > MAX_DEPTH || !self.spend(1) {
+        if depth > MAX_DEPTH {
+            return self.too_deep();
+        }
+        if !self.spend(1) {
             return Value::Dynamic;
         }
         let depth = depth + 1;
@@ -2478,9 +3618,32 @@ impl<'s, 'a> Evaluator<'s, 'a> {
             TSType::TSTypeOperatorType(op) if op.operator == TSTypeOperatorOperator::Readonly => {
                 self.eval_type(&op.type_annotation, depth, block)
             }
+            TSType::TSParenthesizedType(inner) if self.consts.reads_intersection_types() => {
+                self.eval_type(&inner.type_annotation, depth, block)
+            }
+            // The value of the first member that has one of its own: what is
+            // only a reference to a variable says no more than the type of it.
+            TSType::TSIntersectionType(intersection) if self.consts.reads_intersection_types() => {
+                intersection
+                    .types
+                    .iter()
+                    .map(|member| self.eval_type(member, depth, block))
+                    .find(|value| {
+                        !matches!(value, Value::Dynamic)
+                            && self.declaration_kind(value) != Some(DeclarationKind::Variable)
+                    })
+                    .unwrap_or(Value::Dynamic)
+            }
+            TSType::TSImportType(import) => self.import_type(import, depth),
             TSType::TSTypeQuery(query) => match &query.expr_name {
+                TSTypeQueryExprName::TSImportType(import) => self.import_type(import, depth),
                 TSTypeQueryExprName::IdentifierReference(id) => {
                     self.identifier(id.name.as_str(), depth, &Frame::at(block))
+                }
+                TSTypeQueryExprName::QualifiedName(_)
+                    if !self.consts.reads_qualified_type_queries() =>
+                {
+                    Value::Dynamic
                 }
                 TSTypeQueryExprName::QualifiedName(name) => {
                     // `typeof NS.X`, for a namespace `NS` the file declares,
@@ -2496,6 +3659,13 @@ impl<'s, 'a> Evaluator<'s, 'a> {
                         Some(Qualified::Missing) => return Value::Dynamic,
                         None => {}
                     }
+                    // `typeof ns.X`, with an `import * as ns`
+                    if let TSTypeName::IdentifierReference(root) = &name.left
+                        && let module @ Value::Module { .. } =
+                            self.identifier(root.name.as_str(), depth, &Frame::at(block))
+                    {
+                        return self.member(module, Key::Str(name.right.name.as_str()), depth);
+                    }
                     // Otherwise, `typeof E.A` is a reference to the declaration of `A`.
                     let mut left = &name.left;
                     while let TSTypeName::QualifiedName(q) = left {
@@ -2504,7 +3674,13 @@ impl<'s, 'a> Evaluator<'s, 'a> {
                     let imported = matches!(left, TSTypeName::IdentifierReference(id)
                         if self.consts.scope().imports.contains_key(id.name.as_str()));
                     let kind = if imported {
-                        RefKind::Import { namespace_member: false, local: None, namespace: None }
+                        RefKind::Import {
+                            namespace_member: false,
+                            local: None,
+                            namespace: None,
+                            named: NamedBy::Nothing,
+                            target: None,
+                        }
                     } else {
                         RefKind::Other
                     };
@@ -2513,7 +3689,7 @@ impl<'s, 'a> Evaluator<'s, 'a> {
                 _ => Value::Dynamic,
             },
             // A type naming a class is a reference to it.
-            TSType::TSTypeReference(reference) => {
+            TSType::TSTypeReference(reference) if self.consts.reads_type_references() => {
                 let scope = self.consts.scope();
                 let (block, name) = match &reference.type_name {
                     TSTypeName::IdentifierReference(id) => {
@@ -2531,15 +3707,60 @@ impl<'s, 'a> Evaluator<'s, 'a> {
                     }
                     TSTypeName::ThisExpression(_) => return Value::Dynamic,
                 };
-                match scope.declarations(block).classes.get(name) {
-                    Some(class) => {
-                        Value::Reference { name: name.into(), kind: RefKind::Class(class) }
-                    }
-                    None => Value::Dynamic,
+                if let Some(class) = scope.declarations(block).classes.get(name) {
+                    return Value::Reference { name: name.into(), kind: RefKind::Class(class) };
+                }
+                let is_imported = block.is_none()
+                    && matches!(&reference.type_name, TSTypeName::IdentifierReference(_))
+                    && scope.imports.contains_key(name);
+                if !is_imported {
+                    return Value::Dynamic;
+                }
+                let value = self.identifier(name, depth, &Frame::at(None));
+                match self.declaration_kind(&value) {
+                    Some(DeclarationKind::Class) => value,
+                    _ => Value::Dynamic,
                 }
             }
             _ => Value::Dynamic,
         }
+    }
+
+    /// ngtsc's `visitImportType`: `import('./a').X`, also after `typeof`.
+    fn import_type(&self, import: &'a TSImportType<'a>, depth: u16) -> Value<'a> {
+        if !self.consts.reads_type_references() {
+            return Value::Dynamic;
+        }
+        let (Some(TSImportTypeQualifier::Identifier(name)), Some(specifier)) =
+            (&import.qualifier, import.source.value.as_str())
+        else {
+            return Value::Dynamic;
+        };
+        self.member(Value::Module { specifier, local: "" }, Key::Str(&name.name), depth)
+    }
+
+    /// What `value` is a reference to. `None` when it's no reference, or one
+    /// to a file that can't be read.
+    pub(crate) fn declaration_kind(&self, value: &Value<'a>) -> Option<DeclarationKind> {
+        let Value::Reference { name, kind } = value else { return None };
+        Some(match kind {
+            RefKind::Class(_) => DeclarationKind::Class,
+            #[cfg(feature = "cross_file_elision")]
+            RefKind::Import { target, .. } => {
+                return self.resolver()?.declaration_kind(target.as_ref()?);
+            }
+            #[cfg(not(feature = "cross_file_elision"))]
+            RefKind::Import { .. } => return None,
+            RefKind::Other
+                if matches!(
+                    self.consts.scope().variables.get(name.as_str()),
+                    Some(Variable::Declared(_))
+                ) =>
+            {
+                DeclarationKind::Variable
+            }
+            _ => DeclarationKind::Other,
+        })
     }
 
     fn eval_tuple_element(
@@ -2554,6 +3775,14 @@ impl<'s, 'a> Evaluator<'s, 'a> {
     /// ngtsc's `visitCallExpression`: builtins, and same-file functions whose
     /// body is a single `return`.
     fn call(&self, call: &'a CallExpression<'a>, depth: u16, frame: &Frame<'a>) -> Value<'a> {
+        if self.forward_refs
+            && let Some(inner) = super::property_decorators::forward_ref_target(call, self.consts)
+        {
+            return match self.eval(inner, depth, frame) {
+                value @ Value::Reference { .. } => Value::Forward(Box::new(value)),
+                value => value,
+            };
+        }
         let (function, overloads) = match self.eval(&call.callee, depth, frame) {
             Value::Builtin(builtin) => {
                 let args = self.arguments(call, depth, frame);
@@ -2563,19 +3792,26 @@ impl<'s, 'a> Evaluator<'s, 'a> {
                 (function, overloads)
             }
             // An imported function runs in another file.
-            callee if callee.is_import() => return callee.computed(),
+            #[cfg(feature = "cross_file_elision")]
+            Value::Reference { name, kind: RefKind::Import { target: Some(target), .. } }
+                if let Some(resolver) = self.resolver() =>
+            {
+                let args: std::vec::Vec<_> = self
+                    .arguments(call, depth, frame)
+                    .iter()
+                    .map(|arg| StaticValue::to_static(arg, None, self.consts))
+                    .collect();
+                let budget = Budget { fuel: Cell::new(self.fuel.get()) };
+                let value = resolver.call(&target, &args, &budget);
+                self.fuel.set(budget.fuel.get());
+                return self
+                    .foreign(value)
+                    .map_or_else(|| foreign_value(&name, None), |value| value.to_value(&name));
+            }
+            callee if callee.is_unread_import() => return callee.computed(),
             _ => return Value::Dynamic,
         };
-        // A body-less first declaration (an overload, `declare function`) can't be evaluated.
-        let Some(body) = function.body.as_ref().filter(|_| overloads == 0) else {
-            return Value::Dynamic;
-        };
-        let [Statement::ReturnStatement(ret)] = body.statements.as_slice() else {
-            return Value::Dynamic;
-        };
-        if !body.directives.is_empty() {
-            return Value::Dynamic;
-        }
+        let Some(result) = returned(function, overloads) else { return Value::Dynamic };
         // Each argument's value, and where it was written.
         let mut args = std::vec::Vec::new();
         let mut origins = std::vec::Vec::new();
@@ -2602,11 +3838,41 @@ impl<'s, 'a> Evaluator<'s, 'a> {
                 origins.push(self.origin(expr, frame));
             }
         }
+        self.apply(function, result, &args, &origins, &functions, depth)
+    }
+
+    /// What `function`, whose body returns `result`, returns for `args` (see
+    /// [`Self::bound`]).
+    fn apply(
+        &self,
+        function: &'a Function<'a>,
+        result: Option<&'a Expression<'a>>,
+        args: &[Value<'a>],
+        origins: &[Option<&'a Expression<'a>>],
+        functions: &[Option<Value<'a>>],
+        depth: u16,
+    ) -> Value<'a> {
+        let _entered = self.enter();
+        let frame = self.bound(function, args, origins, functions, depth);
+        result.map_or(Value::Undefined, |e| self.eval(e, depth, &frame))
+    }
+
+    /// The frame of the body of `function` called with `args`. For each
+    /// argument, `origins` has where it was written, and `functions` the
+    /// function expression it is.
+    fn bound(
+        &self,
+        function: &'a Function<'a>,
+        args: &[Value<'a>],
+        origins: &[Option<&'a Expression<'a>>],
+        functions: &[Option<Value<'a>>],
+        depth: u16,
+    ) -> Frame<'a> {
         // ngtsc counts a `this` parameter as the first one.
         let offset = usize::from(function.this_param.is_some());
         // Its body sees the declarations where it's written.
         let block = self.consts.scope().block_of(function);
-        let mut scope = Frame { bindings: HashMap::new(), in_call: true, block };
+        let mut scope = Frame { bindings: HashMap::default(), in_call: true, block };
         for (i, param) in function.params.items.iter().enumerate() {
             let binding = match args.get(i + offset) {
                 None | Some(Value::Undefined) if param.initializer.is_some() => {
@@ -2635,7 +3901,38 @@ impl<'s, 'a> Evaluator<'s, 'a> {
                 Binding { value: Value::Array(rest_args), origin: None, elements: Some(elements) };
             bind(&mut scope, &rest.rest.argument, binding);
         }
-        ret.argument.as_ref().map_or(Value::Undefined, |e| self.eval(e, depth, &scope))
+        scope
+    }
+
+    /// The member `keys[0]` of `value`, then `keys[1]` of that, and so on.
+    #[cfg(feature = "cross_file_elision")]
+    pub(crate) fn follow<'k>(
+        &self,
+        value: Value<'a>,
+        keys: impl IntoIterator<Item = &'k str>,
+    ) -> Value<'a> {
+        keys.into_iter().fold(value, |value, key| self.member(value, Key::Str(key), 0))
+    }
+
+    /// What `callee`, a function of this file, returns for the `args` another
+    /// file calls it with, within the `budget` that file has left.
+    #[cfg(feature = "cross_file_elision")]
+    pub(crate) fn call_with(
+        &self,
+        callee: &Value<'a>,
+        args: &[StaticValue],
+        budget: &Budget,
+    ) -> Value<'a> {
+        // Like ngtsc, which finds no body in a declaration file.
+        let Value::Reference { kind: RefKind::Function(function, overloads), .. } = callee else {
+            return Value::Dynamic;
+        };
+        let Some(result) = returned(function, *overloads) else { return Value::Dynamic };
+        let args: std::vec::Vec<_> = args.iter().map(|arg| arg.to_value("argument")).collect();
+        self.fuel.set(budget.fuel.get());
+        let value = self.apply(function, result, &args, &[], &[], 0);
+        budget.fuel.set(self.fuel.get());
+        value
     }
 
     fn arguments(
@@ -2684,7 +3981,7 @@ impl<'s, 'a> Evaluator<'s, 'a> {
                         | Value::Bool(_)
                         | Value::Number(_)
                         | Value::String(_) => s.push_str(&to_js_string(&arg)),
-                        arg if arg.is_import() => return arg.computed(),
+                        arg if arg.is_unread_import() => return arg.computed(),
                         _ => return Value::Dynamic,
                     }
                 }
@@ -2727,33 +4024,82 @@ impl<'s, 'a> Evaluator<'s, 'a> {
             Value::String(s) if matches!(key, Key::Str("concat")) => {
                 Value::Builtin(Builtin::StringConcat(s))
             }
-            Value::Module { specifier: _specifier, local } => {
+            #[cfg_attr(not(feature = "cross_file_elision"), expect(unused_variables))]
+            Value::Module { specifier, local } => {
                 // `ns.x`: the resolver answers with `x`'s value in `module`,
                 // like the identifier path does for `import { x }`.
+                #[cfg(not(feature = "cross_file_elision"))]
+                let target = None;
                 #[cfg(feature = "cross_file_elision")]
-                if let Some(resolver) = self.consts.resolver()
-                    && let Some(value) = resolver.resolve(_specifier, &key_str())
+                let target = match self
+                    .resolver()
+                    .filter(|_| core_enum(specifier, &key_str()).is_none())
+                    .and_then(|resolver| self.foreign(resolver.resolve(specifier, &key_str())))
                 {
-                    return value.to_value();
-                }
+                    Some(StaticValue::Reference(target)) => Some(target),
+                    Some(value) => return self.copy(value.to_value(&key_str())),
+                    None if self
+                        .resolver()
+                        .is_some_and(|resolver| resolver.lacks(specifier, &key_str())) =>
+                    {
+                        return Value::Undefined;
+                    }
+                    None => None,
+                };
                 Value::Reference {
                     name: key_str(),
                     kind: RefKind::Import {
                         namespace_member: true,
                         local: None,
                         namespace: Some(local),
+                        named: NamedBy::Nothing,
+                        target,
                     },
                 }
             }
             Value::Reference { kind: RefKind::Class(class), .. } => {
                 self.static_member(class, &key_str(), depth)
             }
-            // The object is in another file, and so is its member.
-            object @ Value::Reference { kind: RefKind::Import { .. }, .. } => object.computed(),
+            // The object is in another file, and so is its member, unless it's
+            // an enum of `@angular/core` whose members are known.
+            object @ Value::Reference { kind: RefKind::Import { .. }, .. } => {
+                #[cfg(feature = "cross_file_elision")]
+                if let Value::Reference { name, kind: RefKind::Import { target: Some(target), .. } } =
+                    &object
+                    && let Some(resolver) = self.resolver()
+                {
+                    return self
+                        .foreign(resolver.member(target, &key_str()))
+                        .map_or_else(|| foreign_value(name, None), |value| value.to_value(name));
+                }
+                let Some((name, members)) = self.imported_core_enum(&object) else {
+                    return object.computed();
+                };
+                let key = key_str();
+                match members.iter().find(|(member, _)| *member == key) {
+                    Some((member, value)) => Value::Enum {
+                        name: name.into(),
+                        value: Box::new(Value::Number(*value)),
+                        core_member: Some(member),
+                    },
+                    None => Value::Undefined,
+                }
+            }
             // Including a member of a global (`Math.round`): ngtsc only
             // resolves the global's own declaration.
             _ => Value::Dynamic,
         }
+    }
+
+    /// The enum in [`CORE_ENUMS`] that `reference` imports, by name or through
+    /// a namespace import.
+    fn imported_core_enum(&self, reference: &Value<'a>) -> Option<CoreEnum> {
+        let Value::Reference { name, kind: RefKind::Import { local, namespace, .. } } = reference
+        else {
+            return None;
+        };
+        let import = self.consts.scope().import((*local).or(*namespace)?)?;
+        core_enum(import.module, import.imported.unwrap_or(name))
     }
 
     fn static_member(&self, class: &'a Class<'a>, key: &str, depth: u16) -> Value<'a> {
@@ -2767,7 +4113,7 @@ impl<'s, 'a> Evaluator<'s, 'a> {
                     if m.kind != MethodDefinitionKind::Method {
                         return Value::Reference {
                             name: key.into(),
-                            kind: RefKind::StaticMember(m.span),
+                            kind: RefKind::StaticMember(m.span, name_node(&m.key, m.span)),
                         };
                     }
                     if m.value.body.is_none() {
@@ -2785,11 +4131,12 @@ impl<'s, 'a> Evaluator<'s, 'a> {
                     return match &p.value {
                         Some(value) => {
                             let block = self.consts.scope().block_of(class);
+                            let _entered = self.enter();
                             self.eval(value, depth, &Frame::at(block))
                         }
                         None => Value::Reference {
                             name: key.into(),
-                            kind: RefKind::StaticMember(p.span),
+                            kind: RefKind::StaticMember(p.span, name_node(&p.key, p.span)),
                         },
                     };
                 }
@@ -2809,6 +4156,92 @@ impl<'s, 'a> Evaluator<'s, 'a> {
 // Input transforms
 // =============================================================================
 
+/// What ngtsc checks of the function an input `transform` names.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TransformFunction {
+    /// Not a function: a class, or a constant whose type is one.
+    #[cfg(feature = "cross_file_elision")]
+    No,
+    Generic,
+    Overloaded,
+    UntypedParameter,
+    SpreadParameter,
+    /// The type of its first parameter names this type, which the file of the
+    /// function doesn't export. Only for a function of another file.
+    #[cfg(feature = "cross_file_elision")]
+    UnexportedType(String),
+    Valid,
+}
+
+impl TransformFunction {
+    fn read(def: FnDef<'_>, signatures: usize) -> Self {
+        if def.is_generic() {
+            return Self::Generic;
+        }
+        if signatures > 1 {
+            return Self::Overloaded;
+        }
+        match def.first_param_type() {
+            Err(()) => Self::UntypedParameter,
+            Ok(Some(_)) if def.params().items.is_empty() => Self::SpreadParameter,
+            Ok(_) => Self::Valid,
+        }
+    }
+
+    /// The one that `value`, declared in the file of `consts`, names.
+    #[cfg(feature = "cross_file_elision")]
+    pub(crate) fn of(value: &Value<'_>, consts: &super::StringConsts<'_>) -> Option<Self> {
+        match value {
+            Value::Reference { name, kind: RefKind::Function(function, overloads) } => {
+                let def = FnDef::Function(consts.scope().first_declaration(name, function));
+                Some(match (Self::read(def, *overloads), def.first_param_type()) {
+                    (Self::Valid, Ok(Some(ty))) => {
+                        let mut check = UnexportedType::new(consts.scope(), def.span());
+                        check.exported_by = ExportedBy::Module {
+                            exports_all: consts
+                                .program()
+                                .is_some_and(crate::util::exports_every_declaration),
+                        };
+                        check.visit_ts_type(ty);
+                        let found = check.found.map(|(name, _)| name.to_string());
+                        found.map_or(Self::Valid, Self::UnexportedType)
+                    }
+                    (function, _) => function,
+                })
+            }
+            Value::Reference {
+                kind:
+                    RefKind::Class(_)
+                    | RefKind::StaticMember(..)
+                    | RefKind::Namespace(..)
+                    | RefKind::Other,
+                ..
+            } => Some(Self::No),
+            _ => None,
+        }
+    }
+
+    /// ngtsc's error, with whether it comes before the checks that look at
+    /// the class of the input.
+    fn error(&self) -> Option<(&'static str, bool)> {
+        Some(match self {
+            #[cfg(feature = "cross_file_elision")]
+            Self::No => ("Input transform must be a function", true),
+            Self::Generic => ("Input transform function cannot be generic", true),
+            Self::Overloaded => ("Input transform function cannot have multiple signatures", true),
+            Self::UntypedParameter => {
+                ("Input transform function first parameter must have a type", false)
+            }
+            Self::SpreadParameter => {
+                ("Input transform function first parameter cannot be a spread parameter", false)
+            }
+            #[cfg(feature = "cross_file_elision")]
+            Self::UnexportedType(_) => return None,
+            Self::Valid => return None,
+        })
+    }
+}
+
 /// ngtsc's checks on an input `transform`
 /// (`parseDecoratorInputTransformFunction` in
 /// packages/compiler-cli/src/ngtsc/annotations/directive/src/shared.ts), with
@@ -2822,11 +4255,18 @@ pub(crate) fn transform_error<'a>(
     position: Option<usize>,
     input_name: &str,
     class: &Class<'a>,
-    scope: &FileScope<'a>,
+    consts: &super::StringConsts<'a>,
     container: Span,
-) -> Option<(String, Span)> {
+) -> Option<FatalError> {
+    let scope = consts.scope();
     let value = &transform.value;
-    let suffix = value.wrong_type_suffix();
+    let wrong_type = |message: &str, span: Span| {
+        let error = value.wrong_type_error(message, span, scope);
+        Some(match transform.expr {
+            Some(expr) => error.traced(value, expr, &Evaluator::new(consts)),
+            None => error,
+        })
+    };
     let expr_span = transform.expr.map_or(container, GetSpan::span);
     // ngtsc's `value.node`: where the reference is declared, or the expression
     // that isn't analyzable. For a declaration in another file, the nearest
@@ -2846,7 +4286,8 @@ pub(crate) fn transform_error<'a>(
                         .is_some_and(|n| js_str_to_str(n.as_js_str()) == conflicting.as_str())
             })
             .then(|| {
-                (
+                FatalError::new(
+                    ErrorCode::ConflictingInputTransform,
                     format!(
                         "Class cannot have both a transform function on Input {input_name} and a static member called {conflicting}"
                     ),
@@ -2859,21 +4300,39 @@ pub(crate) fn transform_error<'a>(
         Value::Reference { name, kind: RefKind::Function(function, _) } => {
             FnDef::Function(scope.first_declaration(name, function))
         }
-        // An imported function can't be inspected from this file, so whether
-        // it's generic or overloaded is unknown; the name clash is checked
-        // after those. Only the import itself is assumed to be a function, not
-        // a value computed from it (`!FLAG`, `make()`), which the caller
-        // reports as imported.
-        Value::Reference {
-            kind: RefKind::Import { namespace_member: false, local: Some(_), .. },
-            ..
-        } => {
-            return clash();
-        }
-        // ngtsc can't name `ns.f` in the compiled file.
-        Value::Reference { kind: RefKind::Import { namespace_member: true, .. }, .. } => {
+        // An imported function is read by the resolver. Without one, whether
+        // it's generic or overloaded is unknown, and only the import itself is
+        // assumed to be a function, not a value computed from it (`!FLAG`,
+        // `make()`), which the caller reports as imported. `ns.f` and `OBJ.f`
+        // are functions ngtsc can't name in the compiled file.
+        Value::Reference { kind: RefKind::Import { local, named, target, .. }, .. } => {
+            #[cfg(feature = "cross_file_elision")]
+            let function = target.as_ref().zip(consts.resolver()).and_then(|(target, resolver)| {
+                Some((target, resolver.transform_function(target)?))
+            });
+            #[cfg(not(feature = "cross_file_elision"))]
+            let function: Option<((), TransformFunction)> = {
+                let _ = target;
+                None
+            };
+            let error = function.as_ref().and_then(|(_, function)| function.error());
+            if let Some((message, true)) = error {
+                return wrong_type(message, node());
+            }
             return clash().or_else(|| {
-                Some((format!("Input transform function could not be referenced{suffix}"), node()))
+                if local.is_none() && matches!(named, NamedBy::Nothing) {
+                    return wrong_type("Input transform function could not be referenced", node());
+                }
+                #[cfg(feature = "cross_file_elision")]
+                if let Some((target, TransformFunction::UnexportedType(name))) = &function {
+                    // ngtsc has the error at the type, in the other file.
+                    let message = format!("Unable to import type {name}.");
+                    let file = target.file.replace('\\', "/");
+                    let reason = format!("The symbol is not exported from {file}.");
+                    let code = ErrorCode::ImportGenerationFailure;
+                    return Some(FatalError::new(code, message, node()).with_help(reason));
+                }
+                error.and_then(|(message, _)| wrong_type(message, node()))
             });
         }
         // A `declare function` of TypeScript's library: neither generic nor
@@ -2887,44 +4346,34 @@ pub(crate) fn transform_error<'a>(
         // function, like an imported one.
         Value::Reference { kind: RefKind::Ambient, .. } => return clash(),
         Value::Reference { .. } | Value::Dynamic => {
-            return Some((format!("Input transform must be a function{suffix}"), node()));
+            return wrong_type("Input transform must be a function", node());
         }
         _ => {
             let message = match position {
                 Some(i) => format!(
-                    "Transform of value at position {i} of @Directive.inputs array must be a function{suffix}"
+                    "Transform of value at position {i} of @Directive.inputs array must be a function"
                 ),
-                None => format!("Input transform must be a function{suffix}"),
+                None => "Input transform must be a function".to_string(),
             };
-            return Some((message, container));
+            return wrong_type(&message, container);
         }
     };
-    if def.is_generic() {
-        return Some((format!("Input transform function cannot be generic{suffix}"), node()));
-    }
-    if let Value::Reference { kind: RefKind::Function(_, overloads), .. } = value
-        && (*overloads).max(1) > 1
-    {
-        return Some((
-            format!("Input transform function cannot have multiple signatures{suffix}"),
-            node(),
-        ));
+    let signatures = match value {
+        Value::Reference { kind: RefKind::Function(_, overloads), .. } => *overloads,
+        _ => 1,
+    };
+    let error = TransformFunction::read(def, signatures).error();
+    if let Some((message, true)) = error {
+        return wrong_type(message, node());
     }
     if let Some(error) = clash() {
         return Some(error);
     }
+    if let Some((message, _)) = error {
+        return wrong_type(message, node());
+    }
     match def.first_param_type() {
-        Ok(None) => None,
-        Err(()) => Some((
-            format!("Input transform function first parameter must have a type{suffix}"),
-            node(),
-        )),
-        Ok(Some(_)) if def.params().items.is_empty() => Some((
-            format!(
-                "Input transform function first parameter cannot be a spread parameter{suffix}"
-            ),
-            node(),
-        )),
+        Ok(None) | Err(()) => None,
         Ok(Some(ty)) => {
             // An arrow written in a member's `@Input` sees the class's type
             // parameters.
@@ -2937,28 +4386,26 @@ pub(crate) fn transform_error<'a>(
                 Value::Function(_) => scope.enclosing_type_parameters(def.span()),
                 _ => None,
             };
-            // Its types resolve where it's written, in a namespace or not.
-            let block = scope.block_at(def.span());
-            let mut check =
-                UnexportedType { scope, block, type_params: std::vec::Vec::new(), found: false };
+            let mut check = UnexportedType::new(scope, def.span());
             check.with_params(helper_params, |check| {
                 check.with_params(class_params, |check| check.visit_ts_type(ty));
             });
-            check.found.then(|| {
-                (
-                    "Symbol must be exported in order to be used as the type of an Input transform function"
-                        .to_string(),
+            check.found.map(|(_, declaration)| {
+                FatalError::new(
+                    ErrorCode::SymbolNotExported,
+                    "Symbol must be exported in order to be used as the type of an Input transform function",
                     ty.span(),
                 )
+                .with_related([(declaration, "The symbol is declared here.".to_string())])
             })
         }
     }
 }
 
-/// The node of ngtsc's `value.node` for a transform: a function expression,
-/// the declaration a reference resolves to, or else the expression written.
-fn value_node_span(value: &Value<'_>, expr_span: Span, scope: &FileScope<'_>) -> Span {
-    let declared = |name: &str| scope.declaration_spans.get(name).copied();
+/// The node of ngtsc's `value.node`: a function expression, the declaration a
+/// reference resolves to, or else the expression written.
+pub fn value_node_span(value: &Value<'_>, expr_span: Span, scope: &FileScope<'_>) -> Span {
+    let visible = |name: &str| scope.declarations(scope.home_block(name));
     let span = match value {
         Value::Function(def) => Some(def.span()),
         // Declared at the top level or in a namespace.
@@ -2975,12 +4422,16 @@ fn value_node_span(value: &Value<'_>, expr_span: Span, scope: &FileScope<'_>) ->
             .as_ref()
             .and_then(|id| scope.scope_of(*class).declaration_spans.get(id.name.as_str()).copied()),
         Value::Reference {
-            kind: RefKind::StaticMember(span) | RefKind::Namespace(span), ..
+            kind: RefKind::StaticMember(span, _) | RefKind::Namespace(span, _),
+            ..
         } => Some(*span),
         Value::Reference { name, kind: RefKind::Other }
-            if matches!(scope.variables.get(name.as_str()), Some(Variable::Declared(_))) =>
+            if matches!(
+                visible(name).variables.get(name.as_str()),
+                Some(Variable::Declared(_))
+            ) =>
         {
-            declared(name)
+            visible(name).declaration_spans.get(name.as_str()).copied()
         }
         _ => None,
     };
@@ -2989,19 +4440,34 @@ fn value_node_span(value: &Value<'_>, expr_span: Span, scope: &FileScope<'_>) ->
 
 /// Finds what ngtsc's `assertEmittableInputType` rejects in a transform's
 /// parameter type: a type reference whose name is a plain identifier that
-/// resolves to a declaration in this file that isn't exported, which can't be
-/// written into the `.d.ts`. A type parameter never is. `typeof X` and the
+/// resolves to a declaration in the file of the function that isn't exported,
+/// which can't be written into the `.d.ts`. A type parameter never is. `typeof X` and the
 /// left side of `X.Y` aren't type references, so they're never checked.
 struct UnexportedType<'s, 'a> {
     scope: &'s FileScope<'a>,
     /// The namespace block the function is written in (`None`: the top level).
     block: Option<usize>,
-    /// The type parameters in scope, innermost last.
-    type_params: std::vec::Vec<&'a str>,
-    found: bool,
+    /// The type parameters in scope and their declarations, innermost last.
+    type_params: std::vec::Vec<(&'a str, Span)>,
+    exported_by: ExportedBy,
+    /// The name and the declaration of the first one found.
+    found: Option<(&'a str, Span)>,
 }
 
-impl<'a> UnexportedType<'_, 'a> {
+impl<'s, 'a> UnexportedType<'s, 'a> {
+    /// For a function at `span`: its types resolve where it's written, in a
+    /// namespace or not.
+    fn new(scope: &'s FileScope<'a>, span: Span) -> Self {
+        let block = scope.block_at(span);
+        Self {
+            scope,
+            block,
+            type_params: std::vec::Vec::new(),
+            exported_by: ExportedBy::Itself,
+            found: None,
+        }
+    }
+
     /// Visits `walk` with `params` in scope.
     fn with_params(
         &mut self,
@@ -3009,8 +4475,9 @@ impl<'a> UnexportedType<'_, 'a> {
         walk: impl FnOnce(&mut Self),
     ) {
         let len = self.type_params.len();
-        self.type_params
-            .extend(params.into_iter().flat_map(|d| &d.params).map(|p| p.name.name.as_str()));
+        self.type_params.extend(
+            params.into_iter().flat_map(|d| &d.params).map(|p| (p.name.name.as_str(), p.span)),
+        );
         walk(self);
         self.type_params.truncate(len);
     }
@@ -3021,12 +4488,13 @@ impl<'a> Visit<'a> for UnexportedType<'_, 'a> {
         if let TSTypeName::IdentifierReference(id) = &reference.type_name {
             let name = id.name.as_str();
             // Innermost first: a type parameter shadows a declaration.
-            let exported = if self.type_params.contains(&name) {
-                Some(false)
-            } else {
-                self.scope.type_is_exported_in(self.block, name)
-            };
-            self.found |= exported == Some(false);
+            let type_param = self.type_params.iter().rev().find(|(param, _)| *param == name);
+            if self.found.is_none() {
+                self.found = type_param
+                    .map(|(_, span)| *span)
+                    .or_else(|| self.scope.unexported_type(self.block, name, self.exported_by))
+                    .map(|declaration| (name, declaration));
+            }
         }
         if let Some(args) = &reference.type_arguments {
             self.visit_ts_type_parameter_instantiation(args);
@@ -3035,7 +4503,7 @@ impl<'a> Visit<'a> for UnexportedType<'_, 'a> {
 
     fn visit_ts_mapped_type(&mut self, ty: &TSMappedType<'a>) {
         let len = self.type_params.len();
-        self.type_params.push(ty.key.name.as_str());
+        self.type_params.push((ty.key.name.as_str(), ty.key.span));
         walk::walk_ts_mapped_type(self, ty);
         self.type_params.truncate(len);
     }
@@ -3085,11 +4553,11 @@ impl<'a> Visit<'a> for UnexportedType<'_, 'a> {
 
 /// The type parameters `infer` declares in a conditional type's `extends`
 /// clause (not those of a conditional type nested in it).
-struct InferNames<'a>(std::vec::Vec<&'a str>);
+struct InferNames<'a>(std::vec::Vec<(&'a str, Span)>);
 
 impl<'a> Visit<'a> for InferNames<'a> {
     fn visit_ts_infer_type(&mut self, ty: &TSInferType<'a>) {
-        self.0.push(ty.type_parameter.name.name.as_str());
+        self.0.push((ty.type_parameter.name.name.as_str(), ty.type_parameter.span));
     }
 
     fn visit_ts_conditional_type(&mut self, _: &TSConditionalType<'a>) {}
@@ -3102,6 +4570,18 @@ impl<'a> Visit<'a> for Mentions<'a> {
     fn visit_identifier_reference(&mut self, id: &IdentifierReference<'a>) {
         self.0.push(id.name.as_str());
     }
+}
+
+/// What `function`, with `overloads` body-less declarations, returns when its
+/// body is just a `return`: the only one ngtsc evaluates. A body-less first
+/// declaration (an overload, `declare function`) isn't.
+fn returned<'a>(
+    function: &'a Function<'a>,
+    overloads: usize,
+) -> Option<Option<&'a Expression<'a>>> {
+    let body = function.body.as_ref().filter(|_| overloads == 0)?;
+    let [Statement::ReturnStatement(ret)] = body.statements.as_slice() else { return None };
+    body.directives.is_empty().then_some(ret.argument.as_ref())
 }
 
 /// An arrow or function expression written in place, which ngtsc can analyze
@@ -3247,6 +4727,24 @@ impl<'a> Visit<'a> for VarNames<'_> {
     fn visit_class(&mut self, _: &Class<'a>) {}
 }
 
+/// Adds the `var`s in the blocks of a statement to the file or namespace body
+/// it is in, which they belong to.
+struct HoistedVars<'s, 'a>(&'s mut Declarations<'a>);
+
+impl<'a> Visit<'a> for HoistedVars<'_, 'a> {
+    fn visit_variable_declaration(&mut self, declaration: &VariableDeclaration<'a>) {
+        if declaration.kind == VariableDeclarationKind::Var {
+            self.0.declare_variables(self.alloc(declaration), false);
+        }
+    }
+
+    fn visit_expression(&mut self, _: &Expression<'a>) {}
+
+    fn visit_function(&mut self, _: &Function<'a>, _: ScopeFlags) {}
+
+    fn visit_class(&mut self, _: &Class<'a>) {}
+}
+
 /// The names a function body declares: its `var`s and its lexical declarations.
 fn body_names(body: &FunctionBody<'_>, out: &mut std::vec::Vec<String>) {
     let mut vars = VarNames(out);
@@ -3259,8 +4757,11 @@ fn body_names(body: &FunctionBody<'_>, out: &mut std::vec::Vec<String>) {
 impl<'a> Visit<'a> for UsesFrame<'_, 'a> {
     fn visit_identifier_reference(&mut self, id: &IdentifierReference<'a>) {
         let name = id.name.as_str();
-        let in_namespace =
-            || self.frame.block.and_then(|from| self.scope.declaring_block(from, name)).is_some();
+        // One the class is in too is in scope where its metadata is compiled.
+        let in_namespace = || {
+            let block = self.frame.block.and_then(|from| self.scope.declaring_block(from, name));
+            block.is_some() && block != self.scope.home_block(name)
+        };
         self.found |= if name == "arguments" && self.frame.in_call {
             self.own_arguments == 0 && !self.declared(name)
         } else {
@@ -3417,7 +4918,7 @@ fn literal(value: Value<'_>) -> Value<'_> {
         | Value::Bool(_)
         | Value::Number(_)
         | Value::String(_) => value,
-        value if value.is_import() => value,
+        value if value.is_unread_import() => value,
         _ => Value::Dynamic,
     }
 }
@@ -3609,27 +5110,37 @@ fn loose_equals(a: &Value<'_>, b: &Value<'_>) -> bool {
 // =============================================================================
 
 /// An input transform whose first parameter the `.d.ts` can be typed with.
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 enum Transform<'a> {
     /// A function defined in this file (its first declaration).
     Def(FnDef<'a>),
     /// A function of TypeScript's library: the type of its first parameter.
     Lib(&'static str),
+    /// The export `.1` of the module `.0`.
+    Import(&'a str, String),
 }
+
+/// Writes the type of the first parameter of a function of another module
+/// (specifier, export name), with the function that names an export of a
+/// module in the `.d.ts`: `i1.Opts`.
+type TransformParam<'f> =
+    &'f dyn Fn(&str, &str, &mut dyn FnMut(&str, &str) -> String) -> Option<String>;
 
 /// The `.d.ts` type of each input transform's first parameter, for
 /// `static ngAcceptInputType_<name>: T;`.
 ///
-/// Only transforms defined in this file or in TypeScript's library
-/// ([`ES_GLOBAL_FUNCTIONS`]) are covered; imported ones can't be inspected and
-/// are left out.
+/// `transform_param` gives the type for a function of another module, `None`
+/// when that isn't known. Such inputs are left out. `type_ref` names an export
+/// of another module (specifier, export name).
 pub fn input_transform_types<'a>(
     class: &'a Class<'a>,
     consts: &super::StringConsts<'a>,
     source: &'a str,
     comments: &'a [oxc_ast::ast::Comment],
-    core_namespace: &'a str,
-) -> HashMap<String, String> {
+    core_namespace: &str,
+    transform_param: TransformParam<'_>,
+    type_ref: &mut dyn FnMut(&str, &str) -> String,
+) -> std::collections::HashMap<String, String> {
     let evaluator = Evaluator::new(consts);
     let scope = consts.scope();
     // The transform that ends up compiled for each input: a member `@Input`
@@ -3646,6 +5157,18 @@ pub fn input_transform_types<'a>(
             Value::Reference { name, kind: RefKind::Global } => {
                 es_global_function_param(name).map(Transform::Lib)
             }
+            // `toNum` of `import {toNum}`, or `ns.toNum` of `import * as ns`
+            Value::Reference { name, kind: RefKind::Import { local, namespace, .. } } => {
+                match (local, namespace) {
+                    (Some(local), None) => scope.import(local).and_then(|import| {
+                        Some(Transform::Import(import.module, import.imported?.to_string()))
+                    }),
+                    (_, Some(namespace)) => scope
+                        .import(namespace)
+                        .map(|import| Transform::Import(import.module, name.clone())),
+                    _ => None,
+                }
+            }
             _ => None,
         };
         match transforms.iter_mut().find(|(n, _)| *n == name) {
@@ -3654,7 +5177,7 @@ pub fn input_transform_types<'a>(
         }
     };
     if let Some((Some(config), _)) = super::angular_decorator_config(class, consts)
-        && let Some(inputs) = super::decorator::config_property(config, "inputs", consts)
+        && let Some(inputs) = super::decorator::config_property(config, "inputs")
         && let Value::Array(items) = evaluator.evaluate(inputs)
     {
         for item in &items {
@@ -3687,31 +5210,117 @@ pub fn input_transform_types<'a>(
     transforms
         .into_iter()
         .filter_map(|(name, transform)| {
-            let def = match transform? {
-                Transform::Def(def) => def,
-                Transform::Lib(ty) => return Some((name, ty.to_string())),
-            };
-            let ty = match def.first_param_type().ok()? {
-                Some(ty) => {
-                    let mut printer = super::dts_type::TypePrinter {
-                        scope,
-                        source,
-                        core_ns: core_namespace,
-                        other_module: false,
-                        container_pos: u32::MAX,
-                        container_end: u32::MAX,
-                        indent: 1,
-                        lexed: lexed.clone(),
-                    };
-                    let ty = printer.print(ty);
-                    if printer.other_module {
-                        return None;
-                    }
-                    ty
-                }
-                None => "unknown".to_string(),
+            let ty = match transform? {
+                Transform::Def(def) => transform_param_type(
+                    def,
+                    scope,
+                    source,
+                    &lexed,
+                    core_namespace,
+                    false,
+                    &mut |module, export| Some(type_ref(module?, export)),
+                )?,
+                Transform::Lib(ty) => ty.to_string(),
+                Transform::Import(module, export) => transform_param(module, &export, type_ref)?,
             };
             Some((name, ty))
         })
         .collect()
+}
+
+/// [`input_transform_types`] for the top-level function `name` of another
+/// file, `program`, whose own types `other_type` names too, without a
+/// specifier.
+#[cfg(feature = "cross_file_elision")]
+pub fn imported_transform_type<'a>(
+    consts: &super::StringConsts<'a>,
+    program: &'a Program<'a>,
+    name: &str,
+    core_namespace: &str,
+    other_type: &mut dyn FnMut(Option<&str>, &str) -> Option<String>,
+) -> Option<String> {
+    let scope = consts.scope();
+    // Its first declaration, as in the file itself
+    let def = FnDef::Function(scope.first_functions.get(name).copied()?);
+    // An error in ngtsc
+    if def.is_generic() {
+        return None;
+    }
+    let lexed = std::rc::Rc::new(super::dts_type::Lexed::from_comments(&program.comments));
+    let source = program.source_text;
+    transform_param_type(def, scope, source, &lexed, core_namespace, true, other_type)
+}
+
+/// The type of the first parameter of `def`, as ngtsc writes it into the
+/// `.d.ts`: see [`super::dts_type::TypePrinter`].
+fn transform_param_type<'a>(
+    def: FnDef<'a>,
+    scope: &FileScope<'a>,
+    source: &'a str,
+    lexed: &std::rc::Rc<super::dts_type::Lexed>,
+    core_ns: &str,
+    foreign: bool,
+    other_type: &mut dyn FnMut(Option<&str>, &str) -> Option<String>,
+) -> Option<String> {
+    let Some(ty) = def.first_param_type().ok()? else { return Some("unknown".to_string()) };
+    let mut printer = super::dts_type::TypePrinter {
+        scope,
+        source,
+        core_ns,
+        other_type,
+        foreign,
+        other_module: false,
+        container_pos: u32::MAX,
+        container_end: u32::MAX,
+        indent: 1,
+        lexed: lexed.clone(),
+    };
+    let ty = printer.print(ty);
+    (!printer.other_module).then_some(ty)
+}
+
+#[cfg(test)]
+mod tests {
+    use oxc_allocator::Allocator;
+    use oxc_ast::ast::Statement;
+    use oxc_parser::Parser;
+    use oxc_span::SourceType;
+
+    use super::Evaluator;
+    use crate::directive::collect_string_consts;
+
+    /// The value of the last statement of `source`, a variable, read with `fuel`.
+    fn value_of(source: &str, fuel: u32) -> (String, u32) {
+        let allocator = Allocator::default();
+        let program = Parser::new(&allocator, source, SourceType::ts()).parse().program;
+        let consts = collect_string_consts(&allocator, &program);
+        let evaluator = Evaluator::new(&consts);
+        evaluator.fuel.set(fuel);
+        let Some(Statement::VariableDeclaration(last)) = program.body.last() else {
+            panic!("{source}")
+        };
+        let value = evaluator.evaluate(last.declarations[0].init.as_ref().unwrap());
+        let text = if value.is_dynamic() { "dynamic".to_string() } else { value.describe() };
+        (text, evaluator.fuel.get())
+    }
+
+    /// A copy of a value takes as much of the fuel as the value is large: one that doubles with
+    /// each step doesn't take all memory.
+    #[test]
+    fn values_that_double_come_to_an_end() {
+        let strings: String =
+            (1..60).map(|i| format!("const v{i} = v{0} + v{0};", i - 1)).collect();
+        for source in [
+            "function f(a) { return f([a, a]); } const v = f(1);",
+            "function f(a) { return f({ a, b: a }); } const v = f(1);",
+            "function f(a) { return f(a + a); } const v = f('x');",
+            &format!("const v0 = 'x';{strings} const v = v59;"),
+        ] {
+            assert_eq!(value_of(source, 1 << 12), ("dynamic".to_string(), 0), "{source}");
+        }
+        let (text, left) =
+            value_of("function f(a) { return [a, a]; } const v = f(['x']);", 1 << 12);
+        assert_eq!(text, "[Array, Array]");
+        assert!(left > 4000, "{left}");
+    }
 }
