@@ -81,7 +81,7 @@ beforeAll(() => {
   symlinkSync(resolve(import.meta.dirname, '../node_modules'), join(root, 'node_modules'), 'dir')
 })
 
-afterAll(() => rmSync(root, { recursive: true, force: true }))
+afterAll(() => rmSync(root, { recursive: true, force: true, maxRetries: 5 }))
 
 const config = (): InlineConfig => ({
   root,

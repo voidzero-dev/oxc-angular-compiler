@@ -26,7 +26,7 @@ async function start(
   config: InlineConfig = {},
 ) {
   const root = realpathSync.native(mkdtempSync(join(tmpdir(), 'component-styles-dev-')))
-  cleanups.push(() => rmSync(root, { recursive: true, force: true }))
+  cleanups.push(() => rmSync(root, { recursive: true, force: true, maxRetries: 5 }))
   for (const [file, content] of Object.entries(files)) {
     mkdirSync(dirname(join(root, file)), { recursive: true })
     writeFileSync(join(root, file), content)

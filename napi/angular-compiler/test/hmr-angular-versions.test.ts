@@ -23,7 +23,7 @@ beforeAll(() => {
 })
 
 afterAll(() => {
-  rmSync(root, { recursive: true, force: true })
+  rmSync(root, { recursive: true, force: true, maxRetries: 5 })
 })
 
 const versionOf = (version: string) => {

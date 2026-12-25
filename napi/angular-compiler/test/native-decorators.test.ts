@@ -37,7 +37,7 @@ const roots: string[] = []
 
 afterEach(() => {
   projectTypescript.mockClear()
-  for (const root of roots.splice(0)) rmSync(root, { recursive: true, force: true })
+  for (const root of roots.splice(0)) rmSync(root, { recursive: true, force: true, maxRetries: 5 })
 })
 
 const DECO = `export const calls: unknown[] = [];

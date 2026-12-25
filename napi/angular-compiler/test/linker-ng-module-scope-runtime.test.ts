@@ -37,7 +37,7 @@ beforeAll(() => {
 
 afterAll(() => {
   Object.assign(globalThis, previous)
-  rmSync(TMP, { recursive: true, force: true })
+  rmSync(TMP, { recursive: true, force: true, maxRetries: 5 })
 })
 
 /** Angular's linker, as the Angular CLI runs it on libraries. */

@@ -159,7 +159,7 @@ async function buildAndRun(
   options: { input: string; ssrEntry: string; config?: (root: string) => InlineConfig },
 ): Promise<unknown> {
   const root = mkdtempSync(join(tmpdir(), 'oxc-angular-ssr-order-'))
-  onTestFinished(() => rmSync(root, { recursive: true, force: true }))
+  onTestFinished(() => rmSync(root, { recursive: true, force: true, maxRetries: 5 }))
   for (const [file, code] of Object.entries(files)) {
     mkdirSync(dirname(join(root, file)), { recursive: true })
     writeFileSync(join(root, file), code)
@@ -870,7 +870,9 @@ describe('SSR Manifest Generation (Issue #60)', () => {
     // The dirs of the watched files of watch mode, in the temp dir.
     const stamps: string[] = []
     afterAll(() =>
-      [...roots, ...stamps].forEach((path) => rmSync(path, { recursive: true, force: true })),
+      [...roots, ...stamps].forEach((path) =>
+        rmSync(path, { recursive: true, force: true, maxRetries: 5 }),
+      ),
     )
 
     // The event dispatch contract of the @angular/core in tempRoot.
@@ -1463,14 +1465,14 @@ describe('SSR Manifest Generation (Issue #60)', () => {
 
       // An entry in another package than the app: from main.server.ts.
       const apart = tempRoot(BUILT)
-      rmSync(join(apart, 'node_modules/@angular/core'), { recursive: true })
+      rmSync(join(apart, 'node_modules/@angular/core'), { recursive: true, maxRetries: 5 })
       core(apart, 'app', 'app()')
       const build = app(apart, { options: { ssrEntry: 'app/src/main.server.ts' } })
       expect(await contractOf((await build.server(ENGINE))[0])).toBe('app()')
       expect(build.warnings).toEqual([])
 
       // Not found: a warning for each entry, once.
-      rmSync(join(apart, 'app'), { recursive: true })
+      rmSync(join(apart, 'app'), { recursive: true, maxRetries: 5 })
       for (const watch of [false, true]) {
         const none = app(apart, { builder: true, watch })
         await none.clientStart()
@@ -1646,7 +1648,7 @@ describe('SSR Manifest Generation (Issue #60)', () => {
 
       it('lists the CSS files with a warning when @angular/ssr is not found at build time', async () => {
         const root = tempRoot()
-        rmSync(join(root, 'node_modules/@angular/ssr'), { recursive: true })
+        rmSync(join(root, 'node_modules/@angular/ssr'), { recursive: true, maxRetries: 5 })
         const build = app(root, { builder: true })
         await build.clientStart()
         await build.clientBundle({ ...page(CSS_PAGE), ...cssAsset('assets/index-abc.css', CSS) })
@@ -1662,7 +1664,7 @@ describe('SSR Manifest Generation (Issue #60)', () => {
       it('turns inlining off with inlineCriticalCss: false', async () => {
         // Without @angular/ssr too: nothing is resolved, so nothing warns.
         const noSsr = tempRoot()
-        rmSync(join(noSsr, 'node_modules/@angular/ssr'), { recursive: true })
+        rmSync(join(noSsr, 'node_modules/@angular/ssr'), { recursive: true, maxRetries: 5 })
         for (const root of [tempRoot(), newRoot(), noSsr]) {
           const { app, warnings } = await manifest(
             root,

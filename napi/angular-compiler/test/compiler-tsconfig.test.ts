@@ -43,7 +43,9 @@ beforeEach(() => {
 })
 
 const roots: string[] = []
-afterAll(() => roots.forEach((root) => rmSync(root, { recursive: true, force: true })))
+afterAll(() =>
+  roots.forEach((root) => rmSync(root, { recursive: true, force: true, maxRetries: 5 })),
+)
 
 function tempRoot(files: Record<string, string | object>): string {
   // By its real path, as Vite hands over module ids (macOS /var -> /private/var).

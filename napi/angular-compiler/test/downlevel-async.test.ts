@@ -23,7 +23,9 @@ export const g = async () => 1;
 `
 
 const roots: string[] = []
-afterAll(() => roots.forEach((root) => rmSync(root, { recursive: true, force: true })))
+afterAll(() =>
+  roots.forEach((root) => rmSync(root, { recursive: true, force: true, maxRetries: 5 })),
+)
 
 function tempRoot(withZoneJs: boolean): string {
   // realpath.native: the dev server only serves files under the real root, and

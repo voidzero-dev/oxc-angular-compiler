@@ -278,7 +278,9 @@ describe('linker: libraries outside node_modules', () => {
 
   describe('in Vite', () => {
     const roots: string[] = []
-    afterAll(() => roots.forEach((root) => rmSync(root, { recursive: true, force: true })))
+    afterAll(() =>
+      roots.forEach((root) => rmSync(root, { recursive: true, force: true, maxRetries: 5 })),
+    )
 
     /**
      * A pnpm-style workspace: `node_modules/ui` links to `libs/ui`, whose dist
@@ -410,7 +412,7 @@ describe('linker: libraries outside node_modules', () => {
  */
 describe('linker: minified partial library round trip', () => {
   const root = realpathSync.native(mkdtempSync(join(tmpdir(), 'oxc-angular-linker-minified-')))
-  afterAll(() => rmSync(root, { recursive: true, force: true }))
+  afterAll(() => rmSync(root, { recursive: true, force: true, maxRetries: 5 }))
   writeFileSync(
     join(root, 'lib.ts'),
     `
@@ -835,7 +837,9 @@ describe('linker: optimizeDeps.exclude (#695)', () => {
 
   describe('in Vite', () => {
     const roots: string[] = []
-    afterAll(() => roots.forEach((root) => rmSync(root, { recursive: true, force: true })))
+    afterAll(() =>
+      roots.forEach((root) => rmSync(root, { recursive: true, force: true, maxRetries: 5 })),
+    )
 
     /**
      * A root with fake `@angular/platform-server` and `fakelib` packages holding
@@ -916,7 +920,7 @@ describe('linker: linkerExclude', () => {
   // An ng-packagr dist outside node_modules: one `dist/package.json` with the
   // library's name, and every entry point's FESM in `dist/fesm2022`.
   const root = realpathSync.native(mkdtempSync(join(tmpdir(), 'oxc-angular-linker-name-')))
-  afterAll(() => rmSync(root, { recursive: true, force: true }))
+  afterAll(() => rmSync(root, { recursive: true, force: true, maxRetries: 5 }))
   const file = (path: string, content: string) => {
     mkdirSync(dirname(join(root, path)), { recursive: true })
     writeFileSync(join(root, path), content)
@@ -1122,7 +1126,9 @@ describe('linker: linkerExclude', () => {
 
   describe('in Vite', () => {
     const roots: string[] = []
-    afterAll(() => roots.forEach((dir) => rmSync(dir, { recursive: true, force: true })))
+    afterAll(() =>
+      roots.forEach((dir) => rmSync(dir, { recursive: true, force: true, maxRetries: 5 })),
+    )
 
     /**
      * A root with node_modules packages holding PIPE_CHUNK (the class renamed
@@ -1317,7 +1323,9 @@ describe('linker: linkerExclude', () => {
 
   describe('in the dev server', () => {
     const roots: string[] = []
-    afterAll(() => roots.forEach((dir) => rmSync(dir, { recursive: true, force: true })))
+    afterAll(() =>
+      roots.forEach((dir) => rmSync(dir, { recursive: true, force: true, maxRetries: 5 })),
+    )
 
     /**
      * A workspace with a root package.json (without a name when `rootName` is

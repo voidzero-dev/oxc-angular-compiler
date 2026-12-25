@@ -242,7 +242,7 @@ beforeAll(() => {
 })
 
 afterAll(() => {
-  rmSync(root, { recursive: true, force: true })
+  rmSync(root, { recursive: true, force: true, maxRetries: 5 })
 })
 
 // Each test runs tsc (a separate process, often two or three times), which
@@ -603,7 +603,7 @@ describe('augmentDeclarations with sources', { timeout: 60_000 }, () => {
         augmentDeclarations({ declarationDir: 'dist', sources, cwd: dir }),
       ).rejects.toThrow(/holds no declaration files/)
     } finally {
-      rmSync(dir, { recursive: true, force: true })
+      rmSync(dir, { recursive: true, force: true, maxRetries: 5 })
     }
   })
 })

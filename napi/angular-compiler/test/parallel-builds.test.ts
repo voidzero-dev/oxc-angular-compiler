@@ -85,7 +85,7 @@ export class Button {}
     }
   }
 })
-afterAll(() => rmSync(workspace, { recursive: true, force: true }))
+afterAll(() => rmSync(workspace, { recursive: true, force: true, maxRetries: 5 }))
 
 const external: InputOptions['external'] = [/^@angular\//, 'tslib']
 const library = () => angular({ compilationMode: 'partial' })

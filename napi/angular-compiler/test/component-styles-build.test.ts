@@ -26,7 +26,7 @@ const watchers: Rolldown.RolldownWatcher[] = []
 
 afterEach(async () => {
   for (const watcher of watchers.splice(0)) await watcher.close()
-  for (const root of roots.splice(0)) rmSync(root, { recursive: true, force: true })
+  for (const root of roots.splice(0)) rmSync(root, { recursive: true, force: true, maxRetries: 5 })
 })
 
 /** Writes `files` into a new project and returns its root. */

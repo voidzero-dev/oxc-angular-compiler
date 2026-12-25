@@ -22,7 +22,7 @@ const TMP = join(fileURLToPath(new URL('.', import.meta.url)), '.inherited-const
 let nextFile = 0
 
 beforeAll(() => mkdirSync(TMP, { recursive: true }))
-afterAll(() => rmSync(TMP, { recursive: true, force: true }))
+afterAll(() => rmSync(TMP, { recursive: true, force: true, maxRetries: 5 }))
 
 const SOURCE = `
   import { Directive, Injectable } from '@angular/core';
