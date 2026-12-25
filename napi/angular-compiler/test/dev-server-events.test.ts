@@ -1289,6 +1289,33 @@ describe('while a component is compiled', () => {
     })
   })
 
+  it('a file that is created is not reported again for each component', async () => {
+    const { server, code, create, hold, path } = await startSlow('')
+    const created = vi.fn()
+    server.watcher.on('add', created)
+    const fail = async (name: string) => {
+      writeFileSync(path(`${name}.ts`), component(`template: '</i>', styleUrl: './${name}.css'`))
+      writeFileSync(path(`${name}.css`), `.${name} { top: 0 }`)
+      const { isStarted, end } = hold()
+      const failed = expect(code(`/${name}.ts`)).rejects.toThrow('Unexpected closing tag')
+      await isStarted
+      return { failed, end }
+    }
+
+    const early = await fail('b')
+    await create('new.txt', '')
+    // Not of what began since then, or the page is loaded again and again.
+    const late = await fail('c')
+    early.end()
+    await early.failed
+    await vi.waitFor(() => expect(created).toHaveBeenCalledTimes(2), 10_000)
+    await new Promise((resolve) => setTimeout(resolve, 50))
+    late.end()
+    await late.failed
+    await new Promise((resolve) => setTimeout(resolve, 50))
+    expect(created).toHaveBeenCalledTimes(2)
+  })
+
   it('a file that cannot be read is no reason to compile it again', async () => {
     const { code, edit, path, server, update } = await start({ 'a.ts': component("template: ''") })
     await code('/a.ts')

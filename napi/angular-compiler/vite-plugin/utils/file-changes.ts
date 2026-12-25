@@ -41,6 +41,8 @@ export class FileChanges {
   readonly #repeated = new Map<string, number>()
   /** The last file that was created, and when. */
   #created: { file: string; at: number } | undefined
+  /** Whether that is reported again. */
+  #isCreatedAgain = false
   /** The files that were not there the last time a component was compiled from them. */
   readonly missing = new Set<string>()
   readonly #readersOf: (file: string) => Set<string>
@@ -71,7 +73,10 @@ export class FileChanges {
 
   /** Vite hands over that `file` was created. */
   addCreated(file: string): void {
-    this.#created = { file, at: performance.now() }
+    // What is compiled since it was there does not miss it.
+    const isKnown = this.#isCreatedAgain && this.#created?.file === file
+    if (!isKnown) this.#created = { file, at: performance.now() }
+    this.#isCreatedAgain = false
   }
 
   /**
@@ -84,11 +89,20 @@ export class FileChanges {
       if (file !== normalizePath(module) && !this.#readersOf(file).has(module)) continue
       this.#check(file, change, server, performance.now(), true)
     }
-    let created = [...this.missing].find((name) => existsSync(name))
-    if (created !== undefined) this.missing.delete(created)
-    else if (this.#created && this.#created.at >= startedAt) created = this.#created.file
+    const missing = [...this.missing].find((name) => existsSync(name))
+    if (missing !== undefined) {
+      this.missing.delete(missing)
+      this.#created = { file: normalizePath(missing), at: performance.now() }
+    }
+    const created = this.#created
+    if (!created || created.at < startedAt) return
     // After the caller has recorded the failure.
-    if (created !== undefined) setTimeout(() => server.watcher.emit('add', created)).unref?.()
+    const report = () => {
+      if (this.#created !== created) return
+      this.#isCreatedAgain = true
+      server.watcher.emit('add', created.file)
+    }
+    setTimeout(report).unref?.()
   }
 
   /** Reports a change of `file` that the watcher dropped after the last one. */
