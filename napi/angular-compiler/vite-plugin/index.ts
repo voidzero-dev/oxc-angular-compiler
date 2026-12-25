@@ -85,6 +85,7 @@ import {
   realPathOrSelf,
   type DtsClassDeclaration,
 } from './utils/dts.js'
+import { FileChanges } from './utils/file-changes.js'
 import { identitySourceMap, prependJitCompilerImport } from './utils/jit-compiler-import.js'
 import { pluginsPerBuild } from './utils/plugins-per-build.js'
 import { readModifiedFile } from './utils/read-file.js'
@@ -491,8 +492,6 @@ const ANGULAR_COMPONENT_PREFIX = '@ng/component'
 const COMPONENT_MODULE_REGEX = /@ng\/component/
 // How long after a compiled file the next one is taken to be of the same page load.
 const MODULE_CACHE_IDLE_MS = 250
-// How long Vite's watcher (chokidar) reports no other change of a file after one.
-const WATCHER_THROTTLE_MS = 50
 
 // The `angularCompilerOptions` that are plugin options, too, and change what is compiled.
 const TSCONFIG_OPTIONS = [
@@ -1040,6 +1039,8 @@ function pluginsOfBuild(options: PluginOptions, shared: SharedState): Plugin[] {
       ...styles.flatMap((style) => [...(styleComponentOwners.get(style) ?? [])]),
     ])
   }
+
+  const fileChanges = new FileChanges(readersOf)
 
   // Drop the cached transform of the modules `ids`, so the next request (after
   // the reload `handleHotUpdate` or Vite sends) compiles them again. For the
@@ -2442,6 +2443,7 @@ function pluginsOfBuild(options: PluginOptions, shared: SharedState): Plugin[] {
    */
   async function updateResourceOwners(file: string, server: ViteDevServer): Promise<boolean> {
     const normalizedFile = normalizePath(file)
+    const startedAt = performance.now()
     // It may be empty for a moment. Sass reads what a stylesheet imports itself,
     // so wait for that before anything is compiled with it.
     const content =
@@ -2539,6 +2541,8 @@ function pluginsOfBuild(options: PluginOptions, shared: SharedState): Plugin[] {
       const classNames = [...componentsByFile.get(owner)!].filter((name) => changes.has(name))
       dispatchChangedComponents(server, owner, classNames, (_, name) => changes.get(name)!)
     }
+    // A stylesheet can import others than before.
+    for (const reader of readersOf(file)) fileChanges.addReader(reader, startedAt, server)
     return handled
   }
 
@@ -2885,7 +2889,7 @@ function pluginsOfBuild(options: PluginOptions, shared: SharedState): Plugin[] {
         viteServer = server
         watchedFiles.clear()
         restartOnTsconfigChange(server)
-        server.watcher.prependListener('change', (file) => lastChanges.delete(normalizePath(file)))
+        server.watcher.prependListener('change', (file) => fileChanges.forget(normalizePath(file)))
 
         // No custom file watcher — Vite's chokidar already watches every file
         // it knows about, and `transform()` has it watch component templates and
@@ -2925,6 +2929,7 @@ function pluginsOfBuild(options: PluginOptions, shared: SharedState): Plugin[] {
               next()
               return
             }
+            const startedAt = performance.now()
             const send = (hmrModule: string) => {
               res.setHeader('Content-Type', 'text/javascript')
               res.setHeader('Cache-Control', 'no-cache')
@@ -3171,6 +3176,7 @@ function pluginsOfBuild(options: PluginOptions, shared: SharedState): Plugin[] {
               if (isLatest && (hasFailed || result.hmrModule)) {
                 await updateResourceUrls(fileId, className, urls, hasFailed)
               }
+              fileChanges.addReader(fileId, startedAt, server)
               // A failed compile must not be served as an (empty) update
               // module — that would call `ɵɵreplaceMetadata` with no
               // callback and throw inside the listener.
@@ -3214,6 +3220,7 @@ function pluginsOfBuild(options: PluginOptions, shared: SharedState): Plugin[] {
           if (NODE_MODULES_REGEX.test(id) || isDtsFile(id)) {
             return
           }
+          const startedAt = performance.now()
 
           if (pluginOptions.compilationMode === 'partial') transformedTsIds.add(id)
 
@@ -3322,6 +3329,7 @@ function pluginsOfBuild(options: PluginOptions, shared: SharedState): Plugin[] {
               recordScriptDeps(id, readDeps.map(normalizeDep))
               for (const dep of readDeps) watchFile(dep, normalizeDep(dep))
               addScriptDepEdges(id, (file) => this.addWatchFile(file))
+              fileChanges.addReader(id, startedAt, viteServer)
             }
             const error = combineErrors(
               result.errors.map((e) => reportedDiagnostic(e, id)),
@@ -3561,6 +3569,7 @@ function pluginsOfBuild(options: PluginOptions, shared: SharedState): Plugin[] {
                 }
               }
             }
+            fileChanges.addReader(id, startedAt, viteServer)
           }
 
           // A build (`vite build --watch`) has no `handleHotUpdate`: the
@@ -3763,15 +3772,12 @@ function pluginsOfBuild(options: PluginOptions, shared: SharedState): Plugin[] {
         const servers = serversWith(readers, ctx.server)
         for (const server of servers) reloadServer(server, [file, ...readers])
 
-        const change = {}
-        lastChanges.set(file, change)
-        // Before anything is compiled with it.
         const isCompiled = readers.length > 0 || pluginOptions.jit || ANGULAR_TS_REGEX.test(file)
-        const text = isCompiled ? await readSource(ctx.file).catch(() => undefined) : undefined
+        await fileChanges.add(file, readers, isCompiled)
         const modules = pluginOptions.liveReload
           ? await updatePage(ctx)
           : modulesWithoutReload(ctx.file, ctx.modules)
-        if (text !== undefined) reportLostChange(ctx, change, text)
+        fileChanges.reportDropped(file, ctx.server)
         // Vite does it for the modules that are left.
         const isComplete = modules.length > 0 && modules.length === ctx.modules.length
         if (!isComplete) {
@@ -3782,27 +3788,6 @@ function pluginsOfBuild(options: PluginOptions, shared: SharedState): Plugin[] {
         return modules
       },
     }
-  }
-
-  // The last change of each file, if it was handled and the watcher reported no other one since.
-  const lastChanges = new Map<string, object>()
-
-  /**
-   * Reports a change of a file that the watcher dropped. It does with one in the 50 ms after
-   * another one: when an editor formats a file it saved, or when an error is undone. The page
-   * would keep what was made of the file after the first `change`, when it had this `text`.
-   */
-  function reportLostChange({ file, server }: HmrContext, change: object, text: string): void {
-    const key = normalizePath(file)
-    const isLast = () => lastChanges.get(key) === change
-    const check = async () => {
-      if (!isLast()) return
-      const now = await readSource(file).catch(() => text)
-      if (!isLast()) return
-      lastChanges.delete(key)
-      if (now !== text) server.watcher.emit('change', file)
-    }
-    setTimeout(() => void check(), WATCHER_THROTTLE_MS + 10).unref?.()
   }
 
   /**

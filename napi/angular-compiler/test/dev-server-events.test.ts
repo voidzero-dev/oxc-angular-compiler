@@ -836,10 +836,23 @@ describe('a file that is saved twice in a moment', () => {
     const project = await start({ ...files, ...other }, options, { plugins })
     await project.code('/a.ts')
     await project.code('/value.ts')
-    vi.useFakeTimers({ toFake: ['setTimeout'] })
+    // The time of the steps of a test does not count, however long they take.
+    vi.useFakeTimers({ toFake: ['setTimeout', 'performance'] })
     cleanups.push(() => vi.useRealTimers())
     return {
       ...project,
+      /** The number of changes that the watcher reports. */
+      countChanges: () => {
+        const changes = vi.fn()
+        project.server.watcher.on('change', changes)
+        return () => changes.mock.calls.length
+      },
+      /** Lets the time pass in which the watcher drops changes, and what comes of that. */
+      settle: async () => {
+        await vi.advanceTimersByTimeAsync(100)
+        vi.useRealTimers()
+        await new Promise((resolve) => setTimeout(resolve, 100))
+      },
       /** Writes `content`, after which the watcher is silent. Returns what the page is told. */
       writeAgain: async (file: string, content: string) => {
         writeFileSync(project.path(file), content)
@@ -895,73 +908,156 @@ describe('a file that is saved twice in a moment', () => {
     expect(await jitResource()).toContain('left: 2px')
   })
 
+  // By the time the file changes, no component is known to be compiled from it.
+  it.each([
+    ['a.html', 'a.ts', "template: ''", "templateUrl: './a.html'", (text: string) => text],
+    [
+      'a.css',
+      'a.ts',
+      "template: '<b></b>'",
+      "template: '<b></b>', styleUrl: './a.css'",
+      (text: string) => `.${text} { top: 0 }`,
+    ],
+    [
+      '_new.scss',
+      'a.ts',
+      "template: '<b></b>', styles: 'b { left: 0 }'",
+      "template: '<b></b>', styles: '@use \"./new\"; b { left: 0 }'",
+      (text: string) => `.${text} { top: 0 }`,
+    ],
+    [
+      '_new.scss',
+      'b.scss',
+      'b { left: 0 }',
+      '@use "./new"; b { left: 0 }',
+      (text: string) => `.${text} { top: 0 }`,
+    ],
+    [
+      'text.js',
+      'a.ts',
+      "template: ''",
+      'template: TEXT',
+      (text: string) => `export const TEXT = '${text}'`,
+    ],
+  ])(
+    'is read again by a component that has just started to use it: %s in %s',
+    async (file, user, without, using, content) => {
+      const source = (text: string) =>
+        user === 'a.ts' ? component(text, "import { TEXT } from './text.js';\nTEXT;") : text
+      const { edit, code, names, countChanges, writeAgain } = await started({
+        files: {
+          'text.js': "export const TEXT = 'text-0'",
+          'a.ts': component("template: '<b></b>', styleUrl: './b.scss'"),
+          'b.scss': 'b { left: 1px }',
+          [file]: content('text-0'),
+          [user]: source(without),
+        },
+      })
+      const count = countChanges()
+      await edit(file, content('text-1'))
+      vi.advanceTimersByTime(1)
+      await edit(user, source(using))
+      expect(await code('/a.ts')).toContain('text-1')
+
+      const messages = await writeAgain(file, content('text-2'))
+      expect(messages[0]).toBe(file === 'text.js' ? 'full-reload' : UPDATE)
+      expect(await code('/a.ts')).toContain('text-2')
+      expect(count()).toBe(3)
+      expect(names()).not.toContain('error')
+    },
+  )
+
   it('is not reported again when it did not change', async () => {
-    const { server, edit, names } = await started()
-    const changes = vi.fn()
-    server.watcher.on('change', changes)
+    const { edit, names, countChanges, settle } = await started()
+    const count = countChanges()
     await edit('a.html', 'text-2')
     await edit('a.html', 'text-3')
-    await vi.advanceTimersByTimeAsync(100)
-    vi.useRealTimers()
-    await new Promise((resolve) => setTimeout(resolve, 100))
-    expect(changes).toHaveBeenCalledTimes(2)
+    await settle()
+    expect(count()).toBe(2)
     expect(names().filter((name) => name === UPDATE)).toHaveLength(1)
+  })
+
+  it('is not reported again when it did not change for a component that has just started to use it', async () => {
+    const { edit, code, countChanges, settle } = await started({
+      files: { 'a.ts': component("template: ''") },
+    })
+    const count = countChanges()
+    await edit('a.html', 'text-2')
+    vi.advanceTimersByTime(1)
+    await edit('a.ts', component("templateUrl: './a.html'"))
+    expect(await code('/a.ts')).toContain('text-2')
+    await settle()
+    expect(count()).toBe(2)
+  })
+
+  it('is left to the watcher if no component uses it', async () => {
+    const { edit, path, countChanges, settle } = await started({ files: { 'b.html': '' } })
+    const count = countChanges()
+    await edit('b.html', 'text-1')
+    writeFileSync(path('b.html'), 'text-2')
+    await settle()
+    expect(count()).toBe(1)
   })
 
   it('is not reported again when Vite is about to handle the second time', async () => {
     let handles = Promise.resolve()
     const plugin: Plugin = { name: 'slow', watchChange: () => handles }
-    const { server, edit } = await started({ plugins: [plugin] })
-    const changes = vi.fn()
-    server.watcher.on('change', changes)
+    const { edit, countChanges, settle } = await started({ plugins: [plugin] })
+    const count = countChanges()
     await edit('a.html', 'text-2')
     let handle = () => {}
     handles = new Promise((resolve) => (handle = resolve))
     const edited = edit('a.html', 'text-3')
-    await vi.advanceTimersByTimeAsync(100)
-    vi.useRealTimers()
-    await new Promise((resolve) => setTimeout(resolve, 100))
+    await settle()
     handle()
     await edited
-    expect(changes).toHaveBeenCalledTimes(2)
+    expect(count()).toBe(2)
   })
 })
 
 describe('a file that is saved while a component is compiled', () => {
-  it('is in what the component gives after that', async () => {
+  /** A project in which a stylesheet waits after Sass has read it, once `hold` was called. */
+  const startSlow = async (component: string, options: PluginOptions = {}) => {
     let started = () => {}
     let wait: Promise<void> | undefined
-    const { code, edit } = await start(
+    const plugin = {
+      postcssPlugin: 'wait',
+      async Once() {
+        started()
+        await wait
+      },
+    }
+    const project = await start(
       {
-        'a.ts': component("template: '', styleUrl: './a.scss'"),
+        'a.ts': component,
         'a.scss': '@use "./partial"; .a { left: partial.$left }',
         '_partial.scss': '$left: 1px;',
+        'a.html': 'text-1',
       },
-      // The update of an open page would compile the styles before the test does.
-      { liveReload: false },
-      {
-        css: {
-          postcss: {
-            plugins: [
-              {
-                postcssPlugin: 'wait',
-                async Once() {
-                  started()
-                  await wait
-                },
-              },
-            ],
-          },
-        },
-      },
+      options,
+      { css: { postcss: { plugins: [plugin] } } },
     )
+    return {
+      ...project,
+      hold: () => {
+        let end = () => {}
+        wait = new Promise((resolve) => (end = resolve))
+        const isStarted = new Promise<void>((resolve) => (started = resolve))
+        return { isStarted, end }
+      },
+    }
+  }
+
+  it('is in what the component gives after that', async () => {
+    // The update of an open page would compile the styles before the test does.
+    const { code, edit, hold } = await startSlow(component("template: '', styleUrl: './a.scss'"), {
+      liveReload: false,
+    })
     await code('/a.ts')
     await edit('_partial.scss', '$left: 2px;')
 
     // The partial is read, but the stylesheet not compiled yet.
-    let end = () => {}
-    wait = new Promise((resolve) => (end = resolve))
-    const isStarted = new Promise<void>((resolve) => (started = resolve))
+    const { isStarted, end } = hold()
     const first = code('/a.ts')
     await isStarted
     const edited = edit('_partial.scss', '$left: 3px;')
@@ -970,6 +1066,70 @@ describe('a file that is saved while a component is compiled', () => {
     await first
     await edited
     expect(await code('/a.ts')).toContain('left: 3px')
+  })
+
+  // Until it is compiled, nothing tells that the component has the file.
+  it.each([
+    ['_partial.scss', '$left: 2px;', 'left: 1px', 'left: 2px'],
+    ['a.scss', '.a { left: 2px }', 'left: 1px', 'left: 2px'],
+    ['a.html', 'text-2', 'text-1', 'text-2'],
+  ])('updates a component that is new: %s', async (file, content, before, after) => {
+    const { code, edit, names, update, hold } = await startSlow(
+      component("templateUrl: './a.html', styleUrl: './a.scss'"),
+    )
+    const { isStarted, end } = hold()
+    const first = code('/a.ts')
+    await isStarted
+    expect(await edit(file, content)).not.toContain(UPDATE)
+    end()
+    expect(await first).toContain(before)
+    await vi.waitFor(() => expect(names()).toContain(UPDATE), 10_000)
+    expect(await update('a.ts@A')).toContain(after)
+    expect(await code('/a.ts')).toContain(after)
+  })
+
+  it('is not reported for each one that is compiled at that time', async () => {
+    const using = (selector: string) =>
+      component("templateUrl: './a.html', styleUrl: './a.scss'").replace('a-c', selector)
+    const { server, code, edit, hold, path } = await startSlow(using('a-c'))
+    const changes = vi.fn()
+    server.watcher.on('change', changes)
+    writeFileSync(path('b.ts'), using('b-c'))
+    writeFileSync(path('c.ts'), using('c-c'))
+
+    const early = hold()
+    const first = [code('/a.ts'), code('/b.ts')]
+    await early.isStarted
+    await edit('a.html', 'text-2')
+    // This one has the new text.
+    const late = hold()
+    const last = code('/c.ts')
+    early.end()
+    await Promise.all(first)
+    await vi.waitFor(() => expect(changes).toHaveBeenCalledTimes(2), 10_000)
+    late.end()
+    expect(await last).toContain('text-2')
+    await new Promise((resolve) => setTimeout(resolve, 200))
+    expect(changes).toHaveBeenCalledTimes(2)
+  })
+
+  it.each([
+    ['_partial.scss', '$left: 2px;', 'left: 1px', 'left: 2px'],
+    ['a.html', 'text-2', 'text-1', 'text-2'],
+  ])('updates a component that is about to use it: %s', async (file, content, before, after) => {
+    const { code, edit, names, update, hold } = await startSlow(component("template: ''"))
+    await code('/a.ts')
+    const { isStarted, end } = hold()
+    const use = component("templateUrl: './a.html', styleUrl: './a.scss'")
+    expect(await edit('a.ts', use)).toEqual([UPDATE])
+    const first = update('a.ts@A')
+    await isStarted
+    expect(await edit(file, content)).not.toContain(UPDATE)
+    end()
+    expect(await first).toContain(before)
+    await vi.waitFor(() => expect(names()).toContain(UPDATE), 10_000)
+    expect(await update('a.ts@A')).toContain(after)
+    expect(await code('/a.ts')).toContain(after)
   })
 })
 
