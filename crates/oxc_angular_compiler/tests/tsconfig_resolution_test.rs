@@ -466,6 +466,20 @@ fn root_dirs_are_one_directory() {
     assert!(reads(&root, "../other/values", Some(&tsconfig)));
 }
 
+/// `..` isn't in the root that it names, `../` is.
+#[test]
+fn a_root_itself_is_not_in_the_root_dirs() {
+    let (_dir, root) = real_dir();
+    write(&root, "generated/index.ts", VALUES);
+    write(&root, "generated/app/index.ts", VALUES);
+    let config = r#"{ "compilerOptions": { "rootDirs": ["./src", "./generated"] } }"#;
+    let tsconfig = write(&root, "tsconfig.json", config);
+    assert!(!reads(&root, "..", Some(&tsconfig)));
+    assert!(reads(&root, "../", Some(&tsconfig)));
+    // The directory `app` in both roots.
+    assert!(reads(&root, ".", Some(&tsconfig)));
+}
+
 /// A `paths` alias to a `.d.ts` (a library built to `dist`, as `ng g
 /// library` maps it) is read for its `const enum`, also in a directory whose
 /// name has a `#`: the mapped path is a path, not a specifier with a

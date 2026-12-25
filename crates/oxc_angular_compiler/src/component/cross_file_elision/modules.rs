@@ -434,7 +434,11 @@ impl Modules {
             target
         });
         let place = target.and_then(|target| {
-            let roots = roots.iter().filter(|root| target.starts_with(root));
+            // TypeScript compares text: `.` isn't in the root that it names, `./` is.
+            let is_in = |root: &&PathBuf| {
+                target.starts_with(root) && (target != **root || spec.ends_with('/'))
+            };
+            let roots = roots.iter().filter(is_in);
             let root = roots.max_by_key(|root| root.as_os_str().len())?;
             Some((root, target.strip_prefix(root).ok()?.to_path_buf()))
         });
