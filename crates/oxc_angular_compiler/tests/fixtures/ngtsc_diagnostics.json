@@ -3956,6 +3956,68 @@
           ]
         }
       ]
+    },
+    {
+      "name": "calls_of_functions_of_angular",
+      "files": {
+        "calls_of_functions_of_angular.ts": "import * as core from '@angular/core';\nimport { Component, Directive, NgModule, forwardRef, inject, signal as state } from '@angular/core';\n@Directive({ selector: inject(core.LOCALE_ID) }) export class D1 {}\n@Directive({ selector: core.inject(core.LOCALE_ID) }) export class D2 {}\n@Directive({ selector: forwardRef(() => 'a') as any }) export class D3 {}\n@Directive({ selector: 'a', host: { title: 'a', ...(state({}) as any) } }) export class D4 {}\n@Component({ template: '', imports: [state([]) as any] }) export class C1 {}\n@Component({ template: '', imports: core.signal([]) as any }) export class C2 {}\n@NgModule({ imports: [inject(core.LOCALE_ID) as any] }) export class M1 {}\n"
+      },
+      "errors": [
+        {
+          "code": "NG1010",
+          "at": "3:24+22",
+          "message": "selector must be a string Value could not be determined statically",
+          "related": ["3:24+22 Unable to evaluate statically"]
+        },
+        {
+          "code": "NG1010",
+          "at": "4:24+27",
+          "message": "selector must be a string Value could not be determined statically",
+          "related": ["4:24+27 Unable to evaluate statically"]
+        },
+        {
+          "code": "NG1010",
+          "at": "5:24+28",
+          "message": "selector must be a string Value could not be determined statically",
+          "related": ["5:24+21 Unable to evaluate statically"]
+        },
+        {
+          "code": "NG1010",
+          "at": "6:35+37",
+          "message": "Decorator host metadata must be an object Value could not be determined statically",
+          "related": [
+            "6:53+16 Unable to evaluate this expression statically",
+            "6:53+9 Unable to evaluate statically"
+          ]
+        },
+        {
+          "code": "NG1010",
+          "at": "7:38+16",
+          "message": "'imports' must be an array of components, directives, pipes, or NgModules. Value could not be determined statically",
+          "related": [
+            "7:38+9 Unable to evaluate this expression statically",
+            "7:38+5 A value for 'signal' cannot be determined statically, as it is an external declaration"
+          ]
+        },
+        {
+          "code": "NG1010",
+          "at": "8:37+22",
+          "message": "'imports' must be an array of components, directives, pipes, or NgModules. Value could not be determined statically",
+          "related": [
+            "8:37+15 Unable to evaluate this expression statically",
+            "8:37+11 A value for 'signal' cannot be determined statically, as it is an external declaration"
+          ]
+        },
+        {
+          "code": "NG1010",
+          "at": "9:22+31",
+          "message": "Value at position 0 in the NgModule.imports of M1 is not a reference Value could not be determined statically",
+          "related": [
+            "9:23+22 Unable to evaluate this expression statically",
+            "9:23+6 A value for 'inject' cannot be determined statically, as it is an external declaration"
+          ]
+        }
+      ]
     }
   ]
 }

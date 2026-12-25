@@ -4391,15 +4391,19 @@ impl<'s, 'a> Evaluator<'s, 'a> {
     /// What a call of `callee` gives, which is no function that this evaluator can read.
     #[inline(never)]
     fn unread_call(&self, callee: &Value<'a>) -> Value<'a> {
-        if let Value::Reference { kind: RefKind::Import { local, namespace, .. }, .. } = callee
-            && let Some(import) =
-                local.or(*namespace).and_then(|name| self.consts.scope().import(name))
-            && import.module == crate::r3::CORE
-        {
-            // The typings of Angular have no bodies.
+        if self.is_of_angular(callee) {
             return Value::Dynamic;
         }
         callee.if_unread().unwrap_or(Value::Dynamic)
+    }
+
+    /// Whether `callee` is imported from `@angular/core`, whose typings have no bodies.
+    fn is_of_angular(&self, callee: &Value<'a>) -> bool {
+        matches!(callee, Value::Reference { kind: RefKind::Import { local, namespace, .. }, .. }
+            if local
+                .or(*namespace)
+                .and_then(|name| self.consts.scope().import(name))
+                .is_some_and(|import| import.module == crate::r3::CORE))
     }
 
     /// What a call of `function`, called `name`, gives when ngtsc has no value of its body.

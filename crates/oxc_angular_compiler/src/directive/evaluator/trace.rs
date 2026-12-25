@@ -686,8 +686,11 @@ impl<'a> Tracer<'_, '_, 'a> {
             Value::Builtin(_) => return Some(Why::unknown(span)),
             // A name of TypeScript's library, or of nothing.
             Value::Reference { kind: RefKind::Global | RefKind::Ambient, .. } => Why::default(),
-            Value::Reference { kind: RefKind::Import { .. } | RefKind::Unknown { .. }, .. } => {
-                match OutsideCall::read(call, self.calls.modules, self.consts)? {
+            Value::Reference { name, kind: RefKind::Import { .. } | RefKind::Unknown { .. } } => {
+                let of_angular = || OutsideCall::External { name: name.clone() };
+                match OutsideCall::read(call, self.calls.modules, self.consts)
+                    .or_else(|| self.is_of_angular(&callee).then(of_angular))?
+                {
                     OutsideCall::External { .. } if !self.calls.forward_refs => {
                         return Some(Why::unknown(span));
                     }
