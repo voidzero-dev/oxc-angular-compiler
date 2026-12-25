@@ -14,6 +14,7 @@ use oxc_str::Ident;
 use crate::ast::expression::{ASTWithSource, AbsoluteSourceSpan, AngularExpression};
 use crate::ast::html::HtmlBlockParameter;
 use crate::ast::r3::R3Variable;
+use crate::parser::TemplateSyntax;
 use crate::parser::expression::BindingParser;
 use crate::util::chars::{is_js_whitespace, js_trim};
 use crate::util::parse_deferred_time;
@@ -466,6 +467,7 @@ pub fn parse_for_loop_parameters<'a>(
                 assignments_span,
                 param.span,
                 &item_name_owned,
+                binding_parser.syntax(),
                 &mut context_variables,
                 &mut errors,
             );
@@ -501,6 +503,7 @@ fn parse_let_parameter<'a>(
     span: Span,
     param_span: Span,
     loop_item_name: &str,
+    syntax: TemplateSyntax,
     context_variables: &mut Vec<'a, R3Variable<'a>>,
     errors: &mut std::vec::Vec<BlockParamError>,
 ) {
@@ -541,7 +544,7 @@ fn parse_let_parameter<'a>(
             continue;
         }
 
-        if !is_valid_js_identifier(name) {
+        if syntax.checks_let_names && !is_valid_js_identifier(name) {
             errors.push(BlockParamError::new(
                 param_span,
                 "\"let\" parameter must be a valid JavaScript identifier",
@@ -551,7 +554,9 @@ fn parse_let_parameter<'a>(
         }
 
         // Angular reports the errors below but still declares the variable, so a
-        // later assignment to the same name is reported as a duplicate.
+        // later assignment to the same name is reported as a duplicate. It did not
+        // before 22.2.0-next.6.
+        let known_errors = errors.len();
         if !ALLOWED_FOR_LOOP_LET_VARIABLES.contains(&variable_name) {
             errors.push(BlockParamError::new(
                 param_span,
@@ -575,6 +580,10 @@ fn parse_let_parameter<'a>(
                 param_span,
                 format!("Duplicate \"let\" parameter variable \"{}\"", variable_name),
             ));
+        }
+        if errors.len() > known_errors && !syntax.checks_let_names {
+            current_offset += part.len() as u32 + 1;
+            continue;
         }
 
         // Calculate individual spans for this variable assignment

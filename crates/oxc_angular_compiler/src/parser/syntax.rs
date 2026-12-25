@@ -91,6 +91,13 @@ pub struct TemplateSyntax {
     /// A `[` in an attribute name that starts with one (`[class.a[b c]]`) reads up to its `]`
     /// (v20.2.0-next.2+). Before, the name ended at the first space.
     pub bracketed_attribute_names: bool,
+    /// The name of an entity can have digits: `&sup2;` (v21.2.5+ / v22.0.0-next.4+). Before, the
+    /// name ended at the first digit, so `&sup2;` and `&x1;` were text.
+    pub digits_in_entity_names: bool,
+    /// `&#;` and `&#x110000;` are errors (v20.3.7+ / v21.0.0-next.9+). Before, they were the
+    /// character of the low 16 bits of the number. So was every other number, which is not copied:
+    /// `&#128512;` is one character in all versions.
+    pub checks_code_points: bool,
     /// The error of a `}` that closes no block names the element left open (v21.2.0-rc.0+).
     pub names_element_in_closing_block_error: bool,
 
@@ -98,6 +105,9 @@ pub struct TemplateSyntax {
     pub checks_alias_names: bool,
     /// `@else if (a; as b)` (v20.2.0-rc.0+).
     pub else_if_alias: bool,
+    /// The name in `let a = $index` of `@for` must be an identifier, and a `let` with another error
+    /// declares its variable too (v22.2.0-next.6+).
+    pub checks_let_names: bool,
     /// The options object of a `viewport` trigger (v21.0.0-next.8+). Before, a trigger's
     /// parameter was always the name of an element.
     pub viewport_options: bool,
@@ -142,9 +152,12 @@ impl TemplateSyntax {
         tag_comments: true,
         processing_instructions: true,
         bracketed_attribute_names: true,
+        digits_in_entity_names: true,
+        checks_code_points: true,
         names_element_in_closing_block_error: true,
         checks_alias_names: true,
         else_if_alias: true,
+        checks_let_names: true,
         viewport_options: true,
         triggers_without_placeholder: true,
         drops_leading_colon: false,
@@ -199,9 +212,12 @@ impl TemplateSyntax {
             tag_comments: since(&[next(22, 0, 5)]),
             processing_instructions: since(&[AngularVersion::new(22, 0, 7), next(22, 1, 6)]),
             bracketed_attribute_names: since(&[next(20, 2, 2)]),
+            digits_in_entity_names: since(&[AngularVersion::new(21, 2, 5), next(22, 0, 4)]),
+            checks_code_points: since(&[AngularVersion::new(20, 3, 7), next(21, 0, 9)]),
             names_element_in_closing_block_error: since(&[rc(21, 2, 0)]),
             checks_alias_names: since(&[AngularVersion::new(19, 2, 5), next(20, 0, 5)]),
             else_if_alias: since(&[rc(20, 2, 0)]),
+            checks_let_names: since(&[next(22, 2, 6)]),
             viewport_options: since(&[next(21, 0, 8)]),
             triggers_without_placeholder: since(&[AngularVersion::new(20, 0, 1), next(20, 1, 0)]),
             drops_leading_colon: version.drops_leading_colon_of_names(),

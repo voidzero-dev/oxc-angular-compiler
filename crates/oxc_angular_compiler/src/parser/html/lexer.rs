@@ -3777,8 +3777,16 @@ impl<'a> HtmlLexer<'a> {
                 // Parse and decode. Angular's `String.fromCodePoint` throws for no digits or a value past
                 // U+10FFFF: an unknown entity, reported after the `;`.
                 let radix = if is_hex { 16 } else { 10 };
-                let Some(decoded) = parse_int_prefix(num_str, radix).and_then(decode_code_point)
-                else {
+                let mut decoded = parse_int_prefix(num_str, radix).and_then(decode_code_point);
+                if !self.syntax.checks_code_points {
+                    // `String.fromCharCode`, of `NaN` too.
+                    let digits = num_str.chars().map_while(|digit| digit.to_digit(radix));
+                    let unit = digits.fold(0u16, |unit, digit| {
+                        unit.wrapping_mul(radix as u16).wrapping_add(digit as u16)
+                    });
+                    decoded = decoded.or_else(|| decode_code_point(unit.into()));
+                }
+                let Some(decoded) = decoded else {
                     let entity_str = self.cursor_text(start, self.index);
                     let msg = format!(
                         "Unknown entity \"{entity_str}\" - use the \"&#<decimal>;\" or  \"&#x<hex>;\" syntax"
@@ -3846,7 +3854,8 @@ impl<'a> HtmlLexer<'a> {
         let mut name = String::new();
         while self.index < self.length {
             let ch = self.peek();
-            if !ch.is_ascii_alphanumeric() {
+            let is_digit = ch.is_ascii_digit() && self.syntax.digits_in_entity_names;
+            if !ch.is_ascii_alphabetic() && !is_digit {
                 break;
             }
             name.push(advance!());

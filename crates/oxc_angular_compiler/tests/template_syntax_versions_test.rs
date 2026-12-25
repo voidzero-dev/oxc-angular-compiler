@@ -582,3 +582,42 @@ export class C {}";
         );
     }
 }
+
+#[test]
+fn entities_with_digits_in_their_names_since_21_2_5() {
+    for version in ["19.0.0", "21.2.4", "22.0.0-next.3"] {
+        assert_code("&sup2; &x1;", version, r#"ɵɵtext(0,"&sup2;&x1;")"#);
+    }
+    for version in ["21.2.5", "22.0.0-next.4", "22.3.4"] {
+        assert_code("&sup2;", version, r#"ɵɵtext(0,"\u00B2")"#);
+        assert_errors("&x1;", version, &["Unknown entity \"x1\""]);
+    }
+}
+
+#[test]
+fn numbers_of_entities_are_checked_since_20_3_7() {
+    for version in ["19.0.0", "20.3.6", "21.0.0-next.8"] {
+        assert_code("&#x110041;", version, r#"ɵɵtext(0,"A")"#);
+    }
+    for version in ["20.3.7", "21.0.0-next.9", "22.3.4"] {
+        assert_errors("&#x110041;", version, &["Unknown entity \"&#x110041;\""]);
+        assert_errors("&#;", version, &["Unknown entity \"&#;\""]);
+    }
+}
+
+#[test]
+fn names_of_loop_variables_are_checked_since_22_2() {
+    let name = "@for (a of b; track a; let c-d = $index) {x}";
+    let twice = "@for (a of b; track a; let i = $foo, i = $index) {x}";
+    let unknown = "Unknown \"let\" parameter variable \"$foo\"";
+    for version in ["19.0.0", "22.2.0-next.5"] {
+        assert_code(name, version, "ɵɵrepeaterCreate(");
+        assert_errors(twice, version, &[unknown]);
+    }
+    for version in ["22.2.0-next.6", "22.3.4"] {
+        assert_errors(name, version, &["\"let\" parameter must be a valid JavaScript identifier"]);
+        // A variable with an error is there too.
+        let errors = [unknown, "Duplicate \"let\" parameter variable \"$index\""];
+        assert_errors(twice, version, &errors);
+    }
+}
