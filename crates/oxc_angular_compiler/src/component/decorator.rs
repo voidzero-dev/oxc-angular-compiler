@@ -1021,6 +1021,9 @@ pub fn component_errors<'a>(
         }
     };
     if let Some(error) = template_error() {
+        if angular_version.is_some_and(|v| !v.recovers_from_template_errors()) {
+            return ComponentErrors::fatal(error);
+        }
         found.errors.push(error);
         found.stops = true;
     }

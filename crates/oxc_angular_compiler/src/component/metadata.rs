@@ -995,6 +995,24 @@ impl AngularVersion {
         !self.rejects_namespaced_event_attribute_bindings()
     }
 
+    /// Check if an error in how a component declares its template leaves ngtsc with the component,
+    /// which gets an empty one (v20.0.0-next.2+). Before, the error was fatal: ngtsc reported
+    /// nothing else about the class.
+    ///
+    /// `angular/angular@a1cacc5b1` (verified against the published
+    /// `@angular/compiler-cli@20.0.0-next.1` and `@20.0.0-next.2`).
+    pub fn recovers_from_template_errors(&self) -> bool {
+        self.cmp_release(&Self::new(20, 0, 0).with_prerelease(Prerelease::Next(2))).is_ge()
+    }
+
+    /// Check if an error in the `schemas` of an NgModule leaves ngtsc with the NgModule
+    /// (v20.0.0-rc.1+). Before, the error was fatal, and the class was no NgModule for others.
+    ///
+    /// Verified against the published `@angular/compiler-cli@20.0.0-rc.0` and `@20.0.0-rc.1`.
+    pub fn recovers_from_schemas_errors(&self) -> bool {
+        self.cmp_release(&Self::new(20, 0, 0).with_prerelease(Prerelease::Rc(1))).is_ge()
+    }
+
     /// Check if this version keeps the metadata of a class with
     /// `standalone: false` under `strictStandalone`. Before, the error is
     /// fatal, and an NgModule that lists the class has errors too.

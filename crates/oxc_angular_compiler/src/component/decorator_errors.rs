@@ -796,7 +796,13 @@ pub(super) fn ng_module_errors<'a>(
         );
     }
     if let Some(schemas) = config_property(config, "schemas") {
-        errors.extend(schemas_error(schemas, "NgModule", consts).map(OxcDiagnostic::from));
+        let error = schemas_error(schemas, "NgModule", consts);
+        if consts.angular_version().is_some_and(|v| !v.recovers_from_schemas_errors()) {
+            // It loses the errors before it.
+            error.map_or(Ok(()), |error| Err(one(error)))?;
+        } else {
+            errors.extend(error.map(OxcDiagnostic::from));
+        }
     }
     if let Some(Expression::StaticMemberExpression(id)) = config_property(config, "id")
         && id.property.name == "id"
