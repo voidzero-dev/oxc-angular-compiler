@@ -363,7 +363,8 @@ impl<'t, 'r: 't> BlockEnvironment<'_, 't, '_, 'r> {
         }
 
         let mut emitted = services.emitter.emit_class(reference, into, EmitFlags::Value);
-        if let (Err(_), Some(source)) = (&emitted, self.env.copied_source_origin) {
+        let source = self.env.copied_source_origin.filter(|_| !is_imported);
+        if let (Err(_), Some(source)) = (&emitted, source) {
             // Nobody can import it, but `ngc` writes the block into the source file. What that
             // calls the class is also known in the copy.
             let source = EmitInto::SourceFile(source);

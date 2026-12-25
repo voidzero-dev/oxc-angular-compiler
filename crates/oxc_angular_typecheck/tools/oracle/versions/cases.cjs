@@ -1245,6 +1245,18 @@ class Value<T extends Bound> { @Input() value!: T; }`,
     }),
   },
   {
+    name: 'directives with bounds that are not exported in a file with a component like that',
+    changes: ['NoPlacesOfUnexportedClasses', 'InlinesForUnexportedDirectives'],
+    files: main('<b [value]="1"></b>', {
+      imports: 'Value',
+      before: `interface Bound { a: string }
+@Directive({ selector: '[value]' })
+class Value<T extends Bound> { @Input() value!: T; }
+@Component({ selector: 'app-other', imports: [Value], template: '<b [value]="1"></b>' })
+class Other<T extends Bound> { @Input() other!: T; }`,
+    }),
+  },
+  {
     name: 'host directives that are on an element more than once',
     changes: ['ConflictingHostDirectiveBindings'],
     files: main(
