@@ -4091,7 +4091,10 @@ impl<'s, 'a> Evaluator<'s, 'a> {
                     return object.computed();
                 };
                 let key = key_str();
-                match members.iter().find(|(member, _)| *member == key) {
+                let version = self.consts.angular_version();
+                match members.iter().find(|(member, _)| {
+                    *member == key && version.is_none_or(|v| v.has_enum_member(member))
+                }) {
                     Some((member, value)) => Value::Enum {
                         name: name.into(),
                         value: Box::new(Value::Number(*value)),

@@ -953,11 +953,7 @@ pub fn component_errors<'a>(
         [("encapsulation", "ViewEncapsulation"), ("changeDetection", "ChangeDetectionStrategy")]
     {
         let Some(expr) = property(name) else { continue };
-        let member = evaluate_core_enum(expr, of, consts).and_then(|member| {
-            let is_missing = angular_version.is_some_and(|v| !v.has_enum_member(member));
-            if is_missing { Err(Value::Undefined) } else { Ok(member) }
-        });
-        match member {
+        match evaluate_core_enum(expr, of, consts) {
             Ok(member) => {
                 is_shadow_dom |= matches!(member, "ShadowDom" | "ExperimentalIsolatedShadowDom");
             }
@@ -1916,13 +1912,14 @@ mod tests {
              class TestComponent {}";
         let allocator = Allocator::default();
         let program = Parser::new(&allocator, code, SourceType::ts()).parse().program;
-        let consts = crate::directive::collect_string_consts(&allocator, &program);
         let class = program.body.iter().find_map(|stmt| match stmt {
             Statement::ClassDeclaration(class) => Some(class),
             _ => None,
         });
         let errors = |version: &str| {
             let version = AngularVersion::parse(version);
+            let consts = crate::directive::collect_string_consts(&allocator, &program)
+                .with_angular_version(version);
             let errors = component_errors(class.unwrap(), &consts, version).errors;
             errors.iter().map(|error| error.message.to_string()).collect::<std::vec::Vec<_>>()
         };

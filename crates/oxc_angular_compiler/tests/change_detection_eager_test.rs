@@ -129,3 +129,29 @@ fn unspecified_is_omitted_on_both_versions() {
         );
     }
 }
+
+// --- a member that the version does not have ---------------------------------
+
+/// Not only `changeDetection` reads it: `ChangeDetectionStrategy.Eager` is `undefined` wherever
+/// ngtsc evaluates it, until v21.2.
+#[test]
+fn a_member_that_the_version_lacks_is_undefined() {
+    let source = "import { Component, ChangeDetectionStrategy } from '@angular/core';\n\
+        const { Eager } = ChangeDetectionStrategy;\n\
+        @Component({\n\
+          selector: ChangeDetectionStrategy.Eager === undefined ? 1 : `x-${Eager}`,\n\
+          template: '',\n\
+        })\n\
+        export class X {}\n";
+    let compile = |version: &str| {
+        let allocator = Allocator::default();
+        let angular_version = AngularVersion::parse(version);
+        let options = TransformOptions { angular_version, ..Default::default() };
+        transform_angular_file(&allocator, "test.component.ts", source, Some(&options), None)
+    };
+    let errors = compile("21.1.0").diagnostics;
+    assert_eq!(errors.len(), 1, "{errors:?}");
+    assert!(errors[0].message.starts_with("selector must be a string"), "{errors:?}");
+    let code = compile("21.2.0").code;
+    assert!(code.contains(r#"selectors:[["x-1"]]"#), "{code}");
+}
