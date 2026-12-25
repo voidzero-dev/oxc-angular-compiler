@@ -86,7 +86,7 @@ import {
   realPathOrSelf,
   type DtsClassDeclaration,
 } from './utils/dts.js'
-import { FileChanges } from './utils/file-changes.js'
+import { FileChanges, type MissedEvents } from './utils/file-changes.js'
 import { identitySourceMap, prependJitCompilerImport } from './utils/jit-compiler-import.js'
 import { pluginsPerBuild } from './utils/plugins-per-build.js'
 import { readModifiedFile } from './utils/read-file.js'
@@ -548,18 +548,37 @@ interface ResourceUrls {
   styleUrls: string[]
 }
 
-/** What the open pages have of a component. */
-interface LiveComponent {
+/** What a component is compiled from, besides the rest of its file. */
+interface ComponentContent {
   /** `HmrComponent.fingerprint`. Unset when the pages can have different ones. */
   fingerprint: string | undefined
   /** The text of each template, and the CSS of each stylesheet, by the path. */
   resources: Map<string, string | undefined>
   /** The CSS of its inline styles, or of all in its file. Unset when the pages can have another. */
   inlineStyles: (InlineStyle & { css: string | undefined })[]
+}
+
+/** What the open pages have of a component. */
+interface LiveComponent extends ComponentContent {
+  /** What the pages have that have loaded it since the last update was sent. */
+  loaded?: ComponentContent
   /** The timestamp of the last update that was sent before what a page loaded was compiled. */
   compiledAfter?: number
-  /** Of one that was sent while that was compiled: the page may have what was before the edit. */
+  /**
+   * Of one that was sent while that was compiled, or that has what is not in it: the page may have
+   * what was before the edit.
+   */
   outdatedBy?: number
+}
+
+/** An update of a component that a page got. */
+interface ServedUpdate {
+  timestamp: number
+  /** Empty for one that failed. */
+  hmrModule: string
+  content: ComponentContent | undefined
+  /** When that was done, as `performance.now()`. */
+  compiledAt: number
 }
 
 const findStyle = <T extends InlineStyle>(styles: T[], { source, templateUrl }: InlineStyle) =>
@@ -928,9 +947,11 @@ function pluginsOfBuild(options: PluginOptions, shared: SharedState): Plugin[] {
   // template or stylesheet of it.
   const filesWithoutHmr = new Set<string>()
 
-  // Files whose last transform reported an error. The page has no module for
-  // them, so nothing in it can take an HMR update: an edit of the file, or of
-  // one it is compiled from, may fix the error and reloads the page.
+  // Files whose transform ended with an error since the pages were last told to
+  // load again. A page has no module for them, so nothing in it can take an HMR
+  // update: an edit of the file, or of one it is compiled from, may fix the
+  // error and reloads the page. Also when the file has compiled since: that is
+  // for another page, which asked for it before the watcher noticed the edit.
   const failedFiles = new Set<string>()
 
   // Cache for resolved resources
@@ -1030,7 +1051,10 @@ function pluginsOfBuild(options: PluginOptions, shared: SharedState): Plugin[] {
       fresh.add(normalizedDep)
     }
     for (const oldDep of readerScriptDeps.get(reader) ?? []) {
-      if (!fresh.has(oldDep)) removeOwner(scriptDepReaders, oldDep, reader)
+      if (fresh.has(oldDep)) continue
+      // Not found this time. The code for another environment may still have a value of it.
+      if (existsSync(oldDep)) removeOwner(scriptDepReaders, oldDep, reader)
+      else fresh.add(oldDep)
     }
     if (fresh.size === 0) readerScriptDeps.delete(reader)
     else readerScriptDeps.set(reader, fresh)
@@ -1050,7 +1074,14 @@ function pluginsOfBuild(options: PluginOptions, shared: SharedState): Plugin[] {
     ])
   }
 
-  const fileChanges = new FileChanges(readersOf)
+  // In JIT mode, templates and styles are modules of their own. The files (normalized) that each
+  // style was compiled from, or that have the error of a module.
+  const jitResourceFiles = new Map<string, string[]>()
+
+  const fileChanges = new FileChanges((file) => {
+    const styles = [...jitResourceFiles].filter(([, files]) => files.includes(normalizePath(file)))
+    return new Set([...readersOf(file), ...styles.map(([id]) => id)])
+  }, updateMissed)
 
   // Drop the cached transform of the modules `ids`, so the next request (after
   // the reload `handleHotUpdate` or Vite sends) compiles them again. For the
@@ -1068,6 +1099,7 @@ function pluginsOfBuild(options: PluginOptions, shared: SharedState): Plugin[] {
     type Graph = {
       getModuleById(id: string): object | undefined
       invalidateModule(mod: never): void
+      _hasResolveFailedErrorModules?: ReadonlySet<object>
     }
     const graphs: Graph[] = server.environments
       ? Object.values(server.environments).map((environment) => environment.moduleGraph)
@@ -1075,7 +1107,11 @@ function pluginsOfBuild(options: PluginOptions, shared: SharedState): Plugin[] {
     for (const id of ids) {
       for (const moduleGraph of graphs) {
         const mod = moduleGraph.getModuleById(id)
-        if (mod) moduleGraph.invalidateModule(mod as never)
+        if (!mod) continue
+        // Its template was deleted once it was compiled: Vite did not find that,
+        // which the page has an error of. It is forgotten with the module.
+        if (moduleGraph._hasResolveFailedErrorModules?.has(mod)) failedFiles.add(id)
+        moduleGraph.invalidateModule(mod as never)
       }
     }
   }
@@ -1178,7 +1214,7 @@ function pluginsOfBuild(options: PluginOptions, shared: SharedState): Plugin[] {
   // always has.
   const compiledStyles = new Map<string, CompiledStyle>()
   // Called when a file was created or deleted, or may have been since the last
-  // build, see `renewStyleImports`.
+  // build or since something failed, see `renewStyleImports`.
   let renewImports: (() => void) | undefined
   // Bumped with every clear, so a compile that started in an earlier cycle
   // cannot store its (possibly stale) output in the new one.
@@ -1218,6 +1254,18 @@ function pluginsOfBuild(options: PluginOptions, shared: SharedState): Plugin[] {
     if (JSON_REGEX.test(file)) return clearModuleCache()
     moduleCacheChanges++
     moduleCache.evict(file)
+  }
+
+  // Whether something has failed to compile since `forgetMissingFiles` was
+  // called, maybe because of one.
+  let mayMissFile = false
+
+  // Look for the files anew that were not there for the compiler, or for an
+  // import of a stylesheet.
+  function forgetMissingFiles(): void {
+    mayMissFile = false
+    clearModuleCache()
+    renewImports?.()
   }
 
   // Keep what `moduleCache` knows while `work` runs.
@@ -1273,6 +1321,36 @@ function pluginsOfBuild(options: PluginOptions, shared: SharedState): Plugin[] {
     for (const file of files) context.addWatchFile(file)
   }
 
+  /** Compiles the module `id` with `compile`, whose error is one that the page shows. */
+  async function trackCompilation<T>(id: string, compile: () => Promise<T> | T): Promise<T> {
+    if (!viteServer) return compile()
+    const compilation = fileChanges.start()
+    let hasFailed = true
+    try {
+      const result = await compile()
+      hasFailed = false
+      return result
+    } finally {
+      mayMissFile ||= hasFailed
+      fileChanges.end(compilation, [id], hasFailed, viteServer)
+    }
+  }
+
+  type TransformHandler = Extract<NonNullable<Plugin['transform']>, (...args: never[]) => unknown>
+
+  function trackTransform(transform: TransformHandler): TransformHandler {
+    return function (code, id, options) {
+      return trackCompilation(id, async () => {
+        try {
+          return await transform.call(this, code, id, options)
+        } catch (error) {
+          failedFiles.add(id)
+          throw error
+        }
+      })
+    }
+  }
+
   function transformFile(
     code: string,
     id: string,
@@ -1287,8 +1365,10 @@ function pluginsOfBuild(options: PluginOptions, shared: SharedState): Plugin[] {
   // Drop what is cached from a changed file. Called by `watchChange` and
   // `handleHotUpdate`; running twice for one event is harmless.
   function invalidateCachedFile(file: string, isEdit: boolean): void {
-    if (isEdit) evictFromModuleCache(file)
-    else clearModuleCache()
+    // The watcher also reports a file as edited that is deleted and created
+    // again within 100 ms.
+    if (isEdit && !mayMissFile) evictFromModuleCache(file)
+    else forgetMissingFiles()
 
     // Every file event starts a new HMR cycle for compiled styles, before
     // anything can preprocess one (see `compiledStyles`).
@@ -1317,11 +1397,9 @@ function pluginsOfBuild(options: PluginOptions, shared: SharedState): Plugin[] {
   // The text of a template or stylesheet, for a component.
   async function readResource(file: string): Promise<string> {
     try {
-      const text = await readSource(file)
-      fileChanges.missing.delete(file)
-      return text
+      return await readSource(file)
     } catch (error) {
-      if ((error as NodeJS.ErrnoException).code === 'ENOENT') fileChanges.missing.add(file)
+      if ((error as NodeJS.ErrnoException).code === 'ENOENT') fileChanges.addMissing(file)
       throw error
     }
   }
@@ -1692,12 +1770,25 @@ function pluginsOfBuild(options: PluginOptions, shared: SharedState): Plugin[] {
   // The last update of each component that was consumed. Every open page asks for
   // it, with the timestamp it was told (one that loads the component asks with
   // the current time).
-  const servedHmrUpdates = new Map<string, { timestamp: number; hmrModule: string }>()
+  const servedHmrUpdates = new Map<string, ServedUpdate>()
   let lastTimestamp = 0
 
   function dropUpdate(componentId: string): void {
     pendingHmrUpdates.delete(componentId)
     servedHmrUpdates.delete(componentId)
+  }
+
+  /**
+   * The pages are reloaded as more than the templates and styles of the components in `files` has
+   * changed. An update from before that would bring back the components as they were.
+   */
+  function dropUpdatesOf(files: Iterable<string>): void {
+    for (const file of files) {
+      for (const className of componentsByFile.get(file) ?? []) {
+        dropUpdate(`${file}@${className}`)
+        liveComponents.delete(`${file}@${className}`)
+      }
+    }
   }
 
   // The error of each component whose last update failed. The page keeps the
@@ -1770,21 +1861,30 @@ function pluginsOfBuild(options: PluginOptions, shared: SharedState): Plugin[] {
     ])
   }
 
-  // A page has `added` of a component from now on. Another one can still have
-  // it from before an edit that is not dispatched yet.
-  function addLiveComponent(componentId: string, added: LiveComponent): void {
-    const live = liveComponents.get(componentId)
-    if (live) {
-      if (live.fingerprint !== added.fingerprint) added.fingerprint = undefined
-      for (const [path, text] of added.resources) {
-        if (live.resources.get(path) !== text) added.resources.set(path, undefined)
-      }
-      added.inlineStyles = added.inlineStyles.map((style) => {
-        const known = findStyle(live.inlineStyles, style)
-        return known && known.css !== style.css ? { ...style, css: undefined } : style
-      })
+  // What the pages have when some have `live` of a component and others `added`,
+  // and whether that is the same.
+  function mergeContent(
+    live: ComponentContent | undefined,
+    added: ComponentContent,
+  ): { merged: ComponentContent; isSame: boolean } {
+    if (!live) return { merged: added, isSame: true }
+    let isSame = true
+    const ofBoth = (known: string | undefined, text: string | undefined) => {
+      if (known === text) return text
+      isSame = false
+      return undefined
     }
-    liveComponents.set(componentId, { ...live, ...added })
+    const merged: ComponentContent = {
+      fingerprint: ofBoth(live.fingerprint, added.fingerprint),
+      resources: new Map(
+        [...added.resources].map(([path, text]) => [path, ofBoth(live.resources.get(path), text)]),
+      ),
+      inlineStyles: added.inlineStyles.map((style) => {
+        const known = findStyle(live.inlineStyles, style)
+        return known ? { ...style, css: ofBoth(known.css, style.css) } : style
+      }),
+    }
+    return { merged, isSame }
   }
 
   // The timestamp of the last update of a component that the pages were told of.
@@ -2023,14 +2123,15 @@ function pluginsOfBuild(options: PluginOptions, shared: SharedState): Plugin[] {
   /** What `combineErrors` needs for an error of the module `id`. */
   const errorModule = (id: string) => (watchMode ? undefined : id)
 
-  // In JIT mode, templates and styles are modules of their own. The ones that
-  // could not be loaded, with the files that have the error or are missing: Vite
-  // knows no module for these, and an edit would leave the page with the error.
+  // The templates and styles of JIT mode that could not be loaded, with the files
+  // that have the error or are missing: Vite knows no module for these, and an
+  // edit would leave the page with the error.
   const failedJitResources = new Map<string, string[]>()
 
   function failJitResource(id: string, files: string[]): void {
     if (!watchMode) return
     failedJitResources.set(id, files.map(normalizePath))
+    jitResourceFiles.set(id, files.map(normalizePath))
     for (const file of files) watchFile(file)
   }
 
@@ -2066,7 +2167,9 @@ function pluginsOfBuild(options: PluginOptions, shared: SharedState): Plugin[] {
     inline: { source: string; file: string } | undefined,
   ): Promise<string> {
     failedJitResources.delete(id)
+    const ownFile = inline?.file ?? stylePath
     let source = inline?.source
+    const styleDeps: string[] = []
     if (source === undefined) {
       plugin.addWatchFile(stylePath)
       source = await readSource(stylePath).catch(() => {
@@ -2081,12 +2184,12 @@ function pluginsOfBuild(options: PluginOptions, shared: SharedState): Plugin[] {
     if (context.config) {
       try {
         const { code, deps } = await compileStyle(stylePath, source, context.config)
-        for (const dep of deps ?? []) plugin.addWatchFile(dep)
+        styleDeps.push(...(deps ?? []))
         compiled = code
       } catch (e) {
         const error = styleError(e, stylePath, inline?.file)
         if (error.loc) plugin.addWatchFile(error.loc.file)
-        failJitResource(id, [inline?.file ?? stylePath, ...(error.loc ? [error.loc.file] : [])])
+        failJitResource(id, [ownFile, ...(error.loc ? [error.loc.file] : [])])
         plugin.error(combineErrors([error], errorModule(''))!)
       }
     }
@@ -2097,7 +2200,9 @@ function pluginsOfBuild(options: PluginOptions, shared: SharedState): Plugin[] {
         ? (code) => minifyComponentStyle(code, componentStyleTargets)
         : undefined,
     })
-    for (const file of files) plugin.addWatchFile(file)
+    styleDeps.push(...files)
+    for (const file of styleDeps) plugin.addWatchFile(file)
+    jitResourceFiles.set(id, [ownFile, ...styleDeps].map(normalizePath))
     const code = `export default ${JSON.stringify(css)};`
     return context.assets?.apply(code) ?? code
   }
@@ -2440,6 +2545,15 @@ function pluginsOfBuild(options: PluginOptions, shared: SharedState): Plugin[] {
     }
   }
 
+  // How often the pages were told to load again.
+  let pageReloads = 0
+
+  function reloadPage(server: ViteDevServer, path = '*'): void {
+    pageReloads++
+    failedFiles.clear()
+    server.ws.send({ type: 'full-reload', path })
+  }
+
   // The tsconfig options that tell where ngtsc looks for a use of a class of
   // `deferredImports` outside of `@defer`. They change no output.
   let templateCheckOptions: Pick<TransformOptions, 'strictTemplates' | 'fullTemplateTypeCheck'> = {}
@@ -2461,6 +2575,7 @@ function pluginsOfBuild(options: PluginOptions, shared: SharedState): Plugin[] {
     const timestamp = Math.max(Date.now(), lastTimestamp + 1)
     lastTimestamp = timestamp
     pendingHmrUpdates.set(componentId, timestamp)
+    delete liveComponents.get(componentId)?.loaded
     updateErrors.delete(componentId)
 
     // Invalidate the component's module so the next request reads fresh
@@ -2519,8 +2634,17 @@ function pluginsOfBuild(options: PluginOptions, shared: SharedState): Plugin[] {
    * have a stylesheet that is built from it. Returns whether there are any.
    */
   async function updateResourceOwners(file: string, server: ViteDevServer): Promise<boolean> {
+    const compilation = fileChanges.start()
+    try {
+      return await updateOwnersOf(file, server)
+    } finally {
+      // A stylesheet can import others than before.
+      fileChanges.end(compilation, readersOf(file), false, server)
+    }
+  }
+
+  async function updateOwnersOf(file: string, server: ViteDevServer): Promise<boolean> {
     const normalizedFile = normalizePath(file)
-    const startedAt = performance.now()
     // It may be empty for a moment. Sass reads what a stylesheet imports itself,
     // so wait for that before anything is compiled with it.
     const content =
@@ -2557,7 +2681,7 @@ function pluginsOfBuild(options: PluginOptions, shared: SharedState): Plugin[] {
           : filesWithoutHmr.has(owner) && 'has a component without HMR code'
       if (reason) {
         debugHmr('%s %s, triggering full reload', owner, reason)
-        if (!reloaded) server.ws.send({ type: 'full-reload', path: '*' })
+        if (!reloaded) reloadPage(server)
         reloaded = true
         handled = true
         return true
@@ -2623,9 +2747,45 @@ function pluginsOfBuild(options: PluginOptions, shared: SharedState): Plugin[] {
       const classNames = [...componentsByFile.get(owner)!].filter((name) => changes.has(name))
       dispatchChangedComponents(server, owner, classNames, (_, name) => changes.get(name)!)
     }
-    // A stylesheet can import others than before.
-    for (const reader of readersOf(file)) fileChanges.addReader(reader, startedAt, server)
     return handled
+  }
+
+  /** Updates the components again that `failedUpdates` are of, if their update still has failed. */
+  function retryUpdates(failedUpdates: Iterable<string>, server: ViteDevServer): void {
+    for (const id of failedUpdates) {
+      if (!updateErrors.has(id)) continue
+      const at = id.lastIndexOf('@')
+      dispatchComponentUpdate(server, id.slice(0, at), id.slice(at + 1))
+    }
+  }
+
+  /**
+   * Tells the pages and the servers of file events that `modules` have missed, which were being
+   * compiled then: it was not known yet that they are compiled from the file, or that they fail
+   * without it. Vite, and what it made of the file itself, is as it should be after the event.
+   */
+  async function updateMissed({ files, modules }: MissedEvents, server: ViteDevServer) {
+    debugHmr('%o missed the change of %o, or a new file', modules, files)
+    // As in `watchChange`, where it was not known yet that something would fail.
+    if (mayMissFile) forgetMissingFiles()
+    invalidateModules(modules, server)
+    const all = [...files, ...modules]
+    const servers = serversWith(all, server)
+    renewComponents(servers)
+    for (const ssr of servers) reloadServer(ssr, all)
+    if (!pluginOptions.liveReload) return
+
+    const isReloaded = (id: string) => failedFiles.has(id) || jitResourceFiles.has(id)
+    if ([...modules].some(isReloaded)) return reloadPage(server)
+    const reloads = pageReloads
+    for (const file of files) {
+      const read = () => readSource(file)
+      await updatePage({ file, timestamp: Date.now(), modules: [], read, server })
+      // That gives the page all of them.
+      if (reloads !== pageReloads) return
+    }
+    const hasMissed = (id: string) => modules.has(id.slice(0, id.lastIndexOf('@')))
+    retryUpdates([...updateErrors.keys()].filter(hasMissed), server)
   }
 
   /**
@@ -2657,7 +2817,7 @@ function pluginsOfBuild(options: PluginOptions, shared: SharedState): Plugin[] {
     // For a `.ts` one, the page is reloaded below.
     if (!isTsFile && mayFixJitResource(ctx.file, false, ctx.server)) {
       debugHmr('file with an error: triggering full reload for %s', ctx.file)
-      ctx.server.ws.send({ type: 'full-reload', path: '*' })
+      reloadPage(ctx.server)
       return ctx.modules
     }
     if (
@@ -2762,10 +2922,7 @@ function pluginsOfBuild(options: PluginOptions, shared: SharedState): Plugin[] {
       // update is pending (the template was saved just before the class):
       // it has the new template only, for a class that lacks what the
       // template now binds to. The reload brings both.
-      for (const className of fileClassNames) {
-        dropUpdate(`${ctx.file}@${className}`)
-        liveComponents.delete(`${ctx.file}@${className}`)
-      }
+      dropUpdatesOf([ctx.file, ...readersOf(normalizedFile)])
       // Of what the page no longer has. The next edit may undo this one before
       // the file compiled again, or after it failed to.
       componentFingerprintCache.delete(ctx.file)
@@ -2773,7 +2930,7 @@ function pluginsOfBuild(options: PluginOptions, shared: SharedState): Plugin[] {
       const componentModule = ctx.server.moduleGraph.getModuleById(ctx.file)
       if (componentModule) ctx.server.moduleGraph.invalidateModule(componentModule)
       resourceCache.delete(normalizedFile)
-      ctx.server.ws.send({ type: 'full-reload', path: ctx.file })
+      reloadPage(ctx.server, ctx.file)
       return []
     }
 
@@ -2800,10 +2957,11 @@ function pluginsOfBuild(options: PluginOptions, shared: SharedState): Plugin[] {
       scriptDepReaders.has(normalizedFile)
     ) {
       debugHmr('plain script: triggering full reload for %s', ctx.file)
+      dropUpdatesOf(readersOf(normalizedFile))
       for (const mod of ctx.modules) {
         ctx.server.moduleGraph.invalidateModule(mod)
       }
-      ctx.server.ws.send({ type: 'full-reload', path: ctx.file })
+      reloadPage(ctx.server, ctx.file)
       return []
     }
 
@@ -2842,7 +3000,7 @@ function pluginsOfBuild(options: PluginOptions, shared: SharedState): Plugin[] {
     if (!modules.some((mod) => endsAtComponent(mod))) return modules
     debugHmr('imported by a component: triggering full reload for %s', file)
     for (const mod of modules) server.moduleGraph.invalidateModule(mod)
-    server.ws.send({ type: 'full-reload', path: '*' })
+    reloadPage(server)
     return []
   }
 
@@ -2971,7 +3129,7 @@ function pluginsOfBuild(options: PluginOptions, shared: SharedState): Plugin[] {
         viteServer = server
         watchedFiles.clear()
         restartOnTsconfigChange(server)
-        server.watcher.prependListener('change', (file) => fileChanges.forget(normalizePath(file)))
+        fileChanges.watch(server)
 
         // No custom file watcher — Vite's chokidar already watches every file
         // it knows about, and `transform()` has it watch component templates and
@@ -2993,10 +3151,7 @@ function pluginsOfBuild(options: PluginOptions, shared: SharedState): Plugin[] {
           'angular:invalidate',
           (data: { id: string; message: string; error: boolean }) => {
             console.warn(`[Angular HMR] Runtime update failed for ${data.id}: ${data.message}`)
-            server.ws.send({
-              type: 'full-reload',
-              path: '*',
-            })
+            reloadPage(server)
           },
         )
 
@@ -3011,7 +3166,6 @@ function pluginsOfBuild(options: PluginOptions, shared: SharedState): Plugin[] {
               next()
               return
             }
-            const startedAt = performance.now()
             const send = (hmrModule: string) => {
               res.setHeader('Content-Type', 'text/javascript')
               res.setHeader('Cache-Control', 'no-cache')
@@ -3083,36 +3237,56 @@ function pluginsOfBuild(options: PluginOptions, shared: SharedState): Plugin[] {
               return
             }
 
-            // The page has the result of an edit since then: it must not get
-            // this one, which is from before that, on top of it.
-            const isOutdated = () => (servedHmrUpdates.get(componentId)?.timestamp ?? 0) > timestamp
+            // What the page gets instead of this one. Another page that asked at
+            // the same time may have got it: all get the same, since a file can
+            // have been edited in between. And nothing if the page has the result
+            // of an edit since then: this is from before that.
+            const servedInstead = (): string | undefined => {
+              const served = servedHmrUpdates.get(componentId)
+              if (!served || served.timestamp < timestamp) return undefined
+              return served.timestamp === timestamp ? served.hmrModule : ''
+            }
 
             // Not one of an edit since then: this may be from before it.
-            const consume = (hmrModule: string, live?: LiveComponent) => {
+            const consume = (hmrModule: string, live?: ComponentContent) => {
               if (pendingHmrUpdates.get(componentId) !== timestamp) return
               pendingHmrUpdates.delete(componentId)
-              servedHmrUpdates.set(componentId, { timestamp, hmrModule })
+              servedHmrUpdates.set(componentId, {
+                timestamp,
+                hmrModule,
+                content: live,
+                compiledAt: performance.now(),
+              })
               if (!live) return
               const known = liveComponents.get(componentId)
-              if (known?.outdatedBy === timestamp) addLiveComponent(componentId, live)
-              // Else all pages have it, or the same from a load since the edit.
-              else liveComponents.set(componentId, { ...known, ...live })
+              // All pages have it now, besides one that has loaded the component since it was sent.
+              // That can be from what the files were before another edit.
+              const { merged, isSame } = mergeContent(known?.loaded, live)
+              liveComponents.set(componentId, {
+                ...known,
+                ...merged,
+                ...(!isSame && { outdatedBy: timestamp }),
+              })
             }
 
             // Show the errors in the page, which goes on with the component it
             // has, like the Angular CLI's. Consume the pending slot to prevent
             // repeated failed compilations on every subsequent browser request.
             const fail = (errors: ReportedError[]) => {
-              if (isOutdated()) {
-                send('')
+              mayMissFile = true
+              const instead = servedInstead()
+              if (instead !== undefined) {
+                send(instead)
                 return
               }
               consume('')
               failUpdate(server, componentId, errors)
-              fileChanges.addFailure(fileId, startedAt, server)
+              hasFailed = true
               send('')
             }
 
+            const compilation = fileChanges.start()
+            let hasFailed = false
             try {
               const source = await readSource(resolvedId)
               const dir = dirname(resolvedId)
@@ -3261,25 +3435,28 @@ function pluginsOfBuild(options: PluginOptions, shared: SharedState): Plugin[] {
               // The edit can have changed them. Also when the update failed:
               // the file with the error, or one that is missing, is what the
               // next edit is of. Not when there was an edit since.
-              const hasFailed = errors.length > 0
               const isLatest = pendingHmrUpdates.get(componentId) === timestamp
               const urls: ResourceUrls = {
                 templateUrls: result.templateUrl != null ? [result.templateUrl] : [],
                 styleUrls: [...result.styleUrls, ...result.templateStyleUrls],
               }
-              if (isLatest && (hasFailed || result.hmrModule)) {
-                updateResourceUrls(fileId, className, urls, hasFailed)
+              if (isLatest && (errors.length > 0 || result.hmrModule)) {
+                updateResourceUrls(fileId, className, urls, errors.length > 0)
               }
-              fileChanges.addReader(fileId, startedAt, server)
               // A failed compile must not be served as an (empty) update
               // module — that would call `ɵɵreplaceMetadata` with no
               // callback and throw inside the listener.
-              if (hasFailed) {
+              if (errors.length > 0) {
                 fail(errors)
                 return
               }
 
-              if (result.hmrModule && !isOutdated()) {
+              const instead = servedInstead()
+              if (instead !== undefined) {
+                send(instead)
+                return
+              }
+              if (result.hmrModule) {
                 consume(result.hmrModule, {
                   fingerprint: result.componentFingerprint ?? undefined,
                   resources: resourceTexts(fileId, urls, resources),
@@ -3292,6 +3469,8 @@ function pluginsOfBuild(options: PluginOptions, shared: SharedState): Plugin[] {
             } catch (e) {
               fail([{ message: (e as Error).message }])
               return
+            } finally {
+              fileChanges.end(compilation, [fileId], hasFailed, server)
             }
 
             // The file does not have the class, for longer than `readSource` waits
@@ -3308,15 +3487,15 @@ function pluginsOfBuild(options: PluginOptions, shared: SharedState): Plugin[] {
         filter: {
           id: { include: ANGULAR_TS_REGEX, exclude: [NODE_MODULES_REGEX, DTS_REGEX] },
         },
-        async handler(code, id, options) {
+        handler: trackTransform(async function (code, id, options) {
           // Skip node_modules, and declarations: ngtsc compiles none either. A plugin that
           // bundles the declarations of a library (rolldown-plugin-dts, tsdown `dts`) makes
           // modules of them.
           if (NODE_MODULES_REGEX.test(id) || isDtsFile(id)) {
             return
           }
-          const startedAt = performance.now()
           const compiledAfter = lastTimestamp
+          const startedAt = performance.now()
 
           if (pluginOptions.compilationMode === 'partial') transformedTsIds.add(id)
 
@@ -3390,7 +3569,6 @@ function pluginsOfBuild(options: PluginOptions, shared: SharedState): Plugin[] {
           ) {
             // Not compiled any more: it reads no other file through us.
             if (readerScriptDeps.has(id)) recordScriptDeps(id, [])
-            failedFiles.delete(id)
             if (importsJitCompiler)
               return prependJitCompilerImport(code, identitySourceMap(code, id))
             return
@@ -3425,18 +3603,12 @@ function pluginsOfBuild(options: PluginOptions, shared: SharedState): Plugin[] {
               recordScriptDeps(id, readDeps.map(normalizeDep))
               for (const dep of readDeps) watchFile(dep, normalizeDep(dep))
               addScriptDepEdges(id, (file) => this.addWatchFile(file))
-              fileChanges.addReader(id, startedAt, viteServer)
             }
             const error = combineErrors(
               result.errors.map((e) => reportedDiagnostic(e, id)),
               errorModule(id),
             )
-            if (error) {
-              failedFiles.add(id)
-              if (viteServer) fileChanges.addFailure(id, startedAt, viteServer)
-              this.error(error)
-            }
-            failedFiles.delete(id)
+            if (error) this.error(error)
             for (const warning of result.warnings) {
               this.warn(reportedWarning(warning, id, errorModule(id)))
             }
@@ -3671,7 +3843,6 @@ function pluginsOfBuild(options: PluginOptions, shared: SharedState): Plugin[] {
                 }
               }
             }
-            fileChanges.addReader(id, startedAt, viteServer)
           }
 
           // A build (`vite build --watch`) has no `handleHotUpdate`: the
@@ -3700,12 +3871,9 @@ function pluginsOfBuild(options: PluginOptions, shared: SharedState): Plugin[] {
             errorModule(id),
           )
           if (error) {
-            failedFiles.add(id)
-            if (viteServer) fileChanges.addFailure(id, startedAt, viteServer)
             watchForMissing(dependencies, this)
             this.error(error)
           }
-          failedFiles.delete(id)
           for (const warning of result.warnings) {
             this.warn(reportedWarning(warning, id, errorModule(id)))
           }
@@ -3784,13 +3952,27 @@ function pluginsOfBuild(options: PluginOptions, shared: SharedState): Plugin[] {
                   styleUrls: component.styleUrls,
                 }
                 hmrResourceUrls.set(componentId, urls)
-                const update = updateOf(componentId)
-                addLiveComponent(componentId, {
+                const added: ComponentContent = {
                   fingerprint: component.fingerprint,
                   resources: resourceTexts(id, urls, plainResources(resources)),
                   inlineStyles: plainResources(resources).processedStyles ?? [],
+                }
+                const served = servedHmrUpdates.get(componentId)
+                const isOther = served?.content && !mergeContent(served.content, added).isSame
+                // The files have changed since the last update. It would undo that.
+                if (isOther && served.compiledAt < startedAt) servedHmrUpdates.delete(componentId)
+                // It can also have an edit from after this one was begun. The other pages have it
+                // with that, so that none is sent when the watcher reports the edit.
+                const isBehind = isOther && served.compiledAt >= startedAt
+                const update = updateOf(componentId)
+                // Another page can still have it from before an edit that is not dispatched yet.
+                const live = liveComponents.get(componentId)
+                liveComponents.set(componentId, {
+                  ...live,
+                  ...mergeContent(live, added).merged,
+                  loaded: mergeContent(live?.loaded, added).merged,
                   compiledAfter,
-                  ...(update > compiledAfter && { outdatedBy: update }),
+                  ...((update > compiledAfter || isBehind) && { outdatedBy: update }),
                 })
               }
             }
@@ -3824,7 +4006,7 @@ function pluginsOfBuild(options: PluginOptions, shared: SharedState): Plugin[] {
             code: styleContext.assets?.apply(result.code) ?? result.code,
             map: result.map ?? null,
           }
-        },
+        }),
       },
       // Vite calls this for every watcher event, before `handleHotUpdate`.
       // `handleHotUpdate` is skipped when `server.hmr` is false (always under
@@ -3835,7 +4017,6 @@ function pluginsOfBuild(options: PluginOptions, shared: SharedState): Plugin[] {
           onWatchedTsconfigChange(id, (message) => this.warn(message))
         }
         invalidateCachedFile(id, change?.event === 'update')
-        if (change?.event !== 'update') renewImports?.()
         // Also the files compiled from the changed one. `handleHotUpdate` only
         // does that for an edit, not for a new or a deleted file. The
         // module-graph edge of a reader to it (see `addScriptDepEdges`) only
@@ -3880,11 +4061,11 @@ function pluginsOfBuild(options: PluginOptions, shared: SharedState): Plugin[] {
         for (const server of servers) reloadServer(server, [file, ...readers])
 
         const isCompiled = readers.length > 0 || pluginOptions.jit || ANGULAR_TS_REGEX.test(file)
-        await fileChanges.add(file, readers, isCompiled)
+        const setTold = await fileChanges.add(file, isCompiled, ctx.server)
         const modules = pluginOptions.liveReload
           ? await updatePage(ctx)
           : modulesWithoutReload(ctx.file, ctx.modules)
-        fileChanges.reportDropped(file, ctx.server)
+        setTold()
         // Vite does it for the modules that are left.
         const isComplete = modules.length > 0 && modules.length === ctx.modules.length
         if (!isComplete) {
@@ -3926,7 +4107,8 @@ function pluginsOfBuild(options: PluginOptions, shared: SharedState): Plugin[] {
       async hotUpdate({ type, file, modules, server }) {
         // Once, not in each environment.
         if (type === 'update' || this.environment.name !== 'client') return
-        if (type === 'create') fileChanges.addCreated(file)
+        if (type === 'create') fileChanges.addCreated()
+        else if (readersOf(file).size > 0) fileChanges.addMissing(file)
         // Any file may be the one that an error is about, as for Vite when an
         // import could not be resolved.
         const failedUpdates = type === 'create' ? [...updateErrors.keys()] : []
@@ -3934,6 +4116,8 @@ function pluginsOfBuild(options: PluginOptions, shared: SharedState): Plugin[] {
           type === 'create' && (failedFiles.size > 0 || mayFixJitResource(file, true, server))
         const readers = [...readersOf(file)]
         for (const ssr of serversWith(readers, server)) reloadServer(ssr, readers)
+        const isRead = type === 'create' && readers.length > 0
+        const setTold = await fileChanges.add(file, isRead, server)
         if (!pluginOptions.liveReload) {
           modules = modulesWithoutReload(file, modules)
         } else if (
@@ -3942,7 +4126,8 @@ function pluginsOfBuild(options: PluginOptions, shared: SharedState): Plugin[] {
           modules.some((mod) => isImportedScript(mod, file))
         ) {
           debugHmr('%s of %s: triggering full reload', type, file)
-          server.ws.send({ type: 'full-reload', path: '*' })
+          if (scriptDepReaders.has(file)) dropUpdatesOf(readers)
+          reloadPage(server)
         } else {
           if (await updateResourceOwners(file, server)) {
             // As for an edited template, see `updatePage`.
@@ -3952,16 +4137,13 @@ function pluginsOfBuild(options: PluginOptions, shared: SharedState): Plugin[] {
             }
             for (const mod of modules) if (mod.id === file) mod.isSelfAccepting = true
           }
-          for (const id of failedUpdates) {
-            if (!updateErrors.has(id)) continue
-            const at = id.lastIndexOf('@')
-            dispatchComponentUpdate(server, id.slice(0, at), id.slice(at + 1))
-          }
+          retryUpdates(failedUpdates, server)
           // As for an edited file, see `updateOrReload`.
           if (modules.some((mod) => endsAtComponent(mod))) {
-            server.ws.send({ type: 'full-reload', path: '*' })
+            reloadPage(server)
           }
         }
+        setTold()
         return modules
       },
     }
@@ -3984,7 +4166,7 @@ function pluginsOfBuild(options: PluginOptions, shared: SharedState): Plugin[] {
             mod.file !== file && (componentsByFile.has(mod.id ?? '') || endsAtComponent(mod))
           if (pluginOptions.liveReload && modules.some(ends)) {
             debugHmr('%s of %s, which a glob finds: triggering full reload', type, file)
-            server.ws.send({ type: 'full-reload', path: '*' })
+            reloadPage(server)
           }
         },
       },
@@ -4245,7 +4427,8 @@ function pluginsOfBuild(options: PluginOptions, shared: SharedState): Plugin[] {
     }),
     jitPlugin({
       inlineStylesExtension: pluginOptions.inlineStylesExtension,
-      loadStyle: loadJitStyle,
+      loadStyle: (plugin, id, stylePath, inline) =>
+        trackCompilation(id, () => loadJitStyle(plugin, id, stylePath, inline)),
       checkTemplate: checkJitTemplate,
     }),
     loadsJitCompiler && jitCompilerPlugin(() => workspaceRoot),

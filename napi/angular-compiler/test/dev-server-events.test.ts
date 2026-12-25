@@ -230,6 +230,23 @@ const { template, styles, hostAttrs } = (A as any).ɵcmp;
     }
   })
 
+  // The compile for the page does not find the file that the server has a value of.
+  it('is compiled again for a server when a script that was deleted is there again', async () => {
+    const { code, create, path, report } = await start({
+      'a.ts': component('template: ID', "import { ID } from './id';"),
+      'id.ts': "export const ID = 'id-1';",
+    })
+    expect(await code('/a.ts', 'ssr')).toContain('id-1')
+    unlinkSync(path('id.ts'))
+    // What is known of other files is dropped.
+    await create('other.txt', '')
+    await expect(code('/a.ts')).rejects.toThrow('template must be a string')
+    await report('unlink', 'id.ts')
+    await create('id.ts', "export const ID = 'id-2';")
+    expect(await code('/a.ts')).toContain('id-2')
+    expect(await code('/a.ts', 'ssr')).toContain('id-2')
+  })
+
   // A page with an error loads again at once: its request must not reach a runner that still has
   // the modules from before the edit.
   it('is loaded again by the module runner before the page is told', async () => {
@@ -400,6 +417,25 @@ export class Derived extends Base {}
 
     expect(await edit('_partial.scss', '$left: 2px;')).toEqual(['full-reload'])
     expect(await code('/a.ts')).toContain('left: 2px')
+  })
+
+  // The other one asked for it after the file was written, and before the watcher noticed.
+  it.each([
+    ['a file that is edited', 'a.ts', component("template: ''"), 'change'],
+    ['a file that is created', 'b.css', '', 'add'],
+  ] as const)('reloads the page when another one has %s', async (_, file, content, event) => {
+    const { code, path, report } = await start({
+      'a.ts': component(file === 'a.ts' ? "template: '</i>'" : "template: '', styleUrl: './b.css'"),
+    })
+    await expect(code('/a.ts')).rejects.toThrow()
+    // Later than the plugin looks for a file that the watcher does not report.
+    await new Promise((resolve) => setTimeout(resolve, 100))
+    writeFileSync(path(file), content)
+    await code('/a.ts')
+    expect(await report(event, file)).toContain('full-reload')
+    // Only once.
+    await code('/a.ts')
+    expect(await report(event, file)).not.toContain('full-reload')
   })
 
   it('reloads the page for an edit that is undone at once', async () => {
@@ -704,6 +740,45 @@ describe('a file that is created or deleted', () => {
     // Vite reloads for a new `.html` file as well.
     expect(new Set(await create(file, content))).toEqual(new Set(['full-reload']))
     expect(await code('/a.ts')).toContain('text-1')
+  })
+
+  // The watcher reports it as edited if it is created again within 100 ms. Not found, and not only
+  // not read, if another file is created in between.
+  it.each([{ jit: false }, { jit: true }])(
+    'reloads a page with an error for a partial that was missing for a moment: %j',
+    async (options) => {
+      const { code, create, edit, jitResource, path } = await start(
+        {
+          'a.ts': component("template: '', styleUrl: './a.scss'"),
+          'a.scss': '@use "./partial"; .a { left: partial.$left }',
+          '_partial.scss': '$left: 1px;',
+        },
+        options,
+      )
+      const style = () => (options.jit ? jitResource() : code('/a.ts'))
+      expect(await style()).toContain('left: 1px')
+      unlinkSync(path('_partial.scss'))
+      await create('other.txt', '')
+      await edit('a.scss', '@use "./partial"; .b { left: partial.$left }')
+      await expect(style()).rejects.toThrow("Can't find")
+      expect(await edit('_partial.scss', '$left: 2px;')).toEqual(['full-reload'])
+      expect(await style()).toContain('left: 2px')
+    },
+  )
+
+  it('reloads a page with an error for a script that was missing for a moment', async () => {
+    const using = (value: string) => `import { ID } from './id'\n${component(`template: ${value}`)}`
+    const { code, create, edit, path } = await start({
+      'a.ts': using('ID'),
+      'id.ts': "export const ID = 'id-1'",
+    })
+    expect(await code('/a.ts')).toContain('id-1')
+    unlinkSync(path('id.ts'))
+    await create('other.txt', '')
+    await edit('a.ts', using("ID + '!'"))
+    await expect(code('/a.ts')).rejects.toThrow('template must be a string')
+    expect(await edit('id.ts', "export const ID = 'id-2'")).toEqual(['full-reload'])
+    expect(await code('/a.ts')).toContain('id-2!')
   })
 
   // There, templates and styles are modules of their own.
@@ -1140,31 +1215,206 @@ describe('while a component is compiled', () => {
     },
   )
 
-  it('a file that is saved is not reported again for each component', async () => {
-    const { server, code, edit, hold, path } = await startSlow('')
-    const changes = vi.fn()
-    server.watcher.on('change', changes)
-    const compile = async (name: string) => {
-      const using = component(`templateUrl: './a.html', styleUrl: './${name}.css'`)
-      writeFileSync(path(`${name}.ts`), using)
-      writeFileSync(path(`${name}.css`), `.${name} { top: 0 }`)
-      const { isStarted, end } = hold()
-      const result = code(`/${name}.ts`)
-      await isStarted
-      return { result, end }
+  describe('several components', () => {
+    /** Starts to compile a component for each name, which end one after another. */
+    const startSeveral = async (options: PluginOptions = {}, environment = 'client') => {
+      const project = await startSlow('', options)
+      const { server, code, hold, path } = project
+      const events = vi.fn()
+      for (const event of ['change', 'add', 'unlink']) server.watcher.on(event, events)
+      /** Has only what `run` compiles wait. */
+      const wait = async (name: string, run: () => Promise<string>) => {
+        const { isStarted, end } = hold()
+        cleanups.push(end)
+        // Not thrown before the test looks at it.
+        const result = run().catch(({ message }: Error) => `error: ${message}`)
+        await isStarted
+        hold().end()
+        return { name, result, end }
+      }
+      const compile = (name: string, metadata = '', styleUrl = '') => {
+        const urls = [styleUrl, `./${name}.css`].filter(Boolean)
+        const use = `${metadata || "template: ''"}, styleUrls: ${JSON.stringify(urls)}`
+        writeFileSync(path(`${name}.ts`), component(use))
+        writeFileSync(path(`${name}.css`), `.${name} { top: 0 }`)
+        return wait(name, () => code(`/${name}.ts`, environment))
+      }
+      const moment = () => new Promise((resolve) => setTimeout(resolve, 100))
+      return { ...project, wait, compile, moment, watched: () => events.mock.calls.length }
     }
 
-    const early = [await compile('b'), await compile('c')]
-    await edit('a.html', 'text-2')
-    // This one has the new text.
-    const late = await compile('d')
-    for (const { end } of early) end()
-    for (const { result } of early) expect(await result).toContain('text-1')
-    await vi.waitFor(() => expect(changes).toHaveBeenCalledTimes(2), 10_000)
-    late.end()
-    expect(await late.result).toContain('text-2')
-    await new Promise((resolve) => setTimeout(resolve, 200))
-    expect(changes).toHaveBeenCalledTimes(2)
+    it('are told of a file that is saved once', async () => {
+      const { compile, code, edit, moment, names, update, watched } = await startSeveral()
+      const using = "templateUrl: './a.html'"
+      const early = [
+        await compile('b', using),
+        await compile('c', using),
+        await compile('d', using),
+      ]
+      expect(await edit('a.html', 'text-2')).not.toContain(UPDATE)
+      // This one has the new text.
+      const late = await compile('e', using)
+      for (const { result, end } of early) {
+        end()
+        expect(await result).toContain('text-1')
+        await moment()
+      }
+      const told = [UPDATE, UPDATE, UPDATE]
+      await vi.waitFor(
+        () => expect(names().filter((name) => name === UPDATE)).toEqual(told),
+        10_000,
+      )
+      for (const { name } of early) {
+        expect(await update(`${name}.ts@A`)).toContain('text-2')
+        expect(await code(`/${name}.ts`)).toContain('text-2')
+      }
+      late.end()
+      expect(await late.result).toContain('text-2')
+      await moment()
+      expect(names().filter((name) => name === UPDATE)).toEqual(told)
+      // Vite and other plugins know of it.
+      expect(watched()).toBe(1)
+    })
+
+    it('are told of files that are created once', async () => {
+      vi.spyOn(console, 'warn').mockImplementation(() => {})
+      const { compile, code, create, moment, names, watched } = await startSeveral()
+      const early = [
+        await compile('b', '', './new-1.css'),
+        await compile('c', '', './new-2.css'),
+        await compile('d', '', './new-1.css'),
+        await compile('e', "template: '</i>'"),
+      ]
+      expect(await create('new-1.css', '.new { top: 1px }')).toEqual([])
+      expect(await create('new-2.css', '.new { top: 2px }')).toEqual([])
+      expect(await create('new.txt', '')).toEqual([])
+      // Not of what begins after that, or the page is loaded again and again.
+      const late = await compile('f', "template: '</i>'")
+      for (const { result, end } of early) {
+        end()
+        expect(await result).toMatch(/^error: .*(new-|Unexpected closing tag)/s)
+        await moment()
+      }
+      await vi.waitFor(() => expect(names()).toContain('full-reload'), 10_000)
+      expect(await code('/b.ts')).toContain('top: 1px')
+      expect(await code('/c.ts')).toContain('top: 2px')
+      expect(await code('/d.ts')).toContain('top: 1px')
+      late.end()
+      expect(await late.result).toContain('error: ')
+      await moment()
+      expect(names()).toEqual(['full-reload'])
+      expect(watched()).toBe(3)
+
+      // A later one is told again.
+      const next = [await compile('g', '', './new-3.css'), await compile('h', '', './new-3.css')]
+      expect(await create('new-3.css', '.new { top: 3px }')).toEqual(['full-reload'])
+      for (const { result, end } of next.reverse()) {
+        end()
+        expect(await result).toContain('new-3.css')
+        await moment()
+      }
+      await vi.waitFor(() => expect(names()).toEqual(['full-reload', 'full-reload']), 10_000)
+      expect(await code('/g.ts')).toContain('top: 3px')
+      expect(await code('/h.ts')).toContain('top: 3px')
+      await moment()
+      expect(names()).toEqual(['full-reload', 'full-reload'])
+      expect(watched()).toBe(4)
+    })
+
+    // Only the one that the component names is known to be missing.
+    it.each([
+      ['new.css', './new.css'],
+      ['_new.scss', './a.scss'],
+    ])('are updated once when their updates fail without %s', async (file, styleUrl) => {
+      const { wait, code, create, edit, moment, names, path, update, watched } =
+        await startSeveral()
+      writeFileSync(path('a.scss'), '@use "./new";')
+      const files = ['b', 'c', 'd']
+      const updates = []
+      for (const name of files) {
+        await edit(`${name}.ts`, component("template: ''"))
+        await code(`/${name}.ts`)
+        await edit(`${name}.css`, `.${name} { top: 0 }`)
+        const use = component(`template: '', styleUrls: ['${styleUrl}', './${name}.css']`)
+        expect(await edit(`${name}.ts`, use)).toEqual([UPDATE])
+        updates.push(await wait(name, () => update(`${name}.ts@A`)))
+      }
+      const known = watched()
+      expect(await create(file, '.new { top: 1px }')).toEqual([])
+      for (const { result, end } of updates) {
+        end()
+        expect(await result).toBe('')
+        await moment()
+      }
+      const updated = () => names().filter((name) => name === UPDATE)
+      await vi.waitFor(() => expect(updated()).toHaveLength(3), 10_000)
+      for (const name of files) expect(await update(`${name}.ts@A`)).toContain('top: 1px')
+      await moment()
+      expect(updated()).toHaveLength(3)
+      expect(names()).not.toContain('full-reload')
+      expect(watched()).toBe(known + 1)
+    })
+
+    it('are told when another page has compiled what failed', async () => {
+      const { compile, code, edit, names, path } = await startSeveral()
+      writeFileSync(path('a.html'), '</i>')
+      const failed = await compile('b', "templateUrl: './a.html'")
+      const other = await compile('c')
+      // Vite reloads the page for an `.html` file that it knows no module of.
+      expect(await edit('a.html', 'text-2')).toEqual(['full-reload'])
+      failed.end()
+      expect(await failed.result).toContain('error: ')
+      expect(await code('/b.ts')).toContain('text-2')
+      expect(names()).toEqual(['full-reload'])
+      other.end()
+      expect(await other.result).toContain('.c')
+      await vi.waitFor(() => expect(names()).toEqual(['full-reload', 'full-reload']), 10_000)
+    })
+
+    it.each([{}, { liveReload: false }])(
+      'are loaded again by a server once: %j',
+      async (options) => {
+        vi.spyOn(console, 'warn').mockImplementation(() => {})
+        const { server, compile, code, create, edit, moment, names, path } = await startSeveral(
+          options,
+          'ssr',
+        )
+        // It may have been rendered with the others.
+        const parent = component(
+          "template: ''",
+          '((globalThis as any).devServerEvents ??= []).push(1);',
+        )
+        writeFileSync(path('parent.ts'), parent)
+        const loads: number[] = ((globalThis as any).devServerEvents = [])
+        await server.ssrLoadModule('/parent.ts')
+
+        const missing = [await compile('b', '', './new.css'), await compile('c', '', './new.css')]
+        const using = "templateUrl: './a.html'"
+        const old = [await compile('d', using), await compile('e', using)]
+        await edit('a.html', 'text-2')
+        await create('new.css', '.new { top: 1px }')
+        const toRunner = vi.spyOn(server.environments.ssr.hot, 'send')
+        for (const { result, end } of [...missing, ...old]) {
+          end()
+          expect(await result).toMatch(/new\.css|text-1/)
+          await moment()
+        }
+        await vi.waitFor(() => expect(toRunner).toHaveBeenCalled(), 10_000)
+        for (const { name } of missing)
+          expect(await code(`/${name}.ts`, 'ssr')).toContain('top: 1px')
+        for (const { name } of old) expect(await code(`/${name}.ts`, 'ssr')).toContain('text-2')
+        expect(loads).toHaveLength(1)
+        await server.ssrLoadModule('/parent.ts')
+        expect(loads).toHaveLength(2)
+        await moment()
+        // The runner asks for its modules in other messages.
+        const told = toRunner.mock.calls.filter(
+          ([message]) => (message as unknown as HotPayload).type === 'full-reload',
+        )
+        expect(told).toHaveLength(1)
+        if (options.liveReload === false) expect(names()).toEqual([])
+      },
+    )
   })
 
   it.each([
@@ -1209,6 +1459,132 @@ describe('while a component is compiled', () => {
     expect(await edit('a.html', 'text-2')).not.toContain(UPDATE)
   })
 
+  // The update has an edit that the watcher reports later: the page has it by then, it seems.
+  it('a page that gets the old one is updated with what another page has', async () => {
+    const using = (style: string) => component(`templateUrl: './a.html', styleUrl: './${style}'`)
+    const { code, create, edit, hold, path, report, update } = await startSlow(using('a.scss'))
+    await code('/a.ts')
+    writeFileSync(path('b.css'), '')
+    expect(await edit('a.ts', using('b.css'))).toEqual([UPDATE])
+    const { isStarted, end } = hold()
+    const second = code('/a.ts')
+    await isStarted
+    hold().end()
+    // The styles are compiled anew.
+    await create('other.txt', '')
+    writeFileSync(path('a.html'), 'text-2')
+    expect(await update('a.ts@A')).toContain('text-2')
+    expect(await report('change', 'a.html')).not.toContain(UPDATE)
+    end()
+    expect(await second).toContain('text-1')
+    expect(await update('a.ts@A')).toContain('text-2')
+    expect(await code('/a.ts')).toContain('text-2')
+  })
+
+  // As above, but the update is still being compiled when the page has the component.
+  it('a page that got the old one is updated with what another page gets then', async () => {
+    const using = (styles: string) => component(`template: '', styleUrls: [${styles}]`)
+    const { code, edit, hold, path, report, update } = await startSlow(using("'./a.scss'"))
+    await code('/a.ts')
+    writeFileSync(path('b.css'), '')
+    writeFileSync(path('c.css'), '.c { left: 1px }')
+    expect(await edit('a.ts', using("'./b.css', './c.css'"))).toEqual([UPDATE])
+    const { isStarted, end } = hold()
+    const first = update('a.ts@A')
+    await isStarted
+    hold().end()
+    expect(await code('/a.ts')).toContain('left: 1px')
+    writeFileSync(path('c.css'), '.c { left: 2px }')
+    end()
+    expect(await first).toContain('left: 2px')
+    expect(await update('a.ts@A')).toContain('left: 2px')
+    expect(await report('change', 'c.css')).toContain(UPDATE)
+  })
+
+  it('two pages that ask for an update at the same time get the same one', async () => {
+    const { code, edit, hold, path, report, update } = await startSlow(
+      component("template: '', styleUrls: ['./b.css', './c.css']"),
+    )
+    writeFileSync(path('b.css'), '.b { left: 1px }')
+    writeFileSync(path('c.css'), '')
+    await code('/a.ts')
+    expect(await edit('c.css', '.c { top: 1px }')).toContain(UPDATE)
+    // The first one has read the old `b.css`.
+    const { isStarted, end } = hold()
+    const first = update('a.ts@A')
+    await isStarted
+    hold().end()
+    writeFileSync(path('b.css'), '.b { left: 2px }')
+    expect(await update('a.ts@A')).toContain('left: 2px')
+    // The pages have that.
+    expect(await report('change', 'b.css')).not.toContain(UPDATE)
+    end()
+    expect(await first).toContain('left: 2px')
+  })
+
+  it('a page that got a newer one is not updated with an older one', async () => {
+    const using = (styles: string) => component(`template: '', styleUrls: [${styles}]`)
+    const { code, create, edit, hold, path, update } = await startSlow(using("'./a.scss'"))
+    await code('/a.ts')
+    writeFileSync(path('b.css'), '')
+    writeFileSync(path('c.css'), '.c { left: 1px }')
+    writeFileSync(path('d.ts'), component("template: '</i>'"))
+    expect(await edit('a.ts', using("'./b.css', './c.css'"))).toEqual([UPDATE])
+    // As above: a page has the old one, which needs the update.
+    const { isStarted, end } = hold()
+    const first = update('a.ts@A')
+    await isStarted
+    hold().end()
+    expect(await code('/a.ts')).toContain('left: 1px')
+    writeFileSync(path('c.css'), '.c { left: 2px }')
+    end()
+    expect(await first).toContain('left: 2px')
+    // A new file reloads a page with an error. No update is sent.
+    await expect(code('/d.ts')).rejects.toThrow('Unexpected closing tag')
+    expect(await create('c.css', '.c { left: 3px }')).toEqual(['full-reload'])
+    expect(await code('/a.ts')).toContain('left: 3px')
+    expect(await update('a.ts@A')).toBe('')
+  })
+
+  // The update for the page that got the old one is from before the edit of the other file.
+  it.each([
+    ['id.ts', "import { ID } from './id';"],
+    ['b.ts', "import { ID } from './b';"],
+  ])('a page that gets the old one has an edit of %s after that', async (file, importId) => {
+    const using = (style: string) =>
+      component(`templateUrl: './a.html', styleUrl: './${style}', host: { id: ID }`, importId)
+    const { code, edit, create, remove, update, hold, path } = await startSlow(using('a.scss'))
+    const idOf = (id: string) =>
+      `${file === 'b.ts' ? component("template: ''") : ''}export const ID = '${id}';`
+    await create(file, idOf('id-1'))
+    if (file === 'b.ts') await code('/b.ts')
+
+    const makeOutdated = async (text: string) => {
+      // Not compiled yet.
+      writeFileSync(path(`${text}.css`), '.a { top: 0 }')
+      expect(await edit('a.ts', using(`${text}.css`))).toEqual([UPDATE])
+      const { isStarted, end } = hold()
+      const first = code('/a.ts')
+      await isStarted
+      expect(await edit('a.html', text)).toContain(UPDATE)
+      end()
+      expect(await first).not.toContain(`${text}"`)
+      expect(await update('a.ts@A')).toContain(`${text}"`)
+    }
+
+    await code('/a.ts')
+    await makeOutdated('text-2')
+    expect(await edit(file, idOf('id-2'))).toEqual(['full-reload'])
+    expect(await code('/a.ts')).toMatch(/text-2.*id-2|id-2.*text-2/s)
+    expect(await update('a.ts@A')).toBe('')
+
+    await makeOutdated('text-3')
+    await remove(file)
+    expect(await create(file, idOf('id-3'))).toContain('full-reload')
+    expect(await code('/a.ts')).toMatch(/text-3.*id-3|id-3.*text-3/s)
+    expect(await update('a.ts@A')).toBe('')
+  })
+
   it.each([
     ["template: '</i>'", "template: 'text-2'", 'text-2', [UPDATE]],
     ["template: 'text-1'", "template: 'text-2'", 'text-2', [UPDATE]],
@@ -1250,6 +1626,25 @@ describe('while a component is compiled', () => {
     expect(await code('/a.ts')).toContain('text-2')
   })
 
+  // Vite resolves the import of the template after the component is compiled.
+  it('a page that did not find a deleted template is reloaded when it is there again', async () => {
+    const using = (style: string) => component(`templateUrl: './a.html', styleUrl: './${style}'`)
+    const { code, create, edit, hold, path, report } = await startSlow(using('a.scss'))
+    await code('/a.ts')
+    writeFileSync(path('b.css'), '')
+    await edit('a.ts', using('b.css'))
+    const { isStarted, end } = hold()
+    const failed = expect(code('/a.ts')).rejects.toThrow('Failed to resolve import')
+    await isStarted
+    unlinkSync(path('a.html'))
+    await report('unlink', 'a.html')
+    end()
+    await failed
+    // Vite also updates the template itself.
+    expect(await create('a.html', 'text-2')).toEqual(['full-reload', 'update'])
+    expect(await code('/a.ts')).toContain('text-2')
+  })
+
   // It is not reported if Vite's watcher is told to watch it just before it would find it.
   describe.each([['reported'], ['not reported']])('a file that is created and %s', (how) => {
     const create = async (project: Awaited<ReturnType<typeof startSlow>>, content: string) => {
@@ -1272,6 +1667,24 @@ describe('while a component is compiled', () => {
       expect(await project.code('/a.ts')).toContain('top: 2px')
     })
 
+    it('reloads the page also when another one has the component by then', async () => {
+      const project = await startSlow(using)
+      vi.spyOn(console, 'warn').mockImplementation(() => {})
+      const { isStarted, end } = project.hold()
+      const failed = expect(project.code('/a.ts')).rejects.toThrow('b.css')
+      await isStarted
+      if (how === 'not reported') writeFileSync(project.path('b.css'), '.b { top: 2px }')
+      end()
+      await failed
+      if (how === 'reported') writeFileSync(project.path('b.css'), '.b { top: 2px }')
+      expect(await project.code('/a.ts')).toContain('top: 2px')
+      // The plugin reports it, too, if it is not reported soon. `report` forgets what was sent.
+      const messages = project.names()
+      if (how === 'reported') await project.report('add', 'b.css')
+      const all = () => [...messages, ...project.names()]
+      await vi.waitFor(() => expect(all()).toContain('full-reload'), 10_000)
+    })
+
     it('is found by the update of a component', async () => {
       const project = await startSlow(component("template: ''"))
       const { code, edit, names, update, hold } = project
@@ -1290,31 +1703,104 @@ describe('while a component is compiled', () => {
     })
   })
 
-  it('a file that is created is not reported again for each component', async () => {
-    const { server, code, create, hold, path } = await startSlow('')
-    const created = vi.fn()
-    server.watcher.on('add', created)
-    const fail = async (name: string) => {
-      writeFileSync(path(`${name}.ts`), component(`template: '</i>', styleUrl: './${name}.css'`))
-      writeFileSync(path(`${name}.css`), `.${name} { top: 0 }`)
-      const { isStarted, end } = hold()
-      const failed = expect(code(`/${name}.ts`)).rejects.toThrow('Unexpected closing tag')
-      await isStarted
-      return { failed, end }
-    }
+  // The watcher is told to watch the file for the component that has it, and never reports it then.
+  it('a file that is created and not reported is found when another component has it', async () => {
+    const { code, names, path } = await start({
+      'a.ts': component("template: '', styleUrl: './b.css'"),
+      'c.ts': component("template: '<b></b>', styleUrl: './b.css'"),
+    })
+    await expect(code('/a.ts')).rejects.toThrow('b.css')
+    // The watcher has time to find it, and does not.
+    await new Promise((resolve) => setTimeout(resolve, 300))
+    writeFileSync(path('b.css'), '.b { top: 2px }')
+    expect(await code('/c.ts')).toContain('top: 2px')
+    await vi.waitFor(() => expect(names()).toContain('full-reload'), 10_000)
+    expect(await code('/a.ts')).toContain('top: 2px')
+  })
 
-    const early = await fail('b')
-    await create('new.txt', '')
-    // Not of what began since then, or the page is loaded again and again.
-    const late = await fail('c')
-    early.end()
-    await early.failed
-    await vi.waitFor(() => expect(created).toHaveBeenCalledTimes(2), 10_000)
-    await new Promise((resolve) => setTimeout(resolve, 50))
-    late.end()
-    await late.failed
-    await new Promise((resolve) => setTimeout(resolve, 50))
-    expect(created).toHaveBeenCalledTimes(2)
+  it('a partial that is missing for a moment and reported as edited is found', async () => {
+    const using = (styles: string) => component(`template: '', styleUrls: [${styles}]`)
+    const { code, create, edit, names, path, hold } = await startSlow(using("'./a.scss'"))
+    expect(await code('/a.ts')).toContain('left: 1px')
+    unlinkSync(path('_partial.scss'))
+    await create('other.txt', '')
+    await edit('a.scss', '@use "./partial"; .b { left: partial.$left }')
+    writeFileSync(path('b.css'), '')
+    await edit('a.ts', using("'./a.scss', './b.css'"))
+    const { isStarted, end } = hold()
+    const failed = expect(code('/a.ts')).rejects.toThrow('./partial')
+    await isStarted
+    await edit('_partial.scss', '$left: 2px;')
+    end()
+    await failed
+    await vi.waitFor(() => expect(names()).toContain('full-reload'), 10_000)
+    expect(await code('/a.ts')).toContain('left: 2px')
+  })
+
+  // There, a style is a module of its own. Vite does not know yet what that is made of.
+  it('a file that is saved reloads a page that has a new style in JIT mode', async () => {
+    let started = () => {}
+    let end = () => {}
+    const wait = new Promise<void>((resolve) => (end = resolve))
+    const isStarted = new Promise<void>((resolve) => (started = resolve))
+    const { edit, jitResource, names } = await start(
+      {
+        'a.ts': component("template: '', styleUrl: './a.scss'"),
+        'a.scss': '@use "./partial"; .a { top: wait(0); left: partial.$left }',
+        '_partial.scss': '$left: 1px;',
+      },
+      { jit: true },
+      {
+        css: {
+          preprocessorOptions: {
+            scss: {
+              functions: {
+                'wait($value)': async ([value]) => {
+                  started()
+                  await wait
+                  return value!
+                },
+              },
+            },
+          },
+        },
+      },
+    )
+    const first = jitResource()
+    await isStarted
+    expect(await edit('_partial.scss', '$left: 2px;')).toEqual([])
+    end()
+    expect(await first).toContain('left: 1px')
+    await vi.waitFor(() => expect(names()).toEqual(['full-reload']), 10_000)
+    expect(await jitResource()).toContain('left: 2px')
+
+    // Vite knows it now. The error is not in the partial.
+    for (const [content, result] of [
+      ['$right: 1px;', 'Undefined variable'],
+      ['$left: 3px;', 'left: 3px'],
+    ] as const) {
+      expect(await edit('_partial.scss', content)).toEqual(['full-reload'])
+      expect(await jitResource().catch(({ message }: Error) => message)).toContain(result)
+    }
+  })
+
+  // Only the preprocessor knows which file it did not find.
+  it('a partial that is deleted, and created and not reported, is found', async () => {
+    const using = (styles: string) => component(`template: '', styleUrls: [${styles}]`)
+    const { code, edit, names, path, remove, hold } = await startSlow(using("'./a.scss'"))
+    vi.spyOn(console, 'warn').mockImplementation(() => {})
+    expect(await code('/a.ts')).toContain('left: 1px')
+    expect(await remove('_partial.scss')).toEqual([UPDATE])
+    writeFileSync(path('b.css'), '')
+    await edit('a.ts', using("'./a.scss', './b.css'"))
+    const { isStarted, end } = hold()
+    const failed = expect(code('/a.ts')).rejects.toThrow('./partial')
+    await isStarted
+    writeFileSync(path('_partial.scss'), '$left: 2px;')
+    end()
+    await failed
+    await vi.waitFor(() => expect(names()).toContain('full-reload'), 10_000)
+    expect(await code('/a.ts')).toContain('left: 2px')
   })
 
   it('a file that cannot be read is no reason to compile it again', async () => {
