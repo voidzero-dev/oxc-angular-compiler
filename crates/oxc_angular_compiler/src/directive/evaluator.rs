@@ -2262,6 +2262,7 @@ impl<'a> Value<'a> {
             Value::Builtin(Builtin::ArraySlice(items) | Builtin::ArrayConcat(items)) => {
                 items.iter().fold(1u32, |sum, item| sum.saturating_add(item.weight()))
             }
+            Value::String(text) => u32::try_from(text.len() / 16).map_or(u32::MAX, |size| size + 1),
             _ => 1,
         }
     }
@@ -2432,7 +2433,8 @@ const MAX_ALIASES: u16 = 64;
 const MAX_DEPTH: u16 = 500;
 
 /// Bounds the total work of one evaluator: values that grow exponentially
-/// (`const B = [...A, ...A]`, recursive calls) become dynamic instead of hanging.
+/// (`const B = [...A, ...A]`, `const B = A + A`, recursive calls) become dynamic
+/// instead of hanging or taking all memory.
 const FUEL: u32 = 1 << 22;
 
 /// Parameter bindings of the function being evaluated, or the members of the
@@ -2677,6 +2679,11 @@ impl<'s, 'a> Evaluator<'s, 'a> {
         }
     }
 
+    /// `value`, a copy of one that can be read again, for what it takes of the fuel.
+    fn copy(&self, value: Value<'a>) -> Value<'a> {
+        if self.spend(value.weight()) { value } else { Value::Dynamic }
+    }
+
     /// Use up `amount` of the fuel; `false` once it has run out.
     fn spend(&self, amount: u32) -> bool {
         let left = self.fuel.get();
@@ -2780,7 +2787,7 @@ impl<'s, 'a> Evaluator<'s, 'a> {
                         (Expression::Identifier(id), None) if p.shorthand => {
                             let name = id.name.as_str();
                             match frame.bindings.get(name) {
-                                Some(binding) => binding.value.clone(),
+                                Some(binding) => self.copy(binding.value.clone()),
                                 None => match self.slot(frame.block, name) {
                                     Some(slot) => self.stored(slot, depth),
                                     // An import has no value declaration for
@@ -3028,7 +3035,7 @@ impl<'s, 'a> Evaluator<'s, 'a> {
                 // analyzable through the parameter's name (ngtsc wraps it in
                 // a dynamic value for that identifier).
                 Value::Function(_) => Value::Dynamic,
-                value => value.clone(),
+                value => self.copy(value.clone()),
             };
         }
         let scope = self.consts.scope();
@@ -3056,7 +3063,7 @@ impl<'s, 'a> Evaluator<'s, 'a> {
                         .and_then(|resolver| resolver.resolve(import.module, imported))
                     {
                         Some(StaticValue::Reference(target)) => Some(target),
-                        Some(value) => return value.to_value(name),
+                        Some(value) => return self.copy(value.to_value(name)),
                         None => None,
                     };
                     let declared = if imported == "default" { name } else { imported };
@@ -3785,7 +3792,7 @@ impl<'s, 'a> Evaluator<'s, 'a> {
                     .and_then(|resolver| resolver.resolve(specifier, &key_str()))
                 {
                     Some(StaticValue::Reference(target)) => Some(target),
-                    Some(value) => return value.to_value(&key_str()),
+                    Some(value) => return self.copy(value.to_value(&key_str())),
                     None if self
                         .resolver()
                         .is_some_and(|resolver| resolver.lacks(specifier, &key_str())) =>
@@ -5024,4 +5031,50 @@ fn transform_param_type<'a>(
     };
     let ty = printer.print(ty);
     (!printer.other_module).then_some(ty)
+}
+
+#[cfg(test)]
+mod tests {
+    use oxc_allocator::Allocator;
+    use oxc_ast::ast::Statement;
+    use oxc_parser::Parser;
+    use oxc_span::SourceType;
+
+    use super::Evaluator;
+    use crate::directive::collect_string_consts;
+
+    /// The value of the last statement of `source`, a variable, read with `fuel`.
+    fn value_of(source: &str, fuel: u32) -> (String, u32) {
+        let allocator = Allocator::default();
+        let program = Parser::new(&allocator, source, SourceType::ts()).parse().program;
+        let consts = collect_string_consts(&allocator, &program);
+        let evaluator = Evaluator::new(&consts);
+        evaluator.fuel.set(fuel);
+        let Some(Statement::VariableDeclaration(last)) = program.body.last() else {
+            panic!("{source}")
+        };
+        let value = evaluator.evaluate(last.declarations[0].init.as_ref().unwrap());
+        let text = if value.is_dynamic() { "dynamic".to_string() } else { value.describe() };
+        (text, evaluator.fuel.get())
+    }
+
+    /// A copy of a value takes as much of the fuel as the value is large: one that doubles with
+    /// each step doesn't take all memory.
+    #[test]
+    fn values_that_double_come_to_an_end() {
+        let strings: String =
+            (1..60).map(|i| format!("const v{i} = v{0} + v{0};", i - 1)).collect();
+        for source in [
+            "function f(a) { return f([a, a]); } const v = f(1);",
+            "function f(a) { return f({ a, b: a }); } const v = f(1);",
+            "function f(a) { return f(a + a); } const v = f('x');",
+            &format!("const v0 = 'x';{strings} const v = v59;"),
+        ] {
+            assert_eq!(value_of(source, 1 << 12), ("dynamic".to_string(), 0), "{source}");
+        }
+        let (text, left) =
+            value_of("function f(a) { return [a, a]; } const v = f(['x']);", 1 << 12);
+        assert_eq!(text, "[Array, Array]");
+        assert!(left > 4000, "{left}");
+    }
 }
