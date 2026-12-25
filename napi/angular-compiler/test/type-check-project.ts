@@ -34,7 +34,11 @@ export function createProject(files: Record<string, string> = {}): TypeCheckProj
     rmSync(directory, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 }),
   )
   cpSync(join(import.meta.dirname, 'fixtures/type-check'), directory, { recursive: true })
-  symlinkSync(join(packageDirectory, 'node_modules'), join(directory, 'node_modules'), 'junction')
+  // Not a link to `node_modules`: the links in there are relative, and Windows follows those from
+  // the place of the junction that leads to them. `ngc` finds nothing there either.
+  const core = 'node_modules/@angular/core'
+  mkdirSync(join(directory, dirname(core)), { recursive: true })
+  symlinkSync(realpathSync.native(join(packageDirectory, core)), join(directory, core), 'junction')
   const root = directory.replaceAll('\\', '/')
   const project: TypeCheckProject = {
     root,

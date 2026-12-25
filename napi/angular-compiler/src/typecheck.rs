@@ -434,8 +434,10 @@ mod tests {
     #[test]
     fn has_the_licenses_of_tsrs() {
         let package = Path::new(env!("CARGO_MANIFEST_DIR"));
+        // Only the crates of this platform have to be there offline.
+        let platform = "--filter-platform=host-tuple";
         let output = Command::new(env!("CARGO"))
-            .args(["metadata", "--format-version=1", "--offline", "--locked"])
+            .args(["metadata", "--format-version=1", "--offline", "--locked", platform])
             .current_dir(package)
             .output()
             .unwrap();
