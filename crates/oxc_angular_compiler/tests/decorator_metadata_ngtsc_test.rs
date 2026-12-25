@@ -840,8 +840,7 @@ fn evaluation_is_bounded() {
         }
         source + &class(&format!("X{}", n - 1))
     };
-    let unreadable =
-        "Failed to resolve @Directive.inputs to an array Value could not be determined statically.";
+    let overflow = "RangeError: Maximum call stack size exceeded";
     let cases = [
         // Long chains are evaluated one link at a time.
         (chain(3000, &|prev| format!("X{prev}")), None),
@@ -864,19 +863,16 @@ fn evaluation_is_bounded() {
             None,
         ),
         // Cycles and recursion.
-        (format!("{header}const A: any = B;\nconst B: any = A;\n{}", class("A")), Some(unreadable)),
-        (
-            format!("{header}function f(): any {{ return f(); }}\n{}", class("f()")),
-            Some(unreadable),
-        ),
+        (format!("{header}const A: any = B;\nconst B: any = A;\n{}", class("A")), Some(overflow)),
+        (format!("{header}function f(): any {{ return f(); }}\n{}", class("f()")), Some(overflow)),
         (
             format!(
                 "{header}function f(x: any): any {{ return x ? f(x) : f(x); }}\n{}",
                 class("f(1)")
             ),
-            Some(unreadable),
+            Some(overflow),
         ),
-        (format!("{header}class U {{ static a: any = U.a; }}\n{}", class("U.a")), Some(unreadable)),
+        (format!("{header}class U {{ static a: any = U.a; }}\n{}", class("U.a")), Some(overflow)),
         (format!("{header}enum E {{ A = E.A }}\n{}", class("[`${E.A}`]")), None),
         // ... also where a spread argument's elements were written.
         (

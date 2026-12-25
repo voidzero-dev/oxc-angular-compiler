@@ -286,6 +286,52 @@ fn jit_mode_tells_only_what_fails_at_run_time() {
     }
 }
 
+/// ngtsc stops at the first value that doesn't end, before it can look at what it reads.
+#[test]
+fn a_value_that_needs_itself_is_one_error_for_each_decorator() {
+    let circle = "const L: any = [...L, D];";
+    let two = "const L: any = [...M, D]; const M: any = [...L];";
+    for (declarations, classes, places) in [
+        (circle, "@Component({template: '', imports: L}) class A {}", &["L"][..]),
+        (circle, "@Component({template: '', imports: [L, D]}) class A {}", &["[L, D]"]),
+        (two, "@Component({template: '', imports: [L, M]}) class A {}", &["[L, M]"]),
+        (circle, "@Component({template: '', imports: L, providers: L}) class A {}", &["L"]),
+        (circle, "@Component({template: '', deferredImports: L}) class A {}", &["L"]),
+        (circle, "@Component({template: '', hostDirectives: L}) class A {}", &["L"]),
+        (circle, "@Component({template: '', schemas: L}) class A {}", &["L"]),
+        (circle, "@NgModule({imports: L, exports: L, declarations: L}) class A {}", &["L"]),
+        (circle, "@Directive({inputs: L}) class A { @Input(L) a: any; }", &["L"]),
+        (circle, "@Pipe({name: L}) class A {}", &["L"]),
+        (
+            circle,
+            "@Component({template: '', imports: L}) class A {}\n\
+             @Component({template: '', imports: [L]}) class B {}",
+            &["L", "[L]"],
+        ),
+        (
+            "function f(): any { return [...f(), D]; }",
+            "@Component({template: '', imports: f()}) class A {}",
+            &["f()"],
+        ),
+    ] {
+        let source = format!(
+            "{IMPORTS}@Directive({{selector: '[d]'}}) class D {{}}\n{declarations}\n{classes}\n"
+        );
+        for compilation_mode in [CompilationMode::Full, CompilationMode::Partial] {
+            let options = TransformOptions { compilation_mode, ..Default::default() };
+            let allocator = Allocator::default();
+            let result = transform_angular_file(&allocator, "a.ts", &source, Some(&options), None);
+            let found: Vec<_> = result
+                .diagnostics
+                .iter()
+                .map(|d| (d.message.as_ref(), d.labels[0].span().source_text(&source)))
+                .collect();
+            let expected: Vec<_> = places.iter().map(|place| (RANGE_ERROR, *place)).collect();
+            assert_eq!(found, expected, "{source}");
+        }
+    }
+}
+
 /// Unoptimized, the default of a parameter needs a larger stack than the others.
 #[test]
 fn a_parameter_that_needs_itself_is_an_error() {

@@ -418,24 +418,32 @@ pub(super) fn outside_call<'a>(
     Some((call, OutsideCall::read(call, modules, consts)?))
 }
 
-/// An error for each class of `classes` that has none in `diagnostics` yet and whose decorators give
-/// a value that needs itself, as in `const A = [...A]`. ngtsc ends with this error there.
+/// Adds an error for each class that has a value that needs itself, as in `const A = [...A]`, in a
+/// decorator, and none yet. ngtsc ends with this error there, before it can look at what it reads.
+pub(super) fn report_circular(
+    diagnostics: &mut std::vec::Vec<OxcDiagnostic>,
+    program: &Program<'_>,
+    consts: &StringConsts<'_>,
+) {
+    let found = consts.take_circular();
+    if !found.is_empty() {
+        add_circular_errors(&found, diagnostics, &declared_classes(program));
+    }
+}
+
 #[cold]
-fn circular_errors(
+fn add_circular_errors(
     found: &[Span],
-    diagnostics: &[OxcDiagnostic],
+    diagnostics: &mut std::vec::Vec<OxcDiagnostic>,
     classes: &[DeclaredClass<'_, '_>],
-) -> std::vec::Vec<OxcDiagnostic> {
-    let has_error = |around: Span| {
-        diagnostics.iter().filter(|diagnostic| diagnostic.severity == Severity::Error).any(
-            |error| {
-                let mut spans = error.labels.iter().map(oxc_diagnostics::LabeledSpan::span);
-                spans.any(|span| around.contains_inclusive(span))
-            },
-        )
+) {
+    let is_error_in = |diagnostic: &OxcDiagnostic, around: Span| {
+        let mut spans = diagnostic.labels.iter().map(oxc_diagnostics::LabeledSpan::span);
+        diagnostic.severity == Severity::Error && spans.any(|span| around.contains_inclusive(span))
     };
-    let mut reported: std::vec::Vec<Span> = std::vec::Vec::new();
-    let mut errors = std::vec::Vec::new();
+    // A part of a value that the file declares elsewhere is of a decorator that needs the value,
+    // for which it is found too.
+    let mut circles = std::vec::Vec::new();
     for span in found {
         let around = classes
             .iter()
@@ -446,32 +454,24 @@ fn circular_errors(
             })
             .filter(|class| class.contains_inclusive(*span))
             .min_by_key(|class| class.size());
-        let around = around.unwrap_or(*span);
-        if !reported.contains(&around) && !has_error(around) {
-            reported.push(around);
-            errors.push(
+        if let Some(around) = around {
+            circles.push((around, *span));
+            let code = Some(ErrorCode::ValueHasWrongType.as_str());
+            diagnostics
+                .retain(|error| error.code.number.as_deref() != code || !is_error_in(error, *span));
+        }
+    }
+    for (around, span) in circles {
+        if !diagnostics.iter().any(|diagnostic| is_error_in(diagnostic, around)) {
+            diagnostics.push(
                 OxcDiagnostic::error(MAX_CALL_STACK_ERROR)
                     .with_help(
                         "The value of this expression can't be told: a constant, function or class \
                          that it names needs its own value.",
                     )
-                    .with_label(*span),
+                    .with_label(span),
             );
         }
-    }
-    errors
-}
-
-/// Adds [`circular_errors`] for what the evaluators of the file have found.
-pub(super) fn report_circular(
-    diagnostics: &mut std::vec::Vec<OxcDiagnostic>,
-    program: &Program<'_>,
-    consts: &StringConsts<'_>,
-) {
-    let found = consts.take_circular();
-    if !found.is_empty() {
-        let errors = circular_errors(&found, diagnostics, &declared_classes(program));
-        diagnostics.extend(errors);
     }
 }
 

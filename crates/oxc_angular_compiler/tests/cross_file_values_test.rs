@@ -656,7 +656,7 @@ import df from './d';
 }
 
 /// Only the part that's read has to be known. ngtsc rejects each of these with
-/// the same text (it runs out of stack for `loop(1)`).
+/// the same text.
 #[test]
 fn unknown_parts_of_imported_values_are_reported() {
     let dir = TempDir::new().unwrap();
@@ -672,7 +672,7 @@ fn unknown_parts_of_imported_values_are_reported() {
         ("K.make", "selector must be a string Value is a reference to 'make'."),
         ("K.make('a')", "selector must be a string Value is of type '{ sel: string; k: string }'."),
         // Two functions that call each other come to an end.
-        ("loop(1)", "selector must be a string Value could not be determined statically."),
+        ("loop(1)", "RangeError: Maximum call stack size exceeded"),
     ] {
         let result = transform(
             &dir,
@@ -1223,7 +1223,7 @@ fn a_value_that_needs_a_larger_stack_is_told() {
             }
             Err(result) => assert_eq!(
                 error_messages(&result),
-                "selector must be a string Value could not be determined statically.",
+                "RangeError: Maximum call stack size exceeded",
                 "{link}"
             ),
         }
