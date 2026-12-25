@@ -235,9 +235,16 @@ impl<'a> ImportsCheck<'_, 'a> {
                 ArrayExpressionElement::Elision(elision) => Node { span: elision.span, expr: None },
                 element => element.to_expression().into(),
             });
-            let value = match value {
-                Value::Forward(class) => class,
-                value => value,
+            let (value, source) = match value {
+                Value::Forward(class) => {
+                    let call = source.map(|source| self::source(source, self.consts));
+                    let forward = call.and_then(|call| match call {
+                        Expression::CallExpression(call) => forward_ref_target(call, self.consts),
+                        _ => None,
+                    });
+                    (&**class, forward)
+                }
+                value => (value, source),
             };
             self.trail.indices.push(index);
             let call = source.and_then(|source| outside_call(value, source, true, self.consts));

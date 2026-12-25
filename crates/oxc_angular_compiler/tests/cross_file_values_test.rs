@@ -626,6 +626,52 @@ export function mine(p: any): any {{ return p; }}
     }
 }
 
+/// ngtsc reads what is in `forwardRef` before it asks what an import is.
+#[test]
+fn calls_in_a_forward_ref_of_imports_are_read() {
+    let dir = TempDir::new().unwrap();
+    create_test_file(
+        dir.path(),
+        "node_modules/@angular/core/index.d.ts",
+        "export declare interface Type<T> extends Function { new (...args: any[]): T; }
+export declare function forwardRef(fn: () => any): Type<any>;
+",
+    );
+    create_test_file(
+        dir.path(),
+        "app/lib.ts",
+        "export function own(p: any): any { return p; }
+export function wrap(p: any): any { return [p]; }
+export declare function outside(p: any): any;
+",
+    );
+    for (imports, message) in [
+        ("[forwardRef(() => own(Local))]", ""),
+        ("[(forwardRef(() => lib.own(Local)))]", ""),
+        ("[forwardRef(() => mine(Local))]", ""),
+        ("[forwardRef(() => wrap(Local))]", ""),
+        ("[LATE]", ""),
+        (
+            "[forwardRef(() => outside(Local))]",
+            "'imports' must be an array of components, directives, pipes, or NgModules. Value \
+             could not be determined statically.",
+        ),
+    ] {
+        let source = format!(
+            "import {{ Component, Directive, forwardRef }} from '@angular/core';
+import {{ own, wrap, outside }} from './lib';
+import * as lib from './lib';
+export function mine(p: any): any {{ return p; }}
+@Directive({{ selector: '[l]' }}) export class Local {{}}
+const LATE = forwardRef(() => own(Local));
+@Component({{ template: '<b l></b>', imports: {imports} }}) export class A {{}}
+"
+        );
+        let result = transform(&dir, &source, &resolve_options());
+        assert_eq!(error_messages(&result), message, "{imports}");
+    }
+}
+
 /// Only the part that's read has to be known. ngtsc rejects each of these with
 /// the same text (it runs out of stack for `loop(1)`).
 #[test]
