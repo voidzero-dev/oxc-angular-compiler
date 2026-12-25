@@ -421,15 +421,12 @@ impl<'a> DecoratedClass<'_, '_, '_, 'a> {
         }
     }
 
-    /// Providers. A value of another file in them does not make the class wait for it: no template
-    /// depends on them.
+    /// Providers. No template depends on what is computed in them with a value of another file, but
+    /// upstream evaluates it, and it can need itself.
     fn providers(&mut self, field: &str) -> Option<Evaluated> {
-        let is_pending = self.is_pending;
         let providers = self.field(field)?;
         let providers = self.reader.values.evaluate_strictly(providers, self.scope);
-        let providers = self.settled(providers);
-        self.is_pending = is_pending;
-        Some(providers)
+        Some(self.settled(providers))
     }
 
     /// `extractSchemas`. `None` if there are none, or one is no schema.
