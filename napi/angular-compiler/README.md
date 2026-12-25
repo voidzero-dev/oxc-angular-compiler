@@ -468,6 +468,13 @@ would lack the linker, `ngServerMode` and the other defines. Other dependencies
 stay external, unless you set `ssr.noExternal`. An entry of `ssr.external` wins.
 In Vitest, the plugin sets neither: use `test.server.deps.inline` there.
 
+The file with the `AngularAppEngine`, `AngularNodeAppEngine` or `CommonEngine` of
+`@angular/ssr` first loads what the CLI's `polyfills.server.mjs` has: `zone.js/node`
+(`zone.js` when Rolldown's `platform` is not `node`), unless the app is
+[zoneless](#zonejs-and-asyncawait), and `@angular/platform-server/init`, which defines
+the DOM types, such as `HTMLElement`. An app with `$localize` imports
+`@angular/localize/init` itself, in `src/server.ts` as in `src/main.ts`.
+
 ### `src/server.ts` in the dev server
 
 Like `ng serve`, `vite` renders the pages of the app with its server: the

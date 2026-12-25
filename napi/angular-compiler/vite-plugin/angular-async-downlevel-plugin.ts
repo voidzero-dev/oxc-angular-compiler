@@ -67,7 +67,7 @@ export function asyncDownlevelPlugin({
   // which every hook then uses.
   let downlevelAsync = false
   let logger: Logger | undefined
-  const decide = (root: string) => !(zoneless ?? !isZoneJsInstalled(root))
+  const decide = (root: string) => usesZoneJs(zoneless, root)
   const packageTypes = createPackageTypeResolver()
   // Package files that failed to parse, warned about once.
   const warned = new Set<string>()
@@ -296,10 +296,14 @@ function viteRoot(userConfig: UserConfig): string {
   }
 }
 
+/** Without an explicit `zoneless`, an app that has zone.js installed is taken to use it. */
+export function usesZoneJs(zoneless: boolean | undefined, root: string): boolean {
+  return !(zoneless ?? !isZoneJsInstalled(root))
+}
+
 /**
- * Without an explicit `zoneless`, an app that has zone.js installed is taken to use it. Looked up
- * in `node_modules` rather than with `require.resolve`, which also follows `NODE_PATH` (set by
- * pnpm to its hoisted store).
+ * Looked up in `node_modules` rather than with `require.resolve`, which also follows `NODE_PATH`
+ * (set by pnpm to its hoisted store).
  */
 function isZoneJsInstalled(root: string): boolean {
   if (process.versions['pnp']) {

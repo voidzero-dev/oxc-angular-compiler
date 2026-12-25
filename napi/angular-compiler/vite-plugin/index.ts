@@ -4221,6 +4221,7 @@ function pluginsOfBuild(options: PluginOptions, shared: SharedState): Plugin[] {
       inlineCriticalCss: options.inlineCriticalCss,
       outputMode: options.outputMode,
       prerender: options.prerender,
+      zoneless: options.zoneless,
     }),
     asyncDownlevelPlugin({
       zoneless: options.zoneless,
