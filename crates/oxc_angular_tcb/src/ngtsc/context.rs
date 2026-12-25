@@ -4,7 +4,7 @@
 
 use oxc_angular_binder::changes::Change;
 use oxc_angular_project::ids::{ClassId, FileId};
-use oxc_angular_project::registry::EmitInto;
+use oxc_angular_project::registry::{EmitInto, check_file_in_place_of};
 use rustc_hash::{FxHashMap, FxHashSet};
 
 use super::check_file::{Block, CheckFile};
@@ -309,7 +309,10 @@ impl<'t, 'a, 'r: 't> TypeCheckContext<'t, 'a, 'r> {
                 let mut import_manager =
                     std::mem::replace(&mut self.files[pending].file.import_manager, imports);
                 let text = self.execute_operations(context_file, ops, &mut import_manager);
-                self.files[pending].file.set_source_content(text);
+                // ngtsc replaces the source with these operations by the check file.
+                if check_file_in_place_of(self.services.emitter.path(*file)).is_none() {
+                    self.files[pending].file.set_source_content(text);
+                }
             }
         }
         let emitter = self.services.emitter;

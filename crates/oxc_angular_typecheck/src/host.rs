@@ -73,6 +73,8 @@ impl Host for ProgramHost {
             .find_map(|mode| program.get_resolved_module(file, specifier, mode))
             .filter(|resolved| resolved.is_resolved())
             .map(|resolved| resolved.resolved_file_name.to_string())
+            // JavaScript without types can be found, but be no file of the program.
+            .filter(|name| program.get_source_file(name).is_some())
     }
 
     fn global(&self, name: &str) -> Option<GlobalValue> {

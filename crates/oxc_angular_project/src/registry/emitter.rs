@@ -9,8 +9,21 @@ use std::borrow::Cow;
 use super::Registry;
 use crate::ids::{ClassId, FileId};
 use crate::project::SymbolKind;
-use crate::record::{Root, SymbolRef};
+use crate::record::{ClassRecord, Root, SymbolRef};
 use crate::reference::{Owner, Reference};
+
+/// The path of a check file that ngtsc gives the path of its source: that of a `.mts`, `.cts` or
+/// JavaScript file (`TypeCheckShimGenerator.shimPath`). `None` for a source with another path for
+/// it.
+///
+/// In ngtsc's program for the check files it takes the place of the source. So its classes have no
+/// type there, neither for its own blocks nor for those of other files, and nothing that depends on
+/// such a type is an error. Here there is one program, so it gets a path of its own, and every
+/// check file imports it from there.
+pub fn check_file_in_place_of(source: &str) -> Option<String> {
+    let has_other_path = source.ends_with(".ts") || source.ends_with(".tsx");
+    (!has_other_path).then(|| format!("{source}.ngtypecheck.ts"))
+}
 
 /// The file that the code is written into.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -189,6 +202,8 @@ impl<'p> Registry<'p> {
         let project = self.project();
         let context = into.file();
         let (origin, path) = (project.path(context), project.path(target.file));
+        let in_place = matches!(into, EmitInto::CheckFile(_)).then(|| self.in_place_of(target));
+        let in_place = in_place.flatten();
         let root_dirs = &project.options().root_dirs;
         let mut module = None;
         if !root_dirs.is_empty() {
@@ -203,14 +218,25 @@ impl<'p> Registry<'p> {
                     if origin == target_path && matches!(into, EmitInto::SourceFile(_)) {
                         return Err(format!("Unable to write a reference to {}.", target.name));
                     }
-                    module = Some(relative_import(origin, target_path));
+                    let in_place =
+                        in_place.as_deref().and_then(|path| logical_path(root_dirs, path));
+                    module = Some(relative_import(origin, in_place.unwrap_or(target_path)));
                 }
             }
         }
         let name = self.exported_name(target, target.file);
         let name = name.ok_or_else(|| format!("The symbol is not exported from {path}."))?;
+        let path = in_place.as_deref().unwrap_or(path);
         let module = module.unwrap_or_else(|| relative_import(origin, path));
         Ok(Emitted::Imported { module: Cow::Owned(module), name })
+    }
+
+    /// The check file that other check files get instead of the file of the target. Only a file with
+    /// a component has one.
+    fn in_place_of(&self, target: &Target<'p>) -> Option<String> {
+        let path = check_file_in_place_of(self.project().path(target.file))?;
+        let mut classes = self.project().classes(target.file);
+        classes.any(|class| has_component(self.class(class))).then_some(path)
     }
 
     /// Refers to something by an absolute specifier that a file has (`AbsoluteModuleStrategy`).
@@ -261,6 +287,10 @@ impl<'p> Registry<'p> {
             })
         })
     }
+}
+
+fn has_component(class: &ClassRecord) -> bool {
+    class.directive.as_ref().is_some_and(|directive| directive.component.is_some())
 }
 
 /// Whether a path is that of a declaration file.

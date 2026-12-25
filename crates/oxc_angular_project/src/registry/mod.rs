@@ -55,7 +55,7 @@ pub use component_scope::{
     ComponentScope, Deferral, Dependency, DependencyKind, SelectorlessScope, StandaloneScope,
 };
 pub use cycles::NeededImport;
-pub use emitter::{EmitInto, Emitted, ImportFlags};
+pub use emitter::{EmitInto, Emitted, ImportFlags, check_file_in_place_of};
 pub use errors::TemplateErrors;
 pub use host_directives::{HostDirective, MatchedHostDirective};
 pub use lists::{ClassList, DirectiveLists, NgModuleLists};
