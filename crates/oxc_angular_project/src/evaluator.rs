@@ -25,11 +25,12 @@ use crate::record::{
 use crate::reference::{Owner, Reference};
 use crate::sources::values::{ForwardRefs, array_index, from_primitive, has_open};
 
-/// How many constants, static members and functions are followed, each from the one before. So many
-/// are too many for the stack of upstream too.
+/// How many constants, static members and functions are followed, each from the one before. What
+/// needs more is taken for something that needs itself. Upstream has the stack for about 1,000.
 const MAX_ENTERED: u32 = 500;
 
-/// How deep the operands of operations and the elements of arrays are followed.
+/// How deep the operands of operations and the elements of arrays are followed. What is deeper only
+/// as it is written has no value.
 const MAX_DEPTH: u32 = 2000;
 
 /// How many values one evaluation looks at. Lists that have another one twice, and so on, would
@@ -335,6 +336,9 @@ impl<'p> Evaluator<'p> {
 
     fn value(&mut self, value: &Value, context: Context<'_, 'p>) -> Resolved<'p> {
         self.steps = self.steps.saturating_add(1);
+        if self.depth > MAX_DEPTH && self.entered > 1 {
+            return self.never_ends();
+        }
         if self.is_circular || self.steps > MAX_STEPS || self.depth > MAX_DEPTH {
             return Resolved::Dynamic(None);
         }
