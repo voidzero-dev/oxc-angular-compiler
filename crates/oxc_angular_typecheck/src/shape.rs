@@ -345,6 +345,10 @@ impl Parts {
 
     fn add_import(&mut self, node: P<Node>) -> Option<()> {
         let import = node.as_import_declaration();
+        // `import { a } from b.c`, while it is typed: TypeScript parses any expression there.
+        if import.module_specifier.kind() != Kind::StringLiteral {
+            return None;
+        }
         let mut names = Vec::new();
         if let Some(clause) = import.import_clause {
             names.extend(clause.name().and_then(identifier));

@@ -372,6 +372,8 @@ fn change_source(random: &mut Random, text: &str, other: &str) -> Option<String>
                 "export class Added { private added = 1; }\n",
                 "// @ts-nocheck\n",
                 "/// <reference types=\"added\" />\n",
+                "import { added } from added.more;\n",
+                "import type { added } from",
                 "\u{feff}",
                 "export {};\n",
             ]);
@@ -1001,6 +1003,68 @@ export class Main { name: string = some; count: number = later; }
     watched.follow("no sources", &sources);
     watched.write("src/main.ts", main);
     expect_codes(&watched.follow("one again", &["src/main.ts"]), &["TS2307"], &[]);
+}
+
+/// The packages of these tests, and a tsconfig that uses them for all files in `src`.
+fn tsconfig_with_packages() -> String {
+    let packages = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../oxc_angular_project/tests/fixtures/packages");
+    format!(
+        r#"{{ "compilerOptions": {{ "strict": true, "skipLibCheck": true, "types": [], "lib": ["es2022", "dom"],
+            "module": "es2022", "moduleResolution": "bundler", "experimentalDecorators": true,
+            "paths": {{ "@angular/*": ["{}/@angular/*"] }} }}, "include": ["src"],
+            "angularCompilerOptions": {{ "strictTemplates": true }} }}"#,
+        cases::real_path(&packages)
+    )
+}
+
+/// A line that is saved before it is finished. TypeScript takes any expression for the name of a
+/// module.
+#[test]
+fn follows_imports_while_they_are_typed() {
+    let rest = "\nexport class Main { name: string = 1; }\nexport const main = b;\n";
+    let text = |import: &str| format!("{import}{rest}");
+    let finished = "import { b } from './b';";
+    let mut watched = Watched::new(
+        "imports",
+        &[
+            ("tsconfig.json", &tsconfig_with_packages()),
+            ("src/main.ts", &text(finished)),
+            ("src/b.ts", "export const b = 1;\n"),
+            ("src/user.ts", "import { main } from './main';\nexport const user: string = main;\n"),
+        ],
+    );
+    for import in [
+        "import",
+        "import { b",
+        "import { b }",
+        "import { b } from",
+        "import { b } from ./b",
+        "import { b } from b.c",
+        "import { b } from b/c",
+        "import { b } from b/c;",
+        "import type { b } from b.c;",
+        "import b from ({});",
+        "import * as b from require('./b');",
+        "import { b } from `./b`;",
+        "import { b } from './b",
+        "import from './b';",
+        "import b.c;",
+        "import './b' + b;",
+        "export { b } from b.c;",
+        "export * from b.c;",
+        "import b = require(b.c);",
+        "import('./b' + b);",
+    ] {
+        watched.write("src/main.ts", text(import));
+        watched.follow(import, &["src/main.ts"]);
+        // Another change before the line is finished.
+        watched.write("src/main.ts", text(import) + "// more\n");
+        watched.follow(&format!("{import} (again)"), &["src/main.ts"]);
+        watched.write("src/main.ts", text(finished));
+        let found = watched.follow(&format!("{import} (finished)"), &["src/main.ts"]);
+        assert_eq!(found.matches("TS2322").count(), 2, "{import}\n{found}");
+    }
 }
 
 /// Errors in the options end the compilation, so that nothing else is known when a file goes.
