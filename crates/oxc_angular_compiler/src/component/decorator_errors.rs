@@ -633,10 +633,15 @@ impl<'a> ReadList<'_, 'a> {
         value.wrong_type_error(&self.message(expected), span, self.consts.scope())
     }
 
-    /// The same for `name`, which another file declares. ngtsc reports it there.
+    /// The same for `name`, which another file declares (`"default"` for a class without a name).
+    /// ngtsc reports it there.
     fn no_class_error(&self, name: &str, span: Span) -> FatalError {
         let message = self.message("a class");
-        let message = format!("{message} Value is a reference to '{name}'.");
+        let value = match name {
+            "default" => "an anonymous declaration".to_string(),
+            name => format!("'{name}'"),
+        };
+        let message = format!("{message} Value is a reference to {value}.");
         FatalError::new(ErrorCode::ValueHasWrongType, message, span)
     }
 

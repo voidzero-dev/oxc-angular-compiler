@@ -2156,6 +2156,16 @@ impl<'a> Value<'a> {
         }
     }
 
+    /// Whether this is a class or function of another file that has no name there.
+    pub(crate) fn is_nameless_import(&self) -> bool {
+        #[cfg(feature = "cross_file_elision")]
+        return self
+            .foreign()
+            .is_some_and(|target| !target.path.is_empty() && target.declared_name().is_none());
+        #[cfg(not(feature = "cross_file_elision"))]
+        false
+    }
+
     /// Whether the value is another module as an object of its exports.
     fn is_foreign_module(&self) -> bool {
         #[cfg(feature = "cross_file_elision")]

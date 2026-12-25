@@ -419,10 +419,13 @@ impl Inner {
         let is_typescript = path
             .extension()
             .is_some_and(|extension| ["ts", "tsx", "mts", "cts"].iter().any(|ts| extension == *ts));
-        if !is_typescript || decl.name == "default" {
+        if !is_typescript {
             return None;
         }
         self.parsed_file(&decl.file)?.with(|_, program, consts| {
+            if decl.name == "default" {
+                return has_nameless_default_class(program).then_some(Undeclared::NoClass);
+            }
             let Some(class) = find_class(program, &decl.name) else {
                 return is_opaque_value(program, &decl.name).then_some(Undeclared::NoClass);
             };
@@ -506,9 +509,18 @@ impl Inner {
     }
 }
 
+/// Whether `program` has an `export default class {}`, which ngtsc takes for no class.
+fn has_nameless_default_class(program: &Program<'_>) -> bool {
+    program.body.iter().any(|statement| {
+        matches!(statement, Statement::ExportDefaultDeclaration(decl)
+            if matches!(&decl.declaration, ExportDefaultDeclarationKind::ClassDeclaration(class)
+                if class.id.is_none()))
+    })
+}
+
 /// A declaration that has no scope to read.
 enum Undeclared {
-    /// A variable with neither a value nor a type that tells one.
+    /// A class without a name, or a variable with neither a value nor a type that tells one.
     NoClass,
     /// A class without an Angular decorator, or a field of a compiled one.
     Undecorated,

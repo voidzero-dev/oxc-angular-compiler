@@ -177,7 +177,7 @@ fn older_versions_report_at_the_outermost_list() {
             [no_providers("[M, LIST]"), list.clone(), list, number("[[6], M]", "[number]")];
         assert_eq!(errors_of(source, Some(version)), expected);
     }
-    for version in ["20.0.0", "21.0.0"] {
+    for version in ["19.2.3", "20.0.0", "21.0.6"] {
         let expected = [
             no_providers("[M, LIST]"),
             unknown("bad()"),
@@ -186,11 +186,55 @@ fn older_versions_report_at_the_outermost_list() {
         ];
         assert_eq!(errors_of(source, Some(version)), expected);
     }
-    for version in ["21.1.0", "22.3.4"] {
+    for version in ["21.0.7", "22.3.4"] {
         let expected =
             [no_providers("LIST"), unknown("bad()"), number("5", "number"), number("6", "number")];
         assert_eq!(errors_of(source, Some(version)), expected);
     }
+}
+
+#[test]
+fn entry_that_cannot_be_told_is_reported_where_it_is_written() {
+    // ngtsc names the entry since v19.2.3, and only one in the field itself since v21.0.7.
+    const FIRST: [&str; 2] = ["19.0.0", "19.2.2"];
+    const ANYWHERE: [&str; 3] = ["19.2.3", "20.3.36", "21.0.6"];
+    const IN_FIELD: [&str; 3] = ["21.0.7", "21.1.0", "22.3.4"];
+    let of_type = |marked: &str, value: &str| {
+        format!(
+            "NG1010 {marked}: 'imports' must be an array of components, directives, pipes, or \
+             NgModules. Value is of type '{value}'."
+        )
+    };
+    // The list, the value ngtsc gives for all of it, and what is marked by the last versions when
+    // that is only a part.
+    let cases = [
+        ("[M, ...bad()]", "[M, (not statically analyzable)]", Some("...bad()")),
+        ("[[...bad()]]", "[(not statically analyzable)]", Some("...bad()")),
+        ("[M, [M, ...bad()]]", "[M, (not statically analyzable)]", Some("...bad()")),
+        ("[...[M, bad()]]", "[M, (not statically analyzable)]", Some("bad()")),
+        ("[M, (bad())]", "[M, (not statically analyzable)]", Some("(bad())")),
+        ("[...LIST, M]", "[M, (not statically analyzable), M]", None),
+        ("LIST", "[M, (not statically analyzable)]", None),
+    ];
+    for (list, value, part) in cases {
+        let source = format!(
+            "const LIST = [M, bad()];\n@Component({{template: '', imports: {list}}}) export class A {{}}\n"
+        );
+        let check = |versions: &[&str], expected: String| {
+            for version in versions {
+                let errors = errors_of(&source, Some(version));
+                assert_eq!(errors, [expected.as_str()], "{list} {version}");
+            }
+        };
+        check(&FIRST, of_type(list, value));
+        check(&ANYWHERE, unknown(part.unwrap_or("bad()")));
+        check(&IN_FIELD, part.map_or_else(|| of_type(list, value), unknown));
+    }
+    let source = "const LIST = [M, bad()];\n\
+                  @Component({template: '', imports: [LIST, M]}) export class A {}\n";
+    assert_eq!(errors_of(source, Some("21.0.6")), [unknown("bad()")]);
+    let expected = of_type("LIST", "[M, (not statically analyzable)]");
+    assert_eq!(errors_of(source, Some("21.0.7")), [expected]);
 }
 
 #[test]

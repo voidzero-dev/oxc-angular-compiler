@@ -3816,8 +3816,10 @@ fn read_host_directives<'a>(
                 Value::Forward(class) => (&**class, true),
                 class => (class, false),
             };
-            let mut entry =
-                host_directive_class(allocator, class, written, consts).ok_or_else(|| {
+            let mut entry = Some(class)
+                .filter(|class| !class.is_nameless_import())
+                .and_then(|class| host_directive_class(allocator, class, written, consts))
+                .ok_or_else(|| {
                     // A class in a list of a package that doesn't export the class.
                     #[cfg(feature = "cross_file_elision")]
                     if let Value::Reference {
