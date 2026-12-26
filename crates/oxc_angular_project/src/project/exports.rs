@@ -31,10 +31,15 @@
 //! `import name from` gets the same from a CommonJS module, even if that has a `default`, and from a
 //! declaration file without a `default`, unless one of them has a `__esModule`
 //! ([`FileRecord::is_own_default`]). `ns.default` is only what a file exports by that name.
+//!
+//! A `declare module` has exports like a file, and all of it is a declaration without a name: dynamic
+//! where something is read from it. One without a block (`declare module 'name';`) is also that for
+//! each name that is imported from it.
 
 use rustc_hash::{FxHashMap, FxHashSet};
 
 use super::Project;
+use super::ambient::{Found, gives_way};
 use crate::ids::{ClassId, FileId};
 use crate::record::{
     Declaration, DeclarationKind, ExportTarget, FileRecord, Name, OwningModule, Root, StaticMember,
@@ -98,7 +103,8 @@ pub enum SymbolKind<'p> {
     /// A static member of a class.
     Member(ClassId, &'p StaticMember),
     /// The file itself: `ns` of `import * as ns`. It can be a JSON file, of which ngtsc knows no
-    /// exports then.
+    /// exports then. It can also be a [block](Project::is_block), which ngtsc only knows as a
+    /// declaration.
     Module,
     /// A name that no file of the project declares.
     Global(&'p str),
@@ -133,6 +139,16 @@ impl ExportMap {
         }
         self.by_name.insert(name.clone(), symbol);
         self.order.push(name.clone());
+    }
+
+    /// Adds an export, or changes what it is.
+    fn replace(&mut self, name: &Name, symbol: ExportedSymbol) {
+        if let Some(known) = self.by_name.get_mut(name) {
+            *known = symbol;
+        } else {
+            self.dangling.remove(name);
+            self.add(name, symbol);
+        }
     }
 
     /// Adds an export that leads nowhere unless the name is taken.
@@ -176,6 +192,51 @@ impl Project {
         let mut leads_to = usize::MAX;
         let Some(record) = self.record(file) else { return (map, leads_to) };
         path.push(file);
+        self.add_own_exports(&mut map, file, record, path);
+        let extensions = self.extensions(file);
+        // What `export *` has comes last, but is there before a block adds to it.
+        let mut others = ExportMap::default();
+        let stars = if extensions.is_empty() { &mut map } else { &mut others };
+        for target in self.star_exports(file) {
+            if let Some(known) = self.complete_exports(target) {
+                stars.add_all(known);
+            } else if let Some(place) = path.iter().position(|known| *known == target) {
+                leads_to = leads_to.min(place);
+            } else {
+                let (found, place) = self.find_exports(target, path);
+                stars.add_all(&found);
+                leads_to = leads_to.min(place);
+                if place == usize::MAX {
+                    super::publish(&self.files.slot(target).exports, || found);
+                }
+            }
+        }
+        if !extensions.is_empty() {
+            for &block in extensions {
+                let Some(record) = self.record(block) else { continue };
+                let mut more = ExportMap::default();
+                self.add_own_exports(&mut more, block, record, path);
+                for name in &more.order {
+                    let own = map.by_name.get(name).or_else(|| others.by_name.get(name)).cloned();
+                    map.replace(name, self.merged(own, more.by_name[name].clone()));
+                }
+                more.dangling.iter().for_each(|name| map.add_dangling(name));
+            }
+            map.add_all(&others);
+        }
+        path.pop();
+        map.is_in_cycle = leads_to != usize::MAX;
+        // What leads back to this file or to one after it does not matter to those before.
+        (map, if leads_to >= own_place { usize::MAX } else { leads_to })
+    }
+
+    fn add_own_exports(
+        &self,
+        map: &mut ExportMap,
+        file: FileId,
+        record: &FileRecord,
+        path: &mut Vec<FileId>,
+    ) {
         for export in &record.exports {
             if let Some((module, _)) = re_exported(record, &export.target)
                 && let Some(target) = self.module(file, module)
@@ -187,30 +248,32 @@ impl Project {
                 None => map.add_dangling(&export.name),
             }
         }
-        for target in self.star_exports(file, record) {
-            if let Some(known) = self.complete_exports(target) {
-                map.add_all(known);
-            } else if let Some(place) = path.iter().position(|known| *known == target) {
-                leads_to = leads_to.min(place);
-            } else {
-                let (found, place) = self.find_exports(target, path);
-                map.add_all(&found);
-                leads_to = leads_to.min(place);
-                if place == usize::MAX {
-                    super::publish(&self.files.slot(target).exports, || found);
-                }
-            }
-        }
-        path.pop();
-        map.is_in_cycle = leads_to != usize::MAX;
-        // What leads back to this file or to one after it does not matter to those before.
-        (map, if leads_to >= own_place { usize::MAX } else { leads_to })
     }
 
-    /// The files of the `export * from` in a file. A JSON file has nothing for one: for TypeScript it
-    /// is an `export =` of its object.
-    fn star_exports(&self, file: FileId, record: &FileRecord) -> impl Iterator<Item = FileId> {
-        let files = record.star_exports.iter().filter_map(move |&module| self.module(file, module));
+    /// The symbol of an export that a block adds to a module that has one with the name already
+    /// (`mergeSymbol`): the first of the declarations, as far as a value is concerned.
+    fn merged(&self, known: Option<ExportedSymbol>, other: ExportedSymbol) -> ExportedSymbol {
+        let declaration = |symbol: &ExportedSymbol| match symbol {
+            ExportedSymbol::Declaration { file, name } => self.record(*file)?.declaration(name),
+            ExportedSymbol::Namespace(_) => None,
+        };
+        match known {
+            None => other,
+            Some(known) => match (declaration(&known), declaration(&other)) {
+                (Some(first), Some(second)) if gives_way(first, second) => other,
+                _ => known,
+            },
+        }
+    }
+
+    /// The files of the `export * from` in a file, and in the blocks that add to it. A JSON file has
+    /// nothing for one: for TypeScript it is an `export =` of its object.
+    fn star_exports(&self, file: FileId) -> impl Iterator<Item = FileId> {
+        let files = std::iter::once(file).chain(self.extensions(file).iter().copied());
+        let records = files.filter_map(|file| Some((file, self.record(file)?)));
+        let files = records.flat_map(move |(file, record)| {
+            record.star_exports.iter().filter_map(move |&module| self.module(file, module))
+        });
         files.filter(|&file| self.record(file).is_none_or(|record| record.json.is_none()))
     }
 
@@ -226,7 +289,11 @@ impl Project {
     }
 
     /// `resolveESModuleSymbol`: the exports of the file, or what its `export =` names.
-    fn find_whole(&self, file: FileId, trail: &mut Vec<(FileId, Name)>) -> Option<ExportedSymbol> {
+    pub(super) fn find_whole(
+        &self,
+        file: FileId,
+        trail: &mut Vec<(FileId, Name)>,
+    ) -> Option<ExportedSymbol> {
         let record = self.record(file).filter(|record| record.is_module)?;
         if record.exports.iter().all(|export| export.name != EXPORT_EQUALS) {
             return Some(ExportedSymbol::Namespace(file));
@@ -250,14 +317,14 @@ impl Project {
 
     /// The files that an `export` of a file leads to, as far as that was asked for.
     pub(super) fn re_exports(&self, file: FileId) -> Vec<FileId> {
-        let (Some(record), Some(modules)) =
-            (self.record(file), self.files.slot(file).modules.get())
-        else {
-            return Vec::new();
-        };
+        let mut found = self.ambient_edges(file);
+        // A global name has none, and is no file to read.
+        let Some(modules) = self.files.slot(file).modules.get() else { return found };
+        let Some(record) = self.record(file) else { return found };
         let own = record.exports.iter().filter_map(|export| re_exported(record, &export.target));
         let all = own.map(|(module, _)| module).chain(record.star_exports.iter().copied());
-        all.filter_map(|module| *modules.get(module as usize)?.get()?).collect()
+        found.extend(all.filter_map(|module| *modules.get(module as usize)?.get()?));
+        found
     }
 
     /// The map of a file, if there is one already and it can be used for another file.
@@ -287,6 +354,13 @@ impl Project {
             ExportTarget::Local(name) if record.declaration(name).is_some() => {
                 Some(ExportedSymbol::Declaration { file, name: name.clone() })
             }
+            // `export default NAME` of a name that another file declares for all.
+            ExportTarget::Local(name) if name != "default" && name != EXPORT_EQUALS => {
+                match self.find_ambient(file, name, &mut |_| {}) {
+                    Found::Symbol(symbol) => Some(symbol),
+                    Found::Library | Found::Nowhere | Found::Unknown => None,
+                }
+            }
             ExportTarget::File => Some(ExportedSymbol::Namespace(file)),
             _ => None,
         }
@@ -305,21 +379,44 @@ impl Project {
             return Export::None;
         }
         trail.push((file, name.clone()));
+        let mut found = self.find_own_export(file, name, trail);
+        let extensions = self.extensions(file);
+        if !matches!(found, Export::None) && extensions.is_empty() {
+            return found;
+        }
+        if name != "default" && matches!(found, Export::None) {
+            let targets =
+                self.star_exports(file).map(|target| self.find_export(target, name, trail));
+            let mut targets = targets.filter(|found| !matches!(found, Export::None));
+            found = targets.next().unwrap_or(Export::None);
+        }
+        for &block in extensions {
+            let more = self.find_own_export(block, name, trail);
+            found = match (found, more) {
+                (Export::Symbol(known), Export::Symbol(other)) => {
+                    Export::Symbol(self.merged(Some(known), other))
+                }
+                (Export::None | Export::Dangling, Export::Symbol(other)) => Export::Symbol(other),
+                (Export::None, more) => more,
+                (found, _) => found,
+            };
+        }
+        found
+    }
+
+    /// The same without what `export *` and other blocks have.
+    fn find_own_export(
+        &self,
+        file: FileId,
+        name: &Name,
+        trail: &mut Vec<(FileId, Name)>,
+    ) -> Export {
         let Some(record) = self.record(file) else { return Export::None };
-        if let Some(export) = record.exports.iter().find(|export| export.name == *name) {
-            let symbol = self.follow(file, record, &export.target, trail);
-            return symbol.map_or(Export::Dangling, Export::Symbol);
-        }
-        if name == "default" {
+        let Some(export) = record.exports.iter().find(|export| export.name == *name) else {
             return Export::None;
-        }
-        for target in self.star_exports(file, record) {
-            let found = self.find_export(target, name, trail);
-            if !matches!(found, Export::None) {
-                return found;
-            }
-        }
-        Export::None
+        };
+        let symbol = self.follow(file, record, &export.target, trail);
+        symbol.map_or(Export::Dangling, Export::Symbol)
     }
 
     /// What a name in the type of a file is. `None` if it leads nowhere: a module that is not found,
@@ -365,6 +462,13 @@ impl Project {
             Root::Class(index) => own(SymbolKind::Class(ClassId { file, index: *index })),
             Root::Declaration(name) => own(self.declared(file, name)?),
             Root::Global(name) => Symbol { owner: Owner::Ambient, ..own(SymbolKind::Global(name)) },
+            Root::Ambient(name) => match self.ambient(file, name, visit) {
+                Found::Symbol(symbol) => symbol,
+                Found::Library | Found::Unknown => {
+                    Symbol { owner: Owner::Ambient, ..own(SymbolKind::Global(name)) }
+                }
+                Found::Nowhere => return None,
+            },
             Root::Alias(symbol) => self.aliased(file, symbol, visit)?,
             Root::TypeParameter(_) => return None,
             Root::Foreign(foreign) => {
@@ -398,16 +502,22 @@ impl Project {
         own.or_else(|| exports.order.iter().rev().find(is_class)).map(Name::as_str)
     }
 
-    /// What `import A = ns.B` names, by the import that it starts with. ngtsc does not see that it is
-    /// an import (`getImportOfIdentifier`), so it has no owner.
+    /// What `import A = ns.B` names, by the import or global name that it starts with. ngtsc does not
+    /// see that it is an import (`getImportOfIdentifier`), so it has no owner.
     pub(crate) fn aliased(
         &self,
         file: FileId,
         symbol: &SymbolRef,
         visit: &mut dyn FnMut(FileId),
     ) -> Option<Symbol<'_>> {
-        let Root::Import(index) = symbol.root else { return None };
-        let mut at = self.imported(file, index, visit)?;
+        let mut at = match &symbol.root {
+            Root::Import(index) => self.imported(file, *index, visit)?,
+            Root::Ambient(name) => match self.ambient(file, name, visit) {
+                Found::Symbol(symbol) => symbol,
+                Found::Library | Found::Nowhere | Found::Unknown => return None,
+            },
+            _ => return None,
+        };
         for name in &symbol.path {
             at = self.member_symbol(at, name, visit)??;
         }
@@ -445,7 +555,8 @@ impl Project {
 
     /// Whether all of a file is what an import or `export from` with this name gets.
     pub(crate) fn is_all_of(&self, file: FileId, name: &str) -> bool {
-        name == "default" && self.record(file).is_some_and(|record| record.is_own_default)
+        self.record(file)
+            .is_some_and(|record| name == "default" && record.is_own_default || record.is_shorthand)
     }
 
     /// The member of a symbol. `None` if there is none, and `Some(None)` if only the value of the
@@ -509,15 +620,22 @@ impl Project {
             ExportedSymbol::Namespace(file) => (*file, SymbolKind::Module),
             ExportedSymbol::Declaration { file, name: declared } => {
                 let kind = self.declared(*file, declared)?;
+                // Whether it is a member of `export = X`, which can also be a class or function with a
+                // namespace.
+                let is_member = name != "default" && !exports.by_name.contains_key(name);
+                let namespace = || self.record(*file)?.declaration(EXPORT_EQUALS);
                 match kind {
-                    // A member of `export = X`.
+                    kind if !is_member => (*file, kind),
                     SymbolKind::Declaration(Declaration {
                         kind: DeclarationKind::Namespace(members),
                         ..
-                    }) if name != "default" && !exports.by_name.contains_key(name) => {
-                        (*file, member(*file, members, name)?)
-                    }
-                    kind => (*file, kind),
+                    }) => (*file, member(*file, members, name)?),
+                    kind => match namespace().map(|namespace| &namespace.kind) {
+                        Some(DeclarationKind::Namespace(members)) => {
+                            (*file, member(*file, members, name).unwrap_or(kind))
+                        }
+                        _ => (*file, kind),
+                    },
                 }
             }
         };

@@ -21,10 +21,12 @@ use oxc_angular_compiler::component::metadata_reader::{
 use super::decorators::{MetadataReader, Others};
 use super::explain::VALUE_HAS_WRONG_TYPE;
 use super::injection::missing_token;
-use super::names::{CORE, Names};
+use super::names::{CORE, Names, unknown_root};
 use super::transforms::{has_wrong_transform, transform_function, transform_functions};
 use super::values::{ForwardRefs, Interpreter};
-use crate::evaluator::{DeclarationReference, EnumMember, Evaluator, FunctionValue, Resolved};
+use crate::evaluator::{
+    ANONYMOUS, DeclarationReference, EnumMember, Evaluator, FunctionValue, Resolved,
+};
 use crate::ids::{ClassId, FileId};
 use crate::operators::Entries;
 use crate::parsed::ParsedFile;
@@ -326,7 +328,7 @@ impl OtherFiles for ProjectFiles<'_> {
     }
 
     fn own_file(&self) -> &str {
-        self.project.path(self.file)
+        self.project.key(self.file)
     }
 
     fn lacks(&self, module: &str, name: &str) -> bool {
@@ -355,13 +357,21 @@ impl OtherFiles for ProjectFiles<'_> {
         }
     }
 
-    fn entity(&self, import: &str, path: &[&str]) -> Option<StaticValue> {
+    fn entity(&self, name: &str, path: &[&str]) -> Option<StaticValue> {
         let mut imports = self.project.record(self.file)?.imports.iter();
-        let root = Root::Import(imports.position(|it| it.local == import)?.try_into().ok()?);
+        let root = match imports.position(|it| it.local == name) {
+            Some(import) => Root::Import(import.try_into().ok()?),
+            None => unknown_root(name),
+        };
         let path = path.iter().map(|&name| Name::from(name)).collect();
         let symbol = SymbolRef::new(Root::Alias(Box::new(SymbolRef { root, path })));
         let value = self.evaluator().evaluate_symbol(self.file, &symbol);
         Some(self.to_static(&value))
+    }
+
+    fn global(&self, name: &str) -> Option<StaticValue> {
+        let symbol = SymbolRef::new(unknown_root(name));
+        Some(self.to_static(&self.evaluator().evaluate_symbol(self.file, &symbol)))
     }
 
     fn module(&self, module: &str) -> Option<ForeignRef> {
@@ -435,7 +445,7 @@ impl<'p> ProjectFiles<'p> {
             _ => None,
         };
         let is_named = file == self.file;
-        let file = self.project.path(file).to_owned();
+        let file = self.project.key(file).to_owned();
         ForeignRef { file, path, owner: specifier, is_named, argument: None }
     }
 
@@ -452,6 +462,7 @@ impl<'p> ProjectFiles<'p> {
         let mut evaluator = self.evaluator();
         let (value, path) = match &reference.path[..] {
             [] => return Some(Resolved::Module { file, owner }),
+            [name] if name == ANONYMOUS => return evaluator.evaluate_module(file, owner),
             [start, index, _, path @ ..] if start == NESTED => {
                 (self.nested.borrow().get(index.parse::<usize>().ok()?)?.clone(), path)
             }

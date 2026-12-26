@@ -10,20 +10,25 @@
 
 use std::cell::OnceCell;
 
+use oxc_allocator::Allocator;
+use oxc_angular_compiler::component::metadata_reader::is_library_global;
 use oxc_ast::AstKind;
 use oxc_ast::ast::{
     BindingPattern, Class, ClassElement, Declaration as DeclarationNode,
     ExportDefaultDeclarationKind, Expression, FormalParameters, Function,
     ImportDeclarationSpecifier, MethodDefinitionKind, ModuleExportName, PropertyKey, Statement,
     TSEnumDeclaration, TSImportEqualsDeclaration, TSImportType, TSModuleReference,
-    TSNamespaceDeclaration, TSNamespaceDeclarationBody, TSType, TSTypeAnnotation, TSTypeName,
-    TSTypeParameterDeclaration, TSTypeParameterInstantiation, VariableDeclarator,
+    TSNamespaceDeclaration, TSNamespaceDeclarationBody, TSQualifiedName, TSType, TSTypeAnnotation,
+    TSTypeName, TSTypeParameterDeclaration, TSTypeParameterInstantiation, VariableDeclarator,
 };
 use oxc_ast_visit::Visit;
 use oxc_span::{GetSpan, Span};
 use rustc_hash::FxHashMap;
 
+use super::ambient::{AmbientBlock, ambient_block};
+use crate::ids::FileId;
 use crate::parsed::ParsedFile;
+use crate::project::Project;
 use crate::record::{ImportBinding, Name, Root, SymbolRef};
 
 /// The module of Angular's decorators.
@@ -34,7 +39,7 @@ pub(super) const CORE: &str = "@angular/core";
 pub struct ScopeId(u32);
 
 impl ScopeId {
-    /// The top level of the file.
+    /// The top level of the file, or of the block that the names are those of.
     pub const FILE: Self = Self(0);
 }
 
@@ -113,6 +118,46 @@ pub enum Meaning<'a> {
     Unknown,
 }
 
+impl Meaning<'_> {
+    /// The start of a [`SymbolRef`] for a name that other files decide.
+    fn root(&self, name: &str) -> Option<Root> {
+        match self {
+            Self::Import(import) => Some(Root::Import(*import)),
+            Self::Unknown => Some(unknown_root(name)).filter(Root::is_open),
+            Self::Bound(..) | Self::Parameter => None,
+        }
+    }
+}
+
+/// What a name is that the file does not have. The libraries of TypeScript have the first
+/// declarations of their names, whatever other files declare.
+pub fn unknown_root(name: &str) -> Root {
+    if name == "undefined" || name == "globalThis" || is_library_global(name) {
+        Root::Global(Name::from(name))
+    } else {
+        Root::Ambient(Name::from(name))
+    }
+}
+
+/// Reads a file or block again for something that its record does not have.
+pub fn in_file<T>(
+    project: &Project,
+    file: FileId,
+    read: impl for<'f, 'a> FnOnce(&Names<'f, 'a>) -> T,
+) -> Option<T> {
+    let path = project.path(file);
+    let text = project.host().read(path)?;
+    let allocator = Allocator::default();
+    let parsed = ParsedFile::parse(path, &text, &allocator)?;
+    let names = if let Some(place) = project.block(file) {
+        Names::of_block(&parsed, &ambient_block(parsed.program, place)?)
+    } else {
+        let record = project.record(file);
+        Names::new(&parsed, record.is_some_and(|record| record.is_declaration_file))
+    };
+    Some(read(&names))
+}
+
 /// A class with a name.
 #[derive(Clone, Copy)]
 pub struct ClassNode<'a> {
@@ -126,11 +171,16 @@ pub struct ClassNode<'a> {
     pub scope: ScopeId,
 }
 
-/// The names of a file.
+/// The names of a file, or of a `declare module` or `declare global` in it: then the file is what
+/// is around that, as far as it is not said otherwise.
 pub struct Names<'f, 'a> {
     /// The file.
     pub file: &'f ParsedFile<'a>,
-    /// Whether it is a declaration file.
+    /// The statements of its top level.
+    pub body: &'a [Statement<'a>],
+    /// The declaration of the block.
+    pub block: Option<Span>,
+    /// Whether it is a declaration file. A block is like one.
     pub is_declaration_file: bool,
     /// The specifiers of its imports and exports, each once.
     pub modules: Vec<Name>,
@@ -157,12 +207,42 @@ impl<'f, 'a> Names<'f, 'a> {
     pub fn new(file: &'f ParsedFile<'a>, is_declaration_file: bool) -> Self {
         let mut collector = Collector::default();
         collector.visit_program(file.program);
+        Self::collected(file, &file.program.body, is_declaration_file, collector, &[])
+    }
+
+    /// The names of a block of a file. What the file declares is none of them, but its imports are.
+    ///
+    /// # Panics
+    /// Like [`Self::new`].
+    pub fn of_block(file: &'f ParsedFile<'a>, block: &AmbientBlock<'a>) -> Self {
+        let mut collector = Collector::default();
+        let span = block.span;
+        let body: &'a [Statement<'a>] = if let Some(block) = block.body {
+            collector.visit_ts_module_block(block);
+            &block.body
+        } else {
+            collector.open(&[], span.end);
+            collector.scope();
+            &[]
+        };
+        Self { block: Some(span), ..Self::collected(file, body, true, collector, &block.around) }
+    }
+
+    fn collected(
+        file: &'f ParsedFile<'a>,
+        body: &'a [Statement<'a>],
+        is_declaration_file: bool,
+        collector: Collector<'a>,
+        around: &[&'a [Statement<'a>]],
+    ) -> Self {
         let Collector { classes, scopes, namespaces, .. } = collector;
         let place = |index: usize| u32::try_from(index).expect("a file is shorter than 4 GB");
         let class_places = classes.iter().enumerate();
         let class_places = class_places.map(|(i, node)| (node.class.span.start, place(i)));
         let mut names = Self {
             file,
+            body,
+            block: None,
             is_declaration_file,
             modules: Vec::new(),
             imports: Vec::new(),
@@ -174,13 +254,13 @@ impl<'f, 'a> Names<'f, 'a> {
             scopes,
             namespaces,
         };
-        for statement in &file.program.body {
+        for statement in std::iter::once(&body).chain(around).copied().flatten() {
             names.read_import(statement);
         }
         // In a source file no list of classes has such a type.
         let mut type_imports = TypeImports::default();
         if is_declaration_file && file.text.contains("import(") {
-            type_imports.visit_program(file.program);
+            body.iter().for_each(|statement| type_imports.visit_statement(statement));
         }
         for specifier in type_imports.0 {
             if !names.type_import_places.contains_key(specifier)
@@ -408,6 +488,19 @@ impl<'f, 'a> Names<'f, 'a> {
         })
     }
 
+    /// What the last name of a path is in the namespaces that the other ones are.
+    pub fn member<'n>(&self, path: &[&'n str]) -> Option<(ScopeId, &'n str)>
+    where
+        'a: 'n,
+    {
+        let [namespace, inner @ .., name] = path else { return None };
+        let outer = self.namespace_in(namespace, ScopeId::FILE, 0)?;
+        let blocks = inner.iter().try_fold(outer, |blocks, name| {
+            blocks.iter().find_map(|block| self.namespace_in(name, *block, 0))
+        })?;
+        self.member_of_namespace(name, &blocks)
+    }
+
     /// What `import A = B.C` in a scope names (`getAliasedSymbol`).
     pub fn alias<'n>(
         &self,
@@ -459,68 +552,72 @@ impl<'f, 'a> Names<'f, 'a> {
                     Meaning::Bound(scope, bound) => self
                         .is_namespace_or_enum(name, bound, scope, depth)
                         .then_some(AliasTarget::Name(scope, name)),
-                    Meaning::Import(import) => {
-                        Some(AliasTarget::Symbol(SymbolRef::new(Root::Import(import))))
-                    }
-                    Meaning::Parameter | Meaning::Unknown => None,
+                    meaning => Some(AliasTarget::Symbol(SymbolRef::new(meaning.root(name)?))),
                 }
             }
-            TSModuleReference::QualifiedName(entity) => {
-                let name = entity.right.name.as_str();
-                if let Some(blocks) = self.namespace(&entity.left, scope) {
-                    let (scope, name) = self.member_of_namespace(name, &blocks)?;
-                    return Some(AliasTarget::Name(scope, name));
-                }
-                let (import, mut path) = self.imported_entity(&entity.left, scope, 0)?;
-                path.push(Name::from(name));
-                Some(AliasTarget::Symbol(SymbolRef {
-                    root: Root::Import(import),
-                    path: path.into_boxed_slice(),
-                }))
-            }
+            TSModuleReference::QualifiedName(entity) => self.qualified(entity, scope),
             TSModuleReference::ExternalModuleReference(_) => None,
         }
     }
 
-    /// The import that a name with its qualifiers starts with, and what is read from it.
-    fn imported_entity(
+    /// What `B.C` in a scope names, if `B` is a namespace of the file or starts with an import or a
+    /// name of another file. That need not have it.
+    pub fn qualified<'n>(
+        &self,
+        entity: &'n TSQualifiedName<'_>,
+        scope: ScopeId,
+    ) -> Option<AliasTarget<'n>>
+    where
+        'a: 'n,
+    {
+        let name = entity.right.name.as_str();
+        if let Some(blocks) = self.namespace(&entity.left, scope) {
+            let (scope, name) = self.member_of_namespace(name, &blocks)?;
+            return Some(AliasTarget::Name(scope, name));
+        }
+        let (root, mut path) = self.foreign_entity(&entity.left, scope, 0)?;
+        path.push(Name::from(name));
+        Some(AliasTarget::Symbol(SymbolRef { root, path: path.into_boxed_slice() }))
+    }
+
+    /// The import or the name of another file that a name with its qualifiers starts with, and what is
+    /// read from it.
+    fn foreign_entity(
         &self,
         name: &TSTypeName<'_>,
         scope: ScopeId,
         depth: u32,
-    ) -> Option<(u32, Vec<Name>)> {
+    ) -> Option<(Root, Vec<Name>)> {
         if depth > MAX_ALIASES {
             return None;
         }
         let (left, right) = match name {
             TSTypeName::IdentifierReference(id) => match self.value(scope, &id.name) {
-                Meaning::Import(import) => return Some((import, Vec::new())),
                 Meaning::Bound(scope, Bound::Alias(import)) => match &import.module_reference {
                     TSModuleReference::IdentifierReference(id) => {
-                        let Meaning::Import(import) = self.value(scope, &id.name) else {
-                            return None;
-                        };
-                        return Some((import, Vec::new()));
+                        let root = self.value(scope, &id.name).root(&id.name)?;
+                        return Some((root, Vec::new()));
                     }
                     TSModuleReference::QualifiedName(entity) => {
-                        (self.imported_entity(&entity.left, scope, depth + 1)?, &entity.right)
+                        (self.foreign_entity(&entity.left, scope, depth + 1)?, &entity.right)
                     }
                     TSModuleReference::ExternalModuleReference(_) => return None,
                 },
-                _ => return None,
+                meaning => return Some((meaning.root(&id.name)?, Vec::new())),
             },
             TSTypeName::QualifiedName(entity) => {
-                (self.imported_entity(&entity.left, scope, depth + 1)?, &entity.right)
+                (self.foreign_entity(&entity.left, scope, depth + 1)?, &entity.right)
             }
             TSTypeName::ThisExpression(_) => return None,
         };
-        let (import, mut path) = left;
+        let (root, mut path) = left;
         path.push(Name::from(right.name.as_str()));
-        Some((import, path))
+        Some((root, path))
     }
 
     /// What `object.name` names for `export default object.name` (`getTargetOfAliasLikeExpression`), if
-    /// a namespace of the file has it, or it starts with an import. The import need not have it.
+    /// a namespace of the file has it, or it starts with an import or a name of another file. That need
+    /// not have it.
     pub fn entity<'n>(&self, object: &Expression<'_>, name: &'n str) -> Option<AliasTarget<'n>>
     where
         'a: 'n,
@@ -537,9 +634,8 @@ impl<'f, 'a> Names<'f, 'a> {
         }
         path.reverse();
         let Expression::Identifier(id) = object else { return None };
-        let Meaning::Import(import) = self.value(ScopeId::FILE, &id.name) else { return None };
-        let path = path.into_boxed_slice();
-        Some(AliasTarget::Symbol(SymbolRef { root: Root::Import(import), path }))
+        let root = self.value(ScopeId::FILE, &id.name).root(&id.name)?;
+        Some(AliasTarget::Symbol(SymbolRef { root, path: path.into_boxed_slice() }))
     }
 
     /// The blocks of a namespace of the file that an expression names.
@@ -589,6 +685,13 @@ impl<'f, 'a> Names<'f, 'a> {
             next = scope.parent;
         }
         self.import(name).map_or(Meaning::Unknown, Meaning::Import)
+    }
+
+    /// Whether the file has a name, whatever that is.
+    pub fn has(&self, scope: ScopeId, name: &str) -> bool {
+        let parent = |scope: &ScopeId| self.scopes[scope.0 as usize].parent;
+        let mut scopes = std::iter::successors(Some(scope), parent);
+        scopes.any(|scope| self.bindings(scope).contains_key(name)) || self.import(name).is_some()
     }
 
     /// What the first name of a type is. Something that is declared in a function has no name for

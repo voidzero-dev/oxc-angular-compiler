@@ -17,7 +17,7 @@ use oxc_angular_binder::offsets::SourceRange;
 
 use crate::ids::{ClassId, FileId};
 use crate::operators::{self, Entries, Evaluated, Operand, Outcome};
-use crate::project::{Project, Symbol, SymbolKind};
+use crate::project::{Found, Project, Symbol, SymbolKind};
 use crate::record::{
     DeclarationKind, FunctionExpression, FunctionRecord, Name, Open, Property, Referenced, Root,
     StaticMember, SymbolRef, Value,
@@ -36,6 +36,9 @@ const MAX_DEPTH: u32 = 2000;
 /// How many values one evaluation looks at. Lists that have another one twice, and so on, would
 /// become too large for the memory.
 const MAX_STEPS: u32 = 1 << 18;
+
+/// What ngtsc calls a declaration without a name. It is a `declare module` as a whole.
+pub(crate) const ANONYMOUS: &str = "(anonymous)";
 
 /// A place in a file.
 type FilePlace = (FileId, SourceRange);
@@ -119,6 +122,23 @@ pub struct DeclarationReference<'p> {
     pub is_synthetic: bool,
     /// The expression that names it, for errors.
     pub place: Option<FilePlace>,
+}
+
+impl<'p> DeclarationReference<'p> {
+    fn to(file: FileId, name: Name, owner: Owner<'p>) -> Self {
+        Self {
+            file,
+            class: None,
+            name,
+            is_global: false,
+            is_variable: false,
+            function: None,
+            owner,
+            named_in: Vec::new(),
+            is_synthetic: false,
+            place: None,
+        }
+    }
 }
 
 /// An arrow function or function expression.
@@ -643,7 +663,7 @@ impl<'p> Evaluator<'p> {
                 class.is_synthetic |= referenced.is_forward;
             }
             Resolved::Declaration(declaration) => {
-                if !declaration.is_synthetic {
+                if !declaration.is_synthetic && !declaration.is_global {
                     if self.identifier(file, referenced).is_some() {
                         declaration.place = Some(place);
                         declaration.named_in.push(file);
@@ -675,18 +695,17 @@ impl<'p> Evaluator<'p> {
                 let kind = self.project.declared(file, name)?;
                 self.declaration(file, kind, owner, &mut path)
             }
-            Root::Global(name) => Resolved::Declaration(Box::new(DeclarationReference {
-                file,
-                class: None,
-                name: name.clone(),
-                is_global: true,
-                is_variable: true,
-                function: None,
-                owner: Owner::Ambient,
-                named_in: Vec::new(),
-                is_synthetic: false,
-                place: None,
-            })),
+            Root::Global(name) => global(file, name),
+            Root::Ambient(name) => {
+                let files = &mut self.files;
+                match self.project.ambient(file, name, &mut |file| files.push(file)) {
+                    Found::Symbol(symbol) => {
+                        self.declaration(symbol.file, symbol.kind, owner, &mut path)
+                    }
+                    Found::Library | Found::Unknown => global(file, name),
+                    Found::Nowhere => return None,
+                }
+            }
             Root::Alias(symbol) => {
                 let files = &mut self.files;
                 let visit = &mut |file| files.push(file);
@@ -697,7 +716,12 @@ impl<'p> Evaluator<'p> {
             Root::Foreign(foreign) => {
                 let origin = foreign.origin;
                 self.files.push(origin.file);
-                let kind = self.project.declared(origin.file, &foreign.declaration.name)?;
+                let name = &foreign.declaration.name;
+                let kind = if name == ANONYMOUS {
+                    SymbolKind::Module
+                } else {
+                    self.project.declared(origin.file, name)?
+                };
                 let owner = match self.project.owner(origin.owner) {
                     Owner::None => owner,
                     known => known,
@@ -776,6 +800,9 @@ impl<'p> Evaluator<'p> {
                 let is_json = self.project.record(file).is_some_and(|it| it.json.is_some());
                 return if is_json {
                     Resolved::Dynamic(None)
+                } else if self.project.is_block(file) {
+                    let name = Name::from(ANONYMOUS);
+                    Resolved::Declaration(Box::new(DeclarationReference::to(file, name, owner)))
                 } else {
                     Resolved::Module { file, owner }
                 };
@@ -785,16 +812,9 @@ impl<'p> Evaluator<'p> {
         };
         let reference = |function| {
             Resolved::Declaration(Box::new(DeclarationReference {
-                file,
-                class: None,
-                name: declaration.name.clone(),
-                is_global: false,
                 is_variable: matches!(declaration.kind, DeclarationKind::Variable(_)),
                 function,
-                owner,
-                named_in: Vec::new(),
-                is_synthetic: false,
-                place: None,
+                ..DeclarationReference::to(file, declaration.name.clone(), owner)
             }))
         };
         match &declaration.kind {
@@ -964,16 +984,9 @@ impl<'p> Evaluator<'p> {
         };
         let owner = if class.owner == Owner::None { context.owner } else { class.owner };
         Resolved::Declaration(Box::new(DeclarationReference {
-            file,
             class: Some(index),
-            name: Name::from(name),
-            is_global: false,
-            is_variable: false,
             function,
-            owner,
-            named_in: Vec::new(),
-            is_synthetic: false,
-            place: None,
+            ..DeclarationReference::to(file, Name::from(name), owner)
         }))
     }
 
@@ -1096,6 +1109,7 @@ impl<'p> Evaluator<'p> {
                 let import = record.imports.get(*index as usize)?;
                 Some(&*import.local).filter(|name| !name.is_empty())
             }
+            Root::Ambient(name) => Some(self.project.keep(name)),
             Root::Global(_) | Root::Alias(_) | Root::TypeParameter(_) | Root::Foreign(_) => None,
         }
     }
@@ -1123,6 +1137,15 @@ impl<'p> Evaluator<'p> {
     fn is_declaration_file(&self, file: FileId) -> bool {
         self.project.record(file).is_some_and(|file| file.is_declaration_file)
     }
+}
+
+/// Something that a library of TypeScript declares, or that nobody knows.
+fn global<'p>(file: FileId, name: &Name) -> Resolved<'p> {
+    Resolved::Declaration(Box::new(DeclarationReference {
+        is_global: true,
+        is_variable: true,
+        ..DeclarationReference::to(file, name.clone(), Owner::Ambient)
+    }))
 }
 
 fn known<'p>(

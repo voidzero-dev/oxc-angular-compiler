@@ -40,17 +40,19 @@ pub fn read_names<'a>(
     let reader = Reader { names, values };
     let mut exports = Exports::default();
     exports.read(names);
-    // What is not exported has no meaning for another file, and what this file makes of it is in
-    // the values already.
-    let is_visible = |name: &str| names.is_declaration_file || exports.locals.contains(name);
+    // What a module does not export has no meaning for another file, and what this file makes of it is
+    // in the values already.
+    let is_all_visible = names.is_declaration_file || !exports.is_module;
+    let is_visible = |name: &str| is_all_visible || exports.locals.contains(name);
     let bindings = names.bindings(ScopeId::FILE).iter();
     let mut declarations = bindings
         .map(|(name, declared)| Declaration {
             name: Name::from(*name),
             kind: reader.declaration(name, declared, ScopeId::FILE, is_visible(name)),
         })
-        .chain(exports.properties)
+        .chain(std::mem::take(&mut exports.properties))
         .collect::<Vec<_>>();
+    declarations.extend(reader.members_of_exported(&exports.named));
     declarations.sort_unstable_by(|a, b| a.name.as_str().cmp(b.name.as_str()));
     let classes = names.classes.iter().map(|node| {
         let mut class = reader.class(node);
@@ -64,6 +66,7 @@ pub fn read_names<'a>(
         json: None,
         is_module: exports.is_module,
         is_own_default: exports.is_own_default,
+        is_shorthand: false,
         modules: names.modules.clone().into_boxed_slice(),
         imports: names.imports.clone().into_boxed_slice(),
         exports: exports.named.into_boxed_slice(),
@@ -94,12 +97,12 @@ struct Exports<'a> {
 
 impl<'a> Exports<'a> {
     fn read(&mut self, names: &Names<'_, 'a>) {
-        let statements = &names.file.program.body;
         // Without such a statement, all that is declared in a declaration file is exported.
         let mut is_explicit = !names.is_declaration_file;
+        self.is_module = names.block.is_some();
         let mut declared = Vec::new();
         let mut has_aliases = false;
-        for statement in statements {
+        for statement in names.body {
             match statement {
                 Statement::ImportDeclaration(_) => self.is_module = true,
                 Statement::TSImportEqualsDeclaration(import) => {
@@ -191,11 +194,11 @@ impl<'a> Exports<'a> {
         }
         let has = |name| self.named.iter().any(|export| export.name == name);
         // For a package it depends on its `package.json`: that of Angular has modules.
-        let can_be = is_common_js
+        let can_be_common_js = names.block.is_some()
             || names.is_declaration_file
                 && !names.file.path.contains("/node_modules/")
-                && !names.file.path.ends_with(".d.mts")
-                && !has("default");
+                && !names.file.path.ends_with(".d.mts");
+        let can_be = is_common_js || can_be_common_js && !has("default");
         self.is_own_default = self.is_module && can_be && !has("__esModule");
     }
 
@@ -213,7 +216,7 @@ impl<'a> Exports<'a> {
             }
             _ => false,
         };
-        for statement in &names.file.program.body {
+        for statement in names.body {
             let Some((target, assignment)) = assigned_property(statement) else { continue };
             if is_exports(&target.object) {
                 self.is_module = true;
@@ -577,6 +580,20 @@ impl<'a> Reader<'_, '_, '_, 'a> {
                 return;
             }
         }
+    }
+
+    /// What a file with an `export = X` also exports if there is a namespace with the name of a class
+    /// or function `X`.
+    fn members_of_exported(&self, exports: &[Export]) -> Option<Declaration> {
+        let exported = exports.iter().find(|export| export.name == "export=")?;
+        let ExportTarget::Local(name) = &exported.target else { return None };
+        let declared = self.names.bindings(ScopeId::FILE).get(name.as_str())?;
+        if !matches!(declared.value, Some(Bound::Class(_) | Bound::Function { .. })) {
+            return None;
+        }
+        let blocks = self.names.namespace_blocks(ScopeId::FILE, name);
+        let members = || DeclarationKind::Namespace(self.namespace(&blocks));
+        (!blocks.is_empty()).then(|| Declaration { name: Name::from("export="), kind: members() })
     }
 
     /// What a namespace exports.

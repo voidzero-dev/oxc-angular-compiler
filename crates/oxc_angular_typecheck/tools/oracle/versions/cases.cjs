@@ -2018,4 +2018,382 @@ export declare const IN_TEXT: readonly [\`text\`, 'text'];
 `,
     },
   },
+  {
+    name: 'members of what a file is',
+    changes: [],
+    files: {
+      ...values(
+        [
+          '[A, C]',
+          'Kind.A',
+          '[Kind]',
+          'fn',
+          '[B, D]',
+          '[OfClass]',
+          '[ofClass]',
+          '[E, F]',
+          '[typed, inner]',
+        ],
+        "import { A, C, Kind, fn } from './space';\n" +
+          "import OfClass, { B, D } from './class';\n" +
+          "import ofClass, { E, F } from './function';\n" +
+          "import { inner, typed } from './named';",
+      ),
+      'space.d.ts': `declare namespace all { const A = 'a'; const C: 'c'; enum Kind { A = 'k' } function fn(): void; }
+export = all;
+`,
+      'class.d.ts': `declare class Both { static own: 'own'; }
+declare namespace Both { const B = 'b'; class D {} }
+export = Both;
+`,
+      'function.d.ts': `declare function both(): void;
+declare namespace both { const E = 'e'; enum F { A } }
+export = both;
+`,
+      'named.d.ts': `declare namespace names { const NAME = 'name'; const TYPED: 'typed'; namespace inner { const X = 1; } }
+export declare const typed: typeof names.NAME;
+export declare const inner: typeof names.inner.X;
+`,
+    },
+  },
+  {
+    name: 'global values of declaration files',
+    changes: [],
+    options: { compilerOptions: { skipLibCheck: true } },
+    files: {
+      ...values(
+        [
+          'NAME',
+          '[NAME, COUNT, TEXT, LIST, NOTHING, PLAIN, OF_NAME, NEVER_TYPED]',
+          'Kind.A',
+          "FLAG ? 'yes' : 1",
+          '[Kind, Kind.A, `${Kind.A}`]',
+          '[Space, Space.NAME]',
+          'Space.Inner.B',
+          'NAMED',
+          'INNER.B',
+          'TEXT',
+          'make',
+          'make()',
+          'Class',
+          '[Class, Class.NAME, Class.make]',
+          '[document, (document as any).title]',
+          '{ NAME, Kind, ...Kind, document }',
+          '[...LIST, 1]',
+          "(NAME as any).concat('-', LIST[1])",
+          '[FIRST, FIRST_VALUE]',
+          'Both.A',
+          '[Merged, Merged.B]',
+        ],
+        'import NAMED = Space.NAME; import INNER = Space.Inner;',
+      ),
+      'first.d.ts': `declare const NAME: 'app-root';
+declare const COUNT: 3;
+declare let TEXT: string;
+declare const LIST: readonly ['a', 'b'];
+declare const NOTHING: null;
+declare const PLAIN = 'plain';
+declare const OF_NAME: typeof NAME;
+declare const NEVER_TYPED;
+declare const FLAG: true;
+declare enum Kind { A = 'a', B = 'b' }
+declare namespace Space { const NAME = 'name'; enum Inner { B = 'b' } }
+declare function make(): string;
+declare class Class { static readonly NAME: 'class'; static make(): void; }
+declare const FIRST: 'one';
+interface FIRST_VALUE { a: string }
+declare namespace Both { const A = 'a'; }
+declare namespace Merged { const A = 'a'; }
+`,
+      'second.d.ts': `declare const FIRST_VALUE: 'two';
+declare namespace Both { const B = 'b'; }
+declare enum Merged { B = 'b' }
+`,
+    },
+  },
+  {
+    name: 'global values of scripts',
+    changes: [],
+    files: {
+      ...values([
+        'NAME',
+        '[NAME, COUNT, LATER, OBJECT]',
+        'OBJECT.b[1]',
+        '[A, B]',
+        '[Kind.C, Kind.D]',
+        'Space.NAME',
+        "say('a')",
+        '[say, Class.make()]',
+        '[arrow(), arrow]',
+        '[LITERAL, TYPED]',
+      ]),
+      'script.ts': `const NAME = 'app-root';
+const COUNT = 1 + 2;
+let LATER: 'later';
+const OBJECT = { a: 'x', b: [1, NAME] };
+const { A, C: [B] } = { A: 'a', C: ['b'] };
+enum Kind { C = 1 << 2, D = 'd' }
+namespace Space { export const NAME = 'name'; }
+function say(a: string) { return a + NAME; }
+class Class { static make() { return 'made'; } }
+const arrow = () => NAME;
+declare const LITERAL: 'literal';
+declare const TYPED: string;
+`,
+    },
+  },
+  {
+    name: 'global values of modules',
+    changes: [],
+    options: { compilerOptions: { allowUmdGlobalAccess: true } },
+    files: {
+      ...values([
+        '[NAME, PLAIN, LET, Kind.A, Space, make, Class]',
+        'PLAIN',
+        'NAME',
+        'Kind.A',
+        'OF_LOCAL',
+        'own.NAME',
+        '[own, own.Kind, own.Kind.A]',
+        '{ ...own }',
+      ]),
+      'module.d.ts': `declare const LOCAL: 'local';
+export {};
+declare global {
+  const NAME: 'app-root';
+  const PLAIN = 'plain';
+  let LET: 'let';
+  enum Kind { A = 'a' }
+  namespace Space { const NAME = 'name'; }
+  function make(): string;
+  class Class {}
+  const OF_LOCAL: typeof LOCAL;
+}
+`,
+      'named.d.ts': `export as namespace own;
+export declare const NAME: 'own';
+export declare enum Kind { A = 'own-kind' }
+`,
+    },
+  },
+  {
+    name: 'values of ambient modules',
+    changes: [],
+    files: {
+      ...values(
+        [
+          "FLAG ? 'yes' : 1",
+          '[FLAG, TYPED, Kind, Kind.A, make, Class, Space]',
+          'PLAIN',
+          'Kind.A',
+          'RENAMED',
+          'plain',
+          '[all, all.PLAIN]',
+          '{ ...all }',
+          'whole',
+          'Deep.A',
+          'again',
+          '[AGAIN]',
+          '[nothing, anything, none]',
+          '[text]',
+          '[literal, NAMED]',
+          '[other]',
+        ],
+        "import plain, { FLAG, Kind, Class, PLAIN, RENAMED, Space, TYPED, make } from 'all';\n" +
+          "import * as all from 'all';\n" +
+          "import whole from 'whole';\n" +
+          "import { Deep } from 'members';\n" +
+          "import { Kind as AGAIN, PLAIN as again } from 'again';\n" +
+          "import nothing, { anything } from 'none'; import * as none from 'none';\n" +
+          "import text from './a.text'; import literal, { NAMED } from './b.literal';\n" +
+          "import other from 'c!raw';",
+      ),
+      'types.d.ts': `declare module 'all' {
+  export const FLAG: true;
+  export const TYPED: 'typed';
+  export const PLAIN = 'plain';
+  export enum Kind { A = 'a' }
+  export function make(): string;
+  export class Class {}
+  export namespace Space { const NAME = 'name'; }
+  const LATE = 'late';
+  export { LATE as RENAMED };
+  export default PLAIN;
+}
+declare module 'whole' {
+  const whole = 'whole';
+  export = whole;
+}
+declare module 'members' {
+  namespace members { enum Deep { A = 'deep' } }
+  export = members;
+}
+declare module 'again' { export * from 'all'; }
+declare module 'none';
+declare module '*.text' { const text: string; export default text; }
+declare module '*.literal' {
+  const literal = 'literal';
+  export default literal;
+  export const NAMED = 'named';
+}
+declare module '*!raw';
+`,
+    },
+  },
+  {
+    name: 'values that are added to modules',
+    changes: [],
+    files: {
+      ...values(
+        [
+          '[OWN, ADDED, OTHER, Kind, more, Class]',
+          'OWN',
+          'ADDED',
+          'Kind.A',
+          'Both.B',
+          '{ ...all }',
+          '[AMBIENT, MORE]',
+          '[THROUGH, INDEX]',
+        ],
+        "import { ADDED, Both, Class, Kind, OTHER, OWN, more } from './own';\n" +
+          "import * as all from './own';\n" +
+          "import { AMBIENT, MORE } from 'ambient';\n" +
+          "import { ADDED as THROUGH, INDEX } from './index';",
+      ),
+      'own.ts': `export const OWN = 'own';
+export class Class { static own = 1; }
+export enum Kind { A = 'a' }
+`,
+      'index.ts': "export * from './own';\n",
+      'added.ts': `import './own';
+declare module './own' {
+  const ADDED = 'added';
+  const OTHER: 'other';
+  enum Kind { B = 'b' }
+  enum Both { B = 'both' }
+  function more(): void;
+}
+declare module './index' { const INDEX = 'index'; }
+declare module 'ambient' { const MORE = 'more'; }
+`,
+      'ambient.d.ts': "declare module 'ambient' { const AMBIENT = 'ambient'; }\n",
+    },
+  },
+  {
+    name: 'classes of global and ambient declarations',
+    changes: [],
+    files: {
+      'main.ts': `import { Component, Directive, NgModule } from '@angular/core';
+import { AmbientDirective, AmbientModule } from 'widgets';
+import * as widgets from 'widgets';
+const LIST = [GlobalDirective, AmbientDirective];
+@Component({ selector: 'app-a', imports: [GlobalDirective], template: '<b global [a]="text"></b>' })
+export class A { text = ''; }
+@Component({ selector: 'app-b', imports: [LIST], template: '<b global [a]="text"></b><b ambient [b]="text"></b>' })
+export class B { text = ''; }
+@Component({ selector: 'app-c', imports: [widgets.AmbientDirective], template: '<b ambient [b]="text"></b>' })
+export class C { text = ''; }
+@Component({ selector: 'app-d', imports: [GlobalModule], template: '<b global [a]="text"></b>' })
+export class D { text = ''; }
+@Component({ selector: 'app-e', imports: [AmbientModule], template: '<b ambient [b]="text"></b>' })
+export class E { text = ''; }
+@Component({ selector: 'app-f', imports: [GlobalClass], template: '' })
+export class F {}
+@Directive({ selector: '[own]' })
+export class Own extends GlobalDirective {}
+@Component({ selector: 'app-g', imports: [Own], template: '<b own [a]="text"></b>' })
+export class G { text = ''; }
+@Directive({ selector: '[host]', hostDirectives: [{ directive: GlobalDirective, inputs: ['a'] }] })
+export class Host {}
+@Component({ selector: 'app-h', imports: [Host], template: '<b host [a]="text"></b>' })
+export class H { text = ''; }
+@NgModule({ imports: [GlobalModule], exports: [AmbientModule] }) export class Module {}
+`,
+      'global.d.ts': `import * as i0 from '@angular/core';
+declare global {
+  class GlobalDirective {
+    a: number;
+    static ɵdir: i0.ɵɵDirectiveDeclaration<GlobalDirective, "[global]", never, { "a": { "alias": "a"; "required": false; }; }, {}, never, never, true, never>;
+  }
+  class GlobalModule {
+    static ɵmod: i0.ɵɵNgModuleDeclaration<GlobalModule, never, never, [typeof GlobalDirective]>;
+  }
+}
+`,
+      'script.d.ts': `declare class GlobalClass {}
+`,
+      'widgets.d.ts': `declare module 'widgets' {
+  import { ɵɵDirectiveDeclaration, ɵɵNgModuleDeclaration } from '@angular/core';
+  export class AmbientDirective {
+    b: number;
+    static ɵdir: ɵɵDirectiveDeclaration<AmbientDirective, "[ambient]", never, { "b": { "alias": "b"; "required": false; }; }, {}, never, never, true, never>;
+  }
+  export class AmbientModule {
+    static ɵmod: ɵɵNgModuleDeclaration<AmbientModule, never, never, [typeof AmbientDirective]>;
+  }
+}
+`,
+    },
+  },
+  {
+    name: 'global functions as transforms',
+    changes: [],
+    options: { compilerOptions: { skipLibCheck: true } },
+    files: {
+      'main.ts': `import { Component, Directive, Input } from '@angular/core';
+import { ofModule, ofHidden } from 'functions';
+@Directive({ selector: '[a]' }) export class A { @Input({ transform: ofText }) a = 1; }
+@Directive({ selector: '[b]' }) export class B { @Input({ transform: ofModule }) b = 1; }
+@Directive({ selector: '[c]' }) export class C { @Input({ transform: untyped }) c = 1; }
+@Directive({ selector: '[d]' }) export class D { @Input({ transform: generic }) d = 1; }
+@Directive({ selector: '[e]' }) export class E { @Input({ transform: ofLocal }) e = 1; }
+@Directive({ selector: '[f]' }) export class F { @Input({ transform: ofHidden }) f = 1; }
+@Component({ selector: 'app-main', imports: [A, B], template: '<b [a]="1" [b]="2"></b>' })
+export class Main {}
+`,
+      'functions.d.ts': `declare function ofText(value: string): number;
+declare function untyped(value): number;
+declare function generic<T>(value: T): number;
+interface Local { a: string }
+declare function ofLocal(value: Local): number;
+declare module 'functions' {
+  export function ofModule(value: 'a' | 'b'): number;
+  interface Hidden { a: string }
+  export function ofHidden(value: Hidden): number;
+}
+`,
+    },
+  },
+  {
+    name: 'constructors with global types',
+    changes: [],
+    options: { angularCompilerOptions: { strictInjectionParameters: true } },
+    files: {
+      'main.ts': `import { Injectable } from '@angular/core';
+import { OfClass, OfInterface, OfSpace } from 'types';
+@Injectable() export class A { constructor(a: GlobalClass, b: GlobalEnum, c: OfClass, d: Space.Class) {} }
+@Injectable() export class B { constructor(a: GlobalInterface) {} }
+@Injectable() export class C { constructor(a: Alias) {} }
+@Injectable() export class D { constructor(a: ConstEnum) {} }
+@Injectable() export class E { constructor(a: Space.Interface) {} }
+@Injectable() export class F { constructor(a: OfInterface) {} }
+@Injectable() export class G { constructor(a: OfSpace.Interface) {} }
+@Injectable() export class H { constructor(a: Both) {} }
+`,
+      'types.d.ts': `declare class GlobalClass {}
+declare enum GlobalEnum { A }
+interface GlobalInterface { a: string }
+type Alias = string;
+declare const enum ConstEnum { A }
+declare namespace Space { interface Interface { a: string } class Class {} }
+interface Both { a: string }
+declare const Both: { new (): Both };
+declare module 'types' {
+  export class OfClass {}
+  export interface OfInterface { a: string }
+  export namespace OfSpace { interface Interface { a: string } }
+}
+`,
+    },
+  },
 ]

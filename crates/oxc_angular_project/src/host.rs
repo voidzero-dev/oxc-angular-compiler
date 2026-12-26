@@ -19,6 +19,44 @@ pub struct GlobalValue {
     pub name: SourceRange,
 }
 
+/// What declares a name for all files, see [`Host::global_declaration`].
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub enum GlobalDeclaration {
+    /// The host does not know it.
+    #[default]
+    Unknown,
+    /// Nothing does.
+    Nowhere,
+    /// A library of TypeScript. The project does not read these.
+    Library,
+    /// A file, at its top level or in a `declare global`.
+    File {
+        /// The file.
+        path: String,
+        /// The place of the block in the file, see [`AmbientModule::block`].
+        block: Option<u32>,
+    },
+    /// The `export as namespace` of a file, which is all of it.
+    Module {
+        /// The file.
+        path: String,
+    },
+}
+
+/// A `declare module 'name'`, see [`Host::ambient_modules`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AmbientModule {
+    /// The name. It can have a `*` for any text.
+    pub name: String,
+    /// The file that declares it.
+    pub path: String,
+    /// Its place among the `declare module 'name'` and `declare global` of the file, in the order of
+    /// the text. One in another comes after that.
+    pub block: u32,
+    /// Whether it adds something to a module that is there: in a file that is a module itself.
+    pub is_augmentation: bool,
+}
+
 /// Reads files and resolves module specifiers.
 ///
 /// Paths are absolute, with `/` as separator, and as TypeScript would name the file: this is what
@@ -51,10 +89,25 @@ pub trait Host: Send + Sync {
         None
     }
 
-    /// The first declaration of a global value. Only an error asks for it, to say why the value is
-    /// not known. `None` if there is no such value, or if the host does not know them.
+    /// The declaration of a global value in a library of TypeScript. Only an error asks for it, to say
+    /// why the value is not known. `None` if there is no such value, or if the host does not know them.
     fn global(&self, _name: &str) -> Option<GlobalValue> {
         None
+    }
+
+    /// What declares a global value: of more than one declaration the one that TypeScript takes
+    /// (`valueDeclaration`).
+    ///
+    /// The project only asks for a name that a decorator needs, once, and again in each update.
+    fn global_declaration(&self, _name: &str) -> GlobalDeclaration {
+        GlobalDeclaration::Unknown
+    }
+
+    /// All `declare module 'name'` of the files, in the order of the program.
+    ///
+    /// The project asks once, and again in each update.
+    fn ambient_modules(&self) -> Vec<AmbientModule> {
+        Vec::new()
     }
 }
 

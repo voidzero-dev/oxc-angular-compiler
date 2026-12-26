@@ -13,7 +13,6 @@
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 
-use oxc_allocator::Allocator;
 use oxc_angular_binder::offsets::SourceRange;
 use oxc_angular_compiler::AngularVersion;
 use oxc_angular_compiler::component::metadata_reader::{
@@ -36,14 +35,13 @@ use super::declarations::assigned_exports;
 use super::host_bindings::computed_name;
 use super::names::{
     AliasTarget, Bound, CORE, ElementKey, Meaning, Names, ScopeId, StaticNode, add_names,
-    entity_name, path_to_binding, static_members,
+    entity_name, in_file, path_to_binding, static_members, unknown_root,
 };
 use super::values::{enum_member_name, expand_forward_ref, returned};
 use crate::diagnostics::{Diagnostic, RelatedInformation, UNKNOWN_ERROR_CODE};
 use crate::ids::{ClassId, FileId};
 use crate::operators::{self, Evaluated, Operand, Outcome};
-use crate::parsed::ParsedFile;
-use crate::project::{Project, Symbol, SymbolKind};
+use crate::project::{Found, Project, Symbol, SymbolKind};
 use crate::record::{
     Declaration, DeclarationKind, Local, Name, Place, Root, StaticMember, SymbolRef,
 };
@@ -149,8 +147,8 @@ pub struct Reference {
 pub enum Target {
     /// A class with a name.
     Class(ClassId),
-    /// A function in a scope of its file.
-    Function(ScopeId, String),
+    /// A function in a scope of a file or of a block in one.
+    Function(FileId, ScopeId, String),
     /// A static method.
     Method(ClassId, String),
     /// Another variable or type.
@@ -242,7 +240,7 @@ pub fn place_in_parameter(
 /// Where a file declares a type.
 pub fn place_of_type(project: &Project, file: FileId, name: &str) -> Option<Place> {
     Explainer::new(project, Resolver::None).in_file(file, |frame| {
-        let declaration = type_declaration(frame.names.file.program, &[name])?;
+        let declaration = type_declaration(frame.names.body, &[name])?;
         Some(frame.names.file.place(declaration))
     })?
 }
@@ -369,13 +367,10 @@ impl<'p> Explainer<'p> {
         file: FileId,
         evaluate: impl for<'e, 'f, 'a> FnOnce(&Frame<'e, 'p, 'f, 'a>) -> T,
     ) -> Option<T> {
-        let path = self.project.path(file);
-        let text = self.project.host().read(path)?;
-        let allocator = Allocator::default();
-        let parsed = ParsedFile::parse(path, &text, &allocator)?;
-        let is_declaration_file = self.project.record(file).is_some_and(|f| f.is_declaration_file);
-        let names = Names::new(&parsed, is_declaration_file);
-        Some(evaluate(&Frame { explainer: self, file, names: &names }))
+        let text_file = self.project.text_file(file);
+        in_file(self.project, file, |names| {
+            evaluate(&Frame { explainer: self, file, text_file, names })
+        })
     }
 }
 
@@ -389,16 +384,18 @@ struct Context<'c> {
     owner: Option<&'c str>,
 }
 
-/// Evaluates the expressions of one file.
+/// Evaluates the expressions of one file, or of a `declare module` or `declare global` in it.
 struct Frame<'e, 'p, 'f, 'a> {
     explainer: &'e Explainer<'p>,
     file: FileId,
+    /// The file itself, which has the nodes.
+    text_file: FileId,
     names: &'e Names<'f, 'a>,
 }
 
 impl Frame<'_, '_, '_, '_> {
     fn node(&self, span: Span) -> Node {
-        Node { file: self.file, range: self.names.file.range(span) }
+        Node { file: self.text_file, range: self.names.file.range(span) }
     }
 
     fn shape(&self, expression: &Expression<'_>) -> Shape {
@@ -705,6 +702,10 @@ impl Frame<'_, '_, '_, '_> {
             Meaning::Bound(scope, bound) => {
                 self.bound(name, bound, span, &Context { scope, ..context.clone() })
             }
+            Meaning::Unknown if name != "undefined" => match self.declared(name, span, context) {
+                Explained::Dynamic(_) => self.unknown(span),
+                value => value,
+            },
             _ => self.unknown(span),
         }
     }
@@ -738,10 +739,15 @@ impl Frame<'_, '_, '_, '_> {
             Meaning::Unknown if name == "undefined" => Explained::Undefined,
             Meaning::Unknown => {
                 let project = self.explainer.project;
-                let global = project.host().global(name);
-                let Some(global) = global else {
-                    return self.dynamic(span, Reason::UnknownIdentifier);
-                };
+                let nowhere = || self.dynamic(span, Reason::UnknownIdentifier);
+                match project.ambient(self.file, name, &mut |_| {}) {
+                    Found::Symbol(symbol) => {
+                        return self.symbol(symbol, context.owner).unwrap_or_else(nowhere);
+                    }
+                    Found::Nowhere => return nowhere(),
+                    Found::Library | Found::Unknown => {}
+                }
+                let Some(global) = project.host().global(name) else { return nowhere() };
                 let file = project.file(&global.path);
                 Explained::Reference(Reference {
                     name: Some(name.to_owned()),
@@ -785,16 +791,26 @@ impl Frame<'_, '_, '_, '_> {
             return None;
         }
         depth.set(depth.get() + 1);
-        let value = self.names.alias(import, context.scope).and_then(|target| match target {
+        let target = self.names.alias(import, context.scope);
+        let value = target.and_then(|target| self.alias_target(target, span, context));
+        depth.set(depth.get() - 1);
+        value
+    }
+
+    fn alias_target(
+        &self,
+        target: AliasTarget<'_>,
+        span: Span,
+        context: &Context<'_>,
+    ) -> Option<Explained> {
+        match target {
             AliasTarget::Name(scope, name) => {
                 Some(self.declared(name, span, &Context { scope, ..context.clone() }))
             }
             AliasTarget::Symbol(symbol) => {
                 self.imported(&SymbolRef::new(Root::Alias(Box::new(symbol))), context)
             }
-        });
-        depth.set(depth.get() - 1);
-        value
+        }
     }
 
     /// What an import leads to. `None` if there is no such thing.
@@ -818,7 +834,21 @@ impl Frame<'_, '_, '_, '_> {
         let file = symbol.file;
         match symbol.kind {
             SymbolKind::Module => {
-                let json = self.explainer.project.record(file).and_then(|record| record.json);
+                let project = self.explainer.project;
+                if project.is_block(file) {
+                    let declaration =
+                        |frame: &Frame<'_, '_, '_, '_>| Some(frame.node(frame.names.block?));
+                    let node = self.explainer.in_file(file, declaration)??;
+                    return Some(Explained::Reference(Reference {
+                        name: None,
+                        node,
+                        identifier: node,
+                        target: Target::Node,
+                        named_by: Vec::new(),
+                        owner: owner.map(str::to_owned),
+                    }));
+                }
+                let json = project.record(file).and_then(|record| record.json);
                 Some(match json {
                     Some(Local(range)) => {
                         let node = Node { file, range };
@@ -842,7 +872,7 @@ impl Frame<'_, '_, '_, '_> {
         owner: Option<&str>,
     ) -> Option<Explained> {
         if let DeclarationKind::Property(Local(range)) = declaration.kind {
-            let node = Node { file, range };
+            let node = Node { file: self.explainer.project.text_file(file), range };
             // In a JSON file the name is a string.
             let is_json = self.explainer.project.record(file).is_some_and(|it| it.json.is_some());
             return Some(Explained::Reference(Reference {
@@ -854,8 +884,7 @@ impl Frame<'_, '_, '_, '_> {
                 owner: owner.map(str::to_owned),
             }));
         }
-        self.explainer
-            .in_file(file, |frame| frame.top_level(&declaration.name, &declaration.kind, owner))?
+        self.explainer.in_file(file, |frame| frame.top_level(declaration, owner))?
     }
 
     /// What `export default object.name` names (`getTargetOfAliasLikeExpression`). `None` if there
@@ -973,17 +1002,15 @@ impl Frame<'_, '_, '_, '_> {
             }
             Meaning::Bound(scope, Bound::Alias(import)) => match self.names.alias(import, scope) {
                 Some(AliasTarget::Name(scope, name)) => self.property_of(name, path, scope),
-                Some(AliasTarget::Symbol(SymbolRef {
-                    root: Root::Import(import),
-                    path: names,
-                })) => {
+                Some(AliasTarget::Symbol(SymbolRef { root, path: names })) => {
                     let names = names.iter().map(Name::as_str);
                     let path = names.chain(path.iter().copied()).collect::<Vec<_>>();
-                    self.property_of_import(import, &path)
+                    self.property_of_symbol(&root, &path)
                 }
-                _ => None,
+                None => None,
             },
-            Meaning::Import(import) => self.property_of_import(import, path),
+            Meaning::Import(import) => self.property_of_symbol(&Root::Import(import), path),
+            Meaning::Unknown => self.property_of_symbol(&unknown_root(object), path),
             _ => None,
         };
         depth.set(depth.get() - 1);
@@ -1012,13 +1039,14 @@ impl Frame<'_, '_, '_, '_> {
         }
     }
 
-    fn property_of_import(&self, import: u32, path: &[&str]) -> Option<(Node, Node)> {
+    /// The same for a name that another file decides.
+    fn property_of_symbol(&self, root: &Root, path: &[&str]) -> Option<(Node, Node)> {
         let project = self.explainer.project;
         // What is in a namespace is also only found by the name of that.
         for (index, _) in path.iter().enumerate() {
             let (modules, rest) = path.split_at(index);
             let modules = modules.iter().map(|&name| Name::from(name)).collect();
-            let symbol = SymbolRef { root: Root::Import(import), path: modules };
+            let symbol = SymbolRef { root: root.clone(), path: modules };
             let (found, _) = project.resolve_with(self.file, &symbol, &mut |_| {})?;
             return match found.kind {
                 SymbolKind::Module => continue,
@@ -1043,10 +1071,11 @@ impl Frame<'_, '_, '_, '_> {
 
     fn class(&self, class: ClassId, owner: Option<&str>) -> Explained {
         let record = self.explainer.project.incomplete_class(class);
+        let file = self.explainer.project.text_file(class.file);
         Explained::Reference(Reference {
             name: Some(record.name.to_string()),
-            node: Node { file: class.file, range: record.place.0.class },
-            identifier: Node { file: class.file, range: record.place.0.name },
+            node: Node { file, range: record.place.0.class },
+            identifier: Node { file, range: record.place.0.name },
             target: Target::Class(class),
             named_by: Vec::new(),
             owner: owner.map(str::to_owned),
@@ -1054,14 +1083,20 @@ impl Frame<'_, '_, '_, '_> {
     }
 
     /// Something that the file declares at its top level, for another file.
-    fn top_level(
-        &self,
-        name: &str,
-        kind: &DeclarationKind,
-        owner: Option<&str>,
-    ) -> Option<Explained> {
+    fn top_level(&self, declaration: &Declaration, owner: Option<&str>) -> Option<Explained> {
+        let Declaration { name, kind } = declaration;
         let program = self.names.file.program;
         let context = Context { scope: ScopeId::FILE, parameters: None, owner };
+        let declarations = &self.explainer.project.record(self.file)?.declarations;
+        let mut path = path_to(declarations, declaration).unwrap_or_else(|| vec![name]);
+        if path.len() > 1 {
+            if path[0] == "export=" {
+                path[0] = self.exported()?;
+            }
+            let (scope, name) = self.names.member(&path)?;
+            return Some(self.declared(name, program.span, &Context { scope, ..context }));
+        }
+        let name = name.as_str();
         Some(match self.names.value(ScopeId::FILE, name) {
             Meaning::Bound(_, Bound::Expression(expression))
                 if let Some((object, name)) = entity_name(expression) =>
@@ -1088,10 +1123,19 @@ impl Frame<'_, '_, '_, '_> {
                 })
             }
             _ => {
-                let span = type_declaration(program, &[name]).unwrap_or(program.span);
+                let span = type_declaration(self.names.body, &[name]).unwrap_or(program.span);
                 self.reference(name, span, span, &context)
             }
         })
+    }
+
+    /// The name in an `export = name` of the file.
+    fn exported(&self) -> Option<&str> {
+        let exported = self.names.body.iter().find_map(|statement| match statement {
+            Statement::TSExportAssignment(export) => export.expression.get_identifier_reference(),
+            _ => None,
+        });
+        exported.map(|id| id.name.as_str())
     }
 
     /// The value of a declaration in the scope of the context. `span` is what leads to it.
@@ -1137,7 +1181,8 @@ impl Frame<'_, '_, '_, '_> {
                 let node = self.statement(context.scope, first.span);
                 let identifier = first.id.as_ref().map_or(node, |id| id.span);
                 let value = self.reference(name, node, identifier, context);
-                let value = with_target(value, Target::Function(context.scope, name.to_owned()));
+                let value =
+                    with_target(value, Target::Function(self.file, context.scope, name.to_owned()));
                 if first.id.is_some() { value } else { unnamed(value) }
             }
             Bound::Namespace(declaration) => {
@@ -1363,7 +1408,7 @@ impl Frame<'_, '_, '_, '_> {
             }
         };
         let value = match &function.target {
-            Target::Function(scope, name) => has_function(function.node.file, *scope, name),
+            Target::Function(file, scope, name) => has_function(*file, *scope, name),
             Target::Method(class, name) => {
                 let evaluate = |frame: &Frame<'_, '_, '_, '_>| {
                     let node = frame.names.classes.get(class.index as usize)?;
@@ -1638,6 +1683,12 @@ impl Frame<'_, '_, '_, '_> {
                 Some(self.identifier(&id.name, id.span, context))
             }
             TSTypeName::QualifiedName(entity) => {
+                let target = self.names.qualified(entity, context.scope);
+                let value =
+                    target.and_then(|target| self.alias_target(target, entity.span, context));
+                if value.is_some() {
+                    return value;
+                }
                 let object = self.entity(&entity.left, context)?;
                 Some(self.access(entity.span, object, entity.right.name.as_str()))
             }
@@ -1869,6 +1920,20 @@ impl Node {
             related: Vec::new(),
         }
     }
+}
+
+/// The names of the namespaces that a declaration is in, and its own.
+fn path_to<'r>(declarations: &'r [Declaration], searched: &Declaration) -> Option<Vec<&'r str>> {
+    declarations.iter().find_map(|declaration| {
+        let name = declaration.name.as_str();
+        if std::ptr::eq(declaration, searched) {
+            return Some(vec![name]);
+        }
+        let DeclarationKind::Namespace(members) = &declaration.kind else { return None };
+        let mut path = path_to(members, searched)?;
+        path.insert(0, name);
+        Some(path)
+    })
 }
 
 /// Sets an entry of a `Map`.

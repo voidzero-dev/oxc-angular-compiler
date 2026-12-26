@@ -118,9 +118,13 @@ fn hidden_name<'p>(
         }
         let hidden = project.resolve(function_file, symbol)?;
         let declared = declared_name(project, &hidden)?;
-        let is_hidden = hidden.file != file
-            && hidden.owner == Owner::None
-            && project.exports(hidden.file).name_of(hidden.file, declared).is_none();
+        let is_exported = || {
+            let exports = project.exports(hidden.file);
+            // What a `declare module` exports is no export of the file.
+            !project.is_block(hidden.file) && exports.name_of(hidden.file, declared).is_some()
+        };
+        let is_hidden =
+            project.text_file(hidden.file) != file && hidden.owner == Owner::None && !is_exported();
         is_hidden.then_some((name, hidden))
     })
 }
@@ -136,8 +140,8 @@ fn declared_name<'p>(project: &'p Project, symbol: &Symbol<'p>) -> Option<&'p st
 /// The error if a function takes a type which only that file has (`assertEmittableInputType`).
 pub fn hidden_type(project: &Project, file: FileId, function: &Explained) -> Option<Diagnostic> {
     let Explained::Reference(reference) = function else { return None };
-    let Target::Function(_, function) = &reference.target else { return None };
-    let function_file = reference.node.file;
+    let Target::Function(function_file, _, function) = &reference.target else { return None };
+    let function_file = *function_file;
     let SymbolKind::Declaration(declaration) = project.declared(function_file, function)? else {
         return None;
     };
@@ -155,14 +159,14 @@ pub fn hidden_type(project: &Project, file: FileId, function: &Explained) -> Opt
         project.path(hidden.file)
     );
     let declared = RelatedInformation {
-        file: hidden.file,
+        file: project.text_file(hidden.file),
         range: place.0,
         message: "The type is declared here.".to_owned(),
     };
     Some(Diagnostic {
         code: IMPORT_GENERATION_FAILURE,
         is_warning: false,
-        file: function_file,
+        file: reference.node.file,
         range,
         message,
         related: vec![declared],

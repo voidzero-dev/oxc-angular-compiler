@@ -86,6 +86,7 @@ impl Project {
     /// record is the same is not enough, if what it says is only half of an answer:
     ///
     /// - an import can lead to another file, once files were added or removed;
+    /// - another file can declare a global name, or a `declare module` with the same name;
     /// - a name that a file re-exports can be something else, though only the file that has the
     ///   `export *` to it has changed;
     /// - a class can be computed with the constant of another file
@@ -107,17 +108,28 @@ impl Project {
         let mut changes = Changes::default();
         let (mut has_other_files, mut is_reordered) = (false, false);
         let mut allocator = Allocator::default();
-        for path in paths {
-            let file = self.file(path);
-            changes.changed.insert(file);
+        let files: Vec<FileId> = paths.iter().map(|path| self.file(path)).collect();
+        // The files come first, since a block is only read if there is its file.
+        let is_changed = |block: &FileId| {
+            self.is_block(*block)
+                && self.files.slot(*block).content.get().is_some()
+                && self.files.find(self.path(*block)).is_some_and(|file| files.contains(&file))
+        };
+        let blocks: Vec<FileId> = self.files.all().filter(is_changed).collect();
+        for file in files.into_iter().chain(blocks) {
             let content = self.read(file, &allocator);
             allocator.reset();
+            let is_block = self.is_block(file);
+            let is_template = FileKind::of(self.path(file)) == FileKind::Template;
+            let decides_modules =
+                !is_block && (!is_template || self.path(file).ends_with("/package.json"));
+            if !is_block {
+                changes.changed.insert(file);
+            }
             let slot = self.files.slot_mut(file);
             let known = slot.content.take();
             // A specifier can lead to a file that nobody has read: then this is not known.
             let was_there = known.as_ref().map(Option::is_some);
-            let decides_modules =
-                FileKind::of(path) != FileKind::Template || path.ends_with("/package.json");
             has_other_files |= was_there != Some(content.is_some()) && decides_modules;
             let is_same = known.as_ref().is_some_and(|known| {
                 *known == content
@@ -134,8 +146,14 @@ impl Project {
             // What is known of its completed classes stays for now, to be compared.
             slot.content = OnceLock::from(content);
         }
-        if has_other_files || sources.is_some() {
+        let mut can_lead_elsewhere = has_other_files || sources.is_some();
+        if can_lead_elsewhere {
             self.host.files_changed();
+        }
+        let (altered, has_other_modules) = self.ask_again();
+        changes.altered.extend(altered);
+        can_lead_elsewhere |= has_other_modules;
+        if can_lead_elsewhere {
             self.resolve_again(&mut changes);
         }
         if !changes.altered.is_empty() {
@@ -198,7 +216,10 @@ impl Project {
 
     /// Makes the exports of all files again that re-export something of one that changed.
     fn export_again(&mut self, changes: &mut Changes) {
-        let known = self.files.all().filter(|&file| self.files.slot(file).exports.get().is_some());
+        let known = self.files.all().filter(|&file| {
+            let slot = self.files.slot(file);
+            slot.exports.get().is_some() || slot.global.get().is_some()
+        });
         let known: Vec<_> = known.map(|file| (file, self.re_exports(file))).collect();
         let reached = reaching(&changes.altered, known.iter().map(|(file, to)| (*file, &**to)));
         let mut old = Vec::new();
@@ -229,7 +250,8 @@ impl Project {
         } else {
             let imported = self.files.all().map(|file| {
                 let modules = self.files.slot(file).modules.get().into_iter().flatten();
-                (file, modules.filter_map(|module| *module.get()?).collect::<Vec<_>>())
+                let modules = modules.filter_map(|module| *module.get()?);
+                (file, modules.chain(self.ambient_edges(file)).collect::<Vec<_>>())
             });
             let imported: Vec<_> = imported.collect();
             let imported = imported.iter().map(|(file, to)| (*file, &**to));

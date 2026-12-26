@@ -275,16 +275,22 @@ impl<'p> Registry<'p> {
         let known = project.record(from).and_then(|record| {
             record.modules.iter().position(|module| module.as_str() == specifier)
         });
-        if let Some(place) = known.and_then(|place| u32::try_from(place).ok()) {
-            return project.module(from, place);
+        let known = known.and_then(|place| project.module(from, u32::try_from(place).ok()?));
+        if known.is_some_and(|file| !project.is_block(file)) {
+            return known;
         }
-        // The specifier of a class that was completed with values of another file.
+        // It is the specifier of a class that was completed with values of another file, or an ambient
+        // module, which upstream doesn't find: it only looks for a file.
         let path = project.host().resolve_module(specifier, project.path(from));
         path.map(|path| project.file(&path))
     }
 
-    /// The name by which a file exports something (`findExportedNameOfNode`).
+    /// The name by which a file exports something (`findExportedNameOfNode`). A `declare module` is no
+    /// file.
     fn exported_name(&self, target: &Target<'p>, file: FileId) -> Option<&'p str> {
+        if self.project().is_block(file) {
+            return None;
+        }
         if target.is_top_level {
             self.project().exports(file).name_of(target.file, target.name)
         } else {

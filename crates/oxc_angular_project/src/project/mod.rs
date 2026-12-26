@@ -30,6 +30,7 @@
 //! *Threads.* The loops use the rayon pool that they are called in. The caller of a checker with a
 //! pool of its own calls `pool.install(|| ..)`.
 
+mod ambient;
 mod exports;
 mod files;
 mod update;
@@ -40,9 +41,11 @@ use oxc_allocator::Allocator;
 use rayon::prelude::*;
 use rustc_hash::FxHashMap;
 
+use ambient::Ambient;
 use files::Files;
 use update::Changes;
 
+pub(crate) use ambient::Found;
 pub use exports::{ExportMap, ExportedSymbol, Symbol, SymbolKind};
 pub use update::{Dependencies, FileChanges, Update};
 
@@ -56,7 +59,7 @@ use crate::registry::declarations::Declarations;
 use crate::slots::Texts;
 use crate::sources::resources::resolve_resource;
 use crate::sources::{complete_class, read_json, read_source, read_template};
-use crate::typings::read_typings;
+use crate::typings::{read_block, read_typings};
 
 /// The files of a project; see the [module's documentation](self).
 pub struct Project {
@@ -69,6 +72,8 @@ pub struct Project {
     files: Files,
     /// Which NgModules declare the classes. A registry makes it, and [`Self::update`] compares it.
     declarations: OnceLock<Declarations>,
+    /// The `declare module 'name'` of the files.
+    ambient: OnceLock<Ambient>,
     /// The names that no record has.
     texts: Texts,
 }
@@ -83,6 +88,7 @@ impl Project {
             source_places: FxHashMap::default(),
             files: Files::default(),
             declarations: OnceLock::new(),
+            ambient: OnceLock::new(),
             texts: Texts::default(),
         }
     }
@@ -176,11 +182,13 @@ impl Project {
 
     /// The files that somebody has asked for, whether or not there is one.
     pub fn asked_files(&self) -> impl Iterator<Item = &str> {
-        let is_asked = |file: &FileId| self.files.slot(*file).content.get().is_some();
+        let is_asked = |file: &FileId| {
+            self.files.slot(*file).content.get().is_some() && self.files.place(*file).is_none()
+        };
         self.files.all().filter(is_asked).map(|file| self.path(file))
     }
 
-    /// The path of a file.
+    /// The path of a file; for a block of a file, that of the file.
     pub fn path(&self, file: FileId) -> &str {
         self.files.path(file)
     }
@@ -256,11 +264,6 @@ impl Project {
         *resolved.get_or_init(|| self.find_module(file, &record.modules[module as usize]))
     }
 
-    fn find_module(&self, file: FileId, specifier: &str) -> Option<FileId> {
-        let path = self.host.resolve_module(specifier, self.path(file))?;
-        Some(self.file(&path))
-    }
-
     /// The file of the template of a component, if it has one of its own.
     pub fn template_file(&self, class: ClassId) -> Option<FileId> {
         let component = self.class(class).directive.as_ref()?.component.as_ref()?;
@@ -310,8 +313,15 @@ impl Project {
 
     fn read(&self, file: FileId, allocator: &Allocator) -> Option<FileContent> {
         let path = self.path(file);
-        let text = self.host.read(path)?;
         let options = &self.options;
+        if let Some(place) = self.files.place(file) {
+            // Who asks for a block depends on the file.
+            self.content(self.file(path))?;
+            let text = self.host.read(path)?;
+            let block = read_block(path, &text, place, options, allocator)?;
+            return Some(FileContent::Module(Box::new(block)));
+        }
+        let text = self.host.read(path)?;
         Some(match FileKind::of(path) {
             FileKind::Source => {
                 FileContent::Module(Box::new(read_source(path, &text, options, allocator)))

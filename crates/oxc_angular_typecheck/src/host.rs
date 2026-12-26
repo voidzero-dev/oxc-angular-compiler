@@ -6,8 +6,11 @@ use std::borrow::Cow;
 use std::sync::{Arc, PoisonError, RwLock};
 
 use oxc_angular_binder::offsets::SourceRange;
-use oxc_angular_project::host::{GlobalValue, Host};
-use tsrs_ast::{Node, get_name_of_declaration};
+use oxc_angular_project::host::{AmbientModule, GlobalDeclaration, GlobalValue, Host};
+use tsrs_ast::{
+    Kind, Node, NodeList, SourceFile, Symbol, SymbolFlags, get_name_of_declaration,
+    is_ambient_module, is_external_or_common_js_module, is_global_scope_augmentation,
+};
 use tsrs_compiler::Program;
 use tsrs_core::compileroptions::{RESOLUTION_MODE_COMMON_JS, RESOLUTION_MODE_ESM};
 use tsrs_core::{P, tspath};
@@ -101,4 +104,138 @@ impl Host for ProgramHost {
             })
         })
     }
+
+    fn global_declaration(&self, name: &str) -> GlobalDeclaration {
+        let guard = self.program.0.read().unwrap_or_else(PoisonError::into_inner);
+        let Some(program) = *guard else { return GlobalDeclaration::Unknown };
+        with_large_stack(|| {
+            program.bind_source_files();
+            global_declaration(program, name)
+        })
+    }
+
+    fn ambient_modules(&self) -> Vec<AmbientModule> {
+        let guard = self.program.0.read().unwrap_or_else(PoisonError::into_inner);
+        let files = guard.map(Program::get_source_files).into_iter().flatten();
+        let mut modules = Vec::new();
+        for &file in files.filter(|file| has_ambient_modules(**file)) {
+            let is_module = file.external_module_indicator().is_some();
+            for (block, depth, node) in ambient_blocks(file) {
+                if let Some(name) = node.name().filter(|_| !is_global_scope_augmentation(node)) {
+                    modules.push(AmbientModule {
+                        name: name.text().to_owned(),
+                        path: file.file_name().to_owned(),
+                        block,
+                        is_augmentation: is_module || depth > 0,
+                    });
+                }
+            }
+        }
+        modules
+    }
+}
+
+/// The declaration of a value with its file, or of a type if there is no value.
+struct Declared {
+    file: P<SourceFile>,
+    node: P<Node>,
+    has_value: bool,
+    /// Whether it is in a `declare global`.
+    is_augmentation: bool,
+}
+
+impl Declared {
+    /// The declaration of a symbol, after `known` was found for others of the same name
+    /// (`setValueDeclaration`).
+    fn merge(
+        known: Option<Self>,
+        file: P<SourceFile>,
+        symbol: P<Symbol>,
+        is_augmentation: bool,
+    ) -> Option<Self> {
+        let value = symbol.value_declaration();
+        let has_value = value.is_some() || symbol.flags().intersects(SymbolFlags::Alias);
+        let first = || symbol.declarations().first().copied();
+        let Some(node) = value.or_else(first) else { return known };
+        // Others cannot be merged at all.
+        let is_stronger = matches!(
+            node.kind(),
+            Kind::ClassDeclaration | Kind::FunctionDeclaration | Kind::EnumDeclaration
+        );
+        let stays = |known: &Self| match known.has_value {
+            true => known.node.kind() != Kind::ModuleDeclaration || !is_stronger,
+            false => !has_value,
+        };
+        known.filter(stays).or(Some(Self { file, node, has_value, is_augmentation }))
+    }
+}
+
+/// What declares a global name (`initializeChecker`). The files are bound.
+fn global_declaration(program: &Program, name: &str) -> GlobalDeclaration {
+    let files = program.get_source_files();
+    let mut found = None;
+    for &file in files.iter().filter(|file| !is_external_or_common_js_module(**file)) {
+        if let Some(symbol) = file.locals().and_then(|locals| locals.lookup(name)) {
+            found = Declared::merge(found, file, symbol, false);
+        }
+    }
+    let has_name = |file: &&P<SourceFile>| {
+        file.global_exports().is_some_and(|exports| exports.lookup(name).is_some())
+    };
+    if found.is_none()
+        && let Some(file) = files.iter().find(has_name)
+    {
+        return GlobalDeclaration::Module { path: file.file_name().to_owned() };
+    }
+    for &file in files {
+        let nodes = file.module_augmentations().iter().filter_map(|name| name.parent());
+        for node in nodes.filter(|node| is_global_scope_augmentation(*node)) {
+            // The blocks of a file are one symbol.
+            let symbol = node.symbol().filter(|it| it.declarations().first() == Some(&node));
+            let exports = symbol.and_then(|symbol| symbol.exports());
+            if let Some(symbol) = exports.and_then(|exports| exports.lookup(name)) {
+                found = Declared::merge(found, file, symbol, true);
+            }
+        }
+    }
+    let Some(Declared { file, node, is_augmentation, .. }) = found else {
+        return GlobalDeclaration::Nowhere;
+    };
+    if program.is_source_file_default_library(file.path()) {
+        return GlobalDeclaration::Library;
+    }
+    let block = is_augmentation.then(|| {
+        let mut around = std::iter::successors(node.parent(), |node| node.parent());
+        let block = around.find(|node| is_global_scope_augmentation(*node))?;
+        let mut blocks = ambient_blocks(file).into_iter();
+        blocks.find(|(.., node)| *node == block).map(|(place, ..)| place)
+    });
+    GlobalDeclaration::File { path: file.file_name().to_owned(), block: block.flatten() }
+}
+
+/// Whether a file can have a `declare module 'name'`. The parser notes them, but not those of a script
+/// that is no declaration file.
+fn has_ambient_modules(file: P<SourceFile>) -> bool {
+    !file.ambient_module_names().is_empty()
+        || !file.module_augmentations().is_empty()
+        || !file.is_declaration_file()
+            && file.external_module_indicator().is_none()
+            && file.statements().nodes().iter().any(|node| node.kind() == Kind::ModuleDeclaration)
+}
+
+/// The `declare module 'name'` and `declare global` of a file in the order of the text, each with its
+/// place and how many others are around it.
+fn ambient_blocks(file: P<SourceFile>) -> Vec<(u32, u32, P<Node>)> {
+    fn add(statements: P<NodeList>, depth: u32, blocks: &mut Vec<(u32, u32, P<Node>)>) {
+        for &node in statements.nodes().iter().filter(|node| is_ambient_module(**node)) {
+            let place = u32::try_from(blocks.len()).expect("fewer than 2^32 statements in a file");
+            blocks.push((place, depth, node));
+            if let Some(body) = node.body() {
+                add(body.as_module_block().statements(), depth + 1, blocks);
+            }
+        }
+    }
+    let mut blocks = Vec::new();
+    add(file.statements(), 0, &mut blocks);
+    blocks
 }

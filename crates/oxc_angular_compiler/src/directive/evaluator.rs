@@ -1174,11 +1174,11 @@ impl<'a> Declarations<'a> {
         })
     }
 
-    /// The import the entity `parts` (`["A", "B", "X"]` for `A.B.X`), written
-    /// in `from`, starts with, and the names that are read from it. `None`
-    /// when the file declares the entity.
+    /// The import or global the entity `parts` (`["A", "B", "X"]` for `A.B.X`),
+    /// written in `from`, starts with, and the names that are read from it.
+    /// `None` when the file declares the entity.
     #[cfg(feature = "cross_file_elision")]
-    fn imported_entity(
+    fn foreign_entity(
         &self,
         from: Option<usize>,
         parts: &[&'a str],
@@ -1190,8 +1190,11 @@ impl<'a> Declarations<'a> {
         let (head, mut rest) = parts.split_first()?;
         let mut name = *head;
         let mut block = from.and_then(|from| self.declaring_block(from, name));
-        if block.is_none() && !self.declares(name) && self.imports.contains_key(name) {
-            return Some((name, rest.to_vec()));
+        if block.is_none() && !self.declares(name) {
+            let is_global = !is_es_global(name) && !self.unread.contains(name);
+            if is_global || self.imports.contains_key(name) {
+                return Some((name, rest.to_vec()));
+            }
         }
         loop {
             if let Some(reference) = self.declarations(block).aliases.get(name) {
@@ -1202,9 +1205,9 @@ impl<'a> Declarations<'a> {
                         return block.is_none().then(|| (name, rest.to_vec()));
                     }
                 };
-                if let Some((import, mut path)) = self.imported_entity(block, &parts, depth + 1) {
+                if let Some((start, mut path)) = self.foreign_entity(block, &parts, depth + 1) {
                     path.extend(rest);
-                    return Some((import, path));
+                    return Some((start, path));
                 }
             }
             // The alias can be in a namespace of the file.
@@ -2201,11 +2204,18 @@ pub(crate) trait ImportValueResolver {
         None
     }
 
-    /// What `import.A.B` is in an import-equals alias of the resolver's file:
-    /// a symbol, and not what a value has by the names. `import` is what the
-    /// file calls an import.
-    fn entity(&self, import: &str, path: &[&str]) -> Option<StaticValue> {
-        let _ = (import, path);
+    /// What `name.A.B` is in an import-equals alias of the resolver's file:
+    /// a symbol, and not what a value has by the names. `name` is what the
+    /// file calls an import, or a [`Self::global`].
+    fn entity(&self, name: &str, path: &[&str]) -> Option<StaticValue> {
+        let _ = (name, path);
+        None
+    }
+
+    /// What a name is that the resolver's file neither declares nor imports, or
+    /// `None` when that isn't known.
+    fn global(&self, name: &str) -> Option<StaticValue> {
+        let _ = name;
         None
     }
 
@@ -3630,6 +3640,10 @@ impl<'s, 'a> Evaluator<'s, 'a> {
             // can find.
             "globalThis" => Value::Dynamic,
             _ if scope.unread.contains(name) => Value::Dynamic,
+            #[cfg(feature = "cross_file_elision")]
+            _ if let Some(value) = self.resolver().and_then(|resolver| resolver.global(name)) => {
+                self.imported_value(value, name)
+            }
             _ => Value::Reference { name: name.into(), kind: RefKind::Ambient },
         }
     }
@@ -3745,8 +3759,8 @@ impl<'s, 'a> Evaluator<'s, 'a> {
         }
         #[cfg(feature = "cross_file_elision")]
         if let Some(resolver) = self.resolver()
-            && let Some((import, path)) = scope.imported_entity(block, &parts, 0)
-            && let Some(value) = resolver.entity(import, &path)
+            && let Some((start, path)) = scope.foreign_entity(block, &parts, 0)
+            && let Some(value) = resolver.entity(start, &path)
         {
             return self.imported_value(value, name);
         }

@@ -98,7 +98,8 @@ pub struct TemplateRecord {
     pub style_urls: Box<[Name]>,
 }
 
-/// A source file, a declaration file or a JSON file.
+/// A source file, a declaration file or a JSON file. Also a `declare module` or `declare global` in
+/// one, which has names and exports like a file.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct FileRecord {
     /// Whether it is a declaration file.
@@ -110,6 +111,9 @@ pub struct FileRecord {
     /// Whether its default export is all of it for those that import it
     /// (`canHaveSyntheticDefault`).
     pub is_own_default: bool,
+    /// Whether it is a `declare module 'name';` without a block. Whatever is imported from it is all
+    /// of it.
+    pub is_shorthand: bool,
     /// The specifiers of the import and export declarations, each once. They are resolved when
     /// one is first needed ([`Project::module`](crate::project::Project::module)).
     pub modules: Box<[Name]>,

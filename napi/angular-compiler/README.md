@@ -917,11 +917,6 @@ says. Besides that:
   its own (NG11001) for some values in decorators that come from a file that does not
   exist, such as a selector. `oxc-ngc` has the one of a full compilation (NG1010), but
   none for `hostDirectives`.
-- **Values that only a global has.** A selector, `host` or `imports` with a value of
-  `declare module 'name'`, or of a declaration file without `import` and `export`, is
-  taken for one that cannot be evaluated: `selector: NAME` with
-  `declare const NAME: 'app-root'` is an error. A name that nobody declares, which only
-  `@ts-nocheck` allows, is taken for such a global.
 - **Why a value is wrong.** The error for a value in a decorator is at the same place, but
   the places that explain it can be others.
 - **Files of modules.** `ngc` reports the errors of a `.mts`, `.cts` or JavaScript file

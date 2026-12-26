@@ -5569,6 +5569,317 @@
      ]
     }
    ]
+ },
+ {
+  "name": "members of what a file is",
+  "changes": [],
+  "tsconfig": "{\"compilerOptions\":{\"target\":\"es2022\",\"module\":\"es2022\",\"moduleResolution\":\"bundler\",\"strict\":true,\"noLib\":true,\"experimentalDecorators\":true,\"types\":[]},\"angularCompilerOptions\":{\"strictTemplates\":true},\"files\":[\"lib.d.ts\",\"main.ts\",\"space.d.ts\",\"class.d.ts\",\"function.d.ts\",\"named.d.ts\"]}",
+  "files": [
+   ["main.ts","import { Directive } from '@angular/core';\nimport { A, C, Kind, fn } from './space';\nimport OfClass, { B, D } from './class';\nimport ofClass, { E, F } from './function';\nimport { inner, typed } from './named';\n@Directive({ selector: [A, C] as any }) export class Of0 {}\n@Directive({ selector: Kind.A as any }) export class Of1 {}\n@Directive({ selector: [Kind] as any }) export class Of2 {}\n@Directive({ selector: fn as any }) export class Of3 {}\n@Directive({ selector: [B, D] as any }) export class Of4 {}\n@Directive({ selector: [OfClass] as any }) export class Of5 {}\n@Directive({ selector: [ofClass] as any }) export class Of6 {}\n@Directive({ selector: [E, F] as any }) export class Of7 {}\n@Directive({ selector: [typed, inner] as any }) export class Of8 {}\n"],
+   ["space.d.ts","declare namespace all { const A = 'a'; const C: 'c'; enum Kind { A = 'k' } function fn(): void; }\nexport = all;\n"],
+   ["class.d.ts","declare class Both { static own: 'own'; }\ndeclare namespace Both { const B = 'b'; class D {} }\nexport = Both;\n"],
+   ["function.d.ts","declare function both(): void;\ndeclare namespace both { const E = 'e'; enum F { A } }\nexport = both;\n"],
+   ["named.d.ts","declare namespace names { const NAME = 'name'; const TYPED: 'typed'; namespace inner { const X = 1; } }\nexport declare const typed: typeof names.NAME;\nexport declare const inner: typeof names.inner.X;\n"]
+  ],
+  "reports": [
+    {
+     "from": "19.0.5",
+     "to": "21.0.0",
+     "diagnostics": [
+      {"code":"NG1010","category":"Error","file":"/main.ts","span":[233,13],"message":"selector must be a string\n  Value is of type '[string, undefined]'."},
+      {"code":"NG1010","category":"Error","file":"/main.ts","span":[293,13],"message":"selector must be a string\n  Value is of type 'Kind'."},
+      {"code":"NG1010","category":"Error","file":"/main.ts","span":[353,13],"message":"selector must be a string\n  Value is of type '[object]'."},
+      {"code":"NG1010","category":"Error","file":"/main.ts","span":[413,9],"message":"selector must be a string\n  Value is a reference to 'fn'.","related":[{"code":0,"category":"Message","file":"/space.d.ts","span":[84,2],"message":"Reference is declared here."}]},
+      {"code":"NG1010","category":"Error","file":"/main.ts","span":[469,13],"message":"selector must be a string\n  Value is of type '[string, D]'."},
+      {"code":"NG1010","category":"Error","file":"/main.ts","span":[529,16],"message":"selector must be a string\n  Value is of type '[Both]'."},
+      {"code":"NG1010","category":"Error","file":"/main.ts","span":[592,16],"message":"selector must be a string\n  Value is of type '[both]'."},
+      {"code":"NG1010","category":"Error","file":"/main.ts","span":[655,13],"message":"selector must be a string\n  Value is of type '[string, object]'."},
+      {"code":"NG1010","category":"Error","file":"/main.ts","span":[715,21],"message":"selector must be a string\n  Value is of type '[typed, inner]'."}
+     ]
+    },
+    {
+     "from": "21.0.9",
+     "to": "22.3.4",
+     "diagnostics": [
+      {"code":"NG1010","category":"Error","file":"/main.ts","span":[233,13],"message":"selector must be a string\n  Value is of type '[string, undefined]'."},
+      {"code":"NG1010","category":"Error","file":"/main.ts","span":[293,13],"message":"selector must be a string\n  Value is of type 'Kind'."},
+      {"code":"NG1010","category":"Error","file":"/main.ts","span":[353,13],"message":"selector must be a string\n  Value is of type '[object]'."},
+      {"code":"NG1010","category":"Error","file":"/main.ts","span":[413,9],"message":"selector must be a string\n  Value is a reference to 'fn'.","related":[{"code":0,"category":"Message","file":"/space.d.ts","span":[84,2],"message":"Reference is declared here."}]},
+      {"code":"NG1010","category":"Error","file":"/main.ts","span":[469,13],"message":"selector must be a string\n  Value is of type '[string, D]'."},
+      {"code":"NG1010","category":"Error","file":"/main.ts","span":[529,16],"message":"selector must be a string\n  Value is of type '[Both]'."},
+      {"code":"NG1010","category":"Error","file":"/main.ts","span":[592,16],"message":"selector must be a string\n  Value is of type '[both]'."},
+      {"code":"NG1010","category":"Error","file":"/main.ts","span":[655,13],"message":"selector must be a string\n  Value is of type '[string, object]'."},
+      {"code":"NG1010","category":"Error","file":"/main.ts","span":[715,21],"message":"selector must be a string\n  Value is of type '[string, number]'."}
+     ]
+    }
+   ]
+ },
+ {
+  "name": "global values of declaration files",
+  "changes": [],
+  "tsconfig": "{\"compilerOptions\":{\"target\":\"es2022\",\"module\":\"es2022\",\"moduleResolution\":\"bundler\",\"strict\":true,\"noLib\":true,\"experimentalDecorators\":true,\"types\":[],\"skipLibCheck\":true},\"angularCompilerOptions\":{\"strictTemplates\":true},\"files\":[\"lib.d.ts\",\"main.ts\",\"first.d.ts\",\"second.d.ts\"]}",
+  "files": [
+   ["main.ts","import { Directive } from '@angular/core';\nimport NAMED = Space.NAME; import INNER = Space.Inner;\n@Directive({ selector: NAME as any }) export class Of0 {}\n@Directive({ selector: [NAME, COUNT, TEXT, LIST, NOTHING, PLAIN, OF_NAME, NEVER_TYPED] as any }) export class Of1 {}\n@Directive({ selector: Kind.A as any }) export class Of2 {}\n@Directive({ selector: FLAG ? 'yes' : 1 as any }) export class Of3 {}\n@Directive({ selector: [Kind, Kind.A, `${Kind.A}`] as any }) export class Of4 {}\n@Directive({ selector: [Space, Space.NAME] as any }) export class Of5 {}\n@Directive({ selector: Space.Inner.B as any }) export class Of6 {}\n@Directive({ selector: NAMED as any }) export class Of7 {}\n@Directive({ selector: INNER.B as any }) export class Of8 {}\n@Directive({ selector: TEXT as any }) export class Of9 {}\n@Directive({ selector: make as any }) export class Of10 {}\n@Directive({ selector: make() as any }) export class Of11 {}\n@Directive({ selector: Class as any }) export class Of12 {}\n@Directive({ selector: [Class, Class.NAME, Class.make] as any }) export class Of13 {}\n@Directive({ selector: [document, (document as any).title] as any }) export class Of14 {}\n@Directive({ selector: { NAME, Kind, ...Kind, document } as any }) export class Of15 {}\n@Directive({ selector: [...LIST, 1] as any }) export class Of16 {}\n@Directive({ selector: (NAME as any).concat('-', LIST[1]) as any }) export class Of17 {}\n@Directive({ selector: [FIRST, FIRST_VALUE] as any }) export class Of18 {}\n@Directive({ selector: Both.A as any }) export class Of19 {}\n@Directive({ selector: [Merged, Merged.B] as any }) export class Of20 {}\n"],
+   ["first.d.ts","declare const NAME: 'app-root';\ndeclare const COUNT: 3;\ndeclare let TEXT: string;\ndeclare const LIST: readonly ['a', 'b'];\ndeclare const NOTHING: null;\ndeclare const PLAIN = 'plain';\ndeclare const OF_NAME: typeof NAME;\ndeclare const NEVER_TYPED;\ndeclare const FLAG: true;\ndeclare enum Kind { A = 'a', B = 'b' }\ndeclare namespace Space { const NAME = 'name'; enum Inner { B = 'b' } }\ndeclare function make(): string;\ndeclare class Class { static readonly NAME: 'class'; static make(): void; }\ndeclare const FIRST: 'one';\ninterface FIRST_VALUE { a: string }\ndeclare namespace Both { const A = 'a'; }\ndeclare namespace Merged { const A = 'a'; }\n"],
+   ["second.d.ts","declare const FIRST_VALUE: 'two';\ndeclare namespace Both { const B = 'b'; }\ndeclare enum Merged { B = 'b' }\n"]
+  ],
+  "reports": [
+    {
+     "from": "19.0.5",
+     "to": "22.3.4",
+     "diagnostics": [
+      {"code":"NG1010","category":"Error","file":"/main.ts","span":[179,70],"message":"selector must be a string\n  Value is of type '[string, number, TEXT, Array, null, string, string, NEVER_TYPED]'."},
+      {"code":"NG1010","category":"Error","file":"/main.ts","span":[296,13],"message":"selector must be a string\n  Value is of type 'Kind'."},
+      {"code":"NG1010","category":"Error","file":"/main.ts","span":[426,34],"message":"selector must be a string\n  Value is of type '[object, Kind, string]'."},
+      {"code":"NG1010","category":"Error","file":"/main.ts","span":[507,26],"message":"selector must be a string\n  Value is of type '[Space, (not statically analyzable)]'."},
+      {"code":"NG1010","category":"Error","file":"/main.ts","span":[580,20],"message":"selector must be a string\n  Value could not be determined statically.","related":[{"code":0,"category":"Message","file":"/main.ts","span":[580,13],"message":"Unable to evaluate this expression statically."},{"code":0,"category":"Message","file":"/main.ts","span":[580,11],"message":"Unable to evaluate statically."}]},
+      {"code":"NG1010","category":"Error","file":"/main.ts","span":[706,14],"message":"selector must be a string\n  Value is of type 'Inner'."},
+      {"code":"NG1010","category":"Error","file":"/main.ts","span":[767,11],"message":"selector must be a string\n  Value is a reference to 'TEXT'.","related":[{"code":0,"category":"Message","file":"/first.d.ts","span":[68,4],"message":"Reference is declared here."}]},
+      {"code":"NG1010","category":"Error","file":"/main.ts","span":[825,11],"message":"selector must be a string\n  Value is a reference to 'make'.","related":[{"code":0,"category":"Message","file":"/first.d.ts","span":[400,4],"message":"Reference is declared here."}]},
+      {"code":"NG1010","category":"Error","file":"/main.ts","span":[884,13],"message":"selector must be a string\n  Value could not be determined statically.","related":[{"code":0,"category":"Message","file":"/main.ts","span":[884,6],"message":"Unable to evaluate statically."}]},
+      {"code":"NG1010","category":"Error","file":"/main.ts","span":[945,12],"message":"selector must be a string\n  Value is a reference to 'Class'.","related":[{"code":0,"category":"Message","file":"/first.d.ts","span":[430,5],"message":"Reference is declared here."}]},
+      {"code":"NG1010","category":"Error","file":"/main.ts","span":[1005,38],"message":"selector must be a string\n  Value is of type '[Class, NAME, make]'."},
+      {"code":"NG1010","category":"Error","file":"/main.ts","span":[1091,42],"message":"selector must be a string\n  Value is of type '[document, (not statically analyzable)]'."},
+      {"code":"NG1010","category":"Error","file":"/main.ts","span":[1181,40],"message":"selector must be a string\n  Value is of type '{ NAME: string; Kind: object; A: Kind; B: Kind; document: document }'."},
+      {"code":"NG1010","category":"Error","file":"/main.ts","span":[1269,19],"message":"selector must be a string\n  Value is of type '[string, string, number]'."},
+      {"code":"NG1010","category":"Error","file":"/main.ts","span":[1425,27],"message":"selector must be a string\n  Value is of type '[string, string]'."},
+      {"code":"NG1010","category":"Error","file":"/main.ts","span":[1500,13],"message":"selector must be a string\n  Value could not be determined statically.","related":[{"code":0,"category":"Message","file":"/main.ts","span":[1500,6],"message":"Unable to evaluate statically."}]},
+      {"code":"NG1010","category":"Error","file":"/main.ts","span":[1561,25],"message":"selector must be a string\n  Value is of type '[object, Merged]'."}
+     ]
+    }
+   ]
+ },
+ {
+  "name": "global values of scripts",
+  "changes": [],
+  "tsconfig": "{\"compilerOptions\":{\"target\":\"es2022\",\"module\":\"es2022\",\"moduleResolution\":\"bundler\",\"strict\":true,\"noLib\":true,\"experimentalDecorators\":true,\"types\":[]},\"angularCompilerOptions\":{\"strictTemplates\":true},\"files\":[\"lib.d.ts\",\"main.ts\",\"script.ts\"]}",
+  "files": [
+   ["main.ts","import { Directive } from '@angular/core';\n\n@Directive({ selector: NAME as any }) export class Of0 {}\n@Directive({ selector: [NAME, COUNT, LATER, OBJECT] as any }) export class Of1 {}\n@Directive({ selector: OBJECT.b[1] as any }) export class Of2 {}\n@Directive({ selector: [A, B] as any }) export class Of3 {}\n@Directive({ selector: [Kind.C, Kind.D] as any }) export class Of4 {}\n@Directive({ selector: Space.NAME as any }) export class Of5 {}\n@Directive({ selector: say('a') as any }) export class Of6 {}\n@Directive({ selector: [say, Class.make()] as any }) export class Of7 {}\n@Directive({ selector: [arrow(), arrow] as any }) export class Of8 {}\n@Directive({ selector: [LITERAL, TYPED] as any }) export class Of9 {}\n"],
+   ["script.ts","const NAME = 'app-root';\nconst COUNT = 1 + 2;\nlet LATER: 'later';\nconst OBJECT = { a: 'x', b: [1, NAME] };\nconst { A, C: [B] } = { A: 'a', C: ['b'] };\nenum Kind { C = 1 << 2, D = 'd' }\nnamespace Space { export const NAME = 'name'; }\nfunction say(a: string) { return a + NAME; }\nclass Class { static make() { return 'made'; } }\nconst arrow = () => NAME;\ndeclare const LITERAL: 'literal';\ndeclare const TYPED: string;\n"]
+  ],
+  "reports": [
+    {
+     "from": "19.0.5",
+     "to": "22.3.4",
+     "diagnostics": [
+      {"code":"NG1010","category":"Error","file":"/main.ts","span":[125,35],"message":"selector must be a string\n  Value is of type '[string, number, undefined, object]'."},
+      {"code":"NG1010","category":"Error","file":"/main.ts","span":[272,13],"message":"selector must be a string\n  Value is of type '[string, string]'."},
+      {"code":"NG1010","category":"Error","file":"/main.ts","span":[332,23],"message":"selector must be a string\n  Value is of type '[Kind, Kind]'."},
+      {"code":"NG1010","category":"Error","file":"/main.ts","span":[402,17],"message":"selector must be a string\n  Value could not be determined statically.","related":[{"code":0,"category":"Message","file":"/main.ts","span":[402,10],"message":"Unable to evaluate statically."}]},
+      {"code":"NG1010","category":"Error","file":"/main.ts","span":[528,26],"message":"selector must be a string\n  Value is of type '[say, string]'."},
+      {"code":"NG1010","category":"Error","file":"/main.ts","span":[601,23],"message":"selector must be a string\n  Value is of type '[(not statically analyzable), (not statically analyzable)]'."},
+      {"code":"NG1010","category":"Error","file":"/main.ts","span":[671,23],"message":"selector must be a string\n  Value is of type '[string, TYPED]'."}
+     ]
+    }
+   ]
+ },
+ {
+  "name": "global values of modules",
+  "changes": [],
+  "tsconfig": "{\"compilerOptions\":{\"target\":\"es2022\",\"module\":\"es2022\",\"moduleResolution\":\"bundler\",\"strict\":true,\"noLib\":true,\"experimentalDecorators\":true,\"types\":[],\"allowUmdGlobalAccess\":true},\"angularCompilerOptions\":{\"strictTemplates\":true},\"files\":[\"lib.d.ts\",\"main.ts\",\"module.d.ts\",\"named.d.ts\"]}",
+  "files": [
+   ["main.ts","import { Directive } from '@angular/core';\n\n@Directive({ selector: [NAME, PLAIN, LET, Kind.A, Space, make, Class] as any }) export class Of0 {}\n@Directive({ selector: PLAIN as any }) export class Of1 {}\n@Directive({ selector: NAME as any }) export class Of2 {}\n@Directive({ selector: Kind.A as any }) export class Of3 {}\n@Directive({ selector: OF_LOCAL as any }) export class Of4 {}\n@Directive({ selector: own.NAME as any }) export class Of5 {}\n@Directive({ selector: [own, own.Kind, own.Kind.A] as any }) export class Of6 {}\n@Directive({ selector: { ...own } as any }) export class Of7 {}\n"],
+   ["module.d.ts","declare const LOCAL: 'local';\nexport {};\ndeclare global {\n  const NAME: 'app-root';\n  const PLAIN = 'plain';\n  let LET: 'let';\n  enum Kind { A = 'a' }\n  namespace Space { const NAME = 'name'; }\n  function make(): string;\n  class Class {}\n  const OF_LOCAL: typeof LOCAL;\n}\n"],
+   ["named.d.ts","export as namespace own;\nexport declare const NAME: 'own';\nexport declare enum Kind { A = 'own-kind' }\n"]
+  ],
+  "reports": [
+    {
+     "from": "19.0.5",
+     "to": "22.3.4",
+     "diagnostics": [
+      {"code":"NG1010","category":"Error","file":"/main.ts","span":[67,53],"message":"selector must be a string\n  Value is of type '[undefined, string, undefined, Kind, Space, make, Class]'."},
+      {"code":"NG1010","category":"Error","file":"/main.ts","span":[226,11],"message":"selector must be a string\n  Value is of type 'undefined'."},
+      {"code":"NG1010","category":"Error","file":"/main.ts","span":[284,13],"message":"selector must be a string\n  Value is of type 'Kind'."},
+      {"code":"NG1010","category":"Error","file":"/main.ts","span":[344,15],"message":"selector must be a string\n  Value is of type 'undefined'."},
+      {"code":"NG1010","category":"Error","file":"/main.ts","span":[468,34],"message":"selector must be a string\n  Value is of type '[(module), object, Kind]'."},
+      {"code":"NG1010","category":"Error","file":"/main.ts","span":[549,17],"message":"selector must be a string\n  Value is of type '{ NAME: string; Kind: object }'."}
+     ]
+    }
+   ]
+ },
+ {
+  "name": "values of ambient modules",
+  "changes": [],
+  "tsconfig": "{\"compilerOptions\":{\"target\":\"es2022\",\"module\":\"es2022\",\"moduleResolution\":\"bundler\",\"strict\":true,\"noLib\":true,\"experimentalDecorators\":true,\"types\":[]},\"angularCompilerOptions\":{\"strictTemplates\":true},\"files\":[\"lib.d.ts\",\"main.ts\",\"types.d.ts\"]}",
+  "files": [
+   ["main.ts","import { Directive } from '@angular/core';\nimport plain, { FLAG, Kind, Class, PLAIN, RENAMED, Space, TYPED, make } from 'all';\nimport * as all from 'all';\nimport whole from 'whole';\nimport { Deep } from 'members';\nimport { Kind as AGAIN, PLAIN as again } from 'again';\nimport nothing, { anything } from 'none'; import * as none from 'none';\nimport text from './a.text'; import literal, { NAMED } from './b.literal';\nimport other from 'c!raw';\n@Directive({ selector: FLAG ? 'yes' : 1 as any }) export class Of0 {}\n@Directive({ selector: [FLAG, TYPED, Kind, Kind.A, make, Class, Space] as any }) export class Of1 {}\n@Directive({ selector: PLAIN as any }) export class Of2 {}\n@Directive({ selector: Kind.A as any }) export class Of3 {}\n@Directive({ selector: RENAMED as any }) export class Of4 {}\n@Directive({ selector: plain as any }) export class Of5 {}\n@Directive({ selector: [all, all.PLAIN] as any }) export class Of6 {}\n@Directive({ selector: { ...all } as any }) export class Of7 {}\n@Directive({ selector: whole as any }) export class Of8 {}\n@Directive({ selector: Deep.A as any }) export class Of9 {}\n@Directive({ selector: again as any }) export class Of10 {}\n@Directive({ selector: [AGAIN] as any }) export class Of11 {}\n@Directive({ selector: [nothing, anything, none] as any }) export class Of12 {}\n@Directive({ selector: [text] as any }) export class Of13 {}\n@Directive({ selector: [literal, NAMED] as any }) export class Of14 {}\n@Directive({ selector: [other] as any }) export class Of15 {}\n"],
+   ["types.d.ts","declare module 'all' {\n  export const FLAG: true;\n  export const TYPED: 'typed';\n  export const PLAIN = 'plain';\n  export enum Kind { A = 'a' }\n  export function make(): string;\n  export class Class {}\n  export namespace Space { const NAME = 'name'; }\n  const LATE = 'late';\n  export { LATE as RENAMED };\n  export default PLAIN;\n}\ndeclare module 'whole' {\n  const whole = 'whole';\n  export = whole;\n}\ndeclare module 'members' {\n  namespace members { enum Deep { A = 'deep' } }\n  export = members;\n}\ndeclare module 'again' { export * from 'all'; }\ndeclare module 'none';\ndeclare module '*.text' { const text: string; export default text; }\ndeclare module '*.literal' {\n  const literal = 'literal';\n  export default literal;\n  export const NAMED = 'named';\n}\ndeclare module '*!raw';\n"]
+  ],
+  "reports": [
+    {
+     "from": "19.0.5",
+     "to": "22.3.4",
+     "diagnostics": [
+      {"code":"NG1010","category":"Error","file":"/main.ts","span":[466,23],"message":"selector must be a string\n  Value is of type 'number'."},
+      {"code":"NG1010","category":"Error","file":"/main.ts","span":[536,54],"message":"selector must be a string\n  Value is of type '[undefined, undefined, object, Kind, make, Class, Space]'."},
+      {"code":"NG1010","category":"Error","file":"/main.ts","span":[696,13],"message":"selector must be a string\n  Value is of type 'Kind'."},
+      {"code":"NG1010","category":"Error","file":"/main.ts","span":[876,23],"message":"selector must be a string\n  Value is of type '[(anonymous), (not statically analyzable)]'."},
+      {"code":"NG1010","category":"Error","file":"/main.ts","span":[946,17],"message":"selector must be a string\n  Value could not be determined statically.","related":[{"code":0,"category":"Message","file":"/main.ts","span":[946,10],"message":"Unable to evaluate this expression statically."},{"code":0,"category":"Message","file":"/main.ts","span":[948,6],"message":"Unable to evaluate an invalid expression."}]},
+      {"code":"NG1010","category":"Error","file":"/main.ts","span":[1069,13],"message":"selector must be a string\n  Value is of type 'Deep'."},
+      {"code":"NG1010","category":"Error","file":"/main.ts","span":[1189,14],"message":"selector must be a string\n  Value is of type '[object]'."},
+      {"code":"NG1010","category":"Error","file":"/main.ts","span":[1251,32],"message":"selector must be a string\n  Value is of type '[(anonymous), (anonymous), (anonymous)]'."},
+      {"code":"NG1010","category":"Error","file":"/main.ts","span":[1331,13],"message":"selector must be a string\n  Value is of type '[undefined]'."},
+      {"code":"NG1010","category":"Error","file":"/main.ts","span":[1392,23],"message":"selector must be a string\n  Value is of type '[string, string]'."},
+      {"code":"NG1010","category":"Error","file":"/main.ts","span":[1463,14],"message":"selector must be a string\n  Value is of type '[(anonymous)]'."}
+     ]
+    }
+   ]
+ },
+ {
+  "name": "values that are added to modules",
+  "changes": [],
+  "tsconfig": "{\"compilerOptions\":{\"target\":\"es2022\",\"module\":\"es2022\",\"moduleResolution\":\"bundler\",\"strict\":true,\"noLib\":true,\"experimentalDecorators\":true,\"types\":[]},\"angularCompilerOptions\":{\"strictTemplates\":true},\"files\":[\"lib.d.ts\",\"main.ts\",\"own.ts\",\"index.ts\",\"added.ts\",\"ambient.d.ts\"]}",
+  "files": [
+   ["main.ts","import { Directive } from '@angular/core';\nimport { ADDED, Both, Class, Kind, OTHER, OWN, more } from './own';\nimport * as all from './own';\nimport { AMBIENT, MORE } from 'ambient';\nimport { ADDED as THROUGH, INDEX } from './index';\n@Directive({ selector: [OWN, ADDED, OTHER, Kind, more, Class] as any }) export class Of0 {}\n@Directive({ selector: OWN as any }) export class Of1 {}\n@Directive({ selector: ADDED as any }) export class Of2 {}\n@Directive({ selector: Kind.A as any }) export class Of3 {}\n@Directive({ selector: Both.B as any }) export class Of4 {}\n@Directive({ selector: { ...all } as any }) export class Of5 {}\n@Directive({ selector: [AMBIENT, MORE] as any }) export class Of6 {}\n@Directive({ selector: [THROUGH, INDEX] as any }) export class Of7 {}\n"],
+   ["own.ts","export const OWN = 'own';\nexport class Class { static own = 1; }\nexport enum Kind { A = 'a' }\n"],
+   ["index.ts","export * from './own';\n"],
+   ["added.ts","import './own';\ndeclare module './own' {\n  const ADDED = 'added';\n  const OTHER: 'other';\n  enum Kind { B = 'b' }\n  enum Both { B = 'both' }\n  function more(): void;\n}\ndeclare module './index' { const INDEX = 'index'; }\ndeclare module 'ambient' { const MORE = 'more'; }\n"],
+   ["ambient.d.ts","declare module 'ambient' { const AMBIENT = 'ambient'; }\n"]
+  ],
+  "reports": [
+    {
+     "from": "19.0.5",
+     "to": "22.3.4",
+     "diagnostics": [
+      {"code":"NG1010","category":"Error","file":"/main.ts","span":[256,45],"message":"selector must be a string\n  Value is of type '[string, string, undefined, object, more, Class]'."},
+      {"code":"NG1010","category":"Error","file":"/main.ts","span":[464,13],"message":"selector must be a string\n  Value is of type 'Kind'."},
+      {"code":"NG1010","category":"Error","file":"/main.ts","span":[524,13],"message":"selector must be a string\n  Value is of type 'Both'."},
+      {"code":"NG1010","category":"Error","file":"/main.ts","span":[584,17],"message":"selector must be a string\n  Value is of type '{ OWN: string; Class: Class; Kind: object; more: more; ADDED: string; OTHER: undefined; Both: object }'."},
+      {"code":"NG1010","category":"Error","file":"/main.ts","span":[648,22],"message":"selector must be a string\n  Value is of type '[string, string]'."},
+      {"code":"NG1010","category":"Error","file":"/main.ts","span":[717,23],"message":"selector must be a string\n  Value is of type '[string, string]'."}
+     ]
+    }
+   ]
+ },
+ {
+  "name": "classes of global and ambient declarations",
+  "changes": [],
+  "tsconfig": "{\"compilerOptions\":{\"target\":\"es2022\",\"module\":\"es2022\",\"moduleResolution\":\"bundler\",\"strict\":true,\"noLib\":true,\"experimentalDecorators\":true,\"types\":[]},\"angularCompilerOptions\":{\"strictTemplates\":true},\"files\":[\"lib.d.ts\",\"main.ts\",\"global.d.ts\",\"script.d.ts\",\"widgets.d.ts\"]}",
+  "files": [
+   ["main.ts","import { Component, Directive, NgModule } from '@angular/core';\nimport { AmbientDirective, AmbientModule } from 'widgets';\nimport * as widgets from 'widgets';\nconst LIST = [GlobalDirective, AmbientDirective];\n@Component({ selector: 'app-a', imports: [GlobalDirective], template: '<b global [a]=\"text\"></b>' })\nexport class A { text = ''; }\n@Component({ selector: 'app-b', imports: [LIST], template: '<b global [a]=\"text\"></b><b ambient [b]=\"text\"></b>' })\nexport class B { text = ''; }\n@Component({ selector: 'app-c', imports: [widgets.AmbientDirective], template: '<b ambient [b]=\"text\"></b>' })\nexport class C { text = ''; }\n@Component({ selector: 'app-d', imports: [GlobalModule], template: '<b global [a]=\"text\"></b>' })\nexport class D { text = ''; }\n@Component({ selector: 'app-e', imports: [AmbientModule], template: '<b ambient [b]=\"text\"></b>' })\nexport class E { text = ''; }\n@Component({ selector: 'app-f', imports: [GlobalClass], template: '' })\nexport class F {}\n@Directive({ selector: '[own]' })\nexport class Own extends GlobalDirective {}\n@Component({ selector: 'app-g', imports: [Own], template: '<b own [a]=\"text\"></b>' })\nexport class G { text = ''; }\n@Directive({ selector: '[host]', hostDirectives: [{ directive: GlobalDirective, inputs: ['a'] }] })\nexport class Host {}\n@Component({ selector: 'app-h', imports: [Host], template: '<b host [a]=\"text\"></b>' })\nexport class H { text = ''; }\n@NgModule({ imports: [GlobalModule], exports: [AmbientModule] }) export class Module {}\n"],
+   ["global.d.ts","import * as i0 from '@angular/core';\ndeclare global {\n  class GlobalDirective {\n    a: number;\n    static ɵdir: i0.ɵɵDirectiveDeclaration<GlobalDirective, \"[global]\", never, { \"a\": { \"alias\": \"a\"; \"required\": false; }; }, {}, never, never, true, never>;\n  }\n  class GlobalModule {\n    static ɵmod: i0.ɵɵNgModuleDeclaration<GlobalModule, never, never, [typeof GlobalDirective]>;\n  }\n}\n"],
+   ["script.d.ts","declare class GlobalClass {}\n"],
+   ["widgets.d.ts","declare module 'widgets' {\n  import { ɵɵDirectiveDeclaration, ɵɵNgModuleDeclaration } from '@angular/core';\n  export class AmbientDirective {\n    b: number;\n    static ɵdir: ɵɵDirectiveDeclaration<AmbientDirective, \"[ambient]\", never, { \"b\": { \"alias\": \"b\"; \"required\": false; }; }, {}, never, never, true, never>;\n  }\n  export class AmbientModule {\n    static ɵmod: ɵɵNgModuleDeclaration<AmbientModule, never, never, [typeof AmbientDirective]>;\n  }\n}\n"]
+  ],
+  "reports": [
+    {
+     "from": "19.0.5",
+     "to": "19.0.7",
+     "diagnostics": [
+      {"code":"NG1010","category":"Error","file":"/main.ts","span":[527,26],"message":"'imports' must be an array of components, directives, pipes, or NgModules.\n  Value is of type '[(not statically analyzable)]'."},
+      {"code":"NG3004","category":"Error","file":"/main.ts","span":[738,1],"message":"Unable to import directive GlobalDirective.\n  The symbol is not exported from /global.d.ts.","related":[{"code":0,"category":"Message","file":"/global.d.ts","span":[56,201],"message":"The directive is declared here."}]},
+      {"code":"NG3004","category":"Error","file":"/main.ts","span":[868,1],"message":"Unable to import directive AmbientDirective.\n  The module 'widgets' could not be found.","related":[{"code":0,"category":"Message","file":"/widgets.d.ts","span":[110,208],"message":"The directive is declared here."}]},
+      {"code":"NG2012","category":"Error","file":"/main.ts","span":[927,11],"message":"Component imports must be standalone components, directives, pipes, or must be NgModules."},
+      {"code":"NG3004","category":"Error","file":"/global.d.ts","span":[56,201],"message":"Unable to import class GlobalDirective.\n  The symbol is not exported from /global.d.ts.","related":[{"code":0,"category":"Message","file":"/global.d.ts","span":[56,201],"message":"The class is declared here."}]},
+      {"code":"NG2012","category":"Error","file":"/main.ts","span":[1332,4],"message":"Component imports must be standalone components, directives, pipes, or must be NgModules."},
+      {"code":"NG3004","category":"Error","file":"/main.ts","span":[1430,12],"message":"Unable to import class GlobalModule.\n  The symbol is not exported from /global.d.ts.","related":[{"code":0,"category":"Message","file":"/global.d.ts","span":[260,121],"message":"The class is declared here."}]},
+      {"code":"NG3004","category":"Error","file":"/main.ngtypecheck.ts","span":[0,0],"message":"Unable to import symbol GlobalDirective.\n  The symbol is not exported from /global.d.ts.","related":[{"code":0,"category":"Message","file":"/global.d.ts","span":[56,201],"message":"The symbol is declared here."}]}
+     ]
+    },
+    {
+     "from": "19.2.25",
+     "to": "21.0.9",
+     "diagnostics": [
+      {"code":"NG1010","category":"Error","file":"/main.ts","span":[528,24],"message":"'imports' must be an array of components, directives, pipes, or NgModules.\n  Value could not be determined statically.","related":[{"code":0,"category":"Message","file":"/main.ts","span":[528,24],"message":"Unable to evaluate statically."}]},
+      {"code":"NG3004","category":"Error","file":"/main.ts","span":[738,1],"message":"Unable to import directive GlobalDirective.\n  The symbol is not exported from /global.d.ts.","related":[{"code":0,"category":"Message","file":"/global.d.ts","span":[56,201],"message":"The directive is declared here."}]},
+      {"code":"NG3004","category":"Error","file":"/main.ts","span":[868,1],"message":"Unable to import directive AmbientDirective.\n  The module 'widgets' could not be found.","related":[{"code":0,"category":"Message","file":"/widgets.d.ts","span":[110,208],"message":"The directive is declared here."}]},
+      {"code":"NG2012","category":"Error","file":"/main.ts","span":[927,11],"message":"Component imports must be standalone components, directives, pipes, or must be NgModules."},
+      {"code":"NG3004","category":"Error","file":"/global.d.ts","span":[56,201],"message":"Unable to import class GlobalDirective.\n  The symbol is not exported from /global.d.ts.","related":[{"code":0,"category":"Message","file":"/global.d.ts","span":[56,201],"message":"The class is declared here."}]},
+      {"code":"NG2012","category":"Error","file":"/main.ts","span":[1332,4],"message":"Component imports must be standalone components, directives, pipes, or must be NgModules."},
+      {"code":"NG3004","category":"Error","file":"/main.ts","span":[1430,12],"message":"Unable to import class GlobalModule.\n  The symbol is not exported from /global.d.ts.","related":[{"code":0,"category":"Message","file":"/global.d.ts","span":[260,121],"message":"The class is declared here."}]},
+      {"code":"NG3004","category":"Error","file":"/main.ngtypecheck.ts","span":[0,0],"message":"Unable to import symbol GlobalDirective.\n  The symbol is not exported from /global.d.ts.","related":[{"code":0,"category":"Message","file":"/global.d.ts","span":[56,201],"message":"The symbol is declared here."}]}
+     ]
+    },
+    {
+     "from": "21.2.28",
+     "to": "22.2.2",
+     "diagnostics": [
+      {"code":"NG1010","category":"Error","file":"/main.ts","span":[528,24],"message":"'imports' must be an array of components, directives, pipes, or NgModules.\n  Value could not be determined statically.","related":[{"code":0,"category":"Message","file":"/main.ts","span":[528,24],"message":"Unable to evaluate statically."}]},
+      {"code":"NG3004","category":"Error","file":"/main.ts","span":[738,1],"message":"Unable to import directive GlobalDirective.\n  The symbol is not exported from /global.d.ts.","related":[{"code":0,"category":"Message","file":"/global.d.ts","span":[56,201],"message":"The directive is declared here."}]},
+      {"code":"NG3004","category":"Error","file":"/main.ts","span":[868,1],"message":"Unable to import directive AmbientDirective.\n  The module 'widgets' could not be found.","related":[{"code":0,"category":"Message","file":"/widgets.d.ts","span":[110,208],"message":"The directive is declared here."}]},
+      {"code":"NG2012","category":"Error","file":"/main.ts","span":[927,11],"message":"Component imports must be standalone components, directives, pipes, or must be NgModules."},
+      {"code":"NG3004","category":"Error","file":"/global.d.ts","span":[56,201],"message":"Unable to import class GlobalDirective.\n  The symbol is not exported from /global.d.ts.","related":[{"code":0,"category":"Message","file":"/global.d.ts","span":[56,201],"message":"The class is declared here."}]},
+      {"code":"NG2012","category":"Error","file":"/main.ts","span":[1332,4],"message":"Component imports must be standalone components, directives, pipes, or must be NgModules."},
+      {"code":"NG3004","category":"Error","file":"/main.ts","span":[1430,12],"message":"Unable to import class GlobalModule.\n  The symbol is not exported from /global.d.ts.","related":[{"code":0,"category":"Message","file":"/global.d.ts","span":[260,121],"message":"The class is declared here."}]},
+      {"code":"NG3004","category":"Error","file":"/main.ngtypecheck.ts","span":[0,0],"message":"Unable to import symbol GlobalDirective.\n  The symbol is not exported from /global.d.ts."}
+     ]
+    },
+    {
+     "from": "22.2.7",
+     "to": "22.3.4",
+     "diagnostics": [
+      {"code":"NG1010","category":"Error","file":"/main.ts","span":[528,24],"message":"'imports' must be an array of components, directives, pipes, or NgModules.\n  Value could not be determined statically.","related":[{"code":0,"category":"Message","file":"/main.ts","span":[528,24],"message":"Unable to evaluate statically."}]},
+      {"code":"NG3004","category":"Error","file":"/main.ts","span":[738,1],"message":"Unable to import directive GlobalDirective.\n  The symbol is not exported from /global.d.ts.","related":[{"code":0,"category":"Message","file":"/global.d.ts","span":[56,201],"message":"The directive is declared here."}]},
+      {"code":"NG3004","category":"Error","file":"/main.ts","span":[868,1],"message":"Unable to import directive AmbientDirective.\n  The module 'widgets' could not be found.","related":[{"code":0,"category":"Message","file":"/widgets.d.ts","span":[110,208],"message":"The directive is declared here."}]},
+      {"code":"NG2012","category":"Error","file":"/main.ts","span":[927,11],"message":"Component imports must be standalone components, directives, pipes, or must be NgModules."},
+      {"code":"NG3004","category":"Error","file":"/global.d.ts","span":[56,201],"message":"Unable to import class GlobalDirective.\n  The symbol is not exported from /global.d.ts.","related":[{"code":0,"category":"Message","file":"/global.d.ts","span":[56,201],"message":"The class is declared here."}]},
+      {"code":"NG2012","category":"Error","file":"/main.ts","span":[1332,4],"message":"Component imports must be standalone components, directives, pipes, or must be NgModules."},
+      {"code":"NG3004","category":"Error","file":"/main.ts","span":[1430,12],"message":"Unable to import class GlobalModule.\n  The symbol is not exported from /global.d.ts.","related":[{"code":0,"category":"Message","file":"/global.d.ts","span":[260,121],"message":"The class is declared here."}]},
+      {"code":2322,"category":"Error","file":"/main.ts","span":[291,1],"message":"Type 'string' is not assignable to type 'number'."},
+      {"code":2322,"category":"Error","file":"/main.ts","span":[411,1],"message":"Type 'string' is not assignable to type 'number'."},
+      {"code":2322,"category":"Error","file":"/main.ts","span":[437,1],"message":"Type 'string' is not assignable to type 'number'."},
+      {"code":2322,"category":"Error","file":"/main.ts","span":[1120,1],"message":"Type 'string' is not assignable to type 'number'."}
+     ]
+    }
+   ]
+ },
+ {
+  "name": "global functions as transforms",
+  "changes": [],
+  "tsconfig": "{\"compilerOptions\":{\"target\":\"es2022\",\"module\":\"es2022\",\"moduleResolution\":\"bundler\",\"strict\":true,\"noLib\":true,\"experimentalDecorators\":true,\"types\":[],\"skipLibCheck\":true},\"angularCompilerOptions\":{\"strictTemplates\":true},\"files\":[\"lib.d.ts\",\"main.ts\",\"functions.d.ts\"]}",
+  "files": [
+   ["main.ts","import { Component, Directive, Input } from '@angular/core';\nimport { ofModule, ofHidden } from 'functions';\n@Directive({ selector: '[a]' }) export class A { @Input({ transform: ofText }) a = 1; }\n@Directive({ selector: '[b]' }) export class B { @Input({ transform: ofModule }) b = 1; }\n@Directive({ selector: '[c]' }) export class C { @Input({ transform: untyped }) c = 1; }\n@Directive({ selector: '[d]' }) export class D { @Input({ transform: generic }) d = 1; }\n@Directive({ selector: '[e]' }) export class E { @Input({ transform: ofLocal }) e = 1; }\n@Directive({ selector: '[f]' }) export class F { @Input({ transform: ofHidden }) f = 1; }\n@Component({ selector: 'app-main', imports: [A, B], template: '<b [a]=\"1\" [b]=\"2\"></b>' })\nexport class Main {}\n"],
+   ["functions.d.ts","declare function ofText(value: string): number;\ndeclare function untyped(value): number;\ndeclare function generic<T>(value: T): number;\ninterface Local { a: string }\ndeclare function ofLocal(value: Local): number;\ndeclare module 'functions' {\n  export function ofModule(value: 'a' | 'b'): number;\n  interface Hidden { a: string }\n  export function ofHidden(value: Hidden): number;\n}\n"]
+  ],
+  "reports": [
+    {
+     "from": "19.0.5",
+     "to": "22.3.4",
+     "diagnostics": [
+      {"code":"NG1010","category":"Error","file":"/functions.d.ts","span":[48,40],"message":"Input transform function first parameter must have a type\n  Value is a reference to 'untyped'.","related":[{"code":0,"category":"Message","file":"/functions.d.ts","span":[65,7],"message":"Reference is declared here."}]},
+      {"code":"NG1010","category":"Error","file":"/functions.d.ts","span":[89,46],"message":"Input transform function cannot be generic\n  Value is a reference to 'generic'.","related":[{"code":0,"category":"Message","file":"/functions.d.ts","span":[106,7],"message":"Reference is declared here."}]},
+      {"code":"NG3004","category":"Error","file":"/functions.d.ts","span":[198,5],"message":"Unable to import type Local.\n  The symbol is not exported from /functions.d.ts.","related":[{"code":0,"category":"Message","file":"/functions.d.ts","span":[136,29],"message":"The type is declared here."}]},
+      {"code":"NG3004","category":"Error","file":"/functions.d.ts","span":[364,6],"message":"Unable to import type Hidden.\n  The symbol is not exported from /functions.d.ts.","related":[{"code":0,"category":"Message","file":"/functions.d.ts","span":[299,30],"message":"The type is declared here."}]},
+      {"code":2322,"category":"Error","file":"/main.ts","span":[711,1],"message":"Type 'number' is not assignable to type 'string'."},
+      {"code":2322,"category":"Error","file":"/main.ts","span":[719,1],"message":"Type '2' is not assignable to type '\"a\" | \"b\"'."}
+     ]
+    }
+   ]
+ },
+ {
+  "name": "constructors with global types",
+  "changes": [],
+  "tsconfig": "{\"compilerOptions\":{\"target\":\"es2022\",\"module\":\"es2022\",\"moduleResolution\":\"bundler\",\"strict\":true,\"noLib\":true,\"experimentalDecorators\":true,\"types\":[]},\"angularCompilerOptions\":{\"strictTemplates\":true,\"strictInjectionParameters\":true},\"files\":[\"lib.d.ts\",\"main.ts\",\"types.d.ts\"]}",
+  "files": [
+   ["main.ts","import { Injectable } from '@angular/core';\nimport { OfClass, OfInterface, OfSpace } from 'types';\n@Injectable() export class A { constructor(a: GlobalClass, b: GlobalEnum, c: OfClass, d: Space.Class) {} }\n@Injectable() export class B { constructor(a: GlobalInterface) {} }\n@Injectable() export class C { constructor(a: Alias) {} }\n@Injectable() export class D { constructor(a: ConstEnum) {} }\n@Injectable() export class E { constructor(a: Space.Interface) {} }\n@Injectable() export class F { constructor(a: OfInterface) {} }\n@Injectable() export class G { constructor(a: OfSpace.Interface) {} }\n@Injectable() export class H { constructor(a: Both) {} }\n"],
+   ["types.d.ts","declare class GlobalClass {}\ndeclare enum GlobalEnum { A }\ninterface GlobalInterface { a: string }\ntype Alias = string;\ndeclare const enum ConstEnum { A }\ndeclare namespace Space { interface Interface { a: string } class Class {} }\ninterface Both { a: string }\ndeclare const Both: { new (): Both };\ndeclare module 'types' {\n  export class OfClass {}\n  export interface OfInterface { a: string }\n  export namespace OfSpace { interface Interface { a: string } }\n}\n"]
+  ],
+  "reports": [
+    {
+     "from": "19.0.5",
+     "to": "22.0.8",
+     "diagnostics": [
+      {"code":"NG2003","category":"Error","file":"/main.ts","span":[249,1],"message":"No suitable injection token for parameter 'a' of class 'B'.\n  Consider using the @Inject decorator to specify an injection token.","related":[{"code":0,"category":"Message","file":"/main.ts","span":[252,15],"message":"This type does not have a value, so it cannot be used as injection token."},{"code":0,"category":"Message","file":"/types.d.ts","span":[59,39],"message":"The type is declared here."}]},
+      {"code":"NG2003","category":"Error","file":"/main.ts","span":[317,1],"message":"No suitable injection token for parameter 'a' of class 'C'.\n  Consider using the @Inject decorator to specify an injection token.","related":[{"code":0,"category":"Message","file":"/main.ts","span":[320,5],"message":"This type does not have a value, so it cannot be used as injection token."},{"code":0,"category":"Message","file":"/types.d.ts","span":[99,20],"message":"The type is declared here."}]},
+      {"code":"NG2003","category":"Error","file":"/main.ts","span":[375,1],"message":"No suitable injection token for parameter 'a' of class 'D'.\n  Consider using the @Inject decorator to specify an injection token.","related":[{"code":0,"category":"Message","file":"/main.ts","span":[378,9],"message":"This type does not have a value, so it cannot be used as injection token."},{"code":0,"category":"Message","file":"/types.d.ts","span":[120,34],"message":"The type is declared here."}]},
+      {"code":"NG2003","category":"Error","file":"/main.ts","span":[437,1],"message":"No suitable injection token for parameter 'a' of class 'E'.\n  Consider using the @Inject decorator to specify an injection token.","related":[{"code":0,"category":"Message","file":"/main.ts","span":[440,15],"message":"This type does not have a value, so it cannot be used as injection token."},{"code":0,"category":"Message","file":"/types.d.ts","span":[181,33],"message":"The type is declared here."}]},
+      {"code":"NG2003","category":"Error","file":"/main.ts","span":[505,1],"message":"No suitable injection token for parameter 'a' of class 'F'.\n  Consider using the @Inject decorator to specify an injection token.","related":[{"code":0,"category":"Message","file":"/main.ts","span":[508,11],"message":"This type does not have a value, so it cannot be used as injection token."},{"code":0,"category":"Message","file":"/types.d.ts","span":[352,42],"message":"The type is declared here."}]},
+      {"code":"NG2003","category":"Error","file":"/main.ts","span":[569,1],"message":"No suitable injection token for parameter 'a' of class 'G'.\n  Consider using the @Inject decorator to specify an injection token.","related":[{"code":0,"category":"Message","file":"/main.ts","span":[572,17],"message":"This type does not have a value, so it cannot be used as injection token."},{"code":0,"category":"Message","file":"/types.d.ts","span":[424,33],"message":"The type is declared here."}]}
+     ]
+    },
+    {
+     "from": "22.1.8",
+     "to": "22.3.4",
+     "diagnostics": [
+      {"code":"NG2003","category":"Error","file":"/main.ts","span":[249,1],"message":"No suitable injection token for parameter 'a' of class 'B'. Find more at https://next.angular.dev/errors/NG2003\n  Consider using the @Inject decorator to specify an injection token.","related":[{"code":0,"category":"Message","file":"/main.ts","span":[252,15],"message":"This type does not have a value, so it cannot be used as injection token."},{"code":0,"category":"Message","file":"/types.d.ts","span":[59,39],"message":"The type is declared here."}]},
+      {"code":"NG2003","category":"Error","file":"/main.ts","span":[317,1],"message":"No suitable injection token for parameter 'a' of class 'C'. Find more at https://next.angular.dev/errors/NG2003\n  Consider using the @Inject decorator to specify an injection token.","related":[{"code":0,"category":"Message","file":"/main.ts","span":[320,5],"message":"This type does not have a value, so it cannot be used as injection token."},{"code":0,"category":"Message","file":"/types.d.ts","span":[99,20],"message":"The type is declared here."}]},
+      {"code":"NG2003","category":"Error","file":"/main.ts","span":[375,1],"message":"No suitable injection token for parameter 'a' of class 'D'. Find more at https://next.angular.dev/errors/NG2003\n  Consider using the @Inject decorator to specify an injection token.","related":[{"code":0,"category":"Message","file":"/main.ts","span":[378,9],"message":"This type does not have a value, so it cannot be used as injection token."},{"code":0,"category":"Message","file":"/types.d.ts","span":[120,34],"message":"The type is declared here."}]},
+      {"code":"NG2003","category":"Error","file":"/main.ts","span":[437,1],"message":"No suitable injection token for parameter 'a' of class 'E'. Find more at https://next.angular.dev/errors/NG2003\n  Consider using the @Inject decorator to specify an injection token.","related":[{"code":0,"category":"Message","file":"/main.ts","span":[440,15],"message":"This type does not have a value, so it cannot be used as injection token."},{"code":0,"category":"Message","file":"/types.d.ts","span":[181,33],"message":"The type is declared here."}]},
+      {"code":"NG2003","category":"Error","file":"/main.ts","span":[505,1],"message":"No suitable injection token for parameter 'a' of class 'F'. Find more at https://next.angular.dev/errors/NG2003\n  Consider using the @Inject decorator to specify an injection token.","related":[{"code":0,"category":"Message","file":"/main.ts","span":[508,11],"message":"This type does not have a value, so it cannot be used as injection token."},{"code":0,"category":"Message","file":"/types.d.ts","span":[352,42],"message":"The type is declared here."}]},
+      {"code":"NG2003","category":"Error","file":"/main.ts","span":[569,1],"message":"No suitable injection token for parameter 'a' of class 'G'. Find more at https://next.angular.dev/errors/NG2003\n  Consider using the @Inject decorator to specify an injection token.","related":[{"code":0,"category":"Message","file":"/main.ts","span":[572,17],"message":"This type does not have a value, so it cannot be used as injection token."},{"code":0,"category":"Message","file":"/types.d.ts","span":[424,33],"message":"The type is declared here."}]}
+     ]
+    }
+   ]
  }
 ]
 }

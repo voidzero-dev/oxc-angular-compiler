@@ -5,7 +5,6 @@
 //! `src/ngtsc/reflection/src/type_to_value.ts`. The compiler finds the errors that the file of the
 //! class decides; what is here is for the types of other files.
 
-use oxc_allocator::Allocator;
 use oxc_angular_compiler::component::metadata_reader::type_declaration;
 use oxc_ast::ast::{
     BindingPattern, Class, ClassElement, Decorator, Function, MethodDefinitionKind, TSType,
@@ -14,9 +13,8 @@ use oxc_ast::ast::{
 use oxc_span::GetSpan;
 
 use super::members::core_decorator;
-use super::names::{Bound, ClassNode, Meaning, Names, ScopeId};
+use super::names::{Bound, ClassNode, Meaning, Names, ScopeId, in_file, unknown_root};
 use crate::ids::{ClassId, FileId};
-use crate::parsed::ParsedFile;
 use crate::project::{Project, Symbol, SymbolKind};
 use crate::record::{
     ClassError, DeclarationKind, InjectedType, Local, Name, Place, RelatedError, Root, SymbolRef,
@@ -24,7 +22,7 @@ use crate::record::{
 
 const PARAM_MISSING_TOKEN: u32 = 2003;
 
-/// The imported types that a constructor injects by.
+/// The types of other files that a constructor injects by.
 pub fn injected_types<'a>(names: &Names<'_, 'a>, node: &ClassNode<'a>) -> Box<[InjectedType]> {
     let Some(constructor) = constructor(node.class, false) else { return Box::default() };
     let parameters = &constructor.params;
@@ -45,7 +43,7 @@ pub fn injected_types<'a>(names: &Names<'_, 'a>, node: &ClassNode<'a>) -> Box<[I
             return None;
         }
         let ty = type_name(annotation?)?;
-        let symbol = imported(names, node, ty)?;
+        let symbol = foreign(names, node, ty)?;
         let (name, at) = match pattern {
             BindingPattern::BindingIdentifier(id) => (Name::from(id.name.as_str()), id.span),
             pattern => (Name::from(index.to_string()), pattern.span()),
@@ -95,8 +93,8 @@ fn type_name<'t, 'a>(annotation: &'t TSTypeAnnotation<'a>) -> Option<&'t TSTypeN
     }
 }
 
-/// The name of a type, if its first part is imported.
-fn imported(
+/// The name of a type, if another file decides its first part.
+fn foreign(
     names: &Names<'_, '_>,
     node: &ClassNode<'_>,
     name: &TSTypeName<'_>,
@@ -109,8 +107,12 @@ fn imported(
     }
     path.reverse();
     let TSTypeName::IdentifierReference(id) = first else { return None };
-    let root = names.type_root(node.scope, &id.name);
-    matches!(root, Root::Import(_)).then(|| SymbolRef { root, path: path.into_boxed_slice() })
+    let root = match names.type_root(node.scope, &id.name) {
+        Root::Global(name) if !names.has(node.scope, &name) => unknown_root(&name),
+        root => root,
+    };
+    let is_foreign = matches!(root, Root::Import(_) | Root::Ambient(_));
+    is_foreign.then(|| SymbolRef { root, path: path.into_boxed_slice() })
 }
 
 /// The error for the first of the types that has no value. `injected` are those of the class.
@@ -132,6 +134,7 @@ pub(super) fn missing_token(
             (Root::Import(import), Some(record)) => {
                 record.imports[*import as usize].imported.as_ref()
             }
+            (Root::Ambient(name), _) => Some(name),
             _ => None,
         };
         match project.resolve_with(class.file, &injected.symbol, &mut |_| {}) {
@@ -145,11 +148,14 @@ pub(super) fn missing_token(
             {
                 let place =
                     declaration_place(project, file, first, &injected.symbol, &declaration.name);
-                let place =
-                    place.map(|place| related(Some(file), place, "The type is declared here."));
+                let place = place.map(|place| {
+                    related(Some(project.text_file(file)), place, "The type is declared here.")
+                });
                 explained.extend(place);
             }
             Some(_) => return None,
+            // What declares it is not known.
+            None if matches!(injected.symbol.root, Root::Ambient(_)) => return None,
             // The module is not there, or has no such export.
             None => {}
         }
@@ -173,20 +179,16 @@ pub(super) fn missing_token(
 /// Whether an enum is a `const enum`, which has no value. The record of its file does not say so:
 /// hardly any constructor takes an enum.
 fn is_const_enum(project: &Project, file: FileId, name: &str) -> bool {
-    let path = project.path(file);
-    let Some(text) = project.host().read(path) else { return false };
-    let allocator = Allocator::default();
-    let Some(parsed) = ParsedFile::parse(path, &text, &allocator) else { return false };
-    let names = Names::new(&parsed, false);
-    match names.value(ScopeId::FILE, name) {
+    let is_const = in_file(project, file, |names| match names.value(ScopeId::FILE, name) {
         Meaning::Bound(_, Bound::Enum(declaration)) => declaration.r#const,
         _ => false,
-    }
+    });
+    is_const.unwrap_or_default()
 }
 
 /// Where a type is declared. The record of its file does not say so, and only an error needs it.
 ///
-/// `first` is the imported name.
+/// `first` is the imported or global name.
 fn declaration_place(
     project: &Project,
     file: FileId,
@@ -194,15 +196,13 @@ fn declaration_place(
     symbol: &SymbolRef,
     name: &str,
 ) -> Option<Place> {
-    let path = project.path(file);
-    let text = project.host().read(path)?;
-    let allocator = Allocator::default();
-    let parsed = ParsedFile::parse(path, &text, &allocator)?;
-    // `Shape` is at the top level. Else it is a member of a namespace: `Space.Shape`.
-    let top = type_declaration(parsed.program, &[name]);
-    let members = || {
-        let path: Vec<_> = first.into_iter().chain(&symbol.path).map(Name::as_str).collect();
-        (0..path.len()).find_map(|start| type_declaration(parsed.program, &path[start..]))
-    };
-    top.or_else(members).map(|span| parsed.place(span))
+    in_file(project, file, |names| {
+        // `Shape` is at the top level. Else it is a member of a namespace: `Space.Shape`.
+        let top = type_declaration(names.body, &[name]);
+        let members = || {
+            let path: Vec<_> = first.into_iter().chain(&symbol.path).map(Name::as_str).collect();
+            (0..path.len()).find_map(|start| type_declaration(names.body, &path[start..]))
+        };
+        top.or_else(members).map(|span| names.file.place(span))
+    })?
 }

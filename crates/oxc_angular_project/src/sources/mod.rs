@@ -8,6 +8,7 @@
 //!
 //! | module              | what                                                               |
 //! | ------------------- | ------------------------------------------------------------------ |
+//! | `ambient`           | `declare module` and `declare global` blocks                       |
 //! | [`declarations`]    | imports, exports, constants, functions and classes of a file       |
 //! | [`names`]           | what the names in a file are bound to                              |
 //! | [`values`]          | expressions as [`Value`](crate::record::Value)s                    |
@@ -36,6 +37,7 @@ use values::Interpreter;
 pub use complete::complete_class;
 pub(crate) use complete::lacks_core;
 
+pub(crate) mod ambient;
 mod complete;
 pub mod declarations;
 pub mod decorators;

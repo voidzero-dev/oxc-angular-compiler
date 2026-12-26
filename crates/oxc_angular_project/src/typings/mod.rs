@@ -23,6 +23,7 @@ use crate::record::{
     BaseClass, ClassRecord, ComponentRecord, DirectiveRecord, Expression, FileRecord, InputRecord,
     Local, Name, NgContentSelectors, NgModuleRecord, OutputRecord, PipeRecord, Text, Value,
 };
+use crate::sources::ambient::ambient_block;
 use crate::sources::declarations::read_names;
 use crate::sources::members::read_type_check_members;
 use crate::sources::names::{Bound, Meaning, Names, ScopeId, StaticNode, static_members};
@@ -38,10 +39,27 @@ pub fn read_typings(
     let Some(file) = ParsedFile::parse(path, text, allocator) else {
         return FileRecord { is_declaration_file: true, ..FileRecord::default() };
     };
-    let names = Names::new(&file, true);
-    let values = Interpreter::new(&names, options.angular_version);
-    let reader =
-        Definitions { file: &file, names: &names, values: &values, changes: options.changes };
+    read(&Names::new(&file, true), options)
+}
+
+/// Reads a `declare module 'name'` or `declare global` of a file, by its place among them. `None` if
+/// there are not so many.
+pub fn read_block(
+    path: &str,
+    text: &str,
+    place: u32,
+    options: &Options,
+    allocator: &Allocator,
+) -> Option<FileRecord> {
+    let file = ParsedFile::parse(path, text, allocator)?;
+    let block = ambient_block(file.program, place)?;
+    let record = read(&Names::of_block(&file, &block), options);
+    Some(FileRecord { is_shorthand: block.body.is_none(), ..record })
+}
+
+fn read(names: &Names<'_, '_>, options: &Options) -> FileRecord {
+    let values = Interpreter::new(names, options.angular_version);
+    let reader = Definitions { file: names.file, names, values: &values, changes: options.changes };
     read_names(&values, |class, record| reader.read(class, record))
 }
 

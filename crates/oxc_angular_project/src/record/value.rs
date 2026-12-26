@@ -12,10 +12,10 @@ use crate::ids::FileId;
 /// What an expression is, evaluated with what its file knows (upstream's `ResolvedValue`).
 ///
 /// Upstream evaluates an expression through all files. A record is made from one, so what other
-/// files decide is left open: a [`Value::Reference`] to an import, or a [`Value::Open`] operation on
-/// one. Nothing is lost: the [evaluator](crate::evaluator) goes on from there with the records of
-/// the other files, and never needs the text again. Two values are equal if this gives the same for
-/// them, whatever the other files have.
+/// files decide is left open: a [`Value::Reference`] to an import or to a name that the file does not
+/// have, or a [`Value::Open`] operation on one. Nothing is lost: the [evaluator](crate::evaluator)
+/// goes on from there with the records of the other files, and never needs the text again. Two values
+/// are equal if this gives the same for them, whatever the other files have.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Value {
     /// `null`.
@@ -367,10 +367,14 @@ pub enum Root {
     Declaration(Name),
     /// What an import binds, as its place in [`FileRecord::imports`](super::FileRecord::imports).
     Import(u32),
-    /// A name that the file neither declares nor imports.
+    /// A name of TypeScript's library, or of something that is declared in a function. In a type also
+    /// any other name that the file neither declares nor imports.
     Global(Name),
-    /// What `import A = ns.B` names, which starts with an import: a declaration, and not the member
-    /// of a value.
+    /// A name that the file neither declares nor imports. What it is the files say that declare
+    /// something for all, see [`Host::global_declaration`](crate::host::Host::global_declaration).
+    Ambient(Name),
+    /// What `import A = ns.B` names, which starts with an import or an [`Ambient`](Self::Ambient)
+    /// name: a declaration, and not the member of a value.
     Alias(Box<SymbolRef>),
     /// A type parameter of the class. Only in a type.
     TypeParameter(Name),
@@ -405,9 +409,9 @@ impl Foreign {
 }
 
 impl Root {
-    /// Whether the files that this one imports decide what it is.
-    pub fn is_imported(&self) -> bool {
-        matches!(self, Self::Import(_) | Self::Alias(_))
+    /// Whether other files decide what it is.
+    pub fn is_open(&self) -> bool {
+        matches!(self, Self::Import(_) | Self::Ambient(_) | Self::Alias(_))
     }
 }
 

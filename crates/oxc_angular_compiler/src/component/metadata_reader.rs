@@ -35,7 +35,7 @@ use crate::directive::{
     collect_string_consts, config_property, decorator_io_errors, directive_flag_error,
     es_global_function_param, extract_content_queries_in, find_angular_class_decorator,
     has_invalid_ctor, host_directives_error, injectable_param_token_error,
-    injectable_requires_valid_ctor, merged_namespace_scopes, param_decorator_errors,
+    injectable_requires_valid_ctor, is_es_global, merged_namespace_scopes, param_decorator_errors,
     param_token_error, parse_decorator_queries, primitive_to_string, selector_syntax_error,
     unary_operation,
 };
@@ -70,8 +70,12 @@ pub trait OtherFiles {
     /// What `import * as namespace` is, if that is not the object of the exports of a module.
     fn namespace(&self, module: &str) -> Option<StaticValue>;
 
-    /// What `ns.A.B` is in `import name = ns.A.B`, for an import `ns` of the file.
-    fn entity(&self, import: &str, path: &[&str]) -> Option<StaticValue>;
+    /// What `ns.A.B` is in `import name = ns.A.B`, for an import `ns` of the file or a name that it
+    /// does not have.
+    fn entity(&self, name: &str, path: &[&str]) -> Option<StaticValue>;
+
+    /// What a name is that the file neither declares nor imports.
+    fn global(&self, name: &str) -> Option<StaticValue>;
 
     /// A static member of a class, or an export of a file.
     fn member(&self, target: &ForeignRef, name: &str) -> Option<StaticValue>;
@@ -140,8 +144,12 @@ impl ImportValueResolver for Resolver<'_> {
         files.namespace(module)
     }
 
-    fn entity(&self, import: &str, path: &[&str]) -> Option<StaticValue> {
-        self.ask(|files| files.entity(import, path))
+    fn entity(&self, name: &str, path: &[&str]) -> Option<StaticValue> {
+        self.ask(|files| files.entity(name, path))
+    }
+
+    fn global(&self, name: &str) -> Option<StaticValue> {
+        self.ask(|files| files.global(name))
     }
 
     fn member(&self, target: &ForeignRef, key: &str) -> Option<StaticValue> {
@@ -789,6 +797,11 @@ pub fn evaluate_binary(
 /// be the `transform` of an input.
 pub fn library_function_parameter(name: &str) -> Option<&'static str> {
     es_global_function_param(name)
+}
+
+/// Whether a library of TypeScript declares a value of this name for every target.
+pub fn is_library_global(name: &str) -> bool {
+    is_es_global(name)
 }
 
 /// A string literal as TypeScript prints one that it made.

@@ -1023,6 +1023,123 @@ fn tsconfig_with_packages() -> String {
     )
 }
 
+/// What a decorator reads from the declarations that all files see.
+#[test]
+fn follows_global_declarations() {
+    let main = "import { Component } from '@angular/core';
+@Component({ selector: APP_SELECTOR, template: '' }) export class A {}
+@Component({ selector: 'app-b', imports: [A], template: '<app-a />' }) export class B {}
+";
+    let tsconfig = tsconfig_with_packages();
+    let files = [("tsconfig.json", tsconfig.as_str()), ("src/main.ts", main)];
+    let mut watched = Watched::new("globals", &files);
+    let (first, second) = ("src/first.d.ts", "src/second.d.ts");
+    let errors = ["TS2304", "NG1010", "NG8001"];
+
+    watched.write(first, "declare const APP_SELECTOR: 'app-a';\n");
+    expect_codes(&watched.follow("a global", &[first]), &[], &errors);
+    watched.write(first, "declare const APP_SELECTOR: 'app-other';\n");
+    expect_codes(&watched.follow("another value", &[first]), &["NG8001"], &errors[..2]);
+    watched.write(second, "declare const APP_SELECTOR: 'app-a';\n");
+    expect_codes(&watched.follow("the first one counts", &[second]), &["NG8001"], &errors[..2]);
+    watched.write(first, "declare const OTHER: 1;\n");
+    expect_codes(&watched.follow("it is in another file", &[first]), &[], &errors);
+    watched.write(second, "export {};\ndeclare const APP_SELECTOR: 'app-a';\n");
+    expect_codes(&watched.follow("the script is a module", &[second]), &["TS2304"], &[]);
+    watched.write(second, "export {};\ndeclare global { const APP_SELECTOR: 'app-a'; }\n");
+    let found = watched.follow("a type has no value there", &[second]);
+    expect_codes(&found, &["NG1010"], &["TS2304"]);
+    watched.write(second, "export {};\ndeclare global { const APP_SELECTOR = 'app-a'; }\n");
+    expect_codes(&watched.follow("a value does", &[second]), &[], &errors);
+    watched.write(first, "declare const APP_SELECTOR: 'app-first';\n");
+    expect_codes(
+        &watched.follow("a script comes before that", &[first]),
+        &["NG8001"],
+        &errors[..1],
+    );
+    watched.remove(first);
+    expect_codes(&watched.follow("the script is gone", &[first]), &[], &errors);
+    let own = format!("{main}const APP_SELECTOR = 'app-own';\n");
+    watched.write("src/main.ts", own);
+    let found = watched.follow("the file has its own", &["src/main.ts"]);
+    expect_codes(&found, &["NG8001"], &errors[..2]);
+    watched.write("src/main.ts", main);
+    expect_codes(&watched.follow("and has it no more", &["src/main.ts"]), &[], &errors);
+    watched.remove(second);
+    expect_codes(&watched.follow("nothing declares it", &[second]), &["TS2304"], &[]);
+    watched.write(first, "declare const PREFIX: 'app-';\n");
+    watched.write("src/script.ts", "const APP_SELECTOR = PREFIX + 'a';\n");
+    expect_codes(&watched.follow("a script", &[first, "src/script.ts"]), &[], &errors);
+    watched.write(first, "declare const PREFIX: 'my-';\n");
+    expect_codes(&watched.follow("a global of a global", &[first]), &["NG8001"], &errors[..2]);
+}
+
+/// Modules that a `declare module` declares, or adds something to.
+#[test]
+fn follows_ambient_modules() {
+    let main = "import { Component } from '@angular/core';
+import { NAME } from 'names';
+@Component({ selector: NAME, template: '' }) export class A {}
+@Component({ selector: 'app-b', imports: [A], template: '<app-a />' }) export class B {}
+";
+    let tsconfig = tsconfig_with_packages();
+    let files = [("tsconfig.json", tsconfig.as_str()), ("src/main.ts", main)];
+    let mut watched = Watched::new("ambient", &files);
+    let (first, second) = ("src/first.d.ts", "src/second.d.ts");
+    let errors = ["TS2305", "TS2307", "NG1010", "NG8001"];
+    let module = |name: &str, exports: &str| format!("declare module '{name}' {{ {exports} }}\n");
+
+    watched.write(first, module("names", "export const NAME = 'app-a';"));
+    expect_codes(&watched.follow("a module", &[first]), &[], &errors);
+    watched.write(first, module("names", "export const NAME = 'app-other';"));
+    expect_codes(&watched.follow("another value", &[first]), &["NG8001"], &errors[..3]);
+    watched.write(first, "declare module 'names';\n");
+    expect_codes(&watched.follow("no body", &[first]), &["NG1010"], &errors[..2]);
+    watched.write(first, module("n*", "export const NAME = 'app-a';"));
+    expect_codes(&watched.follow("a pattern", &[first]), &[], &errors);
+    watched.write(second, module("names", "export const NAME = 'app-exact';"));
+    expect_codes(&watched.follow("the name is better", &[second]), &["NG8001"], &errors[..3]);
+    watched.write(second, module("na*", "export const NAME = 'app-longer';"));
+    expect_codes(&watched.follow("a longer pattern", &[second]), &["NG8001"], &errors[..3]);
+    watched.write(second, format!("export {{}};\n{}", module("names", "const NAME = 'app-a';")));
+    watched.follow("something is added to the module", &[second]);
+    watched.write(first, module("names", ""));
+    expect_codes(&watched.follow("which is there now", &[first]), &[], &errors);
+    watched.write(first, module("other", ""));
+    expect_codes(&watched.follow("and is not", &[first]), &["TS2307"], &[]);
+    watched.remove(first);
+    watched.write(second, module("names", "export * from './values';"));
+    watched.write("src/values.ts", "export const NAME = 'app-a';\n");
+    let changed = [first, second, "src/values.ts"];
+    watched.follow("exports of a file that a block cannot have", &changed);
+    watched.write(second, module("names", "export * from 'more';") + &module("more", ""));
+    expect_codes(&watched.follow("another module", &[second]), &["TS2305"], &[]);
+    let more = module("more", "export const NAME = 'app-a';");
+    watched.write(second, module("names", "export * from 'more';") + &more);
+    expect_codes(&watched.follow("which has it", &[second]), &[], &errors);
+    watched.write(second, format!("declare const BEFORE: 1;\n{}", module("more", "")));
+    watched.write(first, module("names", "export * from 'more';") + &more);
+    expect_codes(&watched.follow("in another file", &[first, second]), &[], &errors);
+
+    // The same for a file.
+    let main = main.replace("'names'", "'./values'");
+    watched.write("src/main.ts", &main);
+    expect_codes(&watched.follow("a file", &["src/main.ts"]), &[], &errors);
+    watched.write("src/values.ts", "export const OTHER = 1;\n");
+    expect_codes(&watched.follow("without it", &["src/values.ts"]), &["TS2305"], &[]);
+    let added = format!("import './values';\n{}", module("./values", "const NAME = 'app-a';"));
+    watched.write("src/added.ts", &added);
+    expect_codes(&watched.follow("it is added", &["src/added.ts"]), &[], &errors);
+    watched.write("src/added.ts", added.replace("app-a", "app-other"));
+    expect_codes(&watched.follow("another one", &["src/added.ts"]), &["NG8001"], &errors[..3]);
+    watched.write("src/values.ts", "export const NAME = 'app-a';\n");
+    watched.follow("both have it", &["src/values.ts"]);
+    watched.write("src/added.ts", added.replace("import './values';", ""));
+    watched.follow("a script adds nothing to a file", &["src/added.ts"]);
+    watched.remove("src/added.ts");
+    expect_codes(&watched.follow("only the file has it", &["src/added.ts"]), &[], &errors);
+}
+
 /// A line that is saved before it is finished. TypeScript takes any expression for the name of a
 /// module.
 #[test]

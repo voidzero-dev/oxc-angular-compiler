@@ -29,7 +29,7 @@ use rustc_hash::{FxHashMap, FxHashSet};
 use super::declarations::parameter_type;
 use super::names::{
     AliasTarget, Bound, CORE, ElementKey, Meaning, Names, ScopeId, StaticNode, add_names,
-    path_to_binding, static_members,
+    path_to_binding, static_members, unknown_root,
 };
 use crate::operators::{self, Entries, Evaluated as _, Operand, Outcome};
 use crate::record::{
@@ -635,6 +635,10 @@ impl<'n, 'f, 'a> Interpreter<'n, 'f, 'a> {
         }
         match self.names.value(context.scope, name) {
             Meaning::Bound(scope, bound) => self.bound(name, bound, Context { scope, ..context }),
+            Meaning::Unknown if name != "undefined" => match self.declared(name, context) {
+                Value::Dynamic(_) => Value::Dynamic(self.place(span)),
+                value => value,
+            },
             _ => Value::Dynamic(self.place(span)),
         }
     }
@@ -698,7 +702,7 @@ impl<'n, 'f, 'a> Interpreter<'n, 'f, 'a> {
             Meaning::Unknown => match name {
                 "undefined" => Value::Undefined,
                 "globalThis" => UNKNOWN,
-                _ => Value::reference(Root::Global(Name::from(name)), context.container),
+                _ => Value::reference(unknown_root(name), context.container),
             },
         }
     }
@@ -888,7 +892,7 @@ impl<'n, 'f, 'a> Interpreter<'n, 'f, 'a> {
                     None => Value::Undefined,
                 }
             }
-            Root::Import(_) | Root::Alias(_) => {
+            Root::Import(_) | Root::Ambient(_) | Root::Alias(_) => {
                 member(symbol.root, symbol.path.iter().cloned().chain([Name::from(name)]).collect())
             }
             _ => UNKNOWN,
@@ -963,7 +967,7 @@ impl<'n, 'f, 'a> Interpreter<'n, 'f, 'a> {
             let name = name.map(|name| (Name::from("name"), self.visit(name, context)));
             return name.map_or(UNKNOWN, |name| Value::Object([name].into()));
         }
-        if callee.symbol.root.is_imported() {
+        if callee.symbol.root.is_open() {
             let arguments = self.arguments(call, context, false);
             return self.open_call(Value::Reference(callee), arguments, call.span);
         }
@@ -1256,7 +1260,6 @@ impl<'n, 'f, 'a> Interpreter<'n, 'f, 'a> {
                 match values.next() {
                     None => dynamic,
                     Some(first) => {
-                        let is_open = |value: &Value| is_open(value) || is_imported(value);
                         if !is_open(&first) {
                             return first;
                         }
@@ -1280,13 +1283,14 @@ impl<'n, 'f, 'a> Interpreter<'n, 'f, 'a> {
                     let mut value = name.and_then(|name| self.entity(name, context));
                     // `typeof Enum.Member` is the declaration of the member, which has no value.
                     if let Some(Value::Reference(referenced)) = &mut value
-                        && let SymbolRef { root: Root::Import(import), path } =
-                            &mut referenced.symbol
-                        && !path.is_empty()
-                        && self.names.imported(*import).1.is_some()
+                        && !referenced.symbol.path.is_empty()
+                        && match &referenced.symbol.root {
+                            Root::Import(import) => self.names.imported(*import).1.is_some(),
+                            Root::Ambient(_) => true,
+                            _ => false,
+                        }
                     {
-                        let path = std::mem::take(path);
-                        let symbol = SymbolRef { root: Root::Import(*import), path };
+                        let symbol = referenced.symbol.clone();
                         referenced.symbol = SymbolRef::new(Root::Alias(Box::new(symbol)));
                     }
                     value.unwrap_or(dynamic)
@@ -1347,7 +1351,7 @@ impl<'n, 'f, 'a> Interpreter<'n, 'f, 'a> {
         if let Root::Alias(symbol) = function.symbol.root {
             function.symbol = *symbol;
         }
-        if function.symbol.root.is_imported() {
+        if function.symbol.root.is_open() {
             return Some(open(Open::ReturnType(function)));
         }
         let (function, scope) = self.function(&function.symbol, context.scope)?;
@@ -1359,7 +1363,12 @@ impl<'n, 'f, 'a> Interpreter<'n, 'f, 'a> {
     fn class_type(&self, name: &'a TSTypeName<'a>, context: Context<'_, 'a>) -> Option<Value> {
         let value = match name {
             TSTypeName::IdentifierReference(id) => {
-                let root = self.names.type_root(context.scope, id.name.as_str());
+                let name = id.name.as_str();
+                let root = if self.names.has(context.scope, name) {
+                    self.names.type_root(context.scope, name)
+                } else {
+                    unknown_root(name)
+                };
                 Value::reference(root, context.container)
             }
             name => self.entity(name, context)?,
@@ -1367,7 +1376,9 @@ impl<'n, 'f, 'a> Interpreter<'n, 'f, 'a> {
         let Value::Reference(class) = value else { return None };
         match &class.symbol.root {
             Root::Class(_) if class.symbol.path.is_empty() => Some(Value::Reference(class)),
-            Root::Import(_) | Root::Alias(_) => Some(open(Open::ClassType(*class))),
+            Root::Import(_) | Root::Ambient(_) | Root::Alias(_) => {
+                Some(open(Open::ClassType(*class)))
+            }
             _ => None,
         }
     }
@@ -1535,7 +1546,7 @@ impl operators::Evaluated for Value {
             Self::Array(values) => Operand::List(values),
             Self::EnumMember(member) => Operand::EnumMember(&member.value),
             Self::Object(_) => Operand::Object,
-            Self::Reference(referenced) if referenced.symbol.root.is_imported() => Operand::Open,
+            Self::Reference(referenced) if referenced.symbol.root.is_open() => Operand::Open,
             Self::Reference(_) => Operand::Object,
             Self::Open(operation) if is_known_function(operation) => Operand::Object,
             // Who asks decides whether it is dynamic.
@@ -1668,10 +1679,6 @@ pub fn enum_member_name<'a>(name: &TSEnumMemberName<'a>) -> Option<&'a str> {
             template.quasis.first().and_then(|quasi| quasi.value.cooked?.as_str())
         }
     }
-}
-
-fn is_imported(value: &Value) -> bool {
-    matches!(value, Value::Reference(referenced) if referenced.symbol.root.is_imported())
 }
 
 /// The `return` of a body, if it has nothing else.
