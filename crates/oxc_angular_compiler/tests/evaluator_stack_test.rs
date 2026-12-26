@@ -1,6 +1,6 @@
-//! How much of the stack the evaluator of decorator metadata takes for what is as deep as it goes.
-//! An overflow ends the process, and the thread of a test has 2 MB, a worker of Node.js 4 MB and
-//! its main thread 8 MB.
+//! How much of the stack the evaluator of decorator metadata, and what reads its values, take for
+//! what is as deep as they go. An overflow ends the process, and the thread of a test has 2 MB, a
+//! worker of Node.js 4 MB and its main thread 8 MB.
 
 use std::process::Command;
 use std::thread;
@@ -126,6 +126,8 @@ fn kinds() -> Vec<(String, String, String)> {
         let chain = chain(links, |i, j| format!("const X{j}: any = {open}X{i}{close};"));
         add("values in values", &format!("const X0: any = ['a'];{chain}"), &format!("X{links}"));
     }
+    let arrays = chain(1_000, |i, j| format!("const X{j}: any = [X{i}];"));
+    add("arrays in arrays", &format!("const X0: any = ['a'];{arrays}"), "X1000");
     kinds
 }
 

@@ -505,7 +505,7 @@ fn host_directives_with_many_ways_to_a_class_are_read_once() {
 
 #[test]
 fn a_list_behind_many_others_is_read() {
-    for steps in [3, 20, 400] {
+    for steps in [3, 20, 400, 1_000] {
         let lists = chain(steps, |i, next| {
             format!(
                 "const L{i}: any = [{}];",
