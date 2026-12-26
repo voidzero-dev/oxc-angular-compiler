@@ -1,7 +1,16 @@
 import { readdirSync, watch as watchDirectory, type Stats } from 'node:fs'
 import { basename, join, relative, sep } from 'node:path'
 
-import { idOf, isIn, lstatOf, realOf, stampOf, statsOf } from './file-system.ts'
+import {
+  idOf,
+  isForbidden,
+  isIn,
+  isMissing,
+  lstatOf,
+  realOf,
+  stampOf,
+  statsOf,
+} from './file-system.ts'
 import { createLinkWays, type Way } from './link-ways.ts'
 import type { Watch } from './shared-stream.ts'
 import { createWatchers, type OnEvent, type Watched } from './watchers.ts'
@@ -168,13 +177,13 @@ export function watchFiles(
     isDeep: boolean,
   ) => {
     const { real, watched, entries } = directory
+    if (!isRecursive || isLink) {
+      const onEvent = eventsOf(path, real)
+      directory.watched = watchers.start(real, stats, isRecursive, onEvent, watched)
+    }
     // Those that are not found may be gone.
     const names = new Set(entries.keys())
     try {
-      if (!isRecursive || isLink) {
-        const onEvent = eventsOf(path, real)
-        directory.watched = watchers.start(real, stats, isRecursive, onEvent, watched)
-      }
       for (const found of readdirSync(path, { withFileTypes: true })) {
         const { name } = found
         if (isIgnored(name)) continue
@@ -188,8 +197,8 @@ export function watchFiles(
         }
       }
     } catch (error) {
-      // There can be too many watchers, but not for a directory that was removed in the meantime.
-      if (path === root || isReadable(path)) throw error
+      // That it is there again, or may be read, is told by the directory that it is in.
+      if (!isMissing(error as Error) && !isForbidden(error as Error)) throw error
     }
     for (const name of names) compare(join(path, name), directory, ALL_BELOW)
   }
@@ -228,14 +237,5 @@ export function watchFiles(
       clearImmediate(immediate)
       watchers.close()
     },
-  }
-}
-
-function isReadable(directory: string): boolean {
-  try {
-    readdirSync(directory)
-    return true
-  } catch {
-    return false
   }
 }

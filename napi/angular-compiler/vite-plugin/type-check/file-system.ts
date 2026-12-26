@@ -53,3 +53,9 @@ export function isIn(path: string, directory: string): boolean {
     path === directory || path.startsWith(directory.endsWith(sep) ? directory : directory + sep)
   )
 }
+
+export const isMissing = ({ code }: NodeJS.ErrnoException) =>
+  code === 'ENOENT' || code === 'ENOTDIR'
+
+export const isForbidden = ({ code }: NodeJS.ErrnoException) =>
+  code === 'EACCES' || code === 'EPERM'

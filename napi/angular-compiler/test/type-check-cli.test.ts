@@ -14,9 +14,10 @@ import {
   rmSync,
   statSync,
   symlinkSync,
+  watch,
 } from 'node:fs'
 import { tmpdir } from 'node:os'
-import { join } from 'node:path'
+import { basename, join } from 'node:path'
 import { pathToFileURL } from 'node:url'
 import { stripVTControlCharacters } from 'node:util'
 
@@ -519,6 +520,31 @@ describe('watchFiles', () => {
     await catchUp()
     project.write('src/deep/a.ts', 'edited')
     await catchUp()
+  })
+
+  it('goes on if a directory may not be watched or is gone by then', async () => {
+    const files = { 'closed/a.ts': '', 'closed/b.ts': '', 'lost/deep/a.ts': '' }
+    const outside = createProject(files)
+    const project = createProject({ 'src/open/a.ts': '', 'src/gone/a.ts': '' })
+    symlinkSync(outside.path('closed'), project.path('src/closed'), 'junction')
+    symlinkSync(outside.path('lost/deep'), project.path('src/lost'), 'junction')
+    const lost = new Set(['gone', 'lost'])
+    if (process.platform !== 'win32') {
+      symlinkSync(outside.path('closed/b.ts'), project.path('src/b.ts'))
+    }
+    const { waitFor } = watchFilesOf(project, undefined, {
+      platform: 'linux',
+      watch(directory, options, listener) {
+        const name = basename(directory)
+        if (name === 'closed') throw Object.assign(new Error('EACCES'), { code: 'EACCES' })
+        if (lost.delete(name)) removeAll(directory)
+        return watch(directory, options, listener)
+      },
+    })
+    project.write('src/open/a.ts', 'changed')
+    project.write('src/gone/b.ts', '')
+    outside.write('lost/deep/b.ts', '')
+    await waitFor(['src/open/a.ts', 'src/gone/b.ts', 'src/lost/b.ts'])
   })
 
   it('tells what changes while it begins to watch', async () => {
