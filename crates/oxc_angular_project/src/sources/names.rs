@@ -10,7 +10,6 @@
 
 use std::cell::OnceCell;
 
-use oxc_allocator::Allocator;
 use oxc_angular_compiler::component::metadata_reader::is_library_global;
 use oxc_ast::AstKind;
 use oxc_ast::ast::{
@@ -25,10 +24,8 @@ use oxc_ast_visit::Visit;
 use oxc_span::{GetSpan, Span};
 use rustc_hash::FxHashMap;
 
-use super::ambient::{AmbientBlock, ambient_block};
-use crate::ids::FileId;
+use super::ambient::AmbientBlock;
 use crate::parsed::ParsedFile;
-use crate::project::Project;
 use crate::record::{ImportBinding, Name, Root, SymbolRef};
 
 /// The module of Angular's decorators.
@@ -169,25 +166,6 @@ pub fn unknown_qualifier(name: &str) -> Root {
     } else {
         Root::Ambient(Name::from(name))
     }
-}
-
-/// Reads a file or block again for something that its record does not have.
-pub fn in_file<T>(
-    project: &Project,
-    file: FileId,
-    read: impl for<'f, 'a> FnOnce(&Names<'f, 'a>) -> T,
-) -> Option<T> {
-    let path = project.path(file);
-    let text = project.host().read(path)?;
-    let allocator = Allocator::default();
-    let parsed = ParsedFile::parse(path, &text, &allocator)?;
-    let names = if let Some(place) = project.block(file) {
-        Names::of_block(&parsed, &ambient_block(parsed.program, place)?)
-    } else {
-        let record = project.record(file);
-        Names::new(&parsed, record.is_some_and(|record| record.is_declaration_file))
-    };
-    Some(read(&names))
 }
 
 /// A class with a name.

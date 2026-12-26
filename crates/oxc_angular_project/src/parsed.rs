@@ -22,7 +22,7 @@ pub struct ParsedFile<'a> {
     /// The tree. After a syntax error it has what could be parsed.
     pub program: &'a Program<'a>,
     /// Where the offsets of the text are.
-    pub units: Units,
+    pub units: Units<'a>,
 }
 
 impl<'a> ParsedFile<'a> {
@@ -40,7 +40,12 @@ impl<'a> ParsedFile<'a> {
             parsed = Parser::new(allocator, text, source_type).parse();
         }
         let program = parsed.program;
-        Some(Self { path, text, program: allocator.alloc(program), units: Units::new(text) })
+        Some(Self {
+            path,
+            text,
+            program: allocator.alloc(program),
+            units: Units::new(text, allocator),
+        })
     }
 
     /// The place of a node, for a record.
@@ -55,16 +60,16 @@ impl<'a> ParsedFile<'a> {
 }
 
 /// Turns offsets in bytes into UTF-16 units.
-#[derive(Clone, Debug, Default)]
-pub struct Units {
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Units<'a> {
     /// For each character that is not ASCII, the byte after it and how many more bytes than units
     /// there are up to there. Empty for most files.
-    wide: Vec<(u32, u32)>,
+    wide: &'a [(u32, u32)],
 }
 
-impl Units {
+impl<'a> Units<'a> {
     /// The offsets of a text.
-    pub fn new(text: &str) -> Self {
+    pub fn new(text: &str, allocator: &'a Allocator) -> Self {
         let mut wide = Vec::new();
         if !text.is_ascii() {
             let mut difference = 0;
@@ -73,7 +78,7 @@ impl Units {
                 wide.push((to_u32(at + c.len_utf8()), to_u32(difference)));
             }
         }
-        Self { wide }
+        Self { wide: allocator.alloc_slice_copy(&wide) }
     }
 
     /// The offset of a byte in UTF-16 units. The byte starts a character or is the end.
@@ -92,17 +97,20 @@ fn to_u32(offset: usize) -> u32 {
 
 #[cfg(test)]
 mod tests {
+    use oxc_allocator::Allocator;
+
     use super::Units;
 
     #[test]
     fn counts_utf16_units() {
+        let allocator = Allocator::default();
         let text = "aé€𝒳b";
-        let units = Units::new(text);
+        let units = Units::new(text, &allocator);
         for (byte, _) in text.char_indices() {
             let expected = text[..byte].encode_utf16().count();
             assert_eq!(units.at(super::to_u32(byte)) as usize, expected);
         }
         assert_eq!(units.at(super::to_u32(text.len())) as usize, text.encode_utf16().count());
-        assert_eq!(Units::new("abc").at(2), 2);
+        assert_eq!(Units::new("abc", &allocator).at(2), 2);
     }
 }

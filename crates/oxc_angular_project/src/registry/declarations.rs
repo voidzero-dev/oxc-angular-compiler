@@ -109,7 +109,7 @@ impl Declarations {
         let found = sources.par_iter().with_min_len(16).map(|&file| {
             let mut declared = Vec::new();
             let mut with_errors = Vec::new();
-            for class in registry.project().classes(file) {
+            let mut add = |class| {
                 let record = registry.class(class);
                 if record.ng_module.is_some() {
                     if registry.ng_module(class).is_some() {
@@ -126,7 +126,8 @@ impl Declarations {
                         with_errors.push((class, true));
                     }
                 }
-            }
+            };
+            registry.project().keep_files(|| registry.project().classes(file).for_each(&mut add));
             (declared, with_errors)
         });
         let mut declarations = Self::default();

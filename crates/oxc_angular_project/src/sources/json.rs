@@ -28,7 +28,7 @@ pub fn read(text: &str, allocator: &Allocator) -> FileRecord {
         // It exports no name, whatever else it has.
         _ => &[],
     };
-    let units = Units::new(text);
+    let units = Units::new(text, allocator);
     let place = |start, end| Place::new(units.at(start), units.at(end));
     let properties = properties.iter().filter_map(|property| {
         let ObjectPropertyKind::ObjectProperty(property) = property else { return None };

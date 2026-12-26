@@ -364,7 +364,9 @@ impl Checks {
                 unknown.push((file, made));
             }
         }
-        unknown.into_par_iter().with_min_len(16).for_each(|(file, made)| find(file, made));
+        unknown.into_par_iter().with_min_len(16).for_each(|(file, made)| {
+            project.keep_files(|| find(file, made));
+        });
     }
 }
 

@@ -207,7 +207,9 @@ impl<'o, 'r> CheckFiles<'o, 'r> {
         let classes: Vec<_> = (0..)
             .zip(files)
             .flat_map(|(at, &file)| {
-                self.classes_of(file, allocator).into_iter().map(move |it| (at, it))
+                let project = self.registry.project();
+                let classes = project.keep_files(|| self.classes_of(file, allocator));
+                classes.into_iter().map(move |it| (at, it))
             })
             .collect();
         let no_offsets = OffsetMap::default();

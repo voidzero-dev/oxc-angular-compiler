@@ -255,8 +255,9 @@ impl<'p> Registry<'p> {
     /// to find them. ngtsc shows each in the file that it is in, which is another one if an NgModule
     /// finds that it is in a cycle with one of that file.
     pub fn diagnostics(&self, file: FileId) -> Vec<Diagnostic> {
-        let classes = self.project().classes(file);
-        classes.flat_map(|class| self.class_diagnostics(class, TemplateErrors::default())).collect()
+        let of_class = |class| self.class_diagnostics(class, TemplateErrors::default());
+        let project = self.project();
+        project.keep_files(|| project.classes(file).flat_map(of_class).collect())
     }
 
     /// The errors of one class in the order of ngtsc. Each decorator is read by itself: first what

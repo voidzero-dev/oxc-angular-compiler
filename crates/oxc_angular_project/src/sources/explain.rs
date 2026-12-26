@@ -31,11 +31,12 @@ use oxc_span::{GetSpan, Span};
 use oxc_str::JSStr;
 use rustc_hash::FxHashMap;
 
+use super::again::in_file;
 use super::declarations::assigned_exports;
 use super::host_bindings::computed_name;
 use super::names::{
     AliasTarget, Bound, CORE, ElementKey, Meaning, Names, ScopeId, StaticNode, add_names,
-    entity_name, in_file, path_to_binding, static_members, unknown_qualifier,
+    entity_name, path_to_binding, static_members, unknown_qualifier,
 };
 use super::values::{enum_member_name, expand_forward_ref, returned};
 use crate::diagnostics::{Diagnostic, RelatedInformation, UNKNOWN_ERROR_CODE};
@@ -415,7 +416,12 @@ impl Frame<'_, '_, '_, '_> {
     fn dynamic(&self, span: Span, reason: Reason) -> Explained {
         let mut finder = ContainerFinder { node: span, container: None };
         if matches!(reason, Reason::Input(_)) {
-            finder.visit_program(self.names.file.program);
+            // Its decorators can be before the `export` where a statement starts.
+            let statements = &self.names.file.program.body;
+            let at = statements.partition_point(|statement| statement.span().end < span.end);
+            if let Some(statement) = statements.get(at) {
+                finder.visit_statement(statement);
+            }
         }
         let container = finder.container.unwrap_or(self.names.file.program.span);
         let container = self.names.file.range(container);

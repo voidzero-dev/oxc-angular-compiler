@@ -1,10 +1,14 @@
 //! The errors of small projects whose files are in the tests.
 
+use std::borrow::Cow;
 use std::collections::BTreeMap;
+use std::fmt::Write;
 use std::fs;
 use std::path::Path;
+use std::sync::{Arc, Mutex, PoisonError};
 use std::thread;
 
+use oxc_angular_project::host::Host;
 use oxc_angular_project::options::Options;
 use oxc_angular_project::project::Project;
 use oxc_angular_project::registry::Registry;
@@ -151,4 +155,51 @@ fn forward_refs_of_values() {
     let values = values.replace("const", "export const");
     let classes = format!("import {{T, L, O}} from './b';\n{classes}");
     assert_eq!(errors(&[("a.ts", &classes), ("b.ts", &values)]), expected);
+}
+
+/// Files that tell how often each was read.
+struct Counted {
+    files: Memory,
+    reads: Arc<Mutex<BTreeMap<String, usize>>>,
+}
+
+impl Host for Counted {
+    fn read(&self, path: &str) -> Option<Cow<'_, str>> {
+        let mut reads = self.reads.lock().unwrap_or_else(PoisonError::into_inner);
+        *reads.entry(path.to_owned()).or_default() += 1;
+        self.files.read(path)
+    }
+
+    fn resolve_module(&self, specifier: &str, from: &str) -> Option<String> {
+        self.files.resolve_module(specifier, from)
+    }
+}
+
+/// Why a value is wrong is in the texts of the files that it is from. More errors do not read them
+/// more often.
+#[test]
+fn reads_files_once_for_all_errors() {
+    let reads = |classes: usize| {
+        let mut text = "import {Component, Directive} from '@angular/core';\n\
+             import {LIST, TEXT} from './values';\n"
+            .to_owned();
+        for at in 0..classes {
+            let list = "imports: [LIST], template: ''";
+            write!(text, "@Directive({{selector: [TEXT]}}) export class A{at} {{}}\n").unwrap();
+            write!(text, "@Component({{{list}}}) export class B{at} {{}}\n").unwrap();
+        }
+        let values = "export const TEXT = other();\nexport const LIST = [1];\n";
+        let files = [("src/classes.ts", text), ("src/values.ts", values.to_owned())];
+        let host = Memory::default();
+        host.set(&files.map(|(name, text)| (name.to_owned(), text)).into());
+        let reads = Arc::default();
+        let host = Counted { files: host, reads: Arc::clone(&reads) };
+        let source = "/project/src/classes.ts".to_owned();
+        let project = Project::open(Box::new(host), Options::default(), &[source]);
+        let registry = Registry::new(&project);
+        let errors = project.sources().iter().map(|&file| registry.diagnostics(file).len());
+        assert_eq!(errors.sum::<usize>(), 2 * classes);
+        reads.lock().unwrap().clone()
+    };
+    assert_eq!(reads(1), reads(9));
 }

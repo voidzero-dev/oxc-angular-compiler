@@ -12,8 +12,9 @@ use oxc_ast::ast::{
 };
 use oxc_span::GetSpan;
 
+use super::again::in_file;
 use super::members::core_decorator;
-use super::names::{Bound, ClassNode, Meaning, Names, ScopeId, in_file, unknown_root};
+use super::names::{Bound, ClassNode, Meaning, Names, ScopeId, unknown_root};
 use crate::ids::{ClassId, FileId};
 use crate::project::{Project, Symbol, SymbolKind};
 use crate::record::{

@@ -18,7 +18,6 @@ use oxc_angular_compiler::component::metadata_reader::{
     ClassAnalysis, ClassError as ReaderError, FileReader, OtherFiles, ReaderOptions,
     library_function_parameter,
 };
-use oxc_angular_compiler::parser::InterpolationMarkers;
 use oxc_ast::ast::{
     Argument, ArrayExpressionElement, Class, ClassElement, Decorator, Expression, ObjectExpression,
     ObjectPropertyKind, PropertyKey,
@@ -63,28 +62,28 @@ pub struct Others<'a> {
 }
 
 /// Reads the metadata of the classes of a file.
-pub struct MetadataReader<'n, 'f, 'a> {
+pub struct MetadataReader<'r, 'n, 'f, 'a> {
     names: &'n Names<'f, 'a>,
     values: &'n Interpreter<'n, 'f, 'a>,
     options: &'n Options,
-    allocator: &'a Allocator,
-    others: Option<Others<'a>>,
+    allocator: &'r Allocator,
+    others: Option<Others<'r>>,
     /// The reader of the classes at the top level, once one is needed.
-    top: OnceCell<FileReader<'a>>,
+    top: OnceCell<FileReader<'r>>,
     /// What the compiler says of the other classes, by their place in the file.
     nested: OnceCell<FxHashMap<u32, ClassAnalysis>>,
 }
 
-impl<'n, 'f, 'a> MetadataReader<'n, 'f, 'a>
+impl<'r, 'n, 'f, 'a> MetadataReader<'r, 'n, 'f, 'a>
 where
-    'a: 'n,
+    'a: 'n + 'r,
 {
-    /// A reader of the classes of a file. The file is in the allocator.
+    /// A reader of the classes of a file.
     pub fn new(
         values: &'n Interpreter<'n, 'f, 'a>,
         options: &'n Options,
-        allocator: &'a Allocator,
-        others: Option<Others<'a>>,
+        allocator: &'r Allocator,
+        others: Option<Others<'r>>,
     ) -> Self {
         let (top, nested) = (OnceCell::new(), OnceCell::new());
         Self { names: values.names(), values, options, allocator, others, top, nested }
@@ -345,8 +344,8 @@ fn is_core_enum(names: &Names<'_, '_>, scope: ScopeId, expression: &Expression<'
 }
 
 /// A class while its metadata is read.
-struct DecoratedClass<'r, 'n, 'f, 'a> {
-    reader: &'r MetadataReader<'n, 'f, 'a>,
+struct DecoratedClass<'c, 'r, 'n, 'f, 'a> {
+    reader: &'c MetadataReader<'r, 'n, 'f, 'a>,
     class: &'a Class<'a>,
     scope: ScopeId,
     /// The properties of the object of the decorator.
@@ -358,7 +357,7 @@ struct DecoratedClass<'r, 'n, 'f, 'a> {
     errors: Vec<ClassError>,
 }
 
-impl<'a> DecoratedClass<'_, '_, '_, 'a> {
+impl<'a> DecoratedClass<'_, '_, '_, '_, 'a> {
     /// A property of the decorator. Of two with a name it is the last.
     fn field(&self, name: &str) -> Option<&'a Expression<'a>> {
         self.fields.iter().rev().find(|(known, _)| *known == name).map(|(_, value)| *value)
@@ -777,7 +776,6 @@ impl<'a> DecoratedClass<'_, '_, '_, 'a> {
         });
         let template = self.template();
         let interpolation = self.interpolation();
-        let markers = interpolation.as_deref().map(|it| it.markers(self.reader.allocator));
         // Else nothing of a file is part of the metadata.
         let needs_file = self.reader.options.enable_selectorless || animations.is_some();
         self.is_pending |= needs_file
@@ -792,10 +790,10 @@ impl<'a> DecoratedClass<'_, '_, '_, 'a> {
             Some(TemplateSource::Inline { .. }) => {
                 // The literal without its escapes.
                 let text = self.field("template").and_then(literal).unwrap_or_default();
-                Some(self.read_template(text, preserve_whitespaces, markers))
+                Some(self.read_template(text, preserve_whitespaces, interpolation.as_deref()))
             }
             Some(TemplateSource::Indirect { text, .. }) => {
-                Some(self.read_template(text, preserve_whitespaces, markers))
+                Some(self.read_template(text, preserve_whitespaces, interpolation.as_deref()))
             }
         };
         let mut styles = self.styles();
@@ -887,11 +885,11 @@ impl<'a> DecoratedClass<'_, '_, '_, 'a> {
         &self,
         text: &str,
         preserves_whitespaces: bool,
-        interpolation: Option<InterpolationMarkers<'a>>,
+        interpolation: Option<&Interpolation>,
     ) -> TemplateRecord {
-        let reader = self.reader;
-        let options = reader.options;
-        template::read(text, preserves_whitespaces, interpolation, options, reader.allocator)
+        let MetadataReader { options, allocator, .. } = *self.reader;
+        let markers = interpolation.map(|it| it.markers(allocator));
+        template::read(text, preserves_whitespaces, markers, options, allocator)
     }
 
     /// `interpolation`, for a version that has it. That it is wrong is an error, which the compiler

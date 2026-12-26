@@ -18,10 +18,11 @@ use oxc_angular_compiler::component::metadata_reader::{
     ForeignKind, ForeignRef, OtherFiles, StaticValue, TransformFunction, core_enum_member,
 };
 
+use super::again::in_file;
 use super::decorators::{MetadataReader, Others};
 use super::explain::VALUE_HAS_WRONG_TYPE;
 use super::injection::missing_token;
-use super::names::{CORE, Names, unknown_qualifier, unknown_root};
+use super::names::{CORE, unknown_qualifier, unknown_root};
 use super::transforms::{has_wrong_transform, transform_function, transform_functions};
 use super::values::{ForwardRefs, Interpreter};
 use crate::evaluator::{
@@ -29,7 +30,6 @@ use crate::evaluator::{
 };
 use crate::ids::{ClassId, FileId};
 use crate::operators::Entries;
-use crate::parsed::ParsedFile;
 use crate::project::{Project, SymbolKind};
 use crate::record::{
     ClassError, ClassRecord, Declaration, DeclarationKind, DirectiveRecord, EnumValue, Expression,
@@ -166,35 +166,33 @@ fn read_again(project: &Project, class: ClassId) -> ClassRecord {
         errors: Local::default(),
         ..incomplete.clone()
     };
-    let path = project.path(class.file);
-    let Some(text) = project.host().read(path) else { return record };
-    let allocator = Allocator::default();
-    let Some(file) = ParsedFile::parse(path, &text, &allocator) else { return record };
-    let names = Names::new(&file, false);
-    // The host can have a newer text than the record.
-    let node = names.classes.get(class.index as usize);
-    if node.is_none_or(|node| node.class.id.as_ref().is_none_or(|id| id.name != *record.name)) {
-        return record;
-    }
-    let close = |expression: &Expression| {
-        let value = Evaluator::strict(project).evaluate(class.file, &expression.value, Owner::None);
-        to_value(project, class.file, expression.place, value)
-    };
-    let files = Rc::new(ProjectFiles {
-        project,
-        file: class.file,
-        owners: RefCell::default(),
-        nested: RefCell::default(),
+    in_file(project, class.file, |names| {
+        // The host can have a newer text than the record.
+        let node = names.classes.get(class.index as usize);
+        if node.is_none_or(|node| node.class.id.as_ref().is_none_or(|id| id.name != *record.name)) {
+            return;
+        }
+        let close = |expression: &Expression| {
+            let value =
+                Evaluator::strict(project).evaluate(class.file, &expression.value, Owner::None);
+            to_value(project, class.file, expression.place, value)
+        };
+        let files = Rc::new(ProjectFiles {
+            project,
+            file: class.file,
+            owners: RefCell::default(),
+            nested: RefCell::default(),
+        });
+        let template = |url: &str| read_template_of(project, class.file, url);
+        let specifier = |owner| match project.owner(Some(owner)) {
+            Owner::Module { specifier, .. } => Some(Name::from(specifier)),
+            _ => None,
+        };
+        let others = Others { close: &close, specifier: &specifier, files, template: &template };
+        let values = Interpreter::new(names, project.options().angular_version);
+        MetadataReader::new(&values, project.options(), &Allocator::default(), Some(others))
+            .read(class.index, &mut record);
     });
-    let template = |url: &str| read_template_of(project, class.file, url);
-    let specifier = |owner| match project.owner(Some(owner)) {
-        Owner::Module { specifier, .. } => Some(Name::from(specifier)),
-        _ => None,
-    };
-    let others = Others { close: &close, specifier: &specifier, files, template: &template };
-    let values = Interpreter::new(&names, project.options().angular_version);
-    MetadataReader::new(&values, project.options(), &allocator, Some(others))
-        .read(class.index, &mut record);
     record
 }
 

@@ -37,6 +37,7 @@ use values::Interpreter;
 pub use complete::complete_class;
 pub(crate) use complete::lacks_core;
 
+mod again;
 pub(crate) mod ambient;
 mod complete;
 pub mod declarations;
