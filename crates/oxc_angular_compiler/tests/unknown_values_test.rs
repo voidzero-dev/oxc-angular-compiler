@@ -170,7 +170,9 @@ fn programs() -> Vec<String> {
 fn transform(files: &[(&str, &str)], source: &str, options: &TransformOptions) -> TransformResult {
     let dir = TempDir::new().unwrap();
     for (name, text) in files {
-        std::fs::write(dir.path().join(name), text).unwrap();
+        let file = dir.path().join(name);
+        std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+        std::fs::write(file, text).unwrap();
     }
     let source = format!("{ANGULAR}import {{{NAMES_IN_DEP}}} from './dep';\n{source}");
     let path = dir.path().join("a.ts");
@@ -804,6 +806,41 @@ fn what_is_computed_from_a_name_of_another_script_is_left_out() {
         }
     }
     assert!(wrong.is_empty(), "{}", wrong.join("\n\n"));
+}
+
+/// The name in a `forwardRef` is what isn't known, and not what the function of `@angular/core`
+/// gives, whose types can be read.
+#[test]
+fn a_name_of_another_script_in_a_forward_ref_is_no_error() {
+    let core = "export declare function forwardRef(forwardRefFn: () => any): any;\n";
+    let more = "export declare function given(): any;\n";
+    let files = [
+        ("dep.ts", DEP),
+        ("node_modules/@angular/core/index.d.ts", core),
+        ("node_modules/more/index.d.ts", more),
+    ];
+    for (entry, is_error) in [
+        ("EXTRA", false),
+        ("forwardRef(() => EXTRA)", false),
+        ("forwardRef(() => [EXTRA])", false),
+        ("forwardRef(() => EXTRA.member)", false),
+        ("given()", true),
+        ("forwardRef(() => given())", true),
+    ] {
+        for class in [
+            "@Component({template: '', imports: [$]}) export class A {}",
+            "@NgModule({imports: [$]}) export class A {}",
+            "@NgModule({exports: [$]}) export class A {}",
+        ] {
+            let class = class.replace('$', entry);
+            let source = format!("import {{given}} from 'more';\n{ANGULAR}{class}\n");
+            for options in modes() {
+                let result = transform(&files, &source, &options);
+                let is_found = result.diagnostics.iter().any(|d| d.severity == Severity::Error);
+                assert_eq!(is_found, is_error, "{class}: {:?}", result.diagnostics);
+            }
+        }
+    }
 }
 
 /// Without its template ngtsc has no component.

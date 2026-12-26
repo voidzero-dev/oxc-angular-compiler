@@ -431,6 +431,10 @@ pub(super) fn outside_call<'a>(
         return None;
     }
     let Expression::CallExpression(call) = self::source(source, consts) else { return None };
+    // `forwardRef(() => f())`
+    if let Some(target) = forward_ref_target(call, consts) {
+        return outside_call(value, target, modules, consts);
+    }
     Some((call, OutsideCall::read(call, modules, consts)?))
 }
 
