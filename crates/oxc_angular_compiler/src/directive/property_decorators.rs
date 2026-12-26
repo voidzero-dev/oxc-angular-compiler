@@ -499,17 +499,17 @@ pub fn try_unwrap_forward_ref<'a>(
 }
 
 /// `X` for the call `forwardRef(() => X)` (see [`try_unwrap_forward_ref`]).
-pub fn forward_ref_target<'a>(
-    call: &'a CallExpression<'a>,
+pub fn forward_ref_target<'e, 'a>(
+    call: &'e CallExpression<'a>,
     consts: &super::StringConsts<'_>,
-) -> Option<&'a Expression<'a>> {
+) -> Option<&'e Expression<'a>> {
     forward_ref_body(call, Some(consts))
 }
 
-fn forward_ref_body<'a>(
-    call: &'a CallExpression<'a>,
+fn forward_ref_body<'e, 'a>(
+    call: &'e CallExpression<'a>,
     consts: Option<&super::StringConsts<'_>>,
-) -> Option<&'a Expression<'a>> {
+) -> Option<&'e Expression<'a>> {
     let is_forward_ref = match &call.callee {
         Expression::Identifier(id) => match consts {
             Some(consts) => consts.scope().import(&id.name).is_some_and(|import| {
@@ -2129,7 +2129,7 @@ pub(crate) struct DecoratorQueries<'a> {
 const QUERY_TYPES: &[&str] = &["ViewChild", "ViewChildren", "ContentChild", "ContentChildren"];
 
 /// ngtsc's `unwrapExpression`: parentheses and `as` casts.
-pub fn unwrap_expression<'a>(mut expr: &'a Expression<'a>) -> &'a Expression<'a> {
+pub fn unwrap_expression<'e, 'a>(mut expr: &'e Expression<'a>) -> &'e Expression<'a> {
     loop {
         expr = match expr {
             Expression::ParenthesizedExpression(e) => &e.expression,

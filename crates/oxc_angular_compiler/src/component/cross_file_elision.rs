@@ -319,6 +319,10 @@ impl ImportValueResolver for ParsedFileResolver {
         self.inner.upgrade().is_some_and(|inner| inner.reads_own_file(&self.from_file))
     }
 
+    fn forwarded_lists(&self, module: &str, path: &[&str]) -> u8 {
+        self.inner.upgrade().map_or(0, |inner| inner.forwarded_lists(&self.from_file, module, path))
+    }
+
     fn lacks(&self, module: &str, name: &str) -> bool {
         self.inner.upgrade().is_some_and(|inner| inner.lacks(module, name, &self.from_file))
     }
@@ -404,6 +408,10 @@ impl ImportValueResolver for CrossFileResolver {
 
     fn reads_own_file(&self) -> bool {
         self.inner.reads_own_file(&self.from_file)
+    }
+
+    fn forwarded_lists(&self, module: &str, path: &[&str]) -> u8 {
+        self.inner.forwarded_lists(&self.from_file, module, path)
     }
 
     fn lacks(&self, module: &str, name: &str) -> bool {

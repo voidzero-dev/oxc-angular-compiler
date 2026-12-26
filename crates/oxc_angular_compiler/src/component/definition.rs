@@ -1421,9 +1421,70 @@ fn generate_runtime_resolved_dependencies<'a>(
     // Second arg: raw imports expression (optional)
     // This can be an array literal `[A, B, C]` or a variable reference `MY_IMPORTS`
     if let Some(ref raw_imports) = metadata.raw_imports {
-        args.push(raw_imports.clone_in(allocator));
+        let raw_imports = raw_imports.clone_in(allocator);
+        args.push(if metadata.forwarded_lists == 0 {
+            raw_imports
+        } else {
+            read_forwarded_lists(allocator, core_namespace, raw_imports, metadata.forwarded_lists)
+        });
     }
 
+    let factory = invoke(allocator, fn_expr, args);
+    if metadata.forwarded_lists == 0 {
+        return factory;
+    }
+    // What a `forwardRef` gives may not be there yet.
+    let dependencies = invoke(allocator, factory, OxcVec::new_in(&allocator));
+    wrap_in_arrow_function(allocator, dependencies)
+}
+
+/// `imports.flat(Infinity).map(i0.resolveForwardRef)`, as often as a list can be behind a
+/// `forwardRef` in the one before: `ɵɵgetComponentDepsFactory` flattens what it gets, and
+/// takes each `forwardRef` in it for one of a class.
+fn read_forwarded_lists<'a>(
+    allocator: &'a Allocator,
+    core_namespace: &'a str,
+    imports: OutputExpression<'a>,
+    count: u8,
+) -> OutputExpression<'a> {
+    let call = |receiver, name: &'static str, argument| {
+        let method = OutputExpression::ReadProp(Box::new_in(
+            ReadPropExpr {
+                receiver: Box::new_in(receiver, &allocator),
+                name: Ident::from(name),
+                optional: false,
+                source_span: None,
+            },
+            &allocator,
+        ));
+        invoke(allocator, method, OxcVec::from_iter_in([argument], &allocator))
+    };
+    let mut imports = if matches!(imports, OutputExpression::LiteralArray(_)) {
+        imports
+    } else {
+        // `imports: forwardRef(() => LIST)`
+        let entries = OxcVec::from_iter_in([imports], &allocator);
+        OutputExpression::LiteralArray(Box::new_in(
+            LiteralArrayExpr { entries, source_span: None },
+            &allocator,
+        ))
+    };
+    for _ in 0..count {
+        let infinity = OutputExpression::ReadVar(Box::new_in(
+            ReadVarExpr { name: Ident::from("Infinity"), source_span: None },
+            &allocator,
+        ));
+        let resolve = create_angular_fn_ref(allocator, core_namespace, "resolveForwardRef");
+        imports = call(call(imports, "flat", infinity), "map", resolve);
+    }
+    imports
+}
+
+fn invoke<'a>(
+    allocator: &'a Allocator,
+    fn_expr: OutputExpression<'a>,
+    args: OxcVec<'a, OutputExpression<'a>>,
+) -> OutputExpression<'a> {
     OutputExpression::InvokeFunction(Box::new_in(
         InvokeFunctionExpr {
             fn_expr: Box::new_in(fn_expr, &allocator),

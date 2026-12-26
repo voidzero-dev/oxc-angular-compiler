@@ -15,6 +15,7 @@ use rustc_hash::FxHashSet;
 
 use super::class_errors::{LocalImports, component_import_errors, schemas_error};
 use super::dependency::R3DependencyMetadata;
+use super::forwarded_lists::forwarded_lists;
 use super::metadata::{
     AngularVersion, ChangeDetectionStrategy, ComponentMetadata, DeferredImportsForm,
     HostDirectiveMetadata, HostMetadata, ImportRef, TemplateDependency, ViewEncapsulation,
@@ -195,6 +196,7 @@ pub fn extract_component_metadata<'a>(
                 } else {
                     convert_oxc_expression(allocator, &prop.value, source_text)
                 };
+                metadata.forwarded_lists = forwarded_lists(&prop.value, consts);
             }
             "deferredImports" => {
                 imports_provably_empty &= is_empty_list(&prop.value);

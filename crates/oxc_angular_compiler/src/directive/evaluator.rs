@@ -509,6 +509,13 @@ impl<'a> FileScope<'a> {
         self.imports.get(name).filter(|_| !self.hidden.contains(name)).copied()
     }
 
+    /// Whether the file imports `name` from `@angular/core`, or all of it as a namespace.
+    pub(crate) fn imports_from_core(&self, name: &str) -> bool {
+        self.imports.values().any(|import| {
+            import.module == crate::r3::CORE && import.imported.is_none_or(|import| import == name)
+        })
+    }
+
     /// Whether `expr`, written in the metadata, names an import itself: the
     /// binding (`X`), a member of a namespace import (`ns.X`), or a variable
     /// initialized with one (`const R = X`). ngtsc resolves those to a
@@ -577,6 +584,33 @@ impl<'a> FileScope<'a> {
     /// metadata is written.
     pub(crate) fn initializer(&self, name: &str) -> Option<&'a Expression<'a>> {
         self.declarations(self.home_block(name)).own_initializer(name)
+    }
+
+    /// Has `visitor` read what `name`, written in the metadata, stands for: the initializer of a
+    /// variable, the body of a function, or `member` of a class.
+    pub(crate) fn visit_declaration(
+        &self,
+        name: &str,
+        member: Option<&str>,
+        visitor: &mut impl Visit<'a>,
+    ) {
+        let declarations = self.declarations(self.home_block(name));
+        if let Some(init) = declarations.own_initializer(name) {
+            visitor.visit_expression(init);
+        } else if let Some((function, _)) = declarations.functions.get(name) {
+            if let Some(body) = &function.body {
+                visitor.visit_function_body(body);
+            }
+        } else if let (Some(class), Some(member)) = (declarations.classes.get(name), member) {
+            let is_member = |element: &&ClassElement<'a>| {
+                element.r#static()
+                    && element
+                        .property_key()
+                        .and_then(PropertyKey::static_name)
+                        .is_some_and(|key| key == member)
+            };
+            class.body.body.iter().filter(is_member).for_each(|e| visitor.visit_class_element(e));
+        }
     }
 
     /// The qualified name of the namespace `expr` is written in, when it uses
@@ -2090,6 +2124,13 @@ pub(crate) trait ImportValueResolver {
     /// imports this one, or calls a function that it was passed.
     fn reads_own_file(&self) -> bool {
         false
+    }
+
+    /// How many `forwardRef`s around each other have a list in them in what `module` exports as
+    /// `path`, a name and its members.
+    fn forwarded_lists(&self, module: &str, path: &[&str]) -> u8 {
+        let _ = (module, path);
+        0
     }
 
     /// Whether `module` was read and exports no `name`.

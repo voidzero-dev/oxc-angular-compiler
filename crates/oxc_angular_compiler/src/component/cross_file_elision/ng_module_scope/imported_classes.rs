@@ -6,6 +6,7 @@ use crate::component::cross_file_elision::{is_declaration_file, real_path};
 use crate::component::decorator_errors::{
     ForeignEntry, ForeignFault, ForeignFaultKind, ForeignFile, ListEntry,
 };
+use crate::component::forwarded_lists::{forwarded_lists, forwarded_lists_of};
 
 /// A class that an entry of `imports` or `deferredImports` names.
 #[derive(Debug, Clone)]
@@ -51,7 +52,7 @@ impl CrossFileAnalyzer {
         let file = self.inner.set_compiled_source(file, source);
         let mut refs = Vec::new();
         let mut classes = Vec::new();
-        if value_refs(entry, &file, 0, &mut refs, false, false).is_some() {
+        if value_refs(entry, &file, 0, &mut refs, false, Forward::No).is_some() {
             let read = &mut FxHashSet::default();
             self.inner.collect_imported(&refs, None, implicit_standalone, &mut classes, read, 0);
         }
@@ -72,7 +73,7 @@ impl CrossFileAnalyzer {
         let file = self.inner.set_compiled_source(file, source);
         let mut refs = Vec::new();
         match entry {
-            ListEntry::Value(value) => value_refs(value, &file, 0, &mut refs, false, false)?,
+            ListEntry::Value(value) => value_refs(value, &file, 0, &mut refs, false, Forward::No)?,
             ListEntry::Call(call) => refs.push(call_ref(call, &file)?),
         }
         let mut entry = ForeignEntry { count: 0, is_list: false, faults: Vec::new() };
@@ -109,6 +110,41 @@ impl Inner {
             }
             call => Some(call),
         }
+    }
+
+    /// See [`ImportValueResolver::forwarded_lists`].
+    pub(in crate::component::cross_file_elision) fn forwarded_lists(
+        &self,
+        from_file: &Path,
+        module: &str,
+        path: &[&str],
+    ) -> u8 {
+        let from_file = self.modules.real_path(&from_file.to_string_lossy());
+        let read = || {
+            let mut file = self.resolve_types(&from_file, module)?;
+            for (at, name) in path.iter().enumerate() {
+                if let Some(decl) = self.find_export(&file, name) {
+                    return Some((decl, path.get(at + 1)));
+                }
+                // `export * as ns`
+                file = self.namespace_export(&file, name, 0, &mut FxHashSet::default())?;
+            }
+            None
+        };
+        // Only a list that is read already names itself.
+        let Some((decl, member)) =
+            read().filter(|(decl, _)| self.scope.flattening.borrow_mut().insert(decl.clone()))
+        else {
+            return 0;
+        };
+        let lists = self.parsed_file(&decl.file).map(|file| {
+            file.with(|_, program, consts| match top_level_const_init(program, &decl.name) {
+                Some(init) => forwarded_lists(init, consts),
+                None => forwarded_lists_of(&decl.name, member.copied(), consts),
+            })
+        });
+        self.scope.flattening.borrow_mut().remove(&decl);
+        lists.unwrap_or_default()
     }
 
     /// See [`ImportValueResolver::import_failure`].
