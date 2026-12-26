@@ -878,6 +878,12 @@ fn a_template_of_a_condition_is_a_warning() {
                         if *found == severity && text.contains(message)),
                     "{class}: {found:?}"
                 );
+                if severity == Severity::Warning {
+                    let help = result.diagnostics[0].help.as_deref().unwrap();
+                    let is_compiled = help == "The class is compiled as if it was not there.";
+                    assert!(is_compiled || help == "The class is not compiled.", "{class}: {help}");
+                    assert_eq!(result.code.contains("ɵfac"), is_compiled, "{class}");
+                }
             }
         }
     }

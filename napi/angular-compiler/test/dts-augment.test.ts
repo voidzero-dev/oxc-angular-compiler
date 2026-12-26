@@ -543,9 +543,14 @@ describe('augmentDeclarations with a value that is not known', { timeout: 60_000
       '@NgModule({ imports: [LIST] }) export class A {}',
       "Could not read what 'LIST' in '@NgModule.imports' of 'A' is.",
     ],
+    ...['template', 'templateUrl'].map((field) => [
+      '',
+      `@Component({ selector: 'a', ${field}: DEBUG ? 'a' : 'b' }) export class A {}`,
+      `@Component.${field} depends on 'DEBUG', which is declared outside of the file.`,
+    ]),
   ])('is an error: %s, %s', async (before, declaration, message) => {
     const dir = mkdtempSync(join(root, 'unknown-'))
-    const source = `import { NgModule } from '@angular/core'\n${before}\n${declaration}\n`
+    const source = `import { Component, NgModule } from '@angular/core'\n${before}\n${declaration}\n`
     writeFileSync(join(dir, 'a.ts'), source)
     mkdirSync(join(dir, 'dist'))
     const plain = 'export declare class A {\n}\n'

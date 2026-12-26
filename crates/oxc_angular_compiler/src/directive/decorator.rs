@@ -1134,11 +1134,17 @@ fn unread_binding_error(
     None
 }
 
-/// Adds a warning that `subject`, which depends on `value`, is left out.
+/// Adds a warning that `subject`, which depends on `value`, is left out. Without its template, a
+/// component has nothing to compile.
 #[cold]
 fn warn_unread(subject: &str, value: &Value<'_>, span: Span, consts: &StringConsts<'_>) {
+    let help = if matches!(subject, "@Component.template" | "@Component.templateUrl") {
+        "The class is not compiled."
+    } else {
+        "The class is compiled as if it was not there."
+    };
     let warning = FatalError::without_code(unread_message(subject, value, consts), span)
-        .with_help("The class is compiled as if it was not there.".to_string());
+        .with_help(help.to_string());
     consts.leave_out(span);
     let mut unread = consts.unread.borrow_mut();
     if !unread.contains(&warning) {

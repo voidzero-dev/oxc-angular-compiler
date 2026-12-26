@@ -111,7 +111,8 @@ like syntax errors.
 A value of a wrong type, and one that can't be determined statically, are errors
 (NG1010) when they are for Angular's compiler, whatever the other files of the program
 are. A field that needs one value, like `selector` or `inputs`, gets a warning when this
-can't be told, and the class is compiled as if the field was not there:
+can't be told, and the class is compiled as if the field was not there. Without its
+`template` or `templateUrl`, a component is not compiled:
 
 - the module that the value is imported from is not found, or can't be read. With a
   `tsconfigPath`, an import of a relative path that has no file is an error;

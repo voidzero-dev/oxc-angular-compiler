@@ -435,9 +435,12 @@ async function augmentTarget(
   }
 }
 
-/** Starts the warning for a value that can't be read and that a `.d.ts` member has. */
+/**
+ * Starts the warning for a value that can't be read and that a `.d.ts` member has. Without its
+ * template, a component has no members.
+ */
 const UNREAD_MEMBER =
-  /^@(?:(?:Component|Directive)\.(?:selector|exportAs|inputs|outputs|standalone|signals|hostDirectives)|Pipe\.(?:name|standalone)|Input|Output)[^ ]*(?: depends on | has a value )|^Could not read what .* in '@NgModule\.(?:declarations|imports|exports)'/s
+  /^@(?:(?:Component|Directive)\.(?:template|templateUrl|selector|exportAs|inputs|outputs|standalone|signals|hostDirectives)|Pipe\.(?:name|standalone)|Input|Output)[^ ]*(?: depends on | has a value )|^Could not read what .* in '@NgModule\.(?:declarations|imports|exports)'/s
 
 /**
  * The `.d.ts` members of the Angular classes in `source`, compiled as the
