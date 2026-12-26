@@ -2525,4 +2525,37 @@ declare module 'types' {
 `,
     },
   },
+  {
+    name: 'aliases that lead nowhere',
+    changes: [],
+    files: {
+      'main.ts': `// @ts-nocheck
+import { Directive } from '@angular/core';
+import exported, { ALIAS, CHAIN, DEEP, KNOWN, VALUE } from './values';
+import { ADDED } from './own';
+@Directive({ selector: exported }) export class A {}
+@Directive({ selector: ALIAS }) export class B {}
+@Directive({ selector: CHAIN }) export class C {}
+@Directive({ selector: DEEP }) export class D {}
+@Directive({ selector: KNOWN }) export class E {}
+@Directive({ selector: VALUE }) export class F {}
+@Directive({ selector: ADDED }) export class G {}
+@Directive({ selector: LATER }) export class H {}
+import LATER = nowhere.VALUE;
+`,
+      'own.ts': 'export const OWN = 1;\n',
+      'values.ts': `// @ts-nocheck
+import './own';
+namespace Space { export const KNOWN = '[known]'; export import DEEP = nowhere.VALUE; }
+import ALIAS = Space.GONE;
+import CHAIN = ALIAS;
+import DEEP = Space.DEEP;
+import KNOWN = Space.KNOWN;
+export { ALIAS, CHAIN, DEEP, KNOWN };
+export const VALUE = ALIAS;
+export default Space.DEEP;
+declare module './own' { const ADDED = ALIAS; }
+`,
+    },
+  },
 ]

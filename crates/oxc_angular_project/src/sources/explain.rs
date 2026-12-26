@@ -811,12 +811,21 @@ impl Frame<'_, '_, '_, '_> {
     ) -> Option<Explained> {
         match target {
             AliasTarget::Name(scope, name) => {
-                Some(self.declared(name, span, &Context { scope, ..context.clone() }))
+                self.known(name, span, &Context { scope, ..context.clone() })
             }
             AliasTarget::Symbol(symbol) => {
                 self.imported(&SymbolRef::new(Root::Alias(Box::new(symbol))), context)
             }
         }
+    }
+
+    /// Like [`Self::declared`], but `None` if the name leads nowhere: then the identifier that is
+    /// evaluated has no declaration, whatever it names.
+    fn known(&self, name: &str, span: Span, context: &Context<'_>) -> Option<Explained> {
+        let value = self.declared(name, span, context);
+        let leads_nowhere = matches!(&value, Explained::Dynamic(value)
+            if matches!(value.reason, Reason::UnknownIdentifier) && value.node == self.node(span));
+        (!leads_nowhere).then_some(value)
     }
 
     /// What an import leads to. `None` if there is no such thing.
@@ -905,7 +914,7 @@ impl Frame<'_, '_, '_, '_> {
         match self.names.entity(object, name) {
             Some(AliasTarget::Name(scope, name)) => {
                 let span = object.span();
-                return Some(self.declared(name, span, &Context { scope, ..context.clone() }));
+                return self.known(name, span, &Context { scope, ..context.clone() });
             }
             Some(AliasTarget::Symbol(symbol)) => {
                 let found = project.aliased(self.file, &symbol, &mut |_| {});
@@ -1099,7 +1108,7 @@ impl Frame<'_, '_, '_, '_> {
             // A namespace that is merged with a class.
             let path = path.iter().map(|name| name.trim_end_matches('.')).collect::<Vec<_>>();
             let (scope, name) = self.names.member(&path)?;
-            return Some(self.declared(name, program.span, &Context { scope, ..context }));
+            return self.known(name, program.span, &Context { scope, ..context });
         }
         let name = name.as_str();
         Some(match self.names.value(ScopeId::FILE, name) {
@@ -1107,6 +1116,9 @@ impl Frame<'_, '_, '_, '_> {
                 if let Some((object, name)) = entity_name(expression) =>
             {
                 return self.exported_entity(object, name, &context);
+            }
+            Meaning::Bound(scope, Bound::Alias(import)) => {
+                return self.alias(import, program.span, &Context { scope, ..context });
             }
             Meaning::Bound(scope, bound)
                 if !matches!(kind, DeclarationKind::Type)

@@ -5976,6 +5976,31 @@
      ]
     }
    ]
+ },
+ {
+  "name": "aliases that lead nowhere",
+  "changes": [],
+  "tsconfig": "{\"compilerOptions\":{\"target\":\"es2022\",\"module\":\"es2022\",\"moduleResolution\":\"bundler\",\"strict\":true,\"noLib\":true,\"experimentalDecorators\":true,\"types\":[]},\"angularCompilerOptions\":{\"strictTemplates\":true},\"files\":[\"lib.d.ts\",\"main.ts\",\"own.ts\",\"values.ts\"]}",
+  "files": [
+   ["main.ts","// @ts-nocheck\nimport { Directive } from '@angular/core';\nimport exported, { ALIAS, CHAIN, DEEP, KNOWN, VALUE } from './values';\nimport { ADDED } from './own';\n@Directive({ selector: exported }) export class A {}\n@Directive({ selector: ALIAS }) export class B {}\n@Directive({ selector: CHAIN }) export class C {}\n@Directive({ selector: DEEP }) export class D {}\n@Directive({ selector: KNOWN }) export class E {}\n@Directive({ selector: VALUE }) export class F {}\n@Directive({ selector: ADDED }) export class G {}\n@Directive({ selector: LATER }) export class H {}\nimport LATER = nowhere.VALUE;\n"],
+   ["own.ts","export const OWN = 1;\n"],
+   ["values.ts","// @ts-nocheck\nimport './own';\nnamespace Space { export const KNOWN = '[known]'; export import DEEP = nowhere.VALUE; }\nimport ALIAS = Space.GONE;\nimport CHAIN = ALIAS;\nimport DEEP = Space.DEEP;\nimport KNOWN = Space.KNOWN;\nexport { ALIAS, CHAIN, DEEP, KNOWN };\nexport const VALUE = ALIAS;\nexport default Space.DEEP;\ndeclare module './own' { const ADDED = ALIAS; }\n"]
+  ],
+  "reports": [
+    {
+     "from": "19.0.5",
+     "to": "22.3.4",
+     "diagnostics": [
+      {"code":"NG1010","category":"Error","file":"/main.ts","span":[183,8],"message":"selector must be a string\n  Value could not be determined statically.","related":[{"code":0,"category":"Message","file":"/main.ts","span":[183,8],"message":"Unknown reference."}]},
+      {"code":"NG1010","category":"Error","file":"/main.ts","span":[236,5],"message":"selector must be a string\n  Value could not be determined statically.","related":[{"code":0,"category":"Message","file":"/main.ts","span":[236,5],"message":"Unknown reference."}]},
+      {"code":"NG1010","category":"Error","file":"/main.ts","span":[286,5],"message":"selector must be a string\n  Value could not be determined statically.","related":[{"code":0,"category":"Message","file":"/main.ts","span":[286,5],"message":"Unknown reference."}]},
+      {"code":"NG1010","category":"Error","file":"/main.ts","span":[336,4],"message":"selector must be a string\n  Value could not be determined statically.","related":[{"code":0,"category":"Message","file":"/main.ts","span":[336,4],"message":"Unknown reference."}]},
+      {"code":"NG1010","category":"Error","file":"/main.ts","span":[435,5],"message":"selector must be a string\n  Value could not be determined statically.","related":[{"code":0,"category":"Message","file":"/values.ts","span":[281,5],"message":"Unknown reference."}]},
+      {"code":"NG1010","category":"Error","file":"/main.ts","span":[485,5],"message":"selector must be a string\n  Value could not be determined statically.","related":[{"code":0,"category":"Message","file":"/values.ts","span":[354,5],"message":"Unknown reference."}]},
+      {"code":"NG1010","category":"Error","file":"/main.ts","span":[535,5],"message":"selector must be a string\n  Value could not be determined statically.","related":[{"code":0,"category":"Message","file":"/main.ts","span":[535,5],"message":"Unknown reference."}]}
+     ]
+    }
+   ]
  }
 ]
 }
