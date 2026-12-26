@@ -544,6 +544,9 @@ impl Project {
     ) -> Option<Symbol<'_>> {
         let record = self.record(file)?;
         let binding = record.imports.get(index as usize)?;
+        if let Some(own) = self.instead_of_import(file, binding, visit) {
+            return Some(own);
+        }
         let target = self.module(file, binding.module)?;
         visit(target);
         let specifier = record.modules[binding.module as usize].as_str();

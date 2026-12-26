@@ -5752,12 +5752,13 @@
  {
   "name": "values that are added to modules",
   "changes": [],
-  "tsconfig": "{\"compilerOptions\":{\"target\":\"es2022\",\"module\":\"es2022\",\"moduleResolution\":\"bundler\",\"strict\":true,\"noLib\":true,\"experimentalDecorators\":true,\"types\":[]},\"angularCompilerOptions\":{\"strictTemplates\":true},\"files\":[\"lib.d.ts\",\"main.ts\",\"own.ts\",\"index.ts\",\"added.ts\",\"ambient.d.ts\"]}",
+  "tsconfig": "{\"compilerOptions\":{\"target\":\"es2022\",\"module\":\"es2022\",\"moduleResolution\":\"bundler\",\"strict\":true,\"noLib\":true,\"experimentalDecorators\":true,\"types\":[]},\"angularCompilerOptions\":{\"strictTemplates\":true},\"files\":[\"lib.d.ts\",\"main.ts\",\"own.ts\",\"index.ts\",\"other.ts\",\"added.ts\",\"ambient.d.ts\"]}",
   "files": [
-   ["main.ts","import { Directive } from '@angular/core';\nimport { ADDED, Both, Class, Kind, OTHER, OWN, more } from './own';\nimport * as all from './own';\nimport { AMBIENT, MORE } from 'ambient';\nimport { ADDED as THROUGH, INDEX } from './index';\n@Directive({ selector: [OWN, ADDED, OTHER, Kind, more, Class] as any }) export class Of0 {}\n@Directive({ selector: OWN as any }) export class Of1 {}\n@Directive({ selector: ADDED as any }) export class Of2 {}\n@Directive({ selector: Kind.A as any }) export class Of3 {}\n@Directive({ selector: Both.B as any }) export class Of4 {}\n@Directive({ selector: { ...all } as any }) export class Of5 {}\n@Directive({ selector: [AMBIENT, MORE] as any }) export class Of6 {}\n@Directive({ selector: [THROUGH, INDEX] as any }) export class Of7 {}\n"],
+   ["main.ts","import { Directive } from '@angular/core';\nimport { ADDED, Both, Class, Kind, OF_LOCAL, OF_OTHER, OF_OWN, OTHER, OWN, more } from './own';\nimport * as all from './own';\nimport { AMBIENT, MORE } from 'ambient';\nimport { ADDED as THROUGH, INDEX } from './index';\n@Directive({ selector: [OWN, ADDED, OTHER, Kind, more, Class] as any }) export class Of0 {}\n@Directive({ selector: OWN as any }) export class Of1 {}\n@Directive({ selector: ADDED as any }) export class Of2 {}\n@Directive({ selector: Kind.A as any }) export class Of3 {}\n@Directive({ selector: Both.B as any }) export class Of4 {}\n@Directive({ selector: { ...all } as any }) export class Of5 {}\n@Directive({ selector: [AMBIENT, MORE] as any }) export class Of6 {}\n@Directive({ selector: [THROUGH, INDEX] as any }) export class Of7 {}\n@Directive({ selector: [OF_OWN, OF_LOCAL, OF_OTHER] as any }) export class Of8 {}\n@Directive({ selector: OF_LOCAL as any }) export class Of9 {}\n"],
    ["own.ts","export const OWN = 'own';\nexport class Class { static own = 1; }\nexport enum Kind { A = 'a' }\n"],
    ["index.ts","export * from './own';\n"],
-   ["added.ts","import './own';\ndeclare module './own' {\n  const ADDED = 'added';\n  const OTHER: 'other';\n  enum Kind { B = 'b' }\n  enum Both { B = 'both' }\n  function more(): void;\n}\ndeclare module './index' { const INDEX = 'index'; }\ndeclare module 'ambient' { const MORE = 'more'; }\n"],
+   ["other.ts","export const OWN = 1;\nexport const FROM_OTHER = 'from-other';\n"],
+   ["added.ts","// @ts-nocheck\nimport './own';\nimport { FROM_OTHER, OWN } from './other';\nconst LOCAL = 'local';\ndeclare module './own' {\n  const OF_OWN = OWN;\n  const OF_LOCAL = LOCAL;\n  const OF_OTHER = FROM_OTHER;\n  const ADDED = 'added';\n  const OTHER: 'other';\n  enum Kind { B = 'b' }\n  enum Both { B = 'both' }\n  function more(): void;\n}\ndeclare module './index' { const INDEX = 'index'; }\ndeclare module 'ambient' { const MORE = 'more'; }\n"],
    ["ambient.d.ts","declare module 'ambient' { const AMBIENT = 'ambient'; }\n"]
   ],
   "reports": [
@@ -5765,12 +5766,13 @@
      "from": "19.0.5",
      "to": "22.3.4",
      "diagnostics": [
-      {"code":"NG1010","category":"Error","file":"/main.ts","span":[256,45],"message":"selector must be a string\n  Value is of type '[string, string, undefined, object, more, Class]'."},
-      {"code":"NG1010","category":"Error","file":"/main.ts","span":[464,13],"message":"selector must be a string\n  Value is of type 'Kind'."},
-      {"code":"NG1010","category":"Error","file":"/main.ts","span":[524,13],"message":"selector must be a string\n  Value is of type 'Both'."},
-      {"code":"NG1010","category":"Error","file":"/main.ts","span":[584,17],"message":"selector must be a string\n  Value is of type '{ OWN: string; Class: Class; Kind: object; more: more; ADDED: string; OTHER: undefined; Both: object }'."},
-      {"code":"NG1010","category":"Error","file":"/main.ts","span":[648,22],"message":"selector must be a string\n  Value is of type '[string, string]'."},
-      {"code":"NG1010","category":"Error","file":"/main.ts","span":[717,23],"message":"selector must be a string\n  Value is of type '[string, string]'."}
+      {"code":"NG1010","category":"Error","file":"/main.ts","span":[284,45],"message":"selector must be a string\n  Value is of type '[string, string, undefined, object, more, Class]'."},
+      {"code":"NG1010","category":"Error","file":"/main.ts","span":[492,13],"message":"selector must be a string\n  Value is of type 'Kind'."},
+      {"code":"NG1010","category":"Error","file":"/main.ts","span":[552,13],"message":"selector must be a string\n  Value is of type 'Both'."},
+      {"code":"NG1010","category":"Error","file":"/main.ts","span":[612,17],"message":"selector must be a string\n  Value is of type '{ OWN: string; Class: Class; Kind: object; more: more; OF_OWN: string; OF_LOCAL: string; OF_OTHER: string; ADDED: string; OTHER: undefined; Both: object }'."},
+      {"code":"NG1010","category":"Error","file":"/main.ts","span":[676,22],"message":"selector must be a string\n  Value is of type '[string, string]'."},
+      {"code":"NG1010","category":"Error","file":"/main.ts","span":[745,23],"message":"selector must be a string\n  Value is of type '[string, string]'."},
+      {"code":"NG1010","category":"Error","file":"/main.ts","span":[815,35],"message":"selector must be a string\n  Value is of type '[string, string, string]'."}
      ]
     }
    ]

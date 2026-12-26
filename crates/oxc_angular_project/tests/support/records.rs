@@ -221,7 +221,14 @@ impl<'g> Loader<'g> {
                 if file != name && imports.iter().all(|known| known.local != local) {
                     let module = module_of(self.golden.path(file), &mut modules);
                     let imported = Some(class_name(class).into());
-                    imports.push(ImportBinding { local, module, imported, is_type_only: false });
+                    let binding = ImportBinding {
+                        local,
+                        module,
+                        imported,
+                        is_type_only: false,
+                        is_around: false,
+                    };
+                    imports.push(binding);
                 }
             }
         }

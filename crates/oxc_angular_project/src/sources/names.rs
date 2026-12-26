@@ -264,9 +264,10 @@ impl<'f, 'a> Names<'f, 'a> {
             scopes,
             namespaces,
         };
-        for statement in std::iter::once(&body).chain(around).copied().flatten() {
-            names.read_import(statement);
-        }
+        body.iter().for_each(|statement| names.read_import(statement));
+        let own = names.imports.len();
+        around.iter().copied().flatten().for_each(|statement| names.read_import(statement));
+        names.imports[own..].iter_mut().for_each(|import| import.is_around = true);
         // In a source file no list of classes has such a type.
         let mut type_imports = TypeImports::default();
         if is_declaration_file && file.text.contains("import(") {
@@ -355,6 +356,7 @@ impl<'f, 'a> Names<'f, 'a> {
             module,
             imported,
             is_type_only,
+            is_around: false,
         });
     }
 

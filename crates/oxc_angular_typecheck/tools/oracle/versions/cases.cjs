@@ -2298,8 +2298,10 @@ declare module '*!raw';
           '{ ...all }',
           '[AMBIENT, MORE]',
           '[THROUGH, INDEX]',
+          '[OF_OWN, OF_LOCAL, OF_OTHER]',
+          'OF_LOCAL',
         ],
-        "import { ADDED, Both, Class, Kind, OTHER, OWN, more } from './own';\n" +
+        "import { ADDED, Both, Class, Kind, OF_LOCAL, OF_OTHER, OF_OWN, OTHER, OWN, more } from './own';\n" +
           "import * as all from './own';\n" +
           "import { AMBIENT, MORE } from 'ambient';\n" +
           "import { ADDED as THROUGH, INDEX } from './index';",
@@ -2309,8 +2311,15 @@ export class Class { static own = 1; }
 export enum Kind { A = 'a' }
 `,
       'index.ts': "export * from './own';\n",
-      'added.ts': `import './own';
+      'other.ts': "export const OWN = 1;\nexport const FROM_OTHER = 'from-other';\n",
+      'added.ts': `// @ts-nocheck
+import './own';
+import { FROM_OTHER, OWN } from './other';
+const LOCAL = 'local';
 declare module './own' {
+  const OF_OWN = OWN;
+  const OF_LOCAL = LOCAL;
+  const OF_OTHER = FROM_OTHER;
   const ADDED = 'added';
   const OTHER: 'other';
   enum Kind { B = 'b' }

@@ -19,8 +19,8 @@ use crate::ids::{ClassId, FileId};
 use crate::operators::{self, Entries, Evaluated, Operand, Outcome};
 use crate::project::{Found, Project, Symbol, SymbolKind};
 use crate::record::{
-    DeclarationKind, FunctionExpression, FunctionRecord, Name, Open, Property, Referenced, Root,
-    StaticMember, SymbolRef, Value,
+    DeclarationKind, FunctionExpression, FunctionRecord, ImportBinding, Name, Open, Property,
+    Referenced, Root, StaticMember, SymbolRef, Value,
 };
 use crate::reference::{Owner, Reference};
 use crate::sources::values::{ForwardRefs, array_index, from_primitive, has_open};
@@ -731,21 +731,11 @@ impl<'p> Evaluator<'p> {
             Root::Import(index) => {
                 let record = self.project.record(file)?;
                 let binding = record.imports.get(*index as usize)?;
-                let target = self.project.module(file, binding.module)?;
-                self.files.push(target);
-                // `joinModuleContext`
-                let specifier = record.modules[binding.module as usize].as_str();
-                let is_known = matches!(owner, Owner::Module { specifier: known, .. }
-                    if known == specifier);
-                let owner = if specifier.starts_with('.') || is_known {
-                    owner
-                } else {
-                    Owner::Module { specifier, from: file }
-                };
-                let imported = binding.imported.as_ref();
-                match imported.filter(|name| !self.project.is_all_of(target, name)) {
-                    Some(name) => self.export(target, name, owner, &mut path)?,
-                    None => self.whole(target, owner)?,
+                let files = &mut self.files;
+                let visit = &mut |file| files.push(file);
+                match self.project.instead_of_import(file, binding, visit) {
+                    Some(own) => self.declaration(own.file, own.kind, owner, &mut path),
+                    None => self.import(file, binding, owner, &mut path)?,
                 }
             }
         };
@@ -759,6 +749,33 @@ impl<'p> Evaluator<'p> {
             };
         }
         Some(value)
+    }
+
+    /// What an import of a file binds, with as many of the members in `path` as are read from it at
+    /// once.
+    fn import(
+        &mut self,
+        file: FileId,
+        binding: &'p ImportBinding,
+        owner: Owner<'p>,
+        path: &mut &[Name],
+    ) -> Option<Resolved<'p>> {
+        let target = self.project.module(file, binding.module)?;
+        self.files.push(target);
+        // `joinModuleContext`
+        let specifier = self.project.record(file)?.modules[binding.module as usize].as_str();
+        let is_known =
+            matches!(owner, Owner::Module { specifier: known, .. } if known == specifier);
+        let owner = if specifier.starts_with('.') || is_known {
+            owner
+        } else {
+            Owner::Module { specifier, from: file }
+        };
+        let imported = binding.imported.as_ref();
+        match imported.filter(|name| !self.project.is_all_of(target, name)) {
+            Some(name) => self.export(target, name, owner, path),
+            None => self.whole(target, owner),
+        }
     }
 
     /// What `import * as ns` of a file is. `None` if that is no module.

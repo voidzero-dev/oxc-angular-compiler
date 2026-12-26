@@ -20,7 +20,7 @@ use rustc_hash::FxHashMap;
 use super::{ExportedSymbol, Project, Symbol, SymbolKind};
 use crate::host::{AmbientModule, DeclaringFile, GlobalDeclaration};
 use crate::ids::FileId;
-use crate::record::{Declaration, DeclarationKind, ExportTarget, Name};
+use crate::record::{Declaration, DeclarationKind, ExportTarget, ImportBinding, Name};
 use crate::reference::Owner;
 
 /// A global name.
@@ -218,7 +218,8 @@ impl Project {
         visit: &mut dyn FnMut(FileId),
     ) -> Found<ExportedSymbol> {
         if self.is_block(file)
-            && let Some(declared_in) = self.find_around(file, name)
+            && let Some(declared_in) =
+                self.find_in_module(file, name).or_else(|| self.find_around(file, name))
         {
             visit(declared_in);
             return declaration(declared_in, name);
@@ -242,9 +243,31 @@ impl Project {
         }
     }
 
-    /// The file or block that declares a name for a block: another one of the same module, or the
-    /// file around it. The names of a script are global.
+    /// The file around a block, if that declares a name. The names of a script are global.
     fn find_around(&self, block: FileId, name: &str) -> Option<FileId> {
+        let file = self.file(self.path(block));
+        let record = self.record(file).filter(|record| record.is_module)?;
+        record.declaration(name).filter(|it| is_value(it)).map(|_| file)
+    }
+
+    /// What the name of an import is in a `declare module`, if the module exports something by it.
+    pub(crate) fn instead_of_import(
+        &self,
+        block: FileId,
+        import: &ImportBinding,
+        visit: &mut dyn FnMut(FileId),
+    ) -> Option<Symbol<'_>> {
+        if !import.is_around {
+            return None;
+        }
+        let file = self.find_in_module(block, &import.local)?;
+        visit(file);
+        let kind = self.declared(file, &import.local)?;
+        Some(Symbol { file, kind, owner: Owner::Ambient })
+    }
+
+    /// The other file or block of the module of a block that declares and exports a name.
+    fn find_in_module(&self, block: FileId, name: &str) -> Option<FileId> {
         let module = self.ambient_modules().extended.get(&block).copied().unwrap_or(block);
         let mut found: Option<(FileId, &Declaration)> = None;
         for &file in [module].iter().chain(self.extensions(module)).filter(|file| **file != block) {
@@ -258,11 +281,7 @@ impl Project {
                 found = Some((file, declaration));
             }
         }
-        found.map(|(file, _)| file).or_else(|| {
-            let file = self.file(self.path(block));
-            let record = self.record(file).filter(|record| record.is_module)?;
-            record.declaration(name).filter(|it| is_value(it)).map(|_| file)
-        })
+        found.map(|(file, _)| file)
     }
 
     fn remember_global(&self, file: FileId, global: FileId) {

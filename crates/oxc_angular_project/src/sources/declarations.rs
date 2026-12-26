@@ -41,8 +41,15 @@ pub fn read_names<'a>(
     let mut exports = Exports::default();
     exports.read(names);
     // What a module does not export has no meaning for another file, and what this file makes of it is
-    // in the values already.
-    let is_all_visible = names.is_declaration_file || !exports.is_module;
+    // in the values already. A `declare module` in it is like another file.
+    let is_block = |statement: &Statement<'_>| {
+        matches!(
+            statement,
+            Statement::TSExternalModuleDeclaration(_) | Statement::TSGlobalDeclaration(_)
+        )
+    };
+    let is_all_visible =
+        names.is_declaration_file || !exports.is_module || names.body.iter().any(is_block);
     let is_visible = |name: &str| is_all_visible || exports.locals.contains(name);
     let bindings = names.bindings(ScopeId::FILE).iter();
     let mut declarations = bindings

@@ -177,6 +177,9 @@ pub struct ImportBinding {
     pub imported: Option<Name>,
     /// Whether it is `import type` or `import { type X }`.
     pub is_type_only: bool,
+    /// Whether it is in the file around a `declare module`, not in that. What the module exports comes
+    /// before it.
+    pub is_around: bool,
 }
 
 /// An export with a name.
