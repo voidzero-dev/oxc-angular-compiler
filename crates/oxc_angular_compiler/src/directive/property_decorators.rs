@@ -594,17 +594,15 @@ fn parse_input_config<'a>(
         Value::Object(_) => InputConfig {
             alias: options.prop("alias").and_then(|p| p.value.as_str()).map(alloc),
             required: matches!(options.prop("required").map(|p| &p.value), Some(Value::Bool(true))),
-            transform: options
-                .prop("transform")
-                .and_then(|transform| {
-                    super::decorator::transform_expression(
-                        allocator,
-                        transform,
-                        source_text,
-                        consts,
-                    )
-                })
-                .or(literal.transform),
+            transform: match options.prop("transform") {
+                Some(transform) => super::decorator::transform_expression(
+                    allocator,
+                    transform,
+                    source_text,
+                    consts,
+                ),
+                None => literal.transform,
+            },
         },
         _ => InputConfig::default(),
     }

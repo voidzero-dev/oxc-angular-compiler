@@ -1689,10 +1689,11 @@ pub(crate) enum RefKind<'a> {
     /// declared outside it, in a lib such as the DOM's (`atob`, `alert`) or in
     /// a project `.d.ts`, which ngtsc resolves to a reference to that
     /// declaration, or a name declared nowhere, which ngtsc can't resolve
-    /// (`DynamicValue`). oxc can't tell these apart, so the reference stands
-    /// where one can (`!`, `?:`, `&&`, `||`, an input transform: a truthy name,
-    /// see [`Evaluator::is_guess`]), and what a concrete value would be read
-    /// for (member access, calls, spreads, ...) is [`Self::Unknown`].
+    /// (`DynamicValue`). A `declare const DEBUG: false` has the value of its
+    /// type for ngtsc. oxc can't tell these apart, so only the name itself is
+    /// a reference, for an input transform, and what is computed from it (`!`,
+    /// `?:`, `&&`, `||`, member access, calls, spreads, ...) is
+    /// [`Self::Unknown`].
     Ambient,
     /// What ngtsc may have a value for, which this evaluator can't tell: one
     /// computed from something it doesn't read, or past its limits.
@@ -1827,8 +1828,6 @@ pub(crate) enum StaticValue {
     TypedModule,
     /// A value that needs itself (see [`Evaluator::is_circular`]): never a part of another one.
     Circular,
-    /// A value that is a guess (see [`Evaluator::is_guess`]): never a part of another one.
-    Guess(Box<StaticValue>),
 }
 
 /// A part of a value for another file that isn't known.
@@ -2007,7 +2006,6 @@ impl StaticValue {
             Self::Reference(target) | Self::Forward(target) if target.owner.is_none() => {
                 std::sync::Arc::make_mut(target).owner = Some(owner.to_string());
             }
-            Self::Guess(value) => value.set_owner(owner),
             _ => {}
         }
     }
@@ -2065,7 +2063,6 @@ impl StaticValue {
             Self::Function => Value::unknown(name, Unread::Function, false),
             // [`Evaluator::foreign`] has told the evaluator.
             Self::Circular => Value::Dynamic,
-            Self::Guess(value) => value.to_value(name, calls),
         }
     }
 }
@@ -2364,9 +2361,7 @@ impl<'a> Value<'a> {
     }
 
     /// Whether nothing can be read from the value: it's dynamic, or a name
-    /// declared outside the file or nowhere (`RefKind::Ambient`). Where only
-    /// truthiness or the name matters (`?:`, `&&`, `||`, a transform) that is
-    /// the truthy reference ngtsc resolves a global to.
+    /// declared outside the file or nowhere (`RefKind::Ambient`).
     pub(crate) fn is_dynamic(&self) -> bool {
         matches!(
             self,
@@ -2561,9 +2556,16 @@ impl<'a> Value<'a> {
         }
     }
 
+    /// Whether the value, which isn't dynamic, is truthy, or else the value of what that decides.
+    /// A reference is truthy, but not one that can have the value of its type (see
+    /// [`RefKind::Ambient`]).
+    fn truth(&self) -> Result<bool, Self> {
+        self.if_unread().map_or_else(|| Ok(self.truthy()), Err)
+    }
+
     /// Whether the value is truthy, when ngtsc can tell (a reference is).
     pub(crate) fn known_truthy(&self) -> Option<bool> {
-        (!self.is_dynamic() && !self.is_unread()).then(|| self.truthy())
+        (!self.is_dynamic() && self.is_known()).then(|| self.truthy())
     }
 
     /// A rough size, to charge for copying the value.
@@ -2830,22 +2832,8 @@ type Slot<'a> = (Option<usize>, &'a str);
 struct Stored<'a> {
     value: Value<'a>,
     weight: u32,
-    found: Found,
-}
-
-/// What an evaluator has come across for a value.
-#[derive(Clone, Copy, Default)]
-struct Found {
     /// See [`Evaluator::is_circular`].
     circular: bool,
-    /// See [`Evaluator::is_guess`].
-    guess: bool,
-}
-
-impl Found {
-    fn or(self, other: Self) -> Self {
-        Self { circular: self.circular || other.circular, guess: self.guess || other.guess }
-    }
 }
 
 /// A name bound in a [`Frame`].
@@ -2889,13 +2877,11 @@ pub(crate) struct Evaluator<'s, 'a> {
     /// reference dynamic (ngtsc overflows its stack on those).
     variables: RefCell<HashMap<Slot<'a>, Option<Stored<'a>>>>,
     fuel: Cell<u32>,
-    /// For what is evaluated.
-    found: Cell<Found>,
+    /// See [`Self::is_circular`].
+    circular: Cell<bool>,
     /// How many functions, static members and aliases are being evaluated, each in the one before.
     entered: Cell<u16>,
     calls: ReadCalls,
-    /// See [`Self::is_guess`].
-    guesses: bool,
     /// Whether other files are read (see [`Evaluator::this_file`]).
     #[cfg(feature = "cross_file_elision")]
     reads_imports: bool,
@@ -2907,10 +2893,9 @@ impl<'s, 'a> Evaluator<'s, 'a> {
             consts,
             variables: RefCell::default(),
             fuel: Cell::new(FUEL),
-            found: Cell::default(),
+            circular: Cell::new(false),
             entered: Cell::new(0),
             calls: ReadCalls::default(),
-            guesses: true,
             #[cfg(feature = "cross_file_elision")]
             reads_imports: true,
         }
@@ -2939,12 +2924,6 @@ impl<'s, 'a> Evaluator<'s, 'a> {
         Self { calls: ReadCalls { modules: true, ..self.calls }, ..self }
     }
 
-    /// This evaluator for a check that reports what it finds: what depends on a name declared
-    /// outside the file isn't known (see [`Self::is_guess`]).
-    pub(crate) fn without_guesses(self) -> Self {
-        Self { guesses: false, ..self }
-    }
-
     #[cfg(feature = "cross_file_elision")]
     fn resolver(&self) -> Option<&'s dyn ImportValueResolver> {
         self.consts.resolver().filter(|_| self.reads_imports)
@@ -2963,12 +2942,9 @@ impl<'s, 'a> Evaluator<'s, 'a> {
     }
 
     pub(crate) fn evaluate(&self, expr: &'a Expression<'a>) -> Value<'a> {
-        self.found.take();
+        self.circular.set(false);
         let value = self.eval(expr, 0, &self.home());
-        let found = self.found.get();
-        if found.guess {
-            self.consts.found_guess(expr.span());
-        } else if found.circular {
+        if self.is_circular() {
             self.consts.found_circular(expr.span());
         }
         value
@@ -2981,26 +2957,14 @@ impl<'s, 'a> Evaluator<'s, 'a> {
     /// The same goes for functions that call each other more than [`MAX_DEPTH`] deep, which mostly
     /// never end.
     pub(crate) fn is_circular(&self) -> bool {
-        self.found.get().circular
-    }
-
-    /// Whether what was evaluated last is a guess: a name that is declared outside the file has
-    /// decided it, which is truthy unless it is declared as `false`, `null`, `0` or `''`
-    /// (`declare const DEBUG: false`). A decorator is compiled with the guess, but ngtsc may have
-    /// another value.
-    pub(crate) fn is_guess(&self) -> bool {
-        self.found.get().guess
-    }
-
-    fn found(&self, found: Found) {
-        self.found.update(|before| before.or(found));
+        self.circular.get()
     }
 
     /// The value of something that can't be told since it needs itself. Nothing more is evaluated:
     /// each part of it can need itself several times.
     #[cold]
     fn never_ends(&self) -> Value<'a> {
-        self.found(Found { circular: true, guess: false });
+        self.circular.set(true);
         self.fuel.set(0);
         Value::Dynamic
     }
@@ -3018,15 +2982,6 @@ impl<'s, 'a> Evaluator<'s, 'a> {
         if self.is_circular() { Value::Dynamic } else { Value::beyond_limits() }
     }
 
-    /// Whether `test`, which isn't dynamic, is truthy, or else the value of what it decides.
-    fn truth(&self, test: &Value<'a>) -> Result<bool, Value<'a>> {
-        if test.is_ambient() && self.guesses {
-            self.found(Found { circular: false, guess: true });
-            return Ok(true);
-        }
-        test.if_unread().map_or_else(|| Ok(test.truthy()), Err)
-    }
-
     /// For what is evaluated while the result lives: it is written elsewhere, and only its depth
     /// tells that it needs itself.
     fn enter(&self) -> Entered<'_> {
@@ -3037,16 +2992,8 @@ impl<'s, 'a> Evaluator<'s, 'a> {
     /// `value`, read from another file.
     #[cfg(feature = "cross_file_elision")]
     fn foreign(&self, value: Option<StaticValue>) -> Option<StaticValue> {
-        match value {
-            Some(StaticValue::Circular) => {
-                self.never_ends();
-            }
-            Some(StaticValue::Guess(_)) if !self.guesses => return None,
-            Some(StaticValue::Guess(value)) => {
-                self.found(Found { circular: false, guess: true });
-                return Some(*value);
-            }
-            _ => {}
+        if matches!(value, Some(StaticValue::Circular)) {
+            self.never_ends();
         }
         value
     }
@@ -3070,14 +3017,13 @@ impl<'s, 'a> Evaluator<'s, 'a> {
         if self.is_circular() {
             return Some(StaticValue::Circular);
         }
-        let value = value.as_static(file, self.consts)?;
-        Some(if self.is_guess() { StaticValue::Guess(Box::new(value)) } else { value })
+        value.as_static(file, self.consts)
     }
 
     /// The value `name` resolves to where the metadata is read. Used by
     /// cross-file value resolution to read an export by its name.
     pub(crate) fn evaluate_name(&self, name: &'a str) -> Value<'a> {
-        self.found.take();
+        self.circular.set(false);
         self.identifier(name, 0, &self.home())
     }
 
@@ -3429,8 +3375,7 @@ impl<'s, 'a> Evaluator<'s, 'a> {
     ) -> Value<'a> {
         match self.eval(&c.test, depth, frame) {
             Value::Dynamic => Value::Dynamic,
-            // A reference (a global included) is truthy: `window ? a : b` is `a`.
-            test => match self.truth(&test) {
+            test => match test.truth() {
                 Ok(true) => self.eval(&c.consequent, depth, frame),
                 Ok(false) => self.eval(&c.alternate, depth, frame),
                 Err(unknown) => unknown,
@@ -3452,7 +3397,7 @@ impl<'s, 'a> Evaluator<'s, 'a> {
         match self.eval(&u.argument, depth, frame) {
             Value::Dynamic => Value::Dynamic,
             value if u.operator == UnaryOperator::LogicalNot => {
-                self.truth(&value).map_or_else(|unknown| unknown, |truth| Value::Bool(!truth))
+                value.truth().map_or_else(|unknown| unknown, |truth| Value::Bool(!truth))
             }
             value => value.if_unread().unwrap_or_else(|| unary(u.operator, &value)),
         }
@@ -3514,8 +3459,7 @@ impl<'s, 'a> Evaluator<'s, 'a> {
         let right = self.eval(&l.right, depth, frame);
         match (left, right) {
             (Value::Dynamic, _) | (_, Value::Dynamic) => Value::Dynamic,
-            // A reference (a global included) is truthy: `window && f` is `f`.
-            (left, right) => match (l.operator, self.truth(&left)) {
+            (left, right) => match (l.operator, left.truth()) {
                 (_, Err(unknown)) => unknown,
                 (LogicalOperator::And, Ok(true)) | (LogicalOperator::Or, Ok(false)) => right,
                 _ => left,
@@ -3870,8 +3814,9 @@ impl<'s, 'a> Evaluator<'s, 'a> {
     /// A variable's or enum's value, evaluated once.
     fn stored(&self, slot: Slot<'a>, depth: u16) -> Value<'a> {
         if let Some(cached) = self.variables.borrow().get(&slot) {
-            let needs_itself = Found { circular: true, guess: false };
-            self.found(cached.as_ref().map_or(needs_itself, |stored| stored.found));
+            if cached.as_ref().is_none_or(|stored| stored.circular) {
+                self.circular.set(true);
+            }
             return match cached {
                 Some(stored) if self.spend(stored.weight) => stored.value.clone(),
                 _ => self.beyond_limits(),
@@ -3904,9 +3849,9 @@ impl<'s, 'a> Evaluator<'s, 'a> {
             if ready {
                 if slot != root && pending(&slot) {
                     // Nothing may need it, so it doesn't make anything else circular.
-                    let (found, fuel) = (self.found.get(), self.fuel.get());
+                    let (circular, fuel) = (self.is_circular(), self.fuel.get());
                     self.evaluate_top_level(slot, depth);
-                    if self.found.replace(found).circular != found.circular {
+                    if self.circular.replace(circular) != circular {
                         self.fuel.set(fuel);
                     }
                 }
@@ -3934,15 +3879,15 @@ impl<'s, 'a> Evaluator<'s, 'a> {
     fn evaluate_top_level(&self, slot: Slot<'a>, depth: u16) -> Value<'a> {
         let scope = self.consts.scope().declarations(slot.0);
         self.variables.borrow_mut().insert(slot, None);
-        let around = self.found.take();
+        let around = self.circular.replace(false);
         let value = match (scope.variables.get(slot.1), scope.enums.get(slot.1)) {
             (Some(variable), _) => self.variable(slot, variable, depth),
             (_, Some(e)) => self.enumeration(e, depth, slot.0),
             _ => Value::Dynamic,
         };
-        let found = self.found.get();
-        self.found.set(around.or(found));
-        let stored = Stored { value: value.clone(), weight: value.weight(), found };
+        let circular = self.is_circular();
+        self.circular.set(around || circular);
+        let stored = Stored { value: value.clone(), weight: value.weight(), circular };
         self.variables.borrow_mut().insert(slot, Some(stored));
         value
     }

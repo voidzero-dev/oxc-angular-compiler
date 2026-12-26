@@ -472,14 +472,34 @@ fn a_class_is_no_list() {
     }
 }
 
+/// They are left out with a warning.
 #[test]
 fn deferred_imports_that_cannot_be_read_have_no_error() {
-    let source = app(
-        "import {BLOCKS} from './missing';",
-        "deferredImports: BLOCKS",
-        "@defer (name b) {<a-cmp/>}",
-    );
-    assert!(errors(&source).is_empty());
+    let import = "import {BLOCKS} from './missing';\nimport {A} from './a';";
+    for (value, warned) in [
+        ("BLOCKS", true),
+        ("EXTRA", true),
+        ("EXTRA ? {b: [A]} : {}", true),
+        ("{b: BLOCKS}", true),
+        ("{b: [...BLOCKS]}", true),
+        ("{b: [A, ...(EXTRA ? BLOCKS : [])]}", true),
+        ("{b: [BLOCKS]}", false),
+        ("{b: [A]}", false),
+    ] {
+        let config = format!("deferredImports: {value}");
+        let result = compile(
+            &app(import, &config, "@defer (name b) {<a-cmp/>}"),
+            &TransformOptions::default(),
+        );
+        assert!(!result.has_errors(), "{value}: {:?}", result.diagnostics);
+        let expected = if warned { &["@Component.deferredImports depends on "][..] } else { &[] };
+        let found: Vec<_> = result.diagnostics.iter().map(|d| d.message.to_string()).collect();
+        assert!(
+            found.len() == expected.len()
+                && found.iter().zip(expected).all(|(found, start)| found.starts_with(start)),
+            "{value}: {found:?}"
+        );
+    }
 }
 
 #[test]

@@ -530,28 +530,287 @@ fn a_transform_that_a_function_of_this_file_returns_is_no_error() {
     }
 }
 
-/// `EXTRA` is taken for a truthy value. What is wrong with the text that this gives may not be
-/// wrong with the one that ngtsc has.
+/// Ways to compute a value from `EXTRA`, a name of another script, where `V` and `W` are values of
+/// the field.
+const EXPRESSIONS: [&str; 23] = [
+    "!EXTRA",
+    "!!EXTRA",
+    "EXTRA && V",
+    "!EXTRA && V",
+    "EXTRA || V",
+    "!EXTRA || V",
+    "EXTRA ? V : W",
+    "EXTRA ? W : V",
+    "!EXTRA ? V : W",
+    "(EXTRA && V) || W",
+    "EXTRA === 1 ? V : W",
+    "EXTRA != null ? V : W",
+    "EXTRA > 1 && V",
+    "`${EXTRA}`",
+    "EXTRA + 'x'",
+    "EXTRA.x",
+    "EXTRA['x']",
+    "EXTRA()",
+    "EXTRA.x()",
+    "pick(EXTRA, V, W)",
+    "[V, W][EXTRA ? 0 : 1]",
+    "[...(EXTRA ? [V] : [])][0]",
+    "({a: V, ...(EXTRA ? {a: W} : {})}).a",
+];
+
+/// A class with the field `$`, the values `V` and `W` for it and how the warning calls it. The
+/// class without the field is the one without what is between the `~`.
+const FIELDS: [(&str, &str, &str, &str); 34] = [
+    (
+        "@Component({template: '', ~selector: $~}) export class A {}",
+        "'x'",
+        "'y'",
+        "@Component.selector",
+    ),
+    (
+        "@Component({template: '<a></a>  <b></b>', ~preserveWhitespaces: $~}) export class A {}",
+        "true",
+        "false",
+        "@Component.preserveWhitespaces",
+    ),
+    (
+        "@Component({template: '', ~styles: $~}) export class A {}",
+        "'x{y:z}'",
+        "'y{y:z}'",
+        "@Component.styles",
+    ),
+    (
+        "@Component({template: '<a></a>', ~encapsulation: $~}) export class A {}",
+        "ViewEncapsulation.None",
+        "ViewEncapsulation.ShadowDom",
+        "@Component.encapsulation",
+    ),
+    (
+        "@Component({template: '', ~changeDetection: $~}) export class A {}",
+        "ChangeDetectionStrategy.OnPush",
+        "ChangeDetectionStrategy.Default",
+        "@Component.changeDetection",
+    ),
+    (
+        "@Component({template: '', ~standalone: $~}) export class A {}",
+        "true",
+        "false",
+        "@Component.standalone",
+    ),
+    (
+        "@Component({template: '@defer {<i d></i>}', ~deferredImports: $~}) export class A {}",
+        "[Dep]",
+        "[]",
+        "@Component.deferredImports",
+    ),
+    ("@Directive({~selector: $~}) export class A {}", "'x'", "'y'", "@Directive.selector"),
+    ("@Directive({~standalone: $~}) export class A {}", "true", "false", "@Directive.standalone"),
+    ("@Directive({~exportAs: $~}) export class A {}", "'x'", "'y'", "@Directive.exportAs"),
+    ("@Directive({~inputs: $~}) export class A {}", "['x']", "['y']", "@Directive.inputs"),
+    ("@Directive({~outputs: $~}) export class A {}", "['x']", "['y']", "@Directive.outputs"),
+    ("@Directive({~host: $~}) export class A {}", "{x: 'y'}", "{'[y]': 'x'}", "@Directive.host"),
+    (
+        "@Directive({~hostDirectives: $~}) export class A {}",
+        "[Dep]",
+        "[]",
+        "@Directive.hostDirectives",
+    ),
+    (
+        "@Directive({inputs: [{name: 'x', ~required: $~}]}) export class A {}",
+        "true",
+        "false",
+        "@Directive.inputs",
+    ),
+    (
+        "@Directive({inputs: [{name: 'x', ~alias: $~}]}) export class A {}",
+        "'y'",
+        "'z'",
+        "@Directive.inputs",
+    ),
+    (
+        "@Directive({inputs: [{name: 'x', ~transform: $~}]}) export class A {}",
+        "booleanAttribute",
+        "numberAttribute",
+        "@Directive.inputs",
+    ),
+    (
+        "@Pipe({name: 'x', ~pure: $~}) export class A { transform() {} }",
+        "true",
+        "false",
+        "@Pipe.pure",
+    ),
+    (
+        "@Pipe({name: 'x', ~standalone: $~}) export class A { transform() {} }",
+        "true",
+        "false",
+        "@Pipe.standalone",
+    ),
+    ("@Directive({}) export class A { @Input(~$~) x: any; }", "'y'", "'z'", "@Input"),
+    ("@Directive({}) export class A { @Input({~alias: $~}) x: any; }", "'y'", "'z'", "@Input"),
+    (
+        "@Directive({}) export class A { @Input({~required: $~}) x: any; }",
+        "true",
+        "false",
+        "@Input",
+    ),
+    (
+        "@Directive({}) export class A { @Input({~transform: $~}) x: any; }",
+        "booleanAttribute",
+        "numberAttribute",
+        "@Input",
+    ),
+    ("@Directive({}) export class A { @Output(~$~) x: any; }", "'y'", "'z'", "@Output"),
+    ("@Directive({}) export class A { ~@HostBinding($)~ x: any; }", "'y'", "'z'", "@HostBinding"),
+    (
+        "@Directive({}) export class A { ~@HostListener('x', $)~ x() {} }",
+        "['y']",
+        "[]",
+        "@HostListener",
+    ),
+    (
+        "@Directive({}) export class A { @ViewChild('x', {~static: $~}) x: any; }",
+        "true",
+        "false",
+        "@ViewChild options.static",
+    ),
+    (
+        "@Directive({}) export class A { @ContentChild('x', {~static: $~}) x: any; }",
+        "true",
+        "false",
+        "@ContentChild options.static",
+    ),
+    (
+        "@Directive({}) export class A { @ContentChild('x', {~descendants: $~}) x: any; }",
+        "true",
+        "false",
+        "@ContentChild options.descendants",
+    ),
+    (
+        "@Directive({}) export class A { @ContentChildren('x', {~descendants: $~}) x: any; }",
+        "true",
+        "false",
+        "@ContentChildren options.descendants",
+    ),
+    (
+        "@Directive({}) export class A { @ViewChildren('x', {~emitDistinctChangesOnly: $~}) x: any; }",
+        "true",
+        "false",
+        "@ViewChildren options.emitDistinctChangesOnly",
+    ),
+    (
+        "@Directive({queries: {x: new ViewChild('x', {~static: $~})}}) export class A {}",
+        "true",
+        "false",
+        "@ViewChild options.static",
+    ),
+    (
+        "@Component({template: ''}) export class A { ~@HostBinding($)~ x: any; }",
+        "'y'",
+        "'z'",
+        "@HostBinding",
+    ),
+    (
+        "@Component({template: '', inputs: [{name: 'x', ~required: $~}]}) export class A {}",
+        "true",
+        "false",
+        "@Directive.inputs",
+    ),
+];
+
+/// The code of the definitions in the class, without `ɵsetClassMetadata`, which has the decorators
+/// as they are written.
+fn definitions(result: &TransformResult) -> &str {
+    let class = result.code.split_once("export class A {").expect("the class").1;
+    class.split_once("\n}").expect("its end").0.trim_start()
+}
+
+/// Another script can declare the name with any value (`declare const EXTRA: false`): ngtsc knows
+/// it, and here nothing that is computed from it is known. The field is left out, with a warning.
 #[test]
-fn an_error_in_the_text_of_a_condition_is_a_warning() {
-    for (class, message) in [
+fn what_is_computed_from_a_name_of_another_script_is_left_out() {
+    let core = "import {ChangeDetectionStrategy, ContentChild, ContentChildren, Output, \
+                ViewChildren, ViewEncapsulation, booleanAttribute, numberAttribute} from \
+                '@angular/core';\n\
+                function pick(c: any, a: any, b: any) { return c ? a : b; }\n";
+    let compile = |consts: &str, class: &str, options: &TransformOptions| {
+        let helpers = "export function choose(a: any, b: any) { return EXTRA ? a : b; }\n\
+                       export const extra = !EXTRA;\n";
+        let source = format!("{core}import {{choose, extra}} from './helpers';\n{consts}{class}\n");
+        transform(&[("dep.ts", DEP), ("helpers.ts", helpers)], &source, options)
+    };
+    let mut wrong = Vec::new();
+    for (class, v, w, field) in FIELDS {
+        let [before, written, after] = class.split('~').collect::<Vec<_>>()[..] else {
+            panic!("{class}");
+        };
+        let with = |value: &str| format!("{before}{}{after}", written.replace('$', value));
+        let without = format!("{before}{after}");
+        for options in modes() {
+            let expected = compile("", &without, &options);
+            assert!(!expected.has_errors(), "{without}{:?}", expected.diagnostics);
+            let expected = definitions(&expected).to_string();
+            for expression in EXPRESSIONS {
+                let value = expression.replace('V', v).replace('W', w);
+                for (consts, class) in [
+                    (String::new(), with(&value)),
+                    (format!("const VALUE = {value};\n"), with("VALUE")),
+                ] {
+                    let result = compile(&consts, &class, &options);
+                    let found: Vec<_> = result
+                        .diagnostics
+                        .iter()
+                        .map(|d| (d.severity, d.message.to_string()))
+                        .collect();
+                    let message = format!(
+                        "{field} depends on 'EXTRA', which is declared outside of the file."
+                    );
+                    if found != [(Severity::Warning, message)] || definitions(&result) != expected {
+                        wrong.push(format!("{consts}{class}\n{found:?}\n{}", definitions(&result)));
+                    }
+                }
+            }
+            // The same for what another file computes from one.
+            for value in [format!("choose({v}, {w})"), format!("(extra ? {v} : {w})")] {
+                let class = with(&value);
+                let result = compile("", &class, &options);
+                let severities: Vec<_> = result.diagnostics.iter().map(|d| d.severity).collect();
+                if severities != [Severity::Warning] || definitions(&result) != expected {
+                    let found = &result.diagnostics;
+                    wrong.push(format!("{class}\n{found:?}\n{}", definitions(&result)));
+                }
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n\n"));
+}
+
+/// Without its template ngtsc has no component.
+#[test]
+fn a_template_of_a_condition_is_a_warning() {
+    for (class, field, message) in [
         (
             "@Component({templateUrl: `${EXTRA ? null : './a.'}html`}) export class A {}",
+            "@Component.templateUrl",
             "Could not find template file 'nullhtml'.",
         ),
         (
             "@Component({template: EXTRA ? '</i>' : ''}) export class A {}",
+            "@Component.template",
             "Unexpected closing tag \"i\"",
         ),
         (
             "@Directive({selector: EXTRA ? '' : 'a'}) export class A {}",
+            "@Directive.selector",
             "Directive A has no selector",
         ),
     ] {
+        let warning = format!("{field} depends on 'EXTRA', which is declared outside of the file.");
         for options in modes() {
             let files = [("dep.ts", DEP), ("a.html", "")];
             let certain = class.replace("EXTRA", "ON");
-            for (class, severity) in [(class, Severity::Warning), (&certain, Severity::Error)] {
+            for (class, severity, message) in
+                [(class, Severity::Warning, &*warning), (&certain, Severity::Error, message)]
+            {
                 let result = transform(&files, &format!("{class}\n"), &options);
                 let found: Vec<_> =
                     result.diagnostics.iter().map(|d| (d.severity, &d.message)).collect();
@@ -667,7 +926,7 @@ fn an_import_that_another_component_may_defer_is_no_error() {
     }
 }
 
-/// So does what `@defer (name x)` needs of `deferredImports`, and the type of that field.
+/// The same for what `@defer (name x)` needs of `deferredImports`, and for the type of that field.
 #[test]
 fn deferred_blocks_of_a_condition_are_no_error() {
     for (component, message) in [
@@ -692,8 +951,16 @@ fn deferred_blocks_of_a_condition_are_no_error() {
             let version = Some(AngularVersion::new(22, 3, 4));
             let options = TransformOptions { angular_version: version, ..options };
             let certain = component.replace("EXTRA", "ON");
-            for (component, severity) in
-                [(component, Severity::Warning), (&certain, Severity::Error)]
+            let field = if component.contains("deferredImports: EXTRA") {
+                "deferredImports"
+            } else {
+                "template"
+            };
+            let warning = format!(
+                "@Component.{field} depends on 'EXTRA', which is declared outside of the file."
+            );
+            for (component, severity, message) in
+                [(component, Severity::Warning, &*warning), (&certain, Severity::Error, message)]
             {
                 let source = format!(
                     "import {{Dep as First}} from './more';\n\
@@ -716,43 +983,54 @@ fn deferred_blocks_of_a_condition_are_no_error() {
 /// What is wrong whatever the name stands for is an error still.
 #[test]
 fn an_error_next_to_a_condition_is_an_error() {
-    let warning = |code, message| (Severity::Warning, code, message);
     let error = |code, message| (Severity::Error, code, message);
+    let left_out = |message| (Severity::Warning, "", message);
     let not_standalone = error("NG2014", "Host directive Used must be standalone");
+    let unread_hosts =
+        "@Directive.hostDirectives depends on 'EXTRA', which is declared outside of the file.";
     let no_input = "Directive Used does not have an input with a public name of y.";
     for (used, class, expected) in [
         (
             "@Directive({standalone: false}) export class Used { x: any; }",
             "@Directive({hostDirectives: [Used, ...(EXTRA ? [Dep] : [])]}) export class A {}",
-            not_standalone,
+            &[not_standalone, left_out(unread_hosts)][..],
         ),
         (
             "@Directive({standalone: false}) export class Used { x: any; }",
             "@Directive({hostDirectives: EXTRA ? [Used] : []}) export class A {}",
-            warning("NG2014", "Host directive Used must be standalone"),
+            &[left_out(unread_hosts)],
         ),
         (
             "@Directive({}) export class Used { x: any; }",
             "@Directive({hostDirectives: [{directive: Used, inputs: ['y']}, \
              ...(EXTRA ? [Dep] : [])]}) export class A {}",
-            error("NG2017", no_input),
+            &[error("NG2017", no_input), left_out(unread_hosts)],
         ),
         (
             "@Directive({}) export class Used { x: any; }",
             "@Directive({hostDirectives: [{directive: Used, inputs: [EXTRA ? 'y' : 'x']}]}) \
              export class A {}",
-            warning("NG2017", no_input),
+            &[left_out(
+                "@Directive.hostDirectives.Used.input depends on 'EXTRA', which is declared \
+                 outside of the file.",
+            )],
         ),
         (
             "@Component({template: '', standalone: EXTRA ? true : false}) export class Used {}",
             "@Directive({hostDirectives: [Used]}) export class A {}",
-            error("NG2015", "Host directive Used cannot be a component"),
+            &[
+                error("NG2015", "Host directive Used cannot be a component"),
+                left_out(
+                    "@Component.standalone depends on 'EXTRA', which is declared outside of the \
+                     file.",
+                ),
+            ],
         ),
         (
             "@Directive({standalone: false}) export class Used { x: any; }",
             "@Component({template: '', imports: EXTRA ? [Dep] : [], standalone: false}) \
              export class A {}",
-            error("NG2010", "'imports' is only valid on a component that is standalone."),
+            &[error("NG2010", "'imports' is only valid on a component that is standalone.")],
         ),
     ] {
         for options in modes() {
@@ -762,35 +1040,42 @@ fn an_error_next_to_a_condition_is_an_error() {
                 .iter()
                 .map(|d| (d.severity, d.code.number.as_deref().unwrap_or(""), d.message.as_ref()))
                 .collect();
-            assert_eq!(found, [expected], "{class}");
+            assert_eq!(found, expected, "{class}");
         }
     }
 }
 
-/// `EXTRA` is taken for a truthy value, but nothing is reported for it.
+/// The classes of `deferredImports` that don't depend on the name are loaded.
 #[test]
-fn deferred_classes_of_a_condition_are_known() {
-    for (template, listed, loaded) in [
-        ("@defer {<i d></i>}", "EXTRA && [First, Other]", "()=>[First]"),
-        (
-            "@defer {<i d></i>}",
-            "[First, ...(EXTRA ? [Other] : [])]",
-            "()=>[import(\"./dep\").then((m)=>m.Dep)]",
-        ),
-        ("<i d></i>@defer {<i d></i>}", "EXTRA && [First]", "()=>[First]"),
+fn deferred_classes_next_to_a_condition_are_known() {
+    let load = |class: &str| format!("()=>[import(\"./dep\").then((m)=>m.{class})]");
+    for (listed, loaded) in [
+        ("EXTRA && [First, Other]", None),
+        ("[...(EXTRA ? [Other] : [])]", None),
+        ("[EXTRA && First]", None),
+        ("[First, ...(EXTRA ? [Other] : [])]", Some(load("Dep"))),
+        ("[EXTRA ? Other : [], First]", Some(load("Dep"))),
     ] {
         let source = format!(
             "import {{Dep as First}} from './dep';\n\
-             @Component({{template: '{template}', deferredImports: {listed}}}) export class A {{}}"
+             @Component({{template: '@defer {{<i d></i>}}', deferredImports: {listed}}}) \
+             export class A {{}}"
         );
         let options = TransformOptions {
             angular_version: Some(AngularVersion::new(21, 2, 0)),
             ..modes()[0].clone()
         };
         let result = transform(&[("dep.ts", DEP)], &source, &options);
-        assert!(result.diagnostics.is_empty(), "{source}: {:?}", result.diagnostics);
+        let found: Vec<_> =
+            result.diagnostics.iter().map(|d| (d.severity, d.message.as_ref())).collect();
+        let message = "@Component.deferredImports depends on 'EXTRA', which is declared outside \
+                       of the file.";
+        assert_eq!(found, [(Severity::Warning, message)], "{source}");
         let code: String = result.code.chars().filter(|c| !c.is_whitespace()).collect();
-        assert!(code.contains(loaded), "{loaded}\n{code}");
+        match loaded {
+            Some(loaded) => assert!(code.contains(&loaded), "{loaded}\n{code}"),
+            None => assert!(!code.contains("DepsFn"), "{code}"),
+        }
     }
 }
 

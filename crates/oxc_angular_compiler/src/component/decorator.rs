@@ -173,7 +173,7 @@ pub fn extract_component_metadata<'a>(
                 metadata.encapsulation = extract_encapsulation(&prop.value, consts);
             }
             "changeDetection" => {
-                metadata.change_detection = Some(extract_change_detection(&prop.value, consts));
+                metadata.change_detection = extract_change_detection(&prop.value, consts);
             }
             "host" => {
                 metadata.host = extract_host_metadata(allocator, &prop.value, source_text, consts);
@@ -464,21 +464,14 @@ pub fn extract_component_resource_urls_of<'a>(
     Some((template_url, style_urls))
 }
 
-/// Where `class`'s `@Component` has the `templateUrl`, or else the `template`.
-pub(crate) fn template_span<'a>(class: &'a Class<'a>, consts: &StringConsts<'a>) -> Option<Span> {
-    let config = component_config(class, consts)?;
-    let template = config_property(config, "templateUrl");
-    Some(template.or_else(|| config_property(config, "template"))?.span())
-}
-
-/// Whether one of the `fields` of `class`'s `@Component` has a guess (see
-/// [`StringConsts::is_guess`]).
+/// Whether `class` is compiled without one of the `fields` of its `@Component` (see
+/// [`StringConsts::is_left_out`]).
 #[cfg(feature = "cross_file_elision")]
-pub(super) fn has_guess(class: &Class<'_>, fields: &[&str], consts: &StringConsts<'_>) -> bool {
-    consts.has_guesses()
+pub(super) fn leaves_out(class: &Class<'_>, fields: &[&str], consts: &StringConsts<'_>) -> bool {
+    consts.has_left_out()
         && component_config(class, consts).is_some_and(|config| {
             let mut fields = fields.iter().filter_map(|name| config_property(config, name));
-            fields.any(|expr| consts.is_guess(expr.span()))
+            fields.any(|expr| consts.is_left_out(expr.span()))
         })
 }
 
@@ -883,8 +876,8 @@ fn extract_encapsulation<'a>(
 fn extract_change_detection<'a>(
     expr: &'a Expression<'a>,
     consts: &StringConsts<'a>,
-) -> ChangeDetectionStrategy {
-    match evaluate_core_enum(expr, "ChangeDetectionStrategy", consts)
+) -> Option<ChangeDetectionStrategy> {
+    let strategy = match evaluate_core_enum(expr, "ChangeDetectionStrategy", consts)
         .unwrap_or_else(|_| written_member(expr))
     {
         "OnPush" => ChangeDetectionStrategy::OnPush,
@@ -893,8 +886,9 @@ fn extract_change_detection<'a>(
         // distinct so partial emit can preserve the author's exact member
         // for older Angular targets that lack `Eager`.
         "Default" => ChangeDetectionStrategy::Default,
-        _ => ChangeDetectionStrategy::default(),
-    }
+        _ => return None,
+    };
+    Some(strategy)
 }
 
 /// `Member` of `Enum.Member`.
@@ -970,8 +964,7 @@ pub fn component_errors<'a>(
         let Some(expr) = property(name) else { continue };
         match evaluate_core_enum(expr, of, consts) {
             Ok(member) => {
-                is_shadow_dom |= matches!(member, "ShadowDom" | "ExperimentalIsolatedShadowDom")
-                    && !consts.is_guess(expr.span());
+                is_shadow_dom |= matches!(member, "ShadowDom" | "ExperimentalIsolatedShadowDom");
             }
             Err(value) => {
                 let message = format!("{name} must be a member of {of} enum from @angular/core");
@@ -985,9 +978,7 @@ pub fn component_errors<'a>(
     let mut found = ComponentErrors::default();
     // `standalone` has been checked to be a boolean.
     let is_standalone = match property("standalone") {
-        Some(expr) => {
-            evaluate_boolean(expr, consts).unwrap_or(true) || consts.is_guess(expr.span())
-        }
+        Some(expr) => evaluate_boolean(expr, consts).unwrap_or(true),
         None => angular_version.is_none_or(|v| v.supports_implicit_standalone()),
     };
     let imports = ["imports", "deferredImports"]

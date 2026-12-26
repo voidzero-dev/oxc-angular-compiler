@@ -116,7 +116,8 @@ can't be told, and the class is compiled as if the field was not there:
 - the module that the value is imported from is not found, or can't be read. With a
   `tsconfigPath`, an import of a relative path that has no file is an error;
 - the value is a function in an object or list of another module;
-- the file neither declares nor imports a name: another script of the program can;
+- the file neither declares nor imports a name that the value is computed from, like
+  `DEBUG` in `DEBUG ? 'a' : 'b'`: another script of the program can;
 - the value is too large, or a text that is no valid Unicode (`'\uD800'`).
 
 Without `resolveImportedValues`, this can't be told of any import. The warning names the

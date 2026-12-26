@@ -2298,8 +2298,7 @@ fn read_decorator<'a>(
         fields.push((property.key.static_name()?.into_cow_str()?, &property.value));
     }
     let field = |key: &str| fields.iter().rev().find(|(name, _)| name == key).map(|(_, v)| *v);
-    // Errors depend on these: what a guess gives isn't known.
-    let evaluator = Evaluator::new(consts).without_guesses();
+    let evaluator = Evaluator::new(consts);
     let string =
         |key: &str| field(key).and_then(|value| evaluator.evaluate(value).as_str().map(Into::into));
     let standalone = || match field("standalone").map(|value| evaluator.evaluate(value)) {

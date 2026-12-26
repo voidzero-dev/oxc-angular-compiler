@@ -38,7 +38,7 @@ use super::class_errors::{
 use super::cross_file_elision::{CompiledFile, CrossFileAnalyzer};
 use super::decorator::{
     MissingResource, collect_angular_decorator_spans, component_errors, extract_component_metadata,
-    find_component_decorator, resource_not_found_errors, template_span,
+    find_component_decorator, resource_not_found_errors,
 };
 #[cfg(feature = "cross_file_elision")]
 use super::decorator_errors::ListEntry;
@@ -6988,7 +6988,7 @@ fn transform_angular_file_aot(
             result.diagnostics.extend(ctor_errors);
             if result.diagnostics.len() > errors_before {
                 let errors = &mut result.diagnostics[errors_before..];
-                string_consts.soften_guessed_errors(errors);
+                string_consts.soften_left_out_errors(errors);
                 // An error without a code is OXC's own: ngtsc reads the class.
                 primary_failed &= errors.iter().any(|error| {
                     error.severity == oxc_diagnostics::Severity::Error
@@ -7406,12 +7406,7 @@ fn transform_angular_file_aot(
                                 &mut compilation_result.declarations_js,
                             );
 
-                            let warnings = &mut compilation_result.warnings;
-                            string_consts.soften_template_errors(
-                                || template_span(class, string_consts),
-                                warnings,
-                            );
-                            result.diagnostics.append(warnings);
+                            result.diagnostics.append(&mut compilation_result.warnings);
 
                             // `@defer` loads these with a dynamic `import()` now.
                             for name in &compilation_result.implicitly_deferred_imports {
@@ -7683,11 +7678,7 @@ fn transform_angular_file_aot(
 
                             result.component_count += 1;
                         }
-                        Err(mut diags) => {
-                            string_consts.soften_template_errors(
-                                || template_span(class, string_consts),
-                                &mut diags,
-                            );
+                        Err(diags) => {
                             result.diagnostics.extend(diags);
                         }
                     }
@@ -8437,7 +8428,7 @@ fn transform_angular_file_aot(
         }
     }
 
-    string_consts.soften_guessed_errors(&mut result.diagnostics);
+    string_consts.soften_left_out_errors(&mut result.diagnostics);
     report_circular(&mut result.diagnostics, &parser_ret.program, &string_consts);
     let unread = string_consts.take_unread().into_iter().map(OxcDiagnostic::from);
     result
@@ -10569,8 +10560,8 @@ pub(super) fn ambiguous_class_names<'a>(
 struct DeferrableMarks<'a> {
     /// See [`DeferCandidates::marked`].
     known: std::vec::Vec<Ident<'a>>,
-    /// Others that ngtsc may mark: the selector of the class isn't known here, or the component
-    /// has a guess (see [`crate::directive::StringConsts::is_guess`]).
+    /// Others that ngtsc may mark: the selector of the class isn't known here, or a field of the
+    /// component (see [`crate::directive::StringConsts::is_left_out`]).
     possible: std::vec::Vec<Ident<'a>>,
 }
 
@@ -10606,10 +10597,10 @@ fn component_deferrable_marks<'a>(
         return DeferrableMarks::default();
     };
     let fields = ["template", "templateUrl", "imports", "standalone", "deferredImports"];
-    let has_guess = super::decorator::has_guess(class, &fields, string_consts);
+    let has_unread_field = super::decorator::leaves_out(class, &fields, string_consts);
     let mut marks = DeferrableMarks::default();
     let entries = metadata.import_entry_classes.iter().flatten().map(|(name, _)| *name);
-    if has_guess {
+    if has_unread_field {
         marks.possible.extend(entries.clone());
     }
     let (Some(template), _) = resolve_template(&metadata, resolved_resources) else {
@@ -10669,7 +10660,7 @@ fn component_deferrable_marks<'a>(
         options.angular_version,
         import_selector,
     );
-    if has_guess {
+    if has_unread_field {
         // Every entry is there already.
         marks.possible.retain(|name| {
             candidates.as_ref().is_none_or(|candidates| !candidates.marked.contains(name))
@@ -10963,8 +10954,7 @@ fn name_foreign_deferred<'a>(
             let span = metadata.deferred_imports_span.unwrap_or_default();
             ImportRef { key, namespace, name, span, is_forward_reference: false }
         });
-        let classes = deferred.classes.iter_mut().chain(&mut deferred.guessed);
-        for name in classes.flat_map(|class| &mut class.keys) {
+        for name in deferred.classes.iter_mut().flat_map(|class| &mut class.keys) {
             if let Some(import) = &import
                 && *name == key.as_str()
             {
@@ -11235,8 +11225,7 @@ fn compile_component_full<'a>(
     // source cannot tell which of them it is passed, so it has no functions: the live
     // `dependencies` hold every class.
     let has_defer_functions = hmr_update.unwrap_or(true);
-    let mut classes = std::mem::take(&mut resolved.classes);
-    classes.append(&mut resolved.guessed);
+    let classes = std::mem::take(&mut resolved.classes);
     let mut deferred_uses = if options.jit || !has_defer_functions || defer_blocks.is_empty() {
         DeferredUses::default()
     } else {

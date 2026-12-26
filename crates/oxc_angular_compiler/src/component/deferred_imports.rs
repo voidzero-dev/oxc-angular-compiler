@@ -213,7 +213,7 @@ fn non_removable_imports<'a>(
 }
 
 /// What the `deferredImports` of the file's standalone components name, each time they do. Those
-/// of a component of which that isn't known count too: there is no error for a guess.
+/// of a component of which that isn't known count too: ngtsc may have no error.
 fn marked_symbols(file: &DeferredFile<'_, '_>) -> std::vec::Vec<SymbolId> {
     let mut symbols = std::vec::Vec::new();
     for declared in file.classes {
@@ -370,8 +370,7 @@ impl<'a> DeferredFile<'_, 'a> {
                     .and_then(class_decorator_config)
                     .and_then(|config| config_property(config, field))
                     .and_then(|expr| {
-                        let value = Evaluator::new(consts).evaluate(expr).as_str().map(Into::into);
-                        value.filter(|_| !consts.is_guess(expr.span()))
+                        Evaluator::new(consts).evaluate(expr).as_str().map(Into::into)
                     });
                 ScopeClassKind::Declarable {
                     used_by: used_by(value, kind == "pipe"),
@@ -476,8 +475,6 @@ pub(super) struct DeferredScope {
     /// Those the template can use. Empty when ngtsc doesn't type-check the component for an error
     /// in one that is not known.
     pub classes: std::vec::Vec<DeferredClass>,
-    /// Those that are only there as a guess, for which there is no error.
-    pub guessed: std::vec::Vec<DeferredClass>,
 }
 
 /// Checks the `deferredImports` of the component `class`, whose metadata `config` is:
@@ -500,7 +497,6 @@ pub(super) fn deferred_scope<'a>(
     let field = config_property(config, "deferredImports").map_or(class.span, GetSpan::span);
     let mut errors = std::vec::Vec::new();
     let mut classes: std::vec::Vec<(ClassId, DeferredClass)> = std::vec::Vec::new();
-    let mut guessed: std::vec::Vec<(ClassId, DeferredClass)> = std::vec::Vec::new();
     // ngtsc has the classes `imports` brings in before it looks for one of `deferredImports`.
     let eager: std::vec::Vec<ClassId> = named
         .imports
@@ -521,8 +517,7 @@ pub(super) fn deferred_scope<'a>(
         let span = entry.origin.unwrap_or(field);
         let key = deferred_key(&entry.value);
         for class in file.classes_of(&entry.value) {
-            let mut read = classes.iter_mut().chain(&mut guessed);
-            if let Some((_, known)) = read.find(|(id, _)| *id == class.id) {
+            if let Some((_, known)) = classes.iter_mut().find(|(id, _)| *id == class.id) {
                 known.blocks.extend(entry.block.clone().filter(|b| !known.blocks.contains(b)));
                 known.keys.extend(key.clone());
                 continue;
@@ -535,7 +530,6 @@ pub(super) fn deferred_scope<'a>(
                     is_component,
                 } => (used_by, is_component),
                 ScopeClassKind::Unread => (None, false),
-                _ if entry.is_guess => continue,
                 // For a class of another file ngtsc names the NgModule that declares it, which
                 // the project's index will tell.
                 ScopeClassKind::Declarable { .. } => {
@@ -556,30 +550,22 @@ pub(super) fn deferred_scope<'a>(
                     continue;
                 }
             };
-            if overlap.is_none() && !entry.is_guess && eager.contains(&class.id) {
+            if overlap.is_none() && eager.contains(&class.id) {
                 overlap = Some(overlap_error(class.name.as_deref(), span));
             }
             let blocks = entry.block.clone().into_iter().collect();
             let keys = key.clone().into_iter().collect();
             let deferred = DeferredClass { name: class.name, keys, used_by, is_component, blocks };
-            let list = if entry.is_guess { &mut guessed } else { &mut classes };
-            list.push((class.id, deferred));
+            classes.push((class.id, deferred));
         }
     }
     errors.extend(overlap);
     errors.extend(unusable);
-    if !is_known {
-        classes.clear();
-        guessed.clear();
-    }
-    let without_ids = |classes: std::vec::Vec<(ClassId, DeferredClass)>| {
-        classes.into_iter().map(|(_, class)| class).collect()
-    };
+    let classes = if is_known { classes } else { std::vec::Vec::new() };
     DeferredScope {
         errors,
         is_final: false,
-        classes: without_ids(classes),
-        guessed: without_ids(guessed),
+        classes: classes.into_iter().map(|(_, class)| class).collect(),
     }
 }
 

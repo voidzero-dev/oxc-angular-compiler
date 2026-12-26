@@ -381,8 +381,8 @@ pub struct StringConsts<'a> {
     failed_classes: std::rc::Rc<FailedClasses>,
     /// See [`Self::take_circular`].
     circular: std::rc::Rc<std::cell::RefCell<std::vec::Vec<Span>>>,
-    /// See [`Self::is_guess`].
-    guesses: std::rc::Rc<std::cell::RefCell<std::vec::Vec<Span>>>,
+    /// See [`Self::is_left_out`].
+    left_out: std::rc::Rc<std::cell::RefCell<std::vec::Vec<Span>>>,
     /// See [`Self::take_unread`].
     unread: std::rc::Rc<std::cell::RefCell<std::vec::Vec<FatalError>>>,
 }
@@ -476,7 +476,7 @@ impl<'a> StringConsts<'a> {
             host_values: std::cell::RefCell::new(HashMap::default()),
             failed_classes: std::rc::Rc::default(),
             circular: std::rc::Rc::default(),
-            guesses: std::rc::Rc::default(),
+            left_out: std::rc::Rc::default(),
             unread: std::rc::Rc::default(),
         }
     }
@@ -511,77 +511,43 @@ impl<'a> StringConsts<'a> {
             )
     }
 
-    /// Whether there is any value that is a guess or isn't known here (see [`Self::is_guess`]).
-    pub(crate) fn has_guesses(&self) -> bool {
-        !self.guesses.borrow().is_empty()
+    /// Whether a class is compiled without any value (see [`Self::is_left_out`]).
+    #[cfg(feature = "cross_file_elision")]
+    pub(crate) fn has_left_out(&self) -> bool {
+        !self.left_out.borrow().is_empty()
     }
 
-    /// Whether the value of an expression at `span`, of one that has it or of one in it, is a guess
-    /// (see [`Evaluator::is_guess`]), or isn't known here.
-    pub(crate) fn is_guess(&self, span: Span) -> bool {
-        self.guesses
+    /// Whether the value at `span`, one that has it or one in it isn't known here: the class is
+    /// compiled as if that was not there, with a warning (see [`value_error`]).
+    pub(crate) fn is_left_out(&self, span: Span) -> bool {
+        self.left_out
             .borrow()
             .iter()
-            .any(|guess| guess.contains_inclusive(span) || span.contains_inclusive(*guess))
+            .any(|value| value.contains_inclusive(span) || span.contains_inclusive(*value))
     }
 
-    /// Makes the errors at a value that is a guess (see [`Evaluator::is_guess`]), or in it, like
-    /// one of a template, a warning: ngtsc may have another value.
-    pub(crate) fn soften_guessed_errors(&self, diagnostics: &mut [OxcDiagnostic]) {
-        let guesses = self.guesses.borrow();
-        if guesses.is_empty() {
+    /// Makes the errors at a value that isn't known (see [`Self::is_left_out`]), or in it, a
+    /// warning: ngtsc has a value.
+    pub(crate) fn soften_left_out_errors(&self, diagnostics: &mut [OxcDiagnostic]) {
+        let left_out = self.left_out.borrow();
+        if left_out.is_empty() {
             return;
         }
         for error in diagnostics.iter_mut().filter(|error| error.severity == Severity::Error) {
             let place = error.labels.first().map(LabeledSpan::span);
-            if place.is_some_and(|place| guesses.iter().any(|g| g.contains_inclusive(place)))
-                && !error.code.number.as_deref().is_some_and(is_found_without_guesses)
+            if place.is_some_and(|place| left_out.iter().any(|v| v.contains_inclusive(place)))
+                && !error.code.number.as_deref().is_some_and(is_about_known_values)
             {
                 soften_error(error);
             }
         }
     }
 
-    /// The same for the errors of the template of a component, which have no place in the source
-    /// when `template` isn't one literal, for those about how it uses `deferredImports`, and for
-    /// the type of that field.
-    pub(crate) fn soften_template_errors(
-        &self,
-        template: impl FnOnce() -> Option<Span>,
-        diagnostics: &mut [OxcDiagnostic],
-    ) {
-        if !self.has_guesses() {
-            return;
-        }
-        let is_guess = template().is_some_and(|template| self.is_guess(template));
-        for error in diagnostics.iter_mut().filter(|error| error.severity == Severity::Error) {
-            let code = error.code.number.as_deref();
-            let has_code =
-                |codes: &[ErrorCode]| codes.iter().any(|other| code == Some(other.as_str()));
-            let is_softened = if has_code(&[ErrorCode::ValueHasWrongType]) {
-                error.labels.first().is_some_and(|label| self.is_guess(label.span()))
-            } else {
-                is_guess
-                    && (error.labels.is_empty()
-                        || has_code(&[
-                            ErrorCode::DeferredPipeUsedEagerly,
-                            ErrorCode::DeferredDirectiveUsedEagerly,
-                            ErrorCode::DeferBlockMissingNameParameter,
-                            ErrorCode::DeferBlockUnknownNameParameter,
-                            ErrorCode::DeferBlockInvalidNameParameter,
-                        ]))
-            };
-            if is_softened {
-                soften_error(error);
-            }
-        }
-    }
-
     #[cold]
-    pub(super) fn found_guess(&self, span: Span) {
-        let mut guesses = self.guesses.borrow_mut();
-        if !guesses.contains(&span) {
-            guesses.push(span);
+    fn leave_out(&self, span: Span) {
+        let mut left_out = self.left_out.borrow_mut();
+        if !left_out.contains(&span) {
+            left_out.push(span);
         }
     }
 
@@ -615,7 +581,7 @@ impl<'a> StringConsts<'a> {
             host_values: std::cell::RefCell::default(),
             failed_classes: std::rc::Rc::clone(&self.failed_classes),
             circular: std::rc::Rc::clone(&self.circular),
-            guesses: std::rc::Rc::clone(&self.guesses),
+            left_out: std::rc::Rc::clone(&self.left_out),
             unread: std::rc::Rc::clone(&self.unread),
         }
     }
@@ -893,7 +859,7 @@ pub fn collect_string_consts<'a>(
         host_values: std::cell::RefCell::new(HashMap::default()),
         failed_classes: std::rc::Rc::default(),
         circular: std::rc::Rc::default(),
-        guesses: std::rc::Rc::default(),
+        left_out: std::rc::Rc::default(),
         unread: std::rc::Rc::default(),
     };
     loop {
@@ -1093,16 +1059,16 @@ pub fn config_property<'a>(
     options.find(|(key, _)| *key == name).map(|(_, prop)| &prop.value)
 }
 
-/// Makes `error`, about what a guess gives, a warning.
+/// Makes `error`, about a value that isn't known, a warning.
 pub(crate) fn soften_error(error: &mut OxcDiagnostic) {
     error.severity = Severity::Warning;
     error.help.get_or_insert_with(|| "It depends on a value that isn't known here.".into());
 }
 
-/// Whether the errors with `code` are only for what is known without a guess (see
-/// [`Evaluator::is_guess`]): those of [`value_error`], and of the classes that `imports`,
-/// `hostDirectives` (NG2010 to NG2019) and the lists of an NgModule (NG6001 to NG6009) name.
-fn is_found_without_guesses(code: &str) -> bool {
+/// Whether the errors with `code` are only for what is known: those of [`value_error`], and of the
+/// classes that `imports`, `hostDirectives` (NG2010 to NG2019) and the lists of an NgModule (NG6001
+/// to NG6009) name.
+fn is_about_known_values(code: &str) -> bool {
     [
         ErrorCode::ValueHasWrongType,
         ErrorCode::ComponentUnknownDeferredImport,
@@ -1128,7 +1094,7 @@ pub fn value_error(
     if consts.is_json(value) {
         return Some(Value::Dynamic.wrong_type_error(&message(), span, consts.scope()));
     }
-    if !value.is_known() || consts.is_guess(span) {
+    if !value.is_known() {
         warn_unread(subject, value, span, consts);
         return None;
     }
@@ -1173,7 +1139,7 @@ fn unread_binding_error(
 fn warn_unread(subject: &str, value: &Value<'_>, span: Span, consts: &StringConsts<'_>) {
     let warning = FatalError::without_code(unread_message(subject, value, consts), span)
         .with_help("The class is compiled as if it was not there.".to_string());
-    consts.found_guess(span);
+    consts.leave_out(span);
     let mut unread = consts.unread.borrow_mut();
     if !unread.contains(&warning) {
         unread.push(warning);
@@ -1527,7 +1493,8 @@ fn unread_options<'v, 'a>(options: &'v Value<'a>) -> impl Iterator<Item = &'v Va
 /// [`reference_identity`]. For a static method that identifier isn't in
 /// scope, so the written expression is kept there, as it can be written where
 /// the metadata is compiled (see [`Prop::origin`]): `None` when it can't. The
-/// same for a member of an `import * as ns`, which can always be written.
+/// same for a member of an `import * as ns`, which can always be written. One that isn't known here
+/// is left out (see [`is_unread_transform`]).
 pub(crate) fn transform_expression<'a>(
     allocator: &'a Allocator,
     transform: &Prop<'a>,
@@ -1535,6 +1502,7 @@ pub(crate) fn transform_expression<'a>(
     consts: &StringConsts<'a>,
 ) -> Option<OutputExpression<'a>> {
     match reference_identity(transform, consts) {
+        _ if is_unread_transform(transform) => None,
         Some(name) => {
             Some(OutputAstBuilder::variable(allocator, Ident::from(allocator.alloc_str(name))))
         }
@@ -1578,14 +1546,41 @@ pub fn declared_bindings<'a>(
         inputs = merge_by_class_property(io.inputs, inputs, |i| i.class_property_name);
         outputs = merge_by_class_property(io.outputs, outputs, |o| o.0);
     }
-    let fields = ["inputs", "outputs"].iter().filter_map(|name| config_property(config?, name));
-    if consts.is_guess(class.body.span) || fields.into_iter().any(|e| consts.is_guess(e.span())) {
+    let evaluator = Evaluator::new(consts);
+    let mut fields = ["inputs", "outputs"].iter().filter_map(|name| config_property(config?, name));
+    let is_unread = fields.any(|expr| has_unread_binding(&evaluator.evaluate(expr)))
+        || class.body.body.iter().any(|element| {
+            let decorators = match element {
+                ClassElement::PropertyDefinition(member) => &member.decorators,
+                ClassElement::AccessorProperty(member) => &member.decorators,
+                ClassElement::MethodDefinition(member) => &member.decorators,
+                _ => return false,
+            };
+            ["Input", "Output"].iter().any(|name| {
+                super::property_decorators::member_decorator(decorators, name, consts)
+                    .and_then(super::property_decorators::decorator_argument)
+                    .is_some_and(|options| has_unread_binding(&evaluator.evaluate(options)))
+            })
+        });
+    if is_unread {
         return None;
     }
     let inputs = inputs
         .iter()
         .map(|input| (input.class_property_name, input.binding_property_name, input.required));
     Some((inputs.collect(), outputs.into_iter().collect()))
+}
+
+/// Whether it isn't known here which inputs or outputs `value` lists, or how one is called: of the
+/// field `inputs` or `outputs`, or of `@Input` or `@Output`.
+fn has_unread_binding(value: &Value<'_>) -> bool {
+    match value {
+        Value::Array(entries) => entries.iter().any(has_unread_binding),
+        Value::Object(_) => ["name", "alias", "required"]
+            .iter()
+            .any(|key| value.prop(key).is_some_and(|prop| !prop.value.is_known())),
+        value => !value.is_known(),
+    }
 }
 
 /// ngtsc's `{...fromMeta, ...fromFields}` keyed by class property name: a member
@@ -1782,7 +1777,9 @@ pub fn decorator_io_errors<'a>(
             };
             if let Some(binding_name) = binding_name {
                 if let Some((first_name, first_span)) = input_bindings.get(&binding_name)
-                    && ![element.span(), *first_span].into_iter().any(|span| consts.is_guess(span))
+                    && ![element.span(), *first_span]
+                        .into_iter()
+                        .any(|span| consts.is_left_out(span))
                 {
                     let message = format!(
                         "Input '{binding_name}' is bound to both '{first_name}' and \
@@ -1961,7 +1958,7 @@ pub fn decorator_io_errors<'a>(
             };
             if let Some(binding_name) = binding_name {
                 if let Some((first_name, first_span)) = output_bindings.get(&binding_name)
-                    && ![element.span(), *first_span].into_iter().any(|span| consts.is_guess(span))
+                    && ![element.span(), *first_span].into_iter().any(|span| consts.is_left_out(span))
                 {
                     let message = format!(
                         "Output '{binding_name}' is bound to both '{first_name}' and \
@@ -3575,7 +3572,7 @@ fn evaluate_host_metadata_uncached<'a>(
             }
             // `parseHostBindings` rejects a dynamic value for everything but a
             // plain attribute, on the host expression.
-            _ if dynamic && !is_unread && !consts.is_guess(expr.span()) => {
+            _ if dynamic && !is_unread => {
                 if parse_error.is_none() {
                     let error = |message: &str| {
                         FatalError::new(ErrorCode::HostBindingParseError, message, expr.span())
@@ -3955,6 +3952,8 @@ pub struct HostDirectiveEntry<'a> {
     pub inputs: Option<Vec<'a, (Ident<'a>, Ident<'a>)>>,
     /// The `outputs` mappings, like `inputs`.
     pub outputs: Option<Vec<'a, (Ident<'a>, Ident<'a>)>>,
+    /// Whether some of the mappings aren't known here.
+    pub(crate) has_unread_mappings: bool,
     /// The class's declaration, if it's known.
     pub(crate) declaration: Option<HostDirectiveDeclaration<'a>>,
     /// The expression in the `hostDirectives` that names the class, if one does.
@@ -4166,6 +4165,9 @@ fn read_host_directives<'a>(
                 Ok(Some(host_directive_mappings(allocator, values)))
             };
             let (inputs, outputs) = (mappings("inputs")?, mappings("outputs")?);
+            entry.has_unread_mappings = ["inputs", "outputs"]
+                .iter()
+                .any(|key| value.prop(key).is_some_and(|prop| prop.value.unread_part().is_some()));
             entry.is_forward_reference = is_forward_reference;
             entry.inputs = inputs;
             entry.outputs = outputs;
@@ -4206,6 +4208,7 @@ fn host_directive_class<'a>(
         is_forward_reference: false,
         inputs: None,
         outputs: None,
+        has_unread_mappings: false,
         declaration: None,
         written: None,
     };

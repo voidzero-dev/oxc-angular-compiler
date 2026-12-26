@@ -21,7 +21,7 @@ use crate::directive::run_time::{Circle, Circles};
 use crate::directive::{
     Evaluator, RefKind, StringConsts, Tracer, Value, angular_class_decorator,
     class_decorator_config, config_property, evaluate_boolean, find_angular_class_decorator,
-    forward_ref_target,
+    forward_ref_target, value_error,
 };
 use crate::ng_module::module_with_providers::OutsideCall;
 use crate::parser::MAX_CALL_STACK_ERROR;
@@ -42,8 +42,6 @@ pub(super) struct NamedImport<'a> {
     pub origin: Option<Span>,
     /// The `@defer` block it is for, when `deferredImports` maps blocks.
     pub block: Option<String>,
-    /// Whether it is only there as a guess (see [`Evaluator::is_guess`]).
-    pub is_guess: bool,
 }
 
 /// The entries of the `imports` and `deferredImports` of a component with both,
@@ -85,12 +83,11 @@ struct ImportsCheck<'c, 'a> {
     classes: std::vec::Vec<LocalImport<'a>>,
     /// Every entry, for a component with `deferredImports`.
     named: Option<std::vec::Vec<NamedImport<'a>>>,
-    /// Whether what the guess of a name that is declared outside of the file gives is read. Nothing
-    /// is reported then.
-    guesses: bool,
     /// The field that is read, where ngtsc's `validateStandaloneImports` reports a class the
     /// field does not write.
     field: Option<&'a Expression<'a>>,
+    /// Whether that is `deferredImports`.
+    is_deferred: bool,
     /// Where the value that is read is in what the field has.
     trail: Trail,
 }
@@ -102,13 +99,7 @@ impl<'a> ImportsCheck<'_, 'a> {
     }
 
     fn fail(&mut self, error: FatalError) {
-        self.report(error.into());
-    }
-
-    fn report(&mut self, error: OxcDiagnostic) {
-        if !self.guesses {
-            self.errors.push(error);
-        }
+        self.errors.push(error.into());
     }
 
     /// `error` with why ngtsc can't tell the value that is read.
@@ -144,6 +135,19 @@ impl<'a> ImportsCheck<'_, 'a> {
             }
         } else if value.is_known() {
             self.wrong_type(value, expr.span());
+        } else {
+            self.leave_out(value);
+        }
+    }
+
+    /// Warns that `value`, in `deferredImports`, isn't known here. What is in `imports` is a
+    /// dependency of the template in the way it is written.
+    fn leave_out(&self, value: &Value<'a>) {
+        if self.is_deferred
+            && let Some(field) = self.field
+        {
+            let subject = "@Component.deferredImports";
+            value_error(subject, String::new, value, field.span(), self.consts);
         }
     }
 
@@ -157,29 +161,10 @@ impl<'a> ImportsCheck<'_, 'a> {
         let needs_blocks = version.is_none_or(|v| v.requires_named_deferred_imports());
         self.message = if needs_blocks { OBJECT } else { ARRAY };
         self.field = Some(expr);
+        self.is_deferred = true;
         // Few components have the field, and its classes can't be told without their files.
         self.evaluator = with_other_files(self.consts, true);
-        let value = self.evaluator.evaluate(expr);
-        let is_known = value.unread_part().is_none();
-        self.check_deferred_value(value, expr, version);
-        if !is_known {
-            self.evaluator = Evaluator::with_forward_refs(self.consts).reads_modules();
-            let value = self.evaluator.evaluate(expr);
-            if self.evaluator.is_guess() {
-                self.guesses = true;
-                self.check_deferred_value(value, expr, version);
-            }
-        }
-    }
-
-    fn check_deferred_value(
-        &mut self,
-        value: Value<'a>,
-        expr: &'a Expression<'a>,
-        version: Option<AngularVersion>,
-    ) {
-        let needs_blocks = version.is_none_or(|v| v.requires_named_deferred_imports());
-        match value {
+        match self.evaluator.evaluate(expr) {
             Value::Object(blocks)
                 if version.is_none_or(|v| v.supports_named_deferred_imports()) =>
             {
@@ -276,20 +261,19 @@ impl<'a> ImportsCheck<'_, 'a> {
                         let is_known = matches!(result, OutsideCall::Module { is_typed: true });
                         let is_here = container.span.contains_inclusive(call.span);
                         let span = if is_known && is_here { call.span } else { container.span };
-                        self.report(module_with_providers_error(span));
+                        self.errors.push(module_with_providers_error(span));
                     }
                 }
                 Value::Reference { kind: RefKind::TypedModule, .. } => {
-                    self.report(module_with_providers_error(container.span));
+                    self.errors.push(module_with_providers_error(container.span));
                 }
-                value if value.is_computed_unread() || value.is_ambient() => {}
+                value if value.is_computed_unread() || value.is_ambient() => self.leave_out(value),
                 Value::Reference { kind, .. } => {
                     let origin = written.and_then(|written| reference_origin(written, self.consts));
                     if let Some(named) = &mut self.named
                         && matches!(kind, RefKind::Class(_) | RefKind::Import { .. })
                     {
-                        let (value, is_guess) = (value.clone(), self.guesses);
-                        named.push(NamedImport { value, origin, block: None, is_guess });
+                        named.push(NamedImport { value: value.clone(), origin, block: None });
                     }
                     match kind {
                         RefKind::Import { .. } => {
@@ -297,7 +281,6 @@ impl<'a> ImportsCheck<'_, 'a> {
                                 self.wrong_type(&value, origin.unwrap_or(container.span));
                             }
                         }
-                        RefKind::Class(_) if self.guesses => {}
                         RefKind::Class(class) => {
                             let field = self.field.map_or(container.span, GetSpan::span);
                             let origin = origin.unwrap_or(field);
@@ -307,7 +290,7 @@ impl<'a> ImportsCheck<'_, 'a> {
                     }
                 }
                 value if value.prop("ngModule").is_some() => {
-                    self.report(module_with_providers_error(container.span));
+                    self.errors.push(module_with_providers_error(container.span));
                 }
                 value => {
                     // ngtsc knows where a dynamic value is written, and took any place until v21.0.7.
@@ -365,13 +348,13 @@ fn module_with_providers_error(span: Span) -> OxcDiagnostic {
     .with_label(span)
 }
 
-/// The evaluator of what a list of classes has, when that depends on the other files. It takes
-/// nothing for granted that they don't tell. `modules`: where a `ModuleWithProviders` can be.
+/// The evaluator of what a list of classes has, when that depends on the other files. `modules`:
+/// where a `ModuleWithProviders` can be.
 pub(super) fn with_other_files<'s, 'a>(
     consts: &'s StringConsts<'a>,
     modules: bool,
 ) -> Evaluator<'s, 'a> {
-    let evaluator = Evaluator::with_forward_refs(consts).without_guesses();
+    let evaluator = Evaluator::with_forward_refs(consts);
     if modules { evaluator.reads_modules() } else { evaluator }
 }
 
@@ -382,7 +365,7 @@ pub(super) fn with_this_file<'s, 'a>(
     consts: &'s StringConsts<'a>,
     modules: bool,
 ) -> Evaluator<'s, 'a> {
-    let evaluator = Evaluator::this_file(consts).without_guesses();
+    let evaluator = Evaluator::this_file(consts);
     if modules { evaluator.reads_modules() } else { evaluator }
 }
 
@@ -861,8 +844,8 @@ pub fn component_import_errors<'a>(
         errors: std::vec::Vec::new(),
         classes: std::vec::Vec::new(),
         named: deferred.map(|_| std::vec::Vec::new()),
-        guesses: false,
         field: None,
+        is_deferred: false,
         trail: Trail::default(),
     };
     if let Some(imports) = config_property(config, "imports") {
@@ -902,7 +885,7 @@ pub fn schemas_error<'a>(
     context: &str,
     consts: &StringConsts<'a>,
 ) -> Option<FatalError> {
-    let evaluator = Evaluator::this_file(consts).without_forward_refs().without_guesses();
+    let evaluator = Evaluator::this_file(consts).without_forward_refs();
     let value = evaluator.evaluate(expr);
     let whole = &value;
     let error = |message: &str, value: &Value<'a>| {
@@ -990,7 +973,7 @@ pub(super) fn local_kind<'a>(
             let standalone = config.and_then(|config| config_property(config, "standalone"));
             let standalone = match standalone {
                 Some(expr) => match evaluate_boolean(expr, consts) {
-                    Ok(standalone) => Some(standalone).filter(|_| !consts.is_guess(expr.span())),
+                    Ok(standalone) => Some(standalone),
                     Err(value) if value.is_known() => return None,
                     Err(_) => None,
                 },
