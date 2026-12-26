@@ -1,4 +1,4 @@
-import { lstatSync, realpathSync, statSync, type Stats } from 'node:fs'
+import { lstatSync, readlinkSync, realpathSync, statSync, type Stats } from 'node:fs'
 import { sep } from 'node:path'
 
 /** What is at a path itself. */
@@ -16,6 +16,15 @@ export function statsOf(path: string): Stats | undefined {
     return statSync(path, { throwIfNoEntry: false })
   } catch {
     return undefined // a link to itself, or nothing that may be read
+  }
+}
+
+/** Where a link leads, as it is written. */
+export function targetOf(link: string): string | undefined {
+  try {
+    return readlinkSync(link)
+  } catch {
+    return undefined
   }
 }
 

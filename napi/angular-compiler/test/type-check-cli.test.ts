@@ -451,6 +451,62 @@ describe('watchFiles', () => {
     expect(Math.min(...ratios)).toBeLessThan(5)
   })
 
+  it('tells what a link leads to if something else is put on its way', async () => {
+    const outside = createProject({
+      'one/a.ts': 'one',
+      'one/deep/b.ts': 'one',
+      'two/a.ts': 'two',
+      'two/deep/b.ts': 'two',
+      'other/deep/a.ts': 'other',
+    })
+    const project = createProject()
+    const link = (target: string, path: string) => {
+      rmSync(path, { force: true })
+      symlinkSync(join(outside.root, target), path, 'junction')
+    }
+    link('one', outside.path('middle'))
+    link('middle', project.path('src/chain'))
+    link('middle/deep', project.path('src/through'))
+    link('later/deep', project.path('src/later'))
+    const linkFile = (target: string, path: string) => {
+      if (process.platform !== 'win32') symlinkSync(join(outside.root, target), project.path(path))
+    }
+    linkFile('middle/a.ts', 'src/chain.ts')
+    linkFile('later/deep/a.ts', 'src/later.ts')
+    const { catchUp } = followContents(project)
+
+    link('two', outside.path('middle'))
+    await catchUp()
+    outside.write('two/a.ts', 'two, edited')
+    outside.write('two/deep/b.ts', 'two, edited')
+    await catchUp()
+
+    outside.write('later/deep/a.ts', 'later')
+    await catchUp()
+    outside.write('later/deep/a.ts', 'later, edited')
+    await catchUp()
+
+    // Windows does not always let a directory be moved that is watched, or one around that.
+    if (process.platform === 'win32') return
+    renameSync(outside.path('later'), outside.path('moved'))
+    await catchUp()
+    renameSync(outside.path('other'), outside.path('later'))
+    await catchUp()
+    outside.write('later/deep/a.ts', 'other, edited')
+    await catchUp()
+    renameSync(outside.path('two'), outside.path('three'))
+    renameSync(outside.path('one'), outside.path('two'))
+    await catchUp()
+    outside.write('two/a.ts', 'one, edited')
+    outside.write('two/deep/b.ts', 'one, edited')
+    await catchUp()
+    removeAll(outside.path('two'))
+    outside.write('two/a.ts', 'made again')
+    await catchUp()
+    outside.write('two/a.ts', 'edited again')
+    await catchUp()
+  })
+
   it('tells what changes while it begins to watch', async () => {
     const outside = createProject({ 'shared/a.ts': '' })
     const project = createProject()
@@ -476,6 +532,8 @@ describe('watchFiles, if all watchers share one stream', () => {
   }
 
   function createWatched(files: Record<string, string> = {}) {
+    // The directory of the project is watched, so nothing else is in it.
+    useTemporaryDirectory(createTemporaryDirectory())
     const outside = createProject({
       'one/a.ts': '',
       'one/deep/b.ts': '',
@@ -732,6 +790,28 @@ describe('watchFiles, if all watchers share one stream', () => {
     await expectChanges(old)
     renameSync(outside.path('old'), project.path('src/old'))
     await expectChanges(old)
+  })
+
+  it('tells what a link leads to if something else is put on its way', async () => {
+    const { outside, link, watch, settle, expectChanges } = createWatched()
+    const lead = (target: string) => {
+      rmSync(outside.path('middle'), { force: true })
+      symlinkSync(outside.path(target), outside.path('middle'), 'junction')
+    }
+    lead('one')
+    link('middle', 'src/chain')
+    watch()
+    await settle()
+    lead('two')
+    await expectChanges(['src/chain/a.ts', 'src/chain/deep/b.ts', 'src/chain/c.ts'])
+    outside.write('two/c.ts', 'changed')
+    await expectChanges(['src/chain/c.ts'])
+    lead('later')
+    await expectChanges(['src/chain/c.ts'])
+    outside.write('later/e.ts', '')
+    await expectChanges(['src/chain/e.ts'])
+    outside.write('later/e.ts', 'changed')
+    await expectChanges(['src/chain/e.ts'])
   })
 
   it('does not stop the stream for a link that leads to the same place', async () => {

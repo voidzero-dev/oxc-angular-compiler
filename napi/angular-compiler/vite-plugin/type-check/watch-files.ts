@@ -1,7 +1,8 @@
 import { readdirSync, watch as watchDirectory, type Stats } from 'node:fs'
-import { basename, dirname, join, relative, sep } from 'node:path'
+import { basename, join, relative, sep } from 'node:path'
 
 import { idOf, isIn, lstatOf, realOf, stampOf, statsOf } from './file-system.ts'
+import { createLinkWays, type Way } from './link-ways.ts'
 import type { Watch } from './shared-stream.ts'
 import { createWatchers, type OnEvent, type Watched } from './watchers.ts'
 
@@ -11,8 +12,8 @@ interface Entry {
   stamp: string | undefined
   /** If there is a directory instead. */
   directory: Directory | undefined
-  /** If it is a link to a file, the directory of that, as an editor can replace the file. */
-  target: Watched | undefined
+  /** If it is a link. */
+  way: Way
 }
 
 interface Directory {
@@ -86,6 +87,9 @@ export function watchFiles(
 
   const look = () => compare(root, above, ALL_BELOW)
   const watchers = createWatchers(watch, platform, look)
+  const ways = createLinkWays(root, watchers, (link, isEnd, event) =>
+    expect(link, { ...extentOf(event), isNamed: isEnd }),
+  )
 
   const report = (path: string) => {
     if (isStarted && !isClosed) onChange(path)
@@ -130,9 +134,13 @@ export function watchFiles(
       if (known) forget(path, known)
       return
     }
-    const entry = known ?? { stamp: undefined, directory: undefined, target: undefined }
+    const entry = known ?? { stamp: undefined, directory: undefined, way: [] }
     parent.entries.set(name, entry)
     const isLink = path === root || found.isSymbolicLink()
+    // Watched first, so that nothing is missed.
+    entry.way = found.isSymbolicLink()
+      ? ways.follow(path, parent.real, entry.way)
+      : ways.leave(path, entry.way)
     const real = (isLink ? realOf(path) : undefined) ?? join(parent.real, name)
     const passed = isLink && path !== root ? [...parent.passed, parent.real] : parent.passed
     const hasNoEnd = isLink && passed.some((inner) => isIn(inner, real))
@@ -142,8 +150,6 @@ export function watchFiles(
     if (stats?.isDirectory()) {
       entry.stamp = undefined
       if (stamp !== undefined) report(path)
-      watchers.stop(entry.target)
-      entry.target = undefined
       const id = idOf(stats)
       const isSame = directory?.id === id && directory.real === real
       entry.directory = { watched: undefined, entries: new Map(), ...directory, real, id, passed }
@@ -151,14 +157,6 @@ export function watchFiles(
     } else {
       entry.directory = undefined
       if (directory) forgetDirectory(path, directory)
-      const around = isLink && stats ? statsOf(dirname(real)) : undefined
-      if (around) {
-        const onEvent = targetEventsOf(path, real)
-        entry.target = watchers.start(dirname(real), around, false, onEvent, entry.target)
-      } else if (!isLink) {
-        watchers.stop(entry.target)
-        entry.target = undefined
-      }
       entry.stamp = stats && stampOf(stats)
       if (entry.stamp !== stamp || (stats && extent.isNamed)) report(path)
     }
@@ -176,7 +174,6 @@ export function watchFiles(
     const names = new Set(entries.keys())
     try {
       if (!isRecursive || isLink) {
-        // Watched first, so that nothing is missed.
         const onEvent = eventsOf(path, real)
         directory.watched = watchers.start(real, stats, isRecursive, onEvent, watched)
       }
@@ -188,7 +185,7 @@ export function watchFiles(
         } else if (hasStamps || !found.isFile()) {
           names.add(name)
         } else {
-          entries.set(name, { stamp: UNSEEN, directory: undefined, target: undefined })
+          entries.set(name, { stamp: UNSEEN, directory: undefined, way: [] })
           report(join(path, name))
         }
       }
@@ -213,16 +210,9 @@ export function watchFiles(
       if (!name.split(sep).some(isIgnored)) expect(join(path, name), extentOf(event))
     }
 
-  /** What the watcher of the directory calls that has the target of a link in it. */
-  const targetEventsOf =
-    (link: string, real: string): OnEvent =>
-    (event, name) => {
-      if (name === null || name === basename(real)) expect(link, extentOf(event))
-    }
-
   /** Tells of all files that were at a path. */
-  const forget = (path: string, { stamp, directory, target }: Entry) => {
-    watchers.stop(target)
+  const forget = (path: string, { stamp, directory, way }: Entry) => {
+    ways.leave(path, way)
     if (stamp !== undefined) report(path)
     if (directory) forgetDirectory(path, directory)
   }
