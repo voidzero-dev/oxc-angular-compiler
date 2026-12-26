@@ -25,7 +25,7 @@ use oxc_ast::ast::{
     Argument, ArrayExpressionElement, BindingPattern, CallExpression, ChainElement, Class,
     Expression, Function, LogicalOperator, ObjectPropertyKind, PropertyKey, Statement,
     TSImportEqualsDeclaration, TSLiteral, TSSignature, TSType, TSTypeName, TSTypeOperatorOperator,
-    TSTypeQueryExprName, VariableDeclarator,
+    TSTypeQueryExprName, TemplateLiteral, UnaryExpression, VariableDeclarator,
 };
 use oxc_ast_visit::{Visit, walk};
 use oxc_span::{GetSpan, Span};
@@ -475,22 +475,7 @@ impl Frame<'_, '_, '_, '_> {
                 text.map_or_else(|| self.unknown(span), |text| Explained::String(text.to_owned()))
             }
             Expression::NumericLiteral(literal) => Explained::Number(literal.value),
-            Expression::TemplateLiteral(template) => {
-                let mut text = String::new();
-                for (index, quasi) in template.quasis.iter().enumerate() {
-                    let Some(cooked) = quasi.value.cooked.and_then(JSStr::as_str) else {
-                        return self.unknown(span);
-                    };
-                    text.push_str(cooked);
-                    let Some(expression) = template.expressions.get(index) else { continue };
-                    let value = self.visit(expression, context);
-                    match literal(value, || self.dynamic(expression.span(), Reason::String)) {
-                        Ok(value) => text.push_str(&value.to_js_string()),
-                        Err(value) => return self.input(span, *value),
-                    }
-                }
-                Explained::String(text)
-            }
+            Expression::TemplateLiteral(template) => self.template(span, template, context),
             Expression::ObjectExpression(object) => {
                 let mut entries = Vec::new();
                 for property in &object.properties {
@@ -547,16 +532,7 @@ impl Frame<'_, '_, '_, '_> {
                     _ => self.input(span, condition),
                 }
             }
-            Expression::UnaryExpression(unary) => {
-                if !operators::has_unary(unary.operator) {
-                    return self.dynamic(span, Reason::Unsupported);
-                }
-                let value = self.visit(&unary.argument, context);
-                match operators::unary(unary.operator, &value) {
-                    Outcome::Known(value) => from_primitive(value),
-                    _ => self.input(span, value),
-                }
-            }
+            Expression::UnaryExpression(unary) => self.unary(span, unary, context),
             Expression::BinaryExpression(binary) => {
                 if !operators::has_binary(binary.operator) {
                     return self.dynamic(span, Reason::Unsupported);
@@ -670,6 +646,41 @@ impl Frame<'_, '_, '_, '_> {
         };
         set(entries, name, value);
         Ok(())
+    }
+
+    /// `visitTemplateExpression`
+    fn template(
+        &self,
+        span: Span,
+        template: &TemplateLiteral<'_>,
+        context: &Context<'_>,
+    ) -> Explained {
+        let mut text = String::new();
+        for (index, quasi) in template.quasis.iter().enumerate() {
+            let Some(cooked) = quasi.value.cooked.and_then(JSStr::as_str) else {
+                return self.unknown(span);
+            };
+            text.push_str(cooked);
+            let Some(expression) = template.expressions.get(index) else { continue };
+            let value = self.visit(expression, context);
+            match literal(value, || self.dynamic(expression.span(), Reason::String)) {
+                Ok(value) => text.push_str(&value.to_js_string()),
+                Err(value) => return self.input(span, *value),
+            }
+        }
+        Explained::String(text)
+    }
+
+    /// `visitPrefixUnaryExpression`
+    fn unary(&self, span: Span, unary: &UnaryExpression<'_>, context: &Context<'_>) -> Explained {
+        if !operators::has_unary(unary.operator) {
+            return self.dynamic(span, Reason::Unsupported);
+        }
+        let value = self.visit(&unary.argument, context);
+        match operators::unary(unary.operator, &value) {
+            Outcome::Known(value) => from_primitive(value),
+            _ => self.input(span, value),
+        }
     }
 
     /// `stringNameFromPropertyName`
@@ -1652,7 +1663,9 @@ impl Frame<'_, '_, '_, '_> {
                     Some(text) => Explained::String(text.to_owned()),
                     None => dynamic(),
                 },
-                _ => dynamic(),
+                TSLiteral::UnaryExpression(unary) => self.unary(ty.span(), unary, context),
+                TSLiteral::TemplateLiteral(template) => self.template(ty.span(), template, context),
+                TSLiteral::BigIntLiteral(_) => dynamic(),
             },
             TSType::TSTupleType(tuple) => {
                 let elements = tuple.element_types.iter().map(|element| {

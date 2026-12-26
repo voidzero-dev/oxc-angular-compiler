@@ -2002,4 +2002,20 @@ export default class Named {}
 `,
     },
   },
+  {
+    name: 'literal types of constants',
+    changes: [],
+    files: {
+      ...values(
+        ['[NEGATIVE]', '[OWN, TEXT]', '[PLUS]', '[IN, IN_TEXT]'],
+        "import { IN, IN_TEXT, NEGATIVE, PLUS, TEXT } from './types';\ndeclare const OWN: -4;",
+      ),
+      'types.d.ts': `export declare const NEGATIVE: -4;
+export declare const TEXT: \`text\`;
+export declare const PLUS: -0.5;
+export declare const IN: [-1];
+export declare const IN_TEXT: readonly [\`text\`, 'text'];
+`,
+    },
+  },
 ]

@@ -5548,6 +5548,27 @@
      ]
     }
    ]
+ },
+ {
+  "name": "literal types of constants",
+  "changes": [],
+  "tsconfig": "{\"compilerOptions\":{\"target\":\"es2022\",\"module\":\"es2022\",\"moduleResolution\":\"bundler\",\"strict\":true,\"noLib\":true,\"experimentalDecorators\":true,\"types\":[]},\"angularCompilerOptions\":{\"strictTemplates\":true},\"files\":[\"lib.d.ts\",\"main.ts\",\"types.d.ts\"]}",
+  "files": [
+   ["main.ts","import { Directive } from '@angular/core';\nimport { IN, IN_TEXT, NEGATIVE, PLUS, TEXT } from './types';\ndeclare const OWN: -4;\n@Directive({ selector: [NEGATIVE] as any }) export class Of0 {}\n@Directive({ selector: [OWN, TEXT] as any }) export class Of1 {}\n@Directive({ selector: [PLUS] as any }) export class Of2 {}\n@Directive({ selector: [IN, IN_TEXT] as any }) export class Of3 {}\n"],
+   ["types.d.ts","export declare const NEGATIVE: -4;\nexport declare const TEXT: `text`;\nexport declare const PLUS: -0.5;\nexport declare const IN: [-1];\nexport declare const IN_TEXT: readonly [`text`, 'text'];\n"]
+  ],
+  "reports": [
+    {
+     "from": "19.0.5",
+     "to": "22.3.4",
+     "diagnostics": [
+      {"code":"NG1010","category":"Error","file":"/main.ts","span":[150,17],"message":"selector must be a string\n  Value is of type '[number]'."},
+      {"code":"NG1010","category":"Error","file":"/main.ts","span":[214,18],"message":"selector must be a string\n  Value is of type '[number, string]'."},
+      {"code":"NG1010","category":"Error","file":"/main.ts","span":[279,13],"message":"selector must be a string\n  Value is of type '[number]'."},
+      {"code":"NG1010","category":"Error","file":"/main.ts","span":[339,20],"message":"selector must be a string\n  Value is of type '[Array, Array]'."}
+     ]
+    }
+   ]
  }
 ]
 }
