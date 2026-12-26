@@ -21,7 +21,7 @@ use oxc_angular_compiler::component::metadata_reader::{
 use super::decorators::{MetadataReader, Others};
 use super::explain::VALUE_HAS_WRONG_TYPE;
 use super::injection::missing_token;
-use super::names::{CORE, Names, unknown_root};
+use super::names::{CORE, Names, unknown_qualifier, unknown_root};
 use super::transforms::{has_wrong_transform, transform_function, transform_functions};
 use super::values::{ForwardRefs, Interpreter};
 use crate::evaluator::{
@@ -361,7 +361,7 @@ impl OtherFiles for ProjectFiles<'_> {
         let mut imports = self.project.record(self.file)?.imports.iter();
         let root = match imports.position(|it| it.local == name) {
             Some(import) => Root::Import(import.try_into().ok()?),
-            None => unknown_root(name),
+            None => unknown_qualifier(name),
         };
         let path = path.iter().map(|&name| Name::from(name)).collect();
         let symbol = SymbolRef::new(Root::Alias(Box::new(SymbolRef { root, path })));

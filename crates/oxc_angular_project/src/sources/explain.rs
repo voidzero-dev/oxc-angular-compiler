@@ -35,7 +35,7 @@ use super::declarations::assigned_exports;
 use super::host_bindings::computed_name;
 use super::names::{
     AliasTarget, Bound, CORE, ElementKey, Meaning, Names, ScopeId, StaticNode, add_names,
-    entity_name, in_file, path_to_binding, static_members, unknown_root,
+    entity_name, in_file, path_to_binding, static_members, unknown_qualifier,
 };
 use super::values::{enum_member_name, expand_forward_ref, returned};
 use crate::diagnostics::{Diagnostic, RelatedInformation, UNKNOWN_ERROR_CODE};
@@ -753,7 +753,7 @@ impl Frame<'_, '_, '_, '_> {
                     name: Some(name.to_owned()),
                     node: Node { file, range: global.declaration },
                     identifier: Node { file, range: global.name },
-                    target: Target::Other,
+                    target: if global.is_namespace { Target::Node } else { Target::Other },
                     named_by: Vec::new(),
                     owner: None,
                 })
@@ -1010,7 +1010,7 @@ impl Frame<'_, '_, '_, '_> {
                 None => None,
             },
             Meaning::Import(import) => self.property_of_symbol(&Root::Import(import), path),
-            Meaning::Unknown => self.property_of_symbol(&unknown_root(object), path),
+            Meaning::Unknown => self.property_of_symbol(&unknown_qualifier(object), path),
             _ => None,
         };
         depth.set(depth.get() - 1);

@@ -5811,6 +5811,41 @@
    ]
  },
  {
+  "name": "namespaces of the libraries of TypeScript",
+  "changes": [],
+  "tsconfig": "{\"compilerOptions\":{\"target\":\"es2022\",\"module\":\"es2022\",\"moduleResolution\":\"bundler\",\"strict\":true,\"noLib\":true,\"experimentalDecorators\":true,\"types\":[]},\"angularCompilerOptions\":{\"strictTemplates\":true},\"files\":[\"lib.d.ts\",\"main.ts\",\"script.d.ts\",\"module.ts\",\"other.ts\"]}",
+  "files": [
+   ["main.ts","import { Directive } from '@angular/core';\nimport { REEXPORTED } from './other';\nimport A = Intl.NAME; import B = Intl.Kind; import C = Reflect.KEY; import D = CSS.NAME;\nimport E = Intl.Inner.make; import F = REEXPORTED;\ndeclare const TYPES: [typeof Intl.NAME, typeof Reflect.KEY];\n@Directive({ selector: A as any }) export class Of0 {}\n@Directive({ selector: B.A as any }) export class Of1 {}\n@Directive({ selector: C as any }) export class Of2 {}\n@Directive({ selector: D as any }) export class Of3 {}\n@Directive({ selector: [A, B, C, D, E, F] as any }) export class Of4 {}\n@Directive({ selector: TYPES[0] as any }) export class Of5 {}\n@Directive({ selector: TYPES[1] as any }) export class Of6 {}\n@Directive({ selector: [TYPES] as any }) export class Of7 {}\n@Directive({ selector: Intl.NAME as any }) export class Of8 {}\n"],
+   ["script.d.ts","declare namespace Intl {\n  const NAME = 'intl';\n  enum Kind { A = 'kind' }\n  namespace Inner { function make(): void; }\n}\ndeclare namespace CSS { const NAME = 'css'; }\n"],
+   ["module.ts","export {};\ndeclare global { namespace Reflect { const KEY = 'key'; } }\n"],
+   ["other.ts","export import REEXPORTED = Intl.Inner;\n"]
+  ],
+  "reports": [
+    {
+     "from": "19.0.5",
+     "to": "21.0.0",
+     "diagnostics": [
+      {"code":"NG1010","category":"Error","file":"/main.ts","span":[360,10],"message":"selector must be a string\n  Value is of type 'Kind'."},
+      {"code":"NG1010","category":"Error","file":"/main.ts","span":[527,25],"message":"selector must be a string\n  Value is of type '[string, object, string, string, make, Inner]'."},
+      {"code":"NG1010","category":"Error","file":"/main.ts","span":[599,15],"message":"selector must be a string\n  Value could not be determined statically.","related":[{"code":0,"category":"Message","file":"/main.ts","span":[599,8],"message":"Unable to evaluate this expression statically."},{"code":0,"category":"Message","file":"/main.ts","span":[243,16],"message":"Unable to evaluate statically."}]},
+      {"code":"NG1010","category":"Error","file":"/main.ts","span":[661,15],"message":"selector must be a string\n  Value could not be determined statically.","related":[{"code":0,"category":"Message","file":"/main.ts","span":[661,8],"message":"Unable to evaluate this expression statically."},{"code":0,"category":"Message","file":"/main.ts","span":[261,18],"message":"Unable to evaluate statically."}]},
+      {"code":"NG1010","category":"Error","file":"/main.ts","span":[723,14],"message":"selector must be a string\n  Value is of type '[Array]'."},
+      {"code":"NG1010","category":"Error","file":"/main.ts","span":[784,16],"message":"selector must be a string\n  Value could not be determined statically.","related":[{"code":0,"category":"Message","file":"/main.ts","span":[784,9],"message":"Unable to evaluate statically."}]}
+     ]
+    },
+    {
+     "from": "21.0.9",
+     "to": "22.3.4",
+     "diagnostics": [
+      {"code":"NG1010","category":"Error","file":"/main.ts","span":[360,10],"message":"selector must be a string\n  Value is of type 'Kind'."},
+      {"code":"NG1010","category":"Error","file":"/main.ts","span":[527,25],"message":"selector must be a string\n  Value is of type '[string, object, string, string, make, Inner]'."},
+      {"code":"NG1010","category":"Error","file":"/main.ts","span":[723,14],"message":"selector must be a string\n  Value is of type '[Array]'."},
+      {"code":"NG1010","category":"Error","file":"/main.ts","span":[784,16],"message":"selector must be a string\n  Value could not be determined statically.","related":[{"code":0,"category":"Message","file":"/main.ts","span":[784,9],"message":"Unable to evaluate statically."}]}
+     ]
+    }
+   ]
+ },
+ {
   "name": "classes of global and ambient declarations",
   "changes": [],
   "tsconfig": "{\"compilerOptions\":{\"target\":\"es2022\",\"module\":\"es2022\",\"moduleResolution\":\"bundler\",\"strict\":true,\"noLib\":true,\"experimentalDecorators\":true,\"types\":[]},\"angularCompilerOptions\":{\"strictTemplates\":true},\"files\":[\"lib.d.ts\",\"main.ts\",\"global.d.ts\",\"script.d.ts\",\"widgets.d.ts\"]}",

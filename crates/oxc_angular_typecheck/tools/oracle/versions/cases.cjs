@@ -2368,6 +2368,38 @@ declare global { namespace Global { const C = 'c'; } }
     },
   },
   {
+    name: 'namespaces of the libraries of TypeScript',
+    changes: [],
+    files: {
+      ...values(
+        [
+          'A',
+          'B.A',
+          'C',
+          'D',
+          '[A, B, C, D, E, F]',
+          'TYPES[0]',
+          'TYPES[1]',
+          '[TYPES]',
+          'Intl.NAME',
+        ],
+        "import { REEXPORTED } from './other';\n" +
+          'import A = Intl.NAME; import B = Intl.Kind; import C = Reflect.KEY; import D = CSS.NAME;\n' +
+          'import E = Intl.Inner.make; import F = REEXPORTED;\n' +
+          'declare const TYPES: [typeof Intl.NAME, typeof Reflect.KEY];',
+      ),
+      'script.d.ts': `declare namespace Intl {
+  const NAME = 'intl';
+  enum Kind { A = 'kind' }
+  namespace Inner { function make(): void; }
+}
+declare namespace CSS { const NAME = 'css'; }
+`,
+      'module.ts': "export {};\ndeclare global { namespace Reflect { const KEY = 'key'; } }\n",
+      'other.ts': 'export import REEXPORTED = Intl.Inner;\n',
+    },
+  },
+  {
     name: 'classes of global and ambient declarations',
     changes: [],
     files: {

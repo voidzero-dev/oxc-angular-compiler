@@ -29,7 +29,7 @@ use rustc_hash::{FxHashMap, FxHashSet};
 use super::declarations::parameter_type;
 use super::names::{
     AliasTarget, Bound, CORE, ElementKey, Meaning, Names, ScopeId, StaticNode, add_names,
-    path_to_binding, static_members, unknown_root,
+    path_to_binding, static_members, unknown_qualifier, unknown_root,
 };
 use crate::operators::{self, Entries, Evaluated as _, Operand, Outcome};
 use crate::record::{
@@ -1395,7 +1395,18 @@ impl<'n, 'f, 'a> Interpreter<'n, 'f, 'a> {
                 if let Some(blocks) = self.names.namespace(&entity.left, context.scope) {
                     return Some(self.declared_in(member, &blocks, context));
                 }
-                match self.entity(&entity.left, context)? {
+                let object = match &entity.left {
+                    TSTypeName::IdentifierReference(id)
+                        if matches!(
+                            self.names.value(context.scope, &id.name),
+                            Meaning::Unknown
+                        ) =>
+                    {
+                        Value::reference(unknown_qualifier(&id.name), context.container)
+                    }
+                    left => self.entity(left, context)?,
+                };
+                match object {
                     Value::Reference(object) => Some(self.member_of(*object, member, context)),
                     _ => None,
                 }

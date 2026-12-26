@@ -127,6 +127,14 @@ impl Meaning<'_> {
             Self::Bound(..) | Self::Parameter => None,
         }
     }
+
+    /// The same for a name with something after it.
+    fn qualifier(&self, name: &str) -> Option<Root> {
+        match self {
+            Self::Unknown => Some(unknown_qualifier(name)).filter(Root::is_open),
+            _ => self.root(name),
+        }
+    }
 }
 
 /// The namespace that a statement declares.
@@ -147,6 +155,16 @@ pub fn namespace_declaration<'s>(
 /// declarations of their names, whatever other files declare.
 pub fn unknown_root(name: &str) -> Root {
     if name == "undefined" || name == "globalThis" || is_library_global(name) {
+        Root::Global(Name::from(name))
+    } else {
+        Root::Ambient(Name::from(name))
+    }
+}
+
+/// The same for a name with something after it: other files can add to a namespace of the libraries,
+/// such as `Intl`.
+pub fn unknown_qualifier(name: &str) -> Root {
+    if name == "undefined" || name == "globalThis" {
         Root::Global(Name::from(name))
     } else {
         Root::Ambient(Name::from(name))
@@ -609,7 +627,7 @@ impl<'f, 'a> Names<'f, 'a> {
             TSTypeName::IdentifierReference(id) => match self.value(scope, &id.name) {
                 Meaning::Bound(scope, Bound::Alias(import)) => match &import.module_reference {
                     TSModuleReference::IdentifierReference(id) => {
-                        let root = self.value(scope, &id.name).root(&id.name)?;
+                        let root = self.value(scope, &id.name).qualifier(&id.name)?;
                         return Some((root, Vec::new()));
                     }
                     TSModuleReference::QualifiedName(entity) => {
@@ -621,7 +639,7 @@ impl<'f, 'a> Names<'f, 'a> {
                     self.namespace_named(&id.name, ScopeId::FILE, depth)?;
                     return Some((Root::Declaration(Name::from(id.name.as_str())), Vec::new()));
                 }
-                meaning => return Some((meaning.root(&id.name)?, Vec::new())),
+                meaning => return Some((meaning.qualifier(&id.name)?, Vec::new())),
             },
             TSTypeName::QualifiedName(entity) => {
                 (self.foreign_entity(&entity.left, scope, depth + 1)?, &entity.right)
@@ -652,7 +670,7 @@ impl<'f, 'a> Names<'f, 'a> {
         }
         path.reverse();
         let Expression::Identifier(id) = object else { return None };
-        let root = self.value(ScopeId::FILE, &id.name).root(&id.name)?;
+        let root = self.value(ScopeId::FILE, &id.name).qualifier(&id.name)?;
         Some(AliasTarget::Symbol(SymbolRef { root, path: path.into_boxed_slice() }))
     }
 

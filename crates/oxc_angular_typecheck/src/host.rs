@@ -102,7 +102,12 @@ impl Host for ProgramHost {
                     let end = source.utf16(node.end().source_offset()?);
                     Some(SourceRange { start: source.utf16(start), end })
                 };
-                Some(GlobalValue { declaration: range(declaration)?, name: range(id)?, path })
+                Some(GlobalValue {
+                    declaration: range(declaration)?,
+                    name: range(id)?,
+                    path,
+                    is_namespace: declaration.kind() == Kind::ModuleDeclaration,
+                })
             })
         })
     }

@@ -1191,7 +1191,10 @@ impl<'a> Declarations<'a> {
         let mut name = *head;
         let mut block = from.and_then(|from| self.declaring_block(from, name));
         if block.is_none() && !self.declares(name) {
-            let is_global = !is_es_global(name) && !self.unread.contains(name);
+            // Other files can add to a namespace of the libraries, such as `Intl`.
+            let is_known =
+                matches!(name, "undefined" | "globalThis") || rest.is_empty() && is_es_global(name);
+            let is_global = !is_known && !self.unread.contains(name);
             if is_global || self.imports.contains_key(name) {
                 return Some((name, rest.to_vec()));
             }

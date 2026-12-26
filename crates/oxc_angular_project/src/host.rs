@@ -17,6 +17,8 @@ pub struct GlobalValue {
     pub declaration: SourceRange,
     /// Its name.
     pub name: SourceRange,
+    /// Whether it is a namespace, such as `Intl`.
+    pub is_namespace: bool,
 }
 
 /// A name that files declare for all others, see [`Host::global_name`].
