@@ -19,7 +19,17 @@ pub struct GlobalValue {
     pub name: SourceRange,
 }
 
-/// What declares a name for all files, see [`Host::global_declaration`].
+/// A name that files declare for all others, see [`Host::global_name`].
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct GlobalName {
+    /// What declares its value: of more than one declaration the one that TypeScript takes
+    /// (`valueDeclaration`). If it is only a type, the first one.
+    pub declaration: GlobalDeclaration,
+    /// Where a namespace of the name is declared, but for the libraries of TypeScript.
+    pub namespaces: Vec<DeclaringFile>,
+}
+
+/// What declares a global name.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub enum GlobalDeclaration {
     /// The host does not know it.
@@ -29,18 +39,22 @@ pub enum GlobalDeclaration {
     Nowhere,
     /// A library of TypeScript. The project does not read these.
     Library,
-    /// A file, at its top level or in a `declare global`.
-    File {
-        /// The file.
-        path: String,
-        /// The place of the block in the file, see [`AmbientModule::block`].
-        block: Option<u32>,
-    },
+    /// A file.
+    File(DeclaringFile),
     /// The `export as namespace` of a file, which is all of it.
     Module {
         /// The file.
         path: String,
     },
+}
+
+/// A file with a global declaration at its top level or in a `declare global`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DeclaringFile {
+    /// The file.
+    pub path: String,
+    /// The place of the `declare global` in the file, see [`AmbientModule::block`].
+    pub block: Option<u32>,
 }
 
 /// A `declare module 'name'`, see [`Host::ambient_modules`].
@@ -95,12 +109,11 @@ pub trait Host: Send + Sync {
         None
     }
 
-    /// What declares a global value: of more than one declaration the one that TypeScript takes
-    /// (`valueDeclaration`).
+    /// What declares a global name.
     ///
     /// The project only asks for a name that a decorator needs, once, and again in each update.
-    fn global_declaration(&self, _name: &str) -> GlobalDeclaration {
-        GlobalDeclaration::Unknown
+    fn global_name(&self, _name: &str) -> GlobalName {
+        GlobalName::default()
     }
 
     /// All `declare module 'name'` of the files, in the order of the program.

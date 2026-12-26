@@ -1285,7 +1285,10 @@ impl<'n, 'f, 'a> Interpreter<'n, 'f, 'a> {
                     if let Some(Value::Reference(referenced)) = &mut value
                         && !referenced.symbol.path.is_empty()
                         && match &referenced.symbol.root {
-                            Root::Import(import) => self.names.imported(*import).1.is_some(),
+                            Root::Import(import) => {
+                                referenced.symbol.path.len() > 1
+                                    || self.names.imported(*import).1.is_some()
+                            }
                             Root::Ambient(_) => true,
                             _ => false,
                         }

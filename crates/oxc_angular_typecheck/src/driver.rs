@@ -13,7 +13,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use oxc_angular_compiler::AngularVersion;
-use oxc_angular_project::host::{AmbientModule, GlobalDeclaration, GlobalValue, Host};
+use oxc_angular_project::host::{AmbientModule, GlobalName, GlobalValue, Host};
 use oxc_angular_project::ids::FileId;
 use oxc_angular_project::options::Options as ProjectOptions;
 use oxc_angular_project::project::{FileChanges, Project};
@@ -115,8 +115,8 @@ impl Host for ProjectHost {
         self.program.global(name)
     }
 
-    fn global_declaration(&self, name: &str) -> GlobalDeclaration {
-        self.program.global_declaration(name)
+    fn global_name(&self, name: &str) -> GlobalName {
+        self.program.global_name(name)
     }
 
     fn ambient_modules(&self) -> Vec<AmbientModule> {

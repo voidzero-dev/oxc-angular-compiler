@@ -1088,11 +1088,10 @@ impl Frame<'_, '_, '_, '_> {
         let program = self.names.file.program;
         let context = Context { scope: ScopeId::FILE, parameters: None, owner };
         let declarations = &self.explainer.project.record(self.file)?.declarations;
-        let mut path = path_to(declarations, declaration).unwrap_or_else(|| vec![name]);
+        let path = path_to(declarations, declaration).unwrap_or_else(|| vec![name]);
         if path.len() > 1 {
-            if path[0] == "export=" {
-                path[0] = self.exported()?;
-            }
+            // A namespace that is merged with a class.
+            let path = path.iter().map(|name| name.trim_end_matches('.')).collect::<Vec<_>>();
             let (scope, name) = self.names.member(&path)?;
             return Some(self.declared(name, program.span, &Context { scope, ..context }));
         }
@@ -1127,15 +1126,6 @@ impl Frame<'_, '_, '_, '_> {
                 self.reference(name, span, span, &context)
             }
         })
-    }
-
-    /// The name in an `export = name` of the file.
-    fn exported(&self) -> Option<&str> {
-        let exported = self.names.body.iter().find_map(|statement| match statement {
-            Statement::TSExportAssignment(export) => export.expression.get_identifier_reference(),
-            _ => None,
-        });
-        exported.map(|id| id.name.as_str())
     }
 
     /// The value of a declaration in the scope of the context. `span` is what leads to it.

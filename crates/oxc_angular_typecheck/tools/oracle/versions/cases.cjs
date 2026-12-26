@@ -2057,6 +2057,50 @@ export declare const inner: typeof names.inner.X;
     },
   },
   {
+    name: 'namespaces with the name of something else',
+    changes: [],
+    files: {
+      ...values(
+        [
+          'A',
+          '[A, B, C, D, E]',
+          '[Inner.G]',
+          '[F, H, I, J]',
+          'K',
+          'L',
+          '[Kind.A, Class.own]',
+          '[Typed.Class]',
+          '[Typed]',
+        ],
+        "import { Class, Kind, Parts, make } from './own';\n" +
+          "import * as Typed from './types';\n" +
+          'import A = Class.NAME; import B = make.NAME; import C = Kind.NAME;\n' +
+          'import D = Class.Inner.NAME; import E = make.object; import Inner = Class.Inner;\n' +
+          'import F = Typed.Class.NAME; import H = Typed.make.NAME; import I = Typed.Kind.NAME;\n' +
+          'import J = Typed.make.inner; import K = Parts.Both.A; import L = Parts.Both.B;',
+      ),
+      'own.ts': `export class Class { static own = 'own'; }
+export namespace Class {
+  export const NAME = 'class';
+  export namespace Inner { export const NAME = 'inner'; export class G {} }
+}
+export function make() { return 1; }
+export namespace make { export const NAME = 'make'; export const object = { a: 'a' }; }
+export enum Kind { A = 'a' }
+export namespace Kind { export const NAME = 'kind'; }
+export namespace Parts { export namespace Both { export const A = 'a'; } }
+export namespace Parts { export namespace Both { export const B = 'b'; } }
+`,
+      'types.d.ts': `export declare class Class {}
+export declare namespace Class { const NAME = 'class'; }
+export declare function make(): void;
+export declare namespace make { const NAME = 'make'; function inner(): void; }
+export declare enum Kind { A = 'a' }
+export declare namespace Kind { const NAME = 'kind'; }
+`,
+    },
+  },
+  {
     name: 'global values of declaration files',
     changes: [],
     options: { compilerOptions: { skipLibCheck: true } },
@@ -2277,6 +2321,50 @@ declare module './index' { const INDEX = 'index'; }
 declare module 'ambient' { const MORE = 'more'; }
 `,
       'ambient.d.ts': "declare module 'ambient' { const AMBIENT = 'ambient'; }\n",
+    },
+  },
+  {
+    name: 'namespaces that more than one file declares',
+    changes: [],
+    files: {
+      ...values(
+        ['A', 'B', 'C', '[D, E, F]', '[G, H, I]', '[J, K, L]', 'TYPES[0]', '[TYPES]'],
+        "import { make, Class, Space } from 'ambient';\n" +
+          "import { Own, own } from './own';\n" +
+          'import A = Global.A; import B = Global.B; import C = Global.C; import D = Global.Inner.D;\n' +
+          'import E = globalMake.E; import F = GlobalKind.F; import G = Space.G;\n' +
+          'import H = make.H; import I = Class.I; import J = Own.J; import K = own.K;\n' +
+          'import L = Global.Inner.L;\n' +
+          'declare const TYPES: [typeof Global.B, typeof Global.Inner.D, typeof Space.G, typeof make.H];',
+      ),
+      'first.d.ts': `declare namespace Global { const A = 'a'; namespace Inner { const L = 'l'; } }
+declare function globalMake(): void;
+declare enum GlobalKind { A }
+declare module 'ambient' {
+  export namespace Space { const A = 'a'; }
+  export function make(): void;
+  export class Class {}
+}
+`,
+      'second.d.ts': `declare namespace Global { const B = 'b'; namespace Inner { const D = 'd'; } }
+declare namespace globalMake { const E = 'e'; }
+declare namespace GlobalKind { const F = 'f'; }
+declare module 'ambient' {
+  export namespace Space { const G = 'g'; }
+  export namespace make { const H = 'h'; }
+  export namespace Class { const I = 'i'; }
+}
+`,
+      'own.ts': `export namespace Own { export const A = 'a'; }
+export function own() {}
+`,
+      'added.ts': `import './own';
+declare module './own' {
+  namespace Own { const J = 'j'; }
+  namespace own { const K = 'k'; }
+}
+declare global { namespace Global { const C = 'c'; } }
+`,
     },
   },
   {

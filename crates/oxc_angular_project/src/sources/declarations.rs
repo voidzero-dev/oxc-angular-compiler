@@ -17,14 +17,14 @@ use rustc_hash::FxHashSet;
 use super::injection::constructor;
 use super::names::{
     AliasTarget, Bound, ClassNode, Declared, MAX_ALIASES, Meaning, Names, ScopeId, StaticNode,
-    add_names, entity_name, export_name, local_name, static_members,
+    add_names, entity_name, export_name, local_name, namespace_declaration, static_members,
 };
 use super::types::{TypeScope, print_type, type_parameters};
 use super::values::Interpreter;
 use crate::record::{
     BaseClass, ClassPlace, ClassRecord, Constructor, Declaration, DeclarationKind, Entity, Export,
     ExportTarget, FileRecord, FunctionRecord, Local, Name, Returned, Root, StaticMember, SymbolRef,
-    TransformParameter, Value,
+    TransformParameter, Value, merged_namespace,
 };
 
 /// Reads everything of a file but the metadata of its classes. For that, `read_metadata` gets each
@@ -52,7 +52,7 @@ pub fn read_names<'a>(
         })
         .chain(std::mem::take(&mut exports.properties))
         .collect::<Vec<_>>();
-    declarations.extend(reader.members_of_exported(&exports.named));
+    declarations.extend(reader.merged_namespaces(&[ScopeId::FILE]));
     declarations.sort_unstable_by(|a, b| a.name.as_str().cmp(b.name.as_str()));
     let classes = names.classes.iter().map(|node| {
         let mut class = reader.class(node);
@@ -485,14 +485,16 @@ impl<'a> Reader<'_, '_, '_, 'a> {
                 None => DeclarationKind::Variable(self.values.evaluate_constant(expression, scope)),
             },
             Some(Bound::UnnamedClass(_)) => DeclarationKind::Type,
-            Some(Bound::Namespace(_)) | None => {
-                let blocks = self.names.namespace_blocks(scope, name);
-                if blocks.is_empty() {
-                    DeclarationKind::Type
-                } else {
-                    DeclarationKind::Namespace(self.namespace(&blocks))
-                }
-            }
+            Some(Bound::Namespace(_)) | None => self.namespace_or_type(name, &[scope]),
+        }
+    }
+
+    fn namespace_or_type(&self, name: &str, scopes: &[ScopeId]) -> DeclarationKind {
+        let blocks = self.names.all_namespace_blocks(scopes, name);
+        if blocks.is_empty() {
+            DeclarationKind::Type
+        } else {
+            DeclarationKind::Namespace(self.namespace(&blocks))
         }
     }
 
@@ -582,18 +584,28 @@ impl<'a> Reader<'_, '_, '_, 'a> {
         }
     }
 
-    /// What a file with an `export = X` also exports if there is a namespace with the name of a class
-    /// or function `X`.
-    fn members_of_exported(&self, exports: &[Export]) -> Option<Declaration> {
-        let exported = exports.iter().find(|export| export.name == "export=")?;
-        let ExportTarget::Local(name) = &exported.target else { return None };
-        let declared = self.names.bindings(ScopeId::FILE).get(name.as_str())?;
-        if !matches!(declared.value, Some(Bound::Class(_) | Bound::Function { .. })) {
-            return None;
+    /// The namespaces in the parts of a scope that have the name of something else there, by the name
+    /// that the record has for them.
+    fn merged_namespaces(&self, scopes: &[ScopeId]) -> Vec<Declaration> {
+        let mut names = Vec::new();
+        for statement in scopes.iter().flat_map(|scope| self.names.statements(*scope)) {
+            if let Some(namespace) = namespace_declaration(statement) {
+                let name = namespace.id.name.as_str();
+                let mut values =
+                    scopes.iter().filter_map(|scope| self.names.bindings(*scope).get(name)?.value);
+                let is_other =
+                    values.any(|it| !matches!(it, Bound::Namespace(_) | Bound::Alias(_)));
+                if is_other && !names.contains(&name) {
+                    names.push(name);
+                }
+            }
         }
-        let blocks = self.names.namespace_blocks(ScopeId::FILE, name);
-        let members = || DeclarationKind::Namespace(self.namespace(&blocks));
-        (!blocks.is_empty()).then(|| Declaration { name: Name::from("export="), kind: members() })
+        let namespace = |name| self.namespace(&self.names.all_namespace_blocks(scopes, name));
+        let namespaces = names.into_iter().map(|name| Declaration {
+            name: merged_namespace(name),
+            kind: DeclarationKind::Namespace(namespace(name)),
+        });
+        namespaces.collect()
     }
 
     /// What a namespace exports.
@@ -607,6 +619,10 @@ impl<'a> Reader<'_, '_, '_, 'a> {
                     return;
                 }
                 let kind = match bindings.get(local) {
+                    // Each block of the namespace can have a block of this one.
+                    Some(Declared { value: Some(Bound::Namespace(_)) | None, .. }) => {
+                        self.namespace_or_type(local, blocks)
+                    }
                     Some(declared) => self.declaration(local, declared, scope, true),
                     None => self.outer_declaration(local, scope),
                 };
@@ -634,6 +650,7 @@ impl<'a> Reader<'_, '_, '_, 'a> {
                 }
             }
         }
+        declarations.extend(self.merged_namespaces(blocks));
         declarations.sort_unstable_by(|a, b| a.name.as_str().cmp(b.name.as_str()));
         declarations.into_boxed_slice()
     }

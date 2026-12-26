@@ -124,7 +124,8 @@ pub struct FileRecord {
     /// The modules of the `export * from`, as places in `modules`.
     pub star_exports: Box<[u32]>,
     /// What the file declares at its top level, sorted by name. A name has one entry: that of its
-    /// value, if it is a value and a type.
+    /// value, if it is a value and a type. The namespace that belongs to something else with its name
+    /// has one of its own, see [`merged_namespace`].
     pub declarations: Box<[Declaration]>,
     /// The classes with a name, also those that are not at the top level, in the order of the
     /// text. Also those without a decorator: they are base classes, and get listed where they do
@@ -206,6 +207,12 @@ pub enum ExportTarget {
     },
     /// This file as a whole: the default export of a JSON file.
     File,
+}
+
+/// The name that the record has for the namespace of a class, function or enum, which TypeScript
+/// merges with that: no declaration has a name with a dot.
+pub fn merged_namespace(name: &str) -> Name {
+    Name::from(format!("{name}."))
 }
 
 /// Something declared at the top level of a file or of a namespace.

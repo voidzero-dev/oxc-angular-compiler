@@ -129,6 +129,20 @@ impl Meaning<'_> {
     }
 }
 
+/// The namespace that a statement declares.
+pub fn namespace_declaration<'s>(
+    statement: &'s Statement<'_>,
+) -> Option<&'s TSNamespaceDeclaration<'s>> {
+    match statement {
+        Statement::TSNamespaceDeclaration(namespace) => Some(namespace),
+        Statement::ExportDeclaration(export) => match &export.declaration {
+            DeclarationNode::TSNamespaceDeclaration(namespace) => Some(namespace),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
 /// What a name is that the file does not have. The libraries of TypeScript have the first
 /// declarations of their names, whatever other files declare.
 pub fn unknown_root(name: &str) -> Root {
@@ -400,23 +414,14 @@ impl<'f, 'a> Names<'f, 'a> {
 
     /// The blocks of a namespace, which can have more than one.
     pub fn namespace_blocks(&self, scope: ScopeId, name: &str) -> Vec<ScopeId> {
-        let mut blocks = Vec::new();
-        for statement in self.statements(scope) {
-            let declaration = match statement {
-                Statement::TSNamespaceDeclaration(namespace) => Some(&**namespace),
-                Statement::ExportDeclaration(export) => match &export.declaration {
-                    DeclarationNode::TSNamespaceDeclaration(namespace) => Some(&**namespace),
-                    _ => None,
-                },
-                _ => None,
-            };
-            if let Some(namespace) = declaration.filter(|n| n.id.name == name)
-                && let Some(block) = self.namespace_block(namespace)
-            {
-                blocks.push(block);
-            }
-        }
-        blocks
+        let declarations = self.statements(scope).iter().filter_map(namespace_declaration);
+        let namespaces = declarations.filter(|namespace| namespace.id.name == name);
+        namespaces.filter_map(|namespace| self.namespace_block(namespace)).collect()
+    }
+
+    /// The same for a name in the blocks of a namespace, each of which can have some.
+    pub fn all_namespace_blocks(&self, scopes: &[ScopeId], name: &str) -> Vec<ScopeId> {
+        scopes.iter().flat_map(|scope| self.namespace_blocks(*scope, name)).collect()
     }
 
     /// The blocks of the namespace that a name with its qualifiers is, if the file declares it.
@@ -434,11 +439,21 @@ impl<'f, 'a> Names<'f, 'a> {
             TSTypeName::IdentifierReference(id) => self.namespace_named(&id.name, scope, depth),
             TSTypeName::QualifiedName(entity) => {
                 let blocks = self.namespace_at(&entity.left, scope, depth + 1)?;
-                let name = entity.right.name.as_str();
-                blocks.iter().find_map(|block| self.namespace_in(name, *block, depth))
+                self.namespace_in_blocks(&entity.right.name, &blocks, depth)
             }
             TSTypeName::ThisExpression(_) => None,
         }
+    }
+
+    /// The blocks of a namespace that is a member of another one.
+    fn namespace_in_blocks(
+        &self,
+        name: &str,
+        blocks: &[ScopeId],
+        depth: u32,
+    ) -> Option<Vec<ScopeId>> {
+        let blocks = blocks.iter().filter_map(|block| self.namespace_in(name, *block, depth));
+        Some(blocks.flatten().collect::<Vec<_>>()).filter(|blocks| !blocks.is_empty())
     }
 
     fn namespace_named(&self, name: &str, scope: ScopeId, depth: u32) -> Option<Vec<ScopeId>> {
@@ -458,8 +473,7 @@ impl<'f, 'a> Names<'f, 'a> {
                 }
                 TSModuleReference::QualifiedName(entity) => {
                     let blocks = self.namespace_at(&entity.left, scope, depth + 1)?;
-                    let name = entity.right.name.as_str();
-                    blocks.iter().flat_map(|block| self.namespace_blocks(*block, name)).collect()
+                    self.all_namespace_blocks(&blocks, &entity.right.name)
                 }
                 TSModuleReference::ExternalModuleReference(_) => return None,
             },
@@ -495,9 +509,9 @@ impl<'f, 'a> Names<'f, 'a> {
     {
         let [namespace, inner @ .., name] = path else { return None };
         let outer = self.namespace_in(namespace, ScopeId::FILE, 0)?;
-        let blocks = inner.iter().try_fold(outer, |blocks, name| {
-            blocks.iter().find_map(|block| self.namespace_in(name, *block, 0))
-        })?;
+        let mut inner = inner.iter();
+        let blocks =
+            inner.try_fold(outer, |blocks, name| self.namespace_in_blocks(name, &blocks, 0))?;
         self.member_of_namespace(name, &blocks)
     }
 
@@ -571,8 +585,8 @@ impl<'f, 'a> Names<'f, 'a> {
         'a: 'n,
     {
         let name = entity.right.name.as_str();
-        if let Some(blocks) = self.namespace(&entity.left, scope) {
-            let (scope, name) = self.member_of_namespace(name, &blocks)?;
+        let blocks = self.namespace(&entity.left, scope).unwrap_or_default();
+        if let Some((scope, name)) = self.member_of_namespace(name, &blocks) {
             return Some(AliasTarget::Name(scope, name));
         }
         let (root, mut path) = self.foreign_entity(&entity.left, scope, 0)?;
@@ -581,7 +595,7 @@ impl<'f, 'a> Names<'f, 'a> {
     }
 
     /// The import or the name of another file that a name with its qualifiers starts with, and what is
-    /// read from it.
+    /// read from it. Also a namespace of the file, since others can add something to that.
     fn foreign_entity(
         &self,
         name: &TSTypeName<'_>,
@@ -603,6 +617,10 @@ impl<'f, 'a> Names<'f, 'a> {
                     }
                     TSModuleReference::ExternalModuleReference(_) => return None,
                 },
+                Meaning::Bound(ScopeId::FILE, _) => {
+                    self.namespace_named(&id.name, ScopeId::FILE, depth)?;
+                    return Some((Root::Declaration(Name::from(id.name.as_str())), Vec::new()));
+                }
                 meaning => return Some((meaning.root(&id.name)?, Vec::new())),
             },
             TSTypeName::QualifiedName(entity) => {
@@ -644,8 +662,7 @@ impl<'f, 'a> Names<'f, 'a> {
             Expression::Identifier(id) => self.namespace_named(&id.name, ScopeId::FILE, 0),
             Expression::StaticMemberExpression(member) => {
                 let blocks = self.namespace_of(&member.object)?;
-                let name = member.property.name.as_str();
-                blocks.iter().find_map(|block| self.namespace_in(name, *block, 0))
+                self.namespace_in_blocks(&member.property.name, &blocks, 0)
             }
             _ => None,
         }

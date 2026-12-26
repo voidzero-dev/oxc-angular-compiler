@@ -5615,6 +5615,30 @@
    ]
  },
  {
+  "name": "namespaces with the name of something else",
+  "changes": [],
+  "tsconfig": "{\"compilerOptions\":{\"target\":\"es2022\",\"module\":\"es2022\",\"moduleResolution\":\"bundler\",\"strict\":true,\"noLib\":true,\"experimentalDecorators\":true,\"types\":[]},\"angularCompilerOptions\":{\"strictTemplates\":true},\"files\":[\"lib.d.ts\",\"main.ts\",\"own.ts\",\"types.d.ts\"]}",
+  "files": [
+   ["main.ts","import { Directive } from '@angular/core';\nimport { Class, Kind, Parts, make } from './own';\nimport * as Typed from './types';\nimport A = Class.NAME; import B = make.NAME; import C = Kind.NAME;\nimport D = Class.Inner.NAME; import E = make.object; import Inner = Class.Inner;\nimport F = Typed.Class.NAME; import H = Typed.make.NAME; import I = Typed.Kind.NAME;\nimport J = Typed.make.inner; import K = Parts.Both.A; import L = Parts.Both.B;\n@Directive({ selector: A as any }) export class Of0 {}\n@Directive({ selector: [A, B, C, D, E] as any }) export class Of1 {}\n@Directive({ selector: [Inner.G] as any }) export class Of2 {}\n@Directive({ selector: [F, H, I, J] as any }) export class Of3 {}\n@Directive({ selector: K as any }) export class Of4 {}\n@Directive({ selector: L as any }) export class Of5 {}\n@Directive({ selector: [Kind.A, Class.own] as any }) export class Of6 {}\n@Directive({ selector: [Typed.Class] as any }) export class Of7 {}\n@Directive({ selector: [Typed] as any }) export class Of8 {}\n"],
+   ["own.ts","export class Class { static own = 'own'; }\nexport namespace Class {\n  export const NAME = 'class';\n  export namespace Inner { export const NAME = 'inner'; export class G {} }\n}\nexport function make() { return 1; }\nexport namespace make { export const NAME = 'make'; export const object = { a: 'a' }; }\nexport enum Kind { A = 'a' }\nexport namespace Kind { export const NAME = 'kind'; }\nexport namespace Parts { export namespace Both { export const A = 'a'; } }\nexport namespace Parts { export namespace Both { export const B = 'b'; } }\n"],
+   ["types.d.ts","export declare class Class {}\nexport declare namespace Class { const NAME = 'class'; }\nexport declare function make(): void;\nexport declare namespace make { const NAME = 'make'; function inner(): void; }\nexport declare enum Kind { A = 'a' }\nexport declare namespace Kind { const NAME = 'kind'; }\n"]
+  ],
+  "reports": [
+    {
+     "from": "19.0.5",
+     "to": "22.3.4",
+     "diagnostics": [
+      {"code":"NG1010","category":"Error","file":"/main.ts","span":[517,22],"message":"selector must be a string\n  Value is of type '[string, string, string, string, object]'."},
+      {"code":"NG1010","category":"Error","file":"/main.ts","span":[586,16],"message":"selector must be a string\n  Value is of type '[(not statically analyzable)]'."},
+      {"code":"NG1010","category":"Error","file":"/main.ts","span":[649,19],"message":"selector must be a string\n  Value is of type '[string, string, string, inner]'."},
+      {"code":"NG1010","category":"Error","file":"/main.ts","span":[825,26],"message":"selector must be a string\n  Value is of type '[Kind, string]'."},
+      {"code":"NG1010","category":"Error","file":"/main.ts","span":[898,20],"message":"selector must be a string\n  Value is of type '[Class]'."},
+      {"code":"NG1010","category":"Error","file":"/main.ts","span":[965,14],"message":"selector must be a string\n  Value is of type '[(module)]'."}
+     ]
+    }
+   ]
+ },
+ {
   "name": "global values of declaration files",
   "changes": [],
   "tsconfig": "{\"compilerOptions\":{\"target\":\"es2022\",\"module\":\"es2022\",\"moduleResolution\":\"bundler\",\"strict\":true,\"noLib\":true,\"experimentalDecorators\":true,\"types\":[],\"skipLibCheck\":true},\"angularCompilerOptions\":{\"strictTemplates\":true},\"files\":[\"lib.d.ts\",\"main.ts\",\"first.d.ts\",\"second.d.ts\"]}",
@@ -5747,6 +5771,41 @@
       {"code":"NG1010","category":"Error","file":"/main.ts","span":[584,17],"message":"selector must be a string\n  Value is of type '{ OWN: string; Class: Class; Kind: object; more: more; ADDED: string; OTHER: undefined; Both: object }'."},
       {"code":"NG1010","category":"Error","file":"/main.ts","span":[648,22],"message":"selector must be a string\n  Value is of type '[string, string]'."},
       {"code":"NG1010","category":"Error","file":"/main.ts","span":[717,23],"message":"selector must be a string\n  Value is of type '[string, string]'."}
+     ]
+    }
+   ]
+ },
+ {
+  "name": "namespaces that more than one file declares",
+  "changes": [],
+  "tsconfig": "{\"compilerOptions\":{\"target\":\"es2022\",\"module\":\"es2022\",\"moduleResolution\":\"bundler\",\"strict\":true,\"noLib\":true,\"experimentalDecorators\":true,\"types\":[]},\"angularCompilerOptions\":{\"strictTemplates\":true},\"files\":[\"lib.d.ts\",\"main.ts\",\"first.d.ts\",\"second.d.ts\",\"own.ts\",\"added.ts\"]}",
+  "files": [
+   ["main.ts","import { Directive } from '@angular/core';\nimport { make, Class, Space } from 'ambient';\nimport { Own, own } from './own';\nimport A = Global.A; import B = Global.B; import C = Global.C; import D = Global.Inner.D;\nimport E = globalMake.E; import F = GlobalKind.F; import G = Space.G;\nimport H = make.H; import I = Class.I; import J = Own.J; import K = own.K;\nimport L = Global.Inner.L;\ndeclare const TYPES: [typeof Global.B, typeof Global.Inner.D, typeof Space.G, typeof make.H];\n@Directive({ selector: A as any }) export class Of0 {}\n@Directive({ selector: B as any }) export class Of1 {}\n@Directive({ selector: C as any }) export class Of2 {}\n@Directive({ selector: [D, E, F] as any }) export class Of3 {}\n@Directive({ selector: [G, H, I] as any }) export class Of4 {}\n@Directive({ selector: [J, K, L] as any }) export class Of5 {}\n@Directive({ selector: TYPES[0] as any }) export class Of6 {}\n@Directive({ selector: [TYPES] as any }) export class Of7 {}\n"],
+   ["first.d.ts","declare namespace Global { const A = 'a'; namespace Inner { const L = 'l'; } }\ndeclare function globalMake(): void;\ndeclare enum GlobalKind { A }\ndeclare module 'ambient' {\n  export namespace Space { const A = 'a'; }\n  export function make(): void;\n  export class Class {}\n}\n"],
+   ["second.d.ts","declare namespace Global { const B = 'b'; namespace Inner { const D = 'd'; } }\ndeclare namespace globalMake { const E = 'e'; }\ndeclare namespace GlobalKind { const F = 'f'; }\ndeclare module 'ambient' {\n  export namespace Space { const G = 'g'; }\n  export namespace make { const H = 'h'; }\n  export namespace Class { const I = 'i'; }\n}\n"],
+   ["own.ts","export namespace Own { export const A = 'a'; }\nexport function own() {}\n"],
+   ["added.ts","import './own';\ndeclare module './own' {\n  namespace Own { const J = 'j'; }\n  namespace own { const K = 'k'; }\n}\ndeclare global { namespace Global { const C = 'c'; } }\n"]
+  ],
+  "reports": [
+    {
+     "from": "19.0.5",
+     "to": "21.0.0",
+     "diagnostics": [
+      {"code":"NG1010","category":"Error","file":"/main.ts","span":[667,16],"message":"selector must be a string\n  Value is of type '[string, string, string]'."},
+      {"code":"NG1010","category":"Error","file":"/main.ts","span":[730,16],"message":"selector must be a string\n  Value is of type '[string, string, string]'."},
+      {"code":"NG1010","category":"Error","file":"/main.ts","span":[793,16],"message":"selector must be a string\n  Value is of type '[string, string, string]'."},
+      {"code":"NG1010","category":"Error","file":"/main.ts","span":[856,15],"message":"selector must be a string\n  Value could not be determined statically.","related":[{"code":0,"category":"Message","file":"/main.ts","span":[856,8],"message":"Unable to evaluate this expression statically."},{"code":0,"category":"Message","file":"/main.ts","span":[407,15],"message":"Unable to evaluate statically."}]},
+      {"code":"NG1010","category":"Error","file":"/main.ts","span":[918,14],"message":"selector must be a string\n  Value is of type '[Array]'."}
+     ]
+    },
+    {
+     "from": "21.0.9",
+     "to": "22.3.4",
+     "diagnostics": [
+      {"code":"NG1010","category":"Error","file":"/main.ts","span":[667,16],"message":"selector must be a string\n  Value is of type '[string, string, string]'."},
+      {"code":"NG1010","category":"Error","file":"/main.ts","span":[730,16],"message":"selector must be a string\n  Value is of type '[string, string, string]'."},
+      {"code":"NG1010","category":"Error","file":"/main.ts","span":[793,16],"message":"selector must be a string\n  Value is of type '[string, string, string]'."},
+      {"code":"NG1010","category":"Error","file":"/main.ts","span":[918,14],"message":"selector must be a string\n  Value is of type '[Array]'."}
      ]
     }
    ]

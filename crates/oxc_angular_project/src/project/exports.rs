@@ -39,11 +39,11 @@
 use rustc_hash::{FxHashMap, FxHashSet};
 
 use super::Project;
-use super::ambient::{Found, gives_way};
+use super::ambient::{Found, gives_way, is_value};
 use crate::ids::{ClassId, FileId};
 use crate::record::{
     Declaration, DeclarationKind, ExportTarget, FileRecord, Name, OwningModule, Root, StaticMember,
-    SymbolRef,
+    SymbolRef, merged_namespace,
 };
 use crate::reference::Owner;
 
@@ -108,6 +108,16 @@ pub enum SymbolKind<'p> {
     Module,
     /// A name that no file of the project declares.
     Global(&'p str),
+}
+
+/// What a member of a symbol is.
+enum Member<'p> {
+    /// There is no such member.
+    None,
+    /// Only the value of the symbol says it.
+    Value,
+    /// A declaration, and the others that TypeScript merges with it.
+    Symbol(Symbol<'p>, Vec<Symbol<'p>>),
 }
 
 /// What a file has by a name.
@@ -456,12 +466,14 @@ impl Project {
         symbol: &'p SymbolRef,
         visit: &mut dyn FnMut(FileId),
     ) -> Option<(Symbol<'p>, &'p [Name])> {
-        let mut path = &*symbol.path;
         let own = |kind| Symbol { file, kind, owner: Owner::None };
-        let mut at = match &symbol.root {
+        let at = match &symbol.root {
             Root::Class(index) => own(SymbolKind::Class(ClassId { file, index: *index })),
             Root::Declaration(name) => own(self.declared(file, name)?),
-            Root::Global(name) => Symbol { owner: Owner::Ambient, ..own(SymbolKind::Global(name)) },
+            Root::Global(name) => {
+                let global = Symbol { owner: Owner::Ambient, ..own(SymbolKind::Global(name)) };
+                return Some((global, &symbol.path));
+            }
             Root::Ambient(name) => match self.ambient(file, name, visit) {
                 Found::Symbol(symbol) => symbol,
                 Found::Library | Found::Unknown => {
@@ -479,12 +491,7 @@ impl Project {
             }
             Root::Import(index) => self.imported(file, *index, visit)?,
         };
-        while let Some((name, rest)) = path.split_first() {
-            let Some(member) = self.member_symbol(at, name, visit)? else { break };
-            at = member;
-            path = rest;
-        }
-        Some((at, path))
+        self.member(at, &symbol.path, visit)
     }
 
     /// The name by which to import a class of a namespace, which a file exports as `import A = B.C`.
@@ -510,18 +517,22 @@ impl Project {
         symbol: &SymbolRef,
         visit: &mut dyn FnMut(FileId),
     ) -> Option<Symbol<'_>> {
-        let mut at = match &symbol.root {
+        let own = |kind| Symbol { file, kind, owner: Owner::None };
+        let at = match &symbol.root {
             Root::Import(index) => self.imported(file, *index, visit)?,
+            Root::Declaration(name) => own(self.declared(file, name)?),
             Root::Ambient(name) => match self.ambient(file, name, visit) {
                 Found::Symbol(symbol) => symbol,
-                Found::Library | Found::Nowhere | Found::Unknown => return None,
+                Found::Library => own(SymbolKind::Global(self.keep(name))),
+                Found::Nowhere | Found::Unknown => return None,
             },
             _ => return None,
         };
-        for name in &symbol.path {
-            at = self.member_symbol(at, name, visit)??;
+        match self.member(at, &symbol.path, visit)? {
+            (Symbol { kind: SymbolKind::Global(_), .. }, _) => None,
+            (symbol, []) => Some(Symbol { owner: Owner::None, ..symbol }),
+            _ => None,
         }
-        Some(Symbol { owner: Owner::None, ..at })
     }
 
     /// What an import of a file binds.
@@ -559,30 +570,131 @@ impl Project {
             .is_some_and(|record| name == "default" && record.is_own_default || record.is_shorthand)
     }
 
-    /// The member of a symbol. `None` if there is none, and `Some(None)` if only the value of the
-    /// symbol says it.
-    fn member_symbol<'p>(
+    /// The member of a symbol that a path leads to. `None` if there is none. The rest of the path is
+    /// what only the value of the last symbol says.
+    fn member<'p, 'n>(
         &'p self,
-        at: Symbol<'p>,
+        mut at: Symbol<'p>,
+        mut path: &'n [Name],
+        visit: &mut dyn FnMut(FileId),
+    ) -> Option<(Symbol<'p>, &'n [Name])> {
+        // The other declarations of the same symbol.
+        let mut others = Vec::new();
+        while let Some((name, rest)) = path.split_first() {
+            match self.next_member(at, &others, name, visit) {
+                Member::Symbol(member, more) => (at, others) = (member, more),
+                Member::Value => break,
+                Member::None => return None,
+            }
+            path = rest;
+        }
+        Some((at, path))
+    }
+
+    fn next_member<'p>(
+        &'p self,
+        of: Symbol<'p>,
+        others: &[Symbol<'p>],
         name: &str,
         visit: &mut dyn FnMut(FileId),
-    ) -> Option<Option<Symbol<'p>>> {
-        let kind = match at.kind {
-            SymbolKind::Module => return self.exported(at, name, visit).map(Some),
-            SymbolKind::Class(class) => {
-                let mut statics = self.incomplete_class(class).statics.iter();
-                match statics.find(|(known, _)| known == name) {
-                    Some((_, member)) => SymbolKind::Member(class, member),
-                    None => return Some(None),
+    ) -> Member<'p> {
+        let mut members = Vec::new();
+        let mut has_value = self.add_members(of, name, &mut members, visit);
+        let more = if others.is_empty() { &*self.merged_with(of, visit) } else { others };
+        for other in more {
+            has_value |= self.add_members(*other, name, &mut members, visit);
+        }
+        let mut members = members.into_iter();
+        let Some(mut member) = members.next() else {
+            return if has_value { Member::Value } else { Member::None };
+        };
+        let others = members.map(|other| {
+            let is_other = match (member.kind, other.kind) {
+                (SymbolKind::Declaration(known), SymbolKind::Declaration(other)) => {
+                    gives_way(known, other)
                 }
+                (SymbolKind::Declaration(known), SymbolKind::Class(_)) => {
+                    !is_value(known) || matches!(known.kind, DeclarationKind::Namespace(_))
+                }
+                _ => false,
+            };
+            if is_other { std::mem::replace(&mut member, other) } else { other }
+        });
+        let others = others.collect();
+        Member::Symbol(member, others)
+    }
+
+    /// Adds the declarations that a declaration has of a member. Returns whether it can have others
+    /// that only its value says.
+    fn add_members<'p>(
+        &'p self,
+        of: Symbol<'p>,
+        name: &str,
+        members: &mut Vec<Symbol<'p>>,
+        visit: &mut dyn FnMut(FileId),
+    ) -> bool {
+        match of.kind {
+            SymbolKind::Module => {
+                members.extend(self.exported(of, name, visit));
+                false
             }
             SymbolKind::Declaration(Declaration {
-                kind: DeclarationKind::Namespace(members),
+                kind: DeclarationKind::Namespace(declarations),
                 ..
-            }) => member(at.file, members, name)?,
-            _ => return Some(None),
+            }) => {
+                for name in [name, &merged_namespace(name)] {
+                    let place = declarations.binary_search_by(|it| it.name.as_str().cmp(name));
+                    let kind = place.ok().map(|place| kind_of(of.file, &declarations[place]));
+                    members.extend(kind.map(|kind| Symbol { kind, ..of }));
+                }
+                false
+            }
+            SymbolKind::Class(class) => {
+                let mut statics = self.incomplete_class(class).statics.iter();
+                let member = statics.find(|(known, _)| known == name);
+                let kind = member.map(|(_, member)| SymbolKind::Member(class, member));
+                members.extend(kind.map(|kind| Symbol { kind, ..of }));
+                kind.is_none()
+            }
+            _ => true,
+        }
+    }
+
+    /// The other declarations that TypeScript merges with one at the top level of a file: a namespace
+    /// with the same name, and those of other files if it is global, in a `declare module`, or in a
+    /// module that others add something to.
+    fn merged_with<'p>(
+        &'p self,
+        known: Symbol<'p>,
+        visit: &mut dyn FnMut(FileId),
+    ) -> Vec<Symbol<'p>> {
+        let file = known.file;
+        let name = match known.kind {
+            SymbolKind::Class(class) => &*self.incomplete_class(class).name,
+            SymbolKind::Declaration(declaration) => &*declaration.name,
+            SymbolKind::Global(name) => name,
+            SymbolKind::Member(..) | SymbolKind::Module => return Vec::new(),
         };
-        Some(Some(Symbol { kind, ..at }))
+        let namespace = merged_namespace(name);
+        let (own, files) = match (self.declared(file, name), known.kind) {
+            (_, SymbolKind::Global(_)) => (None, self.global_namespaces(file, name, visit)),
+            (Some(SymbolKind::Class(declared)), SymbolKind::Class(class)) if declared == class => {
+                (self.declared(file, &namespace), self.merged_files(file, name, visit))
+            }
+            (Some(SymbolKind::Declaration(declared)), SymbolKind::Declaration(declaration))
+                if std::ptr::eq(declared, declaration) =>
+            {
+                (self.declared(file, &namespace), self.merged_files(file, name, visit))
+            }
+            // A member of a namespace.
+            _ => return Vec::new(),
+        };
+        let own = own.map(|kind| Symbol { kind, ..known });
+        let others = files.into_iter().flat_map(|file| {
+            let kinds = [self.declared(file, name), self.declared(file, &namespace)];
+            kinds.into_iter().flatten().map(move |kind| Symbol { file, kind, ..known })
+        });
+        own.into_iter().chain(others).collect()
     }
 
     /// An export of a file, by its name.
@@ -623,20 +735,16 @@ impl Project {
                 // Whether it is a member of `export = X`, which can also be a class or function with a
                 // namespace.
                 let is_member = name != "default" && !exports.by_name.contains_key(name);
-                let namespace = || self.record(*file)?.declaration(EXPORT_EQUALS);
-                match kind {
-                    kind if !is_member => (*file, kind),
-                    SymbolKind::Declaration(Declaration {
-                        kind: DeclarationKind::Namespace(members),
-                        ..
-                    }) => (*file, member(*file, members, name)?),
-                    kind => match namespace().map(|namespace| &namespace.kind) {
-                        Some(DeclarationKind::Namespace(members)) => {
-                            (*file, member(*file, members, name).unwrap_or(kind))
-                        }
-                        _ => (*file, kind),
-                    },
+                if is_member {
+                    visit(*file);
+                    let exported = Symbol { file: *file, kind, owner: module.owner };
+                    return match self.next_member(exported, &[], name, visit) {
+                        Member::Symbol(member, _) => Some(member),
+                        Member::Value => Some(exported),
+                        Member::None => None,
+                    };
                 }
+                (*file, kind)
             }
         };
         visit(file);
@@ -646,16 +754,6 @@ impl Project {
     /// Something that a file declares at its top level.
     pub(crate) fn declared(&self, file: FileId, name: &str) -> Option<SymbolKind<'_>> {
         Some(kind_of(file, self.record(file)?.declaration(name)?))
-    }
-
-    /// Something that a namespace of a file exports.
-    pub(crate) fn member_of_namespace<'p>(
-        &'p self,
-        file: FileId,
-        members: &'p [Declaration],
-        name: &str,
-    ) -> Option<SymbolKind<'p>> {
-        member(file, members, name)
     }
 }
 
@@ -697,10 +795,4 @@ fn kind_of(file: FileId, declaration: &Declaration) -> SymbolKind<'_> {
         DeclarationKind::Class(index) => SymbolKind::Class(ClassId { file, index }),
         _ => SymbolKind::Declaration(declaration),
     }
-}
-
-/// A member of a namespace.
-fn member<'p>(file: FileId, members: &'p [Declaration], name: &str) -> Option<SymbolKind<'p>> {
-    let place = members.binary_search_by(|known| known.name.as_str().cmp(name)).ok()?;
-    Some(kind_of(file, &members[place]))
 }

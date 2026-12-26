@@ -6,7 +6,9 @@ use std::borrow::Cow;
 use std::sync::{Arc, PoisonError, RwLock};
 
 use oxc_angular_binder::offsets::SourceRange;
-use oxc_angular_project::host::{AmbientModule, GlobalDeclaration, GlobalValue, Host};
+use oxc_angular_project::host::{
+    AmbientModule, DeclaringFile, GlobalDeclaration, GlobalName, GlobalValue, Host,
+};
 use tsrs_ast::{
     Kind, Node, NodeList, SourceFile, Symbol, SymbolFlags, get_name_of_declaration,
     is_ambient_module, is_external_or_common_js_module, is_global_scope_augmentation,
@@ -105,12 +107,12 @@ impl Host for ProgramHost {
         })
     }
 
-    fn global_declaration(&self, name: &str) -> GlobalDeclaration {
+    fn global_name(&self, name: &str) -> GlobalName {
         let guard = self.program.0.read().unwrap_or_else(PoisonError::into_inner);
-        let Some(program) = *guard else { return GlobalDeclaration::Unknown };
+        let Some(program) = *guard else { return GlobalName::default() };
         with_large_stack(|| {
             program.bind_source_files();
-            global_declaration(program, name)
+            global_name(program, name)
         })
     }
 
@@ -140,19 +142,12 @@ struct Declared {
     file: P<SourceFile>,
     node: P<Node>,
     has_value: bool,
-    /// Whether it is in a `declare global`.
-    is_augmentation: bool,
 }
 
 impl Declared {
     /// The declaration of a symbol, after `known` was found for others of the same name
     /// (`setValueDeclaration`).
-    fn merge(
-        known: Option<Self>,
-        file: P<SourceFile>,
-        symbol: P<Symbol>,
-        is_augmentation: bool,
-    ) -> Option<Self> {
+    fn merge(known: Option<Self>, file: P<SourceFile>, symbol: P<Symbol>) -> Option<Self> {
         let value = symbol.value_declaration();
         let has_value = value.is_some() || symbol.flags().intersects(SymbolFlags::Alias);
         let first = || symbol.declarations().first().copied();
@@ -166,17 +161,27 @@ impl Declared {
             true => known.node.kind() != Kind::ModuleDeclaration || !is_stronger,
             false => !has_value,
         };
-        known.filter(stays).or(Some(Self { file, node, has_value, is_augmentation }))
+        known.filter(stays).or(Some(Self { file, node, has_value }))
     }
 }
 
 /// What declares a global name (`initializeChecker`). The files are bound.
-fn global_declaration(program: &Program, name: &str) -> GlobalDeclaration {
+fn global_name(program: &Program, name: &str) -> GlobalName {
     let files = program.get_source_files();
+    let is_library = |file: P<SourceFile>| program.is_source_file_default_library(file.path());
     let mut found = None;
+    let mut namespaces = Vec::new();
+    let mut add_namespaces = |file: P<SourceFile>, symbol: P<Symbol>| {
+        if symbol.flags().intersects(SymbolFlags::Namespace) && !is_library(file) {
+            let nodes = symbol.declarations().iter().copied();
+            let nodes = nodes.filter(|node| node.kind() == Kind::ModuleDeclaration);
+            namespaces.extend(nodes.map(|node| declaring_file(file, node)));
+        }
+    };
     for &file in files.iter().filter(|file| !is_external_or_common_js_module(**file)) {
         if let Some(symbol) = file.locals().and_then(|locals| locals.lookup(name)) {
-            found = Declared::merge(found, file, symbol, false);
+            found = Declared::merge(found, file, symbol);
+            add_namespaces(file, symbol);
         }
     }
     let has_name = |file: &&P<SourceFile>| {
@@ -185,7 +190,8 @@ fn global_declaration(program: &Program, name: &str) -> GlobalDeclaration {
     if found.is_none()
         && let Some(file) = files.iter().find(has_name)
     {
-        return GlobalDeclaration::Module { path: file.file_name().to_owned() };
+        let declaration = GlobalDeclaration::Module { path: file.file_name().to_owned() };
+        return GlobalName { declaration, namespaces };
     }
     for &file in files {
         let nodes = file.module_augmentations().iter().filter_map(|name| name.parent());
@@ -194,23 +200,28 @@ fn global_declaration(program: &Program, name: &str) -> GlobalDeclaration {
             let symbol = node.symbol().filter(|it| it.declarations().first() == Some(&node));
             let exports = symbol.and_then(|symbol| symbol.exports());
             if let Some(symbol) = exports.and_then(|exports| exports.lookup(name)) {
-                found = Declared::merge(found, file, symbol, true);
+                found = Declared::merge(found, file, symbol);
+                add_namespaces(file, symbol);
             }
         }
     }
-    let Some(Declared { file, node, is_augmentation, .. }) = found else {
-        return GlobalDeclaration::Nowhere;
+    namespaces.dedup();
+    let declaration = match found {
+        Some(Declared { file, .. }) if is_library(file) => GlobalDeclaration::Library,
+        Some(Declared { file, node, .. }) => GlobalDeclaration::File(declaring_file(file, node)),
+        None => GlobalDeclaration::Nowhere,
     };
-    if program.is_source_file_default_library(file.path()) {
-        return GlobalDeclaration::Library;
-    }
-    let block = is_augmentation.then(|| {
-        let mut around = std::iter::successors(node.parent(), |node| node.parent());
-        let block = around.find(|node| is_global_scope_augmentation(*node))?;
+    GlobalName { declaration, namespaces }
+}
+
+/// Where a global declaration is.
+fn declaring_file(file: P<SourceFile>, node: P<Node>) -> DeclaringFile {
+    let mut around = std::iter::successors(node.parent(), |node| node.parent());
+    let block = around.find(|node| is_global_scope_augmentation(*node)).and_then(|block| {
         let mut blocks = ambient_blocks(file).into_iter();
         blocks.find(|(.., node)| *node == block).map(|(place, ..)| place)
     });
-    GlobalDeclaration::File { path: file.file_name().to_owned(), block: block.flatten() }
+    DeclaringFile { path: file.file_name().to_owned(), block }
 }
 
 /// Whether a file can have a `declare module 'name'`. The parser notes them, but not those of a script

@@ -18,14 +18,22 @@ use std::sync::{OnceLock, PoisonError};
 use rustc_hash::FxHashMap;
 
 use super::{ExportedSymbol, Project, Symbol, SymbolKind};
-use crate::host::{AmbientModule, GlobalDeclaration};
+use crate::host::{AmbientModule, DeclaringFile, GlobalDeclaration};
 use crate::ids::FileId;
 use crate::record::{Declaration, DeclarationKind, ExportTarget, Name};
 use crate::reference::Owner;
 
-/// What declares a global name.
+/// A global name.
+#[derive(Debug, PartialEq, Eq)]
+pub(super) struct Global {
+    /// What declares it.
+    declaration: DeclaredBy,
+    /// The files and blocks with a namespace of the name.
+    namespaces: Box<[FileId]>,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum Global {
+enum DeclaredBy {
     Unknown,
     Nowhere,
     Library,
@@ -61,7 +69,7 @@ pub(super) struct Ambient {
     augmented: FxHashMap<String, FileId>,
     /// The other blocks of a module, by its file or first block.
     extensions: FxHashMap<FileId, Vec<FileId>>,
-    /// The file or first block of each of these.
+    /// The file or first block of each block, which is that itself for the first one.
     extended: FxHashMap<FileId, FileId>,
 }
 
@@ -115,6 +123,7 @@ impl Project {
                 continue;
             }
             ambient.modules.insert(module.name.clone(), block);
+            ambient.extended.insert(block, block);
             if let Some((before, after)) = module.name.split_once('*')
                 && !after.contains('*')
             {
@@ -134,6 +143,9 @@ impl Project {
                 let others = ambient.extensions.get(&pattern).cloned().unwrap_or_default();
                 ambient.augmented.insert(name.to_owned(), block);
                 ambient.extensions.insert(block, [vec![pattern], others].concat());
+                ambient.extended.insert(block, block);
+            } else {
+                ambient.extended.insert(block, block);
             }
         }
         Ambient { declared, ..ambient }
@@ -214,15 +226,15 @@ impl Project {
         let global = self.files.global(name);
         visit(global);
         self.remember_global(file, global);
-        match self.global(global) {
-            Global::Unknown => Found::Unknown,
-            Global::Nowhere => Found::Nowhere,
-            Global::Library => Found::Library,
-            Global::File(file) => {
+        match self.global(global).declaration {
+            DeclaredBy::Unknown => Found::Unknown,
+            DeclaredBy::Nowhere => Found::Nowhere,
+            DeclaredBy::Library => Found::Library,
+            DeclaredBy::File(file) => {
                 visit(file);
                 declaration(file, name)
             }
-            Global::Module(file) => {
+            DeclaredBy::Module(file) => {
                 visit(file);
                 let whole = self.find_whole(file, &mut Vec::new());
                 whole.map_or(Found::Unknown, Found::Symbol)
@@ -261,22 +273,62 @@ impl Project {
         }
     }
 
-    fn global(&self, global: FileId) -> Global {
-        *super::publish(&self.files.slot(global).global, || self.find_global(global))
+    fn global(&self, global: FileId) -> &Global {
+        super::publish(&self.files.slot(global).global, || self.find_global(global))
     }
 
     fn find_global(&self, global: FileId) -> Global {
         let name = self.files.global_name(global).unwrap_or_default();
-        match self.host.global_declaration(name) {
-            GlobalDeclaration::Unknown => Global::Unknown,
-            GlobalDeclaration::Nowhere => Global::Nowhere,
-            GlobalDeclaration::Library => Global::Library,
-            GlobalDeclaration::File { path, block: None } => Global::File(self.file(&path)),
-            GlobalDeclaration::File { path, block: Some(place) } => {
-                Global::File(self.files.block(&path, place))
-            }
-            GlobalDeclaration::Module { path } => Global::Module(self.file(&path)),
+        let name = self.host.global_name(name);
+        let file = |DeclaringFile { path, block }: DeclaringFile| match block {
+            Some(place) => self.files.block(&path, place),
+            None => self.file(&path),
+        };
+        Global {
+            declaration: match name.declaration {
+                GlobalDeclaration::Unknown => DeclaredBy::Unknown,
+                GlobalDeclaration::Nowhere => DeclaredBy::Nowhere,
+                GlobalDeclaration::Library => DeclaredBy::Library,
+                GlobalDeclaration::File(place) => DeclaredBy::File(file(place)),
+                GlobalDeclaration::Module { path } => DeclaredBy::Module(self.file(&path)),
+            },
+            namespaces: name.namespaces.into_iter().map(file).collect(),
         }
+    }
+
+    /// The files and blocks with a namespace of a global name. `visit` gets what decides that.
+    pub(super) fn global_namespaces(
+        &self,
+        file: FileId,
+        name: &str,
+        visit: &mut dyn FnMut(FileId),
+    ) -> Vec<FileId> {
+        let global = self.files.global(name);
+        visit(global);
+        self.remember_global(file, global);
+        let namespaces = &self.global(global).namespaces;
+        namespaces.iter().for_each(|file| visit(*file));
+        namespaces.to_vec()
+    }
+
+    /// The other files and blocks with a namespace that TypeScript merges with what a file declares.
+    pub(super) fn merged_files(
+        &self,
+        file: FileId,
+        name: &str,
+        visit: &mut dyn FnMut(FileId),
+    ) -> Vec<FileId> {
+        let ambient = self.ambient_modules();
+        let mut others = if let Some(module) = ambient.extended.get(&file) {
+            [&[*module], self.extensions(*module)].concat()
+        } else if self.record(file).is_some_and(|it| it.is_module) && !self.is_block(file) {
+            self.extensions(file).to_vec()
+        } else {
+            self.global_namespaces(file, name, visit)
+        };
+        others.retain(|other| *other != file);
+        others.iter().for_each(|file| visit(*file));
+        others
     }
 
     /// The files and blocks that a file leads to by what is ambient, as far as that was asked for.
@@ -284,8 +336,11 @@ impl Project {
         let slot = self.files.slot(file);
         let globals = slot.globals.lock().unwrap_or_else(PoisonError::into_inner);
         let mut edges = globals.clone();
-        if let Some(Global::File(target) | Global::Module(target)) = slot.global.get() {
-            edges.push(*target);
+        if let Some(Global { declaration, namespaces }) = slot.global.get() {
+            if let DeclaredBy::File(target) | DeclaredBy::Module(target) = declaration {
+                edges.push(*target);
+            }
+            edges.extend(namespaces);
         }
         if let Some(ambient) = self.ambient.get() {
             edges.extend(ambient.extensions.get(&file).into_iter().flatten());
@@ -302,9 +357,9 @@ impl Project {
     pub(super) fn ask_again(&mut self) -> (Vec<FileId>, bool) {
         let mut altered = Vec::new();
         for file in self.files.all() {
-            let Some(&known) = self.files.slot(file).global.get() else { continue };
+            let Some(known) = self.files.slot(file).global.get() else { continue };
             let found = self.find_global(file);
-            if found != known {
+            if found != *known {
                 self.files.slot_mut(file).global = OnceLock::from(found);
                 altered.push(file);
             }

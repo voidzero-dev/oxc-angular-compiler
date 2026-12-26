@@ -4020,7 +4020,8 @@ impl<'s, 'a> Evaluator<'s, 'a> {
                     // `typeof NS.X`, for a namespace `NS` the file declares,
                     // is the value `X` the namespace exports.
                     let scope = self.consts.scope();
-                    match qualified_parts(name).and_then(|parts| scope.qualified(block, &parts)) {
+                    let parts = qualified_parts(name);
+                    match parts.as_ref().and_then(|parts| scope.qualified(block, parts)) {
                         Some(Qualified::Declared(b, member)) => {
                             return self.declared(Some(b), member, depth).unwrap_or(Value::Dynamic);
                         }
@@ -4036,6 +4037,16 @@ impl<'s, 'a> Evaluator<'s, 'a> {
                             self.identifier(root.name.as_str(), depth, &Frame::at(block))
                     {
                         return self.member(module, Key::Str(name.right.name.as_str()), depth);
+                    }
+                    // `typeof NS.X`, for a namespace of another file
+                    #[cfg(feature = "cross_file_elision")]
+                    if let Some(resolver) = self.resolver()
+                        && let Some((start, path)) =
+                            parts.and_then(|parts| scope.foreign_entity(block, &parts, 0))
+                        && let Some(value) = resolver.entity(start, &path)
+                        && !matches!(value, StaticValue::Dynamic)
+                    {
+                        return self.imported_value(value, name.right.name.as_str());
                     }
                     // Otherwise, `typeof E.A` is a reference to the declaration of `A`.
                     let mut left = &name.left;

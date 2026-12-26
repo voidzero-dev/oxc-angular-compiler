@@ -862,17 +862,6 @@ impl<'p> Evaluator<'p> {
                 })
             }
             DeclarationKind::Function(function) => reference(Some(&**function)),
-            // Only a type names what is in one.
-            DeclarationKind::Namespace(members)
-                if let Some((name, rest)) = path.split_first()
-                    && self.is_declaration_file(file) =>
-            {
-                *path = rest;
-                let kind = self.project.member_of_namespace(file, members, name);
-                kind.map_or(Resolved::Dynamic(None), |kind| {
-                    self.declaration(file, kind, owner, path)
-                })
-            }
             DeclarationKind::Entity(entity) => {
                 let files = &mut self.files;
                 let found = entity.symbol.as_ref().and_then(|symbol| {
