@@ -23,6 +23,7 @@ import { stripVTControlCharacters } from 'node:util'
 import { describe, expect, it, onTestFinished, vi } from 'vitest'
 
 import { parseNgcArguments } from '../vite-plugin/type-check/arguments.js'
+import type { Watch } from '../vite-plugin/type-check/shared-stream.js'
 import { watchFiles } from '../vite-plugin/type-check/watch-files.js'
 import { SharedStream } from './shared-stream.js'
 import { createProject, type TypeCheckProject } from './type-check-project.js'
@@ -336,6 +337,51 @@ describe('watchFiles', () => {
     await waitFor(['src/a.ts', 'src/a.ts/d.ts', 'src/b.ts/c.ts', 'src/b.ts'])
     project.remove('src/b.ts')
     await waitFor(['src/b.ts'])
+  })
+
+  it.each([
+    ['if it is told of each', 'win32'],
+    ['if it looks for them', 'darwin'],
+  ] as const)('finds many removed directories as fast as new ones, %s', async (_, platform) => {
+    const project = createProject()
+    const names = Array.from({ length: 2000 }, (_, index) => `many/${index}`)
+    for (const name of names) project.write(`${name}/a.ts`, '')
+    project.write('node_modules/many/a.ts', '')
+    // The directory that they are in stays there.
+    const move = (from: string, to: string) => {
+      for (const name of names) renameSync(project.path(from + name), project.path(to + name))
+    }
+    const measure = async (action: () => void) => {
+      const before = process.cpuUsage()
+      action()
+      await new Promise((resolve) => setImmediate(resolve))
+      const { user, system } = process.cpuUsage(before)
+      return user + system
+    }
+    const ratios: number[] = []
+    for (let round = 0; round < 3; round++) {
+      const listeners: Parameters<Watch>[2][] = []
+      const watch: Watch = (_directory, _options, listener) => {
+        listeners.push(listener)
+        return { on() {}, close() {} }
+      }
+      let watched: ReturnType<typeof watchFilesOf> | undefined
+      const start = await measure(() => {
+        watched = watchFilesOf(project, undefined, { platform, watch })
+      })
+      move('', 'node_modules/')
+      // On macOS, it looks when it is told of a temporary directory.
+      const told = platform === 'win32' ? names.map((name) => join(name)) : ['touch']
+      const removal = await measure(() => {
+        for (const tell of listeners) for (const name of told) tell('rename', name)
+      })
+      expect(watched!.changed.size).toBe(names.length)
+      watched!.watcher.close()
+      move('node_modules/', '')
+      ratios.push(removal / start)
+    }
+    // And not each time as long as it takes to look at all that is known.
+    expect(Math.min(...ratios)).toBeLessThan(5)
   })
 
   it('tells what changes while it begins to watch', async () => {

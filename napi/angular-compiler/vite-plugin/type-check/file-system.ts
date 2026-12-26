@@ -1,0 +1,41 @@
+import { lstatSync, realpathSync, statSync, type Stats } from 'node:fs'
+import { sep } from 'node:path'
+
+/** What is at a path itself. */
+export function lstatOf(path: string): Stats | undefined {
+  try {
+    return lstatSync(path, { throwIfNoEntry: false })
+  } catch {
+    return undefined // nothing that may be read
+  }
+}
+
+/** What is at a path, whatever links lead to it. */
+export function statsOf(path: string): Stats | undefined {
+  try {
+    return statSync(path, { throwIfNoEntry: false })
+  } catch {
+    return undefined // a link to itself, or nothing that may be read
+  }
+}
+
+/** The path without links, if there is something at it. */
+export function realOf(path: string): string | undefined {
+  try {
+    return realpathSync.native(path)
+  } catch {
+    return undefined
+  }
+}
+
+/** What is different after each change of a file. */
+export function stampOf({ ino, size, mtimeMs, ctimeMs }: Stats): string {
+  return `${ino} ${size} ${mtimeMs} ${ctimeMs}`
+}
+
+/** Whether a path is that of a directory, or of something below it. */
+export function isIn(path: string, directory: string): boolean {
+  return (
+    path === directory || path.startsWith(directory.endsWith(sep) ? directory : directory + sep)
+  )
+}

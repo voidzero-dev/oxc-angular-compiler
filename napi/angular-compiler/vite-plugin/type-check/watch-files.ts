@@ -1,44 +1,58 @@
-import {
-  lstatSync,
-  readdirSync,
-  realpathSync,
-  statSync,
-  watch as watchDirectory,
-  type Stats,
-} from 'node:fs'
-import { basename, dirname, join, sep } from 'node:path'
+import { readdirSync, watch as watchDirectory } from 'node:fs'
+import { basename, dirname, join, relative, sep } from 'node:path'
 
-import { followSharedStream, type Watch, type Watcher } from './shared-stream.ts'
+import { isIn, lstatOf, realOf, stampOf, statsOf } from './file-system.ts'
+import type { Watch } from './shared-stream.ts'
+import { createWatchers, type OnEvent, type Watched } from './watchers.ts'
 
-/** A directory that is watched. */
+/** What is known of a path. */
+interface Entry {
+  /** What the file was like when it was last looked at, if there is one. */
+  stamp: string | undefined
+  /** If there is a directory instead. */
+  directory: Directory | undefined
+  /** If it is a link to a file, the directory of that, as an editor can replace the file. */
+  target: Watched | undefined
+}
+
 interface Directory {
-  watcher: Watcher | undefined
-  /** The directory itself, whatever links lead to it. */
+  /** Its path without links. */
   real: string
   /**
    * The real directories that links on the path to this one are in. A link back to one of them, or
    * to a directory around it, has no end.
    */
   passed: readonly string[]
+  /** Its own watcher, if it is not watched with the directory that it is in. */
+  watched: Watched | undefined
+  entries: Map<string, Entry>
 }
 
-/** A file that is known. */
-interface File {
-  /** For a link, the file that it leads to, if there is one, and the watcher of that. */
-  real: string | undefined
-  watcher: Watcher | undefined
-  /** What it was like when it was last looked at, if not every change is told. */
-  stamp: string | undefined
+/** What there is to compare at a path. */
+interface Extent {
+  /** Whether a file is told of even if it seems to be the same. */
+  isNamed: boolean
+  /** Whether to look at what was in a directory before, and not only for what is new or gone. */
+  isDeep: boolean
 }
+
+const ALL_BELOW: Extent = { isNamed: false, isDeep: true }
+
+/** What is told of a file that was changed, and of a directory with something new in it. */
+const NAMED: Extent = { isNamed: true, isDeep: false }
+
+/** Instead of the stamp of a file that has not been looked at. */
+const UNSEEN = 'unseen'
 
 /**
  * Watches all files in a directory and those below it, also behind links to files and directories.
  *
+ * There is a tree of what is known. The events only say where to compare it with what is there now.
+ * So it does not matter if the system tells of a directory that was moved, but not of what is in
+ * it, or if it tells nothing for a while.
+ *
  * On Linux, `recursive` of `fs.watch` also goes into `node_modules`, however large it is. So there
  * is a watcher for each directory that is not ignored.
- *
- * On macOS, nothing is told for a moment after a watcher was started or closed. When that is over,
- * all files are compared with what is known of them.
  *
  * @param isIgnored whether to leave out files and directories of this name
  * @param onChange is called with the absolute path of a file that was changed, added or removed,
@@ -55,187 +69,174 @@ export function watchFiles(
     watch = watchDirectory,
   }: { platform?: NodeJS.Platform; watch?: Watch } = {},
 ): { close(): void } {
-  const files = new Map<string, File>()
-  const directories = new Map<string, Directory>()
   const isRecursive = platform !== 'linux'
-  const stream = platform === 'darwin' ? followSharedStream(watch, () => look()) : undefined
+  /** What the root is in. Nothing else is known of that. */
+  const above: Directory = { real: '', passed: [], watched: undefined, entries: new Map() }
+  /** Where to compare after all events of this moment. */
+  const expected = new Map<string, Extent>()
+  let immediate: NodeJS.Immediate | undefined
+  /** Whether files are compared with their stamps. There is no need if every change is told. */
+  const hasStamps = platform === 'darwin'
+  let isStarted = false
   let isClosed = false
 
-  const open = (directory: string, recursive: boolean, onEvent: (name: string | null) => void) => {
-    if (isClosed) return undefined
-    const watcher = watch(directory, { recursive }, (_, name) => onEvent(name))
-    // A directory that is removed. The one above it says so too.
-    watcher.on('error', () => {})
-    stream?.restarted()
-    return watcher
-  }
-
-  const close = (watcher: Watcher | undefined) => {
-    if (watcher === undefined) return
-    watcher.close()
-    stream?.restarted()
-  }
+  const look = () => compare(root, above, ALL_BELOW)
+  const watchers = createWatchers(watch, platform, look)
 
   const report = (path: string) => {
-    if (!isClosed) onChange(path)
+    if (isStarted && !isClosed) onChange(path)
   }
 
-  const start = (directory: string) =>
-    open(directory, isRecursive, (name) => {
-      if (name === null) {
-        scan(directory)
-        onLost()
-      } else if (!name.split(sep).some(isIgnored)) update(join(directory, name))
+  const expect = (path: string, { isNamed, isDeep }: Extent) => {
+    const other = expected.get(path)
+    expected.set(path, {
+      isNamed: isNamed || other?.isNamed === true,
+      isDeep: isDeep || other?.isDeep === true,
     })
-
-  /** Watches the directory of a file, as an editor can replace the file with a new one. */
-  const startLinked = (link: string, real: string) => {
-    const target = basename(real)
-    return open(dirname(real), false, (name) => {
-      if (name === null || name === target) changeTarget(link)
+    immediate ??= setImmediate(() => {
+      immediate = undefined
+      const all = [...expected]
+      expected.clear()
+      for (const [path, extent] of all) update(path, extent)
     })
   }
 
-  /** The file that a link leads to was changed or removed. If it comes back, that is told too. */
-  const changeTarget = (link: string) => {
-    const file = files.get(link)
-    if (file && stream) file.stamp = stampOf(statsOf(link))
-    report(link)
+  /** Compares a path, or the first one above it that is not known to be a directory. */
+  const update = (path: string, extent: Extent) => {
+    let parent = above
+    let current = root
+    for (const name of relative(root, path).split(sep)) {
+      if (name === '') break // the root itself
+      const directory = parent.entries.get(basename(current))?.directory
+      if (directory === undefined) return compare(current, parent, ALL_BELOW)
+      parent = directory
+      current = join(current, name)
+    }
+    compare(current, parent, extent)
   }
 
-  /** Finds the files of a directory that are not known yet. */
-  const scan = (directory: string, isFirst = false) => {
-    let entries
+  /** Compares what is known of a path with what is there now, and tells of the differences. */
+  const compare = (path: string, parent: Directory, extent: Extent) => {
+    if (isClosed) return
+    const name = basename(path)
+    const known = parent.entries.get(name)
+    const found = lstatOf(path)
+    if (found === undefined) {
+      parent.entries.delete(name)
+      if (known) forget(path, known)
+      return
+    }
+    const entry = known ?? { stamp: undefined, directory: undefined, target: undefined }
+    parent.entries.set(name, entry)
+    const isLink = path === root || found.isSymbolicLink()
+    const real = (isLink ? realOf(path) : undefined) ?? join(parent.real, name)
+    const passed = isLink && path !== root ? [...parent.passed, parent.real] : parent.passed
+    const hasNoEnd = isLink && passed.some((inner) => isIn(inner, real))
+    const stats = isLink ? (hasNoEnd ? undefined : statsOf(path)) : found
+
+    const { stamp, directory } = entry
+    if (stats?.isDirectory()) {
+      entry.stamp = undefined
+      if (stamp !== undefined) report(path)
+      watchers.stop(entry.target)
+      entry.target = undefined
+      const isSame = directory?.real === real
+      entry.directory = { watched: undefined, entries: new Map(), ...directory, real, passed }
+      compareDirectory(path, entry.directory, isLink, extent.isDeep || !isSame)
+    } else {
+      entry.directory = undefined
+      if (directory) forgetDirectory(path, directory)
+      if (isLink && stats) {
+        entry.target = watchers.start(
+          dirname(real),
+          false,
+          targetEventsOf(path, real),
+          entry.target,
+        )
+      } else if (!isLink) {
+        watchers.stop(entry.target)
+        entry.target = undefined
+      }
+      entry.stamp = stats && stampOf(stats)
+      if (entry.stamp !== stamp || (stats && extent.isNamed)) report(path)
+    }
+  }
+
+  const compareDirectory = (
+    path: string,
+    directory: Directory,
+    isLink: boolean,
+    isDeep: boolean,
+  ) => {
+    const { real, watched, entries } = directory
+    // Those that are not found may be gone.
+    const names = new Set(entries.keys())
     try {
-      if (!directories.has(directory) && !enter(directory)) return
-      entries = readdirSync(directory, { withFileTypes: true })
+      if (!isRecursive || isLink) {
+        // Watched first, so that nothing is missed.
+        directory.watched = watchers.start(real, isRecursive, eventsOf(path, real), watched)
+      }
+      for (const found of readdirSync(path, { withFileTypes: true })) {
+        const { name } = found
+        if (isIgnored(name)) continue
+        if (entries.has(name)) {
+          if (!isDeep) names.delete(name)
+        } else if (hasStamps || !found.isFile()) {
+          names.add(name)
+        } else {
+          entries.set(name, { stamp: UNSEEN, directory: undefined, target: undefined })
+          report(join(path, name))
+        }
+      }
     } catch (error) {
       // There can be too many watchers, but not for a directory that was removed in the meantime.
-      if (directory !== root && !isReadable(directory)) return
-      throw error
+      if (path === root || isReadable(path)) throw error
     }
-    for (const entry of entries) {
-      if (isIgnored(entry.name)) continue
-      const path = join(directory, entry.name)
-      const isDirectory = entry.isSymbolicLink()
-        ? statsOf(path)?.isDirectory()
-        : entry.isDirectory()
-      if (isDirectory) scan(path, isFirst)
-      else if (!files.has(path)) {
-        add(path, entry.isSymbolicLink())
-        if (!isFirst) report(path)
+    for (const name of names) compare(join(path, name), directory, ALL_BELOW)
+  }
+
+  /** What the watcher of a directory calls. */
+  const eventsOf =
+    (path: string, real: string): OnEvent =>
+    (_, name) => {
+      if (name === null) {
+        expect(path, ALL_BELOW)
+        if (!hasStamps) onLost()
+        return
       }
+      // This is the directory itself, or something in it.
+      if (name === basename(real)) expect(path, { isNamed: false, isDeep: false })
+      if (!name.split(sep).some(isIgnored)) expect(join(path, name), NAMED)
     }
+
+  /** What the watcher of the directory calls that has the target of a link in it. */
+  const targetEventsOf =
+    (link: string, real: string): OnEvent =>
+    (_, name) => {
+      if (name === null || name === basename(real)) expect(link, NAMED)
+    }
+
+  /** Tells of all files that were at a path. */
+  const forget = (path: string, { stamp, directory, target }: Entry) => {
+    watchers.stop(target)
+    if (stamp !== undefined) report(path)
+    if (directory) forgetDirectory(path, directory)
   }
 
-  /** Begins to watch a directory. Returns whether to go into it. */
-  const enter = (directory: string): boolean => {
-    const real = realpathSync.native(directory)
-    let passed: readonly string[] = []
-    let isLink = false
-    if (directory !== root) {
-      const parent = directories.get(dirname(directory))
-      const realParent = parent?.real ?? realpathSync.native(dirname(directory))
-      passed = parent?.passed ?? []
-      isLink = join(realParent, basename(directory)) !== real
-      if (isLink) passed = [...passed, realParent]
-    }
-    const isInside = (inner: string) => inner === real || inner.startsWith(real + sep)
-    if (isLink && passed.some(isInside)) return false
-    const isWatched = isRecursive && directory !== root && !isLink
-    const watcher = isWatched ? undefined : start(directory)
-    directories.set(directory, { watcher, real, passed })
-    return true
+  const forgetDirectory = (path: string, { watched, entries }: Directory) => {
+    watchers.stop(watched)
+    for (const [name, entry] of entries) forget(join(path, name), entry)
   }
 
-  const add = (path: string, isLink: boolean) => {
-    const known = files.get(path)
-    const real = isLink ? realOf(path) : undefined
-    let watcher = known?.watcher
-    // The stream does not have to stop for a link that leads to the same place. On other systems,
-    // nothing is lost with a new watcher, and an old one may be that of a directory that is gone.
-    if (!stream || real !== known?.real) {
-      close(watcher)
-      watcher = real === undefined ? undefined : startLinked(path, real)
-    }
-    files.set(path, { real, watcher, stamp: stream && stampOf(statsOf(path)) })
-  }
-
-  const removeFile = (path: string) => {
-    close(files.get(path)?.watcher)
-    return files.delete(path)
-  }
-
-  const removeDirectory = (path: string) => {
-    if (!directories.has(path)) return
-    const isInside = (inner: string) => inner === path || inner.startsWith(path + sep)
-    for (const [directory, { watcher }] of directories) {
-      if (!isInside(directory)) continue
-      close(watcher)
-      directories.delete(directory)
-    }
-    for (const file of files.keys()) {
-      if (isInside(file) && removeFile(file)) report(file)
-    }
-  }
-
-  const update = (path: string) => {
-    const stats = statsOf(path)
-    if (stats?.isDirectory()) {
-      // A file that was there before.
-      if (removeFile(path)) report(path)
-      const known = directories.get(path)
-      // A link that leads somewhere else now.
-      if (known !== undefined && realOf(path) !== known.real) removeDirectory(path)
-      return scan(path)
-    }
-    removeDirectory(path)
-    const wasFile = files.has(path)
-    if (stats) add(path, isLink(path))
-    else removeFile(path)
-    if (stats || wasFile) report(path)
-  }
-
-  /** Finds what has changed and was not told. */
-  const look = () => {
-    for (const [path, { real }] of directories) {
-      const isThere = statsOf(path)?.isDirectory() && realOf(path) === real
-      if (path !== root && !isThere) removeDirectory(path)
-    }
-    for (const [path, { real, stamp }] of files) {
-      const stats = statsOf(path)
-      const isElsewhere = stats && real !== undefined && realOf(path) !== real
-      if (stampOf(stats) === stamp && !isElsewhere) continue
-      if (stats === undefined && isLink(path)) changeTarget(path)
-      else update(path)
-    }
-    if (isReadable(root)) scan(root)
-  }
-
-  scan(root, true)
+  look()
+  isStarted = true
   return {
     close() {
       isClosed = true
-      for (const { watcher } of [...directories.values(), ...files.values()]) watcher?.close()
-      directories.clear()
-      files.clear()
-      stream?.close()
+      clearImmediate(immediate)
+      watchers.close()
     },
   }
-}
-
-/** What is at a path, whatever links lead to it. */
-function statsOf(path: string): Stats | undefined {
-  try {
-    return statSync(path, { throwIfNoEntry: false })
-  } catch {
-    return undefined // a link to itself, or nothing that may be read
-  }
-}
-
-/** What is different after each change of a file. */
-function stampOf(stats: Stats | undefined): string | undefined {
-  return stats && `${stats.ino} ${stats.size} ${stats.mtimeMs} ${stats.ctimeMs}`
 }
 
 function isReadable(directory: string): boolean {
@@ -244,22 +245,5 @@ function isReadable(directory: string): boolean {
     return true
   } catch {
     return false
-  }
-}
-
-function isLink(path: string): boolean {
-  try {
-    return lstatSync(path).isSymbolicLink()
-  } catch {
-    return false // nothing is there, or a directory above it became a file
-  }
-}
-
-/** The path without links, if there is something at it. */
-function realOf(path: string): string | undefined {
-  try {
-    return realpathSync.native(path)
-  } catch {
-    return undefined
   }
 }
