@@ -5978,6 +5978,28 @@
    ]
  },
  {
+  "name": "operators with an import that has no value",
+  "changes": [],
+  "tsconfig": "{\"compilerOptions\":{\"target\":\"es2022\",\"module\":\"es2022\",\"moduleResolution\":\"bundler\",\"strict\":true,\"noLib\":true,\"experimentalDecorators\":true,\"types\":[]},\"angularCompilerOptions\":{\"strictTemplates\":true},\"files\":[\"lib.d.ts\",\"main.ts\",\"values.ts\"]}",
+  "files": [
+   ["main.ts","// @ts-nocheck\nimport { Directive } from '@angular/core';\nimport { GONE, KNOWN } from './values';\nimport NOTHING from './nothing';\nconst pick = (first, second) => first || second;\nfunction choose(first, second) { return first && second || 'none'; }\n@Directive({ selector: 'a' || GONE }) export class A {}\n@Directive({ selector: 'b' || NOTHING }) export class B {}\n@Directive({ selector: '' && GONE }) export class C {}\n@Directive({ selector: KNOWN || GONE }) export class D {}\n@Directive({ selector: choose('e', GONE) }) export class E {}\n@Directive({ selector: true ? 'f' : GONE }) export class F {}\n@Directive({ selector: 'g' || KNOWN }) export class G {}\n"],
+   ["values.ts","export const KNOWN = '[known]';\n"]
+  ],
+  "reports": [
+    {
+     "from": "19.0.5",
+     "to": "22.3.4",
+     "diagnostics": [
+      {"code":"NG1010","category":"Error","file":"/main.ts","span":[272,11],"message":"selector must be a string\n  Value could not be determined statically.","related":[{"code":0,"category":"Message","file":"/main.ts","span":[279,4],"message":"Unknown reference."}]},
+      {"code":"NG1010","category":"Error","file":"/main.ts","span":[328,14],"message":"selector must be a string\n  Value could not be determined statically.","related":[{"code":0,"category":"Message","file":"/main.ts","span":[335,7],"message":"Unknown reference."}]},
+      {"code":"NG1010","category":"Error","file":"/main.ts","span":[387,10],"message":"selector must be a string\n  Value could not be determined statically.","related":[{"code":0,"category":"Message","file":"/main.ts","span":[393,4],"message":"Unknown reference."}]},
+      {"code":"NG1010","category":"Error","file":"/main.ts","span":[442,13],"message":"selector must be a string\n  Value could not be determined statically.","related":[{"code":0,"category":"Message","file":"/main.ts","span":[451,4],"message":"Unknown reference."}]},
+      {"code":"NG1010","category":"Error","file":"/main.ts","span":[500,17],"message":"selector must be a string\n  Value could not be determined statically.","related":[{"code":0,"category":"Message","file":"/main.ts","span":[229,6],"message":"Unable to evaluate this expression statically."},{"code":0,"category":"Message","file":"/main.ts","span":[512,4],"message":"Unknown reference."}]}
+     ]
+    }
+   ]
+ },
+ {
   "name": "aliases that lead nowhere",
   "changes": [],
   "tsconfig": "{\"compilerOptions\":{\"target\":\"es2022\",\"module\":\"es2022\",\"moduleResolution\":\"bundler\",\"strict\":true,\"noLib\":true,\"experimentalDecorators\":true,\"types\":[]},\"angularCompilerOptions\":{\"strictTemplates\":true},\"files\":[\"lib.d.ts\",\"main.ts\",\"own.ts\",\"values.ts\"]}",

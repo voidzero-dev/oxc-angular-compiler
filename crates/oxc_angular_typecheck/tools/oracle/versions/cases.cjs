@@ -2526,6 +2526,27 @@ declare module 'types' {
     },
   },
   {
+    name: 'operators with an import that has no value',
+    changes: [],
+    files: {
+      'main.ts': `// @ts-nocheck
+import { Directive } from '@angular/core';
+import { GONE, KNOWN } from './values';
+import NOTHING from './nothing';
+const pick = (first, second) => first || second;
+function choose(first, second) { return first && second || 'none'; }
+@Directive({ selector: 'a' || GONE }) export class A {}
+@Directive({ selector: 'b' || NOTHING }) export class B {}
+@Directive({ selector: '' && GONE }) export class C {}
+@Directive({ selector: KNOWN || GONE }) export class D {}
+@Directive({ selector: choose('e', GONE) }) export class E {}
+@Directive({ selector: true ? 'f' : GONE }) export class F {}
+@Directive({ selector: 'g' || KNOWN }) export class G {}
+`,
+      'values.ts': "export const KNOWN = '[known]';\n",
+    },
+  },
+  {
     name: 'aliases that lead nowhere',
     changes: [],
     files: {

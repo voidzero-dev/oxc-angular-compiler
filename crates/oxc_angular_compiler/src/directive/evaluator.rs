@@ -2968,13 +2968,13 @@ impl<'s, 'a> Evaluator<'s, 'a> {
         self.consts.resolver().filter(|_| self.reads_imports)
     }
 
-    /// Whether a value that is unknown now stays unknown (see
-    /// [`ImportValueResolver::is_final`]).
-    fn reads_all(&self) -> bool {
+    /// Whether the classes are only checked (see
+    /// [`ImportValueResolver::checks_only`]).
+    fn checks_only(&self) -> bool {
         #[cfg(feature = "cross_file_elision")]
-        return self.resolver().is_none_or(|resolver| resolver.is_final());
+        return self.resolver().is_some_and(|resolver| resolver.checks_only());
         #[cfg(not(feature = "cross_file_elision"))]
-        true
+        false
     }
 
     /// An evaluator with ngtsc's forward-ref resolver: `forwardRef(() => X)`
@@ -3477,14 +3477,14 @@ impl<'s, 'a> Evaluator<'s, 'a> {
         // ngtsc evaluates both operands, and either being dynamic makes the
         // result dynamic. An import only matters when it's the left operand
         // (which picks the result) or the operand picked: `'a' || NAME` is
-        // `'a'` whatever `NAME` is, unless that is read later: it can be dynamic.
+        // `'a'` whatever `NAME` is, unless it is an error that `NAME` has no value.
         let left = self.eval(&l.left, depth, frame);
         let right = self.eval(&l.right, depth, frame);
         match (left, right) {
             // A reference (a global included) is truthy: `window && f` is `f`.
             (Value::Dynamic, _) | (_, Value::Dynamic) => Value::Dynamic,
             (left, _) if left.is_unread_import() => left.computed(),
-            (_, right) if right.is_unread_import() && !self.reads_all() => right.computed(),
+            (_, right) if right.is_unread_import() && self.checks_only() => right.computed(),
             (left, right) => match (l.operator, left.truthy()) {
                 (LogicalOperator::And, true) | (LogicalOperator::Or, false) => right,
                 _ => left,
