@@ -24,6 +24,8 @@ export async function watchProject(checker: TypeChecker, directory: string): Pro
   let isIncomplete = false
   let timer: NodeJS.Timeout | undefined
   let isChecking = true
+  let isWatching = false
+  let problem: Error | undefined
   // Before the first check, so that nothing is missed that changes while it runs.
   const watcher = watchFiles(
     directory,
@@ -36,6 +38,12 @@ export async function watchProject(checker: TypeChecker, directory: string): Pro
       isIncomplete = true
       schedule()
     },
+    {
+      onError(error) {
+        problem = error
+        sayProblem()
+      },
+    },
   )
 
   const first = await check()
@@ -46,6 +54,8 @@ export async function watchProject(checker: TypeChecker, directory: string): Pro
   }
   // The caller of `ngc`'s watch mode prints the first errors again.
   if (first.text) console.error(first.text)
+  isWatching = true
+  sayProblem()
   isChecking = false
   schedule()
   return first.exitCode
@@ -58,6 +68,11 @@ export async function watchProject(checker: TypeChecker, directory: string): Pro
       say(`Compilation ${outcome}. Watching for file changes.`)
     }
     return result
+  }
+
+  /** `ngc` ends with this error. */
+  function sayProblem() {
+    if (isWatching && problem) say(`${problem}. Looking for file changes every few seconds.`)
   }
 
   function schedule() {

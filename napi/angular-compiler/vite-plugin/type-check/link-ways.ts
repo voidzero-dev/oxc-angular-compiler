@@ -1,6 +1,6 @@
 import { basename, dirname, isAbsolute, join, parse, relative, resolve, sep } from 'node:path'
 
-import { isIn, lstatOf, statsOf, targetOf } from './file-system.ts'
+import { isForbidden, isIn, lstatOf, statsOf, targetOf } from './file-system.ts'
 import type { OnEvent, Watched, Watchers } from './watchers.ts'
 
 /**
@@ -98,6 +98,18 @@ export function createLinkWays(
     leave(link: string, way: Way): Way {
       for (const step of way) leave(step, link)
       return []
+    },
+    /**
+     * Why something on a way is not watched, if that matters. A directory at its end is watched
+     * itself, and it's rare that something is replaced that is in one that may not be read.
+     */
+    errorOf(way: Way, isDirectory: boolean): Error | undefined {
+      const isEnough = (step: string) => isDirectory || step !== way.at(-1)
+      const errors = way.map((step) => {
+        const error = places.get(dirname(step))?.watched?.error
+        return error && isForbidden(error) && isEnough(step) ? undefined : error
+      })
+      return errors.find((error) => error !== undefined)
     },
   }
 }

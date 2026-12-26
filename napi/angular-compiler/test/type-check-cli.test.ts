@@ -35,9 +35,9 @@ vi.setConfig({ testTimeout: 60_000 })
 const packageDirectory = join(import.meta.dirname, '..')
 const OXC_NGC = join(packageDirectory, 'vite-plugin/type-check/ngc.ts')
 const RUN_NGC = join(import.meta.dirname, 'fixtures/run-ngc.mjs')
-const NGC = pathToFileURL(
-  join(packageDirectory, 'node_modules/@angular/compiler-cli/bundles/src/bin/ngc.js'),
-).href
+const NO_WATCHERS = pathToFileURL(join(import.meta.dirname, 'fixtures/no-watchers.mjs')).href
+const NGC_FILE = join(packageDirectory, 'node_modules/@angular/compiler-cli/bundles/src/bin/ngc.js')
+const NGC = pathToFileURL(NGC_FILE).href
 
 interface Output {
   code: number | null
@@ -81,6 +81,21 @@ const temporaryIn = (directory: string) => ({ TMPDIR: directory, TEMP: directory
 
 const run = (script: string, args: string[], options: SpawnOptions = {}) =>
   start([script, ...args], options).ended
+
+/** Runs `oxc-ngc --watch`, and reads what it prints. */
+function startWatching({ root }: TypeCheckProject, nodeArgs: string[] = []) {
+  const { child, output } = start([...nodeArgs, OXC_NGC, '--watch', '-p', root])
+  onTestFinished(() => void child.kill())
+  /** The messages that are printed next, up to where the check is done, without colors. */
+  const next = async (end = 'Watching for file changes.') => {
+    const isDone = () => expect(output.stderr).toMatch(new RegExp(`${end}\\r?\\n\\n`))
+    await vi.waitFor(isDone, { timeout: 20_000, interval: 20 })
+    const text = stripVTControlCharacters(output.stderr)
+    output.stderr = ''
+    return text.split(/\r?\n/).filter((line) => /TS\d+: /.test(line))
+  }
+  return { output, next }
+}
 
 describe('oxc-ngc', () => {
   it('prints what ngc prints', async () => {
@@ -220,16 +235,7 @@ describe('oxc-ngc', () => {
 
   it('watches the directory of the tsconfig', async () => {
     const project = createProject()
-    const { child, output } = start([OXC_NGC, '--watch', '-p', project.root])
-    onTestFinished(() => void child.kill())
-    /** What is printed next, up to where the check is done, without colors. */
-    const next = async (end = 'Watching for file changes.') => {
-      const isDone = () => expect(output.stderr).toMatch(new RegExp(`${end}\\r?\\n\\n`))
-      await vi.waitFor(isDone, { timeout: 20_000, interval: 20 })
-      const text = stripVTControlCharacters(output.stderr)
-      output.stderr = ''
-      return text.split(/\r?\n/).filter((line) => /TS\d+: /.test(line))
-    }
+    const { output, next } = startWatching(project)
     const changed = 'message TS100: File change detected. Starting incremental compilation.'
     const complete = 'message TS100: Compilation complete. Watching for file changes.'
     const failed = 'message TS100: Compilation failed. Watching for file changes.'
@@ -257,6 +263,29 @@ describe('oxc-ngc', () => {
     const unknown = "Unknown compiler option 'a'."
     expect(await next(unknown)).toEqual([changed, `error TS5023: ${unknown}`])
     expect(output.stdout).toBe('')
+  })
+
+  it('goes on with the error that ends `ngc` if nothing can be watched', async () => {
+    const project = createProject()
+    const args = ['--import', NO_WATCHERS, NGC_FILE, '--noEmit', '--watch', '-p', project.root]
+    const { code, stderr } = await start(args).ended
+    expect(code).toBe(1)
+    const error = stderr.replaceAll('\\', '/').match(/Error: ENOSPC: .*/)?.[0]
+    expect(error).toContain(project.root.replaceAll('\\', '/'))
+
+    const { next } = startWatching(project, ['--import', NO_WATCHERS])
+    const looking = 'Looking for file changes every few seconds.'
+    const printed = await next(looking)
+    expect(printed.map((line) => line.replaceAll('\\', '/'))).toEqual([
+      'message TS100: Compilation complete. Watching for file changes.',
+      `message TS100: ${error}. ${looking}`,
+    ])
+
+    project.edit('src/app.html', 'user()', 'count')
+    const changed = 'message TS100: File change detected. Starting incremental compilation.'
+    const failed = 'message TS100: Compilation failed. Watching for file changes.'
+    const type = "error TS2322: Type 'number' is not assignable to type 'string'."
+    expect(await next()).toEqual([changed, `src/app.html:2:12 - ${type}`, failed])
   })
 
   it('watches nothing if the tsconfig is wrong', async () => {
@@ -522,6 +551,75 @@ describe('watchFiles', () => {
     await catchUp()
   })
 
+  it('looks for changes as long as a directory cannot be watched', () => {
+    vi.useFakeTimers()
+    onTestFinished(() => void vi.useRealTimers())
+    const project = createProject({ 'src/full/a.ts': '' })
+    const beginning = Date.now()
+    const errorOf = (code: string) => Object.assign(new Error(code), { code })
+    let isFull = true
+    /** When it was tried to watch `src/full`, in seconds. */
+    let attempts: number[] = []
+    interface Handle {
+      tell: Parameters<Watch>[2]
+      fail: (error: Error) => void
+    }
+    const handles = new Map<string, Handle>()
+    const watch: Watch = (directory, _, tell) => {
+      const name = basename(directory)
+      if (name === 'full') attempts.push((Date.now() - beginning) / 1000)
+      if (name === 'full' && isFull) throw errorOf('ENOSPC')
+      const handle: Handle = { tell, fail: () => {} }
+      handles.set(name, handle)
+      return { on: (_, onError) => (handle.fail = onError), close() {} }
+    }
+    const errors: string[] = []
+    const onError = (error: Error) => void errors.push(error.message)
+    const { changed } = watchFilesOf(project, undefined, { platform: 'linux', watch, onError })
+    const expectChanges = (expected: string[]) => {
+      expect([...changed]).toEqual(expected)
+      changed.clear()
+    }
+    expect(errors).toEqual(['ENOSPC'])
+    project.write('src/full/a.ts', 'changed')
+    project.write('src/app.html', 'changed')
+    vi.advanceTimersByTime(999)
+    expectChanges([])
+    vi.advanceTimersByTime(1)
+    expect([...changed].sort()).toEqual(['src/app.html', 'src/full/a.ts'])
+    changed.clear()
+    vi.advanceTimersByTime(35_000)
+    // Less often each time, and it is said only once.
+    expect(attempts).toEqual([0, 1, 3, 7, 15, 25, 35])
+    expect(errors).toEqual(['ENOSPC'])
+    expectChanges([])
+
+    isFull = false
+    project.write('src/full/b.ts', '')
+    vi.advanceTimersByTime(10_000)
+    expectChanges(['src/full/b.ts'])
+    vi.advanceTimersByTime(10_000)
+    expect(vi.getTimerCount()).toBe(0)
+    expect(attempts).toEqual([0, 1, 3, 7, 15, 25, 35, 45])
+
+    // One that ends later.
+    attempts = []
+    isFull = true
+    const ended = Date.now()
+    handles.get('full')!.fail(errorOf('EIO'))
+    expect(errors).toEqual(['ENOSPC', 'EIO'])
+    project.write('src/full/b.ts', 'changed')
+    vi.advanceTimersByTime(1000)
+    expectChanges(['src/full/b.ts'])
+    isFull = false
+    vi.advanceTimersByTime(2000)
+    expect(attempts.map((time) => time - (ended - beginning) / 1000)).toEqual([1, 3])
+    project.write('src/full/a.ts', 'told')
+    handles.get('full')!.tell('change', 'a.ts')
+    vi.advanceTimersByTime(0)
+    expectChanges(['src/full/a.ts'])
+  })
+
   it('goes on if a directory may not be watched or is gone by then', async () => {
     const files = { 'closed/a.ts': '', 'closed/b.ts': '', 'lost/deep/a.ts': '' }
     const outside = createProject(files)
@@ -529,10 +627,11 @@ describe('watchFiles', () => {
     symlinkSync(outside.path('closed'), project.path('src/closed'), 'junction')
     symlinkSync(outside.path('lost/deep'), project.path('src/lost'), 'junction')
     const lost = new Set(['gone', 'lost'])
-    if (process.platform !== 'win32') {
-      symlinkSync(outside.path('closed/b.ts'), project.path('src/b.ts'))
-    }
+    const isWindows = process.platform === 'win32'
+    if (!isWindows) symlinkSync(outside.path('closed/b.ts'), project.path('src/b.ts'))
+    const errors: string[] = []
     const { waitFor } = watchFilesOf(project, undefined, {
+      onError: (error) => void errors.push(error.message),
       platform: 'linux',
       watch(directory, options, listener) {
         const name = basename(directory)
@@ -541,10 +640,14 @@ describe('watchFiles', () => {
         return watch(directory, options, listener)
       },
     })
+    // Not that it is gone, as that is told by the directory that it was in.
+    expect(errors).toEqual(['EACCES'])
+    outside.write('closed/b.ts', 'changed')
     project.write('src/open/a.ts', 'changed')
     project.write('src/gone/b.ts', '')
     outside.write('lost/deep/b.ts', '')
-    await waitFor(['src/open/a.ts', 'src/gone/b.ts', 'src/lost/b.ts'])
+    const expected = ['src/closed/b.ts', 'src/open/a.ts', 'src/gone/b.ts', 'src/lost/b.ts']
+    await waitFor(isWindows ? expected : [...expected, 'src/b.ts'])
   })
 
   it('tells what changes while it begins to watch', async () => {
@@ -852,6 +955,40 @@ describe('watchFiles, if all watchers share one stream', () => {
     await expectChanges(['src/chain/e.ts'])
     outside.write('later/e.ts', 'changed')
     await expectChanges(['src/chain/e.ts'])
+  })
+
+  it('looks for changes as long as the stream cannot be started', () => {
+    vi.useFakeTimers()
+    onTestFinished(() => void vi.useRealTimers())
+    const { project, stream, changed } = createWatched()
+    const errors: string[] = []
+    const onError = (error: Error) => void errors.push(error.message)
+    const onEach = (name: string) => void changed.add(name)
+    const options = { onError, platform: 'darwin', watch: stream.watch } as const
+    /** Waits so long, and tells what was found by then. */
+    const changesAfter = (time: number) => {
+      vi.advanceTimersByTime(time)
+      const names = [...changed]
+      changed.clear()
+      return names
+    }
+    stream.isBroken = true
+    watchFilesOf(project, onEach, options)
+    changesAfter(100)
+    expect(errors).toEqual([expect.stringMatching(/^EMFILE: /)])
+    project.write('src/edited.ts', 'changed')
+    expect(changesAfter(1100)).toEqual(['src/edited.ts'])
+    const { length } = stream.started
+    changesAfter(60_000)
+    // It is not started again and again.
+    expect(stream.started.length - length).toBeLessThan(60)
+    expect(errors).toHaveLength(1)
+
+    stream.isBroken = false
+    changesAfter(20_000)
+    expect(stream.isRunning).toBe(true)
+    project.write('src/edited.ts', 'changed again')
+    expect(changesAfter(20)).toEqual(['src/edited.ts'])
   })
 
   it('does not stop the stream for a link that leads to the same place', async () => {

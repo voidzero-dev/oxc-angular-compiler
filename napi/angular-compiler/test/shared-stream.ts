@@ -29,6 +29,7 @@ interface Handle {
   real: string
   recursive: boolean
   listener: (event: string, name: string | null) => void
+  onError: ((error: Error) => void) | undefined
 }
 
 const isBelow = (path: string, directory: string) => path.startsWith(directory + sep)
@@ -43,6 +44,7 @@ const isBelow = (path: string, directory: string) => path.startsWith(directory +
  * - A stream tells only of what happened since it was started. What it has not told of when it
  *   stops is lost.
  * - If a directory was moved, it tells of its old and its new path, and not of what is in it.
+ * - If it cannot be started, all watchers fail, and Node.js closes them.
  *
  * `tick` is what happens next. Unless it `isManual`, that goes on by itself.
  */
@@ -52,6 +54,8 @@ export class SharedStream {
   readonly started: string[] = []
   /** Whether a stream that was stopped stays so. */
   isHeld = false
+  /** Whether it cannot be started. */
+  isBroken = false
   isManual = false
   /** Is called once, just before the stream stops. */
   onStop: (() => void) | undefined
@@ -75,12 +79,14 @@ export class SharedStream {
 
   readonly watch: Watch = (directory, { recursive }, listener) => {
     const real = realpathSync.native(directory)
-    const handle: Handle = { directory, real, recursive, listener }
+    const handle: Handle = { directory, real, recursive, listener, onError: undefined }
     this.watchers.add(handle)
     this.started.push(directory)
     this.#isEnding = this.#told !== undefined
     const watcher: Watcher = {
-      on() {},
+      on(_, onError) {
+        handle.onError = onError
+      },
       close: () => {
         if (this.watchers.delete(handle)) this.#stop()
       },
@@ -92,7 +98,8 @@ export class SharedStream {
     if (this.#told === undefined) {
       if (this.isHeld || this.watchers.size === 0) return
       this.#handles = [...this.watchers]
-      this.#told = this.#read()
+      if (this.isBroken) this.#fail()
+      else this.#told = this.#read()
       return
     }
     const now = this.#read()
@@ -125,6 +132,14 @@ export class SharedStream {
     onStop?.()
     this.#told = undefined
     this.#isEnding = false
+  }
+
+  #fail() {
+    for (const handle of this.#handles) {
+      this.watchers.delete(handle)
+      const error = new Error('EMFILE: too many open files, watch')
+      handle.onError?.(Object.assign(error, { code: 'EMFILE' }))
+    }
   }
 
   #read(): Snapshot {

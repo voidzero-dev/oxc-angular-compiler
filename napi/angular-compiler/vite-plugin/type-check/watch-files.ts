@@ -72,6 +72,8 @@ const UNSEEN = 'unseen'
  * @param onChange is called with the absolute path of a file that was changed, added or removed,
  *   maybe more than once
  * @param onLost is called when files changed and the system does not say which
+ * @param options.onError is called when something cannot be watched. As long as that is so, changes
+ *   are looked for every few seconds.
  */
 export function watchFiles(
   root: string,
@@ -79,23 +81,39 @@ export function watchFiles(
   onChange: (path: string) => void,
   onLost: () => void,
   {
+    onError = () => {},
     platform = process.platform,
     watch = watchDirectory,
-  }: { platform?: NodeJS.Platform; watch?: Watch } = {},
+  }: {
+    onError?: (error: Error) => void
+    platform?: NodeJS.Platform
+    watch?: Watch
+  } = {},
 ): { close(): void } {
   const isRecursive = platform !== 'linux'
   /** What the root is in. Nothing else is known of that. */
-  const above: Directory = { real: '', id: '', passed: [], watched: undefined, entries: new Map() }
+  const above: Directory = {
+    real: '',
+    id: '',
+    passed: [],
+    watched: undefined,
+    entries: new Map(),
+  }
   /** Where to compare after all events of this moment. */
   const expected = new Map<string, Extent>()
   let immediate: NodeJS.Immediate | undefined
   /** Whether files are compared with their stamps. There is no need if every change is told. */
-  const hasStamps = platform === 'darwin'
+  let hasStamps = platform === 'darwin'
   let isStarted = false
   let isClosed = false
 
   const look = () => compare(root, above, ALL_BELOW)
-  const watchers = createWatchers(watch, platform, look)
+  const watchers = createWatchers(watch, platform, look, (error) => {
+    const directory = above.entries.get(basename(root))?.directory
+    if (directory && !hasStamps) stampFiles(root, directory)
+    hasStamps = true
+    onError(error)
+  })
   const ways = createLinkWays(root, watchers, (link, isEnd, event) =>
     expect(link, { ...extentOf(event), isNamed: isEnd }),
   )
@@ -167,6 +185,8 @@ export function watchFiles(
       entry.stamp = stats && stampOf(stats)
       if (entry.stamp !== stamp || (stats && extent.isNamed)) report(path)
     }
+    const error = ways.errorOf(entry.way, entry.directory !== undefined)
+    if (error) watchers.fail(error)
   }
 
   const compareDirectory = (
@@ -196,9 +216,10 @@ export function watchFiles(
           report(join(path, name))
         }
       }
+      if (directory.watched?.error) watchers.fail(directory.watched.error)
     } catch (error) {
       // That it is there again, or may be read, is told by the directory that it is in.
-      if (!isMissing(error as Error) && !isForbidden(error as Error)) throw error
+      if (!isMissing(error as Error) && !isForbidden(error as Error)) watchers.fail(error as Error)
     }
     for (const name of names) compare(join(path, name), directory, ALL_BELOW)
   }
@@ -227,6 +248,16 @@ export function watchFiles(
   const forgetDirectory = (path: string, { watched, entries }: Directory) => {
     watchers.stop(watched)
     for (const [name, entry] of entries) forget(join(path, name), entry)
+  }
+
+  /** Looks at the files that have not been looked at. */
+  const stampFiles = (path: string, { entries }: Directory) => {
+    for (const [name, entry] of entries) {
+      const inner = join(path, name)
+      const stats = entry.stamp === UNSEEN ? lstatOf(inner) : undefined
+      if (stats) entry.stamp = stampOf(stats)
+      if (entry.directory) stampFiles(inner, entry.directory)
+    }
   }
 
   look()
