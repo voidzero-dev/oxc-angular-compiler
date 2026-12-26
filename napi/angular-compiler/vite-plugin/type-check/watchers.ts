@@ -1,8 +1,12 @@
+import type { Stats } from 'node:fs'
+
+import { idOf } from './file-system.ts'
 import { followSharedStream, type Watch, type Watcher } from './shared-stream.ts'
 
 /** A directory that is watched. */
 export interface Watched {
-  directory: string
+  /** Its path and which directory it is, as there can be another one at the path later. */
+  id: string
   watcher: Watcher
 }
 
@@ -13,6 +17,7 @@ export interface Watchers {
   /** Watches a directory, if `previous` is not that. */
   start(
     directory: string,
+    stats: Stats,
     recursive: boolean,
     onEvent: OnEvent,
     previous: Watched | undefined,
@@ -38,16 +43,18 @@ export function createWatchers(
   const stream = platform === 'darwin' ? followSharedStream(watch, look) : undefined
   let isClosed = false
 
-  const start: Watchers['start'] = (directory, recursive, onEvent, previous) => {
+  const start: Watchers['start'] = (directory, stats, recursive, onEvent, previous) => {
     if (isClosed) return undefined
-    if (previous?.directory === directory) return previous
+    // On macOS, a watcher is told of whatever is at its path.
+    const id = stream ? directory : `${directory} ${idOf(stats)}`
+    if (previous?.id === id) return previous
     const watcher = watch(directory, { recursive }, onEvent)
     // A directory that is removed. The one above it says so too.
     watcher.on('error', () => {})
     open.add(watcher)
     stream?.restarted()
     stop(previous)
-    return { directory, watcher }
+    return { id, watcher }
   }
 
   const stop: Watchers['stop'] = (watched) => {

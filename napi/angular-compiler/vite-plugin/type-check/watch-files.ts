@@ -1,7 +1,7 @@
-import { readdirSync, watch as watchDirectory } from 'node:fs'
+import { readdirSync, watch as watchDirectory, type Stats } from 'node:fs'
 import { basename, dirname, join, relative, sep } from 'node:path'
 
-import { isIn, lstatOf, realOf, stampOf, statsOf } from './file-system.ts'
+import { idOf, isIn, lstatOf, realOf, stampOf, statsOf } from './file-system.ts'
 import type { Watch } from './shared-stream.ts'
 import { createWatchers, type OnEvent, type Watched } from './watchers.ts'
 
@@ -16,8 +16,9 @@ interface Entry {
 }
 
 interface Directory {
-  /** Its path without links. */
+  /** Its path without links, and which directory it is. */
   real: string
+  id: string
   /**
    * The real directories that links on the path to this one are in. A link back to one of them, or
    * to a directory around it, has no end.
@@ -38,8 +39,11 @@ interface Extent {
 
 const ALL_BELOW: Extent = { isNamed: false, isDeep: true }
 
-/** What is told of a file that was changed, and of a directory with something new in it. */
-const NAMED: Extent = { isNamed: true, isDeep: false }
+/**
+ * What an event is about. On Windows, that something in a directory was added or removed is told as
+ * a change of the directory too.
+ */
+const extentOf = (event: string): Extent => ({ isNamed: true, isDeep: event !== 'change' })
 
 /** Instead of the stamp of a file that has not been looked at. */
 const UNSEEN = 'unseen'
@@ -71,7 +75,7 @@ export function watchFiles(
 ): { close(): void } {
   const isRecursive = platform !== 'linux'
   /** What the root is in. Nothing else is known of that. */
-  const above: Directory = { real: '', passed: [], watched: undefined, entries: new Map() }
+  const above: Directory = { real: '', id: '', passed: [], watched: undefined, entries: new Map() }
   /** Where to compare after all events of this moment. */
   const expected = new Map<string, Extent>()
   let immediate: NodeJS.Immediate | undefined
@@ -140,19 +144,17 @@ export function watchFiles(
       if (stamp !== undefined) report(path)
       watchers.stop(entry.target)
       entry.target = undefined
-      const isSame = directory?.real === real
-      entry.directory = { watched: undefined, entries: new Map(), ...directory, real, passed }
-      compareDirectory(path, entry.directory, isLink, extent.isDeep || !isSame)
+      const id = idOf(stats)
+      const isSame = directory?.id === id && directory.real === real
+      entry.directory = { watched: undefined, entries: new Map(), ...directory, real, id, passed }
+      compareDirectory(path, entry.directory, stats, isLink, extent.isDeep || !isSame)
     } else {
       entry.directory = undefined
       if (directory) forgetDirectory(path, directory)
-      if (isLink && stats) {
-        entry.target = watchers.start(
-          dirname(real),
-          false,
-          targetEventsOf(path, real),
-          entry.target,
-        )
+      const around = isLink && stats ? statsOf(dirname(real)) : undefined
+      if (around) {
+        const onEvent = targetEventsOf(path, real)
+        entry.target = watchers.start(dirname(real), around, false, onEvent, entry.target)
       } else if (!isLink) {
         watchers.stop(entry.target)
         entry.target = undefined
@@ -165,6 +167,7 @@ export function watchFiles(
   const compareDirectory = (
     path: string,
     directory: Directory,
+    stats: Stats,
     isLink: boolean,
     isDeep: boolean,
   ) => {
@@ -174,7 +177,8 @@ export function watchFiles(
     try {
       if (!isRecursive || isLink) {
         // Watched first, so that nothing is missed.
-        directory.watched = watchers.start(real, isRecursive, eventsOf(path, real), watched)
+        const onEvent = eventsOf(path, real)
+        directory.watched = watchers.start(real, stats, isRecursive, onEvent, watched)
       }
       for (const found of readdirSync(path, { withFileTypes: true })) {
         const { name } = found
@@ -198,7 +202,7 @@ export function watchFiles(
   /** What the watcher of a directory calls. */
   const eventsOf =
     (path: string, real: string): OnEvent =>
-    (_, name) => {
+    (event, name) => {
       if (name === null) {
         expect(path, ALL_BELOW)
         if (!hasStamps) onLost()
@@ -206,14 +210,14 @@ export function watchFiles(
       }
       // This is the directory itself, or something in it.
       if (name === basename(real)) expect(path, { isNamed: false, isDeep: false })
-      if (!name.split(sep).some(isIgnored)) expect(join(path, name), NAMED)
+      if (!name.split(sep).some(isIgnored)) expect(join(path, name), extentOf(event))
     }
 
   /** What the watcher of the directory calls that has the target of a link in it. */
   const targetEventsOf =
     (link: string, real: string): OnEvent =>
-    (_, name) => {
-      if (name === null || name === basename(real)) expect(link, NAMED)
+    (event, name) => {
+      if (name === null || name === basename(real)) expect(link, extentOf(event))
     }
 
   /** Tells of all files that were at a path. */

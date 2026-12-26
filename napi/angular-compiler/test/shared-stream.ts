@@ -1,15 +1,27 @@
 import { lstatSync, readdirSync, realpathSync } from 'node:fs'
-import { basename, join, sep } from 'node:path'
+import { basename, dirname, join, sep } from 'node:path'
 
 import { onTestFinished } from 'vitest'
 
 import type { Watch, Watcher } from '../vite-plugin/type-check/shared-stream.js'
 
 interface Entry {
-  /** What is different after each change of a file. */
+  /** What is different after each change of a file, and for each directory. */
   stamp: string
-  /** For a directory, when something was last created or removed in it. */
-  touched: number | undefined
+  isDirectory: boolean
+  /** When a file was last written, or something was last created or removed in a directory. */
+  touched: number
+  created: number
+  /** For a directory, whether it is known what is in it. */
+  isRead: boolean
+}
+
+/** What there is at some moment. */
+interface Snapshot {
+  time: number
+  entries: Map<string, Entry>
+  /** The paths of the directories, by their stamps. */
+  directories: Map<string, string>
 }
 
 interface Handle {
@@ -30,6 +42,7 @@ const isBelow = (path: string, directory: string) => path.startsWith(directory +
  * - When a watcher is closed, it stops at once.
  * - A stream tells only of what happened since it was started. What it has not told of when it
  *   stops is lost.
+ * - If a directory was moved, it tells of its old and its new path, and not of what is in it.
  *
  * `tick` is what happens next. Unless it `isManual`, that goes on by itself.
  */
@@ -42,9 +55,9 @@ export class SharedStream {
   isManual = false
   /** Is called once, just before the stream stops. */
   onStop: (() => void) | undefined
-  /** What the stream has told of, if there is one, and the directories that it is of. */
-  #told: Map<string, Entry> | undefined
-  #roots: string[] = []
+  /** What the stream has told of, if there is one, and the watchers that it is of. */
+  #told: Snapshot | undefined
+  #handles: Handle[] = []
   #isEnding = false
 
   constructor() {
@@ -61,12 +74,13 @@ export class SharedStream {
   }
 
   readonly watch: Watch = (directory, { recursive }, listener) => {
-    const handle = { directory, real: realpathSync.native(directory), recursive, listener }
+    const real = realpathSync.native(directory)
+    const handle: Handle = { directory, real, recursive, listener }
     this.watchers.add(handle)
     this.started.push(directory)
     this.#isEnding = this.#told !== undefined
     const watcher: Watcher = {
-      on: () => watcher,
+      on() {},
       close: () => {
         if (this.watchers.delete(handle)) this.#stop()
       },
@@ -77,7 +91,7 @@ export class SharedStream {
   tick() {
     if (this.#told === undefined) {
       if (this.isHeld || this.watchers.size === 0) return
-      this.#roots = [...this.watchers].map(({ real }) => real)
+      this.#handles = [...this.watchers]
       this.#told = this.#read()
       return
     }
@@ -113,35 +127,55 @@ export class SharedStream {
     this.#isEnding = false
   }
 
-  #read(): Map<string, Entry> {
-    const entries = new Map<string, Entry>()
-    const read = (path: string) => {
-      if (entries.has(path)) return
+  #read(): Snapshot {
+    const snapshot: Snapshot = { time: Date.now(), entries: new Map(), directories: new Map() }
+    const { entries, directories } = snapshot
+    const read = (path: string, depth: number) => {
+      const known = entries.get(path)
+      if (known && (depth === 0 || known.isRead)) return
       let stats
       try {
         stats = lstatSync(path)
       } catch {
         return // a directory that is watched is gone
       }
-      const { ino, size, mtimeMs, ctimeMs } = stats
+      const { ino, size, mtimeMs: touched, ctimeMs, birthtimeMs: created } = stats
       const isDirectory = stats.isDirectory()
-      entries.set(path, {
-        stamp: isDirectory ? `${ino}` : `${ino} ${size} ${mtimeMs} ${ctimeMs}`,
-        touched: isDirectory ? mtimeMs : undefined,
-      })
-      if (isDirectory) for (const name of readdirSync(path)) read(join(path, name))
+      const stamp = `${ino} ${isDirectory ? created : `${size} ${touched} ${ctimeMs}`}`
+      const isRead = isDirectory && depth > 0
+      entries.set(path, { stamp, isDirectory, touched, created, isRead })
+      if (isDirectory) directories.set(stamp, path)
+      if (isRead) for (const name of readdirSync(path)) read(join(path, name), depth - 1)
     }
-    for (const root of this.#roots) read(root)
-    return entries
+    for (const { real, recursive } of this.#handles) read(real, recursive ? Infinity : 1)
+    return snapshot
   }
 }
 
-function changesBetween(before: Map<string, Entry>, now: Map<string, Entry>): string[] {
-  const paths = new Set([...before.keys(), ...now.keys()])
-  const changed = [...paths].filter((path) => before.get(path)?.stamp !== now.get(path)?.stamp)
-  for (const [path, { touched }] of now) {
-    if (touched === undefined || !before.has(path) || before.get(path)!.touched === touched)
-      continue
+function changesBetween(before: Snapshot, now: Snapshot): string[] {
+  /** Whether something is at a path in one snapshot only because the directory of it was moved. */
+  const isMoved = (path: string, from: Snapshot, to: Snapshot) => {
+    const directory = from.entries.get(dirname(path))
+    if (directory === undefined) return false
+    const other = to.directories.get(directory.stamp)
+    if (other === dirname(path)) return false
+    // The directory is new, or it was moved from or to where nothing is watched. If it was removed
+    // with all that is in it, the system tells of more than this.
+    if (other === undefined) return directory.created < before.time
+    const isKnown = to.entries.get(other)!.isRead
+    const { stamp } = from.entries.get(path)!
+    return !isKnown || to.entries.get(join(other, basename(path)))?.stamp === stamp
+  }
+  const isChanged = (path: string) => {
+    const [old, current] = [before.entries.get(path), now.entries.get(path)]
+    if (old?.stamp === current?.stamp) return false
+    return (old && !isMoved(path, before, now)) || (current && !isMoved(path, now, before))
+  }
+  const paths = new Set([...before.entries.keys(), ...now.entries.keys()])
+  const changed = [...paths].filter(isChanged)
+  for (const [path, { isRead, stamp, touched }] of now.entries) {
+    const old = before.entries.get(path)
+    if (!isRead || !old?.isRead || old.stamp !== stamp || old.touched === touched) continue
     // Something was created and is gone already.
     if (!changed.some((other) => isBelow(other, path))) changed.push(join(path, 'gone'))
   }

@@ -28,6 +28,11 @@ export function realOf(path: string): string | undefined {
   }
 }
 
+/** Which directory it is, whatever its path is. The number alone can be that of an older one. */
+export function idOf({ dev, ino, birthtimeMs }: Stats): string {
+  return `${dev} ${ino} ${birthtimeMs}`
+}
+
 /** What is different after each change of a file. */
 export function stampOf({ ino, size, mtimeMs, ctimeMs }: Stats): string {
   return `${ino} ${size} ${mtimeMs} ${ctimeMs}`

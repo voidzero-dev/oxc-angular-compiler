@@ -296,6 +296,45 @@ function watchFilesOf(
   return { changed, watcher, waitFor }
 }
 
+/** Watches a project, and knows of its files what a check that runs after each change would read. */
+function followContents(project: TypeCheckProject, options?: Parameters<typeof watchFiles>[4]) {
+  const known = new Map<string, string>()
+  const read = (name: string, names: string[] = [name]) => {
+    for (const inner of names) {
+      const path = join(project.root, inner)
+      if (existsSync(path)) known.set(inner, readFileSync(path, 'utf8'))
+      else known.delete(inner)
+    }
+  }
+  const list = (directory: string): string[] => {
+    const path = join(project.root, directory)
+    if (!existsSync(path)) return []
+    const names = readdirSync(path).filter((name) => name !== 'node_modules')
+    return names.flatMap((name) => {
+      const inner = directory === '' ? name : `${directory}/${name}`
+      if (!existsSync(join(project.root, inner))) return []
+      return statSync(join(project.root, inner)).isDirectory() ? list(inner) : [inner]
+    })
+  }
+  const watched = watchFilesOf(project, read, options)
+  read('', list(''))
+  /** Waits until it knows of all changes. */
+  const catchUp = async () => {
+    const isSame = () => {
+      const contents = list('').map((name) => [
+        name,
+        readFileSync(join(project.root, name), 'utf8'),
+      ])
+      expect(Object.fromEntries(known)).toEqual(Object.fromEntries(contents))
+    }
+    await vi.waitFor(isSame, { timeout: 20_000, interval: 20 })
+  }
+  return { ...watched, known, catchUp }
+}
+
+/** Removes a directory with all that is in it. */
+const removeAll = (path: string) => rmSync(path, { recursive: true, maxRetries: 5 })
+
 describe('watchFiles', () => {
   it('follows links', async () => {
     const outside = createProject({ 'shared/a.ts': '', 'shared/deep/b.ts': '', 'c.html': '' })
@@ -337,6 +376,34 @@ describe('watchFiles', () => {
     await waitFor(['src/a.ts', 'src/a.ts/d.ts', 'src/b.ts/c.ts', 'src/b.ts'])
     project.remove('src/b.ts')
     await waitFor(['src/b.ts'])
+  })
+
+  it('tells what is in a directory that takes the place of another', async () => {
+    const project = createProject({
+      'src/made/a.ts': 'old',
+      'src/made/old.ts': 'old',
+      'src/made/deep/b.ts': 'old',
+      'src/next/a.ts': 'new',
+      'src/next/deep/b.ts': 'new',
+      'src/next/new.ts': 'new',
+    })
+    const { catchUp } = followContents(project)
+    renameSync(project.path('src/made'), project.path('src/before'))
+    renameSync(project.path('src/next'), project.path('src/made'))
+    await catchUp()
+    project.write('src/made/a.ts', 'edited')
+    project.write('src/made/deep/b.ts', 'edited')
+    await catchUp()
+
+    // What writes code often removes all of it first.
+    removeAll(project.path('src/made'))
+    project.write('src/made/a.ts', 'made again')
+    project.write('src/made/deep/b.ts', 'made again')
+    await catchUp()
+    project.write('src/made/a.ts', 'edited again')
+    project.write('src/made/deep/b.ts', 'edited again')
+    project.write('src/made/deep/new.ts', '')
+    await catchUp()
   })
 
   it.each([
@@ -639,6 +706,32 @@ describe('watchFiles, if all watchers share one stream', () => {
     link('one', 'src/one')
     stream.isHeld = false
     await expectChanges(['src/one/a.ts', 'src/one/deep/b.ts', 'src/edited.ts'])
+  })
+
+  it('tells what is in a directory that was moved', async () => {
+    const { outside, project, watch, settle, expectChanges } = createWatched({
+      'src/old/deep/g.ts': '',
+      'src/next/f.ts': 'next',
+    })
+    watch()
+    await settle()
+    renameSync(project.path('src/old'), project.path('src/moved'))
+    const [old, moved] = ['src/old', 'src/moved'].map((path) => [
+      `${path}/f.ts`,
+      `${path}/deep/g.ts`,
+    ])
+    await expectChanges([...old, ...moved])
+    renameSync(project.path('src/next'), project.path('src/old'))
+    await expectChanges(['src/next/f.ts', 'src/old/f.ts'])
+
+    // In place of another one, before that is told.
+    renameSync(project.path('src/old'), project.path('src/next'))
+    renameSync(project.path('src/moved'), project.path('src/old'))
+    await expectChanges([...old, ...moved, 'src/next/f.ts'])
+    renameSync(project.path('src/old'), outside.path('old'))
+    await expectChanges(old)
+    renameSync(outside.path('old'), project.path('src/old'))
+    await expectChanges(old)
   })
 
   it('does not stop the stream for a link that leads to the same place', async () => {
