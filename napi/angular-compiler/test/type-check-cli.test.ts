@@ -5,12 +5,17 @@ import {
   chmodSync,
   constants,
   existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readdirSync,
   readFileSync,
+  realpathSync,
   renameSync,
   rmSync,
   statSync,
   symlinkSync,
 } from 'node:fs'
+import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { pathToFileURL } from 'node:url'
 import { stripVTControlCharacters } from 'node:util'
@@ -19,6 +24,7 @@ import { describe, expect, it, onTestFinished, vi } from 'vitest'
 
 import { parseNgcArguments } from '../vite-plugin/type-check/arguments.js'
 import { watchFiles } from '../vite-plugin/type-check/watch-files.js'
+import { SharedStream } from './shared-stream.js'
 import { createProject, type TypeCheckProject } from './type-check-project.js'
 
 // `ngc` takes a few seconds on a busy machine.
@@ -60,6 +66,16 @@ function isReadable(path: string): boolean {
     return false
   }
 }
+
+/** An empty directory, by the path without links. */
+function createTemporaryDirectory(): string {
+  const directory = realpathSync.native(mkdtempSync(join(tmpdir(), 'type-check-cli-')))
+  onTestFinished(() => rmSync(directory, { recursive: true, force: true, maxRetries: 5 }))
+  return directory
+}
+
+/** The variables that say where `tmpdir()` is. */
+const temporaryIn = (directory: string) => ({ TMPDIR: directory, TEMP: directory, TMP: directory })
 
 const run = (script: string, args: string[], options: SpawnOptions = {}) =>
   start([script, ...args], options).ended
@@ -240,16 +256,32 @@ describe('oxc-ngc', () => {
     expect(await next(unknown)).toEqual([changed, `error TS5023: ${unknown}`])
     expect(output.stdout).toBe('')
   })
+
+  it('watches nothing if the tsconfig is wrong', async () => {
+    const { root } = createProject({ 'tsconfig.json': '{ "files": []' })
+    const temporary = createTemporaryDirectory()
+    const env = { ...process.env, ...temporaryIn(temporary) }
+    const { code, stderr } = await run(OXC_NGC, ['--watch'], { cwd: root, env })
+    expect(code).toBe(1)
+    expect(stripVTControlCharacters(stderr)).toMatch(/^tsconfig\.json:1:14 - error TS1005: /)
+    expect(readdirSync(temporary)).toEqual([])
+  })
 })
 
 /** Watches a project, and collects the names of the files that it is told of. */
-function watchFilesOf(project: TypeCheckProject) {
+function watchFilesOf(
+  project: TypeCheckProject,
+  onEach?: (name: string) => void,
+  options?: Parameters<typeof watchFiles>[4],
+) {
   const changed = new Set<string>()
   const onChange = (path: string) => {
-    changed.add(path.replaceAll('\\', '/').slice(project.root.length + 1))
+    const name = path.replaceAll('\\', '/').slice(project.root.length + 1)
+    changed.add(name)
+    onEach?.(name)
   }
   const isIgnored = (name: string) => name === 'node_modules'
-  const watcher = watchFiles(project.root, isIgnored, onChange, () => {})
+  const watcher = watchFiles(project.root, isIgnored, onChange, () => {}, options)
   onTestFinished(() => watcher.close())
   /** Waits until these are told, and returns all that were. */
   const waitFor = async (expected: string[]) => {
@@ -260,7 +292,7 @@ function watchFilesOf(project: TypeCheckProject) {
     changed.clear()
     return names
   }
-  return { waitFor }
+  return { changed, watcher, waitFor }
 }
 
 describe('watchFiles', () => {
@@ -304,6 +336,358 @@ describe('watchFiles', () => {
     await waitFor(['src/a.ts', 'src/a.ts/d.ts', 'src/b.ts/c.ts', 'src/b.ts'])
     project.remove('src/b.ts')
     await waitFor(['src/b.ts'])
+  })
+
+  it('tells what changes while it begins to watch', async () => {
+    const outside = createProject({ 'shared/a.ts': '' })
+    const project = createProject()
+    const { waitFor } = watchFilesOf(project, (name) => {
+      if (name !== 'src/shared/a.ts' || existsSync(project.path('src/b.ts'))) return
+      // The watcher of what the link leads to was started just now.
+      project.write('src/b.ts', '')
+      outside.write('shared/c.ts', '')
+    })
+    symlinkSync(join(outside.root, 'shared'), project.path('src/shared'), 'junction')
+    await waitFor(['src/shared/a.ts', 'src/b.ts', 'src/shared/c.ts'])
+  })
+})
+
+// On macOS, whenever a watcher is started or closed, all of them are told nothing for a moment.
+describe('watchFiles, if all watchers share one stream', () => {
+  const isWindows = process.platform === 'win32'
+
+  /** A directory for the temporary files of the code that is tested. */
+  function useTemporaryDirectory(directory: string) {
+    for (const [name, value] of Object.entries(temporaryIn(directory))) vi.stubEnv(name, value)
+    onTestFinished(() => void vi.unstubAllEnvs())
+  }
+
+  function createWatched(files: Record<string, string> = {}) {
+    const outside = createProject({
+      'one/a.ts': '',
+      'one/deep/b.ts': '',
+      'two/c.ts': '',
+      'three/d.ts': '',
+    })
+    const project = createProject({ 'src/edited.ts': '', 'src/old/f.ts': '', ...files })
+    const temporary = createTemporaryDirectory()
+    useTemporaryDirectory(temporary)
+    const stream = new SharedStream()
+    const changed = new Set<string>()
+
+    /** Links a directory of `outside`, or a file if there can be links to files. */
+    const link = (target: string, path: string) => {
+      rmSync(project.path(path), { force: true })
+      symlinkSync(join(outside.root, target), project.path(path), 'junction')
+    }
+    const watch = (onEach?: (name: string) => void) => {
+      const onChange = (name: string) => {
+        changed.add(name)
+        onEach?.(name)
+      }
+      return watchFilesOf(project, onChange, { platform: 'darwin', watch: stream.watch }).watcher
+    }
+    /** Waits until all that has changed was found. */
+    const settle = async () => {
+      const isSettled = () => {
+        expect(stream.isRunning).toBe(true)
+        expect(readdirSync(temporary)).toEqual([])
+      }
+      await vi.waitFor(isSettled, { timeout: 20_000, interval: 5 })
+    }
+    const waitForStop = () =>
+      vi.waitFor(() => expect(stream.isStopped).toBe(true), { timeout: 20_000, interval: 1 })
+    /** Waits for these changes, and for no other ones. */
+    const expectChanges = async (expected: string[]) => {
+      const areFound = () => expect([...changed].sort()).toEqual([...expected].sort())
+      await vi.waitFor(areFound, { timeout: 20_000, interval: 5 })
+      await settle()
+      areFound()
+      changed.clear()
+    }
+    return {
+      outside,
+      project,
+      temporary,
+      stream,
+      changed,
+      link,
+      watch,
+      settle,
+      waitForStop,
+      expectChanges,
+    }
+  }
+
+  it('tells what changed before the stream began', async () => {
+    const { outside, project, stream, link, watch, expectChanges } = createWatched()
+    link('one', 'src/one')
+    stream.isHeld = true
+    watch()
+    project.write('src/new.ts', '')
+    project.write('src/edited.ts', 'changed')
+    project.remove('src/app.html')
+    outside.write('one/a.ts', 'changed')
+    outside.write('one/new/e.ts', '')
+    const expected = ['src/new.ts', 'src/edited.ts', 'src/app.html']
+    expected.push('src/one/a.ts', 'src/one/new/e.ts')
+    stream.isHeld = false
+    await expectChanges(expected)
+  })
+
+  it('tells nothing if nothing changed', async () => {
+    const { outside, project, link, watch, settle, expectChanges, changed } = createWatched()
+    link('one', 'src/one')
+    if (!isWindows) {
+      link('two/c.ts', 'src/c.ts')
+      symlinkSync('itself.ts', project.path('src/itself.ts'))
+    }
+    watch()
+    await settle()
+    expect([...changed]).toEqual([])
+
+    project.write('src/edited.ts', 'changed')
+    outside.write('two/c.ts', 'changed')
+    await expectChanges(isWindows ? ['src/edited.ts'] : ['src/edited.ts', 'src/c.ts'])
+    // Not a second time, when it looks at all files again.
+    rmSync(project.path('src/one'))
+    await expectChanges(['src/one/a.ts', 'src/one/deep/b.ts'])
+  })
+
+  it('tells what changed while the watcher of a link is replaced', async () => {
+    const { outside, project, stream, link, watch, settle, waitForStop, expectChanges } =
+      createWatched({ 'src/removed.ts': '', 'src/from.ts': '', 'src/both/h.ts': '' })
+    link('one', 'src/link')
+    if (!isWindows) link('one/a.ts', 'src/a.ts')
+    watch()
+    await settle()
+
+    const edit = () => {
+      project.write('src/edited.ts', 'changed')
+      project.write('src/new.ts', '')
+      project.write('src/new/deep/g.ts', '')
+      project.remove('src/removed.ts')
+      renameSync(project.path('src/from.ts'), project.path('src/to.ts'))
+      rmSync(project.path('src/old'), { recursive: true, maxRetries: 5 })
+      renameSync(project.path('src/both'), project.path('src/moved'))
+      project.write('src/both', '')
+    }
+    const names = ['edited.ts', 'new.ts', 'new/deep/g.ts', 'removed.ts', 'from.ts', 'to.ts']
+    names.push('old/f.ts', 'both/h.ts', 'moved/h.ts', 'both')
+    const expected = names.map((name) => `src/${name}`)
+    stream.isHeld = true
+    link('two', 'src/link')
+    await waitForStop()
+    edit()
+    outside.write('two/c.ts', 'changed')
+    stream.isHeld = false
+    // The files of both directories.
+    expected.push('src/link/a.ts', 'src/link/deep/b.ts', 'src/link/c.ts')
+    await expectChanges(expected)
+
+    // What the link leads to now, and no longer what it led to.
+    outside.write('one/a.ts', 'changed')
+    outside.write('two/c.ts', 'again')
+    await expectChanges(isWindows ? ['src/link/c.ts'] : ['src/link/c.ts', 'src/a.ts'])
+
+    if (isWindows) return
+    stream.isHeld = true
+    link('three/d.ts', 'src/a.ts')
+    await waitForStop()
+    outside.write('three/d.ts', 'changed')
+    project.write('src/edited.ts', 'again')
+    stream.isHeld = false
+    await expectChanges(['src/a.ts', 'src/edited.ts'])
+    outside.write('three/d.ts', 'again')
+    await expectChanges(['src/a.ts'])
+  })
+
+  it('tells what the stream had not told when it stopped', async () => {
+    const { project, stream, link, watch, settle, waitForStop, expectChanges } = createWatched()
+    link('one', 'src/link')
+    watch()
+    await settle()
+    stream.onStop = () => project.write('src/edited.ts', 'changed')
+    rmSync(project.path('src/link'))
+    await waitForStop()
+    await expectChanges(['src/link/a.ts', 'src/link/deep/b.ts', 'src/edited.ts'])
+  })
+
+  it('tells what changed while it begins to watch a new link', async () => {
+    const { outside, project, stream, link, watch, settle, waitForStop, expectChanges } =
+      createWatched()
+    link('three', 'src/another')
+    watch()
+    await settle()
+    stream.isHeld = true
+    link('one', 'src/link')
+    await waitForStop()
+    link('two', 'src/another')
+    project.write('src/edited.ts', 'changed')
+    outside.write('one/deep/new.ts', '')
+    stream.isHeld = false
+    const names = ['link/a.ts', 'link/deep/b.ts', 'link/deep/new.ts', 'edited.ts']
+    names.push('another/d.ts', 'another/c.ts')
+    await expectChanges(names.map((name) => `src/${name}`))
+    outside.write('two/c.ts', 'changed')
+    outside.write('one/deep/b.ts', 'changed')
+    await expectChanges(['src/another/c.ts', 'src/link/deep/b.ts'])
+  })
+
+  it('tells what changed if the stream is stopped again before it was seen to run', async () => {
+    const { project, temporary, stream, link, watch, settle, waitForStop, expectChanges } =
+      createWatched()
+    watch()
+    await settle()
+    stream.isHeld = true
+    link('one', 'src/one')
+    await waitForStop()
+    project.write('src/first.ts', '')
+    // The next one runs, and has something to tell of the temporary directory, but has not yet.
+    const isWaiting = () => expect(readdirSync(temporary)).toHaveLength(1)
+    await vi.waitFor(isWaiting, { timeout: 20_000, interval: 1 })
+    stream.isManual = true
+    stream.isHeld = false
+    stream.tick()
+    const hasNews = () => expect(stream.hasNewsOf(temporary)).toBe(true)
+    await vi.waitFor(hasNews, { timeout: 20_000, interval: 1 })
+    link('two', 'src/two')
+    stream.tick()
+    expect(stream.isRunning).toBe(false)
+    project.write('src/second.ts', '')
+    stream.isManual = false
+    const names = ['one/a.ts', 'one/deep/b.ts', 'two/c.ts', 'first.ts', 'second.ts']
+    await expectChanges(names.map((name) => `src/${name}`))
+  })
+
+  it.runIf(!isWindows)(
+    'notices that a link leads somewhere else if only the change of the old file is told',
+    async () => {
+      const { outside, stream, link, watch, settle, waitForStop, expectChanges } = createWatched()
+      link('one/a.ts', 'src/a.ts')
+      watch()
+      await settle()
+      stream.isHeld = true
+      link('two', 'src/two')
+      await waitForStop()
+      link('three/d.ts', 'src/a.ts')
+      stream.isManual = true
+      stream.isHeld = false
+      stream.tick()
+      outside.write('one/a.ts', 'changed')
+      stream.tick()
+      stream.isManual = false
+      await expectChanges(['src/a.ts', 'src/two/c.ts'])
+      outside.write('three/d.ts', 'changed')
+      await expectChanges(['src/a.ts'])
+    },
+  )
+
+  it('tells what changed while it looks for that', async () => {
+    const { project, stream, link, watch, expectChanges } = createWatched()
+    stream.isHeld = true
+    watch((name) => {
+      // The watcher of the link was started just now.
+      if (name === 'src/one/a.ts') project.write('src/edited.ts', 'changed')
+    })
+    link('one', 'src/one')
+    stream.isHeld = false
+    await expectChanges(['src/one/a.ts', 'src/one/deep/b.ts', 'src/edited.ts'])
+  })
+
+  it('does not stop the stream for a link that leads to the same place', async () => {
+    const { outside, project, stream, link, watch, settle, expectChanges } = createWatched()
+    link('one', 'src/one')
+    if (!isWindows) link('two/c.ts', 'src/c.ts')
+    watch()
+    await settle()
+    const { length } = stream.started
+    // One tick has to tell of both.
+    stream.isManual = true
+    link('one', 'src/one')
+    if (!isWindows) link('two/c.ts', 'src/c.ts')
+    stream.isManual = false
+    project.write('src/edited.ts', 'changed')
+    const changed = isWindows ? ['src/edited.ts'] : ['src/edited.ts', 'src/c.ts']
+    await expectChanges(changed)
+    expect(stream.started).toHaveLength(length)
+    outside.write('one/a.ts', 'changed')
+    outside.write('two/c.ts', 'changed')
+    await expectChanges(isWindows ? ['src/one/a.ts'] : ['src/one/a.ts', 'src/c.ts'])
+  })
+
+  it('leaves nothing behind if it is closed before the stream runs', () => {
+    const { project, temporary, stream, link, watch, changed } = createWatched()
+    link('one', 'src/one')
+    stream.isManual = true
+    vi.useFakeTimers()
+    onTestFinished(() => void vi.useRealTimers())
+    const end = (watcher: { close(): void }) => {
+      expect(vi.getTimerCount()).toBeGreaterThan(0)
+      watcher.close()
+      expect(vi.getTimerCount()).toBe(0)
+      expect(stream.watchers.size).toBe(0)
+      expect(readdirSync(temporary)).toEqual([])
+    }
+    end(watch())
+
+    const watcher = watch()
+    const { size } = stream.watchers
+    vi.advanceTimersByTime(20)
+    // It waits for news of a temporary directory.
+    expect(stream.watchers.size).toBe(size + 1)
+    expect(readdirSync(temporary)).toHaveLength(1)
+    project.write('src/new.ts', '')
+    end(watcher)
+    stream.tick()
+    vi.runAllTimers()
+    expect([...changed]).toEqual([])
+  })
+
+  it('stays closed if it is closed by what it tells', async () => {
+    const { project, temporary, stream, link, watch } = createWatched()
+    const told: string[] = []
+    const watcher = watch((name) => {
+      told.push(name)
+      watcher.close()
+    })
+    link('one', 'src/one')
+    link('two', 'src/two')
+    project.write('src/edited.ts', 'changed')
+    await vi.waitFor(() => expect(told).not.toEqual([]), { timeout: 20_000, interval: 5 })
+    expect(told).toHaveLength(1)
+    expect(stream.watchers.size).toBe(0)
+    expect(readdirSync(temporary)).toEqual([])
+  })
+
+  it('works without a temporary directory', async () => {
+    const { project, temporary, stream, watch, changed } = createWatched()
+    useTemporaryDirectory(join(temporary, 'missing'))
+    stream.isHeld = true
+    watch()
+    project.write('src/new.ts', '')
+    stream.isHeld = false
+    const areFound = () => expect([...changed]).toEqual(['src/new.ts'])
+    await vi.waitFor(areFound, { timeout: 20_000, interval: 5 })
+  })
+
+  it('works if the temporary directory is in one that is watched', async () => {
+    const { project, stream, watch, expectChanges } = createWatched()
+    mkdirSync(project.path('temporary'))
+    useTemporaryDirectory(project.path('temporary'))
+    stream.isManual = true
+    watch()
+    stream.tick()
+    expect(stream.isRunning).toBe(true)
+    const isWaiting = () => expect(readdirSync(project.path('temporary'))).toHaveLength(1)
+    await vi.waitFor(isWaiting, { timeout: 20_000, interval: 1 })
+    // If the stream still goes on, it tells of the temporary directory now.
+    stream.isHeld = true
+    stream.tick()
+    stream.isManual = false
+    project.write('src/new.ts', '')
+    stream.isHeld = false
+    await expectChanges(['src/new.ts'])
   })
 })
 
