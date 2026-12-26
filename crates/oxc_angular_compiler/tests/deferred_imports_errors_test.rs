@@ -21,6 +21,7 @@ export const LIST = [A, [B]];
 export const MIXED = [A, 1];
 export const MODULES = [M];
 export const VALUES = {of: A, text: 'a', list: [A]};
+export const ON = true;
 export function use() { return 1; }
 ";
 
@@ -196,6 +197,23 @@ fn a_class_of_imports_under_another_name_overlaps() {
         "imports: [LIST], deferredImports: {b: [Renamed]}",
     );
     assert_eq!(found, [overlap("Renamed", "A")]);
+    // Through what is computed from another file.
+    for imports in [
+        "[...LIST]",
+        "[...lib.LIST]",
+        "[VALUES.list]",
+        "[...MODULES]",
+        "lib.VALUES.list",
+        "[ON && A]",
+        "ON ? LIST : []",
+    ] {
+        let found = eager_then(
+            "import {LIST, MODULES, VALUES, ON} from './a';\nimport * as lib from './a';\n\
+             import {A} from './a';\nimport {Renamed} from './b';",
+            &format!("imports: {imports}, deferredImports: {{b: [Renamed]}}"),
+        );
+        assert_eq!(found, [overlap("Renamed", "A")], "{imports}");
+    }
     // Without a name for it in the field, the whole field is marked.
     let found = eager_then(
         "import {A} from './a';\nimport * as ns from './b';",

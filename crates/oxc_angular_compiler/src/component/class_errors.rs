@@ -113,7 +113,11 @@ impl<'a> ImportsCheck<'_, 'a> {
 
     fn check(&mut self, expr: &'a Expression<'a>) {
         self.field = Some(expr);
-        // Most components write an array, for which no other file is read.
+        // Most components write an array, for which no other file is read. With `deferredImports`,
+        // which few have, the classes are compared.
+        if self.named.is_some() {
+            self.evaluator = with_other_files(self.consts, true);
+        }
         let mut value = self.evaluator.evaluate(expr);
         let class = if let Value::Forward(class) = &value { class } else { &value };
         if class.is_unread() || depends_on_imports(&value, expr, &self.evaluator, self.consts) {
