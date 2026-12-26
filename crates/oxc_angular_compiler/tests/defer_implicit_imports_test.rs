@@ -3314,3 +3314,96 @@ export class Parent {}
     );
     assert_lazy(&result.code, "./lazy.js", "LazyCmp");
 }
+
+/// A class can be exported by another statement than its declaration, and by other files. ngtsc loads
+/// the module that the import names.
+#[test]
+fn class_exported_by_another_statement_is_lazy_loaded() {
+    let class = "import {Component} from '@angular/core';
+@Component({selector: 'app-lazy', template: 'lazy'})";
+    let star = "export * from './lazy';";
+    for (files, import, module, member) in [
+        (
+            vec![("lazy", format!("{class} class LazyCmp {{}}\nexport default LazyCmp;"))],
+            "LazyCmp",
+            "./lazy",
+            "default",
+        ),
+        (
+            vec![("lazy", format!("{class} export class LazyCmp {{}}\nexport default LazyCmp;"))],
+            "LazyCmp",
+            "./lazy",
+            "default",
+        ),
+        (
+            vec![("lazy", format!("{class} class LazyCmp {{}}\nexport default LazyCmp;"))],
+            "{default as LazyCmp}",
+            "./lazy",
+            "default",
+        ),
+        (
+            vec![
+                ("lazy", format!("{class} export class LazyCmp {{}}")),
+                ("index", "import {LazyCmp} from './lazy';\nexport default LazyCmp;".into()),
+            ],
+            "LazyCmp",
+            "./index",
+            "default",
+        ),
+        (
+            vec![
+                ("lazy", format!("{class} export class LazyCmp {{}}")),
+                (
+                    "index",
+                    "import {LazyCmp as Cmp} from './lazy';\nexport {Cmp as LazyCmp};".into(),
+                ),
+            ],
+            "{LazyCmp}",
+            "./index",
+            "LazyCmp",
+        ),
+        (
+            vec![
+                ("lazy", format!("{class} class LazyCmp {{}}\nexport default LazyCmp;")),
+                ("index", "export {default as LazyCmp} from './lazy';".into()),
+            ],
+            "{LazyCmp}",
+            "./index",
+            "LazyCmp",
+        ),
+        (
+            vec![("lazy", format!("{class} export class LazyCmp {{}}")), ("index", star.into())],
+            "{LazyCmp}",
+            "./index",
+            "LazyCmp",
+        ),
+        (
+            vec![
+                ("lazy", format!("{class} export class LazyCmp {{}}\nexport * from './index';")),
+                ("more", star.into()),
+                ("index", "export * from './none';\nexport * from './more';".into()),
+                ("none", "export const none = 1;".into()),
+            ],
+            "{LazyCmp}",
+            "./index",
+            "LazyCmp",
+        ),
+    ] {
+        let dir = TempDir::new().unwrap();
+        for (name, content) in &files {
+            create_test_file(dir.path(), &format!("app/{name}.ts"), content);
+        }
+        let source = |template: &str| {
+            format!(
+                "import {{Component}} from '@angular/core';
+import {import} from '{module}';
+@Component({{selector: 'app-parent', imports: [LazyCmp], template: '{template}'}})
+export class Parent {{}}"
+            )
+        };
+        let code = transform(&dir, &source("@defer { <app-lazy/> }")).code;
+        assert_lazy(&code, module, member);
+        let code = transform(&dir, &source("<app-lazy/> @defer { <app-lazy/> }")).code;
+        assert_eager(&code, module);
+    }
+}

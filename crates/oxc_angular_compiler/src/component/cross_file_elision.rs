@@ -913,7 +913,7 @@ impl CrossFileAnalyzer {
     /// The selector of the standalone `@Component` or `@Directive` class (or
     /// the name of the standalone `@Pipe`) that `import_name` is exported as
     /// from `import_source`, as `import_source` is written in `from_file`,
-    /// following named re-exports. Used to tell whether a template uses the
+    /// following re-exports. Used to tell whether a template uses the
     /// class, for `@defer` (#313). It comes
     /// with the file that declares the class and the class's name there,
     /// which tell two references to one class apart from two classes.
@@ -924,10 +924,9 @@ impl CrossFileAnalyzer {
     /// (#769).
     ///
     /// `None` when the import can't be followed to a class declaration
-    /// (a source file's `export *`, unresolvable paths, a package without
-    /// typings), the class isn't a standalone component or directive, or its
-    /// `selector` or `standalone` isn't a literal: the caller keeps the
-    /// import eager. Files read are recorded in
+    /// (unresolvable paths, a package without typings), the class isn't a
+    /// standalone component or directive, or its `selector` or `standalone`
+    /// isn't a literal: the caller keeps the import eager. Files read are recorded in
     /// [`Self::take_value_dependencies`], except those in `node_modules`.
     pub(crate) fn standalone_directive_selector(
         &self,
@@ -1165,13 +1164,20 @@ impl Inner {
             }
             self.value_dependencies.borrow_mut().insert(file.clone());
             self.analyze_file(&file);
-            let info = self.cache.borrow().get(&file)?.exports.get(&name).cloned()?;
+            let info = self.cache.borrow().get(&file)?.exports.get(&name).cloned();
+            let Some(info) = info.filter(|info| info.value_local.as_deref() != Some("default"))
+            else {
+                // `export * from './x'` and `export default X`
+                return self.exported_class_use(&file, &name, implicit_standalone);
+            };
             match info.re_export_source {
                 None => {
                     let local = info.value_local?;
-                    let selector =
-                        self.class_selector(&file, &name, &local, implicit_standalone)?;
-                    return Some((selector, (file, local)));
+                    return match self.class_selector(&file, &name, &local, implicit_standalone) {
+                        Some(selector) => Some((selector, (file, local))),
+                        // `import {X} from './x'; export {X};`
+                        None => self.exported_class_use(&file, &name, implicit_standalone),
+                    };
                 }
                 Some((source, original)) => {
                     if original == "*" {
@@ -1184,6 +1190,26 @@ impl Inner {
             }
         }
         None
+    }
+
+    /// The [`ClassUse`] of the class that `file` exports as `name`, with the file that declares it
+    /// and its name there.
+    fn exported_class_use(
+        &self,
+        file: &str,
+        name: &str,
+        implicit_standalone: bool,
+    ) -> Option<(ClassUse, (String, String))> {
+        let (file, name) = self.find_export_path(file, &[name.to_string()])?;
+        let class_use = self.parsed_file(&file)?.with(|_, program, consts| {
+            let class = ng_module_scope::find_class(program, &name)?;
+            if is_declaration_file(Path::new(&file)) {
+                declared_class_selector(class)
+            } else {
+                decorated_class_selector(class, consts, implicit_standalone)
+            }
+        })?;
+        Some((class_use, (file, name)))
     }
 
     /// `spec`, as written in `containing_file`, resolved as TypeScript
