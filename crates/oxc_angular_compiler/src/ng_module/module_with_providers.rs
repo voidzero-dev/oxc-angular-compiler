@@ -510,7 +510,8 @@ pub fn module_with_providers_init<'b, 'a>(init: &'b Expression<'a>) -> Option<Mw
     }
 }
 
-/// The initializer of the top-level `const name = ...` of `program`.
+/// The initializer of the top-level `const name = ...` of `program`, or the expression of its
+/// `export default` for `"default"`.
 pub fn top_level_const_init<'b, 'a>(
     program: &'b Program<'a>,
     name: &str,
@@ -536,6 +537,9 @@ fn top_level_init<'b, 'a>(
     use oxc_ast::ast::VariableDeclarationKind;
     program.body.iter().find_map(|stmt| {
         let declaration = match stmt {
+            Statement::ExportDefaultDeclaration(decl) if name == "default" => {
+                return Some((decl.declaration.as_expression()?, decl.span.start));
+            }
             Statement::ExportDeclaration(decl) => &decl.declaration,
             _ => stmt.as_declaration()?,
         };
@@ -596,7 +600,12 @@ pub fn top_level_function<'b, 'a>(
             },
             _ => return None,
         };
-        function.id.as_ref().is_some_and(|id| id.name == name).then_some(&**function)
+        let is_named = match &function.id {
+            Some(id) => id.name == name,
+            // `export default function () {}`
+            None => name == "default",
+        };
+        is_named.then_some(&**function)
     })
 }
 

@@ -1991,7 +1991,19 @@ pub(super) fn collect_file_exports(program: &Program<'_>) -> FileExports {
                 ExportDefaultDeclarationKind::Identifier(id) => {
                     export(&mut exports, "default", Export::Local(id.name.into_string()));
                 }
-                _ => {}
+                ExportDefaultDeclarationKind::TSInterfaceDeclaration(_) => {}
+                declaration => {
+                    // An expression has no other name: `export default [A, B]`.
+                    let id = match declaration {
+                        ExportDefaultDeclarationKind::FunctionDeclaration(function) => {
+                            function.id.as_ref()
+                        }
+                        _ => None,
+                    };
+                    let name = id.map_or("default".to_string(), |id| id.name.into_string());
+                    exports.locals.insert(name.clone(), Local::Declared);
+                    export(&mut exports, "default", Export::Local(name));
+                }
             },
             _ => {
                 if let Some(declaration) = stmt.as_declaration() {
@@ -2033,6 +2045,19 @@ pub(super) fn top_level_classes<'p, 'a>(
     })
 }
 
+/// The initializer of the variable `name` of `program`, or the expression that it exports by
+/// default for `"default"`.
+fn initializer<'a>(
+    program: &'a Program<'a>,
+    consts: &StringConsts<'a>,
+    name: &str,
+) -> Option<&'a Expression<'a>> {
+    if name == "default" {
+        return top_level_const_init(program, name);
+    }
+    consts.scope().initializer(name)
+}
+
 /// What the declaration `decl` of `program` is to a module scope: a class
 /// by its decorator, or by the `ɵcmp`/`ɵdir`/`ɵpipe`/`ɵmod` type a
 /// declaration file gives it, or a variable with a list of references.
@@ -2045,8 +2070,8 @@ fn read_declared<'a>(
         return read_declaration_type(class, &decl.file)
             .or_else(|| read_decorator(class, consts, &decl.file));
     }
-    // `const LIST = [...]`, `let X = A`, `const [X] = [A]`
-    if let Some(init) = consts.scope().initializer(&decl.name) {
+    // `const LIST = [...]`, `let X = A`, `const [X] = [A]`, `export default [...]`
+    if let Some(init) = initializer(program, consts, &decl.name) {
         let refs = list_refs(init, consts, &decl.file)?;
         let is_array = matches!(evaluated(init), Expression::ArrayExpression(_))
             || matches!(Evaluator::new(consts).evaluate(init), Value::Array(_));
@@ -2511,9 +2536,9 @@ fn value_refs(
 /// `forwardRef(() => A)`), a `ModuleWithProviders` (`A.forRoot()`,
 /// `{ ngModule: A }`), or an array of those, spread or nested. `None` for
 /// anything else. `is_mwp` and `forward` mark what `expr` is inside of.
-fn collect_refs(
-    expr: &Expression<'_>,
-    consts: &StringConsts<'_>,
+fn collect_refs<'a>(
+    expr: &'a Expression<'a>,
+    consts: &StringConsts<'a>,
     file: &str,
     out: &mut Vec<RawRef>,
     depth: u16,
@@ -2576,27 +2601,46 @@ fn collect_refs(
             }
             out.push(raw(Some(&object.name), &member.property.name, None));
         }
-        Expression::CallExpression(call) => match call.callee.get_inner_expression() {
-            // `A.forRoot()`, `ns.A.forRoot()`
-            Expression::StaticMemberExpression(member) => {
-                let method = member.property.name.as_str();
-                // Those of an array
-                if matches!(method, "concat" | "slice") {
-                    return None;
-                }
-                match member.object.get_inner_expression() {
-                    Expression::Identifier(class) => out.push(raw(None, &class.name, Some(method))),
-                    Expression::StaticMemberExpression(class) => {
-                        let Expression::Identifier(ns) = class.object.get_inner_expression() else {
-                            return None;
-                        };
-                        out.push(raw(Some(&ns.name), &class.property.name, Some(method)));
+        Expression::CallExpression(call) => {
+            let module = match call.callee.get_inner_expression() {
+                // `A.forRoot()`, `ns.A.forRoot()`
+                Expression::StaticMemberExpression(member) => {
+                    let method = member.property.name.as_str();
+                    // Those of an array
+                    if matches!(method, "concat" | "slice") {
+                        return None;
                     }
-                    _ => return None,
+                    let is_namespace = |name: &str| {
+                        consts.scope().import(name).is_some_and(|import| import.imported.is_none())
+                    };
+                    match member.object.get_inner_expression() {
+                        // `ns.f()` calls a function of the other file.
+                        Expression::Identifier(class) if !is_namespace(&class.name) => {
+                            raw(None, &class.name, Some(method))
+                        }
+                        Expression::StaticMemberExpression(class) => {
+                            let Expression::Identifier(ns) = class.object.get_inner_expression()
+                            else {
+                                return None;
+                            };
+                            if !is_namespace(&ns.name) {
+                                return None;
+                            }
+                            raw(Some(&ns.name), &class.property.name, Some(method))
+                        }
+                        _ => return None,
+                    }
                 }
+                _ => return None,
+            };
+            // It can also give a list (`Lists.get()`, `names.get()` of an `export * as names`).
+            match evaluated_refs(expr, &[], consts, file) {
+                Some(refs) if !refs.iter().any(|raw| raw.is_mwp) => {
+                    out.extend(refs.into_iter().map(|raw| RawRef { is_mwp, forward, ..raw }));
+                }
+                _ => out.push(module),
             }
-            _ => return None,
-        },
+        }
         Expression::ObjectExpression(object) => {
             let module = object.properties.iter().find_map(|property| match property {
                 ObjectPropertyKind::ObjectProperty(p)
