@@ -119,6 +119,13 @@ fn kinds() -> Vec<(String, String, String)> {
             |i: usize, j: usize| link.replace("$i", &i.to_string()).replace("$j", &j.to_string());
         add(name, &format!("{}enum E600 {{ A = 'a' }}", chain(600, link)), "[`${E0.A}`]");
     }
+    // Each variable is evaluated on its own, but the value of the last one has those of the others:
+    // 3,800 arrays and objects, and more than are read.
+    for links in [190, 1_450] {
+        let (open, close) = ("[{a: ".repeat(10), "}]".repeat(10));
+        let chain = chain(links, |i, j| format!("const X{j}: any = {open}X{i}{close};"));
+        add("values in values", &format!("const X0: any = ['a'];{chain}"), &format!("X{links}"));
+    }
     kinds
 }
 

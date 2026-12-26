@@ -387,6 +387,26 @@ fn a_deep_value_is_no_error() {
     }
 }
 
+/// ngtsc has a `RangeError` for 40 constants that nest 100 arrays each, but not for 30.
+#[test]
+fn constants_can_nest_a_value_up_to_a_limit() {
+    for (constants, message) in [
+        (30, "array can only contain strings or object literals"),
+        (200, "@Directive.inputs has a value that OXC can't evaluate."),
+    ] {
+        let (open, close) = ("[".repeat(100), "]".repeat(100));
+        let declarations: String = (1..=constants)
+            .map(|i| format!("const L{i}: any = {open}L{}{close};\n", i - 1))
+            .chain(["const L0: any = 'a';".to_string()])
+            .collect();
+        let inputs = format!("template: '', inputs: L{constants}");
+        let (found, _) = compile_component(&declarations, &inputs, false);
+        assert!(found.len() == 1 && found[0].contains(message), "{found:?}");
+        let providers = format!("template: '', providers: L{constants}");
+        assert_eq!(compile_component(&declarations, &providers, false).0, [""; 0]);
+    }
+}
+
 /// These have no diagnostics of their own, or report what only the whole file tells elsewhere.
 #[test]
 fn the_other_entries_end_for_a_value_that_needs_itself() {

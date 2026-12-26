@@ -73,6 +73,32 @@ impl<'a> Node<'a> {
     }
 }
 
+/// An array that is checked, up to its value at `next`.
+struct List<'v, 'a> {
+    values: &'v [Value<'a>],
+    next: usize,
+    container: Node<'a>,
+    names_entries: bool,
+    is_flat: bool,
+    elements: Option<&'a oxc_allocator::Vec<'a, ArrayExpressionElement<'a>>>,
+    written: Option<std::vec::Vec<Option<&'a Expression<'a>>>>,
+    sources: Option<std::vec::Vec<Option<Node<'a>>>>,
+}
+
+impl<'a> List<'_, 'a> {
+    fn element(&self, index: usize) -> Option<Node<'a>> {
+        self.elements.map(|elements| Node::of_element(&elements[index]))
+    }
+
+    fn written(&self, index: usize) -> Option<&'a Expression<'a>> {
+        self.written.as_ref()?[index]
+    }
+
+    fn source(&self, index: usize) -> Option<Node<'a>> {
+        self.sources.as_ref()?[index]
+    }
+}
+
 const IMPORTS_MESSAGE: &str =
     "'imports' must be an array of components, directives, pipes, or NgModules.";
 
@@ -225,6 +251,49 @@ impl<'a> ImportsCheck<'_, 'a> {
         written: Option<&'a Expression<'a>>,
         source: Option<&'a Expression<'a>>,
     ) {
+        // Without recursion: constants can nest arrays deeper than any stack.
+        let mut list = self.list(values, container, written, source);
+        let mut around = std::vec::Vec::new();
+        loop {
+            let index = list.next;
+            let Some(value) = list.values.get(index) else {
+                let Some(outer) = around.pop() else { return };
+                list = outer;
+                self.trail.indices.pop();
+                continue;
+            };
+            list.next += 1;
+            let value = match value {
+                Value::Forward(class) => class,
+                value => value,
+            };
+            let source = list.source(index).and_then(|node| node.expr);
+            let call = source.and_then(|source| outside_call(value, source, true, self.consts));
+            let is_dynamic = call.as_ref().is_some_and(|(_, result)| result.is_dynamic());
+            self.trail.indices.push(index);
+            match value {
+                Value::Array(values) if !is_dynamic => {
+                    let element = list.element(index).filter(|_| !list.is_flat);
+                    let container = element.unwrap_or(list.container);
+                    let inner = self.list(values, container, list.written(index), source);
+                    around.push(std::mem::replace(&mut list, inner));
+                    continue;
+                }
+                _ if is_dynamic => self.check_entry(&list, index, &Value::Dynamic, None),
+                value => self.check_entry(&list, index, value, call.as_ref()),
+            }
+            self.trail.indices.pop();
+        }
+    }
+
+    /// The array with the `values`; see [`Self::check_array`].
+    fn list<'v>(
+        &self,
+        values: &'v [Value<'a>],
+        container: Node<'a>,
+        written: Option<&'a Expression<'a>>,
+        source: Option<&'a Expression<'a>>,
+    ) -> List<'v, 'a> {
         let version = self.consts.angular_version();
         // ngtsc reported all but calls at the outermost list until v19.2.3, and what is in a list
         // of it as in it until v21.0.7.
@@ -248,81 +317,74 @@ impl<'a> ImportsCheck<'_, 'a> {
             .filter(|_| values.iter().any(|value| value.is_array() || is_no_reference(value)))
             .map(|source| source_nodes(source, &self.evaluator, self.consts))
             .filter(|sources| sources.len() == values.len());
-        for (index, value) in values.iter().enumerate() {
-            let written = written.as_ref().and_then(|written| written[index]);
-            let source_node = sources.as_ref().and_then(|sources| sources[index]);
-            let source = source_node.and_then(|node| node.expr);
-            let element = elements.map(|elements| Node::of_element(&elements[index]));
-            let value = match value {
-                Value::Forward(class) => class,
-                value => value,
-            };
-            self.trail.indices.push(index);
-            let call = source.and_then(|source| outside_call(value, source, true, self.consts));
-            let is_dynamic = call.as_ref().is_some_and(|(_, result)| result.is_dynamic());
-            let (value, call) =
-                if is_dynamic { (&Value::Dynamic, None) } else { (value, call.as_ref()) };
-            match value {
-                Value::Array(values) => {
-                    let list = element.filter(|_| !is_flat).unwrap_or(container);
-                    self.check_array(values, list, written, source);
-                }
-                _ if let Some((call, result)) = call => {
-                    let span = element.map_or(container.span, |element| element.span);
-                    if let Some(error) = result.error(call, self.message, span) {
-                        self.fail(error);
-                    } else {
-                        // ngtsc knows the call when the type of the function tells.
-                        let is_known = matches!(result, OutsideCall::Module { is_typed: true });
-                        let is_here = container.span.contains_inclusive(call.span);
-                        let span = if is_known && is_here { call.span } else { container.span };
-                        self.report(module_with_providers_error(span));
-                    }
-                }
-                Value::Reference { kind: RefKind::TypedModule, .. } => {
-                    self.report(module_with_providers_error(container.span));
-                }
-                value if value.is_computed_unread() || value.is_ambient() => {}
-                Value::Reference { kind, .. } => {
-                    let origin = written.and_then(|written| reference_origin(written, self.consts));
-                    if let Some(named) = &mut self.named
-                        && matches!(kind, RefKind::Class(_) | RefKind::Import { .. })
-                    {
-                        let (value, is_guess) = (value.clone(), self.guesses);
-                        named.push(NamedImport { value, origin, block: None, is_guess });
-                    }
-                    match kind {
-                        RefKind::Import { .. } => {
-                            if let Some(value) = self.nameless_import(value, written) {
-                                self.wrong_type(&value, origin.unwrap_or(container.span));
-                            }
-                        }
-                        RefKind::Class(_) if self.guesses => {}
-                        RefKind::Class(class) => {
-                            let field = self.field.map_or(container.span, GetSpan::span);
-                            let origin = origin.unwrap_or(field);
-                            self.classes.push(LocalImport { class, origin });
-                        }
-                        _ => self.wrong_type(value, origin.unwrap_or(container.span)),
-                    }
-                }
-                value if value.prop("ngModule").is_some() => {
-                    self.report(module_with_providers_error(container.span));
-                }
-                value => {
-                    // ngtsc knows where a dynamic value is written, and took any place until v21.0.7.
-                    let place = source_node.map(|node| node.span).filter(|place| {
-                        value.is_dynamic()
-                            && names_entries
-                            && (is_flat || container.span.contains_inclusive(*place))
-                    });
-                    match place.or(element.map(|element| element.span)) {
-                        Some(place) => self.wrong_type(value, place),
-                        None => self.wrong_type(&Value::Array(values.to_vec()), container.span),
-                    }
+        List { values, next: 0, container, names_entries, is_flat, elements, written, sources }
+    }
+
+    /// The `value` at `index` of `list`, or the result of the `call` that it's from.
+    fn check_entry(
+        &mut self,
+        list: &List<'_, 'a>,
+        index: usize,
+        value: &Value<'a>,
+        call: Option<&(&'a CallExpression<'a>, OutsideCall)>,
+    ) {
+        let List { values, container, names_entries, is_flat, .. } = *list;
+        let (element, written) = (list.element(index), list.written(index));
+        match value {
+            _ if let Some((call, result)) = call => {
+                let span = element.map_or(container.span, |element| element.span);
+                if let Some(error) = result.error(call, self.message, span) {
+                    self.fail(error);
+                } else {
+                    // ngtsc knows the call when the type of the function tells.
+                    let is_known = matches!(result, OutsideCall::Module { is_typed: true });
+                    let is_here = container.span.contains_inclusive(call.span);
+                    let span = if is_known && is_here { call.span } else { container.span };
+                    self.report(module_with_providers_error(span));
                 }
             }
-            self.trail.indices.pop();
+            Value::Reference { kind: RefKind::TypedModule, .. } => {
+                self.report(module_with_providers_error(container.span));
+            }
+            value if value.is_computed_unread() || value.is_ambient() => {}
+            Value::Reference { kind, .. } => {
+                let origin = written.and_then(|written| reference_origin(written, self.consts));
+                if let Some(named) = &mut self.named
+                    && matches!(kind, RefKind::Class(_) | RefKind::Import { .. })
+                {
+                    let (value, is_guess) = (value.clone(), self.guesses);
+                    named.push(NamedImport { value, origin, block: None, is_guess });
+                }
+                match kind {
+                    RefKind::Import { .. } => {
+                        if let Some(value) = self.nameless_import(value, written) {
+                            self.wrong_type(&value, origin.unwrap_or(container.span));
+                        }
+                    }
+                    RefKind::Class(_) if self.guesses => {}
+                    RefKind::Class(class) => {
+                        let field = self.field.map_or(container.span, GetSpan::span);
+                        let origin = origin.unwrap_or(field);
+                        self.classes.push(LocalImport { class, origin });
+                    }
+                    _ => self.wrong_type(value, origin.unwrap_or(container.span)),
+                }
+            }
+            value if value.prop("ngModule").is_some() => {
+                self.report(module_with_providers_error(container.span));
+            }
+            value => {
+                // ngtsc knows where a dynamic value is written, and took any place until v21.0.7.
+                let place = list.source(index).map(|node| node.span).filter(|place| {
+                    value.is_dynamic()
+                        && names_entries
+                        && (is_flat || container.span.contains_inclusive(*place))
+                });
+                match place.or(element.map(|element| element.span)) {
+                    Some(place) => self.wrong_type(value, place),
+                    None => self.wrong_type(&Value::Array(values.to_vec()), container.span),
+                }
+            }
         }
     }
 }

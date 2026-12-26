@@ -1761,7 +1761,6 @@ pub(crate) enum DeclarationKind {
 }
 
 /// A value as ngtsc's partial evaluator resolves it.
-#[derive(Clone)]
 pub(crate) enum Value<'a> {
     Null,
     Undefined,
@@ -1801,6 +1800,123 @@ pub(crate) enum Value<'a> {
     /// An arrow or function expression written directly as a property value;
     /// the only place ngtsc keeps a function expression analyzable.
     Function(FnDef<'a>),
+}
+
+/// As if derived, but without recursion for the values in one another, which nest up to
+/// [`MAX_NESTING`] deep.
+impl Clone for Value<'_> {
+    fn clone(&self) -> Self {
+        let mut clone = match Unfinished::of(self) {
+            Ok(clone) => clone,
+            Err(clone) => return clone,
+        };
+        let mut around = std::vec::Vec::new();
+        loop {
+            match clone.rest().map(Unfinished::of) {
+                Some(Ok(inner)) => around.push(std::mem::replace(&mut clone, inner)),
+                Some(Err(part)) => clone.add(part),
+                None => {
+                    let part = clone.finish();
+                    let Some(outer) = around.pop() else { return part };
+                    clone = outer;
+                    clone.add(part);
+                }
+            }
+        }
+    }
+}
+
+/// A value with parts, and the clones of the first ones.
+enum Unfinished<'v, 'a> {
+    Object(&'v [Prop<'a>], std::vec::Vec<Prop<'a>>),
+    /// Any other `whole` with these parts.
+    Values {
+        whole: &'v Value<'a>,
+        parts: &'v [Value<'a>],
+        clones: std::vec::Vec<Value<'a>>,
+    },
+}
+
+impl<'v, 'a> Unfinished<'v, 'a> {
+    /// `Err` has the clone of a value without parts that nest.
+    fn of(value: &'v Value<'a>) -> Result<Self, Value<'a>> {
+        Err(match value {
+            Value::Object(props) => {
+                return Ok(Self::Object(props, std::vec::Vec::with_capacity(props.len())));
+            }
+            Value::Array(items)
+            | Value::Builtin(Builtin::ArraySlice(items) | Builtin::ArrayConcat(items)) => {
+                return Ok(Self::values(value, items));
+            }
+            Value::Enum { value: member, .. }
+                if matches!(**member, Value::Array(_) | Value::Object(_)) =>
+            {
+                return Ok(Self::values(value, std::slice::from_ref(member)));
+            }
+            Value::Reference { name, kind } => {
+                Value::Reference { name: name.clone(), kind: kind.clone() }
+            }
+            Value::Enum { name, value, core_member } => {
+                Value::Enum { name: name.clone(), value: value.clone(), core_member: *core_member }
+            }
+            Value::Module { specifier, local, is_read } => {
+                Value::Module { specifier, local, is_read: *is_read }
+            }
+            Value::Builtin(Builtin::StringConcat(text)) => {
+                Value::Builtin(Builtin::StringConcat(text.clone()))
+            }
+            Value::Forward(value) => Value::Forward(value.clone()),
+            Value::Function(function) => Value::Function(*function),
+            Value::String(text) => Value::String(text.clone()),
+            Value::Number(value) => Value::Number(*value),
+            Value::Bool(value) => Value::Bool(*value),
+            Value::Null => Value::Null,
+            Value::Undefined => Value::Undefined,
+            Value::Dynamic => Value::Dynamic,
+        })
+    }
+
+    fn values(whole: &'v Value<'a>, parts: &'v [Value<'a>]) -> Self {
+        Self::Values { whole, parts, clones: std::vec::Vec::with_capacity(parts.len()) }
+    }
+
+    /// The first part that has no clone.
+    fn rest(&self) -> Option<&'v Value<'a>> {
+        match self {
+            Self::Object(props, clones) => props.get(clones.len()).map(|prop| &prop.value),
+            Self::Values { parts, clones, .. } => parts.get(clones.len()),
+        }
+    }
+
+    /// Adds the clone of that part.
+    fn add(&mut self, part: Value<'a>) {
+        match self {
+            Self::Object(props, clones) => {
+                let Prop { key, expr, origin, .. } = &props[clones.len()];
+                let (key, expr, origin) = (key.clone(), *expr, *origin);
+                clones.push(Prop { key, value: part, expr, origin });
+            }
+            Self::Values { clones, .. } => clones.push(part),
+        }
+    }
+
+    fn finish(self) -> Value<'a> {
+        match self {
+            Self::Object(_, clones) => Value::Object(clones),
+            Self::Values { whole, mut clones, .. } => match whole {
+                Value::Enum { name, core_member, .. } => Value::Enum {
+                    name: name.clone(),
+                    value: Box::new(clones.swap_remove(0)),
+                    core_member: *core_member,
+                },
+                Value::Builtin(Builtin::ArraySlice(_)) => {
+                    Value::Builtin(Builtin::ArraySlice(clones))
+                }
+                Value::Builtin(_) => Value::Builtin(Builtin::ArrayConcat(clones)),
+                _ => Value::Array(clones),
+            },
+        }
+    }
 }
 
 /// A value read from another file, in the owned form an
@@ -2236,7 +2352,6 @@ pub(crate) trait ImportValueResolver {
 }
 
 /// ngtsc's `KnownFn`s (partial_evaluator/src/builtin.ts), bound to their receiver.
-#[derive(Clone)]
 pub(crate) enum Builtin<'a> {
     ArraySlice(Vec<Value<'a>>),
     ArrayConcat(Vec<Value<'a>>),
@@ -2602,22 +2717,31 @@ impl<'a> Value<'a> {
         (!self.is_dynamic() && !self.is_unread()).then(|| self.truthy())
     }
 
-    /// A rough size, to charge for copying the value.
-    fn weight(&self) -> u32 {
+    /// A rough size, to charge for copying the value, or more than there is fuel for a value that
+    /// nests more than `levels` deep.
+    fn weight(&self, levels: u16) -> u32 {
+        let Some(levels) = levels.checked_sub(1) else { return u32::MAX };
+        let mut weight = 1u32;
         match self {
-            Value::Array(items) => {
-                items.iter().fold(1u32, |sum, item| sum.saturating_add(item.weight()))
+            Value::Array(items)
+            | Value::Builtin(Builtin::ArraySlice(items) | Builtin::ArrayConcat(items)) => {
+                for item in items {
+                    weight = weight.saturating_add(item.weight(levels));
+                }
             }
             Value::Object(props) => {
-                props.iter().fold(1u32, |sum, p| sum.saturating_add(p.value.weight()))
+                for prop in props {
+                    weight = weight.saturating_add(prop.value.weight(levels));
+                }
             }
-            Value::Enum { value, .. } => value.weight().saturating_add(1),
-            Value::Builtin(Builtin::ArraySlice(items) | Builtin::ArrayConcat(items)) => {
-                items.iter().fold(1u32, |sum, item| sum.saturating_add(item.weight()))
+            Value::Enum { value, .. } => weight = weight.saturating_add(value.weight(levels)),
+            Value::String(text) => {
+                let size = u32::try_from(text.len() / 16).unwrap_or(u32::MAX);
+                weight = weight.saturating_add(size);
             }
-            Value::String(text) => u32::try_from(text.len() / 16).map_or(u32::MAX, |size| size + 1),
-            _ => 1,
+            _ => {}
         }
+        weight
     }
 }
 
@@ -2824,6 +2948,11 @@ const MAX_ALIASES: u16 = 64;
 /// (`tests/evaluator_stack_test.rs`). Chains of consts don't nest (see
 /// [`Evaluator::evaluate_dependencies`]).
 pub const MAX_DEPTH: u16 = 500;
+
+/// Bounds how deep values nest, which [`MAX_DEPTH`] doesn't when each is in the next one
+/// (`const B = [A]; const C = [B]`): whatever reads a value recurses into it. ngtsc overflows its
+/// stack before that.
+const MAX_NESTING: u16 = 4_000;
 
 /// Bounds the total work of one evaluator: values that grow exponentially
 /// (`const B = [...A, ...A]`, `const B = A + A`, recursive calls) become dynamic
@@ -3322,7 +3451,7 @@ impl<'s, 'a> Evaluator<'s, 'a> {
 
     /// `value`, a copy of one that can be read again, for what it takes of the fuel.
     fn copy(&self, value: Value<'a>) -> Value<'a> {
-        if self.spend(value.weight()) { value } else { self.beyond_limits() }
+        if self.spend(value.weight(MAX_NESTING)) { value } else { self.beyond_limits() }
     }
 
     /// Use up `amount` of the fuel; `false` once it has run out.
@@ -4195,7 +4324,7 @@ impl<'s, 'a> Evaluator<'s, 'a> {
     fn store(&self, slot: Slot<'a>, value: &Value<'a>, around: Found) {
         let found = self.found.get();
         self.found.set(around.or(found));
-        let stored = Stored { value: value.clone(), weight: value.weight(), found };
+        let stored = Stored { value: value.clone(), weight: value.weight(MAX_NESTING), found };
         self.variables.borrow_mut().insert(slot, Some(stored));
     }
 
