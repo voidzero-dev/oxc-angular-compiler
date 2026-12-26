@@ -332,7 +332,6 @@ fn a_value_that_needs_itself_is_one_error_for_each_decorator() {
     }
 }
 
-/// Unoptimized, the default of a parameter needs a larger stack than the others.
 #[test]
 fn a_parameter_that_needs_itself_is_an_error() {
     let functions = chain(2, |i, j| format!("function f{i}(x: any = f{j}()): any {{ return x; }}"));
@@ -340,8 +339,7 @@ fn a_parameter_that_needs_itself_is_an_error() {
         "{IMPORTS}{functions}@Component({{selector: 'a-a', template: '', providers: f1()}}) \
          export class A {{}}\n"
     );
-    let compile = || diagnostics("a.ts", &source, &TransformOptions::default());
-    let found = on_large_stack(compile).unwrap();
+    let found = diagnostics("a.ts", &source, &TransformOptions::default());
     assert_eq!(found, [(Severity::Error, RANGE_ERROR.to_string())]);
 }
 
