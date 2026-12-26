@@ -49,6 +49,18 @@ export class Later {}
 export class LaterPipe { transform(value: number) { return value; } }
 `
 
+/** Directives whose errors describe the values of expressions, except for those of strings. */
+const values = (expressions, before = '') => ({
+  'main.ts': [
+    "import { Directive } from '@angular/core';",
+    before,
+    ...expressions.map(
+      (value, index) => `@Directive({ selector: ${value} as any }) export class Of${index} {}`,
+    ),
+    '',
+  ].join('\n'),
+})
+
 /** Turns extended diagnostics into errors, which ngc shows also if there are others. */
 /** The text of the JSON file is an error if the program has it. */
 const WITH_JSON = {
@@ -1959,5 +1971,35 @@ export declare class LibModule {
     files: main('<b title="a [[ missing ]] {{ missing }}">[[ missing ]]</b>', {
       metadata: "\n  // @ts-expect-error\n  interpolation: ['[[', ']]'],",
     }),
+  },
+  {
+    name: 'the order of the exports of a file',
+    changes: [],
+    files: {
+      ...values(
+        ['{ ...all }', '{ ...types }'],
+        "import * as all from './all'; import * as types from './types';",
+      ),
+      'all.ts': `export const first = 'a';
+export class Second {}
+export function third() {}
+export enum Fourth { A }
+export default function () {}
+export const fifth = 'b', { sixth } = { sixth: 1 };
+const seventh = 'c';
+export { seventh, eighth };
+function eighth() {}
+export function ninth(): void;
+export function ninth() {}
+export * from './types';
+`,
+      'types.d.ts': `export declare const tenth: 'd';
+export declare function eleventh(): void;
+export interface Twelfth {}
+declare function thirteenth(): void;
+export { thirteenth as renamed };
+export default class Named {}
+`,
+    },
   },
 ]

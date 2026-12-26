@@ -5528,6 +5528,26 @@
      ]
     }
    ]
+ },
+ {
+  "name": "the order of the exports of a file",
+  "changes": [],
+  "tsconfig": "{\"compilerOptions\":{\"target\":\"es2022\",\"module\":\"es2022\",\"moduleResolution\":\"bundler\",\"strict\":true,\"noLib\":true,\"experimentalDecorators\":true,\"types\":[]},\"angularCompilerOptions\":{\"strictTemplates\":true},\"files\":[\"lib.d.ts\",\"main.ts\",\"all.ts\",\"types.d.ts\"]}",
+  "files": [
+   ["main.ts","import { Directive } from '@angular/core';\nimport * as all from './all'; import * as types from './types';\n@Directive({ selector: { ...all } as any }) export class Of0 {}\n@Directive({ selector: { ...types } as any }) export class Of1 {}\n"],
+   ["all.ts","export const first = 'a';\nexport class Second {}\nexport function third() {}\nexport enum Fourth { A }\nexport default function () {}\nexport const fifth = 'b', { sixth } = { sixth: 1 };\nconst seventh = 'c';\nexport { seventh, eighth };\nfunction eighth() {}\nexport function ninth(): void;\nexport function ninth() {}\nexport * from './types';\n"],
+   ["types.d.ts","export declare const tenth: 'd';\nexport declare function eleventh(): void;\nexport interface Twelfth {}\ndeclare function thirteenth(): void;\nexport { thirteenth as renamed };\nexport default class Named {}\n"]
+  ],
+  "reports": [
+    {
+     "from": "19.0.5",
+     "to": "22.3.4",
+     "diagnostics": [
+      {"code":"NG1010","category":"Error","file":"/main.ts","span":[130,17],"message":"selector must be a string\n  Value is of type '{ third: third; default: (anonymous); ninth: ninth; first: string; Second: Second; Fourth: object; fifth: string; sixth: number; seventh: string; eighth: eighth; eleventh: eleventh; tenth: string; Twelfth: Twelfth; renamed: thirteenth }'."},
+      {"code":"NG1010","category":"Error","file":"/main.ts","span":[194,19],"message":"selector must be a string\n  Value is of type '{ eleventh: eleventh; tenth: string; Twelfth: Twelfth; renamed: thirteenth; default: Named }'."}
+     ]
+    }
+   ]
  }
 ]
 }

@@ -81,6 +81,9 @@ struct Exports<'a> {
     /// Whether an import of its default export gets all of it.
     is_own_default: bool,
     named: Vec<Export>,
+    /// How many of `named` are declarations of functions. TypeScript binds these first
+    /// (`bindEachFunctionsFirst`).
+    functions: usize,
     /// The modules of each `export *`.
     stars: Vec<u32>,
     /// The names of the file that are exported.
@@ -109,11 +112,7 @@ impl<'a> Exports<'a> {
                     self.is_module = true;
                     has_aliases |=
                         matches!(export.declaration, DeclarationNode::TSImportEqualsDeclaration(_));
-                    add_declared(&export.declaration, &mut |name| {
-                        if self.locals.insert(name) {
-                            self.add(Name::from(name), ExportTarget::Local(Name::from(name)));
-                        }
-                    });
+                    self.add_declaration(&export.declaration);
                 }
                 Statement::ExportDefaultDeclaration(export) => {
                     self.is_module = true;
@@ -180,11 +179,7 @@ impl<'a> Exports<'a> {
         }
         if !is_explicit && self.is_module {
             for declaration in declared {
-                add_declared(declaration, &mut |name| {
-                    if self.locals.insert(name) {
-                        self.add(Name::from(name), ExportTarget::Local(Name::from(name)));
-                    }
-                });
+                self.add_declaration(declaration);
             }
         }
         if has_aliases {
@@ -338,6 +333,23 @@ impl<'a> Exports<'a> {
         self.named.push(Export { name, target });
     }
 
+    fn add_declaration(&mut self, declaration: &'a DeclarationNode<'a>) {
+        let is_function = matches!(declaration, DeclarationNode::FunctionDeclaration(_));
+        add_declared(declaration, &mut |name| {
+            if self.locals.insert(name) {
+                self.add(Name::from(name), ExportTarget::Local(Name::from(name)));
+                if is_function {
+                    self.move_last_to_functions();
+                }
+            }
+        });
+    }
+
+    fn move_last_to_functions(&mut self) {
+        self.named[self.functions..].rotate_right(1);
+        self.functions += 1;
+    }
+
     fn read_default(&mut self, declaration: &'a ExportDefaultDeclarationKind<'a>) {
         let name = match declaration {
             ExportDefaultDeclarationKind::ClassDeclaration(class) => class.id.as_ref(),
@@ -350,7 +362,13 @@ impl<'a> Exports<'a> {
                 return;
             }
         };
+        let exports = self.named.len();
         self.add_default("default", name.map_or("default", |id| id.name.as_str()));
+        let is_function =
+            matches!(declaration, ExportDefaultDeclarationKind::FunctionDeclaration(_));
+        if is_function && self.named.len() > exports {
+            self.move_last_to_functions();
+        }
     }
 
     fn add_expression(&mut self, name: &'static str, expression: &'a Expression<'a>) {
