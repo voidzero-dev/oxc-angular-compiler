@@ -560,7 +560,7 @@ const EXPRESSIONS: [&str; 23] = [
 
 /// A class with the field `$`, the values `V` and `W` for it and how the warning calls it. The
 /// class without the field is the one without what is between the `~`.
-const FIELDS: [(&str, &str, &str, &str); 34] = [
+const FIELDS: [(&str, &str, &str, &str); 37] = [
     (
         "@Component({template: '', ~selector: $~}) export class A {}",
         "'x'",
@@ -698,6 +698,24 @@ const FIELDS: [(&str, &str, &str, &str); 34] = [
         "@ViewChildren options.emitDistinctChangesOnly",
     ),
     (
+        "@Directive({}) export class A { ~@ViewChild($)~ x: any; }",
+        "'y'",
+        "'z'",
+        "@ViewChild predicate",
+    ),
+    (
+        "@Directive({}) export class A { ~@ContentChildren(['x', $])~ x: any; }",
+        "'y'",
+        "'z'",
+        "@ContentChildren predicate",
+    ),
+    (
+        "@Directive({queries: {~x: new ViewChild($)~}}) export class A {}",
+        "'y'",
+        "'z'",
+        "@ViewChild predicate",
+    ),
+    (
         "@Directive({queries: {x: new ViewChild('x', {~static: $~})}}) export class A {}",
         "true",
         "false",
@@ -768,6 +786,10 @@ fn what_is_computed_from_a_name_of_another_script_is_left_out() {
                         wrong.push(format!("{consts}{class}\n{found:?}\n{}", definitions(&result)));
                     }
                 }
+            }
+            // What another file gives a query can be a class, which is written as it is.
+            if field.ends_with(" predicate") {
+                continue;
             }
             // The same for what another file computes from one.
             for value in [format!("choose({v}, {w})"), format!("(extra ? {v} : {w})")] {

@@ -1110,7 +1110,7 @@ fn parse_query_config<'a>(
             source_text,
             consts,
         ) {
-            Ok(query) => QueryConfig {
+            Ok(Some(query)) => QueryConfig {
                 predicate: Some(query.predicate),
                 is_static: query.is_static,
                 read: query.read,
@@ -1118,7 +1118,7 @@ fn parse_query_config<'a>(
                 emit_distinct_changes_only: query.emit_distinct_changes_only,
                 is_forward_ref: query.is_forward_ref,
             },
-            Err(_) => QueryConfig::default_for(decorator_name),
+            Ok(None) | Err(_) => QueryConfig::default_for(decorator_name),
         };
     }
 
@@ -2244,11 +2244,12 @@ pub(crate) fn parse_decorator_queries<'a>(
             &property_name,
             source_text,
         ) {
-            Ok(query) if type_name.starts_with("Content") => {
+            Ok(None) => {}
+            Ok(Some(query)) if type_name.starts_with("Content") => {
                 queries.content.push(query);
                 content_exprs.push(new_expr.span);
             }
-            Ok(query) => {
+            Ok(Some(query)) => {
                 queries.view.push(query);
                 view_exprs.push(new_expr.span);
             }
@@ -2308,7 +2309,7 @@ fn member_query<'a>(
     span: Span,
     source_text: Option<&'a str>,
     consts: &super::StringConsts<'a>,
-) -> Result<R3QueryMetadata<'a>, FatalError> {
+) -> Result<Option<R3QueryMetadata<'a>>, FatalError> {
     // `@ViewChild` without a call has no arguments.
     let args: &'a [Argument<'a>] = match &decorator.expression {
         Expression::CallExpression(call) => &call.arguments,
@@ -2464,7 +2465,8 @@ pub(crate) fn member_query_error<'a>(
 /// ngtsc's `extractDecoratorQueryMetadata`: one `@ViewChild(predicate,
 /// options?)` member decorator, or `new ViewChild(...)` in `queries:`, and
 /// friends. `args` are its arguments and `span` the member or the `new`
-/// expression. An error comes with the node ngtsc reports it on.
+/// expression. An error comes with the node ngtsc reports it on. `None` for a
+/// query that is left out, since its predicate isn't known.
 #[expect(clippy::too_many_arguments)]
 fn decorator_query<'a>(
     allocator: &'a Allocator,
@@ -2475,8 +2477,8 @@ fn decorator_query<'a>(
     span: Span,
     property_name: &str,
     source_text: Option<&'a str>,
-) -> Result<R3QueryMetadata<'a>, FatalError> {
-    use super::evaluator::Value;
+) -> Result<Option<R3QueryMetadata<'a>>, FatalError> {
+    use super::evaluator::{RefKind, Unread, Value};
     let Some(first) = args.first().and_then(Argument::as_expression) else {
         return Err(FatalError::new(
             ErrorCode::DecoratorArityWrong,
@@ -2487,7 +2489,20 @@ fn decorator_query<'a>(
     let unwrapped = try_unwrap_forward_ref(first, Some(consts));
     let is_forward_ref = unwrapped.is_some();
     let node = unwrapped.unwrap_or(first);
+    let mut is_left_out = false;
     let predicate = match evaluator.evaluate(node) {
+        // It can be a string, or a class.
+        unread @ Value::Reference {
+            kind: RefKind::Unknown { cause: Unread::Global, .. }, ..
+        } => {
+            is_left_out = true;
+            let subject = format!("@{name} predicate");
+            if let Some(error) = binding_error(&subject, String::new, &unread, node.span(), consts)
+            {
+                return Err(error);
+            }
+            QueryPredicate::Selectors(Vec::new_in(&allocator))
+        }
         // Like ngtsc, a reference or a value that can't be statically
         // evaluated is wrapped in a `WrappedNodeExpr` and emitted as written,
         // so the source text is the fallback for nodes the output AST can't
@@ -2523,6 +2538,7 @@ fn decorator_query<'a>(
                 if let Some(error) = error {
                     return Err(error.traced_part(item, node, &[&i.to_string()], evaluator));
                 }
+                is_left_out = true;
             }
             QueryPredicate::Selectors(selectors)
         }
@@ -2532,6 +2548,7 @@ fn decorator_query<'a>(
             if let Some(error) = binding_error(&subject, message, &other, node.span(), consts) {
                 return Err(error);
             }
+            is_left_out = true;
             QueryPredicate::Selectors(Vec::new_in(&allocator))
         }
     };
@@ -2585,7 +2602,7 @@ fn decorator_query<'a>(
         ));
     }
 
-    Ok(R3QueryMetadata {
+    Ok((!is_left_out).then(|| R3QueryMetadata {
         property_name: Ident::from(allocator.alloc_str(property_name)),
         first: name == "ViewChild" || name == "ContentChild",
         predicate,
@@ -2595,7 +2612,7 @@ fn decorator_query<'a>(
         is_static: config.is_static,
         is_signal: false,
         is_forward_ref,
-    })
+    }))
 }
 
 #[cfg(test)]
