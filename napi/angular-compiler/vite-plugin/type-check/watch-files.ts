@@ -129,18 +129,16 @@ export function watchFiles(
     const name = basename(path)
     const known = parent.entries.get(name)
     const found = lstatOf(path)
-    if (found === undefined) {
+    const isLink = path === root || found?.isSymbolicLink() === true
+    if (found === undefined && !isLink) {
       parent.entries.delete(name)
       if (known) forget(path, known)
       return
     }
     const entry = known ?? { stamp: undefined, directory: undefined, way: [] }
     parent.entries.set(name, entry)
-    const isLink = path === root || found.isSymbolicLink()
     // Watched first, so that nothing is missed.
-    entry.way = found.isSymbolicLink()
-      ? ways.follow(path, parent.real, entry.way)
-      : ways.leave(path, entry.way)
+    entry.way = isLink ? ways.follow(path, parent.real, entry.way) : ways.leave(path, entry.way)
     const real = (isLink ? realOf(path) : undefined) ?? join(parent.real, name)
     const passed = isLink && path !== root ? [...parent.passed, parent.real] : parent.passed
     const hasNoEnd = isLink && passed.some((inner) => isIn(inner, real))

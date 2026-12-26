@@ -507,6 +507,20 @@ describe('watchFiles', () => {
     await catchUp()
   })
 
+  it('goes on if the root is removed and made again', async () => {
+    const project = createProject({ 'src/deep/a.ts': '' })
+    const { known, catchUp } = followContents(project)
+    removeAll(project.root)
+    await catchUp()
+    expect([...known]).toEqual([])
+    // Windows removes it only after its watcher is closed.
+    const make = () => project.write('src/deep/a.ts', 'made again')
+    await vi.waitFor(make, { timeout: 20_000, interval: 20 })
+    await catchUp()
+    project.write('src/deep/a.ts', 'edited')
+    await catchUp()
+  })
+
   it('tells what changes while it begins to watch', async () => {
     const outside = createProject({ 'shared/a.ts': '' })
     const project = createProject()

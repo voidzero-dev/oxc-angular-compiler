@@ -1,6 +1,6 @@
-import { basename, dirname, isAbsolute, join, parse, resolve, sep } from 'node:path'
+import { basename, dirname, isAbsolute, join, parse, relative, resolve, sep } from 'node:path'
 
-import { isIn, lstatOf, realOf, statsOf, targetOf } from './file-system.ts'
+import { isIn, lstatOf, statsOf, targetOf } from './file-system.ts'
 import type { OnEvent, Watched, Watchers } from './watchers.ts'
 
 /**
@@ -22,7 +22,8 @@ const MOST_LINKS = 40
 const SEPARATOR = sep === '/' ? '/' : /[\\/]/
 
 /**
- * Watches what links lead to, and everything on the way there.
+ * Watches what links lead to, and everything on the way there. The root counts as a link, as it can
+ * be replaced too.
  *
  * @param onChange is called with a link if something has changed on its way. `isEnd` says whether
  *   that is what it leads to.
@@ -33,12 +34,18 @@ export function createLinkWays(
   onChange: (link: string, isEnd: boolean, event: string) => void,
 ) {
   const places = new Map<string, Place>()
-  const realRoot = realOf(root) ?? root
+  /** The root without links. */
+  let realRoot = root
 
   const wayOf = (link: string, directory: string): Way => {
-    // The link itself is told by its directory.
-    const steps = stepsOf(directory, basename(link)).slice(1)
+    const { root: top } = parse(link)
+    const steps =
+      link === root
+        ? stepsOf(top, relative(top, link))
+        : // The link itself is told by its directory.
+          stepsOf(directory, basename(link)).slice(1)
     const end = steps.at(-1)
+    if (link === root) realRoot = end ?? root
     // What the root is in is not replaced without it. And to watch the root of the file system is
     // to be told of everything on macOS.
     const isFixed = (step: string) => isIn(realRoot, step) || dirname(step) === parse(step).root
