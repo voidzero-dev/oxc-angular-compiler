@@ -722,7 +722,9 @@ imports as they are written: Angular's compiler also counts the ones that it
 adds itself to files it has compiled before.
 
 What `imports` names has to be readable from its source or declaration file.
-Oxc warns about an entry that it can't read, and lists it as one directive.
+Oxc warns about an entry that it can't read, and lists it as one directive. The
+types of an NgModule leave out an entry of its lists that can't be read, with a
+warning, too.
 
 The plugin does **not** generate the base `.d.ts` itself — a declaration
 generator must write them. Like ngtsc, the plugin then adds to each

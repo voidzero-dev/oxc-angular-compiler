@@ -437,7 +437,7 @@ async function augmentTarget(
 
 /** Starts the warning for a value that can't be read and that a `.d.ts` member has. */
 const UNREAD_MEMBER =
-  /^@(?:(?:Component|Directive)\.(?:selector|exportAs|inputs|outputs|standalone|signals|hostDirectives)|Pipe\.(?:name|standalone)|Input|Output)[^ ]*(?: depends on | has a value )/
+  /^@(?:(?:Component|Directive)\.(?:selector|exportAs|inputs|outputs|standalone|signals|hostDirectives)|Pipe\.(?:name|standalone)|Input|Output)[^ ]*(?: depends on | has a value )|^Could not read what .* in '@NgModule\.(?:declarations|imports|exports)'/s
 
 /**
  * The `.d.ts` members of the Angular classes in `source`, compiled as the

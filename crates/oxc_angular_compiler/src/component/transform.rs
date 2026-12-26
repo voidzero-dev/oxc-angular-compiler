@@ -8186,6 +8186,15 @@ fn transform_angular_file_aot(
                             };
                             let [declarations, imports, exports] = match &module_lists {
                                 Some(lists) => {
+                                    // A build of an application writes no declaration files.
+                                    if options.compilation_mode == crate::CompilationMode::Partial {
+                                        result.diagnostics.extend(unread_entry_warnings(
+                                            lists,
+                                            &class_name,
+                                            source,
+                                            options.resolve_imported_values,
+                                        ));
+                                    }
                                     use crate::ng_module::module_with_providers::ListKey;
                                     [ListKey::Declarations, ListKey::Imports, ListKey::Exports]
                                         .map(|key| lists.type_refs(key, &mut type_ref))
@@ -9016,6 +9025,33 @@ fn resolve_ng_module_lists<'a>(
         }
     }
     Some(lists)
+}
+
+/// A warning for each entry in the lists of the NgModule `class_name` that could not be read: its
+/// declaration file does not list what it gives. Without `reads_files`, that isn't said of a name
+/// that the file imports: it is mostly a class.
+fn unread_entry_warnings<'s>(
+    lists: &'s crate::ng_module::module_with_providers::ModuleLists,
+    class_name: &'s str,
+    source: &'s str,
+    reads_files: bool,
+) -> impl Iterator<Item = OxcDiagnostic> + 's {
+    use crate::ng_module::module_with_providers::ListKey;
+    let fields = [
+        (ListKey::Declarations, "declarations"),
+        (ListKey::Imports, "imports"),
+        (ListKey::Exports, "exports"),
+    ];
+    fields.into_iter().flat_map(move |(key, field)| {
+        lists.unread(key, reads_files).map(move |span| {
+            let entry = span.source_text(source);
+            OxcDiagnostic::warn(format!(
+                "Could not read what '{entry}' in '@NgModule.{field}' of '{class_name}' is."
+            ))
+            .with_help("The declaration file does not list the classes that it gives.")
+            .with_label(span)
+        })
+    })
 }
 
 /// `i0.ɵɵsetComponentScope(Cmp, () => [directives], () => [pipes]);` for

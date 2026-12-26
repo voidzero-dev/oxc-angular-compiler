@@ -730,10 +730,10 @@ impl CrossFileAnalyzer {
         // A list, flattened. Its classes are named through the files that
         // declare them, never through the binding, so only their files
         // count for `unready` (ngtsc writes no wrap for them either).
-        let list = |items: &[RawRef]| {
+        let list = |holder: &ClassRef, items: &[RawRef]| {
             let mut classes = Vec::new();
             let mut forward_ref = false;
-            inner.flatten_list(&holder, items, &mut classes, &mut forward_ref, 0)?;
+            inner.flatten_list(holder, items, &mut classes, &mut forward_ref, 0)?;
             let unready = classes.iter().any(unready);
             let classes = classes.iter().map(named).collect::<Option<_>>()?;
             Some(Answer::Classes { classes, unready, forward_ref })
@@ -743,23 +743,26 @@ impl CrossFileAnalyzer {
                 return ng_module(inner.mwp_read(&holder, Some(method), 1).known()?);
             }
             Use::Call => return ng_module(inner.mwp_read(&holder, None, 1).known()?),
-            Use::Member(path) => return list(&inner.member_refs(&holder.decl, path)?),
+            Use::Member(path) => return list(&holder, &inner.member_refs(&holder, path)?),
             Use::Name | Use::Spread | Use::Class(_) => {}
         }
+        let (holder, is_alias) = match inner.behind_aliases(&holder) {
+            Some(class) => (class, true),
+            None => (holder, false),
+        };
+        let list = |items: &[RawRef]| list(&holder, items);
         match inner.declared(&holder.decl).as_deref() {
             // A spread must be of an array (`read_declared` also gives a
-            // list for `const X = A` or `const X = A.forRoot()`). A
-            // declaration file's `declare const X: [typeof A, typeof B]` is
-            // read by its type, like ngtsc's evaluator does.
+            // list for `const X = A.forRoot()`). A declaration file's
+            // `declare const X: [typeof A, typeof B]` is read by its type,
+            // like ngtsc's evaluator does.
             Some(Declared::List { refs, is_array: true }) => list(refs),
             Some(Declared::TypeList(items)) => list(items),
             _ if matches!(question.r#use, Use::Spread) => None,
-            // A constant holding a `ModuleWithProviders`, not another name
-            // for a class: that one is listed as written.
+            // A constant holding a `ModuleWithProviders`, or a `forwardRef`.
             Some(Declared::List { refs, .. }) => match inner.mwp_const_module(&holder) {
                 Some(module) => ng_module(module),
-                None if refs.iter().any(|item| item.is_mwp) => list(refs),
-                None => None,
+                None => list(refs),
             },
             None => ng_module(inner.mwp_const_module(&holder)?),
             // A class.
@@ -769,6 +772,9 @@ impl CrossFileAnalyzer {
                     // Read through the binding, so the file it is imported
                     // from (a barrel, say) must not load this one back.
                     None => Answer::AsWritten {
+                        class: (is_alias || inner.is_renamed(&file, question.name, &holder.decl))
+                            .then(|| named(&holder))
+                            .flatten(),
                         unready: unready || inner.binding_loads_back(&file, question.name),
                     },
                     Some(_) => Answer::Classes {
@@ -952,6 +958,15 @@ impl Inner {
         let Some(Local::Import { spec, .. }) = exports.locals.get(binding) else { return false };
         self.resolve_types(file, spec).is_none_or(|from| {
             from != file && self.modules.real_path(&from) != file && self.imports_file(&from, file)
+        })
+    }
+
+    /// Whether `file` imports the class `decl` as `binding` by another name than its own: a
+    /// default export, or `export { A as B }`.
+    fn is_renamed(&self, file: &str, binding: &str, decl: &Decl) -> bool {
+        self.file_exports(file).is_some_and(|exports| {
+            matches!(exports.locals.get(binding), Some(Local::Import { imported: Some(name), .. })
+                if *name != decl.name)
         })
     }
 
@@ -1201,7 +1216,11 @@ impl Inner {
             self.resolve_ref(raw, owner, depth + 1).map_or(MwpRead::Unknown, MwpRead::Known)
         };
         match found {
-            None => MwpRead::Unknown,
+            // `const Y = X; Y.method()`
+            None => match self.behind_aliases(holder) {
+                Some(holder) => self.mwp_read(&holder, method, depth + 1),
+                None => MwpRead::Unknown,
+            },
             Some(Found::Module(raw)) => resolve(&raw),
             Some(Found::Dynamic) => MwpRead::Dynamic,
             Some(Found::Call { holder, method, fallback }) => {
@@ -1220,10 +1239,30 @@ impl Inner {
 
     /// The references in the member `path` (`a.b`) of the object the
     /// variable `decl` holds.
-    fn member_refs(&self, decl: &Decl, path: &[&str]) -> Option<Vec<RawRef>> {
+    fn member_refs(&self, object: &ClassRef, path: &[&str]) -> Option<Vec<RawRef>> {
+        let decl = &object.decl;
         self.parsed_file(&decl.file)?.with(|_, program, consts| {
             evaluated_refs(top_level_const_init(program, &decl.name)?, path, consts, &decl.file)
         })
+    }
+
+    /// What `name` stands for when it is a constant with another name of it (`const X = A`), also
+    /// in a declaration file (`declare const X: typeof A`), through all of them.
+    fn behind_aliases(&self, name: &ClassRef) -> Option<ClassRef> {
+        let mut found = None;
+        for _ in 0..=MAX_EXPORT_CHAIN {
+            let name = found.as_ref().unwrap_or(name);
+            match self.declared(&name.decl).as_deref() {
+                Some(Declared::List { refs, is_array: false }) => match refs.as_slice() {
+                    [raw] if !raw.is_mwp && !raw.forward.is_forward() && raw.method.is_none() => {
+                        found = Some(self.resolve_ref(raw, name.owner.as_deref(), 0)?);
+                    }
+                    _ => return found,
+                },
+                _ => return found,
+            }
+        }
+        None
     }
 
     /// The NgModule the top-level `const` `decl` holds a

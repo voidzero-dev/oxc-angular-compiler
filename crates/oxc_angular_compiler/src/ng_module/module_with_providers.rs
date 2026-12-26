@@ -36,7 +36,7 @@ use oxc_ast::ast::{
     TSTypeParameterDeclaration,
 };
 use oxc_ast_visit::Visit;
-use oxc_span::Span;
+use oxc_span::{GetSpan, Span};
 use oxc_syntax::operator::LogicalOperator;
 
 use crate::diagnostics::{ErrorCode, FatalError};
@@ -691,8 +691,9 @@ pub enum Use<'s> {
 /// it is imported through, loads this one back.
 #[cfg_attr(not(feature = "cross_file_elision"), expect(dead_code))]
 pub enum Answer {
-    /// A class the file imports by this name: it is listed as written.
-    AsWritten { unready: bool },
+    /// A class the file imports by this name: it is listed as written. `class` is what a
+    /// declaration file calls it, when the name is a constant with the class (`const X = A`).
+    AsWritten { class: Option<NamedClass>, unready: bool },
     /// The classes it gives, a `const` list flattened and each
     /// `ModuleWithProviders` as its NgModule. `forward_ref` is set when
     /// the list writes a `forwardRef`.
@@ -708,6 +709,9 @@ enum Ref {
     Local(String),
     /// The export `name` of `specifier`, through a namespace import.
     Module { specifier: String, name: String },
+    /// By the name `local` of the compiled file, a constant, here or imported, with the class `name`
+    /// of `specifier`.
+    Alias { local: String, specifier: String, name: String },
     /// `namespace.name`: another body of the `namespace` around the NgModule
     /// exports it (see `component::merged_namespaces`).
     Namespaced { namespace: String, name: String },
@@ -722,6 +726,7 @@ pub struct NestedNames<'s> {
 
 /// A top-level entry of a list.
 struct Entry {
+    span: Span,
     /// The name the decorator parser lists for it (`extract_reference_array`).
     fallback: Option<String>,
     /// The classes it gives, `None` when unsure.
@@ -839,7 +844,7 @@ impl ModuleLists {
             };
             for class in refs {
                 list.push(match class {
-                    Ref::Local(local) => read_var(name(local)),
+                    Ref::Local(local) | Ref::Alias { local, .. } => read_var(name(local)),
                     Ref::Namespaced { namespace, name: export } => OutputAstBuilder::export_read(
                         allocator,
                         read_var(name(namespace)),
@@ -862,6 +867,15 @@ impl ModuleLists {
         self.lists[key as usize].iter().all(|entry| entry.refs.is_some())
     }
 
+    /// Where the entries of the `key` list are that a declaration file can't list, or only as the
+    /// one class they name: they weren't read. `names`: whether such a name counts too.
+    pub fn unread(&self, key: ListKey, names: bool) -> impl Iterator<Item = Span> + '_ {
+        let entries = self.lists[key as usize].iter();
+        entries
+            .filter(move |entry| entry.refs.is_none() && (names || entry.fallback.is_none()))
+            .map(|entry| entry.span)
+    }
+
     /// The `.d.ts` type reference of each class of the `key` list, read
     /// like `emit`. `type_ref(None, name)` maps a name of this file, and
     /// `type_ref(Some(specifier), name)` an export of a module. An unread
@@ -880,7 +894,9 @@ impl ModuleLists {
             };
             list.extend(refs.iter().map(|class| match class {
                 Ref::Local(name) | Ref::Namespaced { name, .. } => type_ref(None, name),
-                Ref::Module { specifier, name } => type_ref(Some(specifier), name),
+                Ref::Module { specifier, name } | Ref::Alias { specifier, name, .. } => {
+                    type_ref(Some(specifier), name)
+                }
             }));
         }
         list
@@ -949,7 +965,7 @@ impl<'a, B: Fn(&str) -> Binding> Walker<'a, '_, '_, B> {
                 self.spread(value, 0).or_else(|| self.evaluate(value, true))
             };
             self.unsure |= refs.is_none();
-            return vec![Entry { fallback: None, refs }];
+            return vec![Entry { span: value.span(), fallback: None, refs }];
         };
         array
             .elements
@@ -972,7 +988,7 @@ impl<'a, B: Fn(&str) -> Binding> Walker<'a, '_, '_, B> {
                 };
                 self.unsure |= refs.is_none();
                 let fallback = list_entry(element, Some(self.consts)).name.map(Into::into);
-                Entry { fallback, refs }
+                Entry { span: element.span(), fallback, refs }
             })
             .collect()
     }
@@ -1270,7 +1286,18 @@ impl<'a, B: Fn(&str) -> Binding> Walker<'a, '_, '_, B> {
         let Some((init, start)) = top_level_var_init(self.program, name) else {
             return self.ask_import(name, Use::Name);
         };
-        self.read_at(start, |this| this.value(init, depth + 1))
+        let mut refs = self.read_at(start, |this| this.value(init, depth + 1))?;
+        // `const X = ns.A`: ngtsc has this file's own name of the class.
+        if let [Ref::Module { specifier, name: class }] = refs.as_mut_slice()
+            && start < self.module.span.start
+            && self.consts.reads_imports()
+            && let Value::Reference { .. } =
+                Evaluator::with_forward_refs(self.consts).evaluate(init)
+        {
+            let (specifier, class) = (std::mem::take(specifier), std::mem::take(class));
+            refs = vec![Ref::Alias { local: name.into(), specifier, name: class }];
+        }
+        Some(refs)
     }
 
     /// Run `read` with [`Self::late`] set by whether `start`, where what it
@@ -1349,12 +1376,20 @@ impl<'a, B: Fn(&str) -> Binding> Walker<'a, '_, '_, B> {
     fn ask_import(&mut self, name: &str, r#use: Use<'_>) -> Option<std::vec::Vec<Ref>> {
         let Binding::Import { kept } = (self.binding)(name) else { return None };
         match self.ask(&Question { namespace: None, name, r#use })? {
-            Answer::AsWritten { unready } => {
+            Answer::AsWritten { class, unready } => {
                 self.unsure |= unready;
                 let listed = kept && matches!(r#use, Use::Name);
                 // Listed by the name written here; see `Walker::late`.
                 self.wrap |= listed && self.late;
-                listed.then(|| vec![Ref::Local(name.into())])
+                let local = name.to_string();
+                listed.then(|| {
+                    vec![match class {
+                        Some(NamedClass::Module { specifier, name }) => {
+                            Ref::Alias { local, specifier, name }
+                        }
+                        Some(NamedClass::Local(_)) | None => Ref::Local(local),
+                    }]
+                })
             }
             answer @ Answer::Classes { .. } => self.classes(answer),
         }
@@ -1398,10 +1433,15 @@ impl<'a, B: Fn(&str) -> Binding> Walker<'a, '_, '_, B> {
         if self.local_class(name) {
             return Some(vec![Ref::Local(name.into())]);
         }
-        let listed = matches!((self.binding)(name), Binding::Import { kept: true });
+        if !matches!((self.binding)(name), Binding::Import { kept: true }) {
+            return None;
+        }
+        if let Some(refs) = self.ask_import(name, Use::Name) {
+            return Some(refs);
+        }
         // Listed by the name written here; see `Walker::late`.
-        self.wrap |= listed && self.late;
-        listed.then(|| vec![Ref::Local(name.into())])
+        self.wrap |= self.late;
+        Some(vec![Ref::Local(name.into())])
     }
 
     /// Whether `name` is a top-level class of this file. One declared after

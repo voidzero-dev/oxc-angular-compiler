@@ -531,6 +531,37 @@ describe('augmentDeclarations with a tsconfig', { timeout: 60_000 }, () => {
   })
 })
 
+describe('augmentDeclarations with a value that is not known', { timeout: 60_000 }, () => {
+  it.each([
+    [
+      "import { MODULES } from 'not-installed'",
+      '@NgModule({ exports: MODULES }) export class A {}',
+      "Could not read what 'MODULES' in '@NgModule.exports' of 'A' is.",
+    ],
+    [
+      "import { X, Y } from 'not-installed'\nconst LIST = [X, Y]",
+      '@NgModule({ imports: [LIST] }) export class A {}',
+      "Could not read what 'LIST' in '@NgModule.imports' of 'A' is.",
+    ],
+  ])('is an error: %s, %s', async (before, declaration, message) => {
+    const dir = mkdtempSync(join(root, 'unknown-'))
+    const source = `import { NgModule } from '@angular/core'\n${before}\n${declaration}\n`
+    writeFileSync(join(dir, 'a.ts'), source)
+    mkdirSync(join(dir, 'dist'))
+    const plain = 'export declare class A {\n}\n'
+    writeFileSync(join(dir, 'dist/a.d.ts'), plain)
+
+    const result = await augmentDeclarations({
+      declarationDir: 'dist',
+      sources: ['a.ts'],
+      cwd: dir,
+    })
+
+    expect(result.errors.map((error) => error.message.split('\n')[0])).toEqual([message])
+    expect(read(join(dir, 'dist/a.d.ts'))).toBe(plain)
+  })
+})
+
 describe('augmentDeclarations with sources', { timeout: 60_000 }, () => {
   const sources = Object.keys(SOURCES).filter((file) => file.endsWith('.ts'))
 
