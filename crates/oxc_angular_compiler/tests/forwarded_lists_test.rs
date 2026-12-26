@@ -15,6 +15,7 @@ export const PLAIN = [X, Y];
 export const FORWARDED = [forwardRef(() => [X, Y])];
 export const AGAIN = [Y, FORWARDED];
 export const lazyClass = [forwardRef(() => X)];
+export const Late = forwardRef(() => X);
 export const twice = {both: [forwardRef(() => FORWARDED)]};
 export * as ns from './lists';
 export function anyList() { return [forwardRef(() => PLAIN)]; }
@@ -28,7 +29,7 @@ fn dependencies(imports: &str) -> [String; 2] {
     let source = format!(
         "import {{Component, Directive, forwardRef}} from '@angular/core';
 import * as ng from '@angular/core';
-import {{X, Y, PLAIN, FORWARDED, AGAIN, lazyClass, twice, ns, anyList, Static}} from './lists';
+import {{X, Y, PLAIN, FORWARDED, AGAIN, lazyClass, twice, ns, anyList, Static, Late}} from './lists';
 import * as lists from './lists';
 const EARLY = forwardRef(() => [A, B]);
 const NESTED = {{all: [EARLY, [forwardRef(() => [X, EARLY])]]}};
@@ -108,6 +109,7 @@ fn a_list_in_a_forward_ref_is_resolved_before_the_runtime_reads_it() {
         ("[lists.ns.twice.both]", "", 2, "X,Y"),
         ("[list(), Statics.list]", "", 1, "A,B,X"),
         ("[anyList(), Static.of]", "", 1, "X,Y"),
+        ("[forwardRef(() => Late)]", "", 1, "X"),
     ] {
         let written: String = imports.chars().filter(|c| !c.is_whitespace()).collect();
         let full = if full.is_empty() { &written } else { full };
@@ -130,6 +132,7 @@ fn a_class_in_a_forward_ref_stays_as_written() {
         ("[lazyClass]", "X"),
         ("[X, ...PLAIN]", "X,Y"),
         ("[lists.PLAIN]", "X,Y"),
+        ("[Late, lists.Late]", "X"),
     ] {
         let written: String = imports.chars().filter(|c| !c.is_whitespace()).collect();
         let full = format!("i0.ɵɵgetComponentDepsFactory(Test,{written})");

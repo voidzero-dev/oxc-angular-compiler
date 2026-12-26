@@ -44,6 +44,7 @@ ${directives('x', 'y')}
 export const PLAIN = [X, Y]
 export const FORWARDED = [forwardRef(() => [X, Y])]
 export const TWICE = { both: [forwardRef(() => FORWARDED)] }
+export const LATE = forwardRef(() => X)
 `
 
 /** The `imports` of a component, and the classes of the elements that it renders. */
@@ -62,10 +63,12 @@ const IMPORTS: [string, string][] = [
   ['[forwardRef(() => TWICE.both)]', 'x y'],
   ['[forwardRef(() => M)]', 'a'],
   ['[forwardRef(() => [M, X])]', 'a x'],
+  ['[LATE, lists.LATE]', 'x'],
+  ['[forwardRef(() => LATE)]', 'x'],
 ]
 
 const COMPONENTS = `import { Component, Directive, NgModule, forwardRef } from '@angular/core'
-import { X, Y, PLAIN, FORWARDED, TWICE } from './lists.mjs'
+import { X, Y, PLAIN, FORWARDED, TWICE, LATE } from './lists.mjs'
 import * as lists from './lists.mjs'
 const EARLY = forwardRef(() => [A, B])
 const NESTED = { all: [EARLY, [forwardRef(() => [X, EARLY])]] }

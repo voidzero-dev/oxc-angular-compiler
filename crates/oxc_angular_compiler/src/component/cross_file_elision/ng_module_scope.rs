@@ -1407,6 +1407,8 @@ impl Inner {
             let class = self.resolve_ref(raw, owner, 0)?;
             let declared = self.declared(&class.decl)?;
             let forward = through.forward.max(raw.forward);
+            // What has the value of a `forwardRef` is no name of the class at runtime.
+            let aliases = if raw.forward.is_forward() { &[][..] } else { &through.aliases };
             let Some((items, is_array)) = declared.list() else {
                 out.push(Flat {
                     raw: raw.clone(),
@@ -1414,7 +1416,7 @@ impl Inner {
                     declared,
                     is_mwp: raw.is_mwp || raw.method.is_some(),
                     forward,
-                    aliases: through.aliases.clone(),
+                    aliases: aliases.to_vec(),
                 });
                 continue;
             };
@@ -1424,7 +1426,7 @@ impl Inner {
             let aliases = if is_array {
                 Vec::new()
             } else {
-                std::iter::once(raw).chain(&through.aliases).cloned().collect()
+                std::iter::once(raw).chain(aliases).cloned().collect()
             };
             let forward = if is_array { forward.in_list() } else { forward };
             let through = Through { forward, aliases };
