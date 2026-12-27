@@ -36,6 +36,7 @@ const NESTED = {{all: [EARLY, [forwardRef(() => [X, EARLY])]]}};
 function f(value: any) {{ return value; }}
 function list() {{ return [forwardRef(() => LIST)]; }}
 class Statics {{ static list = [forwardRef(() => [X])]; }}
+class Others {{ static list = [Y]; }}
 @Component({{template: '<a a b x y></a>', imports: {imports}}}) export class Test {{}}
 @Directive({{selector: '[a]'}}) export class A {{}}
 @Directive({{selector: '[b]'}}) export class B {{}}
@@ -108,6 +109,7 @@ fn a_list_in_a_forward_ref_is_resolved_before_the_runtime_reads_it() {
         ("[ns.FORWARDED]", "", 1, "X,Y"),
         ("[lists.ns.twice.both]", "", 2, "X,Y"),
         ("[list(), Statics.list]", "", 1, "A,B,X"),
+        ("[Others.list, Statics.list]", "", 1, "Y,X"),
         ("[anyList(), Static.of]", "", 1, "X,Y"),
         ("[forwardRef(() => Late)]", "", 1, "X"),
     ] {

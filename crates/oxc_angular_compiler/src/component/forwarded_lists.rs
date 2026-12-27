@@ -22,9 +22,9 @@ pub(super) fn forwarded_lists<'a>(imports: &Expression<'a>, consts: &StringConst
     if consts.resolver().is_none() && !consts.scope().imports_from_core("forwardRef") {
         return 0;
     }
-    let mut lists = Lists { consts, read: FxHashSet::default(), around: 0, found: 0 };
+    let mut lists = Lists::new(consts);
     lists.visit_expression(imports);
-    lists.found
+    lists.read_named()
 }
 
 /// [`forwarded_lists`] of the `member` of a class `name` of the file, or of the function `name`.
@@ -34,22 +34,55 @@ pub(super) fn forwarded_lists_of<'a>(
     member: Option<&str>,
     consts: &StringConsts<'a>,
 ) -> u8 {
-    let mut lists = Lists { consts, read: FxHashSet::default(), around: 0, found: 0 };
+    let mut lists = Lists::new(consts);
     consts.scope().visit_declaration(name, member, &mut lists);
-    lists.found
+    lists.read_named()
+}
+
+/// A variable or function `name` of the file, or the `member` of a class.
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+struct Named<'a> {
+    name: &'a str,
+    member: Option<&'a str>,
+    /// See [`Lists::around`].
+    around: u8,
 }
 
 struct Lists<'c, 'a> {
     consts: &'c StringConsts<'a>,
-    /// The names that were read, each with [`Self::around`].
-    read: FxHashSet<(&'a str, u8)>,
+    /// One for all, so that no value is evaluated again.
+    evaluator: Evaluator<'c, 'a>,
+    /// What is still to be read: constants can nest lists deeper than any stack.
+    rest: std::vec::Vec<Named<'a>>,
+    /// All that was in [`Self::rest`].
+    seen: FxHashSet<Named<'a>>,
     /// How many `forwardRef`s with a list are around what is read.
     around: u8,
     found: u8,
 }
 
-impl<'a> Lists<'_, 'a> {
-    /// Reads what `path`, a name and its members, stands for.
+impl<'c, 'a> Lists<'c, 'a> {
+    fn new(consts: &'c StringConsts<'a>) -> Self {
+        Self {
+            consts,
+            evaluator: Evaluator::with_forward_refs(consts),
+            rest: std::vec::Vec::new(),
+            seen: FxHashSet::default(),
+            around: 0,
+            found: 0,
+        }
+    }
+
+    /// Reads what the names that were found stand for. The result is what [`forwarded_lists`] has.
+    fn read_named(mut self) -> u8 {
+        while let Some(Named { name, member, around }) = self.rest.pop() {
+            self.around = around;
+            self.consts.scope().visit_declaration(name, member, &mut self);
+        }
+        self.found
+    }
+
+    /// Adds what `path`, a name and its members, stands for.
     fn name(&mut self, path: &[&'a str]) {
         let [name, ref members @ ..] = *path else { return };
         let member = members.first().copied();
@@ -64,13 +97,16 @@ impl<'a> Lists<'_, 'a> {
                     self.found = self.found.max(LIMIT.min(self.around + lists));
                 }
             }
-        } else if self.read.insert((member.unwrap_or(name), self.around)) {
-            consts.scope().visit_declaration(name, member, self);
+        } else {
+            let named = Named { name, member, around: self.around };
+            if self.seen.insert(named) {
+                self.rest.push(named);
+            }
         }
     }
 
     fn is_class(&self, target: &Expression<'a>) -> bool {
-        let evaluator = Evaluator::with_forward_refs(self.consts);
+        let evaluator = &self.evaluator;
         let value = match target.get_inner_expression() {
             Expression::Identifier(id) => evaluator.evaluate_name(id.name.into()),
             Expression::StaticMemberExpression(member) => match &member.object {

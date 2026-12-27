@@ -400,6 +400,8 @@ pub(super) struct ScopeState {
     found_exports: RefCell<FxHashMap<(String, String), Option<Decl>>>,
     /// `const` lists being flattened: a list that spreads itself has none.
     flattening: RefCell<FxHashSet<Decl>>,
+    /// What [`Inner::forwarded_lists`] has for a declaration, or the member of one.
+    forwarded_lists: RefCell<FxHashMap<(Decl, Option<String>), u8>>,
 }
 
 impl CrossFileAnalyzer {

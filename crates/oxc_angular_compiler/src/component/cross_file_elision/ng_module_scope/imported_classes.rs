@@ -120,31 +120,35 @@ impl Inner {
         path: &[&str],
     ) -> u8 {
         let from_file = self.modules.real_path(&from_file.to_string_lossy());
-        let read = || {
+        let find = || {
             let mut file = self.resolve_types(&from_file, module)?;
             for (at, name) in path.iter().enumerate() {
                 if let Some(decl) = self.find_export(&file, name) {
-                    return Some((decl, path.get(at + 1)));
+                    return Some((decl, path.get(at + 1).map(ToString::to_string)));
                 }
                 // `export * as ns`
                 file = self.namespace_export(&file, name, 0, &mut FxHashSet::default())?;
             }
             None
         };
-        // Only a list that is read already names itself.
-        let Some((decl, member)) =
-            read().filter(|(decl, _)| self.scope.flattening.borrow_mut().insert(decl.clone()))
-        else {
-            return 0;
-        };
-        let lists = self.parsed_file(&decl.file).map(|file| {
-            file.with(|_, program, consts| match top_level_const_init(program, &decl.name) {
-                Some(init) => forwarded_lists(init, consts),
-                None => forwarded_lists_of(&decl.name, member.copied(), consts),
-            })
+        let Some(key) = find() else { return 0 };
+        if let Some(known) = self.scope.forwarded_lists.borrow().get(&key) {
+            return *known;
+        }
+        // For a list that names itself
+        self.scope.forwarded_lists.borrow_mut().insert(key.clone(), 0);
+        let lists = self.within_stack(|| {
+            let (decl, member) = &key;
+            Some(self.parsed_file(&decl.file)?.with(
+                |_, program, consts| match top_level_const_init(program, &decl.name) {
+                    Some(init) => forwarded_lists(init, consts),
+                    None => forwarded_lists_of(&decl.name, member.as_deref(), consts),
+                },
+            ))
         });
-        self.scope.flattening.borrow_mut().remove(&decl);
-        lists.unwrap_or_default()
+        let lists = lists.unwrap_or_default();
+        self.scope.forwarded_lists.borrow_mut().insert(key, lists);
+        lists
     }
 
     /// See [`ImportValueResolver::import_failure`].

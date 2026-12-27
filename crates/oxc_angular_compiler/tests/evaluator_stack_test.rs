@@ -126,6 +126,17 @@ fn kinds() -> Vec<(String, String, String)> {
         let chain = chain(links, |i, j| format!("const X{j}: any = {open}X{i}{close};"));
         add("values in values", &format!("const X0: any = ['a'];{chain}"), &format!("X{links}"));
     }
+    // What looks for a list in a `forwardRef` goes through all that the names stand for.
+    for (name, link, value) in [
+        ("lists by name", "const X$j: any = [X$i];", "X1000"),
+        ("lists of functions", "function X$j(): any { return [X$i()]; }", "X1000()"),
+        ("lists of classes", "class X$j { static a: any = [X$i.a]; }", "X1000.a"),
+        ("lists in forward refs", "const X$j: any = [X$i, forwardRef(() => X$i)];", "X1000"),
+    ] {
+        let link =
+            |i: usize, j: usize| link.replace("$i", &i.to_string()).replace("$j", &j.to_string());
+        add(name, &format!("const X0: any = ['a'];{}", chain(1_000, link)), value);
+    }
     // What reads the lists goes through the arrays in them.
     let (open, close) = ("[".repeat(50), "]".repeat(50));
     let arrays = chain(76, |i, j| format!("const X{j}: any = {open}X{i}{close};"));
@@ -141,7 +152,8 @@ fn kinds() -> Vec<(String, String, String)> {
 /// and names the thread.
 fn compile(kind: &str, declarations: &str, value: &str) {
     let source = format!(
-        "import {{Component, Directive, NgModule}} from '@angular/core';\n{declarations}\n\
+        "import {{Component, Directive, NgModule, forwardRef}} from '@angular/core';\n\
+         {declarations}\n\
          @Directive({{selector: '[a]', inputs: {value}}}) export class A {{}}\n\
          @Component({{selector: 'b-b', template: '', imports: [{value}]}}) export class B {{}}\n"
     );
