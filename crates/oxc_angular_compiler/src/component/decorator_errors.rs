@@ -19,10 +19,10 @@ use super::class_errors::{
 };
 use crate::diagnostics::{ErrorCode, FatalError, ng_error, ng_warning};
 use crate::directive::{
-    CtorKind, Evaluator, InheritedCtor, RefKind, StringConsts, Value, angular_class_decorator,
-    angular_core_decorator, angular_member_decorator, class_decorator_config, config_property,
-    decorator_written_name, evaluate_boolean, member_name, unwrap_expression, value_error,
-    value_node_span,
+    CtorKind, Evaluator, InheritedCtor, ListedOrigins, RefKind, StringConsts, Value,
+    angular_class_decorator, angular_core_decorator, angular_member_decorator,
+    class_decorator_config, config_property, decorator_written_name, evaluate_boolean, member_name,
+    unwrap_expression, value_error, value_node_span,
 };
 use crate::ng_module::module_with_providers::OutsideCall;
 use crate::pipe::pipe_has_no_metadata;
@@ -503,6 +503,7 @@ struct ReadList<'c, 'a> {
     index: usize,
     /// Where the value that is read is in the one of `expr`.
     trail: Trail,
+    origins: ListedOrigins<'a>,
     list: ModuleList<'a>,
 }
 
@@ -673,7 +674,8 @@ impl<'a> ReadList<'_, 'a> {
     /// See [`listed_origin`].
     fn origin(&self, class: &Value<'a>, written: Option<&'a Expression<'a>>) -> Option<Span> {
         let indices = self.trail.indices.iter().copied();
-        listed_origin(class, written, self.expr, indices, self.evaluator)
+        let (origins, evaluator) = (&self.origins, self.evaluator);
+        listed_origin(class, written, self.expr, indices, "ngModule", origins, evaluator)
     }
 
     /// Adds `entry`, the `value` that is `written` here.
@@ -807,6 +809,7 @@ pub(super) fn ng_module_errors<'a>(
             foreign,
             index: 0,
             trail: Trail::default(),
+            origins: ListedOrigins::default(),
             list,
         };
         let no_array =

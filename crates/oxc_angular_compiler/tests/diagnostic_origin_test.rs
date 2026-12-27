@@ -22,15 +22,31 @@ export function id(x: any) { return x; }
 export function use(c: any) { return { provide: 'x', useClass: c }; }
 export function list(...c: any[]) { return [Good, c]; }
 export function second(a: any, b: any) { return b; }
+export function both(a: any) { return [a, Bad]; }
+export function own(a: any) { return Bad; }
+export function useAs(a: any, b: any) { return { provide: a, useClass: b }; }
+export function useOf(a: any, o: any) { return { provide: a, useClass: o.a }; }
+export * from './nested';
+";
+/// Functions that call those of another file.
+const NESTED: &str = "import { Bad, both, second } from './lib';
+export function second2(a: any, b: any) { return second(a, b); }
+export function both2(a: any) { return [...both(a), Bad]; }
 ";
 const LOCAL: &str =
     "import { Component, Directive, forwardRef, NgModule, Pipe } from '@angular/core';
 import { Dep, Bad, Good, New, Mod, Statics, on, LIST, id, use, list, second } from './lib';
+import { both, own, useAs, useOf, second2, both2 } from './lib';
 import * as ns from './lib';
 class Local { constructor(d: Dep) {} }
 @Directive({ selector: 'y', standalone: false }) class Old {}
 const useClass = Local, LOCALS = [Local, Bad], O = { p: Local };
+const Alias = Local, OldAlias = Old;
+const Lazy = forwardRef(() => Old), LazyNew = forwardRef(() => New);
 function keep(c: any) { return c; }
+function first(a: any, b: any) { return a; }
+function rest(...c: any[]) { return c; }
+function mix(c: any) { return [c, Local]; }
 ";
 
 /// The parts of `list` that are marked `«like this»`.
@@ -57,6 +73,7 @@ fn marked(list: &str) -> (String, Vec<(usize, String)>) {
 fn assert_origins(class: &str, lists: &[&str]) {
     let dir = TempDir::new().unwrap();
     std::fs::write(dir.path().join("lib.ts"), LIB).unwrap();
+    std::fs::write(dir.path().join("nested.ts"), NESTED).unwrap();
     let path = dir.path().join("a.ts");
     let options = TransformOptions { resolve_imported_values: true, ..Default::default() };
     for list in lists {
@@ -164,4 +181,93 @@ fn the_class_in_other_lists_is_marked() {
     );
     assert_origins("@NgModule({ exports: $ }) class A {}", &["[on && «Local», id(«Bad»)]"]);
     assert_origins("@NgModule({ bootstrap: $ }) class A {}", &["[on ? «New» : []]"]);
+}
+
+/// The class has more than one name in the list, and one of them has given it.
+#[test]
+fn the_name_that_gives_the_class_is_marked() {
+    let lists = [
+        "[on ? «Local» : Local, !on ? Local : «Local», !on ? Bad : id(«Bad»)]",
+        "[...(on ? [Good, «Bad»] : [Bad, Good]), ...(!on ? [Good, Bad] : [«Bad», Good])]",
+        "[second(Bad, «Bad»), second(Local, id(«Local»)), second(Bad, Good)]",
+        "[second2(Bad, «Bad»), second2(Local, Good), second2(Good, «Local»)]",
+        "[...list(«Bad», «Bad»), first(«Local», Local), rest(«Bad», «Local», «Bad»)]",
+        "[(Good, Bad), Bad && «Local», [Bad, «Bad»][1], { a: Local, b: «Local» }.b]",
+        "[{ provide: Bad, useClass: !on ? Bad : «Bad» }]",
+        "[{ useClass: Bad, provide: 'x', ...{ useClass: «Bad» } }]",
+        "[useAs(Bad, «Bad»), useAs(Good, «Local»), useAs(Local, Good)]",
+        "[useOf(Bad, { a: «Bad» }), useOf(Local, { a: «Local» })]",
+        "id([«Local», «Local»])",
+        // It's a variable that has the class.
+        "[«Alias», «Local», id(«Alias»), id(on ? «Alias» : Local), second(Alias, «Alias»)]",
+        "[{ provide: 'x', useClass: «Alias» }]",
+    ];
+    assert_origins("@Component({ selector: 'a', template: '', providers: $ }) class A {}", &lists);
+    assert_origins(
+        "@Component({ selector: 'a', template: '', imports: $ }) class A {}",
+        &[
+            "[on ? «Old» : Old, forwardRef(() => on ? «Old» : Old), «OldAlias»]",
+            "[[«Old», «Old»], id([New, «Old»]), first(«Local», Local)]",
+            "on ? [[«Old»], New] : [Old]",
+            // Neither is a class.
+            "[id(«keep»), on ? «keep» : keep, id(«Math»)]",
+        ],
+    );
+    // From 22.2, it can be an object of blocks.
+    assert_origins(
+        "@Component({ selector: 'a', template: '', deferredImports: $ }) class A {}",
+        &[
+            "{ a: [on ? «Old» : Old], b: [«Local»] }",
+            "on ? { a: [«Old»] } : { b: [Old] }",
+            "id({ a: [New, «Old»] })",
+            "{ ...{ a: id([«Old»]) } }",
+        ],
+    );
+    assert_origins(
+        "@Directive({ selector: 'h', hostDirectives: $ }) class A {}",
+        &[
+            "[on ? «Old» : Old, { directive: !on ? Old : «Old» }]",
+            "[{ directive: second(Bad, «Bad») }, { directive: «OldAlias» }]",
+        ],
+    );
+    assert_origins(
+        "@NgModule({ declarations: $ }) class A {}",
+        &["[on ? «New» : New]", "[id(forwardRef(() => «New»))]"],
+    );
+    assert_origins(
+        "@NgModule({ imports: $ }) class A {}",
+        &["[on ? «Old» : Old]", "[{ ngModule: on ? «Local» : Local }]", "[{ ngModule: «Alias» }]"],
+    );
+    assert_origins(
+        "@NgModule({ exports: $ }) class A {}",
+        &["[on ? «Local» : Local, { ngModule: «Local» }]"],
+    );
+    assert_origins(
+        "@NgModule({ bootstrap: $ }) class A {}",
+        &["[on ? «New» : New, second(New, «New»)]"],
+    );
+}
+
+/// What a function has added isn't what the list names, though it's the same class. The same goes
+/// for what a `forwardRef` elsewhere has.
+#[test]
+fn a_name_that_does_not_give_the_class_is_not_marked() {
+    let lists = [
+        "«[both(«Bad»)]»",
+        "«[both(«Local»)]»",
+        "««[both2(«Bad»)]»»",
+        "«[own(Bad)]»",
+        "«[own(Local)]»",
+        "«[mix(«Local»)]»",
+        "«[on ? «Bad» : Bad, both(«Bad»)]»",
+    ];
+    assert_origins("@Component({ selector: 'a', template: '', providers: $ }) class A {}", &lists);
+    assert_origins("@NgModule({ providers: $ }) class A {}", &lists);
+    let lists = ["«[Lazy]»", "«[id(Lazy)]»"];
+    assert_origins("@Component({ selector: 'a', template: '', imports: $ }) class A {}", &lists);
+    assert_origins("@NgModule({ imports: $ }) class A {}", &lists);
+    let lists = ["«[Lazy]»", "«[LazyNew]»"];
+    assert_origins("@Directive({ selector: 'h', hostDirectives: $ }) class A {}", &lists[..1]);
+    assert_origins("@NgModule({ declarations: $ }) class A {}", &lists[1..]);
+    assert_origins("@NgModule({ bootstrap: $ }) class A {}", &lists[1..]);
 }

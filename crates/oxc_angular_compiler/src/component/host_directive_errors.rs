@@ -13,8 +13,9 @@ use rustc_hash::FxHashSet;
 use super::class_errors::{LocalKind, listed_origin, local_kind};
 use crate::diagnostics::{ErrorCode, ng_error};
 use crate::directive::{
-    Evaluator, HostDirectiveDeclaration, RefKind, StringConsts, Value, angular_decorator_config,
-    config_property, declared_bindings, evaluate_host_directives, soften_error,
+    Evaluator, HostDirectiveDeclaration, ListedOrigins, RefKind, StringConsts, Value,
+    angular_decorator_config, config_property, declared_bindings, evaluate_host_directives,
+    soften_error,
 };
 use crate::parser::MAX_CALL_STACK_ERROR;
 
@@ -198,6 +199,7 @@ pub(super) fn host_directive_errors<'a>(
 ) -> std::vec::Vec<OxcDiagnostic> {
     let mut errors = std::vec::Vec::new();
     let evaluator = Evaluator::with_forward_refs(file.consts);
+    let origins = ListedOrigins::default();
     for entry in evaluate_host_directives(file.allocator, expr, file.consts) {
         let found = match &entry.declaration {
             Some(HostDirectiveDeclaration::Local(class)) => host_directive(class, file, 0),
@@ -209,8 +211,9 @@ pub(super) fn host_directive_errors<'a>(
             None => None,
         };
         let Some(HostDirective { name, metadata }) = found else { continue };
-        let origin = listed_origin(&entry.class, entry.written, expr, [entry.index], &evaluator);
-        let origin = origin.unwrap_or_else(|| expr.span());
+        let (class, written, index) = (&entry.class, entry.written, [entry.index]);
+        let origin = listed_origin(class, written, expr, index, "directive", &origins, &evaluator)
+            .unwrap_or_else(|| expr.span());
         let mut report = |code, message: String| {
             let is_about_class = matches!(
                 code,

@@ -14,8 +14,7 @@ use oxc_span::{GetSpan, Span};
 use rustc_hash::{FxHashMap, FxHashSet};
 
 use super::class_errors::{
-    ConstsOf, LocalImport, LocalKind, listed_origin, local_kind, not_standalone_error,
-    not_standalone_message, written_elements, written_property,
+    ConstsOf, LocalImport, LocalKind, local_kind, not_standalone_error, not_standalone_message,
 };
 use super::decorator_errors::{
     ForeignFault, ForeignFaultKind, ForeignFile, ModuleEntry, ModuleLists, ReadForeign,
@@ -23,8 +22,8 @@ use super::decorator_errors::{
 };
 use crate::diagnostics::{ErrorCode, ng_error};
 use crate::directive::{
-    Evaluator, RefKind, StringConsts, Value, class_decorator_config, config_property,
-    find_angular_class_decorator, registers_injectable,
+    Evaluator, ListedOrigins, RefKind, StringConsts, Value, class_decorator_config,
+    config_property, find_angular_class_decorator, registers_injectable,
 };
 use crate::util::{DeclaredClass, find_constructor};
 
@@ -516,18 +515,18 @@ pub(super) fn provider_errors<'a>(
     struct List<'v, 'a> {
         values: &'v [Value<'a>],
         next: usize,
-        written: Option<std::vec::Vec<Option<&'a Expression<'a>>>>,
     }
     struct Check<'c, 'a> {
         consts: &'c StringConsts<'a>,
         evaluator: Evaluator<'c, 'a>,
         providers: &'a Expression<'a>,
+        origins: ListedOrigins<'a>,
         errors: std::vec::Vec<OxcDiagnostic>,
     }
     impl<'a> Check<'_, 'a> {
         fn check(&mut self, values: &[Value<'a>]) {
             // Without recursion: constants can nest arrays deeper than any stack.
-            let mut lists = vec![self.list(values, Some(self.providers))];
+            let mut lists = vec![List { values, next: 0 }];
             while let Some(list) = lists.last_mut() {
                 let index = list.next;
                 let Some(value) = list.values.get(index) else {
@@ -535,38 +534,20 @@ pub(super) fn provider_errors<'a>(
                     continue;
                 };
                 list.next += 1;
-                let written = list.written.as_ref().and_then(|written| written[index]);
                 if let Value::Array(values) = value {
-                    let inner = self.list(values, written);
-                    lists.push(inner);
+                    lists.push(List { values, next: 0 });
                 } else {
-                    self.check_provider(value, written, &lists);
+                    self.check_provider(value, &lists);
                 }
             }
         }
 
-        fn list<'v>(
-            &self,
-            values: &'v [Value<'a>],
-            written: Option<&'a Expression<'a>>,
-        ) -> List<'v, 'a> {
-            let written = written
-                .map(|written| written_elements(written, &self.evaluator))
-                .filter(|written| written.len() == values.len());
-            List { values, next: 0, written }
-        }
-
         /// Checks `provider`, the last value read of the innermost of the `lists`.
-        fn check_provider(
-            &mut self,
-            provider: &Value<'a>,
-            written: Option<&'a Expression<'a>>,
-            lists: &[List<'_, 'a>],
-        ) {
-            let (value, use_class) = match provider {
-                Value::Reference { .. } => (provider, None),
+        fn check_provider(&mut self, provider: &Value<'a>, lists: &[List<'_, 'a>]) {
+            let value = match provider {
+                Value::Reference { .. } => provider,
                 provider => match provider.prop("useClass") {
-                    Some(prop) if provider.prop("deps").is_none() => (&prop.value, Some(prop)),
+                    Some(prop) if provider.prop("deps").is_none() => &prop.value,
                     _ => return,
                 },
             };
@@ -592,12 +573,8 @@ pub(super) fn provider_errors<'a>(
                  the @Injectable() decorator to '{name}', or configure a different provider (such \
                  as a provider with 'useFactory')."
             );
-            let written = match use_class {
-                Some(use_class) => written_property(use_class, self.providers),
-                None => written,
-            };
             let indices = lists.iter().map(|list| list.next - 1);
-            let origin = listed_origin(value, written, self.providers, indices, &self.evaluator);
+            let origin = self.origins.find(self.providers, indices, "useClass", &self.evaluator);
             let error = ng_error(ErrorCode::UndecoratedProvider, message)
                 .with_label(origin.unwrap_or_else(|| self.providers.span()));
             self.errors.push(match declaration {
@@ -610,7 +587,13 @@ pub(super) fn provider_errors<'a>(
     let Value::Array(values) = evaluator.evaluate(expr) else {
         return std::vec::Vec::new();
     };
-    let mut check = Check { consts, evaluator, providers: expr, errors: std::vec::Vec::new() };
+    let mut check = Check {
+        consts,
+        evaluator,
+        providers: expr,
+        origins: ListedOrigins::default(),
+        errors: std::vec::Vec::new(),
+    };
     check.check(&values);
     check.errors
 }

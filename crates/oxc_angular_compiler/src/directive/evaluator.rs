@@ -1402,6 +1402,7 @@ impl<'a> Declarations<'a> {
     #[cfg(feature = "cross_file_elision")]
     fn path_of(&self, value: &Value<'_>) -> Option<Vec<String>> {
         let Value::Reference { name, kind } = value else { return None };
+        let name = &*without_place(name);
         let static_member = |is_it: &dyn Fn(&ClassElement<'_>) -> bool| {
             let (class, _) =
                 self.classes.iter().find(|(_, class)| class.body.body.iter().any(is_it))?;
@@ -2021,6 +2022,14 @@ struct ReadCalls {
     modules: bool,
 }
 
+/// The `name` of a reference without what [`Value::set_place`] adds.
+fn without_place(name: &String) -> Cow<'_, String> {
+    match name.split_once('\0') {
+        Some((name, _)) => Cow::Owned(name.to_string()),
+        None => Cow::Borrowed(name),
+    }
+}
+
 /// A reference that a function of another file is passed.
 #[cfg(feature = "cross_file_elision")]
 struct PassedReference<'v, 'a> {
@@ -2062,33 +2071,39 @@ fn collect_references<'v, 'a>(
 }
 
 /// `value`, which a function of another file has returned, with each of `references`, which it was
-/// passed, as this file has it.
+/// passed, as this file has it. `is_traced`: see [`Evaluator::is_traced`].
 #[cfg(feature = "cross_file_elision")]
-fn returned_to<'a>(value: Value<'a>, references: &[PassedReference<'_, 'a>]) -> Value<'a> {
+fn returned_to<'a>(
+    value: Value<'a>,
+    references: &[PassedReference<'_, 'a>],
+    is_traced: bool,
+) -> Value<'a> {
     let passed = |value: &Value<'a>| {
         let Value::Reference { kind: RefKind::Import { target: Some(target), .. }, .. } = value
         else {
             return None;
         };
-        references
-            .iter()
-            .find(|known| known.target.file == target.file && known.target.path == target.path)
+        references.iter().find(|known| {
+            if is_traced {
+                return std::ptr::eq(known.target, &raw const **target);
+            }
+            known.target.file == target.file && known.target.path == target.path
+        })
     };
+    let returned_to = |value| returned_to(value, references, is_traced);
     match value {
-        Value::Array(items) => {
-            Value::Array(items.into_iter().map(|item| returned_to(item, references)).collect())
-        }
+        Value::Array(items) => Value::Array(items.into_iter().map(returned_to).collect()),
         Value::Object(mut props) => {
             for prop in &mut props {
                 if let Some(passed) = passed(&prop.value) {
                     prop.origin = passed.origin;
                 }
                 let value = std::mem::replace(&mut prop.value, Value::Dynamic);
-                prop.value = returned_to(value, references);
+                prop.value = returned_to(value);
             }
             Value::Object(props)
         }
-        Value::Forward(value) => Value::Forward(Box::new(returned_to(*value, references))),
+        Value::Forward(value) => Value::Forward(Box::new(returned_to(*value))),
         value => match passed(&value) {
             Some(passed) => passed.value.clone(),
             None => value,
@@ -2199,6 +2214,21 @@ impl StaticValue {
                 if target.owner.is_none() =>
             {
                 std::sync::Arc::make_mut(target).owner = Some(owner.to_string());
+            }
+            _ => {}
+        }
+    }
+
+    /// Gives each reference in this value a target of its own (see [`Evaluator::is_traced`]).
+    fn tell_apart(&mut self) {
+        match self {
+            Self::Array(items) => items.iter_mut().for_each(Self::tell_apart),
+            Self::Object(props) => props.iter_mut().for_each(|(_, value)| value.tell_apart()),
+            Self::Reference(target) | Self::Forward(target) => {
+                // [`Self::set_owner`] would make another one for a target without an owner.
+                let owner = Some(target.owner.clone().unwrap_or_default());
+                let target_of_its_own = ForeignRef { owner, ..ForeignRef::clone(target) };
+                *target = std::sync::Arc::new(target_of_its_own);
             }
             _ => {}
         }
@@ -2443,30 +2473,6 @@ pub(crate) struct Prop<'a> {
 }
 
 impl<'a> Value<'a> {
-    /// Whether this and `other` refer to the same class, function or import.
-    pub(crate) fn is_same_reference(&self, other: &Self) -> bool {
-        fn kind<'v, 'a>(value: &'v Value<'a>) -> Option<&'v RefKind<'a>> {
-            match value {
-                Value::Reference { kind, .. } => Some(kind),
-                Value::Forward(class) => kind(class),
-                _ => None,
-            }
-        }
-        match (kind(self), kind(other)) {
-            (Some(RefKind::Class(class)), Some(RefKind::Class(other))) => class.span == other.span,
-            (
-                Some(RefKind::Import { local, target, .. }),
-                Some(RefKind::Import { local: other_local, target: other_target, .. }),
-            ) => match (target, other_target) {
-                (Some(target), Some(other)) => {
-                    target.file == other.file && target.path == other.path
-                }
-                _ => local.is_some() && local == other_local,
-            },
-            _ => false,
-        }
-    }
-
     pub(crate) fn prop(&self, key: &str) -> Option<&Prop<'a>> {
         match self {
             Value::Object(props) => props.iter().rev().find(|p| p.key == key),
@@ -2635,6 +2641,24 @@ impl<'a> Value<'a> {
             *named = by;
         }
         self
+    }
+
+    /// For [`ListedOrigins`]: puts the `place` of the identifier that has given this reference
+    /// behind its name.
+    #[cold]
+    fn set_place(&mut self, place: Span) {
+        if let Value::Reference { name, kind } = self
+            && !matches!(kind, RefKind::Unknown { .. } | RefKind::TypedModule(_))
+        {
+            name.push_str(&format!("\0{} {}", place.start, place.end));
+        }
+    }
+
+    /// The place that [`Self::set_place`] has given this reference.
+    fn place(&self) -> Option<Span> {
+        let Value::Reference { name, .. } = self else { return None };
+        let (start, end) = name.split_once('\0')?.1.split_once(' ')?;
+        Some(Span::new(start.parse().ok()?, end.parse().ok()?))
     }
 
     /// Whether nothing can be read from the value: it's dynamic, or a name
@@ -3254,6 +3278,8 @@ impl<'a> Passed<'a> {
 #[cfg(feature = "cross_file_elision")]
 pub struct Budget {
     fuel: Cell<u32>,
+    /// See [`Evaluator::is_traced`].
+    is_traced: bool,
 }
 
 pub(crate) struct Evaluator<'s, 'a> {
@@ -3273,6 +3299,52 @@ pub(crate) struct Evaluator<'s, 'a> {
     /// Whether other files are read (see [`Evaluator::this_file`]).
     #[cfg(feature = "cross_file_elision")]
     reads_imports: bool,
+    /// The list that is evaluated for [`ListedOrigins`].
+    places_in: Option<Span>,
+    /// Whether this evaluates something for [`ListedOrigins`], there or in another file. What a
+    /// function of another file is passed is then told from its other references to the same class.
+    #[cfg(feature = "cross_file_elision")]
+    is_traced: Cell<bool>,
+}
+
+/// ngtsc's `Reference.getOriginForDiagnostics`: which identifiers of a list have given the
+/// references in it.
+#[derive(Default)]
+pub(crate) struct ListedOrigins<'a> {
+    /// The last list, and its value with their places.
+    list: RefCell<Option<(Span, Value<'a>)>>,
+}
+
+impl<'a> ListedOrigins<'a> {
+    /// The identifier in `list` that has given the reference at `indices`: in the array, in the
+    /// one there, and so on. In an object, the reference is the property `key`. `None` when no
+    /// identifier has, as in `[ns.X]` and `[...LIST]`.
+    ///
+    /// The reference is told from others to the same class: in `[on ? A : A]` and `[second(A, A)]`,
+    /// one of the names has given it. `evaluator` is the one that reads the list.
+    pub(crate) fn find(
+        &self,
+        list: &'a Expression<'a>,
+        indices: impl IntoIterator<Item = usize>,
+        key: &str,
+        evaluator: &Evaluator<'_, 'a>,
+    ) -> Option<Span> {
+        let span = list.span();
+        let mut last = self.list.borrow_mut();
+        if last.as_ref().is_none_or(|(last, _)| *last != span) {
+            *last = Some((span, evaluator.with_places(list)));
+        }
+        let mut value = &last.as_ref()?.1;
+        let mut indices = indices.into_iter();
+        loop {
+            value = match value {
+                Value::Array(values) => values.get(indices.next()?)?,
+                Value::Forward(value) => value,
+                Value::Reference { .. } => return value.place(),
+                value => &value.prop(key)?.value,
+            };
+        }
+    }
 }
 
 impl<'s, 'a> Evaluator<'s, 'a> {
@@ -3286,6 +3358,9 @@ impl<'s, 'a> Evaluator<'s, 'a> {
             calls: ReadCalls::default(),
             #[cfg(feature = "cross_file_elision")]
             reads_imports: true,
+            places_in: None,
+            #[cfg(feature = "cross_file_elision")]
+            is_traced: Cell::new(false),
         }
     }
 
@@ -3413,6 +3488,21 @@ impl<'s, 'a> Evaluator<'s, 'a> {
     pub(crate) fn evaluate_name(&self, name: &'a str) -> Value<'a> {
         self.circular.set(false);
         self.identifier(name, 0, &self.home())
+    }
+
+    /// The value of `list` for [`ListedOrigins`].
+    #[cold]
+    fn with_places(&self, list: &'a Expression<'a>) -> Value<'a> {
+        let evaluator = Self {
+            calls: self.calls,
+            #[cfg(feature = "cross_file_elision")]
+            reads_imports: self.reads_imports,
+            places_in: Some(list.span()),
+            #[cfg(feature = "cross_file_elision")]
+            is_traced: Cell::new(true),
+            ..Self::new(self.consts)
+        };
+        evaluator.eval(list, 0, &evaluator.home())
     }
 
     /// The frame for code written in the metadata.
@@ -3623,7 +3713,20 @@ impl<'s, 'a> Evaluator<'s, 'a> {
         if let Value::Module { specifier, local, .. } = value {
             value = self.module(specifier, local);
         }
-        value.with_name_in_file(NamedBy::read(id))
+        let mut value = value.with_name_in_file(NamedBy::read(id));
+        if self.places_in.is_some_and(|list| list.contains_inclusive(id.span)) {
+            value.set_place(id.span);
+        }
+        value
+    }
+
+    /// Forgets that an identifier has given `value`, for [`ListedOrigins`].
+    fn forget_place(&self, value: &mut Value<'a>) {
+        if self.places_in.is_some()
+            && let Value::Reference { name, .. } = value
+        {
+            *name = without_place(name).into_owned();
+        }
     }
 
     #[inline(never)]
@@ -3733,7 +3836,9 @@ impl<'s, 'a> Evaluator<'s, 'a> {
         if self.consts.scope().names_alias(frame.block, name) {
             return Value::Dynamic;
         }
-        self.eval(&p.value, depth, frame)
+        let mut value = self.eval(&p.value, depth, frame);
+        self.forget_place(&mut value);
+        value
     }
 
     fn add_property(
@@ -4792,7 +4897,8 @@ impl<'s, 'a> Evaluator<'s, 'a> {
         {
             return self.forward(inner, depth, frame);
         }
-        let callee = self.eval(&call.callee, depth, frame);
+        let mut callee = self.eval(&call.callee, depth, frame);
+        self.forget_place(&mut callee);
         match &callee {
             Value::Reference { name, kind: RefKind::Function(function, overloads) } => {
                 let Some(result) = returned(function, *overloads) else {
@@ -4903,11 +5009,15 @@ impl<'s, 'a> Evaluator<'s, 'a> {
         origins: &[Option<&'a Expression<'a>>],
     ) -> Value<'a> {
         let file = if args.is_empty() { None } else { resolver.own_file() };
-        let passed: std::vec::Vec<_> = args
+        let mut passed: std::vec::Vec<_> = args
             .iter()
             .map(|arg| StaticValue::to_static(arg, file.as_deref(), self.consts, 0))
             .collect();
-        let budget = Budget { fuel: Cell::new(self.fuel.get()) };
+        let is_traced = self.is_traced.get();
+        if is_traced {
+            passed.iter_mut().for_each(StaticValue::tell_apart);
+        }
+        let budget = Budget { fuel: Cell::new(self.fuel.get()), is_traced };
         let value = resolver.call(target, &passed, &budget);
         self.fuel.set(budget.fuel.get());
         let value = self.foreign_value(self.foreign(value).as_ref(), name);
@@ -4916,7 +5026,7 @@ impl<'s, 'a> Evaluator<'s, 'a> {
             let origin = origins.get(i).copied().flatten();
             collect_references(arg, origin, passed, &mut references);
         }
-        if references.is_empty() { value } else { returned_to(value, &references) }
+        if references.is_empty() { value } else { returned_to(value, &references, is_traced) }
     }
 
     /// What a call of `callee` gives, which is no function that this evaluator can read.
@@ -5060,6 +5170,7 @@ impl<'s, 'a> Evaluator<'s, 'a> {
         };
         let args = args.iter().map(|arg| arg.to_value("argument", self.calls)).collect();
         self.fuel.set(budget.fuel.get());
+        self.is_traced.set(budget.is_traced);
         let value = self.apply(function, result, &Passed::new(args), 0);
         budget.fuel.set(self.fuel.get());
         match value {
