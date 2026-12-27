@@ -895,10 +895,12 @@ It checks like the `@angular/core` that is installed for the project does, from
 Angular 19 to 22: an error, a check or a syntax that came with a later version is
 not there. Files are never written, with or without `--noEmit`.
 
-With `--watch` it checks again after every change of a file that the project is made
-of, a link that leads to one, or a tsconfig, and a second time only what the change can
-have an effect on. If something cannot be watched, for example because the system allows
-no more watchers, it says so and looks for changes every few seconds, where `ngc` ends.
+With `--watch` it checks again when a file in the directory of the tsconfig changes, also
+behind a link, and a second time only what the change can have an effect on. As with
+`ngc -w`, changes in `node_modules`, of `.js` and `.map` files and in other directories,
+such as the libraries of a workspace, are not noticed. If something cannot be watched, for
+example because the system allows no more watchers, it says so and looks for changes every
+few seconds, where `ngc` ends.
 
 For the sources of [angular/components](https://github.com/angular/components),
 `oxc-ngc` took 1.2 s of CPU time and 280 MiB of memory, `ngc` 14 s and 600 MiB, for
@@ -944,8 +946,6 @@ says. Besides that:
   none for `hostDirectives`.
 - **Why a value is wrong.** The error for a value in a decorator is at the same place, but
   the places that explain it can be others.
-- **Files of modules.** `ngc` reports the errors of a `.mts`, `.cts` or JavaScript file
-  twice if a component in it is not exported. `oxc-ngc` reports them once.
 - **Private types.** A template of a class that no other file can name is checked in a
   copy of its file. If a class of that file with private members, or a `unique symbol`,
   gets there both from the copy and from another file, these are two types.
@@ -960,9 +960,10 @@ says. Besides that:
   evaluated, after about 500 files or types of constants (`typeof OTHER`), and after 150
   to 500 calls of functions. The constants of one file are followed as far as `ngc` does
   or farther. A value of more than about 260,000 elements cannot be evaluated either.
-- **Libraries.** With `flatModuleOutFile`, `ngc` does not report the errors in the
-  `index.ts` of the library. `oxc-ngc` does. `/// <reference no-default-lib="true" />`
-  does not keep the libraries of TypeScript 5 out.
+- **Libraries.** If `flatModuleOutFile` has the name of the entry file, such as `index.js`
+  for `index.ts`, `ngc` does not check the library at all. `oxc-ngc` does.
+  `/// <reference no-default-lib="true" />` does not keep the libraries of TypeScript 5
+  out.
 - **Arguments.** `--help` and `--version` have texts of their own, also as `-h` and `-v`.
   `--checkers <n>` and `--singleThreaded` say how much is done at the same time, as in
   TypeScript 7.
