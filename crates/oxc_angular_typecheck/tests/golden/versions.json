@@ -7536,6 +7536,27 @@
      ]
     }
    ]
+ },
+ {
+  "name": "brackets in comments behind the name of a property",
+  "changes": [],
+  "tsconfig": "{\"compilerOptions\":{\"target\":\"es2022\",\"module\":\"es2022\",\"moduleResolution\":\"bundler\",\"strict\":true,\"noLib\":true,\"experimentalDecorators\":true,\"types\":[]},\"angularCompilerOptions\":{\"strictTemplates\":true},\"files\":[\"lib.d.ts\",\"main.ts\"]}",
+  "files": [
+   ["main.ts","// @ts-nocheck\nimport { Directive } from '@angular/core';\ndeclare const name: any;\n@Directive({ selector: 'a', host: { [name /* ] */]: '1' } }) export class A {}\n@Directive({ selector: 'b', host: { /* [ */ [ /* ] */ name // ]\n  ]: '1' } }) export class B {}\n@Directive({ selector: 'c', host: { [(name /* ) ] */ ) /* ] */ ]: '1' } }) export class C {}\n@Directive({ selector: 'd', host: { [name[0]]: '1' } }) export class D {}\nconst HOST = { [name /* ] */ ]: 'e' };\n@Directive({ selector: HOST.selector }) export class E {}\n"]
+  ],
+  "reports": [
+    {
+     "from": "19.0.5",
+     "to": "22.3.4",
+     "diagnostics": [
+      {"code":"NG1010","category":"Error","file":"/main.ts","span":[117,23],"message":"Decorator host metadata must be an object\n  Value could not be determined statically.","related":[{"code":0,"category":"Message","file":"/main.ts","span":[119,14],"message":"A string value could not be determined statically."}]},
+      {"code":"NG1010","category":"Error","file":"/main.ts","span":[196,40],"message":"Decorator host metadata must be an object\n  Value could not be determined statically.","related":[{"code":0,"category":"Message","file":"/main.ts","span":[206,23],"message":"A string value could not be determined statically."}]},
+      {"code":"NG1010","category":"Error","file":"/main.ts","span":[292,37],"message":"Decorator host metadata must be an object\n  Value could not be determined statically.","related":[{"code":0,"category":"Message","file":"/main.ts","span":[294,28],"message":"A string value could not be determined statically."}]},
+      {"code":"NG1010","category":"Error","file":"/main.ts","span":[385,18],"message":"Decorator host metadata must be an object\n  Value could not be determined statically.","related":[{"code":0,"category":"Message","file":"/main.ts","span":[387,9],"message":"A string value could not be determined statically."}]},
+      {"code":"NG1010","category":"Error","file":"/main.ts","span":[487,13],"message":"selector must be a string\n  Value could not be determined statically.","related":[{"code":0,"category":"Message","file":"/main.ts","span":[487,4],"message":"Unable to evaluate this expression statically."},{"code":0,"category":"Message","file":"/main.ts","span":[438,24],"message":"Unable to evaluate this expression statically."},{"code":0,"category":"Message","file":"/main.ts","span":[440,15],"message":"A string value could not be determined statically."}]}
+     ]
+    }
+   ]
  }
 ]
 }

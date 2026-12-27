@@ -10,7 +10,7 @@
 
 use std::cell::OnceCell;
 
-use oxc_angular_compiler::component::metadata_reader::is_library_global;
+use oxc_angular_compiler::component::metadata_reader::{is_library_global, skip_trivia};
 use oxc_ast::AstKind;
 use oxc_ast::ast::{
     BindingPattern, Class, ClassElement, Declaration as DeclarationNode,
@@ -763,6 +763,20 @@ pub(super) fn is_type_parameter(function: &Function<'_>, name: &TSTypeName<'_>) 
     let TSTypeName::IdentifierReference(id) = name else { return false };
     let parameters = function.type_parameters.iter().flat_map(|parameters| &parameters.params);
     parameters.into_iter().any(|parameter| parameter.name.name == id.name)
+}
+
+/// The end of the punctuation behind a node, with nothing but whitespace, comments and the
+/// parentheses of the node between them.
+pub(super) fn end_of_next(text: &str, node: Span, punctuation: char) -> Option<u32> {
+    let mut start = node.end as usize;
+    loop {
+        start = skip_trivia(text, start);
+        match text.get(start..)?.chars().next()? {
+            next if next == punctuation => return u32::try_from(start + next.len_utf8()).ok(),
+            ')' => start += 1,
+            _ => return None,
+        }
+    }
 }
 
 /// The parts of `a.b`, if that is a name for TypeScript (`isEntityNameExpression`).

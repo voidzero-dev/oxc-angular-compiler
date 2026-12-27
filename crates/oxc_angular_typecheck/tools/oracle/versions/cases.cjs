@@ -3199,4 +3199,21 @@ export declare function naming<T>(module: T): ModuleWithProviders<Ui>;
 `,
     },
   },
+  {
+    name: 'brackets in comments behind the name of a property',
+    changes: [],
+    files: {
+      'main.ts': `// @ts-nocheck
+import { Directive } from '@angular/core';
+declare const name: any;
+@Directive({ selector: 'a', host: { [name /* ] */]: '1' } }) export class A {}
+@Directive({ selector: 'b', host: { /* [ */ [ /* ] */ name // ]
+  ]: '1' } }) export class B {}
+@Directive({ selector: 'c', host: { [(name /* ) ] */ ) /* ] */ ]: '1' } }) export class C {}
+@Directive({ selector: 'd', host: { [name[0]]: '1' } }) export class D {}
+const HOST = { [name /* ] */ ]: 'e' };
+@Directive({ selector: HOST.selector }) export class E {}
+`,
+    },
+  },
 ]

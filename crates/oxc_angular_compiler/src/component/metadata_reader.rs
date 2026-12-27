@@ -807,6 +807,11 @@ pub fn string_literal(literal: &StringLiteral<'_>) -> String {
     crate::directive::quote_string_literal(literal)
 }
 
+/// Where the next token starts, behind the whitespace and the comments from `position` on.
+pub fn skip_trivia(source: &str, position: usize) -> usize {
+    crate::directive::skip_trivia(source, position)
+}
+
 /// A number as JavaScript prints it.
 pub fn number_to_string(value: f64) -> String {
     primitive_to_string(&Value::Number(value))

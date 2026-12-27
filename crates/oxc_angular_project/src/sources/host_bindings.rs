@@ -12,7 +12,7 @@ use oxc_span::{GetSpan, Span};
 use oxc_str::JSStr;
 
 use super::members::core_decorator;
-use super::names::{Names, ScopeId};
+use super::names::{Names, ScopeId, end_of_next};
 use crate::record::{
     HostBindingMember, HostBindings, HostListenerMember, HostLiteralBinding, HostNode,
     HostNodeKind, Name,
@@ -140,13 +140,11 @@ fn key(key: &PropertyKey<'_>) -> HostNode {
 
 /// The place of a property name in brackets, with them.
 pub(super) fn computed_name(text: &str, property: Span, key: &PropertyKey<'_>) -> Option<Span> {
-    let end = key.span().end;
-    if property.start == key.span().start {
+    let key = key.span();
+    if property.start == key.start {
         return None;
     }
-    let bracket = text[end as usize..].find(']');
-    let bracket = bracket.and_then(|bracket| u32::try_from(bracket).ok());
-    Some(Span::new(property.start, bracket.map_or(end, |bracket| end + bracket + 1)))
+    Some(Span::new(property.start, end_of_next(text, key, ']').unwrap_or(key.end)))
 }
 
 /// The node of an expression (`sourceNodeFromTs`).
