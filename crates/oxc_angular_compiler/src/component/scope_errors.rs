@@ -203,11 +203,11 @@ impl<'a> ModuleScopes<'a> {
             return Entry::Module(*index);
         }
         match local_kind(class, consts_of(class), implicit_standalone) {
-            Some(LocalKind::Declarable { kind, standalone }) => {
+            Some(LocalKind::Declarable { kind, standalone: Some(standalone) }) => {
                 Entry::Declarable { kind, standalone }
             }
             Some(LocalKind::None) => Entry::Plain,
-            Some(LocalKind::NgModule) | None => Entry::Unknown,
+            Some(LocalKind::Declarable { .. } | LocalKind::NgModule) | None => Entry::Unknown,
         }
     }
 
@@ -505,16 +505,22 @@ pub(super) fn provider_errors<'a>(
     }
     impl<'a> Check<'_, 'a> {
         fn check(&mut self, value: &Value<'a>, written: Option<&'a Expression<'a>>) {
+            let mut rest = vec![(value, written)];
+            while let Some((value, written)) = rest.pop() {
+                let Value::Array(values) = value else {
+                    self.check_provider(value, written);
+                    continue;
+                };
+                let elements = written
+                    .map(|written| written_elements(written, &self.evaluator))
+                    .filter(|elements| elements.len() == values.len());
+                let written = |index: usize| elements.as_ref().and_then(|elements| elements[index]);
+                rest.extend(values.iter().enumerate().rev().map(|(i, value)| (value, written(i))));
+            }
+        }
+
+        fn check_provider(&mut self, value: &Value<'a>, written: Option<&'a Expression<'a>>) {
             let (class, written) = match value {
-                Value::Array(values) => {
-                    let elements = written
-                        .map(|written| written_elements(written, &self.evaluator))
-                        .filter(|elements| elements.len() == values.len());
-                    for (index, value) in values.iter().enumerate() {
-                        self.check(value, elements.as_ref().and_then(|elements| elements[index]));
-                    }
-                    return;
-                }
                 Value::Reference { kind: RefKind::Class(class), .. } => (*class, written),
                 value => match value.prop("useClass") {
                     Some(use_class) if value.prop("deps").is_none() => match &use_class.value {

@@ -1,7 +1,7 @@
 //! Decorators whose values need themselves: `const L1 = [...L2]; const L2 = [...L1];`. ngtsc's
 //! evaluator overflows its stack on them (`RangeError: Maximum call stack size exceeded`), and
 //! TypeScript reports TS2448 or TS7022. Here each compilation ends, with an error or, in JIT mode,
-//! where ngtsc doesn't evaluate the decorators, with a warning.
+//! where ngtsc doesn't evaluate the decorators, with a warning when the module fails as it runs.
 
 use oxc_allocator::Allocator;
 use oxc_angular_compiler::parser::on_large_stack;
@@ -144,24 +144,29 @@ fn diagnostics(path: &str, source: &str, options: &TransformOptions) -> Vec<(Sev
     result.diagnostics.into_iter().map(|d| (d.severity, d.message.to_string())).collect()
 }
 
-/// All shapes of 2 steps, and those that `is_known` takes of 1, 3 and 4, but not what waits in a
-/// `forwardRef` that is not looked into.
+/// All shapes of 2 steps, and those that `is_known` takes of 1, 3 and 4, but not what ngtsc has no
+/// error for, like what waits in a `forwardRef` that is not looked into.
 fn all_cases(is_known: impl Fn(&str) -> bool) -> impl Iterator<Item = (String, String)> {
     let others = [1, 3, 4].into_iter().flat_map(cases).filter(move |(name, _)| is_known(name));
-    cases(2).chain(others).filter(|(name, _)| !waits(name))
+    cases(2).chain(others).filter(|(name, _)| !is_fine(name))
 }
 
-/// ngtsc evaluates these fields without its forward-ref resolver.
-fn waits(name: &str) -> bool {
-    let fields = ["providers: ", "viewProviders: ", "animations: "];
-    name.starts_with("forwardRef,")
+/// ngtsc evaluates `providers` without its forward-ref resolver. An alias of itself ends, with no
+/// value (TypeScript has TS2303 for it), which these fields can have.
+fn is_fine(name: &str) -> bool {
+    let is_alias = name.starts_with("alias of a namespace,");
+    let mut fields = vec!["providers: ", "viewProviders: ", "animations: "];
+    if is_alias {
+        fields.push("ViewChild($)");
+    }
+    (is_alias || name.starts_with("forwardRef,"))
         && fields.iter().any(|field| name.contains(field))
         && !name.contains("schemas: ")
 }
 
 #[test]
-fn a_forward_ref_in_providers_is_not_looked_into() {
-    for (name, source) in cases(2).filter(|(name, _)| waits(name)) {
+fn a_value_that_ngtsc_does_not_need_is_no_error() {
+    for (name, source) in cases(2).filter(|(name, _)| is_fine(name)) {
         let found = diagnostics("a.ts", &source, &TransformOptions::default());
         assert!(found.is_empty(), "{name}: {found:?}");
     }
@@ -199,14 +204,134 @@ fn a_value_that_needs_itself_is_an_error_in_partial_mode() {
     assert!(silent.is_empty(), "{silent:#?}");
 }
 
+/// What the module throws when it runs, and where in the decorator. A `forwardRef` waits, and an
+/// alias of itself is a type for the emitted code.
 #[test]
 fn jit_mode_tells_of_a_value_that_needs_itself() {
     let options = TransformOptions { jit: true, ..Default::default() };
-    let silent = silent(all_cases(|name| name.starts_with("spread,")), &options, |_| true);
-    assert!(silent.is_empty(), "{silent:#?}");
+    for (name, source) in all_cases(|name| name.starts_with("spread,")) {
+        let found = diagnostics("a.ts", &source, &options);
+        if name.starts_with("forwardRef,") || name.starts_with("alias of a namespace,") {
+            assert_eq!(found, [], "{name}");
+            continue;
+        }
+        let [(Severity::Warning, message)] = &found[..] else { panic!("{name}: {found:?}") };
+        let is_call = ["function", "argument"].iter().any(|shape| name.starts_with(shape));
+        if is_call {
+            assert_eq!(message, RANGE_ERROR, "{name}");
+        } else {
+            assert!(message.starts_with("ReferenceError: Cannot access '"), "{name}: {message}");
+        }
+    }
 }
 
-/// Unoptimized, the default of a parameter needs a larger stack than the others.
+/// The messages are those that Node.js 22 has for the compiled module or, for the parameter of a
+/// constructor, when Angular reads it. ngtsc's evaluator has no value for the first nine, or doesn't
+/// end.
+#[test]
+fn jit_mode_tells_only_what_fails_at_run_time() {
+    let cannot_access =
+        |name: &str| Some(format!("ReferenceError: Cannot access '{name}' before initialization"));
+    let cases = [
+        ("enum E { A = 1, B = E.A }", "E.B", None),
+        ("enum E { A = 'a', B = `${E.A}b` }", "[E, E.B]", None),
+        ("const L: any = [forwardRef(() => L), D];", "L", None),
+        ("const L: any = () => [L, D];", "L", None),
+        ("const L: any = true ? [D] : [...L];", "L", None),
+        ("const L: any = [D] || [...L];", "L", None),
+        ("var L: any = [...(L ?? []), D];", "L", None),
+        ("namespace N { export const L: any = [N.L, D]; }", "N.L", None),
+        ("class K { static l: any = [K.l, D]; }", "K.l", None),
+        ("function f(n: number): any { return n ? [D, ...f(n - 1)] : []; }", "f(400)", None),
+        ("function f(L: any): any { return [...L]; }\nconst L: any = f([D]);", "L", None),
+        ("const L: any = {l: {get l(): any { return L; }}};", "L.l", None),
+        ("const L: any = [L, D];", "L", cannot_access("L")),
+        ("const L: any = {l: D, m: L.l};", "L", cannot_access("L")),
+        ("const L: any = [M]; const M: any = [N]; const N: any = [L];", "N", cannot_access("M")),
+        ("let L: any = L ? [D] : [];", "L", cannot_access("L")),
+        ("const f = 1, L: any = [L as any, f];", "L", cannot_access("L")),
+        ("class K { static l: any = [J.l]; } class J { static l: any = [K.l]; }", "K.l", {
+            cannot_access("J")
+        }),
+        ("function f(): any { return [f()]; }", "f()", Some(RANGE_ERROR.to_string())),
+        ("function f(x: any = f()): any { return x; }", "f()", Some(RANGE_ERROR.to_string())),
+        ("function f(x: any = f()): any { return x; }", "f(1)", None),
+        ("function f(): any { return L; } const L: any = [f()];", "f()", cannot_access("L")),
+    ];
+    for (declarations, value, expected) in cases {
+        for (decorator, member) in [
+            ("@Component({selector: 'a-a', template: '', imports: $})", ""),
+            ("@Directive({selector: '[a]'})", "@Input({transform: $} as any) a: any;"),
+            ("@Injectable()", "constructor(@Inject($) a: any) {}"),
+        ] {
+            let source = format!(
+                "{IMPORTS}import {{Inject}} from '@angular/core';\n\
+                 @Directive({{selector: '[d]'}}) export class D {{}}\n{declarations}\n\
+                 {}\nexport class A {{ {} }}\n",
+                decorator.replace('$', value),
+                member.replace('$', value),
+            );
+            let allocator = Allocator::default();
+            let options = TransformOptions { jit: true, ..Default::default() };
+            let result = transform_angular_file(&allocator, "a.ts", &source, Some(&options), None);
+            let found: Vec<_> =
+                result.diagnostics.iter().map(|d| (d.severity, d.message.to_string())).collect();
+            let expected = expected.clone().map(|message| (Severity::Warning, message));
+            assert_eq!(found, Vec::from_iter(expected), "{source}");
+            for warning in &result.diagnostics {
+                let at = warning.labels[0].span().source_text(&source);
+                assert!(at.contains(value), "{at}: {source}");
+            }
+        }
+    }
+}
+
+/// ngtsc stops at the first value that doesn't end, before it can look at what it reads.
+#[test]
+fn a_value_that_needs_itself_is_one_error_for_each_decorator() {
+    let circle = "const L: any = [...L, D];";
+    let two = "const L: any = [...M, D]; const M: any = [...L];";
+    for (declarations, classes, places) in [
+        (circle, "@Component({template: '', imports: L}) class A {}", &["L"][..]),
+        (circle, "@Component({template: '', imports: [L, D]}) class A {}", &["[L, D]"]),
+        (two, "@Component({template: '', imports: [L, M]}) class A {}", &["[L, M]"]),
+        (circle, "@Component({template: '', imports: L, providers: L}) class A {}", &["L"]),
+        (circle, "@Component({template: '', deferredImports: L}) class A {}", &["L"]),
+        (circle, "@Component({template: '', hostDirectives: L}) class A {}", &["L"]),
+        (circle, "@Component({template: '', schemas: L}) class A {}", &["L"]),
+        (circle, "@NgModule({imports: L, exports: L, declarations: L}) class A {}", &["L"]),
+        (circle, "@Directive({inputs: L}) class A { @Input(L) a: any; }", &["L"]),
+        (circle, "@Pipe({name: L}) class A {}", &["L"]),
+        (
+            circle,
+            "@Component({template: '', imports: L}) class A {}\n\
+             @Component({template: '', imports: [L]}) class B {}",
+            &["L", "[L]"],
+        ),
+        (
+            "function f(): any { return [...f(), D]; }",
+            "@Component({template: '', imports: f()}) class A {}",
+            &["f()"],
+        ),
+    ] {
+        let source = format!(
+            "{IMPORTS}@Directive({{selector: '[d]'}}) class D {{}}\n{declarations}\n{classes}\n"
+        );
+        for compilation_mode in [CompilationMode::Full, CompilationMode::Partial] {
+            let options = TransformOptions { compilation_mode, ..Default::default() };
+            let allocator = Allocator::default();
+            let result = transform_angular_file(&allocator, "a.ts", &source, Some(&options), None);
+            let found: Vec<_> = result
+                .diagnostics
+                .iter()
+                .map(|d| (d.message.as_ref(), d.labels[0].span().source_text(&source)))
+                .collect();
+            let expected: Vec<_> = places.iter().map(|place| (RANGE_ERROR, *place)).collect();
+            assert_eq!(found, expected, "{source}");
+        }
+    }
+}
+
 #[test]
 fn a_parameter_that_needs_itself_is_an_error() {
     let functions = chain(2, |i, j| format!("function f{i}(x: any = f{j}()): any {{ return x; }}"));
@@ -214,8 +339,7 @@ fn a_parameter_that_needs_itself_is_an_error() {
         "{IMPORTS}{functions}@Component({{selector: 'a-a', template: '', providers: f1()}}) \
          export class A {{}}\n"
     );
-    let compile = || diagnostics("a.ts", &source, &TransformOptions::default());
-    let found = on_large_stack(compile).unwrap();
+    let found = diagnostics("a.ts", &source, &TransformOptions::default());
     assert_eq!(found, [(Severity::Error, RANGE_ERROR.to_string())]);
 }
 
@@ -263,6 +387,26 @@ fn a_deep_value_is_no_error() {
     }
 }
 
+/// ngtsc has a `RangeError` for 40 constants that nest 100 arrays each, but not for 30.
+#[test]
+fn constants_can_nest_a_value_up_to_a_limit() {
+    for (constants, message) in [
+        (30, "array can only contain strings or object literals"),
+        (200, "@Directive.inputs has a value that OXC can't evaluate."),
+    ] {
+        let (open, close) = ("[".repeat(100), "]".repeat(100));
+        let declarations: String = (1..=constants)
+            .map(|i| format!("const L{i}: any = {open}L{}{close};\n", i - 1))
+            .chain(["const L0: any = 'a';".to_string()])
+            .collect();
+        let inputs = format!("template: '', inputs: L{constants}");
+        let (found, _) = compile_component(&declarations, &inputs, false);
+        assert!(found.len() == 1 && found[0].contains(message), "{found:?}");
+        let providers = format!("template: '', providers: L{constants}");
+        assert_eq!(compile_component(&declarations, &providers, false).0, [""; 0]);
+    }
+}
+
 /// These have no diagnostics of their own, or report what only the whole file tells elsewhere.
 #[test]
 fn the_other_entries_end_for_a_value_that_needs_itself() {
@@ -275,7 +419,7 @@ fn the_other_entries_end_for_a_value_that_needs_itself() {
         let allocator = Allocator::default();
         extract_component_resource_urls(&allocator, "a.ts", &source, None);
         let update = compile_component_hmr_update(&allocator, "a.ts", &source, &input, None, None);
-        if source.contains("@Component") && !waits(&name) {
+        if source.contains("@Component") && !is_fine(&name) {
             assert!(!update.diagnostics.is_empty(), "{source}");
         }
     }
@@ -361,7 +505,7 @@ fn host_directives_with_many_ways_to_a_class_are_read_once() {
 
 #[test]
 fn a_list_behind_many_others_is_read() {
-    for steps in [3, 20, 400] {
+    for steps in [3, 20, 400, 1_000] {
         let lists = chain(steps, |i, next| {
             format!(
                 "const L{i}: any = [{}];",
@@ -556,7 +700,10 @@ mod files {
                     let source = format!("{IMPORTS}import {{T}} from './t';\n{import}\n{class}\n");
                     let found = compile(&files, &source, CompilationMode::Full);
                     let name = format!("{steps} steps of {}\n{source}", module(1, item));
-                    assert!(!found.is_empty(), "{name}");
+                    // Names that lead to each other have no value, which `providers` can have.
+                    let is_fine =
+                        module(1, item).starts_with("export {") && field.contains("roviders: $");
+                    assert_eq!(found.is_empty(), is_fine, "{name}");
                 }
             }
         }

@@ -66,8 +66,8 @@ pub const MAX_SOURCE_DEPTH: usize = 5000;
 /// with an imported `b`, a call of an imported function, an NgModule that exports an imported
 /// one). A value that takes more can't be read, as one that isn't static.
 ///
-/// An optimized build uses about 4 KiB per file, an unoptimized one about 16 KiB, so that this
-/// is enough for 8,000 files. ngc overflows its stack on constants of 1,200 to 2,000 files.
+/// An optimized build uses about 3 KiB per file, an unoptimized one about 11 KiB, so that this
+/// is enough for 10,000 files. ngc overflows its stack on constants of 1,200 to 2,000 files.
 pub const MAX_VALUE_STACK: usize = if cfg!(debug_assertions) { 128 << 20 } else { 32 << 20 };
 
 /// The error for an expression, template or source nested deeper than

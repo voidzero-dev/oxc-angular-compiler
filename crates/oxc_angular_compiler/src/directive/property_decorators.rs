@@ -19,7 +19,7 @@ use oxc_ast::ast::{
 use oxc_span::{GetSpan, Span};
 use oxc_str::Ident;
 
-use super::decorator::value_error;
+use super::decorator::binding_error;
 use super::evaluator::{Evaluator, Value};
 use super::metadata::{QueryPredicate, R3InputMetadata, R3QueryMetadata};
 use crate::diagnostics::{ErrorCode, FatalError};
@@ -499,17 +499,17 @@ pub fn try_unwrap_forward_ref<'a>(
 }
 
 /// `X` for the call `forwardRef(() => X)` (see [`try_unwrap_forward_ref`]).
-pub fn forward_ref_target<'a>(
-    call: &'a CallExpression<'a>,
+pub fn forward_ref_target<'e, 'a>(
+    call: &'e CallExpression<'a>,
     consts: &super::StringConsts<'_>,
-) -> Option<&'a Expression<'a>> {
+) -> Option<&'e Expression<'a>> {
     forward_ref_body(call, Some(consts))
 }
 
-fn forward_ref_body<'a>(
-    call: &'a CallExpression<'a>,
+fn forward_ref_body<'e, 'a>(
+    call: &'e CallExpression<'a>,
     consts: Option<&super::StringConsts<'_>>,
-) -> Option<&'a Expression<'a>> {
+) -> Option<&'e Expression<'a>> {
     let is_forward_ref = match &call.callee {
         Expression::Identifier(id) => match consts {
             Some(consts) => consts.scope().import(&id.name).is_some_and(|import| {
@@ -594,17 +594,15 @@ fn parse_input_config<'a>(
         Value::Object(_) => InputConfig {
             alias: options.prop("alias").and_then(|p| p.value.as_str()).map(alloc),
             required: matches!(options.prop("required").map(|p| &p.value), Some(Value::Bool(true))),
-            transform: options
-                .prop("transform")
-                .and_then(|transform| {
-                    super::decorator::transform_expression(
-                        allocator,
-                        transform,
-                        source_text,
-                        consts,
-                    )
-                })
-                .or(literal.transform),
+            transform: match options.prop("transform") {
+                Some(transform) => super::decorator::transform_expression(
+                    allocator,
+                    transform,
+                    source_text,
+                    consts,
+                ),
+                None => literal.transform,
+            },
         },
         _ => InputConfig::default(),
     }
@@ -1112,7 +1110,7 @@ fn parse_query_config<'a>(
             source_text,
             consts,
         ) {
-            Ok(query) => QueryConfig {
+            Ok(Some(query)) => QueryConfig {
                 predicate: Some(query.predicate),
                 is_static: query.is_static,
                 read: query.read,
@@ -1120,7 +1118,7 @@ fn parse_query_config<'a>(
                 emit_distinct_changes_only: query.emit_distinct_changes_only,
                 is_forward_ref: query.is_forward_ref,
             },
-            Err(_) => QueryConfig::default_for(decorator_name),
+            Ok(None) | Err(_) => QueryConfig::default_for(decorator_name),
         };
     }
 
@@ -1806,11 +1804,12 @@ pub(crate) fn extract_host_bindings_in<'a>(
             decorators.iter().filter(|d| angular_member_decorator(d, consts) == Some("HostBinding"))
         {
             // An argument that isn't a string is an error `host_member_error` reports.
-            let host_property_name =
+            if let Some(host_property_name) =
                 host_binding_name(allocator, decorator, &class_property_name, values)
-                    .unwrap_or(class_property_name);
-
-            bindings.push((host_property_name, class_property_name));
+                    .unwrap_or(Some(class_property_name))
+            {
+                bindings.push((host_property_name, class_property_name));
+            }
         }
     }
 
@@ -1824,24 +1823,25 @@ fn host_member_name<'a>(key: &PropertyKey<'a>) -> Option<Ident<'a>> {
 }
 
 /// The host property a `@HostBinding` binds: its argument, evaluated, or the
-/// member's name without one. The error is ngtsc's `extractHostBindings` one.
+/// member's name without one. `None` when the argument isn't known, and the
+/// error is ngtsc's `extractHostBindings` one (see [`binding_error`]).
 fn host_binding_name<'a>(
     allocator: &'a Allocator,
     decorator: &'a Decorator<'a>,
     member_name: &Ident<'a>,
     consts: &super::StringConsts<'a>,
-) -> Result<Ident<'a>, FatalError> {
+) -> Result<Option<Ident<'a>>, FatalError> {
     let args = decorator_call_arguments(decorator);
-    let Some(arg) = args.first() else { return Ok(*member_name) };
+    let Some(arg) = args.first() else { return Ok(Some(*member_name)) };
     if args.len() != 1 {
         let message =
             format!("@HostBinding can have at most one argument, got {} argument(s)", args.len());
         return Err(FatalError::new(ErrorCode::DecoratorArityWrong, message, decorator.span));
     }
     let message = || "@HostBinding's argument must be a string".to_string();
-    host_string(allocator, evaluate_argument(arg, consts)).map_err(|value| {
-        let error = value_error("@HostBinding", message, &value, decorator.span, consts);
-        traced_argument(error, &value, arg, consts)
+    host_string(allocator, evaluate_argument(arg, consts)).map(Some).or_else(|value| {
+        binding_error("@HostBinding", message, &value, decorator.span, consts)
+            .map_or(Ok(None), |error| Err(traced_argument(error, &value, arg, consts)))
     })
 }
 
@@ -1875,7 +1875,7 @@ fn evaluate_argument<'a>(arg: &'a Argument<'a>, consts: &super::StringConsts<'a>
 /// form in the output AST, so it's a value oxc can't read.
 fn host_string<'a>(allocator: &'a Allocator, value: Value<'a>) -> Result<Ident<'a>, Value<'a>> {
     match value {
-        Value::String(text) if has_lone_surrogate(&text) => Err(Value::Dynamic),
+        Value::String(text) if has_lone_surrogate(&text) => Err(Value::beyond_limits()),
         Value::String(text) => Ok(Ident::from(allocator.alloc_str(&text))),
         value => Err(value),
     }
@@ -1949,7 +1949,7 @@ pub(crate) fn extract_host_listeners_in<'a>(
             .filter(|d| angular_member_decorator(d, consts) == Some("HostListener"))
         {
             // Arguments ngtsc rejects are an error `host_member_error` reports.
-            if let Ok((event_name, args)) =
+            if let Ok(Some((event_name, args))) =
                 host_listener_config(allocator, decorator, &method_name, values)
             {
                 listeners.push((event_name, method_name, args));
@@ -2007,7 +2007,8 @@ pub(crate) fn host_member_error<'a>(
     let verify = angular_version.is_none_or(|v| v.verifies_namespaced_host_bindings());
     for (decorator, member_name) in members("HostBinding") {
         let name = match host_binding_name(allocator, decorator, &member_name, consts) {
-            Ok(name) => name,
+            Ok(Some(name)) => name,
+            Ok(None) => continue,
             Err(error) => return Some(error),
         };
         if verify
@@ -2023,18 +2024,19 @@ pub(crate) fn host_member_error<'a>(
 }
 
 /// The event and handler arguments of a `@HostListener`, evaluated: the event
-/// is the member's name without an argument. The error is ngtsc's
-/// `extractHostBindings` one.
+/// is the member's name without an argument. `None` when an argument isn't
+/// known, and the error is ngtsc's `extractHostBindings` one (see
+/// [`binding_error`]).
 fn host_listener_config<'a>(
     allocator: &'a Allocator,
     decorator: &'a Decorator<'a>,
     member_name: &Ident<'a>,
     consts: &super::StringConsts<'a>,
-) -> Result<(Ident<'a>, Vec<'a, Ident<'a>>), FatalError> {
+) -> Result<Option<(Ident<'a>, Vec<'a, Ident<'a>>)>, FatalError> {
     const SUBJECT: &str = "@HostListener";
     let mut handler_args = Vec::new_in(&allocator);
     let args = decorator_call_arguments(decorator);
-    let Some(event) = args.first() else { return Ok((*member_name, handler_args)) };
+    let Some(event) = args.first() else { return Ok(Some((*member_name, handler_args))) };
     if let Some(third) = args.get(2) {
         return Err(FatalError::new(
             ErrorCode::DecoratorArityWrong,
@@ -2043,37 +2045,49 @@ fn host_listener_config<'a>(
         ));
     }
     let message = || "@HostListener's event name argument must be a string".to_string();
-    let event_name = host_string(allocator, evaluate_argument(event, consts)).map_err(|value| {
-        let error = value_error(SUBJECT, message, &value, event.span(), consts);
-        traced_argument(error, &value, event, consts)
-    })?;
+    let event_name = match host_string(allocator, evaluate_argument(event, consts)) {
+        Ok(name) => name,
+        Err(value) => {
+            return binding_error(SUBJECT, message, &value, event.span(), consts)
+                .map_or(Ok(None), |error| Err(traced_argument(error, &value, event, consts)));
+        }
+    };
     if let Some(arg) = args.get(1) {
         let Value::Array(items) = evaluate_argument(arg, consts) else {
             let value = evaluate_argument(arg, consts);
             let message = || "@HostListener's second argument must be a string array".to_string();
-            let error = value_error(SUBJECT, message, &value, arg.span(), consts);
-            return Err(traced_argument(error, &value, arg, consts));
+            return binding_error(SUBJECT, message, &value, arg.span(), consts)
+                .map_or(Ok(None), |error| Err(traced_argument(error, &value, arg, consts)));
         };
         for (position, item) in items.into_iter().enumerate() {
             let message = || {
                 format!("Failed to resolve @HostListener.args at position {position} to a string")
             };
-            let item = host_string(allocator, item).map_err(|value| {
-                let error = value_error(SUBJECT, message, &value, arg.span(), consts);
-                match arg.as_expression() {
-                    Some(expr) => error.traced_part(
-                        &value,
-                        expr,
-                        &[&position.to_string()],
-                        &Evaluator::new(consts),
-                    ),
-                    None => error,
+            // ngtsc evaluates one with a lone surrogate, but fails when it writes the listener.
+            let item = match item {
+                Value::String(text) if has_lone_surrogate(&text) => Value::Dynamic,
+                item => item,
+            };
+            match host_string(allocator, item) {
+                Ok(item) => handler_args.push(item),
+                Err(value) => {
+                    let error = binding_error(SUBJECT, message, &value, arg.span(), consts);
+                    return error.map_or(Ok(None), |error| {
+                        Err(match arg.as_expression() {
+                            Some(expr) => error.traced_part(
+                                &value,
+                                expr,
+                                &[&position.to_string()],
+                                &Evaluator::new(consts),
+                            ),
+                            None => error,
+                        })
+                    });
                 }
-            })?;
-            handler_args.push(item);
+            }
         }
     }
-    Ok((event_name, handler_args))
+    Ok(Some((event_name, handler_args)))
 }
 
 // ============================================================================
@@ -2115,7 +2129,7 @@ pub(crate) struct DecoratorQueries<'a> {
 const QUERY_TYPES: &[&str] = &["ViewChild", "ViewChildren", "ContentChild", "ContentChildren"];
 
 /// ngtsc's `unwrapExpression`: parentheses and `as` casts.
-pub fn unwrap_expression<'a>(mut expr: &'a Expression<'a>) -> &'a Expression<'a> {
+pub fn unwrap_expression<'e, 'a>(mut expr: &'e Expression<'a>) -> &'e Expression<'a> {
     loop {
         expr = match expr {
             Expression::ParenthesizedExpression(e) => &e.expression,
@@ -2230,11 +2244,12 @@ pub(crate) fn parse_decorator_queries<'a>(
             &property_name,
             source_text,
         ) {
-            Ok(query) if type_name.starts_with("Content") => {
+            Ok(None) => {}
+            Ok(Some(query)) if type_name.starts_with("Content") => {
                 queries.content.push(query);
                 content_exprs.push(new_expr.span);
             }
-            Ok(query) => {
+            Ok(Some(query)) => {
                 queries.view.push(query);
                 view_exprs.push(new_expr.span);
             }
@@ -2294,7 +2309,7 @@ fn member_query<'a>(
     span: Span,
     source_text: Option<&'a str>,
     consts: &super::StringConsts<'a>,
-) -> Result<R3QueryMetadata<'a>, FatalError> {
+) -> Result<Option<R3QueryMetadata<'a>>, FatalError> {
     // `@ViewChild` without a call has no arguments.
     let args: &'a [Argument<'a>] = match &decorator.expression {
         Expression::CallExpression(call) => &call.arguments,
@@ -2450,7 +2465,8 @@ pub(crate) fn member_query_error<'a>(
 /// ngtsc's `extractDecoratorQueryMetadata`: one `@ViewChild(predicate,
 /// options?)` member decorator, or `new ViewChild(...)` in `queries:`, and
 /// friends. `args` are its arguments and `span` the member or the `new`
-/// expression. An error comes with the node ngtsc reports it on.
+/// expression. An error comes with the node ngtsc reports it on. `None` for a
+/// query that is left out, since its predicate isn't known.
 #[expect(clippy::too_many_arguments)]
 fn decorator_query<'a>(
     allocator: &'a Allocator,
@@ -2461,8 +2477,8 @@ fn decorator_query<'a>(
     span: Span,
     property_name: &str,
     source_text: Option<&'a str>,
-) -> Result<R3QueryMetadata<'a>, FatalError> {
-    use super::evaluator::Value;
+) -> Result<Option<R3QueryMetadata<'a>>, FatalError> {
+    use super::evaluator::{RefKind, Unread, Value};
     let Some(first) = args.first().and_then(Argument::as_expression) else {
         return Err(FatalError::new(
             ErrorCode::DecoratorArityWrong,
@@ -2473,7 +2489,20 @@ fn decorator_query<'a>(
     let unwrapped = try_unwrap_forward_ref(first, Some(consts));
     let is_forward_ref = unwrapped.is_some();
     let node = unwrapped.unwrap_or(first);
+    let mut is_left_out = false;
     let predicate = match evaluator.evaluate(node) {
+        // It can be a string, or a class.
+        unread @ Value::Reference {
+            kind: RefKind::Unknown { cause: Unread::Global, .. }, ..
+        } => {
+            is_left_out = true;
+            let subject = format!("@{name} predicate");
+            if let Some(error) = binding_error(&subject, String::new, &unread, node.span(), consts)
+            {
+                return Err(error);
+            }
+            QueryPredicate::Selectors(Vec::new_in(&allocator))
+        }
         // Like ngtsc, a reference or a value that can't be statically
         // evaluated is wrapped in a `WrappedNodeExpr` and emitted as written,
         // so the source text is the fallback for nodes the output AST can't
@@ -2498,28 +2527,32 @@ fn decorator_query<'a>(
         Value::Array(items) => {
             let mut selectors = Vec::new_in(&allocator);
             for (i, item) in items.iter().enumerate() {
-                let Value::String(s) = item else {
-                    return Err(super::decorator::value_error(
-                        &format!("@{name} predicate"),
-                        || {
-                            format!(
-                                "Failed to resolve @{name} predicate at position {i} to a string"
-                            )
-                        },
-                        item,
-                        node.span(),
-                        consts,
-                    )
-                    .traced_part(item, node, &[&i.to_string()], evaluator));
-                };
-                selectors.push(Ident::from(allocator.alloc_str(s)));
+                if let Value::String(s) = item {
+                    selectors.push(Ident::from(allocator.alloc_str(s)));
+                    continue;
+                }
+                let error = binding_error(
+                    &format!("@{name} predicate"),
+                    || format!("Failed to resolve @{name} predicate at position {i} to a string"),
+                    item,
+                    node.span(),
+                    consts,
+                );
+                if let Some(error) = error {
+                    return Err(error.traced_part(item, node, &[&i.to_string()], evaluator));
+                }
+                is_left_out = true;
             }
             QueryPredicate::Selectors(selectors)
         }
         other => {
-            let message = format!("@{name} predicate cannot be interpreted");
-            let error = other.wrong_type_error(&message, node.span(), consts.scope());
-            return Err(error.traced(&other, node, evaluator));
+            let subject = format!("@{name} predicate");
+            let message = || format!("{subject} cannot be interpreted");
+            if let Some(error) = binding_error(&subject, message, &other, node.span(), consts) {
+                return Err(error.traced(&other, node, evaluator));
+            }
+            is_left_out = true;
+            QueryPredicate::Selectors(Vec::new_in(&allocator))
         }
     };
 
@@ -2541,25 +2574,31 @@ fn decorator_query<'a>(
                 continue;
             };
             // ngtsc reports a bad `static` on the predicate, the others on their value.
-            let flag = |option: &str, span: Span| match evaluator.evaluate(value) {
-                Value::Bool(b) => Ok(b),
-                other => Err(super::decorator::value_error(
-                    &format!("@{name} options.{option}"),
-                    || format!("@{name} options.{option} must be a boolean"),
-                    &other,
-                    span,
-                    consts,
-                )
-                .traced(&other, value, evaluator)),
-            };
+            let read_flag =
+                |flag: &mut bool, option: &str, span: Span| match evaluator.evaluate(value) {
+                    Value::Bool(value) => {
+                        *flag = value;
+                        Ok(())
+                    }
+                    other => binding_error(
+                        &format!("@{name} options.{option}"),
+                        || format!("@{name} options.{option} must be a boolean"),
+                        &other,
+                        span,
+                        consts,
+                    )
+                    .map_or(Ok(()), |error| Err(error.traced(&other, value, evaluator))),
+                };
             match key {
                 "read" => config.read = convert_oxc_expression(allocator, value, source_text),
-                "descendants" => config.descendants = flag("descendants", value.span())?,
-                "emitDistinctChangesOnly" => {
-                    config.emit_distinct_changes_only =
-                        flag("emitDistinctChangesOnly", value.span())?;
+                "descendants" => {
+                    read_flag(&mut config.descendants, "descendants", value.span())?;
                 }
-                "static" => config.is_static = flag("static", node.span())?,
+                "emitDistinctChangesOnly" => {
+                    let flag = &mut config.emit_distinct_changes_only;
+                    read_flag(flag, "emitDistinctChangesOnly", value.span())?;
+                }
+                "static" => read_flag(&mut config.is_static, "static", node.span())?,
                 _ => {}
             }
         }
@@ -2571,7 +2610,7 @@ fn decorator_query<'a>(
         ));
     }
 
-    Ok(R3QueryMetadata {
+    Ok((!is_left_out).then(|| R3QueryMetadata {
         property_name: Ident::from(allocator.alloc_str(property_name)),
         first: name == "ViewChild" || name == "ContentChild",
         predicate,
@@ -2581,7 +2620,7 @@ fn decorator_query<'a>(
         is_static: config.is_static,
         is_signal: false,
         is_forward_ref,
-    })
+    }))
 }
 
 #[cfg(test)]

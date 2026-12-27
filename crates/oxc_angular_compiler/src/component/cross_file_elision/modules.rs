@@ -77,6 +77,11 @@ pub(super) struct FileFacts {
 }
 
 impl FileFacts {
+    /// Whether the module has an `export =`, so that its exports aren't known.
+    pub(super) fn is_assigned(&self) -> bool {
+        self.shape.as_ref().is_some_and(|shape| shape.opaque)
+    }
+
     /// The facts of `file`, from [`FILE_FACTS`] while it keeps its stamp, or
     /// from what `parse` makes of its text. `None` when it can't be read.
     fn read(file: &str, parse: impl FnOnce(&str) -> Self) -> Option<Arc<Self>> {
@@ -432,9 +437,25 @@ impl Modules {
     /// Where the relative `spec` from `dir` leads in the other `rootDirs` of the tsconfig, in order
     /// (TypeScript's `tryLoadModuleUsingRootDirs`).
     fn root_dir_targets(&self, dir: &Path, spec: &str) -> impl Iterator<Item = PathBuf> {
-        let roots = self.tsconfig.as_ref().filter(|_| spec.starts_with('.'));
-        let roots = roots.and_then(|tsconfig| tsconfig.compiler_options.root_dirs.as_deref());
-        let roots = roots.unwrap_or_default();
+        let roots = self.root_dirs();
+        let place = self.place_in_root_dirs(dir, spec);
+        place.into_iter().flat_map(move |(own, inner)| {
+            roots.iter().filter(move |root| *root != own).map(move |root| root.join(&inner))
+        })
+    }
+
+    /// The tsconfig's `rootDirs`.
+    fn root_dirs(&self) -> &[PathBuf] {
+        let tsconfig = self.tsconfig.as_ref();
+        tsconfig
+            .and_then(|tsconfig| tsconfig.compiler_options.root_dirs.as_deref())
+            .unwrap_or_default()
+    }
+
+    /// The one of the `rootDirs` that has what the relative `spec` from `dir` names, and where it
+    /// is there.
+    fn place_in_root_dirs(&self, dir: &Path, spec: &str) -> Option<(&PathBuf, PathBuf)> {
+        let roots = if spec.starts_with('.') { self.root_dirs() } else { &[] };
         let target = roots.first().map(|_| {
             let mut target = dir.to_path_buf();
             for part in Path::new(spec).components() {
@@ -445,19 +466,29 @@ impl Modules {
                 }
             }
             target
-        });
-        let place = target.and_then(|target| {
-            // TypeScript compares text: `.` isn't in the root that it names, `./` is.
-            let is_in = |root: &&PathBuf| {
-                target.starts_with(root) && (target != **root || spec.ends_with('/'))
-            };
-            let roots = roots.iter().filter(is_in);
-            let root = roots.max_by_key(|root| root.as_os_str().len())?;
-            Some((root, target.strip_prefix(root).ok()?.to_path_buf()))
-        });
-        place.into_iter().flat_map(move |(own, inner)| {
-            roots.iter().filter(move |root| *root != own).map(move |root| root.join(&inner))
-        })
+        })?;
+        // TypeScript compares text: `.` isn't in the root that it names, `./` is.
+        let is_in =
+            |root: &&PathBuf| target.starts_with(root) && (target != **root || spec.ends_with('/'));
+        let root = roots.iter().filter(is_in).max_by_key(|root| root.as_os_str().len())?;
+        Some((root, target.strip_prefix(root).ok()?.to_path_buf()))
+    }
+
+    /// Whether TypeScript has no module for `spec` from `dir` either when no file is found for it:
+    /// `spec` is a path, the `moduleSuffixes` are known, and so are the `rootDirs`, one of which
+    /// has it: `dir` can be spelled in another way than they are. A package can be declared by
+    /// another file (`declare module 'pkg' {}`), and so can the files with an extension that is
+    /// none of a script (`declare module '*.svg' {}`).
+    pub(super) fn finds_all(&self, dir: &Path, spec: &str) -> bool {
+        self.tsconfig.is_some()
+            && (spec.starts_with("./") || spec.starts_with("../"))
+            && (self.root_dirs().is_empty() || self.place_in_root_dirs(dir, spec).is_some())
+            && spec.rsplit_once('/').is_some_and(|(_, name)| match name.rsplit_once('.') {
+                Some((_, extension)) => {
+                    matches!(extension, "ts" | "tsx" | "mts" | "cts" | "js" | "jsx" | "mjs" | "cjs")
+                }
+                None => !name.contains(['?', '#']),
+            })
     }
 
     /// `resolver.resolve_dts`, with the tsconfig's `paths`, `baseUrl` and `rootDirs`.

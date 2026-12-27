@@ -19,6 +19,7 @@ use oxc_allocator::Allocator;
 use oxc_angular_compiler::{
     AngularVersion, TransformOptions, TransformResult, transform_angular_file,
 };
+use oxc_diagnostics::Severity;
 use serde_json::Value;
 
 const FIXTURES: &str = include_str!("fixtures/decorator_metadata_ngtsc.json");
@@ -171,6 +172,17 @@ fn oxc_classes(
     classes
 }
 
+/// Fixtures with a name that no file of ngtsc's program declares, or that another file declares as
+/// a namespace. As a variable of another script it has a value, so that there is no error for it
+/// where only this file is read. What is told instead, if anything.
+const DECLARED_ELSEWHERE: [(&str, Option<(&str, &str)>); 5] = [
+    ("eval-unknownName", Some(("@Directive.inputs", "FOO"))),
+    ("eval-unknownNameElem", Some(("@Directive.inputs", "FOO"))),
+    ("shorthandRef-globalShorthandMissing", None),
+    ("transform-global-projectNamespaceMember", Some(("@Input", "AmbNs"))),
+    ("transform-global-member-undeclaredName_foo", Some(("@Input", "undeclaredName"))),
+];
+
 #[test]
 fn decorator_metadata_matches_ngtsc() {
     let fixtures: Value = serde_json::from_str(FIXTURES).unwrap();
@@ -197,6 +209,20 @@ fn decorator_metadata_matches_ngtsc() {
             None,
         );
 
+        let probe = name.strip_prefix("probe: ").unwrap_or(name);
+        if let Some((_, told)) = DECLARED_ELSEWHERE.iter().find(|(name, _)| *name == probe) {
+            let warnings: Vec<_> =
+                result.diagnostics.iter().map(|d| (d.severity, d.message.to_string())).collect();
+            let told = told.map(|(subject, name)| {
+                let message = format!(
+                    "{subject} depends on '{name}', which is declared outside of the file."
+                );
+                (Severity::Warning, message)
+            });
+            assert_eq!(warnings, Vec::from_iter(told), "{name}");
+            continue;
+        }
+
         let expected: Vec<&str> = fixture["diagnostics"]
             .as_array()
             .unwrap()
@@ -206,7 +232,7 @@ fn decorator_metadata_matches_ngtsc() {
         let actual: Vec<String> = result
             .diagnostics
             .iter()
-            .filter(|d| d.severity == oxc_diagnostics::Severity::Error)
+            .filter(|d| d.severity == Severity::Error)
             .map(|d| without_docs_link(&d.message).to_string())
             .collect();
         if actual != expected {
@@ -227,7 +253,7 @@ fn decorator_metadata_matches_ngtsc() {
             let actual: Vec<Option<(usize, usize)>> = result
                 .diagnostics
                 .iter()
-                .filter(|d| d.severity == oxc_diagnostics::Severity::Error)
+                .filter(|d| d.severity == Severity::Error)
                 .map(|d| {
                     let label = d.labels.first()?;
                     let (offset, len) = (label.offset() as usize, label.len() as usize);
@@ -322,7 +348,7 @@ fn errors(result: &TransformResult, source: &str) -> Vec<(String, String)> {
     result
         .diagnostics
         .iter()
-        .filter(|d| d.severity == oxc_diagnostics::Severity::Error)
+        .filter(|d| d.severity == Severity::Error)
         .map(|d| {
             let label = d
                 .labels
@@ -532,6 +558,44 @@ export class Dir {{
         );
         let message = format!(
             "@Output depends on '{name}', which is imported from another module. \
+             OXC reads the values of other files only with `resolveImportedValues`."
+        );
+        assert_eq!(
+            errors(&transform(&source), &source),
+            vec![(message, span.to_string())],
+            "{member}"
+        );
+    }
+}
+
+/// The same for what `@HostBinding(...)` and `@HostListener(...)` bind, as in `host`.
+#[test]
+fn host_decorator_arguments_imported_from_another_module_are_reported() {
+    let cases = [
+        ("@HostBinding(NAME) x: any;", "@HostBinding", "NAME", "@HostBinding(NAME)"),
+        (
+            "@HostBinding(`attr.${NAME}`) x: any;",
+            "@HostBinding",
+            "NAME",
+            "@HostBinding(`attr.${NAME}`)",
+        ),
+        ("@HostListener(NAME) x() {}", "@HostListener", "NAME", "NAME"),
+        ("@HostListener('click', ARGS) x(a: any) {}", "@HostListener", "ARGS", "ARGS"),
+        ("@HostListener('click', [ns.NAME]) x(a: any) {}", "@HostListener", "NAME", "[ns.NAME]"),
+    ];
+    for (member, subject, name, span) in cases {
+        let source = format!(
+            "import {{Directive, HostBinding, HostListener}} from '@angular/core';
+import {{NAME, ARGS}} from './shared';
+import * as ns from './shared';
+@Directive({{selector: '[d]'}})
+export class Dir {{
+  {member}
+}}
+"
+        );
+        let message = format!(
+            "{subject} depends on '{name}', which is imported from another module. \
              OXC reads the values of other files only with `resolveImportedValues`."
         );
         assert_eq!(
@@ -815,8 +879,7 @@ fn evaluation_is_bounded() {
         }
         source + &class(&format!("X{}", n - 1))
     };
-    let unreadable =
-        "Failed to resolve @Directive.inputs to an array Value could not be determined statically.";
+    let overflow = "RangeError: Maximum call stack size exceeded";
     let cases = [
         // Long chains are evaluated one link at a time.
         (chain(3000, &|prev| format!("X{prev}")), None),
@@ -839,19 +902,16 @@ fn evaluation_is_bounded() {
             None,
         ),
         // Cycles and recursion.
-        (format!("{header}const A: any = B;\nconst B: any = A;\n{}", class("A")), Some(unreadable)),
-        (
-            format!("{header}function f(): any {{ return f(); }}\n{}", class("f()")),
-            Some(unreadable),
-        ),
+        (format!("{header}const A: any = B;\nconst B: any = A;\n{}", class("A")), Some(overflow)),
+        (format!("{header}function f(): any {{ return f(); }}\n{}", class("f()")), Some(overflow)),
         (
             format!(
                 "{header}function f(x: any): any {{ return x ? f(x) : f(x); }}\n{}",
                 class("f(1)")
             ),
-            Some(unreadable),
+            Some(overflow),
         ),
-        (format!("{header}class U {{ static a: any = U.a; }}\n{}", class("U.a")), Some(unreadable)),
+        (format!("{header}class U {{ static a: any = U.a; }}\n{}", class("U.a")), Some(overflow)),
         (format!("{header}enum E {{ A = E.A }}\n{}", class("[`${E.A}`]")), None),
         // ... also where a spread argument's elements were written.
         (
@@ -870,7 +930,7 @@ fn evaluation_is_bounded() {
                     .collect::<String>(),
                 class("A63")
             ),
-            Some(unreadable),
+            None,
         ),
         (
             format!(
@@ -899,6 +959,14 @@ fn evaluation_is_bounded() {
             None => assert!(messages.len() <= 1, "{messages:?}"),
         }
     }
+
+    // What is too large to be written has no error, but isn't left out silently.
+    let list: String =
+        (1..64).map(|i| format!("const A{i} = [...A{0}, ...A{0}];\n", i - 1)).collect();
+    let result = transform(&format!("{header}const A0 = ['a'];\n{list}{}", class("A63")));
+    let [warning] = &result.diagnostics[..] else { panic!("{:?}", result.diagnostics) };
+    assert_eq!(warning.severity, Severity::Warning);
+    assert_eq!(warning.message, "@Directive.inputs has a value that OXC can't evaluate.");
 }
 
 /// ngtsc emits the method's bare name for `transform: Utils.coerce` (a static
@@ -1058,100 +1126,85 @@ export class Dir {}
     assert!(strip(&result.code).contains(r#"selectors:[["","a-a-k-k",""]]"#), "{}", result.code);
 }
 
-/// A shorthand `{ transform }` naming a global is looked up through
-/// TypeScript's shorthand symbol, which ngtsc 22.1.7 never accepts as a
-/// transform: "could not be determined statically" when nothing declares
-/// it, and an error about the declaration when a lib or `.d.ts` does (at
-/// that declaration). So unlike `transform: atob`, it isn't assumed to be a
-/// function.
+/// A shorthand `{ transform }` naming a global is assumed to be a function, like
+/// `transform: atob`: with `declare function transform(value: string): number;`
+/// in another file, ngtsc 19.2.17, 20.3.0, 21.2.0 and 22.3.4 compile it to
+/// `[2, "x", "x", transform]`. When nothing declares it, they have an error.
 #[test]
-fn shorthand_transform_naming_a_global_is_rejected() {
+fn shorthand_transform_naming_a_global_is_taken_for_a_function() {
     let source = "import {Directive} from '@angular/core';
 @Directive({selector: '[d]', inputs: [{name: 'x', transform}]})
 export class Dir {
   x!: any;
 }
 ";
-    assert_eq!(
-        errors(&transform(source), source),
-        vec![(
-            "Input transform must be a function Value could not be determined statically."
-                .to_string(),
-            "transform".to_string()
-        )]
-    );
+    let result = transform(source);
+    assert!(result.diagnostics.is_empty(), "{:?}", result.diagnostics);
+    let code = strip(&result.code);
+    assert!(code.contains(r#"inputs:{x:[2,"x","x",transform]}"#), "{code}");
 }
 
-/// A global declared outside the file (`window`, `atob`, `document`, ... from
-/// a lib or `.d.ts`) resolves to a reference in ngtsc's evaluator, which is
-/// truthy like any reference: `window ? atob : btoa` is `atob` (ngtsc 22.1.7
-/// compiles `transform: window ? atob : btoa` to `atob`, #517). oxc can't
-/// tell a lib's global from a name declared nowhere, so an ambient name is
-/// evaluated the same way in `?:`, `&&` and `||`, but stays dynamic where a
-/// value would be read from it (`x.y`, `x[k]`, `x()`).
+/// A global declared outside the file (`atob`, from a lib or `.d.ts`) is a reference in ngtsc's
+/// evaluator, so ngtsc 22.1.7 compiles `transform: atob` to `atob`, and `window ? atob : btoa` too.
+/// A name of another script can have a value: with `declare const DEBUG: false` it is `false`,
+/// which one file can't tell. Nothing that is computed from it (`DEBUG ? atob : btoa`) is known
+/// then, and there is a warning.
 #[test]
-fn ambient_globals_are_truthy_references() {
-    // Each ambient name picks a branch of `?:`, `||` or `&&`; `undefined`
-    // isn't a reference and a declared const evaluates as itself.
-    let cases = [
-        ("window ? atob : btoa", "atob"),
-        ("document ? btoa : atob", "btoa"),
-        ("atob || btoa", "atob"),
-        ("unknownGlobal && atob", "atob"),
-        ("undefined ? atob : btoa", "btoa"),
-        ("no ? atob : btoa", "btoa"),
-        ("yes ? unknownGlobal : btoa", "unknownGlobal"),
-    ];
-    let members: String = cases
-        .iter()
-        .enumerate()
-        .map(|(i, (expr, _))| format!("@Input({{transform: {expr}}}) i{i}: any;\n"))
-        .collect();
-    let source = format!(
-        "import {{Directive, Input}} from '@angular/core';
+fn what_is_computed_from_a_global_is_unknown() {
+    let compile = |input: &str| {
+        let source = format!(
+            "import {{Directive, Input}} from '@angular/core';
 const no = false;
 const yes = true;
 @Directive({{selector: '[d]'}})
-export class Dir {{\n  {members}}}\n"
-    );
-    let result = transform(&source);
-    assert!(errors(&result, &source).is_empty(), "{:?}", errors(&result, &source));
-    let code = strip(&result.code);
-    for (i, (_, transform_name)) in cases.iter().enumerate() {
-        assert!(
-            code.contains(&format!(r#"i{i}:[2,"i{i}","i{i}",{transform_name}]"#)),
-            "{transform_name} expected for input i{i}\n{code}"
-        );
-    }
-
-    // The same in `inputs:` metadata.
-    let source = "import {Directive} from '@angular/core';
-@Directive({selector: '[d]', inputs: [{name: 'x', transform: window ? atob : btoa}]})
-export class Dir {}
-";
-    let result = transform(source);
-    assert!(errors(&result, source).is_empty(), "{:?}", errors(&result, source));
-    assert!(strip(&result.code).contains(r#"inputs:{x:[2,"x","x",atob]}"#), "{}", result.code);
-
-    // A member read from a global is still dynamic (`window.location`), so the
-    // transform is reported unresolvable, as is `??`, which ngtsc doesn't
-    // evaluate either.
-    for expr in ["window.location ? atob : btoa", "window ?? atob"] {
-        let source = format!(
-            "import {{Directive}} from '@angular/core';
-@Directive({{selector: '[d]', inputs: [{{name: 'x', transform: {expr}}}]}})
-export class Dir {{}}
+export class Dir {{
+  @Input({{transform: {input}}}) x: any;
+}}
+@Directive({{selector: '[e]', inputs: [{{name: 'x', transform: {input}}}]}})
+export class E {{}}
 "
         );
-        assert_eq!(
-            errors(&transform(&source), &source),
-            vec![(
-                "Input transform must be a function Value could not be determined statically."
-                    .to_string(),
-                expr.to_string()
-            )],
-            "{expr}"
-        );
+        let result = transform(&source);
+        let found = result.diagnostics.iter().map(|d| (d.severity, d.message.to_string()));
+        (found.collect::<Vec<_>>(), strip(&result.code))
+    };
+    // `undefined` isn't a global, and a declared const evaluates as itself.
+    for (input, written) in [
+        ("atob", "atob"),
+        ("window ? atob : btoa", "atob"),
+        ("document ? btoa : atob", "btoa"),
+        ("undefined ? atob : btoa", "btoa"),
+        ("no ? atob : btoa", "btoa"),
+        ("yes ? unknownGlobal : btoa", "unknownGlobal"),
+    ] {
+        let (found, code) = compile(input);
+        assert!(found.is_empty(), "{input}: {found:?}");
+        let inputs = format!(r#"inputs:{{x:[2,"x","x",{written}]}}"#);
+        assert_eq!(code.matches(&inputs).count(), 2, "{input}\n{code}");
+    }
+    for (input, global) in [
+        ("DEBUG ? atob : btoa", "DEBUG"),
+        ("!DEBUG ? atob : btoa", "DEBUG"),
+        ("DEBUG || btoa", "DEBUG"),
+        ("DEBUG && atob", "DEBUG"),
+        ("DEBUG.value ? atob : btoa", "DEBUG"),
+        ("DEBUG.atob", "DEBUG"),
+    ] {
+        let (found, code) = compile(input);
+        let expected = ["@Input", "@Directive.inputs"].map(|field| {
+            let message =
+                format!("{field} depends on '{global}', which is declared outside of the file.");
+            (Severity::Warning, message)
+        });
+        assert_eq!(found, expected, "{input}");
+        assert_eq!(code.matches(r#"inputs:{x:"x"}"#).count(), 2, "{input}\n{code}");
+    }
+    // ngtsc doesn't evaluate `??`, whatever its operands are, and reads no member of `window`.
+    for input in ["DEBUG ?? atob", "window.location ? atob : btoa"] {
+        let (found, _) = compile(input);
+        let message =
+            "Input transform must be a function Value could not be determined statically.";
+        assert_eq!(found, vec![(Severity::Error, message.to_string()); 2], "{input}");
     }
 }
 

@@ -218,7 +218,7 @@ pub(crate) fn with_parser_position(
 
 /// An error found while a class is read, at one node of the source. Port of
 /// `FatalDiagnosticError`: the class is not read any further.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct FatalError {
     /// `None` for an error that ngtsc does not have, because it reads the whole
     /// program where oxc reads one file.

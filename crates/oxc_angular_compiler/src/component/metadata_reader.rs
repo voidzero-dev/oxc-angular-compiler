@@ -116,8 +116,8 @@ impl ImportValueResolver for Resolver<'_> {
         true
     }
 
-    fn own_file(&self) -> Option<&str> {
-        self.files.as_deref().map(|files| files.own_file())
+    fn own_file(&self) -> Option<String> {
+        self.files.as_deref().map(|files| files.own_file().to_string())
     }
 
     fn transform_function(&self, target: &ForeignRef) -> Option<TransformFunction> {
@@ -136,12 +136,17 @@ impl ImportValueResolver for Resolver<'_> {
         self.files.as_deref().is_some_and(|files| files.lacks(module, name))
     }
 
-    fn namespace(&self, module: &str) -> Option<StaticValue> {
+    fn assigned(&self, module: &str) -> Option<StaticValue> {
         let Some(files) = self.files.as_deref() else {
             self.has_unknown.set(true);
             return None;
         };
         files.namespace(module)
+    }
+
+    /// Any but those that are something else (see [`Self::assigned`]).
+    fn is_module(&self, _: &str) -> bool {
+        self.files.is_some()
     }
 
     fn entity(&self, name: &str, path: &[&str]) -> Option<StaticValue> {

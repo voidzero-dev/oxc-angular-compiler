@@ -373,6 +373,7 @@ fn a_declaration_file_outside_a_package_is_a_dependency() {
 #[test]
 fn a_declaration_file_exports_what_it_declares() {
     let dir = consts();
+    write(&dir, "node_modules/all/star.d.ts", "export {};");
     let unknown = || Some(format!("selector must be a string {UNKNOWN}"));
     for (rest, expected) in [
         ("", None),

@@ -78,6 +78,24 @@ export function combineErrors(
   }
 }
 
+/**
+ * What a hook warns with for a diagnostic of the compiled file `id`. A build gives the `module`, and
+ * prints the message of a warning only, so that starts with where it is, like an error's does.
+ */
+export function reportedWarning(
+  diagnostic: Diagnostic,
+  id: string,
+  module?: string,
+): Rolldown.RollupError {
+  const warning = reportedDiagnostic(diagnostic, id)
+  const log = combineErrors([warning], module)!
+  const { loc } = warning
+  if (module === undefined || !loc) return log
+  const position = `:${loc.line}:${loc.column + 1}`
+  if (warning.message.endsWith(position)) return log
+  return { ...log, message: `${loc.file}${position}\n${log.message}` }
+}
+
 /** `errors` as what shows them in the error overlay of a page that is open. */
 export function overlayError(errors: ReportedError[], plugin: string): ErrorPayload {
   const { message, id, loc } = combineErrors(errors)!

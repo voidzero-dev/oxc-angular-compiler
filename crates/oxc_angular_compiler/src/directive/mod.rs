@@ -39,6 +39,7 @@ pub(crate) use decorator::{
 };
 pub(crate) use decorator::{
     HostDirectiveDeclaration, declared_bindings, evaluate_host_directives, host_directives_error,
+    soften_error,
 };
 pub(crate) use decorator::{
     HostKey, HostValue, angular_decorator_config, decorator_args, directive_flag_error,
@@ -68,6 +69,7 @@ pub use definition::{DirectiveDefinitions, generate_directive_definitions};
 pub(crate) use dts_type::{quote as ts_string_literal, quote_literal as quote_string_literal};
 #[cfg(not(feature = "cross_file_elision"))]
 pub(crate) use evaluator::ForeignRef;
+pub(crate) use evaluator::run_time;
 #[cfg(feature = "cross_file_elision")]
 pub(crate) use evaluator::{
     Budget, ImportValueResolver, MAX_DEPTH, binary as binary_operation, es_global_function_param,

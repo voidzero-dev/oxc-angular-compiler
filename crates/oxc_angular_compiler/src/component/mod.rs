@@ -19,6 +19,7 @@ mod deferred_imports;
 mod deferred_symbols;
 mod definition;
 mod dependency;
+mod forwarded_lists;
 mod hmr_fingerprint;
 mod hoist;
 mod host_directive_errors;
@@ -41,6 +42,8 @@ pub(crate) mod tsconfig_lib;
 #[cfg(feature = "cross_file_elision")]
 mod value_types;
 
+#[cfg(feature = "cross_file_elision")]
+pub(crate) use cross_file_elision::is_declaration_file;
 #[cfg(feature = "cross_file_elision")]
 pub use cross_file_elision::{CrossFileAnalyzer, ModuleCache, TypesResolver};
 pub use decorator::extract_component_metadata;

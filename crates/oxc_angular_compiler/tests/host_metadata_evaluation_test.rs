@@ -344,7 +344,6 @@ fn host_that_is_not_an_object() {
 fn host_object_that_cannot_be_evaluated() {
     for (preamble, host) in [
         ("declare function make(): any;", "{ ...make(), role: 'x' }"),
-        ("", "{ ...NOPE, role: 'x' }"),
         ("const S = 'abc';", "{ ...S }"),
         ("const S = ['a'];", "{ ...S }"),
         ("const K = 1;", "{ [K]: 'a' }"),
@@ -356,6 +355,18 @@ fn host_object_that_cannot_be_evaluated() {
             host,
             &format!("{NOT_AN_OBJECT} Value could not be determined statically."),
         );
+    }
+}
+
+/// ngtsc reads the variables of other scripts. Here only the name is known.
+#[test]
+fn host_object_with_a_name_of_another_file() {
+    for host in ["NOPE", "{ ...NOPE, role: 'x' }", "NOPE.host"] {
+        let (_, diagnostics) = compile(&source("Component", "", host));
+        let [warning] = &diagnostics[..] else { panic!("{host}: {diagnostics:?}") };
+        assert_eq!(warning.severity, oxc_diagnostics::Severity::Warning, "{host}");
+        let message = "@Component.host depends on 'NOPE', which is declared outside of the file.";
+        assert_eq!(warning.message, message, "{host}");
     }
 }
 

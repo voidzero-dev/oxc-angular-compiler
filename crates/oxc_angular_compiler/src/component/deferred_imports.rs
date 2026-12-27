@@ -72,7 +72,7 @@ pub(super) struct DeferredFile<'s, 'a> {
 }
 
 /// Tells how often the components of the file before this one use an import in the entries of their
-/// `imports` that only `@defer` blocks need: ngtsc doesn't count those either.
+/// `imports` that only `@defer` blocks need, or may need: ngtsc doesn't count those either.
 pub(super) type EarlierMarks<'s> = &'s dyn Fn(&str) -> usize;
 
 /// NG8014 for each entry of the `deferredImports` of the component `class` whose import
@@ -197,7 +197,7 @@ impl<'a> DeferredFile<'_, 'a> {
                 ScopeClassKind::Declarable {
                     used_by: used_by(value, kind == "pipe"),
                     is_component: kind == "component",
-                    standalone: Some(standalone),
+                    standalone,
                 }
             }
             LocalKind::NgModule => ScopeClassKind::NgModule(self.local_module_exports(entry)),
@@ -345,9 +345,12 @@ pub(super) fn deferred_scope<'a>(
                 continue;
             }
             let (used_by, is_component) = match class.kind {
-                ScopeClassKind::Declarable { standalone: Some(true), used_by, is_component } => {
-                    (used_by, is_component)
-                }
+                // One that isn't known here is, or ngtsc has an error for the class.
+                ScopeClassKind::Declarable {
+                    standalone: Some(true) | None,
+                    used_by,
+                    is_component,
+                } => (used_by, is_component),
                 ScopeClassKind::Unread => (None, false),
                 // For a class of another file ngtsc names the NgModule that declares it, which
                 // the project's index will tell.

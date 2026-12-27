@@ -192,9 +192,10 @@ export class H {}
 }
 
 #[test]
-fn selector_with_a_lone_surrogate_is_an_error() {
+fn selector_with_a_lone_surrogate_is_reported() {
     // oxc's selector parser can't read it, so it is reported rather than
-    // compiled to a directive that matches nothing.
+    // compiled to a directive that matches nothing. ngtsc can, so that it is
+    // no error.
     let allocator = Allocator::default();
     let result = transform_angular_file(
         &allocator,
@@ -207,7 +208,8 @@ export class K {}
         None,
     );
     let messages: Vec<String> = result.diagnostics.iter().map(|d| d.message.to_string()).collect();
-    assert_eq!(messages, ["selector must be a string Value could not be determined statically."]);
+    assert_eq!(messages, ["@Directive.selector has a value that OXC can't evaluate."]);
+    assert!(!result.has_errors());
 }
 
 #[test]

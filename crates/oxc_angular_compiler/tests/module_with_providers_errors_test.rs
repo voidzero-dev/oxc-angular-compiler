@@ -248,6 +248,19 @@ fn list_cannot_be_a_module_with_providers() {
 }
 
 #[test]
+fn list_cannot_be_a_class_of_another_file() {
+    for (value, class) in [("M", "M"), ("Router", "Router"), ("lib.Router", "Router")] {
+        for list in ["imports", "exports", "declarations", "bootstrap"] {
+            let expected = format!(
+                "NG1010 {value}: Expected array when reading the NgModule.{list} of App Value is \
+                 a reference to '{class}'."
+            );
+            assert_eq!(module(list, value), [expected]);
+        }
+    }
+}
+
+#[test]
 fn module_with_providers_needs_a_type_argument() {
     for (call, function) in
         [("NoGen.m()", "NoGen.m"), ("lib.NoGen.m()", "NoGen.m"), ("NoGen.q()", "NoGen.q")]
@@ -287,11 +300,20 @@ fn calls_ngtsc_takes_have_no_error() {
     let source = "import {fn as broken} from './broken';\nimport {gone} from './gone';\n\
                   declare function mwp(): ModuleWithProviders<M>;\nconst ONE = Router.forRoot();\n\
                   @NgModule({imports: [Router.forRoot([]), fn(), lib.fn(), literal(), M.forRoot(), make(), \
-                  mwp(), M.typed(null), M.multi(true), ONE, broken(), gone(), gone.forRoot()], \
+                  mwp(), M.typed(M.forRoot()), M.multi(true), ONE, broken(), gone(), \
+                  gone.forRoot()], \
                   exports: [Router, M]}) export class App {}\n\
                   @Component({template: '', imports: [broken(), gone(), gone.forRoot()]})\n\
                   export class Unreadable {}\n";
     assert_eq!(errors(source), [String::new(); 0]);
+}
+
+/// ngtsc reads the body before the type.
+#[test]
+fn a_function_that_returns_its_argument_gives_the_argument() {
+    let expected = "NG1010 [M.typed(null)]: Value at position 0 in the NgModule.imports of App is \
+                    not a reference Value is of type 'null'.";
+    assert_eq!(module("imports", "[M.typed(null)]"), [expected]);
 }
 
 /// The line for an expression around the one that ngtsc has no value for. It has one for each

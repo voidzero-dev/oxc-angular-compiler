@@ -86,16 +86,17 @@ async function transform(plugin: Plugin, file: string, code: string) {
   const handler = plugin.transform
   if (!handler || typeof handler === 'function') throw new Error('Expected a transform handler')
   const errors: string[] = []
+  const warnings: string[] = []
   const result = (await handler.handler.call(
     {
       error: ({ message }: { message: string }) => errors.push(message),
-      warn: () => {},
+      warn: ({ message }: { message: string }) => warnings.push(message),
       addWatchFile: () => {},
     } as any,
     code,
     normalizePath(file),
   )) as { code: string } | undefined
-  return { code: result?.code ?? '', errors }
+  return { code: result?.code ?? '', errors, warnings }
 }
 
 /** The `tsconfigPath` of each binding call. */
@@ -296,11 +297,13 @@ export class Svc { constructor(it: Iterator<number>) {} }
     delete (files as Record<string, string | undefined>)['tsconfig.json']
     const root = tempRoot(files)
     const { plugin } = await resolvedPlugin(root, { strictInjectionParameters: true })
-    const { errors } = await transform(plugin, join(root, 'src/app/app.ts'), APP)
+    const { code, errors, warnings } = await transform(plugin, join(root, 'src/app/app.ts'), APP)
 
-    expect(errors.join('\n')).toContain(
-      'selector must be a string Value could not be determined statically.',
+    // ngtsc has a value with the `paths`, which nothing here tells.
+    expect(errors).toEqual([])
+    expect(warnings.join('\n')).toMatch(
+      /@Component\.selector depends on '\w+', whose value could not be read from the module/,
     )
-    expect(errors.join('\n')).not.toContain('inherits its constructor')
+    expect(code).not.toContain('app-root')
   })
 })

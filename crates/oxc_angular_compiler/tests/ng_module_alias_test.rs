@@ -1,0 +1,279 @@
+//! A constant that is another name of a class (`const MatSpinner = MatProgressSpinner`), in the
+//! lists of an `@NgModule`: ngtsc lists it by the name that the file has for it, and its `.d.ts`
+//! has the class itself. A `typeof` of the constant is an error for the compiler that reads the
+//! `.d.ts`.
+//!
+//! What is expected is what `@angular/compiler-cli` 19.2.17 and 22.3.4 write. Since 22.3 ngtsc
+//! writes `x.one` as the file does (`import * as x`), which is the same class.
+
+#![cfg(feature = "cross_file_elision")]
+
+use std::path::Path;
+
+use oxc_allocator::Allocator;
+use oxc_angular_compiler::{
+    CompilationMode, TransformOptions, TransformResult, transform_angular_file,
+};
+use oxc_diagnostics::Severity;
+use tempfile::TempDir;
+
+const MAT: &str = r"import * as i0 from '@angular/core';
+declare class MatProgressSpinner {
+  static ɵfac: i0.ɵɵFactoryDeclaration<MatProgressSpinner, never>;
+  static ɵcmp: i0.ɵɵComponentDeclaration<MatProgressSpinner, 'mat-spinner', never, {}, {}, never, never, true, never>;
+}
+declare const MatSpinner: typeof MatProgressSpinner;
+declare class MatButtonModule {
+  static ɵfac: i0.ɵɵFactoryDeclaration<MatButtonModule, never>;
+  static ɵmod: i0.ɵɵNgModuleDeclaration<MatButtonModule, never, never, never>;
+  static ɵinj: i0.ɵɵInjectorDeclaration<MatButtonModule>;
+}
+declare const LEGACY: readonly [typeof MatSpinner, typeof MatButtonModule];
+export { LEGACY, MatButtonModule, MatProgressSpinner, MatSpinner };
+";
+
+const X: &str = r"import { Directive, ModuleWithProviders, NgModule } from '@angular/core';
+import { MatSpinner } from 'mat';
+@Directive({ selector: '[c]' }) export class Cc {}
+@NgModule({}) export class Mod {
+  static forRoot(): ModuleWithProviders<Mod> { return { ngModule: Mod, providers: [] }; }
+}
+export const one = Cc;
+export const two = one;
+export const spinner = MatSpinner;
+export const module = Mod;
+export const list = [two, spinner];
+export const lists = list;
+export const o = { a: one, l: [two] };
+export const forwarded = forwardRef(() => Cc);
+export function get() { return one; }
+export { Cc as Renamed };
+import { forwardRef } from '@angular/core';
+";
+
+const Y: &str = r"import { one } from './x';
+import * as x from './x';
+export * from './x';
+export { two as three } from './x';
+export const four = x.two;
+const five = one;
+export default five;
+";
+
+const HEAD: &str = r"import { NgModule } from '@angular/core';
+import { LEGACY, MatButtonModule, MatSpinner } from 'mat';
+import { Renamed, forwarded, get, lists, module, o, one, spinner, two } from './x';
+import * as x from './x';
+import five, { four, three } from './y';
+import * as y from './y';
+";
+
+fn write(dir: &TempDir, name: &str, text: &str) -> std::path::PathBuf {
+    let path = dir.path().join(name);
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    std::fs::write(&path, text).unwrap();
+    path
+}
+
+fn project() -> TempDir {
+    let dir = TempDir::new().unwrap();
+    write(&dir, "node_modules/mat/package.json", r#"{"name": "mat", "types": "index.d.ts"}"#);
+    write(&dir, "node_modules/mat/index.d.ts", MAT);
+    write(&dir, "src/x.ts", X);
+    write(&dir, "src/y.ts", Y);
+    dir
+}
+
+fn transform(path: &Path, source: &str, compilation_mode: CompilationMode) -> TransformResult {
+    let options = TransformOptions {
+        compilation_mode,
+        resolve_imported_values: true,
+        ..TransformOptions::default()
+    };
+    let allocator = Allocator::default();
+    transform_angular_file(&allocator, path.to_str().unwrap(), source, Some(&options), None)
+}
+
+/// What is between `before` and `after` in `code`, without whitespace, where `i1.X` of an
+/// `import * as i1 from './x'` in `imports` is `./x#X`.
+fn list(code: &str, before: &str, after: &str, imports: &[(String, String)]) -> String {
+    let code: String = code.chars().filter(|c| !c.is_whitespace()).collect();
+    let (_, code) = code.split_once(before).unwrap_or_else(|| panic!("{before}: {code}"));
+    let (list, _) = code.split_once(after).unwrap_or_else(|| panic!("{after}: {code}"));
+    let named = |list: String, (name, module): &(String, String)| {
+        list.replace(&format!("{name}."), &format!("{module}#"))
+    };
+    imports.iter().fold(list.replace('"', "'"), named)
+}
+
+fn namespace_imports(code: &str) -> Vec<(String, String)> {
+    let import = |line: &str| {
+        let (name, module) = line.strip_prefix("import * as i")?.split_once(" from ")?;
+        let module = module.trim_end_matches(';').trim_matches(['\'', '"']);
+        Some((format!("i{name}"), module.to_string()))
+    };
+    code.lines().filter_map(import).collect()
+}
+
+/// `imports: list` of an NgModule after `consts`: what full and partial compilation write, and the
+/// `.d.ts`.
+const LISTS: [(&str, &str, &str, &str); 27] = [
+    ("", "[MatSpinner]", "[MatSpinner]", "[typeofi1.MatProgressSpinner]"),
+    (
+        "const LIST = [MatSpinner, MatButtonModule];",
+        "LIST",
+        "[MatSpinner,MatButtonModule]",
+        "[typeofi1.MatProgressSpinner,typeofi1.MatButtonModule]",
+    ),
+    (
+        "const LIST = [MatSpinner, MatButtonModule];",
+        "[LIST]",
+        "[MatSpinner,MatButtonModule]",
+        "[typeofi1.MatProgressSpinner,typeofi1.MatButtonModule]",
+    ),
+    (
+        "const LIST = [MatSpinner, MatButtonModule];",
+        "[...LIST]",
+        "[MatSpinner,MatButtonModule]",
+        "[typeofi1.MatProgressSpinner,typeofi1.MatButtonModule]",
+    ),
+    (
+        "",
+        "LEGACY",
+        "[mat#MatProgressSpinner,mat#MatButtonModule]",
+        "[typeofi1.MatProgressSpinner,typeofi1.MatButtonModule]",
+    ),
+    (
+        "",
+        "[one, two, spinner]",
+        "[one,two,spinner]",
+        "[typeofi1.Cc,typeofi1.Cc,typeofi2.MatProgressSpinner]",
+    ),
+    ("const LIST = [one, two];", "[LIST]", "[one,two]", "[typeofi1.Cc,typeofi1.Cc]"),
+    ("const own = two;", "[own]", "[two]", "[typeofi1.Cc]"),
+    (
+        "const own = MatSpinner;\nconst LIST = [own];",
+        "[...LIST]",
+        "[MatSpinner]",
+        "[typeofi1.MatProgressSpinner]",
+    ),
+    (
+        "",
+        "[x.two, x.spinner]",
+        "[./x#Cc,mat#MatProgressSpinner]",
+        "[typeofi1.Cc,typeofi2.MatProgressSpinner]",
+    ),
+    ("const LIST = [x.one];", "[LIST]", "[./x#Cc]", "[typeofi1.Cc]"),
+    ("const own = x.two;", "[own]", "[own]", "[typeofi1.Cc]"),
+    ("const own = x.o.a, LIST = [own];", "LIST", "[own]", "[typeofi1.Cc]"),
+    ("const own = [x.one];", "[own]", "[./x#Cc]", "[typeofi1.Cc]"),
+    ("", "[three, four, five]", "[three,four,five]", "[typeofi1.Cc,typeofi1.Cc,typeofi1.Cc]"),
+    (
+        "",
+        "[y.two, y.three, y.four, y.default]",
+        "[./x#Cc,./x#Cc,./x#Cc,./x#Cc]",
+        "[typeofi1.Cc,typeofi1.Cc,typeofi1.Cc,typeofi1.Cc]",
+    ),
+    ("", "lists", "[./x#Cc,mat#MatProgressSpinner]", "[typeofi1.Cc,typeofi2.MatProgressSpinner]"),
+    (
+        "",
+        "[...lists]",
+        "[./x#Cc,mat#MatProgressSpinner]",
+        "[typeofi1.Cc,typeofi2.MatProgressSpinner]",
+    ),
+    (
+        "",
+        "[x.lists]",
+        "[./x#Cc,mat#MatProgressSpinner]",
+        "[typeofi1.Cc,typeofi2.MatProgressSpinner]",
+    ),
+    ("", "[o.a, ...o.l]", "[./x#Cc,./x#Cc]", "[typeofi1.Cc,typeofi1.Cc]"),
+    ("const LIST = [o.a, ...x.o.l];", "[LIST]", "[./x#Cc,./x#Cc]", "[typeofi1.Cc,typeofi1.Cc]"),
+    ("", "[Renamed]", "[Renamed]", "[typeofi1.Cc]"),
+    ("", "[forwarded]", "[./x#Cc]", "[typeofi1.Cc]"),
+    ("", "[get()]", "[./x#Cc]", "[typeofi1.Cc]"),
+    ("function own() { return one; }", "[own()]", "[one]", "[typeofi1.Cc]"),
+    ("", "[module.forRoot()]", "[./x#Mod]", "[typeofi1.Mod]"),
+    ("const LIST = [x.module.forRoot()];", "[LIST]", "[./x#Mod]", "[typeofi1.Mod]"),
+];
+
+#[test]
+fn an_alias_of_a_class_is_the_class_in_a_declaration_file() {
+    let dir = project();
+    let mut wrong = Vec::new();
+    for (consts, imports, code, types) in LISTS {
+        let source =
+            format!("{HEAD}{consts}\n@NgModule({{ imports: {imports} }}) export class M {{}}\n");
+        let path = write(&dir, "src/m.ts", &source);
+        for (mode, before, after) in [
+            (CompilationMode::Full, "ɵɵsetNgModuleScope(M,{imports:", "})"),
+            (CompilationMode::Partial, "ngImport:i0,type:M,imports:", "})"),
+        ] {
+            let result = transform(&path, &source, mode);
+            assert!(result.diagnostics.is_empty(), "{consts} {imports}: {:?}", result.diagnostics);
+            let found = list(&result.code, before, after, &namespace_imports(&result.code));
+            let [members] = &result.dts_declarations[..] else { panic!("{imports}") };
+            let found_types =
+                list(&members.members, "ɵɵNgModuleDeclaration<M,never,", ",never>", &[]);
+            if found != code || found_types != types {
+                wrong.push(format!("{consts} {imports}\n  {found}\n  {found_types}"));
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+/// A library has to know what its declaration files leave out.
+#[test]
+fn an_entry_that_cannot_be_read_is_a_warning_in_partial_mode() {
+    let dir = project();
+    let compile = |consts: &str, fields: &str, mode| {
+        let source = format!(
+            "import {{ NgModule }} from '@angular/core';\nimport {{ Unknown, UNKNOWN }} from \
+             'not-installed';\n{consts}\n@NgModule({{ {fields} }}) export class M {{}}\n"
+        );
+        let path = write(&dir, "src/m.ts", &source);
+        let result = transform(&path, &source, mode);
+        let warnings: Vec<_> = result
+            .diagnostics
+            .iter()
+            .map(|warning| {
+                assert_eq!(warning.severity, Severity::Warning, "{warning:?}");
+                warning.message.to_string()
+            })
+            .collect();
+        warnings
+    };
+    for (consts, fields, unread) in [
+        ("", "imports: [Unknown]", &[("Unknown", "imports")][..]),
+        ("", "imports: UNKNOWN", &[("UNKNOWN", "imports")]),
+        (
+            "",
+            "imports: [...UNKNOWN], exports: [Unknown.a]",
+            &[("...UNKNOWN", "imports"), ("Unknown.a", "exports")],
+        ),
+        ("const LIST = [Unknown];", "declarations: [LIST]", &[("LIST", "declarations")]),
+        ("const LIST = [Unknown];", "bootstrap: [LIST]", &[]),
+        // Long ones are cut off.
+        (
+            "",
+            "imports: [Unknown.forRoot([\r\n  { path: 'a' },\r\n])]",
+            &[("Unknown.forRoot([...", "imports")],
+        ),
+        (
+            "",
+            "exports: [Unknown.with('é23456789012345678901234567890123456789012345678', 'x')]",
+            &[("Unknown.with('é234567890123456789012345678901234567890123456...", "exports")],
+        ),
+    ] {
+        let expected: Vec<_> = unread
+            .iter()
+            .map(|(entry, field)| {
+                format!("Could not read what '{entry}' in '@NgModule.{field}' of 'M' is.")
+            })
+            .collect();
+        assert_eq!(compile(consts, fields, CompilationMode::Partial), expected, "{fields}");
+        // The runtime reads the lists of an application.
+        assert_eq!(compile(consts, fields, CompilationMode::Full), [""; 0], "{fields}");
+    }
+}

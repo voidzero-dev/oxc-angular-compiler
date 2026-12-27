@@ -572,7 +572,8 @@ impl<'p> ProjectFiles<'p> {
                 let FunctionValue { expression, file, .. } = &**function;
                 let file = expression.origin.map_or(*file, |origin| origin.file);
                 let parameter = &expression.transform;
-                StaticValue::Function(transform_function(self.project, self.file, file, parameter))
+                let function = transform_function(self.project, self.file, file, parameter);
+                StaticValue::Function(Some(function))
             }
             Resolved::KnownFunction(..)
             | Resolved::ModuleWithProviders(..)
@@ -626,10 +627,10 @@ impl<'p> ProjectFiles<'p> {
                     place: Local(SourceRange { start: 0, end: 0 }),
                     // It is one of the file itself, whose types are no error for the file.
                     transform: match function {
-                        TransformFunction::Generic => TransformParameter::Generic,
-                        TransformFunction::Overloaded => TransformParameter::Overloaded,
-                        TransformFunction::UntypedParameter => TransformParameter::Untyped,
-                        TransformFunction::SpreadParameter => TransformParameter::Rest,
+                        Some(TransformFunction::Generic) => TransformParameter::Generic,
+                        Some(TransformFunction::Overloaded) => TransformParameter::Overloaded,
+                        Some(TransformFunction::UntypedParameter) => TransformParameter::Untyped,
+                        Some(TransformFunction::SpreadParameter) => TransformParameter::Rest,
                         _ => TransformParameter::None,
                     },
                     origin: None,
@@ -638,9 +639,10 @@ impl<'p> ProjectFiles<'p> {
                 owner: Owner::None,
             })),
             // The compiler gives none that needs itself.
-            StaticValue::Dynamic | StaticValue::Unknown | StaticValue::Circular => {
-                Resolved::Dynamic(None)
-            }
+            StaticValue::Dynamic
+            | StaticValue::Unknown { .. }
+            | StaticValue::TypedModule
+            | StaticValue::Circular => Resolved::Dynamic(None),
         }
     }
 

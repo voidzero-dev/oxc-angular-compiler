@@ -447,7 +447,8 @@ export const LATER = [LocalDir, LateMod];
 ";
 
 /// The modules of [`SAME_FILE_LISTS`] and their `ɵinj` imports; `M2` and
-/// `M9` as this file alone shows them.
+/// `M9` as this file alone shows them. For `M6` ngtsc writes `[LateMod]`, which
+/// reads `LateMod` before it exists; the injector ignores a `forwardRef` of a list.
 const SAME_FILE_LISTS_IMPORTS: &[(&str, Option<&str>)] = &[
     ("LocalMod", None),
     ("ProvModule", None),
@@ -459,7 +460,7 @@ const SAME_FILE_LISTS_IMPORTS: &[(&str, Option<&str>)] = &[
     ("M4", Some("EMPTY,LocalMod")),
     // ngtsc: `[LateMod]`, which reads `LateMod` before it exists.
     ("M5", Some("...SAME_FWD")),
-    ("M6", Some("forwardRef(()=>LATER)")),
+    ("M6", Some("i0.forwardRef(()=>LateMod)")),
     ("M7", Some("SAME_MWP")),
     ("M8", Some("LocalMod")),
     ("M9", Some("CImported")),
@@ -547,7 +548,8 @@ import { Directive, NgModule } from '@angular/core';
 fn lists_with_a_value_are_written_like_ngtsc() {
     // A member of an object or a condition, by the classes its value holds.
     // `Early` exists when the injector is created, so it needs no `forwardRef`;
-    // for `Late` ngtsc writes `[Late]`, which reads it too early.
+    // for `Late` ngtsc writes `[Late]`, which reads it too early. The injector
+    // ignores a `forwardRef` of a list.
     assert_module_imports(
         "app.ts",
         r"
@@ -575,7 +577,7 @@ const cond = true;
             ("M3", Some("(cond?Early:P),Early")),
             ("M4", None),
             ("M5", Some("Early")),
-            ("M6", Some("forwardRef(()=>[Late,Dir])")),
+            ("M6", Some("i0.forwardRef(()=>Late)")),
             ("Late", None),
         ],
         &TransformOptions::default(),
@@ -957,9 +959,9 @@ export class M {}
 
     #[test]
     fn exports_stay_when_the_scope_cannot_be_read() {
-        // Oxc can't read `list()`, so it doesn't know whether `CmpA` is in the
-        // module's scope: `...EXP` stays as written. ngtsc can't either
-        // (NG1010). It reads `decls()`.
+        // Oxc can't read `list()`, whose file isn't there, so it doesn't know
+        // whether `CmpA` is in the module's scope: `...EXP` stays as written.
+        // It reads `decls()`.
         let dir = TempDir::new().unwrap();
         write(
             &dir,
@@ -972,8 +974,8 @@ import { Component, Directive, NgModule } from '@angular/core';
 @NgModule({}) export class SharedModule {}
 export const DECLS = [CmpA, DirB];
 export function decls() { return [CmpB]; }
-export function list() { return [CmpB] satisfies any[]; }
 export const EXP = [CmpA, DirB, SharedModule];
+export { list } from './missing';
 ",
         );
         for (call, imports) in [("list", "...EXP"), ("decls", "i1.SharedModule")] {
@@ -1653,8 +1655,8 @@ const ALLMOD = [LocalMod, ThirdModule];
     fn duplicates_chains_and_component_lists() {
         // Duplicates are kept; `CmpModule` drops `XViaEmpty`, which imports
         // a component without providers. For `FwdListModule` ngtsc writes
-        // `[LateMod]`, which reads `LateMod` before it exists: the
-        // `forwardRef` stays.
+        // `[LateMod]`, which reads `LateMod` before it exists. The injector
+        // ignores a `forwardRef` of a list, so the class has its own.
         let dir = TempDir::new().unwrap();
         write(
             &dir,
@@ -1694,7 +1696,7 @@ export const LATER = [LocalDir, LateMod];
                 ("ChainModule", Some("i1.PlainModule,i1.ProvModule")),
                 ("BareKeptModule", Some("KEPT")),
                 ("CmpModule", Some("XListImports")),
-                ("FwdListModule", Some("forwardRef(()=>LATER)")),
+                ("FwdListModule", Some("i0.forwardRef(()=>LateMod)")),
                 ("LateMod", None),
             ],
         );

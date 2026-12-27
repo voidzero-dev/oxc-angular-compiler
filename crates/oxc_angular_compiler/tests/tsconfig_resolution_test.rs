@@ -77,7 +77,7 @@ fn reads(root: &Path, spec: &str, tsconfig: Option<&Path>) -> bool {
     let result = compile(&file, &source, tsconfig);
     let code: String = result.code.chars().filter(|c| !c.is_whitespace()).collect();
     let read = code.contains(r#"selectors:[["app-x"]]"#) && code.contains("c=2/*Color.Green*/");
-    assert_eq!(read, !result.has_errors(), "{:?}\n{}", result.diagnostics, result.code);
+    assert_eq!(read, result.diagnostics.is_empty(), "{:?}\n{}", result.diagnostics, result.code);
     read
 }
 
@@ -464,6 +464,31 @@ fn root_dirs_are_one_directory() {
     write(&root, "src/other/values.ts", VALUES);
     write(&root, "generated/other/values.ts", "export {};");
     assert!(reads(&root, "../other/values", Some(&tsconfig)));
+}
+
+/// ngtsc has no value for an import when no root has the file. An importing file that isn't in the
+/// `rootDirs` as they are written can be in one that is reached by a link.
+#[test]
+fn a_file_that_no_root_has_is_an_error() {
+    let (_dir, root) = real_dir();
+    let tsconfig = write(
+        &root,
+        "tsconfig.json",
+        r#"{ "compilerOptions": { "rootDirs": ["./src", "./generated"] } }"#,
+    );
+    let source = component("./values");
+    for (importing, is_error) in [("src/app/x.ts", true), ("other/app/x.ts", false)] {
+        let file = write(&root, importing, &source);
+        let result = compile(&file, &source, Some(&tsconfig));
+        assert_eq!(result.has_errors(), is_error, "{:?}", result.diagnostics);
+        let message = if is_error {
+            "selector must be a string Value could not be determined statically."
+        } else {
+            "@Component.selector depends on 'SELECTOR', whose value could not be read from the \
+             module it is imported from."
+        };
+        assert_eq!(result.diagnostics[0].message, message);
+    }
 }
 
 /// `..` isn't in the root that it names, `../` is.

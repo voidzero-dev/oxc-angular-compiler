@@ -146,7 +146,8 @@ import {HIDDEN, FINE, GONE} from 'lib';
         not_exported("HIDDEN", "Hidden"),
         not_exported("HIDDEN[0]", "Hidden"),
         not_exported("HIDDEN[0]", "Hidden"),
-        "NG1010 GONE: Host directive must be a reference Value could not be determined statically."
+        " GONE: @Directive.hostDirectives depends on 'GONE', whose value could not be read from the \
+         module it is imported from. The class is compiled as if it was not there."
             .to_string(),
     ];
     let dir = TempDir::new().unwrap();

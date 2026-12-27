@@ -97,11 +97,8 @@ It does not look at the disk again: call its `evict(path)` when the content of a
 script changes, and its `clear()` when a file is created or deleted, or for a
 `package.json`.
 
-It follows the `import` and `export` declarations of ES modules. Three kinds of constants
-that Angular's compiler reads are an error (NG1010) where it needs the value: one that a
-module gets from `import x = require('./y')`, the object that `import * as x` gets from
-a file with `export =`, and a global one (`declare const` in a `.d.ts` file that is not
-imported), which only the whole program has.
+It follows the `import` and `export` declarations of ES modules, `export =` and
+`import x = require('./y')`. See [Errors](#errors) for what it can't tell.
 
 #### Errors
 
@@ -113,22 +110,44 @@ An error that Angular's compiler has a code for carries it: `code.name` is
 `NG2008` for a template or stylesheet that is not found. It is `null` for others,
 like syntax errors.
 
-A constant, function or alias that needs its own value, like
-`const LIST = [A, ...LIST]`, ends Angular's compiler with a `RangeError`. Here the
-decorator that reads it has that error (`RangeError: Maximum call stack size
-exceeded`), or in JIT mode a warning if the value is of the same file.
-`extractComponentUrls` has no place for it and gives no URL. A function that calls
-itself more than about 150 levels deep has the error too: Angular's compiler gets to
-more than 1,000.
+A value of a wrong type, and one that can't be determined statically, are errors
+(NG1010) when they are for Angular's compiler, whatever the other files of the program
+are. A field that needs one value, like `selector` or `inputs`, gets a warning when this
+can't be told, and the class is compiled as if the field was not there. Without its
+`template` or `templateUrl`, a component is not compiled:
+
+- the module that the value is imported from is not found, or can't be read. With a
+  `tsconfigPath`, an import of a relative path that has no file is an error;
+- the value is a function in an object or list of another module;
+- the file neither declares nor imports a name that the value is computed from, like
+  `DEBUG` in `DEBUG ? 'a' : 'b'`: another script of the program can;
+- the value is too large, or a text that is no valid Unicode (`'\uD800'`).
+
+Without `resolveImportedValues`, this can't be told of any import. The warning names the
+option then. In `styles`, and in what describes inputs, outputs, queries, host bindings and
+host listeners, it is an error.
+
+A constant or function that needs its own value, like `const LIST = [A, ...LIST]`, ends
+Angular's compiler with a `RangeError`. Here the decorator that reads it has that error
+(`RangeError: Maximum call stack size exceeded`). `extractComponentUrls` has no place for
+it and gives no URL. A function that calls itself more than about 150 levels deep has the
+error too: Angular's compiler gets to more than 1,000.
+
+In JIT mode the JavaScript engine evaluates the decorators, and not Angular's compiler.
+There is a warning when a value of the same file fails then because it needs itself, with
+the `ReferenceError` or `RangeError` of the engine.
 
 Each file is compiled on its own. These errors of Angular's compiler are missing when
 what a decorator lists comes from another file. `oxc-ngc` reports them, as it reads the
 whole program ([Type Checking](#type-checking)):
 
+- NG1010 for `schemas`, and in most cases for what is no class in a list of classes;
 - NG2011 (a class in the `imports` of a component is not standalone) and NG2012 (it is
   none that can be imported). The first one tells which NgModule declares the class, and
   any file of the program can be that one;
 - NG6002 and NG6003 for an NgModule that imports or exports itself through other files;
+- NG6004 (an NgModule exports a component, directive or pipe that it neither declares nor
+  imports);
 - the `RangeError` above for a list in `schemas`, `providers`, `viewProviders` or
   `animations`, and for one inside of the list that a component `imports`
   (`imports: [LIST]`, but not `imports: LIST`).
@@ -709,7 +728,9 @@ imports as they are written: Angular's compiler also counts the ones that it
 adds itself to files it has compiled before.
 
 What `imports` names has to be readable from its source or declaration file.
-Oxc warns about an entry that it can't read, and lists it as one directive.
+Oxc warns about an entry that it can't read, and lists it as one directive. The
+types of an NgModule leave out an entry of its lists that can't be read, with a
+warning, too.
 
 The plugin does **not** generate the base `.d.ts` itself — a declaration
 generator must write them. Like ngtsc, the plugin then adds to each

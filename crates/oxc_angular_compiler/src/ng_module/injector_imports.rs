@@ -22,10 +22,12 @@
 //! Oxc does the same when it can read every class an entry names: from this
 //! file alone ([`InjectorEntries::local_plans`]), or with cross-file analysis
 //! (`CrossFileAnalyzer::injector_plans`). Anything unknown stays as written.
+//!
 //! An entry also stays as written when a class it keeps is read through a
 //! `forwardRef`, unless this file declares the class before the module: written
 //! by itself, a class declared later would be read before it exists (ngtsc's
-//! output throws there).
+//! output throws there). When the `forwardRef` has a list, which the runtime takes for
+//! a class, each class of it gets its own.
 
 use std::borrow::Cow;
 
@@ -44,7 +46,10 @@ use crate::directive::{
     Evaluator, RefKind, StringConsts, Value, class_decorator_config, find_angular_class_decorator,
     unwrap_expression,
 };
-use crate::output::ast::{LiteralArrayExpr, OutputExpression, ReadPropExpr, ReadVarExpr};
+use crate::output::ast::{
+    ArrowFunctionBody, ArrowFunctionExpr, InvokeFunctionExpr, LiteralArrayExpr, OutputExpression,
+    ReadPropExpr, ReadVarExpr,
+};
 
 /// How deep `const` lists and imports are followed in this file.
 const MAX_DEPTH: u16 = 64;
@@ -68,6 +73,8 @@ pub enum EntryPlan {
     Unwrap,
     /// Write the classes it keeps, each by itself.
     Replace(Vec<ImportedName>),
+    /// The same, each in a `forwardRef`: a class may be declared later.
+    Forward(Vec<ImportedName>),
 }
 
 /// Per top-level entry of `imports` and of `exports`, what `ɵinj` does with
@@ -95,6 +102,33 @@ impl InjectorPlans {
     }
 }
 
+/// Whether a class is read through a `forwardRef`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Forward {
+    #[default]
+    No,
+    /// `forwardRef(() => A)`
+    Class,
+    /// `forwardRef(() => [A])`, which the runtime does not read.
+    List,
+}
+
+impl Forward {
+    /// The same in a `forwardRef`.
+    pub fn forwarded(self) -> Self {
+        self.max(Self::Class)
+    }
+
+    /// The same of a class in a list that this is of.
+    pub fn in_list(self) -> Self {
+        if self == Self::No { Self::No } else { Self::List }
+    }
+
+    pub fn is_forward(self) -> bool {
+        self != Self::No
+    }
+}
+
 /// A class a top-level entry names, with lists flattened.
 #[derive(Debug, Clone)]
 pub struct ResolvedRef {
@@ -104,8 +138,7 @@ pub struct ResolvedRef {
     pub name: Option<ImportedName>,
     /// Reached through a `ModuleWithProviders`.
     pub is_mwp: bool,
-    /// Reached through a `forwardRef`.
-    pub forward: bool,
+    pub forward: Forward,
 }
 
 /// The plan of an `imports` entry naming `refs` (`None`: not known).
@@ -139,13 +172,15 @@ fn replace(refs: &[ResolvedRef]) -> EntryPlan {
     if kept.is_empty() {
         return EntryPlan::Drop;
     }
-    if kept.iter().any(|r| r.forward) {
+    let forward = kept.iter().map(|r| r.forward).max();
+    if forward == Some(Forward::Class) {
         return EntryPlan::Keep;
     }
-    kept.iter()
-        .map(|r| r.name.clone())
-        .collect::<Option<Vec<_>>>()
-        .map_or(EntryPlan::Keep, EntryPlan::Replace)
+    let names = kept.iter().map(|r| r.name.clone()).collect::<Option<Vec<_>>>();
+    names.map_or(EntryPlan::Keep, |names| match forward {
+        Some(Forward::List) => EntryPlan::Forward(names),
+        _ => EntryPlan::Replace(names),
+    })
 }
 
 /// One of the `imports` / `exports` / `declarations` lists, split the way
@@ -330,7 +365,7 @@ fn top_level_class<'s>(program: &'s Program<'s>, name: &str) -> Option<&'s Class
 struct LocalRef<'s> {
     class: &'s Class<'s>,
     is_mwp: bool,
-    forward: bool,
+    forward: Forward,
 }
 
 /// The classes and `const` lists of the compiled file. Anything that leaves
@@ -350,53 +385,55 @@ impl<'s> LocalGraph<'s, '_> {
     /// not a class of this file.
     fn refs(&self, expr: &'s Expression<'s>) -> Option<Vec<LocalRef<'s>>> {
         let mut out = Vec::new();
-        if !self.nested && self.collect(expr, false, false, &mut Vec::new(), &mut out, 0).is_some()
+        if !self.nested
+            && self.collect(expr, false, Forward::No, &mut Vec::new(), &mut out, 0).is_some()
         {
             return Some(out);
         }
         out.clear();
         let value = Evaluator::this_file(self.consts).evaluate(expr);
-        self.collect_value(&value, false, false, &mut out)?;
+        self.collect_value(&value, &mut out)?;
         Some(out)
     }
 
-    fn collect_value(
-        &self,
-        value: &Value<'s>,
-        is_mwp: bool,
-        forward: bool,
-        out: &mut Vec<LocalRef<'s>>,
-    ) -> Option<()> {
-        match value {
-            Value::Array(items) => {
-                items.iter().try_for_each(|item| self.collect_value(item, is_mwp, forward, out))
-            }
-            Value::Object(_) => {
-                self.collect_value(&value.prop("ngModule")?.value, true, forward, out)
-            }
-            Value::Forward(target) => self.collect_value(target, is_mwp, true, out),
-            Value::Reference { name, kind: RefKind::Class(found) } => {
-                let class = if self.nested {
-                    let name =
-                        found.id.as_ref().filter(|id| id.name.as_str() == name)?.name.as_str();
-                    match Evaluator::this_file(self.consts).evaluate_name(name) {
-                        Value::Reference { kind: RefKind::Class(class), .. } => class,
-                        _ => return None,
+    fn collect_value(&self, value: &Value<'s>, out: &mut Vec<LocalRef<'s>>) -> Option<()> {
+        // Whether each is in a `ModuleWithProviders`, and in a `forwardRef`.
+        let mut rest = vec![(value, false, Forward::No)];
+        while let Some((value, is_mwp, forward)) = rest.pop() {
+            match value {
+                Value::Array(items) => {
+                    let forward = forward.in_list();
+                    rest.extend(items.iter().rev().map(|item| (item, is_mwp, forward)));
+                }
+                Value::Object(_) => rest.push((&value.prop("ngModule")?.value, true, forward)),
+                Value::Forward(target) => rest.push((target, is_mwp, forward.forwarded())),
+                Value::Reference { name, kind: RefKind::Class(found) } => {
+                    let class = if self.nested {
+                        let name =
+                            found.id.as_ref().filter(|id| id.name.as_str() == name)?.name.as_str();
+                        match Evaluator::this_file(self.consts).evaluate_name(name) {
+                            Value::Reference { kind: RefKind::Class(class), .. } => class,
+                            _ => return None,
+                        }
+                    } else {
+                        top_level_class(self.program, name)?
+                    };
+                    if !std::ptr::eq(class, *found) {
+                        return None;
                     }
-                } else {
-                    top_level_class(self.program, name)?
-                };
-                std::ptr::eq(class, *found).then(|| out.push(LocalRef { class, is_mwp, forward }))
+                    out.push(LocalRef { class, is_mwp, forward });
+                }
+                _ => return None,
             }
-            _ => None,
         }
+        Some(())
     }
 
     fn collect(
         &self,
         expr: &'s Expression<'s>,
         is_mwp: bool,
-        forward: bool,
+        forward: Forward,
         lists: &mut Vec<&'s str>,
         out: &mut Vec<LocalRef<'s>>,
         depth: u16,
@@ -413,7 +450,7 @@ impl<'s> LocalGraph<'s, '_> {
                         ArrayExpressionElement::Elision(_) => return None,
                         _ => element.to_expression(),
                     };
-                    self.collect(element, is_mwp, forward, lists, out, depth)?;
+                    self.collect(element, is_mwp, forward.in_list(), lists, out, depth)?;
                 }
             }
             Expression::Identifier(id) => {
@@ -446,7 +483,7 @@ impl<'s> LocalGraph<'s, '_> {
             }
             Expression::CallExpression(call) => {
                 if let Some(target) = forward_ref_target(expr.get_inner_expression(), self.consts) {
-                    return self.collect(target, is_mwp, true, lists, out, depth);
+                    return self.collect(target, is_mwp, forward.forwarded(), lists, out, depth);
                 }
                 // `X.forRoot()`, with `X` a class of this file.
                 let Expression::StaticMemberExpression(member) = call.callee.get_inner_expression()
@@ -541,7 +578,11 @@ impl<'s> LocalGraph<'s, '_> {
                 kept: local_kind(r.class, self.consts).and_then(|kind| kept(r, kind)),
                 name: r.class.id.as_ref().map(|id| ImportedName::Local(id.name.to_string())),
                 is_mwp: r.is_mwp,
-                forward: r.forward && r.class.span.start >= module.span.start,
+                forward: if r.class.span.start < module.span.start {
+                    Forward::No
+                } else {
+                    r.forward
+                },
             })
             .collect()
     }
@@ -670,9 +711,10 @@ fn apply_list<'a>(
     if plans.len() != list.entries.len() || plans.iter().all(|plan| *plan == EntryPlan::Keep) {
         return;
     }
-    let mut write = |names: &[ImportedName], out: &mut OxcVec<'a, OutputExpression<'a>>| {
+    let mut write = |names: &[ImportedName], forward, out: &mut OxcVec<'a, _>| {
         for name in names {
-            out.push(name_expr(allocator, name, namespace));
+            let class = name_expr(allocator, name, namespace);
+            out.push(if forward { forward_ref(allocator, class, namespace) } else { class });
         }
     };
     match raw {
@@ -690,7 +732,8 @@ fn apply_list<'a>(
                         }
                         entry => array.entries.push(entry),
                     },
-                    EntryPlan::Replace(names) => write(names, &mut array.entries),
+                    EntryPlan::Replace(names) => write(names, false, &mut array.entries),
+                    EntryPlan::Forward(names) => write(names, true, &mut array.entries),
                 }
             }
         }
@@ -699,7 +742,8 @@ fn apply_list<'a>(
             let mut entries = OxcVec::new_in(&allocator);
             match &plans[0] {
                 EntryPlan::Drop => {}
-                EntryPlan::Replace(names) => write(names, &mut entries),
+                EntryPlan::Replace(names) => write(names, false, &mut entries),
+                EntryPlan::Forward(names) => write(names, true, &mut entries),
                 EntryPlan::Keep | EntryPlan::Unwrap => return,
             }
             *expr = OutputExpression::LiteralArray(Box::new_in(
@@ -709,6 +753,36 @@ fn apply_list<'a>(
         }
         _ => {}
     }
+}
+
+/// `i0.forwardRef(() => class)`
+fn forward_ref<'a>(
+    allocator: &'a Allocator,
+    class: OutputExpression<'a>,
+    namespace: &mut dyn FnMut(&str) -> Ident<'a>,
+) -> OutputExpression<'a> {
+    let name = ImportedName::Module {
+        specifier: crate::r3::CORE.to_string(),
+        name: "forwardRef".to_string(),
+    };
+    let arrow = OutputExpression::ArrowFunction(Box::new_in(
+        ArrowFunctionExpr {
+            params: OxcVec::new_in(&allocator),
+            body: ArrowFunctionBody::Expression(Box::new_in(class, &allocator)),
+            source_span: None,
+        },
+        &allocator,
+    ));
+    OutputExpression::InvokeFunction(Box::new_in(
+        InvokeFunctionExpr {
+            fn_expr: Box::new_in(name_expr(allocator, &name, namespace), &allocator),
+            args: OxcVec::from_iter_in([arrow], &allocator),
+            pure: false,
+            optional: false,
+            source_span: None,
+        },
+        &allocator,
+    ))
 }
 
 /// `Name`, or `iN.Name` for a class of another module.

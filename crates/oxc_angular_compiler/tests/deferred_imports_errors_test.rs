@@ -21,6 +21,7 @@ export const LIST = [A, [B]];
 export const MIXED = [A, 1];
 export const MODULES = [M];
 export const VALUES = {of: A, text: 'a', list: [A]};
+export const ON = true;
 export function use() { return 1; }
 ";
 
@@ -156,6 +157,24 @@ fn an_import_that_stays_is_the_only_error() {
     assert_eq!(errors(&source), [stays(import)]);
 }
 
+/// The use in the `imports` of a component before can be deferred too, unless only
+/// `deferredImports` is.
+#[test]
+fn an_import_that_an_earlier_component_defers_stays_with_the_option() {
+    let import = "import {A, B} from './a';";
+    let source = format!(
+        "import {{Component}} from '@angular/core';\n{import}
+@Component({{template: '@defer {{<a-cmp/>}}', imports: [A]}}) export class First {{}}
+@Component({{template: '@defer (name b) {{<i b-dir></i>}}', deferredImports: {{b: [B]}}}})
+export class Second {{}}
+"
+    );
+    assert_eq!(errors(&source), Vec::<String>::new());
+    let options =
+        TransformOptions { only_explicit_defer_dependency_imports: true, ..Default::default() };
+    assert_eq!(errors_with(&source, &options), [stays(import)]);
+}
+
 #[test]
 fn extends_uses_an_import_since_22_1_2() {
     let import = "import {A} from './a';";
@@ -189,6 +208,23 @@ fn a_class_of_imports_under_another_name_overlaps() {
         "imports: [LIST], deferredImports: {b: [Renamed]}",
     );
     assert_eq!(found, [overlap("Renamed", "A")]);
+    // Through what is computed from another file.
+    for imports in [
+        "[...LIST]",
+        "[...lib.LIST]",
+        "[VALUES.list]",
+        "[...MODULES]",
+        "lib.VALUES.list",
+        "[ON && A]",
+        "ON ? LIST : []",
+    ] {
+        let found = eager_then(
+            "import {LIST, MODULES, VALUES, ON} from './a';\nimport * as lib from './a';\n\
+             import {A} from './a';\nimport {Renamed} from './b';",
+            &format!("imports: {imports}, deferredImports: {{b: [Renamed]}}"),
+        );
+        assert_eq!(found, [overlap("Renamed", "A")], "{imports}");
+    }
     // Without a name for it in the field, the whole field is marked.
     let found = eager_then(
         "import {A} from './a';\nimport * as ns from './b';",
@@ -465,14 +501,34 @@ fn a_class_is_no_list() {
     }
 }
 
+/// They are left out with a warning.
 #[test]
 fn deferred_imports_that_cannot_be_read_have_no_error() {
-    let source = app(
-        "import {BLOCKS} from './missing';",
-        "deferredImports: BLOCKS",
-        "@defer (name b) {<a-cmp/>}",
-    );
-    assert!(errors(&source).is_empty());
+    let import = "import {BLOCKS} from './missing';\nimport {A} from './a';";
+    for (value, warned) in [
+        ("BLOCKS", true),
+        ("EXTRA", true),
+        ("EXTRA ? {b: [A]} : {}", true),
+        ("{b: BLOCKS}", true),
+        ("{b: [...BLOCKS]}", true),
+        ("{b: [A, ...(EXTRA ? BLOCKS : [])]}", true),
+        ("{b: [BLOCKS]}", false),
+        ("{b: [A]}", false),
+    ] {
+        let config = format!("deferredImports: {value}");
+        let result = compile(
+            &app(import, &config, "@defer (name b) {<a-cmp/>}"),
+            &TransformOptions::default(),
+        );
+        assert!(!result.has_errors(), "{value}: {:?}", result.diagnostics);
+        let expected = if warned { &["@Component.deferredImports depends on "][..] } else { &[] };
+        let found: Vec<_> = result.diagnostics.iter().map(|d| d.message.to_string()).collect();
+        assert!(
+            found.len() == expected.len()
+                && found.iter().zip(expected).all(|(found, start)| found.starts_with(start)),
+            "{value}: {found:?}"
+        );
+    }
 }
 
 #[test]

@@ -14,7 +14,7 @@ use super::class_errors::{LocalKind, local_kind, reference_origin};
 use crate::diagnostics::{ErrorCode, ng_error};
 use crate::directive::{
     Evaluator, HostDirectiveDeclaration, RefKind, StringConsts, Value, angular_decorator_config,
-    config_property, declared_bindings, evaluate_host_directives,
+    config_property, declared_bindings, evaluate_host_directives, soften_error,
 };
 use crate::parser::MAX_CALL_STACK_ERROR;
 
@@ -70,7 +70,7 @@ pub fn host_directive<'a>(
         LocalKind::Declarable { kind: kind @ ("component" | "directive"), standalone } => {
             Some(DirectiveInfo {
                 is_component: kind == "component",
-                is_standalone: standalone,
+                is_standalone: standalone.unwrap_or(true),
                 bindings: Bindings::of(class, file, depth),
             })
         }
@@ -211,7 +211,17 @@ pub(super) fn host_directive_errors<'a>(
         let origin = entry.written.and_then(|written| reference_origin(written, file.consts));
         let origin = origin.unwrap_or_else(|| expr.span());
         let mut report = |code, message: String| {
-            errors.push(ng_error(code, message).with_label(origin));
+            let is_about_class = matches!(
+                code,
+                ErrorCode::HostDirectiveInvalid
+                    | ErrorCode::HostDirectiveNotStandalone
+                    | ErrorCode::HostDirectiveComponent
+            );
+            let mut error = ng_error(code, message).with_label(origin);
+            if !is_about_class && entry.has_unread_mappings {
+                soften_error(&mut error);
+            }
+            errors.push(error);
         };
         let Some(DirectiveInfo { is_component, is_standalone, bindings }) = metadata else {
             report(

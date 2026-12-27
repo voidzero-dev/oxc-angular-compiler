@@ -16,7 +16,9 @@ use oxc_ast_visit::{Visit, walk};
 use oxc_semantic::{Scoping, SymbolFlags, SymbolId};
 use oxc_span::{GetSpan, Span};
 
-use super::class_errors::{ConstsOf, is_standalone_component};
+#[cfg(feature = "cross_file_elision")]
+use super::class_errors::is_standalone_component;
+use super::class_errors::{ConstsOf, LocalKind, local_kind};
 use super::metadata::AngularVersion;
 use crate::directive::{
     StringConsts, class_decorator_config, config_property, find_angular_class_decorator,
@@ -157,7 +159,14 @@ impl<'a> DeferredSymbols<'_, 'a> {
             }
             _ => {}
         }
-        if !found.is_empty() && !is_standalone_component(class, consts, self.implicit_standalone) {
+        // Those of a component of which it isn't known whether it is standalone count too: ngtsc may
+        // have no error.
+        if !found.is_empty()
+            && !matches!(
+                local_kind(class, consts, self.implicit_standalone),
+                Some(LocalKind::Declarable { standalone: Some(true) | None, .. })
+            )
+        {
             found.clear();
         }
         found

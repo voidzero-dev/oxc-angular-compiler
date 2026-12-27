@@ -31,8 +31,8 @@ use crate::optimizer::{
 };
 
 use super::class_errors::{
-    LocalImports, evaluate_decorators, is_standalone_component, is_standalone_declarable,
-    report_circular, standalone_import_errors,
+    LocalImports, is_standalone_component, is_standalone_declarable, report_circular,
+    run_time_error, standalone_import_errors,
 };
 #[cfg(feature = "cross_file_elision")]
 use super::cross_file_elision::{CompiledFile, CrossFileAnalyzer};
@@ -5599,7 +5599,7 @@ fn transform_angular_file_jit(
             continue;
         }
         info.namespace = namespace;
-        evaluate_decorators(class, &string_consts);
+        result.diagnostics.extend(run_time_error(class, &parser_ret.program, &string_consts));
         result.diagnostics.append(&mut info.initializer_api_errors);
         if info.synthesized_signal_apis {
             synthesized_class_spans.push(class.span);
@@ -5835,8 +5835,6 @@ fn transform_angular_file_jit(
         }
     }
 
-    let is_error = false;
-    report_circular(&mut result.diagnostics, &parser_ret.program, &string_consts, is_error);
     result
 }
 
@@ -6446,7 +6444,7 @@ fn transform_angular_file_aot(
     // any compiles. The `imports` entries another component marks are found
     // the first time a decision needs them, by class span.
     #[cfg(feature = "cross_file_elision")]
-    let deferrable_marks: std::cell::RefCell<FxHashMap<Span, std::vec::Vec<Ident<'_>>>> =
+    let deferrable_marks: std::cell::RefCell<FxHashMap<Span, DeferrableMarks<'_>>> =
         std::cell::RefCell::default();
 
     // The checks of a constructor follow an `extends` clause to a class
@@ -7000,6 +6998,13 @@ fn transform_angular_file_aot(
             is_analyzed &= !is_left_as_written;
             result.diagnostics.extend(ctor_errors);
             if result.diagnostics.len() > errors_before {
+                let errors = &mut result.diagnostics[errors_before..];
+                string_consts.soften_left_out_errors(errors);
+                // An error without a code is OXC's own: ngtsc reads the class.
+                primary_failed &= errors.iter().any(|error| {
+                    error.severity == oxc_diagnostics::Severity::Error
+                        && error.code.number.is_some()
+                });
                 if primary_failed {
                     found_failed.primary.insert(class.span);
                 }
@@ -7024,7 +7029,9 @@ fn transform_angular_file_aot(
                 let deferred = local_imports.named.as_ref().and_then(|named| {
                     #[cfg(feature = "cross_file_elision")]
                     let earlier_marks = |name: &str| -> usize {
-                        let Some(import_selector) = &import_selector else { return 0 };
+                        let import_selector = import_selector
+                            .as_ref()
+                            .map_or(&local_selector as ImportSelector<'_>, |f| f);
                         let mut deferrable_marks = deferrable_marks.borrow_mut();
                         let mut marks = 0;
                         for other in &declared_classes {
@@ -7047,7 +7054,8 @@ fn transform_angular_file_aot(
                                     import_selector,
                                 )
                             });
-                            marks += marked.iter().filter(|m| m.as_str() == name).count();
+                            let marked = marked.known.iter().chain(&marked.possible);
+                            marks += marked.filter(|m| m.as_str() == name).count();
                         }
                         marks
                     };
@@ -7295,7 +7303,7 @@ fn transform_angular_file_aot(
                                     if other.span == class.span {
                                         continue;
                                     }
-                                    marks += marks_of(
+                                    let marked =
                                         deferrable_marks.entry(other.span).or_insert_with(|| {
                                             component_deferrable_marks(
                                                 allocator,
@@ -7308,8 +7316,8 @@ fn transform_angular_file_aot(
                                                 resolved_resources,
                                                 import_selector,
                                             )
-                                        }),
-                                    );
+                                        });
+                                    marks += marks_of(&marked.known);
                                 }
                             }
                             marks > 0 && marks >= references
@@ -8189,6 +8197,15 @@ fn transform_angular_file_aot(
                             };
                             let [declarations, imports, exports] = match &module_lists {
                                 Some(lists) => {
+                                    // A build of an application writes no declaration files.
+                                    if options.compilation_mode == crate::CompilationMode::Partial {
+                                        result.diagnostics.extend(unread_entry_warnings(
+                                            lists,
+                                            &class_name,
+                                            source,
+                                            string_consts.reads_imports(),
+                                        ));
+                                    }
                                     use crate::ng_module::module_with_providers::ListKey;
                                     [ListKey::Declarations, ListKey::Imports, ListKey::Exports]
                                         .map(|key| lists.type_refs(key, &mut type_ref))
@@ -8431,7 +8448,12 @@ fn transform_angular_file_aot(
         }
     }
 
-    report_circular(&mut result.diagnostics, &parser_ret.program, &string_consts, true);
+    string_consts.soften_left_out_errors(&mut result.diagnostics);
+    report_circular(&mut result.diagnostics, &parser_ret.program, &string_consts);
+    let unread = string_consts.take_unread().into_iter().map(OxcDiagnostic::from);
+    result
+        .diagnostics
+        .extend(unread.map(|warning| warning.with_severity(oxc_diagnostics::Severity::Warning)));
 
     // The update is written: nothing reads the code of the file.
     if is_update {
@@ -9016,6 +9038,41 @@ fn resolve_ng_module_lists<'a>(
     Some(lists)
 }
 
+/// A warning for each entry in the lists of the NgModule `class_name` that could not be read: its
+/// declaration file does not list what it gives. Without `reads_files`, that isn't said of a name
+/// that the file imports: it is mostly a class.
+fn unread_entry_warnings<'s>(
+    lists: &'s crate::ng_module::module_with_providers::ModuleLists,
+    class_name: &'s str,
+    source: &'s str,
+    reads_files: bool,
+) -> impl Iterator<Item = OxcDiagnostic> + 's {
+    use crate::ng_module::module_with_providers::ListKey;
+    let fields = [
+        (ListKey::Declarations, "declarations"),
+        (ListKey::Imports, "imports"),
+        (ListKey::Exports, "exports"),
+    ];
+    fields.into_iter().flat_map(move |(key, field)| {
+        lists.unread(key, reads_files).map(move |span| {
+            let entry = shortened(span.source_text(source));
+            OxcDiagnostic::warn(format!(
+                "Could not read what '{entry}' in '@NgModule.{field}' of '{class_name}' is."
+            ))
+            .with_help("The declaration file does not list the classes that it gives.")
+            .with_label(span)
+        })
+    })
+}
+
+/// `code` for a message: its first line, if that is not too long.
+fn shortened(code: &str) -> String {
+    const LONGEST: usize = 60;
+    let line = code.lines().next().unwrap_or_default();
+    let start: String = line.chars().take(LONGEST).collect();
+    if start.len() == code.len() { start } else { format!("{}...", start.trim_end()) }
+}
+
 /// `i0.ɵɵsetComponentScope(Cmp, () => [directives], () => [pipes]);` for
 /// `scope`, with the modules its classes come from imported as namespaces.
 /// The lists are read when the component first renders: a module in an
@@ -9359,6 +9416,11 @@ impl crate::directive::ImportValueResolver for AskedForImports {
     }
 
     fn lacks(&self, _module: &str, _name: &str) -> bool {
+        self.0.set(true);
+        false
+    }
+
+    fn is_module(&self, _module: &str) -> bool {
         self.0.set(true);
         false
     }
@@ -10547,10 +10609,20 @@ pub(super) fn ambiguous_class_names<'a>(
     ambiguous
 }
 
-/// The `imports` entries another component of the file marks as deferrable
-/// candidates ([`DeferCandidates::marked`]); empty for any other class. Its
-/// template is parsed, as `compile_component_full` does, only when it may
-/// hold a `@defer` block. One that fails to parse fails to compile too.
+/// The `imports` entries that a component marks as deferrable candidates.
+#[cfg(feature = "cross_file_elision")]
+#[derive(Default)]
+struct DeferrableMarks<'a> {
+    /// See [`DeferCandidates::marked`].
+    known: std::vec::Vec<Ident<'a>>,
+    /// Others that ngtsc may mark: the selector of the class isn't known here, or a field of the
+    /// component (see [`crate::directive::StringConsts::is_left_out`]).
+    possible: std::vec::Vec<Ident<'a>>,
+}
+
+/// The [`DeferrableMarks`] of another component of the file; none for any other class, or when
+/// only `deferredImports` can be deferred. Its template is parsed, as `compile_component_full`
+/// does, only when it may hold a `@defer` block. One that fails to parse fails to compile too.
 #[cfg(feature = "cross_file_elision")]
 #[expect(clippy::too_many_arguments)]
 fn component_deferrable_marks<'a>(
@@ -10563,9 +10635,11 @@ fn component_deferrable_marks<'a>(
     string_consts: &crate::directive::StringConsts<'a>,
     resolved_resources: Option<&ResolvedResources>,
     import_selector: ImportSelector<'_>,
-) -> std::vec::Vec<Ident<'a>> {
-    if find_jit_forced_decorator(class, string_consts).is_some() {
-        return std::vec::Vec::new();
+) -> DeferrableMarks<'a> {
+    if options.only_explicit_defer_dependency_imports
+        || find_jit_forced_decorator(class, string_consts).is_some()
+    {
+        return DeferrableMarks::default();
     }
     let Some(metadata) = extract_component_metadata(
         allocator,
@@ -10575,10 +10649,17 @@ fn component_deferrable_marks<'a>(
         Some(source),
         string_consts,
     ) else {
-        return std::vec::Vec::new();
+        return DeferrableMarks::default();
     };
+    let fields = ["template", "templateUrl", "imports", "standalone", "deferredImports"];
+    let has_unread_field = super::decorator::leaves_out(class, &fields, string_consts);
+    let mut marks = DeferrableMarks::default();
+    let entries = metadata.import_entry_classes.iter().flatten().map(|(name, _)| *name);
+    if has_unread_field {
+        marks.possible.extend(entries.clone());
+    }
     let (Some(template), _) = resolve_template(&metadata, resolved_resources) else {
-        return std::vec::Vec::new();
+        return marks;
     };
     // With block names, no `imports` entry is deferred (`resolve_implicit_defer`
     // is skipped): each stays a static reference.
@@ -10586,7 +10667,7 @@ fn component_deferrable_marks<'a>(
         || !template.contains("@defer")
         || metadata.deferred_imports_form == Some(super::metadata::DeferredImportsForm::Object)
     {
-        return std::vec::Vec::new();
+        return marks;
     }
     let template = allocator.alloc_str(&template);
 
@@ -10604,7 +10685,7 @@ fn component_deferrable_marks<'a>(
     };
     let html_result = HtmlParser::with_options(allocator, template, path, &parse_options).parse();
     if !html_result.errors.is_empty() {
-        return std::vec::Vec::new();
+        return marks;
     }
     let untrimmed: &'a [crate::ast::html::HtmlNode<'a>] = allocator.alloc(html_result.nodes);
     let nodes = if parse_options.preserve_whitespaces {
@@ -10624,17 +10705,32 @@ fn component_deferrable_marks<'a>(
         .with_untrimmed_nodes(untrimmed)
         .transform(nodes);
     if !r3_result.errors.is_empty() {
-        return std::vec::Vec::new();
+        return marks;
     }
-    implicit_defer_candidates(
+    let candidates = implicit_defer_candidates(
         &metadata,
         &r3_result.nodes,
         std::vec::Vec::new(),
         None,
         options.angular_version,
         import_selector,
-    )
-    .map_or_else(std::vec::Vec::new, |candidates| candidates.marked)
+    );
+    if has_unread_field {
+        // Every entry is there already.
+        marks.possible.retain(|name| {
+            candidates.as_ref().is_none_or(|candidates| !candidates.marked.contains(name))
+        });
+    } else if super::defer_resolver::template_has_defer_block(&r3_result.nodes) {
+        let is_unknown = |name: &Ident<'_>| {
+            metadata
+                .import_refs
+                .iter()
+                .any(|import| import.key == *name && import_selector(import).is_none())
+        };
+        marks.possible.extend(entries.filter(is_unknown));
+    }
+    marks.known = candidates.map_or_else(std::vec::Vec::new, |candidates| candidates.marked);
+    marks
 }
 
 /// What each `@defer` block uses, with the block's span.

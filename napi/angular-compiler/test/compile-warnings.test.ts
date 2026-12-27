@@ -61,6 +61,29 @@ describe('compile warnings', () => {
     expect(code).toContain('ɵfac')
   })
 
+  // The JavaScript engine evaluates the decorators there.
+  it('tell what fails at run time in JIT mode, and where', async () => {
+    const compiled = async (value: string) => {
+      const source = `import { Component, forwardRef } from '@angular/core';
+enum Mode { On = 1, Off = 2, Both = Mode.On | Mode.Off }
+const LIST: any = [forwardRef(() => LIST)];
+function next(): any { return next(); }
+@Component({ selector: 'a-a', template: '', providers: [
+  ${value}] }) export class A {}`
+      return compile({ jit: true }, source)
+    }
+    for (const value of ['Mode.Both', 'LIST', '() => next()']) {
+      expect(await compiled(value), value).toMatchObject({ errors: [], warnings: [] })
+    }
+    const { code, errors, warnings } = await compiled('next()')
+    expect(errors).toEqual([])
+    expect(warnings).toEqual([
+      'a.ts:5:12\nRangeError: Maximum call stack size exceeded\n' +
+        "This is thrown when the value is read: 'next()' needs itself.",
+    ])
+    expect(code).toContain('next()')
+  })
+
   it('come next to the errors', async () => {
     const source = `${MODULE_ID}@NgModule({ imports: [1] }) export class N {}`
     const result = await transformAngularFile(source, 'a.ts')

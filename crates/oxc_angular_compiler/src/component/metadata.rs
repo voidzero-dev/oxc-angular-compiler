@@ -1567,6 +1567,10 @@ pub struct ComponentMetadata<'a> {
     /// - A spread expression: `[...SHARED_IMPORTS, MyPipe]`
     pub raw_imports: Option<OutputExpression<'a>>,
 
+    /// How many `forwardRef`s around each other have a list in them in [`Self::raw_imports`]
+    /// (`forwardRef(() => [A, B])`), which the runtime does not read.
+    pub forwarded_lists: u8,
+
     /// Local identifiers from the `@Component.deferredImports` array.
     ///
     /// Each entry is a class binding the user explicitly opted into
@@ -2011,6 +2015,7 @@ impl<'a> ComponentMetadata<'a> {
             declarations: Vec::new_in(&allocator),
             declaration_list_emit_mode: DeclarationListEmitMode::default(),
             raw_imports: None,
+            forwarded_lists: 0,
             deferred_imports: Vec::new_in(&allocator),
             deferred_imports_form: None,
             foreign_imports: None,

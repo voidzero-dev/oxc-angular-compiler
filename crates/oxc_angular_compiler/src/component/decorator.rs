@@ -5,8 +5,8 @@
 
 use oxc_allocator::{Allocator, Vec};
 use oxc_ast::ast::{
-    ArrayExpressionElement, Class, ClassElement, Decorator, Expression, IdentifierReference,
-    MethodDefinitionKind, ObjectExpression, ObjectPropertyKind,
+    ArrayExpression, ArrayExpressionElement, Class, ClassElement, Decorator, Expression,
+    IdentifierReference, MethodDefinitionKind, ObjectExpression, ObjectPropertyKind,
 };
 use oxc_diagnostics::OxcDiagnostic;
 use oxc_span::{GetSpan, Span};
@@ -15,6 +15,7 @@ use rustc_hash::FxHashSet;
 
 use super::class_errors::{LocalImports, component_import_errors, schemas_error};
 use super::dependency::R3DependencyMetadata;
+use super::forwarded_lists::forwarded_lists;
 use super::metadata::{
     AngularVersion, ChangeDetectionStrategy, ComponentMetadata, DeferredImportsForm,
     HostDirectiveMetadata, HostMetadata, ImportRef, TemplateDependency, ViewEncapsulation,
@@ -173,7 +174,7 @@ pub fn extract_component_metadata<'a>(
                 metadata.encapsulation = extract_encapsulation(&prop.value, consts);
             }
             "changeDetection" => {
-                metadata.change_detection = Some(extract_change_detection(&prop.value, consts));
+                metadata.change_detection = extract_change_detection(&prop.value, consts);
             }
             "host" => {
                 metadata.host = extract_host_metadata(allocator, &prop.value, source_text, consts);
@@ -195,6 +196,7 @@ pub fn extract_component_metadata<'a>(
                 } else {
                     convert_oxc_expression(allocator, &prop.value, source_text)
                 };
+                metadata.forwarded_lists = forwarded_lists(&prop.value, consts);
             }
             "deferredImports" => {
                 imports_provably_empty &= is_empty_list(&prop.value);
@@ -464,6 +466,17 @@ pub fn extract_component_resource_urls_of<'a>(
     Some((template_url, style_urls))
 }
 
+/// Whether `class` is compiled without one of the `fields` of its `@Component` (see
+/// [`StringConsts::is_left_out`]).
+#[cfg(feature = "cross_file_elision")]
+pub(super) fn leaves_out(class: &Class<'_>, fields: &[&str], consts: &StringConsts<'_>) -> bool {
+    consts.has_left_out()
+        && component_config(class, consts).is_some_and(|config| {
+            let mut fields = fields.iter().filter_map(|name| config_property(config, name));
+            fields.any(|expr| consts.is_left_out(expr.span()))
+        })
+}
+
 /// A file that a component names and `ResolvedResources` doesn't have.
 pub enum MissingResource<'u> {
     Template(&'u str),
@@ -656,19 +669,16 @@ struct DeferredReader<'r, 'a> {
 impl<'a> DeferredReader<'_, 'a> {
     /// Adds the classes of `value` to `classes`, each by its key.
     fn read(&mut self, value: &Value<'a>, classes: &mut Vec<'a, Ident<'a>>) {
+        for value in value.listed() {
+            self.add(value, classes);
+        }
+    }
+
+    /// Adds the class `value` to `classes`.
+    fn add(&mut self, value: &Value<'a>, classes: &mut Vec<'a, Ident<'a>>) {
         let allocator = self.allocator;
         let ident = |name: &str| Ident::from(allocator.alloc_str(name));
-        let (value_name, kind) = match value {
-            Value::Array(values) => {
-                for value in values {
-                    self.read(value, classes);
-                }
-                return;
-            }
-            Value::Forward(value) => return self.read(value, classes),
-            Value::Reference { name, kind } => (name, kind),
-            _ => return,
-        };
+        let Value::Reference { name: value_name, kind } = value else { return };
         let Some(key) = deferred_key(value) else { return };
         let key = ident(&key);
         let (namespace, name) = match kind {
@@ -757,18 +767,42 @@ fn extract_import_refs<'a>(
     consts: &StringConsts<'a>,
 ) -> Vec<'a, ImportRef<'a>> {
     let mut refs = Vec::new_in(&allocator);
-    collect_import_refs(allocator, expr, consts, &mut refs, &mut FxHashSet::default(), 0);
-    refs
+    // Another time, an array has the same classes. And `const A = [...B]; const B = [...A];` never
+    // ends.
+    let mut read = FxHashSet::default();
+    // Without recursion: constants can nest arrays deeper than any stack.
+    let mut around = std::vec::Vec::new();
+    let mut expr = expr;
+    loop {
+        if let Some(arr) = add_import_ref(allocator, expr, consts, &mut refs)
+            && read.insert(arr.span)
+        {
+            around.push(arr.elements.iter());
+        }
+        expr = loop {
+            let Some(elements) = around.last_mut() else { return refs };
+            match elements.next() {
+                Some(ArrayExpressionElement::SpreadElement(spread)) => break &spread.argument,
+                Some(element) => {
+                    if let Some(element) = element.as_expression() {
+                        break element;
+                    }
+                }
+                None => {
+                    around.pop();
+                }
+            }
+        };
+    }
 }
 
-fn collect_import_refs<'a>(
+/// Adds the class that `expr` names to `refs`, or has the array that it stands for.
+fn add_import_ref<'a>(
     allocator: &'a Allocator,
     expr: &'a Expression<'a>,
     consts: &StringConsts<'a>,
     refs: &mut Vec<'a, ImportRef<'a>>,
-    read: &mut FxHashSet<Span>,
-    depth: usize,
-) {
+) -> Option<&'a ArrayExpression<'a>> {
     let unwrapped = try_unwrap_forward_ref(expr, Some(consts));
     let is_forward_reference = unwrapped.is_some();
     // The evaluator reads through these.
@@ -782,32 +816,19 @@ fn collect_import_refs<'a>(
         };
     }
     match expr {
-        // Another time, it has the same classes. And `const A = [...B]; const B = [...A];` never
-        // ends.
-        Expression::ArrayExpression(arr) if depth < 1_000 && read.insert(arr.span) => {
-            for element in &arr.elements {
-                let element = match element {
-                    ArrayExpressionElement::SpreadElement(spread) => &spread.argument,
-                    element => match element.as_expression() {
-                        Some(element) => element,
-                        None => continue,
-                    },
-                };
-                collect_import_refs(allocator, element, consts, refs, read, depth + 1);
+        Expression::ArrayExpression(arr) => return Some(arr),
+        Expression::Identifier(id) => {
+            if let Some(Expression::ArrayExpression(arr)) = variable_init(consts, &id.name) {
+                return Some(arr);
             }
-        }
-        Expression::Identifier(id) => match variable_init(consts, &id.name) {
-            Some(init @ Expression::ArrayExpression(_)) => {
-                collect_import_refs(allocator, init, consts, refs, read, depth + 1);
-            }
-            _ => refs.push(ImportRef {
+            refs.push(ImportRef {
                 key: id.name,
                 namespace: None,
                 name: id.name,
                 span: id.span,
                 is_forward_reference,
-            }),
-        },
+            });
+        }
         Expression::StaticMemberExpression(member) => {
             if let Expression::Identifier(namespace) = &member.object {
                 let key = format!("{}.{}", namespace.name, member.property.name);
@@ -822,6 +843,7 @@ fn collect_import_refs<'a>(
         }
         _ => {}
     }
+    None
 }
 
 /// The initializer of the variable (`const`, `let` or `var`, exported or not)
@@ -865,8 +887,8 @@ fn extract_encapsulation<'a>(
 fn extract_change_detection<'a>(
     expr: &'a Expression<'a>,
     consts: &StringConsts<'a>,
-) -> ChangeDetectionStrategy {
-    match evaluate_core_enum(expr, "ChangeDetectionStrategy", consts)
+) -> Option<ChangeDetectionStrategy> {
+    let strategy = match evaluate_core_enum(expr, "ChangeDetectionStrategy", consts)
         .unwrap_or_else(|_| written_member(expr))
     {
         "OnPush" => ChangeDetectionStrategy::OnPush,
@@ -875,8 +897,9 @@ fn extract_change_detection<'a>(
         // distinct so partial emit can preserve the author's exact member
         // for older Angular targets that lack `Eager`.
         "Default" => ChangeDetectionStrategy::Default,
-        _ => ChangeDetectionStrategy::default(),
-    }
+        _ => return None,
+    };
+    Some(strategy)
 }
 
 /// `Member` of `Enum.Member`.
@@ -942,11 +965,8 @@ pub fn component_errors<'a>(
     let property = |name: &str| config_property(config, name);
     let wrong_type = |expr: &'a Expression<'a>, name: &str, message: &str, value: &Value<'a>| {
         let subject = format!("@Component.{name}");
-        value_error(&subject, || message.to_string(), value, expr.span(), consts).traced(
-            value,
-            expr,
-            &Evaluator::new(consts),
-        )
+        value_error(&subject, || message.to_string(), value, expr.span(), consts)
+            .map(|error| error.traced(value, expr, &Evaluator::new(consts)))
     };
     let mut is_shadow_dom = false;
     for (name, of) in
@@ -960,7 +980,9 @@ pub fn component_errors<'a>(
             Err(_) if consts.is_local() => {}
             Err(value) => {
                 let message = format!("{name} must be a member of {of} enum from @angular/core");
-                return ComponentErrors::fatal(wrong_type(expr, name, &message, &value));
+                if let Some(error) = wrong_type(expr, name, &message, &value) {
+                    return ComponentErrors::fatal(error);
+                }
             }
         }
     }
@@ -999,19 +1021,24 @@ pub fn component_errors<'a>(
     let template_error = || -> Option<OxcDiagnostic> {
         if let Some(expr) = property("preserveWhitespaces")
             && let Err(value) = evaluate_boolean(expr, consts)
+            && let message = "preserveWhitespaces must be a boolean"
+            && let Some(error) = wrong_type(expr, "preserveWhitespaces", message, &value)
         {
-            let message = "preserveWhitespaces must be a boolean";
-            return Some(wrong_type(expr, "preserveWhitespaces", message, &value).into());
+            return Some(error.into());
         }
         if let Some(expr) = property("interpolation") {
             let value = Evaluator::new(consts).evaluate(expr);
-            let Some(markers) = interpolation_markers(&value) else {
+            let markers = interpolation_markers(&value);
+            if markers.is_none() {
                 let message = "interpolation must be an array with 2 elements of string type";
-                return Some(wrong_type(expr, "interpolation", message, &value).into());
-            };
+                let value = value.unread_part().unwrap_or(&value);
+                if let Some(error) = wrong_type(expr, "interpolation", message, value) {
+                    return Some(error.into());
+                }
+            }
             // ngtsc throws this instead of reporting it.
             if angular_version.is_some_and(|v| v.reads_interpolation_markers())
-                && let Some(message) = markers.error()
+                && let Some(message) = markers.and_then(|markers| markers.error())
             {
                 return Some(OxcDiagnostic::error(message).with_label(expr.span()));
             }
@@ -1030,7 +1057,7 @@ pub fn component_errors<'a>(
         match Evaluator::new(consts).evaluate(expr) {
             Value::String(_) => None,
             value => {
-                Some(wrong_type(expr, name, &format!("{name} must be a string"), &value).into())
+                wrong_type(expr, name, &format!("{name} must be a string"), &value).map(Into::into)
             }
         }
     };
@@ -1053,7 +1080,7 @@ pub fn component_errors<'a>(
         (Some(expr), None) => style_urls_error(expr, consts),
         (None, Some(expr)) => match Evaluator::new(consts).evaluate(expr) {
             Value::String(_) => None,
-            value => Some(wrong_type(expr, "styleUrl", "styleUrl must be a string", &value)),
+            value => wrong_type(expr, "styleUrl", "styleUrl must be a string", &value),
         },
         (None, None) => None,
     };
@@ -1106,16 +1133,19 @@ fn style_urls_error<'a>(expr: &'a Expression<'a>, consts: &StringConsts<'a>) -> 
     let evaluator = Evaluator::new(consts);
     let error = |expr: &'a Expression<'a>, message: &str, value: &Value<'a>| {
         value_error("@Component.styleUrls", || message.to_string(), value, expr.span(), consts)
-            .traced(value, expr, &evaluator)
+            .map(|error| error.traced(value, expr, &evaluator))
     };
     let Expression::ArrayExpression(array) = expr else {
-        let value = evaluator.evaluate(expr);
-        let is_string_array = matches!(
-            &value,
-            Value::Array(entries) if entries.iter().all(|entry| matches!(entry, Value::String(_)))
-        );
-        return (!is_string_array)
-            .then(|| error(expr, "styleUrls must be an array of strings", &value));
+        let whole = evaluator.evaluate(expr);
+        let mut value = &whole;
+        if let Value::Array(entries) = &whole {
+            let is_wrong = |entry: &Value<'a>| entry.is_known() && entry.as_str().is_none();
+            // With a wrong entry, the value is wrong whatever the unread ones are.
+            if !entries.iter().any(is_wrong) {
+                value = entries.iter().find(|entry| !entry.is_known())?;
+            }
+        }
+        return error(expr, "styleUrls must be an array of strings", value);
     };
     array.elements.iter().find_map(|element| {
         if let ArrayExpressionElement::SpreadElement(spread) = element {
@@ -1124,7 +1154,7 @@ fn style_urls_error<'a>(expr: &'a Expression<'a>, consts: &StringConsts<'a>) -> 
         let element = element.as_expression()?;
         match evaluator.evaluate(element) {
             Value::String(_) => None,
-            value => Some(error(element, "styleUrl must be a string", &value)),
+            value => error(element, "styleUrl must be a string", &value),
         }
     })
 }

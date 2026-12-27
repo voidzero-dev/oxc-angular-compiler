@@ -220,13 +220,24 @@ fn entry_that_is_not_a_string() {
             0,
             "Value could not be determined statically.",
         ),
-        ("", "[NOPE]", 0, "Value could not be determined statically."),
         ("", "[...S]", 0, "Value could not be determined statically."),
         ("enum E { A = '.e{}' }", "[E.A]", 0, "Value is of type 'E'."),
         // The first entry that is not a string is the one reported.
         ("", "[S, 1, true]", 1, "Value is of type 'number'."),
     ] {
         assert_error(preamble, value, &format!("{} {suffix}", at(position)));
+    }
+}
+
+/// ngtsc reads the variables of other scripts. Here only the name is known.
+#[test]
+fn styles_with_a_name_of_another_file() {
+    for value in ["NOPE", "[NOPE]", "[S, NOPE.a]", "[...NOPE]"] {
+        let (_, diagnostics) = compile(&source("", &format!("styles: {value}")));
+        let [warning] = &diagnostics[..] else { panic!("{value}: {diagnostics:?}") };
+        assert_eq!(warning.severity, oxc_diagnostics::Severity::Warning, "{value}");
+        let message = "@Component.styles depends on 'NOPE', which is declared outside of the file.";
+        assert_eq!(warning.message, message, "{value}");
     }
 }
 
