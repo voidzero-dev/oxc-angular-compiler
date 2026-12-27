@@ -209,10 +209,12 @@ impl<'a> BindingParser<'a> {
     }
 
     fn parser(&self, value: &'a str, span: Span) -> Parser<'a> {
-        Parser::with_syntax(self.allocator, value, span.start, self.syntax)
-            .with_template(self.template_from(span.start))
-            .with_direct_pipe_references(self.direct_pipe_references)
-            .with_interpolation(self.markers)
+        // Set in place: a `Parser` is large, and a method that takes and returns it moves it.
+        let mut parser = Parser::with_syntax(self.allocator, value, span.start, self.syntax);
+        parser.set_template(self.template_from(span.start));
+        parser.set_direct_pipe_references(self.direct_pipe_references);
+        parser.set_interpolation(self.markers);
+        parser
     }
 
     /// Parses a property binding expression.
@@ -250,10 +252,10 @@ impl<'a> BindingParser<'a> {
         error_input: Option<(&'a str, u32)>,
     ) -> ParseResult<'a> {
         let text = self.template_from(text_start);
-        self.parser(value, Span::empty(text_start + interpolation_start))
-            .with_error_input(error_input)
-            .with_interpolation_offset(text, interpolation_start, interpolation_offset)
-            .parse_simple_binding()
+        let mut parser = self.parser(value, Span::empty(text_start + interpolation_start));
+        parser.set_error_input(error_input);
+        parser.set_interpolation_offset(text, interpolation_start, interpolation_offset);
+        parser.parse_simple_binding()
     }
 
     /// Parses an event handler expression.
@@ -295,11 +297,12 @@ impl<'a> BindingParser<'a> {
     ) -> Option<ParseResult<'a>> {
         // Use for_interpolation to avoid tokenizing the full input including
         // literal text like "/ " before interpolations.
-        let parser = Parser::for_interpolation(self.allocator, value, span.start, self.syntax)
-            .with_direct_pipe_references(self.direct_pipe_references)
-            .with_interpolation(self.markers)
-            .with_interpolation_spans(interpolation_spans);
-        parser.parse_interpolation(start_delimiter, end_delimiter)
+        let mut parser = Parser::for_interpolation(self.allocator, value, span.start, self.syntax);
+        parser.set_direct_pipe_references(self.direct_pipe_references);
+        parser.set_interpolation(self.markers);
+        parser
+            .with_interpolation_spans(interpolation_spans)
+            .parse_interpolation(start_delimiter, end_delimiter)
     }
 
     /// Parses an interpolation with this parser's markers as Angular does with no
@@ -355,14 +358,14 @@ impl<'a> BindingParser<'a> {
         key_span: Span,
         value_span: Span,
     ) -> TemplateBindingParseResult<'a> {
-        let parser = Parser::for_template_bindings(
+        let mut parser = Parser::for_template_bindings(
             self.allocator,
             template_value,
             value_span.start,
             self.syntax,
-        )
-        .with_template(self.template_from(value_span.start))
-        .with_direct_pipe_references(self.direct_pipe_references);
+        );
+        parser.set_template(self.template_from(value_span.start));
+        parser.set_direct_pipe_references(self.direct_pipe_references);
         let key_identifier = TemplateBindingIdentifier {
             source: Ident::from(template_key),
             span: AbsoluteSourceSpan::new(key_span.start, key_span.end),
