@@ -16,9 +16,10 @@ use tsrs_core::arena::Region;
 use tsrs_core::collections::OrderedMap;
 use tsrs_core::tspath::{self, Path};
 use tsrs_core::{
-    CompilerOptions, ModuleKind, ModuleResolutionKind, P, ScriptTarget, Tristate, bool_to_tristate,
+    CompilerOptions, ModuleKind, ModuleResolutionKind, P, ResolutionMode, ScriptTarget, Tristate,
+    bool_to_tristate,
 };
-use tsrs_module::ResolutionHost;
+use tsrs_module::{ResolutionHost, get_conditions};
 use tsrs_tsoptions::{CompilerOptionsValue, ParseConfigHost, ParsedCommandLine};
 use tsrs_vfs::{FS, bundled};
 
@@ -441,6 +442,10 @@ impl Config {
         if !options.downlevel_iteration.is_unknown() {
             deprecations.add("downlevelIteration", None, false);
             options.downlevel_iteration = Tristate::Unknown;
+        }
+
+        if let Some(typescript) = &mut self.installed_typescript {
+            Arc::make_mut(typescript).conditions = get_conditions(options, ResolutionMode::NONE);
         }
 
         let ignored = std::mem::take(&mut options.ignore_deprecations);

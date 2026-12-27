@@ -67,6 +67,67 @@ export const later = async () => { const found: boolean = (await import('dual'))
   return { hasTypeScript: true, changes: [], options: { compilerOptions }, files }
 }
 
+/** Packages that have `null` for some imports. The type of `from` says which file it is from. */
+const importsOfNull = (compilerOptions) => {
+  const from = (name) => `export declare const from: { ${name}: 1 };\n`
+  const [open, first, last] = ['./open.d.ts', './first.d.ts', './last.d.ts']
+  const targets = {
+    '.': { import: null, require: null, default: open },
+    './after': { types: open, default: null },
+    './before': { node: null, import: null, default: open },
+    './closed': null,
+    './closed/*': null,
+    './*': './*.d.ts',
+    './list': [null, open],
+    './lists': [{ import: null, require: null }, [null], open],
+    './nested': { types: { import: null, require: null, default: first }, default: last },
+    './other': { browser: null, default: open },
+    './pattern/*': { types: null, default: './*.d.ts' },
+    './wrong': { types: false, default: ['nowhere', open] },
+  }
+  const names = ['', '/after', '/before', '/closed', '/closed/open', '/list', '/lists', '/nested']
+  names.push('/open', '/other', '/pattern/open', '/wrong')
+  const manifest = (name, more) => JSON.stringify({ name, version: '1.0.0', ...more })
+  const files = {
+    'package.json': manifest('nothing', { type: 'module' }),
+    'app/package.json': manifest('app', {
+      exports: { './own': { types: null, default: './values.ts' }, './none': null },
+      imports: { '#own': [null, './values.ts'], '#none': null, '#typed': 'typed' },
+    }),
+    'app/values.ts': from('values').replace('declare const from:', 'const from =').replace(';', ''),
+    // Those of `@types` and of the directory above have all that can be `null` in the package.
+    'node_modules/above/package.json': manifest('above'),
+  }
+  for (const name of ['bare', 'typed', 'above']) {
+    files[`app/node_modules/${name}/package.json`] = manifest(name, { exports: targets })
+    for (const file of ['open', 'first', 'last']) {
+      files[`app/node_modules/${name}/${file}.d.ts`] = from(file)
+    }
+  }
+  files['app/node_modules/@types/typed/package.json'] = manifest('@types/typed')
+  for (const name of names) {
+    const file = `${name || '/index'}.d.ts`
+    files[`app/node_modules/@types/typed${file}`] = from('types')
+    files[`node_modules/above${file}`] = from('above')
+  }
+  const imported = ['bare', 'typed', 'above'].flatMap((name) => names.map((it) => name + it))
+  imported.push('app/own', 'app/none', '#own', '#none', '#typed')
+  files['app/main.ts'] = imported
+    .map(
+      (name, index) => `import { from as from${index} } from '${name}';
+export const value${index}: 0 = from${index};
+`,
+    )
+    .join('')
+  return {
+    hasTypeScript: true,
+    changes: [],
+    project: 'app/tsconfig.json',
+    options: { compilerOptions },
+    files,
+  }
+}
+
 const main = (template, rest) => ({ 'main.ts': component(template, rest) })
 
 const TWO_WAY = `
@@ -456,6 +517,11 @@ await using used = all;
   {
     name: 'imports that stay as they are',
     ...importsWithModes('module', { module: 'preserve' }),
+  },
+  { name: 'packages with null for a bundler', ...importsOfNull({}) },
+  {
+    name: 'packages with null for Node.js',
+    ...importsOfNull({ module: 'nodenext', moduleResolution: 'nodenext' }),
   },
   {
     name: 'a file of CommonJS next to modules that stay as they are',

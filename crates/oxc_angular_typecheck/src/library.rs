@@ -14,14 +14,14 @@
 //!
 //! The version also decides on what a package offers to some versions only: its `typesVersions`, and
 //! conditions such as `types@<5.7` in its `exports`. tsrs asks whether they are for 7.1. Without this,
-//! `@types/node` is one that expects the libraries of 5.7.
+//! `@types/node` is one that expects the libraries of 5.7. And it decides on what `null` means there.
 
 use std::cmp::Reverse;
 use std::sync::Arc;
 use std::time::SystemTime;
 
 use tsrs_core::{semver, tspath};
-use tsrs_module::packagejson::{self, JSONValue, JSONValueType};
+use tsrs_module::packagejson::{self, ExportsOrImports, JSONValue, JSONValueType};
 use tsrs_tsoptions::{CompilerOptionsValue, get_lib_file_name};
 use tsrs_vfs::{Entries, FS, FileInfo};
 
@@ -42,6 +42,8 @@ pub(crate) struct InstalledTypeScript {
     /// with which a package cannot import itself by its name either. The options of tsrs have no way to
     /// say the latter.
     pub knows_exports: bool,
+    /// The conditions in the `exports` of a package that count for imports.
+    pub conditions: Vec<String>,
 }
 
 impl InstalledTypeScript {
@@ -66,7 +68,118 @@ impl InstalledTypeScript {
         let library = format!("{}/lib", fs.realpath(&package));
         let has_library = version < (7, 0) && fs.file_exists(&format!("{library}/lib.d.ts"));
         let library = has_library.then_some(library);
-        Some(Self { version, full_version, library, knows_exports: true })
+        Some(Self { version, full_version, library, knows_exports: true, conditions: Vec::new() })
+    }
+
+    /// A `package.json` as this version reads it.
+    fn package_json(&self, text: String) -> String {
+        let text = package_json_for(&self.full_version, text);
+        if self.knows_exports { self.without_null_targets(text) } else { without_exports(text) }
+    }
+
+    /// Writes into a `package.json` what `null` means for this version.
+    ///
+    /// For TypeScript 5, a `null` in `exports` or `imports` is a target that is not there: the next
+    /// condition or the next one of a list counts. For TypeScript 6 there is no target then, but like
+    /// 5 it goes on to `@types` and the directories above. TypeScript 7 ends at a `null`. What it has
+    /// for a target that is not there is an empty list.
+    fn without_null_targets(&self, mut text: String) -> String {
+        if !text.contains("null") {
+            return text;
+        }
+        let (Ok(fields), Some(end)) = (packagejson::parse(&text), text.rfind('}')) else {
+            return text;
+        };
+        let ends = self.version >= (6, 0);
+        let mut written = String::new();
+        for (name, targets) in [("exports", &fields.exports), ("imports", &fields.imports)] {
+            // An import of the package itself ends at a `null` with TypeScript 6 too.
+            let is_read = name == "exports" || !ends;
+            let targets = match targets.type_() {
+                JSONValueType::Object if is_read && !targets.is_conditions() => {
+                    let targets = targets.as_object().iter();
+                    let targets = targets.map(|(name, target)| {
+                        format!("{}: {}", json_string(name), Targets::json(target, self, ends))
+                    });
+                    format!("{{ {} }}", targets.collect::<Vec<_>>().join(", "))
+                }
+                JSONValueType::Object | JSONValueType::Array if is_read => {
+                    Targets::json(targets, self, ends)
+                }
+                _ => continue,
+            };
+            // Of two members with one name, the last one counts.
+            written.extend([", \"", name, "\": ", &targets]);
+        }
+        text.insert_str(end, &written);
+        text
+    }
+}
+
+/// The modes of imports, as a set: only one of the conditions `import` and `require` holds.
+type Modes = u8;
+const IMPORT: Modes = 1;
+const REQUIRE: Modes = 2;
+
+/// The targets of an import in a `package.json`, for a TypeScript that has another idea of `null`.
+struct Targets<'a> {
+    conditions: &'a [String],
+    /// Whether nothing counts after a `null`.
+    ends: bool,
+    /// The modes that did not get to a `null` yet.
+    open: Modes,
+}
+
+impl Targets<'_> {
+    fn json(target: &ExportsOrImports, typescript: &InstalledTypeScript, ends: bool) -> String {
+        let conditions = &typescript.conditions;
+        Targets { conditions, ends, open: IMPORT | REQUIRE }.visit(target, IMPORT | REQUIRE)
+    }
+
+    /// The JSON of a target that `modes` get to.
+    fn visit(&mut self, target: &ExportsOrImports, modes: Modes) -> String {
+        let targets: Vec<_> = match target.type_() {
+            JSONValueType::String => {
+                let target = json_string(target.as_string());
+                return match self.open {
+                    IMPORT => format!("{{ \"import\": {target} }}"),
+                    REQUIRE => format!("{{ \"require\": {target} }}"),
+                    0 => "[]".to_string(),
+                    _ => target,
+                };
+            }
+            JSONValueType::Array => {
+                target.as_array().iter().map(|target| self.visit(target, modes)).collect()
+            }
+            // The targets in a list are tried one after another, like the conditions of an object.
+            JSONValueType::Object => {
+                let targets = target.as_object().iter();
+                let targets = targets.map(|(condition, target)| {
+                    let modes = modes & self.modes_of(condition);
+                    format!("{{ {}: {} }}", json_string(condition), self.visit(target, modes))
+                });
+                targets.collect()
+            }
+            JSONValueType::Null if self.ends => {
+                self.open &= !modes;
+                Vec::new()
+            }
+            // Other values are wrong, so they are skipped.
+            _ => Vec::new(),
+        };
+        format!("[{}]", targets.join(", "))
+    }
+
+    /// The modes for which a condition holds.
+    fn modes_of(&self, condition: &str) -> Modes {
+        match condition {
+            "import" => IMPORT,
+            "require" => REQUIRE,
+            // See `package_json_for`.
+            "default" | "types@*" => IMPORT | REQUIRE,
+            _ if self.conditions.iter().any(|it| it == condition) => IMPORT | REQUIRE,
+            _ => 0,
+        }
     }
 }
 
@@ -213,32 +326,33 @@ fn without_exports(mut text: String) -> String {
     text
 }
 
+fn json_string(text: &str) -> String {
+    let mut json = String::from("\"");
+    for c in text.chars() {
+        match c {
+            '"' | '\\' => json.extend(['\\', c]),
+            c if c < ' ' => json.push_str(&format!("\\u{:04x}", u32::from(c))),
+            c => json.push(c),
+        }
+    }
+    json.push('"');
+    json
+}
+
 /// The paths of a version as JSON, which are lists in an object. Other values mean nothing there.
 fn json_of(value: &JSONValue) -> String {
-    let string = |text: &str| {
-        let mut json = String::from("\"");
-        for c in text.chars() {
-            match c {
-                '"' | '\\' => json.extend(['\\', c]),
-                c if c < ' ' => json.push_str(&format!("\\u{:04x}", u32::from(c))),
-                c => json.push(c),
-            }
-        }
-        json.push('"');
-        json
-    };
     match value.type_() {
         JSONValueType::Object => {
             let members = value.as_object().iter();
             let members =
-                members.map(|(name, value)| format!("{}: {}", string(name), json_of(value)));
+                members.map(|(name, value)| format!("{}: {}", json_string(name), json_of(value)));
             format!("{{ {} }}", members.collect::<Vec<_>>().join(", "))
         }
         JSONValueType::Array => {
             let items: Vec<_> = value.as_array().iter().map(json_of).collect();
             format!("[{}]", items.join(", "))
         }
-        JSONValueType::String => string(value.as_string()),
+        JSONValueType::String => json_string(value.as_string()),
         _ => "null".to_string(),
     }
 }
@@ -272,8 +386,7 @@ impl FS for LibraryFs {
         let text = self.inner.read_file(path)?;
         match &self.typescript {
             Some(typescript) if path.ends_with("/package.json") && typescript.version < (7, 0) => {
-                let text = package_json_for(&typescript.full_version, text);
-                Some(if typescript.knows_exports { text } else { without_exports(text) })
+                Some(typescript.package_json(text))
             }
             _ => Some(text),
         }
