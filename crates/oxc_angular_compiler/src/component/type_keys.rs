@@ -16,13 +16,10 @@ use oxc_ast::ast::{
     VariableDeclaration,
 };
 use oxc_ast_visit::{Visit, walk};
-use oxc_semantic::{Reference, ReferenceId, Scoping};
+use oxc_semantic::{ReferenceId, Scoping};
 use oxc_str::Ident;
-use oxc_syntax::identifier::is_identifier_part;
 use oxc_syntax::scope::ScopeFlags;
 use rustc_hash::FxHashMap;
-
-use crate::directive::skip_trivia;
 
 /// The computed keys of types that name an import.
 #[derive(Debug, Clone, Copy)]
@@ -36,14 +33,12 @@ pub(super) struct KeyUse {
     pub(super) outside_types: bool,
 }
 
-/// The imports of `program` that a computed key of a type names, by their local names.
+/// The imports of `program` that a computed key of a type names, by their local names. Few files
+/// have such a key at all: see [`classes_and_type_keys`](crate::util::classes_and_type_keys).
 pub(super) fn imports_in_type_keys<'a>(
     program: &Program<'a>,
     scoping: &Scoping,
 ) -> FxHashMap<Ident<'a>, KeyUse> {
-    if !may_name_import(program.source_text, scoping) {
-        return FxHashMap::default();
-    }
     let mut keys = TypeKeys {
         scoping,
         in_key: false,
@@ -189,38 +184,4 @@ impl<'a> Visit<'a> for TypeKeys<'_, 'a> {
     ) {
         self.declared(true, |this| walk::walk_ts_external_module_declaration(this, declaration));
     }
-}
-
-/// Whether a computed key of a type may name an import: whether an import that is used in a type
-/// follows a `[` of `source`. Most files have none, and need no walk.
-fn may_name_import(source: &str, scoping: &Scoping) -> bool {
-    let bytes = source.as_bytes();
-    memchr::memchr_iter(b'[', bytes).any(|bracket| {
-        let mut start = bracket + 1;
-        match bytes.get(start) {
-            Some(b'a'..=b'z' | b'A'..=b'Z') => {}
-            // No name is there.
-            None | Some(b']' | b'\'' | b'"' | b'{' | b'0'..=b'9') => return false,
-            Some(_) => {
-                start = skip_trivia(source, start);
-                while bytes.get(start) == Some(&b'(') {
-                    start = skip_trivia(source, start + 1);
-                }
-            }
-        }
-        let key = &source[start..];
-        let end = key.find(|c| !is_identifier_part(c)).unwrap_or(key.len());
-        match key.as_bytes().get(end) {
-            // The name can have an escape.
-            Some(b'\\') => return true,
-            // An array. A key is no comma expression.
-            Some(b',') => return false,
-            _ if end == 0 => return false,
-            _ => {}
-        }
-        scoping.get_root_binding(Ident::from(&key[..end])).is_some_and(|symbol| {
-            scoping.symbol_flags(symbol).is_import()
-                && scoping.get_resolved_references(symbol).any(Reference::is_type)
-        })
-    })
 }

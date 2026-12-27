@@ -194,7 +194,18 @@ impl DeclaredClass<'_, '_> {
 pub fn declared_classes<'p, 'a>(
     program: &'p oxc_ast::ast::Program<'a>,
 ) -> std::vec::Vec<DeclaredClass<'p, 'a>> {
-    use oxc_ast::ast::{Class, Declaration, ExportDefaultDeclarationKind, Statement};
+    classes_and_type_keys(program).0
+}
+
+/// [`declared_classes`], and whether `program` may have a computed key of a type
+/// (`type T = { [K]: string }`), which the same walk sees.
+pub fn classes_and_type_keys<'p, 'a>(
+    program: &'p oxc_ast::ast::Program<'a>,
+) -> (std::vec::Vec<DeclaredClass<'p, 'a>>, bool) {
+    use oxc_ast::ast::{
+        Class, ClassElement, Declaration, ExportDefaultDeclarationKind, Statement,
+        TSMethodSignature, TSPropertySignature,
+    };
     use oxc_ast_visit::Visit;
 
     #[derive(Default)]
@@ -207,8 +218,23 @@ pub fn declared_classes<'p, 'a>(
         namespaces: std::vec::Vec<&'a str>,
         // The classes declared directly in a `case` clause.
         switch_case_members: rustc_hash::FxHashSet<*const Class<'a>>,
+        // Whether a member of a type or of a class has a computed key, or
+        // there is something that isn't walked here.
+        has_type_keys: bool,
     }
     impl<'a> Visit<'a> for Nested<'a> {
+        fn visit_ts_property_signature(&mut self, member: &TSPropertySignature<'a>) {
+            self.has_type_keys |= member.key.is_computed();
+            oxc_ast_visit::walk::walk_ts_property_signature(self, member);
+        }
+        fn visit_ts_method_signature(&mut self, member: &TSMethodSignature<'a>) {
+            self.has_type_keys |= member.key.is_computed();
+            oxc_ast_visit::walk::walk_ts_method_signature(self, member);
+        }
+        fn visit_class_element(&mut self, member: &ClassElement<'a>) {
+            self.has_type_keys |= member.computed();
+            oxc_ast_visit::walk::walk_class_element(self, member);
+        }
         fn visit_class(&mut self, class: &Class<'a>) {
             oxc_ast_visit::walk::walk_class(self, class);
             if class.is_declaration() && !class.declare {
@@ -229,7 +255,9 @@ pub fn declared_classes<'p, 'a>(
             &mut self,
             namespace: &oxc_ast::ast::TSNamespaceDeclaration<'a>,
         ) {
-            if !namespace.declare {
+            if namespace.declare {
+                self.has_type_keys = true;
+            } else {
                 self.namespaces.push(namespace.id.name.as_str());
                 oxc_ast_visit::walk::walk_ts_namespace_declaration(self, namespace);
                 self.namespaces.pop();
@@ -254,11 +282,15 @@ pub fn declared_classes<'p, 'a>(
             &mut self,
             _: &oxc_ast::ast::TSExternalModuleDeclaration<'a>,
         ) {
+            self.has_type_keys = true;
         }
-        fn visit_ts_global_declaration(&mut self, _: &oxc_ast::ast::TSGlobalDeclaration<'a>) {}
+        fn visit_ts_global_declaration(&mut self, _: &oxc_ast::ast::TSGlobalDeclaration<'a>) {
+            self.has_type_keys = true;
+        }
     }
 
     let mut classes = std::vec::Vec::new();
+    let mut has_type_keys = false;
     for stmt in &program.body {
         let class = match stmt {
             Statement::ClassDeclaration(class) => Some(class),
@@ -277,6 +309,7 @@ pub fn declared_classes<'p, 'a>(
             Some(class) => oxc_ast_visit::walk::walk_class(&mut nested, class),
             None => nested.visit_statement(stmt),
         }
+        has_type_keys |= nested.has_type_keys;
         for (class, namespace, in_switch_case) in nested.classes {
             // SAFETY: the visitor saw `class` while walking `stmt`, which is
             // borrowed from `program` for `'p` and not mutated meanwhile.
@@ -299,7 +332,7 @@ pub fn declared_classes<'p, 'a>(
             });
         }
     }
-    classes
+    (classes, has_type_keys)
 }
 
 #[cfg(test)]

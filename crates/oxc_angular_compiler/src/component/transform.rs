@@ -3992,6 +3992,8 @@ fn strip_typescript<'a>(
     // `declare module` block is ambient too.
     struct KeepConstEnumObjects {
         ambient: u32,
+        /// Whether a member of a type, or of a class, has a computed key.
+        has_type_keys: bool,
     }
     impl<'a> oxc_ast_visit::VisitMut<'a> for KeepConstEnumObjects {
         fn visit_ts_enum_declaration(&mut self, it: &mut oxc_ast::ast::TSEnumDeclaration<'a>) {
@@ -4023,8 +4025,25 @@ fn strip_typescript<'a>(
             oxc_ast_visit::walk_mut::walk_ts_external_module_declaration(self, it);
             self.ambient -= 1;
         }
+
+        fn visit_ts_property_signature(&mut self, it: &mut oxc_ast::ast::TSPropertySignature<'a>) {
+            self.has_type_keys |= it.key.is_computed();
+            oxc_ast_visit::walk_mut::walk_ts_property_signature(self, it);
+        }
+
+        fn visit_ts_method_signature(&mut self, it: &mut oxc_ast::ast::TSMethodSignature<'a>) {
+            self.has_type_keys |= it.key.is_computed();
+            oxc_ast_visit::walk_mut::walk_ts_method_signature(self, it);
+        }
+
+        fn visit_class_element(&mut self, it: &mut oxc_ast::ast::ClassElement<'a>) {
+            self.has_type_keys |= it.computed();
+            oxc_ast_visit::walk_mut::walk_class_element(self, it);
+        }
     }
-    oxc_ast_visit::VisitMut::visit_program(&mut KeepConstEnumObjects { ambient: 0 }, &mut program);
+    let mut enums = KeepConstEnumObjects { ambient: 0, has_type_keys: false };
+    oxc_ast_visit::VisitMut::visit_program(&mut enums, &mut program);
+    let has_type_keys = enums.has_type_keys;
 
     if !use_define {
         super::inherited_constructor::add_inherited_constructors(
@@ -4083,7 +4102,9 @@ fn strip_typescript<'a>(
 
     // The transformer drops an import that only the computed key of a type names. TypeScript, for
     // which that is a use as a value, keeps it.
-    for (local, key) in super::type_keys::imports_in_type_keys(&program, &scoping) {
+    let type_keys =
+        has_type_keys.then(|| super::type_keys::imports_in_type_keys(&program, &scoping));
+    for (local, key) in type_keys.into_iter().flatten() {
         if key.is_value && !is_valueless(local.as_str()) {
             *scoping.get_reference_mut(key.reference).flags_mut() =
                 oxc_syntax::reference::ReferenceFlags::Read;
@@ -5248,6 +5269,7 @@ fn remove_decorators(
     edits: &mut std::vec::Vec<Edit>,
 ) {
     let is_word = |c: char| c == '\\' || oxc_syntax::identifier::is_identifier_part(c);
+    let is_blank = |byte: &u8| matches!(byte, b' ' | b'\t' | b'\n' | b'\r');
     let mut spans: std::vec::Vec<Span> = spans.into_iter().collect();
     spans.sort_unstable();
     let mut removed_until = 0;
@@ -5255,10 +5277,14 @@ fn remove_decorators(
     for span in spans {
         // What precedes the first of several decorators in a row, precedes all of them.
         if span.start != removed_until {
-            follows_word = source[..span.start as usize].ends_with(is_word);
+            let before = &source[..span.start as usize];
+            follows_word =
+                !before.as_bytes().last().is_some_and(is_blank) && before.ends_with(is_word);
         }
-        let rest = source[span.end as usize..].trim_start_matches([' ', '\t', '\n', '\r']);
-        removed_until = (source.len() - rest.len()) as u32;
+        let behind = &source[span.end as usize..];
+        let blanks = behind.bytes().take_while(|byte| is_blank(byte)).count();
+        let rest = &behind[blanks..];
+        removed_until = span.end + blanks as u32;
         let between = if follows_word && rest.starts_with(is_word) { " " } else { "" };
         edits.push(Edit::replace(span.start, removed_until, between.to_string()));
     }
@@ -6093,7 +6119,7 @@ fn transform_angular_file_aot(
 
     // The classes declared in a function body or block too: ngtsc compiles
     // them.
-    let declared_classes = crate::util::declared_classes(&parser_ret.program);
+    let (declared_classes, has_type_keys) = crate::util::classes_and_type_keys(&parser_ret.program);
 
     // The class an HMR update is of.
     #[cfg(feature = "cross_file_elision")]
@@ -6116,6 +6142,7 @@ fn transform_angular_file_aot(
         &parser_ret.program,
         &semantic,
         &declared_classes,
+        has_type_keys,
         options.emit_class_metadata && !options.advanced_optimizations,
     );
 
