@@ -514,7 +514,9 @@ impl Modules {
         if let Some(resolution) = aliased.iter().find_map(|target| find(Path::new(target))) {
             return Ok(resolution);
         }
-        resolver.resolve_dts(dir.join("_"), spec).or_else(|error| {
+        // A `#` in a path starts no fragment: `./#in/x`.
+        let path = (spec.starts_with('.') && spec.contains('#')).then(|| spec.replace('#', "\0#"));
+        resolver.resolve_dts(dir.join("_"), path.as_deref().unwrap_or(spec)).or_else(|error| {
             self.root_dir_targets(dir, spec).find_map(|target| find(&target)).ok_or(error)
         })
     }

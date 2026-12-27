@@ -67,8 +67,8 @@ pub(crate) use dts_type::{quote as ts_string_literal, quote_literal as quote_str
 pub(crate) use evaluator::run_time;
 #[cfg(feature = "cross_file_elision")]
 pub(crate) use evaluator::{
-    Budget, DeclarationKind, ImportValueResolver, MAX_DEPTH, StaticValue, TransformFunction,
-    imported_transform_type, is_es_global,
+    AliasTarget, Budget, DeclarationKind, ImportValueResolver, MAX_DEPTH, StaticValue,
+    TransformFunction, imported_transform_type, is_es_global,
 };
 pub(crate) use evaluator::{
     Evaluator, FileScope, ForeignRef, RefKind, Tracer, Value, evaluate_boolean, evaluate_core_enum,
