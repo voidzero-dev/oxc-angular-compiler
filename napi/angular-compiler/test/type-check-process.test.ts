@@ -1,6 +1,7 @@
 /** The process that type checks, seen from the one that starts it. */
 import { fork, spawnSync } from 'node:child_process'
 import { once } from 'node:events'
+import { readFileSync } from 'node:fs'
 import { pathToFileURL } from 'node:url'
 
 import { describe, expect, it, onTestFinished, vi } from 'vitest'
@@ -8,7 +9,8 @@ import { describe, expect, it, onTestFinished, vi } from 'vitest'
 import { TypeCheckCrash, TypeCheckProcess } from '../vite-plugin/utils/type-check-process.js'
 import { createProject } from './type-check-project.js'
 
-vi.setConfig({ testTimeout: 60_000 })
+const TIMEOUT = 60_000
+vi.setConfig({ testTimeout: TIMEOUT })
 
 const angularVersion = { major: 22, minor: 3, patch: 3 }
 const FAKE = new URL('./fixtures/type-check-worker.mjs', import.meta.url)
@@ -32,14 +34,30 @@ function fake(text: string) {
   }
 }
 
+/**
+ * Whether a process has not ended yet. One that has ended is still known to the system until its
+ * parent asks how. If the parent has ended before, process 1 does that, and in a container it can
+ * take its time.
+ */
 function isAlive(pid: number): boolean {
   try {
     process.kill(pid, 0)
-    return true
+    if (process.platform === 'win32') return true
+    if (process.platform === 'linux') {
+      // The state comes after the name, which can have anything in it.
+      const stat = readFileSync(`/proc/${pid}/stat`, 'utf8')
+      return !'ZX'.includes(stat[stat.lastIndexOf(')') + 2]!)
+    }
   } catch {
     return false
   }
+  const { error, stdout } = spawnSync('ps', ['-o', 'stat=', '-p', `${pid}`], { encoding: 'utf8' })
+  if (error) throw error
+  return /^\s*[^\sZ]/.test(stdout)
 }
+
+/** Waits for the end of a process, for as long as a test may take. */
+const ended = (pid: number) => vi.waitFor(() => expect(isAlive(pid)).toBe(false), TIMEOUT)
 
 describe('TypeCheckProcess', () => {
   it('type checks a project and checks it again after changes', async () => {
@@ -235,12 +253,12 @@ describe('TypeCheckProcess', () => {
       const { status, stdout, stderr } = spawnSync(
         process.execPath,
         ['--input-type=module', '--eval', script(tsconfig, code)],
-        { encoding: 'utf8' },
+        { encoding: 'utf8', timeout: TIMEOUT },
       )
       expect({ status, stderr }).toEqual({ status: 0, stderr: '' })
       const [exitCode, pid] = stdout.trim().split(' ').map(Number)
       expect(exitCode).toBe(0)
-      return vi.waitFor(() => expect(isAlive(pid)).toBe(false), 2000)
+      return ended(pid)
     })
 
     it('ends when it is killed, also during a check', async () => {
@@ -256,7 +274,7 @@ describe('TypeCheckProcess', () => {
       const [pid] = (await once(parent, 'message')) as [number]
       expect(isAlive(pid)).toBe(true)
       parent.kill('SIGKILL')
-      await vi.waitFor(() => expect(isAlive(pid)).toBe(false), 5000)
+      await ended(pid)
     })
 
     it('works with loaders and an inspector', () => {
