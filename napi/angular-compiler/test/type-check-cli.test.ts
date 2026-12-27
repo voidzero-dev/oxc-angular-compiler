@@ -43,8 +43,8 @@ vi.mock(import('../vite-plugin/type-check/file-system.js'), async (importOrigina
   return { ...original, idOf }
 })
 
-// `ngc` takes a few seconds on a busy machine.
-vi.setConfig({ testTimeout: 60_000 })
+// `ngc` takes a few seconds on a busy machine, and so does the removal of thousands of directories.
+vi.setConfig({ testTimeout: 60_000, hookTimeout: 60_000 })
 
 const packageDirectory = join(import.meta.dirname, '..')
 const OXC_NGC = join(packageDirectory, 'vite-plugin/type-check/ngc.ts')
