@@ -201,6 +201,18 @@ const CONFIGS = {
     'tsconfig.json': { extends: 'missing/tsconfig.json', files: ['main.ts'] },
     ...MAIN,
   },
+  'extends lists that are null here': {
+    'tsconfig.json': { extends: './config/first.json', files: null, include: null, exclude: null },
+    'config/first.json': { extends: './second.json', include: null, exclude: ['../src/not.ts'] },
+    'config/second.json': { files: ['../main.ts'], include: ['../src'], exclude: ['../src/yes.ts'] },
+    'src/yes.ts': 'export const yes: string = 1;\n',
+    'src/not.ts': 'export const not: string = 1;\n',
+    ...MAIN,
+  },
+  'lists that are null': {
+    'tsconfig.json': { files: null, include: null, exclude: null },
+    ...MAIN,
+  },
   'extends something of another type': {
     'tsconfig.json': { extends: 1, files: ['main.ts'] },
     ...MAIN,

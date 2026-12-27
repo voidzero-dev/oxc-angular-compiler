@@ -43,7 +43,27 @@ impl ConfigFiles {
     }
 }
 
-/// A file system that knows what it was asked for.
+/// Takes `"files": null` out of the text of a tsconfig, and leaves all else where it is.
+///
+/// To TypeScript 5 and 6, `null` is as good as no list, so there is the one of an extended tsconfig.
+/// In 7, it hides that one.
+fn without_null_lists(mut text: String) -> String {
+    for name in ["\"files\"", "\"include\"", "\"exclude\""] {
+        let is_null = |(at, _): &(usize, &str)| {
+            let value = text[at + name.len()..].trim_start().strip_prefix(':');
+            value.is_some_and(|value| value.trim_start().starts_with("null"))
+        };
+        let nulls: Vec<usize> =
+            text.match_indices(name).filter(is_null).map(|(at, _)| at).collect();
+        for at in nulls {
+            // Nobody reports an unknown name here.
+            text.replace_range(at + 1..at + 2, "_");
+        }
+    }
+    text
+}
+
+/// The file system for the reader of a tsconfig, which knows what it was asked for.
 pub(crate) struct ConfigFs {
     inner: Arc<dyn FS>,
     files: Mutex<ConfigFiles>,
@@ -81,7 +101,7 @@ impl FS for ConfigFs {
             files.real_paths.insert(real_key);
         }
         files.texts.insert(key, text.clone());
-        text
+        text.map(without_null_lists)
     }
     fn directory_exists(&self, path: &str) -> bool {
         self.inner.directory_exists(path)
