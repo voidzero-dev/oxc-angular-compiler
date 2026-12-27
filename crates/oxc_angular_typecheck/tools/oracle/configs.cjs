@@ -367,6 +367,9 @@ export const texts: string[] = [value, bad];
   'paths that are wrong': options({
     paths: { 'a/*/*': ['./x'], b: [], c: './x', d: [1], 'e/*': ['./*/*'] },
   }),
+  'paths with values of other types': options({
+    paths: { a: ['./x', 1.5, true, ['./y'], {}], b: [false, './z'] },
+  }),
   'moduleResolution node': options(
     { module: 'esnext', moduleResolution: 'node' },
     {
@@ -409,6 +412,12 @@ export const after: Map<string, string> = 1;
     },
   ),
   'target ES3': options({ target: 'es3' }),
+  'target ES3 with other options': options({
+    target: 'es3',
+    downlevelIteration: true,
+    noImplicitUseStrict: true,
+    sourceRoot: 'source',
+  }),
   'module AMD': options({ module: 'amd' }),
   'module UMD': options({ module: 'umd', ignoreDeprecations: '6.0' }),
   'module System': options({ module: 'system' }),
@@ -435,6 +444,32 @@ export const after: Map<string, string> = 1;
       ignoreDeprecations: '6.0',
     },
   ),
+  'outFile with isolatedModules': options({
+    outFile: './all.js',
+    module: 'amd',
+    isolatedModules: true,
+    ignoreDeprecations: '6.0',
+  }),
+  'outFile with verbatimModuleSyntax and declarationDir': options({
+    outFile: './all.js',
+    module: 'es2022',
+    isolatedModules: true,
+    verbatimModuleSyntax: true,
+    declaration: true,
+    declarationDir: 'types',
+  }),
+  'isolatedModules without modules': options({
+    target: 'es5',
+    module: 'none',
+    isolatedModules: true,
+    ignoreDeprecations: '6.0',
+  }),
+  'isolatedModules without modules for a newer target': options({
+    target: 'es2015',
+    module: 'none',
+    isolatedModules: true,
+    ignoreDeprecations: '6.0',
+  }),
   'other removed options': options({
     alwaysStrict: false,
     esModuleInterop: false,

@@ -5,7 +5,7 @@ use std::sync::Arc;
 
 use tsrs_ast::{Node, is_array_literal_expression, is_object_literal_expression};
 use tsrs_core::tspath::Path;
-use tsrs_core::{P, get_spelling_suggestion_for_strings};
+use tsrs_core::{CompilerOptions, P, get_spelling_suggestion_for_strings};
 use tsrs_scanner::skip_trivia;
 use tsrs_tsoptions::{
     CompilerOptionsValue, for_each_property_assignment, new_tsconfig_source_file_from_file_path,
@@ -37,6 +37,8 @@ pub struct OwnParsing {
     /// Each of [`NEW_OPTIONS`] and each value of a [`WordOption`] in one of the files, with the first
     /// version that knows it.
     newer: Vec<(Newer, TypeScriptVersion, Option<Location>)>,
+    /// What the `paths` have in place of a text: the pattern, the value and its type. 7 leaves it out.
+    wrong_paths: Vec<(String, String, &'static str)>,
 }
 
 /// A tsconfig that another one extends. The errors in it have a place, as ngc only reads the first
@@ -129,6 +131,25 @@ impl OwnParsing {
             self.is_module_none = module.eq_ignore_ascii_case("none");
             self.none_modules += usize::from(self.is_module_none);
         }
+        if let Some(paths) = options.get("paths") {
+            let paths = paths.as_object().into_iter().flatten();
+            let values = paths.filter_map(|(pattern, values)| match values {
+                CompilerOptionsValue::Array(values) => {
+                    Some(values.iter().map(move |it| (pattern, it)))
+                }
+                _ => None,
+            });
+            let wrong = values.flatten().filter_map(|(pattern, value)| {
+                let ty = match value {
+                    CompilerOptionsValue::String(_) => return None,
+                    CompilerOptionsValue::Bool(_) => "boolean",
+                    CompilerOptionsValue::Float(_) | CompilerOptionsValue::Int(_) => "number",
+                    _ => "object",
+                };
+                Some((pattern.clone(), text_of(value), ty))
+            });
+            self.wrong_paths = wrong.collect();
+        }
         for (name, value) in options {
             let Some(option) = RemovedOption::named(name) else { continue };
             self.used.retain(|used| *used != option.name);
@@ -162,7 +183,32 @@ impl OwnParsing {
     /// program's options.
     pub fn removed_options(&self, version: TypeScriptVersion) -> Vec<Diagnostic> {
         let used = REMOVED_OPTIONS.iter().filter(|option| self.used.contains(&option.name));
-        used.map(|option| option.diagnostic(version)).collect()
+        let used = used.map(|option| option.diagnostic(version));
+        let es3 = "Option 'target=ES3' has been removed. Please remove it from your configuration.";
+        let es3 = self.is_es3.then(|| Diagnostic::global(5108, Category::Error, es3));
+        es3.into_iter().chain(used).collect()
+    }
+
+    /// The errors about `paths` with something else than texts. The patterns of `paths` that have
+    /// nothing else get a text: TypeScript 7 would say that they are empty.
+    pub fn wrong_paths(&self, options: &mut CompilerOptions) -> Vec<Diagnostic> {
+        if self.wrong_paths.is_empty() {
+            return Vec::new();
+        }
+        let mut paths = options.paths.as_deref().cloned().unwrap_or_default();
+        for (pattern, ..) in &self.wrong_paths {
+            if let Some(values) =
+                paths.get_mut(pattern).filter(|it| it.as_ref().is_none_or(Vec::is_empty))
+            {
+                *values = Some(vec!["./".to_string()]);
+            }
+        }
+        options.paths = Some(Arc::new(paths));
+        let errors = self.wrong_paths.iter().map(|(pattern, value, ty)| {
+            let text = format!("Substitution '{value}' for pattern '{pattern}' has incorrect type, expected 'string', got '{ty}'.");
+            Diagnostic::global(5064, Category::Error, text)
+        });
+        errors.collect()
     }
 
     /// Puts it into the errors of TypeScript 7.
@@ -211,16 +257,25 @@ impl OwnParsing {
                 !is_known
             });
         }
-        if self.is_es3 {
-            errors.push(Diagnostic::global(
-                5108,
-                Category::Error,
-                "Option 'target=ES3' has been removed. Please remove it from your configuration.",
-            ));
-        }
         let empty = "Compiler option 'extends' cannot be given an empty string.";
         let empty = Diagnostic::global(18051, Category::Error, empty);
         errors.splice(..0, self.has_empty_extends.then_some(empty));
+    }
+}
+
+/// What JavaScript makes of a value in a text. (TypeScript crashes for `null`.)
+fn text_of(value: &CompilerOptionsValue) -> String {
+    match value {
+        CompilerOptionsValue::Bool(value) => value.to_string(),
+        CompilerOptionsValue::Float(value) => tsrs_core::jsnum::Number(*value).to_string(),
+        CompilerOptionsValue::Int(value) => value.to_string(),
+        CompilerOptionsValue::String(value) => value.clone(),
+        CompilerOptionsValue::Array(values) => {
+            values.iter().map(text_of).collect::<Vec<_>>().join(",")
+        }
+        CompilerOptionsValue::Null => "null".to_string(),
+        CompilerOptionsValue::NilArray => String::new(),
+        _ => "[object Object]".to_string(),
     }
 }
 

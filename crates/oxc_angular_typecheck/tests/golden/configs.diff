@@ -23,15 +23,6 @@
 +Error TS5023 at : Unknown compiler option 'build'.
  Error TS6266 at : Option 'help' can only be specified on command line.
 
-### paths that are wrong
-@@ -1,5 +1,5 @@
- Error TS5061 at : Pattern 'a/*/*' can have at most one '*' character.
- Error TS5062 at : Substitution './*/*' in pattern 'e/*' can have at most one '*' character.
- Error TS5063 at : Substitutions for pattern 'c' should be an array.
--Error TS5064 at : Substitution '1' for pattern 'd' has incorrect type, expected 'string', got 'number'.
- Error TS5066 at : Substitutions for pattern 'b' shouldn't be an empty array.
-+Error TS5066 at : Substitutions for pattern 'd' shouldn't be an empty array.
-
 ### project references that are wrong
 @@ -1,4 +1,3 @@
  Error TS5024 at : Compiler option 'references' requires a value of type object.

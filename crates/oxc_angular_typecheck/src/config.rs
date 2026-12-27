@@ -323,6 +323,7 @@ impl Config {
         let options = &mut self.options;
 
         self.removed_options = self.parsing.removed_options(version);
+        self.removed_options.extend(self.parsing.wrong_paths(options));
         self.guesses_root_dir = false;
         if self.parsing.is_module_none {
             // It is `UMD` to all that comes, except for its name.
@@ -604,8 +605,8 @@ fn resolves_json_by_default(options: &CompilerOptions, version: TypeScriptVersio
     }
 }
 
-/// What `verifyCompilerOptions` says about the module kind and other options, where TypeScript 7 does
-/// not know the module kind or allows more.
+/// What `verifyCompilerOptions` says about the module kind, `outFile` and other options, where
+/// TypeScript 7 does not know the module kind or `outFile`, or allows more.
 fn verify_modules(
     options: &CompilerOptions,
     is_6: bool,
@@ -614,6 +615,27 @@ fn verify_modules(
 ) {
     let mut add = |code, text: &str| errors.push(Diagnostic::global(code, Category::Error, text));
     let module = options.module;
+    let is_isolated = options.isolated_modules.is_true();
+    if !options.out_file.is_empty() {
+        let isolated = if options.verbatim_module_syntax.is_true() {
+            Some("verbatimModuleSyntax")
+        } else {
+            is_isolated.then_some("isolatedModules")
+        };
+        if let Some(name) = isolated {
+            let text = format!("Option 'outFile' cannot be specified with option '{name}'.");
+            add(5053, &text);
+        }
+        if !options.declaration_dir.is_empty() {
+            add(5053, "Option 'declarationDir' cannot be specified with option 'outFile'.");
+        }
+    }
+    if is_isolated && is_none && options.target == ScriptTarget::ES5 {
+        add(
+            5047,
+            "Option 'isolatedModules' can only be used when either option '--module' is provided or option 'target' is 'ES2015' or higher.",
+        );
+    }
     if !options.resolve_json_module.is_false() {
         if has_classic_resolution(options) {
             add(
