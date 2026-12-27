@@ -117,6 +117,9 @@ pub struct FileRecord {
     /// The specifiers of the import and export declarations, each once. They are resolved when
     /// one is first needed ([`Project::module`](crate::project::Project::module)).
     pub modules: Box<[Name]>,
+    /// Those of `modules` that ngtsc takes for loaded when the file runs (`ImportGraph.importsOf`),
+    /// in the order of the text. One can be there more than once.
+    pub loaded_modules: Box<[u32]>,
     /// What the import declarations bind.
     pub imports: Box<[ImportBinding]>,
     /// The exports, but for the `export *`.
@@ -143,17 +146,6 @@ impl FileRecord {
     /// Whether a name is one of the file, and not a global.
     pub fn binds(&self, name: &str) -> bool {
         self.declaration(name).is_some() || self.imports.iter().any(|import| import.local == name)
-    }
-
-    /// Whether it exports something of a module, as its place in `modules`.
-    pub fn exports_from(&self, module: u32) -> bool {
-        let is_from = |export: &Export| match &export.target {
-            ExportTarget::Local(_) | ExportTarget::File => false,
-            ExportTarget::From { module: from, .. } | ExportTarget::Namespace { module: from } => {
-                *from == module
-            }
-        };
-        self.star_exports.contains(&module) || self.exports.iter().any(is_from)
     }
 
     /// The class of a name at the top level, as its place in `classes`.

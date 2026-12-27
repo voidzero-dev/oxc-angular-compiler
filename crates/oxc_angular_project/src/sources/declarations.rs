@@ -75,6 +75,7 @@ pub fn read_names<'a>(
         is_own_default: exports.is_own_default,
         is_shorthand: false,
         modules: names.modules.clone().into_boxed_slice(),
+        loaded_modules: names.loaded_modules.clone().into_boxed_slice(),
         imports: names.imports.clone().into_boxed_slice(),
         exports: exports.named.into_boxed_slice(),
         star_exports: exports.stars.into_boxed_slice(),

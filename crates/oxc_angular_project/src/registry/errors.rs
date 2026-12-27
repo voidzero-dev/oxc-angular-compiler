@@ -359,24 +359,35 @@ impl<'p> Registry<'p> {
         is_used: &dyn Fn(ClassId) -> bool,
     ) -> Option<Diagnostic> {
         let into = EmitInto::SourceFile(component.file);
-        let scope = self.scope_dependencies(component)?;
+        self.used_dependencies(component, is_used).find_map(|dependency| {
+            let class = dependency.reference.class;
+            let is_ng_module = dependency.kind == DependencyKind::NgModule;
+            let error = self.emit_class(&dependency.reference, into, ImportFlags::default());
+            let reason = error.err()?;
+            let kind = if is_ng_module { "NgModule" } else { ClassKind::of(self, class)?.name() };
+            let range = self.class(component).place.0.name;
+            Some(self.unable_to_import(class, kind, (component.file, range), &reason))
+        })
+    }
+
+    /// What the compiled file of a component has to refer to, in the order in which upstream does
+    /// it. All NgModules of the scope are part of it.
+    pub(super) fn used_dependencies(
+        &self,
+        component: ClassId,
+        is_used: &dyn Fn(ClassId) -> bool,
+    ) -> impl Iterator<Item = &Dependency<'p>> {
+        let scope = self.scope_dependencies(component).unwrap_or_default();
         let version = self.project.options().angular_version;
         let are_pipes_last = version.is_none_or(|version| version.imports_pipes_last());
         let is_pipe = |dependency: &&Dependency<'p>| {
             are_pipes_last && dependency.kind == DependencyKind::Pipe
         };
         let (pipes, others): (Vec<_>, Vec<_>) = scope.into_iter().partition(is_pipe);
-        others.into_iter().chain(pipes).find_map(|dependency| {
+        others.into_iter().chain(pipes).filter(move |dependency| {
             let class = dependency.reference.class;
             let is_ng_module = dependency.kind == DependencyKind::NgModule;
-            if class == component || !is_ng_module && !is_used(class) {
-                return None;
-            }
-            let error = self.emit_class(&dependency.reference, into, ImportFlags::default());
-            let reason = error.err()?;
-            let kind = if is_ng_module { "NgModule" } else { ClassKind::of(self, class)?.name() };
-            let range = self.class(component).place.0.name;
-            Some(self.unable_to_import(class, kind, (component.file, range), &reason))
+            class != component && (is_ng_module || is_used(class))
         })
     }
 

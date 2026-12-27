@@ -1944,6 +1944,106 @@ import * as two from './two';
     },
   },
   {
+    // What ngtsc finds depends on the order in which it asks (`CycleResults.wouldBeCyclic`).
+    name: 'cycles of imports that a library has already',
+    changes: [],
+    options: { angularCompilerOptions: { compilationMode: 'partial' } },
+    files: {
+      'a.ts': `import { Directive } from '@angular/core';
+import { B } from './b';
+import { Main } from './main';
+@Directive({ selector: '[a]', standalone: false }) export class A { b = B; main = Main; }
+`,
+      'b.ts': `import { Directive } from '@angular/core';
+import { A } from './a';
+@Directive({ selector: '[b]', standalone: false }) export class B { a = () => A; }
+`,
+      'pipe.ts': `import { Pipe } from '@angular/core';
+import { B } from './b';
+@Pipe({ name: 'c', standalone: false }) export class C { b = B; transform(value: number) { return value; } }
+`,
+      'main.ts': `import { Component } from '@angular/core';
+@Component({ selector: 'app-main', template: '<p a b></p>{{ 1 | c }}', standalone: false }) export class Main {}
+@Component({ selector: 'app-only-b', template: '<p b></p>', standalone: false }) export class OnlyB {}
+@Component({ selector: 'app-only-a', template: '<p a></p>', standalone: false }) export class OnlyA {}
+`,
+      // The program has this one before `list.ts` and the next one after it. By then the output of
+      // `list.ts` has an import of `item.ts`.
+      'before.ts': `import { Component } from '@angular/core';
+@Component({ selector: 'app-before', template: '<app-list/>', standalone: false }) export class Before {}
+`,
+      'after.ts': `import { Component } from '@angular/core';
+import './list';
+@Component({ selector: 'app-after', template: '<app-list/>', standalone: false }) export class After {}
+`,
+      'list.ts': `import { Component } from '@angular/core';
+import { ITEMS } from './items';
+@Component({ selector: 'app-list', template: '<app-item/>', imports: [ITEMS], standalone: true }) export class List {}
+`,
+      'items.ts': `import { Item } from './item';
+export const ITEMS = [Item] as const;
+`,
+      'item.ts': `import { Component } from '@angular/core';
+import './before';
+import './after';
+@Component({ selector: 'app-item', template: '', standalone: true }) export class Item {}
+`,
+      'module.ts': `import { NgModule } from '@angular/core';
+import { A } from './a';
+import { After } from './after';
+import { B } from './b';
+import { Before } from './before';
+import { List } from './list';
+import { Main, OnlyA, OnlyB } from './main';
+import { C } from './pipe';
+@NgModule({ declarations: [C, A, B, Main, OnlyB, OnlyA, Before, After], imports: [List] }) export class Module {}
+`,
+    },
+  },
+  {
+    name: 'imports that are part of a cycle and others',
+    changes: [],
+    options: { angularCompilerOptions: { compilationMode: 'partial' } },
+    files: (() => {
+      const imports = {
+        typeOnly: `import type { Main } from './main';`,
+        typeOnlyName: `import { type Main } from './main';`,
+        typeOnlyNameAfterDefault: `import main, { type Main } from './main';`,
+        noName: `import {} from './main';`,
+        noNameAfterDefault: `import main, {} from './main';`,
+        onlyDefault: `import main from './main';`,
+        sideEffects: `import './main';`,
+        exportedType: `export type { Main } from './main';`,
+        exportedTypeOnlyName: `export { type Main } from './main';`,
+        exportedTypes: `export type * from './main';`,
+        exportedNothing: `export {} from './main';`,
+        typeFirst: `import type { Two } from './two';\nimport './one';\nimport './two';`,
+      }
+      const names = Object.keys(imports)
+      const files = names.map((name) => [
+        `${name}.ts`,
+        `import { Directive } from '@angular/core';
+${imports[name]}
+@Directive({ selector: '[${name}]', standalone: false }) export class ${name} {}
+`,
+      ])
+      return {
+        'main.ts': `import { Component } from '@angular/core';
+@Component({ selector: 'app-main', template: '<p ${names.join(' ')}></p>', standalone: false }) export class Main {}
+export default 1;
+`,
+        ...Object.fromEntries(files),
+        'one.ts': `import './main';\n`,
+        'two.ts': `import './main';\nexport interface Two {}\n`,
+        'module.ts': `import { NgModule } from '@angular/core';
+import { Main } from './main';
+${names.map((name) => `import { ${name} } from './${name}';`).join('\n')}
+@NgModule({ declarations: [Main, ${names.join(', ')}] }) export class Module {}
+`,
+      }
+    })(),
+  },
+  {
     name: 'control flow directives next to other directives',
     changes: ['DirectivesOfTemplates'],
     options: EXTENDED,

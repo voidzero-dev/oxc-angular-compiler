@@ -14,7 +14,7 @@ use oxc_angular_compiler::component::metadata_reader::is_library_global;
 use oxc_ast::AstKind;
 use oxc_ast::ast::{
     BindingPattern, Class, ClassElement, Declaration as DeclarationNode,
-    ExportDefaultDeclarationKind, Expression, FormalParameters, Function,
+    ExportDefaultDeclarationKind, Expression, FormalParameters, Function, ImportDeclaration,
     ImportDeclarationSpecifier, MethodDefinitionKind, ModuleExportName, PropertyKey, Statement,
     TSEnumDeclaration, TSImportEqualsDeclaration, TSImportType, TSModuleReference,
     TSNamespaceDeclaration, TSNamespaceDeclarationBody, TSQualifiedName, TSType, TSTypeAnnotation,
@@ -194,6 +194,8 @@ pub struct Names<'f, 'a> {
     pub is_declaration_file: bool,
     /// The specifiers of its imports and exports, each once.
     pub modules: Vec<Name>,
+    /// See [`FileRecord::loaded_modules`](crate::record::FileRecord::loaded_modules).
+    pub loaded_modules: Vec<u32>,
     /// What its import declarations bind.
     pub imports: Vec<ImportBinding>,
     /// Its classes with a name, in the order of the text.
@@ -255,6 +257,7 @@ impl<'f, 'a> Names<'f, 'a> {
             block: None,
             is_declaration_file,
             modules: Vec::new(),
+            loaded_modules: Vec::new(),
             imports: Vec::new(),
             class_places: class_places.collect(),
             classes,
@@ -289,6 +292,9 @@ impl<'f, 'a> Names<'f, 'a> {
         match statement {
             Statement::ImportDeclaration(import) => {
                 let module = self.add_module(import.source.value.as_str());
+                if !is_type_only_import(import, self.file.text) {
+                    self.loaded_modules.extend(module);
+                }
                 for specifier in import.specifiers.iter().flatten() {
                     let (local, imported, is_type_only) = match specifier {
                         ImportDeclarationSpecifier::ImportSpecifier(import) => {
@@ -307,11 +313,14 @@ impl<'f, 'a> Names<'f, 'a> {
                     self.add_import(local.name.as_str(), module, imported, is_type_only);
                 }
             }
+            // Whether it is `export type` makes no difference to ngtsc.
             Statement::ExportFromDeclaration(export) => {
-                self.add_module(export.source.value.as_str());
+                let module = self.add_module(export.source.value.as_str());
+                self.loaded_modules.extend(module);
             }
             Statement::ExportAllDeclaration(export) => {
-                self.add_module(export.source.value.as_str());
+                let module = self.add_module(export.source.value.as_str());
+                self.loaded_modules.extend(module);
             }
             Statement::TSImportEqualsDeclaration(import) => self.read_require(import),
             Statement::ExportDeclaration(export) => {
@@ -1012,6 +1021,31 @@ pub(super) fn path_to_binding<'a>(
         next = Some(inner);
     }
     path
+}
+
+/// Whether ngtsc takes an import for one of types only (`isTypeOnlyImportClause`): if it is one, and
+/// if none of the names in braces is that of a value, also with a default import before them.
+fn is_type_only_import(import: &ImportDeclaration<'_>, text: &str) -> bool {
+    let Some(specifiers) = &import.specifiers else { return false };
+    let mut has_names = false;
+    for specifier in specifiers {
+        if let ImportDeclarationSpecifier::ImportSpecifier(name) = specifier {
+            if !name.import_kind.is_type() && !import.import_kind.is_type() {
+                return false;
+            }
+            has_names = true;
+        }
+    }
+    let has_no_name = || match specifiers.as_slice() {
+        [] => true,
+        // `import value, {} from` has the same specifiers as `import value from`.
+        [ImportDeclarationSpecifier::ImportDefaultSpecifier(value)] => {
+            let rest = text.get(value.span.end as usize..import.source.span.start as usize);
+            rest.is_some_and(|rest| rest.trim_start().starts_with(','))
+        }
+        _ => false,
+    };
+    import.import_kind.is_type() || has_names || has_no_name()
 }
 
 /// Whether a namespace has a value (`getModuleInstanceState`). One that only has types is none.

@@ -5,10 +5,10 @@
 //! the file of the NgModule then sets what the component uses. A library cannot be compiled like
 //! that (`compilationMode: 'partial'`), so it is an error there.
 
-use rustc_hash::{FxHashMap, FxHashSet};
+use rustc_hash::FxHashSet;
 
 use super::errors::ClassKind;
-use super::{ComponentScope, EmitInto, Emitted, ImportFlags, Registry};
+use super::{EmitInto, Emitted, ImportFlags, Registry};
 use crate::diagnostics::{Diagnostic, RelatedInformation};
 use crate::ids::{ClassId, FileId};
 use crate::reference::{Owner, Reference};
@@ -18,50 +18,123 @@ const IMPORT_CYCLE_DETECTED: u32 = 3003;
 /// An import that the compiled file of a component needs for something that its template uses.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct NeededImport {
-    /// The directive or pipe.
+    /// The directive or pipe, or an NgModule that a standalone component imports.
     class: ClassId,
     /// The file that it is imported from.
     file: FileId,
 }
 
-/// The import graph of the program, with the imports that the compiled files of components add.
-struct ImportGraph<'r, 'p> {
+/// The import graph of the program, with the imports that the compiled files of components add, and
+/// the answers of upstream's `CycleAnalyzer`.
+///
+/// The answers are not always right. While upstream looks at a file, it takes it for one that leads
+/// to no cycle. If another file is only seen from there, it keeps an answer that was made from this.
+/// Which files are in an error thus depends on the order of the questions, and that is the one of
+/// upstream here.
+struct CycleAnalyzer<'r, 'p> {
     registry: &'r Registry<'p>,
-    imports: FxHashMap<FileId, Vec<FileId>>,
+    /// By the id of the file.
+    files: Vec<FileNode>,
+    /// The file for which the current answers are.
+    from: Option<FileId>,
+    /// How often the answers have been thrown away.
+    round: u32,
 }
 
-impl ImportGraph<'_, '_> {
+/// A file in the import graph.
+#[derive(Clone, Default)]
+struct FileNode {
+    /// What it imports, once that is known.
+    imports: Option<Vec<FileId>>,
+    /// Whether an import of it makes a cycle, and the round in which that was found.
+    answer: (u32, bool),
+}
+
+impl<'r, 'p> CycleAnalyzer<'r, 'p> {
+    fn new(registry: &'r Registry<'p>) -> Self {
+        Self { registry, files: Vec::new(), from: None, round: 0 }
+    }
+
+    fn node(&mut self, file: FileId) -> &mut FileNode {
+        let place = file.0 as usize;
+        if place >= self.files.len() {
+            self.files.resize(place + 1, FileNode::default());
+        }
+        &mut self.files[place]
+    }
+
     /// `ImportGraph.importsOf`
     fn imports_of(&mut self, file: FileId) -> &mut Vec<FileId> {
         let registry = self.registry;
-        self.imports.entry(file).or_insert_with(|| scan_imports(registry, file))
+        self.node(file).imports.get_or_insert_with(|| scan_imports(registry, file))
     }
 
     /// `ImportGraph.findPath`: the shortest way from a file to another one.
     fn find_path(&mut self, start: FileId, end: FileId) -> Option<Vec<FileId>> {
-        let mut parents = FxHashMap::default();
-        let mut level = vec![start];
-        while !level.is_empty() {
-            let mut next = Vec::new();
-            for current in level {
-                if current == end {
-                    let mut path = vec![end];
-                    while let Some(&parent) = path.last().and_then(|file| parents.get(file)) {
-                        path.push(parent);
-                    }
-                    path.reverse();
-                    return Some(path);
+        // Each file with the place of the one that it was found from.
+        let mut found = vec![(start, 0)];
+        let mut known = FxHashSet::from_iter([start]);
+        let mut place = 0;
+        while let Some(&(current, _)) = found.get(place) {
+            if current == end {
+                let mut path = vec![end];
+                while place > 0 {
+                    place = found[place].1;
+                    path.push(found[place].0);
                 }
-                for &imported in &*self.imports_of(current) {
-                    if imported != start && !parents.contains_key(&imported) {
-                        parents.insert(imported, current);
-                        next.push(imported);
-                    }
-                }
+                path.reverse();
+                return Some(path);
             }
-            level = next;
+            let imports = self.imports_of(current).iter();
+            found.extend(imports.filter(|file| known.insert(**file)).map(|file| (*file, place)));
+            place += 1;
         }
         None
+    }
+
+    /// `CycleAnalyzer.wouldCreateCycle`: whether `from` can be reached from a file, so that an import
+    /// of it makes a cycle.
+    fn would_create_cycle(&mut self, from: FileId, file: FileId) -> bool {
+        // The answers are kept for the next component, if nothing was added to the graph.
+        if self.from != Some(from) {
+            self.from = Some(from);
+            self.round += 1;
+        }
+        let round = self.round;
+        // The files on the way, and how many of its imports each has asked.
+        let mut path: Vec<(FileId, usize)> = Vec::new();
+        let mut file = file;
+        loop {
+            let node = self.node(file);
+            let is_known = node.answer.0 == round;
+            if file == from || is_known && node.answer.1 {
+                path.iter().for_each(|&(file, _)| self.node(file).answer = (round, true));
+                return true;
+            }
+            if !is_known {
+                node.answer = (round, false);
+                path.push((file, 0));
+            }
+            file = loop {
+                let Some((importer, asked)) = path.last_mut() else { return false };
+                if let Some(&imported) = self.imports_of(*importer).get(*asked) {
+                    *asked += 1;
+                    break imported;
+                }
+                path.pop();
+            };
+        }
+    }
+
+    /// `CycleAnalyzer.recordSyntheticImport`
+    fn record_import(&mut self, from: FileId, file: FileId) {
+        self.from = None;
+        let record = self.registry.project().record(file);
+        let is_source = record.is_some_and(|record| !record.is_declaration_file);
+        let imports = self.imports_of(from);
+        if is_source && !imports.contains(&file) {
+            imports.push(file);
+        }
     }
 }
 
@@ -70,20 +143,9 @@ fn scan_imports(registry: &Registry<'_>, file: FileId) -> Vec<FileId> {
     let project = registry.project();
     let Some(record) = project.record(file) else { return Vec::new() };
     let mut seen = FxHashSet::default();
-    (0..)
-        .zip(&record.modules)
-        .filter(|&(module, _)| {
-            let mut bindings = record.imports.iter().filter(|import| import.module == module);
-            let is_exported = || record.exports_from(module);
-            // Without a name it is imported for its side effects.
-            match bindings.next() {
-                None => true,
-                Some(first) => {
-                    !first.is_type_only || bindings.any(|it| !it.is_type_only) || is_exported()
-                }
-            }
-        })
-        .filter_map(|(module, _)| project.module(file, module))
+    let modules = record.loaded_modules.iter();
+    modules
+        .filter_map(|&module| project.module(file, module))
         .filter(|&imported| {
             let record = project.record(imported);
             record.is_some_and(|record| record.is_module && !record.is_declaration_file)
@@ -94,23 +156,14 @@ fn scan_imports(registry: &Registry<'_>, file: FileId) -> Vec<FileId> {
 
 impl<'p> Registry<'p> {
     /// The imports that the compiled file of a component needs for what its template uses outside of
-    /// `@defer` blocks, of which `is_used` knows. None for a standalone component: its file has
-    /// imported all of it already.
+    /// `@defer` blocks, of which `is_used` knows. The file of a standalone component has imported
+    /// all of it already, but not always from the file that the compiled one imports it from.
     pub fn needed_imports(
         &self,
         component: ClassId,
         is_used: &dyn Fn(ClassId) -> bool,
     ) -> Vec<NeededImport> {
-        let Some(ComponentScope::NgModule(ng_module)) = self.component_scope(component) else {
-            return Vec::new();
-        };
-        let scope = self.ng_module_scope(*ng_module).and_then(|scope| scope.compilation.as_ref());
-        let dependencies = scope.into_iter().flat_map(|scope| &scope.dependencies);
-        dependencies
-            .filter(|dependency| {
-                let class = dependency.reference.class;
-                class != component && is_used(class)
-            })
+        self.used_dependencies(component, is_used)
             .filter_map(|dependency| self.needed_import(component.file, &dependency.reference))
             .collect()
     }
@@ -136,14 +189,19 @@ impl<'p> Registry<'p> {
         &self,
         components: impl IntoIterator<Item = (ClassId, &'i [NeededImport])>,
     ) -> Vec<(ClassId, Diagnostic)> {
-        let mut graph = ImportGraph { registry: self, imports: FxHashMap::default() };
+        let mut analyzer = CycleAnalyzer::new(self);
         let mut errors = Vec::new();
         for (component, needed) in components {
             let from = component.file;
             let mut related = Vec::new();
-            for import in needed {
-                let Some(path) = graph.find_path(import.file, from) else { continue };
+            // Upstream does not ask for a standalone component.
+            let asks = self.own_directive(component).is_some_and(|own| !own.is_standalone);
+            for import in needed.iter().filter(|_| asks) {
+                if !analyzer.would_create_cycle(from, import.file) {
+                    continue;
+                }
                 let Some(kind) = ClassKind::of(self, import.class) else { continue };
+                let path = analyzer.find_path(import.file, from).into_iter().flatten();
                 let path = std::iter::once(from).chain(path);
                 let path: Vec<_> = path.map(|file| self.project().path(file)).collect();
                 let record = self.class(import.class);
@@ -160,16 +218,7 @@ impl<'p> Registry<'p> {
                 related.push((kind == ClassKind::Pipe, related_information));
             }
             if related.is_empty() {
-                for import in needed {
-                    let is_source =
-                        |record: &crate::record::FileRecord| !record.is_declaration_file;
-                    let imports = graph.imports_of(from);
-                    if self.project().record(import.file).is_some_and(is_source)
-                        && !imports.contains(&import.file)
-                    {
-                        imports.push(import.file);
-                    }
-                }
+                needed.iter().for_each(|import| analyzer.record_import(from, import.file));
                 continue;
             }
             related.sort_by_key(|&(is_pipe, _)| is_pipe);

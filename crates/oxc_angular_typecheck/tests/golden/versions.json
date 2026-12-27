@@ -5338,6 +5338,84 @@
    ]
  },
  {
+  "name": "cycles of imports that a library has already",
+  "changes": [],
+  "tsconfig": "{\"compilerOptions\":{\"target\":\"es2022\",\"module\":\"es2022\",\"moduleResolution\":\"bundler\",\"strict\":true,\"noLib\":true,\"experimentalDecorators\":true,\"types\":[]},\"angularCompilerOptions\":{\"strictTemplates\":true,\"compilationMode\":\"partial\"},\"files\":[\"lib.d.ts\",\"a.ts\",\"b.ts\",\"pipe.ts\",\"main.ts\",\"before.ts\",\"after.ts\",\"list.ts\",\"items.ts\",\"item.ts\",\"module.ts\"]}",
+  "files": [
+   ["a.ts","import { Directive } from '@angular/core';\nimport { B } from './b';\nimport { Main } from './main';\n@Directive({ selector: '[a]', standalone: false }) export class A { b = B; main = Main; }\n"],
+   ["b.ts","import { Directive } from '@angular/core';\nimport { A } from './a';\n@Directive({ selector: '[b]', standalone: false }) export class B { a = () => A; }\n"],
+   ["pipe.ts","import { Pipe } from '@angular/core';\nimport { B } from './b';\n@Pipe({ name: 'c', standalone: false }) export class C { b = B; transform(value: number) { return value; } }\n"],
+   ["main.ts","import { Component } from '@angular/core';\n@Component({ selector: 'app-main', template: '<p a b></p>{{ 1 | c }}', standalone: false }) export class Main {}\n@Component({ selector: 'app-only-b', template: '<p b></p>', standalone: false }) export class OnlyB {}\n@Component({ selector: 'app-only-a', template: '<p a></p>', standalone: false }) export class OnlyA {}\n"],
+   ["before.ts","import { Component } from '@angular/core';\n@Component({ selector: 'app-before', template: '<app-list/>', standalone: false }) export class Before {}\n"],
+   ["after.ts","import { Component } from '@angular/core';\nimport './list';\n@Component({ selector: 'app-after', template: '<app-list/>', standalone: false }) export class After {}\n"],
+   ["list.ts","import { Component } from '@angular/core';\nimport { ITEMS } from './items';\n@Component({ selector: 'app-list', template: '<app-item/>', imports: [ITEMS], standalone: true }) export class List {}\n"],
+   ["items.ts","import { Item } from './item';\nexport const ITEMS = [Item] as const;\n"],
+   ["item.ts","import { Component } from '@angular/core';\nimport './before';\nimport './after';\n@Component({ selector: 'app-item', template: '', standalone: true }) export class Item {}\n"],
+   ["module.ts","import { NgModule } from '@angular/core';\nimport { A } from './a';\nimport { After } from './after';\nimport { B } from './b';\nimport { Before } from './before';\nimport { List } from './list';\nimport { Main, OnlyA, OnlyB } from './main';\nimport { C } from './pipe';\n@NgModule({ declarations: [C, A, B, Main, OnlyB, OnlyA, Before, After], imports: [List] }) export class Module {}\n"]
+  ],
+  "reports": [
+    {
+     "from": "19.0.5",
+     "to": "22.0.8",
+     "diagnostics": [
+      {"code":"NG3003","category":"Error","file":"/main.ts","span":[43,112],"message":"One or more import cycles would need to be created to compile this component, which is not supported by the current compiler configuration.","related":[{"code":0,"category":"Message","file":"/a.ts","span":[99,89],"message":"The directive 'A' is used in the template but importing it would create a cycle: /main.ts -> /a.ts -> /main.ts"}]},
+      {"code":"NG3003","category":"Error","file":"/main.ts","span":[259,102],"message":"One or more import cycles would need to be created to compile this component, which is not supported by the current compiler configuration.","related":[{"code":0,"category":"Message","file":"/a.ts","span":[99,89],"message":"The directive 'A' is used in the template but importing it would create a cycle: /main.ts -> /a.ts -> /main.ts"}]},
+      {"code":"NG3003","category":"Error","file":"/before.ts","span":[43,105],"message":"One or more import cycles would need to be created to compile this component, which is not supported by the current compiler configuration.","related":[{"code":0,"category":"Message","file":"/list.ts","span":[76,118],"message":"The component 'List' is used in the template but importing it would create a cycle: /before.ts -> /list.ts -> /items.ts -> /item.ts -> /before.ts"}]},
+      {"code":"NG3003","category":"Error","file":"/after.ts","span":[60,103],"message":"One or more import cycles would need to be created to compile this component, which is not supported by the current compiler configuration.","related":[{"code":0,"category":"Message","file":"/list.ts","span":[76,118],"message":"The component 'List' is used in the template but importing it would create a cycle: /after.ts -> /list.ts -> /item.ts -> /after.ts"}]}
+     ]
+    },
+    {
+     "from": "22.1.8",
+     "to": "22.3.4",
+     "diagnostics": [
+      {"code":"NG3003","category":"Error","file":"/main.ts","span":[43,112],"message":"One or more import cycles would need to be created to compile this component, which is not supported by the current compiler configuration. Find more at https://next.angular.dev/errors/NG3003","related":[{"code":0,"category":"Message","file":"/a.ts","span":[99,89],"message":"The directive 'A' is used in the template but importing it would create a cycle: /main.ts -> /a.ts -> /main.ts"}]},
+      {"code":"NG3003","category":"Error","file":"/main.ts","span":[259,102],"message":"One or more import cycles would need to be created to compile this component, which is not supported by the current compiler configuration. Find more at https://next.angular.dev/errors/NG3003","related":[{"code":0,"category":"Message","file":"/a.ts","span":[99,89],"message":"The directive 'A' is used in the template but importing it would create a cycle: /main.ts -> /a.ts -> /main.ts"}]},
+      {"code":"NG3003","category":"Error","file":"/before.ts","span":[43,105],"message":"One or more import cycles would need to be created to compile this component, which is not supported by the current compiler configuration. Find more at https://next.angular.dev/errors/NG3003","related":[{"code":0,"category":"Message","file":"/list.ts","span":[76,118],"message":"The component 'List' is used in the template but importing it would create a cycle: /before.ts -> /list.ts -> /items.ts -> /item.ts -> /before.ts"}]},
+      {"code":"NG3003","category":"Error","file":"/after.ts","span":[60,103],"message":"One or more import cycles would need to be created to compile this component, which is not supported by the current compiler configuration. Find more at https://next.angular.dev/errors/NG3003","related":[{"code":0,"category":"Message","file":"/list.ts","span":[76,118],"message":"The component 'List' is used in the template but importing it would create a cycle: /after.ts -> /list.ts -> /item.ts -> /after.ts"}]}
+     ]
+    }
+   ]
+ },
+ {
+  "name": "imports that are part of a cycle and others",
+  "changes": [],
+  "tsconfig": "{\"compilerOptions\":{\"target\":\"es2022\",\"module\":\"es2022\",\"moduleResolution\":\"bundler\",\"strict\":true,\"noLib\":true,\"experimentalDecorators\":true,\"types\":[]},\"angularCompilerOptions\":{\"strictTemplates\":true,\"compilationMode\":\"partial\"},\"files\":[\"lib.d.ts\",\"main.ts\",\"typeOnly.ts\",\"typeOnlyName.ts\",\"typeOnlyNameAfterDefault.ts\",\"noName.ts\",\"noNameAfterDefault.ts\",\"onlyDefault.ts\",\"sideEffects.ts\",\"exportedType.ts\",\"exportedTypeOnlyName.ts\",\"exportedTypes.ts\",\"exportedNothing.ts\",\"typeFirst.ts\",\"one.ts\",\"two.ts\",\"module.ts\"]}",
+  "files": [
+   ["main.ts","import { Component } from '@angular/core';\n@Component({ selector: 'app-main', template: '<p typeOnly typeOnlyName typeOnlyNameAfterDefault noName noNameAfterDefault onlyDefault sideEffects exportedType exportedTypeOnlyName exportedTypes exportedNothing typeFirst></p>', standalone: false }) export class Main {}\nexport default 1;\n"],
+   ["typeOnly.ts","import { Directive } from '@angular/core';\nimport type { Main } from './main';\n@Directive({ selector: '[typeOnly]', standalone: false }) export class typeOnly {}\n"],
+   ["typeOnlyName.ts","import { Directive } from '@angular/core';\nimport { type Main } from './main';\n@Directive({ selector: '[typeOnlyName]', standalone: false }) export class typeOnlyName {}\n"],
+   ["typeOnlyNameAfterDefault.ts","import { Directive } from '@angular/core';\nimport main, { type Main } from './main';\n@Directive({ selector: '[typeOnlyNameAfterDefault]', standalone: false }) export class typeOnlyNameAfterDefault {}\n"],
+   ["noName.ts","import { Directive } from '@angular/core';\nimport {} from './main';\n@Directive({ selector: '[noName]', standalone: false }) export class noName {}\n"],
+   ["noNameAfterDefault.ts","import { Directive } from '@angular/core';\nimport main, {} from './main';\n@Directive({ selector: '[noNameAfterDefault]', standalone: false }) export class noNameAfterDefault {}\n"],
+   ["onlyDefault.ts","import { Directive } from '@angular/core';\nimport main from './main';\n@Directive({ selector: '[onlyDefault]', standalone: false }) export class onlyDefault {}\n"],
+   ["sideEffects.ts","import { Directive } from '@angular/core';\nimport './main';\n@Directive({ selector: '[sideEffects]', standalone: false }) export class sideEffects {}\n"],
+   ["exportedType.ts","import { Directive } from '@angular/core';\nexport type { Main } from './main';\n@Directive({ selector: '[exportedType]', standalone: false }) export class exportedType {}\n"],
+   ["exportedTypeOnlyName.ts","import { Directive } from '@angular/core';\nexport { type Main } from './main';\n@Directive({ selector: '[exportedTypeOnlyName]', standalone: false }) export class exportedTypeOnlyName {}\n"],
+   ["exportedTypes.ts","import { Directive } from '@angular/core';\nexport type * from './main';\n@Directive({ selector: '[exportedTypes]', standalone: false }) export class exportedTypes {}\n"],
+   ["exportedNothing.ts","import { Directive } from '@angular/core';\nexport {} from './main';\n@Directive({ selector: '[exportedNothing]', standalone: false }) export class exportedNothing {}\n"],
+   ["typeFirst.ts","import { Directive } from '@angular/core';\nimport type { Two } from './two';\nimport './one';\nimport './two';\n@Directive({ selector: '[typeFirst]', standalone: false }) export class typeFirst {}\n"],
+   ["one.ts","import './main';\n"],
+   ["two.ts","import './main';\nexport interface Two {}\n"],
+   ["module.ts","import { NgModule } from '@angular/core';\nimport { Main } from './main';\nimport { typeOnly } from './typeOnly';\nimport { typeOnlyName } from './typeOnlyName';\nimport { typeOnlyNameAfterDefault } from './typeOnlyNameAfterDefault';\nimport { noName } from './noName';\nimport { noNameAfterDefault } from './noNameAfterDefault';\nimport { onlyDefault } from './onlyDefault';\nimport { sideEffects } from './sideEffects';\nimport { exportedType } from './exportedType';\nimport { exportedTypeOnlyName } from './exportedTypeOnlyName';\nimport { exportedTypes } from './exportedTypes';\nimport { exportedNothing } from './exportedNothing';\nimport { typeFirst } from './typeFirst';\n@NgModule({ declarations: [Main, typeOnly, typeOnlyName, typeOnlyNameAfterDefault, noName, noNameAfterDefault, onlyDefault, sideEffects, exportedType, exportedTypeOnlyName, exportedTypes, exportedNothing, typeFirst] }) export class Module {}\n"]
+  ],
+  "reports": [
+    {
+     "from": "19.0.5",
+     "to": "22.0.8",
+     "diagnostics": [
+      {"code":"NG3003","category":"Error","file":"/main.ts","span":[43,268],"message":"One or more import cycles would need to be created to compile this component, which is not supported by the current compiler configuration.","related":[{"code":0,"category":"Message","file":"/onlyDefault.ts","span":[70,88],"message":"The directive 'onlyDefault' is used in the template but importing it would create a cycle: /main.ts -> /onlyDefault.ts -> /main.ts"},{"code":0,"category":"Message","file":"/sideEffects.ts","span":[60,88],"message":"The directive 'sideEffects' is used in the template but importing it would create a cycle: /main.ts -> /sideEffects.ts -> /main.ts"},{"code":0,"category":"Message","file":"/exportedType.ts","span":[79,90],"message":"The directive 'exportedType' is used in the template but importing it would create a cycle: /main.ts -> /exportedType.ts -> /main.ts"},{"code":0,"category":"Message","file":"/exportedTypeOnlyName.ts","span":[79,106],"message":"The directive 'exportedTypeOnlyName' is used in the template but importing it would create a cycle: /main.ts -> /exportedTypeOnlyName.ts -> /main.ts"},{"code":0,"category":"Message","file":"/exportedTypes.ts","span":[72,92],"message":"The directive 'exportedTypes' is used in the template but importing it would create a cycle: /main.ts -> /exportedTypes.ts -> /main.ts"},{"code":0,"category":"Message","file":"/exportedNothing.ts","span":[68,96],"message":"The directive 'exportedNothing' is used in the template but importing it would create a cycle: /main.ts -> /exportedNothing.ts -> /main.ts"},{"code":0,"category":"Message","file":"/typeFirst.ts","span":[109,84],"message":"The directive 'typeFirst' is used in the template but importing it would create a cycle: /main.ts -> /typeFirst.ts -> /one.ts -> /main.ts"}]}
+     ]
+    },
+    {
+     "from": "22.1.8",
+     "to": "22.3.4",
+     "diagnostics": [
+      {"code":"NG3003","category":"Error","file":"/main.ts","span":[43,268],"message":"One or more import cycles would need to be created to compile this component, which is not supported by the current compiler configuration. Find more at https://next.angular.dev/errors/NG3003","related":[{"code":0,"category":"Message","file":"/onlyDefault.ts","span":[70,88],"message":"The directive 'onlyDefault' is used in the template but importing it would create a cycle: /main.ts -> /onlyDefault.ts -> /main.ts"},{"code":0,"category":"Message","file":"/sideEffects.ts","span":[60,88],"message":"The directive 'sideEffects' is used in the template but importing it would create a cycle: /main.ts -> /sideEffects.ts -> /main.ts"},{"code":0,"category":"Message","file":"/exportedType.ts","span":[79,90],"message":"The directive 'exportedType' is used in the template but importing it would create a cycle: /main.ts -> /exportedType.ts -> /main.ts"},{"code":0,"category":"Message","file":"/exportedTypeOnlyName.ts","span":[79,106],"message":"The directive 'exportedTypeOnlyName' is used in the template but importing it would create a cycle: /main.ts -> /exportedTypeOnlyName.ts -> /main.ts"},{"code":0,"category":"Message","file":"/exportedTypes.ts","span":[72,92],"message":"The directive 'exportedTypes' is used in the template but importing it would create a cycle: /main.ts -> /exportedTypes.ts -> /main.ts"},{"code":0,"category":"Message","file":"/exportedNothing.ts","span":[68,96],"message":"The directive 'exportedNothing' is used in the template but importing it would create a cycle: /main.ts -> /exportedNothing.ts -> /main.ts"},{"code":0,"category":"Message","file":"/typeFirst.ts","span":[109,84],"message":"The directive 'typeFirst' is used in the template but importing it would create a cycle: /main.ts -> /typeFirst.ts -> /one.ts -> /main.ts"}]}
+     ]
+    }
+   ]
+ },
+ {
   "name": "control flow directives next to other directives",
   "changes": ["DirectivesOfTemplates"],
   "tsconfig": "{\"compilerOptions\":{\"target\":\"es2022\",\"module\":\"es2022\",\"moduleResolution\":\"bundler\",\"strict\":true,\"noLib\":true,\"experimentalDecorators\":true,\"types\":[]},\"angularCompilerOptions\":{\"strictTemplates\":true,\"extendedDiagnostics\":{\"defaultCategory\":\"warning\"}},\"files\":[\"lib.d.ts\",\"main.ts\"]}",
