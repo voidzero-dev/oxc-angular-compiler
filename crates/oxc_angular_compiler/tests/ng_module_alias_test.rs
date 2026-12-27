@@ -302,6 +302,42 @@ fn an_entry_that_cannot_be_read_is_a_warning_in_partial_mode() {
     }
 }
 
+/// What is listed as one class can well be right. Only what is left out makes the declaration file
+/// of a library wrong in any case.
+#[test]
+fn the_warning_tells_whether_the_entry_is_listed() {
+    let dir = project();
+    let is_listed = "The declaration file lists it as one class.";
+    let is_left_out = "The declaration file does not list the classes that it gives.";
+    for (imports, help, types) in [
+        ("[Unknown]", is_listed, "[typeofi1.Unknown]"),
+        ("[Renamed]", is_listed, "[typeofi1.Other]"),
+        ("[Default]", is_listed, "[typeofi1.default]"),
+        ("[forwardRef(() => Unknown)]", is_listed, "[typeofi1.Unknown]"),
+        ("[Unknown.forRoot()]", is_listed, "[typeofi1.Unknown]"),
+        ("Unknown", is_left_out, "never"),
+        ("[...Unknown]", is_left_out, "never"),
+        ("[Unknown.a]", is_left_out, "never"),
+        ("[ns.Unknown]", is_left_out, "never"),
+        // No declaration file has this constant.
+        ("[LIST]", is_left_out, "[typeofLIST]"),
+    ] {
+        let source = format!(
+            "import {{ NgModule, forwardRef }} from '@angular/core';\nimport Default, {{ Unknown, \
+             Other as Renamed }} from 'not-installed';\nimport * as ns from \
+             'not-installed';\nconst LIST = [Unknown];\n@NgModule({{ imports: {imports} }}) export \
+             class M {{}}\n"
+        );
+        let result =
+            transform(&write(&dir, "src/m.ts", &source), &source, CompilationMode::Partial);
+        let [warning] = &result.diagnostics[..] else { panic!("{:?}", result.diagnostics) };
+        assert_eq!(warning.help.as_deref(), Some(help), "{imports}");
+        let [members] = &result.dts_declarations[..] else { panic!("{imports}") };
+        let found = list(&members.members, "ɵɵNgModuleDeclaration<M,never,", ",never>", &[]);
+        assert_eq!(found, types, "{imports}");
+    }
+}
+
 /// A path is no URL: TypeScript finds the file.
 #[test]
 fn a_path_can_have_a_number_sign() {

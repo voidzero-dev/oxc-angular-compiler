@@ -8193,6 +8193,7 @@ fn transform_angular_file_aot(
                                             &class_name,
                                             source,
                                             string_consts.reads_imports(),
+                                            import_map,
                                         ));
                                     }
                                     use crate::ng_module::module_with_providers::ListKey;
@@ -9028,13 +9029,14 @@ fn resolve_ng_module_lists<'a>(
 }
 
 /// A warning for each entry in the lists of the NgModule `class_name` that could not be read: its
-/// declaration file does not list what it gives. Without `reads_files`, that isn't said of a name
-/// that the file imports: it is mostly a class.
+/// declaration file does not list what it gives. A name that the file imports is mostly a class,
+/// and listed as one. Without `reads_files`, there is no warning for a name.
 fn unread_entry_warnings<'s>(
     lists: &'s crate::ng_module::module_with_providers::ModuleLists,
     class_name: &'s str,
     source: &'s str,
     reads_files: bool,
+    import_map: &'s ImportMap<'_>,
 ) -> impl Iterator<Item = OxcDiagnostic> + 's {
     use crate::ng_module::module_with_providers::ListKey;
     let fields = [
@@ -9043,12 +9045,21 @@ fn unread_entry_warnings<'s>(
         (ListKey::Exports, "exports"),
     ];
     fields.into_iter().flat_map(move |(key, field)| {
-        lists.unread(key, reads_files).map(move |span| {
+        let unread = lists.unread(key).filter(move |(_, name)| reads_files || name.is_none());
+        unread.map(move |(span, name)| {
             let entry = shortened(span.source_text(source));
+            let is_listed = name.is_some_and(|name| {
+                let import = import_map.get(&Ident::from(name));
+                import.is_some_and(|import| import.is_named_import && !import.is_type_only)
+            });
             OxcDiagnostic::warn(format!(
                 "Could not read what '{entry}' in '@NgModule.{field}' of '{class_name}' is."
             ))
-            .with_help("The declaration file does not list the classes that it gives.")
+            .with_help(if is_listed {
+                "The declaration file lists it as one class."
+            } else {
+                "The declaration file does not list the classes that it gives."
+            })
             .with_label(span)
         })
     })

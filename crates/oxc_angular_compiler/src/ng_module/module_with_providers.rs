@@ -876,13 +876,13 @@ impl ModuleLists {
         self.lists[key as usize].iter().all(|entry| entry.refs.is_some())
     }
 
-    /// Where the entries of the `key` list are that a declaration file can't list, or only as the
-    /// one class they name: they weren't read. `names`: whether such a name counts too.
-    pub fn unread(&self, key: ListKey, names: bool) -> impl Iterator<Item = Span> + '_ {
+    /// Where the entries of the `key` list are that weren't read, each with the name of the one
+    /// class that it is listed as.
+    pub fn unread(&self, key: ListKey) -> impl Iterator<Item = (Span, Option<&str>)> + '_ {
         let entries = self.lists[key as usize].iter();
         entries
-            .filter(move |entry| entry.refs.is_none() && (names || entry.fallback.is_none()))
-            .map(|entry| entry.span)
+            .filter(|entry| entry.refs.is_none())
+            .map(|entry| (entry.span, entry.fallback.as_deref()))
     }
 
     /// The `.d.ts` type reference of each class of the `key` list, read

@@ -726,8 +726,8 @@ adds itself to files it has compiled before.
 
 What `imports` names has to be readable from its source or declaration file.
 Oxc warns about an entry that it can't read, and lists it as one directive. The
-types of an NgModule leave out an entry of its lists that can't be read, with a
-warning, too.
+types of an NgModule list an imported name that can't be read as one class, and
+leave out any other entry that can't be, with a warning, too.
 
 The plugin does **not** generate the base `.d.ts` itself — a declaration
 generator must write them. Like ngtsc, the plugin then adds to each
@@ -852,8 +852,9 @@ await augmentDeclarations({
 ```
 
 The result lists the files it changed (`written`), the ones it paired with a
-source (`matched`), and the compiler errors (`errors`); the declaration file
-of a source with errors is left as it was. A second run changes nothing. With
+source (`matched`), and the compiler errors (`errors`), also for an entry that
+the types of an NgModule leave out; the declaration file of a source with errors
+is left as it was. A second run changes nothing. With
 `tsconfig` and no `sources`, a file that an incremental `tsc` run did not
 write again gets fresh members (a selector held in another file, say), and
 `missing` lists the files `tsc` would write that are not there. With
