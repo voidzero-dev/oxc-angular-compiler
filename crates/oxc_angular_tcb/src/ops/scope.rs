@@ -18,7 +18,7 @@ use rustc_hash::FxHashMap;
 use super::base::{AnyOp, QueuedOp};
 use super::bindings::{Claimed, inputs_of, outputs_of};
 use super::boundary::TcbBoundaryOp;
-use super::codegen::{TcbExpr, TcbIdentifier};
+use super::codegen::{Guard, TcbExpr, TcbIdentifier, push_guards};
 use super::completions::TcbComponentContextCompletionOp;
 use super::content_projection::TcbControlFlowContentProjectionOp;
 use super::context::{Context, TcbDirectives, TcbReferenceTarget};
@@ -44,6 +44,7 @@ use super::switch_block::TcbSwitchOp;
 use super::template::{TcbTemplateBodyOp, TcbTemplateContextOp};
 use super::variables::{TcbBlockImplicitVariableOp, TcbBlockVariableOp, TcbTemplateVariableOp};
 use crate::api::{AddedTypeCtor, DiagnosticSeverity, TcbDirectiveMetadata};
+use crate::expression::Precedence;
 use crate::oob::NamedDependencyNode;
 
 /// Local scope within the type check block for a particular template.
@@ -72,8 +73,8 @@ pub(crate) struct OpIndex {
 /// What a [`Scope`] has.
 pub(crate) struct ScopeData<'t, 'a> {
     parent: Option<Scope>,
-    /// The printed guard.
-    guard: Option<String>,
+    /// The guard.
+    guard: Option<Guard>,
     /// A queue of operations which need to be performed to generate the TCB code for this scope.
     ///
     /// This can contain either an operation which has yet to be executed, or the memoized result of
@@ -116,7 +117,7 @@ impl Scope {
         parent_scope: Option<Scope>,
         scoped_node: Option<ScopedNode<'t, 'a>>,
         children: &'t [R3Node<'a>],
-        guard: Option<String>,
+        guard: Option<Guard>,
     ) -> Scope {
         let scope = Self(offset(tcb.scopes.len()));
         tcb.scopes.push(ScopeData {
@@ -307,9 +308,9 @@ impl Scope {
         std::mem::take(&mut self.data(tcb).statements)
     }
 
-    /// The printed guard of the scope, without those of parent scopes.
-    pub(crate) fn guard<'c>(self, tcb: &'c Context<'_, '_, '_>) -> Option<&'c str> {
-        tcb.scopes[self.0 as usize].guard.as_deref()
+    /// The guard of the scope, without those of parent scopes.
+    pub(crate) fn guard<'c>(self, tcb: &'c Context<'_, '_, '_>) -> Option<&'c Guard> {
+        tcb.scopes[self.0 as usize].guard.as_ref()
     }
 
     /// Appends an expression of all template guards that apply to this scope to `out`, including
@@ -324,17 +325,9 @@ impl Scope {
         }
         // It is important that the parent guard is used as left operand, given that it may provide
         // narrowing that is required for this scope's guard to be valid.
-        let Some(outermost) = guards.pop() else { return false };
-        for _ in &guards {
-            out.push('(');
-        }
-        out.push_str(outermost);
-        for guard in guards.iter().rev() {
-            out.push_str(") && (");
-            out.push_str(guard);
-            out.push(')');
-        }
-        true
+        let guards_from_outside = guards.iter().rev().copied();
+        push_guards(out, guards_from_outside, Precedence::And, tcb.config.changes);
+        !guards.is_empty()
     }
 
     /// Returns whether a `@let` declaration is defined locally within the current scope.

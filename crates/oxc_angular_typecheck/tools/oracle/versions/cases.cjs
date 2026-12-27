@@ -1803,6 +1803,27 @@ const GROUPS = [group(Later)];
     ),
   },
   {
+    name: 'conditions with constants around listeners',
+    changes: ['OperandsAsText'],
+    files: main(
+      `@if ({}) { <b (click)="0"></b> } @else if (a) { <b (click)="0"></b> }
+@if ({}) {} @else if (a === 1) { <b (click)="0"></b> } @else if (a || b) { <b (click)="0"></b> }
+@if ({}) {} @else if (n ?? a) { <b (click)="0"></b> }
+@if (a) { @if ({}) { <b (click)="0"></b> } }
+@if (a) { @if ({} && b) { <b (click)="0"></b> } }
+@if (a) { @if ({}; as c) { <b (click)="c"></b> } }
+@if ({} || a) { @if (b) { <b (click)="0"></b> } }
+@if ({}) { @switch (a) { @case (1) { <b (click)="0"></b> } } }
+@if ({}) { @switch (a) { @case (1) {} @case (2) {} @default { <b (click)="0"></b> } } }
+@switch ({} && a) { @case ({} && 1) { <b (click)="0"></b> } @default { <b (click)="0"></b> } }
+@switch (a === 1) { @case (a === 2) { <b (click)="0"></b> } @default { <b (click)="0"></b> } }
+<b *ngIf="{}"><i *ngIf="a" (click)="0"></i></b>
+<b *ngIf="a"><i *ngIf="a || {}" (click)="0"></i></b>
+<b *ngIf="{} || a"><i *ngIf="a" (click)="0"></i></b>`,
+      { imports: 'NgIf', body: 'a = 1; b = 2; n: number | null = null;' },
+    ),
+  },
+  {
     name: 'an error at a later use of a variable',
     changes: ['OperandsAsText'],
     files: main(

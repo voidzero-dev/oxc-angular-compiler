@@ -5004,6 +5004,54 @@
    ]
  },
  {
+  "name": "conditions with constants around listeners",
+  "changes": ["OperandsAsText"],
+  "tsconfig": "{\"compilerOptions\":{\"target\":\"es2022\",\"module\":\"es2022\",\"moduleResolution\":\"bundler\",\"strict\":true,\"noLib\":true,\"experimentalDecorators\":true,\"types\":[]},\"angularCompilerOptions\":{\"strictTemplates\":true},\"files\":[\"lib.d.ts\",\"main.ts\"]}",
+  "files": [
+   ["main.ts","import {\n  AnimationCallbackEvent, Component, CUSTOM_ELEMENTS_SCHEMA, Directive, EventEmitter, HostListener,\n  Input, Output, Pipe, TemplateRef, input, signal,\n} from '@angular/core';\nimport { NgForOf, NgIf } from '@angular/common';\n\n@Component({\n  selector: 'app-main',\n  imports: [NgIf],\n  template: `@if ({}) { <b (click)=\"0\"></b> } @else if (a) { <b (click)=\"0\"></b> }\n@if ({}) {} @else if (a === 1) { <b (click)=\"0\"></b> } @else if (a || b) { <b (click)=\"0\"></b> }\n@if ({}) {} @else if (n ?? a) { <b (click)=\"0\"></b> }\n@if (a) { @if ({}) { <b (click)=\"0\"></b> } }\n@if (a) { @if ({} && b) { <b (click)=\"0\"></b> } }\n@if (a) { @if ({}; as c) { <b (click)=\"c\"></b> } }\n@if ({} || a) { @if (b) { <b (click)=\"0\"></b> } }\n@if ({}) { @switch (a) { @case (1) { <b (click)=\"0\"></b> } } }\n@if ({}) { @switch (a) { @case (1) {} @case (2) {} @default { <b (click)=\"0\"></b> } } }\n@switch ({} && a) { @case ({} && 1) { <b (click)=\"0\"></b> } @default { <b (click)=\"0\"></b> } }\n@switch (a === 1) { @case (a === 2) { <b (click)=\"0\"></b> } @default { <b (click)=\"0\"></b> } }\n<b *ngIf=\"{}\"><i *ngIf=\"a\" (click)=\"0\"></i></b>\n<b *ngIf=\"a\"><i *ngIf=\"a || {}\" (click)=\"0\"></i></b>\n<b *ngIf=\"{} || a\"><i *ngIf=\"a\" (click)=\"0\"></i></b>`,\n})\nexport class Main {\n  a = 1; b = 2; n: number | null = null;\n}\n"]
+  ],
+  "reports": [
+    {
+     "from": "19.0.5",
+     "to": "21.0.9",
+     "diagnostics": [
+      {"code":2872,"category":"Error","file":"/main.ts","span":[308,2],"message":"This kind of expression is always truthy."},
+      {"code":2872,"category":"Error","file":"/main.ts","span":[378,2],"message":"This kind of expression is always truthy."},
+      {"code":2872,"category":"Error","file":"/main.ts","span":[451,11],"message":"This kind of expression is always truthy."},
+      {"code":2872,"category":"Error","file":"/main.ts","span":[475,2],"message":"This kind of expression is always truthy."},
+      {"code":2872,"category":"Error","file":"/main.ts","span":[505,11],"message":"This kind of expression is always truthy."},
+      {"code":2872,"category":"Error","file":"/main.ts","span":[539,2],"message":"This kind of expression is always truthy."},
+      {"code":2872,"category":"Error","file":"/main.ts","span":[584,7],"message":"This kind of expression is always truthy."},
+      {"code":2872,"category":"Error","file":"/main.ts","span":[675,7],"message":"This kind of expression is always truthy."},
+      {"code":2872,"category":"Error","file":"/main.ts","span":[725,2],"message":"This kind of expression is always truthy."},
+      {"code":2872,"category":"Error","file":"/main.ts","span":[788,2],"message":"This kind of expression is always truthy."},
+      {"code":2872,"category":"Error","file":"/main.ts","span":[880,7],"message":"This kind of expression is always truthy."},
+      {"code":2872,"category":"Error","file":"/main.ts","span":[898,7],"message":"This kind of expression is always truthy."},
+      {"code":2872,"category":"Error","file":"/main.ts","span":[880,7],"message":"This kind of expression is always truthy."},
+      {"code":2872,"category":"Error","file":"/main.ts","span":[880,7],"message":"This kind of expression is always truthy."},
+      {"code":2872,"category":"Error","file":"/main.ts","span":[1172,7],"message":"This kind of expression is always truthy."}
+     ]
+    },
+    {
+     "from": "21.2.28",
+     "to": "22.3.4",
+     "diagnostics": [
+      {"code":2872,"category":"Error","file":"/main.ts","span":[354,11],"message":"This kind of expression is always truthy."},
+      {"code":2872,"category":"Error","file":"/main.ts","span":[409,11],"message":"This kind of expression is always truthy."},
+      {"code":2872,"category":"Error","file":"/main.ts","span":[451,11],"message":"This kind of expression is always truthy."},
+      {"code":2872,"category":"Error","file":"/main.ts","span":[505,11],"message":"This kind of expression is always truthy."},
+      {"code":2872,"category":"Error","file":"/main.ts","span":[584,7],"message":"This kind of expression is always truthy."},
+      {"code":2872,"category":"Error","file":"/main.ts","span":[675,7],"message":"This kind of expression is always truthy."},
+      {"code":2872,"category":"Error","file":"/main.ts","span":[760,11],"message":"This kind of expression is always truthy."},
+      {"code":2872,"category":"Error","file":"/main.ts","span":[848,11],"message":"This kind of expression is always truthy."},
+      {"code":2872,"category":"Error","file":"/main.ts","span":[880,7],"message":"This kind of expression is always truthy."},
+      {"code":2872,"category":"Error","file":"/main.ts","span":[898,7],"message":"This kind of expression is always truthy."},
+      {"code":2872,"category":"Error","file":"/main.ts","span":[1172,7],"message":"This kind of expression is always truthy."}
+     ]
+    }
+   ]
+ },
+ {
   "name": "an error at a later use of a variable",
   "changes": ["OperandsAsText"],
   "tsconfig": "{\"compilerOptions\":{\"target\":\"es2022\",\"module\":\"es2022\",\"moduleResolution\":\"bundler\",\"strict\":true,\"noLib\":true,\"experimentalDecorators\":true,\"types\":[]},\"angularCompilerOptions\":{\"strictTemplates\":true},\"files\":[\"lib.d.ts\",\"main.ts\"]}",

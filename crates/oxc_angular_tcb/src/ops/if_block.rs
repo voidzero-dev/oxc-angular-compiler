@@ -3,10 +3,11 @@
 use oxc_angular_compiler::ast::r3::{R3IfBlock, R3IfBlockBranch};
 
 use super::base::TcbOp;
-use super::codegen::{Comments, TcbExpr, TcbIdentifier, push_statements_block};
+use super::codegen::{Comments, Guard, TcbExpr, TcbIdentifier, push_statements_block};
 use super::context::Context;
 use super::expression::push_tcb_expression;
 use super::scope::Scope;
+use crate::expression::Precedence;
 
 /// A `TcbOp` which renders an `if` template block as a TypeScript `if` statement.
 ///
@@ -86,9 +87,9 @@ impl<'t, 'a> TcbIfBlockOp<'t, 'a> {
         tcb: &mut Context<'_, 't, 'a>,
         index: usize,
         expression_scopes: &[Scope],
-    ) -> Option<String> {
-        // Each further comparison puts those before it in parentheses.
-        let mut guard = "(".repeat(expression_scopes.len().checked_sub(1)?);
+    ) -> Option<Guard> {
+        let changes = tcb.config.changes;
+        let mut guards = Vec::with_capacity(expression_scopes.len());
 
         // Since event listeners are inside callbacks, type narrowing doesn't apply to them anymore.
         // To recreate the behavior, we generate an expression that negates all the values of the
@@ -99,30 +100,32 @@ impl<'t, 'a> TcbIfBlockOp<'t, 'a> {
         // Branches without an expression have no scope: that is the last one.
         for (at, (branch, &scope)) in self.block.branches.iter().zip(expression_scopes).enumerate()
         {
-            if at > 0 {
-                guard.push_str(") && (");
-            }
+            let mut source = String::new();
             // The expressions of the preceding branches have to be negated
             // (e.g. `expr` becomes `!(expr)`) when comparing in the guard, except
             // for the branch's own expression which is preserved as is.
             if at != index {
-                guard.push_str("!(");
+                source.push_str("!(");
             }
 
             // We need to recreate the expression and mark it to be ignored for diagnostics,
             // because it was already checked as a part of the block's condition and we don't
             // want it to produce a duplicate diagnostic.
-            let mut comments = push_condition(tcb, &mut guard, branch, scope, scope);
+            let mut comments = push_condition(tcb, &mut source, branch, scope, scope);
             comments.ignores_diagnostics = true;
-            comments.push_to(&mut guard);
-            if at != index {
-                guard.push(')');
-            }
-            if at > 0 {
-                guard.push(')');
-            }
+            comments.push_to(&mut source);
+            let precedence = if at != index {
+                source.push(')');
+                Precedence::Other
+            } else if branch.expression_alias.is_some() {
+                Precedence::And
+            } else {
+                let expression = branch.expression.as_ref();
+                expression.map_or(Precedence::Other, |it| Precedence::of(it, changes))
+            };
+            guards.push(Guard { source, precedence });
         }
-        Some(guard)
+        Guard::join(guards, Precedence::And, changes)
     }
 }
 

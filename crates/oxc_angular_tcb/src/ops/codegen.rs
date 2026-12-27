@@ -1,9 +1,10 @@
 //! Ported from `@angular/compiler`, `src/typecheck/ops/codegen.ts`.
 
+use oxc_angular_binder::changes::{Change, Changes};
 use oxc_angular_binder::offsets::SourceRange;
 
 use crate::comments::{CommentTriviaType, ExpressionIdentifier};
-use crate::expression::wrap_literal_map;
+use crate::expression::{Precedence, wrap_literal_map};
 
 /// The comments that follow the text of an expression.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -230,6 +231,71 @@ impl TcbExpr {
     ) -> Self {
         self.comments.identifier = Some((identifier, id));
         self
+    }
+}
+
+/// A printed condition that narrows types.
+#[derive(Clone, Debug)]
+pub(crate) struct Guard {
+    /// The condition with its comments.
+    pub(crate) source: String,
+    /// How it binds as an operand.
+    pub(crate) precedence: Precedence,
+}
+
+impl Guard {
+    /// Joins the guards with `operator`, if there are any.
+    pub(crate) fn join(
+        mut guards: Vec<Self>,
+        operator: Precedence,
+        changes: Changes,
+    ) -> Option<Self> {
+        if guards.len() < 2 {
+            return guards.pop();
+        }
+        let mut source = String::new();
+        push_guards(&mut source, guards.iter(), operator, changes);
+        Some(Self { source, precedence: operator })
+    }
+}
+
+/// Appends guards with `operator` between them to `out`: `((a) && (b)) && (c)`.
+///
+/// Before [`Change::OperandsAsText`], only those that need parentheses have them. The comments of
+/// the last one also belong to the whole condition if it has none: then an error at the condition
+/// is ignored.
+pub(crate) fn push_guards<'g>(
+    out: &mut String,
+    mut guards: impl ExactSizeIterator<Item = &'g Guard>,
+    operator: Precedence,
+    changes: Changes,
+) {
+    let separator = if operator == Precedence::Or { " || " } else { " && " };
+    let is_text = changes.has(Change::OperandsAsText);
+    let Some(first) = guards.next() else { return };
+    // Each further operand puts those before it in parentheses.
+    let count = if is_text {
+        guards.len()
+    } else {
+        usize::from(guards.len() > 0 && first.precedence.is_wrapped_before(operator))
+    };
+    for _ in 0..count {
+        out.push('(');
+    }
+    out.push_str(&first.source);
+    for (index, guard) in guards.enumerate() {
+        if index < count {
+            out.push(')');
+        }
+        out.push_str(separator);
+        let is_wrapped = is_text || guard.precedence.is_wrapped_behind(operator);
+        if is_wrapped {
+            out.push('(');
+        }
+        out.push_str(&guard.source);
+        if is_wrapped {
+            out.push(')');
+        }
     }
 }
 

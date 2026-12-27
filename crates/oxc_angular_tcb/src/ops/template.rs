@@ -7,13 +7,14 @@ use oxc_angular_compiler::ast::r3::{R3BoundAttribute, R3Template, R3TemplateAttr
 use super::base::TcbOp;
 use super::bindings::inputs_of;
 use super::codegen::{
-    Comments, TcbExpr, TcbIdentifier, declare_variable, push_statements_block, statement_buffer,
+    Comments, Guard, TcbExpr, TcbIdentifier, declare_variable, push_statements_block,
+    statement_buffer,
 };
 use super::context::Context;
 use super::expression::push_tcb_expression;
 use super::scope::Scope;
 use crate::api::TemplateGuardType;
-use crate::expression::is_wrapped_operand;
+use crate::expression::Precedence;
 
 /// A `TcbOp` which generates a variable for a `Template`'s context.
 ///
@@ -63,13 +64,18 @@ impl<'t, 'a> TcbOp<'t, 'a> for TcbTemplateBodyOp<'t, 'a> {
 
         // A single guard will be used on its own, but two or more will be combined into binary AND
         // expressions, which start with the last one.
-        let guard = guards.pop().map(|mut guard| {
-            for other in &guards {
-                guard.push_str(" && ");
-                guard.push_str(other);
-            }
-            guard
-        });
+        if let Some(last) = guards.pop() {
+            guards.insert(0, last);
+        }
+        let changes = tcb.config.changes;
+        let guard = if changes.has(Change::OperandsAsText) {
+            // Here upstream forgets the parentheses.
+            let sources: Vec<_> = guards.into_iter().map(|guard| guard.source).collect();
+            (!sources.is_empty())
+                .then(|| Guard { source: sources.join(" && "), precedence: Precedence::And })
+        } else {
+            Guard::join(guards, Precedence::And, changes)
+        };
 
         // Create a new Scope for the template. This constructs the list of operations for the
         // template children, as well as tracks bindings within the template.
@@ -98,7 +104,7 @@ impl<'t, 'a> TcbOp<'t, 'a> for TcbTemplateBodyOp<'t, 'a> {
             // The scope has a guard that needs to be applied, so wrap the template block into an
             // `if` statement containing the guard expression.
             block.push_str("if (");
-            block.push_str(guard);
+            block.push_str(&guard.source);
             block.push_str(") ");
         }
         block.push_str("{\n");
@@ -109,11 +115,11 @@ impl<'t, 'a> TcbOp<'t, 'a> for TcbTemplateBodyOp<'t, 'a> {
     }
 }
 
-/// Collects the printed guards of the directives on a node.
+/// Collects the guards of the directives on a node.
 fn add_directive_guards<'t, 'a>(
     tcb: &mut Context<'_, 't, 'a>,
     scope: Scope,
-    guards: &mut Vec<String>,
+    guards: &mut Vec<Guard>,
     host_node: DirectiveOwner<'t, 'a>,
 ) {
     let Some(directives) = tcb.get_directives_of_node(host_node) else { return };
@@ -155,28 +161,21 @@ fn add_directive_guards<'t, 'a>(
                 source.push_str(", ");
             }
 
-            // The expression can become an operand of `&&`.
-            let is_wrapped = guard.guard_type == TemplateGuardType::Binding
-                && is_wrapped_operand(&bound_input.value, tcb.config.changes);
-            if is_wrapped {
-                source.push('(');
-            }
-
             // The expression has already been checked in the type constructor invocation, so
             // it should be ignored when used within a template guard.
             let mut comments = push_tcb_expression(&bound_input.value, &mut source, tcb, scope);
             comments.ignores_diagnostics = true;
             comments.push_to(&mut source);
-            if is_wrapped {
-                source.push(')');
-            }
 
-            if guard.guard_type == TemplateGuardType::Invocation {
+            let precedence = if guard.guard_type == TemplateGuardType::Invocation {
                 source.push(')');
                 let span = tcb.offsets.value_text_span(bound_input);
                 Comments::of_span(span).push_to(&mut source);
-            }
-            guards.push(source);
+                Precedence::Other
+            } else {
+                Precedence::of(&bound_input.value, tcb.config.changes)
+            };
+            guards.push(Guard { source, precedence });
         }
 
         // The second kind of guard is a template context guard. This guard narrows the template
@@ -193,7 +192,7 @@ fn add_directive_guards<'t, 'a>(
             comments.ignores_diagnostics =
                 tcb.config.changes.has(Change::IgnoresTemplateContextGuards);
             comments.push_to(&mut source);
-            guards.push(source);
+            guards.push(Guard { source, precedence: Precedence::Other });
         }
     }
 }

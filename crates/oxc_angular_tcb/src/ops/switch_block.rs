@@ -2,14 +2,15 @@
 
 use std::borrow::Cow;
 
+use oxc_angular_binder::changes::Change;
 use oxc_angular_compiler::ast::r3::{R3SwitchBlock, R3SwitchBlockCaseGroup};
 
 use super::base::TcbOp;
-use super::codegen::{TcbExpr, TcbIdentifier, push_statements_block};
+use super::codegen::{Guard, TcbExpr, TcbIdentifier, push_statements_block};
 use super::context::Context;
 use super::expression::push_tcb_expression;
 use super::scope::Scope;
-use crate::expression::is_wrapped_operand;
+use crate::expression::Precedence;
 
 /// A `TcbOp` which renders a `switch` block as a TypeScript `switch` statement.
 ///
@@ -37,7 +38,10 @@ impl<'t, 'a> TcbOp<'t, 'a> for TcbSwitchOp<'t, 'a> {
         for group in &self.block.groups {
             let (children, guard) = if tcb.config.check_control_flow_bodies {
                 // TypeScript adds the parentheses before `Change::OperandsAsText`.
-                let is_wrapped = is_wrapped_operand(&self.block.expression, tcb.config.changes);
+                let changes = tcb.config.changes;
+                let is_wrapped = !changes.has(Change::OperandsAsText)
+                    && Precedence::of(&self.block.expression, changes)
+                        .is_wrapped_before(Precedence::Equality);
                 let switch_value = if is_wrapped {
                     Cow::Owned(format!("({switch_expression})"))
                 } else {
@@ -93,7 +97,7 @@ impl<'t, 'a> TcbSwitchOp<'t, 'a> {
         scope: Scope,
         group: &'t R3SwitchBlockCaseGroup<'a>,
         switch_value: &str,
-    ) -> Option<String> {
+    ) -> Option<Guard> {
         // For non-default cases, the guard needs to compare against the case value, e.g.
         // `switchExpression === caseExpression`.
         //
@@ -106,36 +110,31 @@ impl<'t, 'a> TcbSwitchOp<'t, 'a> {
         // }
         // Will produce the guard `expr !== 1 && expr !== 2`.
         let has_default = group.cases.iter().any(|case| case.expression.is_none());
-        let (operator, separator) =
-            if has_default { (" !== ", ") && (") } else { (" === ", ") || (") };
+        let (comparison, operator) =
+            if has_default { (" !== ", Precedence::And) } else { (" === ", Precedence::Or) };
         let groups = self.block.groups.iter();
         let compared = groups.filter(|current| std::ptr::eq(*current, group) != has_default);
         let cases = compared.flat_map(|group| &group.cases);
-        let expressions: Vec<_> = cases.filter_map(|case| case.expression.as_ref()).collect();
 
-        // Each further comparison puts those before it in parentheses.
-        let mut guard = "(".repeat(expressions.len().checked_sub(1)?);
-        for (index, expression) in expressions.into_iter().enumerate() {
-            if index > 0 {
-                guard.push_str(separator);
-            }
-            guard.push_str(switch_value);
-            guard.push_str(operator);
-            let is_wrapped = is_wrapped_operand(expression, tcb.config.changes);
+        let changes = tcb.config.changes;
+        let mut guards = Vec::new();
+        for expression in cases.filter_map(|case| case.expression.as_ref()) {
+            let mut source = String::from(switch_value);
+            source.push_str(comparison);
+            let is_wrapped = !changes.has(Change::OperandsAsText)
+                && Precedence::of(expression, changes).is_wrapped_behind(Precedence::Equality);
             if is_wrapped {
-                guard.push('(');
+                source.push('(');
             }
             // The expression needs to be ignored for diagnostics since it has been checked already.
-            let mut comments = push_tcb_expression(expression, &mut guard, tcb, scope);
+            let mut comments = push_tcb_expression(expression, &mut source, tcb, scope);
             comments.ignores_diagnostics = true;
-            comments.push_to(&mut guard);
+            comments.push_to(&mut source);
             if is_wrapped {
-                guard.push(')');
+                source.push(')');
             }
-            if index > 0 {
-                guard.push(')');
-            }
+            guards.push(Guard { source, precedence: Precedence::Equality });
         }
-        Some(guard)
+        Guard::join(guards, operator, changes)
     }
 }
