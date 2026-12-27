@@ -665,6 +665,27 @@ describe('watchFiles', () => {
     expect([...told].filter((name) => !/^src\/\d\.ts$/.test(name))).toEqual([])
   })
 
+  it('does not take what Windows tells of a directory for the root, which has the same name', async () => {
+    const project = createProject()
+    const listeners = new Map<string, Parameters<Watch>[2]>()
+    const watch: Watch = (directory, _options, listener) => {
+      listeners.set(directory, listener)
+      return { on() {}, close() {} }
+    }
+    const { changed } = watchFilesOf(project, undefined, { platform: 'win32', watch })
+    const tell = async (event: string, name: string) => {
+      listeners.get(project.root)!(event, name)
+      await new Promise((resolve) => setImmediate(resolve))
+    }
+    const name = basename(project.root)
+    mkdirSync(project.path(name))
+    await tell('rename', name)
+    removeAll(project.path(name))
+    await tell('change', name)
+    await tell('rename', name)
+    expect([...changed]).toEqual([])
+  })
+
   it.runIf(process.platform === 'linux')(
     'looks for changes in a directory that may not be listed any more',
     async ({ skip }) => {

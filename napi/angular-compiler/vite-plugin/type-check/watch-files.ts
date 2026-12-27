@@ -198,7 +198,7 @@ export function watchFiles(
   ) => {
     const { real, watched, entries } = directory
     if (!isRecursive || isLink) {
-      const onEvent = eventsOf(path, real, entries)
+      const onEvent = eventsOf(path, entries)
       directory.watched = watchers.start(real, stats, isRecursive, onEvent, watched)
     } else {
       // What a link here led to before.
@@ -232,14 +232,14 @@ export function watchFiles(
 
   /** What the watcher of a directory calls. */
   const eventsOf =
-    (path: string, real: string, entries: Directory['entries']): OnEvent =>
-    (event, name) => {
+    (path: string, entries: Directory['entries']): OnEvent =>
+    (event, name, isOwn) => {
       if (name === null) {
         expect(path, ALL_BELOW)
         if (!hasStamps) onLost()
         return
       }
-      if (name === basename(real)) {
+      if (isOwn) {
         // This is the directory itself, or something in it that is or was there.
         const isInner = entries.has(name) || lstatOf(join(path, name)) !== undefined
         expect(path, { isNamed: false, isDeep: extentOf(event).isDeep && !isInner })

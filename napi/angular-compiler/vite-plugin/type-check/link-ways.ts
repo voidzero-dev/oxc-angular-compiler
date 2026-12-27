@@ -59,9 +59,8 @@ export function createLinkWays(
     const { links } = place
     const name = foldCase(basename(step))
     links.set(name, (links.get(name) ?? new Map()).set(link, isEnd))
-    const onEvent: OnEvent = (event, name) => {
-      // The directory itself is named like something in it.
-      const isAll = name === null || name === basename(directory)
+    const onEvent: OnEvent = (event, name, isOwn) => {
+      const isAll = name === null || isOwn
       const found = isAll ? [...links.values()] : [links.get(foldCase(name)) ?? []]
       for (const [link, isEnd] of found.flatMap((links) => [...links])) onChange(link, isEnd, event)
     }
