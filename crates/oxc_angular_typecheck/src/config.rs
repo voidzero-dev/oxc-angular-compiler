@@ -365,11 +365,14 @@ impl Config {
             ModuleResolutionKind::CLASSIC => Some(("classic", false)),
             _ => None,
         };
+        let knows_exports = resolution.is_none() && !has_classic_resolution(options);
         if let Some(typescript) = &mut self.installed_typescript {
-            Arc::make_mut(typescript).knows_exports = resolution.is_none();
+            Arc::make_mut(typescript).knows_exports = knows_exports;
         }
         if let Some((name, migration)) = resolution {
             deprecations.add("moduleResolution", Some(name), migration);
+        }
+        if !knows_exports {
             for (name, is_set) in [
                 ("resolvePackageJsonExports", options.resolve_package_json_exports.is_true()),
                 ("resolvePackageJsonImports", options.resolve_package_json_imports.is_true()),

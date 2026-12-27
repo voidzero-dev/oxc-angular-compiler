@@ -396,6 +396,13 @@ export const values: boolean[] = [from, deep];
     customConditions: ['development'],
     ignoreDeprecations: '6.0',
   }),
+  'the module resolution of AMD with options of others': options({
+    module: 'amd',
+    resolvePackageJsonExports: true,
+    resolvePackageJsonImports: true,
+    customConditions: ['development'],
+    ignoreDeprecations: '6.0',
+  }),
   'target ES5': options(
     { target: 'es5' },
     { 'main.ts': 'export const a: Document = 1;\nexport const b = new Map<string, string>();\n' },
