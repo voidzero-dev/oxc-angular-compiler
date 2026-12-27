@@ -28,7 +28,7 @@ use super::deferred_symbols::DeferredSymbols;
 pub use super::deferred_symbols::KEPT_DEFERRED_IMPORT;
 use super::{AngularVersion, ImportInfo, ImportMap, build_import_map};
 use crate::class_metadata::entity_path;
-use crate::diagnostics::{ErrorCode, Subject};
+use crate::diagnostics::Subject;
 use crate::directive::{
     Budget, FileScope, ImportValueResolver, StrictScope, StringConsts, Value,
     angular_decorator_config, binary_operation, class_bindings, class_decorator_config,
@@ -597,7 +597,7 @@ impl<'a> FileReader<'a> {
         }
         let error = self.directive_errors(class, consts);
         if let Some(error) = error {
-            let is_listed = is_in(config, &["hostDirectives"], &error);
+            let is_listed = is_in(config, "hostDirectives", &error);
             if !is_listed {
                 analysis.add(&error, self.has_unknown.get());
                 return analysis;
@@ -632,13 +632,10 @@ impl<'a> FileReader<'a> {
             analysis.stops_at_component = found.is_fatal;
             let errors = found.errors.iter().filter(|error| error.severity == Severity::Error);
             for error in errors {
-                let is_listed = is_in(config, &["imports", "deferredImports"], error);
-                if !is_listed || error.code.number.as_deref() == Some(NOT_STANDALONE) {
-                    let before = analysis.errors.len();
-                    analysis.add(error, self.has_unknown.get());
-                    // The selector of a shadow DOM component poisons nothing.
-                    analysis.is_poisoned |= found.stops && analysis.errors.len() > before;
-                }
+                let before = analysis.errors.len();
+                analysis.add(error, self.has_unknown.get());
+                // The selector of a shadow DOM component poisons nothing.
+                analysis.is_poisoned |= found.stops && analysis.errors.len() > before;
             }
         }
         analysis
@@ -730,15 +727,11 @@ impl<'a> FileReader<'a> {
     }
 }
 
-const NOT_STANDALONE: &str = ErrorCode::ComponentNotStandalone.as_str();
-
-/// Whether an error is in one of the fields of a decorator.
-fn is_in(config: Option<&ObjectExpression<'_>>, fields: &[&str], error: &OxcDiagnostic) -> bool {
+/// Whether an error is in a field of a decorator.
+fn is_in(config: Option<&ObjectExpression<'_>>, field: &str, error: &OxcDiagnostic) -> bool {
     let Some(at) = error.labels.first().map(LabeledSpan::offset) else { return false };
-    config.is_some_and(|config| {
-        let mut values = fields.iter().filter_map(|field| config_property(config, field));
-        values.any(|value| (value.span().start..value.span().end).contains(&at))
-    })
+    let value = config.and_then(|config| config_property(config, field));
+    value.is_some_and(|value| (value.span().start..value.span().end).contains(&at))
 }
 
 /// A value of a primitive type.

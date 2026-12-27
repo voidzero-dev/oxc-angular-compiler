@@ -8,6 +8,8 @@ use std::path::Path;
 use std::sync::{Arc, Mutex, PoisonError};
 use std::thread;
 
+use oxc_angular_binder::changes::Changes;
+use oxc_angular_compiler::AngularVersion;
 use oxc_angular_project::host::Host;
 use oxc_angular_project::options::Options;
 use oxc_angular_project::project::Project;
@@ -59,6 +61,26 @@ pub fn diagnostics(options: &Options, files: &[(&str, &str)]) -> Vec<String> {
         format!("{name}: {} `{text}` {message}", error.code)
     });
     described.collect()
+}
+
+/// Before Angular 21.0.7 the error is at what is wrong in the list, which is outside of the
+/// decorator here.
+#[test]
+fn the_imports_of_a_component_are_reported_once() {
+    let text = "@Directive({selector: '[d]'}) export class D {}\n\
+                export function f({a}: any): any { return a; }\n\
+                const LIST = [D, f(1)];\n\
+                @Component({imports: LIST, template: ''}) export class A {}\n";
+    let message = "'imports' must be an array of components, directives, pipes, or NgModules.";
+    for (version, place) in
+        [("19.2.25", "f(1)"), ("20.3.36", "f(1)"), ("21.2.28", "LIST"), ("22.3.4", "LIST")]
+    {
+        let angular_version = AngularVersion::parse(version);
+        let changes = Changes::of(angular_version);
+        let options = Options { angular_version, changes, ..Options::default() };
+        let found = errors_with(&options, &[("a.ts", text)]);
+        assert_eq!(found, [format!("a.ts: 1010 `{place}` {message}")], "{version}");
+    }
 }
 
 /// Upstream does not look at `schemas` in the local compilation mode.

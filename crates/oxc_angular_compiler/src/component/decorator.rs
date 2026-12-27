@@ -997,7 +997,9 @@ pub fn component_errors<'a>(
         .into_iter()
         .find_map(|name| property(name).map(|expr| (name, expr)));
     if let Some((name, expr)) = imports {
-        if is_standalone {
+        if is_standalone && consts.checks_only() {
+            // Who has all files reads the lists itself.
+        } else if is_standalone {
             (found.errors, found.imports) =
                 component_import_errors(config, consts, angular_version);
         } else {
