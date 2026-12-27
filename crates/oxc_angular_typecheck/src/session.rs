@@ -35,7 +35,7 @@ use crate::missing_heads::with_head;
 use crate::namespace_imports::{self, Interop};
 use crate::overlay::Overlay;
 use crate::own_errors::own_errors;
-use crate::resolver::create_module_resolver;
+use crate::resolver::{References, create_module_resolver};
 use crate::seen::{Seen, SeenFs};
 use crate::source_text::SourceText;
 
@@ -351,6 +351,8 @@ struct ProgramConfig {
     changes: Changes,
     /// See [`LibraryFs`].
     typescript: Option<Arc<InstalledTypeScript>>,
+    /// See [`Config::reference_options`].
+    reference_options: Option<CompilerOptions>,
     /// See [`Config::typescript_version`].
     typescript_version: TypeScriptVersion,
     /// What `command_line` points to.
@@ -370,6 +372,7 @@ impl ProgramConfig {
             guesses_root_dir,
             given_root_dir,
             installed_typescript: typescript,
+            reference_options,
             ..
         } = config;
         let original_options = options.clone();
@@ -392,6 +395,7 @@ impl ProgramConfig {
             given_root_dir,
             changes: angular.changes,
             typescript,
+            reference_options,
             typescript_version,
             _region: region,
         }
@@ -412,8 +416,8 @@ impl Session {
         let check_files = std::collections::BTreeSet::new();
         let seen = Arc::new(Seen::new(overlay.is_case_sensitive()));
         let additions = Arc::new(Additions::new(overlay.is_case_sensitive()));
-        let host = Build::host(&config, &overlay, &additions, &cache, &seen);
-        let build = with_large_stack(|| Build::new(&config, &check_files, host));
+        let files = Build::files(&config, &overlay, &additions, &seen);
+        let build = with_large_stack(|| Build::new(&config, &check_files, &files, &cache));
         let current = Arc::new(CurrentProgram::default());
         current.set(Some(build.program));
         Self {
@@ -473,6 +477,11 @@ impl Session {
     /// The options of the configuration, without what the session has changed in them.
     pub(crate) fn options_of_config(&self) -> &CompilerOptions {
         &self.config.original_options
+    }
+
+    /// See [`Config::reference_options`].
+    pub(crate) fn reference_options(&self) -> Option<&CompilerOptions> {
+        self.config.reference_options.as_ref()
     }
 
     /// Has files read again by the next program, whatever their times say: two edits can have the
@@ -721,8 +730,12 @@ impl Session {
         changed
     }
 
+    fn files(&self) -> Arc<dyn FS> {
+        Build::files(&self.config, &self.overlay, &self.additions, &self.seen)
+    }
+
     fn compiler_host(&self) -> Arc<dyn CompilerHost> {
-        Build::host(&self.config, &self.overlay, &self.additions, &self.cache, &self.seen)
+        Build::host(&self.config, &self.files(), &self.cache)
     }
 
     /// Has to be called before the program is freed.
@@ -737,7 +750,7 @@ impl Session {
         {
             before.keep_resolutions(self.program);
         }
-        let build = Build::new(&self.config, &self.check_files, self.compiler_host());
+        let build = Build::new(&self.config, &self.check_files, &self.files(), &self.cache);
         self.free_checker();
         self.graph = OnceLock::new();
         let old = std::mem::replace(&mut self.program, build.program);
@@ -980,8 +993,21 @@ impl Build {
     fn new(
         config: &ProgramConfig,
         check_files: &std::collections::BTreeSet<String>,
-        host: Arc<dyn CompilerHost>,
+        files: &Arc<dyn FS>,
+        cache: &Arc<FileCache>,
     ) -> Self {
+        let host = Self::host(config, files, cache);
+        let references = config.reference_options.as_ref().map(|options| References {
+            packages: match &config.typescript {
+                Some(typescript) => Arc::new(PackageFs {
+                    inner: Arc::clone(files),
+                    typescript: Arc::new(typescript.with_exports(options)),
+                }),
+                None => Arc::clone(files),
+            },
+            options: options.clone(),
+            current_directory: config.current_directory.clone(),
+        });
         let ProgramConfig { command_line, options, interop, .. } = config;
         // Not a scratch region: the command line fills parts of itself when they are asked for.
         let command_line_region = Region::new(64 << 10);
@@ -998,7 +1024,7 @@ impl Build {
         options.checker_regions = true;
         // All that is kept of a diagnostic is copied.
         options.checker_diagnostic_regions = true;
-        options.create_module_resolver = Some(create_module_resolver());
+        options.create_module_resolver = Some(create_module_resolver(references));
         let regions = Arc::new(ProgramRegions::default());
         options.regions = Some(Arc::clone(&regions));
         let program = tsrs_compiler::new_program(&Context::default(), options)
@@ -1007,28 +1033,35 @@ impl Build {
         Self { program, regions, command_line_region }
     }
 
-    fn host(
+    /// The files that a program is made of.
+    fn files(
         config: &ProgramConfig,
         overlay: &Arc<Overlay>,
         additions: &Arc<Additions>,
-        cache: &Arc<FileCache>,
         seen: &Arc<Seen>,
-    ) -> Arc<dyn CompilerHost> {
-        let fs: Arc<dyn FS> = Arc::new(bundled::wrap_fs(SeenFs {
+    ) -> Arc<dyn FS> {
+        Arc::new(bundled::wrap_fs(SeenFs {
             overlay: Arc::clone(overlay),
             inner: LibraryFs::new(overlay, config.typescript.clone()),
             additions: Arc::clone(additions),
             seen: Arc::clone(seen),
-        }));
+        }))
+    }
+
+    fn host(
+        config: &ProgramConfig,
+        files: &Arc<dyn FS>,
+        cache: &Arc<FileCache>,
+    ) -> Arc<dyn CompilerHost> {
         let packages = config.typescript.as_ref();
         let packages = packages.map(|typescript| PackageFs {
-            inner: Arc::clone(&fs),
+            inner: Arc::clone(files),
             typescript: Arc::clone(typescript),
         });
         let library = config.typescript.as_ref().and_then(|it| it.library.clone());
         let inner = tsrs_compiler::new_compiler_host(
             &config.current_directory,
-            fs,
+            Arc::clone(files),
             &library.unwrap_or_else(bundled::default_lib_path),
             None,
             None,

@@ -119,6 +119,8 @@ pub struct Config {
     parsing: OwnParsing,
     /// The TypeScript that a compilation next to the tsconfig would use.
     pub(crate) installed_typescript: Option<Arc<InstalledTypeScript>>,
+    /// See [`references_with_modes`].
+    pub(crate) reference_options: Option<CompilerOptions>,
     pub(crate) interop: Interop,
     /// Whether the `rootDir` of the options is only for finding the source of an output, see
     /// [`use_defaults_of_typescript_5`]. Then no file is outside of it.
@@ -250,6 +252,7 @@ impl Config {
             config_files: host.fs.into_files(),
             parsing,
             installed_typescript: installed_typescript.map(Arc::new),
+            reference_options: None,
             interop: Interop::new(&CompilerOptions::default()),
             guesses_root_dir: false,
             given_root_dir,
@@ -454,6 +457,8 @@ impl Config {
         if let Some(typescript) = &mut self.installed_typescript {
             Arc::make_mut(typescript).conditions = get_conditions(options, ResolutionMode::NONE);
         }
+        self.reference_options =
+            (version < (7, 0)).then(|| references_with_modes(options, knows_exports)).flatten();
 
         let ignored = std::mem::take(&mut options.ignore_deprecations);
         self.removed_options.extend(deprecations.report(&ignored, is_6));
@@ -606,6 +611,27 @@ fn no_package_of_all_types() -> Diagnostic {
     let reasons = MessageChain { text, next: vec![reason] };
     let text = "Cannot find type definition file for '*'.".to_string();
     Diagnostic::global(2688, Category::Error, MessageChain { text, next: vec![reasons] })
+}
+
+/// The options for a `/// <reference types>` with a `resolution-mode`, if imports are resolved with
+/// others. TypeScript 5 and 6 follow the `exports` of a package for it whatever the options say
+/// (`resolveTypeReferenceDirective`), 7 only if it does so for imports.
+fn references_with_modes(
+    options: &CompilerOptions,
+    knows_exports: bool,
+) -> Option<CompilerOptions> {
+    let is_other = options.module_resolution == ModuleResolutionKind::BUNDLER
+        && options.resolve_package_json_exports.is_false();
+    is_other.then(|| {
+        let mut options = options.clone();
+        options.resolve_package_json_exports = Tristate::Unknown;
+        options.resolve_package_json_imports = Tristate::Unknown;
+        if !knows_exports {
+            // Unlike `bundler`, `node10` and `classic` have this condition.
+            options.custom_conditions = Some(vec!["node".to_string()]);
+        }
+        options
+    })
 }
 
 /// Whether the module resolution is `classic`. The options have the other defaults of TypeScript 5

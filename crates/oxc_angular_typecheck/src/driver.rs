@@ -368,6 +368,7 @@ impl NgProgram {
             let parts = Parts::new(&new);
             let is_same = *new.compiler_options() == *self.session.options_of_config()
                 && new.installed_typescript == self.session.file_system().typescript
+                && new.reference_options.as_ref() == self.session.reference_options()
                 && parts.project == *self.project.options()
                 && parts.angular == self.angular;
             if !is_same {

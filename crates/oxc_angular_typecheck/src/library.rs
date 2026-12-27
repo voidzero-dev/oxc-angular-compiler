@@ -20,7 +20,8 @@ use std::cmp::Reverse;
 use std::sync::Arc;
 use std::time::SystemTime;
 
-use tsrs_core::{semver, tspath};
+use tsrs_core::{CompilerOptions, ResolutionMode, semver, tspath};
+use tsrs_module::get_conditions;
 use tsrs_module::packagejson::{self, ExportsOrImports, JSONValue, JSONValueType};
 use tsrs_tsoptions::{CompilerOptionsValue, get_lib_file_name};
 use tsrs_vfs::{Entries, FS, FileInfo};
@@ -104,6 +105,12 @@ impl InstalledTypeScript {
             text.insert_str(end, &written);
         }
         text
+    }
+
+    /// The same for a program with other options, whose imports follow the `exports` of a package.
+    pub fn with_exports(&self, options: &CompilerOptions) -> Self {
+        let conditions = get_conditions(options, ResolutionMode::NONE);
+        Self { knows_exports: true, conditions, ..self.clone() }
     }
 
     /// Whether something that a package has for a range of versions is for this one.

@@ -476,6 +476,179 @@
    ]
  },
  {
+  "name": "references to types for import and for require with node10",
+  "changes": [],
+  "hasTypeScript": true,
+  "tsconfig": "{\"compilerOptions\":{\"target\":\"es2022\",\"module\":\"es2022\",\"moduleResolution\":\"node10\",\"strict\":true,\"noLib\":true,\"experimentalDecorators\":true,\"types\":[]},\"angularCompilerOptions\":{\"strictTemplates\":true},\"files\":[\"lib.d.ts\",\"imports.ts\",\"requires.ts\",\"plain.ts\"]}",
+  "files": [
+   ["imports.ts","/// <reference types=\"closed\" resolution-mode=\"import\" />\n/// <reference types=\"closed/part\" resolution-mode=\"import\" />\n/// <reference types=\"both\" resolution-mode=\"import\" />\n/// <reference types=\"node-only\" resolution-mode=\"import\" />\n/// <reference types=\"my-condition\" resolution-mode=\"import\" />\n/// <reference types=\"plain/file\" resolution-mode=\"import\" />\nexport const all: string[] = [closed, part, bothImport, bothRequire, bothMain, nodeOnly, mine, plain];\n"],
+   ["requires.ts","/// <reference types=\"closed\" resolution-mode=\"require\" />\n/// <reference types=\"both\" resolution-mode=\"require\" />\nexport {};\n"],
+   ["plain.ts","/// <reference types=\"both\" />\n/// <reference types=\"node-only\" />\nexport {};\n"],
+   ["node_modules/closed/package.json","{\"name\":\"closed\",\"version\":\"1.0.0\",\"exports\":{\"./part\":{\"types\":\"./part.d.ts\"}}}"],
+   ["node_modules/both/package.json","{\"name\":\"both\",\"version\":\"1.0.0\",\"exports\":{\".\":{\"import\":\"./import.d.ts\",\"require\":\"./require.d.ts\"}}}"],
+   ["node_modules/node-only/package.json","{\"name\":\"node-only\",\"version\":\"1.0.0\",\"exports\":{\".\":{\"node\":\"./node.d.ts\"}}}"],
+   ["node_modules/my-condition/package.json","{\"name\":\"my-condition\",\"version\":\"1.0.0\",\"exports\":{\".\":{\"mine\":\"./mine.d.ts\"}}}"],
+   ["node_modules/plain/package.json","{\"name\":\"plain\",\"version\":\"1.0.0\"}"],
+   ["node_modules/closed/index.d.ts","declare const closed: number;\n"],
+   ["node_modules/closed/part.d.ts","declare const part: number;\n"],
+   ["node_modules/both/index.d.ts","declare const bothMain: number;\n"],
+   ["node_modules/both/import.d.ts","declare const bothImport: number;\n"],
+   ["node_modules/both/require.d.ts","declare const bothRequire: number;\n"],
+   ["node_modules/node-only/node.d.ts","declare const nodeOnly: number;\n"],
+   ["node_modules/my-condition/mine.d.ts","declare const mine: number;\n"],
+   ["node_modules/plain/file.d.ts","declare const plain: number;\n"]
+  ],
+  "reports": [
+    {
+     "from": "19.0.5",
+     "to": "21.2.28",
+     "diagnostics": [
+      {"code":2688,"category":"Error","file":"/imports.ts","span":[22,6],"message":"Cannot find type definition file for 'closed'."},
+      {"code":2688,"category":"Error","file":"/imports.ts","span":[260,12],"message":"Cannot find type definition file for 'my-condition'."},
+      {"code":2304,"category":"Error","file":"/imports.ts","span":[394,6],"message":"Cannot find name 'closed'."},
+      {"code":2304,"category":"Error","file":"/imports.ts","span":[453,4],"message":"Cannot find name 'mine'."},
+      {"code":2688,"category":"Error","file":"/requires.ts","span":[22,6],"message":"Cannot find type definition file for 'closed'."},
+      {"code":2688,"category":"Error","file":"/plain.ts","span":[53,9],"message":"Cannot find type definition file for 'node-only'."}
+     ]
+    },
+    {
+     "from": "22.0.8",
+     "to": "22.3.4",
+     "diagnostics": [
+      {"code":5107,"category":"Error","message":"Option 'moduleResolution=node10' is deprecated and will stop functioning in TypeScript 7.0. Specify compilerOption '\"ignoreDeprecations\": \"6.0\"' to silence this error.\n  Visit https://aka.ms/ts6 for migration information."}
+     ]
+    }
+   ]
+ },
+ {
+  "name": "references to types for import and for require with a node10 that is ignored",
+  "changes": [],
+  "hasTypeScript": true,
+  "tsconfig": "{\"compilerOptions\":{\"target\":\"es2022\",\"module\":\"es2022\",\"moduleResolution\":\"node10\",\"strict\":true,\"noLib\":true,\"experimentalDecorators\":true,\"types\":[],\"ignoreDeprecations\":\"6.0\"},\"angularCompilerOptions\":{\"strictTemplates\":true},\"files\":[\"lib.d.ts\",\"imports.ts\",\"requires.ts\",\"plain.ts\"]}",
+  "files": [
+   ["imports.ts","/// <reference types=\"closed\" resolution-mode=\"import\" />\n/// <reference types=\"closed/part\" resolution-mode=\"import\" />\n/// <reference types=\"both\" resolution-mode=\"import\" />\n/// <reference types=\"node-only\" resolution-mode=\"import\" />\n/// <reference types=\"my-condition\" resolution-mode=\"import\" />\n/// <reference types=\"plain/file\" resolution-mode=\"import\" />\nexport const all: string[] = [closed, part, bothImport, bothRequire, bothMain, nodeOnly, mine, plain];\n"],
+   ["requires.ts","/// <reference types=\"closed\" resolution-mode=\"require\" />\n/// <reference types=\"both\" resolution-mode=\"require\" />\nexport {};\n"],
+   ["plain.ts","/// <reference types=\"both\" />\n/// <reference types=\"node-only\" />\nexport {};\n"],
+   ["node_modules/closed/package.json","{\"name\":\"closed\",\"version\":\"1.0.0\",\"exports\":{\"./part\":{\"types\":\"./part.d.ts\"}}}"],
+   ["node_modules/both/package.json","{\"name\":\"both\",\"version\":\"1.0.0\",\"exports\":{\".\":{\"import\":\"./import.d.ts\",\"require\":\"./require.d.ts\"}}}"],
+   ["node_modules/node-only/package.json","{\"name\":\"node-only\",\"version\":\"1.0.0\",\"exports\":{\".\":{\"node\":\"./node.d.ts\"}}}"],
+   ["node_modules/my-condition/package.json","{\"name\":\"my-condition\",\"version\":\"1.0.0\",\"exports\":{\".\":{\"mine\":\"./mine.d.ts\"}}}"],
+   ["node_modules/plain/package.json","{\"name\":\"plain\",\"version\":\"1.0.0\"}"],
+   ["node_modules/closed/index.d.ts","declare const closed: number;\n"],
+   ["node_modules/closed/part.d.ts","declare const part: number;\n"],
+   ["node_modules/both/index.d.ts","declare const bothMain: number;\n"],
+   ["node_modules/both/import.d.ts","declare const bothImport: number;\n"],
+   ["node_modules/both/require.d.ts","declare const bothRequire: number;\n"],
+   ["node_modules/node-only/node.d.ts","declare const nodeOnly: number;\n"],
+   ["node_modules/my-condition/mine.d.ts","declare const mine: number;\n"],
+   ["node_modules/plain/file.d.ts","declare const plain: number;\n"]
+  ],
+  "reports": [
+    {
+     "from": "19.0.5",
+     "to": "21.2.28",
+     "diagnostics": [
+      {"code":5103,"category":"Error","message":"Invalid value for '--ignoreDeprecations'."}
+     ]
+    },
+    {
+     "from": "22.0.8",
+     "to": "22.3.4",
+     "diagnostics": [
+      {"code":2688,"category":"Error","file":"/imports.ts","span":[22,6],"message":"Cannot find type definition file for 'closed'."},
+      {"code":2688,"category":"Error","file":"/imports.ts","span":[260,12],"message":"Cannot find type definition file for 'my-condition'."},
+      {"code":2304,"category":"Error","file":"/imports.ts","span":[394,6],"message":"Cannot find name 'closed'."},
+      {"code":2304,"category":"Error","file":"/imports.ts","span":[453,4],"message":"Cannot find name 'mine'."},
+      {"code":2688,"category":"Error","file":"/requires.ts","span":[22,6],"message":"Cannot find type definition file for 'closed'."},
+      {"code":2688,"category":"Error","file":"/plain.ts","span":[53,9],"message":"Cannot find type definition file for 'node-only'."}
+     ]
+    }
+   ]
+ },
+ {
+  "name": "references to types for import and for require with classic",
+  "changes": [],
+  "hasTypeScript": true,
+  "tsconfig": "{\"compilerOptions\":{\"target\":\"es2022\",\"module\":\"es2022\",\"moduleResolution\":\"classic\",\"strict\":true,\"noLib\":true,\"experimentalDecorators\":true,\"types\":[],\"ignoreDeprecations\":\"6.0\"},\"angularCompilerOptions\":{\"strictTemplates\":true},\"files\":[\"lib.d.ts\",\"imports.ts\",\"requires.ts\",\"plain.ts\"]}",
+  "files": [
+   ["imports.ts","/// <reference types=\"closed\" resolution-mode=\"import\" />\n/// <reference types=\"closed/part\" resolution-mode=\"import\" />\n/// <reference types=\"both\" resolution-mode=\"import\" />\n/// <reference types=\"node-only\" resolution-mode=\"import\" />\n/// <reference types=\"my-condition\" resolution-mode=\"import\" />\n/// <reference types=\"plain/file\" resolution-mode=\"import\" />\nexport const all: string[] = [closed, part, bothImport, bothRequire, bothMain, nodeOnly, mine, plain];\n"],
+   ["requires.ts","/// <reference types=\"closed\" resolution-mode=\"require\" />\n/// <reference types=\"both\" resolution-mode=\"require\" />\nexport {};\n"],
+   ["plain.ts","/// <reference types=\"both\" />\n/// <reference types=\"node-only\" />\nexport {};\n"],
+   ["node_modules/closed/package.json","{\"name\":\"closed\",\"version\":\"1.0.0\",\"exports\":{\"./part\":{\"types\":\"./part.d.ts\"}}}"],
+   ["node_modules/both/package.json","{\"name\":\"both\",\"version\":\"1.0.0\",\"exports\":{\".\":{\"import\":\"./import.d.ts\",\"require\":\"./require.d.ts\"}}}"],
+   ["node_modules/node-only/package.json","{\"name\":\"node-only\",\"version\":\"1.0.0\",\"exports\":{\".\":{\"node\":\"./node.d.ts\"}}}"],
+   ["node_modules/my-condition/package.json","{\"name\":\"my-condition\",\"version\":\"1.0.0\",\"exports\":{\".\":{\"mine\":\"./mine.d.ts\"}}}"],
+   ["node_modules/plain/package.json","{\"name\":\"plain\",\"version\":\"1.0.0\"}"],
+   ["node_modules/closed/index.d.ts","declare const closed: number;\n"],
+   ["node_modules/closed/part.d.ts","declare const part: number;\n"],
+   ["node_modules/both/index.d.ts","declare const bothMain: number;\n"],
+   ["node_modules/both/import.d.ts","declare const bothImport: number;\n"],
+   ["node_modules/both/require.d.ts","declare const bothRequire: number;\n"],
+   ["node_modules/node-only/node.d.ts","declare const nodeOnly: number;\n"],
+   ["node_modules/my-condition/mine.d.ts","declare const mine: number;\n"],
+   ["node_modules/plain/file.d.ts","declare const plain: number;\n"]
+  ],
+  "reports": [
+    {
+     "from": "19.0.5",
+     "to": "21.2.28",
+     "diagnostics": [
+      {"code":5103,"category":"Error","message":"Invalid value for '--ignoreDeprecations'."}
+     ]
+    },
+    {
+     "from": "22.0.8",
+     "to": "22.3.4",
+     "diagnostics": [
+      {"code":2688,"category":"Error","file":"/imports.ts","span":[22,6],"message":"Cannot find type definition file for 'closed'."},
+      {"code":2688,"category":"Error","file":"/imports.ts","span":[260,12],"message":"Cannot find type definition file for 'my-condition'."},
+      {"code":2304,"category":"Error","file":"/imports.ts","span":[394,6],"message":"Cannot find name 'closed'."},
+      {"code":2304,"category":"Error","file":"/imports.ts","span":[453,4],"message":"Cannot find name 'mine'."},
+      {"code":2688,"category":"Error","file":"/requires.ts","span":[22,6],"message":"Cannot find type definition file for 'closed'."},
+      {"code":2688,"category":"Error","file":"/plain.ts","span":[53,9],"message":"Cannot find type definition file for 'node-only'."}
+     ]
+    }
+   ]
+ },
+ {
+  "name": "references to types for import and for require with a bundler without exports",
+  "changes": [],
+  "hasTypeScript": true,
+  "tsconfig": "{\"compilerOptions\":{\"target\":\"es2022\",\"module\":\"es2022\",\"moduleResolution\":\"bundler\",\"strict\":true,\"noLib\":true,\"experimentalDecorators\":true,\"types\":[],\"resolvePackageJsonExports\":false,\"customConditions\":[\"mine\"]},\"angularCompilerOptions\":{\"strictTemplates\":true},\"files\":[\"lib.d.ts\",\"imports.ts\",\"requires.ts\",\"plain.ts\"]}",
+  "files": [
+   ["imports.ts","/// <reference types=\"closed\" resolution-mode=\"import\" />\n/// <reference types=\"closed/part\" resolution-mode=\"import\" />\n/// <reference types=\"both\" resolution-mode=\"import\" />\n/// <reference types=\"node-only\" resolution-mode=\"import\" />\n/// <reference types=\"my-condition\" resolution-mode=\"import\" />\n/// <reference types=\"plain/file\" resolution-mode=\"import\" />\nexport const all: string[] = [closed, part, bothImport, bothRequire, bothMain, nodeOnly, mine, plain];\n"],
+   ["requires.ts","/// <reference types=\"closed\" resolution-mode=\"require\" />\n/// <reference types=\"both\" resolution-mode=\"require\" />\nexport {};\n"],
+   ["plain.ts","/// <reference types=\"both\" />\n/// <reference types=\"node-only\" />\nexport {};\n"],
+   ["node_modules/closed/package.json","{\"name\":\"closed\",\"version\":\"1.0.0\",\"exports\":{\"./part\":{\"types\":\"./part.d.ts\"}}}"],
+   ["node_modules/both/package.json","{\"name\":\"both\",\"version\":\"1.0.0\",\"exports\":{\".\":{\"import\":\"./import.d.ts\",\"require\":\"./require.d.ts\"}}}"],
+   ["node_modules/node-only/package.json","{\"name\":\"node-only\",\"version\":\"1.0.0\",\"exports\":{\".\":{\"node\":\"./node.d.ts\"}}}"],
+   ["node_modules/my-condition/package.json","{\"name\":\"my-condition\",\"version\":\"1.0.0\",\"exports\":{\".\":{\"mine\":\"./mine.d.ts\"}}}"],
+   ["node_modules/plain/package.json","{\"name\":\"plain\",\"version\":\"1.0.0\"}"],
+   ["node_modules/closed/index.d.ts","declare const closed: number;\n"],
+   ["node_modules/closed/part.d.ts","declare const part: number;\n"],
+   ["node_modules/both/index.d.ts","declare const bothMain: number;\n"],
+   ["node_modules/both/import.d.ts","declare const bothImport: number;\n"],
+   ["node_modules/both/require.d.ts","declare const bothRequire: number;\n"],
+   ["node_modules/node-only/node.d.ts","declare const nodeOnly: number;\n"],
+   ["node_modules/my-condition/mine.d.ts","declare const mine: number;\n"],
+   ["node_modules/plain/file.d.ts","declare const plain: number;\n"]
+  ],
+  "reports": [
+    {
+     "from": "19.0.5",
+     "to": "22.3.4",
+     "diagnostics": [
+      {"code":2688,"category":"Error","file":"/imports.ts","span":[22,6],"message":"Cannot find type definition file for 'closed'."},
+      {"code":2688,"category":"Error","file":"/imports.ts","span":[199,9],"message":"Cannot find type definition file for 'node-only'."},
+      {"code":2304,"category":"Error","file":"/imports.ts","span":[394,6],"message":"Cannot find name 'closed'."},
+      {"code":2304,"category":"Error","file":"/imports.ts","span":[443,8],"message":"Cannot find name 'nodeOnly'."},
+      {"code":2688,"category":"Error","file":"/requires.ts","span":[22,6],"message":"Cannot find type definition file for 'closed'."},
+      {"code":2688,"category":"Error","file":"/plain.ts","span":[53,9],"message":"Cannot find type definition file for 'node-only'."}
+     ]
+    }
+   ]
+ },
+ {
   "name": "emitDeclarationOnly",
   "changes": ["RejectsEmitDeclarationOnly"],
   "tsconfig": "{\"compilerOptions\":{\"target\":\"es2022\",\"module\":\"es2022\",\"moduleResolution\":\"bundler\",\"strict\":true,\"noLib\":true,\"experimentalDecorators\":true,\"types\":[],\"declaration\":true,\"emitDeclarationOnly\":true},\"angularCompilerOptions\":{\"strictTemplates\":true},\"files\":[\"lib.d.ts\",\"main.ts\"]}",

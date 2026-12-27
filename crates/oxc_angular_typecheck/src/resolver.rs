@@ -4,16 +4,45 @@
 //! not whether an `import` or a `require` asks for it. So in the projects of `node16` and
 //! `nodenext`, each import is resolved like a `require`: `./file` needs no extension, and a package
 //! gives what it has for `require`. All other rules still go by the mode of the import.
+//!
+//! A `/// <reference types>` with a `resolution-mode` keeps its mode, and can have options of its
+//! own ([`References`]).
+
+use std::sync::Arc;
 
 use tsrs_compiler::CreateModuleResolver;
-use tsrs_core::{P, ResolutionMode};
+use tsrs_core::{CompilerOptions, P, ResolutionMode};
 use tsrs_module::{
-    DiagAndArgs, ResolutionData, ResolvedModule, ResolvedModuleBuilder, ResolvedProjectReference,
-    ResolvedTypeReferenceDirective, Resolver, new_resolver,
+    DefaultResolver, DiagAndArgs, ResolutionData, ResolutionHost, ResolvedModule,
+    ResolvedModuleBuilder, ResolvedProjectReference, ResolvedTypeReferenceDirective, Resolver,
+    ResolverOptions, new_resolver,
 };
+use tsrs_vfs::FS;
+
+/// What a reference with a mode is resolved with, if that is not the same as for imports.
+#[derive(Clone)]
+pub(crate) struct References {
+    /// The files, with each `package.json` as it is for them.
+    pub packages: Arc<dyn FS>,
+    pub options: CompilerOptions,
+    pub current_directory: String,
+}
+
+impl ResolutionHost for References {
+    fn fs(&self) -> &dyn FS {
+        &*self.packages
+    }
+    fn get_current_directory(&self) -> &str {
+        &self.current_directory
+    }
+}
 
 /// A resolver that is not told the modes of the imports.
-struct WithoutModes<R>(R);
+struct WithoutModes {
+    imports: DefaultResolver<'static>,
+    /// See [`References`].
+    references: Option<DefaultResolver<'static>>,
+}
 
 /// `resolveModuleNames` has nothing to say of a module that is not found, such as where types for it
 /// would be.
@@ -39,7 +68,7 @@ fn without_reasons(module: P<ResolvedModule>) -> P<ResolvedModule> {
     )
 }
 
-impl<R: Resolver> Resolver for WithoutModes<R> {
+impl Resolver for WithoutModes {
     fn resolve_module_name(
         &self,
         name: &str,
@@ -48,7 +77,8 @@ impl<R: Resolver> Resolver for WithoutModes<R> {
         redirect: Option<&dyn ResolvedProjectReference>,
     ) -> Result<(P<ResolvedModule>, Vec<DiagAndArgs>), String> {
         let mode = ResolutionMode::NONE;
-        let (module, trace) = self.0.resolve_module_name(name, containing_file, mode, redirect)?;
+        let (module, trace) =
+            self.imports.resolve_module_name(name, containing_file, mode, redirect)?;
         Ok((without_reasons(module), trace))
     }
 
@@ -58,7 +88,7 @@ impl<R: Resolver> Resolver for WithoutModes<R> {
         containing_directory: &str,
         mode: ResolutionMode,
     ) -> Result<(P<ResolvedModule>, Vec<DiagAndArgs>), String> {
-        self.0.resolve_module_name_from_directory(name, containing_directory, mode)
+        self.imports.resolve_module_name_from_directory(name, containing_directory, mode)
     }
 
     fn resolve_type_reference_directive(
@@ -68,15 +98,25 @@ impl<R: Resolver> Resolver for WithoutModes<R> {
         mode: ResolutionMode,
         redirect: Option<&dyn ResolvedProjectReference>,
     ) -> (P<ResolvedTypeReferenceDirective>, Vec<DiagAndArgs>) {
-        self.0.resolve_type_reference_directive(name, containing_file, mode, redirect)
+        let references = self.references.as_ref().filter(|_| mode != ResolutionMode::NONE);
+        let resolver: &dyn Resolver = references.unwrap_or(&self.imports);
+        resolver.resolve_type_reference_directive(name, containing_file, mode, redirect)
     }
 
     fn get_resolution_data(&self) -> P<ResolutionData> {
-        self.0.get_resolution_data()
+        self.imports.get_resolution_data()
     }
 }
 
 /// The resolver for the option of the same name of a program.
-pub(crate) fn create_module_resolver() -> CreateModuleResolver {
-    std::sync::Arc::new(|options| Box::new(WithoutModes(new_resolver(options).with_shared_paths())))
+pub(crate) fn create_module_resolver(references: Option<References>) -> CreateModuleResolver {
+    Arc::new(move |options| {
+        // The memory is that of the program, which is made here.
+        let references = references.clone().map(|references| {
+            let options = P::new(references.options.clone());
+            new_resolver(ResolverOptions::new(P::new(references).get(), options))
+        });
+        let imports = new_resolver(options).with_shared_paths();
+        Box::new(WithoutModes { imports, references })
+    })
 }

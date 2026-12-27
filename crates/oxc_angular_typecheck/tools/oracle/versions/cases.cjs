@@ -336,6 +336,57 @@ export const own = [index, deep];
       'node_modules/inner/other.d.ts': 'export declare const c: string;\n',
     },
   },
+  // Only a reference with a mode follows the `exports` then.
+  ...[
+    ['node10', { moduleResolution: 'node10' }],
+    ['a node10 that is ignored', { moduleResolution: 'node10', ignoreDeprecations: '6.0' }],
+    ['classic', { moduleResolution: 'classic', ignoreDeprecations: '6.0' }],
+    ['a bundler without exports', { resolvePackageJsonExports: false, customConditions: ['mine'] }],
+  ].map(([name, compilerOptions]) => ({
+    name: `references to types for import and for require with ${name}`,
+    changes: [],
+    hasTypeScript: true,
+    options: { compilerOptions: { module: 'es2022', ...compilerOptions } },
+    roots: { files: ['lib.d.ts', 'imports.ts', 'requires.ts', 'plain.ts'] },
+    files: {
+      'imports.ts': `/// <reference types="closed" resolution-mode="import" />
+/// <reference types="closed/part" resolution-mode="import" />
+/// <reference types="both" resolution-mode="import" />
+/// <reference types="node-only" resolution-mode="import" />
+/// <reference types="my-condition" resolution-mode="import" />
+/// <reference types="plain/file" resolution-mode="import" />
+export const all: string[] = [closed, part, bothImport, bothRequire, bothMain, nodeOnly, mine, plain];
+`,
+      'requires.ts': `/// <reference types="closed" resolution-mode="require" />
+/// <reference types="both" resolution-mode="require" />
+export {};
+`,
+      'plain.ts': `/// <reference types="both" />
+/// <reference types="node-only" />
+export {};
+`,
+      ...Object.fromEntries(
+        Object.entries({
+          closed: { './part': { types: './part.d.ts' } },
+          both: { '.': { import: './import.d.ts', require: './require.d.ts' } },
+          'node-only': { '.': { node: './node.d.ts' } },
+          'my-condition': { '.': { mine: './mine.d.ts' } },
+          plain: undefined,
+        }).map(([name, exports]) => [
+          `node_modules/${name}/package.json`,
+          JSON.stringify({ name, version: '1.0.0', exports }),
+        ]),
+      ),
+      'node_modules/closed/index.d.ts': 'declare const closed: number;\n',
+      'node_modules/closed/part.d.ts': 'declare const part: number;\n',
+      'node_modules/both/index.d.ts': 'declare const bothMain: number;\n',
+      'node_modules/both/import.d.ts': 'declare const bothImport: number;\n',
+      'node_modules/both/require.d.ts': 'declare const bothRequire: number;\n',
+      'node_modules/node-only/node.d.ts': 'declare const nodeOnly: number;\n',
+      'node_modules/my-condition/mine.d.ts': 'declare const mine: number;\n',
+      'node_modules/plain/file.d.ts': 'declare const plain: number;\n',
+    },
+  })),
   {
     name: 'emitDeclarationOnly',
     changes: ['RejectsEmitDeclarationOnly'],
