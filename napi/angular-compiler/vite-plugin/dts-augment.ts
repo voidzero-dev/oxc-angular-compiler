@@ -104,6 +104,12 @@ export interface AugmentDeclarationsResult {
   missing: string[]
   /** Compiler errors; the declaration files of these sources were not touched. */
   errors: AugmentDeclarationsError[]
+  /**
+   * Imported names in the lists of an NgModule that could not be read. The declaration file lists
+   * each as one class: when it is a list, an application does not get the classes in it, and has
+   * no error for that.
+   */
+  warnings: { file: string; message: string }[]
 }
 
 /** One declaration file and the source it was written from. */
@@ -140,7 +146,8 @@ interface CompileContext {
  * `import * as i0 from "@angular/core"` imports they use, and its
  * declaration map is shifted to fit. Running it twice changes nothing the
  * second time. A source that fails to compile is reported in `errors` and
- * its declaration file is left alone.
+ * its declaration file is left alone. `warnings` has what may be wrong in the
+ * files that were written.
  */
 export async function augmentDeclarations(
   options: AugmentDeclarationsOptions,
@@ -161,6 +168,7 @@ export async function augmentDeclarations(
     unmatched: [],
     missing: [],
     errors: [],
+    warnings: [],
   }
 
   let targets: Target[]
@@ -361,7 +369,7 @@ async function augmentTarget(
   }
   result.matched.push(file)
 
-  const declarations = await compile(target.source, context, result.errors)
+  const declarations = await compile(target.source, context, result)
   if (!declarations) return
 
   // Start from what `tsc` writes now when the file on disk is that text,
@@ -443,15 +451,20 @@ async function augmentTarget(
 const UNREAD_MEMBER =
   /^@(?:(?:Component|Directive)\.(?:template|templateUrl|selector|exportAs|inputs|outputs|standalone|signals|hostDirectives)|Pipe\.(?:name|standalone)|Input|Output)[^ ]*(?: depends on | has a value )|^Could not read what .* in '@NgModule\..*\nThe declaration file does not list /s
 
+/** The warning for a name that a `.d.ts` member lists as one class, which it may not be. */
+const LISTED_AS_CLASS =
+  /^Could not read what .* in '@NgModule\..*\nThe declaration file lists it as one class\./s
+
 /**
  * The `.d.ts` members of the Angular classes in `source`, compiled as the
  * Vite plugin compiles a library (`compilationMode: 'partial'`), or
  * `undefined` when the compiler reports errors (pushed to `errors`).
+ * Names that may be listed wrong are pushed to `warnings`.
  */
 async function compile(
   source: string,
   context: CompileContext,
-  errors: AugmentDeclarationsError[],
+  { errors, warnings }: AugmentDeclarationsResult,
 ): Promise<DtsClassDeclaration[] | undefined> {
   let code: string
   try {
@@ -495,14 +508,17 @@ async function compile(
   // Without a value that can't be read, the class compiles, but its members would be wrong.
   const text = (error: OxcError) =>
     error.helpMessage ? `${error.message}\n${error.helpMessage}` : error.message
+  const messages = output.warnings.map(text)
   const failures = [
     ...output.errors.map(text),
-    ...output.warnings.map(text).filter((warning) => UNREAD_MEMBER.test(warning)),
+    ...messages.filter((warning) => UNREAD_MEMBER.test(warning)),
   ]
   if (failures.length > 0) {
     errors.push(...failures.map((message) => ({ file: source, message })))
     return undefined
   }
+  const listed = messages.filter((warning) => LISTED_AS_CLASS.test(warning))
+  warnings.push(...listed.map((message) => ({ file: source, message })))
   return output.dtsDeclarations.map((decl) => ({
     className: decl.className,
     members: decl.members,

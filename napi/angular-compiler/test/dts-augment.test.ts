@@ -568,14 +568,57 @@ describe('augmentDeclarations with a value that is not known', { timeout: 60_000
 })
 
 describe('augmentDeclarations with a name that can not be read', { timeout: 60_000 }, () => {
-  // What a file of the library or another package has for it is mostly a class.
-  it('lists it as one class', async () => {
+  // What a file of the library or another package has for it is mostly a class. For a list, an
+  // application that uses the library would lose the classes without a word.
+  it.each([
+    ["import { Unknown } from 'not-installed'", 'Unknown', 'not-installed'],
+    // The resolver can't read the package.json, which TypeScript can.
+    ["import { LIST } from './lib/list'", 'LIST', './lib/list'],
+  ])('lists it as one class, with a warning: %s', async (line, name, module) => {
     const dir = mkdtempSync(join(root, 'listed-'))
+    mkdirSync(join(dir, 'lib'))
+    writeFileSync(join(dir, 'lib/package.json'), '// a comment\n{ "name": "lib" }\n')
+    writeFileSync(
+      join(dir, 'lib/list.ts'),
+      `import { Directive } from '@angular/core'
+@Directive({ selector: 'x' }) export class X {}
+export const LIST = [X]
+`,
+    )
+    writeFileSync(
+      join(dir, 'a.ts'),
+      `import { NgModule } from '@angular/core'
+${line}
+@NgModule({ imports: [${name}], exports: [${name}] }) export class A {}
+`,
+    )
+    mkdirSync(join(dir, 'dist'))
+    writeFileSync(join(dir, 'dist/a.d.ts'), 'export declare class A {\n}\n')
+
+    const augment = () =>
+      augmentDeclarations({ declarationDir: 'dist', sources: ['a.ts'], cwd: dir })
+    const result = await augment()
+
+    expect(result.errors).toEqual([])
+    const warnings = ['imports', 'exports'].map((field) => ({
+      file: join(dir, 'a.ts'),
+      message: `Could not read what '${name}' in '@NgModule.${field}' of 'A' is.\nThe declaration file lists it as one class.`,
+    }))
+    expect(result.warnings).toEqual(warnings)
+    const code = read(join(dir, 'dist/a.d.ts'))
+    expect(code).toContain(`import * as i1 from "${module}";`)
+    expect(code).toContain(`<A, never, [typeof i1.${name}], [typeof i1.${name}]>`)
+
+    expect(await augment()).toEqual({ ...result, written: [] })
+  })
+
+  it('has no warning for a declaration file that an error leaves alone', async () => {
+    const dir = mkdtempSync(join(root, 'left-out-'))
     writeFileSync(
       join(dir, 'a.ts'),
       `import { NgModule } from '@angular/core'
 import { Unknown } from 'not-installed'
-@NgModule({ imports: [Unknown], exports: [Unknown] }) export class A {}
+@NgModule({ imports: [Unknown], exports: [...Unknown] }) export class A {}
 `,
     )
     mkdirSync(join(dir, 'dist'))
@@ -587,10 +630,8 @@ import { Unknown } from 'not-installed'
       cwd: dir,
     })
 
-    expect(result.errors).toEqual([])
-    const code = read(join(dir, 'dist/a.d.ts'))
-    expect(code).toContain('import * as i1 from "not-installed";')
-    expect(code).toContain('<A, never, [typeof i1.Unknown], [typeof i1.Unknown]>')
+    expect(result.errors).toHaveLength(1)
+    expect(result.warnings).toEqual([])
   })
 })
 
@@ -652,6 +693,7 @@ import { Button, ButtonModule } from 'ui'
       })
 
       expect(result.errors).toEqual([])
+      expect(result.warnings).toEqual([])
       const code = read(join(dir, 'dist/a.d.ts'))
       expect(code).toContain('import * as i1 from "ui";')
       expect(code).toContain(

@@ -815,6 +815,7 @@ members. This entry does not load `vite`.
 import { augmentDeclarations } from '@oxc-angular/vite/dts'
 
 const result = await augmentDeclarations({ tsconfig: 'tsconfig.lib.json' })
+for (const { file, message } of result.warnings) console.warn(`${file}: ${message}`)
 for (const { file, message } of result.errors) console.error(`${file}: ${message}`)
 if (result.errors.length > 0 || result.missing.length > 0) process.exitCode = 1
 ```
@@ -854,12 +855,14 @@ await augmentDeclarations({
 The result lists the files it changed (`written`), the ones it paired with a
 source (`matched`), and the compiler errors (`errors`), also for an entry that
 the types of an NgModule leave out; the declaration file of a source with errors
-is left as it was. A second run changes nothing. With
-`tsconfig` and no `sources`, a file that an incremental `tsc` run did not
-write again gets fresh members (a selector held in another file, say), and
-`missing` lists the files `tsc` would write that are not there. With
-`sources`, members already in a file are kept, so start from a clean output
-dir. `outFile` builds are not supported.
+is left as it was. `warnings`, in the form of `errors`, has the entries of an
+NgModule that could not be read and that its types list as one class. If one is
+a list, an application does not get the classes in it, without any error. A
+second run changes nothing. With `tsconfig` and no `sources`, a file that an
+incremental `tsc` run did not write again gets fresh members (a selector held in
+another file, say), and `missing` lists the files `tsc` would write that are not
+there. With `sources`, members already in a file are kept, so start from a clean
+output dir. `outFile` builds are not supported.
 
 Members are the same text the Vite build writes (the same compiler, in
 partial mode). Templates are read as they are, without the plugin's
