@@ -30,7 +30,7 @@ use crate::config::Config;
 use crate::diagnostic::{Diagnostic, SourceTexts, from_tsrs, sort_and_deduplicate};
 use crate::host::{CurrentProgram, ProgramHost};
 use crate::kept::{Before, FileGraph, Found, Kept};
-use crate::library::{InstalledTypeScript, LibraryFs, TypeScriptVersion};
+use crate::library::{InstalledTypeScript, LibraryFs, PackageFs, TypeScriptVersion};
 use crate::missing_heads::with_head;
 use crate::namespace_imports::{self, Interop};
 use crate::overlay::Overlay;
@@ -143,13 +143,19 @@ impl FileCache {
 
 /// tsrs's host, with the parsed files of earlier programs.
 struct Host {
+    /// Reads the sources.
     inner: Arc<dyn CompilerHost>,
+    /// What the resolver of modules sees, if that is not the same.
+    packages: Option<PackageFs>,
     cache: Arc<FileCache>,
 }
 
 impl CompilerHost for Host {
     fn fs(&self) -> &dyn FS {
-        self.inner.fs()
+        match &self.packages {
+            Some(packages) => packages,
+            None => self.inner.fs(),
+        }
     }
     fn default_library_path(&self) -> &str {
         self.inner.default_library_path()
@@ -1012,6 +1018,7 @@ impl Build {
             additions: Arc::clone(additions),
             seen: Arc::clone(seen),
         }));
+        let packages = PackageFs::new(&fs, config.typescript.as_ref());
         let library = config.typescript.as_ref().and_then(|it| it.library.clone());
         let inner = tsrs_compiler::new_compiler_host(
             &config.current_directory,
@@ -1021,6 +1028,6 @@ impl Build {
             None,
             None,
         );
-        Arc::new(Host { inner, cache: Arc::clone(cache) })
+        Arc::new(Host { inner, packages, cache: Arc::clone(cache) })
     }
 }

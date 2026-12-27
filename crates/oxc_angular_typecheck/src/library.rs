@@ -184,7 +184,25 @@ impl Targets<'_> {
     }
 }
 
-/// The files of an [`Overlay`] as another version of TypeScript has them.
+/// The files that imports are resolved with. Each `package.json` is there as an older version of
+/// TypeScript reads it.
+///
+/// Nobody else is to see that text: a program can import a `package.json` too.
+pub(crate) struct PackageFs {
+    inner: Arc<dyn FS>,
+    typescript: Arc<InstalledTypeScript>,
+}
+
+impl PackageFs {
+    /// Nothing if a `package.json` is what it is to the checker.
+    pub fn new(inner: &Arc<dyn FS>, typescript: Option<&Arc<InstalledTypeScript>>) -> Option<Self> {
+        let typescript = typescript.filter(|typescript| typescript.version < (7, 0))?;
+        Some(Self { inner: Arc::clone(inner), typescript: Arc::clone(typescript) })
+    }
+}
+
+/// The files of an [`Overlay`], with the libraries of another version of TypeScript as the checker
+/// can read them.
 pub(crate) struct LibraryFs {
     pub inner: OverlayFs,
     pub typescript: Option<Arc<InstalledTypeScript>>,
@@ -385,13 +403,50 @@ impl FS for LibraryFs {
         if self.library(path).is_some() {
             return self.read_library(path);
         }
+        self.inner.read_file(path)
+    }
+    fn write_file(&self, path: &str, data: &str) -> Result<(), String> {
+        self.inner.write_file(path, data)
+    }
+    fn append_file(&self, path: &str, data: &str) -> Result<(), String> {
+        self.inner.append_file(path, data)
+    }
+    fn remove(&self, path: &str) -> Result<(), String> {
+        self.inner.remove(path)
+    }
+    fn chtimes(
+        &self,
+        path: &str,
+        accessed: SystemTime,
+        modified: SystemTime,
+    ) -> Result<(), String> {
+        self.inner.chtimes(path, accessed, modified)
+    }
+}
+
+impl FS for PackageFs {
+    fn use_case_sensitive_file_names(&self) -> bool {
+        self.inner.use_case_sensitive_file_names()
+    }
+    fn file_exists(&self, path: &str) -> bool {
+        self.inner.file_exists(path)
+    }
+    fn directory_exists(&self, path: &str) -> bool {
+        self.inner.directory_exists(path)
+    }
+    fn get_accessible_entries(&self, path: &str) -> Entries {
+        self.inner.get_accessible_entries(path)
+    }
+    fn stat(&self, path: &str) -> Option<FileInfo> {
+        self.inner.stat(path)
+    }
+    fn realpath(&self, path: &str) -> String {
+        self.inner.realpath(path)
+    }
+    fn read_file(&self, path: &str) -> Option<String> {
         let text = self.inner.read_file(path)?;
-        match &self.typescript {
-            Some(typescript) if path.ends_with("/package.json") && typescript.version < (7, 0) => {
-                Some(typescript.package_json(text))
-            }
-            _ => Some(text),
-        }
+        let is_package = path.ends_with("/package.json");
+        Some(if is_package { self.typescript.package_json(text) } else { text })
     }
     fn write_file(&self, path: &str, data: &str) -> Result<(), String> {
         self.inner.write_file(path, data)

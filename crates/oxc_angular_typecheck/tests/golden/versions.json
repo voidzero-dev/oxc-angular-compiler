@@ -1564,6 +1564,33 @@
    ]
  },
  {
+  "name": "packages that are imported themselves",
+  "changes": [],
+  "hasTypeScript": true,
+  "isPrinted": true,
+  "tsconfig": "{\"compilerOptions\":{\"target\":\"es2022\",\"module\":\"es2022\",\"moduleResolution\":\"bundler\",\"strict\":true,\"noLib\":true,\"experimentalDecorators\":true,\"types\":[],\"resolveJsonModule\":true},\"angularCompilerOptions\":{\"strictTemplates\":true},\"files\":[\"lib.d.ts\",\"main.ts\"]}",
+  "files": [
+   ["package.json","{\n  \"dependencies\": { \"nullthrows\": \"1.1.1\" },\n  \"imports\": { \"#env\": { \"production\": \"./prod.ts\", \"default\": \"./env.ts\" } },\n  \"exports\": { \".\": { \"types\": \"./index.d.ts\", \"default\": \"./index.js\" }, \"./*\": [\"./*.js\"] }\n}\n"],
+   ["closed/package.json","{ \"exports\": { \"./*\": { \"import\": \"./*.js\" }, \"./internal/*\": null } }\n"],
+   ["versions/package.json","{\n  \"exports\": {\n    \"types@>=5.0\": \"./index.d.ts\", \"default\": \"./index.js\"\n  },\n  \"typesVersions\": { \">=5.0\": { \"*\": [\"ts5/*\"] }, \"*\": { \"*\": [\"*\"] } }\n}\n"],
+   ["main.ts","import own from './package.json';\nimport closed from './closed/package.json';\nimport versions from './versions/package.json';\nexport const types: string = own.exports['.'].types;\nexport const env: 0 = own.imports['#env'];\nexport const list: 0 = own.exports['./*'];\nexport const internal: null = closed.exports['./internal/*'];\nexport const all: 0 = closed;\nexport const exports: typeof versions.exports = { 'types@>=5.0': 1, default: '' };\nexport const typesVersions: 0 = versions.typesVersions;\n"]
+  ],
+  "reports": [
+    {
+     "from": "19.0.5",
+     "to": "22.3.4",
+     "diagnostics": [
+      {"code":2322,"category":"Error","file":"/main.ts","span":[192,3],"message":"Type '{ production: string; default: string; }' is not assignable to type '0'."},
+      {"code":2322,"category":"Error","file":"/main.ts","span":[235,4],"message":"Type 'string[]' is not assignable to type '0'."},
+      {"code":2322,"category":"Error","file":"/main.ts","span":[340,3],"message":"Type '{ exports: { \"./*\": { import: string; }; \"./internal/*\": null; }; }' is not assignable to type '0'."},
+      {"code":2322,"category":"Error","file":"/main.ts","span":[407,13],"message":"Type 'number' is not assignable to type 'string'.","related":[{"code":6500,"category":"Message","file":"/versions/package.json","span":[21,29],"message":"The expected type comes from property 'types@>=5.0' which is declared here on type '{ \"types@>=5.0\": string; default: string; }'"}]},
+      {"code":2322,"category":"Error","file":"/main.ts","span":[453,13],"message":"Type '{ \">=5.0\": { \"*\": string[]; }; \"*\": { \"*\": string[]; }; }' is not assignable to type '0'."},
+      "\u001b[96mmain.ts\u001b[0m:\u001b[93m5\u001b[0m:\u001b[93m14\u001b[0m - \u001b[91merror\u001b[0m\u001b[90m TS2322: \u001b[0mType '{ production: string; default: string; }' is not assignable to type '0'.\n\n\u001b[7m5\u001b[0m export const env: 0 = own.imports['#env'];\n\u001b[7m \u001b[0m \u001b[91m             ~~~\u001b[0m\n\u001b[96mmain.ts\u001b[0m:\u001b[93m6\u001b[0m:\u001b[93m14\u001b[0m - \u001b[91merror\u001b[0m\u001b[90m TS2322: \u001b[0mType 'string[]' is not assignable to type '0'.\n\n\u001b[7m6\u001b[0m export const list: 0 = own.exports['./*'];\n\u001b[7m \u001b[0m \u001b[91m             ~~~~\u001b[0m\n\u001b[96mmain.ts\u001b[0m:\u001b[93m8\u001b[0m:\u001b[93m14\u001b[0m - \u001b[91merror\u001b[0m\u001b[90m TS2322: \u001b[0mType '{ exports: { \"./*\": { import: string; }; \"./internal/*\": null; }; }' is not assignable to type '0'.\n\n\u001b[7m8\u001b[0m export const all: 0 = closed;\n\u001b[7m \u001b[0m \u001b[91m             ~~~\u001b[0m\n\u001b[96mmain.ts\u001b[0m:\u001b[93m9\u001b[0m:\u001b[93m51\u001b[0m - \u001b[91merror\u001b[0m\u001b[90m TS2322: \u001b[0mType 'number' is not assignable to type 'string'.\n\n\u001b[7m9\u001b[0m export const exports: typeof versions.exports = { 'types@>=5.0': 1, default: '' };\n\u001b[7m \u001b[0m \u001b[91m                                                  ~~~~~~~~~~~~~\u001b[0m\n\n  \u001b[96mversions/package.json\u001b[0m:\u001b[93m3\u001b[0m:\u001b[93m5\u001b[0m\n    \u001b[7m3\u001b[0m     \"types@>=5.0\": \"./index.d.ts\", \"default\": \"./index.js\"\n    \u001b[7m \u001b[0m \u001b[96m    ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~\u001b[0m\n    The expected type comes from property 'types@>=5.0' which is declared here on type '{ \"types@>=5.0\": string; default: string; }'\n\u001b[96mmain.ts\u001b[0m:\u001b[93m10\u001b[0m:\u001b[93m14\u001b[0m - \u001b[91merror\u001b[0m\u001b[90m TS2322: \u001b[0mType '{ \">=5.0\": { \"*\": string[]; }; \"*\": { \"*\": string[]; }; }' is not assignable to type '0'.\n\n\u001b[7m10\u001b[0m export const typesVersions: 0 = versions.typesVersions;\n\u001b[7m  \u001b[0m \u001b[91m             ~~~~~~~~~~~~~\u001b[0m\n"
+     ]
+    }
+   ]
+ },
+ {
   "name": "a file of CommonJS next to modules that stay as they are",
   "changes": [],
   "hasTypeScript": true,

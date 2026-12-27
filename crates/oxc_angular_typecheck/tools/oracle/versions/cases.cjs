@@ -524,6 +524,41 @@ await using used = all;
     ...importsOfNull({ module: 'nodenext', moduleResolution: 'nodenext' }),
   },
   {
+    name: 'packages that are imported themselves',
+    changes: [],
+    hasTypeScript: true,
+    isPrinted: true,
+    options: { compilerOptions: { resolveJsonModule: true } },
+    files: {
+      'package.json': `{
+  "dependencies": { "nullthrows": "1.1.1" },
+  "imports": { "#env": { "production": "./prod.ts", "default": "./env.ts" } },
+  "exports": { ".": { "types": "./index.d.ts", "default": "./index.js" }, "./*": ["./*.js"] }
+}
+`,
+      'closed/package.json': `{ "exports": { "./*": { "import": "./*.js" }, "./internal/*": null } }
+`,
+      'versions/package.json': `{
+  "exports": {
+    "types@>=5.0": "./index.d.ts", "default": "./index.js"
+  },
+  "typesVersions": { ">=5.0": { "*": ["ts5/*"] }, "*": { "*": ["*"] } }
+}
+`,
+      'main.ts': `import own from './package.json';
+import closed from './closed/package.json';
+import versions from './versions/package.json';
+export const types: string = own.exports['.'].types;
+export const env: 0 = own.imports['#env'];
+export const list: 0 = own.exports['./*'];
+export const internal: null = closed.exports['./internal/*'];
+export const all: 0 = closed;
+export const exports: typeof versions.exports = { 'types@>=5.0': 1, default: '' };
+export const typesVersions: 0 = versions.typesVersions;
+`,
+    },
+  },
+  {
     name: 'a file of CommonJS next to modules that stay as they are',
     changes: [],
     hasTypeScript: true,
