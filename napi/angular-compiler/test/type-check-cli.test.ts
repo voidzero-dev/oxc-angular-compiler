@@ -5,6 +5,7 @@ import {
   chmodSync,
   constants,
   existsSync,
+  lstatSync,
   mkdirSync,
   mkdtempSync,
   readdirSync,
@@ -14,23 +15,36 @@ import {
   rmSync,
   statSync,
   symlinkSync,
+  unlinkSync,
   watch,
 } from 'node:fs'
 import { tmpdir } from 'node:os'
-import { basename, join } from 'node:path'
+import { basename, dirname, join, relative } from 'node:path'
 import { pathToFileURL } from 'node:url'
 import { stripVTControlCharacters } from 'node:util'
 
 import { describe, expect, it, onTestFinished, vi } from 'vitest'
 
 import { parseNgcArguments } from '../vite-plugin/type-check/arguments.js'
+import { idOf } from '../vite-plugin/type-check/file-system.js'
 import type { Watch } from '../vite-plugin/type-check/shared-stream.js'
 import { watchFiles } from '../vite-plugin/type-check/watch-files.js'
 import { SharedStream } from './shared-stream.js'
 import { createProject, type TypeCheckProject } from './type-check-project.js'
 
-// `ngc` takes a few seconds on a busy machine.
-vi.setConfig({ testTimeout: 60_000 })
+/** What `idOf` says of a directory instead of its own id. */
+const otherIds = new Map<string, string>()
+vi.mock(import('../vite-plugin/type-check/file-system.js'), async (importOriginal) => {
+  const original = await importOriginal()
+  const idOf: typeof original.idOf = (stats) => {
+    const id = original.idOf(stats)
+    return otherIds.get(id) ?? id
+  }
+  return { ...original, idOf }
+})
+
+// `ngc` takes a few seconds on a busy machine, and so does the removal of thousands of directories.
+vi.setConfig({ testTimeout: 60_000, hookTimeout: 60_000 })
 
 const packageDirectory = join(import.meta.dirname, '..')
 const OXC_NGC = join(packageDirectory, 'vite-plugin/type-check/ngc.ts')
@@ -98,7 +112,8 @@ function startWatching({ root }: TypeCheckProject, nodeArgs: string[] = []) {
 }
 
 describe('oxc-ngc', () => {
-  it('prints what ngc prints', async () => {
+  // `ngc` checks 13 projects one after the other.
+  it('prints what ngc prints', { timeout: 180_000 }, async () => {
     const files = { 'src/a.ts': "import { App } from './app'\nexport const app: App = 1\n" }
     const template = { 'src/app.html': '<app-user [name]="count" />\n' }
     const reference = '{ "path": "./tsconfig.app.json" }'
@@ -365,7 +380,28 @@ function followContents(project: TypeCheckProject, options?: Parameters<typeof w
 /** Removes a directory with all that is in it. */
 const removeAll = (path: string) => rmSync(path, { recursive: true, maxRetries: 5 })
 
+/** Creates a link, maybe in place of another one. On Windows, it can only lead to a directory. */
+function writeLink(target: string, path: string) {
+  // Not `rmSync`: in some versions of Node.js, that does not remove a link to a directory.
+  if (lstatSync(path, { throwIfNoEntry: false })) unlinkSync(path)
+  symlinkSync(target, path, 'junction')
+}
+
 describe('watchFiles', () => {
+  /**
+   * Removes a directory and makes it again. Its id and those of the ones below it are the same then,
+   * as on a file system that gives a number to another directory and does not say when it was made.
+   */
+  function makeAgain({ path, write }: TypeCheckProject, directory: string, files: string[]) {
+    const directories = [...new Set([directory, ...files.map((file) => dirname(file))])]
+    const ids = () => directories.map((name) => idOf(statSync(path(name))))
+    const old = ids()
+    removeAll(path(directory))
+    for (const file of files) write(file, 'made again')
+    for (const [index, id] of ids().entries()) otherIds.set(id, old[index])
+    onTestFinished(() => otherIds.clear())
+  }
+
   it('follows links', async () => {
     const outside = createProject({ 'shared/a.ts': '', 'shared/deep/b.ts': '', 'c.html': '' })
     const project = createProject({ 'node_modules/d.ts': '' })
@@ -392,7 +428,7 @@ describe('watchFiles', () => {
 
     outside.write('shared/new/e.ts', '')
     await waitFor(['src/shared/new/e.ts'])
-    rmSync(project.path('src/shared'))
+    unlinkSync(project.path('src/shared'))
     await waitFor(['src/shared/a.ts', 'src/shared/deep/b.ts', 'src/shared/new/e.ts'])
   })
 
@@ -490,10 +526,7 @@ describe('watchFiles', () => {
       'other/deep/a.ts': 'other',
     })
     const project = createProject()
-    const link = (target: string, path: string) => {
-      rmSync(path, { force: true })
-      symlinkSync(join(outside.root, target), path, 'junction')
-    }
+    const link = (target: string, path: string) => writeLink(join(outside.root, target), path)
     link('one', outside.path('middle'))
     link('middle', project.path('src/chain'))
     link('middle/deep', project.path('src/through'))
@@ -537,6 +570,121 @@ describe('watchFiles', () => {
     await catchUp()
   })
 
+  it('notices a directory that is made again if nothing tells it from the old one', async () => {
+    const outside = createProject({ 'work/made/a.ts': 'old' })
+    const project = createProject({
+      'src/gen/a.ts': 'old',
+      'src/gen/gen/b.ts': 'old',
+      'src/lib/c.ts': 'old',
+      'src/next/c.ts': 'next',
+    })
+    if (process.platform !== 'win32') {
+      symlinkSync(outside.path('work/made'), project.path('src/linked'))
+    }
+    const started: string[] = []
+    const { catchUp } = followContents(project, {
+      watch(directory, ...rest) {
+        started.push(directory)
+        return watch(directory, ...rest)
+      },
+    })
+    const inGen = ['src/gen/a.ts', 'src/gen/gen/b.ts']
+    const edit = async ({ write }: TypeCheckProject, files: string[], text: string) => {
+      for (const file of files) write(file, text)
+      await catchUp()
+    }
+    // One of two directories with the same name.
+    makeAgain(project, 'src/gen/gen', ['src/gen/gen/b.ts'])
+    await catchUp()
+    await edit(project, inGen, 'edited')
+    makeAgain(project, 'src/gen', inGen)
+    await catchUp()
+    await edit(project, inGen, 'edited again')
+
+    // Linux tells the end of this one by the name that it had before.
+    renameSync(project.path('src/lib'), project.path('src/old'))
+    renameSync(project.path('src/next'), project.path('src/lib'))
+    await catchUp()
+    makeAgain(project, 'src/lib', ['src/lib/c.ts'])
+    await catchUp()
+    await edit(project, ['src/lib/c.ts'], 'edited')
+
+    // No watcher is started again and again.
+    const { length } = started
+    await edit(project, [...inGen, 'src/lib/c.ts'], 'and once more')
+    expect(started).toHaveLength(length)
+
+    // Windows does not remove a directory around one that is watched.
+    if (process.platform === 'win32') return
+    makeAgain(outside, 'work', ['work/made/a.ts'])
+    await catchUp()
+    renameSync(outside.path('work/made'), outside.path('work/old'))
+    outside.write('work/made/a.ts', 'another')
+    await catchUp()
+    await edit(outside, ['work/made/a.ts'], 'edited')
+  })
+
+  it.runIf(process.platform === 'linux')(
+    'tells what changed in a directory that was made again before it is watched',
+    async () => {
+      const outside = createProject({ 'closed/made/a.ts': 'old' })
+      const project = createProject()
+      symlinkSync(outside.path('closed/made'), project.path('src/made'))
+      let starts = 0
+      const { catchUp } = followContents(project, {
+        watch(directory, options, listener) {
+          const name = basename(directory)
+          // So only the watcher of the directory itself tells that it has ended.
+          if (name === 'closed') throw Object.assign(new Error('EACCES'), { code: 'EACCES' })
+          if (name === 'made' && ++starts === 2) outside.write('closed/made/a.ts', 'edited')
+          return watch(directory, options, listener)
+        },
+      })
+      makeAgain(outside, 'closed/made', ['closed/made/a.ts'])
+      await vi.waitFor(() => expect(starts).toBe(2), { timeout: 20_000, interval: 20 })
+      await catchUp()
+    },
+  )
+
+  it('tells of no other file if something with the name of its directory is new or gone', async () => {
+    const project = createProject({ 'src/deep/a.ts': '' })
+    const told = new Set<string>()
+    const { waitFor } = watchFilesOf(project, (name) => told.add(name))
+    /** Waits until the system has told all that was before. It can tell of a file twice. */
+    const catchUp = async (name: string) => {
+      project.write(name, '')
+      await waitFor([name])
+    }
+    await catchUp('src/1.ts')
+    told.clear()
+    const directories = [project.path('src/src'), join(project.root, basename(project.root))]
+    for (const path of directories) mkdirSync(path)
+    await catchUp('src/2.ts')
+    for (const path of directories) removeAll(path)
+    await catchUp('src/3.ts')
+    expect([...told].filter((name) => !/^src\/\d\.ts$/.test(name))).toEqual([])
+  })
+
+  it.runIf(process.platform === 'linux')(
+    'looks for changes in a directory that may not be listed any more',
+    async ({ skip }) => {
+      const project = createProject({ 'src/closed/a.ts': '' })
+      const path = project.path('src/closed')
+      const errors: (string | undefined)[] = []
+      const { waitFor } = watchFilesOf(project, undefined, {
+        onError: ({ code }: NodeJS.ErrnoException) => void errors.push(code),
+      })
+      chmodSync(path, 0o311)
+      onTestFinished(() => chmodSync(path, 0o755))
+      // An administrator may list everything.
+      if (isReadable(path)) skip()
+      // The watcher that could go on is closed, as the system tells the same when one has ended.
+      await vi.waitFor(() => expect(errors).toEqual(['EACCES']), { timeout: 20_000, interval: 20 })
+      project.write('src/closed/a.ts', 'edited')
+      await waitFor(['src/closed/a.ts'])
+    },
+  )
+
   it('goes on if the root is removed and made again', async () => {
     const project = createProject({ 'src/deep/a.ts': '' })
     const { known, catchUp } = followContents(project)
@@ -550,6 +698,60 @@ describe('watchFiles', () => {
     project.write('src/deep/a.ts', 'edited')
     await catchUp()
   })
+
+  it.each(['its path', 'an error'])(
+    'goes on if Windows tells the end of a directory above the root by %s',
+    async (kind) => {
+      const work = createProject({ 'above/project/a.ts': '' })
+      const project = { ...work, root: work.path('above/project') }
+      interface Handle {
+        directory: string
+        tell: Parameters<Watch>[2]
+        fail: (error: Error) => void
+      }
+      const handles = new Set<Handle>()
+      const watch: Watch = (directory, _, tell) => {
+        const handle: Handle = { directory, tell, fail: () => {} }
+        handles.add(handle)
+        return {
+          on: (_, onError) => (handle.fail = onError),
+          close: () => void handles.delete(handle),
+        }
+      }
+      const errors: Error[] = []
+      const onError = (error: Error) => void errors.push(error)
+      const options = { onError, platform: 'win32', watch } as const
+      const { waitFor } = watchFilesOf(project, undefined, options)
+      const open = () => [...handles].map(({ directory }) => relative(work.root, directory)).sort()
+      /** Tells of something in a directory, or of its end. */
+      const tell = async (directory: string, name?: string) => {
+        for (const handle of handles) {
+          if (relative(work.root, handle.directory) !== directory) continue
+          if (name !== undefined) handle.tell('rename', name)
+          else if (kind === 'its path') handle.tell('rename', handle.directory)
+          else handle.fail(Object.assign(new Error('EPERM'), { code: 'EPERM' }))
+        }
+        await new Promise((resolve) => setImmediate(resolve))
+      }
+      const all = ['above', join('above', 'project')]
+      expect(open()).toEqual(all)
+      removeAll(project.root)
+      await tell(all[1])
+      await tell(all[0], 'project')
+      await waitFor(['a.ts'])
+      expect(open()).toEqual(['above'])
+
+      removeAll(work.path('above'))
+      await tell('above')
+      // The closest one that is still there.
+      expect(open()).toEqual([''])
+      work.write('above/project/a.ts', 'made again')
+      await tell('', 'above')
+      await waitFor(['a.ts'])
+      expect(open()).toEqual(all)
+      expect(errors).toEqual([])
+    },
+  )
 
   it('looks for changes as long as a directory cannot be watched', () => {
     vi.useFakeTimers()
@@ -690,16 +892,14 @@ describe('watchFiles, if all watchers share one stream', () => {
     const changed = new Set<string>()
 
     /** Links a directory of `outside`, or a file if there can be links to files. */
-    const link = (target: string, path: string) => {
-      rmSync(project.path(path), { force: true })
-      symlinkSync(join(outside.root, target), project.path(path), 'junction')
-    }
-    const watch = (onEach?: (name: string) => void) => {
+    const link = (target: string, path: string) =>
+      writeLink(join(outside.root, target), project.path(path))
+    const watch = (onEach?: (name: string) => void, platform: 'darwin' | 'win32' = 'darwin') => {
       const onChange = (name: string) => {
         changed.add(name)
         onEach?.(name)
       }
-      return watchFilesOf(project, onChange, { platform: 'darwin', watch: stream.watch }).watcher
+      return watchFilesOf(project, onChange, { platform, watch: stream.watch }).watcher
     }
     /** Waits until all that has changed was found. */
     const settle = async () => {
@@ -764,7 +964,7 @@ describe('watchFiles, if all watchers share one stream', () => {
     outside.write('two/c.ts', 'changed')
     await expectChanges(isWindows ? ['src/edited.ts'] : ['src/edited.ts', 'src/c.ts'])
     // Not a second time, when it looks at all files again.
-    rmSync(project.path('src/one'))
+    unlinkSync(project.path('src/one'))
     await expectChanges(['src/one/a.ts', 'src/one/deep/b.ts'])
   })
 
@@ -816,13 +1016,40 @@ describe('watchFiles, if all watchers share one stream', () => {
     await expectChanges(['src/a.ts'])
   })
 
+  // On Windows too, a directory is watched with all that is below it.
+  it.each(['darwin', 'win32'] as const)(
+    'does not watch what a link led to if a directory takes its place, on %s',
+    async (platform) => {
+      const { outside, project, temporary, stream, link, watch, settle, expectChanges } =
+        createWatched()
+      const directories = () => {
+        const all = [...stream.watchers].map(({ real }) => real)
+        return all.filter((directory) => dirname(directory) !== temporary).sort()
+      }
+      watch(undefined, platform)
+      await settle()
+      const before = directories()
+      link('one', 'src/link')
+      await expectChanges(['src/link/a.ts', 'src/link/deep/b.ts'])
+      expect(directories()).toHaveLength(before.length + 2)
+
+      unlinkSync(project.path('src/link'))
+      project.write('src/link/a.ts', 'own')
+      await expectChanges(['src/link/a.ts', 'src/link/deep/b.ts'])
+      expect(directories()).toEqual(before)
+      outside.write('one/a.ts', 'changed')
+      project.write('src/edited.ts', 'changed')
+      await expectChanges(['src/edited.ts'])
+    },
+  )
+
   it('tells what the stream had not told when it stopped', async () => {
     const { project, stream, link, watch, settle, waitForStop, expectChanges } = createWatched()
     link('one', 'src/link')
     watch()
     await settle()
     stream.onStop = () => project.write('src/edited.ts', 'changed')
-    rmSync(project.path('src/link'))
+    unlinkSync(project.path('src/link'))
     await waitForStop()
     await expectChanges(['src/link/a.ts', 'src/link/deep/b.ts', 'src/edited.ts'])
   })
@@ -937,10 +1164,7 @@ describe('watchFiles, if all watchers share one stream', () => {
 
   it('tells what a link leads to if something else is put on its way', async () => {
     const { outside, link, watch, settle, expectChanges } = createWatched()
-    const lead = (target: string) => {
-      rmSync(outside.path('middle'), { force: true })
-      symlinkSync(outside.path(target), outside.path('middle'), 'junction')
-    }
+    const lead = (target: string) => writeLink(outside.path(target), outside.path('middle'))
     lead('one')
     link('middle', 'src/chain')
     watch()
@@ -1041,19 +1265,34 @@ describe('watchFiles, if all watchers share one stream', () => {
   })
 
   it('stays closed if it is closed by what it tells', async () => {
-    const { project, temporary, stream, link, watch } = createWatched()
-    const told: string[] = []
-    const watcher = watch((name) => {
-      told.push(name)
-      watcher.close()
-    })
-    link('one', 'src/one')
-    link('two', 'src/two')
+    const { outside, project, temporary, stream, link, watch, settle } = createWatched()
+    /** Watches until something is told. Returns what waits for that. */
+    const watchOnce = () => {
+      const told: string[] = []
+      const watcher = watch((name) => {
+        told.push(name)
+        watcher.close()
+      })
+      return async () => {
+        await vi.waitFor(() => expect(told).not.toEqual([]), { timeout: 20_000, interval: 5 })
+        // What it would still begin.
+        await new Promise((resolve) => setImmediate(resolve))
+        expect(told).toHaveLength(1)
+        expect(stream.watchers.size).toBe(0)
+        expect(readdirSync(temporary)).toEqual([])
+      }
+    }
+    const expectFirstClosed = watchOnce()
+    link('one', 'src/old/one')
+    link('two', 'src/old/two')
     project.write('src/edited.ts', 'changed')
-    await vi.waitFor(() => expect(told).not.toEqual([]), { timeout: 20_000, interval: 5 })
-    expect(told).toHaveLength(1)
-    expect(stream.watchers.size).toBe(0)
-    expect(readdirSync(temporary)).toEqual([])
+    await expectFirstClosed()
+
+    const expectSecondClosed = watchOnce()
+    await settle()
+    // The watchers of both links are to be closed after the first file is told.
+    renameSync(project.path('src/old'), outside.path('old'))
+    await expectSecondClosed()
   })
 
   it('works without a temporary directory', async () => {

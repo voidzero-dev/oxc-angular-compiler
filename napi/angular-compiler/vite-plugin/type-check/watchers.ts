@@ -1,4 +1,5 @@
 import type { Stats } from 'node:fs'
+import { basename, isAbsolute } from 'node:path'
 
 import { idOf, isMissing, statsOf } from './file-system.ts'
 import { followSharedStream, type Watch, type Watcher } from './shared-stream.ts'
@@ -11,7 +12,7 @@ const LONGEST_DELAY = 10_000
 export interface Watched {
   /**
    * Its path and which directory it is, as there can be another one at the path later. Empty if it
-   * could not be watched, so that this is tried again.
+   * could not be watched or its watcher may have ended, so that this is tried again.
    */
   id: string
   watcher: Watcher | undefined
@@ -19,7 +20,10 @@ export interface Watched {
   error: NodeJS.ErrnoException | undefined
 }
 
-/** Is called with the name of what has changed in a directory, if the system says it. */
+/**
+ * Is called with the name of what has changed in a directory, if the system says it. The directory
+ * itself has its own name, like something in it.
+ */
 export type OnEvent = (event: string, name: string | null) => void
 
 export interface Watchers {
@@ -69,17 +73,29 @@ export function createWatchers(
     // One that fails after it was started could do so at once, again and again.
     if (previous?.id === id && (previous.watcher || !isRetrying)) return previous
     const watched: Watched = { id: '', watcher: undefined, error: undefined }
+    // A watcher ends with its directory. Another one at the path can have the same id, if the file
+    // system does not know when it was made. On Linux, the end is told like that of something in the
+    // directory, maybe by the name that it had before it was moved. On Windows, by its whole path.
+    const listener: OnEvent = (event, name) => {
+      const isWhole = name !== null && isAbsolute(name)
+      if (isWhole || (platform === 'linux' && event === 'rename')) watched.id = ''
+      onEvent(event, isWhole ? basename(directory) : name)
+    }
     try {
-      const watcher = watch(directory, { recursive }, onEvent)
+      const watcher = watch(directory, { recursive }, listener)
       watched.id = id
       watched.watcher = watcher
       open.add(watcher)
       stream?.restarted()
       watcher.on('error', (error) => {
-        watched.error = error
         stop(watched)
-        // That a directory was removed is told by the one that it was in.
-        if (statsOf(directory) === undefined) return
+        if (statsOf(directory) === undefined) {
+          // On Windows, some versions of libuv tell the end of the directory like this.
+          watched.id = ''
+          onEvent('rename', basename(directory))
+          return
+        }
+        watched.error = error
         onEvent('rename', null)
         fail(error)
       })
@@ -92,7 +108,7 @@ export function createWatchers(
 
   const stop: Watchers['stop'] = (watched) => {
     const watcher = watched?.watcher
-    if (watcher === undefined) return
+    if (watcher === undefined || isClosed) return
     watched!.watcher = undefined
     open.delete(watcher)
     watcher.close()
