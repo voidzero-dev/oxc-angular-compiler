@@ -5,8 +5,8 @@
 
 use oxc_allocator::{Allocator, Vec};
 use oxc_ast::ast::{
-    ArrayExpressionElement, Class, ClassElement, Decorator, Expression, IdentifierReference,
-    MethodDefinitionKind, ObjectExpression, ObjectPropertyKind,
+    ArrayExpression, ArrayExpressionElement, Class, ClassElement, Decorator, Expression,
+    IdentifierReference, MethodDefinitionKind, ObjectExpression, ObjectPropertyKind,
 };
 use oxc_diagnostics::OxcDiagnostic;
 use oxc_span::{GetSpan, Span};
@@ -669,19 +669,16 @@ struct DeferredReader<'r, 'a> {
 impl<'a> DeferredReader<'_, 'a> {
     /// Adds the classes of `value` to `classes`, each by its key.
     fn read(&mut self, value: &Value<'a>, classes: &mut Vec<'a, Ident<'a>>) {
+        for value in value.listed() {
+            self.add(value, classes);
+        }
+    }
+
+    /// Adds the class `value` to `classes`.
+    fn add(&mut self, value: &Value<'a>, classes: &mut Vec<'a, Ident<'a>>) {
         let allocator = self.allocator;
         let ident = |name: &str| Ident::from(allocator.alloc_str(name));
-        let (value_name, kind) = match value {
-            Value::Array(values) => {
-                for value in values {
-                    self.read(value, classes);
-                }
-                return;
-            }
-            Value::Forward(value) => return self.read(value, classes),
-            Value::Reference { name, kind } => (name, kind),
-            _ => return,
-        };
+        let Value::Reference { name: value_name, kind } = value else { return };
         let Some(key) = deferred_key(value) else { return };
         let key = ident(&key);
         let (namespace, name) = match kind {
@@ -770,18 +767,42 @@ fn extract_import_refs<'a>(
     consts: &StringConsts<'a>,
 ) -> Vec<'a, ImportRef<'a>> {
     let mut refs = Vec::new_in(&allocator);
-    collect_import_refs(allocator, expr, consts, &mut refs, &mut FxHashSet::default(), 0);
-    refs
+    // Another time, an array has the same classes. And `const A = [...B]; const B = [...A];` never
+    // ends.
+    let mut read = FxHashSet::default();
+    // Without recursion: constants can nest arrays deeper than any stack.
+    let mut around = std::vec::Vec::new();
+    let mut expr = expr;
+    loop {
+        if let Some(arr) = add_import_ref(allocator, expr, consts, &mut refs)
+            && read.insert(arr.span)
+        {
+            around.push(arr.elements.iter());
+        }
+        expr = loop {
+            let Some(elements) = around.last_mut() else { return refs };
+            match elements.next() {
+                Some(ArrayExpressionElement::SpreadElement(spread)) => break &spread.argument,
+                Some(element) => {
+                    if let Some(element) = element.as_expression() {
+                        break element;
+                    }
+                }
+                None => {
+                    around.pop();
+                }
+            }
+        };
+    }
 }
 
-fn collect_import_refs<'a>(
+/// Adds the class that `expr` names to `refs`, or has the array that it stands for.
+fn add_import_ref<'a>(
     allocator: &'a Allocator,
     expr: &'a Expression<'a>,
     consts: &StringConsts<'a>,
     refs: &mut Vec<'a, ImportRef<'a>>,
-    read: &mut FxHashSet<Span>,
-    depth: usize,
-) {
+) -> Option<&'a ArrayExpression<'a>> {
     let unwrapped = try_unwrap_forward_ref(expr, Some(consts));
     let is_forward_reference = unwrapped.is_some();
     // The evaluator reads through these.
@@ -795,32 +816,19 @@ fn collect_import_refs<'a>(
         };
     }
     match expr {
-        // Another time, it has the same classes. And `const A = [...B]; const B = [...A];` never
-        // ends.
-        Expression::ArrayExpression(arr) if depth < 1_000 && read.insert(arr.span) => {
-            for element in &arr.elements {
-                let element = match element {
-                    ArrayExpressionElement::SpreadElement(spread) => &spread.argument,
-                    element => match element.as_expression() {
-                        Some(element) => element,
-                        None => continue,
-                    },
-                };
-                collect_import_refs(allocator, element, consts, refs, read, depth + 1);
+        Expression::ArrayExpression(arr) => return Some(arr),
+        Expression::Identifier(id) => {
+            if let Some(Expression::ArrayExpression(arr)) = variable_init(consts, &id.name) {
+                return Some(arr);
             }
-        }
-        Expression::Identifier(id) => match variable_init(consts, &id.name) {
-            Some(init @ Expression::ArrayExpression(_)) => {
-                collect_import_refs(allocator, init, consts, refs, read, depth + 1);
-            }
-            _ => refs.push(ImportRef {
+            refs.push(ImportRef {
                 key: id.name,
                 namespace: None,
                 name: id.name,
                 span: id.span,
                 is_forward_reference,
-            }),
-        },
+            });
+        }
         Expression::StaticMemberExpression(member) => {
             if let Expression::Identifier(namespace) = &member.object {
                 let key = format!("{}.{}", namespace.name, member.property.name);
@@ -835,6 +843,7 @@ fn collect_import_refs<'a>(
         }
         _ => {}
     }
+    None
 }
 
 /// The initializer of the variable (`const`, `let` or `var`, exported or not)

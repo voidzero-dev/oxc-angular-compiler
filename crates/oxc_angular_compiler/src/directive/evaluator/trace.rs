@@ -20,8 +20,8 @@ use oxc_span::{GetSpan, Span};
 use oxc_syntax::operator::{BinaryOperator, LogicalOperator, UnaryOperator};
 
 use super::{
-    Builtin, Evaluator, Frame, Key, NamespaceBlock, PathKey, RefKind, Value, Variable, returned,
-    value_node_span,
+    Builtin, Evaluator, Frame, Key, NamespaceBlock, Passed, PathKey, RefKind, Value, Variable,
+    returned, value_node_span,
 };
 use crate::diagnostics::FatalError;
 use crate::ng_module::module_with_providers::{OutsideCall, evaluated, has_module_type};
@@ -714,8 +714,8 @@ impl<'a> Tracer<'_, '_, 'a> {
                     // With a resolver for functions of other files, ngtsc asks it about any
                     // function, and has no value of the body left then.
                     Some(Some(result)) if !self.calls.forward_refs => {
-                        let args = self.arguments(call, 0, &place.frame);
-                        let frame = self.bound(function, &args, &[], &[], 0);
+                        let args = Passed::new(self.arguments(call, 0, &place.frame));
+                        let frame = self.bound(function, &args, 0);
                         let call = Some((call, *function, Rc::clone(place)));
                         self.why(result, &Rc::new(Place { frame, call }), depth)?
                     }

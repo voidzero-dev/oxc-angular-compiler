@@ -332,7 +332,6 @@ fn a_value_that_needs_itself_is_one_error_for_each_decorator() {
     }
 }
 
-/// Unoptimized, the default of a parameter needs a larger stack than the others.
 #[test]
 fn a_parameter_that_needs_itself_is_an_error() {
     let functions = chain(2, |i, j| format!("function f{i}(x: any = f{j}()): any {{ return x; }}"));
@@ -340,8 +339,7 @@ fn a_parameter_that_needs_itself_is_an_error() {
         "{IMPORTS}{functions}@Component({{selector: 'a-a', template: '', providers: f1()}}) \
          export class A {{}}\n"
     );
-    let compile = || diagnostics("a.ts", &source, &TransformOptions::default());
-    let found = on_large_stack(compile).unwrap();
+    let found = diagnostics("a.ts", &source, &TransformOptions::default());
     assert_eq!(found, [(Severity::Error, RANGE_ERROR.to_string())]);
 }
 
@@ -386,6 +384,26 @@ fn a_deep_value_is_no_error() {
             let (found, _) = compile_component(&declarations, field, jit);
             assert_eq!(found, [""; 0], "{}", &declarations[..80]);
         }
+    }
+}
+
+/// ngtsc has a `RangeError` for 40 constants that nest 100 arrays each, but not for 30.
+#[test]
+fn constants_can_nest_a_value_up_to_a_limit() {
+    for (constants, message) in [
+        (30, "array can only contain strings or object literals"),
+        (200, "@Directive.inputs has a value that OXC can't evaluate."),
+    ] {
+        let (open, close) = ("[".repeat(100), "]".repeat(100));
+        let declarations: String = (1..=constants)
+            .map(|i| format!("const L{i}: any = {open}L{}{close};\n", i - 1))
+            .chain(["const L0: any = 'a';".to_string()])
+            .collect();
+        let inputs = format!("template: '', inputs: L{constants}");
+        let (found, _) = compile_component(&declarations, &inputs, false);
+        assert!(found.len() == 1 && found[0].contains(message), "{found:?}");
+        let providers = format!("template: '', providers: L{constants}");
+        assert_eq!(compile_component(&declarations, &providers, false).0, [""; 0]);
     }
 }
 
@@ -487,7 +505,7 @@ fn host_directives_with_many_ways_to_a_class_are_read_once() {
 
 #[test]
 fn a_list_behind_many_others_is_read() {
-    for steps in [3, 20, 400] {
+    for steps in [3, 20, 400, 1_000] {
         let lists = chain(steps, |i, next| {
             format!(
                 "const L{i}: any = [{}];",
