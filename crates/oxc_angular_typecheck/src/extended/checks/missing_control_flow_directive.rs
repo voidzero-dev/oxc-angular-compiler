@@ -7,12 +7,11 @@
 //! hard error instead of a warning.
 
 use oxc_angular_binder::changes::Change;
-use oxc_angular_binder::t2_api::{BindingConsumer, BindingNode, DirectiveOwner, ReferenceTarget};
-use oxc_angular_binder::t2_binder::R3BoundTarget;
+use oxc_angular_binder::t2_api::{DirectiveId, DirectiveOwner, MatchSource};
 use oxc_angular_compiler::ast::r3::{R3Node, R3Template, R3TemplateAttr};
 use oxc_span::Span;
 
-use crate::extended::api::{TemplateContext, VisitedNode};
+use crate::extended::api::{CheckedTemplate, TemplateContext, VisitedNode};
 use crate::probe::{Question, SymbolQuery};
 
 /// The name of an attribute of a `*directive`, and the span of its key or of all of it.
@@ -37,21 +36,37 @@ fn known_control_flow_directive(name: &str) -> Option<(&'static str, &'static st
     })
 }
 
-/// Whether the element with the `*` has a directive that a variable of the type-check block is for.
-/// The type checker finds that one by its span, which is also that of the template.
-fn has_directive_on_element(bound: &R3BoundTarget<'_, '_>, template: &R3Template<'_>) -> bool {
-    let Some(R3Node::Element(element)) = template.children.first() else { return false };
-    if element.source_span != template.source_span {
-        return false;
+/// The directives of the symbol of a template (`TemplateTypeChecker.getSymbolOfNode`): those that
+/// the type-check block has a variable for. The type checker finds these by their span, which is
+/// the same for the element with the `*`.
+pub(super) fn directives_of_symbol(
+    template: &CheckedTemplate<'_, '_>,
+    node: &R3Template<'_>,
+) -> Vec<DirectiveId> {
+    let element = node.children.first().and_then(|child| match child {
+        R3Node::Element(element) => Some(&**element),
+        _ => None,
+    });
+    let element = element.filter(|element| element.source_span == node.source_span);
+    let has_hosts = !template.changes.has(Change::DirectivesOfSymbols);
+    let mut found = Vec::new();
+    for owner in std::iter::once(node.into()).chain(element.map(DirectiveOwner::Element)) {
+        let directives = template.bound.get_directives_of_node(owner).unwrap_or_default();
+        for (at, &directive) in directives.iter().enumerate() {
+            if !template.declared.contains(&(owner.key(), directive)) {
+                continue;
+            }
+            found.push(directive);
+            if has_hosts {
+                // They are before the directive that has them.
+                let before = directives[..at].iter().rev().copied();
+                found.extend(before.take_while(|&id| {
+                    template.bound.directive(id).match_source == MatchSource::HostDirective
+                }));
+            }
+        }
     }
-    let inputs = element.inputs.iter().map(BindingNode::BoundAttribute);
-    let attributes = element.attributes.iter().map(BindingNode::TextAttribute);
-    let outputs = element.outputs.iter().map(BindingNode::BoundEvent);
-    inputs.chain(attributes).chain(outputs).any(|binding| {
-        matches!(bound.get_consumer_of_binding(binding), Some(BindingConsumer::Directive(_)))
-    }) || element.references.iter().any(|reference| {
-        matches!(bound.get_reference_target(reference), Some(ReferenceTarget::Directive { .. }))
-    })
+    found
 }
 
 pub fn visit_node(ctx: &mut TemplateContext<'_, '_, '_>, node: VisitedNode<'_, '_>) {
@@ -65,12 +80,6 @@ pub fn visit_node(ctx: &mut TemplateContext<'_, '_, '_>, node: VisitedNode<'_, '
         Some((name, span, known_control_flow_directive(name)?))
     });
     let Some((name, span, (directive, built_in))) = found else { return };
-    let directives = ctx.template.bound.get_directives_of_node(DirectiveOwner::Template(node));
-    // If there are any directives matched on this node, the directive was imported: either as such
-    // or another one with the same selector.
-    if directives.is_some_and(|directives| !directives.is_empty()) {
-        return;
-    }
     let span = ctx.template.offsets.moved_span(span);
     let message = format!(
         "The `*{name}` directive was used in the template, \
@@ -79,10 +88,14 @@ pub fn visit_node(ctx: &mut TemplateContext<'_, '_, '_>, node: VisitedNode<'_, '
          make sure that either the `{directive}` directive or the `CommonModule` \
          is included in the `@Component.imports` array of this component."
     );
+    // If there are any directives matched on this node, the directive was imported: either as such
+    // or another one with the same selector.
     if ctx.changes.has(Change::DirectivesOfTemplates) {
-        ctx.report(span, &message);
-    } else if !has_directive_on_element(ctx.template.bound, node) {
-        // The symbol of the template was asked for its directives.
+        let directives = ctx.template.bound.get_directives_of_node(DirectiveOwner::Template(node));
+        if directives.is_none_or(<[_]>::is_empty) {
+            ctx.report(span, &message);
+        }
+    } else if directives_of_symbol(ctx.template, node).is_empty() {
         ctx.report_if((SymbolQuery::Template, Question::Exists), (span, None), &message);
     }
 }

@@ -49,6 +49,7 @@ use crate::host_bindings::{
     HostBindingDecorator, HostClassKind, HostListenerDecorator, HostObjectLiteralBinding,
     SourceNode, StaticSourceKind, StaticSourceNode, create_host_element,
 };
+use crate::type_check_block::DeclaredDirectives;
 
 /// What decides how the check files are made, besides the project.
 #[derive(Clone, Copy, Debug)]
@@ -118,6 +119,8 @@ pub struct BoundClass<'c, 'a> {
     pub nodes: Option<&'c [R3Node<'a>]>,
     /// What the names in it mean.
     pub bound: &'c R3BoundTarget<'c, 'a>,
+    /// The directives that its block has a variable for. Empty if no check asks for them.
+    pub declared: &'c DeclaredDirectives,
     /// The text that the spans of the nodes count in.
     pub text: &'c str,
     /// Where the nodes are in the source file, or in the text of [`BlockSource::template`].
@@ -252,23 +255,12 @@ impl<'o, 'r> CheckFiles<'o, 'r> {
             }
             // Only a class with a block has an identifier.
             let id: &str = allocator.alloc_str(&format!("tcb{}", made.sources.len() + 1));
-            let template = class.template.as_ref();
-            made.found.push(visit(BoundClass {
-                class: class.reference.class,
-                id,
-                is_standalone: class.is_standalone,
-                nodes: template.map(|template| template.nodes),
-                bound: &target,
-                text: template.map_or("", |template| template.text),
-                offsets: template.map_or(&no_offsets, |template| &template.offsets),
-                source: &class.source,
-            }));
             made.sources.push(class.source.clone());
-            bound.push((class, id, Conversions::of(&target), target));
+            bound.push((*at, class, id, Conversions::of(&target), target));
         }
         let checked: Vec<_> = bound
             .iter()
-            .map(|(class, id, conversions, bound_target)| {
+            .map(|(_, class, id, conversions, bound_target)| {
                 let template = class.template.as_ref();
                 CheckedClass {
                     reference: &class.reference,
@@ -296,6 +288,21 @@ impl<'o, 'r> CheckFiles<'o, 'r> {
             context.add_directive(class);
         }
         let Output { sources, files } = context.finalize();
+        let none = DeclaredDirectives::default();
+        for (at, class, id, conversions, target) in &bound {
+            let template = class.template.as_ref();
+            made[*at].found.push(visit(BoundClass {
+                class: class.reference.class,
+                id,
+                is_standalone: class.is_standalone,
+                nodes: template.map(|template| template.nodes),
+                bound: target,
+                declared: conversions.declared().unwrap_or(&none),
+                text: template.map_or("", |template| template.text),
+                offsets: template.map_or(&no_offsets, |template| &template.offsets),
+                source: &class.source,
+            }));
+        }
 
         // They are in the order in which their first class was added.
         let mut files = files.into_iter().peekable();

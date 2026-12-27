@@ -46,6 +46,7 @@ use super::variables::{TcbBlockImplicitVariableOp, TcbBlockVariableOp, TcbTempla
 use crate::api::{AddedTypeCtor, DiagnosticSeverity, TcbDirectiveMetadata};
 use crate::expression::Precedence;
 use crate::oob::NamedDependencyNode;
+use crate::type_check_block::DeclaredDirectives;
 
 /// Local scope within the type check block for a particular template.
 ///
@@ -278,6 +279,16 @@ impl Scope {
     ) -> TcbIdentifier {
         let op = tcb.directive_ops.get(&(node.key(), directive.id)).copied();
         resolve_op(tcb, op)
+    }
+
+    /// The directives of nodes that the block has a variable for.
+    pub(crate) fn declared_directives(tcb: &Context<'_, '_, '_>) -> DeclaredDirectives {
+        let is_declared = |OpIndex { scope, index }: OpIndex| {
+            let op = &tcb.scopes[scope.0 as usize].op_queue[index as usize];
+            matches!(op, QueuedOp::Done(Some(_)))
+        };
+        let ops = tcb.directive_ops.iter().filter(|(_, op)| is_declared(**op));
+        ops.map(|(directive, _)| *directive).collect()
     }
 
     fn let_declaration_op(self, tcb: &Context<'_, '_, '_>, name: &str) -> Option<OpIndex> {

@@ -260,6 +260,9 @@ changes! {
     /// The check for signals that are not called skips `a!.name`, and what else has something other
     /// than a property before the name (13c8df67d).
     NamesOfOtherReceivers: release(21, 2, 8), next(22, 0, 7);
+    /// The directives of the symbol of a template are those that its block has a variable for, not
+    /// their host directives too (13c8df67d).
+    DirectivesOfSymbols: release(21, 2, 8), next(22, 0, 7);
     /// The check for control flow directives that are not imported only looks at the directives of
     /// the template, not at those of the element that has the `*` (b9f7c1fe8).
     DirectivesOfTemplates: release(22, 2, 2), next(22, 3, 1);

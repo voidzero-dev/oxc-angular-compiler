@@ -16,6 +16,7 @@ use oxc_angular_compiler::ast::r3::{
     R3Directive, R3Element, R3ForLoopBlock, R3IcuPlaceholder, R3IfBlock, R3LetDeclaration, R3Node,
     R3SwitchBlock, R3Template, R3TemplateAttr, R3TextAttribute,
 };
+use oxc_angular_tcb::type_check_block::DeclaredDirectives;
 use oxc_span::Span;
 
 use crate::check_file::{FindingPlace, RelatedMessage, TemplateFinding};
@@ -37,6 +38,9 @@ pub struct CheckedTemplate<'t, 'a> {
     pub nodes: &'t [R3Node<'a>],
     /// What the names in it mean.
     pub bound: &'t R3BoundTarget<'t, 'a>,
+    /// The directives that the block of the component has a variable for. Only an Angular version
+    /// that asks for the directives of a symbol needs them.
+    pub declared: &'t DeclaredDirectives,
     /// The text that the spans of the nodes count in.
     pub text: &'t str,
     /// Where the nodes are in `file`.

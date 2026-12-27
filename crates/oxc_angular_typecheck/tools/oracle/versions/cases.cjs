@@ -1688,6 +1688,67 @@ import * as two from './two';
     ),
   },
   {
+    name: 'missing directives next to other directives of the element',
+    changes: ['DirectivesOfTemplates', 'DirectivesOfSymbols', 'MissingStructuralDirectiveByName'],
+    options: EXTENDED,
+    files: main(
+      `<p *each></p>
+<p *each input="a"></p>
+<p *each [input]="'a'"></p>
+<p *each generic></p>
+<p *each (output)="$event"></p>
+<p *each output></p>
+<p *each plain></p>
+<p *each plain #x></p>
+<p *each plain #x="plain"></p>
+<p *each plain #x="plain">{{ x }}</p>
+<p *each each="a"></p>
+<b *each each="a"></b>
+<p *each host="a"></p>
+<p *each outer="a"></p>
+<p *each hidden></p>
+<p *each hidden alias="a"></p>
+<p *plain></p>
+<p *plain="1"></p>
+<p *input="'a'"></p>
+<p *each="let x of []; index as i" input="a"></p>
+<p *each><b input="a"></b></p>
+<ng-template *each input="a"></ng-template>
+<ng-container *each input="a"></ng-container>
+<b *each></b>
+<i-i *each></i-i>
+<i-i *each #x></i-i>
+<i-i *each #x>{{ x }}</i-i>
+<i-i *each value="1"></i-i>
+<p *ngIf="1" input="a"></p>
+<p *ngIf="1" generic></p>
+<p *ngIf="1" plain></p>
+<p *ngIf="1" plain #x="plain"></p>
+<p *ngIf="1" plain #x="plain">{{ x }}</p>
+<p *ngIf="1" hidden></p>
+<p *ngIf="1" each="b"></p>
+<i-i *ngIf="1"></i-i>
+<i-i *ngIf="1" value="1"></i-i>`,
+      {
+        imports: 'Plain, In, Generic, Out, Each, Host, Outer, Hidden, Item',
+        before: `@Directive({ selector: '[plain]', exportAs: 'plain' }) export class Plain {}
+@Directive({ selector: '[input]' }) export class In { @Input() input = ''; }
+@Directive({ selector: '[generic]' }) export class Generic<T> { @Input() generic!: T; }
+@Directive({ selector: '[output]' })
+export class Out { @Output() output = new EventEmitter<number>(); }
+@Directive({ selector: 'p[each]' }) export class Each { @Input() each = ''; }
+@Directive({ selector: '[each]' }) export class Hosted {}
+@Directive({ selector: '[host]', hostDirectives: [Hosted] })
+export class Host { @Input() host = ''; }
+@Directive({ selector: '[outer]', hostDirectives: [Host] })
+export class Outer { @Input() outer = ''; }
+@Directive({ selector: '[hidden]', hostDirectives: [{ directive: In, inputs: ['input: alias'] }] })
+export class Hidden {}
+@Component({ selector: 'i-i', template: '' }) export class Item { @Input() value = ''; }`,
+      },
+    ),
+  },
+  {
     name: 'classes that are not at the top level',
     changes: ['LinesOfInlineBlocks'],
     files: {

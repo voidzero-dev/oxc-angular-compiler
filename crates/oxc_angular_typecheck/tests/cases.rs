@@ -9,6 +9,7 @@ use oxc_angular_binder::changes::Changes;
 use oxc_angular_binder::offsets::{OffsetMap, SourceRange};
 use oxc_angular_compiler::AngularVersion;
 use oxc_angular_project::host::typescript_path;
+use oxc_angular_tcb::type_check_block::DeclaredDirectives;
 use oxc_angular_typecheck::check_file::{
     CheckFile, CheckedClass, FindingPlace, ParseError, RelatedMessage, TemplateFinding,
     TemplateMapping,
@@ -312,6 +313,7 @@ impl Source {
                     changes: extended.changes(),
                     nodes: bound.target.template.unwrap_or_default(),
                     bound,
+                    declared: &DeclaredDirectives::default(),
                     text: &text,
                     offsets,
                     file: template_file,

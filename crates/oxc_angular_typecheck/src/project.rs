@@ -503,6 +503,7 @@ fn check_templates(
         changes: extended.changes(),
         nodes,
         bound: class.bound,
+        declared: class.declared,
         text: class.text,
         offsets: class.offsets,
         file: template_text.as_ref().unwrap_or(&source),
