@@ -131,3 +131,35 @@ fn a_comment_behind_the_last_import_stays_on_its_line() {
         "{code}"
     );
 }
+
+/// `a = 1` and `['b'] = 2` on the next line are two properties as long as the
+/// decorator of the second one stands between them.
+#[test]
+fn a_member_doesn_t_run_into_the_next_one_without_its_decorator() {
+    for (members, separated) in [
+        ("a = 1\n  @Input() ['b'] = 2", "a = 1;\n  @Input() ['b'] = 2;"),
+        ("a = 1\n  @Input() /* c */ ['b'] = 2", "a = 1;\n  @Input() ['b'] = 2;"),
+        ("a = 1 // c\n  @Input() @Input()\n  ['b'] = 2", "a = 1;\n  @Input() @Input() ['b'] = 2;"),
+        ("a = f\n  @HostListener('x') *b() {}", "a = f;\n  @HostListener('x') *b() {}"),
+        ("a = 1\n  @Input() in = 2", "a = 1;\n  @Input() in = 2;"),
+        ("a = 1\n  @Input() instanceof = 2", "a = 1;\n  @Input() instanceof = 2;"),
+        ("a = 1\n  @Input() b = 2", "a = 1;\n  @Input() b = 2;"),
+        ("@Input() get\n  @Input() b = 2", "@Input() get;\n  @Input() b = 2;"),
+        ("@Input() static\n  @Input() b = 2", "@Input() static;\n  @Input() b = 2;"),
+        ("accessor a = 1\n  @Input() ['b'] = 2", "accessor a = 1;\n  @Input() ['b'] = 2;"),
+        ("a = 1\n  @Other() ['b'] = 2", "a = 1;\n  @Other() ['b'] = 2;"),
+    ] {
+        let source = |members: &str| {
+            format!(
+                "import {{ Directive, HostListener, Input }} from '@angular/core';\nimport {{ Other, f }} from './other';\n@Directive({{ selector: 'a' }})\nexport class A {{\n  {members}\n}}\n"
+            )
+        };
+        for (mode, options) in modes() {
+            assert_eq!(
+                printed(&source(members), &options),
+                printed(&source(separated), &options),
+                "{mode}: {members}"
+            );
+        }
+    }
+}

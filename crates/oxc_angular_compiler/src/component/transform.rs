@@ -5066,6 +5066,7 @@ fn jit_class_edits(
             }
             edits.push(Edit::delete(span.start, end as u32));
         }
+        separate_members(source, class, |_| true, edits);
     }
 
     // Extra (Ivy) statics, then ctorParameters and propDecorators, which go
@@ -5226,6 +5227,57 @@ fn jit_class_edits(
     }
 }
 
+/// Adds the `;` that a property without one needs when the decorators of the
+/// next member are removed: `a = 1` and `['b'] = 2` on the line below are one
+/// expression without the `@Input()` between them. TypeScript prints them all.
+fn separate_members(
+    source: &str,
+    class: &oxc_ast::ast::Class<'_>,
+    is_removed: impl Fn(Span) -> bool,
+    edits: &mut std::vec::Vec<Edit>,
+) {
+    use oxc_ast::ast::{ClassElement, PropertyKey};
+
+    for pair in class.body.body.windows(2) {
+        let [previous, member] = pair else { continue };
+        let (key, has_type, has_value) = match previous {
+            ClassElement::PropertyDefinition(it) => {
+                (&it.key, it.type_annotation.is_some(), it.value.is_some())
+            }
+            ClassElement::AccessorProperty(it) => {
+                (&it.key, it.type_annotation.is_some(), it.value.is_some())
+            }
+            _ => continue,
+        };
+        let decorators = match member {
+            ClassElement::PropertyDefinition(it) => &it.decorators,
+            ClassElement::MethodDefinition(it) => &it.decorators,
+            ClassElement::AccessorProperty(it) => &it.decorators,
+            _ => continue,
+        };
+        let Some(last) = decorators.last() else { continue };
+        let end = previous.span().end;
+        if source[..end as usize].ends_with(';')
+            || !decorators.iter().all(|decorator| is_removed(decorator.span))
+        {
+            continue;
+        }
+        let rest = &source[crate::directive::skip_trivia(source, last.span.end as usize)..];
+        let word = &rest[..rest.bytes().take_while(u8::is_ascii_alphanumeric).count()];
+        let continues = if has_value {
+            rest.starts_with(['[', '*']) || matches!(word, "in" | "instanceof")
+        } else {
+            // A name that is a modifier of the next one, on any line.
+            !has_type
+                && matches!(key, PropertyKey::StaticIdentifier(id)
+                    if matches!(id.name.as_str(), "get" | "set" | "static"))
+        };
+        if continues {
+            edits.push(Edit::insert(end, ";".to_string()));
+        }
+    }
+}
+
 /// The `abstract` of `class`. The tree has no node for it: it is one of the
 /// modifiers between the last decorator and `class`, where only comments can
 /// stand too, which can hold any of these words.
@@ -5267,7 +5319,9 @@ fn jit_native_class_edits(
         }
     }
 
-    for span in jit_info.replaced_decorators() {
+    let replaced: std::vec::Vec<Span> = jit_info.replaced_decorators().copied().collect();
+    separate_members(source, class, |span| replaced.contains(&span), edits);
+    for span in replaced {
         let end = span.end as usize;
         let rest = &source[end..];
         let blank = rest.len() - rest.trim_start_matches([' ', '\t', '\n', '\r']).len();
@@ -8504,12 +8558,14 @@ fn transform_angular_file_aot(
     // property, as removed on every class with an Angular class decorator. One the walk above left in place (a
     // component whose template is missing, a constructor other than the implementation, a nested class it skipped)
     // keeps what it references.
+    let mut separators = std::vec::Vec::new();
     {
         let stripped: rustc_hash::FxHashSet<Span> =
             decorator_spans_to_remove.iter().copied().collect();
         let mut kept = DecoratorIdentifiers::default();
         for declared in &declared_classes {
             let class = declared.class;
+            separate_members(source, class, |span| stripped.contains(&span), &mut separators);
             for element in &class.body.body {
                 let decorators: std::vec::Vec<_> = match element {
                     oxc_ast::ast::ClassElement::MethodDefinition(method)
@@ -8648,6 +8704,7 @@ fn transform_angular_file_aot(
     edits.append(&mut jit_edits);
 
     // Decorator removal edits
+    edits.append(&mut separators);
     for span in &decorator_spans_to_remove {
         let mut end = span.end as usize;
         let bytes = source.as_bytes();
