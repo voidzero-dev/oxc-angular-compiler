@@ -514,8 +514,9 @@ impl Session {
     /// used.
     pub(crate) fn settle(&mut self) {
         let Some(before) = self.before.take() else { return };
+        let files = self.file_system();
         let (kept, graph) = (&self.kept, &mut self.graph);
-        let text = |file| text_of(&self.texts, file);
+        let text = |file| text_of(&self.texts, file, &files);
         with_large_stack(|| lock(kept).update(&before, self.program, graph, text));
         let files = self.program.files_by_path();
         lock(&self.cache.files).retain(|path, _| files.contains_key(path));
@@ -928,7 +929,7 @@ impl Session {
 
 impl SourceTexts for Session {
     fn source_text(&self, file: P<SourceFile>) -> Arc<SourceText> {
-        text_of(&self.texts, file)
+        text_of(&self.texts, file, &self.file_system())
     }
 
     fn typescript_version(&self) -> TypeScriptVersion {
@@ -939,11 +940,12 @@ impl SourceTexts for Session {
 fn text_of(
     texts: &Mutex<FxHashMap<usize, Arc<SourceText>>>,
     file: P<SourceFile>,
+    files: &LibraryFs,
 ) -> Arc<SourceText> {
     let mut texts = lock(texts);
     let text = texts
         .entry(file.addr())
-        .or_insert_with(|| Arc::new(SourceText::new(file.file_name(), file.text())));
+        .or_insert_with(|| Arc::new(files.text_for_errors(file.file_name(), file.text())));
     Arc::clone(text)
 }
 

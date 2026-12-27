@@ -236,6 +236,72 @@ fn modules_of_json_with_the_installed_typescript() {
     }
 }
 
+/// The checker has some libraries by the names of TypeScript 7, and those before 5.6 with more type
+/// parameters. Errors show what is on the disk.
+#[test]
+fn libraries_of_the_installed_typescript_in_errors() {
+    let overlay = Overlay::in_memory();
+    let set =
+        |name: &str, text: &str| overlay.set(&format!("/node_modules/typescript/{name}"), text);
+    set("package.json", r#"{ "name": "typescript", "version": "5.5.4" }"#);
+    set("lib/lib.d.ts", "");
+    set(
+        "lib/lib.es5.d.ts",
+        "interface Array<T> { length: number; [index: number]: T; }
+interface Boolean {} interface CallableFunction {} interface Function {} interface IArguments {}
+interface NewableFunction {} interface Number {} interface Object {} interface RegExp {}
+interface String {} interface Symbol {}
+interface SymbolConstructor { readonly iterator: unique symbol; }
+declare var Symbol: SymbolConstructor;
+",
+    );
+    set(
+        "lib/lib.es2015.iterable.d.ts",
+        "interface IteratorResult<T, TReturn> { value: T; }
+interface Iterator<T, TReturn = any, TNext = undefined> {
+    next(...args: [] | [TNext]): IteratorResult<T, TReturn>;
+}
+interface Iterable<T> {
+    [Symbol.iterator](): Iterator<T>;
+}
+interface IterableIterator<T> extends Iterator<T> {
+    [Symbol.iterator](): IterableIterator<T>;
+}
+",
+    );
+    set(
+        "lib/lib.esnext.array.d.ts",
+        "interface ArrayConstructor { fromAsync<T>(items: Iterable<T>): T; }
+declare var Array: ArrayConstructor;
+",
+    );
+    overlay.set(
+        "/tsconfig.json",
+        r#"{ "files": ["main.ts"], "compilerOptions": {
+            "lib": ["es5", "es2015.iterable", "esnext.array"], "types": [], "strict": true } }"#,
+    );
+    overlay.set(
+        "/main.ts",
+        "export const list: Iterable<1> = {};\nexport const next: 1 = Array.fromAsync();\n",
+    );
+    let compiled = perform_compilation("/", "/", &overlay, cases::one_checker());
+    let related = compiled.diagnostics.iter().flat_map(|it| &it.related);
+    let related = related.map(|it| {
+        let place = it.location.as_ref().unwrap();
+        let (line, character) = place.file.line_and_character(place.start);
+        let text = place.file.slice(place.start, place.start + place.length);
+        let name = place.file.name.rsplit_once('/').unwrap().1;
+        format!("{name}:{}:{} {text}", line + 1, character + 1)
+    });
+    assert_eq!(
+        related.collect::<Vec<_>>(),
+        [
+            "lib.es2015.iterable.d.ts:6:5 [Symbol.iterator](): Iterator<T>;",
+            "lib.esnext.array.d.ts:1:43 items: Iterable<T>",
+        ]
+    );
+}
+
 /// An error names it as the arguments have it.
 #[test]
 fn root_directory_of_the_arguments() {

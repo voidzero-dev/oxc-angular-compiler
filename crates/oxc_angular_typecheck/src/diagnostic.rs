@@ -236,8 +236,8 @@ fn location_of(
     texts: &(impl SourceTexts + ?Sized),
 ) -> Option<Location> {
     let file = texts.source_text(diagnostic.file()?);
-    let start = file.utf16(diagnostic.pos()?);
-    let end = file.utf16(diagnostic.end()?);
+    let start = file.utf16_of_checked(diagnostic.pos()?);
+    let end = file.utf16_of_checked(diagnostic.end()?);
     Some(Location::new(&file, start, end))
 }
 

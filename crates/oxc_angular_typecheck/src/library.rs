@@ -26,6 +26,7 @@ use tsrs_tsoptions::{CompilerOptionsValue, get_lib_file_name};
 use tsrs_vfs::{Entries, FS, FileInfo};
 
 use crate::overlay::{Overlay, OverlayFs};
+use crate::source_text::SourceText;
 
 /// The major and minor version of a TypeScript.
 pub(crate) type TypeScriptVersion = (u32, u32);
@@ -265,6 +266,17 @@ impl LibraryFs {
             complete_iterables(&mut text);
         }
         Some(text)
+    }
+
+    /// The text of a file of the program for errors. A library is as it is on the disk there, with its
+    /// own name.
+    pub fn text_for_errors(&self, path: &str, text: &str) -> SourceText {
+        let Some((directory, _)) = self.library(path) else { return SourceText::new(path, text) };
+        let own_path = self.stand_in(path).map(|name| format!("{directory}/{name}"));
+        let own_path = own_path.as_deref().unwrap_or(path);
+        let own = self.inner.read_file(own_path);
+        own.and_then(|own| SourceText::with_insertions(own_path, &own, text))
+            .unwrap_or_else(|| SourceText::new(own_path, text))
     }
 }
 

@@ -17,6 +17,9 @@ pub struct SourceText {
     wide: OnceLock<Vec<WideCharacter>>,
     /// Where lines start, in UTF-16 units.
     lines: OnceLock<Vec<u32>>,
+    /// What only the checker has in the text: where, in its bytes, and how long. See
+    /// [`Self::with_insertions`].
+    insertions: Vec<(u32, u32)>,
 }
 
 impl PartialEq for SourceText {
@@ -41,7 +44,39 @@ fn offset(length: usize) -> u32 {
 impl SourceText {
     /// Takes the text of a file.
     pub fn new(name: impl Into<String>, text: impl Into<Arc<str>>) -> Self {
-        Self { name: name.into(), text: text.into(), wide: OnceLock::new(), lines: OnceLock::new() }
+        Self {
+            name: name.into(),
+            text: text.into(),
+            wide: OnceLock::new(),
+            lines: OnceLock::new(),
+            insertions: Vec::new(),
+        }
+    }
+
+    /// Takes the text of a file that has more in it for the checker. Nothing if there are other
+    /// differences.
+    pub(crate) fn with_insertions(name: &str, text: &str, checked: &str) -> Option<Self> {
+        let (own, seen) = (text.as_bytes(), checked.as_bytes());
+        let mut insertions = Vec::new();
+        let (mut at, mut seen_at) = (0, 0);
+        while seen_at < seen.len() {
+            // Up to where the text goes on.
+            let length = seen[seen_at..].iter().position(|byte| Some(byte) == own.get(at))?;
+            if length > 0 {
+                insertions.push((offset(seen_at), offset(length)));
+                seen_at += length;
+            }
+            at += 1;
+            seen_at += 1;
+        }
+        (at == own.len()).then(|| Self { insertions, ..Self::new(name, text) })
+    }
+
+    /// The UTF-16 position of a position of the checker.
+    pub(crate) fn utf16_of_checked(&self, byte: u32) -> u32 {
+        let insertions = self.insertions.iter().take_while(|(start, _)| *start < byte);
+        let inserted: u32 = insertions.map(|&(start, length)| length.min(byte - start)).sum();
+        self.utf16(byte - inserted)
     }
 
     fn wide(&self) -> &[WideCharacter] {
@@ -138,6 +173,18 @@ impl SourceText {
 #[cfg(test)]
 mod tests {
     use super::SourceText;
+
+    #[test]
+    fn leaves_out_what_only_the_checker_has() {
+        let text =
+            SourceText::with_insertions("a", "A<T>(): B<T>;", "A<T, U>(): B<T, U>;").unwrap();
+        assert_eq!(&*text.text, "A<T>(): B<T>;");
+        let positions: Vec<u32> = (0..=19).map(|byte| text.utf16_of_checked(byte)).collect();
+        assert_eq!(positions, [0, 1, 2, 3, 3, 3, 3, 4, 5, 6, 7, 8, 9, 10, 11, 11, 11, 11, 12, 13]);
+        for (own, checked) in [("ab", "a"), ("a", "ab"), ("ab", "ac")] {
+            assert_eq!(SourceText::with_insertions("a", own, checked), None);
+        }
+    }
 
     #[test]
     fn converts_positions() {
