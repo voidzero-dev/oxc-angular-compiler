@@ -2456,20 +2456,21 @@ fn read_decorator<'a>(
     }
     let field = |key: &str| fields.iter().rev().find(|(name, _)| name == key).map(|(_, v)| *v);
     let evaluator = Evaluator::new(consts);
-    let string =
-        |key: &str| field(key).and_then(|value| evaluator.evaluate(value).as_str().map(Into::into));
+    let string = |key: &str| {
+        field(key).and_then(|value| evaluator.evaluate(value).as_str().map(ToString::to_string))
+    };
     let standalone = || match field("standalone").map(|value| evaluator.evaluate(value)) {
         _ if field("jit").is_some() => Standalone::Unknown,
         None => Standalone::Default,
         Some(Value::Bool(standalone)) => Standalone::Is(standalone),
         Some(_) => Standalone::Unknown,
     };
-    let selector = || match (field("selector"), kind) {
-        (Some(_), _) => {
-            string("selector").map_or(DirectiveSelector::Unknown, DirectiveSelector::Is)
-        }
-        (None, "Component") => DirectiveSelector::Is("ng-component".into()),
-        (None, _) => DirectiveSelector::Missing,
+    let selector = || match (field("selector").map(|_| string("selector")), kind) {
+        (Some(None), _) => DirectiveSelector::Unknown,
+        (Some(Some(selector)), _) if !selector.is_empty() => DirectiveSelector::Is(selector),
+        // An empty one is none.
+        (_, "Component") => DirectiveSelector::Is("ng-component".into()),
+        _ => DirectiveSelector::Missing,
     };
     match kind {
         "Component" => {

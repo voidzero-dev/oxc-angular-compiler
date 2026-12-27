@@ -41,8 +41,8 @@
 use indexmap::IndexMap;
 use oxc_allocator::Allocator;
 use oxc_ast::ast::{
-    Class, ClassElement, Declaration, ExportDefaultDeclarationKind, Expression, ObjectPropertyKind,
-    Program, Statement, TSLiteral, TSType,
+    Class, ClassElement, Declaration, ExportDefaultDeclarationKind, Program, Statement, TSLiteral,
+    TSType,
 };
 
 use crate::ast::expression::{AngularExpression, BindingPipe, BindingType};
@@ -56,7 +56,10 @@ use crate::class_metadata::{
     R3DeferPerComponentDependency, compile_component_metadata_async_resolver,
     compile_deferred_dependency_import,
 };
-use crate::directive::StringConsts;
+use crate::directive::{
+    Evaluator, StringConsts, Value, class_decorator_config, config_property,
+    find_angular_class_decorator,
+};
 use crate::i18n::serializer::is_i18n_attribute;
 use crate::output::ast::{
     ArrowFunctionBody, ArrowFunctionExpr, LiteralArrayExpr, OutputExpression, ReadPropExpr,
@@ -220,10 +223,8 @@ pub fn build_defer_resolver_expression<'a>(
 }
 
 /// The [`ClassUse`] of the top-level class `local` declares in `program`,
-/// exported or not, when it is a standalone `@Component`, `@Directive` or
-/// `@Pipe` whose `selector` (or `name`) and `standalone` are literals: an
-/// `imports` entry that names a class of the file being compiled. `consts`
-/// are the program's.
+/// exported or not (see [`decorated_class_selector`]): an `imports` entry that
+/// names a class of the file being compiled. `consts` are the program's.
 pub(super) fn local_standalone_class_selector<'a>(
     program: &'a Program<'a>,
     consts: &StringConsts<'a>,
@@ -231,7 +232,7 @@ pub(super) fn local_standalone_class_selector<'a>(
     implicit_standalone: bool,
 ) -> Option<ClassUse> {
     let is_local = |class: &Class| class.id.as_ref().is_some_and(|id| id.name == local);
-    let class = program.body.iter().find_map(|stmt| match stmt {
+    let class: &'a Class<'a> = program.body.iter().find_map(|stmt| match stmt {
         Statement::ClassDeclaration(class) if is_local(class) => Some(&**class),
         Statement::ExportDeclaration(decl) => match &decl.declaration {
             Declaration::ClassDeclaration(class) if is_local(class) => Some(&**class),
@@ -257,49 +258,42 @@ pub enum ClassUse {
     Pipe(String),
 }
 
-/// The [`ClassUse`] of `class` when it is a standalone `@Component` or
-/// `@Directive` whose `selector` and `standalone` are literals, or a
-/// standalone `@Pipe` whose `name` and `standalone` are.
+/// The [`ClassUse`] of `class` when it is a standalone `@Component`,
+/// `@Directive` or `@Pipe` whose `selector` (or `name`) and `standalone` the
+/// evaluator can read, as ngtsc's handlers do.
 pub(super) fn decorated_class_selector<'a>(
-    class: &Class<'a>,
+    class: &'a Class<'a>,
     consts: &StringConsts<'a>,
     implicit_standalone: bool,
 ) -> Option<ClassUse> {
-    let (decorator, name_key) =
-        [("Component", "selector"), ("Directive", "selector"), ("Pipe", "name")].iter().find_map(
-            |(name, key)| {
-                crate::directive::find_angular_class_decorator(&class.decorators, name, consts)
-                    .map(|decorator| (decorator, *key))
-            },
-        )?;
-    let Expression::CallExpression(call) = &decorator.expression else { return None };
-    let Some(Expression::ObjectExpression(object)) =
-        call.arguments.first().and_then(|arg| arg.as_expression())
-    else {
-        return None;
-    };
+    let (decorator, kind) = ["Component", "Directive", "Pipe"].iter().find_map(|kind| {
+        find_angular_class_decorator(&class.decorators, kind, consts)
+            .map(|decorator| (decorator, *kind))
+    })?;
+    let config = class_decorator_config(decorator)?;
+    let evaluator = Evaluator::new(consts);
+    let field = |key| config_property(config, key).map(|value| evaluator.evaluate(value));
 
-    let mut selector = None;
-    let mut standalone = implicit_standalone;
-    for property in &object.properties {
-        let property = match property {
-            ObjectPropertyKind::ObjectProperty(property) => property,
-            // Like ngtsc's `reflectObjectLiteral`, a method is not a field.
-            ObjectPropertyKind::MethodProperty(_) => continue,
-            ObjectPropertyKind::SpreadProperty(_) => return None,
-        };
-        // A computed key can override `selector` or `standalone`.
-        let key = property.key.static_name()?;
-        if key == name_key {
-            let Expression::StringLiteral(value) = &property.value else { return None };
-            selector = Some(value.value.as_str()?.to_string());
-        } else if key == "standalone" {
-            let Expression::BooleanLiteral(value) = &property.value else { return None };
-            standalone = value.value;
-        }
+    let standalone = match field("standalone") {
+        None => implicit_standalone,
+        Some(Value::Bool(standalone)) => standalone,
+        Some(_) => return None,
+    };
+    if !standalone {
+        return None;
     }
-    let selector = selector.filter(|selector| standalone && !selector.trim().is_empty())?;
-    Some(if name_key == "name" { ClassUse::Pipe(selector) } else { ClassUse::Selector(selector) })
+    let name = match field(if kind == "Pipe" { "name" } else { "selector" }) {
+        Some(Value::String(name)) => name,
+        None => String::new(),
+        Some(_) => return None,
+    };
+    if name.is_empty() && kind == "Component" {
+        return Some(ClassUse::Selector("ng-component".to_string()));
+    }
+    if name.trim().is_empty() {
+        return None;
+    }
+    Some(if kind == "Pipe" { ClassUse::Pipe(name) } else { ClassUse::Selector(name) })
 }
 
 /// The [`ClassUse`] of a class a `.d.ts` file declares, when it is a

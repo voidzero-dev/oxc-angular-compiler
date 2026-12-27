@@ -532,9 +532,8 @@ fn class_or_default<'a>(program: &'a Program<'a>, name: &str) -> Option<&'a Clas
 }
 
 /// The [`ClassUse`] of the class `local` declares in `program` (`"default"`
-/// for `export default class {}`) and exports as `exported`, when it is a
-/// standalone `@Component`, `@Directive` or `@Pipe` whose `selector` (or
-/// `name`) and `standalone` are literals. `consts` are the program's.
+/// for `export default class {}`) and exports as `exported` (see
+/// [`decorated_class_selector`]). `consts` are the program's.
 fn standalone_class_selector<'a>(
     program: &'a Program<'a>,
     consts: &StringConsts<'a>,
