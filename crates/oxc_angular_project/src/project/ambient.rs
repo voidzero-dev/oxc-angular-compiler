@@ -204,7 +204,7 @@ impl Project {
             Found::Symbol(ExportedSymbol::Declaration { file, name }) => {
                 self.declared(file, &name).map_or(Found::Unknown, |kind| symbol(file, kind))
             }
-            Found::Library => Found::Library,
+            Found::Library | Found::Symbol(ExportedSymbol::Global { .. }) => Found::Library,
             Found::Nowhere => Found::Nowhere,
             Found::Unknown => Found::Unknown,
         }

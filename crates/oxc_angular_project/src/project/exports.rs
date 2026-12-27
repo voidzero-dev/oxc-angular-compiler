@@ -80,6 +80,13 @@ pub enum ExportedSymbol {
     },
     /// All exports of a file.
     Namespace(FileId),
+    /// `export default NAME` of a name that a library of TypeScript declares.
+    Global {
+        /// The file with the export.
+        file: FileId,
+        /// The name.
+        name: Name,
+    },
 }
 
 /// What a [`SymbolRef`] leads to.
@@ -265,7 +272,7 @@ impl Project {
     fn merged(&self, known: Option<ExportedSymbol>, other: ExportedSymbol) -> ExportedSymbol {
         let declaration = |symbol: &ExportedSymbol| match symbol {
             ExportedSymbol::Declaration { file, name } => self.record(*file)?.declaration(name),
-            ExportedSymbol::Namespace(_) => None,
+            ExportedSymbol::Namespace(_) | ExportedSymbol::Global { .. } => None,
         };
         match known {
             None => other,
@@ -294,6 +301,9 @@ impl Project {
             ExportedSymbol::Namespace(file) => Symbol { file, kind: SymbolKind::Module, owner },
             ExportedSymbol::Declaration { file, name } => {
                 Symbol { file, kind: self.declared(file, &name)?, owner }
+            }
+            ExportedSymbol::Global { file, name } => {
+                Symbol { file, kind: SymbolKind::Global(self.keep(&name)), owner }
             }
         })
     }
@@ -364,11 +374,12 @@ impl Project {
             ExportTarget::Local(name) if record.declaration(name).is_some() => {
                 Some(ExportedSymbol::Declaration { file, name: name.clone() })
             }
-            // `export default NAME` of a name that another file declares for all.
+            // `export default NAME` of a global name.
             ExportTarget::Local(name) if name != "default" && name != EXPORT_EQUALS => {
                 match self.find_ambient(file, name, &mut |_| {}) {
                     Found::Symbol(symbol) => Some(symbol),
-                    Found::Library | Found::Nowhere | Found::Unknown => None,
+                    Found::Library => Some(ExportedSymbol::Global { file, name: name.clone() }),
+                    Found::Nowhere | Found::Unknown => None,
                 }
             }
             ExportTarget::File => Some(ExportedSymbol::Namespace(file)),
@@ -733,6 +744,9 @@ impl Project {
         let exports = self.exports(module.file);
         let (file, kind) = match exports.get(name)? {
             ExportedSymbol::Namespace(file) => (*file, SymbolKind::Module),
+            // Of `export = NAME`, the others are members of its value.
+            ExportedSymbol::Global { .. } if !exports.by_name.contains_key(name) => return None,
+            ExportedSymbol::Global { file, name } => (*file, SymbolKind::Global(name)),
             ExportedSymbol::Declaration { file, name: declared } => {
                 let kind = self.declared(*file, declared)?;
                 // Whether it is a member of `export = X`, which can also be a class or function with a
