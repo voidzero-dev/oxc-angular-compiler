@@ -465,6 +465,17 @@ await using used = all;
     files: { 'main.cts': `export const a = 1;\nexport default a;\n` },
   },
   {
+    name: 'files with components outside of the root directory',
+    changes: [],
+    options: { compilerOptions: { rootDir: 'src' } },
+    files: {
+      'src/main.ts': component('{{ missing }}', { before: "import '../shared/used';" }),
+      'shared/alone.ts': component('{{ missing }}'),
+      'shared/plain.ts': 'export const plain = 1;\n',
+      'shared/used.ts': component('{{ missing }}'),
+    },
+  },
+  {
     name: 'an import for the side effects of a file that is not there',
     changes: [],
     hasTypeScript: true,

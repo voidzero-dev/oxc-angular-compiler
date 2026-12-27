@@ -1526,6 +1526,46 @@ fn follows_reasons_of_files() {
     expect_codes(&follow("again", format!("{import} // @ts-ignore\n\n{body}")), error, &[]);
 }
 
+/// Whether a source imports a file decides where the error about its place is. The type-check file of
+/// a component there does not count.
+#[test]
+fn follows_root_files_at_a_wrong_place() {
+    let component = |template: &str| {
+        format!(
+            "import {{ Component }} from '@angular/core';
+@Component({{ selector: 'app-out', template: '{template}' }})
+export class Out {{ a = 1; }}
+"
+        )
+    };
+    let options = r#""compilerOptions": { "rootDir": "src", "#;
+    let tsconfig = tsconfig_with_packages().replacen(r#""compilerOptions": {"#, options, 1);
+    let files = [
+        ("tsconfig.json", tsconfig.replace(r#"["src"]"#, r#"["src", "out"]"#)),
+        ("src/main.ts", "export {};\n".to_string()),
+        ("out/out.ts", component("{{ a }}")),
+    ];
+    let files = files.each_ref().map(|(name, text)| (*name, text.as_str()));
+    let mut watched = Watched::new("root-files", &files);
+    let mut follow = |step: &str, name: &str, text: &str| {
+        watched.write(name, text);
+        watched.follow(step, &[name])
+    };
+    // What is said of the source, and of its type-check file.
+    let errors = |found: &str| {
+        let options = found.split("## Syntactic").next().unwrap();
+        (options.contains("TS6059"), found.contains("out.ngtypecheck.ts' is not under"))
+    };
+    let is_global = |found: &str| errors(found).0;
+    let import = "import '../out/out';\n";
+    assert!(is_global(&follow("a template", "out/out.ts", &component("{{ b }}"))));
+    assert!(is_global(&follow("no component", "out/out.ts", "export {};\n")));
+    assert!(!is_global(&follow("an import", "src/main.ts", import)));
+    let found = follow("a component", "out/out.ts", &component("{{ a }}"));
+    assert_eq!(errors(&found), (false, true), "{found}");
+    assert!(is_global(&follow("no import", "src/main.ts", "export {};\n")));
+}
+
 /// The watcher knows a file by its own path, and the program by that of a symbolic link.
 #[test]
 #[cfg(unix)]

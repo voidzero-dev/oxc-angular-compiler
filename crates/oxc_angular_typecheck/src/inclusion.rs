@@ -53,7 +53,30 @@ impl Session {
                 })
         };
         let diagnostics = diagnostics.iter().filter(is_kept).map(|it| self.without_check_files(it));
-        diagnostics.chain(self.unreadable_root_files()).collect()
+        let misplaced = self.misplaced_root_files(&packages);
+        diagnostics.chain(misplaced).chain(self.unreadable_root_files()).collect()
+    }
+
+    /// The errors about root files at a wrong place that no source imports. For tsrs, they are errors
+    /// in the type-check files, which do. Without these, they are at no place.
+    fn misplaced_root_files(&self, packages: &FxHashSet<Path>) -> Vec<Diagnostic> {
+        let files = self.program.get_source_files().iter().copied();
+        let found = files
+            .filter(|&file| self.is_check_file(file))
+            .flat_map(|file| self.program.get_include_processor_diagnostics(file));
+        let is_root_file = |diagnostic: &P<TsDiagnostic>| {
+            misplaced_file(diagnostic).is_some_and(|name| {
+                !self.is_about_a_guess(diagnostic)
+                    && !self.has_check_file(name)
+                    && !packages.contains(&self.path(name))
+            })
+        };
+        let found = found.filter(is_root_file).map(|diagnostic| {
+            let code = diagnostic.code();
+            let category = diagnostic.category().into();
+            Diagnostic::global(code, category, self.without_check_files(&diagnostic).message)
+        });
+        found.collect()
     }
 
     /// The errors about root files that are there, but could not be read. tsrs leaves them out.
@@ -246,7 +269,9 @@ impl Session {
             return result;
         }
         // One reason is not repeated if the diagnostic is where it is.
-        if reasons.len() == 1 && result.location.is_some() {
+        let is_there =
+            result.location.as_ref().is_some_and(|it| !self.has_check_file(&it.file.name));
+        if reasons.len() == 1 && is_there {
             result.message.next.remove(index);
         }
         let mut from = diagnostic.related_information().iter();

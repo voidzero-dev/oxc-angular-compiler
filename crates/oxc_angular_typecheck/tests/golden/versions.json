@@ -1286,6 +1286,27 @@
    ]
  },
  {
+  "name": "files with components outside of the root directory",
+  "changes": [],
+  "tsconfig": "{\"compilerOptions\":{\"target\":\"es2022\",\"module\":\"es2022\",\"moduleResolution\":\"bundler\",\"strict\":true,\"noLib\":true,\"experimentalDecorators\":true,\"types\":[],\"rootDir\":\"src\"},\"angularCompilerOptions\":{\"strictTemplates\":true},\"files\":[\"lib.d.ts\",\"src/main.ts\",\"shared/alone.ts\",\"shared/plain.ts\",\"shared/used.ts\"]}",
+  "files": [
+   ["src/main.ts","import {\n  AnimationCallbackEvent, Component, CUSTOM_ELEMENTS_SCHEMA, Directive, EventEmitter, HostListener,\n  Input, Output, Pipe, TemplateRef, input, signal,\n} from '@angular/core';\nimport { NgForOf, NgIf } from '@angular/common';\nimport '../shared/used';\n@Component({\n  selector: 'app-main',\n  imports: [],\n  template: `{{ missing }}`,\n})\nexport class Main {\n  \n}\n"],
+   ["shared/alone.ts","import {\n  AnimationCallbackEvent, Component, CUSTOM_ELEMENTS_SCHEMA, Directive, EventEmitter, HostListener,\n  Input, Output, Pipe, TemplateRef, input, signal,\n} from '@angular/core';\nimport { NgForOf, NgIf } from '@angular/common';\n\n@Component({\n  selector: 'app-main',\n  imports: [],\n  template: `{{ missing }}`,\n})\nexport class Main {\n  \n}\n"],
+   ["shared/plain.ts","export const plain = 1;\n"],
+   ["shared/used.ts","import {\n  AnimationCallbackEvent, Component, CUSTOM_ELEMENTS_SCHEMA, Directive, EventEmitter, HostListener,\n  Input, Output, Pipe, TemplateRef, input, signal,\n} from '@angular/core';\nimport { NgForOf, NgIf } from '@angular/common';\n\n@Component({\n  selector: 'app-main',\n  imports: [],\n  template: `{{ missing }}`,\n})\nexport class Main {\n  \n}\n"]
+  ],
+  "reports": [
+    {
+     "from": "19.0.5",
+     "to": "22.3.4",
+     "diagnostics": [
+      {"code":6059,"category":"Error","message":"File '/shared/alone.ts' is not under 'rootDir' '/src'. 'rootDir' is expected to contain all source files.\n  The file is in the program because:\n    Root file specified for compilation"},
+      {"code":6059,"category":"Error","message":"File '/shared/plain.ts' is not under 'rootDir' '/src'. 'rootDir' is expected to contain all source files.\n  The file is in the program because:\n    Root file specified for compilation"}
+     ]
+    }
+   ]
+ },
+ {
   "name": "an import for the side effects of a file that is not there",
   "changes": [],
   "hasTypeScript": true,
