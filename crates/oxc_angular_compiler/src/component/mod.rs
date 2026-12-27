@@ -18,6 +18,7 @@ mod defer_resolver;
 mod deferred_imports;
 mod definition;
 mod dependency;
+mod dropped_decorators;
 mod forwarded_lists;
 mod hmr_fingerprint;
 mod hoist;

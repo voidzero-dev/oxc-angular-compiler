@@ -1642,8 +1642,9 @@ struct JitClassInfo {
     /// the class's __decorate call, after the class decorators (TypeScript's
     /// order).
     param_decorator_texts: std::vec::Vec<(usize, String)>,
-    /// The decorators of constructor parameters that ngtsc drops.
-    dropped_param_decorators: std::vec::Vec<Span>,
+    /// The decorators of constructor parameters and of lowered members that ngtsc
+    /// can't read, and drops.
+    dropped_decorators: std::vec::Vec<Span>,
     /// What `emitDecoratorMetadata` adds to the class decorators.
     metadata: std::vec::Vec<MetadataCall>,
     /// Non-Angular member decorators that need __decorate() calls.
@@ -1688,7 +1689,7 @@ impl JitClassInfo {
     fn replaced_decorators(&self) -> impl Iterator<Item = &Span> {
         let params = self.ctor_params.iter().flatten().flat_map(|param| &param.spans);
         params
-            .chain(&self.dropped_param_decorators)
+            .chain(&self.dropped_decorators)
             .chain(self.member_decorators.iter().flat_map(|member| &member.spans))
     }
 
@@ -2189,6 +2190,7 @@ fn extract_all_jit_member_decorators(
     core_namespace: &str,
     synthesize_signal_apis: bool,
     scope: JitDecoratorScope<'_>,
+    dropped: &mut std::vec::Vec<Span>,
 ) -> (
     std::vec::Vec<JitMemberDecorator>,
     std::vec::Vec<JitNonAngularMemberDecorator>,
@@ -2429,7 +2431,7 @@ fn extract_all_jit_member_decorators(
             // runtime `propDecorators` hides what that writes
             // (`_ownPropMetadata`), so `@Input() 'a-b'` next to `@Input() a` is
             // no input there. Oxc lists every member with a static name.
-            angular_spans.append(&mut unread_spans);
+            dropped.append(&mut unread_spans);
             angular_members.push(JitMemberDecorator {
                 member_name: member_name.clone(),
                 quoted_key,
@@ -3945,7 +3947,7 @@ struct JitCompilerOptions {
 /// [`TransformOptions::use_define_for_class_fields`]).
 ///
 /// `is_valueless` tells whether the other file of an import without a use as a value shows none for
-/// it.
+/// it. `imports_in_dropped_decorators` are imports with such a use that `code` no longer has.
 ///
 /// `diagnostics` takes what the transformer can't compile (`export let` in a
 /// `namespace`), at its place in `code`. Its output is wrong then.
@@ -3958,6 +3960,7 @@ fn strip_typescript<'a>(
     namespace_param_placeholder: Option<&str>,
     imported_enum_reads: Option<&super::ambient_enum_reads::ImportedEnumReads>,
     is_valueless: impl Fn(&str) -> bool,
+    imports_in_dropped_decorators: &FxHashSet<Ident<'_>>,
     compiler_options: &JitCompilerOptions,
     diagnostics: &mut std::vec::Vec<OxcDiagnostic>,
 ) -> (String, Option<SourceMap<'a>>) {
@@ -4133,6 +4136,20 @@ fn strip_typescript<'a>(
         if key.is_value && !is_valueless(local.as_str()) {
             *scoping.get_reference_mut(key.reference).flags_mut() =
                 oxc_syntax::reference::ReferenceFlags::Read;
+        }
+    }
+    for name in imports_in_dropped_decorators {
+        if let Some(symbol) = scoping.get_root_binding(*name)
+            && !is_valueless(name.as_str())
+        {
+            let reference =
+                scoping.create_reference(oxc_syntax::reference::Reference::new_with_symbol_id(
+                    scoping.symbol_declaration(symbol),
+                    symbol,
+                    scoping.root_scope_id(),
+                    oxc_syntax::reference::ReferenceFlags::Read,
+                ));
+            scoping.add_resolved_reference(symbol, reference);
         }
     }
 
@@ -5025,7 +5042,7 @@ fn collect_jit_class_info<'a>(
         member_decorators: std::vec::Vec::new(),
         all_class_decorator_texts,
         param_decorator_texts: std::vec::Vec::new(),
-        dropped_param_decorators: std::vec::Vec::new(),
+        dropped_decorators: std::vec::Vec::new(),
         metadata: std::vec::Vec::new(),
         non_angular_member_decorators: std::vec::Vec::new(),
         restructure: false,
@@ -5058,13 +5075,13 @@ fn read_jit_class_members(
 ) {
     // Extract constructor parameters for ctorParameters, and the other
     // parameter decorators for the class's `__decorate`.
-    let (ctor_params, param_decorator_texts, dropped_param_decorators) =
+    let (ctor_params, param_decorator_texts, dropped_decorators) =
         extract_jit_ctor_params(source, class, string_consts, scope);
     info.ctor_params = ctor_params.filter(|params| {
         info.has_angular_decorator || params.iter().any(|p| !p.decorators.is_empty())
     });
     info.param_decorator_texts = param_decorator_texts;
-    info.dropped_param_decorators = dropped_param_decorators;
+    info.dropped_decorators = dropped_decorators;
     if !info.all_class_decorator_texts.is_empty() || !info.param_decorator_texts.is_empty() {
         info.metadata = scope.metadata.map(|types| types.of_class(class)).unwrap_or_default();
     }
@@ -5082,6 +5099,7 @@ fn read_jit_class_members(
         core_namespace,
         info.synthesize_signal_apis,
         scope,
+        &mut info.dropped_decorators,
     );
 }
 
@@ -5799,7 +5817,7 @@ fn transform_angular_file_jit(
         let is_changed = angular.is_some()
             || info.ctor_params.is_some()
             || !info.member_decorators.is_empty()
-            || !info.dropped_param_decorators.is_empty();
+            || !info.dropped_decorators.is_empty();
         has_changed_class |= is_changed;
         if !is_changed
             && info.all_class_decorator_texts.is_empty()
@@ -5962,6 +5980,12 @@ fn transform_angular_file_jit(
         return result;
     }
 
+    let imports_in_dropped_decorators = super::dropped_decorators::imports_in(
+        jit_classes.iter().flat_map(|class| &class.dropped_decorators),
+        &parser_ret.program,
+        || bindings.scoping(),
+    );
+
     // Apply all edits
     let mut edited = EditedSource::new(source, edits, options.sourcemap.then_some(path));
 
@@ -5978,12 +6002,14 @@ fn transform_angular_file_jit(
         |local| {
             #[cfg(feature = "cross_file_elision")]
             if let (Some(reads), Some(analyzer)) = (&imported_enum_reads, &cross_file_analyzer) {
-                return reads.is_valueless(analyzer, path, local)
+                return reads.dropped_imports.contains(local)
+                    || reads.is_valueless(analyzer, path, local)
                     || reads.names_const_enum(analyzer, path, local);
             }
             let _ = local;
             false
         },
+        &imports_in_dropped_decorators,
         &JitCompilerOptions {
             use_define: uses_define_for_class_fields(options, path),
             #[cfg(feature = "cross_file_elision")]
