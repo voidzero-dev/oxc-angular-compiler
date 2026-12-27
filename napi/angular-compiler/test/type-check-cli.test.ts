@@ -5,6 +5,7 @@ import {
   chmodSync,
   constants,
   existsSync,
+  lstatSync,
   mkdirSync,
   mkdtempSync,
   readdirSync,
@@ -14,6 +15,7 @@ import {
   rmSync,
   statSync,
   symlinkSync,
+  unlinkSync,
   watch,
 } from 'node:fs'
 import { tmpdir } from 'node:os'
@@ -365,6 +367,13 @@ function followContents(project: TypeCheckProject, options?: Parameters<typeof w
 /** Removes a directory with all that is in it. */
 const removeAll = (path: string) => rmSync(path, { recursive: true, maxRetries: 5 })
 
+/** Creates a link, maybe in place of another one. On Windows, it can only lead to a directory. */
+function writeLink(target: string, path: string) {
+  // Not `rmSync`: in some versions of Node.js, that does not remove a link to a directory.
+  if (lstatSync(path, { throwIfNoEntry: false })) unlinkSync(path)
+  symlinkSync(target, path, 'junction')
+}
+
 describe('watchFiles', () => {
   it('follows links', async () => {
     const outside = createProject({ 'shared/a.ts': '', 'shared/deep/b.ts': '', 'c.html': '' })
@@ -392,7 +401,7 @@ describe('watchFiles', () => {
 
     outside.write('shared/new/e.ts', '')
     await waitFor(['src/shared/new/e.ts'])
-    rmSync(project.path('src/shared'))
+    unlinkSync(project.path('src/shared'))
     await waitFor(['src/shared/a.ts', 'src/shared/deep/b.ts', 'src/shared/new/e.ts'])
   })
 
@@ -490,10 +499,7 @@ describe('watchFiles', () => {
       'other/deep/a.ts': 'other',
     })
     const project = createProject()
-    const link = (target: string, path: string) => {
-      rmSync(path, { force: true })
-      symlinkSync(join(outside.root, target), path, 'junction')
-    }
+    const link = (target: string, path: string) => writeLink(join(outside.root, target), path)
     link('one', outside.path('middle'))
     link('middle', project.path('src/chain'))
     link('middle/deep', project.path('src/through'))
@@ -690,10 +696,8 @@ describe('watchFiles, if all watchers share one stream', () => {
     const changed = new Set<string>()
 
     /** Links a directory of `outside`, or a file if there can be links to files. */
-    const link = (target: string, path: string) => {
-      rmSync(project.path(path), { force: true })
-      symlinkSync(join(outside.root, target), project.path(path), 'junction')
-    }
+    const link = (target: string, path: string) =>
+      writeLink(join(outside.root, target), project.path(path))
     const watch = (onEach?: (name: string) => void) => {
       const onChange = (name: string) => {
         changed.add(name)
@@ -764,7 +768,7 @@ describe('watchFiles, if all watchers share one stream', () => {
     outside.write('two/c.ts', 'changed')
     await expectChanges(isWindows ? ['src/edited.ts'] : ['src/edited.ts', 'src/c.ts'])
     // Not a second time, when it looks at all files again.
-    rmSync(project.path('src/one'))
+    unlinkSync(project.path('src/one'))
     await expectChanges(['src/one/a.ts', 'src/one/deep/b.ts'])
   })
 
@@ -822,7 +826,7 @@ describe('watchFiles, if all watchers share one stream', () => {
     watch()
     await settle()
     stream.onStop = () => project.write('src/edited.ts', 'changed')
-    rmSync(project.path('src/link'))
+    unlinkSync(project.path('src/link'))
     await waitForStop()
     await expectChanges(['src/link/a.ts', 'src/link/deep/b.ts', 'src/edited.ts'])
   })
@@ -937,10 +941,7 @@ describe('watchFiles, if all watchers share one stream', () => {
 
   it('tells what a link leads to if something else is put on its way', async () => {
     const { outside, link, watch, settle, expectChanges } = createWatched()
-    const lead = (target: string) => {
-      rmSync(outside.path('middle'), { force: true })
-      symlinkSync(outside.path(target), outside.path('middle'), 'junction')
-    }
+    const lead = (target: string) => writeLink(outside.path(target), outside.path('middle'))
     lead('one')
     link('middle', 'src/chain')
     watch()
