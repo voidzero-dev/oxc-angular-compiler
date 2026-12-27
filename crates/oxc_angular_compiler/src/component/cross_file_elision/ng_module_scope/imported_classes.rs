@@ -390,10 +390,12 @@ impl Inner {
         let id = self.modules.id(file);
         // No module exports this one: it looks for an `export *` that leads nowhere.
         self.exports_name(id, "*") == Some(false)
-            && names.iter().all(|name| {
-                self.find_export(file, name).is_some()
-                    || self.exports_name(id, name) == Some(true)
-                    || self.namespace_export(file, name, 0, &mut FxHashSet::default()).is_some()
+            && names.iter().all(|name| match self.find_export(file, name) {
+                Some(decl) => self.aliased(&decl).is_some(),
+                None => {
+                    self.exports_name(id, name) == Some(true)
+                        || self.namespace_export(file, name, 0, &mut FxHashSet::default()).is_some()
+                }
             })
     }
 

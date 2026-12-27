@@ -144,7 +144,7 @@ impl<'a> Visit<'a> for Lists<'_, 'a> {
         let is_list = std::mem::take(&mut self.is_list);
         if let Expression::Identifier(id) = expr.get_inner_expression() {
             self.name(id.name.into(), &[], is_list);
-        } else if let Some((name, members)) = member_path(expr) {
+        } else if let Some((name, members)) = member_path(expr, true) {
             self.name(name, &members, is_list);
         } else {
             walk::walk_expression(self, expr);

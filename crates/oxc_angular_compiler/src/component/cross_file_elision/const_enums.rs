@@ -798,7 +798,7 @@ fn namespace_members(
 
 /// The name `import X = A.B` aliases, `["A", "B"]`. `None` for
 /// `import X = require(...)`.
-fn alias_path(d: &TSImportEqualsDeclaration<'_>) -> Option<Vec<String>> {
+pub(super) fn alias_path(d: &TSImportEqualsDeclaration<'_>) -> Option<Vec<String>> {
     match &d.module_reference {
         TSModuleReference::ExternalModuleReference(_) => None,
         TSModuleReference::IdentifierReference(id) => Some(vec![id.name.to_string()]),

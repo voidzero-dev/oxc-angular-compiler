@@ -6,9 +6,9 @@
 use oxc_allocator::{Allocator, Box, Vec};
 use oxc_ast::ast::{
     Argument, ArrayExpressionElement, BindingPattern, CallExpression, ChainElement, Class,
-    ClassElement, Declaration, Decorator, Expression, MethodDefinition, MethodDefinitionKind,
-    ObjectExpression, ObjectProperty, ObjectPropertyKind, Program, PropertyKey, Statement,
-    TSLiteral, TSType, TemplateLiteral, VariableDeclarationKind,
+    ClassElement, Declaration, Decorator, Expression, MemberExpression, MethodDefinition,
+    MethodDefinitionKind, ObjectExpression, ObjectProperty, ObjectPropertyKind, Program,
+    PropertyKey, Statement, TSLiteral, TSType, TemplateLiteral, VariableDeclarationKind,
 };
 use oxc_diagnostics::{LabeledSpan, OxcDiagnostic, Severity};
 use oxc_span::{GetSpan, Span};
@@ -4404,7 +4404,7 @@ fn host_directive_class<'a>(
         RefKind::Unknown { .. } => {
             let written = written?;
             let written = try_unwrap_forward_ref(written, Some(consts)).unwrap_or(written);
-            let (root, mut members) = member_path(written)?;
+            let (root, mut members) = member_path(written, false)?;
             let import = consts.scope().import(root)?;
             if import.imported.is_some() {
                 entry.name = alloc(root);
@@ -4419,31 +4419,43 @@ fn host_directive_class<'a>(
     Some(entry)
 }
 
-/// `a` and `["b", "c"]` for `a.b['c']`; `None` for any other expression, and
-/// for `a` alone.
-pub(crate) fn member_path<'a>(expr: &Expression<'a>) -> Option<(&'a str, std::vec::Vec<&'a str>)> {
+/// `a` and `["b", "c"]` for `a.b['c']`, with `optional` also for `a?.b['c']`; `None` for any other
+/// expression, and for `a` alone.
+pub(crate) fn member_path<'a>(
+    expr: &Expression<'a>,
+    optional: bool,
+) -> Option<(&'a str, std::vec::Vec<&'a str>)> {
     let mut members = std::vec::Vec::new();
     let mut expr = expr.get_inner_expression();
     loop {
-        expr = match expr {
-            Expression::StaticMemberExpression(member) if !member.optional => {
-                members.push(member.property.name.as_str());
-                member.object.get_inner_expression()
-            }
-            Expression::ComputedMemberExpression(member) if !member.optional => {
-                let Expression::StringLiteral(name) = member.expression.get_inner_expression()
-                else {
-                    return None;
-                };
-                members.push(name.value.as_str()?);
-                member.object.get_inner_expression()
-            }
+        let member = match expr {
             Expression::Identifier(id) if !members.is_empty() => {
                 members.reverse();
                 return Some((id.name.as_str(), members));
             }
-            _ => return None,
+            Expression::ChainExpression(chain) if optional => match &chain.expression {
+                ChainElement::TSNonNullExpression(inner) => {
+                    expr = inner.expression.get_inner_expression();
+                    continue;
+                }
+                element => element.as_member_expression()?,
+            },
+            expr => expr.as_member_expression()?,
         };
+        if member.optional() && !optional {
+            return None;
+        }
+        members.push(match member {
+            MemberExpression::StaticMemberExpression(member) => member.property.name.as_str(),
+            MemberExpression::ComputedMemberExpression(member) => {
+                match member.expression.get_inner_expression() {
+                    Expression::StringLiteral(name) => name.value.as_str()?,
+                    _ => return None,
+                }
+            }
+            MemberExpression::PrivateFieldExpression(_) => return None,
+        });
+        expr = member.object().get_inner_expression();
     }
 }
 
