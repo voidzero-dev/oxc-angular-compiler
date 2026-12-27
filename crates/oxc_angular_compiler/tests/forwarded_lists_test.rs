@@ -54,6 +54,7 @@ function f(value: any) {{ return value; }}
 function list() {{ return [forwardRef(() => LIST)]; }}
 class Statics {{ static list = [forwardRef(() => [X])]; }}
 class Others {{ static list = [Y]; }}
+const CHAIN = [lists?.FORWARDED];
 @Component({{template: '<a a b x y></a>', imports: {imports}}}) export class Test {{}}
 @Directive({{selector: '[a]'}}) export class A {{}}
 @Directive({{selector: '[b]'}}) export class B {{}}
@@ -153,6 +154,26 @@ fn a_list_in_a_forward_ref_is_resolved_before_the_runtime_reads_it() {
         ("[Inner.Shared]", "", 1, "X,Y"),
         ("[...OWN]", "", 1, "X,Y"),
         ("[OWN]", "", 1, "X,Y"),
+        // `?.` is like `.` for ngtsc.
+        ("[lists?.FORWARDED]", "", 1, "X,Y"),
+        ("[lists?.Shared]", "", 1, "X,Y"),
+        ("[lists?.SharedImports]", "", 1, "X,Y"),
+        ("[...lists?.FORWARDED]", "", 1, "X,Y"),
+        ("lists?.FORWARDED", "[lists?.FORWARDED]", 1, "X,Y"),
+        ("[lists?.['FORWARDED']]", "[lists?.[\"FORWARDED\"]]", 1, "X,Y"),
+        ("[lists?.FORWARDED!]", "[lists?.FORWARDED]", 1, "X,Y"),
+        ("[(lists as any)?.FORWARDED]", "[(lists)?.FORWARDED]", 1, "X,Y"),
+        ("[lists?.ns.twice.both]", "", 2, "X,Y"),
+        ("[(lists.ns?.twice).both]", "", 2, "X,Y"),
+        ("[lists.Static?.of]", "", 1, "Y,X"),
+        ("[Static?.of]", "", 1, "Y,X"),
+        ("[Holder?.List]", "", 1, "Y"),
+        ("[Statics?.list]", "", 1, "X"),
+        ("[NESTED?.all]", "", 2, "A,B,X"),
+        ("[CHAIN]", "", 1, "X,Y"),
+        ("[lists?.GetList()]", "", 1, "X,Y"),
+        ("[Lists?.Get()]", "", 1, "X,Y"),
+        ("[forwardRef(() => lists?.Shared)]", "", 2, "X,Y"),
         // Names that say it themselves.
         ("[SharedImports]", "", 1, "X,Y"),
         ("[SharedComponents]", "", 1, "X,Y"),
@@ -185,6 +206,7 @@ fn a_class_in_a_forward_ref_stays_as_written() {
         ("[lists.PLAIN]", "X,Y"),
         ("[Late, lists.Late]", "X"),
         ("[Class, NoImports, lists.Class, OfBarrel]", "Class"),
+        ("[lists?.X, lists?.PLAIN]", "X,Y"),
         // A difference that the README names: the file of a name like that of a class is not read.
         ("[Shared]", "X,Y"),
     ] {
@@ -199,7 +221,7 @@ fn a_class_in_a_forward_ref_stays_as_written() {
 #[test]
 fn the_file_of_a_class_is_no_dependency() {
     for (imports, files) in [
-        ("[A, Class, NoImports, OfBarrel, lists.X]", &[][..]),
+        ("[A, Class, NoImports, OfBarrel, lists.X, lists?.Y]", &[][..]),
         ("[X, forwardRef(() => A), ...[lists.Class]]", &[]),
         ("[lists.PLAIN]", &["lists.ts"]),
         ("[...Shared]", &["lists.ts"]),
