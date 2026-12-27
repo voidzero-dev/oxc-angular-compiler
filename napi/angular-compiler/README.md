@@ -951,11 +951,11 @@ says. Besides that:
   reads it, and still checks the other classes. For tsconfigs that extend each other or
   very long expressions it reports what it finds. If the compiler of Angular throws an
   error, the message is there without the stack trace.
-- **Limits.** `ngc` follows a value more than 1,000 levels deep before it runs out of
+- **Limits.** `ngc` follows a value 900 to 2,100 levels deep before it runs out of
   stack. `oxc-ngc` stops with that error, or with the one for a value that cannot be
-  evaluated, after about 500 files, constants or calls of functions in other files, and
-  after about 150 calls of a function in the file that uses it. A value of more than
-  about 260,000 elements cannot be evaluated either.
+  evaluated, after about 500 files or types of constants (`typeof OTHER`), and after 150
+  to 500 calls of functions. The constants of one file are followed as far as `ngc` does
+  or farther. A value of more than about 260,000 elements cannot be evaluated either.
 - **Libraries.** With `flatModuleOutFile`, `ngc` does not report the errors in the
   `index.ts` of the library. `oxc-ngc` does. `/// <reference no-default-lib="true" />`
   does not keep the libraries of TypeScript 5 out.
