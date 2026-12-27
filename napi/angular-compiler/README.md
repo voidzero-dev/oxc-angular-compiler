@@ -875,7 +875,8 @@ not there. Files are never written, with or without `--noEmit`.
 
 With `--watch` it checks again after every change of a file that the project is made
 of, a link that leads to one, or a tsconfig, and a second time only what the change can
-have an effect on.
+have an effect on. If something cannot be watched, for example because the system allows
+no more watchers, it says so and looks for changes every few seconds, where `ngc` ends.
 
 For the sources of [angular/components](https://github.com/angular/components),
 `oxc-ngc` took 1.2 s of CPU time and 280 MiB of memory, `ngc` 14 s and 600 MiB, for
