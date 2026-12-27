@@ -1705,6 +1705,25 @@ function make() {
     },
   },
   {
+    name: 'extended diagnostics of classes that are not at the top level',
+    changes: ['NestedBlocks'],
+    files: {
+      'main.ts': `import { Component } from '@angular/core';
+function make() {
+  @Component({ template: '{{ a ?? 2 }} <b *ngIf="a"></b> <b ([b])="a"></b> <b *missing></b>' })
+  class One { a = 1; }
+  return One;
+}
+namespace N {
+  @Component({ template: '{{ a?.toFixed() }} @let unused = 1;' })
+  export class Two { a = 1; }
+}
+@Component({ template: '{{ a ?? 2 }} <b *ngIf="a"></b>' })
+class Three { a = 1; }
+`,
+    },
+  },
+  {
     name: 'nothing or a brace right after classes',
     changes: ['InlineBlocksRightAfterClasses'],
     files: {

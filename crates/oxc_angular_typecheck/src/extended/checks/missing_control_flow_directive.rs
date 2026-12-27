@@ -13,6 +13,7 @@ use oxc_angular_compiler::ast::r3::{R3Node, R3Template, R3TemplateAttr};
 use oxc_span::Span;
 
 use crate::extended::api::{TemplateContext, VisitedNode};
+use crate::probe::{Question, SymbolQuery};
 
 /// The name of an attribute of a `*directive`, and the span of its key or of all of it.
 pub(super) fn name_and_span<'t>(attr: &'t R3TemplateAttr<'_>) -> (&'t str, Span) {
@@ -70,19 +71,18 @@ pub fn visit_node(ctx: &mut TemplateContext<'_, '_, '_>, node: VisitedNode<'_, '
     if directives.is_some_and(|directives| !directives.is_empty()) {
         return;
     }
-    if !ctx.template.changes.has(Change::DirectivesOfTemplates)
-        && has_directive_on_element(ctx.template.bound, node)
-    {
-        return;
-    }
-    ctx.report(
-        ctx.template.offsets.moved_span(span),
-        &format!(
-            "The `*{name}` directive was used in the template, \
+    let span = ctx.template.offsets.moved_span(span);
+    let message = format!(
+        "The `*{name}` directive was used in the template, \
          but neither the `{directive}` directive nor the `CommonModule` was imported. \
          Use Angular's built-in control flow {built_in} or \
          make sure that either the `{directive}` directive or the `CommonModule` \
          is included in the `@Component.imports` array of this component."
-        ),
     );
+    if ctx.changes.has(Change::DirectivesOfTemplates) {
+        ctx.report(span, &message);
+    } else if !has_directive_on_element(ctx.template.bound, node) {
+        // The symbol of the template was asked for its directives.
+        ctx.report_if((SymbolQuery::Template, Question::Exists), (span, None), &message);
+    }
 }

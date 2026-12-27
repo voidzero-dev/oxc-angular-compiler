@@ -4745,6 +4745,93 @@
    ]
  },
  {
+  "name": "extended diagnostics of classes that are not at the top level",
+  "changes": ["NestedBlocks"],
+  "tsconfig": "{\"compilerOptions\":{\"target\":\"es2022\",\"module\":\"es2022\",\"moduleResolution\":\"bundler\",\"strict\":true,\"noLib\":true,\"experimentalDecorators\":true,\"types\":[]},\"angularCompilerOptions\":{\"strictTemplates\":true},\"files\":[\"lib.d.ts\",\"main.ts\"]}",
+  "files": [
+   ["main.ts","import { Component } from '@angular/core';\nfunction make() {\n  @Component({ template: '{{ a ?? 2 }} <b *ngIf=\"a\"></b> <b ([b])=\"a\"></b> <b *missing></b>' })\n  class One { a = 1; }\n  return One;\n}\nnamespace N {\n  @Component({ template: '{{ a?.toFixed() }} @let unused = 1;' })\n  export class Two { a = 1; }\n}\n@Component({ template: '{{ a ?? 2 }} <b *ngIf=\"a\"></b>' })\nclass Three { a = 1; }\n"]
+  ],
+  "reports": [
+    {
+     "from": "19.0.5",
+     "to": "19.2.25",
+     "diagnostics": [
+      {"code":"NG8101","category":"Warning","file":"/main.ts","span":[121,9],"message":"In the two-way binding syntax the parentheses should be inside the brackets, ex. '[(b)]=\"a\"'.\n        Find more at https://angular.dev/guide/templates/two-way-binding"},
+      {"code":"NG8112","category":"Warning","file":"/main.ts","span":[255,15],"message":"@let unused is declared but its value is never read."},
+      {"code":"NG8102","category":"Warning","file":"/main.ts","span":[335,6],"message":"The left side of this nullish coalescing operation does not include 'null' or 'undefined' in its type, therefore the '??' operator can be safely removed."},
+      {"code":"NG8103","category":"Warning","file":"/main.ts","span":[349,4],"message":"The `*ngIf` directive was used in the template, but neither the `NgIf` directive nor the `CommonModule` was imported. Use Angular's built-in control flow @if or make sure that either the `NgIf` directive or the `CommonModule` is included in the `@Component.imports` array of this component."}
+     ]
+    },
+    {
+     "from": "20.0.7",
+     "to": "21.0.0",
+     "diagnostics": [
+      {"code":"NG8101","category":"Warning","file":"/main.ts","span":[121,9],"message":"In the two-way binding syntax the parentheses should be inside the brackets, ex. '[(b)]=\"a\"'.\n        Find more at https://angular.dev/guide/templates/two-way-binding"},
+      {"code":"NG8102","category":"Warning","file":"/main.ts","span":[90,6],"message":"The left side of this nullish coalescing operation does not include 'null' or 'undefined' in its type, therefore the '??' operator can be safely removed."},
+      {"code":"NG8103","category":"Warning","file":"/main.ts","span":[104,4],"message":"The `*ngIf` directive was used in the template, but neither the `NgIf` directive nor the `CommonModule` was imported. Use Angular's built-in control flow @if or make sure that either the `NgIf` directive or the `CommonModule` is included in the `@Component.imports` array of this component."},
+      {"code":"NG8116","category":"Warning","file":"/main.ts","span":[140,7],"message":"A structural directive `missing` was used in the template without a corresponding import in the component. Make sure that the directive is included in the `@Component.imports` array of this component."},
+      {"code":"NG8107","category":"Warning","file":"/main.ts","span":[242,7],"message":"The left side of this optional chain operation does not include 'null' or 'undefined' in its type, therefore the '?.' operator can be replaced with the '.' operator."},
+      {"code":"NG8112","category":"Warning","file":"/main.ts","span":[255,15],"message":"@let unused is declared but its value is never read."},
+      {"code":"NG8102","category":"Warning","file":"/main.ts","span":[335,6],"message":"The left side of this nullish coalescing operation does not include 'null' or 'undefined' in its type, therefore the '??' operator can be safely removed."},
+      {"code":"NG8103","category":"Warning","file":"/main.ts","span":[349,4],"message":"The `*ngIf` directive was used in the template, but neither the `NgIf` directive nor the `CommonModule` was imported. Use Angular's built-in control flow @if or make sure that either the `NgIf` directive or the `CommonModule` is included in the `@Component.imports` array of this component."}
+     ]
+    },
+    {
+     "from": "21.0.9",
+     "to": "21.0.9",
+     "diagnostics": [
+      {"code":"NG8101","category":"Warning","file":"/main.ts","span":[121,9],"message":"In the two-way binding syntax the parentheses should be inside the brackets, ex. '[(b)]=\"a\"'.\n        Find more at https://next.angular.dev/guide/templates/two-way-binding"},
+      {"code":"NG8102","category":"Warning","file":"/main.ts","span":[90,6],"message":"The left side of this nullish coalescing operation does not include 'null' or 'undefined' in its type, therefore the '??' operator can be safely removed."},
+      {"code":"NG8103","category":"Warning","file":"/main.ts","span":[104,4],"message":"The `*ngIf` directive was used in the template, but neither the `NgIf` directive nor the `CommonModule` was imported. Use Angular's built-in control flow @if or make sure that either the `NgIf` directive or the `CommonModule` is included in the `@Component.imports` array of this component."},
+      {"code":"NG8116","category":"Warning","file":"/main.ts","span":[140,7],"message":"A structural directive `missing` was used in the template without a corresponding import in the component. Make sure that the directive is included in the `@Component.imports` array of this component."},
+      {"code":"NG8107","category":"Warning","file":"/main.ts","span":[242,7],"message":"The left side of this optional chain operation does not include 'null' or 'undefined' in its type, therefore the '?.' operator can be replaced with the '.' operator."},
+      {"code":"NG8112","category":"Warning","file":"/main.ts","span":[255,15],"message":"@let unused is declared but its value is never read."},
+      {"code":"NG8102","category":"Warning","file":"/main.ts","span":[335,6],"message":"The left side of this nullish coalescing operation does not include 'null' or 'undefined' in its type, therefore the '??' operator can be safely removed."},
+      {"code":"NG8103","category":"Warning","file":"/main.ts","span":[349,4],"message":"The `*ngIf` directive was used in the template, but neither the `NgIf` directive nor the `CommonModule` was imported. Use Angular's built-in control flow @if or make sure that either the `NgIf` directive or the `CommonModule` is included in the `@Component.imports` array of this component."}
+     ]
+    },
+    {
+     "from": "21.2.28",
+     "to": "21.2.28",
+     "diagnostics": [
+      {"code":"NG8101","category":"Warning","file":"/main.ts","span":[121,9],"message":"NG8101: In the two-way binding syntax the parentheses should be inside the brackets, ex. '[(b)]=\"a\"'. Find more at https://v21.angular.dev/extended-diagnostics/NG8101"},
+      {"code":"NG8102","category":"Warning","file":"/main.ts","span":[90,6],"message":"NG8102: The left side of this nullish coalescing operation does not include 'null' or 'undefined' in its type, therefore the '??' operator can be safely removed. Find more at https://v21.angular.dev/extended-diagnostics/NG8102"},
+      {"code":"NG8103","category":"Warning","file":"/main.ts","span":[104,4],"message":"NG8103: The `*ngIf` directive was used in the template, but neither the `NgIf` directive nor the `CommonModule` was imported. Use Angular's built-in control flow @if or make sure that either the `NgIf` directive or the `CommonModule` is included in the `@Component.imports` array of this component. Find more at https://v21.angular.dev/extended-diagnostics/NG8103"},
+      {"code":"NG8116","category":"Warning","file":"/main.ts","span":[140,7],"message":"NG8116: A structural directive `missing` was used in the template without a corresponding import in the component. Make sure that the directive is included in the `@Component.imports` array of this component. Find more at https://v21.angular.dev/extended-diagnostics/NG8116"},
+      {"code":"NG8107","category":"Warning","file":"/main.ts","span":[242,7],"message":"NG8107: The left side of this optional chain operation does not include 'null' or 'undefined' in its type, therefore the '?.' operator can be replaced with the '.' operator. Find more at https://v21.angular.dev/extended-diagnostics/NG8107"},
+      {"code":"NG8112","category":"Warning","file":"/main.ts","span":[255,16],"message":"NG8112: @let unused is declared but its value is never read. Find more at https://v21.angular.dev/extended-diagnostics/NG8112"},
+      {"code":"NG8102","category":"Warning","file":"/main.ts","span":[335,6],"message":"NG8102: The left side of this nullish coalescing operation does not include 'null' or 'undefined' in its type, therefore the '??' operator can be safely removed. Find more at https://v21.angular.dev/extended-diagnostics/NG8102"},
+      {"code":"NG8103","category":"Warning","file":"/main.ts","span":[349,4],"message":"NG8103: The `*ngIf` directive was used in the template, but neither the `NgIf` directive nor the `CommonModule` was imported. Use Angular's built-in control flow @if or make sure that either the `NgIf` directive or the `CommonModule` is included in the `@Component.imports` array of this component. Find more at https://v21.angular.dev/extended-diagnostics/NG8103"}
+     ]
+    },
+    {
+     "from": "22.0.8",
+     "to": "22.2.7",
+     "diagnostics": [
+      {"code":"NG8101","category":"Warning","file":"/main.ts","span":[121,9],"message":"NG8101: In the two-way binding syntax the parentheses should be inside the brackets, ex. '[(b)]=\"a\"'. Find more at https://v22.angular.dev/extended-diagnostics/NG8101"},
+      {"code":"NG8102","category":"Warning","file":"/main.ts","span":[90,6],"message":"NG8102: The left side of this nullish coalescing operation does not include 'null' or 'undefined' in its type, therefore the '??' operator can be safely removed. Find more at https://v22.angular.dev/extended-diagnostics/NG8102"},
+      {"code":"NG8103","category":"Warning","file":"/main.ts","span":[104,4],"message":"NG8103: The `*ngIf` directive was used in the template, but neither the `NgIf` directive nor the `CommonModule` was imported. Use Angular's built-in control flow @if or make sure that either the `NgIf` directive or the `CommonModule` is included in the `@Component.imports` array of this component. Find more at https://v22.angular.dev/extended-diagnostics/NG8103"},
+      {"code":"NG8116","category":"Warning","file":"/main.ts","span":[140,7],"message":"NG8116: A structural directive `missing` was used in the template without a corresponding import in the component. Make sure that the directive is included in the `@Component.imports` array of this component. Find more at https://v22.angular.dev/extended-diagnostics/NG8116"},
+      {"code":"NG8107","category":"Warning","file":"/main.ts","span":[242,7],"message":"NG8107: The left side of this optional chain operation does not include 'null' or 'undefined' in its type, therefore the '?.' operator can be replaced with the '.' operator. Find more at https://v22.angular.dev/extended-diagnostics/NG8107"},
+      {"code":"NG8112","category":"Warning","file":"/main.ts","span":[255,16],"message":"NG8112: @let unused is declared but its value is never read. Find more at https://v22.angular.dev/extended-diagnostics/NG8112"},
+      {"code":"NG8102","category":"Warning","file":"/main.ts","span":[335,6],"message":"NG8102: The left side of this nullish coalescing operation does not include 'null' or 'undefined' in its type, therefore the '??' operator can be safely removed. Find more at https://v22.angular.dev/extended-diagnostics/NG8102"},
+      {"code":"NG8103","category":"Warning","file":"/main.ts","span":[349,4],"message":"NG8103: The `*ngIf` directive was used in the template, but neither the `NgIf` directive nor the `CommonModule` was imported. Use Angular's built-in control flow @if or make sure that either the `NgIf` directive or the `CommonModule` is included in the `@Component.imports` array of this component. Find more at https://v22.angular.dev/extended-diagnostics/NG8103"}
+     ]
+    },
+    {
+     "from": "22.3.4",
+     "to": "22.3.4",
+     "diagnostics": [
+      {"code":"NG8101","category":"Warning","file":"/main.ts","span":[121,9],"message":"In the two-way binding syntax the parentheses should be inside the brackets, ex. '[(b)]=\"a\"'. Find more at https://v22.angular.dev/extended-diagnostics/NG8101"},
+      {"code":"NG8103","category":"Warning","file":"/main.ts","span":[104,4],"message":"The `*ngIf` directive was used in the template, but neither the `NgIf` directive nor the `CommonModule` was imported. Use Angular's built-in control flow @if or make sure that either the `NgIf` directive or the `CommonModule` is included in the `@Component.imports` array of this component. Find more at https://v22.angular.dev/extended-diagnostics/NG8103"},
+      {"code":"NG8116","category":"Warning","file":"/main.ts","span":[140,7],"message":"A structural directive `missing` was used in the template without a corresponding import in the component. Make sure that the directive is included in the `@Component.imports` array of this component. Find more at https://v22.angular.dev/extended-diagnostics/NG8116"},
+      {"code":"NG8112","category":"Warning","file":"/main.ts","span":[255,16],"message":"@let unused is declared but its value is never read. Find more at https://v22.angular.dev/extended-diagnostics/NG8112"},
+      {"code":"NG8103","category":"Warning","file":"/main.ts","span":[349,4],"message":"The `*ngIf` directive was used in the template, but neither the `NgIf` directive nor the `CommonModule` was imported. Use Angular's built-in control flow @if or make sure that either the `NgIf` directive or the `CommonModule` is included in the `@Component.imports` array of this component. Find more at https://v22.angular.dev/extended-diagnostics/NG8103"}
+     ]
+    }
+   ]
+ },
+ {
   "name": "nothing or a brace right after classes",
   "changes": ["InlineBlocksRightAfterClasses"],
   "tsconfig": "{\"compilerOptions\":{\"target\":\"es2022\",\"module\":\"es2022\",\"moduleResolution\":\"bundler\",\"strict\":true,\"noLib\":true,\"experimentalDecorators\":true,\"types\":[]},\"angularCompilerOptions\":{\"strictTemplates\":true},\"files\":[\"lib.d.ts\",\"main.ts\",\"bounds.ts\",\"needs.ts\",\"unchecked.ts\",\"nested.ts\"]}",

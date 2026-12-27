@@ -108,6 +108,9 @@ changes! {
     UninvokedTrackFunction: next(20, 0, 6);
     /// NG8116 (c889382a2).
     MissingStructuralDirective: next(20, 0, 9);
+    /// Before, extended diagnostics that ask for a type are not there for a class in a function or a
+    /// namespace: its block is only looked for at the top level of the file (c889382a2).
+    NestedBlocks: next(20, 0, 9);
     /// NG8117 (5abfe4a89).
     UninvokedFunctionInTextInterpolation: next(20, 2, 2);
     /// NG8021 (563dbd998).
