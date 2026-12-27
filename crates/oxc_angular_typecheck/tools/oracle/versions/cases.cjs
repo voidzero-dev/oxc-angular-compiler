@@ -3292,4 +3292,27 @@ class Other { static ɵcmp = 1; constructor(name: string) {} }
 `,
     },
   },
+  {
+    name: 'pipes of deferredImports in and outside of @defer',
+    changes: ['DeferredImportsByBlock'],
+    files: {
+      'later.ts': LATER,
+      ...main(
+        `@defer (when 1 | later) { {{ 'a' | later }} } @placeholder { <b [title]="1 | later"></b> }
+{{ 1 | later }}`,
+        {
+          before: DEFERRED,
+          metadata: ' // @ts-ignore\n  deferredImports: [Later, LaterPipe],',
+        },
+      ),
+      'inside.ts': component("@defer { {{ 'a' | later }} @if (1 | later) { {{ 'b' | later }} } }", {
+        before: DEFERRED,
+        metadata: ' // @ts-ignore\n  deferredImports: [Later, LaterPipe],',
+      }),
+      'blocks.ts': component("@defer (name a) { {{ 'a' | later }} } {{ 1 | later }}", {
+        before: DEFERRED,
+        metadata: ' // @ts-ignore\n  deferredImports: { a: [Later, LaterPipe] },',
+      }),
+    },
+  },
 ]

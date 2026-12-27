@@ -265,6 +265,14 @@ impl<'r, 'c, 't, 'a> TcbExpressionTranslator<'r, 'c, 't, 'a> {
             let enclosing_blocks = tcb.bound_target.get_defer_blocks_of_pipe(ast);
             let (current_block_name, declared_blocks) = match enclosing_blocks.last() {
                 None => (None, None),
+                // Before blocks had imports of their own, one use outside of them made all uses
+                // of the pipe wrong.
+                Some(_) if !tcb.config.changes.has(Change::DeferredImportsByBlock) => {
+                    if !tcb.bound_target.get_eagerly_used_pipes().contains(&ast.name.as_str()) {
+                        return Some(tcb.env.pipe_inst(pipe));
+                    }
+                    (None, None)
+                }
                 Some(innermost) => {
                     let blocks = pipe.deferred_blocks.as_deref();
                     let mut names =

@@ -7642,6 +7642,42 @@
      ]
     }
    ]
+ },
+ {
+  "name": "pipes of deferredImports in and outside of @defer",
+  "changes": ["DeferredImportsByBlock"],
+  "tsconfig": "{\"compilerOptions\":{\"target\":\"es2022\",\"module\":\"es2022\",\"moduleResolution\":\"bundler\",\"strict\":true,\"noLib\":true,\"experimentalDecorators\":true,\"types\":[]},\"angularCompilerOptions\":{\"strictTemplates\":true},\"files\":[\"lib.d.ts\",\"later.ts\",\"main.ts\",\"inside.ts\",\"blocks.ts\"]}",
+  "files": [
+   ["later.ts","import { Component, Pipe } from '@angular/core';\n@Component({ selector: 'app-later', template: '' })\nexport class Later {}\n@Pipe({ name: 'later' })\nexport class LaterPipe { transform(value: number) { return value; } }\n"],
+   ["main.ts","import {\n  AnimationCallbackEvent, Component, CUSTOM_ELEMENTS_SCHEMA, Directive, EventEmitter, HostListener,\n  Input, Output, Pipe, TemplateRef, input, signal,\n} from '@angular/core';\nimport { NgForOf, NgIf } from '@angular/common';\nimport { Later, LaterPipe } from './later';\n\n@Component({\n  selector: 'app-main', // @ts-ignore\n  deferredImports: [Later, LaterPipe],\n  imports: [],\n  template: `@defer (when 1 | later) { {{ 'a' | later }} } @placeholder { <b [title]=\"1 | later\"></b> }\n{{ 1 | later }}`,\n})\nexport class Main {\n  \n}\n"],
+   ["inside.ts","import {\n  AnimationCallbackEvent, Component, CUSTOM_ELEMENTS_SCHEMA, Directive, EventEmitter, HostListener,\n  Input, Output, Pipe, TemplateRef, input, signal,\n} from '@angular/core';\nimport { NgForOf, NgIf } from '@angular/common';\nimport { Later, LaterPipe } from './later';\n\n@Component({\n  selector: 'app-main', // @ts-ignore\n  deferredImports: [Later, LaterPipe],\n  imports: [],\n  template: `@defer { {{ 'a' | later }} @if (1 | later) { {{ 'b' | later }} } }`,\n})\nexport class Main {\n  \n}\n"],
+   ["blocks.ts","import {\n  AnimationCallbackEvent, Component, CUSTOM_ELEMENTS_SCHEMA, Directive, EventEmitter, HostListener,\n  Input, Output, Pipe, TemplateRef, input, signal,\n} from '@angular/core';\nimport { NgForOf, NgIf } from '@angular/common';\nimport { Later, LaterPipe } from './later';\n\n@Component({\n  selector: 'app-main', // @ts-ignore\n  deferredImports: { a: [Later, LaterPipe] },\n  imports: [],\n  template: `@defer (name a) { {{ 'a' | later }} } {{ 1 | later }}`,\n})\nexport class Main {\n  \n}\n"]
+  ],
+  "reports": [
+    {
+     "from": "19.0.5",
+     "to": "22.1.8",
+     "diagnostics": [
+      {"code":"NG1010","category":"Error","file":"/blocks.ts","span":[348,25],"message":"'deferredImports' must be an array of components, directives, or pipes.\n  Value is of type '{ a: Array }'."},
+      {"code":"NG8012","category":"Error","file":"/main.ts","span":[413,5],"message":"Pipe 'later' was imported  via `@Component.deferredImports`, but was used outside of a `@defer` block in a template. To fix this, either use the 'later' pipe inside of a `@defer` block or import this dependency using the `@Component.imports` field."},
+      {"code":"NG8012","category":"Error","file":"/main.ts","span":[431,5],"message":"Pipe 'later' was imported  via `@Component.deferredImports`, but was used outside of a `@defer` block in a template. To fix this, either use the 'later' pipe inside of a `@defer` block or import this dependency using the `@Component.imports` field."},
+      {"code":"NG8012","category":"Error","file":"/main.ts","span":[473,5],"message":"Pipe 'later' was imported  via `@Component.deferredImports`, but was used outside of a `@defer` block in a template. To fix this, either use the 'later' pipe inside of a `@defer` block or import this dependency using the `@Component.imports` field."},
+      {"code":"NG8012","category":"Error","file":"/main.ts","span":[494,5],"message":"Pipe 'later' was imported  via `@Component.deferredImports`, but was used outside of a `@defer` block in a template. To fix this, either use the 'later' pipe inside of a `@defer` block or import this dependency using the `@Component.imports` field."},
+      {"code":2345,"category":"Error","file":"/inside.ts","span":[408,3],"message":"Argument of type 'string' is not assignable to parameter of type 'number'."},
+      {"code":2345,"category":"Error","file":"/inside.ts","span":[444,3],"message":"Argument of type 'string' is not assignable to parameter of type 'number'."}
+     ]
+    },
+    {
+     "from": "22.2.2",
+     "to": "22.3.4",
+     "diagnostics": [
+      {"code":"NG1010","category":"Error","file":"/main.ts","span":[348,18],"message":"'deferredImports' must be an object mapping block names to dependency arrays.\n  Value is of type '[Later, LaterPipe]'."},
+      {"code":"NG1010","category":"Error","file":"/inside.ts","span":[348,18],"message":"'deferredImports' must be an object mapping block names to dependency arrays.\n  Value is of type '[Later, LaterPipe]'."},
+      {"code":2345,"category":"Error","file":"/blocks.ts","span":[424,3],"message":"Argument of type 'string' is not assignable to parameter of type 'number'."},
+      {"code":"NG8012","category":"Error","file":"/blocks.ts","span":[448,5],"message":"Pipe 'later' was imported via `@Component.deferredImports`, but was used outside of a `@defer` block in a template. To fix this, either use the 'later' pipe inside of a `@defer` block or import this dependency using the `@Component.imports` field."}
+     ]
+    }
+   ]
  }
 ]
 }
