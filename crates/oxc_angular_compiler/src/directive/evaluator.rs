@@ -2114,10 +2114,19 @@ impl ForeignRef {
 #[cfg(feature = "cross_file_elision")]
 impl StaticValue {
     /// `value` as a [`StaticValue`]. A part that can't leave its file (a
-    /// computed import) is [`Self::Unknown`]. `file` is the one
-    /// `consts` was collected from, when its name is known.
-    fn to_static(value: &Value<'_>, file: Option<&str>, consts: &super::StringConsts<'_>) -> Self {
-        let part = |value: &Value<'_>| Self::to_static(value, file, consts);
+    /// computed import) is [`Self::Unknown`], and one more than [`MAX_FOREIGN_NESTING`] deep.
+    /// `file` is the one `consts` was collected from, when its name is known. `depth` counts the
+    /// values around this one.
+    fn to_static(
+        value: &Value<'_>,
+        file: Option<&str>,
+        consts: &super::StringConsts<'_>,
+        depth: u16,
+    ) -> Self {
+        if depth > MAX_FOREIGN_NESTING {
+            return UNKNOWN;
+        }
+        let part = |value: &Value<'_>| Self::to_static(value, file, consts, depth + 1);
         match value {
             Value::Null => Self::Null,
             Value::Undefined => Self::Undefined,
@@ -2432,7 +2441,7 @@ impl<'a> Value<'a> {
         file: &str,
         consts: &super::StringConsts<'_>,
     ) -> Option<StaticValue> {
-        match StaticValue::to_static(self, Some(file), consts) {
+        match StaticValue::to_static(self, Some(file), consts, 0) {
             StaticValue::Unknown { .. } => None,
             value => Some(value),
         }
@@ -3017,6 +3026,11 @@ pub const MAX_DEPTH: u16 = 500;
 /// (`const B = [A]; const C = [B]`). What reads all of a value has to do so without recursion, or
 /// with little stack for a level. ngtsc overflows its stack before that.
 const MAX_NESTING: u16 = 4_000;
+
+/// Bounds how deep values for another file nest. What converts them recurses, with up to 1.9 KiB
+/// of stack per level in an unoptimized build.
+#[cfg(feature = "cross_file_elision")]
+const MAX_FOREIGN_NESTING: u16 = MAX_DEPTH;
 
 /// Bounds the total work of one evaluator: values that grow exponentially
 /// (`const B = [...A, ...A]`, `const B = A + A`, recursive calls) become dynamic
@@ -3991,6 +4005,7 @@ impl<'s, 'a> Evaluator<'s, 'a> {
         if block.is_some() { Value::Dynamic } else { self.undeclared(name) }
     }
 
+    /// The value of a parameter by its name (see [`Self::declared`] for a function expression).
     fn bound_value(&self, binding: &Binding<'a>) -> Value<'a> {
         let value = &binding.value;
         if value.is_function() { Value::Dynamic } else { self.copy(value.clone()) }
@@ -4822,7 +4837,7 @@ impl<'s, 'a> Evaluator<'s, 'a> {
         let file = if args.is_empty() { None } else { resolver.own_file() };
         let passed: std::vec::Vec<_> = args
             .iter()
-            .map(|arg| StaticValue::to_static(arg, file.as_deref(), self.consts))
+            .map(|arg| StaticValue::to_static(arg, file.as_deref(), self.consts, 0))
             .collect();
         let budget = Budget { fuel: Cell::new(self.fuel.get()) };
         let value = resolver.call(target, &passed, &budget);

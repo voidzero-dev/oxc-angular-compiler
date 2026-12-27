@@ -1230,6 +1230,38 @@ fn a_value_that_needs_a_larger_stack_is_told() {
     }
 }
 
+/// ngtsc reads each of these values. One that nests deeper than any in a program is not known here:
+/// what takes it from file to file recurses, and the thread of a test has a stack of 2 MB.
+#[test]
+fn a_value_of_another_file_can_nest_deeply() {
+    for (levels, is_read) in [(400, true), (3_900, false)] {
+        let dir = TempDir::new().unwrap();
+        // Ten levels for each constant
+        let (open, close) = ("[".repeat(10), "]".repeat(10));
+        let links = levels / 10;
+        let chain = |link: &dyn Fn(usize) -> String| (1..=links).map(link).collect::<String>();
+        let values = chain(&|i| format!("const v{i}: any = {open}v{}{close};\n", i - 1));
+        let text = format!(
+            "const v0: any = 'x-app';\n{values}export const v: any = v{links};\n\
+             export function pass(value: any): any {{ return value; }}\n"
+        );
+        create_test_file(dir.path(), "app/f.ts", &text);
+        let items = "[0]".repeat(10);
+        let parts = chain(&|i| format!("const p{i}: any = p{}{items};\n", i - 1));
+        for read in ["v", "pass(v)"] {
+            let source = format!(
+                "import {{ Directive }} from '@angular/core';\nimport {{ pass, v }} from './f';\n\
+                 const p0: any = {read};\n{parts}\
+                 @Directive({{ selector: p{links} }}) export class A {{}}\n"
+            );
+            let result = transform(&dir, &source, &resolve_options());
+            assert!(!result.has_errors(), "{levels} {read}: {}", error_messages(&result));
+            let is_known = result.code.contains(r#"selectors:[["x-app"]]"#);
+            assert_eq!((is_known, result.diagnostics.is_empty()), (is_read, is_read), "{levels}");
+        }
+    }
+}
+
 /// What a caller with a small stack can't read of a package isn't kept as a value that can't be
 /// read.
 #[test]
