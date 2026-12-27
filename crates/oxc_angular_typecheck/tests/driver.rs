@@ -187,6 +187,54 @@ const own: string = own + 'x';
     );
 }
 
+/// TypeScript finds some errors in the syntax only when it checks a file, which a comment can
+/// suppress. ngc goes on then. The parser here has nothing of such a file, and says so.
+#[test]
+fn a_file_that_only_typescript_can_parse() {
+    let main = |first: &str, code: &str| {
+        format!(
+            "{first}import {{ Component }} from '@angular/core';
+declare const a: any, b: any;
+// @ts-ignore
+{code}
+@Component({{ selector: 1, template: '' }}) export class A {{}}\n"
+        )
+    };
+    let nocheck = "// @ts-nocheck\n";
+    for (first, code, marked, why) in [
+        (nocheck, "export const x = { [a, b]: 1 };", ",", "Expected `]` but found `,`"),
+        ("", "if (a) class B {}", "class B ", "Invalid class declaration"),
+        (nocheck, "@a function f() {}", "function", "Unexpected token"),
+        (nocheck, "try {} catch (e = 1) {}", "=", "Expected `)` but found `=`"),
+    ] {
+        let text = main(first, code);
+        let start = text.find(code).unwrap() + code.find(marked).unwrap();
+        assert_eq!(
+            errors_of(&[("main.ts", &text), ("other.ts", "import { A } from './main';\nA;\n")]),
+            format!(
+                "Error TS500 at /main.ts:{start}+{}: Oxc cannot parse this file, so Angular's part \
+                 of it is not checked. {why}\n",
+                marked.len()
+            ),
+            "{code}"
+        );
+    }
+    // ngc runs out of stack for one that nests too deep.
+    let deep = format!("export const x = {}1{};", "[".repeat(6000), "]".repeat(6000));
+    assert_eq!(
+        errors_of(&[("main.ts", &main(nocheck, &deep))]),
+        "Error TS500 at /main.ts:0+0: RangeError: Maximum call stack size exceeded\n"
+    );
+    // What TypeScript reports is all, as in ngc.
+    let checked = main("", "export const c = 1;\nexport const x = { [a(), b]: 1 };");
+    let start = checked.find("a(), b]").unwrap();
+    let message = "A comma expression is not allowed in a computed property name.";
+    assert_eq!(
+        errors_of(&[("main.ts", &checked)]),
+        format!("Error TS1171 at /main.ts:{start}+6: {message}\n")
+    );
+}
+
 /// Only the `@defer` blocks of a component can need what it `imports`. ngtsc then no longer counts
 /// the use, for the components after it.
 #[test]

@@ -81,6 +81,7 @@ pub fn read_names<'a>(
         star_exports: exports.stars.into_boxed_slice(),
         declarations: declarations.into_boxed_slice(),
         classes,
+        fatal_error: None,
     }
 }
 

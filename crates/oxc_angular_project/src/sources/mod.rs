@@ -24,10 +24,13 @@
 //! | [`host_bindings`]   | `host`, `@HostBinding` and `@HostListener`                         |
 
 use oxc_allocator::Allocator;
+use oxc_angular_binder::offsets::SourceRange;
+use oxc_angular_compiler::parser::MAX_CALL_STACK_ERROR;
 
+use crate::diagnostics::UNKNOWN_ERROR_CODE;
 use crate::options::Options;
 use crate::parsed::ParsedFile;
-use crate::record::{FileRecord, TemplateRecord};
+use crate::record::{ClassError, FileRecord, Local, Place, TemplateRecord};
 
 use declarations::read_names;
 use decorators::MetadataReader;
@@ -60,15 +63,37 @@ pub mod values;
 /// record of what could be parsed, as TypeScript has a tree of it.
 pub fn read_source(path: &str, text: &str, options: &Options, allocator: &Allocator) -> FileRecord {
     let Some(file) = ParsedFile::parse(path, text, allocator) else {
-        return FileRecord::default();
+        let start = Local(SourceRange { start: 0, end: 0 });
+        let error = fatal_error(start, MAX_CALL_STACK_ERROR.to_owned());
+        return FileRecord { fatal_error: Some(error), ..FileRecord::default() };
     };
     let names = Names::new(&file, false);
     let values = Interpreter::new(&names, options.angular_version);
     let reader = MetadataReader::new(&values, options, allocator, None);
-    read_names(&values, |class, record| {
+    let record = read_names(&values, |class, record| {
         if let Some(index) = names.class(class) {
             reader.read(index, record);
         }
+    });
+    let error = file.fatal_error.map(|(span, why)| {
+        let message =
+            format!("Oxc cannot parse this file, so Angular's part of it is not checked. {why}");
+        fatal_error(file.place(span), message)
+    });
+    FileRecord { fatal_error: error, ..record }
+}
+
+/// The error of a file that has a record of nothing. It is only reported if TypeScript has none, or
+/// if a comment suppresses that.
+fn fatal_error(place: Place, message: String) -> Box<ClassError> {
+    Box::new(ClassError {
+        code: UNKNOWN_ERROR_CODE,
+        is_warning: false,
+        file: None,
+        place,
+        message: message.into(),
+        related: Box::default(),
+        value: None,
     })
 }
 

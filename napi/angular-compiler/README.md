@@ -990,6 +990,11 @@ says. Besides that:
   Angular 22.2), for a `let` variable of `*ngFor` in the handler of an output that a
   directive on the template of the `*ngFor` has, and for some `?.` that are not needed
   if `strictSafeNavigationTypes` is off (Angular 21.2).
+- **Files that only TypeScript can read.** TypeScript finds some errors in the syntax of a
+  file only when it checks it, such as `{ [a, b]: 1 }`, `if (a) class B {}` or a decorator
+  on a function. With `// @ts-nocheck` or `// @ts-ignore`, `ngc` goes on. Oxc cannot
+  parse such a file, so `oxc-ngc` reports that (TS500) and does not check its classes and
+  templates.
 - **Limits.** `ngc` follows a value 900 to 2,100 levels deep before it runs out of
   stack. `oxc-ngc` stops with that error, or with the one for a value that cannot be
   evaluated, after about 500 files or types of constants (`typeof OTHER`), and after 150

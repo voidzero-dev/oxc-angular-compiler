@@ -257,7 +257,21 @@ impl<'p> Registry<'p> {
     pub fn diagnostics(&self, file: FileId) -> Vec<Diagnostic> {
         let of_class = |class| self.class_diagnostics(class, TemplateErrors::default());
         let project = self.project();
-        project.keep_files(|| project.classes(file).flat_map(of_class).collect())
+        let of_classes = || project.classes(file).flat_map(of_class);
+        project.keep_files(|| self.fatal_error(file).into_iter().chain(of_classes()).collect())
+    }
+
+    /// The error of a source file that the parser cannot read. It has no classes here.
+    pub fn fatal_error(&self, file: FileId) -> Option<Diagnostic> {
+        let error = self.project().record(file)?.fatal_error.as_deref()?;
+        Some(Diagnostic {
+            code: error.code,
+            is_warning: error.is_warning,
+            file,
+            range: error.place.0,
+            message: error.message.to_string(),
+            related: Vec::new(),
+        })
     }
 
     /// The errors of one class in the order of ngtsc. Each decorator is read by itself: first what

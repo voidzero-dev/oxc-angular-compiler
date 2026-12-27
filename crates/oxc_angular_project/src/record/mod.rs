@@ -134,6 +134,8 @@ pub struct FileRecord {
     /// text. Also those without a decorator: they are base classes, and get listed where they do
     /// not belong.
     pub classes: Box<[ClassRecord]>,
+    /// What says that a source file has a record of nothing, because the parser cannot read it.
+    pub fatal_error: Option<Box<ClassError>>,
 }
 
 impl FileRecord {

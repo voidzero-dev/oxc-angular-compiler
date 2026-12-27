@@ -342,6 +342,8 @@ impl Checks {
         };
         let find = |file: FileId, made: &mut Made| {
             let mut classes = ClassDiagnostics::default();
+            let fatal_error = registry.fatal_error(file);
+            classes.all.extend(fatal_error.map(|error| class_diagnostic(error, texts)));
             for class in project.classes(file) {
                 let mut templates = made.template_errors.iter();
                 let found = templates.find(|(owner, _)| *owner == class);

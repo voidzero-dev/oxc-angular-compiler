@@ -19,8 +19,10 @@ pub struct ParsedFile<'a> {
     pub path: &'a str,
     /// The text.
     pub text: &'a str,
-    /// The tree. After a syntax error it has what could be parsed.
+    /// The tree. After most syntax errors it has what could be parsed.
     pub program: &'a Program<'a>,
+    /// Where the parser stopped, and why. Then the tree is empty.
+    pub fatal_error: Option<(Span, &'a str)>,
     /// Where the offsets of the text are.
     pub units: Units<'a>,
 }
@@ -39,11 +41,18 @@ impl<'a> ParsedFile<'a> {
             let text = allocator.alloc_str(&text.replace(WRONG_ORDER, RIGHT_ORDER));
             parsed = Parser::new(allocator, text, source_type).parse();
         }
-        let program = parsed.program;
+        let fatal_error = parsed.fatal_error.then(|| {
+            let error = parsed.diagnostics.last();
+            let label = error.and_then(|error| error.labels.first());
+            let span = label.map(|label| Span::sized(label.offset(), label.len()));
+            let message = error.map(ToString::to_string).unwrap_or_default();
+            (span.unwrap_or_default(), allocator.alloc_str(&message))
+        });
         Some(Self {
             path,
             text,
-            program: allocator.alloc(program),
+            program: allocator.alloc(parsed.program),
+            fatal_error,
             units: Units::new(text, allocator),
         })
     }
