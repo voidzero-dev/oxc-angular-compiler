@@ -741,7 +741,7 @@ const FIELDS: [(&str, &str, &str, &str); 37] = [
 /// as they are written.
 fn definitions(result: &TransformResult) -> &str {
     let class = result.code.split_once("export class A {").expect("the class").1;
-    class.split_once("\n}").expect("its end").0.trim_start()
+    class.split_once("\n}\n").expect("its end").0.trim_start()
 }
 
 /// Another script can declare the name with any value (`declare const EXTRA: false`): ngtsc knows
@@ -770,6 +770,12 @@ fn what_is_computed_from_a_name_of_another_script_is_left_out() {
             assert!(!expected.has_errors(), "{without}{:?}", expected.diagnostics);
             let expected = definitions(&expected).to_string();
             for expression in EXPRESSIONS {
+                // See `a_member_of_a_name_of_another_script_is_what_a_query_looks_for`.
+                let is_member = matches!(expression, "EXTRA.x" | "EXTRA['x']");
+                if is_member && (class.contains("@ViewChild($)") || class.contains("ViewChild($)~"))
+                {
+                    continue;
+                }
                 let value = expression.replace('V', v).replace('W', w);
                 for (consts, class) in [
                     (String::new(), with(&value)),
@@ -806,6 +812,54 @@ fn what_is_computed_from_a_name_of_another_script_is_left_out() {
         }
     }
     assert!(wrong.is_empty(), "{}", wrong.join("\n\n"));
+}
+
+/// A query for a member of such a name looks for the class that it is: ngtsc has no string for a
+/// member, and writes it as it writes the name.
+#[test]
+fn a_member_of_a_name_of_another_script_is_what_a_query_looks_for() {
+    let members = [
+        "EXTRA.X",
+        "EXTRA.a.b.X",
+        "EXTRA[\"X\"]",
+        "EXTRA[0].X",
+        "window.EXTRA.X",
+        "globalThis.EXTRA",
+    ];
+    for field in [
+        "@Directive({}) export class A { @ViewChild($) x: any; }",
+        "@Directive({}) export class A { @ContentChildren(forwardRef(() => $)) x: any; }",
+        "@Directive({queries: {x: new ViewChild($)}}) export class A {}",
+        "@Component({template: '', queries: {x: new ViewChild($, {static: true})}}) export class A {}",
+    ] {
+        let imports = "import {Component, ContentChildren, Directive, ViewChild, forwardRef} from \
+                       '@angular/core';\n";
+        for options in modes() {
+            let compile = |before: &str, value: &str| {
+                let source = format!("{imports}{before}{}\n", field.replace('$', value));
+                let result = transform(&[], &source, &options);
+                assert!(result.diagnostics.is_empty(), "{source}{:?}", result.diagnostics);
+                // Long lines are broken.
+                definitions(&result).split_whitespace().collect::<String>()
+            };
+            let of_name = compile("", "EXTRA");
+            assert!(of_name.contains("EXTRA"), "{of_name}");
+            for member in members {
+                assert_eq!(compile("", member), of_name.replace("EXTRA", member), "{field}");
+                // A name of this file for the member is another reference to it.
+                let of_name = of_name.replace("EXTRA", "Named");
+                assert_eq!(compile(&format!("const Named = {member};\n"), "Named"), of_name);
+            }
+            let of_name = of_name.replace("EXTRA", "Named");
+            for alias in [
+                "import Named = EXTRA.a.X;\n",
+                "import Other = EXTRA.a;\nimport Named = Other.X;\n",
+                "const {X: Named} = EXTRA;\n",
+            ] {
+                assert_eq!(compile(alias, "Named"), of_name, "{alias}");
+            }
+        }
+    }
 }
 
 /// The name in a `forwardRef` is what isn't known, and not what the function of `@angular/core`

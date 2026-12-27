@@ -1174,10 +1174,10 @@ fn unread_message(subject: &str, value: &Value<'_>, consts: &StringConsts<'_>) -
             "{subject} depends on '{name}', which is imported from another module. OXC reads the \
              values of other files only with `resolveImportedValues`."
         ),
-        Unread::Global if name.is_empty() => {
+        Unread::Global | Unread::GlobalMember if name.is_empty() => {
             format!("{subject} depends on a name that is declared outside of the file.")
         }
-        Unread::Global => {
+        Unread::Global | Unread::GlobalMember => {
             format!("{subject} depends on '{name}', which is declared outside of the file.")
         }
         Unread::Limit => format!("{subject} has a value that OXC can't evaluate."),
