@@ -279,8 +279,8 @@ pub struct ClassAnalysis {
     /// Whether ngtsc registers it for its `@Injectable`, and then whether this needs a constructor
     /// that can be injected (`requiresValidCtor`).
     pub injectable: Option<bool>,
-    /// Whether ngtsc registers it as an injectable whose constructor has a parameter without a
-    /// token. Only with `strictInjectionParameters`.
+    /// Whether its constructor has a parameter without a token, if ngtsc has the class as an
+    /// injectable. Only with `strictInjectionParameters`.
     pub has_invalid_constructor: bool,
     /// The declarations that import what the `deferredImports` of a standalone component name, if
     /// the file needs them for something else too: one for each name in the field
@@ -448,6 +448,8 @@ impl<'a> FileReader<'a> {
     fn analyze_in(&self, class: &'a Class<'a>, consts: &StringConsts<'a>) -> ClassAnalysis {
         consts.take_circular();
         let mut analysis = self.analyze_decorators(class, consts);
+        analysis.has_invalid_constructor = self.checks_injection(class, consts)
+            && has_invalid_ctor(class, self.import_map(), consts, self.scope());
         analysis.circular = consts.take_circular().first().copied();
         analysis
     }
@@ -508,8 +510,6 @@ impl<'a> FileReader<'a> {
                 None => analysis.injectable = injectable_requires_valid_ctor(decorator),
             }
         }
-        analysis.has_invalid_constructor = self.checks_injection(class, consts)
-            && has_invalid_ctor(class, self.import_map(), consts, self.scope());
     }
 
     /// Whether `strictInjectionParameters` has something to check in a class. The names of a file

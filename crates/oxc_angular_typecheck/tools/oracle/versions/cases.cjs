@@ -3243,4 +3243,53 @@ export const LIST = [Ui, , Ui];
 `,
     },
   },
+  {
+    name: 'providers with fields of a compiled class',
+    changes: [],
+    options: { angularCompilerOptions: { strictInjectionParameters: true } },
+    files: {
+      'main.ts': `// @ts-nocheck
+import { Component, Directive } from '@angular/core';
+import { Foreign, ForeignPlain } from './services';
+class Prov { static ɵprov = 1; constructor(name: string) {} }
+class Fac { static ɵfac() {} constructor(name: string) {} }
+class Quoted { static 'ɵprov': unknown; constructor(name: string) {} }
+class Other { static ɵcmp = 1; constructor(name: string) {} }
+class Instance { ɵprov = 1; constructor(name: string) {} }
+class Marked { static ɵprov = 1; @Reflect.metadata('a', 1) b = 1; constructor(name: string) {} }
+class Known { static ɵfac = 1; constructor(name: Prov) {} }
+class Between extends Prov {}
+@Component({ selector: 'app-a', template: '', providers: [Prov, Fac, Quoted, Foreign] })
+export class A {}
+@Component({ selector: 'app-b', template: '', providers: [Other, Instance, ForeignPlain] })
+export class B {}
+@Component({ selector: 'app-c', template: '', providers: [Marked, { provide: 1, useClass: Prov }] })
+export class C {}
+@Directive({ selector: '[d]' }) export class D extends Prov {}
+@Directive({ selector: '[e]' }) export class E extends Known {}
+@Directive({ selector: '[f]' }) export class F extends Other {}
+@Directive({ selector: '[g]' }) export class G extends Between {}
+@Directive({ selector: '[h]' }) export class H extends Foreign {}
+@Directive({ selector: '[i]' }) export class I extends Marked {}
+@Directive({ selector: '[j]' }) export abstract class J extends Prov {}
+`,
+      'services.ts': `export class Foreign { static ɵprov = 1; constructor(name: string) {} }
+export class ForeignPlain { constructor(name: string) {} }
+`,
+    },
+  },
+  {
+    name: 'constructors of compiled classes without strictInjectionParameters',
+    changes: [],
+    options: { angularCompilerOptions: { strictInjectionParameters: false } },
+    files: {
+      'main.ts': `// @ts-nocheck
+import { Directive } from '@angular/core';
+class Prov { static ɵprov = 1; constructor(name: string) {} }
+class Other { static ɵcmp = 1; constructor(name: string) {} }
+@Directive({ selector: '[a]' }) export class A extends Prov {}
+@Directive({ selector: '[b]' }) export class B extends Other {}
+`,
+    },
+  },
 ]

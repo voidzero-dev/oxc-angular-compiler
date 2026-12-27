@@ -1310,7 +1310,7 @@ fn property<'a>(
 
 /// The name of a member that is written as an identifier or a string. Upstream knows no member by
 /// another one (`reflectClassMember`).
-fn static_key<'a>(key: &'a PropertyKey<'a>) -> Option<&'a str> {
+pub(super) fn static_key<'a>(key: &'a PropertyKey<'a>) -> Option<&'a str> {
     match key {
         PropertyKey::StaticIdentifier(id) => Some(id.name.as_str()),
         PropertyKey::StaticStringLiteral(literal) => literal.value.as_str(),

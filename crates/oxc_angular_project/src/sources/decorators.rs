@@ -30,7 +30,7 @@ use super::declarations::transform_parameter;
 use super::host_bindings::read_host_bindings;
 use super::injection::injected_types;
 use super::members::{Member, MemberKind, add_members, core_decorator, is_structural, unique};
-use super::names::{CORE, ClassNode, Meaning, Names, ScopeId, static_members};
+use super::names::{CORE, ClassNode, Meaning, Names, ScopeId, static_key};
 use super::template;
 use super::values::{
     Interpreter, expand_forward_ref, has_open, is_open, is_pending, unwrap_expression,
@@ -197,12 +197,8 @@ where
         record: &mut ClassRecord,
     ) {
         let is_registered = analysis.injectable.is_some() || analysis.has_metadata;
-        let is_compiled = || {
-            let mut members = static_members(node.class).into_iter();
-            members.any(|(name, _)| matches!(name, "ɵprov" | "ɵfac"))
-        };
-        record.is_injectable = is_registered || is_compiled();
-        record.has_invalid_constructor = is_registered && analysis.has_invalid_constructor;
+        record.is_injectable = is_registered || has_injectable_fields(node.class);
+        record.has_invalid_constructor = record.is_injectable && analysis.has_invalid_constructor;
         if analysis.is_service
             || analysis.injectable.is_some()
             || !analysis.shared_errors.is_empty()
@@ -308,10 +304,22 @@ const UNSUPPORTED_SELECTORLESS_COMPONENT_FIELD: u32 = 2026;
 const COMPONENT_ANIMATIONS_CONFLICT: u32 = 2027;
 const HOST_BINDING_PARSE_ERROR: u32 = 5001;
 
+/// Whether a class has what the compiler gives to one that can be injected
+/// (`hasInjectableFields`).
+fn has_injectable_fields(class: &Class<'_>) -> bool {
+    class.body.body.iter().any(|element| {
+        element.r#static()
+            && element
+                .property_key()
+                .and_then(static_key)
+                .is_some_and(|name| matches!(name, "ɵprov" | "ɵfac"))
+    })
+}
+
 /// Whether a class can have metadata or an error: it, or a member, has a decorator, or it has
-/// something with the name of a lifecycle hook.
+/// something with the name of a lifecycle hook or of a compiled class.
 fn may_have_metadata(class: &Class<'_>) -> bool {
-    if !class.decorators.is_empty() {
+    if !class.decorators.is_empty() || has_injectable_fields(class) {
         return true;
     }
     class.body.body.iter().any(|element| {

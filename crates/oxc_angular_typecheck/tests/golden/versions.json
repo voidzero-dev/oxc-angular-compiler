@@ -7600,6 +7600,48 @@
      ]
     }
    ]
+ },
+ {
+  "name": "providers with fields of a compiled class",
+  "changes": [],
+  "tsconfig": "{\"compilerOptions\":{\"target\":\"es2022\",\"module\":\"es2022\",\"moduleResolution\":\"bundler\",\"strict\":true,\"noLib\":true,\"experimentalDecorators\":true,\"types\":[]},\"angularCompilerOptions\":{\"strictTemplates\":true,\"strictInjectionParameters\":true},\"files\":[\"lib.d.ts\",\"main.ts\",\"services.ts\"]}",
+  "files": [
+   ["main.ts","// @ts-nocheck\nimport { Component, Directive } from '@angular/core';\nimport { Foreign, ForeignPlain } from './services';\nclass Prov { static ɵprov = 1; constructor(name: string) {} }\nclass Fac { static ɵfac() {} constructor(name: string) {} }\nclass Quoted { static 'ɵprov': unknown; constructor(name: string) {} }\nclass Other { static ɵcmp = 1; constructor(name: string) {} }\nclass Instance { ɵprov = 1; constructor(name: string) {} }\nclass Marked { static ɵprov = 1; @Reflect.metadata('a', 1) b = 1; constructor(name: string) {} }\nclass Known { static ɵfac = 1; constructor(name: Prov) {} }\nclass Between extends Prov {}\n@Component({ selector: 'app-a', template: '', providers: [Prov, Fac, Quoted, Foreign] })\nexport class A {}\n@Component({ selector: 'app-b', template: '', providers: [Other, Instance, ForeignPlain] })\nexport class B {}\n@Component({ selector: 'app-c', template: '', providers: [Marked, { provide: 1, useClass: Prov }] })\nexport class C {}\n@Directive({ selector: '[d]' }) export class D extends Prov {}\n@Directive({ selector: '[e]' }) export class E extends Known {}\n@Directive({ selector: '[f]' }) export class F extends Other {}\n@Directive({ selector: '[g]' }) export class G extends Between {}\n@Directive({ selector: '[h]' }) export class H extends Foreign {}\n@Directive({ selector: '[i]' }) export class I extends Marked {}\n@Directive({ selector: '[j]' }) export abstract class J extends Prov {}\n"],
+   ["services.ts","export class Foreign { static ɵprov = 1; constructor(name: string) {} }\nexport class ForeignPlain { constructor(name: string) {} }\n"]
+  ],
+  "reports": [
+    {
+     "from": "19.0.5",
+     "to": "22.3.4",
+     "diagnostics": [
+      {"code":"NG2005","category":"Error","file":"/main.ts","span":[787,5],"message":"The class 'Other' cannot be created via dependency injection, as it does not have an Angular decorator. This will result in an error at runtime.\n\nEither add the @Injectable() decorator to 'Other', or configure a different provider (such as a provider with 'useFactory').\n","related":[{"code":0,"category":"Message","file":"/main.ts","span":[314,61],"message":"'Other' is declared here."}]},
+      {"code":"NG2005","category":"Error","file":"/main.ts","span":[794,8],"message":"The class 'Instance' cannot be created via dependency injection, as it does not have an Angular decorator. This will result in an error at runtime.\n\nEither add the @Injectable() decorator to 'Instance', or configure a different provider (such as a provider with 'useFactory').\n","related":[{"code":0,"category":"Message","file":"/main.ts","span":[376,58],"message":"'Instance' is declared here."}]},
+      {"code":"NG2005","category":"Error","file":"/main.ts","span":[804,12],"message":"The class 'ForeignPlain' cannot be created via dependency injection, as it does not have an Angular decorator. This will result in an error at runtime.\n\nEither add the @Injectable() decorator to 'ForeignPlain', or configure a different provider (such as a provider with 'useFactory').\n","related":[{"code":0,"category":"Message","file":"/services.ts","span":[72,58],"message":"'ForeignPlain' is declared here."}]},
+      {"code":"NG2016","category":"Error","file":"/main.ts","span":[1003,1],"message":"The directive D inherits its constructor from Prov, but the latter has a constructor parameter that is not compatible with dependency injection. Either add an explicit constructor to D or change Prov's constructor to use parameters that are valid for DI."},
+      {"code":"NG2006","category":"Error","file":"/main.ts","span":[1130,1],"message":"The directive F inherits its constructor from Other, but the latter does not have an Angular decorator of its own. Dependency injection will not be able to resolve the parameters of Other's constructor. Either add a @Directive decorator to Other, or add an explicit constructor to F."},
+      {"code":"NG2016","category":"Error","file":"/main.ts","span":[1194,1],"message":"The directive G inherits its constructor from Prov, but the latter has a constructor parameter that is not compatible with dependency injection. Either add an explicit constructor to G or change Prov's constructor to use parameters that are valid for DI."},
+      {"code":"NG2016","category":"Error","file":"/main.ts","span":[1260,1],"message":"The directive H inherits its constructor from Foreign, but the latter has a constructor parameter that is not compatible with dependency injection. Either add an explicit constructor to H or change Foreign's constructor to use parameters that are valid for DI."},
+      {"code":"NG2016","category":"Error","file":"/main.ts","span":[1326,1],"message":"The directive I inherits its constructor from Marked, but the latter has a constructor parameter that is not compatible with dependency injection. Either add an explicit constructor to I or change Marked's constructor to use parameters that are valid for DI."}
+     ]
+    }
+   ]
+ },
+ {
+  "name": "constructors of compiled classes without strictInjectionParameters",
+  "changes": [],
+  "tsconfig": "{\"compilerOptions\":{\"target\":\"es2022\",\"module\":\"es2022\",\"moduleResolution\":\"bundler\",\"strict\":true,\"noLib\":true,\"experimentalDecorators\":true,\"types\":[]},\"angularCompilerOptions\":{\"strictTemplates\":true,\"strictInjectionParameters\":false},\"files\":[\"lib.d.ts\",\"main.ts\"]}",
+  "files": [
+   ["main.ts","// @ts-nocheck\nimport { Directive } from '@angular/core';\nclass Prov { static ɵprov = 1; constructor(name: string) {} }\nclass Other { static ɵcmp = 1; constructor(name: string) {} }\n@Directive({ selector: '[a]' }) export class A extends Prov {}\n@Directive({ selector: '[b]' }) export class B extends Other {}\n"]
+  ],
+  "reports": [
+    {
+     "from": "19.0.5",
+     "to": "22.3.4",
+     "diagnostics": [
+      {"code":"NG2006","category":"Error","file":"/main.ts","span":[290,1],"message":"The directive B inherits its constructor from Other, but the latter does not have an Angular decorator of its own. Dependency injection will not be able to resolve the parameters of Other's constructor. Either add a @Directive decorator to Other, or add an explicit constructor to B."}
+     ]
+    }
+   ]
  }
 ]
 }
