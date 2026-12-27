@@ -1302,6 +1302,60 @@ fn a_circle_of_re_exports_has_no_value() {
     }
 }
 
+/// Of the `export *`s that have the name, TypeScript takes the first. Another one can have the same
+/// declaration by a name that has no value, or that leads back to the barrel, and be the one whose
+/// file is named like the export. TypeScript has no error for the first seven, and ngtsc 22.3.4,
+/// 21.0.9, 20.3.36 and 19.0.7 give all of them this selector and this error.
+#[test]
+fn an_export_star_that_only_has_the_type_does_not_hide_the_value() {
+    let names = "FOO_SELECTOR, FooService";
+    let others = [
+        "export type { NAMES } from './impl';",
+        "import type { NAMES } from './impl';\nexport type { NAMES };",
+        "import { NAMES } from './impl';\nexport { TYPES };",
+        "export { TYPES } from './impl';",
+        "export { NAMES } from './types';",
+        "import { NAMES } from './types';\nexport { NAMES };",
+        "export * from './types';",
+        // These are circular for TypeScript.
+        "import { NAMES } from './index';\nexport { NAMES };",
+        "export { NAMES } from './index';",
+        "export { NAMES } from './circle';",
+        "export { FOO_SELECTOR } from './index';\nexport { default as FooService } from './default';",
+    ];
+    for other in others {
+        let dir = TempDir::new().unwrap();
+        let other =
+            other.replace("NAMES", names).replace("TYPES", "type FOO_SELECTOR, type FooService");
+        for (name, content) in [
+            (
+                "impl.ts",
+                "export const FOO_SELECTOR = 'x-foo';\nexport class FooService { constructor(a: Date) {} }",
+            ),
+            ("types.ts", "export type { FOO_SELECTOR, FooService } from './impl';"),
+            ("circle.ts", "export { FOO_SELECTOR, FooService } from './foo-selector-service';"),
+            ("default.ts", "import { FooService } from './index';\nexport default FooService;"),
+            ("foo-selector-service.ts", &other),
+            ("index.ts", "export * from './impl';\nexport * from './foo-selector-service';"),
+        ] {
+            create_test_file(dir.path(), &format!("app/{name}"), content);
+        }
+        let source = "import { Component } from '@angular/core';
+import { FOO_SELECTOR, FooService } from './index';
+@Component({ selector: FOO_SELECTOR, template: '' }) export class A {}
+@Component({ selector: 'b', template: '', providers: [FooService] }) export class B {}
+";
+        let result = transform(&dir, source, &resolve_options());
+        let [error] = &result.diagnostics[..] else {
+            panic!("{other}: {}", error_messages(&result));
+        };
+        assert_eq!(error.code.to_string(), "NG2005", "{other}: {error}");
+        assert!(error.message.starts_with("The class 'FooService' cannot be created"), "{error}");
+        let call = define_call(&result.code, "A");
+        assert!(call.contains(r#"selectors:[["x-foo"]]"#), "{other}: {call}");
+    }
+}
+
 /// `{ ...ns }` has the exports of a module in the order TypeScript's `getExportsOfModule` gives
 /// them to ngtsc: as the file writes them, then those of each `export *`. The expected values are
 /// the `hostAttrs` of ngtsc 22.3.4.

@@ -317,6 +317,19 @@ impl FileExports {
             Local::Declared => None,
         }
     }
+
+    /// Whether the top-level name `local` is an `import local = ns.X`.
+    pub(super) fn is_alias(&self, local: &str) -> bool {
+        self.aliases.contains_key(local)
+    }
+
+    /// The top-level name that the default export is: `X` for `export default X`.
+    pub(super) fn default_name(&self) -> Option<&str> {
+        match self.named.get("default")? {
+            Export::Local(local) => Some(local),
+            Export::From { .. } => None,
+        }
+    }
 }
 
 /// The [`FileExports`] of a file.

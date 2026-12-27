@@ -1495,11 +1495,13 @@ impl Inner {
     /// export * from './button.options'; // TUI_BUTTON_OPTIONS
     /// ```
     ///
-    /// TypeScript looks at all of them, and rejects a file with two of them that have different
-    /// exports of the name (TS2308). So the first that is found is the one, and those that `name`
-    /// suggests come first: the others mostly need not be read. Nobody sees that error in a
-    /// declaration file (`skipLibCheck`): there, TypeScript takes the first in the order of the
-    /// file.
+    /// TypeScript takes the first in the order of the file, and rejects a file with two of them
+    /// that export different things by the name (TS2308). So a declaration of the name is the one
+    /// wherever it is found, and those that `name` suggests come first: the others mostly need not
+    /// be read. What is found can also be another name of that declaration that doesn't have its
+    /// value (`export type { TUI_BUTTON_OPTIONS } from './button.options'`), or leads back here.
+    /// Then the order of the file counts. The same in a declaration file, whose errors nobody sees
+    /// (`skipLibCheck`).
     fn search_starred_export(
         &self,
         file: FileId,
@@ -1512,12 +1514,13 @@ impl Inner {
             let mut files = self.export_files(file, is_read_next);
             files.find_map(|(file, facts)| export(file, &facts))
         };
-        if self.modules.is_declaration(file) {
-            return in_order(file);
+        let start = file;
+        if self.modules.is_declaration(start) {
+            return in_order(start);
         }
         let guess = NameGuess::new(name);
         let mut seen = FileSet::default();
-        seen.insert(file);
+        seen.insert(start);
         // The files that don't have the export themselves, and which of their `export *`s are left
         // to be looked at: the best guess first, and the others in the order they are read in.
         let mut open = vec![(file, facts)];
@@ -1543,17 +1546,61 @@ impl Inner {
             else {
                 continue;
             };
-            if self.modules.is_declaration(file) {
-                if let Some(found) = in_order(file) {
-                    return Some(found);
-                }
+            let found = if self.modules.is_declaration(file) {
+                in_order(file)
             } else if let Some(facts) = self.value_facts_of(file, is_read_next) {
-                if let Some(found) = export(file, &facts) {
-                    return Some(found);
+                let found = export(file, &facts);
+                if found.is_none() {
+                    open.push((file, facts));
                 }
-                open.push((file, facts));
+                found
+            } else {
+                None
+            };
+            if let Some((file, export)) = found {
+                let is_declared = self.leads_to_declaration(file, &export);
+                return if is_declared { Some((file, export)) } else { in_order(start) };
             }
         }
+    }
+
+    /// Whether `export`, which `file` has, is a declaration with a value, or another name of one:
+    /// `export { X } from './x'` and `import { X } from './x'; export { X }`. `false` when that
+    /// isn't told by the files that these name.
+    fn leads_to_declaration(&self, file: FileId, export: &ExportInfo) -> bool {
+        let (mut file, mut export) = (file, export.clone());
+        for _ in 0..MAX_EXPORT_CHAIN {
+            if export.is_type_only {
+                return false;
+            }
+            let (source, name) = match (export.re_export_source, export.value_local) {
+                // `export * as ns`
+                (Some((_, name)), _) if name == "*" => return true,
+                (Some(source), _) => source,
+                (None, Some(local)) => {
+                    let Some(facts) = self.value_facts_of(file, |_| false) else { return false };
+                    let bindings = &facts.bindings;
+                    let default = bindings.default_name().filter(|_| local == "default");
+                    let local = default.unwrap_or(&local);
+                    match bindings.imported(local) {
+                        Some((source, Some(name))) => (source, name),
+                        Some((_, None)) => return true,
+                        None => return !bindings.is_alias(local),
+                    }
+                }
+                (None, None) => return false,
+            };
+            let Some(next) = self.value_module(&self.modules.path(file), &source) else {
+                return false;
+            };
+            file = self.modules.id(&next);
+            let facts = self.value_facts_of(file, |facts| is_evaluated(facts, &name));
+            let Some(next) = facts.and_then(|facts| facts.exports.get(&name).cloned()) else {
+                return false;
+            };
+            export = next;
+        }
+        false
     }
 
     /// The static value `local` is defined with in `file_path`, evaluating
