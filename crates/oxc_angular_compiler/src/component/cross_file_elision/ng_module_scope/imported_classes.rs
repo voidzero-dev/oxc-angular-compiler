@@ -52,7 +52,7 @@ impl CrossFileAnalyzer {
         let file = self.inner.set_compiled_source(file, source);
         let mut refs = Vec::new();
         let mut classes = Vec::new();
-        if value_refs(entry, &file, 0, &mut refs).is_some() {
+        if value_refs(entry, &file, 0, Around::default(), &mut refs).is_some() {
             let read = &mut FxHashSet::default();
             self.inner.collect_imported(&refs, None, implicit_standalone, &mut classes, read, 0);
         }
@@ -73,7 +73,7 @@ impl CrossFileAnalyzer {
         let file = self.inner.set_compiled_source(file, source);
         let mut refs = Vec::new();
         match entry {
-            ListEntry::Value(value) => value_refs(value, &file, 0, &mut refs)?,
+            ListEntry::Value(value) => value_refs(value, &file, 0, Around::default(), &mut refs)?,
             ListEntry::Call(call) => refs.push(call_ref(call, &file)?),
         }
         let mut entry = ForeignEntry { count: 0, is_list: false, faults: Vec::new() };
@@ -471,6 +471,11 @@ impl Inner {
             }
         }
         Some(false)
+    }
+
+    /// Whether `class` is a class that Angular doesn't compile.
+    pub(super) fn is_undecorated(&self, class: &ClassRef) -> bool {
+        matches!(self.undeclared(class), Some(Undeclared::Undecorated))
     }
 
     /// What `class` is, for which [`Self::declared`] has nothing. `None` when that can't be told.

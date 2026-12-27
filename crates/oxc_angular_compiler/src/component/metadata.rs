@@ -2074,6 +2074,8 @@ pub struct ComponentScope {
     /// The entries of `imports`, as it writes them, that may be lists or NgModules but can't be
     /// read.
     pub unread: std::vec::Vec<String>,
+    /// The NgModules of `imports` whose `exports` can't be read, so that `classes` has none of them.
+    pub unread_exports: std::vec::Vec<String>,
 }
 
 /// What a partial declaration says of a class that a template uses.

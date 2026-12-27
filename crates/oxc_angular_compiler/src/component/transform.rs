@@ -8353,19 +8353,24 @@ fn transform_angular_file_aot(
                         if matches!(options.compilation_mode, crate::CompilationMode::Partial)
                             && options.resolve_imported_values
                             && let Some(analyzer) = &cross_file_analyzer
-                            && let Some(scopes) = analyzer.ng_module_component_scopes(
-                                std::path::Path::new(path),
-                                source,
-                                &class_name,
-                            )
                         {
-                            for scope in &scopes {
+                            let file = std::path::Path::new(path);
+                            let scopes =
+                                analyzer.ng_module_component_scopes(file, source, &class_name);
+                            for scope in scopes.iter().flatten() {
                                 decls_at_end.push('\n');
                                 decls_at_end.push_str(&set_component_scope_statement(
                                     allocator,
                                     scope,
                                     &mut file_namespace_registry,
                                 ));
+                            }
+                            if scopes.is_none() {
+                                let unread =
+                                    analyzer.unread_module_exports(file, source, &class_name);
+                                result.diagnostics.extend(unread.iter().map(|name| {
+                                    unread_exports_warning(name, &class_name, class.span)
+                                }));
                             }
                         }
 
@@ -9138,6 +9143,20 @@ fn unread_entry_warnings<'s>(
             .with_label(span)
         })
     })
+}
+
+/// A warning for the NgModule `import` that the NgModule `class_name` imports: what it exports could
+/// not be read, so that no component of `class_name` has a scope.
+#[cfg(feature = "cross_file_elision")]
+fn unread_exports_warning(import: &str, class_name: &str, span: Span) -> OxcDiagnostic {
+    OxcDiagnostic::warn(format!(
+        "Could not read what '{import}' in '@NgModule.imports' of '{class_name}' exports."
+    ))
+    .with_help(format!(
+        "The components that '{class_name}' declares will not find the directives and pipes that \
+         their templates use."
+    ))
+    .with_label(span)
 }
 
 /// `code` for a message: its first line, if that is not too long.

@@ -728,6 +728,8 @@ What `imports` names has to be readable from its source or declaration file.
 Oxc warns about an entry that it can't read, and lists it as one directive. The
 types of an NgModule list an imported name that can't be read as one class, and
 leave out any other entry that can't be, with a warning, too.
+The same goes for what an imported NgModule exports: without it, a component
+does not find the directives and pipes of its template.
 
 The plugin does **not** generate the base `.d.ts` itself — a declaration
 generator must write them. Like ngtsc, the plugin then adds to each

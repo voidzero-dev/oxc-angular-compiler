@@ -332,7 +332,7 @@ impl<'a> ImportsCheck<'_, 'a> {
                     self.errors.push(module_with_providers_error(span));
                 }
             }
-            Value::Reference { kind: RefKind::TypedModule, .. } => {
+            Value::Reference { kind: RefKind::TypedModule(_), .. } => {
                 self.errors.push(module_with_providers_error(container.span));
             }
             value if value.is_computed_unread() || value.is_ambient() => self.leave_out(value),
@@ -480,7 +480,7 @@ pub(super) fn depends_on_imports<'a>(
 pub(super) fn is_no_reference(value: &Value<'_>) -> bool {
     value.is_dynamic()
         || value.is_computed_unread()
-        || matches!(value, Value::Reference { kind: RefKind::TypedModule, .. })
+        || matches!(value, Value::Reference { kind: RefKind::TypedModule(_), .. })
 }
 
 /// The call `source` of a function whose `value` this file doesn't show, and

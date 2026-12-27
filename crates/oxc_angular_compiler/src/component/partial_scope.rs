@@ -31,6 +31,8 @@ pub(super) struct PartialScope<'a> {
     has_forward_ref: bool,
     /// What `imports` names that could not be read.
     unread: std::vec::Vec<String>,
+    /// The NgModules of `imports` whose exports could not be read.
+    unread_exports: std::vec::Vec<String>,
 }
 
 struct Listed<'a> {
@@ -116,6 +118,7 @@ impl<'a> PartialScope<'a> {
             classes: scope.classes.into_iter().enumerate().map(listed).collect(),
             has_forward_ref: scope.has_forward_ref,
             unread: scope.unread,
+            unread_exports: scope.unread_exports,
         }
     }
 
@@ -255,23 +258,32 @@ impl<'a> PartialScope<'a> {
         refs
     }
 
-    /// A warning for each entry of `imports` that could not be read: the linker takes the
-    /// `dependencies` for classes, and the runtime skips an array or what an NgModule exports.
+    /// A warning for each entry of `imports` that could not be read, or whose exports could not
+    /// be: the linker takes the `dependencies` for classes, and the runtime skips an array or what
+    /// an NgModule exports.
     pub(super) fn warnings<'s>(
         &'s self,
         metadata: &'s ComponentMetadata<'a>,
     ) -> impl Iterator<Item = OxcDiagnostic> + 's {
-        self.unread.iter().map(|name| {
+        let warning = |name: &str, what: &str, help: &'static str| {
             OxcDiagnostic::warn(format!(
-                "Could not read what '{name}' in '@Component.imports' of '{}' is.",
+                "Could not read what '{name}' in '@Component.imports' of '{}' {what}.",
                 metadata.class_name
             ))
-            .with_help(
-                "The partial declaration lists it as one directive. If it is an array or an \
-                 NgModule, the component will not find the directives and pipes in it.",
-            )
+            .with_help(help)
             .with_label(metadata.class_span)
-        })
+        };
+        let entries = self.unread.iter().map(move |name| {
+            let help = "The partial declaration lists it as one directive. If it is an array or \
+                        an NgModule, the component will not find the directives and pipes in it.";
+            warning(name, "is", help)
+        });
+        let modules = self.unread_exports.iter().map(move |name| {
+            let help = "The component will not find the directives and pipes that its template \
+                        uses of it.";
+            warning(name, "exports", help)
+        });
+        entries.chain(modules)
     }
 }
 

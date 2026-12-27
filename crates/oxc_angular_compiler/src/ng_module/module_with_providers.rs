@@ -196,23 +196,24 @@ fn return_type_module<'b, 'a>(
     class_type_params: Option<&TSTypeParameterDeclaration<'_>>,
     function: &'b Function<'a>,
 ) -> Option<MwpType<'b, 'a>> {
-    let Some(return_type) = &function.return_type else { return Some(MwpType::Dynamic) };
-    let TSType::TSTypeReference(reference) = &return_type.type_annotation else {
-        return Some(MwpType::Dynamic);
+    let module = match function.return_type.as_ref().map(|ty| &ty.type_annotation) {
+        Some(TSType::TSTypeReference(reference)) => {
+            let is_mwp = match &reference.type_name {
+                TSTypeName::IdentifierReference(id) => id.name == "ModuleWithProviders",
+                TSTypeName::QualifiedName(name) => name.right.name == "ModuleWithProviders",
+                TSTypeName::ThisExpression(_) => false,
+            };
+            if !is_mwp {
+                return Some(MwpType::Dynamic);
+            }
+            typed_module(function)?
+        }
+        _ => match typed_module(function) {
+            Some(module) => module,
+            None => return Some(MwpType::Dynamic),
+        },
     };
-    let is_mwp = match &reference.type_name {
-        TSTypeName::IdentifierReference(id) => id.name == "ModuleWithProviders",
-        TSTypeName::QualifiedName(name) => name.right.name == "ModuleWithProviders",
-        TSTypeName::ThisExpression(_) => false,
-    };
-    if !is_mwp {
-        return Some(MwpType::Dynamic);
-    }
-    let [TSType::TSTypeReference(module)] = reference.type_arguments.as_ref()?.params.as_slice()
-    else {
-        return None;
-    };
-    if let TSTypeName::IdentifierReference(id) = &module.type_name {
+    if let TSTypeName::IdentifierReference(id) = module {
         let is_type_param = [function.type_parameters.as_deref(), class_type_params]
             .into_iter()
             .flatten()
@@ -221,7 +222,40 @@ fn return_type_module<'b, 'a>(
             return None;
         }
     }
-    Some(MwpType::Module(&module.type_name))
+    Some(MwpType::Module(module))
+}
+
+/// The name of the NgModule in the return type of `function`: `T` of a type `X<T>`, which has to
+/// be `ModuleWithProviders`, or of an intersection with `{ngModule: T}` or `{ngModule: typeof T}`.
+pub(crate) fn typed_module<'b, 'a>(function: &'b Function<'a>) -> Option<&'b TSTypeName<'a>> {
+    match &function.return_type.as_ref()?.type_annotation {
+        TSType::TSTypeReference(reference) => {
+            match reference.type_arguments.as_ref()?.params.as_slice() {
+                [TSType::TSTypeReference(module)] => Some(&module.type_name),
+                _ => None,
+            }
+        }
+        TSType::TSIntersectionType(ty) => ty
+            .types
+            .iter()
+            .filter_map(|ty| match ty {
+                TSType::TSTypeLiteral(literal) => Some(&literal.members),
+                _ => None,
+            })
+            .flatten()
+            .find_map(|member| {
+                let TSSignature::TSPropertySignature(property) = member else { return None };
+                if !property.key.is_specific_static_name("ngModule") {
+                    return None;
+                }
+                match &property.type_annotation.as_ref()?.type_annotation {
+                    TSType::TSTypeReference(module) => Some(&module.type_name),
+                    TSType::TSTypeQuery(module) => module.expr_name.as_ts_type_name(),
+                    _ => None,
+                }
+            }),
+        _ => None,
+    }
 }
 
 /// What a call gives whose function ngtsc can't run, or whose value is in
@@ -1102,6 +1136,7 @@ impl<'a, B: Fn(&str) -> Binding> Walker<'a, '_, '_, B> {
     /// package). The other files are evaluated when the value depends on one.
     fn evaluate(&mut self, expr: &'a Expression<'a>, spread: bool) -> Option<std::vec::Vec<Ref>> {
         [Evaluator::this_file(self.consts), Evaluator::with_forward_refs(self.consts)]
+            .map(Evaluator::reads_modules)
             .iter()
             .find_map(|evaluator| {
                 let value = evaluator.evaluate(expr);
@@ -1118,6 +1153,9 @@ impl<'a, B: Fn(&str) -> Binding> Walker<'a, '_, '_, B> {
         let mut rest = vec![value];
         while let Some(value) = rest.pop() {
             match value {
+                Value::Reference { kind: RefKind::TypedModule(Some(module)), .. } => {
+                    rest.push(module);
+                }
                 Value::Array(items) => rest.extend(items.iter().rev()),
                 Value::Object(_) => rest.push(&value.prop("ngModule")?.value),
                 Value::Reference { name, kind: RefKind::Class(_) } => {

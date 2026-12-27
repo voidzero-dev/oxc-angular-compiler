@@ -81,6 +81,16 @@ struct RawRef {
     pos: u32,
 }
 
+impl RawRef {
+    /// How a list writes it.
+    fn text(&self) -> String {
+        match &self.namespace {
+            Some(namespace) => format!("{namespace}.{}", self.name),
+            None => self.name.clone(),
+        }
+    }
+}
+
 /// A class a list names, after `const` lists are flattened: the reference
 /// that names it, where it was found.
 struct Flat {
@@ -498,17 +508,12 @@ impl CrossFileAnalyzer {
             else {
                 scope.has_forward_ref |= raw.forward.is_forward();
                 // A class without the decorator of one is an error of ngtsc's.
-                let is_class = known
-                    && inner.resolve_ref(raw, None, 0).is_some_and(|class| {
-                        inner.parsed_file(&class.decl.file).is_some_and(|parsed| {
-                            parsed.with(|_, program, _| {
-                                find_class(program, &class.decl.name).is_some()
-                            })
-                        })
-                    });
-                if known && !is_class {
-                    let namespace = raw.namespace.iter().map(|namespace| format!("{namespace}."));
-                    scope.unread.push(namespace.collect::<String>() + &raw.name);
+                let is_error = || {
+                    let class = inner.resolve_ref(raw, None, 0);
+                    class.is_some_and(|class| inner.is_undecorated(&class))
+                };
+                if known && !is_error() {
+                    scope.unread.push(raw.text());
                 }
                 scope.classes.push(ScopeClass {
                     kind: None,
@@ -550,8 +555,12 @@ impl CrossFileAnalyzer {
                 };
                 scope.classes.push(ScopeClass { kind, import, ..item.to_class() });
                 let Declared::NgModule { exports, .. } = &*flat.declared else { continue };
-                for item in inner.exported_scope(&item.class, exports).iter().flat_map(|s| s.iter())
-                {
+                let exported = inner.exported_scope(&item.class, exports);
+                let module = &item.class.decl.name;
+                if exported.is_none() && !scope.unread_exports.contains(module) {
+                    scope.unread_exports.push(module.clone());
+                }
+                for item in exported.iter().flat_map(|exported| exported.iter()) {
                     if !listed.contains_key(&item.class.decl) {
                         listed.insert(item.class.decl.clone(), Some(scope.classes.len()));
                         scope.classes.push(item.to_class());
@@ -560,6 +569,39 @@ impl CrossFileAnalyzer {
             }
         }
         Some(scope)
+    }
+
+    /// The names of the NgModules that the `@NgModule` class `class_name` of `file` imports and
+    /// whose exports can't be read, when that leaves the components it declares without a scope
+    /// (see [`Inner::compilation_scope`]). `source` is the text of `file` being compiled.
+    pub(crate) fn unread_module_exports(
+        &self,
+        file: &Path,
+        source: &str,
+        class_name: &str,
+    ) -> Vec<String> {
+        let file = self.inner.set_compiled_source(file, source);
+        let inner = &self.inner;
+        let module = Decl { file, name: class_name.into() };
+        if inner.compilation_scope(&module).is_some() {
+            return Vec::new();
+        }
+        let Some(declared) = inner.declared(&module) else { return Vec::new() };
+        let Declared::NgModule { declarations, imports, .. } = &*declared else {
+            return Vec::new();
+        };
+        if declarations.is_empty() {
+            return Vec::new();
+        }
+        let imports = inner.flatten(imports, None, 0, &Through::default()).unwrap_or_default();
+        imports
+            .into_iter()
+            .filter(|flat| {
+                matches!(&*flat.declared, Declared::NgModule { exports, .. }
+                    if inner.exported_scope(&flat.class, exports).is_none())
+            })
+            .map(|flat| flat.class.decl.name)
+            .collect()
     }
 
     /// What the partial declaration of a component of `compiled` whose class ends at `end` says of
@@ -1248,7 +1290,8 @@ impl Inner {
     fn member_refs(&self, object: &ClassRef, path: &[&str]) -> Option<Vec<RawRef>> {
         let decl = &object.decl;
         self.parsed_file(&decl.file)?.with(|_, program, consts| {
-            evaluated_refs(top_level_const_init(program, &decl.name)?, path, consts, &decl.file)
+            let init = top_level_const_init(program, &decl.name)?;
+            evaluated_refs(init, path, consts, &decl.file, Around::default())
         })
     }
 
@@ -1311,12 +1354,7 @@ impl Inner {
         {
             return None;
         }
-        *forward_ref |= self.parsed_file(&list.decl.file).is_some_and(|parsed| {
-            parsed.with(|_, program, consts| {
-                top_level_const_init(program, &list.decl.name)
-                    .is_some_and(|init| writes_forward_ref(init, consts))
-            })
-        });
+        *forward_ref |= items.iter().any(|raw| raw.forward.is_forward());
         let read = items.iter().try_for_each(|raw| {
             let class = self.resolve_ref(raw, list.owner.as_deref(), 0)?;
             match &*self.declared(&class.decl)? {
@@ -2405,16 +2443,16 @@ fn read_decorator<'a>(
             _ => return None,
         },
     };
-    // A spread or a computed key can set any field.
+    // Like for ngtsc's `reflectObjectLiteral`, a method is not a field, and a spread or a computed
+    // key sets none.
     let mut fields: Vec<(std::borrow::Cow<'_, str>, &Expression<'a>)> = Vec::new();
     for property in object.iter().flat_map(|object| &object.properties) {
-        let property = match property {
-            ObjectPropertyKind::ObjectProperty(property) => property,
-            // Like ngtsc's `reflectObjectLiteral`, a method is not a field.
-            ObjectPropertyKind::MethodProperty(_) => continue,
-            ObjectPropertyKind::SpreadProperty(_) => return None,
-        };
-        fields.push((property.key.static_name()?.into_cow_str()?, &property.value));
+        if let ObjectPropertyKind::ObjectProperty(property) = property
+            && !property.key.is_computed()
+            && let Some(key) = property.key.static_name().and_then(|key| key.into_cow_str())
+        {
+            fields.push((key, &property.value));
+        }
     }
     let field = |key: &str| fields.iter().rev().find(|(name, _)| name == key).map(|(_, v)| *v);
     let evaluator = Evaluator::new(consts);
@@ -2476,35 +2514,27 @@ fn read_decorator<'a>(
     }
 }
 
-/// Whether a list writes `forwardRef(...)`, in it or in an array it holds.
-fn writes_forward_ref(expr: &Expression<'_>, consts: &StringConsts<'_>) -> bool {
-    match expr.get_inner_expression() {
-        Expression::ArrayExpression(array) => array.elements.iter().any(|element| match element {
-            ArrayExpressionElement::SpreadElement(spread) => {
-                writes_forward_ref(&spread.argument, consts)
-            }
-            _ => element.as_expression().is_some_and(|entry| writes_forward_ref(entry, consts)),
-        }),
-        expr => try_unwrap_forward_ref(expr, Some(consts)).is_some(),
-    }
-}
-
-/// The references `expr` lists: read by its shape (see [`collect_refs`]), or
-/// from the value ngtsc's evaluator gives for it (`flag ? [A] : []`,
-/// `[A].concat(LIST)`, `OBJ.list`).
+/// The references `expr` lists (see [`collect_refs`]).
 fn list_refs<'a>(
     expr: &'a Expression<'a>,
     consts: &StringConsts<'a>,
     file: &str,
 ) -> Option<Vec<RawRef>> {
     let mut refs = Vec::new();
-    if collect_refs(expr, consts, file, &mut refs, 0, false, Forward::No).is_some() {
-        return Some(refs);
-    }
-    evaluated_refs(expr, &[], consts, file)
+    collect_refs(expr, consts, file, &mut refs, 0, Around::default())?;
+    Some(refs)
 }
 
-/// The references the value of `expr`, or its member `path` (`a.b`), holds.
+/// What a reference of a list is inside of.
+#[derive(Clone, Copy, Default)]
+struct Around {
+    /// See [`RawRef::is_mwp`].
+    is_mwp: bool,
+    forward: Forward,
+}
+
+/// The references the value of `expr`, which is inside of `around`, or its member `path` (`a.b`),
+/// holds.
 ///
 /// An import is listed by its name where the value holds it: resolving that
 /// also reads what only a type tells (the `ModuleWithProviders` of a package).
@@ -2514,40 +2544,49 @@ fn evaluated_refs<'a>(
     path: &[&str],
     consts: &StringConsts<'a>,
     file: &str,
+    around: Around,
 ) -> Option<Vec<RawRef>> {
     let pos = expr.span().start;
-    [Evaluator::this_file(consts), Evaluator::with_forward_refs(consts)].iter().find_map(
-        |evaluator| {
-            let value = evaluator.evaluate(expr);
-            let mut value = &value;
-            for key in path {
-                value = &value.prop(key)?.value;
-            }
-            known_refs(value, consts, file, pos)
-        },
-    )
+    evaluators(consts).find_map(|evaluator| {
+        let value = evaluator.evaluate(expr);
+        let mut value = &value;
+        for key in path {
+            value = &value.prop(key)?.value;
+        }
+        known_refs(value, consts, file, pos, around)
+    })
+}
+
+/// The evaluators that read a list, one after the other: ngtsc's with its resolvers for a
+/// `forwardRef` and a `ModuleWithProviders`.
+fn evaluators<'s, 'a>(
+    consts: &'s StringConsts<'a>,
+) -> impl Iterator<Item = Evaluator<'s, 'a>> + use<'s, 'a> {
+    [Evaluator::this_file, Evaluator::with_forward_refs]
+        .into_iter()
+        .map(move |evaluator| evaluator(consts).reads_modules())
 }
 
 /// [`evaluated_refs`] of `path`, a name and its members.
 fn named_refs<'a>(path: &[&'a str], consts: &StringConsts<'a>, file: &str) -> Option<Vec<RawRef>> {
     let (name, members) = path.split_first()?;
-    [Evaluator::this_file(consts), Evaluator::with_forward_refs(consts)].iter().find_map(
-        |evaluator| {
-            let value = evaluator.follow(evaluator.evaluate_name(name), members.iter().copied());
-            known_refs(&value, consts, file, 0)
-        },
-    )
+    evaluators(consts).find_map(|evaluator| {
+        let value = evaluator.follow(evaluator.evaluate_name(name), members.iter().copied());
+        known_refs(&value, consts, file, 0, Around::default())
+    })
 }
 
-/// The references `value`, of an expression at `pos`, holds, when each is one to a class.
+/// The references `value`, of an expression at `pos` inside of `around`, holds, when each is one to
+/// a class.
 fn known_refs(
     value: &Value<'_>,
     consts: &StringConsts<'_>,
     file: &str,
     pos: u32,
+    around: Around,
 ) -> Option<Vec<RawRef>> {
     let mut refs = Vec::new();
-    value_refs(value, file, pos, &mut refs)?;
+    value_refs(value, file, pos, around, &mut refs)?;
     // `X.a`, a member of an import that may be an object, is no reference to a class.
     let is_known = |raw: &RawRef| {
         raw.namespace.as_ref().is_none_or(|object| {
@@ -2557,24 +2596,33 @@ fn known_refs(
     refs.iter().all(is_known).then_some(refs)
 }
 
-/// Collect the references `value`, of an expression at `pos`, holds into `out`, like
-/// [`collect_refs`].
-fn value_refs(value: &Value<'_>, file: &str, pos: u32, out: &mut Vec<RawRef>) -> Option<()> {
-    // Whether each is in a `ModuleWithProviders`, and in a `forwardRef`.
-    let mut rest = vec![(value, false, Forward::No)];
-    while let Some((value, is_mwp, forward)) = rest.pop() {
+/// Collect the references `value`, of an expression at `pos` inside of `around`, holds into `out`,
+/// like [`collect_refs`].
+fn value_refs(
+    value: &Value<'_>,
+    file: &str,
+    pos: u32,
+    around: Around,
+    out: &mut Vec<RawRef>,
+) -> Option<()> {
+    let mut rest = vec![(value, around)];
+    while let Some((value, Around { is_mwp, forward })) = rest.pop() {
         let (namespace, name, target) = match value {
             Value::Array(items) => {
-                let forward = forward.in_list();
-                rest.extend(items.iter().rev().map(|item| (item, is_mwp, forward)));
+                let around = Around { is_mwp, forward: forward.in_list() };
+                rest.extend(items.iter().rev().map(|item| (item, around)));
                 continue;
             }
             Value::Object(_) => {
-                rest.push((&value.prop("ngModule")?.value, true, forward));
+                rest.push((&value.prop("ngModule")?.value, Around { is_mwp: true, forward }));
                 continue;
             }
             Value::Forward(target) => {
-                rest.push((target, is_mwp, forward.forwarded()));
+                rest.push((target, Around { is_mwp, forward: forward.forwarded() }));
+                continue;
+            }
+            Value::Reference { kind: RefKind::TypedModule(Some(module)), .. } => {
+                rest.push((module, Around { is_mwp: true, forward }));
                 continue;
             }
             Value::Reference { name, kind: RefKind::Class(_) } => (None, name.as_str(), None),
@@ -2604,127 +2652,107 @@ fn value_refs(value: &Value<'_>, file: &str, pos: u32, out: &mut Vec<RawRef>) ->
     Some(())
 }
 
-/// Collect the references `expr` lists into `out`: a class (`A`, `ns.A`,
-/// `forwardRef(() => A)`), a `ModuleWithProviders` (`A.forRoot()`,
-/// `{ ngModule: A }`), or an array of those, spread or nested. `None` for
-/// anything else. `is_mwp` and `forward` mark what `expr` is inside of.
+/// Collect the references `expr`, which is inside of `around`, lists into `out`: a class (`A`,
+/// `ns.A`, `forwardRef(() => A)`), a `ModuleWithProviders` (`A.forRoot()`, `{ ngModule: A }`), or an
+/// array of those, spread or nested. What has another shape is read from the value ngtsc's
+/// evaluator gives for it (`flag ? [A] : []`, `[A].concat(LIST)`, `OBJ.list`). `None` when that has
+/// anything else.
 fn collect_refs<'a>(
     expr: &'a Expression<'a>,
     consts: &StringConsts<'a>,
     file: &str,
     out: &mut Vec<RawRef>,
     depth: u16,
-    is_mwp: bool,
-    forward: Forward,
+    around: Around,
 ) -> Option<()> {
     if depth > MAX_EXPORT_CHAIN {
         return None;
     }
-    let raw = |namespace: Option<&str>, name: &str, method: Option<&str>| RawRef {
+    let Around { is_mwp, forward } = around;
+    if let Some(target) = try_unwrap_forward_ref(expr, Some(consts)) {
+        let around = Around { is_mwp, forward: forward.forwarded() };
+        return collect_refs(target, consts, file, out, depth + 1, around);
+    }
+    let evaluated = || evaluated_refs(expr, &[], consts, file, around);
+    let refs = match expr.get_inner_expression() {
+        Expression::ArrayExpression(array) => {
+            let around = Around { is_mwp, forward: forward.in_list() };
+            for element in &array.elements {
+                let element = match element {
+                    ArrayExpressionElement::SpreadElement(spread) => &spread.argument,
+                    ArrayExpressionElement::Elision(_) => return None,
+                    _ => element.as_expression()?,
+                };
+                collect_refs(element, consts, file, out, depth + 1, around)?;
+            }
+            return Some(());
+        }
+        // The value of a call can come from the arguments, and be a list (`Lists.get()`).
+        Expression::CallExpression(_) => match evaluated() {
+            Some(refs) => refs,
+            None => vec![written_ref(expr, consts, file, around)?],
+        },
+        _ => match written_ref(expr, consts, file, around) {
+            Some(raw) => vec![raw],
+            None => evaluated()?,
+        },
+    };
+    out.extend(refs);
+    Some(())
+}
+
+/// The class that `expr` names (`A`, `ns.A`), or the NgModule of the `ModuleWithProviders` that the
+/// static method it calls gives (`A.forRoot()`, `ns.A.forRoot()`).
+fn written_ref<'a>(
+    expr: &'a Expression<'a>,
+    consts: &StringConsts<'a>,
+    file: &str,
+    around: Around,
+) -> Option<RawRef> {
+    let expr = expr.get_inner_expression();
+    let is_namespace =
+        |name: &str| consts.scope().import(name).is_some_and(|import| import.imported.is_none());
+    let (class, method) = match expr {
+        Expression::CallExpression(call) => {
+            let Expression::StaticMemberExpression(member) = call.callee.get_inner_expression()
+            else {
+                return None;
+            };
+            let method = member.property.name.as_str();
+            // Those of an array
+            if matches!(method, "concat" | "slice") {
+                return None;
+            }
+            (member.object.get_inner_expression(), Some(method))
+        }
+        _ => (expr, None),
+    };
+    let (namespace, name) = match class {
+        // `ns.f()` calls a function of the other file.
+        Expression::Identifier(class) if method.is_some() && is_namespace(&class.name) => {
+            return None;
+        }
+        Expression::Identifier(class) => (None, class.name.as_str()),
+        // `ns.A`, not a member of an object.
+        Expression::StaticMemberExpression(class) => {
+            let Expression::Identifier(ns) = class.object.get_inner_expression() else {
+                return None;
+            };
+            if !is_namespace(&ns.name) {
+                return None;
+            }
+            (Some(ns.name.as_str()), class.property.name.as_str())
+        }
+        _ => return None,
+    };
+    Some(RawRef {
         file: file.into(),
         namespace: namespace.map(Into::into),
         name: name.into(),
         method: method.map(Into::into),
-        is_mwp,
-        forward,
+        is_mwp: around.is_mwp,
+        forward: around.forward,
         target: None,
-        pos: expr.get_inner_expression().span().start,
-    };
-    if let Some(target) = try_unwrap_forward_ref(expr, Some(consts)) {
-        return collect_refs(target, consts, file, out, depth + 1, is_mwp, forward.forwarded());
-    }
-    match expr.get_inner_expression() {
-        Expression::ArrayExpression(array) => {
-            let forward = forward.in_list();
-            for element in &array.elements {
-                match element {
-                    ArrayExpressionElement::SpreadElement(spread) => {
-                        collect_refs(
-                            &spread.argument,
-                            consts,
-                            file,
-                            out,
-                            depth + 1,
-                            is_mwp,
-                            forward,
-                        )?;
-                    }
-                    ArrayExpressionElement::Elision(_) => return None,
-                    _ => collect_refs(
-                        element.as_expression()?,
-                        consts,
-                        file,
-                        out,
-                        depth + 1,
-                        is_mwp,
-                        forward,
-                    )?,
-                }
-            }
-        }
-        Expression::Identifier(id) => out.push(raw(None, &id.name, None)),
-        Expression::StaticMemberExpression(member) => {
-            let Expression::Identifier(object) = member.object.get_inner_expression() else {
-                return None;
-            };
-            // `ns.A`, not a member of an object.
-            if consts.scope().import(&object.name)?.imported.is_some() {
-                return None;
-            }
-            out.push(raw(Some(&object.name), &member.property.name, None));
-        }
-        Expression::CallExpression(call) => {
-            let module = match call.callee.get_inner_expression() {
-                // `A.forRoot()`, `ns.A.forRoot()`
-                Expression::StaticMemberExpression(member) => {
-                    let method = member.property.name.as_str();
-                    // Those of an array
-                    if matches!(method, "concat" | "slice") {
-                        return None;
-                    }
-                    let is_namespace = |name: &str| {
-                        consts.scope().import(name).is_some_and(|import| import.imported.is_none())
-                    };
-                    match member.object.get_inner_expression() {
-                        // `ns.f()` calls a function of the other file.
-                        Expression::Identifier(class) if !is_namespace(&class.name) => {
-                            raw(None, &class.name, Some(method))
-                        }
-                        Expression::StaticMemberExpression(class) => {
-                            let Expression::Identifier(ns) = class.object.get_inner_expression()
-                            else {
-                                return None;
-                            };
-                            if !is_namespace(&ns.name) {
-                                return None;
-                            }
-                            raw(Some(&ns.name), &class.property.name, Some(method))
-                        }
-                        _ => return None,
-                    }
-                }
-                _ => return None,
-            };
-            // It can also give a list (`Lists.get()`, `names.get()` of an `export * as names`).
-            match evaluated_refs(expr, &[], consts, file) {
-                Some(refs) if !refs.iter().any(|raw| raw.is_mwp) => {
-                    out.extend(refs.into_iter().map(|raw| RawRef { is_mwp, forward, ..raw }));
-                }
-                _ => out.push(module),
-            }
-        }
-        Expression::ObjectExpression(object) => {
-            let module = object.properties.iter().find_map(|property| match property {
-                ObjectPropertyKind::ObjectProperty(p)
-                    if p.key.static_name().is_some_and(|key| key == "ngModule") =>
-                {
-                    Some(&p.value)
-                }
-                _ => None,
-            })?;
-            collect_refs(module, consts, file, out, depth + 1, true, forward)?;
-        }
-        _ => return None,
-    }
-    Some(())
+        pos: expr.span().start,
+    })
 }

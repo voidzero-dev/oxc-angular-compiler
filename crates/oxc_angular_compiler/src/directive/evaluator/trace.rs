@@ -467,7 +467,7 @@ impl<'a> Tracer<'_, '_, 'a> {
                 Some(Why::default().within(span))
             }
             Value::Reference {
-                kind: RefKind::Import { .. } | RefKind::Unknown { .. } | RefKind::TypedModule,
+                kind: RefKind::Import { .. } | RefKind::Unknown { .. } | RefKind::TypedModule(_),
                 ..
             } => match self.outside_module(object) {
                 Some(true) => Some(Why::new(span, "Unable to evaluate this expression further.")),
