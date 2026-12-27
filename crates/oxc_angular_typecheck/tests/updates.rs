@@ -1717,7 +1717,7 @@ import { c } from '@linked/one';
 import { d } from 'part/sub';
 import { e } from 'twice';
 import { f } from '@types-only/one';
-@Component({ selector: 'app-main', template: '' })
+@Component({ selector: 'app-main', template: '', styleUrls: ['./styles/a.css', './one.css'] })
 export class Main { all = [a, b, c, d, e, f, listed]; }
 ";
     let tsconfig = tsconfig_with_packages()
@@ -1739,12 +1739,14 @@ export class Main { all = [a, b, c, d, e, f, listed]; }
         ("dist/twice", "twice"),
         ("dist/types", "node_modules/@types/types-only__one"),
         ("dist/roots", "roots"),
+        ("dist/styles", "src/styles"),
+        ("dist/style/one.css", "src/one.css"),
     ];
     for (to, name) in links {
         std::os::unix::fs::symlink(watched.path(to), watched.path(name)).unwrap();
     }
     let names = links.map(|(_, name)| name);
-    expect_codes(&watched.follow("the links", &names), &["TS2307", "TS2688"], &[]);
+    expect_codes(&watched.follow("the links", &names), &["TS2307", "TS2688", "NG2008"], &[]);
     for (library, files, error) in [
         ("whole", &["dist/whole/package.json", "dist/whole/a.d.ts"][..], "'whole'"),
         ("a scoped package", &["dist/scoped/index.d.ts"], "'@scope/one'"),
@@ -1755,11 +1757,14 @@ export class Main { all = [a, b, c, d, e, f, listed]; }
         ("a root of types", &["dist/roots/rooted/index.d.ts"], "for 'rooted'"),
         ("types of a reference", &["dist/roots/referenced/index.d.ts"], "for 'referenced'"),
         ("types that are listed", &["dist/roots/listed/index.d.ts"], "'listed'"),
+        ("styles", &["dist/styles/a.css"], "'./styles/a.css'"),
+        ("a style", &["dist/style/one.css"], "'./one.css'"),
     ] {
         for step in ["comes", "is there again"] {
             for name in files {
                 let text = match name.rsplit_once('.') {
                     Some((_, "json")) => "{ \"name\": \"whole\", \"types\": \"./a.d.ts\" }",
+                    Some((_, "css")) => "",
                     _ if name.contains("listed") => "declare const listed: number;",
                     _ => "export const a = 1, b = 1, c = 1, d = 1, e = 1, f = 1;",
                 };
@@ -1830,6 +1835,24 @@ export class Main {}
         expect_codes(&watched.follow("no file", &["src/main.css"]), &["NG2008"], &[]);
         watched.write("src/main.css", "a {}");
         expect_codes(&watched.follow("a text", &["src/main.css"]), &[], &["NG2008"]);
+    }
+}
+
+/// A directory with nothing but styles in it.
+#[test]
+fn follows_directories_of_styles() {
+    let main = "import { Component } from '@angular/core';
+@Component({ selector: 'app-main', template: '', styleUrl: './styles/main.css' })
+export class Main {}
+";
+    let tsconfig = tsconfig_with_packages();
+    let mut watched =
+        Watched::new("styles", &[("tsconfig.json", tsconfig.as_str()), ("src/main.ts", main)]);
+    for _ in 0..2 {
+        watched.write("src/styles/main.css", "a {}");
+        expect_codes(&watched.follow("a directory", &["src/styles"]), &[], &["NG2008"]);
+        std::fs::remove_dir_all(watched.path("src/styles")).unwrap();
+        expect_codes(&watched.follow("no directory", &["src/styles"]), &["NG2008"], &[]);
     }
 }
 

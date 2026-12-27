@@ -21,6 +21,7 @@ use oxc_angular_project::registry::Registry;
 use oxc_angular_project::scope::TypeCheckScopes;
 use oxc_angular_tcb::ngtsc::context::InliningMode;
 use oxc_angular_tcb::ngtsc::project::CheckOptions;
+use rayon::prelude::*;
 use rustc_hash::FxHashSet;
 use tsrs_core::collections::SyncMap;
 use tsrs_core::{CompilerOptions, Tristate, tspath};
@@ -358,9 +359,13 @@ impl NgProgram {
                     effects.has_other_config = true;
                 }
             }
-            effects.has_other_resources |= names.iter().chain([path]).any(|name| {
-                self.asked.load(name).is_some_and(|known| known != overlay.is_readable(name))
-            });
+            let is_other =
+                |name: &String| Some(self.asked.load(name)? != overlay.is_readable(name));
+            let asked: Vec<bool> = names.iter().chain([path]).filter_map(is_other).collect();
+            effects.has_other_resources |= asked.contains(&true)
+                || asked.is_empty()
+                    && (!is_file || has_extension(path, &STYLES))
+                    && self.has_other_styles(is_file);
             let is_package = path.ends_with("/package.json");
             let seen = self.session.seen();
             effects.has_other_files |= seen.is_outdated(path, overlay)
@@ -388,6 +393,20 @@ impl NgProgram {
         let sources = files.map(|file| file.get().file_name());
         let sources = sources.filter(|name| !self.session.has_check_file(name));
         sources.chain(self.project.asked_files())
+    }
+
+    /// Whether there is a style now that was missing, or the other way round. That is all that
+    /// matters of a style. A link can have led to one, or its whole directory is gone.
+    fn has_other_styles(&self, is_file: bool) -> bool {
+        let mut others = Vec::new();
+        self.asked.range(|name, &was_file| {
+            if was_file != is_file && has_extension(name, &STYLES) {
+                others.push(name.clone());
+            }
+            true
+        });
+        let overlay = self.session.overlay();
+        on_workers(|| others.into_par_iter().any(|name| overlay.is_readable(&name) == is_file))
     }
 
     /// Those that were there, and are not any more.
