@@ -3562,6 +3562,65 @@ mod nodes_with_errors {
         });
     }
 
+    /// Where the names of variables start, also if they are in the words before them.
+    #[test]
+    fn has_the_spans_of_names() {
+        let keys = |template: &str, version: Option<AngularVersion>| {
+            let mut keys = Vec::new();
+            with_nodes(template, version, |nodes, errors| {
+                assert!(errors.is_empty(), "{template}: {errors:?}");
+                let names = nodes.iter().flat_map(|node| match node {
+                    R3Node::IfBlock(node) => {
+                        let aliases =
+                            node.branches.iter().filter_map(|it| it.expression_alias.as_ref());
+                        aliases.map(|it| (it.name, it.key_span)).collect::<Vec<_>>()
+                    }
+                    R3Node::ForLoopBlock(node) => {
+                        let own = node.context_variables.iter().filter(|it| it.name != it.value);
+                        let all = std::iter::once(&node.item).chain(own);
+                        all.map(|it| (it.name, it.key_span)).collect()
+                    }
+                    R3Node::Template(node) => {
+                        node.variables.iter().map(|it| (it.name, it.key_span)).collect()
+                    }
+                    R3Node::LetDeclaration(node) => vec![(node.name, node.name_span)],
+                    node => panic!("{node:?}"),
+                });
+                keys = names.map(|(name, key)| (name.to_string(), key.start)).collect();
+            });
+            keys
+        };
+        for (template, expected) in [
+            ("@if ([]; as a) {}", &[("a", 12)][..]),
+            ("@if (b; as   s ) {}", &[("s", 13)]),
+            ("@if (b; as as) {}", &[("as", 11)]),
+            ("@if (b) {} @else if (b; as a) {}", &[("a", 27)]),
+            (
+                "@for (o of o; track o; let l = $index, e=$odd, t = $even) {}",
+                &[("o", 6), ("l", 27), ("e", 39), ("t", 47)],
+            ),
+            ("@for ( f  of of; track  t; let   let = $index) {}", &[("f", 7), ("let", 33)]),
+            ("@let l = l;@let   let = 2;", &[("l", 5), ("let", 18)]),
+            ("<b *ngIf=\"a as a\"></b>", &[("a", 15)]),
+            (
+                "<b *ngFor=\"let l of l as f; let e = index; index as i\"></b>",
+                &[("l", 15), ("f", 25), ("e", 32), ("i", 52)],
+            ),
+        ] {
+            let expected = expected.iter().map(|&(name, start)| (name.to_string(), start));
+            assert_eq!(keys(template, None), expected.collect::<Vec<_>>(), "{template}");
+        }
+        // Before 19.2.5 only one space was counted, but any number of `as`.
+        let version = Some(AngularVersion::new(19, 2, 4));
+        for (template, name, start) in [
+            ("@if ([]; as a) {}", "a", 12),
+            ("@if (b; as   s ) {}", "s", 11),
+            ("@if (b; as as a) {}", "a", 11),
+        ] {
+            assert_eq!(keys(template, version), [(name.to_string(), start)], "{template}");
+        }
+    }
+
     #[test]
     fn has_a_text_for_an_ampersand_in_raw_text() {
         with_nodes("<textarea>a & b &amp; c</textarea>", None, |nodes, _| {

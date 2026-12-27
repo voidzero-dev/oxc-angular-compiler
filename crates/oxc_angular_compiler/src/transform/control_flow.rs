@@ -27,20 +27,28 @@ pub const ALLOWED_FOR_LOOP_LET_VARIABLES: &[&str] =
 // Pattern matching helpers (replacing regex)
 // =============================================================================
 
-/// Parse "as" alias pattern: `^as\s+(.*)`
-/// Returns the captured value after "as " if matched. Like the regex's `.`, the
-/// value stops at the first line terminator.
-fn parse_as_alias(s: &str) -> Option<&str> {
-    if !s.starts_with("as") {
+/// Matches `CONDITIONAL_ALIAS_PATTERN` (`/^(as\s+)(.*)/`). Returns the length of the first group,
+/// where Angular has the alias begin, and the second one, which stops at the first line terminator.
+fn parse_as_alias(s: &str, syntax: TemplateSyntax) -> Option<(usize, &str)> {
+    let mut prefix_len = 0;
+    let mut value = s;
+    if syntax.checks_alias_names {
+        value = s.strip_prefix("as")?.trim_start_matches(is_js_whitespace);
+        prefix_len = s.len() - value.len();
+    } else {
+        // It was `/^(as\s)+(.*)/`: the group is the last `as ` then, whatever is around it.
+        while let Some(rest) = value.strip_prefix("as")
+            && let Some(rest) = rest.strip_prefix(is_js_whitespace)
+        {
+            prefix_len = value.len() - rest.len();
+            value = rest;
+        }
+    }
+    if prefix_len < "as ".len() {
         return None;
     }
-    let after_as = &s[2..];
-    if after_as.is_empty() || !after_as.chars().next().is_some_and(is_js_whitespace) {
-        return None;
-    }
-    let value = after_as.trim_start_matches(is_js_whitespace);
     let end = value.find(['\n', '\r', '\u{2028}', '\u{2029}']).unwrap_or(value.len());
-    Some(&value[..end])
+    Some((prefix_len, &value[..end]))
 }
 
 /// Check if string matches Angular's `ELSE_IF_PATTERN`: `/^else[^\S\r\n]+if/`.
@@ -222,9 +230,9 @@ pub fn parse_conditional_params<'a>(
         let param_str = param.expression.as_str();
 
         // Check for "as" pattern: ^as\s+(.*)
-        if let Some(alias_value) = parse_as_alias(param_str) {
+        let syntax = binding_parser.syntax();
+        if let Some((as_prefix_len, alias_value)) = parse_as_alias(param_str, syntax) {
             // Validate that "as" is only allowed on @if and @else if blocks
-            let syntax = binding_parser.syntax();
             if block_name != "if" && !(syntax.else_if_alias && is_else_if_pattern(block_name)) {
                 errors.push(BlockParamError::new(
                     param.span,
@@ -250,12 +258,12 @@ pub fn parse_conditional_params<'a>(
 
             if is_valid_js_identifier(name_str) || !syntax.checks_alias_names {
                 // Create the alias variable
-                // Calculate span for just the variable name (not including "as ")
-                let as_prefix_len = param_str.find(name_str).unwrap_or(0) as u32;
-                let name_span = Span::new(
-                    param.span.start + as_prefix_len,
-                    param.span.start + as_prefix_len + name_str.len() as u32,
-                );
+                // Calculate span for just the variable name (not including "as "). There can be more
+                // spaces before it in older versions, which do not count for its length.
+                let covered = alias_value.chars().zip(name_str.chars());
+                let name_len: usize = covered.map(|(c, _)| c.len_utf8()).sum();
+                let name_span =
+                    Span::sized(param.span.start + as_prefix_len as u32, name_len as u32);
                 let name_alloc = allocator.alloc_str(name_str);
                 expression_alias = Some(R3Variable {
                     name: Ident::from(name_alloc),
@@ -456,7 +464,7 @@ pub fn parse_for_loop_parameters<'a>(
         // Check for "let x = $index, y = $odd"
         if let Some(let_assignments) = parse_let_expression(param_str) {
             // Calculate span offset - skip "let " prefix
-            let let_prefix = param_str.find(let_assignments).unwrap_or(0) as u32;
+            let let_prefix = (param_str.len() - let_assignments.len()) as u32;
             let assignments_span = Span::new(
                 param.span.start + let_prefix,
                 param.span.start + let_prefix + let_assignments.len() as u32,
