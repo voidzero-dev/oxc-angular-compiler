@@ -80,9 +80,7 @@ impl CrossFileAnalyzer {
         if skipped(&file) {
             return None;
         }
-        if !in_node_modules(&file) {
-            inner.value_dependencies.borrow_mut().insert(file.clone());
-        }
+        inner.value_depends_on(inner.modules.id(&file));
         let key = (file, name);
         if let Some(ctor) = inner.ctor.ctors.borrow().get(&key) {
             return ctor.clone();

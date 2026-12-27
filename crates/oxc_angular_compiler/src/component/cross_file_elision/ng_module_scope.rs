@@ -183,14 +183,14 @@ impl Standalone {
 pub(super) struct ReadDeclaration {
     declared: Option<Arc<Declared>>,
     /// The files read for the values it names.
-    values: FxHashSet<String>,
+    values: FileSet,
     read: FileSet,
 }
 
 impl ReadDeclaration {
-    /// Whether it was read with one of the files `changed` (see [`is_read_with`]).
-    pub(super) fn reads(&self, changed: &FileSet, names: &[&str]) -> bool {
-        is_read_with(&self.read, &self.values, changed, names)
+    /// Whether it was read with one of the files `changed`.
+    pub(super) fn reads(&self, changed: &FileSet) -> bool {
+        self.read.intersects(changed) || self.values.intersects(changed)
     }
 }
 
@@ -198,31 +198,15 @@ impl ReadDeclaration {
 #[derive(Debug)]
 pub(super) struct ReadBindings {
     bindings: Arc<DirectiveBindings>,
-    values: FxHashSet<String>,
+    values: FileSet,
     read: FileSet,
 }
 
 impl ReadBindings {
-    /// Whether they were read with one of the files `changed` (see [`is_read_with`]).
-    pub(super) fn reads(&self, changed: &FileSet, names: &[&str]) -> bool {
-        is_read_with(&self.read, &self.values, changed, names)
+    /// Whether they were read with one of the files `changed`.
+    pub(super) fn reads(&self, changed: &FileSet) -> bool {
+        self.read.intersects(changed) || self.values.intersects(changed)
     }
-}
-
-/// Whether one of the files `changed`, which have one of these `names`, is among those `read`, or
-/// those read for `values`, of which only the paths are known.
-fn is_read_with(
-    read: &FileSet,
-    values: &FxHashSet<String>,
-    changed: &FileSet,
-    names: &[&str],
-) -> bool {
-    read.intersects(changed)
-        || values.iter().any(|file| {
-            // Without the `?query` of the specifier
-            let file = file.split_once('?').map_or(&**file, |(path, _)| path);
-            names.iter().any(|name| super::modules::is_named(file, name))
-        })
 }
 
 /// What a component brings into an NgModule's injector through its
@@ -1412,7 +1396,7 @@ impl Inner {
             }
             declaration
         });
-        self.value_dependencies.borrow_mut().extend(declaration.values.iter().cloned());
+        self.value_dependencies.borrow_mut().extend(&declaration.values);
         self.resolved_files.borrow_mut().extend(&declaration.read);
         let declared = declaration.declared.clone();
         self.scope.declared.borrow_mut().insert(decl.clone(), declared.clone());
@@ -1420,7 +1404,7 @@ impl Inner {
     }
 
     /// What `find` gives, and the files read for it.
-    pub(super) fn recorded<T>(&self, find: impl FnOnce() -> T) -> (T, FxHashSet<String>, FileSet) {
+    pub(super) fn recorded<T>(&self, find: impl FnOnce() -> T) -> (T, FileSet, FileSet) {
         // Of this one only: a value read before is known without its files.
         let values = self.value_dependencies.take();
         let read = self.resolved_files.take();
@@ -1432,11 +1416,11 @@ impl Inner {
 
     /// Whether what was read of `file`, with the files `values` and `read`, was read without the
     /// text of the file being compiled, which can differ from what is on disk.
-    fn is_on_disk(&self, file: FileId, values: &FxHashSet<String>, read: &FileSet) -> bool {
+    fn is_on_disk(&self, file: FileId, values: &FileSet, read: &FileSet) -> bool {
         self.scope.compiled.borrow().as_ref().is_none_or(|compiled| {
             compiled.file != file
                 && !read.contains(compiled.file)
-                && !values.contains(&self.modules.path(compiled.file))
+                && !values.contains(compiled.file)
         })
     }
 
@@ -1468,7 +1452,7 @@ impl Inner {
             }
             found
         });
-        self.value_dependencies.borrow_mut().extend(found.values.iter().cloned());
+        self.value_dependencies.borrow_mut().extend(&found.values);
         self.resolved_files.borrow_mut().extend(&found.read);
         Arc::clone(&found.bindings)
     }

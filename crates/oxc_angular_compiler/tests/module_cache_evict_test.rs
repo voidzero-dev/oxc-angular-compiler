@@ -515,6 +515,24 @@ import {{ P }} from 'package';
             "export const SELECTOR = 's-1';\n".to_string(),
         ),
         (
+            "the files that a module has every export of",
+            vec![
+                (
+                    "main.ts",
+                    "import { Component } from '@angular/core';
+import { INPUT } from './b';
+@Component({ selector: 'a-a', template: '', inputs: [INPUT] })
+export class A {}
+"
+                    .to_string(),
+                ),
+                ("v.ts", "export const INPUT = 'a';\n".to_string()),
+                ("w.ts", "export const INPUT = 'b';\n".to_string()),
+                ("b.ts", "export * from './v';\n".to_string()),
+            ],
+            "export * from './w';\n".to_string(),
+        ),
+        (
             "the classes in a list",
             vec![
                 ("main.ts", main("./m")),

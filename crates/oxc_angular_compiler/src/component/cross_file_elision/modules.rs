@@ -197,6 +197,8 @@ struct File {
     real: OnceLock<FileId>,
     /// The files that loading it loads (see `FileExports::loads`).
     loads: OnceLock<Option<Arc<[FileId]>>>,
+    /// See [`Modules::star_of`].
+    stars: OnceLock<Box<[OnceLock<Option<FileId>>]>>,
     export_names: OnceLock<Arc<ExportNames>>,
     /// Its classes and `const` lists that were looked at.
     declarations: Found<Arc<ReadDeclaration>>,
@@ -215,14 +217,15 @@ struct File {
 }
 
 impl File {
-    /// Forgets what was found out with the content of the files `changed`,
-    /// which have one of these `names`. This is the file `id`.
-    fn evict(&mut self, id: FileId, changed: &FileSet, names: &[&str]) {
+    /// Forgets what was found out with the content of the files `changed`.
+    /// This is the file `id`.
+    fn evict(&mut self, id: FileId, changed: &FileSet) {
         let declarations = self.declarations.get_mut().unwrap_or_else(PoisonError::into_inner);
         let bindings = self.bindings_of.get_mut().unwrap_or_else(PoisonError::into_inner);
         if changed.contains(id) {
             self.facts.take();
             self.loads.take();
+            self.stars.take();
             self.export_names.take();
             declarations.clear();
             bindings.clear();
@@ -231,14 +234,9 @@ impl File {
         if self.export_names.get().is_some_and(|names| names.reads(changed)) {
             self.export_names.take();
         }
-        declarations.retain(|_, declaration| !declaration.reads(changed, names));
-        bindings.retain(|_, bindings| !bindings.reads(changed, names));
+        declarations.retain(|_, declaration| !declaration.reads(changed));
+        bindings.retain(|_, bindings| !bindings.reads(changed));
     }
-}
-
-/// The last part of `path`.
-fn file_name(path: &str) -> &str {
-    path.rsplit(std::path::is_separator).next().unwrap_or(path)
 }
 
 /// A hash of the last part of `path`, the same in any case.
@@ -246,15 +244,6 @@ fn name_hash(path: &str) -> u32 {
     let name = path.as_bytes().rsplit(|byte| matches!(byte, b'/' | b'\\')).next();
     name.unwrap_or_default().iter().fold(0, |hash: u32, byte| {
         (hash.rotate_left(5) ^ u32::from(byte.to_ascii_lowercase())).wrapping_mul(0x9e37_79b9)
-    })
-}
-
-/// Whether the last part of `path` is `name`, in any case.
-pub(super) fn is_named(path: &str, name: &str) -> bool {
-    let path = path.as_bytes();
-    path.len().checked_sub(name.len()).is_some_and(|start| {
-        path[start..].eq_ignore_ascii_case(name.as_bytes())
-            && (start == 0 || std::path::is_separator(path[start - 1].into()))
     })
 }
 
@@ -639,6 +628,7 @@ impl Modules {
             facts: OnceLock::new(),
             real: OnceLock::new(),
             loads: OnceLock::new(),
+            stars: OnceLock::new(),
             export_names: OnceLock::new(),
             declarations: Found::default(),
             bindings_of: Found::default(),
@@ -664,6 +654,10 @@ impl Modules {
         self.file(id).path.to_string()
     }
 
+    pub(super) fn is_in_package(&self, id: FileId) -> bool {
+        self.file(id).in_node_modules
+    }
+
     /// Whether it is a `.d.ts` file.
     pub(super) fn is_declaration(&self, id: FileId) -> bool {
         is_declaration_file(Path::new(&*self.file(id).path))
@@ -684,6 +678,23 @@ impl Modules {
         let file = self.file(file);
         let read = || FileFacts::read(&file.path, |source| parse(&file.path, source));
         file.facts.get_or_init(read).clone()
+    }
+
+    /// The file that the `index`th `export *` of `file`, which has these `facts`, names: the one
+    /// that `find` gives for the path of the file and the module, once for all that read it.
+    /// `None` without another `export *`.
+    pub(super) fn star_of(
+        &self,
+        file: FileId,
+        facts: &FileFacts,
+        index: usize,
+        find: impl FnOnce(&str, &str) -> Option<String>,
+    ) -> Option<Option<FileId>> {
+        let stars = &facts.bindings.stars;
+        let spec = stars.get(index)?;
+        let file = self.file(file);
+        let found = file.stars.get_or_init(|| stars.iter().map(|_| OnceLock::new()).collect());
+        Some(*found[index].get_or_init(|| find(&file.path, spec).map(|path| self.id(&path))))
     }
 
     /// Whether loading the workspace file `from` loads `target`: whether it
@@ -867,13 +878,13 @@ impl Modules {
 
     /// Forgets what is known of the content of the files `changed`. Where
     /// modules lead does not depend on it.
-    fn evict(&mut self, changed: &FileSet, names: &[&str]) {
+    fn evict(&mut self, changed: &FileSet) {
         let files = self.files.get_mut().unwrap_or_else(PoisonError::into_inner);
         let mut stale = self.derived.lock().unwrap_or_else(PoisonError::into_inner).clone();
         stale.extend(changed);
         for id in stale.iter() {
             match Arc::get_mut(&mut files[id.0 as usize]) {
-                Some(file) => file.evict(id, changed, names),
+                Some(file) => file.evict(id, changed),
                 // Only a user of the modules has one, and there is none.
                 None => debug_assert!(false, "a file is in use"),
             }
@@ -945,10 +956,9 @@ impl ModuleCache {
             let changed = cached.modules.files_at(&real);
             let others = changed.iter().map(|id| cached.modules.path(id));
             paths.extend(others.filter(|path| *path != real));
-            let names: Vec<_> = paths.iter().map(|path| file_name(path)).collect();
             // A file being compiled keeps what it uses.
             let modules = Arc::get_mut(&mut cached.modules);
-            modules.map(|modules| modules.evict(&changed, &names)).is_some()
+            modules.map(|modules| modules.evict(&changed)).is_some()
         });
         let mut known = FILE_FACTS.lock().unwrap_or_else(PoisonError::into_inner);
         for path in &paths {
@@ -1015,6 +1025,10 @@ impl FileSet {
 
     pub(super) fn contains(&self, file: FileId) -> bool {
         self.0.get((file.0 / 64) as usize).is_some_and(|word| word & (1 << (file.0 % 64)) != 0)
+    }
+
+    pub(super) fn is_empty(&self) -> bool {
+        self.0.iter().all(|word| *word == 0)
     }
 
     pub(super) fn intersects(&self, other: &Self) -> bool {

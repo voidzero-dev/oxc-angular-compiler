@@ -148,7 +148,7 @@ impl Inner {
         {
             return 0;
         }
-        self.value_dependencies.borrow_mut().extend(values);
+        self.value_dependencies.borrow_mut().extend(&values);
         self.resolved_files.borrow_mut().extend(&read);
         let Some(key) = key else { return 0 };
         if let Some(known) = self.scope.forwarded_lists.borrow().get(&key) {
