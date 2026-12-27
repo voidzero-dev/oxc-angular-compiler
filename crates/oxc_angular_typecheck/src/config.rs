@@ -198,7 +198,7 @@ impl Config {
                     (is_flag || is_paths).then(|| (name.clone(), value.clone()))
                 }));
                 let angular = NgCompilerOptions::from_json(&angular);
-                let errors = errors_of(&mut command_line, &mut parsing);
+                let errors = errors_of(&mut command_line, &mut parsing, &host);
                 (command_line, angular, errors, parsing)
             }
             // No program is made after this, so what is left out does not matter.
@@ -489,7 +489,7 @@ impl Config {
         self.files.take_forbidden_directory();
         let Ok((mut command_line, _, mut parsing)) = result else { return };
         self.listed = listed;
-        self.parsed.1 = errors_of(&mut command_line, &mut parsing);
+        self.parsed.1 = errors_of(&mut command_line, &mut parsing, &host);
         self.command_line.literal_file_names_len = command_line.literal_file_names_len;
         self.command_line.parsed_config.file_names = command_line.parsed_config.file_names;
     }
@@ -738,9 +738,13 @@ pub(crate) fn without_place(error: &TsDiagnostic) -> Diagnostic {
 
 /// Takes the errors out of what [`read_config`] returns. Those in a file that the tsconfig extends
 /// have a place.
-fn errors_of(command_line: &mut ParsedCommandLine, parsing: &mut OwnParsing) -> Vec<Diagnostic> {
+fn errors_of(
+    command_line: &mut ParsedCommandLine,
+    parsing: &mut OwnParsing,
+    host: &ConfigHost,
+) -> Vec<Diagnostic> {
     let errors = std::mem::take(&mut command_line.errors);
-    let mut errors = errors.iter().map(|error| from_tsrs(error, &ConfigTexts)).collect();
+    let mut errors = errors.iter().map(|error| from_tsrs(error, &ConfigTexts(host))).collect();
     parsing.apply(&mut errors);
     errors
 }
@@ -792,17 +796,19 @@ fn read_config_file(path: &str, host: &ConfigHost) -> Result<CompilerOptionsValu
     let key = tspath::to_path(path, "", host.fs.use_case_sensitive_file_names());
     let (config, errors) = tsrs_tsoptions::parse_config_file_text_to_json(path, key, &text);
     match errors.first() {
-        Some(error) => Err(from_tsrs(error, &ConfigTexts)),
+        Some(error) => Err(from_tsrs(error, &ConfigTexts(host))),
         None => Ok(config),
     }
 }
 
 /// The texts of tsconfigs, for the errors in them.
-struct ConfigTexts;
+struct ConfigTexts<'a>(&'a ConfigHost);
 
-impl SourceTexts for ConfigTexts {
+impl SourceTexts for ConfigTexts<'_> {
     fn source_text(&self, file: P<tsrs_ast::SourceFile>) -> Arc<SourceText> {
-        Arc::new(SourceText::new(file.get().file_name(), file.get().text()))
+        let name = file.get().file_name();
+        let text = self.0.fs.text(name).unwrap_or_else(|| file.get().text().to_string());
+        Arc::new(SourceText::new(name, text))
     }
 
     /// [`OwnParsing::follow`] comes later.
@@ -858,7 +864,7 @@ fn read_angular_compiler_options(
         let Ok(config) = read_config_file(&path, host) else { continue };
         let Some(config) = config.as_object() else { continue };
         let key = tspath::to_path(&path, "", host.fs.use_case_sensitive_file_names());
-        let text = host.fs.read_file(&path).unwrap_or_default();
+        let text = host.fs.text(&path).unwrap_or_default();
         let file = ExtendedFile::new(&path, key, &text);
         let options =
             read_angular_compiler_options(&path, config, Some(&file), host, parents, parsing);

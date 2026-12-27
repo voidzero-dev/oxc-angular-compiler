@@ -217,6 +217,68 @@ const CONFIGS = {
     'tsconfig.json': { files: null, include: null, exclude: null },
     ...MAIN,
   },
+  'lists that are null behind comments': {
+    'tsconfig.json': `{
+  "extends": "./config/base.json",
+  "include": /* later */ null,
+  "exclude" /* none: */ : // "exclude": []
+    null,
+}`,
+    'config/base.json': { include: ['../src'], exclude: ['../src/not.ts'] },
+    'src/yes.ts': 'export const yes: string = 1;\n',
+    'src/not.ts': 'export const not: string = 1;\n',
+    ...MAIN,
+  },
+  'lists of other names and lists that are there twice': {
+    'tsconfig.json': `{
+  "extends": "./config/base.json",
+  "f\\u0069les": null,
+  "include": ["main.ts"], "include": null,
+  "exclude": null, "exclude": ["src/not.ts"],
+}`,
+    'config/base.json': `{
+  "files": ["../src/yes.ts"],
+  "include": null, "include": ["../src"],
+  "exclude": ["../src"], "exclude": null
+}`,
+    'src/yes.ts': 'export const yes: string = 1;\n',
+    'src/not.ts': 'export const not: string = 1;\n',
+    'src/other.ts': 'export const other: string = 1;\n',
+    ...MAIN,
+  },
+  'null in other objects than the tsconfig': {
+    'tsconfig.json': {
+      extends: './base.json',
+      typeAcquisition: { include: null, exclude: null },
+      angularCompilerOptions: { files: null },
+      references: [{ path: './none', include: null }],
+      something: '"include": null',
+      include: ['main.ts'],
+    },
+    'base.json': { typeAcquisition: { enable: false, include: null }, files: null },
+    ...MAIN,
+  },
+  'null for an option that is the name of a list': {
+    'tsconfig.json': { compilerOptions: { include: null }, files: ['main.ts'] },
+    ...MAIN,
+  },
+  'null for a path that is the name of a list': {
+    'tsconfig.json': { compilerOptions: { paths: { exclude: null } }, files: ['main.ts'] },
+    ...MAIN,
+  },
+  'errors behind a list that is null': {
+    'tsconfig.json': { extends: ['./first.json', './second.json'] },
+    'first.json': `\uFEFF{
+  // The list: \u{1F4C4}
+  "include": /* \u{1F4C4} */ null, "compilerOptions": { "strikt": true }
+}`,
+    'second.json': `{ "files": null, "exclude": null "compilerOptions": {} }`,
+    ...MAIN,
+  },
+  'a syntax error behind a list that is null': {
+    'tsconfig.json': '{ "include": null "files": ["main.ts"] }',
+    ...MAIN,
+  },
   'extends something of another type': {
     'tsconfig.json': { extends: 1, files: ['main.ts'] },
     ...MAIN,

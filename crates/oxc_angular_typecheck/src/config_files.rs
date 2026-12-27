@@ -8,7 +8,12 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::SystemTime;
 
+use tsrs_ast::{
+    Kind, is_object_literal_expression, is_property_assignment, try_get_text_of_property_name,
+};
 use tsrs_core::tspath;
+use tsrs_scanner::skip_trivia;
+use tsrs_tsoptions::new_tsconfig_source_file_from_file_path;
 use tsrs_vfs::{Entries, FS, FileInfo};
 
 use crate::overlay::trimmed;
@@ -43,21 +48,44 @@ impl ConfigFiles {
     }
 }
 
-/// Takes `"files": null` out of the text of a tsconfig, and leaves all else where it is.
+/// Renames `files`, `include` and `exclude` in the text of a tsconfig if they are `null`, and leaves
+/// all else where it is.
 ///
 /// To TypeScript 5 and 6, `null` is as good as no list, so there is the one of an extended tsconfig.
 /// In 7, it hides that one.
-fn without_null_lists(mut text: String) -> String {
-    for name in ["\"files\"", "\"include\"", "\"exclude\""] {
-        let is_null = |(at, _): &(usize, &str)| {
-            let value = text[at + name.len()..].trim_start().strip_prefix(':');
-            value.is_some_and(|value| value.trim_start().starts_with("null"))
-        };
-        let nulls: Vec<usize> =
-            text.match_indices(name).filter(is_null).map(|(at, _)| at).collect();
-        for at in nulls {
-            // Nobody reports an unknown name here.
-            text.replace_range(at + 1..at + 2, "_");
+fn without_null_lists(path: &str, mut text: String) -> String {
+    if !text.contains("null") {
+        return text;
+    }
+    let key = tspath::to_path(path, "", true);
+    let file = new_tsconfig_source_file_from_file_path(path, key, &text).source_file;
+    // Nobody reads the lists of a file with a syntax error.
+    if !file.diagnostics().is_empty() {
+        return text;
+    }
+    let root = file.as_node().statements().first().and_then(|statement| statement.expression());
+    let Some(root) = root.filter(|&root| is_object_literal_expression(root)) else { return text };
+    for list in ["files", "include", "exclude"] {
+        let named = root.properties().iter().filter(|&&property| {
+            let name = property.name().and_then(try_get_text_of_property_name);
+            is_property_assignment(property) && name.is_some_and(|name| name == list)
+        });
+        // Of two members with one name, the last one counts.
+        let value = named.clone().next_back().and_then(|property| property.initializer());
+        if value.is_none_or(|value| value.kind() != Kind::NullKeyword) {
+            continue;
+        }
+        for name in named.filter_map(|property| property.name()) {
+            let (start, end) = (name.pos().source_offset(), name.end().source_offset());
+            let Some((start, end)) = start.zip(end) else { continue };
+            let range = skip_trivia(&text, start) as usize..end as usize;
+            // TypeScript says nothing about a name that it does not know there.
+            let unknown = text[range.clone()].bytes().map(|byte| match byte {
+                b'"' | b'\'' | b'[' | b']' => char::from(byte),
+                _ => '_',
+            });
+            let unknown: String = unknown.collect();
+            text.replace_range(range, &unknown);
         }
     }
     text
@@ -74,6 +102,13 @@ impl ConfigFs {
         let ignores_case = !inner.use_case_sensitive_file_names();
         let files = ConfigFiles { ignores_case, ..ConfigFiles::default() };
         Self { inner, files: Mutex::new(files) }
+    }
+
+    /// The text of a file that was read, as it is. The one for the parser of TypeScript can have other
+    /// names in it.
+    pub fn text(&self, path: &str) -> Option<String> {
+        let files = self.files.lock().unwrap_or_else(PoisonError::into_inner);
+        files.texts.get(&files.key(path))?.clone()
     }
 
     pub fn into_files(self) -> ConfigFiles {
@@ -101,7 +136,7 @@ impl FS for ConfigFs {
             files.real_paths.insert(real_key);
         }
         files.texts.insert(key, text.clone());
-        text.map(without_null_lists)
+        text.map(|text| without_null_lists(path, text))
     }
     fn directory_exists(&self, path: &str) -> bool {
         self.inner.directory_exists(path)
