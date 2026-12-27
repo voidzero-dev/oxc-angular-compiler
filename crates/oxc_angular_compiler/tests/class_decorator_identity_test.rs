@@ -14,7 +14,9 @@
 //! handles differently carry a `skip` reason.
 
 use oxc_allocator::Allocator;
-use oxc_angular_compiler::{TransformOptions, TransformResult, transform_angular_file};
+use oxc_angular_compiler::{
+    CompilationMode, TransformOptions, TransformResult, transform_angular_file,
+};
 use serde_json::Value;
 
 const FIXTURES: &str = include_str!("fixtures/class_decorators_ngtsc.json");
@@ -197,6 +199,29 @@ fn aliased_injectable_gets_a_factory() {
         assert!(result.diagnostics.is_empty(), "{:?}", result.diagnostics);
         assert_eq!(definitions(&result.code), ["ɵfac", "ɵprov"], "{}", result.code);
         assert!(decorators_left(&result.code).is_empty(), "{}", result.code);
+    }
+}
+
+/// The same check of ngtsc leaves it to another decorator of `@angular/core` to
+/// write the factory, though `@Inject()` and `@Optional()`, which are for
+/// parameters, write none: `ɵprov` references a missing `A.ɵfac`, and Angular
+/// can't create the class (`record.factory is not a function`). oxc writes it.
+#[test]
+fn injectable_next_to_a_parameter_decorator_gets_a_factory() {
+    for (decorators, other) in
+        [("@Injectable() @Inject('config')", "Inject"), ("@Optional() @Injectable()", "Optional")]
+    {
+        let source = format!(
+            "import {{Inject, Injectable, Optional}} from '@angular/core';\n{decorators}\nexport class A {{}}\n"
+        );
+        for compilation_mode in [CompilationMode::Full, CompilationMode::Partial] {
+            let options = TransformOptions { compilation_mode, ..TransformOptions::default() };
+            let result = transform(&source, &options);
+            assert!(result.diagnostics.is_empty(), "{:?}", result.diagnostics);
+            assert_eq!(definitions(&result.code), ["ɵfac", "ɵprov"], "{}", result.code);
+            // As in ngtsc's output, for TypeScript to lower.
+            assert_eq!(decorators_left(&result.code), [other], "{}", result.code);
+        }
     }
 }
 

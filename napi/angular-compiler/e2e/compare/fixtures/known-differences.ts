@@ -38,6 +38,8 @@ const COMPONENT_DEPS =
   'dependencies use the local-compilation ɵɵgetComponentDepsFactory(Cmp, imports) where a full ngtsc build lists the resolved dependencies'
 const ALIASED_INJECTABLE =
   'an aliased @Injectable compiles to a broken ɵprov under ngtsc — its needsFactory check compares the written decorator name, so the factory (and setClassMetadata) are never emitted; Oxc emits a working ɵfac (issue #507, kept deliberately)'
+const INJECTABLE_WITH_PARAMETER_DECORATOR =
+  'an @Injectable class that also has @Inject() or @Optional() compiles to a broken ɵprov under ngtsc — its needsFactory check leaves the factory (and setClassMetadata) to any other decorator of @angular/core, and these write none, so the class cannot be injected; Oxc emits a working ɵfac (kept deliberately, like an aliased @Injectable)'
 
 const NG_MODULE_SCOPE =
   'ɵɵsetNgModuleScope runs unguarded where Angular wraps it in `ngJitMode`: Oxc compiles one file at a time and resolves component dependencies at runtime through the scope it registers, so production builds (ngJitMode = false) still need it'
@@ -100,6 +102,11 @@ export const KNOWN_DIFFERENCES: Record<string, KnownDifference> = {
     fields: ['AliasedService.ɵfac'],
     metadataDiffs: ['AliasedService.setClassMetadata'],
     reasons: [ALIASED_INJECTABLE],
+  },
+  'edge-cases/injectable-with-parameter-decorator': {
+    fields: ['ConfigService.ɵfac'],
+    metadataDiffs: ['ConfigService.setClassMetadata'],
+    reasons: [INJECTABLE_WITH_PARAMETER_DECORATOR],
   },
   'edge-cases/forwardref-basic-import': {
     fields: ['ForwardRefBasicImportComponent.ɵcmp'],
