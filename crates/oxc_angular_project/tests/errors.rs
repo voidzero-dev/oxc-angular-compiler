@@ -83,6 +83,24 @@ fn the_imports_of_a_component_are_reported_once() {
     }
 }
 
+/// A function of another file can call one that its own file does not export.
+#[test]
+fn a_function_is_given_to_one_of_another_file() {
+    let other = "export function apply(f: any, x: any): any { return f(x); }\n";
+    let text = "import {apply} from './b';\n\
+                function own(x: any): any { return x; }\n\
+                const OWN = {own};\n\
+                @Component({selector: apply(own, 'x-a'), template: ''}) export class A {}\n\
+                @Directive({exportAs: apply(OWN.own, 'b')}) export class B {}\n\
+                @Directive({host: {[apply(own, 'title')]: 'c'}}) export class C {\n\
+                  @Input(apply(own, {alias: 'd'})) d: any;\n\
+                  @HostBinding(apply(own, 1)) e: any;\n\
+                }\n";
+    let expected =
+        "a.ts: 1010 `@HostBinding(apply(own, 1))` @HostBinding's argument must be a string";
+    assert_eq!(errors(&[("a.ts", text), ("b.ts", other)]), [expected]);
+}
+
 /// Upstream does not look at `schemas` in the local compilation mode.
 #[test]
 fn schemas_of_local_compilations() {

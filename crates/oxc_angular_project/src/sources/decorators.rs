@@ -142,6 +142,19 @@ where
         }
         // Once the other files are read, there is nothing left to wait for.
         record.is_pending &= self.others.is_none();
+        self.read_errors(analysis, in_template, record);
+        if record.is_pending {
+            self.name_functions(node);
+        }
+    }
+
+    /// The errors of a class, or the expression that needs itself.
+    fn read_errors(
+        &self,
+        analysis: ClassAnalysis,
+        mut in_template: Vec<ClassError>,
+        record: &mut ClassRecord,
+    ) {
         let circular = analysis.circular.map(|span| self.names.file.place(span));
         let circular = circular.or_else(|| self.values.take_circular());
         if let Some(place) = circular {
@@ -160,6 +173,19 @@ where
             self.names.file.path,
         );
         record.errors = Local(errors.into_boxed_slice());
+    }
+
+    /// Evaluates what the decorators have. Another file can call a function of this one that they
+    /// give it, and the record only has those that a value names.
+    fn name_functions(&self, node: &ClassNode<'a>) {
+        let of_members = node.class.body.body.iter().flat_map(decorators_of);
+        for decorator in node.class.decorators.iter().chain(of_members) {
+            if let Expression::CallExpression(call) = &decorator.expression {
+                for argument in call.arguments.iter().filter_map(Argument::as_expression) {
+                    self.values.evaluate(argument, node.scope);
+                }
+            }
+        }
     }
 
     /// What the handlers of `@Service` and `@Injectable` have, and what the classes that extend one
