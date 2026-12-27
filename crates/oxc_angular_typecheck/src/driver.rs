@@ -37,7 +37,7 @@ use crate::format::{FormatHost, exit_code};
 use crate::host::ProgramHost;
 use crate::library::LibraryFs;
 use crate::links::Links;
-use crate::overlay::Overlay;
+use crate::overlay::{Overlay, trimmed};
 use crate::project::{Affected, CheckFileChanges, Checks};
 use crate::session::{ProgramChanges, Session, on_workers};
 
@@ -235,7 +235,7 @@ impl NgProgram {
         let started = Instant::now();
         let overlay = Arc::clone(self.session.overlay());
         let Changes { files, texts, is_incomplete } = changes;
-        self.pending.paths.extend(files.iter().map(|path| path.trim_end_matches('/').to_string()));
+        self.pending.paths.extend(files.iter().map(|path| trimmed(path).to_string()));
         for (path, text) in texts {
             let is_other = match text {
                 Some(text) => overlay.set(path, Arc::clone(text)),
@@ -310,7 +310,8 @@ impl NgProgram {
             let is_file = overlay.exists(path);
             let mut names = self.names_of(path);
             let is_directory = !is_file && fs.directory_exists(path);
-            let below = format!("{path}/");
+            // The root has a slash of its own.
+            let below = format!("{}/", path.trim_end_matches('/'));
             let was_directory = || self.known_files().any(|name| name.starts_with(&below));
             if names.is_empty() && (is_directory || !is_file && was_directory()) {
                 // Whatever is or was in the directory.

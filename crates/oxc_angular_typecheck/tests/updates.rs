@@ -991,6 +991,14 @@ export class Main { name: string = some; count: number = later; }
     let found = watched.follow("another name of a directory", &["src/later", "src/old"]);
     expect_codes(&found, &["TS2307"], &[]);
 
+    // The root of the disk is a directory too.
+    let root = watched.directory.split_inclusive('/').next().unwrap().to_string();
+    for (name, value, code) in [("", "null", "TS2322"), ("/", "1; missing", "TS2304")] {
+        watched.write("src/later.ts", format!("export const later = {value};\n"));
+        let changes = Changes { files: vec![format!("{root}{name}")], ..Changes::default() };
+        expect_codes(&watched.compare("the root", &changes), &[code], &["TS2307"]);
+    }
+
     // Nobody knows what has changed.
     watched.write("src/later.ts", "export const later = 'a';\n");
     watched.write("src/main.html", "{{ other }}");

@@ -55,10 +55,10 @@ pub fn is_absolute(path: &str) -> bool {
     tspath::path_is_absolute(path)
 }
 
-/// `path` without the slash at its end.
+/// `path` without the slashes at its end. The root keeps its own.
 pub(crate) fn trimmed(path: &str) -> &str {
     let root = tspath::get_root_length(path);
-    if path.len() > root { path.trim_end_matches('/') } else { path }
+    &path[..path.trim_end_matches('/').len().max(root)]
 }
 
 /// The directory that a path is in, and its name there; `None` for a root.
@@ -332,7 +332,7 @@ impl FS for OverlayFs {
 mod tests {
     use tsrs_vfs::FS;
 
-    use super::{Overlay, OverlayFs};
+    use super::{Overlay, OverlayFs, trimmed};
 
     #[test]
     fn adds_files_to_directories_of_the_disk() {
@@ -353,6 +353,18 @@ mod tests {
         assert_eq!(after.directories.len(), before.directories.len() + 1);
         assert!(after.directories.is_sorted());
         assert_eq!(fs.get_accessible_entries(&format!("{directory}/drafts/a")).files, ["b.ts"]);
+    }
+
+    #[test]
+    fn keeps_the_slash_of_a_root() {
+        for (path, expected) in
+            [("/a/", "/a"), ("/a//", "/a"), ("/a", "/a"), ("/", "/"), ("c:/a/", "c:/a")]
+        {
+            assert_eq!(trimmed(path), expected);
+        }
+        for path in ["//", "///", "c:/", "c://"] {
+            assert!(trimmed(path).ends_with('/'), "{path}");
+        }
     }
 
     #[test]
