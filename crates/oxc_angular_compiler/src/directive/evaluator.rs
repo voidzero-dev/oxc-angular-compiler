@@ -1869,6 +1869,9 @@ pub(crate) enum Unread {
     Function,
     /// It comes from a name declared outside the file ([`RefKind::Ambient`]).
     Global,
+    /// It is a member of such a name, as `ns.x`, or of another one. ngtsc has a reference to it,
+    /// or no value: the values of a namespace or an object of another file aren't read.
+    GlobalMember,
     /// It is too large, or nested too deep.
     Limit,
 }
@@ -2747,11 +2750,26 @@ impl<'a> Value<'a> {
         };
         let cause = match kind {
             RefKind::Import { target: None, .. } => Unread::Import,
-            RefKind::Ambient => Unread::Global,
+            RefKind::Ambient | RefKind::Unknown { cause: Unread::GlobalMember, .. } => {
+                Unread::Global
+            }
             RefKind::Unknown { cause, .. } => *cause,
             _ => return None,
         };
         Some(Self::unknown(name, cause, false))
+    }
+
+    /// The value of a member of this one, which isn't an object that the evaluator has.
+    fn unread_member(&self) -> Self {
+        match self {
+            Value::Reference {
+                name,
+                kind:
+                    RefKind::Ambient
+                    | RefKind::Unknown { cause: Unread::GlobalMember, is_spread: false },
+            } => Self::unknown(name, Unread::GlobalMember, false),
+            _ => self.unread_or_dynamic(),
+        }
     }
 
     /// The value of what is computed from this one, when nothing can be.
@@ -4492,7 +4510,7 @@ impl<'s, 'a> Evaluator<'s, 'a> {
         for member in members {
             if !matches!(value, Value::Module { .. }) && !value.is_foreign_module() {
                 let is_reference = value.is_import() && !value.is_computed_unread();
-                let value = value.if_unread().unwrap_or(Value::Dynamic);
+                let value = value.unread_member();
                 return Some(value).filter(|_| !is_reference);
             }
             #[cfg(feature = "cross_file_elision")]
@@ -4569,7 +4587,7 @@ impl<'s, 'a> Evaluator<'s, 'a> {
         } else if block.is_some() || scope.declares(head) {
             Value::Dynamic
         } else {
-            self.unread(head, Unread::Global)
+            self.unread(head, Unread::GlobalMember)
         }
     }
 
@@ -5445,7 +5463,7 @@ impl<'s, 'a> Evaluator<'s, 'a> {
             }
             // Including a member of a global (`Math.round`): ngtsc only
             // resolves the global's own declaration.
-            object => object.if_unread().unwrap_or(Value::Dynamic),
+            object => object.unread_member(),
         }
     }
 

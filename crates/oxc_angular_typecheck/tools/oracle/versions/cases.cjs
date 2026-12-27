@@ -2187,6 +2187,28 @@ declare const TYPED: string;
     },
   },
   {
+    name: 'queries for members of global values',
+    changes: [],
+    files: {
+      'main.ts': `// @ts-nocheck
+import { ContentChildren, Directive, ViewChild } from '@angular/core';
+@Directive({ selector: 'a' }) export class A { @ViewChild(VALUES.count) query; }
+@Directive({ selector: 'b' }) export class B { @ViewChild(VALUES.name) query; }
+@Directive({ selector: 'c' }) export class C { @ContentChildren(VALUES.mixed) query; }
+@Directive({ selector: 'd' }) export class D { @ContentChildren(VALUES.names) query; }
+@Directive({ selector: 'e' }) export class E { @ViewChild(VALUES.mixed[1]) query; }
+@Directive({ selector: 'f' }) export class F { @ViewChild(Space.count) query; }
+@Directive({ selector: 'g' }) export class G { @ViewChild(Space.Child) query; }
+@Directive({ selector: 'h' }) export class H { @ViewChild(Names.First) query; }
+@Directive({ selector: 'i' }) export class I { @ViewChild([Space.count]) query; }
+`,
+      'globals.ts': `const VALUES = { count: 5, name: 'x', mixed: ['x', 5], names: ['x', 'y'] };
+namespace Space { export const count = 5; export class Child {} }
+enum Names { First = 'x' }
+`,
+    },
+  },
+  {
     name: 'global values of modules',
     changes: [],
     options: { compilerOptions: { allowUmdGlobalAccess: true } },

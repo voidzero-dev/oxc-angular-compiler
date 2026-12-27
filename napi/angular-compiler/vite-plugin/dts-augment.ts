@@ -20,6 +20,7 @@ import {
   extractComponentUrls,
   transformAngularFile,
   type AngularVersion,
+  type OxcError,
   type ResolvedResources,
   type TransformOptions,
 } from '#binding'
@@ -436,11 +437,11 @@ async function augmentTarget(
 }
 
 /**
- * Starts the warning for a value that can't be read and that a `.d.ts` member has. Without its
- * template, a component has no members.
+ * Starts the warning for a value that can't be read and that a `.d.ts` member has, or lacks.
+ * Without its template, a component has no members.
  */
 const UNREAD_MEMBER =
-  /^@(?:(?:Component|Directive)\.(?:template|templateUrl|selector|exportAs|inputs|outputs|standalone|signals|hostDirectives)|Pipe\.(?:name|standalone)|Input|Output)[^ ]*(?: depends on | has a value )|^Could not read what .* in '@NgModule\.(?:declarations|imports|exports)'/s
+  /^@(?:(?:Component|Directive)\.(?:template|templateUrl|selector|exportAs|inputs|outputs|standalone|signals|hostDirectives)|Pipe\.(?:name|standalone)|Input|Output)[^ ]*(?: depends on | has a value )|^Could not read what .* in '@NgModule\..*\nThe declaration file does not list /s
 
 /**
  * The `.d.ts` members of the Angular classes in `source`, compiled as the
@@ -492,17 +493,14 @@ async function compile(
     output = await transformAngularFile(code, source, options, resources)
   }
   // Without a value that can't be read, the class compiles, but its members would be wrong.
+  const text = (error: OxcError) =>
+    error.helpMessage ? `${error.message}\n${error.helpMessage}` : error.message
   const failures = [
-    ...output.errors,
-    ...output.warnings.filter((warning) => UNREAD_MEMBER.test(warning.message)),
+    ...output.errors.map(text),
+    ...output.warnings.map(text).filter((warning) => UNREAD_MEMBER.test(warning)),
   ]
   if (failures.length > 0) {
-    for (const error of failures) {
-      errors.push({
-        file: source,
-        message: error.helpMessage ? `${error.message}\n${error.helpMessage}` : error.message,
-      })
-    }
+    errors.push(...failures.map((message) => ({ file: source, message })))
     return undefined
   }
   return output.dtsDeclarations.map((decl) => ({

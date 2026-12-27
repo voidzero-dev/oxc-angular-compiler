@@ -1223,10 +1223,10 @@ fn unread_message(subject: &str, value: &Value<'_>, consts: &StringConsts<'_>) -
             "{subject} depends on '{name}', which is imported from another module. OXC reads the \
              values of other files only with `resolveImportedValues`."
         ),
-        Unread::Global if name.is_empty() => {
+        Unread::Global | Unread::GlobalMember if name.is_empty() => {
             format!("{subject} depends on a name that is declared outside of the file.")
         }
-        Unread::Global => {
+        Unread::Global | Unread::GlobalMember => {
             format!("{subject} depends on '{name}', which is declared outside of the file.")
         }
         Unread::Limit => format!("{subject} has a value that OXC can't evaluate."),
@@ -4420,7 +4420,7 @@ fn host_directive_class<'a>(
 
 /// `a` and `["b", "c"]` for `a.b['c']`; `None` for any other expression, and
 /// for `a` alone.
-fn member_path<'a>(expr: &'a Expression<'a>) -> Option<(&'a str, std::vec::Vec<&'a str>)> {
+pub(crate) fn member_path<'a>(expr: &Expression<'a>) -> Option<(&'a str, std::vec::Vec<&'a str>)> {
     let mut members = std::vec::Vec::new();
     let mut expr = expr.get_inner_expression();
     loop {

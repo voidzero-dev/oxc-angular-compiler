@@ -729,8 +729,8 @@ adds itself to files it has compiled before.
 
 What `imports` names has to be readable from its source or declaration file.
 Oxc warns about an entry that it can't read, and lists it as one directive. The
-types of an NgModule leave out an entry of its lists that can't be read, with a
-warning, too.
+types of an NgModule list an imported name that can't be read as one class, and
+leave out any other entry that can't be, with a warning, too.
 
 The plugin does **not** generate the base `.d.ts` itself — a declaration
 generator must write them. Like ngtsc, the plugin then adds to each
@@ -855,8 +855,9 @@ await augmentDeclarations({
 ```
 
 The result lists the files it changed (`written`), the ones it paired with a
-source (`matched`), and the compiler errors (`errors`); the declaration file
-of a source with errors is left as it was. A second run changes nothing. With
+source (`matched`), and the compiler errors (`errors`), also for an entry that
+the types of an NgModule leave out; the declaration file of a source with errors
+is left as it was. A second run changes nothing. With
 `tsconfig` and no `sources`, a file that an incremental `tsc` run did not
 write again gets fresh members (a selector held in another file, say), and
 `missing` lists the files `tsc` would write that are not there. With
@@ -1043,6 +1044,16 @@ component, not with the `@defer` block that uses it.
 - Query decorators (ViewChild, ContentChild, etc.)
 - View encapsulation modes
 - Change detection strategies
+
+In full mode the runtime reads `imports`, and it does not see the classes of a list
+that has a `forwardRef` around it (`[forwardRef(() => [A, B])]`). The compiler writes
+code that resolves such a list first, also when another file exports it. It does not
+read the files of all names for this: it misses the list when `imports` names it like
+a class (`imports: [Shared]`). The template then has none of its classes, and there is
+no warning. Write the `forwardRef` around each class (`[forwardRef(() => A),
+forwardRef(() => B)]`), or give the list another name: `shared`, `SHARED`, or one that
+ends in `Imports`, `Components`, `Directives`, `Pipes`, `Modules` or `Declarations`.
+Partial mode reads all names.
 
 Not supported: `foreignImports` (components of other frameworks in a template). It is internal to
 Angular, and the types of `@angular/core` do not have it. A component that uses it is an error.

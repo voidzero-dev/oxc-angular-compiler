@@ -567,6 +567,33 @@ describe('augmentDeclarations with a value that is not known', { timeout: 60_000
   })
 })
 
+describe('augmentDeclarations with a name that can not be read', { timeout: 60_000 }, () => {
+  // What a file of the library or another package has for it is mostly a class.
+  it('lists it as one class', async () => {
+    const dir = mkdtempSync(join(root, 'listed-'))
+    writeFileSync(
+      join(dir, 'a.ts'),
+      `import { NgModule } from '@angular/core'
+import { Unknown } from 'not-installed'
+@NgModule({ imports: [Unknown], exports: [Unknown] }) export class A {}
+`,
+    )
+    mkdirSync(join(dir, 'dist'))
+    writeFileSync(join(dir, 'dist/a.d.ts'), 'export declare class A {\n}\n')
+
+    const result = await augmentDeclarations({
+      declarationDir: 'dist',
+      sources: ['a.ts'],
+      cwd: dir,
+    })
+
+    expect(result.errors).toEqual([])
+    const code = read(join(dir, 'dist/a.d.ts'))
+    expect(code).toContain('import * as i1 from "not-installed";')
+    expect(code).toContain('<A, never, [typeof i1.Unknown], [typeof i1.Unknown]>')
+  })
+})
+
 describe('augmentDeclarations with sources', { timeout: 60_000 }, () => {
   const sources = Object.keys(SOURCES).filter((file) => file.endsWith('.ts'))
 

@@ -112,6 +112,27 @@ impl Inner {
         }
     }
 
+    /// What `module` exports as `path`, a name and its members: a declaration, and the member of it.
+    fn named(
+        &self,
+        from_file: &Path,
+        module: &str,
+        path: &[&str],
+    ) -> Option<(Decl, Option<String>)> {
+        let from_file = self.modules.real_path(&from_file.to_string_lossy());
+        let mut file = self.resolve_types(&from_file, module)?;
+        for (at, name) in path.iter().enumerate() {
+            // Not [`Self::find_export`]: what it has found before comes without the files.
+            let file_id = self.modules.id(&file);
+            if let Some(decl) = self.search_export(file_id, name, 0, &mut Searched::default()) {
+                return Some((decl, path.get(at + 1).map(ToString::to_string)));
+            }
+            // `export * as ns`
+            file = self.namespace_export(&file, name, 0, &mut FxHashSet::default())?;
+        }
+        None
+    }
+
     /// See [`ImportValueResolver::forwarded_lists`].
     pub(in crate::component::cross_file_elision) fn forwarded_lists(
         &self,
@@ -119,19 +140,17 @@ impl Inner {
         module: &str,
         path: &[&str],
     ) -> u8 {
-        let from_file = self.modules.real_path(&from_file.to_string_lossy());
-        let find = || {
-            let mut file = self.resolve_types(&from_file, module)?;
-            for (at, name) in path.iter().enumerate() {
-                if let Some(decl) = self.find_export(&file, name) {
-                    return Some((decl, path.get(at + 1).map(ToString::to_string)));
-                }
-                // `export * as ns`
-                file = self.namespace_export(&file, name, 0, &mut FxHashSet::default())?;
-            }
-            None
-        };
-        let Some(key) = find() else { return 0 };
+        let (key, values, read) = self.recorded(|| self.named(from_file, module, path));
+        // The component doesn't depend on the file of a class, nor on what can have no `forwardRef`.
+        if let Some((decl, member)) = &key
+            && (self.modules.is_declaration(self.modules.id(&decl.file))
+                || member.is_none() && self.declares_class(decl))
+        {
+            return 0;
+        }
+        self.value_dependencies.borrow_mut().extend(values);
+        self.resolved_files.borrow_mut().extend(&read);
+        let Some(key) = key else { return 0 };
         if let Some(known) = self.scope.forwarded_lists.borrow().get(&key) {
             return *known;
         }
@@ -149,6 +168,13 @@ impl Inner {
         let lists = lists.unwrap_or_default();
         self.scope.forwarded_lists.borrow_mut().insert(key, lists);
         lists
+    }
+
+    /// Whether `decl` is a class.
+    fn declares_class(&self, decl: &Decl) -> bool {
+        self.parsed_file(&decl.file).is_some_and(|file| {
+            file.with(|_, program, _| find_class(program, &decl.name).is_some())
+        })
     }
 
     /// See [`ImportValueResolver::import_failure`].

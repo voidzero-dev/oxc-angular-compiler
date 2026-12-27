@@ -37,8 +37,9 @@ use crate::component::metadata::{
     ScopeClass, ScopeClassUse, ScopeEntry, ScopeKind, ScopedComponent, WrittenName,
 };
 use crate::directive::{
-    Evaluator, ForeignRef, RefKind, StringConsts, Value, angular_decorator_config, config_property,
-    declared_bindings, evaluate_string_value, find_angular_class_decorator, try_unwrap_forward_ref,
+    AliasTarget, Evaluator, ForeignRef, RefKind, StringConsts, Value, angular_decorator_config,
+    config_property, declared_bindings, evaluate_string_value, find_angular_class_decorator,
+    try_unwrap_forward_ref,
 };
 use crate::ng_module::module_with_providers::{
     Answer, MwpInit, MwpModule, MwpRead, MwpType, NamedClass, OutsideCall, Question, Use,
@@ -1883,6 +1884,12 @@ pub(super) fn collect_file_exports(program: &Program<'_>) -> FileExports {
             Declaration::FunctionDeclaration(function) => {
                 names.extend(function.id.as_ref().map(|id| id.name.into_string()));
             }
+            // `import X = ns.A`
+            Declaration::TSImportEqualsDeclaration(alias)
+                if !alias.import_kind.is_type() && !alias.module_reference.is_external() =>
+            {
+                names.push(alias.id.name.into_string());
+            }
             _ => {}
         }
         for name in &names {
@@ -2078,6 +2085,11 @@ fn read_declared<'a>(
         let is_array = matches!(evaluated(init), Expression::ArrayExpression(_))
             || matches!(Evaluator::new(consts).evaluate(init), Value::Array(_));
         return Some(Declared::List { refs, is_array });
+    }
+    // `export import X = ns.A`
+    if let Some(AliasTarget::Entity(path)) = consts.scope().alias(&decl.name) {
+        let refs = named_refs(&path, consts, &decl.file)?;
+        return Some(Declared::List { refs, is_array: false });
     }
     // `declare const X: readonly [typeof A, typeof B]`, as a declaration file
     // writes a list.
@@ -2473,17 +2485,38 @@ fn evaluated_refs<'a>(
             for key in path {
                 value = &value.prop(key)?.value;
             }
-            let mut refs = Vec::new();
-            value_refs(value, file, pos, &mut refs)?;
-            // `X.a`, a member of an import that may be an object, is no reference to a class.
-            let is_known = |raw: &RawRef| {
-                raw.namespace.as_ref().is_none_or(|object| {
-                    consts.scope().import(object).is_some_and(|import| import.imported.is_none())
-                })
-            };
-            refs.iter().all(is_known).then_some(refs)
+            known_refs(value, consts, file, pos)
         },
     )
+}
+
+/// [`evaluated_refs`] of `path`, a name and its members.
+fn named_refs<'a>(path: &[&'a str], consts: &StringConsts<'a>, file: &str) -> Option<Vec<RawRef>> {
+    let (name, members) = path.split_first()?;
+    [Evaluator::this_file(consts), Evaluator::with_forward_refs(consts)].iter().find_map(
+        |evaluator| {
+            let value = evaluator.follow(evaluator.evaluate_name(name), members.iter().copied());
+            known_refs(&value, consts, file, 0)
+        },
+    )
+}
+
+/// The references `value`, of an expression at `pos`, holds, when each is one to a class.
+fn known_refs(
+    value: &Value<'_>,
+    consts: &StringConsts<'_>,
+    file: &str,
+    pos: u32,
+) -> Option<Vec<RawRef>> {
+    let mut refs = Vec::new();
+    value_refs(value, file, pos, &mut refs)?;
+    // `X.a`, a member of an import that may be an object, is no reference to a class.
+    let is_known = |raw: &RawRef| {
+        raw.namespace.as_ref().is_none_or(|object| {
+            consts.scope().import(object).is_some_and(|import| import.imported.is_none())
+        })
+    };
+    refs.iter().all(is_known).then_some(refs)
 }
 
 /// Collect the references `value`, of an expression at `pos`, holds into `out`, like

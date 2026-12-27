@@ -61,7 +61,7 @@ pub(crate) use decorator::{
     injectable_requires_valid_ctor,
 };
 pub(crate) use decorator::{
-    class_decorator_config, config_options, config_property, extract_control_create,
+    class_decorator_config, config_options, config_property, extract_control_create, member_path,
     merge_by_class_property, merged_namespace_scopes, parse_decorator_io, reflected_method,
     value_error,
 };
@@ -72,9 +72,9 @@ pub(crate) use evaluator::ForeignRef;
 pub(crate) use evaluator::run_time;
 #[cfg(feature = "cross_file_elision")]
 pub(crate) use evaluator::{
-    Budget, ImportValueResolver, MAX_DEPTH, binary as binary_operation, es_global_function_param,
-    imported_transform_type, is_es_global, to_js_string as primitive_to_string,
-    unary as unary_operation,
+    AliasTarget, Budget, ImportValueResolver, MAX_DEPTH, binary as binary_operation,
+    es_global_function_param, imported_transform_type, is_es_global,
+    to_js_string as primitive_to_string, unary as unary_operation,
 };
 #[cfg(feature = "cross_file_elision")]
 pub use evaluator::{

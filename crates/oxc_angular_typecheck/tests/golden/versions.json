@@ -5698,6 +5698,28 @@
    ]
  },
  {
+  "name": "queries for members of global values",
+  "changes": [],
+  "tsconfig": "{\"compilerOptions\":{\"target\":\"es2022\",\"module\":\"es2022\",\"moduleResolution\":\"bundler\",\"strict\":true,\"noLib\":true,\"experimentalDecorators\":true,\"types\":[]},\"angularCompilerOptions\":{\"strictTemplates\":true},\"files\":[\"lib.d.ts\",\"main.ts\",\"globals.ts\"]}",
+  "files": [
+   ["main.ts","// @ts-nocheck\nimport { ContentChildren, Directive, ViewChild } from '@angular/core';\n@Directive({ selector: 'a' }) export class A { @ViewChild(VALUES.count) query; }\n@Directive({ selector: 'b' }) export class B { @ViewChild(VALUES.name) query; }\n@Directive({ selector: 'c' }) export class C { @ContentChildren(VALUES.mixed) query; }\n@Directive({ selector: 'd' }) export class D { @ContentChildren(VALUES.names) query; }\n@Directive({ selector: 'e' }) export class E { @ViewChild(VALUES.mixed[1]) query; }\n@Directive({ selector: 'f' }) export class F { @ViewChild(Space.count) query; }\n@Directive({ selector: 'g' }) export class G { @ViewChild(Space.Child) query; }\n@Directive({ selector: 'h' }) export class H { @ViewChild(Names.First) query; }\n@Directive({ selector: 'i' }) export class I { @ViewChild([Space.count]) query; }\n"],
+   ["globals.ts","const VALUES = { count: 5, name: 'x', mixed: ['x', 5], names: ['x', 'y'] };\nnamespace Space { export const count = 5; export class Child {} }\nenum Names { First = 'x' }\n"]
+  ],
+  "reports": [
+    {
+     "from": "19.0.5",
+     "to": "22.3.4",
+     "diagnostics": [
+      {"code":"NG1010","category":"Error","file":"/main.ts","span":[144,12],"message":"@ViewChild predicate cannot be interpreted\n  Value is of type 'number'."},
+      {"code":"NG1010","category":"Error","file":"/main.ts","span":[311,12],"message":"Failed to resolve @ContentChildren predicate at position 1 to a string\n  Value is of type 'number'."},
+      {"code":"NG1010","category":"Error","file":"/main.ts","span":[479,15],"message":"@ViewChild predicate cannot be interpreted\n  Value is of type 'number'."},
+      {"code":"NG1010","category":"Error","file":"/main.ts","span":[723,11],"message":"@ViewChild predicate cannot be interpreted\n  Value is of type 'Names'."},
+      {"code":"NG1010","category":"Error","file":"/main.ts","span":[803,13],"message":"Failed to resolve @ViewChild predicate at position 0 to a string\n  Value could not be determined statically.","related":[{"code":0,"category":"Message","file":"/main.ts","span":[804,11],"message":"Unable to evaluate statically."}]}
+     ]
+    }
+   ]
+ },
+ {
   "name": "global values of modules",
   "changes": [],
   "tsconfig": "{\"compilerOptions\":{\"target\":\"es2022\",\"module\":\"es2022\",\"moduleResolution\":\"bundler\",\"strict\":true,\"noLib\":true,\"experimentalDecorators\":true,\"types\":[],\"allowUmdGlobalAccess\":true},\"angularCompilerOptions\":{\"strictTemplates\":true},\"files\":[\"lib.d.ts\",\"main.ts\",\"module.d.ts\",\"named.d.ts\"]}",

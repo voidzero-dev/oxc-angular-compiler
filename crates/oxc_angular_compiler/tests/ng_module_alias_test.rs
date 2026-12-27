@@ -60,12 +60,27 @@ const five = one;
 export default five;
 ";
 
+/// Other names that only TypeScript has: `import X = ns.A`.
+const Z: &str = r"import * as x from './x';
+import { inner } from './index';
+export import Alias = x.Cc;
+export import AliasMod = x.Mod;
+export import AliasOne = x.one;
+export import Nested = inner.Cc;
+import Own = x.Cc;
+export { Own as RenamedAlias };
+export const viaOwn = Own;
+export const ownList = [Own, x.Mod];
+";
+
 const HEAD: &str = r"import { NgModule } from '@angular/core';
 import { LEGACY, MatButtonModule, MatSpinner } from 'mat';
 import { Renamed, forwarded, get, lists, module, o, one, spinner, two } from './x';
 import * as x from './x';
 import five, { four, three } from './y';
 import * as y from './y';
+import { Alias, AliasMod, AliasOne, Nested, RenamedAlias, ownList, viaOwn } from './index';
+import * as z from './z';
 ";
 
 fn write(dir: &TempDir, name: &str, text: &str) -> std::path::PathBuf {
@@ -81,6 +96,8 @@ fn project() -> TempDir {
     write(&dir, "node_modules/mat/index.d.ts", MAT);
     write(&dir, "src/x.ts", X);
     write(&dir, "src/y.ts", Y);
+    write(&dir, "src/z.ts", Z);
+    write(&dir, "src/index.ts", "export * as inner from './x';\nexport * from './z';\n");
     dir
 }
 
@@ -117,7 +134,7 @@ fn namespace_imports(code: &str) -> Vec<(String, String)> {
 
 /// `imports: list` of an NgModule after `consts`: what full and partial compilation write, and the
 /// `.d.ts`.
-const LISTS: [(&str, &str, &str, &str); 27] = [
+const LISTS: [(&str, &str, &str, &str); 34] = [
     ("", "[MatSpinner]", "[MatSpinner]", "[typeofi1.MatProgressSpinner]"),
     (
         "const LIST = [MatSpinner, MatButtonModule];",
@@ -195,6 +212,13 @@ const LISTS: [(&str, &str, &str, &str); 27] = [
     ("function own() { return one; }", "[own()]", "[one]", "[typeofi1.Cc]"),
     ("", "[module.forRoot()]", "[./x#Mod]", "[typeofi1.Mod]"),
     ("const LIST = [x.module.forRoot()];", "[LIST]", "[./x#Mod]", "[typeofi1.Mod]"),
+    ("", "[Alias, AliasOne]", "[Alias,AliasOne]", "[typeofi1.Cc,typeofi1.Cc]"),
+    ("", "[Nested, RenamedAlias]", "[Nested,RenamedAlias]", "[typeofi1.Cc,typeofi1.Cc]"),
+    ("", "[viaOwn]", "[viaOwn]", "[typeofi1.Cc]"),
+    ("", "[z.Alias, z.viaOwn]", "[./x#Cc,./x#Cc]", "[typeofi1.Cc,typeofi1.Cc]"),
+    ("", "[ownList]", "[./x#Cc,./x#Mod]", "[typeofi1.Cc,typeofi1.Mod]"),
+    ("const LIST = [Alias];", "[LIST]", "[Alias]", "[typeofi1.Cc]"),
+    ("", "[AliasMod.forRoot()]", "[./x#Mod]", "[typeofi1.Mod]"),
 ];
 
 #[test]
@@ -275,5 +299,60 @@ fn an_entry_that_cannot_be_read_is_a_warning_in_partial_mode() {
         assert_eq!(compile(consts, fields, CompilationMode::Partial), expected, "{fields}");
         // The runtime reads the lists of an application.
         assert_eq!(compile(consts, fields, CompilationMode::Full), [""; 0], "{fields}");
+    }
+}
+
+/// What is listed as one class can well be right. Only what is left out makes the declaration file
+/// of a library wrong in any case.
+#[test]
+fn the_warning_tells_whether_the_entry_is_listed() {
+    let dir = project();
+    let is_listed = "The declaration file lists it as one class.";
+    let is_left_out = "The declaration file does not list the classes that it gives.";
+    for (imports, help, types) in [
+        ("[Unknown]", is_listed, "[typeofi1.Unknown]"),
+        ("[Renamed]", is_listed, "[typeofi1.Other]"),
+        ("[Default]", is_listed, "[typeofi1.default]"),
+        ("[forwardRef(() => Unknown)]", is_listed, "[typeofi1.Unknown]"),
+        ("[Unknown.forRoot()]", is_listed, "[typeofi1.Unknown]"),
+        ("Unknown", is_left_out, "never"),
+        ("[...Unknown]", is_left_out, "never"),
+        ("[Unknown.a]", is_left_out, "never"),
+        ("[ns.Unknown]", is_left_out, "never"),
+        // No declaration file has this constant.
+        ("[LIST]", is_left_out, "[typeofLIST]"),
+    ] {
+        let source = format!(
+            "import {{ NgModule, forwardRef }} from '@angular/core';\nimport Default, {{ Unknown, \
+             Other as Renamed }} from 'not-installed';\nimport * as ns from \
+             'not-installed';\nconst LIST = [Unknown];\n@NgModule({{ imports: {imports} }}) export \
+             class M {{}}\n"
+        );
+        let result =
+            transform(&write(&dir, "src/m.ts", &source), &source, CompilationMode::Partial);
+        let [warning] = &result.diagnostics[..] else { panic!("{:?}", result.diagnostics) };
+        assert_eq!(warning.help.as_deref(), Some(help), "{imports}");
+        let [members] = &result.dts_declarations[..] else { panic!("{imports}") };
+        let found = list(&members.members, "ɵɵNgModuleDeclaration<M,never,", ",never>", &[]);
+        assert_eq!(found, types, "{imports}");
+    }
+}
+
+/// A path is no URL: TypeScript finds the file.
+#[test]
+fn a_path_can_have_a_number_sign() {
+    let dir = project();
+    for name in ["#in/x", "x#y", "x#", "a#b/x#y"] {
+        write(&dir, &format!("src/{name}.ts"), X);
+        let source = format!(
+            "import {{ NgModule }} from '@angular/core';\nimport {{ Cc, two }} from \
+             './{name}';\n@NgModule({{ imports: [Cc, two] }}) export class M {{}}\n"
+        );
+        let result =
+            transform(&write(&dir, "src/m.ts", &source), &source, CompilationMode::Partial);
+        assert!(result.diagnostics.is_empty(), "{name}: {:?}", result.diagnostics);
+        let [members] = &result.dts_declarations[..] else { panic!("{name}") };
+        let found = list(&members.members, "ɵɵNgModuleDeclaration<M,never,", ",never>", &[]);
+        assert_eq!(found, "[typeofi1.Cc,typeofi1.Cc]", "{name}");
     }
 }
