@@ -1565,8 +1565,6 @@ struct JitClassInfo {
     is_exported: bool,
     /// Whether the class is export default.
     is_default_export: bool,
-    /// Whether the class is abstract.
-    is_abstract: bool,
     /// Constructor parameter info for ctorParameters; `None` when the class
     /// has no constructor implementation.
     ctor_params: Option<std::vec::Vec<JitCtorParam>>,
@@ -4892,7 +4890,6 @@ fn collect_jit_class_info<'a>(
         class_body_end: class.body.span.end,
         is_exported,
         is_default_export,
-        is_abstract: class.r#abstract,
         ctor_params: None,
         member_decorators: std::vec::Vec::new(),
         all_class_decorator_texts,
@@ -5062,26 +5059,12 @@ fn jit_class_edits(
         edits.extend(reads.map(|read| Edit::replace(read.start, read.end, alias.name.clone())));
     }
 
-    // For abstract classes, strip the `abstract` keyword — class expressions
-    // can't be abstract. Searching past the decorators matters: `class_start`
-    // is the first decorator's `@`, so a raw `find("class")` could land inside
-    // a decorator's own text (e.g. `@my.class(...)`).
-    if jit_info.restructure && jit_info.is_abstract {
-        let search_from = jit_info
-            .all_class_decorator_spans
-            .iter()
-            .map(|span| span.end as usize)
-            .max()
-            .unwrap_or(jit_info.class_start as usize);
-        if let Some(offset) = source[search_from..].find("abstract")
-            && let Some(class_offset) = source[search_from..].find("class")
-            && offset < class_offset
-        {
-            edits.push(Edit::delete(
-                (search_from + offset) as u32,
-                (search_from + offset + "abstract".len()) as u32,
-            ));
-        }
+    // For abstract classes, strip the `abstract` keyword: class expressions
+    // can't be abstract.
+    if jit_info.restructure
+        && let Some(keyword) = abstract_keyword(source, class)
+    {
+        edits.push(Edit::delete(keyword.start, keyword.end));
     }
 
     if !class_statics.is_empty() {
@@ -5179,6 +5162,25 @@ fn jit_class_edits(
 
     if after_class != "\n" {
         edits.push(Edit::insert(jit_info.class_body_end, after_class));
+    }
+}
+
+/// The `abstract` of `class`. The tree has no node for it: it is one of the
+/// modifiers between the last decorator and `class`, where only comments can
+/// stand too, which can hold any of these words.
+fn abstract_keyword(source: &str, class: &oxc_ast::ast::Class<'_>) -> Option<Span> {
+    if !class.r#abstract {
+        return None;
+    }
+    let mut start = class.decorators.last().map_or(class.span.start, |last| last.span.end) as usize;
+    loop {
+        start = crate::directive::skip_trivia(source, start);
+        let word = source[start..].bytes().take_while(u8::is_ascii_alphabetic).count();
+        match &source[start..start + word] {
+            "abstract" => return Some(Span::new(start as u32, (start + word) as u32)),
+            "class" | "" => return None,
+            _ => start += word,
+        }
     }
 }
 
