@@ -3996,7 +3996,8 @@ fn host_metadata_error<'a>(
     };
     let errors = host_binding_errors(allocator, &entries, angular_version);
     let first = errors.first()?;
-    let span = host_error_span(first, expr);
+    let is_at_string = angular_version.is_none_or(|v| v.reports_host_errors_at_strings());
+    let span = if is_at_string { host_error_span(first, expr) } else { expr.span() };
     // The parser is told that the text is at the start of the `host` value.
     let (line, column) = consts.lines().line_and_column(expr.span().start);
     let misplaces_position = angular_version.is_some_and(|v| v.misplaces_host_binding_positions());
