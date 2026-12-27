@@ -143,8 +143,9 @@ what a decorator lists comes from another file:
   has one with an error in a field, like `@Directive({ selector: unknown })`. Its own file has
   that error;
 - NG2011 (a class in the `imports` of a component is not standalone) and NG2012 (it is
-  none that can be imported). The first one tells which NgModule declares the class, and
-  any file of the program can be that one;
+  none that can be imported, or has `jit: true`). The first one tells which NgModule
+  declares the class, and any file of the program can be that one. The second one needs the
+  file of each class that a component imports, which would make a build a good deal slower;
 - NG6002 and NG6003 for an NgModule that imports or exports itself through other files;
 - NG6004 (an NgModule exports a component, directive or pipe that it neither declares nor
   imports);
