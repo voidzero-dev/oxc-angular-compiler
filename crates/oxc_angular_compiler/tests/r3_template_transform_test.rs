@@ -1229,6 +1229,13 @@ mod events {
                 r#"<div [(prop)]="a; b"></div>"#,
                 r#"<div [id]="a; b"></div><div [(prop)]="a + b"></div>"#,
                 r#"<div *id="a +"></div><div [(prop)]="a + b"></div>"#,
+                r#"@if (a b) { <div [(prop)]="a + b"></div> }"#,
+                r#"@if (a) {} @else if (a b) {} <div [(prop)]="a + b"></div>"#,
+                r#"@for (x of a b; track x) {} <div [(prop)]="a + b"></div>"#,
+                r#"@for (x of a; track a b) {} <div [(prop)]="a + b"></div>"#,
+                r#"@switch (a b) { @case (1) {} } <div [(prop)]="a + b"></div>"#,
+                r#"@switch (a) { @case (a b) {} } <div [(prop)]="a + b"></div>"#,
+                r#"@defer (when a b) {} <div [(prop)]="a + b"></div>"#,
             ] {
                 let errors = get_transform_errors_with_version(html, version);
                 assert_eq!(errors.len(), count, "{html} in {version:?}: {errors:?}");

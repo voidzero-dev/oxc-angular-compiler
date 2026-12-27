@@ -3042,7 +3042,7 @@ impl<'a> HtmlToR3Transform<'a> {
         );
 
         for error in main_params.expression_errors {
-            self.report_binding_error(&error.msg, error.span);
+            self.report_parameter_error(&error.msg, error.span);
         }
         errors.extend(main_params.errors.into_iter().map(|error| (error.msg, error.span)));
 
@@ -3088,7 +3088,7 @@ impl<'a> HtmlToR3Transform<'a> {
                     );
 
                     for error in params.expression_errors {
-                        self.report_binding_error(&error.msg, error.span);
+                        self.report_parameter_error(&error.msg, error.span);
                     }
                     errors.extend(params.errors.into_iter().map(|error| (error.msg, error.span)));
 
@@ -3191,7 +3191,7 @@ impl<'a> HtmlToR3Transform<'a> {
         let expression_parse_failed = params.expression_parse_failed;
 
         for error in params.expression_errors {
-            self.report_binding_error(&error.msg, error.span);
+            self.report_parameter_error(&error.msg, error.span);
         }
         let mut errors: BlockErrors =
             params.errors.into_iter().map(|error| (error.msg, error.span)).collect();
@@ -3616,7 +3616,7 @@ impl<'a> HtmlToR3Transform<'a> {
             );
             errors.extend(params.errors.into_iter().map(|e| (e.msg, e.span)));
             for error in params.expression_errors {
-                self.report_binding_error(&error.msg, error.span);
+                self.report_parameter_error(&error.msg, error.span);
             }
 
             let children = self.visit_children(&connected.children);
@@ -3821,7 +3821,7 @@ impl<'a> HtmlToR3Transform<'a> {
         );
 
         for error in trigger_result.expression_errors {
-            self.report_binding_error(&error.msg, error.span);
+            self.report_parameter_error(&error.msg, error.span);
         }
         errors.extend(trigger_result.errors.into_iter().map(|error| (error.msg, error.span)));
 
@@ -5515,6 +5515,12 @@ impl<'a> HtmlToR3Transform<'a> {
     /// Reports an error that Angular's binding parser reports (see `binding_errors`).
     fn report_binding_error(&mut self, msg: &str, span: Span) {
         self.binding_errors.push(self.error(msg, span));
+    }
+
+    /// Reports an error of the expression parser in a parameter of a block.
+    fn report_parameter_error(&mut self, msg: &str, span: Span) {
+        self.has_expression_errors = true;
+        self.report_binding_error(msg, span);
     }
 
     /// Reports the errors of a block, once its children are visited.
