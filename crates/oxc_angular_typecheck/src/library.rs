@@ -175,8 +175,9 @@ impl Targets<'_> {
         match condition {
             "import" => IMPORT,
             "require" => REQUIRE,
+            "default" => IMPORT | REQUIRE,
             // See `package_json_for`.
-            "default" | "types@*" => IMPORT | REQUIRE,
+            _ if condition.starts_with("types@*") => IMPORT | REQUIRE,
             _ if self.conditions.iter().any(|it| it == condition) => IMPORT | REQUIRE,
             _ => 0,
         }
@@ -294,10 +295,11 @@ fn package_json_for(version: &str, mut text: String) -> String {
     if has_conditions {
         let mut parts = text.split("\"types@");
         let mut written = parts.next().unwrap_or_default().to_string();
-        for part in parts {
+        for (index, part) in parts.enumerate() {
             let (range, rest) = part.split_once('"').unwrap_or((part, ""));
             let range = if is_for(range) { "*" } else { "<0" };
-            written.extend(["\"types@", range, "\"", rest]);
+            // Each keeps a name of its own: of two that are for the version, the first one counts.
+            written.push_str(&format!("\"types@{range}{:index$}\"{rest}", ""));
         }
         text = written;
     }
@@ -510,8 +512,13 @@ interface Array<T> {
         let text = r#"{ "exports": { "types@<5.7": "a", "types@>=5.7": "b", "types": "c" } }"#;
         assert_eq!(
             package_json_for("5.6.3", text.to_string()),
-            r#"{ "exports": { "types@*": "a", "types@<0": "b", "types": "c" } }"#
+            r#"{ "exports": { "types@*": "a", "types@<0 ": "b", "types": "c" } }"#
         );
+        // The first one that is for the version counts.
+        let text = r#"{ "exports": { "types@>=5.0": "a", "types@>=5.6": "b" } }"#;
+        let text = package_json_for("5.7.3", text.to_string());
+        let exports = tsrs_module::packagejson::parse(&text).unwrap().exports;
+        assert_eq!(exports.as_object().values().next().unwrap().as_string(), "a");
         for text in [r#"{ "types": "a" }"#, r#"{ "typesVersions": 1 }"#, r#""typesVersions""#] {
             assert_eq!(package_json_for("5.6.3", text.to_string()), text);
         }
