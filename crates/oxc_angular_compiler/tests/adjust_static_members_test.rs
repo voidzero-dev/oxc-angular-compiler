@@ -432,3 +432,25 @@ export { ClipboardModule };
         &[],
     );
 }
+
+/// A comment before the value of a static member marks it as free of side effects, unless it is
+/// only the text of a string or of a `//` comment.
+#[test]
+fn reads_the_comments_before_a_static_value() {
+    for before in
+        ["/* @pureOrBreakMyCode */", "/* @pureOrBreakMyCode */ /* b */", "/*#__PURE__*/\n"]
+    {
+        let class = format!("class A {{ static x = {before} f(); static ɵfac = 1 }}");
+        test_wrap_static(&class, &["/* @__PURE__ */ (() =>"], &[]);
+    }
+    for (first, before) in [
+        ("1", "/* b */"),
+        ("'/* @pureOrBreakMyCode '", "// */\n"),
+        ("/* @__PURE__ */ 1", "// */\n"),
+        ("1", "// @pureOrBreakMyCode\n"),
+    ] {
+        test_no_change(&format!(
+            "class A {{ static y = {first}; static x = {before} f(); static ɵfac = 1 }}"
+        ));
+    }
+}

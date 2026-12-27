@@ -53,7 +53,7 @@ use adjust_static_members::adjust_static_members;
 use adjust_typescript_enums::adjust_typescript_enums;
 use elide_metadata::is_metadata_call;
 use mark_top_level_pure::{is_markable_call, is_side_effect_free_constructor};
-use purity::has_pure_comment;
+use purity::SourceText;
 
 use crate::output::source_map::{EmittedCode, MapFiles, Mark, MarkTokens, SourcePositions};
 use crate::util::{is_line_break, plain_run};
@@ -165,7 +165,7 @@ pub fn optimize(
 
     let sourcemap = options.sourcemap;
     let mut optimizer = Optimizer {
-        source: code,
+        source: SourceText { text: code, comments: &parser_result.program.comments },
         options,
         edits: Vec::new(),
         function_depth: 0,
@@ -187,7 +187,7 @@ pub fn optimize(
 
 /// Collects the edits of all enabled transformations in one walk over the program.
 struct Optimizer<'s> {
-    source: &'s str,
+    source: SourceText<'s>,
     options: OptimizeOptions,
     edits: Vec<Edit>,
     /// Number of functions around the current node.
@@ -203,7 +203,7 @@ impl Optimizer<'_> {
     /// The body of the program, a function or a block.
     fn adjust_statements(&mut self, statements: &[Statement<'_>]) {
         if self.options.adjust_enums {
-            adjust_typescript_enums(statements, self.source, &mut self.edits);
+            adjust_typescript_enums(statements, self.source.text, &mut self.edits);
         }
         if self.options.wrap_static_members {
             adjust_static_members(
@@ -226,7 +226,7 @@ impl Optimizer<'_> {
         let marked = self.edits.last().is_some_and(|edit| {
             edit.start == position && edit.end == position && edit.priority == 0
         });
-        if !marked && !has_pure_comment(self.source, position) {
+        if !marked && !self.source.has_pure_comment(position) {
             self.edits.push(Edit::insert(position, annotation.to_string()));
         }
     }

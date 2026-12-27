@@ -337,3 +337,31 @@ fn test_annotates_injection_token() {
 
     test_mark_pure(input, &["/* @__PURE__ */ new InjectionToken"], &[]);
 }
+
+/// Only a comment right before a call marks it, and only a real one: the text of a string, of a
+/// `//` comment or of code between two comments is none.
+#[test]
+fn reads_the_comment_before_a_call() {
+    let optimized = |input: &str| {
+        let options = OptimizeOptions { mark_pure: true, ..OptimizeOptions::default() };
+        optimize(&Allocator::default(), input, "test.js", options).code
+    };
+    for marked in [
+        "var a = /* @__PURE__ */ f();",
+        "var a = /*#__PURE__*/\n f();",
+        "var a = /* b */ /* @__PURE__ */ f();",
+        "var a = // b\n /* c // @__PURE__ */ f();",
+    ] {
+        assert_eq!(optimized(marked), marked);
+    }
+    for (before, call) in [
+        ("var a = /* @__PURE__ */ f(); var b = // c */\n ", "g();"),
+        ("var a = ['/* @__PURE__ '], b = // */\n ", "g();"),
+        ("var a = /* @__PURE__ */ f, b = ", "g();"),
+        ("var a = /* @__PURE__ */ /* b */ ", "f();"),
+        ("var a = // @__PURE__\n ", "f();"),
+    ] {
+        let expected = format!("{before}/* @__PURE__ */ {call}");
+        assert_eq!(optimized(&format!("{before}{call}")), expected);
+    }
+}

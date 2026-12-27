@@ -52,9 +52,7 @@ use oxc_span::GetSpan;
 
 use super::{
     Edit, PURE_ANNOTATION,
-    purity::{
-        has_static_pure_comment, is_pure_member_key, is_pure_static_value, is_pure_superclass,
-    },
+    purity::{SourceText, is_pure_member_key, is_pure_static_value, is_pure_superclass},
 };
 
 /// Angular static fields that should trigger wrapping in a pure IIFE.
@@ -95,7 +93,7 @@ struct DeclaredClass<'a> {
 /// without side effects.
 pub(super) fn adjust_static_members(
     statements: &[Statement<'_>],
-    source: &str,
+    source: SourceText<'_>,
     wrap_decorators: bool,
     edits: &mut Vec<Edit>,
 ) {
@@ -186,7 +184,7 @@ struct ClassSiblings {
 fn class_siblings(
     statements: &[Statement<'_>],
     class_name: &str,
-    source: &str,
+    source: SourceText<'_>,
     wrap_decorators: bool,
     edits: &mut Vec<Edit>,
 ) -> ClassSiblings {
@@ -249,7 +247,7 @@ fn is_decorator_metadata(name: &str, value: &Expression<'_>) -> bool {
 fn wrap_class(
     declared: &DeclaredClass<'_>,
     siblings_end: Option<u32>,
-    source: &str,
+    source: SourceText<'_>,
     edits: &mut Vec<Edit>,
 ) {
     let name = declared.name;
@@ -265,7 +263,8 @@ fn wrap_class(
 
     let end = siblings_end.unwrap_or(declared.end);
     // a variable statement keeps its own `;` inside the arrow function
-    let separator = if is_variable && !source[..end as usize].ends_with(';') { ";" } else { "" };
+    let separator =
+        if is_variable && !source.text[..end as usize].ends_with(';') { ";" } else { "" };
     let export = if declared.kind == DeclarationKind::DefaultExport {
         format!("\nexport {{ {name} as default }};")
     } else {
@@ -282,9 +281,9 @@ fn wrap_class(
 /// `this.<name> = …` holding an Angular definition or a value without side effects. Private and computed static
 /// fields and other static blocks are not wrapped. Unlike the CLI, an impure superclass or computed key also keeps
 /// the class out: both run when the class is defined, and the pure wrapper would let them be dropped.
-fn class_static_members_wrappable(class: &Class<'_>, source: &str) -> Option<bool> {
+fn class_static_members_wrappable(class: &Class<'_>, source: SourceText<'_>) -> Option<bool> {
     if class.heritage.as_ref().is_some_and(|h| {
-        !has_static_pure_comment(source, h.expression.span().start)
+        !source.has_static_pure_comment(h.expression.span().start)
             && !is_pure_superclass(&h.expression)
     }) {
         return None;
@@ -354,9 +353,9 @@ fn class_static_members_wrappable(class: &Class<'_>, source: &str) -> Option<boo
 }
 
 /// The Angular CLI's `canWrapProperty`: an Angular definition, a value marked pure, or a pure expression
-fn can_wrap_property(name: &str, value: &Expression<'_>, source: &str) -> bool {
+fn can_wrap_property(name: &str, value: &Expression<'_>, source: SourceText<'_>) -> bool {
     ANGULAR_STATICS_TO_WRAP.contains(&name)
-        || has_static_pure_comment(source, value.span().start)
+        || source.has_static_pure_comment(value.span().start)
         || is_pure_static_value(value)
 }
 
