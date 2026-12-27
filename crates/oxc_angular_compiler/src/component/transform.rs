@@ -1403,6 +1403,67 @@ fn find_last_import_end(program_body: &[Statement<'_>]) -> Option<usize> {
     last_import_end.map(|pos| pos as usize)
 }
 
+/// Where the code goes that is added below the imports of a file.
+struct AfterImports {
+    position: u32,
+    /// Whether the code would be on the line of the last import, which has no
+    /// `;`, or in the comment behind it.
+    needs_line_break: bool,
+}
+
+impl AfterImports {
+    /// Below the line of the last import, which ends at `import_end`: the
+    /// comments behind an import stay with it, as TypeScript prints them.
+    /// The position is in none of the `import_edits`, which can remove the
+    /// line breaks after an import too.
+    #[expect(clippy::cast_possible_truncation, reason = "a source is under 4 GiB")]
+    fn new(source: &str, import_end: Option<usize>, import_edits: &[Edit]) -> Self {
+        let Some(import_end) = import_end else {
+            return Self { position: 0, needs_line_break: false };
+        };
+        let past_blank = |at: usize| {
+            let rest = &source[at..];
+            at + rest.len() - rest.trim_start_matches([' ', '\t']).len()
+        };
+        let first = past_blank(import_end);
+        let mut position = first;
+        let needs_line_break = loop {
+            let rest = &source[position..];
+            let mut chars = rest.chars();
+            if rest.is_empty() {
+                break position > first || !source[..import_end].ends_with(';');
+            } else if let Some(ch @ ('\n' | '\r' | '\u{2028}' | '\u{2029}')) = chars.next() {
+                let is_pair = ch == '\r' && chars.next() == Some('\n');
+                position += ch.len_utf8() + usize::from(is_pair);
+                break false;
+            } else if rest.starts_with("//") {
+                position += rest.find(['\n', '\r', '\u{2028}', '\u{2029}']).unwrap_or(rest.len());
+            } else if let Some(comment) = rest.strip_prefix("/*") {
+                position += comment.find("*/").map_or(rest.len(), |end| end + 4);
+                position = past_blank(position);
+            } else {
+                // Another statement on the line: a comment ahead of it is its own.
+                position = first;
+                break !source[..import_end].ends_with(';');
+            }
+        };
+        let mut position = position as u32;
+        // The edits are in ascending order, and none is in another.
+        for edit in import_edits {
+            if edit.start < position && edit.end > position {
+                position = edit.end;
+            }
+        }
+        Self { position, needs_line_break }
+    }
+
+    /// The edit that writes `code` there.
+    fn insert(&self, code: String) -> Edit {
+        let needs_line_break = self.needs_line_break && !code.is_empty();
+        Edit::insert(self.position, if needs_line_break { format!("\n{code}") } else { code })
+    }
+}
+
 /// Emits code of a class that has nothing from a template.
 struct ClassEmitter(JsEmitter);
 
@@ -5691,30 +5752,8 @@ fn transform_angular_file_jit(
 
     // Insert additional imports after the last existing import
     let ns_insert_pos = find_last_import_end(&parser_ret.program.body);
-    if let Some(insert_pos) = ns_insert_pos {
-        let bytes = source.as_bytes();
-        let mut actual_pos = insert_pos;
-        while actual_pos < bytes.len() {
-            let c = bytes[actual_pos];
-            if c == b'\n' {
-                actual_pos += 1;
-                break;
-            } else if c == b' ' || c == b'\t' || c == b'\r' {
-                actual_pos += 1;
-            } else {
-                break;
-            }
-        }
-        // Ensure insert position doesn't fall inside an import elision edit
-        for edit in &edits {
-            if (edit.start as usize) < actual_pos && (edit.end as usize) > actual_pos {
-                actual_pos = edit.end as usize;
-            }
-        }
-        edits.push(Edit::insert(actual_pos as u32, additional_imports).with_priority(10));
-    } else {
-        edits.push(Edit::insert(0, additional_imports).with_priority(10));
-    }
+    let after_imports = AfterImports::new(source, ns_insert_pos, &edits);
+    edits.push(after_imports.insert(additional_imports).with_priority(10));
 
     // Generate the edits for each class, innermost first. A class lowered
     // inside another class's decorator moves with that decorator's text, so
@@ -8595,38 +8634,11 @@ fn transform_angular_file_aot(
     }
     // Past the imports: where the added imports go, and the file-level
     // declarations of every class.
-    let after_imports = find_last_import_end(&parser_ret.program.body).map_or(0, |insert_pos| {
-        let bytes = source.as_bytes();
-        let mut actual_pos = insert_pos;
-        // Skip past trailing whitespace/newline after the last import semicolon
-        while actual_pos < bytes.len() {
-            let c = bytes[actual_pos];
-            if c == b'\n' {
-                actual_pos += 1;
-                break;
-            } else if c == b' ' || c == b'\t' || c == b'\r' {
-                actual_pos += 1;
-            } else {
-                break;
-            }
-        }
-        // Ensure the insert position doesn't fall inside any import elision
-        // edit span. Import elision edits extend past trailing newlines, which
-        // may cover the position we computed above.
-        // Note: elision edits are in ascending source order and non-overlapping
-        // (one per import declaration), so a single forward pass is sufficient —
-        // adjusting actual_pos forward can never land inside an earlier edit.
-        for edit in &elision_edits {
-            if (edit.start as usize) < actual_pos && (edit.end as usize) > actual_pos {
-                actual_pos = edit.end as usize;
-            }
-        }
-        // A source is shorter than `u32::MAX` bytes, like its spans.
-        u32::try_from(actual_pos).unwrap_or(u32::MAX)
-    });
+    let after_imports =
+        AfterImports::new(source, find_last_import_end(&parser_ret.program.body), &elision_edits);
     let ns_edit = (!additional_imports.is_empty()
         && (!class_definitions.is_empty() || !jit_classes.is_empty()))
-    .then(|| Edit::insert(after_imports, additional_imports).with_priority(10));
+    .then(|| after_imports.insert(additional_imports).with_priority(10));
 
     // 5c. Merge all edits
     let mut edits: Vec<Edit> = elision_edits;
@@ -8650,9 +8662,8 @@ fn transform_angular_file_aot(
         edits.push(Edit::delete(span.start, end as u32));
     }
 
-    if let Some(edit) = ns_edit {
-        edits.push(edit);
-    }
+    let has_ns_edit = ns_edit.is_some();
+    edits.extend(ns_edit);
 
     // 5d. Class definition insertion edits. Every class's constants and child
     // view functions go after the imports, joined into one edit in the order
@@ -8711,7 +8722,12 @@ fn transform_angular_file_aot(
                     .and_then(|class| class.decorators.first())
                     .map_or(stmt.span().start, |first| first.span.start.min(stmt.span().start))
             });
-        let start = first_statement.map_or(after_imports, |start| start.min(after_imports));
+        let start = first_statement
+            .map_or(after_imports.position, |start| start.min(after_imports.position));
+        let is_first = start == after_imports.position && !has_ns_edit;
+        if is_first && after_imports.needs_line_break {
+            decls_after_imports = decls_after_imports.between("\n", "");
+        }
         edits.push(Edit::insert_code(start, decls_after_imports));
     }
 

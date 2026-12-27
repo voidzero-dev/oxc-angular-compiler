@@ -90,3 +90,44 @@ fn a_comment_ahead_of_an_abstract_class_changes_nothing() {
         comments_change_nothing(&source, &COMMENTS);
     }
 }
+
+/// The compiler adds its imports below the last one, which can end without a
+/// `;`, with a comment on its line, or with the file.
+#[test]
+fn a_comment_behind_the_last_import_changes_nothing() {
+    const CLASS: &str = "@Component({ selector: 'a-a', template: '<b [c]=\"[1, d]\"></b>', styles: ['a {}'] })\nexport class A { d = 1 }\n";
+    const IMPORT: &str = "import { Component } from '@angular/core'";
+    let comments = [" /* ; */ ", " /* a */ /* b */", " // eslint-disable-line"];
+    for source in [
+        format!("{IMPORT}~\n{CLASS}"),
+        format!("{IMPORT};~\n{CLASS}"),
+        format!("{IMPORT}\nimport {{ Unused }} from './unused'~\n{CLASS}"),
+        format!("{CLASS}{IMPORT}~"),
+        format!("{CLASS}{IMPORT};~"),
+    ] {
+        comments_change_nothing(&source, &comments);
+    }
+    // Something follows on the line.
+    comments_change_nothing(&format!("{IMPORT}~;~{CLASS}"), &comments[..2]);
+    comments_change_nothing(&format!("{IMPORT};~{CLASS}"), &["/* \n */", "// a\n"]);
+    // A comment with a line break ends the import as well.
+    let options = TransformOptions::default();
+    assert_eq!(
+        printed(&format!("{IMPORT}/*\n*/{CLASS}"), &options),
+        printed(&format!("{IMPORT};{CLASS}"), &options)
+    );
+}
+
+/// The comment stays with its import, as in TypeScript's output.
+#[test]
+fn a_comment_behind_the_last_import_stays_on_its_line() {
+    let allocator = Allocator::default();
+    let source = "import { Component } from '@angular/core'; // the framework\n@Component({ selector: 'a-a', template: '' })\nexport class A {}\n";
+    let code = transform_angular_file(&allocator, "a.ts", source, None, None).code;
+    assert!(
+        code.starts_with(
+            "import { Component } from '@angular/core'; // the framework\nimport * as i0 from '@angular/core';\n"
+        ),
+        "{code}"
+    );
+}
