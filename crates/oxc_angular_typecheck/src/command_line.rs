@@ -46,12 +46,14 @@ impl CommandLine {
             "" => ".",
             project => project,
         };
-        let errors = command_line.errors.iter().map(|error| without_place(error)).filter(|error| {
-            // Of a chain, upstream only looks at a message without explanations.
+        let mut errors = errors_for_empty_values(arguments, &host).unwrap_or_else(|| {
+            command_line.errors.iter().map(|error| without_place(error)).collect()
+        });
+        // Of a chain, upstream only looks at a message without explanations.
+        errors.retain(|error| {
             !error.message.next.is_empty()
                 || !NGC_OPTIONS.iter().any(|name| error.message.text.contains(name))
         });
-        let mut errors: Vec<_> = errors.collect();
         let project = host.absolute_path(project);
         if errors.iter().any(|error| error.code == 6046) {
             let typescript = InstalledTypeScript::find(&project, &*fs);
@@ -77,6 +79,28 @@ impl CommandLine {
         let fs: Arc<dyn FS> = Arc::new(OverlayFs(Arc::clone(files)));
         ConfigHost::new(fs, "/").project_file(&self.project)
     }
+}
+
+/// All errors, if an option has an empty value that it cannot have. To TypeScript 5 and 6, that is
+/// none. 7 takes it.
+fn errors_for_empty_values(arguments: &[String], host: &ConfigHost) -> Option<Vec<Diagnostic>> {
+    let has_empty = |pair: &[String]| pair[0].starts_with('-') && pair[1].is_empty();
+    if !arguments.windows(2).any(has_empty) {
+        return None;
+    }
+    let mut errors = Vec::new();
+    let mut lacks_value = false;
+    let mut rest = arguments;
+    while !rest.is_empty() {
+        let empty = rest.windows(2).position(has_empty);
+        // It is an option without a value if it is the last argument.
+        let (read, after) = rest.split_at(empty.map_or(rest.len(), |option| option + 1));
+        let command_line = tsrs_tsoptions::parse_command_line(read, host);
+        lacks_value |= empty.is_some() && command_line.errors.iter().any(|it| it.code() == 6044);
+        errors.extend(command_line.errors.iter().map(|error| without_place(error)));
+        rest = if empty.is_some() { &after[1..] } else { after };
+    }
+    lacks_value.then_some(errors)
 }
 
 #[cfg(test)]
@@ -145,6 +169,13 @@ mod tests {
         const NONE: [i32; 0] = [];
         assert_eq!(codes(&["--strictTemplates"]), [5023]);
         assert_eq!(codes(&["--project"]), [6044]);
+        assert_eq!(codes(&["-p", ""]), [6044]);
+        assert_eq!(
+            codes(&["--nope", "--rootDir", "", "--target", "", "--also"]),
+            [5023, 6044, 6044, 6046, 5023]
+        );
+        // To a flag, it is a file of its own.
+        assert_eq!(codes(&["-p", "app", "--strict", "", "--locale", ""]), NONE);
         assert_eq!(codes(&["--target", "es1"]), [6046]);
         // As the argument names it.
         let missing = &parse(&["@missing.txt"]).errors[0].message.text;
