@@ -937,7 +937,9 @@ says. Besides that:
   `@defer` block twice. `oxc-ngc` has each once. With Angular 20.0 to 22.2, `ngc` can
   warn that a directive with a `*` is not imported (NG8116) when it is. This happens for
   a component that is not exported, if its file is a `.mts` or `.cts` file or if
-  something follows the class in the same line. `oxc-ngc` does not warn there.
+  something follows the class in the same line. `oxc-ngc` does not warn there. Up to
+  Angular 22.1, the second place of an NG8007 in an HTML file can be wrong in `ngc`: it
+  is the offset in that file, but in the `.ts` file of the component.
 - **Options.** `target: ES5` is checked as `ES2015`, and `alwaysStrict` and
   `allowSyntheticDefaultImports` as if they were `true`. If neither of
   `esModuleInterop` and `allowSyntheticDefaultImports` is on, a call of what
@@ -961,7 +963,11 @@ says. Besides that:
   that is its own host directive, `oxc-ngc` has the error at the place in the class that
   reads it, and still checks the other classes. For tsconfigs that extend each other or
   very long expressions it reports what it finds. If the compiler of Angular throws an
-  error, the message is there without the stack trace.
+  error, the message is there without the stack trace. `ngc` also ends with TS500, and
+  `oxc-ngc` goes on, for an unknown variable in a `@for` block (`let i = $unknown`, since
+  Angular 22.2), for a `let` variable of `*ngFor` in the handler of an output that a
+  directive on the template of the `*ngFor` has, and for some `?.` that are not needed
+  if `strictSafeNavigationTypes` is off (Angular 21.2).
 - **Limits.** `ngc` follows a value 900 to 2,100 levels deep before it runs out of
   stack. `oxc-ngc` stops with that error, or with the one for a value that cannot be
   evaluated, after about 500 files or types of constants (`typeof OTHER`), and after 150
