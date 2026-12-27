@@ -42,9 +42,11 @@
 #[cfg(feature = "cross_file_elision")]
 use std::path::Path;
 
+#[cfg(feature = "cross_file_elision")]
+use oxc_ast::ast::TSType;
 use oxc_ast::ast::{
     BindingIdentifier, ClassElement, ExportDefaultDeclarationKind, Expression,
-    ImportDeclarationSpecifier, Program, Statement, StringLiteral, TSType,
+    ImportDeclarationSpecifier, Program, Statement, StringLiteral,
 };
 use oxc_ast_visit::Visit;
 use oxc_semantic::{ReferenceId, Semantic, SemanticBuilder, SymbolFlags};
