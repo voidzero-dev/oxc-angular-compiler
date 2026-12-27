@@ -17,6 +17,7 @@ use oxc_angular_typecheck::driver::{Changes, Compiled, DriverOptions, NgProgram}
 use oxc_angular_typecheck::format::{
     FormatHost, exit_code, format_diagnostics_with_color_and_context,
 };
+use oxc_angular_typecheck::overlay::is_absolute;
 use oxc_angular_typecheck::{Overlay, limits};
 
 use crate::AngularVersion;
@@ -349,9 +350,10 @@ impl Task for CheckTask {
 
 #[napi]
 impl TypeChecker {
-    /// Remembers what to check. Nothing is read before the first check.
+    /// Remembers what to check. Nothing is read before the first check. Throws if a path of `files`
+    /// is not absolute.
     #[napi(constructor)]
-    pub fn new(options: Option<TypeCheckOptions>) -> Self {
+    pub fn new(options: Option<TypeCheckOptions>) -> napi::Result<Self> {
         let options = options.unwrap_or_default();
         let settings = Settings {
             tsconfig: options.tsconfig,
@@ -362,24 +364,28 @@ impl TypeChecker {
             checkers: options.checkers.map(|count| count as usize),
             angular_version: options.angular_version.map(Into::into),
         };
-        let mut changes = Changes::default();
-        add_texts(&mut changes, options.files);
-        Self(Arc::new(Shared { settings, changes: Mutex::new(changes), project: Mutex::default() }))
+        let changes = Changes { texts: texts(options.files)?, ..Changes::default() };
+        let changes = Mutex::new(changes);
+        Ok(Self(Arc::new(Shared { settings, changes, project: Mutex::default() })))
     }
 
-    /// Says what changed. The next check sees it; one that is running does not.
+    /// Says what changed. The next check sees it; one that is running does not. Throws if a path is
+    /// not absolute.
     #[napi]
-    pub fn update(&self, changes: TypeCheckChanges) {
+    pub fn update(&self, changes: TypeCheckChanges) -> napi::Result<()> {
         let TypeCheckChanges { changed, files, is_incomplete } = changes;
+        let changed: Vec<String> =
+            changed.into_iter().flatten().map(absolute).collect::<napi::Result<_>>()?;
+        let texts = texts(files)?;
         let mut changes = lock(&self.0.changes);
         changes.is_incomplete |= is_incomplete == Some(true);
-        for path in changed.into_iter().flatten() {
-            let path = with_slashes(path);
+        for path in changed {
             // What was in memory does not count any longer.
             changes.texts.push((path.clone(), None));
             changes.files.push(path);
         }
-        add_texts(&mut changes, files);
+        changes.texts.extend(texts);
+        Ok(())
     }
 
     /// Checks the project on another thread. Checks run one after the other.
@@ -390,10 +396,20 @@ impl TypeChecker {
     }
 }
 
-/// Adds texts that are not on the disk.
-fn add_texts(changes: &mut Changes, files: Option<HashMap<String, String>>) {
+/// Texts that are not on the disk.
+fn texts(files: Option<HashMap<String, String>>) -> napi::Result<Vec<(String, Option<Arc<str>>)>> {
     let texts = files.into_iter().flatten();
-    changes.texts.extend(texts.map(|(path, text)| (with_slashes(path), Some(text.into()))));
+    texts.map(|(path, text)| Ok((absolute(path)?, Some(text.into())))).collect()
+}
+
+/// The path of a file, as TypeScript writes it. It has no idea what a relative one means here.
+fn absolute(path: String) -> napi::Result<String> {
+    let absolute = with_slashes(path);
+    if is_absolute(&absolute) {
+        Ok(absolute)
+    } else {
+        Err(napi::Error::from_reason(format!("The path {absolute:?} is not absolute.")))
+    }
 }
 
 /// Whether the system gives the type checker what it needs. The arguments cannot be read before.

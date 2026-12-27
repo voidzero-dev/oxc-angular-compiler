@@ -43,9 +43,15 @@ export declare class ModuleCache {
  * the first check.
  */
 export declare class TypeChecker {
-  /** Remembers what to check. Nothing is read before the first check. */
+  /**
+   * Remembers what to check. Nothing is read before the first check. Throws if a path of `files`
+   * is not absolute.
+   */
   constructor(options?: TypeCheckOptions | undefined | null)
-  /** Says what changed. The next check sees it; one that is running does not. */
+  /**
+   * Says what changed. The next check sees it; one that is running does not. Throws if a path is
+   * not absolute.
+   */
   update(changes: TypeCheckChanges): void
   /** Checks the project on another thread. Checks run one after the other. */
   check(output?: TypeCheckOutput | undefined | null): Promise<TypeCheckResult>

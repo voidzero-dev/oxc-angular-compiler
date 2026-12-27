@@ -165,6 +165,24 @@ describe('TypeChecker', () => {
     expect(errorCount).toBe(1)
   })
 
+  it('throws for a path that is not absolute', async () => {
+    const project = createProject()
+    const options = { tsconfig: project.tsconfig, angularVersion }
+    const checker = new TypeChecker(options)
+    await checker.check()
+    const wrong = [
+      ['src/app.ts', () => checker.update({ changed: [project.path('src/app.ts'), 'src/app.ts'] })],
+      ['', () => checker.update({ changed: [''] })],
+      ['./app.html', () => checker.update({ files: { './app.html': '{{ missing }}' } })],
+      ['app.ts', () => new TypeChecker({ ...options, files: { 'app.ts': '' } })],
+    ] as const
+    for (const [path, run] of wrong) {
+      expect(run).toThrow(`The path ${JSON.stringify(path)} is not absolute.`)
+    }
+    // Nothing of a call that throws is kept.
+    expect(await checker.check()).toMatchObject({ errorCount: 0 })
+  })
+
   it('takes options of the command line, which win over those of the tsconfig', async () => {
     const project = createProject({ 'src/a.ts': 'export function f(a) {}\n' })
     project.edit(

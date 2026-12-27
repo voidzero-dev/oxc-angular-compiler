@@ -49,6 +49,12 @@ pub struct Overlay {
     forbidden: Mutex<BTreeSet<String>>,
 }
 
+/// Whether a path, with slashes, leads to the same file from everywhere. TypeScript cannot ask the
+/// system for others.
+pub fn is_absolute(path: &str) -> bool {
+    tspath::path_is_absolute(path)
+}
+
 /// `path` without the slash at its end.
 pub(crate) fn trimmed(path: &str) -> &str {
     let root = tspath::get_root_length(path);
