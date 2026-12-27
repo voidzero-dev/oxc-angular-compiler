@@ -3355,21 +3355,49 @@ class Other { static ɵcmp = 1; constructor(name: string) {} }
       ['later.ts', LATER.replace('Later {}', 'Later { static readonly key = "a"; }')],
       [
         'spaces.ts',
-        LATER + 'export namespace Later { export const key = "a"; export namespace In { export const z = 1; } }\n',
+        LATER +
+          'export namespace Later { export const key = "a"; export namespace In { export const z = 1; } }\n',
       ],
       ['augmented.ts', LATER],
-      ['augments.ts', "import './augmented';\ndeclare module './augmented' { namespace Later { const key: 'a'; } }\n"],
-      ['barrel.ts', "export * from './spaces';\nexport { LaterPipe as Renamed } from './spaces';\n"],
+      [
+        'augments.ts',
+        "import './augmented';\ndeclare module './augmented' { namespace Later { const key: 'a'; } }\n",
+      ],
+      [
+        'barrel.ts',
+        "export * from './spaces';\nexport { LaterPipe as Renamed } from './spaces';\n",
+      ],
       ['only-types.ts', LATER + 'export namespace Later { export type key = 1; }\n'],
-      ['own.ts', LATER.replace('export class Later {}', 'class Later { static readonly key = "a"; }\nexport { Later };')],
-      ['main-export.ts', LATER.replace('export class Later {}', 'export default class Later { static readonly key = "a"; }')],
+      [
+        'own.ts',
+        LATER.replace(
+          'export class Later {}',
+          'class Later { static readonly key = "a"; }\nexport { Later };',
+        ),
+      ],
+      [
+        'main-export.ts',
+        LATER.replace(
+          'export class Later {}',
+          'export default class Later { static readonly key = "a"; }',
+        ),
+      ],
       ['value.ts', 'export const Later = { key: "b" } as const;\n'],
       ['value-in-block.ts', 'export const other = 1;\n'],
-      ['adds-value.ts', "import './value-in-block';\ndeclare module './value-in-block' { const Later: { key: 'b' }; }\n"],
+      [
+        'adds-value.ts',
+        "import './value-in-block';\ndeclare module './value-in-block' { const Later: { key: 'b' }; }\n",
+      ],
       ['type.ts', 'export interface Later { key: 1 }\n'],
       ['named.ts', "const Value = { key: 'b' } as const;\nexport { Value as Later };\n"],
-      ['alias.ts', "namespace A { export const B = { key: 'b' } as const; }\nexport import Later = A.B;\n"],
-      ['ambient.d.ts', "declare module 'ambient' { export const Later: { key: 'b' }; }\ndeclare module 'empty' { export const other: 1; }\n"],
+      [
+        'alias.ts',
+        "namespace A { export const B = { key: 'b' } as const; }\nexport import Later = A.B;\n",
+      ],
+      [
+        'ambient.d.ts',
+        "declare module 'ambient' { export const Later: { key: 'b' }; }\ndeclare module 'empty' { export const other: 1; }\n",
+      ],
       ...[
         // `import =` looks for a namespace.
         ["{ Later } from './spaces'", 'import Key = Later.key; export const a = Key;'],
@@ -3398,7 +3426,9 @@ class Other { static ɵcmp = 1; constructor(name: string) {} }
         ["{ Later } from './later'", 'ambient'],
         ["{ Later } from './later'", 'empty'],
       ].flatMap(([names, code], index) => {
-        const use = code.includes(' ') ? code : `declare module '${code}' { interface I { [Later.key]: 1 } }`
+        const use = code.includes(' ')
+          ? code
+          : `declare module '${code}' { interface I { [Later.key]: 1 } }`
         const file = (template, field) =>
           component(template, {
             before: `import ${names};`,
