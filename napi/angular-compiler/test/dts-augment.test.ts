@@ -594,6 +594,73 @@ import { Unknown } from 'not-installed'
   })
 })
 
+// For TypeScript, a module that has `export import X = ns.A` exports the class.
+describe(
+  'augmentDeclarations with a class that is exported as an alias',
+  { timeout: 60_000 },
+  () => {
+    const alias = `import * as button from './button'
+import Own = button.Module
+export import Button = button.Button
+export { Own as ButtonModule }
+`
+    it.each([
+      [
+        'a package',
+        {
+          'node_modules/ui/package.json': '{ "name": "ui", "types": "index.d.ts" }',
+          'node_modules/ui/index.d.ts': alias,
+          'node_modules/ui/button.d.ts': `import * as i0 from '@angular/core';
+export declare class Button { static ɵdir: i0.ɵɵDirectiveDeclaration<Button, 'button', never, {}, {}, never, never, true, never>; }
+export declare class Module { static ɵmod: i0.ɵɵNgModuleDeclaration<Module, never, [typeof Button], [typeof Button]>; }
+`,
+        },
+      ],
+      [
+        'a library behind `paths`',
+        {
+          'ui/index.ts': alias,
+          'ui/button.ts': `import { Directive, NgModule } from '@angular/core'
+@Directive({ selector: 'button' }) export class Button {}
+@NgModule({ imports: [Button], exports: [Button] }) export class Module {}
+`,
+        },
+      ],
+    ])('lists the class of %s', async (_, files) => {
+      const dir = mkdtempSync(join(root, 'alias-'))
+      const project = {
+        ...files,
+        'tsconfig.json': JSON.stringify({
+          compilerOptions: 'ui/index.ts' in files ? { paths: { ui: ['./ui/index.ts'] } } : {},
+        }),
+        'a.ts': `import { NgModule } from '@angular/core'
+import { Button, ButtonModule } from 'ui'
+@NgModule({ imports: [Button, ButtonModule], exports: [ButtonModule] }) export class A {}
+`,
+        'dist/a.d.ts': 'export declare class A {\n}\n',
+      }
+      for (const [file, text] of Object.entries(project)) {
+        mkdirSync(dirname(join(dir, file)), { recursive: true })
+        writeFileSync(join(dir, file), text)
+      }
+
+      const result = await augmentDeclarations({
+        declarationDir: 'dist',
+        sources: ['a.ts'],
+        tsconfig: 'tsconfig.json',
+        cwd: dir,
+      })
+
+      expect(result.errors).toEqual([])
+      const code = read(join(dir, 'dist/a.d.ts'))
+      expect(code).toContain('import * as i1 from "ui";')
+      expect(code).toContain(
+        '<A, never, [typeof i1.Button, typeof i1.ButtonModule], [typeof i1.ButtonModule]>',
+      )
+    })
+  },
+)
+
 describe('augmentDeclarations with sources', { timeout: 60_000 }, () => {
   const sources = Object.keys(SOURCES).filter((file) => file.endsWith('.ts'))
 

@@ -644,6 +644,50 @@ import {{ PrivateModule }} from './private';
 
 #[cfg(feature = "cross_file_elision")]
 #[test]
+fn a_class_is_imported_by_the_name_of_an_alias() {
+    let dir = library();
+    let package = dir.path().join("node_modules/aliased");
+    std::fs::create_dir_all(&package).unwrap();
+    std::fs::write(package.join("package.json"), r#"{"name": "aliased", "types": "index.d.ts"}"#)
+        .unwrap();
+    let index = "import * as ui from '../ui/index';
+import Own = ui.DP;
+export import D1 = ui.D1;
+export import AliasDM = ui.DM;
+export { Own as AliasDP };
+";
+    std::fs::write(package.join("index.d.ts"), index).unwrap();
+    let module = "import { NgModule } from '@angular/core';
+import { AliasDP, D1 } from 'aliased';
+@NgModule({ imports: [AliasDP, D1], exports: [AliasDP, D1] }) export class AliasModule {}
+";
+    std::fs::write(dir.path().join("src/module.ts"), module).unwrap();
+    let code = compile_in(
+        &dir,
+        "import { Component } from '@angular/core';
+import { AliasDM, AliasDP, D1 } from 'aliased';
+import { AliasModule } from './module';
+@Component({ selector: 'a-1', template: '<i d1></i>{{ 1 | dp }}', imports: [AliasModule] }) export class A1 {}
+@Component({ selector: 'a-2', template: '<i d1></i>{{ 1 | dp }}', imports: [AliasDM] }) export class A2 {}
+@Component({ selector: 'a-3', template: '<i d1></i>{{ 1 | dp }}', imports: [AliasDP, D1] }) export class A3 {}
+",
+        None,
+    );
+    let types = [
+        ("A1", r#"{kind:"ngmodule",type:AliasModule},"#, ["<aliased>.D1", "<aliased>.AliasDP"]),
+        ("A2", r#"{kind:"ngmodule",type:AliasDM},"#, ["<aliased>.D1", "<aliased>.AliasDP"]),
+        ("A3", "", ["D1", "AliasDP"]),
+    ];
+    let lists = types.map(|(_, module, [directive, pipe])| {
+        format!(
+            r#"[{module}{{kind:"directive",type:{directive},selector:"[d1]",inputs:["aa","bb","cc"],outputs:["oo","p"],exportAs:["d1","dd"]}},{{kind:"pipe",type:{pipe},name:"dp"}}]"#
+        )
+    });
+    check(&code, &[0, 1, 2].map(|at| (types[at].0, lists[at].as_str(), "")));
+}
+
+#[cfg(feature = "cross_file_elision")]
+#[test]
 fn what_cannot_be_read_is_listed_as_one_directive_with_a_warning() {
     let dir = library();
     let source = "import { Component } from '@angular/core';

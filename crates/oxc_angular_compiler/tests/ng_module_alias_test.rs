@@ -356,3 +356,33 @@ fn a_path_can_have_a_number_sign() {
         assert_eq!(found, "[typeofi1.Cc,typeofi1.Cc]", "{name}");
     }
 }
+
+/// A package can export a class only as an alias.
+#[test]
+fn a_class_of_a_package_can_have_the_name_of_an_alias() {
+    let dir = project();
+    write(&dir, "node_modules/ui/package.json", r#"{"name": "ui", "types": "index.d.ts"}"#);
+    let index = "import * as mat from '../mat/index';
+import Own = mat.MatButtonModule;
+export import MatProgressSpinner = mat.MatProgressSpinner;
+export import Spinner = mat.MatSpinner;
+export { Own as ButtonModule };
+";
+    write(&dir, "node_modules/ui/index.d.ts", index);
+    let source = "import { NgModule } from '@angular/core';
+import { ButtonModule, Spinner } from 'ui';
+import * as ui from 'ui';
+@NgModule({ imports: [Spinner, ButtonModule], exports: [ui.ButtonModule] }) export class M {}
+";
+    let path = write(&dir, "src/m.ts", source);
+    for mode in [CompilationMode::Full, CompilationMode::Partial] {
+        let result = transform(&path, source, mode);
+        assert!(result.diagnostics.is_empty(), "{:?}", result.diagnostics);
+        let [members] = &result.dts_declarations[..] else { panic!("one class") };
+        let types = list(&members.members, "ɵɵNgModuleDeclaration<M,never,", ">;", &[]);
+        assert_eq!(
+            types,
+            "[typeofi1.MatProgressSpinner,typeofi1.ButtonModule],[typeofi1.ButtonModule]"
+        );
+    }
+}

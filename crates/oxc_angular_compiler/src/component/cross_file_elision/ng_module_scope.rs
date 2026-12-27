@@ -30,6 +30,7 @@ use oxc_ast::ast::{
 use oxc_span::GetSpan;
 use rustc_hash::{FxHashMap, FxHashSet};
 
+use super::const_enums::alias_path;
 use super::modules::{FileFacts, FileId, FileSet, Loading, Searched};
 use super::{CrossFileAnalyzer, Inner, MAX_EXPORT_CHAIN, is_declaration_file};
 use crate::component::metadata::{
@@ -289,6 +290,8 @@ pub(super) struct FileExports {
     /// `export * as ns from 'spec'`: `ns` -> `spec`.
     namespaces: FxHashMap<String, String>,
     locals: FxHashMap<String, Local>,
+    /// `import X = ns.A`: `X` -> `["ns", "A"]`. Those are also [`Local::Declared`].
+    aliases: FxHashMap<String, Vec<String>>,
     /// The specifiers of its imports, in source order.
     import_specs: Vec<String>,
     /// Its imports and re-exports but `import type`.
@@ -1812,11 +1815,42 @@ impl Inner {
         let mut names: FxHashMap<Decl, String> = FxHashMap::default();
         for name in all {
             let Some(found) = self.find_export(file, &name) else { continue };
+            let found = self.aliased(&found).unwrap_or(found);
             if found.name == name || !names.contains_key(&found) {
                 names.insert(found, name);
             }
         }
         names
+    }
+
+    /// The declaration that `decl` stands for when it is an alias (`import X = ns.A`), else itself,
+    /// as TypeScript has it in the exports of a module. `None` when the alias can't be followed.
+    fn aliased(&self, decl: &Decl) -> Option<Decl> {
+        let (mut file, mut path) = (decl.file.clone(), vec![decl.name.clone()]);
+        for _ in 0..=MAX_EXPORT_CHAIN {
+            let exports = self.file_exports(&file)?;
+            let name = path.first()?;
+            if let Some(alias) = exports.aliases.get(name) {
+                path.splice(..1, alias.iter().cloned());
+                continue;
+            }
+            let (spec, imported) = match exports.locals.get(name)? {
+                Local::Import { spec, imported } => (spec, imported),
+                Local::Declared if path.len() == 1 => {
+                    return Some(Decl { file, name: path.remove(0) });
+                }
+                // `NS.A` of a namespace of the file
+                Local::Declared => return None,
+            };
+            path.splice(..1, imported.iter().cloned());
+            if path.is_empty() {
+                // A whole module, which is no class
+                return Some(decl.clone());
+            }
+            let (found, name) = self.find_export_path(&self.resolve_types(&file, spec)?, &path)?;
+            (file, path) = (found, vec![name]);
+        }
+        None
     }
 
     /// [`ExportNames`] of `file` as it is on disk.
@@ -1888,7 +1922,11 @@ pub(super) fn collect_file_exports(program: &Program<'_>) -> FileExports {
             Declaration::TSImportEqualsDeclaration(alias)
                 if !alias.import_kind.is_type() && !alias.module_reference.is_external() =>
             {
-                names.push(alias.id.name.into_string());
+                let name = alias.id.name.into_string();
+                if let Some(path) = alias_path(alias) {
+                    exports.aliases.insert(name.clone(), path);
+                }
+                names.push(name);
             }
             _ => {}
         }

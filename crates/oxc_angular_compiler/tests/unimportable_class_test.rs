@@ -154,6 +154,74 @@ import {HIDDEN, FINE, GONE} from 'lib';
     assert_eq!(errors(dir.path(), source, &files), expected);
 }
 
+/// TypeScript resolves an alias (`import X = ns.A`) in what a module exports, so ngtsc finds the class
+/// there.
+#[test]
+fn class_that_a_module_exports_as_an_alias_can_be_imported() {
+    let declared = "import * as i0 from '@angular/core';
+export declare class Same { static ɵdir: i0.ɵɵDirectiveDeclaration<Same, 's', never, {}, {}, never, never, true, never>; }
+export declare class Renamed { static ɵdir: i0.ɵɵDirectiveDeclaration<Renamed, 'r', never, {}, {}, never, never, true, never>; }
+export declare class Hidden { static ɵdir: i0.ɵɵDirectiveDeclaration<Hidden, 'h', never, {}, {}, never, never, true, never>; }
+export declare class Mod { static ɵmod: i0.ɵɵNgModuleDeclaration<Mod, never, [typeof Same], [typeof Same]>; }
+export declare const LIST: readonly [typeof Hidden];
+";
+    let written = "import {Directive, NgModule} from '@angular/core';
+@Directive({selector: 's'}) export class Same {}
+@Directive({selector: 'r'}) export class Renamed {}
+@Directive({selector: 'h'}) export class Hidden {}
+@NgModule({imports: [Same], exports: [Same]}) export class Mod {}
+export const LIST = [Hidden];
+";
+    let index = "import * as classes from './classes';
+import {inner} from './inner';
+import Whole = classes;
+import Own = Whole.Renamed;
+export import Same = classes.Same;
+export {Own as Other, Whole};
+export import AMod = inner.Mod;
+export {LIST} from './classes';
+";
+    let source = "import {Directive, forwardRef} from '@angular/core';
+import {Same, Other, AMod, LIST} from 'lib';
+import * as lib from 'lib';
+const OWN = [Same, Other];
+@NgModule({imports: [Same, Other, AMod], exports: [lib.Same, lib.Other, lib.AMod]}) export class M1 {}
+@NgModule({imports: [OWN], exports: [...OWN]}) export class M2 {}
+@NgModule({imports: [Other], exports: [forwardRef(() => Other)]}) export class M3 {}
+@NgModule({imports: [...LIST]}) export class M4 {}
+@Directive({hostDirectives: [Same, forwardRef(() => Other)]}) export class D1 {}
+";
+    let package = [
+        ("node_modules/lib/package.json", r#"{"name": "lib", "types": "./index.d.ts"}"#),
+        ("node_modules/lib/index.d.ts", index),
+        ("node_modules/lib/inner.d.ts", "export * as inner from './classes';\n"),
+        ("node_modules/lib/classes.d.ts", declared),
+    ];
+    let paths = [
+        ("tsconfig.json", r#"{"compilerOptions": {"paths": {"lib": ["./lib/index.ts"]}}}"#),
+        ("lib/index.ts", index),
+        ("lib/inner.ts", "export * as inner from './classes';\n"),
+        ("lib/classes.ts", written),
+    ];
+    let expected = not_exported("M4", "Hidden");
+    let of_paths = expected.replace("/node_modules/lib/index.d.ts", "/lib/index.ts");
+    for (files, expected) in [(package, expected), (paths, of_paths)] {
+        let dir = TempDir::new().unwrap();
+        assert_eq!(errors(dir.path(), source, &files), [expected]);
+
+        // An alias that can't be followed could be the class.
+        for alias in ["import * as gone from './gone';\nexport import X = gone.X;\n", LOCAL] {
+            let dir = TempDir::new().unwrap();
+            let index = format!("{index}{alias}");
+            let mut files = files;
+            files[1].1 = &index;
+            assert_eq!(errors(dir.path(), source, &files), [""; 0], "{alias}");
+        }
+    }
+}
+
+const LOCAL: &str = "export declare namespace Local { class K {} }\nexport import X = Local.K;\n";
+
 const OUTSIDE: &str = "import {Directive, NgModule, ModuleWithProviders} from '@angular/core';
 @Directive({selector: 'd', standalone: false}) export class Dir {}
 @Directive({selector: 's'}) export class Alone {}
