@@ -145,3 +145,19 @@ ${CATEGORIES.join('\n')}`,
   if (message !== undefined) errors.push({ message })
   return errors
 }
+
+/**
+ * What to tell the author of a library whose `options` have `generateDeepReexports`. ngtsc then
+ * writes `export { Cmp as ɵngExportɵModɵCmp } from './cmp'` into the file of an NgModule for each
+ * component, directive and pipe that it exports, unless the library has one entry
+ * (`flatModuleOutFile`): an app that imports the NgModule from its own file finds them there.
+ */
+export function deepReexportsWarning(options: AngularCompilerOptions): string | undefined {
+  if (options.generateDeepReexports !== true || options.flatModuleOutFile) return undefined
+  return (
+    '`generateDeepReexports` is not supported: the file of an NgModule does not get the exports ' +
+    'of the components, directives and pipes that the NgModule exports. It makes no difference ' +
+    'where apps import from the entry of the library. An app that imports an NgModule from its ' +
+    'own file needs them: export the classes in that file.'
+  )
+}

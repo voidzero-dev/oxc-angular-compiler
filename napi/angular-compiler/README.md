@@ -735,6 +735,12 @@ leave out any other entry that can't be, with a warning, too.
 The same goes for what an imported NgModule exports: without it, a component
 does not find the directives and pipes of its template.
 
+`generateDeepReexports` of the `angularCompilerOptions` is not supported, with a warning.
+Apps that import from the entry of the library don't need it. ngtsc writes the
+components, directives and pipes that an NgModule exports as private exports into the
+NgModule's file, for apps that import the NgModule from that file. Without it, their build
+says that the class is not exported from there: export the classes in that file.
+
 The plugin does **not** generate the base `.d.ts` itself — a declaration
 generator must write them. Like ngtsc, the plugin then adds to each
 declaration file only the members of its own source file (two classes with

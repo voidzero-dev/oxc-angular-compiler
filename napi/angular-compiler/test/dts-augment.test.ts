@@ -612,6 +612,25 @@ ${line}
     expect(await augment()).toEqual({ ...result, written: [] })
   })
 
+  it('tells that `generateDeepReexports` is not supported', async () => {
+    const dir = mkdtempSync(join(root, 'deep-'))
+    mkdirSync(join(dir, 'dist'))
+    writeFileSync(join(dir, 'a.ts'), 'export const a = 1\n')
+    writeFileSync(join(dir, 'dist/a.d.ts'), 'export declare const a = 1;\n')
+    const tsconfig = join(dir, 'tsconfig.json')
+    const augment = (angularCompilerOptions: object) => {
+      writeFileSync(tsconfig, JSON.stringify({ angularCompilerOptions }))
+      return augmentDeclarations({ declarationDir: 'dist', sources: ['a.ts'], tsconfig, cwd: dir })
+    }
+
+    expect((await augment({ generateDeepReexports: true })).warnings).toEqual([
+      { file: tsconfig, message: expect.stringContaining('`generateDeepReexports`') },
+    ])
+    const flat = { generateDeepReexports: true, flatModuleOutFile: 'lib.js' }
+    expect((await augment(flat)).warnings).toEqual([])
+    expect((await augment({})).warnings).toEqual([])
+  })
+
   it('has no warning for a declaration file that an error leaves alone', async () => {
     const dir = mkdtempSync(join(root, 'left-out-'))
     writeFileSync(

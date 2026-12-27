@@ -246,6 +246,27 @@ describe('the project outside Vite', () => {
     ).rejects.toThrow('NG4003')
   }, 60_000)
 
+  it('tells that `generateDeepReexports` is not supported', async () => {
+    const warningsFor = async (
+      angularCompilerOptions: object,
+      options?: Parameters<typeof buildLibrary>[1],
+    ) => {
+      warnings = []
+      const files = { ...library(), 'tsconfig.json': JSON.stringify({ angularCompilerOptions }) }
+      await buildLibrary(createProject(files), options)
+      return warnings
+    }
+    expect(await warningsFor({ generateDeepReexports: true })).toEqual([
+      expect.stringContaining('tsconfig.json sets angularCompilerOptions.generateDeepReexports'),
+    ])
+    // ngtsc writes none of them for these, either, or nobody needs them.
+    expect(await warningsFor({ generateDeepReexports: false })).toEqual([])
+    const flat = { generateDeepReexports: true, flatModuleOutFile: 'lib.js' }
+    expect(await warningsFor(flat)).toEqual([])
+    const app = { compilationMode: 'full' } as const
+    expect(await warningsFor({ generateDeepReexports: true }, app)).toEqual([])
+  }, 60_000)
+
   it('looks for the uses of `deferredImports` where the tsconfig has it look', async () => {
     const files = (strictTemplates: boolean) => ({
       'src/public-api.ts': `import { Component } from '@angular/core';
