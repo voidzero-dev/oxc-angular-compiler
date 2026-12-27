@@ -9044,7 +9044,7 @@ fn unread_entry_warnings<'s>(
     ];
     fields.into_iter().flat_map(move |(key, field)| {
         lists.unread(key, reads_files).map(move |span| {
-            let entry = span.source_text(source);
+            let entry = shortened(span.source_text(source));
             OxcDiagnostic::warn(format!(
                 "Could not read what '{entry}' in '@NgModule.{field}' of '{class_name}' is."
             ))
@@ -9052,6 +9052,14 @@ fn unread_entry_warnings<'s>(
             .with_label(span)
         })
     })
+}
+
+/// `code` for a message: its first line, if that is not too long.
+fn shortened(code: &str) -> String {
+    const LONGEST: usize = 60;
+    let line = code.lines().next().unwrap_or_default();
+    let start: String = line.chars().take(LONGEST).collect();
+    if start.len() == code.len() { start } else { format!("{}...", start.trim_end()) }
 }
 
 /// `i0.ɵɵsetComponentScope(Cmp, () => [directives], () => [pipes]);` for

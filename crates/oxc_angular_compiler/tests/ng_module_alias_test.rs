@@ -254,6 +254,17 @@ fn an_entry_that_cannot_be_read_is_a_warning_in_partial_mode() {
         ),
         ("const LIST = [Unknown];", "declarations: [LIST]", &[("LIST", "declarations")]),
         ("const LIST = [Unknown];", "bootstrap: [LIST]", &[]),
+        // Long ones are cut off.
+        (
+            "",
+            "imports: [Unknown.forRoot([\r\n  { path: 'a' },\r\n])]",
+            &[("Unknown.forRoot([...", "imports")],
+        ),
+        (
+            "",
+            "exports: [Unknown.with('é23456789012345678901234567890123456789012345678', 'x')]",
+            &[("Unknown.with('é234567890123456789012345678901234567890123456...", "exports")],
+        ),
     ] {
         let expected: Vec<_> = unread
             .iter()
