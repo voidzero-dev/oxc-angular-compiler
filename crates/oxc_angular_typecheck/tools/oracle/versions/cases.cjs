@@ -551,6 +551,38 @@ export const value${index}: 0 = from${index};
     },
   },
   {
+    name: 'packages with a tsconfig for each version',
+    changes: [],
+    hasTypeScript: true,
+    roots: { extends: ['escaped', 'main'], files: ['lib.d.ts', 'main.ts'] },
+    files: {
+      'node_modules/escaped/package.json': String.raw`{ "exports": {
+  "types@\u003c6.0": "./5.json", "default": "./6.json" } }`,
+      'node_modules/escaped/5.json': '{ "compilerOptions": { "noUnusedLocals": true } }',
+      'node_modules/escaped/6.json': '{ "compilerOptions": { "noUnusedParameters": true } }',
+      'node_modules/main/package.json': '{ "tsconfig": "main.json" }',
+      'node_modules/main/main.json': '{ "compilerOptions": { "noImplicitReturns": true } }',
+      'main.ts': `const unused = 1;
+export function is(parameter: 1): 1 | undefined { if (unused) return 1; }
+function other() {}
+`,
+    },
+  },
+  {
+    name: 'packages with null for a tsconfig',
+    changes: [],
+    hasTypeScript: true,
+    roots: { extends: ['base', 'base/list'], files: ['lib.d.ts', 'main.ts'] },
+    files: {
+      'node_modules/base/package.json': `{ "exports": {
+  ".": { "require": null, "default": "./unused.json" },
+  "./list": [null, "./parameters.json"] } }`,
+      'node_modules/base/unused.json': '{ "compilerOptions": { "noUnusedLocals": true } }',
+      'node_modules/base/parameters.json': '{ "compilerOptions": { "noUnusedParameters": true } }',
+      'main.ts': `const unused = 1;\nexport function is(parameter: 1) {}\n`,
+    },
+  },
+  {
     name: 'packages that are imported themselves',
     changes: [],
     hasTypeScript: true,

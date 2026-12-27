@@ -1601,6 +1601,68 @@
    ]
  },
  {
+  "name": "packages with a tsconfig for each version",
+  "changes": [],
+  "hasTypeScript": true,
+  "tsconfig": "{\"compilerOptions\":{\"target\":\"es2022\",\"module\":\"es2022\",\"moduleResolution\":\"bundler\",\"strict\":true,\"noLib\":true,\"experimentalDecorators\":true,\"types\":[]},\"angularCompilerOptions\":{\"strictTemplates\":true},\"extends\":[\"escaped\",\"main\"],\"files\":[\"lib.d.ts\",\"main.ts\"]}",
+  "files": [
+   ["node_modules/escaped/package.json","{ \"exports\": {\n  \"types@\\u003c6.0\": \"./5.json\", \"default\": \"./6.json\" } }"],
+   ["node_modules/escaped/5.json","{ \"compilerOptions\": { \"noUnusedLocals\": true } }"],
+   ["node_modules/escaped/6.json","{ \"compilerOptions\": { \"noUnusedParameters\": true } }"],
+   ["node_modules/main/package.json","{ \"tsconfig\": \"main.json\" }"],
+   ["node_modules/main/main.json","{ \"compilerOptions\": { \"noImplicitReturns\": true } }"],
+   ["main.ts","const unused = 1;\nexport function is(parameter: 1): 1 | undefined { if (unused) return 1; }\nfunction other() {}\n"]
+  ],
+  "reports": [
+    {
+     "from": "19.0.5",
+     "to": "21.2.28",
+     "diagnostics": [
+      {"code":7030,"category":"Error","file":"/main.ts","span":[52,13],"message":"Not all code paths return a value."},
+      {"code":6133,"category":"Error","file":"/main.ts","span":[101,5],"message":"'other' is declared but its value is never read."}
+     ]
+    },
+    {
+     "from": "22.0.8",
+     "to": "22.3.4",
+     "diagnostics": [
+      {"code":6133,"category":"Error","file":"/main.ts","span":[37,9],"message":"'parameter' is declared but its value is never read."},
+      {"code":7030,"category":"Error","file":"/main.ts","span":[52,13],"message":"Not all code paths return a value."}
+     ]
+    }
+   ]
+ },
+ {
+  "name": "packages with null for a tsconfig",
+  "changes": [],
+  "hasTypeScript": true,
+  "tsconfig": "{\"compilerOptions\":{\"target\":\"es2022\",\"module\":\"es2022\",\"moduleResolution\":\"bundler\",\"strict\":true,\"noLib\":true,\"experimentalDecorators\":true,\"types\":[]},\"angularCompilerOptions\":{\"strictTemplates\":true},\"extends\":[\"base\",\"base/list\"],\"files\":[\"lib.d.ts\",\"main.ts\"]}",
+  "files": [
+   ["node_modules/base/package.json","{ \"exports\": {\n  \".\": { \"require\": null, \"default\": \"./unused.json\" },\n  \"./list\": [null, \"./parameters.json\"] } }"],
+   ["node_modules/base/unused.json","{ \"compilerOptions\": { \"noUnusedLocals\": true } }"],
+   ["node_modules/base/parameters.json","{ \"compilerOptions\": { \"noUnusedParameters\": true } }"],
+   ["main.ts","const unused = 1;\nexport function is(parameter: 1) {}\n"]
+  ],
+  "reports": [
+    {
+     "from": "19.0.5",
+     "to": "21.2.28",
+     "diagnostics": [
+      {"code":6133,"category":"Error","file":"/main.ts","span":[6,6],"message":"'unused' is declared but its value is never read."},
+      {"code":6133,"category":"Error","file":"/main.ts","span":[37,9],"message":"'parameter' is declared but its value is never read."}
+     ]
+    },
+    {
+     "from": "22.0.8",
+     "to": "22.3.4",
+     "diagnostics": [
+      {"code":6053,"category":"Error","message":"File 'base' not found."},
+      {"code":6053,"category":"Error","message":"File 'base/list' not found."}
+     ]
+    }
+   ]
+ },
+ {
   "name": "packages that are imported themselves",
   "changes": [],
   "hasTypeScript": true,

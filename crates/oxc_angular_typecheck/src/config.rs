@@ -167,12 +167,18 @@ impl Config {
         existing_options: Option<&CompilerOptions>,
         files: &Arc<Overlay>,
     ) -> Self {
-        let host = ConfigHost::of(files, current_directory);
+        let mut host = ConfigHost::of(files, current_directory);
         let given_project = host.absolute_path(project);
         let project = host.project_file(&given_project);
         let base_path = tspath::get_directory_path(&project);
 
         let region = Region::new(64 << 10);
+        let installed_typescript = {
+            let _scope = region.enter();
+            InstalledTypeScript::find(&base_path, &host.fs)
+        };
+        // It also reads the packages that a tsconfig can extend.
+        host.fs.set_typescript(installed_typescript.as_ref());
         let result = if project == given_project && !host.fs.file_exists(&project) {
             // Upstream asks whether it is a directory, which throws. ngc also prints the stack.
             Err(unknown_error(format!(
@@ -226,17 +232,11 @@ impl Config {
         if !given_root_dir.is_empty() {
             options.root_dir = host.absolute_path(&given_root_dir);
         }
-        let (installed_typescript, package_directory) = {
-            let _scope = region.enter();
-            let has_manifest = |directory: &str| {
-                let manifest = tspath::combine_paths(directory, &["package.json"]);
-                host.fs.file_exists(&manifest).then(|| directory.to_string())
-            };
-            (
-                InstalledTypeScript::find(&base_path, &host.fs).map(Arc::new),
-                tspath::for_each_ancestor_directory(&base_path, has_manifest),
-            )
+        let has_manifest = |directory: &str| {
+            let manifest = tspath::combine_paths(directory, &["package.json"]);
+            host.fs.file_exists(&manifest).then(|| directory.to_string())
         };
+        let package_directory = tspath::for_each_ancestor_directory(&base_path, has_manifest);
         let mut config = Self {
             project,
             angular,
@@ -249,7 +249,7 @@ impl Config {
             files: Arc::clone(files),
             config_files: host.fs.into_files(),
             parsing,
-            installed_typescript,
+            installed_typescript: installed_typescript.map(Arc::new),
             interop: Interop::new(&CompilerOptions::default()),
             guesses_root_dir: false,
             given_root_dir,
@@ -487,7 +487,8 @@ impl Config {
 
     /// Follows `include` again.
     fn list(&mut self, listed: Listed) {
-        let host = ConfigHost::of(&self.files, &self.current_directory);
+        let mut host = ConfigHost::of(&self.files, &self.current_directory);
+        host.fs.set_typescript(self.installed_typescript.as_deref());
         let options = CompilerOptions {
             allow_js: bool_to_tristate(listed.javascript),
             resolve_json_module: bool_to_tristate(listed.json),

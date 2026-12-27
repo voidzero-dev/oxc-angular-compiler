@@ -72,8 +72,12 @@ impl InstalledTypeScript {
         Some(Self { version, full_version, library, knows_exports: true, conditions: Vec::new() })
     }
 
-    /// A `package.json` as this version reads it.
-    fn package_json(&self, mut text: String) -> String {
+    /// The text of a `package.json` with which the resolver of the checker finds what this version
+    /// does.
+    pub fn package_json(&self, mut text: String) -> String {
+        if self.version >= (7, 0) {
+            return text;
+        }
         // A name can be written with escapes.
         let has_escapes = text.contains("\\u");
         let has = |name: &str| has_escapes || text.contains(name);
@@ -270,16 +274,8 @@ impl Targets<'_> {
 ///
 /// Nobody else is to see that text: a program can import a `package.json` too.
 pub(crate) struct PackageFs {
-    inner: Arc<dyn FS>,
-    typescript: Arc<InstalledTypeScript>,
-}
-
-impl PackageFs {
-    /// Nothing if a `package.json` is what it is to the checker.
-    pub fn new(inner: &Arc<dyn FS>, typescript: Option<&Arc<InstalledTypeScript>>) -> Option<Self> {
-        let typescript = typescript.filter(|typescript| typescript.version < (7, 0))?;
-        Some(Self { inner: Arc::clone(inner), typescript: Arc::clone(typescript) })
-    }
+    pub inner: Arc<dyn FS>,
+    pub typescript: Arc<InstalledTypeScript>,
 }
 
 /// The files of an [`Overlay`], with the libraries of another version of TypeScript as the checker

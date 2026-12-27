@@ -1020,7 +1020,11 @@ impl Build {
             additions: Arc::clone(additions),
             seen: Arc::clone(seen),
         }));
-        let packages = PackageFs::new(&fs, config.typescript.as_ref());
+        let packages = config.typescript.as_ref();
+        let packages = packages.map(|typescript| PackageFs {
+            inner: Arc::clone(&fs),
+            typescript: Arc::clone(typescript),
+        });
         let library = config.typescript.as_ref().and_then(|it| it.library.clone());
         let inner = tsrs_compiler::new_compiler_host(
             &config.current_directory,

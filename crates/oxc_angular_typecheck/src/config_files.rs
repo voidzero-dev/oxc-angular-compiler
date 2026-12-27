@@ -11,11 +11,13 @@ use std::time::SystemTime;
 use tsrs_ast::{
     Kind, is_object_literal_expression, is_property_assignment, try_get_text_of_property_name,
 };
-use tsrs_core::tspath;
+use tsrs_core::{CompilerOptions, ModuleKind, ModuleResolutionKind, tspath};
+use tsrs_module::get_conditions;
 use tsrs_scanner::skip_trivia;
 use tsrs_tsoptions::new_tsconfig_source_file_from_file_path;
 use tsrs_vfs::{Entries, FS, FileInfo};
 
+use crate::library::InstalledTypeScript;
 use crate::overlay::trimmed;
 
 /// The files that the reader of a tsconfig asked for. If it is told the same again, it finds the same
@@ -95,13 +97,26 @@ fn without_null_lists(path: &str, mut text: String) -> String {
 pub(crate) struct ConfigFs {
     inner: Arc<dyn FS>,
     files: Mutex<ConfigFiles>,
+    /// See [`Self::set_typescript`].
+    typescript: Option<InstalledTypeScript>,
 }
 
 impl ConfigFs {
     pub fn new(inner: Arc<dyn FS>) -> Self {
         let ignores_case = !inner.use_case_sensitive_file_names();
         let files = ConfigFiles { ignores_case, ..ConfigFiles::default() };
-        Self { inner, files: Mutex::new(files) }
+        Self { inner, files: Mutex::new(files), typescript: None }
+    }
+
+    /// Has the tsconfig that a package offers be the one that this TypeScript finds.
+    pub fn set_typescript(&mut self, typescript: Option<&InstalledTypeScript>) {
+        self.typescript = typescript.cloned().map(|mut typescript| {
+            let module_resolution = ModuleResolutionKind::NODE_NEXT;
+            let options = CompilerOptions { module_resolution, ..CompilerOptions::default() };
+            typescript.conditions = get_conditions(&options, ModuleKind::COMMON_JS);
+            typescript.knows_exports = true;
+            typescript
+        });
     }
 
     /// The text of a file that was read, as it is. The one for the parser of TypeScript can have other
@@ -136,7 +151,11 @@ impl FS for ConfigFs {
             files.real_paths.insert(real_key);
         }
         files.texts.insert(key, text.clone());
-        text.map(|text| without_null_lists(path, text))
+        let text = text?;
+        Some(match &self.typescript {
+            Some(typescript) if path.ends_with("/package.json") => typescript.package_json(text),
+            _ => without_null_lists(path, text),
+        })
     }
     fn directory_exists(&self, path: &str) -> bool {
         self.inner.directory_exists(path)
