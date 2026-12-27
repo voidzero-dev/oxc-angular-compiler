@@ -790,7 +790,15 @@ pub(super) fn ng_module_errors<'a>(
         let is_no_array = |value: &Value<'a>| {
             value.is_known() && !value.is_array() && !value.is_import() && !is_typed_module(value)
         };
-        match value {
+        let is_import_no_array = |value: &Value<'a>| {
+            let Value::Reference { kind: RefKind::Import { target, .. }, .. } = value else {
+                return false;
+            };
+            target.is_some()
+        };
+        // A `forwardRef` around the whole list stands for its value.
+        let unwrapped = |value| if let Value::Forward(value) = value { *value } else { value };
+        match unwrapped(value) {
             Value::Array(values) => read.read(&values)?,
             value if is_no_array(&value) => {
                 let error = value.wrong_type_error(&no_array(), expr.span(), consts.scope());
@@ -803,15 +811,13 @@ pub(super) fn ng_module_errors<'a>(
                 {
                     return Err(if result.is_dynamic() { read.traced(error) } else { error });
                 }
-                if let Some(entry) = read.foreign_entry(&value) {
-                    if entry.is_list {
-                        read.read_foreign(entry, None)?;
-                    }
+                if let Some(entry) = read.foreign_entry(&value).filter(|entry| entry.is_list) {
+                    read.read_foreign(entry, None)?;
                 } else if value.is_import() {
                     // The file has no list, or lists that can't be told.
                     let evaluator = with_other_files(consts, modules);
-                    let value = evaluator.evaluate(expr);
-                    if is_no_array(&value) {
+                    let value = unwrapped(evaluator.evaluate(expr));
+                    if is_no_array(&value) || is_import_no_array(&value) {
                         let error =
                             value.wrong_type_error(&no_array(), expr.span(), consts.scope());
                         return Err(error.traced(&value, expr, &evaluator));

@@ -248,6 +248,19 @@ fn list_cannot_be_a_module_with_providers() {
 }
 
 #[test]
+fn list_cannot_be_a_class_of_another_file() {
+    for (value, class) in [("M", "M"), ("Router", "Router"), ("lib.Router", "Router")] {
+        for list in ["imports", "exports", "declarations", "bootstrap"] {
+            let expected = format!(
+                "NG1010 {value}: Expected array when reading the NgModule.{list} of App Value is \
+                 a reference to '{class}'."
+            );
+            assert_eq!(module(list, value), [expected]);
+        }
+    }
+}
+
+#[test]
 fn module_with_providers_needs_a_type_argument() {
     for (call, function) in
         [("NoGen.m()", "NoGen.m"), ("lib.NoGen.m()", "NoGen.m"), ("NoGen.q()", "NoGen.q")]

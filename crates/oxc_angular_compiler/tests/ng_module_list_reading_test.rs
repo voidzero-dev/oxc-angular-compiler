@@ -367,6 +367,25 @@ import * as dep from './dep';
 }
 
 #[test]
+fn a_forward_ref_can_be_around_the_whole_list() {
+    for (list, import) in [
+        ("DEP_LIST", "import { DEP_LIST } from './dep';"),
+        ("dep.DEP_LIST", "import * as dep from './dep';"),
+        ("[dep.DEP_LIST]", "import * as dep from './dep';"),
+    ] {
+        check(
+            &format!(
+                "{H}{import}\n@NgModule({{ imports: forwardRef(() => {list}) }}) export class M {{}}"
+            ),
+            "from'./dep';",
+            "{imports:[i1.DepModule,i1.OtherModule]}",
+            "imports:[i1.DepModule,i1.OtherModule]",
+            "never,[typeofi1.DepModule,typeofi1.OtherModule],never",
+        );
+    }
+}
+
+#[test]
 fn an_import_listed_in_a_variable_written_after_the_module_is_wrapped() {
     // ngtsc wraps the lists when the name it writes sits after the
     // NgModule: here the import's name inside the later variable.
