@@ -329,7 +329,11 @@ interface TransformOptions {
   importHelpers?: boolean
   // TypeScript's option, for JIT mode, whose output is JavaScript: false runs the
   // field initializers after the parameter properties are assigned (default: the
-  // tsconfig's value where other files are read, else true)
+  // tsconfig's value where other files are read, else true). For AOT output, false
+  // adds the constructor that tsc gives a derived class with fields. With
+  // `emitDecoratorMetadata`, a component, directive, pipe or NgModule that another
+  // package's decorator is on, too, then gets an empty `design:paramtypes`, which
+  // tsc does not write
   useDefineForClassFields?: boolean
   // TypeScript's `experimentalDecorators`. When `false`, JIT mode and classes with `jit: true` keep
   // the decorators of other packages, for TypeScript to lower (default: the tsconfig's, else true)
@@ -348,7 +352,8 @@ interface TransformOptions {
   resolveImportedValues?: boolean
   baseDir?: string
   // Used where other files are read: `paths`, `baseUrl`, `customConditions`,
-  // `lib`, and for the classes of JIT mode `emitDecoratorMetadata`
+  // `lib`, and `emitDecoratorMetadata` for the classes of JIT mode and the
+  // constructors that `useDefineForClassFields: false` adds
   tsconfigPath?: string
   // The absolute path of a file that is read -> of the one to read instead
   fileReplacements?: Record<string, string>

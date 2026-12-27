@@ -11,7 +11,7 @@
 use std::path::Path;
 
 use oxc_allocator::Allocator;
-use oxc_angular_compiler::{TransformOptions, transform_angular_file};
+use oxc_angular_compiler::{CompilationMode, TransformOptions, transform_angular_file};
 
 const SOURCE: &str = "import { Component, Input } from '@angular/core';
 export class Svc { v = 1; }
@@ -192,4 +192,73 @@ fn reads_the_tsconfig() {
     let set = TransformOptions { use_define_for_class_fields: Some(true), ..read() };
     assert!(compile(off, set).contains("classA{a=1;"));
     assert!(compile(off, TransformOptions::default()).contains("classA{a=1;"));
+}
+
+/// With `emitDecoratorMetadata`, a constructor in the source gives a class with
+/// a decorator a `design:paramtypes` of its own. TypeScript writes none for a
+/// constructor that it adds, so another package's dependency injection finds
+/// the one of the base class.
+#[test]
+fn writes_no_constructor_that_decorator_metadata_would_list() {
+    const CONSTRUCTOR: &str = "{ constructor() { super(...arguments); }";
+    let dir = tempfile::TempDir::new().unwrap();
+    let tsconfig = dir.path().join("tsconfig.json");
+    let compile = |source: &str, metadata: bool, options: TransformOptions| {
+        let config = format!(
+            r#"{{ "compilerOptions": {{ "target": "ES2022", "useDefineForClassFields": false, "experimentalDecorators": true, "emitDecoratorMetadata": {metadata} }} }}"#
+        );
+        std::fs::write(&tsconfig, config).unwrap();
+        let options = TransformOptions {
+            tsconfig_path: Some(tsconfig.clone()),
+            resolve_imported_values: true,
+            ..options
+        };
+        let path = dir.path().join("a.ts");
+        let allocator = Allocator::default();
+        let path = path.to_str().unwrap();
+        let result = transform_angular_file(&allocator, path, source, Some(&options), None);
+        assert!(result.diagnostics.is_empty(), "{:?}", result.diagnostics);
+        result.code
+    };
+    let default = TransformOptions::default;
+    let partial = || TransformOptions { compilation_mode: CompilationMode::Partial, ..default() };
+    let jit = || TransformOptions { jit: true, ..default() };
+
+    let service = "import { Service } from 'typedi';
+import { Base } from './base';
+@Service() export class A extends Base { x = 1; }
+";
+    for options in [default(), partial(), jit()] {
+        let code = compile(service, true, options.clone());
+        assert_eq!(code, service);
+        let code = compile(service, false, options);
+        assert!(code.contains(CONSTRUCTOR), "{code}");
+    }
+
+    // The runtime compiler reads the text first, so what Angular may compile in the browser keeps
+    // the constructor, and so does a class without metadata.
+    let source = "import { Component, Directive, Injectable } from '@angular/core';
+import { Field, Service } from 'typedi';
+import { Base } from './base';
+@Service() export class A extends Base { x = 1; }
+@Service() @Injectable() export class B extends Base { x = 1; }
+@Injectable() export class C extends Base { x = 1; }
+export class D extends Base { @Field() x = 1; }
+@Service() @Component({ selector: 'e-e', template: '' }) export class E extends Base { x = 1; }
+@Directive({ jit: true }) @Service() export class F extends Base { x = 1; }
+";
+    for options in [default(), partial()] {
+        let code = compile(source, true, options.clone());
+        for (class, has_constructor) in
+            [("A", false), ("B", false), ("C", true), ("D", true), ("E", true), ("F", true)]
+        {
+            let constructor = format!("class {class} extends Base {CONSTRUCTOR}");
+            assert_eq!(code.contains(&constructor), has_constructor, "{class}:\n{code}");
+        }
+        assert_eq!(compile(source, false, options).matches(CONSTRUCTOR).count(), 6);
+    }
+    // There, the metadata is written here.
+    let code = compile(source, true, jit());
+    assert_eq!(code.matches("super(...arguments);").count(), 6, "{code}");
+    assert!(!code.contains("design:paramtypes"), "{code}");
 }

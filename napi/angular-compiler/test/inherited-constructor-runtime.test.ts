@@ -76,4 +76,44 @@ describe('an inherited constructor with useDefineForClassFields: false', () => {
     const dir = core.runInInjectionContext(injector, () => m.Dir.ɵfac())
     expect(dir).toMatchObject({ names: ['http'], more: ['http'] })
   })
+
+  // Another package's dependency injection reads `design:paramtypes` through the prototypes: a list
+  // of the derived class would hide the one of the base class. TypeScript writes none.
+  it.each([
+    ['a file without Angular classes', ''],
+    ['an AOT file', `@Injectable() export class Other {}`],
+  ])('gives a class of another package no metadata in %s', async (_, angular) => {
+    const compilerOptions = {
+      target: 'ES2022',
+      useDefineForClassFields: false,
+      experimentalDecorators: true,
+      emitDecoratorMetadata: true,
+    }
+    const tsconfigPath = join(TMP, 'tsconfig.json')
+    writeFileSync(tsconfigPath, JSON.stringify({ compilerOptions }))
+    const source = `
+      import { Injectable } from '@angular/core';
+      import { Service } from 'di';
+      import { Http } from './http';
+      ${angular}
+      @Service() export class Base { constructor(readonly http: Http) {} }
+      @Service() export class Users extends Base { users = [this.http?.name]; }
+    `
+    const file = join(TMP, 'a.ts')
+    const result = transformAngularFileSync(source, file, {
+      tsconfigPath,
+      resolveImportedValues: true,
+    })
+    expect(result.errors).toEqual([])
+    const { code } = await transformWithOxc(result.code, file, {
+      tsconfig: false,
+      decorator: { legacy: true, emitDecoratorMetadata: true },
+      typescript: { removeClassFieldsWithoutInitializer: true },
+      assumptions: { setPublicClassFields: true },
+    })
+    expect(code).toContain('super(')
+    expect(code.match(/design:paramtypes.*/g)).toEqual([
+      expect.stringMatching(/^design:paramtypes", \[.*Http/),
+    ])
+  })
 })

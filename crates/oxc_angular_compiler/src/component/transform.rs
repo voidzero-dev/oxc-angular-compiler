@@ -243,7 +243,8 @@ pub struct TransformOptions {
     /// parsed is ignored. With `cross_file_elision` or
     /// `resolve_imported_values`, its `lib` and `target` also tell whether
     /// `Iterator` has a value (es2025, esnext), and its
-    /// `emitDecoratorMetadata` applies to the classes lowered for JIT.
+    /// `emitDecoratorMetadata` applies to the classes lowered for JIT and to
+    /// the constructors of [`Self::use_define_for_class_fields`].
     #[cfg(feature = "cross_file_elision")]
     pub tsconfig_path: Option<std::path::PathBuf>,
 
@@ -487,6 +488,8 @@ pub struct TransformOptions {
     /// is TypeScript: the transform that strips the types lowers its fields. For
     /// it, a derived class with fields gets the constructor `tsc` writes, by
     /// which Angular knows that the dependencies are those of the base class.
+    /// With `emitDecoratorMetadata`, a class that is only for another package's
+    /// decorator gets none: it would have a `design:paramtypes` of its own.
     ///
     /// Default: `None`, the value in the tsconfig (`tsconfig_path`) where
     /// `cross_file_elision` or `resolve_imported_values` reads other files
@@ -5792,11 +5795,14 @@ fn transform_angular_file_jit(
     if !has_angular_class {
         // Another transform strips the types. A class here can be the base of
         // an Angular class of another file.
-        let edits = if source.contains("extends") && !uses_define_for_class_fields(options, path) {
-            super::inherited_constructor::inherited_constructor_edits(&parser_ret.program)
-        } else {
-            std::vec::Vec::new()
-        };
+        let edits = inherited_constructor_edits(
+            &parser_ret.program,
+            &string_consts,
+            options,
+            path,
+            #[cfg(feature = "cross_file_elision")]
+            cross_file_analyzer.as_ref(),
+        );
         if options.sourcemap {
             let (code, map) = apply_edits_with_sourcemap(source, edits, path);
             result.code = code;
@@ -8871,10 +8877,14 @@ fn transform_angular_file_aot(
 
     // 5f. The constructors that Angular's runtime compiler reads as inherited
     // ones, where the transform that strips the types lowers class fields.
-    if source.contains("extends") && !uses_define_for_class_fields(options, path) {
-        edits
-            .extend(super::inherited_constructor::inherited_constructor_edits(&parser_ret.program));
-    }
+    edits.extend(inherited_constructor_edits(
+        &parser_ret.program,
+        &string_consts,
+        options,
+        path,
+        #[cfg(feature = "cross_file_elision")]
+        cross_file_analyzer.as_ref(),
+    ));
 
     // 5g. The signal `debugName` edits of the text the file keeps.
     let debug_name_edits = debug_names_scope.finish().into_file_edits(source, &edits);
@@ -9458,6 +9468,29 @@ fn uses_define_for_class_fields(options: &TransformOptions, path: &str) -> bool 
         None
     };
     options.use_define_for_class_fields.or_else(in_tsconfig).unwrap_or(true)
+}
+
+/// The edits for the constructors that `tsc` writes, where the transform that
+/// strips the types of `program` lowers its class fields.
+fn inherited_constructor_edits(
+    program: &Program<'_>,
+    consts: &crate::directive::StringConsts<'_>,
+    options: &TransformOptions,
+    path: &str,
+    #[cfg(feature = "cross_file_elision")] analyzer: Option<&CrossFileAnalyzer>,
+) -> std::vec::Vec<Edit> {
+    if !program.source_text.contains("extends") || uses_define_for_class_fields(options, path) {
+        return std::vec::Vec::new();
+    }
+    #[cfg(feature = "cross_file_elision")]
+    let has_metadata = analyzer
+        .is_some_and(|it| it.emits_decorator_metadata(strict_by_default(options)).is_some());
+    #[cfg(not(feature = "cross_file_elision"))]
+    let has_metadata = false;
+    super::inherited_constructor::inherited_constructor_edits(
+        program,
+        has_metadata.then_some(consts),
+    )
 }
 
 /// Whether the decorators of other packages are those of TypeScript, not of
