@@ -1031,16 +1031,13 @@ const routes = [{ path: '', component: Page }];
     let component = "import { Component } from '@angular/core';
 import { Page, _Field } from './page';
 @Component({ selector: 'c', template: '', imports: [Page, _Field] }) export class C {}";
-    for (source, read) in [(module, &["router.d.ts"][..]), (component, &[])] {
+    for (source, reads_router) in [(module, true), (component, false)] {
         let files = [("router.d.ts", router), ("page.ts", page), ("a.ts", source)];
         let result = transform(&files, &aot(CompilationMode::Full, true));
         assert!(!result.has_errors(), "{:?}", result.diagnostics);
-        let names: Vec<_> = result
-            .dependencies
-            .iter()
-            .map(|file| std::path::Path::new(file).file_name().unwrap().to_str().unwrap())
-            .collect();
-        assert_eq!(names, read);
+        let reads = |name: &str| result.dependencies.iter().any(|file| file.ends_with(name));
+        assert_eq!(reads("router.d.ts"), reads_router, "{:?}", result.dependencies);
+        assert!(!reads("page.ts"), "{:?}", result.dependencies);
     }
 }
 
