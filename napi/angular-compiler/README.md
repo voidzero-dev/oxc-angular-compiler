@@ -906,7 +906,7 @@ example because the system allows no more watchers, it says so and looks for cha
 few seconds, where `ngc` ends.
 
 For the sources of [angular/components](https://github.com/angular/components),
-`oxc-ngc` took 1.2 s of CPU time and 280 MiB of memory, `ngc` 14 s and 600 MiB, for
+`oxc-ngc` took 1.1 s of CPU time and 280 MiB of memory, `ngc` 12 s and 600 MiB, for
 the same text (Linux x64, Node.js 22, Angular 22.3).
 
 TypeScript 7 decides about types (the port [tsrs](https://crates.io/crates/tsrs_core),
