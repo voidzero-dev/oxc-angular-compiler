@@ -22,9 +22,9 @@ export interface Watched {
 
 /**
  * Is called with the name of what has changed in a directory, if the system says it. The directory
- * itself has its own name, like something in it.
+ * itself has its own name, like something in it. `isOwn` says whether it can be meant.
  */
-export type OnEvent = (event: string, name: string | null) => void
+export type OnEvent = (event: string, name: string | null, isOwn: boolean) => void
 
 export interface Watchers {
   /** Watches a directory, if `previous` is not that. Returns nothing if there is no directory. */
@@ -75,11 +75,14 @@ export function createWatchers(
     const watched: Watched = { id: '', watcher: undefined, error: undefined }
     // A watcher ends with its directory. Another one at the path can have the same id, if the file
     // system does not know when it was made. On Linux, the end is told like that of something in the
-    // directory, maybe by the name that it had before it was moved. On Windows, by its whole path.
-    const listener: OnEvent = (event, name) => {
+    // directory, maybe by the name that it had before it was moved. On Windows, by its whole path,
+    // and a name is always that of something in it.
+    const ownName = basename(directory)
+    const listener = (event: string, name: string | null) => {
       const isWhole = name !== null && isAbsolute(name)
       if (isWhole || (platform === 'linux' && event === 'rename')) watched.id = ''
-      onEvent(event, isWhole ? basename(directory) : name)
+      if (isWhole) onEvent(event, ownName, true)
+      else onEvent(event, name, platform !== 'win32' && name === ownName)
     }
     try {
       const watcher = watch(directory, { recursive }, listener)
@@ -92,11 +95,11 @@ export function createWatchers(
         if (statsOf(directory) === undefined) {
           // On Windows, some versions of libuv tell the end of the directory like this.
           watched.id = ''
-          onEvent('rename', basename(directory))
+          onEvent('rename', ownName, true)
           return
         }
         watched.error = error
-        onEvent('rename', null)
+        onEvent('rename', null, false)
         fail(error)
       })
     } catch (error) {
