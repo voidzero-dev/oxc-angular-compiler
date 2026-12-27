@@ -166,8 +166,11 @@ impl FS for ConfigFs {
     fn stat(&self, path: &str) -> Option<FileInfo> {
         self.inner.stat(path)
     }
+    /// The host that ngtsc gives TypeScript for a tsconfig has no `realpath`. So what a tsconfig
+    /// extends keeps the path of a link to its package, and all that it names starts there. Only the
+    /// matching of `include` asks where a directory is.
     fn realpath(&self, path: &str) -> String {
-        self.inner.realpath(path)
+        if self.inner.file_exists(path) { path.to_owned() } else { self.inner.realpath(path) }
     }
     fn write_file(&self, path: &str, data: &str) -> Result<(), String> {
         self.inner.write_file(path, data)

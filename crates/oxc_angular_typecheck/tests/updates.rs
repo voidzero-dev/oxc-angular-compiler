@@ -1696,6 +1696,44 @@ fn follows_links() {
     assert_eq!(found.matches("TS2322").count(), 1, "{found}");
 }
 
+/// ngtsc reads the configuration in a linked package by the path of the link, and what that extends
+/// and includes starts there.
+#[test]
+#[cfg(unix)]
+fn follows_a_configuration_in_a_linked_package() {
+    let link = |watched: &Watched, to: &str, name: &str| {
+        std::os::unix::fs::symlink(watched.path(to), watched.path(name)).unwrap();
+    };
+    let base = r#"{ "compilerOptions": { "strict": true, "types": [], "lib": ["es2022"],
+        "moduleResolution": "bundler", "module": "es2022" } }"#;
+    let files = [
+        ("tsconfig.json", r#"{ "extends": "@linked/config/tsconfig.json" }"#),
+        ("packages/config/package.json", r#"{ "name": "@linked/config" }"#),
+        ("packages/config/tsconfig.json", r#"{ "extends": "../base/x.json", "include": ["src"] }"#),
+        ("packages/config/src/main.ts", "export const x: string = 1;\n"),
+        ("packages/base/x.json", base),
+    ];
+    let mut watched = Watched::new("linked", &files);
+    let missing = "'@linked/config/tsconfig.json' not found";
+    let found = watched.follow("no link", &["tsconfig.json"]);
+    assert!(found.contains(missing), "{found}");
+    std::fs::create_dir_all(watched.path("node_modules/@linked")).unwrap();
+    link(&watched, "packages/config", "node_modules/@linked/config");
+    let found = watched.follow("a link", &["node_modules/@linked/config"]);
+    let not_there = "Cannot read file '";
+    let base_path = watched.path("node_modules/@linked/base/x.json");
+    assert!(found.contains(&format!("{not_there}{base_path}'")), "{found}");
+    link(&watched, "packages/base", "node_modules/@linked/base");
+    let found = watched.follow("a link beside it", &["node_modules/@linked/base"]);
+    expect_codes(&found, &["TS2322"], &["TS5012", "TS6053"]);
+    let file = watched.path("node_modules/@linked/config/src/main.ts");
+    assert!(found.contains(&file) && !found.contains("/packages/config/src/main.ts"), "{found}");
+    watched.write("packages/base/x.json", base.replace("true", "false"));
+    watched.write("packages/config/src/main.ts", "export const x: string = null;\n");
+    let changed = ["packages/base/x.json", "packages/config/src/main.ts"];
+    expect_codes(&watched.follow("by their own paths", &changed), &[], &["TS2322"]);
+}
+
 /// A file is in the program twice if a link leads to its directory, or to itself. Whoever tells of a
 /// change only names one of them.
 #[test]
