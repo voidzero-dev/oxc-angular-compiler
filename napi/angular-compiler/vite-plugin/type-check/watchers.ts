@@ -108,7 +108,7 @@ export function createWatchers(
 
   const stop: Watchers['stop'] = (watched) => {
     const watcher = watched?.watcher
-    if (watcher === undefined) return
+    if (watcher === undefined || isClosed) return
     watched!.watcher = undefined
     open.delete(watcher)
     watcher.close()

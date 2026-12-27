@@ -1226,19 +1226,34 @@ describe('watchFiles, if all watchers share one stream', () => {
   })
 
   it('stays closed if it is closed by what it tells', async () => {
-    const { project, temporary, stream, link, watch } = createWatched()
-    const told: string[] = []
-    const watcher = watch((name) => {
-      told.push(name)
-      watcher.close()
-    })
-    link('one', 'src/one')
-    link('two', 'src/two')
+    const { outside, project, temporary, stream, link, watch, settle } = createWatched()
+    /** Watches until something is told. Returns what waits for that. */
+    const watchOnce = () => {
+      const told: string[] = []
+      const watcher = watch((name) => {
+        told.push(name)
+        watcher.close()
+      })
+      return async () => {
+        await vi.waitFor(() => expect(told).not.toEqual([]), { timeout: 20_000, interval: 5 })
+        // What it would still begin.
+        await new Promise((resolve) => setImmediate(resolve))
+        expect(told).toHaveLength(1)
+        expect(stream.watchers.size).toBe(0)
+        expect(readdirSync(temporary)).toEqual([])
+      }
+    }
+    const expectFirstClosed = watchOnce()
+    link('one', 'src/old/one')
+    link('two', 'src/old/two')
     project.write('src/edited.ts', 'changed')
-    await vi.waitFor(() => expect(told).not.toEqual([]), { timeout: 20_000, interval: 5 })
-    expect(told).toHaveLength(1)
-    expect(stream.watchers.size).toBe(0)
-    expect(readdirSync(temporary)).toEqual([])
+    await expectFirstClosed()
+
+    const expectSecondClosed = watchOnce()
+    await settle()
+    // The watchers of both links are to be closed after the first file is told.
+    renameSync(project.path('src/old'), outside.path('old'))
+    await expectSecondClosed()
   })
 
   it('works without a temporary directory', async () => {
