@@ -3315,4 +3315,36 @@ class Other { static ɵcmp = 1; constructor(name: string) {} }
       }),
     },
   },
+  {
+    name: 'deferredImports whose import is needed for the names of members',
+    changes: [],
+    files: Object.fromEntries([
+      ['later.ts', LATER.replace('Later {}', 'Later { static readonly key = "a"; }')],
+      ...[
+        'export interface I { [Later.key]: string }',
+        'export interface I { [Later.key](): void; get [Later.key](): 1 }',
+        'export declare namespace N { interface I { [Later.key]?: string } }',
+        'declare global { interface I { [Later.key]: 1 } }',
+        "declare module './later' { interface I { [Later.key]: 1 } }",
+        "declare module './nowhere' { interface I { [Later.key]: 1 } }",
+        'export interface I extends Record<string, Later> { a: { [Later.key]: 1 }; b(c: Later): Later }',
+        'export type T = { [Later.key]: string };',
+        'export abstract class A { abstract [Later.key]: string }',
+        'export class A { declare [Later.key]?: string }',
+        'export class A { declare a: { [Later.key]: string } }',
+        'export import Key = Later.key;',
+        'import Same = Later;',
+      ].flatMap((use, index) => {
+        const file = (template, field) =>
+          component(template, {
+            before: "import { Later } from './later';",
+            metadata: ` // @ts-ignore\n  deferredImports: ${field},`,
+          }) + `// @ts-ignore\n${use}\n`
+        return [
+          [`list${index}.ts`, file('@defer { <app-later /> }', '[Later]')],
+          [`block${index}.ts`, file('@defer (name a) { <app-later /> }', '{ a: [Later] }')],
+        ]
+      }),
+    ]),
+  },
 ]

@@ -10,11 +10,13 @@ use std::cell::OnceCell;
 use oxc_ast::ast::{
     ArrayExpression, Class, ExportSpecifier, Expression, IdentifierReference, ImportDeclaration,
     ImportDeclarationSpecifier, ObjectExpression, ObjectProperty, ObjectPropertyKind, Program,
-    PropertyKey, Statement, TSClassImplements, TSInterfaceDeclaration, TSType,
+    PropertyKey, Statement, TSClassImplements, TSExternalModuleDeclaration,
+    TSImportEqualsDeclaration, TSInterfaceDeclaration, TSType,
 };
 use oxc_ast_visit::{Visit, walk};
 use oxc_semantic::{Scoping, SymbolFlags, SymbolId};
 use oxc_span::{GetSpan, Span};
+use oxc_str::JSStr;
 
 #[cfg(feature = "cross_file_elision")]
 use super::class_errors::is_standalone_component;
@@ -213,7 +215,20 @@ impl<'a> DeferredSymbols<'_, 'a> {
             if (self.scoping.symbol_flags(symbol) - SymbolFlags::Import).is_value() {
                 continue;
             }
-            let mut uses = ImportUses { scoping: self.scoping, symbol, counts_extends, count: 0 };
+            let name = match specifier {
+                ImportDeclarationSpecifier::ImportSpecifier(specifier) => {
+                    Some(specifier.imported.name().as_str())
+                }
+                _ => None,
+            };
+            let mut uses = ImportUses {
+                scoping: self.scoping,
+                symbol,
+                module: (name == Some(local.name.as_str())).then_some(import.source.value),
+                is_class: marked.contains(&symbol),
+                counts_extends,
+                count: 0,
+            };
             uses.visit_program(self.program);
             if uses.count == 0 {
                 return None;
@@ -250,15 +265,20 @@ fn identifiers<'a>(
 /// How often the file uses an import, like ngtsc's `lookupIdentifiersInSourceFile`: not in a type,
 /// nor in the shorthands `{A}` and `export {A}`, whose symbol TypeScript takes to be the property
 /// or the export.
-struct ImportUses<'s> {
+struct ImportUses<'s, 'a> {
     scoping: &'s Scoping,
     symbol: SymbolId,
+    /// The module of the import, if that knows it by the same name: a `declare module` for it finds
+    /// the export then.
+    module: Option<JSStr<'a>>,
+    /// Whether a component defers it. It is no namespace then, which `import B = A.b` looks for.
+    is_class: bool,
     /// Whether `extends A` counts (since 22.1.2).
     counts_extends: bool,
     count: usize,
 }
 
-impl<'a> Visit<'a> for ImportUses<'_> {
+impl<'a> Visit<'a> for ImportUses<'_, 'a> {
     fn visit_identifier_reference(&mut self, id: &IdentifierReference<'a>) {
         let symbol = id
             .reference_id
@@ -294,5 +314,20 @@ impl<'a> Visit<'a> for ImportUses<'_> {
 
     fn visit_ts_class_implements(&mut self, _: &TSClassImplements<'a>) {}
 
-    fn visit_ts_interface_declaration(&mut self, _: &TSInterfaceDeclaration<'a>) {}
+    /// The names of its members are no types, but what it extends is one.
+    fn visit_ts_interface_declaration(&mut self, interface: &TSInterfaceDeclaration<'a>) {
+        self.visit_ts_interface_body(&interface.body);
+    }
+
+    fn visit_ts_external_module_declaration(&mut self, module: &TSExternalModuleDeclaration<'a>) {
+        if self.module != Some(module.id.value) {
+            walk::walk_ts_external_module_declaration(self, module);
+        }
+    }
+
+    fn visit_ts_import_equals_declaration(&mut self, import: &TSImportEqualsDeclaration<'a>) {
+        if !self.is_class {
+            walk::walk_ts_import_equals_declaration(self, import);
+        }
+    }
 }
