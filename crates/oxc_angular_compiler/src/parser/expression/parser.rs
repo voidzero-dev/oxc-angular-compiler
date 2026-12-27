@@ -824,9 +824,7 @@ impl<'a> Parser<'a> {
         end_delimiter: &str,
     ) -> Option<ParseResult<'a>> {
         // Text without a start delimiter has no interpolation.
-        if !self.source.contains(start_delimiter) {
-            return None;
-        }
+        let mut first = Some(self.source.find(start_delimiter)?);
 
         // Find interpolation boundaries
         let start_len = start_delimiter.len();
@@ -845,7 +843,8 @@ impl<'a> Parser<'a> {
 
         while current_pos < self.source.len() {
             // Find next start delimiter
-            if let Some(start_idx) = self.source[current_pos..].find(start_delimiter) {
+            let next = first.take().or_else(|| self.source[current_pos..].find(start_delimiter));
+            if let Some(start_idx) = next {
                 let abs_start = current_pos + start_idx;
 
                 // Find end delimiter (respecting quotes and escapes)

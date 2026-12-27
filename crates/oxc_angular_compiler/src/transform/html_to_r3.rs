@@ -391,20 +391,21 @@ impl TemplateIndexMap {
 /// An entity *in* an interpolation only matters before a character that is not ASCII, as spans
 /// are bytes and Angular's are UTF-16 units. An interpolation that has no token (in a `<textarea>`
 /// or an ICU) needs it for the length of the value, which is in its span if it is blank.
-fn needs_tokens(tokens: &[InterpolatedToken<'_>], value: &str, start_marker: &str) -> bool {
+fn needs_tokens(tokens: &[InterpolatedToken<'_>], value: &str) -> bool {
     let mut has_interpolation = false;
-    let mut has_entity = false;
     for token in tokens {
         match token.token_type {
             InterpolatedTokenType::EncodedEntity => return true,
-            InterpolatedTokenType::Interpolation => {
-                has_interpolation = true;
-                has_entity |= token.parts.iter().any(|part| part.contains('&'));
-            }
+            InterpolatedTokenType::Interpolation => has_interpolation = true,
             InterpolatedTokenType::Text => {}
         }
     }
-    if has_interpolation { has_entity && !value.is_ascii() } else { value.contains(start_marker) }
+    !has_interpolation
+        || (!value.is_ascii()
+            && tokens.iter().any(|token| {
+                token.token_type == InterpolatedTokenType::Interpolation
+                    && token.parts.iter().any(|part| part.contains('&'))
+            }))
 }
 
 /// Finds the byte offsets of UTF-16 indices in a text of the template.
@@ -2468,17 +2469,13 @@ impl<'a> HtmlToR3Transform<'a> {
             } else {
                 value_str
             };
-            let expr =
-                if needs_tokens(&text.tokens, value_str, self.binding_parser.interpolation().start)
-                {
-                    self.parse_interpolation_with_tokens(
-                        interpolation_text,
-                        &text.tokens,
-                        text.span,
-                    )
-                } else {
-                    self.parse_interpolation(interpolation_text, text.span, &text.tokens)
-                };
+            let expr = if !self.has_interpolation_start(interpolation_text) {
+                None
+            } else if needs_tokens(&text.tokens, value_str) {
+                self.parse_interpolation_with_tokens(interpolation_text, &text.tokens, text.span)
+            } else {
+                self.parse_interpolation(interpolation_text, text.span, &text.tokens)
+            };
 
             if let Some(expr) = expr {
                 let i18n_meta = (self.i18n_depth > 0).then(|| self.create_i18n_meta_for_text(text));
@@ -5210,6 +5207,11 @@ impl<'a> HtmlToR3Transform<'a> {
         }
     }
 
+    /// Whether a text or an attribute value has what starts an interpolation. Most have none.
+    fn has_interpolation_start(&self, value: &str) -> bool {
+        value.contains(self.binding_parser.interpolation().start)
+    }
+
     /// Parses an interpolation expression. Its errors are reported where Angular's
     /// `parseInterpolation` puts them: an expression's at the token
     /// [`interpolation_error_span`] picks, the others at `span`.
@@ -5366,8 +5368,11 @@ impl<'a> HtmlToR3Transform<'a> {
         // expressions for backward compatibility.
         // See: Angular's parser.ts _consumeAttr which decodes entities in ATTR_VALUE_INTERPOLATION.
         let value = attr.value.as_str();
+        if !self.has_interpolation_start(value) {
+            return None;
+        }
         let tokens = attr.value_tokens.as_ref().map_or(&[][..], |tokens| tokens.as_slice());
-        if needs_tokens(tokens, value, self.binding_parser.interpolation().start) {
+        if needs_tokens(tokens, value) {
             self.parse_interpolation_with_tokens(value, tokens, value_span)
         } else {
             self.parse_interpolation(value, value_span, tokens)
