@@ -4016,6 +4016,7 @@ fn strip_typescript<'a>(
             if !it.declare && self.ambient == 0 {
                 it.r#const = false;
             }
+            oxc_ast_visit::walk_mut::walk_ts_enum_declaration(self, it);
         }
 
         fn visit_ts_namespace_declaration(

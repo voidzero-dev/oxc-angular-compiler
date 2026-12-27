@@ -10,9 +10,9 @@
 
 use oxc_ast::ast::{
     AccessorProperty, Class, Function, IdentifierReference, MethodDefinition, Program,
-    PropertyDefinition, PropertyKey, TSClassImplements, TSExternalModuleDeclaration,
-    TSGlobalDeclaration, TSInterfaceDeclaration, TSInterfaceHeritage, TSMethodSignature,
-    TSNamespaceDeclaration, TSPropertySignature, TSType, TSTypeAliasDeclaration,
+    PropertyDefinition, PropertyKey, TSClassImplements, TSEnumDeclaration,
+    TSExternalModuleDeclaration, TSGlobalDeclaration, TSInterfaceDeclaration, TSInterfaceHeritage,
+    TSMethodSignature, TSNamespaceDeclaration, TSPropertySignature, TSType, TSTypeAliasDeclaration,
     VariableDeclaration,
 };
 use oxc_ast_visit::{Visit, walk};
@@ -165,6 +165,12 @@ impl<'a> Visit<'a> for TypeKeys<'_, 'a> {
     fn visit_ts_interface_declaration(&mut self, declaration: &TSInterfaceDeclaration<'a>) {
         self.declared(declaration.declare, |this| {
             walk::walk_ts_interface_declaration(this, declaration);
+        });
+    }
+
+    fn visit_ts_enum_declaration(&mut self, declaration: &TSEnumDeclaration<'a>) {
+        self.declared(declaration.declare, |this| {
+            walk::walk_ts_enum_declaration(this, declaration);
         });
     }
 
