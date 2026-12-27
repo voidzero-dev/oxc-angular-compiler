@@ -782,6 +782,16 @@ fn read_config(
         &[],
         None,
     );
+    // TypeScript does not say that nothing is included if there is a member for `files`, even one that
+    // is `null`, which was renamed.
+    let is_no_input = |error: &P<TsDiagnostic>| error.code() == 18003;
+    if command_line.errors.iter().any(is_no_input)
+        && let Some(text) = host.fs.text(project)
+        && let (CompilerOptionsValue::Object(config), _) = parse_config_text(project, &text, host)
+        && config.contains_key("files")
+    {
+        command_line.errors.retain(|error| !is_no_input(error));
+    }
     // ngc does not pass `references` to the program: an import of a referenced project leads to
     // whatever file is there.
     command_line.parsed_config.project_references = Vec::new();
@@ -806,12 +816,20 @@ fn read_config_file(path: &str, host: &ConfigHost) -> Result<CompilerOptionsValu
     let Some(text) = host.fs.read_file(path) else {
         return Err(cannot_read_file(path));
     };
-    let key = tspath::to_path(path, "", host.fs.use_case_sensitive_file_names());
-    let (config, errors) = tsrs_tsoptions::parse_config_file_text_to_json(path, key, &text);
+    let (config, errors) = parse_config_text(path, &text, host);
     match errors.first() {
         Some(error) => Err(from_tsrs(error, &ConfigTexts(host))),
         None => Ok(config),
     }
+}
+
+fn parse_config_text(
+    path: &str,
+    text: &str,
+    host: &ConfigHost,
+) -> (CompilerOptionsValue, Vec<P<TsDiagnostic>>) {
+    let key = tspath::to_path(path, "", host.fs.use_case_sensitive_file_names());
+    tsrs_tsoptions::parse_config_file_text_to_json(path, key, text)
 }
 
 /// The texts of tsconfigs, for the errors in them.

@@ -217,6 +217,15 @@ const CONFIGS = {
     'tsconfig.json': { files: null, include: null, exclude: null },
     ...MAIN,
   },
+  'files that are null and nothing to include': {
+    'tsconfig.json': { files: null, include: ['none/*.ts'] },
+    ...MAIN,
+  },
+  'files that are null elsewhere and nothing to include': {
+    'tsconfig.json': { extends: './base.json', include: ['none/*.ts'] },
+    'base.json': { files: null },
+    ...MAIN,
+  },
   'lists that are null behind comments': {
     'tsconfig.json': `{
   "extends": "./config/base.json",
