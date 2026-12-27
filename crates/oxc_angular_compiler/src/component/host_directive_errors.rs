@@ -10,7 +10,7 @@ use oxc_diagnostics::OxcDiagnostic;
 use oxc_span::GetSpan;
 use rustc_hash::FxHashSet;
 
-use super::class_errors::{LocalKind, local_kind, reference_origin};
+use super::class_errors::{LocalKind, listed_origin, local_kind};
 use crate::diagnostics::{ErrorCode, ng_error};
 use crate::directive::{
     Evaluator, HostDirectiveDeclaration, RefKind, StringConsts, Value, angular_decorator_config,
@@ -197,6 +197,7 @@ pub(super) fn host_directive_errors<'a>(
     file: FileInfo<'_, 'a>,
 ) -> std::vec::Vec<OxcDiagnostic> {
     let mut errors = std::vec::Vec::new();
+    let evaluator = Evaluator::with_forward_refs(file.consts);
     for entry in evaluate_host_directives(file.allocator, expr, file.consts) {
         let found = match &entry.declaration {
             Some(HostDirectiveDeclaration::Local(class)) => host_directive(class, file, 0),
@@ -208,7 +209,7 @@ pub(super) fn host_directive_errors<'a>(
             None => None,
         };
         let Some(HostDirective { name, metadata }) = found else { continue };
-        let origin = entry.written.and_then(|written| reference_origin(written, file.consts));
+        let origin = listed_origin(&entry.class, entry.written, expr, [entry.index], &evaluator);
         let origin = origin.unwrap_or_else(|| expr.span());
         let mut report = |code, message: String| {
             let is_about_class = matches!(

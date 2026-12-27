@@ -2443,6 +2443,30 @@ pub(crate) struct Prop<'a> {
 }
 
 impl<'a> Value<'a> {
+    /// Whether this and `other` refer to the same class, function or import.
+    pub(crate) fn is_same_reference(&self, other: &Self) -> bool {
+        fn kind<'v, 'a>(value: &'v Value<'a>) -> Option<&'v RefKind<'a>> {
+            match value {
+                Value::Reference { kind, .. } => Some(kind),
+                Value::Forward(class) => kind(class),
+                _ => None,
+            }
+        }
+        match (kind(self), kind(other)) {
+            (Some(RefKind::Class(class)), Some(RefKind::Class(other))) => class.span == other.span,
+            (
+                Some(RefKind::Import { local, target, .. }),
+                Some(RefKind::Import { local: other_local, target: other_target, .. }),
+            ) => match (target, other_target) {
+                (Some(target), Some(other)) => {
+                    target.file == other.file && target.path == other.path
+                }
+                _ => local.is_some() && local == other_local,
+            },
+            _ => false,
+        }
+    }
+
     pub(crate) fn prop(&self, key: &str) -> Option<&Prop<'a>> {
         match self {
             Value::Object(props) => props.iter().rev().find(|p| p.key == key),

@@ -10,8 +10,10 @@ use std::rc::Rc;
 
 use oxc_ast::ast::{
     Argument, ArrayExpression, ArrayExpressionElement, CallExpression, Class, ClassElement,
-    Decorator, Expression, ObjectExpression, ObjectPropertyKind, Program,
+    Decorator, Expression, IdentifierReference, MemberExpression, ObjectExpression, ObjectProperty,
+    ObjectPropertyKind, Program, TSType,
 };
+use oxc_ast_visit::{Visit, walk};
 use oxc_diagnostics::{OxcDiagnostic, Severity};
 use oxc_span::{GetSpan, Span};
 
@@ -19,7 +21,7 @@ use super::metadata::AngularVersion;
 use crate::diagnostics::{ErrorCode, FatalError, ng_error};
 use crate::directive::run_time::{Circle, Circles};
 use crate::directive::{
-    Evaluator, RefKind, StringConsts, Tracer, Value, angular_class_decorator,
+    Evaluator, Prop, RefKind, StringConsts, Tracer, Value, angular_class_decorator,
     class_decorator_config, config_property, evaluate_boolean, find_angular_class_decorator,
     forward_ref_target, value_error,
 };
@@ -204,7 +206,7 @@ impl<'a> ImportsCheck<'_, 'a> {
                     if blocks[index + 1..].iter().any(|other| other.key == block.key) {
                         continue;
                     }
-                    let written = block_dependencies(expr, &block.key).unwrap_or(expr);
+                    let written = written_block(expr, &block.key);
                     self.trail.block = Some(block.key.clone());
                     match &block.value {
                         Value::Array(values) => {
@@ -337,7 +339,13 @@ impl<'a> ImportsCheck<'_, 'a> {
             }
             value if value.is_computed_unread() || value.is_ambient() => self.leave_out(value),
             Value::Reference { kind, .. } => {
-                let origin = written.and_then(|written| reference_origin(written, self.consts));
+                let origin = self.field.and_then(|field| {
+                    // The trail starts in the block of `deferredImports`.
+                    let list = self.trail.block.as_deref();
+                    let list = list.map_or(field, |block| written_block(field, block));
+                    let indices = self.trail.indices.iter().copied();
+                    listed_origin(value, written, list, indices, &self.evaluator)
+                });
                 if let Some(named) = &mut self.named
                     && matches!(kind, RefKind::Class(_) | RefKind::Import { .. })
                 {
@@ -841,15 +849,17 @@ fn member_source<'a>(
     }
 }
 
-/// The value `deferredImports` is written with for the block `name`.
-fn block_dependencies<'a>(expr: &'a Expression<'a>, name: &str) -> Option<&'a Expression<'a>> {
-    let Expression::ObjectExpression(blocks) = expr else { return None };
-    blocks.properties.iter().find_map(|property| match property {
+/// The value `deferredImports` is written with for the block `name`, or else the whole `expr`.
+fn written_block<'a>(expr: &'a Expression<'a>, name: &str) -> &'a Expression<'a> {
+    let Expression::ObjectExpression(blocks) = expr else { return expr };
+    let mut properties = blocks.properties.iter();
+    let written = properties.find_map(|property| match property {
         ObjectPropertyKind::ObjectProperty(property) if !property.shorthand => {
             property.key.is_specific_literal_name(name).then_some(&property.value)
         }
         _ => None,
-    })
+    });
+    written.unwrap_or(expr)
 }
 
 /// Where a value is in a list of classes: in the block `block` of
@@ -878,23 +888,156 @@ impl Trail {
     }
 }
 
-/// ngtsc's `Reference.getOriginForDiagnostics`: the identifier in `expr` that
-/// names the class (or other declaration) `expr` is. `None` when there's none,
-/// as in `ns.X`.
-pub(super) fn reference_origin<'a>(
-    expr: &'a Expression<'a>,
-    consts: &StringConsts<'a>,
+/// ngtsc's `Reference.getOriginForDiagnostics`: the identifier in the array `list` that names
+/// `class`, its value at `indices` (see [`Trail`]) or the property of that that has the class.
+/// `written` is what gives the class alone, if `list` has it. `None` when no identifier names it, as
+/// in `[ns.X]` and `[...LIST]`.
+pub(super) fn listed_origin<'a>(
+    class: &Value<'a>,
+    written: Option<&'a Expression<'a>>,
+    list: &'a Expression<'a>,
+    indices: impl IntoIterator<Item = usize>,
+    evaluator: &Evaluator<'_, 'a>,
 ) -> Option<Span> {
-    match expr {
-        Expression::Identifier(id) => Some(id.span),
-        Expression::ParenthesizedExpression(e) => reference_origin(&e.expression, consts),
-        Expression::TSAsExpression(e) => reference_origin(&e.expression, consts),
-        Expression::TSNonNullExpression(e) => reference_origin(&e.expression, consts),
-        Expression::CallExpression(call) => {
-            reference_origin(forward_ref_target(call, consts)?, consts)
-        }
-        _ => None,
+    match written {
+        Some(written) if is_shorthand(written, list) => None,
+        Some(written) => reference_origin(class, written, evaluator),
+        None => origin_within(class, place_of(list, indices, evaluator), evaluator),
     }
+}
+
+/// [`listed_origin`] of the `class` that `expr` gives.
+pub(super) fn reference_origin<'a>(
+    class: &Value<'a>,
+    expr: &'a Expression<'a>,
+    evaluator: &Evaluator<'_, 'a>,
+) -> Option<Span> {
+    match unwrapped(expr) {
+        Expression::Identifier(id) => Some(id.span),
+        expr => origin_within(class, expr, evaluator),
+    }
+}
+
+/// How the value of `property`, of an object in the array `list`, is written there: also as an
+/// argument of the function that makes the object.
+pub(super) fn written_property<'a>(
+    property: &Prop<'a>,
+    list: &'a Expression<'a>,
+) -> Option<&'a Expression<'a>> {
+    let written = [property.expr, property.origin];
+    written.into_iter().flatten().find(|expr| list.span().contains_inclusive(expr.span()))
+}
+
+/// Whether `expr` is the `useClass` of `{ provide: X, useClass }`, or another class property like
+/// it, in `list`. ngtsc looks it up by its declaration, so that it names nothing there.
+fn is_shorthand<'a>(expr: &'a Expression<'a>, list: &'a Expression<'a>) -> bool {
+    struct Shorthand {
+        span: Span,
+        is_found: bool,
+    }
+    impl<'a> Visit<'a> for Shorthand {
+        fn visit_object_property(&mut self, property: &ObjectProperty<'a>) {
+            self.is_found |= property.shorthand && property.span == self.span;
+            walk::walk_object_property(self, property);
+        }
+    }
+    let Expression::Identifier(id) = expr else { return false };
+    if !matches!(id.name.as_str(), "useClass" | "ngModule" | "directive") {
+        return false;
+    }
+    let mut shorthand = Shorthand { span: id.span, is_found: false };
+    shorthand.visit_expression(list);
+    shorthand.is_found
+}
+
+/// The expression in the array `list` that has the value at `indices`: one of its elements, or what
+/// computes a list with the value, as `LIST` in `[...LIST]` and `f(A)` in `[f(A)]`.
+fn place_of<'a>(
+    list: &'a Expression<'a>,
+    indices: impl IntoIterator<Item = usize>,
+    evaluator: &Evaluator<'_, 'a>,
+) -> &'a Expression<'a> {
+    let mut place = list;
+    for mut index in indices {
+        // An element that is spread has some of the values.
+        let mut is_spread = true;
+        while is_spread {
+            let Expression::ArrayExpression(array) = unwrapped(place) else { return place };
+            let mut rest = array.elements.iter();
+            place = loop {
+                let (expr, count) = match rest.next() {
+                    Some(ArrayExpressionElement::SpreadElement(spread)) => {
+                        match evaluator.evaluate(&spread.argument) {
+                            Value::Array(values) => (&spread.argument, Some(values.len())),
+                            _ => (&spread.argument, None),
+                        }
+                    }
+                    Some(element) if let Some(expr) = element.as_expression() => (expr, None),
+                    Some(_) if index > 0 => {
+                        index -= 1;
+                        continue;
+                    }
+                    _ => return place,
+                };
+                match index.checked_sub(count.unwrap_or(1)) {
+                    Some(left) => index = left,
+                    None => {
+                        is_spread = count.is_some();
+                        break expr;
+                    }
+                }
+            };
+        }
+    }
+    place
+}
+
+/// The first identifier in `expr` that names `class`, which is a part of its value: `A` in
+/// `on ? [A, B] : []` and `f(A)`.
+#[inline(never)]
+fn origin_within<'a>(
+    class: &Value<'a>,
+    expr: &'a Expression<'a>,
+    evaluator: &Evaluator<'_, 'a>,
+) -> Option<Span> {
+    struct Origin<'c, 'a> {
+        class: &'c Value<'a>,
+        evaluator: &'c Evaluator<'c, 'a>,
+        found: Option<Span>,
+    }
+    impl<'a> Visit<'a> for Origin<'_, 'a> {
+        fn visit_identifier_reference(&mut self, id: &IdentifierReference<'a>) {
+            if self.found.is_none()
+                && self.evaluator.evaluate_name(id.name.as_str()).is_same_reference(self.class)
+            {
+                self.found = Some(id.span);
+            }
+        }
+
+        // What `X` has in `X.y` and `X.of()` isn't `X`.
+        fn visit_member_expression(&mut self, member: &MemberExpression<'a>) {
+            if !matches!(member.object(), Expression::Identifier(_)) {
+                walk::walk_member_expression(self, member);
+            }
+        }
+
+        // ngtsc looks `{ X }` up by its declaration.
+        fn visit_object_property(&mut self, property: &ObjectProperty<'a>) {
+            if !property.shorthand {
+                self.visit_expression(&property.value);
+            }
+        }
+
+        fn visit_class(&mut self, _: &Class<'a>) {}
+
+        fn visit_ts_type(&mut self, _: &TSType<'a>) {}
+    }
+    if matches!(expr, Expression::Identifier(_)) {
+        return None;
+    }
+    let mut origin = Origin { class, evaluator, found: None };
+    origin.visit_expression(expr);
+    origin.found
 }
 
 /// The errors of a standalone component's `imports` and `deferredImports`, and

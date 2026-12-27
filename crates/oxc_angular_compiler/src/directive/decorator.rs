@@ -3969,8 +3969,12 @@ pub struct HostDirectiveEntry<'a> {
     pub(crate) has_unread_mappings: bool,
     /// The class's declaration, if it's known.
     pub(crate) declaration: Option<HostDirectiveDeclaration<'a>>,
-    /// The expression in the `hostDirectives` that names the class, if one does.
+    /// The value that the entry has for the class.
+    pub(crate) class: Value<'a>,
+    /// The expression in the `hostDirectives` that gives the class, if one does.
     pub(crate) written: Option<&'a Expression<'a>>,
+    /// Which entry of the `hostDirectives` it is.
+    pub(crate) index: usize,
 }
 
 /// Where a host directive is declared.
@@ -4102,13 +4106,11 @@ fn read_host_directives<'a>(
         },
     }
 
+    let list = expr.span();
     elements
         .into_iter()
         .enumerate()
         .map(|(index, (value, written))| -> Result<Option<HostDirectiveEntry<'a>>, FatalError> {
-            let is_literal = written.is_some_and(|written| {
-                matches!(unwrap_expression(written), Expression::ObjectExpression(_))
-            });
             let (reference, written) = match &value {
                 Value::Object(_) => value
                     .prop("directive")
@@ -4194,8 +4196,9 @@ fn read_host_directives<'a>(
                 }
                 _ => None,
             };
-            let is_written = is_literal || !matches!(value, Value::Object(_));
-            entry.written = written.filter(|_| is_written);
+            entry.class = class.clone();
+            entry.written = written.filter(|written| list.contains_inclusive(written.span()));
+            entry.index = index;
             Ok(Some(entry))
         })
         .filter_map(Result::transpose)
@@ -4223,7 +4226,9 @@ fn host_directive_class<'a>(
         outputs: None,
         has_unread_mappings: false,
         declaration: None,
+        class: Value::Dynamic,
         written: None,
+        index: 0,
     };
     let Value::Reference { name, kind } = value else { return None };
     match kind {
