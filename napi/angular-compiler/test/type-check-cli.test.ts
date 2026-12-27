@@ -100,7 +100,8 @@ function startWatching({ root }: TypeCheckProject, nodeArgs: string[] = []) {
 }
 
 describe('oxc-ngc', () => {
-  it('prints what ngc prints', async () => {
+  // `ngc` checks 13 projects one after the other.
+  it('prints what ngc prints', { timeout: 180_000 }, async () => {
     const files = { 'src/a.ts': "import { App } from './app'\nexport const app: App = 1\n" }
     const template = { 'src/app.html': '<app-user [name]="count" />\n' }
     const reference = '{ "path": "./tsconfig.app.json" }'
