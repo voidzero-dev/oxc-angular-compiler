@@ -8,6 +8,7 @@
 //! a type checker, so only the second program is ever checked.
 
 use std::borrow::Cow;
+use std::cell::OnceCell;
 use std::collections::BTreeSet;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -22,7 +23,7 @@ use oxc_angular_project::scope::TypeCheckScopes;
 use oxc_angular_tcb::ngtsc::context::InliningMode;
 use oxc_angular_tcb::ngtsc::project::CheckOptions;
 use rayon::prelude::*;
-use rustc_hash::FxHashSet;
+use rustc_hash::{FxHashMap, FxHashSet};
 use tsrs_core::collections::SyncMap;
 use tsrs_core::{CompilerOptions, Tristate, tspath};
 use tsrs_vfs::FS;
@@ -172,6 +173,101 @@ struct Effects {
     has_other_resources: bool,
 }
 
+/// What an update asks of all files that a program knows. That takes a while, so it asks once at
+/// most, however many files have changed.
+struct AllFiles<'p> {
+    program: &'p NgProgram,
+    fs: LibraryFs,
+    names: OnceCell<Vec<&'p str>>,
+    /// The names of all files by their canonical ones.
+    canonical_names: OnceCell<FxHashMap<String, &'p str>>,
+    vanished: OnceCell<Vec<String>>,
+    has_new_styles: OnceCell<bool>,
+    has_lost_styles: OnceCell<bool>,
+    has_new: OnceCell<bool>,
+    packages: OnceCell<Option<FxHashSet<String>>>,
+}
+
+impl<'p> AllFiles<'p> {
+    fn new(program: &'p NgProgram) -> Self {
+        Self {
+            program,
+            fs: program.session.file_system(),
+            names: OnceCell::new(),
+            canonical_names: OnceCell::new(),
+            vanished: OnceCell::new(),
+            has_new_styles: OnceCell::new(),
+            has_lost_styles: OnceCell::new(),
+            has_new: OnceCell::new(),
+            packages: OnceCell::new(),
+        }
+    }
+
+    fn names(&self) -> &[&'p str] {
+        self.names.get_or_init(|| self.program.known_files().collect())
+    }
+
+    /// What the program or the project calls a file that it knows.
+    fn names_of(&self, path: &str) -> Vec<String> {
+        let NgProgram { session, project, .. } = self.program;
+        if let Some(file) = session.file(path) {
+            return vec![file.file_name().to_string()];
+        }
+        if project.has_file(path).is_some() {
+            return vec![path.to_string()];
+        }
+        if session.overlay().is_case_sensitive() {
+            return Vec::new();
+        }
+        let canonical = |name: &str| tspath::get_canonical_file_name(name, false);
+        let names = self
+            .canonical_names
+            .get_or_init(|| self.names().iter().map(|&name| (canonical(name), name)).collect());
+        names.get(&canonical(path)).copied().map(str::to_string).into_iter().collect()
+    }
+
+    /// Those that were there, and are not any more.
+    fn vanished(&self) -> &[String] {
+        self.vanished.get_or_init(|| {
+            let known = self.names().iter().copied();
+            let known: Vec<&str> = known
+                .filter(|name| !name.starts_with("bundled:") && self.program.has_file(name))
+                .collect();
+            let fs = &self.fs;
+            let is_gone = |name: &&str| !fs.file_exists(name);
+            on_workers(|| known.into_par_iter().filter(is_gone).map(str::to_string).collect())
+        })
+    }
+
+    /// Whether there is a style now that was missing, or the other way round. That is all that
+    /// matters of a style. A link can have led to one, or its whole directory is gone.
+    fn has_other_styles(&self, is_file: bool) -> bool {
+        let answer = if is_file { &self.has_new_styles } else { &self.has_lost_styles };
+        *answer.get_or_init(|| {
+            let mut others = Vec::new();
+            self.program.asked.range(|name, &was_file| {
+                if was_file != is_file && has_extension(name, &STYLES) {
+                    others.push(name.clone());
+                }
+                true
+            });
+            let overlay = self.program.session.overlay();
+            on_workers(|| others.into_par_iter().any(|name| overlay.is_readable(&name) == is_file))
+        })
+    }
+
+    /// See [`Seen::has_new`](crate::seen::Seen::has_new).
+    fn has_new(&self) -> bool {
+        *self.has_new.get_or_init(|| self.program.session.seen().has_new(&self.fs))
+    }
+
+    /// Whether a `package.json` can be one that was found by the path of a link.
+    fn has_package(&self, path: &str) -> bool {
+        let packages = self.packages.get_or_init(|| self.program.session.seen().packages(&self.fs));
+        packages.as_ref().is_none_or(|packages| packages.contains(&self.fs.realpath(path)))
+    }
+}
+
 /// The extensions of the files that TypeScript can take for a source.
 const SOURCES: [&str; 9] =
     [".ts", ".tsx", ".mts", ".cts", ".js", ".jsx", ".mjs", ".cjs", CONFIGURATION];
@@ -284,13 +380,6 @@ impl NgProgram {
         self
     }
 
-    fn is_same_path(&self, path: &str, other: &str) -> bool {
-        path == other
-            || !self.session.overlay().is_case_sensitive()
-                && tspath::get_canonical_file_name(path, false)
-                    == tspath::get_canonical_file_name(other, false)
-    }
-
     /// Finds out what the changed files are to the program.
     fn effects(&mut self) -> Effects {
         let mut effects = Effects::default();
@@ -303,54 +392,54 @@ impl NgProgram {
             return effects;
         }
         let overlay = self.session.overlay();
-        let fs = self.session.file_system();
         let mut links = std::mem::take(&mut self.links);
-        links.learn(self.known_files(), &fs);
+        let all = AllFiles::new(self);
+        let fs = &all.fs;
+        links.learn(all.names().iter().copied(), fs);
+        let mut has_lost_links = false;
         for path in &self.pending.paths {
             let is_file = overlay.exists(path);
-            let mut names = self.names_of(path);
+            let mut names = all.names_of(path);
             let is_directory = !is_file && fs.directory_exists(path);
             // The root has a slash of its own.
             let below = format!("{}/", path.trim_end_matches('/'));
-            let was_directory = || self.known_files().any(|name| name.starts_with(&below));
+            let known = || all.names().iter().filter(|name| name.starts_with(&below));
+            let was_directory = || known().next().is_some();
             if names.is_empty() && (is_directory || !is_file && was_directory()) {
                 // Whatever is or was in the directory.
-                let known = self.known_files().filter(|name| name.starts_with(&below));
-                effects.files.extend(known.map(str::to_string));
+                effects.files.extend(known().map(ToString::to_string));
                 effects.files.extend(links.names_in(path).cloned());
                 if is_directory {
                     effects.files.extend(links.names_in(&fs.realpath(path)).cloned());
                 } else if !links.is_empty() {
-                    effects.files.extend(self.vanished_files(&fs));
+                    has_lost_links = true;
                 }
                 effects.has_other_files = true;
                 effects.has_other_config = true;
                 effects.has_other_resources = true;
                 continue;
             }
+            let is_source = has_extension(path, &SOURCES);
             // Someone else can call it by the path of a link too. A text in memory is that of one
             // name.
             let can_be_linked = !links.is_empty()
-                || names.is_empty()
-                    && (has_extension(path, &SOURCES) || has_extension(path, &TEMPLATES));
+                || names.is_empty() && (is_source || has_extension(path, &TEMPLATES));
             if can_be_linked && overlay.text(path).is_none() {
-                let others = if is_file {
+                if is_file {
                     let real_path = fs.realpath(path);
-                    let own = self.names_of(&real_path);
-                    links.names_of(&real_path).iter().cloned().chain(own).collect()
+                    let own = all.names_of(&real_path);
+                    for name in links.names_of(&real_path).iter().cloned().chain(own) {
+                        if !names.contains(&name) {
+                            names.push(name);
+                        }
+                    }
                 } else {
                     // One that is not there any more has no real path.
-                    self.vanished_files(&fs)
-                };
-                for name in others {
-                    if !names.contains(&name) {
-                        names.push(name);
-                    }
+                    has_lost_links = true;
                 }
             }
             for name in names.iter().filter(|name| has_extension(name, &SOURCES)) {
-                let was_file =
-                    self.session.file(name).is_some() || self.project.has_file(name) == Some(true);
+                let was_file = self.has_file(name);
                 // The tsconfig can lead to one that nobody could read. It may be gone now, or have a
                 // text.
                 if was_file != overlay.exists(name)
@@ -363,22 +452,33 @@ impl NgProgram {
             let is_other =
                 |name: &String| Some(self.asked.load(name)? != overlay.is_readable(name));
             let asked: Vec<bool> = names.iter().chain([path]).filter_map(is_other).collect();
-            effects.has_other_resources |= asked.contains(&true)
+            effects.has_other_resources = effects.has_other_resources
+                || asked.contains(&true)
                 || asked.is_empty()
                     && (!is_file || has_extension(path, &STYLES))
-                    && self.has_other_styles(is_file);
+                    && all.has_other_styles(is_file);
             let is_package = path.ends_with("/package.json");
             let seen = self.session.seen();
-            effects.has_other_files |= seen.is_outdated(path, overlay)
+            effects.has_other_files = effects.has_other_files
+                || seen.is_outdated(path, overlay)
                 || is_package && seen.has_seen_file(path)
                 || names.is_empty()
-                    && has_extension(path, &SOURCES)
+                    && is_source
                     && overlay.text(path).is_none()
-                    && seen.has_link_to(path, overlay);
+                    && (all.has_new() || is_package && all.has_package(path));
             // `include` can lead to it, or `extends`.
-            effects.has_other_config |= has_extension(path, &[CONFIGURATION])
-                || names.is_empty() && has_extension(path, &SOURCES);
+            effects.has_other_config |=
+                has_extension(path, &[CONFIGURATION]) || names.is_empty() && is_source;
             effects.files.extend(names);
+        }
+        if has_lost_links {
+            for name in all.vanished() {
+                let is_source = has_extension(name, &SOURCES);
+                effects.has_other_files |= is_source;
+                effects.has_other_config |= is_source;
+                effects.has_other_resources |= self.asked.load(name) == Some(true);
+                effects.files.insert(name.clone());
+            }
         }
         if effects.has_other_files && !links.is_empty() {
             links = Links::default();
@@ -396,45 +496,9 @@ impl NgProgram {
         sources.chain(self.project.asked_files())
     }
 
-    /// Whether there is a style now that was missing, or the other way round. That is all that
-    /// matters of a style. A link can have led to one, or its whole directory is gone.
-    fn has_other_styles(&self, is_file: bool) -> bool {
-        let mut others = Vec::new();
-        self.asked.range(|name, &was_file| {
-            if was_file != is_file && has_extension(name, &STYLES) {
-                others.push(name.clone());
-            }
-            true
-        });
-        let overlay = self.session.overlay();
-        on_workers(|| others.into_par_iter().any(|name| overlay.is_readable(&name) == is_file))
-    }
-
-    /// Those that were there, and are not any more.
-    fn vanished_files(&self, fs: &LibraryFs) -> Vec<String> {
-        let known: Vec<&str> = self.known_files().collect();
-        let is_gone = |name: &&str| {
-            !name.starts_with("bundled:")
-                && (self.session.file(name).is_some() || self.project.has_file(name) == Some(true))
-                && !fs.file_exists(name)
-        };
-        let gone = known.into_iter().filter(is_gone);
-        gone.map(str::to_string).collect()
-    }
-
-    /// What the program or the project calls a file that it knows.
-    fn names_of(&self, path: &str) -> Vec<String> {
-        if let Some(file) = self.session.file(path) {
-            return vec![file.file_name().to_string()];
-        }
-        if self.project.has_file(path).is_some() {
-            return vec![path.to_string()];
-        }
-        if self.session.overlay().is_case_sensitive() {
-            return Vec::new();
-        }
-        let mut names = self.known_files();
-        names.find(|name| self.is_same_path(name, path)).map(str::to_string).into_iter().collect()
+    /// Whether the program or the project has read a file.
+    fn has_file(&self, name: &str) -> bool {
+        self.session.file(name).is_some() || self.project.has_file(name) == Some(true)
     }
 
     /// Does what [`Self::analyze`] does, as far as a change can make a difference.

@@ -11,6 +11,7 @@ use std::sync::Arc;
 use std::time::SystemTime;
 
 use rayon::prelude::*;
+use rustc_hash::FxHashSet;
 use tsrs_core::collections::SyncMap;
 use tsrs_core::tspath;
 use tsrs_vfs::{Entries, FS, FileInfo};
@@ -111,45 +112,34 @@ impl Seen {
         }
     }
 
-    /// Whether a file can have been asked about by the path of a link to it or to a directory that it
-    /// is in. `is_outdated` does not know that, as a link to nowhere is no file, and nobody says that
-    /// a link has changed.
+    /// Whether something is there that was not there. A new file can have been asked about by the path
+    /// of a link to it or to a directory that it is in. `is_outdated` does not know that, as a link to
+    /// nowhere is no file, and nobody says that a link has changed.
     ///
-    /// This looks at everything that was not there, so it is only for files that nothing else is
-    /// known of.
-    pub fn has_link_to(&self, path: &str, overlay: &Arc<Overlay>) -> bool {
-        let fs = OverlayFs(Arc::clone(overlay));
-        let is_package = path.ends_with(PACKAGE);
-        let real_path = fs.realpath(path);
-        let mut files = Vec::new();
-        self.files.range(|name, &is_file| {
-            if !is_file || is_package && name.ends_with(PACKAGE) {
-                files.push((name.clone(), is_file));
-            }
-            true
-        });
+    /// This looks at everything that was missing, so it is only for files that nothing else is known
+    /// of.
+    pub fn has_new(&self, fs: &LibraryFs) -> bool {
         // Nobody looks for files in a directory that is not there.
-        let mut directories = Vec::new();
-        self.directories.range(|name, &is_directory| {
-            if !is_directory {
-                directories.push(name.clone());
-            }
-            true
-        });
-        // Those of a few directories, such as `node_modules/@types`.
-        let mut has_other_entries = false;
+        let directories = names_with(&self.directories, false, |_| true);
+        let files = names_with(&self.files, false, |_| true);
+        self.has_other_entries(fs) || has_other(fs, directories, files, false)
+    }
+
+    /// Those of a few directories, such as `node_modules/@types`.
+    fn has_other_entries(&self, fs: &LibraryFs) -> bool {
+        let mut is_other = false;
         self.entries.range(|name, known| {
-            has_other_entries = fs.get_accessible_entries(name) != **known;
-            !has_other_entries
+            is_other = fs.get_accessible_entries(name) != **known;
+            !is_other
         });
-        has_other_entries
-            || on_workers(|| {
-                directories.into_par_iter().any(|name| fs.directory_exists(&name))
-                    || files.into_par_iter().any(|(name, was_file)| {
-                        fs.file_exists(&name) != was_file
-                            || was_file && fs.realpath(&name) == real_path
-                    })
-            })
+        is_other
+    }
+
+    /// Where each `package.json` is that was found; nothing if one of them is gone.
+    pub fn packages(&self, fs: &LibraryFs) -> Option<FxHashSet<String>> {
+        let packages = names_with(&self.files, true, |name| name.ends_with(PACKAGE));
+        let real_path = |name: String| fs.file_exists(&name).then(|| fs.realpath(&name));
+        on_workers(|| packages.into_par_iter().map(real_path).collect())
     }
 
     /// Whether there was a file at a path when that was asked.
@@ -162,6 +152,35 @@ impl Seen {
     pub fn forget_file(&self, path: &str) {
         self.stats.delete(&self.key(path).into_owned());
     }
+}
+
+/// The names that have an answer.
+fn names_with(
+    answers: &SyncMap<String, bool>,
+    answer: bool,
+    filter: impl Fn(&str) -> bool,
+) -> Vec<String> {
+    let mut names = Vec::new();
+    answers.range(|name, &known| {
+        if known == answer && filter(name) {
+            names.push(name.clone());
+        }
+        true
+    });
+    names
+}
+
+/// Whether one of those that were there, or of those that were not, is another one now.
+fn has_other(
+    fs: &LibraryFs,
+    directories: Vec<String>,
+    files: Vec<String>,
+    was_there: bool,
+) -> bool {
+    on_workers(|| {
+        directories.into_par_iter().any(|name| fs.directory_exists(&name) != was_there)
+            || files.into_par_iter().any(|name| fs.file_exists(&name) != was_there)
+    })
 }
 
 /// The file system of the programs of a session.
