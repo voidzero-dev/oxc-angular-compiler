@@ -935,9 +935,9 @@ says. Besides that:
 - **Repeated and false reports.** With Angular 19.0 to 20.0, `ngc` repeats an error in the
   syntax of an expression at later ones, and reports the extended diagnostics of a
   `@defer` block twice. `oxc-ngc` has each once. With Angular 20.0 to 22.2, `ngc` can
-  warn that a directive with a `*` is not imported (NG8116), though it is: if the
-  component is not exported, and is in a `.mts` or `.cts` file or has something behind it
-  in its line. `oxc-ngc` does not.
+  warn that a directive with a `*` is not imported (NG8116) when it is. This happens for
+  a component that is not exported, if its file is a `.mts` or `.cts` file or if
+  something follows the class in the same line. `oxc-ngc` does not warn there.
 - **Options.** `target: ES5` is checked as `ES2015`, and `alwaysStrict` and
   `allowSyntheticDefaultImports` as if they were `true`. If neither of
   `esModuleInterop` and `allowSyntheticDefaultImports` is on, a call of what
