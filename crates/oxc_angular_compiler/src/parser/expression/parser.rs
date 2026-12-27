@@ -140,8 +140,8 @@ pub struct Parser<'a> {
     /// Absolute offset in the template.
     absolute_offset: u32,
     /// Where each byte of `source` and its end are in the template, from `absolute_offset` on.
-    /// `None` if that is their index. See `with_template`.
-    template_offsets: Option<std::boxed::Box<[u32]>>,
+    /// `None` if that is their index. See `set_template`.
+    template_offsets: Option<&'a [u32]>,
     /// Count of expected right parentheses for error recovery.
     rparens_expected: u32,
     /// Count of expected right brackets for error recovery.
@@ -262,10 +262,8 @@ impl<'a> Parser<'a> {
     }
 
     /// Sets what starts and ends an interpolation in the template.
-    #[must_use]
-    pub fn with_interpolation(mut self, markers: InterpolationMarkers<'a>) -> Self {
+    pub(super) fn set_interpolation(&mut self, markers: InterpolationMarkers<'a>) {
         self.markers = markers;
-        self
     }
 
     /// Sets the template spans of the interpolations in the input (the interpolation
@@ -279,10 +277,8 @@ impl<'a> Parser<'a> {
     }
 
     /// Sets the input that error messages print, with columns still counted in `source`.
-    #[must_use]
-    pub fn with_error_input(mut self, input: Option<(&'a str, u32)>) -> Self {
+    pub(super) fn set_error_input(&mut self, input: Option<(&'a str, u32)>) {
         self.error_input = input;
-        self
     }
 
     /// The input error messages print.
@@ -379,12 +375,16 @@ impl<'a> Parser<'a> {
     /// source has characters. Angular adds the index in the source to the offset of the text all
     /// the same, in UTF-16 units. If a character is not ASCII, that is not its index in bytes, and
     /// not where it is in the template.
-    #[must_use]
-    pub fn with_template(mut self, template: &str) -> Self {
-        if template.is_empty() || self.source.is_ascii() || template.starts_with(self.source) {
-            return self;
+    pub(super) fn set_template(&mut self, template: &str) {
+        if !template.is_empty() && !self.source.is_ascii() && !template.starts_with(self.source) {
+            self.template_offsets = Some(self.offsets_in(template));
         }
-        let mut offsets = std::vec::Vec::with_capacity(self.source.len() + 1);
+    }
+
+    /// See `template_offsets`.
+    #[cold]
+    fn offsets_in(&self, template: &str) -> &'a [u32] {
+        let mut offsets = Vec::with_capacity_in(self.source.len() + 1, &self.allocator);
         let mut template = template.chars().peekable();
         let mut offset = 0;
         // How many units the template is behind: it stops before a character of two for one.
@@ -398,27 +398,22 @@ impl<'a> Parser<'a> {
             }
         }
         offsets.push(offset);
-        self.template_offsets = Some(offsets.into_boxed_slice());
-        self
+        offsets.into_arena_slice()
     }
 
     /// See `BindingParser::with_direct_pipe_references`.
-    #[must_use]
-    pub(super) fn with_direct_pipe_references(mut self, enabled: bool) -> Self {
+    pub(super) fn set_direct_pipe_references(&mut self, enabled: bool) {
         self.direct_pipe_references = enabled;
-        self
     }
 
     /// Sets where an interpolation's expression starts in its text (just past the `{{`), in
     /// bytes and in UTF-16 units. The latter is Angular's `offset`, which the "Expected
     /// identifier for property access" location adds to a span end. `text` is the template from
     /// the start of that text on.
-    #[must_use]
-    pub fn with_interpolation_offset(mut self, text: &'a str, start: u32, offset: usize) -> Self {
+    pub(super) fn set_interpolation_offset(&mut self, text: &'a str, start: u32, offset: usize) {
         self.interpolation_text = text;
         self.interpolation_start = start;
         self.interpolation_offset = offset;
-        self
     }
 
     /// Parses an event handler expression (allows assignment).
@@ -824,9 +819,7 @@ impl<'a> Parser<'a> {
         end_delimiter: &str,
     ) -> Option<ParseResult<'a>> {
         // Text without a start delimiter has no interpolation.
-        if !self.source.contains(start_delimiter) {
-            return None;
-        }
+        let mut first = Some(self.source.find(start_delimiter)?);
 
         // Find interpolation boundaries
         let start_len = start_delimiter.len();
@@ -845,7 +838,8 @@ impl<'a> Parser<'a> {
 
         while current_pos < self.source.len() {
             // Find next start delimiter
-            if let Some(start_idx) = self.source[current_pos..].find(start_delimiter) {
+            let next = first.take().or_else(|| self.source[current_pos..].find(start_delimiter));
+            if let Some(start_idx) = next {
                 let abs_start = current_pos + start_idx;
 
                 // Find end delimiter (respecting quotes and escapes)
@@ -889,9 +883,9 @@ impl<'a> Parser<'a> {
                         expr_text,
                         self.absolute_offset + expr_start as u32,
                         self.syntax,
-                    )
-                    .with_direct_pipe_references(self.direct_pipe_references)
-                    .with_interpolation(self.markers);
+                    );
+                    expr_parser.direct_pipe_references = self.direct_pipe_references;
+                    expr_parser.markers = self.markers;
                     // Counted on from the previous interpolation, not from the start
                     // of the text, so many interpolations stay linear.
                     utf16_cursor.1 += crate::util::lone_surrogate::utf16_len(
@@ -984,13 +978,11 @@ impl<'a> Parser<'a> {
     /// Returns the end position of the previous token (like Angular's currentEndIndex).
     /// This is used for calculating spans - it represents the end of what has been consumed.
     fn current_end_index(&self) -> u32 {
-        if self.is_past_end() {
-            BEFORE_START
-        } else if self.index > 0 {
-            self.tokens[self.index - 1].end
-        } else {
+        match self.index.checked_sub(1) {
+            // Without a last token it is `is_past_end`.
+            Some(last) => self.tokens.get(last).map_or(BEFORE_START, |t| t.end),
             // No tokens have been processed yet; return the next token's start or the length of the input
-            self.peek().map(|t| t.index).unwrap_or_else(|| self.input_len())
+            None => self.peek().map_or_else(|| self.input_len(), |t| t.index),
         }
     }
 
@@ -1006,11 +998,18 @@ impl<'a> Parser<'a> {
 
     /// Angular's `span(start)` and `sourceSpan(start)`: those of [`Self::range_from`].
     fn spans_from(&self, start: u32) -> (ParseSpan, AbsoluteSourceSpan) {
+        if self.is_past_end() {
+            return self.spans_past_end(start);
+        }
+        let end = self.current_end_index();
+        self.spans(start.min(end), start.max(end))
+    }
+
+    /// [`Self::spans_from`] if [`Self::is_past_end`].
+    #[cold]
+    fn spans_past_end(&self, start: u32) -> (ParseSpan, AbsoluteSourceSpan) {
         let (from, to) = self.range_from(start);
         let (span, source_span) = self.spans(from, to);
-        if !self.is_past_end() {
-            return (span, source_span);
-        }
         let end = self.current_absolute_offset();
         let start = if start == BEFORE_START { end } else { source_span.end };
         let span = ParseSpan::new(0, span.end - self.interpolation_start);
@@ -1053,7 +1052,7 @@ impl<'a> Parser<'a> {
 
     /// The offset in the template of a byte of the source.
     fn absolute(&self, index: u32) -> u32 {
-        let index = match &self.template_offsets {
+        let index = match self.template_offsets {
             Some(offsets) => {
                 let source_len = self.source.len() as u32;
                 offsets[index.min(source_len) as usize] + index.saturating_sub(source_len)
@@ -1195,9 +1194,6 @@ impl<'a> Parser<'a> {
     /// Angular's `inputIndex`: where the next token starts, or the end of the last
     /// token at the end of the input.
     fn input_index(&self) -> u32 {
-        if self.is_past_end() {
-            return BEFORE_START;
-        }
         self.peek().map_or_else(|| self.current_end_index(), |t| t.index)
     }
 
@@ -1687,15 +1683,20 @@ impl<'a> Parser<'a> {
     /// expression within `max_depth` is never cut.
     fn nested(&mut self, parse: fn(&mut Self) -> AngularExpression<'a>) -> AngularExpression<'a> {
         if self.nesting >= self.max_depth {
-            depth_limit_reached();
-            self.too_deep = true;
-            self.index = self.tokens.len();
-            return self.empty_expression(self.input_index());
+            return self.too_deep_expression();
         }
         self.nesting += 1;
         let expr = parse(self);
         self.nesting -= 1;
         expr
+    }
+
+    #[cold]
+    fn too_deep_expression(&mut self) -> AngularExpression<'a> {
+        depth_limit_reached();
+        self.too_deep = true;
+        self.index = self.tokens.len();
+        self.empty_expression(self.input_index())
     }
 
     fn parse_prefix_operand(&mut self) -> AngularExpression<'a> {
