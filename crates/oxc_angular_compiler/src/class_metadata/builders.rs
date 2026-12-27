@@ -1812,7 +1812,7 @@ fn extract_angular_decorators_from_param<'a, 'b>(
 /// `_reflectDecorator` returns `null` unless the (possibly called) decorator
 /// expression is an identifier or `ns.Name` property access
 /// (`isDecoratorIdentifier`). `@decs['Foo']()` or `@a.b.Foo()` don't reflect.
-fn is_reflectable_decorator(decorator: &Decorator<'_>) -> bool {
+pub(crate) fn is_reflectable_decorator(decorator: &Decorator<'_>) -> bool {
     let expr = match &decorator.expression {
         Expression::CallExpression(call) => &call.callee,
         expr => expr,

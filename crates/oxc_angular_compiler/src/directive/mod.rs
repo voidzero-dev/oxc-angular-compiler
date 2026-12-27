@@ -83,8 +83,8 @@ pub use evaluator::{
     DeclarationKind, ForeignRef, StaticValue, TransformFunction, core_enum_member,
 };
 pub(crate) use evaluator::{
-    Evaluator, FileScope, RefKind, Tracer, Value, evaluate_boolean, evaluate_core_enum,
-    input_transform_types, value_node_span,
+    Evaluator, FileScope, ListedOrigins, Prop, RefKind, Tracer, Value, evaluate_boolean,
+    evaluate_core_enum, input_transform_types, value_node_span,
 };
 pub use metadata::{
     ControlCreate, NameInFile, QueryPredicate, R3DirectiveMetadata, R3DirectiveMetadataBuilder,

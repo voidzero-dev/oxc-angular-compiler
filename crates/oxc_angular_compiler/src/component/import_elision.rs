@@ -42,9 +42,11 @@
 #[cfg(feature = "cross_file_elision")]
 use std::path::Path;
 
+#[cfg(feature = "cross_file_elision")]
+use oxc_ast::ast::TSType;
 use oxc_ast::ast::{
     BindingIdentifier, ClassElement, ExportDefaultDeclarationKind, Expression,
-    ImportDeclarationSpecifier, Program, Statement, StringLiteral, TSType,
+    ImportDeclarationSpecifier, Program, Statement, StringLiteral,
 };
 use oxc_ast_visit::Visit;
 use oxc_semantic::{ReferenceId, Semantic, SemanticBuilder, SymbolFlags};
@@ -262,17 +264,19 @@ impl<'a> ImportElisionAnalyzer<'a> {
     /// dropped.
     pub fn analyze(program: &'a Program<'a>, emit_metadata: bool) -> Self {
         let semantic_ret = SemanticBuilder::new().build(program);
-        let classes = crate::util::declared_classes(program);
-        Self::analyze_with_semantic(program, &semantic_ret.semantic, &classes, emit_metadata)
+        let (classes, has_type_keys) = crate::util::classes_and_type_keys(program);
+        let semantic = &semantic_ret.semantic;
+        Self::analyze_with_semantic(program, semantic, &classes, has_type_keys, emit_metadata)
     }
 
-    /// [`Self::analyze`] with a semantic model and the
-    /// [`declared_classes`](crate::util::declared_classes) the caller already
-    /// has of `program`, so they can serve several passes.
+    /// [`Self::analyze`] with a semantic model and what the caller already has
+    /// of [`classes_and_type_keys`](crate::util::classes_and_type_keys) of
+    /// `program`, so they can serve several passes.
     pub fn analyze_with_semantic(
         program: &'a Program<'a>,
         semantic: &Semantic<'a>,
         classes: &[crate::util::DeclaredClass<'a, 'a>],
+        has_type_keys: bool,
         emit_metadata: bool,
     ) -> Self {
         let mut type_only_specifiers = FxHashSet::default();
@@ -369,7 +373,11 @@ impl<'a> ImportElisionAnalyzer<'a> {
 
         // Post-pass: the imports that a computed key of a type names (`[fromEmail]: Emailer[]`)
         // have a use as a value for TypeScript.
-        let type_keys = super::type_keys::imports_in_type_keys(program, semantic.scoping());
+        let type_keys = if has_type_keys {
+            super::type_keys::imports_in_type_keys(program, semantic.scoping())
+        } else {
+            FxHashMap::default()
+        };
         let mut kept_for_type_keys = FxHashSet::default();
         for (name, key) in &type_keys {
             if key.is_value

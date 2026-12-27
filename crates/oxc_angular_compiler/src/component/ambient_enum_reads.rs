@@ -70,9 +70,9 @@ pub(crate) struct ImportedEnumReads {
     /// output names none of them, also in a `jit: true` class.
     ///
     /// The imports with no value use whose drop needs another file read are
-    /// added by [`Self::drop_valueless`]. JIT mode needs neither: its output
-    /// has the imports with a value use left, and those that the key of a type
-    /// names (see [`Self::is_valueless`]).
+    /// added by [`Self::drop_valueless`]. JIT mode needs both only for the
+    /// imports that the key of a type or a dropped decorator names (see
+    /// [`Self::is_valueless`]): its output has the others with a value use left.
     #[cfg_attr(not(feature = "cross_file_elision"), expect(dead_code))]
     pub(crate) dropped_imports: FxHashSet<String>,
     /// The exports that name no runtime value, which TypeScript leaves out:

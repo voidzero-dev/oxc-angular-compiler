@@ -618,6 +618,71 @@ export class Plain {
     assert!(!code.contains("\"c\",void0"), "{code}");
 }
 
+/// `transformConstructor` gives every parameter of a constructor the
+/// decorators that the reflection host reads, so any other one is dropped, in a
+/// class without Angular's decorators too.
+#[test]
+fn decorators_ngtsc_cannot_read_are_dropped_from_the_parameters_of_a_constructor() {
+    let code = jit(r"
+const ns: any = { Foo, inner: { Foo } };
+@Injectable()
+export class A {
+  constructor(
+    @(Inject(T)) a: Dep,
+    @(Foo()) @ns.Foo() b: Dep,
+    @ns.inner.Foo() @Foo() c: Dep,
+    @Inject(T) @(Foo as any) d: Dep,
+    @(ns['Foo']()) e: Dep,
+  ) {}
+  @Input() @ns.inner.Foo() @ns.Foo() f: string;
+}
+export class Plain { constructor(@(Inject(T)) a: Dep, @(Foo()) private b: Dep) {} }
+export class Method { m(@(Foo()) a: Dep) {} }
+");
+    assert!(
+        code.contains(
+            "staticctorParameters=()=>[{type:Dep},{type:Dep},{type:Dep},\
+             {type:Dep,decorators:[{type:Inject,args:[T]}]},{type:Dep}];\
+             staticpropDecorators={f:[{type:Input}]};};\
+             __decorate([ns.Foo()],A.prototype,\"f\",void0);\
+             A=__decorate([Injectable(),__param(1,ns.Foo()),__param(2,Foo())],A);"
+        ),
+        "{code}"
+    );
+    assert!(code.contains("exportclassPlain{b;constructor(a,b){this.b=b;}}"), "{code}");
+    assert!(code.contains("__decorate([__param(0,Foo())],Method.prototype,\"m\",null);"), "{code}");
+
+    let code = jit("export class Alone { constructor(@(Foo()) a: Dep) {} }");
+    assert!(code.contains("exportclassAlone{constructor(a){}}"), "{code}");
+}
+
+/// Oxc's code generator writes `<\/script` for `</script` so that the code can
+/// stand in an HTML page. The tag of a template can see that, and TypeScript
+/// doesn't do it.
+#[test]
+fn the_text_of_a_tagged_template_stays_as_written() {
+    let code = transform_jit(
+        r"
+import { Injectable } from '@angular/core';
+export const a = String.raw`<script></script>\u{61}<\/script>`;
+export const b = String.raw`</SCRIPT>${String.raw`</script>`}<\/script></script>`;
+export const c = `</script>`;
+export const d = '<\uE000script>';
+enum E { A = String.raw`</script>`.length }
+@Injectable()
+export class A {}
+",
+    );
+    assert!(code.contains(r"String.raw`<script></script>\u{61}<\/script>`;"), "{code}");
+    assert!(
+        code.contains(r"String.raw`</SCRIPT>${String.raw`</script>`}<\/script></script>`;"),
+        "{code}"
+    );
+    assert!(code.contains(r"const c = `<\/script>`;"), "{code}");
+    assert!(code.contains("const d = \"<\u{E000}script>\";"), "{code}");
+    assert!(code.contains("= String.raw`</script>`.length"), "{code}");
+}
+
 /// TypeScript strips a `declare` or `abstract` property and an `abstract
 /// accessor` from the class body, so a temporary assigned in its computed key
 /// would never be set: its `__decorate` names the key as written. TypeScript

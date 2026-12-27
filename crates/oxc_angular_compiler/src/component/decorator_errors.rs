@@ -13,16 +13,16 @@ use oxc_diagnostics::OxcDiagnostic;
 use oxc_span::{GetSpan, Span};
 
 use super::class_errors::{
-    LocalImport, Trail, depends_on_imports, is_no_reference, outside_call, reference_origin,
+    LocalImport, Trail, depends_on_imports, is_no_reference, listed_origin, outside_call,
     schemas_error, source_elements, spread_sources, with_other_files, with_this_file,
-    written_elements,
+    written_elements, written_property,
 };
 use crate::diagnostics::{ErrorCode, FatalError, ng_error, ng_warning};
 use crate::directive::{
-    CtorKind, Evaluator, InheritedCtor, RefKind, StringConsts, Value, angular_class_decorator,
-    angular_core_decorator, angular_member_decorator, class_decorator_config, config_property,
-    decorator_written_name, evaluate_boolean, member_name, unwrap_expression, value_error,
-    value_node_span,
+    CtorKind, Evaluator, InheritedCtor, ListedOrigins, RefKind, StringConsts, Value,
+    angular_class_decorator, angular_core_decorator, angular_member_decorator,
+    class_decorator_config, config_property, decorator_written_name, evaluate_boolean, member_name,
+    unwrap_expression, value_error, value_node_span,
 };
 use crate::ng_module::module_with_providers::OutsideCall;
 use crate::pipe::pipe_has_no_metadata;
@@ -30,7 +30,7 @@ use crate::pipe::pipe_has_no_metadata;
 /// The decorator that decides what ngtsc compiles `class` to, with its name:
 /// `@Component`, `@Directive`, `@Pipe` or `@NgModule`. `Err` when the class has
 /// two of these, which ngtsc compiles to nothing.
-pub(super) fn primary_decorator<'a>(
+pub(crate) fn primary_decorator<'a>(
     class: &'a Class<'a>,
     consts: &StringConsts<'a>,
 ) -> Result<Option<(&'static str, &'a Decorator<'a>)>, OxcDiagnostic> {
@@ -222,6 +222,24 @@ pub(super) fn pipe_error<'a>(
         })
 }
 
+/// Whether the arguments of Angular's `decorator`, which is `name`, are an error in every version,
+/// so that ngtsc has no metadata from it.
+pub(crate) fn has_wrong_arguments<'a>(name: &str, decorator: &'a Decorator<'a>) -> bool {
+    match name {
+        "Component" | "Directive" => directive_argument_error(decorator).is_some(),
+        "Injectable" => injectable_argument_error(decorator).is_some(),
+        "NgModule" | "Pipe" => match arguments(decorator) {
+            Some([]) => false,
+            Some([_]) => {
+                class_decorator_config(decorator).is_none()
+                    && !(name == "Pipe" && pipe_has_no_metadata(decorator))
+            }
+            _ => true,
+        },
+        _ => false,
+    }
+}
+
 /// The first error of an `@Injectable` and its fields, or else of a static
 /// `ɵprov`, which ngtsc throws for when it compiles the class.
 pub(super) fn injectable_error<'a>(
@@ -231,8 +249,7 @@ pub(super) fn injectable_error<'a>(
     injectable_argument_error(decorator).or_else(|| duplicate_prov(class, "Injectables"))
 }
 
-/// The first error of an `@Injectable` and its fields
-/// (`extractInjectableMetadata`).
+/// The error of the arguments of an `@Injectable` (`extractInjectableMetadata`).
 pub(super) fn injectable_argument_error<'a>(decorator: &'a Decorator<'a>) -> Option<FatalError> {
     let Some(arguments) = arguments(decorator) else {
         return Some(not_called("Injectable", decorator));
@@ -491,6 +508,7 @@ struct ReadList<'c, 'a> {
     index: usize,
     /// Where the value that is read is in the one of `expr`.
     trail: Trail,
+    origins: ListedOrigins<'a>,
     list: ModuleList<'a>,
 }
 
@@ -522,10 +540,7 @@ impl<'a> ReadList<'_, 'a> {
             // A `ModuleWithProviders` of this file.
             if let Some(module) = value.prop("ngModule") {
                 value = &module.value;
-                written = written.and_then(|written| match unwrap_expression(written) {
-                    Expression::ObjectExpression(_) => module.expr,
-                    _ => None,
-                });
+                written = written_property(module, self.expr);
             }
             if let Value::Forward(class) = value {
                 value = class;
@@ -570,8 +585,7 @@ impl<'a> ReadList<'_, 'a> {
         let source = entries.sources.as_ref().and_then(|sources| sources[index]);
         match value {
             Value::Reference { kind: RefKind::Class(class), .. } => {
-                let origin = written.and_then(|e| reference_origin(e, self.consts));
-                let origin = origin.unwrap_or_else(|| self.expr.span());
+                let origin = self.origin(value, written).unwrap_or_else(|| self.expr.span());
                 self.list.entries.push(ModuleEntry::Class(LocalImport { class, origin }));
             }
             value
@@ -586,7 +600,7 @@ impl<'a> ReadList<'_, 'a> {
                 if let Some(read) = self.foreign
                     && let Some(entry) = read(ListEntry::Call(source), self.name)
                 {
-                    return self.read_foreign(entry, None);
+                    return self.read_foreign(entry, value, None);
                 }
             }
             value if value.is_import() || !value.is_known() || is_typed_module(value) => {
@@ -594,7 +608,7 @@ impl<'a> ReadList<'_, 'a> {
                 let entry =
                     self.foreign_entry(value).or_else(|| self.foreign_list(value, entries, index));
                 if let Some(entry) = entry {
-                    return self.read_foreign(entry, written);
+                    return self.read_foreign(entry, value, written);
                 }
                 if value.is_import()
                     && let Some(value) =
@@ -662,15 +676,22 @@ impl<'a> ReadList<'_, 'a> {
         self.foreign_entry(&self.evaluator.evaluate(spread)).filter(|entry| entry.is_list)
     }
 
-    /// Adds `entry`, which is `written` here.
+    /// See [`listed_origin`].
+    fn origin(&self, class: &Value<'a>, written: Option<&'a Expression<'a>>) -> Option<Span> {
+        let indices = self.trail.indices.iter().copied();
+        let (origins, evaluator) = (&self.origins, self.evaluator);
+        listed_origin(class, written, self.expr, indices, "ngModule", origins, evaluator)
+    }
+
+    /// Adds `entry`, the `value` that is `written` here.
     fn read_foreign(
         &mut self,
         entry: ForeignEntry,
+        value: &Value<'a>,
         written: Option<&'a Expression<'a>>,
     ) -> Result<(), FatalError> {
-        let origin = written.and_then(|written| reference_origin(written, self.consts));
         for fault in entry.faults {
-            let named = origin.filter(|_| fault.is_named);
+            let named = if fault.is_named { self.origin(value, written) } else { None };
             let origin = named.unwrap_or_else(|| self.expr.span());
             match fault.kind {
                 ForeignFaultKind::NoClass => {
@@ -825,6 +846,7 @@ pub(super) fn ng_module_errors<'a>(
             foreign,
             index: 0,
             trail: Trail::default(),
+            origins: ListedOrigins::default(),
             list,
         };
         let no_array =
@@ -854,7 +876,7 @@ pub(super) fn ng_module_errors<'a>(
                     return Err(if result.is_dynamic() { read.traced(error) } else { error });
                 }
                 if let Some(entry) = read.foreign_entry(&value).filter(|entry| entry.is_list) {
-                    read.read_foreign(entry, None)?;
+                    read.read_foreign(entry, &value, None)?;
                 } else if value.is_import() {
                     // The file has no list, or lists that can't be told.
                     let evaluator = with_other_files(consts, modules);

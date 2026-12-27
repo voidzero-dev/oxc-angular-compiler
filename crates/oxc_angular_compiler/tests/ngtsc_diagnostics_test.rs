@@ -53,6 +53,9 @@ fn reports_the_errors_of_ngtsc() {
         let name = case["name"].as_str().unwrap();
         let files = case["files"].as_object().unwrap();
         let several = files.len() > 1;
+        if several && !cfg!(feature = "cross_file_elision") {
+            continue;
+        }
         // Only a case with several files reads them from the disk.
         let dir = several.then(|| tempfile::TempDir::new().unwrap());
         for (file, source) in files.iter().filter(|_| several) {
@@ -63,6 +66,7 @@ fn reports_the_errors_of_ngtsc() {
         let options = TransformOptions {
             strict_injection_parameters: flag(case, "strictInjectionParameters"),
             strict_standalone: flag(case, "strictStandalone"),
+            #[cfg(feature = "cross_file_elision")]
             resolve_imported_values: several,
             ..TransformOptions::default()
         };
@@ -189,6 +193,7 @@ fn reports_a_static_prov() {
 /// What a base class oxc can't read may add to a host directive is unknown, so
 /// neither an input it doesn't have nor a required one is reported. Base classes
 /// that extend each other are an error.
+#[cfg(feature = "cross_file_elision")]
 #[test]
 fn a_host_directive_with_an_unknown_base_class() {
     let dir = tempfile::TempDir::new().unwrap();

@@ -353,8 +353,12 @@ impl Edit {
 /// edit with the highest priority comes first, and of equal ones the last.
 fn resolve_edits(code: &str, mut edits: Vec<Edit>) -> Vec<Edit> {
     edits.reverse();
-    edits
-        .sort_by_key(|edit| (edit.start, edit.start != edit.end, std::cmp::Reverse(edit.priority)));
+    // `(edit.start, edit.start != edit.end, Reverse(edit.priority))` in one number
+    edits.sort_by_key(|edit| {
+        let replaces = u128::from(edit.start != edit.end);
+        let priority = i32::MAX.wrapping_sub(edit.priority) as u32;
+        (u128::from(edit.start) << 64) | (replaces << 32) | u128::from(priority)
+    });
     let mut replaced_until = 0;
     edits.retain(|edit| {
         let applies = edit.start >= replaced_until

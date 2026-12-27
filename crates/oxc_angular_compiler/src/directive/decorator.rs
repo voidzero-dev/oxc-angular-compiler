@@ -2734,11 +2734,17 @@ fn circular_base<'a>(
 /// `InjectableClassRegistry`: a class with an Angular decorator, except
 /// `@Service` and one that `jit: true` keeps from being analyzed, or a class
 /// with a static `ɵprov` or `ɵfac`. A decorator with an error registers nothing
-/// (see [`FailedClasses`]).
+/// (see [`FailedClasses`], which has none of another file: there, only an
+/// error of its arguments counts).
 pub fn registers_injectable<'a>(class: &'a Class<'a>, consts: &StringConsts<'a>) -> bool {
+    use crate::component::{has_wrong_arguments, primary_decorator};
     let failed = consts.failed_classes();
-    class.decorators.iter().any(|decorator| {
-        match super::angular_class_decorator(decorator, consts) {
+    let is_registered = |decorator: &'a Decorator<'a>| {
+        let name = super::angular_class_decorator(decorator, consts);
+        if name.is_some_and(|name| has_wrong_arguments(name, decorator)) {
+            return false;
+        }
+        match name {
             Some("Component" | "Directive" | "NgModule") => {
                 !failed.primary.contains(&class.span)
                     && class_decorator_config(decorator)
@@ -2748,7 +2754,9 @@ pub fn registers_injectable<'a>(class: &'a Class<'a>, consts: &StringConsts<'a>)
             Some("Injectable") => !failed.injectable.contains(&class.span),
             name => name.is_some(),
         }
-    }) || has_injectable_fields(class)
+    };
+    class.decorators.iter().any(is_registered) && primary_decorator(class, consts).is_ok()
+        || has_injectable_fields(class)
 }
 
 /// ngtsc's `hasInjectableFields`.
@@ -4105,8 +4113,12 @@ pub struct HostDirectiveEntry<'a> {
     pub(crate) has_unread_mappings: bool,
     /// The class's declaration, if it's known.
     pub(crate) declaration: Option<HostDirectiveDeclaration<'a>>,
-    /// The expression in the `hostDirectives` that names the class, if one does.
+    /// The value that the entry has for the class.
+    pub(crate) class: Value<'a>,
+    /// The expression in the `hostDirectives` that gives the class, if one does.
     pub(crate) written: Option<&'a Expression<'a>>,
+    /// Which entry of the `hostDirectives` it is.
+    pub(crate) index: usize,
 }
 
 /// Where a host directive is declared.
@@ -4238,13 +4250,11 @@ fn read_host_directives<'a>(
         },
     }
 
+    let list = expr.span();
     elements
         .into_iter()
         .enumerate()
         .map(|(index, (value, written))| -> Result<Option<HostDirectiveEntry<'a>>, FatalError> {
-            let is_literal = written.is_some_and(|written| {
-                matches!(unwrap_expression(written), Expression::ObjectExpression(_))
-            });
             let (reference, written) = match &value {
                 Value::Object(_) => value
                     .prop("directive")
@@ -4330,8 +4340,9 @@ fn read_host_directives<'a>(
                 }
                 _ => None,
             };
-            let is_written = is_literal || !matches!(value, Value::Object(_));
-            entry.written = written.filter(|_| is_written);
+            entry.class = class.clone();
+            entry.written = written.filter(|written| list.contains_inclusive(written.span()));
+            entry.index = index;
             Ok(Some(entry))
         })
         .filter_map(Result::transpose)
@@ -4359,7 +4370,9 @@ fn host_directive_class<'a>(
         outputs: None,
         has_unread_mappings: false,
         declaration: None,
+        class: Value::Dynamic,
         written: None,
+        index: 0,
     };
     let Value::Reference { name, kind } = value else { return None };
     match kind {

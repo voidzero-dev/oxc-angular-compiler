@@ -1489,6 +1489,7 @@ impl<'a> Declarations<'a> {
     #[cfg(feature = "cross_file_elision")]
     fn path_of(&self, value: &Value<'_>) -> Option<Vec<String>> {
         let Value::Reference { name, kind } = value else { return None };
+        let name = &*without_place(name);
         let static_member = |is_it: &dyn Fn(&ClassElement<'_>) -> bool| {
             let (class, _) =
                 self.classes.iter().find(|(_, class)| class.body.body.iter().any(is_it))?;
@@ -2125,6 +2126,14 @@ struct ReadCalls {
     forward_refs: bool,
     /// See [`Evaluator::reads_modules`].
     modules: bool,
+}
+
+/// The `name` of a reference without what [`Value::set_place`] adds.
+fn without_place(name: &String) -> Cow<'_, String> {
+    match name.split_once('\0') {
+        Some((name, _)) => Cow::Owned(name.to_string()),
+        None => Cow::Borrowed(name),
+    }
 }
 
 /// A reference or function expression that a function of another file is passed, which what it
@@ -2818,6 +2827,24 @@ impl<'a> Value<'a> {
         self
     }
 
+    /// For [`ListedOrigins`]: puts the `place` of the identifier that has given this reference
+    /// behind its name.
+    #[cold]
+    fn set_place(&mut self, place: Span) {
+        if let Value::Reference { name, kind } = self
+            && !matches!(kind, RefKind::Unknown { .. } | RefKind::TypedModule(_))
+        {
+            name.push_str(&format!("\0{} {}", place.start, place.end));
+        }
+    }
+
+    /// The place that [`Self::set_place`] has given this reference.
+    fn place(&self) -> Option<Span> {
+        let Value::Reference { name, .. } = self else { return None };
+        let (start, end) = name.split_once('\0')?.1.split_once(' ')?;
+        Some(Span::new(start.parse().ok()?, end.parse().ok()?))
+    }
+
     /// Whether nothing can be read from the value: it's dynamic, or a name
     /// declared outside the file or nowhere (`RefKind::Ambient`).
     pub(crate) fn is_dynamic(&self) -> bool {
@@ -3483,6 +3510,48 @@ pub(crate) struct Evaluator<'s, 'a> {
     /// Whether other files are read (see [`Evaluator::this_file`]).
     #[cfg(feature = "cross_file_elision")]
     reads_imports: bool,
+    /// The list that is evaluated for [`ListedOrigins`].
+    places_in: Option<Span>,
+}
+
+/// ngtsc's `Reference.getOriginForDiagnostics`: which identifiers of a list have given the
+/// references in it.
+#[derive(Default)]
+pub(crate) struct ListedOrigins<'a> {
+    /// The last list, and its value with their places.
+    list: RefCell<Option<(Span, Value<'a>)>>,
+}
+
+impl<'a> ListedOrigins<'a> {
+    /// The identifier in `list` that has given the reference at `indices`: in the array, in the
+    /// one there, and so on. In an object, the reference is the property `key`. `None` when no
+    /// identifier has, as in `[ns.X]` and `[...LIST]`.
+    ///
+    /// The reference is told from others to the same class: in `[on ? A : A]` and `[second(A, A)]`,
+    /// one of the names has given it. `evaluator` is the one that reads the list.
+    pub(crate) fn find(
+        &self,
+        list: &'a Expression<'a>,
+        indices: impl IntoIterator<Item = usize>,
+        key: &str,
+        evaluator: &Evaluator<'_, 'a>,
+    ) -> Option<Span> {
+        let span = list.span();
+        let mut last = self.list.borrow_mut();
+        if last.as_ref().is_none_or(|(last, _)| *last != span) {
+            *last = Some((span, evaluator.with_places(list)));
+        }
+        let mut value = &last.as_ref()?.1;
+        let mut indices = indices.into_iter();
+        loop {
+            value = match value {
+                Value::Array(values) => values.get(indices.next()?)?,
+                Value::Forward(value) => value,
+                Value::Reference { .. } => return value.place(),
+                value => &value.prop(key)?.value,
+            };
+        }
+    }
 }
 
 impl<'s, 'a> Evaluator<'s, 'a> {
@@ -3496,6 +3565,7 @@ impl<'s, 'a> Evaluator<'s, 'a> {
             calls: ReadCalls::default(),
             #[cfg(feature = "cross_file_elision")]
             reads_imports: true,
+            places_in: None,
         }
     }
 
@@ -3654,6 +3724,19 @@ impl<'s, 'a> Evaluator<'s, 'a> {
     pub(crate) fn evaluate_name(&self, name: &'a str) -> Value<'a> {
         self.circular.set(false);
         self.identifier(name, 0, &self.home())
+    }
+
+    /// The value of `list` for [`ListedOrigins`].
+    #[cold]
+    fn with_places(&self, list: &'a Expression<'a>) -> Value<'a> {
+        let evaluator = Self {
+            calls: self.calls,
+            #[cfg(feature = "cross_file_elision")]
+            reads_imports: self.reads_imports,
+            places_in: Some(list.span()),
+            ..Self::new(self.consts)
+        };
+        evaluator.eval(list, 0, &evaluator.home())
     }
 
     /// The frame for code written in the metadata.
@@ -3864,7 +3947,20 @@ impl<'s, 'a> Evaluator<'s, 'a> {
         if let Value::Module { specifier, local, .. } = value {
             value = self.module(specifier, local);
         }
-        value.with_name_in_file(NamedBy::read(id))
+        let mut value = value.with_name_in_file(NamedBy::read(id));
+        if self.places_in.is_some_and(|list| list.contains_inclusive(id.span)) {
+            value.set_place(id.span);
+        }
+        value
+    }
+
+    /// Forgets that an identifier has given `value`, for [`ListedOrigins`].
+    fn forget_place(&self, value: &mut Value<'a>) {
+        if self.places_in.is_some()
+            && let Value::Reference { name, .. } = value
+        {
+            *name = without_place(name).into_owned();
+        }
     }
 
     #[inline(never)]
@@ -3974,7 +4070,9 @@ impl<'s, 'a> Evaluator<'s, 'a> {
         if self.consts.scope().names_alias(frame.block, name) {
             return Value::Dynamic;
         }
-        self.eval(&p.value, depth, frame)
+        let mut value = self.eval(&p.value, depth, frame);
+        self.forget_place(&mut value);
+        value
     }
 
     fn add_property(
@@ -5117,7 +5215,8 @@ impl<'s, 'a> Evaluator<'s, 'a> {
         {
             return self.forward(inner, depth, frame);
         }
-        let callee = self.eval(&call.callee, depth, frame);
+        let mut callee = self.eval(&call.callee, depth, frame);
+        self.forget_place(&mut callee);
         match &callee {
             Value::Reference { name, kind: RefKind::Function(function, overloads) } => {
                 let Some(result) = returned(function, *overloads) else {

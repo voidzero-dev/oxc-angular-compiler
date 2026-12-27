@@ -19,7 +19,7 @@ use super::metadata::AngularVersion;
 use crate::diagnostics::{ErrorCode, FatalError, ng_error};
 use crate::directive::run_time::{Circle, Circles};
 use crate::directive::{
-    Evaluator, RefKind, StringConsts, Tracer, Value, angular_class_decorator,
+    Evaluator, ListedOrigins, Prop, RefKind, StringConsts, Tracer, Value, angular_class_decorator,
     class_decorator_config, config_property, evaluate_boolean, find_angular_class_decorator,
     forward_ref_target, value_error,
 };
@@ -116,6 +116,7 @@ struct ImportsCheck<'c, 'a> {
     is_deferred: bool,
     /// Where the value that is read is in what the field has.
     trail: Trail,
+    origins: ListedOrigins<'a>,
 }
 
 impl<'a> ImportsCheck<'_, 'a> {
@@ -204,7 +205,7 @@ impl<'a> ImportsCheck<'_, 'a> {
                     if blocks[index + 1..].iter().any(|other| other.key == block.key) {
                         continue;
                     }
-                    let written = block_dependencies(expr, &block.key).unwrap_or(expr);
+                    let written = written_block(expr, &block.key);
                     self.trail.block = Some(block.key.clone());
                     match &block.value {
                         Value::Array(values) => {
@@ -337,7 +338,21 @@ impl<'a> ImportsCheck<'_, 'a> {
             }
             value if value.is_computed_unread() || value.is_ambient() => self.leave_out(value),
             Value::Reference { kind, .. } => {
-                let origin = written.and_then(|written| reference_origin(written, self.consts));
+                let is_import = matches!(kind, RefKind::Import { .. });
+                let nameless = if is_import { self.nameless_import(value, written) } else { None };
+                // Any other import is taken to be right.
+                if is_import && nameless.is_none() && self.named.is_none() {
+                    return;
+                }
+                let origin = self.field.and_then(|field| {
+                    // The trail starts in the block of `deferredImports`.
+                    let block = self.trail.block.as_deref();
+                    let list = block.map_or(field, |block| written_block(field, block));
+                    let (indices, key) =
+                        (self.trail.indices.iter().copied(), block.unwrap_or_default());
+                    let (origins, evaluator) = (&self.origins, &self.evaluator);
+                    listed_origin(value, written, list, indices, key, origins, evaluator)
+                });
                 if let Some(named) = &mut self.named
                     && matches!(kind, RefKind::Class(_) | RefKind::Import { .. })
                 {
@@ -345,7 +360,7 @@ impl<'a> ImportsCheck<'_, 'a> {
                 }
                 match kind {
                     RefKind::Import { .. } => {
-                        if let Some(value) = self.nameless_import(value, written) {
+                        if let Some(value) = nameless {
                             self.wrong_type(&value, origin.unwrap_or(container.span));
                         }
                     }
@@ -845,15 +860,17 @@ fn member_source<'a>(
     }
 }
 
-/// The value `deferredImports` is written with for the block `name`.
-fn block_dependencies<'a>(expr: &'a Expression<'a>, name: &str) -> Option<&'a Expression<'a>> {
-    let Expression::ObjectExpression(blocks) = expr else { return None };
-    blocks.properties.iter().find_map(|property| match property {
+/// The value `deferredImports` is written with for the block `name`, or else the whole `expr`.
+fn written_block<'a>(expr: &'a Expression<'a>, name: &str) -> &'a Expression<'a> {
+    let Expression::ObjectExpression(blocks) = expr else { return expr };
+    let mut properties = blocks.properties.iter();
+    let written = properties.find_map(|property| match property {
         ObjectPropertyKind::ObjectProperty(property) if !property.shorthand => {
             property.key.is_specific_literal_name(name).then_some(&property.value)
         }
         _ => None,
-    })
+    });
+    written.unwrap_or(expr)
 }
 
 /// Where a value is in a list of classes: in the block `block` of
@@ -882,23 +899,45 @@ impl Trail {
     }
 }
 
-/// ngtsc's `Reference.getOriginForDiagnostics`: the identifier in `expr` that
-/// names the class (or other declaration) `expr` is. `None` when there's none,
-/// as in `ns.X`.
-pub(super) fn reference_origin<'a>(
-    expr: &'a Expression<'a>,
-    consts: &StringConsts<'a>,
+/// The identifier in the array `list` that names `class`, its value at `indices` (see [`Trail`]) or
+/// the property `key` of that: see [`ListedOrigins`]. `written` is what gives the class alone, if
+/// `list` has it.
+pub(super) fn listed_origin<'a>(
+    class: &Value<'a>,
+    written: Option<&'a Expression<'a>>,
+    list: &'a Expression<'a>,
+    indices: impl IntoIterator<Item = usize>,
+    key: &str,
+    origins: &ListedOrigins<'a>,
+    evaluator: &Evaluator<'_, 'a>,
 ) -> Option<Span> {
-    match expr {
-        Expression::Identifier(id) => Some(id.span),
-        Expression::ParenthesizedExpression(e) => reference_origin(&e.expression, consts),
-        Expression::TSAsExpression(e) => reference_origin(&e.expression, consts),
-        Expression::TSNonNullExpression(e) => reference_origin(&e.expression, consts),
-        Expression::CallExpression(call) => {
-            reference_origin(forward_ref_target(call, consts)?, consts)
+    // Mostly it's just the name of the class. The one in `{ useClass }` isn't, for ngtsc, which
+    // looks it up by its declaration.
+    if let Some(Expression::Identifier(id)) = written.map(unwrapped)
+        && id.name != key
+        && match class {
+            Value::Reference { kind: RefKind::Class(class), .. } => {
+                class.id.as_ref().is_some_and(|class| class.name == id.name)
+            }
+            Value::Reference { kind: RefKind::Import { local, .. }, .. } => {
+                local.is_some_and(|local| id.name == local)
+            }
+            _ => false,
         }
-        _ => None,
+    {
+        return Some(id.span);
     }
+    origins.find(list, indices, key, evaluator)
+}
+
+/// How the value of `property`, of an object in the array `list`, is written there: also as an
+/// argument of the function that makes the object.
+pub(super) fn written_property<'a>(
+    property: &Prop<'a>,
+    list: &'a Expression<'a>,
+) -> Option<&'a Expression<'a>> {
+    let written = [property.expr, property.origin];
+    written.into_iter().flatten().find(|expr| list.span().contains_inclusive(expr.span()))
 }
 
 /// The errors of a standalone component's `imports` and `deferredImports`, and
@@ -919,6 +958,7 @@ pub fn component_import_errors<'a>(
         field: None,
         is_deferred: false,
         trail: Trail::default(),
+        origins: ListedOrigins::default(),
     };
     if let Some(imports) = config_property(config, "imports") {
         check.check(imports);

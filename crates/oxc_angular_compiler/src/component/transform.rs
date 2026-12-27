@@ -23,6 +23,7 @@ use oxc_str::Ident;
 use crate::r3::CORE;
 use crate::util::LineIndex;
 use crate::util::lone_surrogate::{Piece, js_str_to_str, pieces};
+use crate::util::print_program::print_program;
 use indexmap::IndexMap;
 use rustc_hash::{FxHashMap, FxHashSet};
 
@@ -1641,6 +1642,9 @@ struct JitClassInfo {
     /// the class's __decorate call, after the class decorators (TypeScript's
     /// order).
     param_decorator_texts: std::vec::Vec<(usize, String)>,
+    /// The decorators of constructor parameters and of lowered members that ngtsc
+    /// can't read, and drops.
+    dropped_decorators: std::vec::Vec<Span>,
     /// What `emitDecoratorMetadata` adds to the class decorators.
     metadata: std::vec::Vec<MetadataCall>,
     /// Non-Angular member decorators that need __decorate() calls.
@@ -1680,10 +1684,13 @@ impl JitClassInfo {
                 .any(|m| !m.param_decorator_texts.is_empty())
     }
 
-    /// Where the decorators are that `ctorParameters` and `propDecorators` replace.
+    /// Where the decorators are that `ctorParameters` and `propDecorators` replace,
+    /// or that are dropped.
     fn replaced_decorators(&self) -> impl Iterator<Item = &Span> {
         let params = self.ctor_params.iter().flatten().flat_map(|param| &param.spans);
-        params.chain(self.member_decorators.iter().flat_map(|member| &member.spans))
+        params
+            .chain(&self.dropped_decorators)
+            .chain(self.member_decorators.iter().flat_map(|member| &member.spans))
     }
 
     /// Whether it needs `__metadata`.
@@ -2099,7 +2106,9 @@ fn find_jit_forced_decorator<'a>(
 /// a parameter counts, listed as written (`{ type: Inj }`,
 /// `{ type: ng.Optional }`). Any other one stays a decorator of the class,
 /// lowered as `__param(index, decorator)`; those are returned second, as
-/// `(index, decorator text)` pairs in source order.
+/// `(index, decorator text)` pairs in source order. One that is neither a name
+/// nor `ns.name`, or a call of these (`@(Optional())`), is dropped; the spans
+/// of those are returned third.
 ///
 /// The params are `None` when the class has no constructor implementation; an
 /// explicit constructor without parameters gives `Some(vec![])`, which ngtsc
@@ -2110,15 +2119,14 @@ fn extract_jit_ctor_params(
     class: &oxc_ast::ast::Class<'_>,
     consts: &crate::directive::StringConsts<'_>,
     scope: JitDecoratorScope<'_>,
-) -> (Option<std::vec::Vec<JitCtorParam>>, std::vec::Vec<(usize, String)>) {
-    let constructor = crate::util::find_constructor(class);
-
-    let Some(ctor) = constructor else {
-        return (None, std::vec::Vec::new());
+) -> (Option<std::vec::Vec<JitCtorParam>>, std::vec::Vec<(usize, String)>, std::vec::Vec<Span>) {
+    let mut other_decorators = std::vec::Vec::new();
+    let mut dropped = std::vec::Vec::new();
+    let Some(ctor) = crate::util::find_constructor(class) else {
+        return (None, other_decorators, dropped);
     };
 
     let mut params = std::vec::Vec::new();
-    let mut other_decorators = std::vec::Vec::new();
     for (index, param) in crate::util::ctor_params(&ctor.value.params).enumerate() {
         let type_name = param
             .type_annotation
@@ -2134,7 +2142,13 @@ fn extract_jit_ctor_params(
             if !crate::directive::is_angular_core_decorator(decorator, Some(consts))
                 || scope.binds_locally(&decorator.expression)
             {
-                other_decorators.push((index, scope.text(source, decorator.expression.span())));
+                // ngtsc builds the parameter anew, without the decorators that
+                // its reflection host doesn't read.
+                if crate::class_metadata::is_reflectable_decorator(decorator) {
+                    other_decorators.push((index, scope.text(source, decorator.expression.span())));
+                } else {
+                    dropped.push(decorator.span);
+                }
                 continue;
             }
             let (callee, args) = match &decorator.expression {
@@ -2157,7 +2171,7 @@ fn extract_jit_ctor_params(
         params.push(JitCtorParam { type_name, decorators, spans });
     }
 
-    (Some(params), other_decorators)
+    (Some(params), other_decorators, dropped)
 }
 
 /// Extract all member decorators for JIT transformation in a single pass.
@@ -2176,6 +2190,7 @@ fn extract_all_jit_member_decorators(
     core_namespace: &str,
     synthesize_signal_apis: bool,
     scope: JitDecoratorScope<'_>,
+    dropped: &mut std::vec::Vec<Span>,
 ) -> (
     std::vec::Vec<JitMemberDecorator>,
     std::vec::Vec<JitNonAngularMemberDecorator>,
@@ -2345,8 +2360,7 @@ fn extract_all_jit_member_decorators(
                 }
                 expr => (expr, None),
             };
-            if !matches!(callee, Expression::Identifier(_) | Expression::StaticMemberExpression(_))
-            {
+            if !crate::class_metadata::is_reflectable_decorator(decorator) {
                 non_angular_texts.push((scope.text(source, decorator.expression.span()), false));
                 unread_spans.push(decorator.span);
                 continue;
@@ -2417,7 +2431,7 @@ fn extract_all_jit_member_decorators(
             // runtime `propDecorators` hides what that writes
             // (`_ownPropMetadata`), so `@Input() 'a-b'` next to `@Input() a` is
             // no input there. Oxc lists every member with a static name.
-            angular_spans.append(&mut unread_spans);
+            dropped.append(&mut unread_spans);
             angular_members.push(JitMemberDecorator {
                 member_name: member_name.clone(),
                 quoted_key,
@@ -3933,7 +3947,7 @@ struct JitCompilerOptions {
 /// [`TransformOptions::use_define_for_class_fields`]).
 ///
 /// `is_valueless` tells whether the other file of an import without a use as a value shows none for
-/// it.
+/// it. `imports_in_dropped_decorators` are imports with such a use that `code` no longer has.
 ///
 /// `diagnostics` takes what the transformer can't compile (`export let` in a
 /// `namespace`), at its place in `code`. Its output is wrong then.
@@ -3946,6 +3960,7 @@ fn strip_typescript<'a>(
     namespace_param_placeholder: Option<&str>,
     imported_enum_reads: Option<&super::ambient_enum_reads::ImportedEnumReads>,
     is_valueless: impl Fn(&str) -> bool,
+    imports_in_dropped_decorators: &FxHashSet<Ident<'_>>,
     compiler_options: &JitCompilerOptions,
     diagnostics: &mut std::vec::Vec<OxcDiagnostic>,
 ) -> (String, Option<SourceMap<'a>>) {
@@ -3992,12 +4007,16 @@ fn strip_typescript<'a>(
     // `declare module` block is ambient too.
     struct KeepConstEnumObjects {
         ambient: u32,
+        /// Whether a member of a type, or of a class, has a computed key.
+        has_type_keys: bool,
+        has_tags: bool,
     }
     impl<'a> oxc_ast_visit::VisitMut<'a> for KeepConstEnumObjects {
         fn visit_ts_enum_declaration(&mut self, it: &mut oxc_ast::ast::TSEnumDeclaration<'a>) {
             if !it.declare && self.ambient == 0 {
                 it.r#const = false;
             }
+            oxc_ast_visit::walk_mut::walk_ts_enum_declaration(self, it);
         }
 
         fn visit_ts_namespace_declaration(
@@ -4023,8 +4042,33 @@ fn strip_typescript<'a>(
             oxc_ast_visit::walk_mut::walk_ts_external_module_declaration(self, it);
             self.ambient -= 1;
         }
+
+        fn visit_ts_property_signature(&mut self, it: &mut oxc_ast::ast::TSPropertySignature<'a>) {
+            self.has_type_keys |= it.key.is_computed();
+            oxc_ast_visit::walk_mut::walk_ts_property_signature(self, it);
+        }
+
+        fn visit_ts_method_signature(&mut self, it: &mut oxc_ast::ast::TSMethodSignature<'a>) {
+            self.has_type_keys |= it.key.is_computed();
+            oxc_ast_visit::walk_mut::walk_ts_method_signature(self, it);
+        }
+
+        fn visit_class_element(&mut self, it: &mut oxc_ast::ast::ClassElement<'a>) {
+            self.has_type_keys |= it.computed();
+            oxc_ast_visit::walk_mut::walk_class_element(self, it);
+        }
+
+        fn visit_tagged_template_expression(
+            &mut self,
+            it: &mut oxc_ast::ast::TaggedTemplateExpression<'a>,
+        ) {
+            self.has_tags = true;
+            oxc_ast_visit::walk_mut::walk_tagged_template_expression(self, it);
+        }
     }
-    oxc_ast_visit::VisitMut::visit_program(&mut KeepConstEnumObjects { ambient: 0 }, &mut program);
+    let mut enums = KeepConstEnumObjects { ambient: 0, has_type_keys: false, has_tags: false };
+    oxc_ast_visit::VisitMut::visit_program(&mut enums, &mut program);
+    let KeepConstEnumObjects { has_type_keys, has_tags, .. } = enums;
 
     if !use_define {
         super::inherited_constructor::add_inherited_constructors(
@@ -4083,10 +4127,26 @@ fn strip_typescript<'a>(
 
     // The transformer drops an import that only the computed key of a type names. TypeScript, for
     // which that is a use as a value, keeps it.
-    for (local, key) in super::type_keys::imports_in_type_keys(&program, &scoping) {
+    let type_keys =
+        has_type_keys.then(|| super::type_keys::imports_in_type_keys(&program, &scoping));
+    for (local, key) in type_keys.into_iter().flatten() {
         if key.is_value && !is_valueless(local.as_str()) {
             *scoping.get_reference_mut(key.reference).flags_mut() =
                 oxc_syntax::reference::ReferenceFlags::Read;
+        }
+    }
+    for name in imports_in_dropped_decorators {
+        if let Some(symbol) = scoping.get_root_binding(*name)
+            && !is_valueless(name.as_str())
+        {
+            let reference =
+                scoping.create_reference(oxc_syntax::reference::Reference::new_with_symbol_id(
+                    scoping.symbol_declaration(symbol),
+                    symbol,
+                    scoping.root_scope_id(),
+                    oxc_syntax::reference::ReferenceFlags::Read,
+                ));
+            scoping.add_resolved_reference(symbol, reference);
         }
     }
 
@@ -4124,14 +4184,8 @@ fn strip_typescript<'a>(
         oxc_ast_visit::VisitMut::visit_program(&mut renamer, &mut program);
     }
 
-    let codegen_options = oxc_codegen::CodegenOptions {
-        source_map_path: sourcemap.then(|| std::path::PathBuf::from(path)),
-        ..Default::default()
-    };
-    let codegen_ret = oxc_codegen::Codegen::new()
-        .with_options(codegen_options)
-        .with_source_text(code)
-        .build(&program);
+    let map_path = sourcemap.then(|| std::path::PathBuf::from(path));
+    let codegen_ret = print_program(allocator, &mut program, code, map_path, has_tags);
 
     (codegen_ret.code, codegen_ret.map)
 }
@@ -4986,6 +5040,7 @@ fn collect_jit_class_info<'a>(
         member_decorators: std::vec::Vec::new(),
         all_class_decorator_texts,
         param_decorator_texts: std::vec::Vec::new(),
+        dropped_decorators: std::vec::Vec::new(),
         metadata: std::vec::Vec::new(),
         non_angular_member_decorators: std::vec::Vec::new(),
         restructure: false,
@@ -5018,12 +5073,13 @@ fn read_jit_class_members(
 ) {
     // Extract constructor parameters for ctorParameters, and the other
     // parameter decorators for the class's `__decorate`.
-    let (ctor_params, param_decorator_texts) =
+    let (ctor_params, param_decorator_texts, dropped_decorators) =
         extract_jit_ctor_params(source, class, string_consts, scope);
     info.ctor_params = ctor_params.filter(|params| {
         info.has_angular_decorator || params.iter().any(|p| !p.decorators.is_empty())
     });
     info.param_decorator_texts = param_decorator_texts;
+    info.dropped_decorators = dropped_decorators;
     if !info.all_class_decorator_texts.is_empty() || !info.param_decorator_texts.is_empty() {
         info.metadata = scope.metadata.map(|types| types.of_class(class)).unwrap_or_default();
     }
@@ -5041,6 +5097,7 @@ fn read_jit_class_members(
         core_namespace,
         info.synthesize_signal_apis,
         scope,
+        &mut info.dropped_decorators,
     );
 }
 
@@ -5248,6 +5305,7 @@ fn remove_decorators(
     edits: &mut std::vec::Vec<Edit>,
 ) {
     let is_word = |c: char| c == '\\' || oxc_syntax::identifier::is_identifier_part(c);
+    let is_blank = |byte: &u8| matches!(byte, b' ' | b'\t' | b'\n' | b'\r');
     let mut spans: std::vec::Vec<Span> = spans.into_iter().collect();
     spans.sort_unstable();
     let mut removed_until = 0;
@@ -5255,10 +5313,14 @@ fn remove_decorators(
     for span in spans {
         // What precedes the first of several decorators in a row, precedes all of them.
         if span.start != removed_until {
-            follows_word = source[..span.start as usize].ends_with(is_word);
+            let before = &source[..span.start as usize];
+            follows_word =
+                !before.as_bytes().last().is_some_and(is_blank) && before.ends_with(is_word);
         }
-        let rest = source[span.end as usize..].trim_start_matches([' ', '\t', '\n', '\r']);
-        removed_until = (source.len() - rest.len()) as u32;
+        let behind = &source[span.end as usize..];
+        let blanks = behind.bytes().take_while(|byte| is_blank(byte)).count();
+        let rest = &behind[blanks..];
+        removed_until = span.end + blanks as u32;
         let between = if follows_word && rest.starts_with(is_word) { " " } else { "" };
         edits.push(Edit::replace(span.start, removed_until, between.to_string()));
     }
@@ -5672,7 +5734,7 @@ fn transform_angular_file_jit(
     // The name a namespace's export goes through when the namespace's own
     // name is shadowed in its body (see `namespace` below).
     let mut namespace_param_placeholder: Option<String> = None;
-    let mut has_angular_class = false;
+    let mut has_changed_class = false;
 
     for site in collector.classes {
         let class = site.class;
@@ -5746,13 +5808,16 @@ fn transform_angular_file_jit(
         );
 
         // Without an Angular class decorator, ngtsc leaves a class that gets
-        // neither `ctorParameters` nor `propDecorators` unchanged, and
-        // TypeScript lowers its decorators. In a file with no other class, the
-        // transform that strips the types does that.
-        let is_angular =
-            angular.is_some() || info.ctor_params.is_some() || !info.member_decorators.is_empty();
-        has_angular_class |= is_angular;
-        if !is_angular
+        // neither `ctorParameters` nor `propDecorators`, and loses no
+        // decorator, unchanged, and TypeScript lowers its decorators. In a
+        // file with no other class, the transform that strips the types does
+        // that.
+        let is_changed = angular.is_some()
+            || info.ctor_params.is_some()
+            || !info.member_decorators.is_empty()
+            || !info.dropped_decorators.is_empty();
+        has_changed_class |= is_changed;
+        if !is_changed
             && info.all_class_decorator_texts.is_empty()
             && info.non_angular_member_decorators.is_empty()
             && info.param_decorator_texts.is_empty()
@@ -5792,7 +5857,7 @@ fn transform_angular_file_jit(
         result.dependencies.sort();
     }
 
-    if !has_angular_class {
+    if !has_changed_class {
         // Another transform strips the types. A class here can be the base of
         // an Angular class of another file.
         let edits = inherited_constructor_edits(
@@ -5913,6 +5978,12 @@ fn transform_angular_file_jit(
         return result;
     }
 
+    let imports_in_dropped_decorators = super::dropped_decorators::imports_in(
+        jit_classes.iter().flat_map(|class| &class.dropped_decorators),
+        &parser_ret.program,
+        || bindings.scoping(),
+    );
+
     // Apply all edits
     let mut edited = EditedSource::new(source, edits, options.sourcemap.then_some(path));
 
@@ -5929,12 +6000,14 @@ fn transform_angular_file_jit(
         |local| {
             #[cfg(feature = "cross_file_elision")]
             if let (Some(reads), Some(analyzer)) = (&imported_enum_reads, &cross_file_analyzer) {
-                return reads.is_valueless(analyzer, path, local)
+                return reads.dropped_imports.contains(local)
+                    || reads.is_valueless(analyzer, path, local)
                     || reads.names_const_enum(analyzer, path, local);
             }
             let _ = local;
             false
         },
+        &imports_in_dropped_decorators,
         &JitCompilerOptions {
             use_define: uses_define_for_class_fields(options, path),
             #[cfg(feature = "cross_file_elision")]
@@ -6093,7 +6166,7 @@ fn transform_angular_file_aot(
 
     // The classes declared in a function body or block too: ngtsc compiles
     // them.
-    let declared_classes = crate::util::declared_classes(&parser_ret.program);
+    let (declared_classes, has_type_keys) = crate::util::classes_and_type_keys(&parser_ret.program);
 
     // The class an HMR update is of.
     #[cfg(feature = "cross_file_elision")]
@@ -6116,6 +6189,7 @@ fn transform_angular_file_aot(
         &parser_ret.program,
         &semantic,
         &declared_classes,
+        has_type_keys,
         options.emit_class_metadata && !options.advanced_optimizations,
     );
 

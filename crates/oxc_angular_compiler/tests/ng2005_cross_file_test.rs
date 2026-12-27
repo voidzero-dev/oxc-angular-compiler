@@ -40,7 +40,24 @@ import { Injectable as Inj } from '@angular/core';
 @core.Injectable() export class Ns { constructor(readonly el: core.ElementRef) {} }
 @Inj() export class Aliased { constructor(readonly el: core.ElementRef) {} }
 ";
-const FILES: [(&str, &str); 5] = [
+/// Classes whose own decorators have errors, but for `Fine` and `Both`.
+const FAILED: &str = "import { Component, Directive, ElementRef, Injectable, NgModule, Pipe } from '@angular/core';
+declare const options: any; const deps = [ElementRef];
+@Injectable(options) export class Options { constructor(readonly el: ElementRef) {} }
+@Injectable(({ providedIn: 'root' })) export class Parens { constructor(readonly el: ElementRef) {} }
+@Injectable export class NotCalled { constructor(readonly el: ElementRef) {} }
+@Injectable({ useFactory: () => 1, deps }) export class Deps { constructor(readonly el: ElementRef) {} }
+@(Injectable()) export class NoDecorator { constructor(readonly el: ElementRef) {} }
+@Component(options) export class Cmp { constructor(readonly el: ElementRef) {} }
+@Directive({ selector: 'd' }, 1) export class Arity { constructor(readonly el: ElementRef) {} }
+@Pipe(options) export class PipeOptions { constructor(readonly el: ElementRef) {} }
+@NgModule export class Mod { constructor(readonly el: ElementRef) {} }
+@Directive() @Pipe({ name: 'x' }) export class Two { constructor(readonly el: ElementRef) {} }
+@Directive export class Fine { constructor(readonly el: ElementRef) {} }
+@Injectable() @Directive(options) export class Both { constructor(readonly el: ElementRef) {} }
+";
+const FILES: [(&str, &str); 6] = [
+    ("failed.ts", FAILED),
     ("services.ts", SERVICES),
     ("foreign.ts", FOREIGN),
     ("other.ts", "export function Injectable(): any { return (x: any) => x; }\n"),
@@ -151,6 +168,15 @@ fn a_provider_without_a_decorator_is_an_error() {
             expected.into_iter().map(|(class, text)| (class.to_string(), text.into())).collect();
         assert_eq!(provider_errors(&imports, providers), expected, "{imports} {providers}");
     }
+}
+
+/// ngtsc has nothing from a decorator that has an error in the file of the class.
+#[test]
+fn a_provider_whose_decorator_has_an_error_is_one() {
+    let names = "Options, Parens, NotCalled, Deps, NoDecorator, Cmp, Arity, PipeOptions, Mod, Two";
+    let import = format!("import {{ {names}, Fine, Both }} from './failed';");
+    let expected: Vec<_> = names.split(", ").map(|name| (name.into(), name.into())).collect();
+    assert_eq!(provider_errors(&import, &format!("[{names}, Fine, Both]")), expected);
 }
 
 #[test]

@@ -80,6 +80,11 @@ export async function* pages() { yield 1; }`,
     expect(code).toContain('_decorate')
   })
 
+  it('leaves the text of a tagged template as it is', () => {
+    const code = 'export const a = String.raw`<script></script>`;\n'
+    expect(transformForBrowserSync(code, 'a.ts').code).toBe(code)
+  })
+
   it('reports syntax errors with their position', () => {
     const { code, errors } = transformForBrowserSync('const a = 1;\nlet = ;', 'broken.ts')
     expect(code).toBe('')

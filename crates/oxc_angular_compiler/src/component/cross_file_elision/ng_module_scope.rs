@@ -188,9 +188,9 @@ pub(super) struct ReadDeclaration {
 }
 
 impl ReadDeclaration {
-    /// Whether it was read with one of the files `changed`.
-    pub(super) fn reads(&self, changed: &FileSet) -> bool {
-        self.read.intersects(changed) || self.values.intersects(changed)
+    /// The files that it was read with.
+    pub(super) fn read(&self) -> [&FileSet; 2] {
+        [&self.values, &self.read]
     }
 }
 
@@ -203,9 +203,9 @@ pub(super) struct ReadBindings {
 }
 
 impl ReadBindings {
-    /// Whether they were read with one of the files `changed`.
-    pub(super) fn reads(&self, changed: &FileSet) -> bool {
-        self.read.intersects(changed) || self.values.intersects(changed)
+    /// The files that they were read with.
+    pub(super) fn read(&self) -> [&FileSet; 2] {
+        [&self.values, &self.read]
     }
 }
 
@@ -317,6 +317,19 @@ impl FileExports {
             Local::Declared => None,
         }
     }
+
+    /// Whether the top-level name `local` is an `import local = ns.X`.
+    pub(super) fn is_alias(&self, local: &str) -> bool {
+        self.aliases.contains_key(local)
+    }
+
+    /// The top-level name that the default export is: `X` for `export default X`.
+    pub(super) fn default_name(&self) -> Option<&str> {
+        match self.named.get("default")? {
+            Export::Local(local) => Some(local),
+            Export::From { .. } => None,
+        }
+    }
 }
 
 /// The [`FileExports`] of a file.
@@ -370,9 +383,9 @@ pub(super) struct ExportNames {
 }
 
 impl ExportNames {
-    /// Whether one of the files `changed` was looked at.
-    pub(super) fn reads(&self, changed: &FileSet) -> bool {
-        self.read.intersects(changed)
+    /// The files that were looked at.
+    pub(super) fn read(&self) -> &FileSet {
+        &self.read
     }
 }
 
@@ -1405,18 +1418,15 @@ impl Inner {
 
     /// What `find` gives, and the files read for it.
     pub(super) fn recorded<T>(&self, find: impl FnOnce() -> T) -> (T, FileSet, FileSet) {
-        // Of this one only: a value read before is known without its files.
         let values = self.value_dependencies.take();
         let read = self.resolved_files.take();
-        let memo = self.value_memo.take();
         let found = find();
-        self.value_memo.replace(memo);
         (found, self.value_dependencies.replace(values), self.resolved_files.replace(read))
     }
 
     /// Whether what was read of `file`, with the files `values` and `read`, was read without the
     /// text of the file being compiled, which can differ from what is on disk.
-    fn is_on_disk(&self, file: FileId, values: &FileSet, read: &FileSet) -> bool {
+    pub(super) fn is_on_disk(&self, file: FileId, values: &FileSet, read: &FileSet) -> bool {
         self.scope.compiled.borrow().as_ref().is_none_or(|compiled| {
             compiled.file != file
                 && !read.contains(compiled.file)

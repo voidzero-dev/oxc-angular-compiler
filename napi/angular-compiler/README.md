@@ -142,9 +142,13 @@ what a decorator lists comes from another file. `oxc-ngc` reports them, as it re
 whole program ([Type Checking](#type-checking)):
 
 - NG1010 for `schemas`, and in most cases for what is no class in a list of classes;
+- NG2005 (a class in `providers` has parameters, but no decorator of Angular) when the class
+  has one whose metadata has an error, like `@Directive({ selector: unknown })`. The file of
+  the class has that error;
 - NG2011 (a class in the `imports` of a component is not standalone) and NG2012 (it is
-  none that can be imported). The first one tells which NgModule declares the class, and
-  any file of the program can be that one;
+  none that can be imported, or has `jit: true`). The first one tells which NgModule
+  declares the class, and any file of the program can be that one. The second one needs the
+  file of each class that a component imports, which would make a build a good deal slower;
 - NG6002 and NG6003 for an NgModule that imports or exports itself through other files;
 - NG6004 (an NgModule exports a component, directive or pipe that it neither declares nor
   imports);
