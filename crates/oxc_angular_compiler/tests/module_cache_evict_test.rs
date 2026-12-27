@@ -175,7 +175,7 @@ fn declarations(parts: [u64; PARTS], file: usize) -> String {
         let name = format!("C{symbol}");
         let selector = imports.string(SELECTORS);
         let standalone = ["", ", standalone: false"][imports.random.below(2)];
-        let declaration = match imports.random.below(20) {
+        let declaration = match imports.random.below(24) {
             0..2 => format!("@Directive({{ selector: {selector}{standalone} }}) class {name} {{}}"),
             2 => {
                 let [input, output, export_as] = [(); 3].map(|()| imports.string(NAMES));
@@ -207,6 +207,10 @@ fn declarations(parts: [u64; PARTS], file: usize) -> String {
             16 => format!("function {name}() {{ return {selector}; }}"),
             17 => format!("type {name} = {};", imports.name()),
             18 => format!("type {name} = {};", ["string", "number"][imports.random.below(2)]),
+            19 => format!("class {name} {{ constructor(a: {}) {{}} }}", imports.name()),
+            20 => format!("const {name} = {{ provide: 0, useClass: {} }};", imports.name()),
+            21 => format!("function {name}(value) {{ return [value, {}]; }}", imports.name()),
+            22 => format!("const {name} = {}({});", imports.name(), imports.name()),
             _ => {
                 let base = imports.name();
                 format!(
@@ -266,9 +270,11 @@ fn main(parts: [u64; PARTS]) -> String {
     let [template, selector, host, param, read, base, called] = [(); 7].map(|()| imports.name());
     let [transform, method, property] = [(); 3].map(|()| imports.name());
     let [input, listener] = [(); 2].map(|()| imports.string(NAMES));
+    let providers = imports.list();
+    let provider = format!("{}({})", imports.name(), imports.name());
     format!(
         "import {{ Component, HostListener, Input, NgModule }} from '@angular/core';
-{}@Component({{ selector: {selector}, template: '<s-0 a=\"1\" (b)=\"v\" #x=\"a\"/><s-1 #x=\"b\"/><s-2/><s-3/>{{{{ 1 | p0 | p1 }}}}@defer {{<s-1 b=\"1\"/>}}' + {template}, imports: {used}, hostDirectives: [{host}] }})
+{}@Component({{ selector: {selector}, template: '<s-0 a=\"1\" (b)=\"v\" #x=\"a\"/><s-1 #x=\"b\"/><s-2/><s-3/>{{{{ 1 | p0 | p1 }}}}@defer {{<s-1 b=\"1\"/>}}' + {template}, imports: {used}, hostDirectives: [{host}], providers: [{providers}, {provider}] }})
 export class A {{
   constructor(a: {param}) {{}}
   v = {read}.A;
@@ -531,6 +537,75 @@ export class A {}
                 ("b.ts", "export * from './v';\n".to_string()),
             ],
             "export * from './w';\n".to_string(),
+        ),
+        (
+            "an export behind two `export *`",
+            vec![
+                (
+                    "main.ts",
+                    "import { Component } from '@angular/core';
+import { INPUT } from './b';
+@Component({ selector: 'a-a', template: '', inputs: [INPUT] })
+export class A {}
+"
+                    .to_string(),
+                ),
+                ("v.ts", "export const INPUT = 'a';\n".to_string()),
+                ("w.ts", "export const INPUT = 'b';\n".to_string()),
+                ("b.ts", "export * from './input';\nexport * from './c';\n".to_string()),
+                ("input.ts", "export const OTHER = 1;\n".to_string()),
+                ("c.ts", "export * from './v';\n".to_string()),
+            ],
+            "export * from './w';\n".to_string(),
+        ),
+        (
+            "a value that the value of another file is computed from",
+            vec![
+                (
+                    "main.ts",
+                    "import { Component } from '@angular/core';
+import { INPUTS } from './b';
+@Component({ selector: 'a-a', template: '', inputs: INPUTS })
+export class A {}
+"
+                    .to_string(),
+                ),
+                (
+                    "b.ts",
+                    "import { input } from './c';\nexport const INPUTS = [input('a')];\n".to_string(),
+                ),
+                (
+                    "c.ts",
+                    "import { END } from './v';\nexport function input(name) { return name + END; }\n"
+                        .to_string(),
+                ),
+                ("v.ts", "export const END = 'b';\n".to_string()),
+            ],
+            "export const END = 'c';\n".to_string(),
+        ),
+        (
+            "the decorator of a class in a list of providers",
+            vec![
+                (
+                    "main.ts",
+                    "import { Component } from '@angular/core';
+import { PROVIDERS } from './b';
+@Component({ selector: 'a-a', template: '', providers: [PROVIDERS] })
+export class A {}
+"
+                    .to_string(),
+                ),
+                (
+                    "b.ts",
+                    "import { S } from './s';\nexport const PROVIDERS = [S];\n".to_string(),
+                ),
+                (
+                    "s.ts",
+                    "import { Injectable } from '@angular/core';\n@Injectable() export class S { constructor(a: Date) {} }\n"
+                        .to_string(),
+                ),
+            ],
+            "export class S { constructor(a: Date) {} }\n".to_string(),
         ),
         (
             "the classes in a list",

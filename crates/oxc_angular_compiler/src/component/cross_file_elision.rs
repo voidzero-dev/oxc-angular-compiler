@@ -16,7 +16,8 @@
 
 use std::borrow::Cow;
 use std::cell::{Cell, OnceCell, RefCell};
-use std::collections::HashMap;
+use std::cmp::Reverse;
+use std::collections::{BinaryHeap, HashMap, VecDeque};
 use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
 use std::rc::{Rc, Weak};
@@ -42,13 +43,15 @@ use crate::ng_module::module_with_providers::OutsideCall;
 use crate::util::exports_every_declaration;
 use crate::util::read_text::read_text;
 pub use modules::ModuleCache;
-use modules::{FileFacts, FileId, FileSet, Modules};
+use modules::{FileFacts, FileId, FileSet, Modules, ReadValue, StarredExport};
+use name_guess::NameGuess;
 use ng_module_scope::in_node_modules;
 
 mod const_enums;
 mod inherited_ctor;
 mod input_transform;
 mod modules;
+mod name_guess;
 mod ng_module_scope;
 mod project_tsconfig;
 
@@ -228,15 +231,14 @@ struct Inner {
     /// [`Self::facts`], so that a file is mostly parsed once.
     parsed: RefCell<FxHashMap<String, Rc<ParsedFile>>>,
     /// Memoized per-export value evaluations: `(file, local_name)` -> value.
-    /// `None` means evaluated-but-opaque.
-    value_memo: RefCell<FxHashMap<(String, String), Option<StaticValue>>>,
+    value_memo: RefCell<FxHashMap<(FileId, String), Arc<ReadValue>>>,
     /// Memoized standalone class selectors: `(file, exported_name, local_name,
     /// implicit_standalone)` -> selector (see
     /// [`Self::standalone_directive_selector`]).
     selector_memo: RefCell<SelectorMemo>,
     /// Exports whose evaluation is in progress (circular `const` chains —
     /// `a.A = b.B; b.B = a.A`).
-    evaluating_values: RefCell<FxHashSet<(String, String)>>,
+    evaluating_values: RefCell<FxHashSet<(FileId, String)>>,
     /// The address on the stack where [`Self::within_stack`] was called first,
     /// while that call lasts.
     stack_start: Cell<Option<usize>>,
@@ -768,9 +770,17 @@ enum DeclaredLookup {
     Found(Option<(ClassUse, (String, String))>),
 }
 
+/// Whether the value of the export `name` of a file with these `facts` needs its AST.
+fn is_evaluated(facts: &FileFacts, name: &str) -> bool {
+    let export = facts.exports.get(name);
+    export.is_some_and(|export| export.value_local.is_some() && export.known == Known::Nothing)
+}
+
 /// Whether `path` is a TypeScript declaration file: `a.d.ts`, `a.d.css.ts`.
 pub(crate) fn is_declaration_file(path: &Path) -> bool {
-    SourceType::from_path(path).is_ok_and(SourceType::is_typescript_definition)
+    // Most are none, and few of those have this in their name.
+    path.as_os_str().to_str().is_none_or(|path| path.contains(".d."))
+        && SourceType::from_path(path).is_ok_and(SourceType::is_typescript_definition)
 }
 
 impl CrossFileAnalyzer {
@@ -1349,7 +1359,7 @@ impl Inner {
     /// `default`.
     fn export_names_at(&self, file: &str) -> FxIndexSet<String> {
         let mut names = FxIndexSet::default();
-        for (at, (_, facts)) in self.export_files(file, |_| false).enumerate() {
+        for (at, (_, facts)) in self.export_files(self.modules.id(file), |_| false).enumerate() {
             let own = facts.exports.keys().filter(|name| !name.starts_with("*:"));
             names.extend(own.filter(|name| at == 0 || *name != "default").cloned());
         }
@@ -1361,10 +1371,10 @@ impl Inner {
     /// [`Self::facts`].
     fn export_files<'f>(
         &'f self,
-        file: &str,
+        file: FileId,
         is_read_next: impl Fn(&FileFacts) -> bool + 'f,
     ) -> impl Iterator<Item = (FileId, Arc<FileFacts>)> + 'f {
-        let mut next = Some(self.modules.id(file));
+        let mut next = Some(file);
         let mut seen = FileSet::default();
         // The files whose `export *`s are being read, and how many of them are.
         let mut open: Vec<(FileId, Arc<FileFacts>, usize)> = Vec::new();
@@ -1378,18 +1388,19 @@ impl Inner {
                     return Some((id, facts));
                 }
                 let (id, facts, read) = open.last_mut()?;
-                let find = |file: &str, source: &str| self.value_module(file, source);
-                match self.modules.star_of(*id, facts, *read, find) {
-                    Some(star) => {
-                        *read += 1;
-                        next = star;
-                    }
-                    None => {
-                        open.pop();
-                    }
+                if *read < facts.bindings.stars.len() {
+                    next = self.star_of(*id, facts, *read);
+                    *read += 1;
+                } else {
+                    open.pop();
                 }
             }
         })
+    }
+
+    /// The file that the `index`th `export *` of `file`, which has these `facts`, names.
+    fn star_of(&self, file: FileId, facts: &FileFacts, index: usize) -> Option<FileId> {
+        self.modules.star_of(file, facts, index, |file, module| self.value_module(file, module))
     }
 
     /// What `from_file` imports from `import_source`, for which no file was found: nothing that has
@@ -1402,12 +1413,16 @@ impl Inner {
     fn export_value_at(&self, file: &str, name: &str) -> Option<StaticValue> {
         let (mut file, mut name) = (file.to_string(), name.to_string());
         let mut seen = FxHashSet::default();
-        while seen.insert((file.clone(), name.clone())) {
-            if self.value_facts(&file)?.is_assigned() || file.ends_with(".json") {
+        while let id = self.modules.id(&file)
+            && seen.insert((id, name.clone()))
+        {
+            let facts = self.value_facts_of(id, |facts| is_evaluated(facts, &name))?;
+            if facts.is_assigned() || file.ends_with(".json") {
                 // The import of a default is `export = X` itself with `esModuleInterop`.
                 return self.assigned_in(&file).filter(|_| name == "default");
             }
-            let (exporting, export) = self.value_export(&file, &name)?;
+            let (exporting, export) = self.value_export(id, facts, &name)?;
+            let exporting = if exporting == id { file } else { self.modules.path(exporting) };
             let (source, original) = match export.re_export_source {
                 // `export * as ns`: an object of the module's exports.
                 Some((source, original)) => (source, (original != "*").then_some(original)),
@@ -1450,21 +1465,95 @@ impl Inner {
         Some(StaticValue::Dynamic)
     }
 
-    /// How `file` exports `name`: itself, or the first `export *` that has it,
+    /// How `file`, which has these `facts`, exports `name`: itself, or one of its `export *`s,
     /// with the file it leads to.
-    fn value_export(&self, file: &str, name: &str) -> Option<(String, ExportInfo)> {
-        let is_evaluated = |facts: &FileFacts| {
-            let export = facts.exports.get(name);
-            export.is_some_and(|export| {
-                export.value_local.is_some() && export.known == Known::Nothing
-            })
+    fn value_export(
+        &self,
+        file: FileId,
+        facts: Arc<FileFacts>,
+        name: &str,
+    ) -> Option<(FileId, ExportInfo)> {
+        if let Some(export) = facts.exports.get(name) {
+            return Some((file, export.clone()));
+        }
+        if name == "default" || facts.bindings.stars.is_empty() {
+            return None;
+        }
+        let found = self.modules.starred_export(file, name, || {
+            let search = || self.search_starred_export(file, facts, name);
+            let (export, read, _) = self.recorded(search);
+            StarredExport { export, read }
+        });
+        self.value_dependencies.borrow_mut().extend(&found.read);
+        found.export.clone()
+    }
+
+    /// The export `name` that `file`, which has these `facts`, has of one of its `export *`s.
+    ///
+    /// ```ts
+    /// export * from './button.directive';
+    /// export * from './button.options'; // TUI_BUTTON_OPTIONS
+    /// ```
+    ///
+    /// TypeScript looks at all of them, and rejects a file with two of them that have different
+    /// exports of the name (TS2308). So the first that is found is the one, and those that `name`
+    /// suggests come first: the others mostly need not be read. Nobody sees that error in a
+    /// declaration file (`skipLibCheck`): there, TypeScript takes the first in the order of the
+    /// file.
+    fn search_starred_export(
+        &self,
+        file: FileId,
+        facts: Arc<FileFacts>,
+        name: &str,
+    ) -> Option<(FileId, ExportInfo)> {
+        let export = |file, facts: &FileFacts| Some((file, facts.exports.get(name)?.clone()));
+        let is_read_next = |facts: &FileFacts| is_evaluated(facts, name);
+        let in_order = |file| {
+            let mut files = self.export_files(file, is_read_next);
+            files.find_map(|(file, facts)| export(file, &facts))
         };
-        self.export_files(file, is_evaluated)
-            .take(if name == "default" { 1 } else { usize::MAX })
-            .find_map(|(file, facts)| {
-                let export = facts.exports.get(name)?.clone();
-                Some((self.modules.path(file), export))
-            })
+        if self.modules.is_declaration(file) {
+            return in_order(file);
+        }
+        let guess = NameGuess::new(name);
+        let mut seen = FileSet::default();
+        seen.insert(file);
+        // The files that don't have the export themselves, and which of their `export *`s are left
+        // to be looked at: the best guess first, and the others in the order they are read in.
+        let mut open = vec![(file, facts)];
+        let mut likely = BinaryHeap::new();
+        let mut unlikely = VecDeque::new();
+        let mut added = 0;
+        loop {
+            if let Some((_, facts)) = open.get(added) {
+                for (star, module) in facts.bindings.stars.iter().enumerate() {
+                    match guess.likeness(module) {
+                        0 => unlikely.push_back((added, star)),
+                        likeness => likely.push((likeness, Reverse((added, star)))),
+                    }
+                }
+                added += 1;
+            }
+            let (from, star) = match likely.pop() {
+                Some((_, Reverse(star))) => star,
+                None => unlikely.pop_front()?,
+            };
+            let (from, facts) = &open[from];
+            let Some(file) = self.star_of(*from, facts, star).filter(|file| seen.insert(*file))
+            else {
+                continue;
+            };
+            if self.modules.is_declaration(file) {
+                if let Some(found) = in_order(file) {
+                    return Some(found);
+                }
+            } else if let Some(facts) = self.value_facts_of(file, is_read_next) {
+                if let Some(found) = export(file, &facts) {
+                    return Some(found);
+                }
+                open.push((file, facts));
+            }
+        }
     }
 
     /// The static value `local` is defined with in `file_path`, evaluating
@@ -1484,42 +1573,49 @@ impl Inner {
         name: String,
         evaluate: impl FnOnce() -> Option<StaticValue>,
     ) -> Option<StaticValue> {
-        let package = in_node_modules(file_path);
-        let package = package.then(|| self.modules.id(file_path));
-        if let Some(known) = package.and_then(|file| self.modules.value_of(file, &name)) {
+        let file = self.modules.id(file_path);
+        let in_package = self.modules.is_in_package(file);
+        if in_package && let Some(known) = self.modules.value_of(file, &name) {
             return known;
         }
-        let key = (file_path.to_string(), name);
-        if let Some(cached) = self.value_memo.borrow().get(&key) {
-            return cached.clone();
+        let key = (file, name);
+        let known = self.value_memo.borrow().get(&key).cloned();
+        let known = known.or_else(|| {
+            let known = self.modules.read_value_of(file, &key.1)?;
+            self.is_on_disk(file, &known.values, &known.read).then_some(known)
+        });
+        if let Some(known) = known {
+            self.value_dependencies.borrow_mut().extend(&known.values);
+            self.resolved_files.borrow_mut().extend(&known.read);
+            return known.value.clone();
         }
         if !self.evaluating_values.borrow_mut().insert(key.clone()) {
             return Some(StaticValue::Circular);
         }
-        let evaluate = || self.value_within_stack(evaluate);
-        let (value, package) = match package {
-            Some(file) => {
-                let (value, is_fixed) = self.read_of_package(evaluate);
-                (value, is_fixed.then_some(file))
-            }
-            None => (evaluate(), None),
-        };
+        let (value, values, read) = self.recorded(|| self.value_within_stack(evaluate));
+        self.value_dependencies.borrow_mut().extend(&values);
+        self.resolved_files.borrow_mut().extend(&read);
         let is_outermost = {
             let mut evaluating = self.evaluating_values.borrow_mut();
             evaluating.remove(&key);
             evaluating.is_empty()
         };
+        let is_circular = matches!(value, Some(StaticValue::Circular));
         // What needs one of the others that are being evaluated may still have a value when nothing
         // needs it for theirs.
-        if matches!(value, Some(StaticValue::Circular)) && !is_outermost {
+        if is_circular && !is_outermost {
             return value;
         }
-        match package {
-            Some(file) => self.modules.add_value(file, &key.1, value.as_ref()),
-            None => {
-                self.value_memo.borrow_mut().insert(key, value.clone());
-            }
+        let is_whole = !crate::parser::is_depth_limit_reached();
+        if in_package && is_whole && self.is_fixed(&values, &read) {
+            self.modules.add_value(file, &key.1, value.as_ref());
+            return value;
         }
+        let found = Arc::new(ReadValue { value: value.clone(), values, read });
+        if is_whole && !is_circular && self.is_on_disk(file, &found.values, &found.read) {
+            self.modules.add_read_value(file, &key.1, &found);
+        }
+        self.value_memo.borrow_mut().insert(key, found);
         value
     }
 
@@ -1556,12 +1652,15 @@ impl Inner {
     /// was too deep to be read here.
     fn read_of_package<T>(&self, read: impl FnOnce() -> T) -> (T, bool) {
         let (found, values, files) = self.recorded(read);
-        let is_fixed = values.is_empty()
-            && self.modules.workspace_paths(&files).is_empty()
-            && !crate::parser::is_depth_limit_reached();
+        let is_fixed = self.is_fixed(&values, &files) && !crate::parser::is_depth_limit_reached();
         self.value_dependencies.borrow_mut().extend(&values);
         self.resolved_files.borrow_mut().extend(&files);
         (found, is_fixed)
+    }
+
+    /// Whether no edit changes what was read from these files: a package has them all.
+    fn is_fixed(&self, values: &FileSet, read: &FileSet) -> bool {
+        values.is_empty() && !self.modules.has_workspace_file(read)
     }
 
     /// See [`ImportValueResolver::own_file`].
@@ -1585,17 +1684,21 @@ impl Inner {
     /// Whether `file` exports no value `name`, as it and the files that it has an `export *` of
     /// tell: `false` when one of them can't be read, or has an `export =`.
     fn file_lacks(&self, file: &str, name: &str) -> bool {
-        self.has_every_export(file)
-            && self.value_export(file, name).is_none_or(|(_, export)| {
-                export.value_local.is_none() && export.re_export_source.is_none()
-            })
+        if !self.has_every_export(file) {
+            return false;
+        }
+        let id = self.modules.id(file);
+        let facts = self.value_facts_of(id, |facts| is_evaluated(facts, name));
+        facts.and_then(|facts| self.value_export(id, facts, name)).is_none_or(|(_, export)| {
+            export.value_local.is_none() && export.re_export_source.is_none()
+        })
     }
 
     /// Whether `file` and the files that it has an `export *` of can be read, and none has an
     /// `export =`. A file that isn't there has no exports (see [`Modules::finds_all`]).
     fn has_every_export(&self, file: &str) -> bool {
         self.value_facts(file).is_some()
-            && self.export_files(file, |_| false).all(|(file, facts)| {
+            && self.export_files(self.modules.id(file), |_| false).all(|(file, facts)| {
                 let file = self.modules.path(file);
                 !file.ends_with(".json")
                     && facts.shape.is_some()
@@ -1915,9 +2018,7 @@ impl Inner {
         self.called_files.take();
         let mut read = self.resolved_files.take();
         read.extend(&self.value_dependencies.take());
-        let mut files = self.modules.workspace_paths(&read);
-        files.sort_unstable();
-        files
+        self.modules.workspace_paths(&read)
     }
 
     /// Trace an export through re-export chains to find its original source file.
@@ -3120,6 +3221,75 @@ export { doSomething } from './utils';
         assert!(deps.iter().next().unwrap().ends_with("other.ts"));
         // Taken deps don't repeat.
         assert!(analyzer.take_value_dependencies().is_empty());
+    }
+
+    /// The files read for `BUTTON_SIZE` of `./index`, and the file whose value it has.
+    fn read_for_button_size(files: &[(&str, &str)]) -> (Vec<String>, Option<String>) {
+        let dir = TempDir::new().unwrap();
+        for (name, text) in files {
+            create_test_file(dir.path(), name, text);
+        }
+        let main_file = dir.path().join("main.ts");
+        let analyzer = CrossFileAnalyzer::new(dir.path(), None, true);
+        let file_name =
+            |path: &str| Path::new(path).file_name().unwrap().to_string_lossy().into_owned();
+        let found = match resolve(&analyzer, &main_file, "./index", "BUTTON_SIZE") {
+            Some(StaticValue::String(text)) => Some(text),
+            Some(StaticValue::Reference(target)) => Some(file_name(&target.file)),
+            _ => None,
+        };
+        let read = analyzer.take_value_dependencies();
+        (read.iter().map(|path| file_name(path)).collect(), found)
+    }
+
+    #[test]
+    fn a_file_whose_name_suggests_an_export_is_read_first() {
+        let files = [
+            (
+                "index.ts",
+                "export * from './icon';\nexport * from './button';\nexport * from './size';",
+            ),
+            ("icon.ts", "export const ICON = 1;"),
+            ("size.ts", "export const SIZE = 1;"),
+            ("button.ts", "export * from './button-text';\nexport * from './button-size';"),
+            ("button-text.ts", "export const BUTTON_TEXT = 1;"),
+            ("button-size.ts", "export const BUTTON_SIZE = 'big';"),
+        ];
+        let (read, found) = read_for_button_size(&files);
+        assert_eq!(found.as_deref(), Some("big"));
+        assert_eq!(read, ["button-size.ts", "button.ts", "index.ts"]);
+        // The others are read when it isn't there.
+        let files = files.map(|(name, text)| match name {
+            "icon.ts" => (
+                name,
+                "export * from './button';\nexport * from './index';\nexport * from './last';",
+            ),
+            "button-size.ts" => ("last.ts", "export const BUTTON_SIZE = 'small';"),
+            _ => (name, text),
+        });
+        let (read, found) = read_for_button_size(&files);
+        assert_eq!(found.as_deref(), Some("small"));
+        assert_eq!(read.len(), 6, "{read:?}");
+    }
+
+    /// TypeScript takes the first of two exports of a name in a declaration file, where nobody
+    /// sees that it rejects them.
+    #[test]
+    fn the_first_export_of_a_declaration_file_counts() {
+        let files = [
+            ("index.d.ts", "export * from './a';\nexport * from './button-size';"),
+            ("a.d.ts", "export * from './b';"),
+            ("b.d.ts", "export declare class BUTTON_SIZE {}"),
+            ("button-size.d.ts", "export declare class BUTTON_SIZE {}"),
+        ];
+        let (read, found) = read_for_button_size(&files);
+        assert_eq!(found.as_deref(), Some("b.d.ts"));
+        assert_eq!(read, ["a.d.ts", "b.d.ts", "index.d.ts"]);
+        // The same behind a file of the project.
+        let [index, a, b, size] = files;
+        let files = [("index.ts", "export * from './types';"), ("types.d.ts", index.1), a, b, size];
+        let (_, found) = read_for_button_size(&files);
+        assert_eq!(found.as_deref(), Some("b.d.ts"));
     }
 
     /// A name that two files only pass to each other is found in neither.

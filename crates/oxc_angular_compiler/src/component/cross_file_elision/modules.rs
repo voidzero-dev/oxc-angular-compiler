@@ -200,14 +200,18 @@ struct File {
     /// See [`Modules::star_of`].
     stars: OnceLock<Box<[OnceLock<Option<FileId>>]>>,
     export_names: OnceLock<Arc<ExportNames>>,
+    /// See [`Modules::starred_export`].
+    starred: Found<Arc<StarredExport>>,
     /// Its classes and `const` lists that were looked at.
     declarations: Found<Arc<ReadDeclaration>>,
     /// The inputs and outputs of its directives that were looked at.
     bindings_of: Found<Arc<ReadBindings>>,
-    /// The values it declares that were read, `None` for unknown ones, by
-    /// their names: `X`, or `K.x` for a static member. These and the next two
-    /// only for a file of a package, and what was read without one of the
-    /// workspace: no edit changes them.
+    /// The values it declares that were read, by their names: `X`, or `K.x`
+    /// for a static member.
+    read_values: Found<Arc<ReadValue>>,
+    /// The same, `None` for unknown ones. These and the next two only for a
+    /// file of a package, and what was read without one of the workspace: no
+    /// edit changes them.
     values: Found<Option<StaticValue>>,
     /// Its functions that an input's `transform` names, by the same names.
     functions: Found<Option<TransformFunction>>,
@@ -219,24 +223,48 @@ struct File {
 impl File {
     /// Forgets what was found out with the content of the files `changed`.
     /// This is the file `id`.
-    fn evict(&mut self, id: FileId, changed: &FileSet) {
+    fn evict(&mut self, id: FileId, changed: &[FileId]) {
         let declarations = self.declarations.get_mut().unwrap_or_else(PoisonError::into_inner);
         let bindings = self.bindings_of.get_mut().unwrap_or_else(PoisonError::into_inner);
-        if changed.contains(id) {
+        let starred = self.starred.get_mut().unwrap_or_else(PoisonError::into_inner);
+        let values = self.read_values.get_mut().unwrap_or_else(PoisonError::into_inner);
+        if changed.contains(&id) {
             self.facts.take();
             self.loads.take();
             self.stars.take();
             self.export_names.take();
             declarations.clear();
             bindings.clear();
+            starred.clear();
+            values.clear();
             return;
         }
-        if self.export_names.get().is_some_and(|names| names.reads(changed)) {
+        let is_read = |files: &FileSet| files.contains_any(changed);
+        if self.export_names.get().is_some_and(|names| is_read(names.read())) {
             self.export_names.take();
         }
-        declarations.retain(|_, declaration| !declaration.reads(changed));
-        bindings.retain(|_, bindings| !bindings.reads(changed));
+        declarations.retain(|_, declaration| !declaration.read().into_iter().any(is_read));
+        bindings.retain(|_, bindings| !bindings.read().into_iter().any(is_read));
+        starred.retain(|_, export| !is_read(&export.read));
+        values.retain(|_, value| !is_read(&value.values) && !is_read(&value.read));
     }
+}
+
+/// An export that a file has of one of its `export *`s.
+#[derive(Debug)]
+pub(super) struct StarredExport {
+    /// The file that it is written in, and how. `None` when there is none.
+    pub(super) export: Option<(FileId, ExportInfo)>,
+    /// The files of the workspace that tell so.
+    pub(super) read: FileSet,
+}
+
+/// The value of an export, `None` for an unknown one, with the files read for it.
+#[derive(Debug)]
+pub(super) struct ReadValue {
+    pub(super) value: Option<StaticValue>,
+    pub(super) values: FileSet,
+    pub(super) read: FileSet,
 }
 
 /// A hash of the last part of `path`, the same in any case.
@@ -245,6 +273,16 @@ fn name_hash(path: &str) -> u32 {
     name.unwrap_or_default().iter().fold(0, |hash: u32, byte| {
         (hash.rotate_left(5) ^ u32::from(byte.to_ascii_lowercase())).wrapping_mul(0x9e37_79b9)
     })
+}
+
+/// The directory that the file `path` is in.
+fn directory(path: &str) -> &Path {
+    let is_separator = |c: char| std::path::is_separator(c);
+    match path.rsplit_once(is_separator) {
+        // That of `/a` or `C:\a` ends with the separator.
+        Some((dir, _)) if dir.contains(is_separator) => Path::new(dir),
+        _ => Path::new(path).parent().unwrap_or(Path::new(path)),
+    }
 }
 
 /// A map read far more often than it is written to.
@@ -316,9 +354,10 @@ pub(super) struct Modules {
     files: RwLock<Vec<Arc<File>>>,
     /// The [`name_hash`] of each of `files`.
     names: RwLock<Vec<u32>>,
-    /// Those of `files` that something is known of that was found out with the
-    /// content of others: `export_names`, `declarations` or `bindings_of`.
-    derived: Mutex<FileSet>,
+    /// By a file: those of `files` that something is known of that was found
+    /// out with its content: `export_names`, `starred`, `declarations`,
+    /// `bindings_of` or `read_values`.
+    readers: Mutex<Vec<FileSet>>,
 }
 
 impl Modules {
@@ -380,7 +419,7 @@ impl Modules {
             ids: RwLock::default(),
             files: RwLock::default(),
             names: RwLock::default(),
-            derived: Mutex::default(),
+            readers: Mutex::default(),
         }
     }
 
@@ -620,18 +659,19 @@ impl Modules {
         if let Some(id) = self.ids.read().unwrap_or_else(PoisonError::into_inner).get(path) {
             return *id;
         }
-        let as_path = Path::new(path);
         let file = Arc::new(File {
             path: path.into(),
             in_node_modules: in_node_modules(path),
-            dir: self.dir(as_path.parent().unwrap_or(as_path)),
+            dir: self.dir(directory(path)),
             facts: OnceLock::new(),
             real: OnceLock::new(),
             loads: OnceLock::new(),
             stars: OnceLock::new(),
             export_names: OnceLock::new(),
+            starred: Found::default(),
             declarations: Found::default(),
             bindings_of: Found::default(),
+            read_values: Found::default(),
             values: Found::default(),
             functions: Found::default(),
             runtime_types: Found::default(),
@@ -682,19 +722,44 @@ impl Modules {
 
     /// The file that the `index`th `export *` of `file`, which has these `facts`, names: the one
     /// that `find` gives for the path of the file and the module, once for all that read it.
-    /// `None` without another `export *`.
     pub(super) fn star_of(
         &self,
         file: FileId,
         facts: &FileFacts,
         index: usize,
         find: impl FnOnce(&str, &str) -> Option<String>,
-    ) -> Option<Option<FileId>> {
+    ) -> Option<FileId> {
         let stars = &facts.bindings.stars;
-        let spec = stars.get(index)?;
         let file = self.file(file);
         let found = file.stars.get_or_init(|| stars.iter().map(|_| OnceLock::new()).collect());
-        Some(*found[index].get_or_init(|| find(&file.path, spec).map(|path| self.id(&path))))
+        *found[index].get_or_init(|| find(&file.path, &stars[index]).map(|path| self.id(&path)))
+    }
+
+    /// What `find` finds for `name` behind the `export *`s of `file`, once for all that look for
+    /// it.
+    pub(super) fn starred_export(
+        &self,
+        file: FileId,
+        name: &str,
+        find: impl FnOnce() -> StarredExport,
+    ) -> Arc<StarredExport> {
+        find_once(&self.file(file).starred, name, || {
+            let export = find();
+            self.add_reader(file, [&export.read]);
+            Arc::new(export)
+        })
+    }
+
+    /// Something that is known of `file` was found out with the content of the files `read`.
+    fn add_reader<const N: usize>(&self, file: FileId, read: [&FileSet; N]) {
+        let mut readers = self.readers.lock().unwrap_or_else(PoisonError::into_inner);
+        for id in read.into_iter().flat_map(FileSet::iter) {
+            let index = id.0 as usize;
+            if index >= readers.len() {
+                readers.resize_with(index + 1, FileSet::default);
+            }
+            readers[index].insert(file);
+        }
     }
 
     /// Whether loading the workspace file `from` loads `target`: whether it
@@ -763,8 +828,9 @@ impl Modules {
         let read = || {
             // An analyzer of its own records the files looked at.
             let analyzer = CrossFileAnalyzer::over(Arc::clone(self));
-            self.derived.lock().unwrap_or_else(PoisonError::into_inner).insert(id);
-            Arc::new(analyzer.inner.export_names_on_disk(&file.path))
+            let names = analyzer.inner.export_names_on_disk(&file.path);
+            self.add_reader(id, [names.read()]);
+            Arc::new(names)
         };
         Arc::clone(file.export_names.get_or_init(read))
     }
@@ -786,7 +852,7 @@ impl Modules {
 
     /// Keep `bindings`, of the directive `name` of `file` as it is on disk.
     pub(super) fn add_bindings(&self, file: FileId, name: &str, bindings: &Arc<ReadBindings>) {
-        self.derived.lock().unwrap_or_else(PoisonError::into_inner).insert(file);
+        self.add_reader(file, bindings.read());
         let file = self.file(file);
         let mut known = file.bindings_of.write().unwrap_or_else(PoisonError::into_inner);
         known.insert(name.into(), Arc::clone(bindings));
@@ -799,7 +865,7 @@ impl Modules {
         name: &str,
         declaration: &Arc<ReadDeclaration>,
     ) {
-        self.derived.lock().unwrap_or_else(PoisonError::into_inner).insert(file);
+        self.add_reader(file, declaration.read());
         let file = self.file(file);
         let mut known = file.declarations.write().unwrap_or_else(PoisonError::into_inner);
         known.insert(name.into(), Arc::clone(declaration));
@@ -817,6 +883,21 @@ impl Modules {
         let file = self.file(file);
         let mut known = file.values.write().unwrap_or_else(PoisonError::into_inner);
         known.insert(name.into(), value.cloned());
+    }
+
+    /// The value `name` has in `file`, once [`Self::add_read_value`] was given it.
+    pub(super) fn read_value_of(&self, file: FileId, name: &str) -> Option<Arc<ReadValue>> {
+        let file = self.file(file);
+        let known = file.read_values.read().unwrap_or_else(PoisonError::into_inner);
+        known.get(name).cloned()
+    }
+
+    /// Keep `value`, of `name` in `file` as it is on disk.
+    pub(super) fn add_read_value(&self, file: FileId, name: &str, value: &Arc<ReadValue>) {
+        self.add_reader(file, [&value.values, &value.read]);
+        let file = self.file(file);
+        let mut known = file.read_values.write().unwrap_or_else(PoisonError::into_inner);
+        known.insert(name.into(), Arc::clone(value));
     }
 
     /// What the function `path` of `file` is to an input's `transform`, from
@@ -856,7 +937,7 @@ impl Modules {
 
     /// The files that are the one with this [`real_path`]: that path, or one
     /// through a link or in another case.
-    fn files_at(&self, real: &str) -> FileSet {
+    fn files_at(&self, real: &str) -> Vec<FileId> {
         // A link to a file has another name only in `fileReplacements`: other
         // paths come from the resolver, which reads those.
         let mut ids: Vec<FileId> = {
@@ -866,22 +947,25 @@ impl Modules {
             ids.filter(|(_, name)| **name == hash).map(|(id, _)| id).collect()
         };
         ids.extend(self.replacements.values().map(|path| self.id(&path_text(path))));
-        let mut found = FileSet::default();
-        for id in ids {
-            let file = self.file(id);
-            if *file.path == *real || *self.file(self.real(id, &file)).path == *real {
-                found.insert(id);
-            }
-        }
-        found
+        ids.retain(|id| {
+            let file = self.file(*id);
+            *file.path == *real || *self.file(self.real(*id, &file)).path == *real
+        });
+        ids
     }
 
     /// Forgets what is known of the content of the files `changed`. Where
     /// modules lead does not depend on it.
-    fn evict(&mut self, changed: &FileSet) {
+    fn evict(&mut self, changed: &[FileId]) {
         let files = self.files.get_mut().unwrap_or_else(PoisonError::into_inner);
-        let mut stale = self.derived.lock().unwrap_or_else(PoisonError::into_inner).clone();
-        stale.extend(changed);
+        let readers = self.readers.get_mut().unwrap_or_else(PoisonError::into_inner);
+        let mut stale = FileSet::default();
+        for id in changed {
+            stale.insert(*id);
+            if let Some(readers) = readers.get_mut(id.0 as usize) {
+                stale.extend(&std::mem::take(readers));
+            }
+        }
         for id in stale.iter() {
             match Arc::get_mut(&mut files[id.0 as usize]) {
                 Some(file) => file.evict(id, changed),
@@ -891,13 +975,41 @@ impl Modules {
         }
     }
 
-    /// The paths of `files`, without those of packages, which are no files
-    /// the build watches.
+    /// The paths of `files`, sorted, without those of packages, which are no
+    /// files the build watches.
     pub(super) fn workspace_paths(&self, files: &FileSet) -> Vec<String> {
         let all = self.files.read().unwrap_or_else(PoisonError::into_inner);
         let files = files.iter().map(|id| &all[id.0 as usize]);
-        files.filter(|file| !file.in_node_modules).map(|file| file.path.to_string()).collect()
+        sorted(files.filter(|file| !file.in_node_modules).map(|file| &*file.path).collect())
     }
+
+    /// Whether `files` has one that no package has.
+    pub(super) fn has_workspace_file(&self, files: &FileSet) -> bool {
+        let all = self.files.read().unwrap_or_else(PoisonError::into_inner);
+        files.iter().any(|id| !all[id.0 as usize].in_node_modules)
+    }
+}
+
+/// `paths` in order. They all start with the directory of the project, so what follows that is
+/// compared first.
+fn sorted(paths: Vec<&str>) -> Vec<String> {
+    let mut start = paths.first().copied().unwrap_or_default().as_bytes();
+    for path in &paths {
+        if !path.as_bytes().starts_with(start) {
+            let same = start.iter().zip(path.as_bytes()).take_while(|(a, b)| a == b).count();
+            start = &start[..same];
+        }
+    }
+    let key = |path: &str| {
+        let mut key = [0; 16];
+        let rest = &path.as_bytes()[start.len()..];
+        let len = rest.len().min(key.len());
+        key[..len].copy_from_slice(&rest[..len]);
+        u128::from_be_bytes(key)
+    };
+    let mut paths: Vec<_> = paths.into_iter().map(|path| (key(path), path)).collect();
+    paths.sort_unstable();
+    paths.into_iter().map(|(_, path)| path.to_string()).collect()
 }
 
 /// What [`Modules::loads`] found for one target.
@@ -954,7 +1066,7 @@ impl ModuleCache {
         let mut paths = vec![real.clone()];
         all.retain_mut(|cached| {
             let changed = cached.modules.files_at(&real);
-            let others = changed.iter().map(|id| cached.modules.path(id));
+            let others = changed.iter().map(|id| cached.modules.path(*id));
             paths.extend(others.filter(|path| *path != real));
             // A file being compiled keeps what it uses.
             let modules = Arc::get_mut(&mut cached.modules);
@@ -1031,8 +1143,8 @@ impl FileSet {
         self.0.iter().all(|word| *word == 0)
     }
 
-    pub(super) fn intersects(&self, other: &Self) -> bool {
-        self.0.iter().zip(&other.0).any(|(word, other)| word & other != 0)
+    pub(super) fn contains_any(&self, files: &[FileId]) -> bool {
+        files.iter().any(|file| self.contains(*file))
     }
 
     pub(super) fn extend(&mut self, other: &Self) {
@@ -1128,6 +1240,19 @@ mod tests {
         ModuleCache::default().clear();
         let after = read(path).unwrap();
         assert!(!Arc::ptr_eq(&before, &after), "read again");
+    }
+
+    #[test]
+    fn paths_are_sorted_like_strings() {
+        let long = "/p/a/very/long/way/down/";
+        let one = [long.to_string() + "b.ts", long.to_string() + "a.ts"];
+        let paths =
+            vec!["/p/b.ts", &one[0], "/p/a.ts", "/p/a", &one[1], "/p/ä.ts", "/p/a\0b", "/p/B.ts"];
+        let mut expected: Vec<_> = paths.iter().map(ToString::to_string).collect();
+        expected.sort();
+        assert_eq!(sorted(paths), expected);
+        assert_eq!(sorted(vec!["/p/a.ts"]), ["/p/a.ts"]);
+        assert!(sorted(Vec::new()).is_empty());
     }
 
     fn modules_of(cache: &ModuleCache) -> Arc<Modules> {
