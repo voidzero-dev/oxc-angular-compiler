@@ -162,6 +162,43 @@ fn gives_memory_back() {
     assert!(rebuilt[2] < rebuilt[1] + 20, "each program keeps some");
 }
 
+/// tsrs has 32 GiB of addresses for all it keeps, and none is given back that a file still needs a
+/// part of. Alone in its process, or the other tests are measured too.
+#[cfg(target_os = "linux")]
+#[test]
+#[ignore = "has to run alone"]
+fn takes_few_addresses_for_an_edited_file() {
+    const FILES: usize = 100;
+    // What is in use of the addresses that tsrs has.
+    let used = || {
+        let number = |text| usize::from_str_radix(text, 16).unwrap();
+        let mappings = std::fs::read_to_string("/proc/self/maps").unwrap();
+        let used = mappings.lines().filter(|line| line.contains(" rw")).filter_map(|line| {
+            let (start, end) = line.split_once(' ')?.0.split_once('-')?;
+            let (start, end) = (number(start), number(end));
+            (start >> 32 >= 0x4001 && end >> 32 < 0x4009).then_some(end - start)
+        });
+        used.sum::<usize>() >> 20
+    };
+    let overlay = files();
+    let name = |index: usize| format!("/src/file{index}.ts");
+    for index in 0..FILES {
+        overlay.set(&name(index), "export const value = 1;\n");
+    }
+    let mut session = open(&overlay);
+    all(&session);
+    let first = used();
+    assert!(first > 0, "it is somewhere else now, and this test needs a change");
+    for index in 0..FILES {
+        let name = name(index);
+        overlay.set(&name, "export const value = 2;\n");
+        session.update(ProgramChanges { changed: &[&name], ..ProgramChanges::default() });
+        all(&session);
+    }
+    let taken = used().saturating_sub(first) / FILES;
+    assert!(taken <= 2, "{taken} MiB for each file");
+}
+
 /// Alone in its process: nothing may have used tsrs before.
 #[cfg(target_os = "linux")]
 #[test]

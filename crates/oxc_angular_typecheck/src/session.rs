@@ -7,6 +7,7 @@
 //! parsed version of a file, the loader's data and every checker live in regions that are dropped
 //! once a newer program has replaced them.
 
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
 use std::time::SystemTime;
 
@@ -115,6 +116,8 @@ struct CachedFile {
 struct FileCache {
     files: Mutex<FxHashMap<Path, CachedFile>>,
     regions: Mutex<FxHashMap<usize, Region>>,
+    /// Whether somebody has told of a change, so that few files at a time are parsed from now on.
+    is_updated: AtomicBool,
 }
 
 impl FileCache {
@@ -180,7 +183,14 @@ impl CompilerHost for Host {
         // Text, tree and binder data take about eight times the text (tsrs_execute watchmem.rs).
         let size = info.map_or(0, |info| usize::try_from(info.size()).unwrap_or(0));
         let first_chunk = size.saturating_mul(10).saturating_add(4 << 10).min(64 << 20);
-        let region = Region::new_in_large_slabs(first_chunk);
+        // The files of the first check stay together, away from the short-lived regions. A slab is
+        // free once all its regions are, and tsrs has 32 GiB for all of them: a file that was edited
+        // alone must not keep a large one (16 MiB).
+        let region = if self.cache.is_updated.load(Ordering::Relaxed) {
+            Region::new(first_chunk)
+        } else {
+            Region::new_in_large_slabs(first_chunk)
+        };
         let path = options.path.clone();
         let file = {
             let _scope = region.enter();
@@ -458,6 +468,11 @@ impl Session {
     /// Has files read again by the next program, whatever their times say: two edits can have the
     /// same.
     pub fn forget_files<'f>(&self, names: impl IntoIterator<Item = &'f str>) {
+        self.cache.is_updated.store(true, Ordering::Relaxed);
+        self.forget_texts(names);
+    }
+
+    fn forget_texts<'f>(&self, names: impl IntoIterator<Item = &'f str>) {
         for name in names {
             self.cache.suspect(&self.path(name));
             self.seen.forget_file(name);
@@ -466,6 +481,7 @@ impl Session {
 
     /// The same for all files.
     pub(crate) fn forget_all_files(&self) {
+        self.cache.is_updated.store(true, Ordering::Relaxed);
         self.cache.suspect_all();
     }
 
@@ -617,6 +633,7 @@ impl Session {
 
     fn update_here(&mut self, changes: ProgramChanges<'_>) -> UpdateStats {
         let mut rebuild = false;
+        self.forget_files(changes.changed.iter().copied());
         let mut changed: Vec<&str> = changes.changed.to_vec();
         for &(path, text) in changes.check_files {
             if self.overlay.set_generated(path, text) {
@@ -637,7 +654,7 @@ impl Session {
             self.config.command_line.parsed_config.file_names = names.to_vec();
             rebuild = true;
         }
-        self.forget_files(changed.iter().copied());
+        self.forget_texts(changed.iter().copied());
         let paths: Vec<Path> = changed.iter().map(|name| self.path(name)).collect();
 
         let mut stats = UpdateStats::default();
@@ -684,7 +701,7 @@ impl Session {
     /// Puts these in place of all [`Additions`], and returns the files with other ones than before.
     fn set_additions(&self, additions: &[(&str, &str)]) -> Vec<String> {
         let changed = self.additions.set_all(additions);
-        self.forget_files(changed.iter().map(String::as_str));
+        self.forget_texts(changed.iter().map(String::as_str));
         changed
     }
 
