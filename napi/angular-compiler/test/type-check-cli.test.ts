@@ -667,14 +667,16 @@ describe('watchFiles', () => {
 
   it('does not take what Windows tells of a directory for the root, which has the same name', async () => {
     const project = createProject()
-    const listeners = new Map<string, Parameters<Watch>[2]>()
-    const watch: Watch = (directory, _options, listener) => {
-      listeners.set(directory, listener)
+    const listeners: Parameters<Watch>[2][] = []
+    const watch: Watch = (_directory, { recursive }, listener) => {
+      // Not the directory that the root is in.
+      if (recursive) listeners.push(listener)
       return { on() {}, close() {} }
     }
     const { changed } = watchFilesOf(project, undefined, { platform: 'win32', watch })
+    expect(listeners).toHaveLength(1)
     const tell = async (event: string, name: string) => {
-      listeners.get(project.root)!(event, name)
+      listeners[0](event, name)
       await new Promise((resolve) => setImmediate(resolve))
     }
     const name = basename(project.root)
