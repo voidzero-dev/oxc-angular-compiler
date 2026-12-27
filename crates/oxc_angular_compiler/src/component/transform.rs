@@ -3914,6 +3914,9 @@ struct JitCompilerOptions {
 /// Without `use_define`, class fields become assignments (see
 /// [`TransformOptions::use_define_for_class_fields`]).
 ///
+/// `is_valueless` tells whether the other file of an import without a use as a value shows none for
+/// it.
+///
 /// `diagnostics` takes what the transformer can't compile (`export let` in a
 /// `namespace`), at its place in `code`. Its output is wrong then.
 #[allow(clippy::too_many_arguments)]
@@ -3924,6 +3927,7 @@ fn strip_typescript<'a>(
     sourcemap: bool,
     namespace_param_placeholder: Option<&str>,
     imported_enum_reads: Option<&super::ambient_enum_reads::ImportedEnumReads>,
+    is_valueless: impl Fn(&str) -> bool,
     compiler_options: &JitCompilerOptions,
     diagnostics: &mut std::vec::Vec<OxcDiagnostic>,
 ) -> (String, Option<SourceMap<'a>>) {
@@ -4057,6 +4061,15 @@ fn strip_typescript<'a>(
     let ast = oxc_ast::builder::AstBuilder::new(allocator);
     if super::merged_namespaces::read_through_namespaces(&mut program, &scoping, ast) {
         scoping = build_scoping(&program);
+    }
+
+    // The transformer drops an import that only the computed key of a type names. TypeScript, for
+    // which that is a use as a value, keeps it.
+    for (local, key) in super::type_keys::imports_in_type_keys(&program, &scoping) {
+        if key.is_value && !is_valueless(local.as_str()) {
+            *scoping.get_reference_mut(key.reference).flags_mut() =
+                oxc_syntax::reference::ReferenceFlags::Read;
+        }
     }
 
     let ts_options = oxc_transformer::TypeScriptOptions {
@@ -5879,6 +5892,15 @@ fn transform_angular_file_jit(
         options.sourcemap,
         namespace_param_placeholder.as_deref(),
         imported_enum_reads.as_ref(),
+        |local| {
+            #[cfg(feature = "cross_file_elision")]
+            if let (Some(reads), Some(analyzer)) = (&imported_enum_reads, &cross_file_analyzer) {
+                return reads.is_valueless(analyzer, path, local)
+                    || reads.names_const_enum(analyzer, path, local);
+            }
+            let _ = local;
+            false
+        },
         &JitCompilerOptions {
             use_define: uses_define_for_class_fields(options, path),
             #[cfg(feature = "cross_file_elision")]
@@ -7365,6 +7387,7 @@ fn transform_angular_file_aot(
                                 return false;
                             };
                             if import_elision.is_kept_by_output(specifier)
+                                || import_elision.is_key_outside_types(specifier)
                                 || (!keeps_ctor_types && import_elision.is_ctor_type(specifier))
                             {
                                 return false;
@@ -8636,6 +8659,11 @@ fn transform_angular_file_aot(
     // looked up: dropping it changes nothing, so its file isn't read.
     #[cfg(feature = "cross_file_elision")]
     if let (Some(reads), Some(analyzer)) = (&mut imported_enum_reads, &cross_file_analyzer) {
+        for name in import_elision_mut.kept_for_type_keys() {
+            if !verbatim_module_syntax && reads.names_const_enum(analyzer, path, &name) {
+                import_elision_mut.force_elide(name);
+            }
+        }
         reads.drop_valueless(analyzer, path, |name| {
             !verbatim_module_syntax && !import_elision_mut.should_elide(name)
         });

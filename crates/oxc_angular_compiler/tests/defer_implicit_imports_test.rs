@@ -1370,7 +1370,8 @@ export class Parent {
 }
 
 #[test]
-fn computed_type_key_keeps_import_eager() {
+fn computed_key_in_a_type_keeps_import_lazy() {
+    // ngtsc's `DeferredSymbolTracker` looks into no type.
     let dir = TempDir::new().unwrap();
     lazy_cmp(&dir);
     let result = transform(
@@ -1390,8 +1391,8 @@ export class Parent {
 "#,
     );
     let code = &result.code;
-    assert!(code.contains("import { LazyCmp }"), "{code}");
-    assert_eager(code, "./lazy");
+    assert!(!code.contains("import { LazyCmp }"), "{code}");
+    assert_lazy(code, "./lazy", "LazyCmp");
 }
 
 // ---------------------------------------------------------------------------
