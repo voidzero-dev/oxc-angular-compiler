@@ -933,9 +933,11 @@ says. Besides that:
   `allowSyntheticDefaultImports` as if they were `true`. If neither of
   `esModuleInterop` and `allowSyntheticDefaultImports` is on, a call of what
   `await import('name')` returns is an error, though TypeScript 5 allows it if the
-  module has a function as its `export =`. With `moduleResolution: classic`, packages
-  in `node_modules` are found. `moduleSuffixes` are also tried for a file that a
-  `package.json` names with its extension (`"types": "./index.d.ts"`).
+  module has a function as its `export =`. With `module: nodenext`, a CommonJS file can
+  import an ECMAScript module, which is an error (TS1479) with TypeScript 5.5 to 5.7.
+  With `moduleResolution: classic`, packages in `node_modules` are found.
+  `moduleSuffixes` are also tried for a file that a `package.json` names with its
+  extension (`"types": "./index.d.ts"`).
 - **Local compilation.** With `compilationMode: experimental-local`, `ngc` has an error of
   its own (NG11001) for some values in decorators that come from a file that does not
   exist, such as a selector. `oxc-ngc` has the one of a full compilation (NG1010), but

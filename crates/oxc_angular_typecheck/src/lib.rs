@@ -42,6 +42,7 @@ mod own_errors;
 mod own_parsing;
 pub mod probe;
 pub mod project;
+mod resolver;
 mod seen;
 pub mod session;
 mod shape;

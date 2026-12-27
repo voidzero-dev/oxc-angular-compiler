@@ -34,6 +34,7 @@ use crate::missing_heads::with_head;
 use crate::namespace_imports::{self, Interop};
 use crate::overlay::Overlay;
 use crate::own_errors::own_errors;
+use crate::resolver::create_module_resolver;
 use crate::seen::{Seen, SeenFs};
 use crate::source_text::SourceText;
 
@@ -963,6 +964,7 @@ impl Build {
         options.checker_regions = true;
         // All that is kept of a diagnostic is copied.
         options.checker_diagnostic_regions = true;
+        options.create_module_resolver = Some(create_module_resolver());
         let regions = Arc::new(ProgramRegions::default());
         options.regions = Some(Arc::clone(&regions));
         let program = tsrs_compiler::new_program(&Context::default(), options)

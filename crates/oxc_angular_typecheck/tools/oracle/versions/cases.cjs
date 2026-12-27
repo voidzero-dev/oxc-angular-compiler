@@ -23,6 +23,50 @@ export class Main {
 `
 }
 
+/** Imports of all kinds, in a file of each kind. */
+const importsWithModes = (type, options) => {
+  const files = {
+    'package.json': `{ "type": "${type}" }`,
+    'promise.d.ts': `interface PromiseLike<T> { then(done: (value: T) => void): void; }
+interface PromiseConstructor { new <T>(run: (done: (value: T) => void) => void): Promise<T>; }
+declare const Promise: PromiseConstructor;
+interface ImportAttributes { [name: string]: string; }
+`,
+    'node_modules/dual/package.json': `{ "name": "dual", "version": "1.0.0", "exports": { ".": {
+  "import": { "types": "./import.d.mts" }, "require": { "types": "./require.d.cts" } } } }`,
+    'node_modules/dual/import.d.mts': 'export declare const from: { import: 1 };\n',
+    'node_modules/dual/require.d.cts': 'export declare const from: { require: 1 };\n',
+    'node_modules/modern/package.json': `{ "name": "modern", "version": "1.0.0",
+  "types": "./index.d.ts", "exports": { ".": { "import": "./index.mjs" } } }`,
+    'node_modules/modern/index.d.ts': 'export declare const modern: number;\n',
+    'near.ts': 'export const near = 1;\n',
+    'directory/index.ts': 'export const near = 1;\n',
+    'child.ts': `import { Component, Input } from '@angular/core';
+@Component({ selector: 'app-child', template: '' }) export class Child { @Input() a = ''; }
+`,
+    'main.ts': `import { Component } from '@angular/core';
+import { Child } from './child';
+@Component({ selector: 'app-main', imports: [Child], template: '<app-child [a]="1" />' })
+export class Main { later = () => import('./child').then((file) => file.Child); }
+`,
+  }
+  for (const extension of ['ts', 'mts', 'cts']) {
+    files[`uses.${extension}`] = `import { from } from 'dual';
+import { modern } from 'modern';
+import { near } from './near';
+import { near as inDirectory } from './directory';
+import { gone } from './gone';
+import required = require('dual');
+import type { from as ofImport } from 'dual' with { 'resolution-mode': 'import' };
+export const values: boolean[] = [from, near, inDirectory, required.from];
+export const types: boolean = null! as typeof ofImport;
+export const later = async () => { const found: boolean = (await import('dual')).from; };
+`
+  }
+  const compilerOptions = { target: 'es2022', ...options }
+  return { hasTypeScript: true, changes: [], options: { compilerOptions }, files }
+}
+
 const main = (template, rest) => ({ 'main.ts': component(template, rest) })
 
 const TWO_WAY = `
@@ -399,6 +443,19 @@ await using used = all;
       'old/package.json': '{ "type": "commonjs" }',
       'old/near.ts': `export const near = 1;\nexport { near as same };\n`,
     },
+  },
+  {
+    name: 'imports of a project for Node.js',
+    // Since TypeScript 5.8, a `require` can lead to a file of `"type": "module"`.
+    ...importsWithModes('commonjs', { module: 'nodenext', moduleResolution: 'nodenext' }),
+  },
+  {
+    name: 'imports of a project for Node.js 16',
+    ...importsWithModes('module', { module: 'node16', moduleResolution: undefined }),
+  },
+  {
+    name: 'imports that stay as they are',
+    ...importsWithModes('module', { module: 'preserve' }),
   },
   {
     name: 'a file of CommonJS next to modules that stay as they are',
