@@ -667,6 +667,8 @@ import { Injectable } from '@angular/core';
 export const a = String.raw`<script></script>\u{61}<\/script>`;
 export const b = String.raw`</SCRIPT>${String.raw`</script>`}<\/script></script>`;
 export const c = `</script>`;
+export const d = '<\uE000script>';
+enum E { A = String.raw`</script>`.length }
 @Injectable()
 export class A {}
 ",
@@ -677,6 +679,8 @@ export class A {}
         "{code}"
     );
     assert!(code.contains(r"const c = `<\/script>`;"), "{code}");
+    assert!(code.contains("const d = \"<\u{E000}script>\";"), "{code}");
+    assert!(code.contains("= String.raw`</script>`.length"), "{code}");
 }
 
 /// TypeScript strips a `declare` or `abstract` property and an `abstract

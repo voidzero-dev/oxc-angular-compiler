@@ -126,7 +126,7 @@ pub fn transform_for_browser(
     }
 
     let map_path = options.sourcemap.then(|| PathBuf::from(path));
-    let codegen = print_program(allocator, &mut program, code, map_path);
+    let codegen = print_program(allocator, &mut program, code, map_path, true);
     BrowserTransformResult {
         code: codegen.code,
         map: codegen.map.map(|m| m.to_json_string()),

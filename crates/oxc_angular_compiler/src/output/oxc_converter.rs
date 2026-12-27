@@ -1049,7 +1049,7 @@ fn strip_expression_types(expr_source: &str) -> String {
     transformer.build_with_scoping(semantic_ret.semantic.into_scoping(), &mut program);
 
     let codegen_ret =
-        crate::util::print_program::print_program(&allocator, &mut program, &wrapped, None);
+        crate::util::print_program::print_program(&allocator, &mut program, &wrapped, None, true);
 
     // Strip the wrapper: codegen produces "0, (expr);\n" → extract "expr"
     let code = codegen_ret.code.trim_end();
