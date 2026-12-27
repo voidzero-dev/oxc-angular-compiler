@@ -5004,6 +5004,34 @@
    ]
  },
  {
+  "name": "an error at a later use of a variable",
+  "changes": ["OperandsAsText"],
+  "tsconfig": "{\"compilerOptions\":{\"target\":\"es2022\",\"module\":\"es2022\",\"moduleResolution\":\"bundler\",\"strict\":true,\"noLib\":true,\"experimentalDecorators\":true,\"types\":[]},\"angularCompilerOptions\":{\"strictTemplates\":true},\"files\":[\"lib.d.ts\",\"main.ts\"]}",
+  "files": [
+   ["main.ts","import {\n  AnimationCallbackEvent, Component, CUSTOM_ELEMENTS_SCHEMA, Directive, EventEmitter, HostListener,\n  Input, Output, Pipe, TemplateRef, input, signal,\n} from '@angular/core';\nimport { NgForOf, NgIf } from '@angular/common';\n\n@Component({\n  selector: 'app-main',\n  imports: [NgForOf],\n  template: `@for (v of a; track v; let i = $index) { <b (click)=\"n = i\"></b> <i (click)=\"on(i)\"></i> }\n@for (v of a; track v; let i = $index) { <b (click)=\"n = 2 + i\"></b> {{ on(i) }} }\n<b *ngFor=\"let v of a; index as i\" (click)=\"n = i\">{{ on(i) }}</b>`,\n})\nexport class Main {\n  a = [1]; n = 0; on(value: string) {}\n}\n"]
+  ],
+  "reports": [
+    {
+     "from": "19.0.5",
+     "to": "21.0.9",
+     "diagnostics": [
+      {"code":2345,"category":"Error","file":"/main.ts","span":[386,1],"message":"Argument of type 'number' is not assignable to parameter of type 'string'."},
+      {"code":2345,"category":"Error","file":"/main.ts","span":[472,1],"message":"Argument of type 'number' is not assignable to parameter of type 'string'."},
+      {"code":2345,"category":"Error","file":"/main.ts","span":[537,1],"message":"Argument of type 'number' is not assignable to parameter of type 'string'."}
+     ]
+    },
+    {
+     "from": "21.2.28",
+     "to": "22.3.4",
+     "diagnostics": [
+      {"code":2345,"category":"Error","file":"/main.ts","span":[363,1],"message":"Argument of type 'number' is not assignable to parameter of type 'string'."},
+      {"code":2345,"category":"Error","file":"/main.ts","span":[458,1],"message":"Argument of type 'number' is not assignable to parameter of type 'string'."},
+      {"code":2345,"category":"Error","file":"/main.ts","span":[537,1],"message":"Argument of type 'number' is not assignable to parameter of type 'string'."}
+     ]
+    }
+   ]
+ },
+ {
   "name": "places of casts",
   "changes": ["PlacesInCasts"],
   "tsconfig": "{\"compilerOptions\":{\"target\":\"es2022\",\"module\":\"es2022\",\"moduleResolution\":\"bundler\",\"strict\":true,\"noLib\":true,\"experimentalDecorators\":true,\"types\":[]},\"angularCompilerOptions\":{\"strictTemplates\":true,\"strictSafeNavigationTypes\":false,\"extendedDiagnostics\":{\"defaultCategory\":\"warning\"}},\"files\":[\"lib.d.ts\",\"main.ts\"]}",

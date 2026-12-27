@@ -3,6 +3,7 @@
 
 use std::rc::Rc;
 
+use oxc_angular_binder::changes::Change;
 use oxc_angular_binder::dom_element_schema::SchemaMetadata;
 use oxc_angular_binder::nodes::NodeKey;
 use oxc_angular_binder::offsets::{OffsetMap, SourceRange};
@@ -157,7 +158,10 @@ impl<'c, 't, 'a> Context<'c, 't, 'a> {
 
     /// See [`ExpressionResolver::wrapped`](crate::expression::ExpressionResolver::wrapped).
     pub(crate) fn wrapped(&mut self, comments: Comments) {
-        if let Comments { declared_variable: Some(variable), span: Some(span), .. } = comments {
+        // Before, each use of a variable has an object of its own.
+        if self.config.changes.has(Change::OperandsAsText)
+            && let Comments { declared_variable: Some(variable), span: Some(span), .. } = comments
+        {
             self.wrapped_variables.insert(variable, span);
         }
     }

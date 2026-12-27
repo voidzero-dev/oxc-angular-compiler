@@ -1803,6 +1803,16 @@ const GROUPS = [group(Later)];
     ),
   },
   {
+    name: 'an error at a later use of a variable',
+    changes: ['OperandsAsText'],
+    files: main(
+      `@for (v of a; track v; let i = $index) { <b (click)="n = i"></b> <i (click)="on(i)"></i> }
+@for (v of a; track v; let i = $index) { <b (click)="n = 2 + i"></b> {{ on(i) }} }
+<b *ngFor="let v of a; index as i" (click)="n = i">{{ on(i) }}</b>`,
+      { imports: 'NgForOf', body: 'a = [1]; n = 0; on(value: string) {}' },
+    ),
+  },
+  {
     name: 'places of casts',
     changes: ['PlacesInCasts'],
     options: {
