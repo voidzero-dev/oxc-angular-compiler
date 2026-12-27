@@ -185,6 +185,7 @@ struct AllFiles<'p> {
     has_new_styles: OnceCell<bool>,
     has_lost_styles: OnceCell<bool>,
     has_new: OnceCell<bool>,
+    has_lost: OnceCell<bool>,
     packages: OnceCell<Option<FxHashSet<String>>>,
 }
 
@@ -199,6 +200,7 @@ impl<'p> AllFiles<'p> {
             has_new_styles: OnceCell::new(),
             has_lost_styles: OnceCell::new(),
             has_new: OnceCell::new(),
+            has_lost: OnceCell::new(),
             packages: OnceCell::new(),
         }
     }
@@ -259,6 +261,11 @@ impl<'p> AllFiles<'p> {
     /// See [`Seen::has_new`](crate::seen::Seen::has_new).
     fn has_new(&self) -> bool {
         *self.has_new.get_or_init(|| self.program.session.seen().has_new(&self.fs))
+    }
+
+    /// See [`Seen::has_lost`](crate::seen::Seen::has_lost).
+    fn has_lost(&self) -> bool {
+        *self.has_lost.get_or_init(|| self.program.session.seen().has_lost(&self.fs))
     }
 
     /// Whether a `package.json` can be one that was found by the path of a link.
@@ -465,7 +472,14 @@ impl NgProgram {
                 || names.is_empty()
                     && is_source
                     && overlay.text(path).is_none()
-                    && (all.has_new() || is_package && all.has_package(path));
+                    && (all.has_new() || is_package && all.has_package(path))
+                // Nobody says whether it was a directory, but the names of most files tell.
+                || names.is_empty()
+                    && !is_file
+                    && ![&[".ts", CONFIGURATION][..], &TEMPLATES, &STYLES]
+                        .iter()
+                        .any(|extensions| has_extension(path, extensions))
+                    && all.has_lost();
             // `include` can lead to it, or `extends`.
             effects.has_other_config |=
                 has_extension(path, &[CONFIGURATION]) || names.is_empty() && is_source;

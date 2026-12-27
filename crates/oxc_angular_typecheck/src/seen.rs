@@ -125,6 +125,15 @@ impl Seen {
         self.has_other_entries(fs) || has_other(fs, directories, files, false)
     }
 
+    /// Whether a package is gone, or a directory of packages. It can be a link, or behind one, and
+    /// then nobody tells of a file that is known. Of the files that a program has, all are known.
+    pub fn has_lost(&self, fs: &LibraryFs) -> bool {
+        let directories =
+            names_with(&self.directories, true, |name| name.contains("/node_modules/"));
+        let files = names_with(&self.files, true, |name| name.ends_with(PACKAGE));
+        self.has_other_entries(fs) || has_other(fs, directories, files, true)
+    }
+
     /// Those of a few directories, such as `node_modules/@types`.
     fn has_other_entries(&self, fs: &LibraryFs) -> bool {
         let mut is_other = false;

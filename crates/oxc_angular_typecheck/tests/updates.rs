@@ -1816,6 +1816,60 @@ export class Main { all = [a, b, c, d, e, f, listed]; }
     }
 }
 
+/// Directories that go without a file that the program knows by its path in them.
+#[test]
+#[cfg(unix)]
+fn follows_directories_with_links_that_are_gone() {
+    let exports =
+        r#"{ "exports": { ".": { "types": "./missing.d.ts", "default": "./index.js" } } }"#;
+    let main = "import { one } from '@scope/one';
+import { two } from 'two';
+import { three } from 'three.js';
+export const all = [one, two, three];
+";
+    let tsconfig = tsconfig_with_packages().replace("\"types\": []", "\"types\": [\"*\"]");
+    let mut watched = Watched::new(
+        "gone",
+        &[
+            ("tsconfig.json", &tsconfig),
+            ("src/main.ts", main),
+            ("libs/one/package.json", r#"{ "exports": "./index.js" }"#),
+            ("libs/one/index.d.ts", "export declare const one: number;\n"),
+            // Nothing that it exports is there.
+            ("libs/two/package.json", exports),
+            ("libs/three.js/package.json", exports),
+            ("libs/styles/index.css", ""),
+        ],
+    );
+    let links = [
+        ("libs/one", "node_modules/@scope/one"),
+        ("libs/two", "node_modules/two"),
+        ("libs/three.js", "node_modules/three.js"),
+        ("libs/styles", "node_modules/@types/styles"),
+    ];
+    for (to, name) in links {
+        let name = watched.path(name);
+        std::fs::create_dir_all(Path::new(&name).parent().unwrap()).unwrap();
+        std::os::unix::fs::symlink(watched.path(to), name).unwrap();
+    }
+    let found = watched.follow("the links", &["node_modules"]);
+    expect_codes(&found, &["'two'", "'three.js'", "TS2688"], &["'@scope/one'"]);
+
+    std::fs::remove_dir_all(watched.path("node_modules/@scope")).unwrap();
+    let found = watched.follow("no directory of links", &["node_modules/@scope"]);
+    expect_codes(&found, &["'@scope/one'"], &[]);
+    std::fs::remove_dir_all(watched.path("libs/styles")).unwrap();
+    expect_codes(&watched.follow("no types", &["libs/styles"]), &[], &["TS2688"]);
+    for (name, directory) in [("two", "libs/two"), ("three", "libs/three.js")] {
+        std::fs::remove_dir_all(watched.path(directory)).unwrap();
+        watched.follow("no package", &[directory]);
+        let index = format!("{directory}/index.ts");
+        watched.write(&index, format!("export const {name} = 1;\n"));
+        let found = watched.follow("another package", &[&index]);
+        expect_codes(&found, &["TS2307"], &[&format!("'{directory}'").replace("libs/", "")]);
+    }
+}
+
 /// A file that is there, but cannot be read, and then is gone.
 #[test]
 #[cfg(target_os = "linux")]
