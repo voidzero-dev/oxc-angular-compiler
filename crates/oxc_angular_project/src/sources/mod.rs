@@ -65,7 +65,7 @@ pub fn read_source(path: &str, text: &str, options: &Options, allocator: &Alloca
     let Some(file) = ParsedFile::parse(path, text, allocator) else {
         let start = Local(SourceRange { start: 0, end: 0 });
         let error = fatal_error(start, MAX_CALL_STACK_ERROR.to_owned());
-        return FileRecord { fatal_error: Some(error), ..FileRecord::default() };
+        return FileRecord { fatal_error: Some(Box::new(error)), ..FileRecord::default() };
     };
     let names = Names::new(&file, false);
     let values = Interpreter::new(&names, options.angular_version);
@@ -80,13 +80,13 @@ pub fn read_source(path: &str, text: &str, options: &Options, allocator: &Alloca
             format!("Oxc cannot parse this file, so Angular's part of it is not checked. {why}");
         fatal_error(file.place(span), message)
     });
-    FileRecord { fatal_error: error, ..record }
+    FileRecord { fatal_error: error.map(Box::new), ..record }
 }
 
 /// The error of a file that has a record of nothing. It is only reported if TypeScript has none, or
 /// if a comment suppresses that.
-fn fatal_error(place: Place, message: String) -> Box<ClassError> {
-    Box::new(ClassError {
+fn fatal_error(place: Place, message: String) -> ClassError {
+    ClassError {
         code: UNKNOWN_ERROR_CODE,
         is_warning: false,
         file: None,
@@ -94,7 +94,7 @@ fn fatal_error(place: Place, message: String) -> Box<ClassError> {
         message: message.into(),
         related: Box::default(),
         value: None,
-    })
+    }
 }
 
 /// Reads a JSON file.
