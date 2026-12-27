@@ -1633,6 +1633,33 @@
    ]
  },
  {
+  "name": "options of Angular in packages of which it does not find all",
+  "changes": [],
+  "hasTypeScript": true,
+  "tsconfig": "{\"compilerOptions\":{\"target\":\"es2022\",\"module\":\"es2022\",\"moduleResolution\":\"bundler\",\"strict\":true,\"noLib\":true,\"experimentalDecorators\":true,\"types\":[]},\"angularCompilerOptions\":{\"strictTemplates\":true},\"extends\":[\"exports\",\"field\",\"index\",\"main\"],\"include\":[\"*.ts\"]}",
+  "files": [
+   ["node_modules/exports/package.json","{ \"exports\": \"./base.json\" }"],
+   ["node_modules/exports/base.json","{ \"angularCompilerOptions\": { \"strictNullInputTypes\": false } }"],
+   ["node_modules/field/package.json","{ \"tsconfig\": \"./base.json\" }"],
+   ["node_modules/field/base.json","{ \"angularCompilerOptions\": { \"strictInputTypes\": false } }"],
+   ["node_modules/index/tsconfig.json","{ \"angularCompilerOptions\": { \"strictOutputEventTypes\": false } }"],
+   ["node_modules/main/package.json","{ \"main\": \"./tsconfig.json\" }"],
+   ["node_modules/main/tsconfig.json","{ \"angularCompilerOptions\": { \"strictAttributeTypes\": false } }"],
+   ["main.ts","import {\n  AnimationCallbackEvent, Component, CUSTOM_ELEMENTS_SCHEMA, Directive, EventEmitter, HostListener,\n  Input, Output, Pipe, TemplateRef, input, signal,\n} from '@angular/core';\nimport { NgForOf, NgIf } from '@angular/common';\n\n@Directive({ selector: '[app-child]' })\nexport class Child { @Input() a = ''; @Input() b = 1; @Output() c = new EventEmitter<string>(); }\n\n@Component({\n  selector: 'app-main',\n  imports: [Child],\n  template: `<input app-child b=\"1\" [a]=\"null\" [b]=\"'2'\" (c)=\"d = $event\" />`,\n})\nexport class Main {\n  d = 1;\n}\n"]
+  ],
+  "reports": [
+    {
+     "from": "19.0.5",
+     "to": "22.3.4",
+     "diagnostics": [
+      {"code":2322,"category":"Error","file":"/main.ts","span":[467,1],"message":"Type 'null' is not assignable to type 'string'."},
+      {"code":2322,"category":"Error","file":"/main.ts","span":[478,1],"message":"Type 'string' is not assignable to type 'number'."},
+      {"code":2322,"category":"Error","file":"/main.ts","span":[492,10],"message":"Type 'string' is not assignable to type 'number'."}
+     ]
+    }
+   ]
+ },
+ {
   "name": "packages with null for a tsconfig",
   "changes": [],
   "hasTypeScript": true,

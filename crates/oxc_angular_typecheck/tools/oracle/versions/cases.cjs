@@ -569,6 +569,32 @@ function other() {}
     },
   },
   {
+    name: 'options of Angular in packages of which it does not find all',
+    changes: [],
+    hasTypeScript: true,
+    roots: { extends: ['exports', 'field', 'index', 'main'], include: ['*.ts'] },
+    files: {
+      'node_modules/exports/package.json': '{ "exports": "./base.json" }',
+      'node_modules/exports/base.json':
+        '{ "angularCompilerOptions": { "strictNullInputTypes": false } }',
+      'node_modules/field/package.json': '{ "tsconfig": "./base.json" }',
+      'node_modules/field/base.json': '{ "angularCompilerOptions": { "strictInputTypes": false } }',
+      'node_modules/index/tsconfig.json':
+        '{ "angularCompilerOptions": { "strictOutputEventTypes": false } }',
+      'node_modules/main/package.json': '{ "main": "./tsconfig.json" }',
+      'node_modules/main/tsconfig.json':
+        '{ "angularCompilerOptions": { "strictAttributeTypes": false } }',
+      'main.ts': component('<input app-child b="1" [a]="null" [b]="\'2\'" (c)="d = $event" />', {
+        imports: 'Child',
+        before: `
+@Directive({ selector: '[app-child]' })
+export class Child { @Input() a = ''; @Input() b = 1; @Output() c = new EventEmitter<string>(); }
+`,
+        body: 'd = 1;',
+      }),
+    },
+  },
+  {
     name: 'packages with null for a tsconfig',
     changes: [],
     hasTypeScript: true,

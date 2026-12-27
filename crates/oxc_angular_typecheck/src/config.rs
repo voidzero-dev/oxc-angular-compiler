@@ -19,7 +19,7 @@ use tsrs_core::{
     CompilerOptions, ModuleKind, ModuleResolutionKind, P, ResolutionMode, ScriptTarget, Tristate,
     bool_to_tristate,
 };
-use tsrs_module::{ResolutionHost, get_conditions};
+use tsrs_module::{ResolutionHost, ResolvedModule, ResolverOptions, get_conditions, new_resolver};
 use tsrs_tsoptions::{CompilerOptionsValue, ParseConfigHost, ParsedCommandLine};
 use tsrs_vfs::{FS, bundled};
 
@@ -873,15 +873,24 @@ fn read_angular_compiler_options(
     let mut merged = Object::default();
     // Recursively merge extended configurations from base to leaf (left-to-right).
     for extended in extends {
-        let Some(path) = get_extended_config_path(config_file, extended, host) else { continue };
-        let Ok(config) = read_config_file(&path, host) else { continue };
-        let Some(config) = config.as_object() else { continue };
-        let key = tspath::to_path(&path, "", host.fs.use_case_sensitive_file_names());
-        let text = host.fs.text(&path).unwrap_or_default();
-        let file = ExtendedFile::new(&path, key, &text);
-        let options =
-            read_angular_compiler_options(&path, config, Some(&file), host, parents, parsing);
-        merged.extend(options);
+        let mut read = |path: &str, parsing: &mut OwnParsing| {
+            let config = read_config_file(path, host).ok()?;
+            let key = tspath::to_path(path, "", host.fs.use_case_sensitive_file_names());
+            let text = host.fs.text(path).unwrap_or_default();
+            let file = ExtendedFile::new(path, key, &text);
+            let config = config.as_object()?;
+            Some(read_angular_compiler_options(path, config, Some(&file), host, parents, parsing))
+        };
+        let path = get_extended_config_path(config_file, extended, host);
+        let of_typescript = get_extends_config_path(config_file, extended, host);
+        let options = if path == of_typescript {
+            path.and_then(|path| read(&path, parsing))
+        } else {
+            // Each takes its own options from the file that it finds.
+            of_typescript.and_then(|path| read(&path, parsing));
+            path.and_then(|path| read(&path, &mut OwnParsing::default()))
+        };
+        merged.extend(options.unwrap_or_default());
     }
     parents.pop();
     if let Some(options) = options {
@@ -895,6 +904,34 @@ fn read_angular_compiler_options(
 
 /// `getExtendedConfigPath`.
 fn get_extended_config_path(config_file: &str, extends: &str, host: &ConfigHost) -> Option<String> {
+    find_extended_config(config_file, extends, host, |name| {
+        // Upstream does not say that it looks for a tsconfig. So `exports` and `tsconfig` of a
+        // package do not count, and neither does its `tsconfig.json` if it is not its `main`.
+        let options = CompilerOptions {
+            module_resolution: ModuleResolutionKind::BUNDLER,
+            resolve_json_module: Tristate::True,
+            resolve_package_json_exports: Tristate::False,
+            resolve_package_json_imports: Tristate::False,
+            ..CompilerOptions::default()
+        };
+        let resolver = new_resolver(ResolverOptions::new(host, P::new(options)));
+        resolver.resolve_module_name(name, config_file, ModuleKind::COMMON_JS, None).unwrap().0
+    })
+}
+
+/// `getExtendsConfigPath` of TypeScript.
+fn get_extends_config_path(config_file: &str, extends: &str, host: &ConfigHost) -> Option<String> {
+    find_extended_config(config_file, extends, host, |name| {
+        tsrs_module::resolve_config(name, config_file, host)
+    })
+}
+
+fn find_extended_config(
+    config_file: &str,
+    extends: &str,
+    host: &ConfigHost,
+    resolve: impl Fn(&str) -> P<ResolvedModule>,
+) -> Option<String> {
     let extends = tspath::normalize_slashes(extends);
     [extends.clone(), format!("{extends}.json")].into_iter().find_map(|candidate| {
         if candidate.starts_with('.') || tspath::is_rooted_disk_path(&candidate) {
@@ -903,7 +940,7 @@ fn get_extended_config_path(config_file: &str, extends: &str, host: &ConfigHost)
             host.fs.file_exists(&path).then_some(path)
         } else {
             // Path isn't a rooted or relative path, resolve like a module.
-            let resolved = tsrs_module::resolve_config(&candidate, config_file, host);
+            let resolved = resolve(&candidate);
             resolved.is_resolved().then(|| resolved.resolved_file_name.to_string())
         }
     })
