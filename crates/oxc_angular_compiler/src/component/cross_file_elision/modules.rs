@@ -478,17 +478,20 @@ impl Modules {
     /// `spec` is a path, the `moduleSuffixes` are known, and so are the `rootDirs`, one of which
     /// has it: `dir` can be spelled in another way than they are. A package can be declared by
     /// another file (`declare module 'pkg' {}`), and so can the files with an extension that is
-    /// none of a script (`declare module '*.svg' {}`).
+    /// none of a script (`declare module '*.svg' {}`). The resolver takes a `?` for the start of a
+    /// query, and finds nothing next to a package.json that is no JSON, such as one with a comment.
     pub(super) fn finds_all(&self, dir: &Path, spec: &str) -> bool {
         self.tsconfig.is_some()
             && (spec.starts_with("./") || spec.starts_with("../"))
+            && !spec.contains('?')
             && (self.root_dirs().is_empty() || self.place_in_root_dirs(dir, spec).is_some())
             && spec.rsplit_once('/').is_some_and(|(_, name)| match name.rsplit_once('.') {
                 Some((_, extension)) => {
                     matches!(extension, "ts" | "tsx" | "mts" | "cts" | "js" | "jsx" | "mjs" | "cjs")
                 }
-                None => !name.contains(['?', '#']),
+                None => !name.contains('#'),
             })
+            && !matches!(self.find_source(dir, spec), Err(ResolveError::Json(_)))
     }
 
     /// `resolver.resolve_dts`, with the tsconfig's `paths`, `baseUrl` and `rootDirs`.

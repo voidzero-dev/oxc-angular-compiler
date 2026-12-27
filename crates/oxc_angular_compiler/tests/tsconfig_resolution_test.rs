@@ -491,6 +491,31 @@ fn a_file_that_no_root_has_is_an_error() {
     }
 }
 
+/// TypeScript finds these files, so ngtsc has a value.
+#[test]
+fn a_file_that_only_the_resolver_misses_is_no_error() {
+    let (_dir, root) = real_dir();
+    let tsconfig = write(&root, "tsconfig.json", "{}");
+    let compile = |spec: &str| {
+        let source = component(spec);
+        compile(&write(&root, "x.ts", &source), &source, Some(&tsconfig))
+    };
+    write(&root, "lib/values.ts", VALUES);
+    write(&root, "lib/package.json", "// a comment\n{ \"name\": \"lib\", }\n");
+    // Windows has no file with a `?` in its name. A module can have one:
+    // `declare module '*?raw/values' {}`.
+    for spec in ["./lib/values", "./a?raw/values"] {
+        let result = compile(spec);
+        assert!(!result.has_errors(), "{spec}: {:?}", result.diagnostics);
+        assert_eq!(
+            result.diagnostics[0].message,
+            "@Component.selector depends on 'SELECTOR', whose value could not be read from the \
+             module it is imported from."
+        );
+    }
+    assert!(compile("./other/values").has_errors());
+}
+
 /// `..` isn't in the root that it names, `../` is.
 #[test]
 fn a_root_itself_is_not_in_the_root_dirs() {
