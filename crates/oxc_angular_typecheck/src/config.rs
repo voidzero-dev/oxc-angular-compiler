@@ -23,6 +23,7 @@ use tsrs_tsoptions::{CompilerOptionsValue, ParseConfigHost, ParsedCommandLine};
 use tsrs_vfs::{FS, bundled};
 
 use crate::compile::unknown_error;
+use crate::config_files::{ConfigFiles, ConfigFs};
 use crate::diagnostic::{
     Category, Diagnostic, MessageChain, SourceTexts, from_tsrs, message_of, ng_error_code,
     sort_and_deduplicate,
@@ -38,7 +39,7 @@ use crate::source_text::SourceText;
 
 /// Reads the tsconfig and the files that it extends.
 pub(crate) struct ConfigHost {
-    fs: Arc<dyn FS>,
+    fs: ConfigFs,
     current_directory: String,
 }
 
@@ -49,7 +50,7 @@ impl ConfigHost {
             &tspath::normalize_slashes(current_directory),
             "/",
         );
-        Self { fs, current_directory }
+        Self { fs: ConfigFs::new(fs), current_directory }
     }
 
     fn of(files: &Arc<Overlay>, current_directory: &str) -> Self {
@@ -77,7 +78,7 @@ impl ConfigHost {
 
 impl ParseConfigHost for ConfigHost {
     fn fs(&self) -> &dyn FS {
-        &*self.fs
+        &self.fs
     }
     fn get_current_directory(&self) -> &str {
         &self.current_directory
@@ -86,7 +87,7 @@ impl ParseConfigHost for ConfigHost {
 
 impl ResolutionHost for ConfigHost {
     fn fs(&self) -> &dyn FS {
-        &*self.fs
+        &self.fs
     }
     fn get_current_directory(&self) -> &str {
         &self.current_directory
@@ -111,6 +112,8 @@ pub struct Config {
     /// Which files `include` has led to, among these.
     listed: Listed,
     files: Arc<Overlay>,
+    /// The files that all this comes from.
+    pub(crate) config_files: ConfigFiles,
     /// What there is in the tsconfig that only other versions of TypeScript know.
     parsing: OwnParsing,
     /// The TypeScript that a compilation next to the tsconfig would use.
@@ -223,7 +226,7 @@ impl Config {
                 host.fs.file_exists(&manifest).then(|| directory.to_string())
             };
             (
-                InstalledTypeScript::find(&base_path, &*host.fs).map(Arc::new),
+                InstalledTypeScript::find(&base_path, &host.fs).map(Arc::new),
                 tspath::for_each_ancestor_directory(&base_path, has_manifest),
             )
         };
@@ -237,6 +240,7 @@ impl Config {
             parsed: (options, errors),
             listed,
             files: Arc::clone(files),
+            config_files: host.fs.into_files(),
             parsing,
             installed_typescript,
             interop: Interop::new(&CompilerOptions::default()),

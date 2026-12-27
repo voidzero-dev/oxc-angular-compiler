@@ -1408,6 +1408,69 @@ interface Array<T> { [index: number]: T; special: T }
     expect_codes(&found, &["TS2339", "Type 'string' is not assignable"], &["TS2318"]);
 }
 
+/// A tsconfig is all that it extends, too. Some options only decide on errors, so that a program with
+/// other ones has the same options.
+#[test]
+fn follows_tsconfigs_that_are_extended() {
+    let base = |options: &str| {
+        format!(
+            r#"{{ "compilerOptions": {{ "types": [], "lib": ["es2022"], "module": "es2022",
+                "moduleResolution": "bundler"{options} }} }}"#
+        )
+    };
+    let extends = |path: &str| format!(r#"{{ "extends": "{path}", "include": ["src"] }}"#);
+    let mut watched = Watched::new(
+        "extended",
+        &[
+            ("tsconfig.json", &extends("./conf/base")),
+            ("conf/base.json", r#"{ "extends": "shared/base" }"#),
+            ("node_modules/shared/package.json", r#"{ "name": "shared" }"#),
+            ("node_modules/shared/base.json", &base("")),
+            ("src/main.ts", "export const a: string = 1;\n"),
+        ],
+    );
+    let shared = "node_modules/shared/base.json";
+    for (options, codes) in [
+        (r#""baseUrl": ".""#, &["TS5101"][..]),
+        (r#""baseUrl": ".", "ignoreDeprecations": "6.0""#, &[]),
+        (r#""baseUrl": ".", "ignoreDeprecations": "4.0""#, &["TS5101", "TS5103"]),
+        (r#""downlevelIteration": true"#, &["TS5101"]),
+        (r#""esModuleInterop": false, "alwaysStrict": false"#, &["TS5107"]),
+        (r#""keyofStringsOnly": true"#, &["TS5102"]),
+        (r#""keyofStringsOnly": false"#, &[]),
+        (r#""outFile": "out.js""#, &["TS5101", "TS6082"]),
+        (r#""module": "none""#, &["TS5107"]),
+        (r#""rootDir": "../..""#, &[]),
+        (r#""unknown": 1"#, &["TS5023"]),
+    ] {
+        watched.write(shared, base(&format!(", {options}")));
+        let found = watched.follow(options, &[shared]);
+        expect_codes(&found, codes, &[]);
+        assert_eq!(codes.is_empty(), !found.contains("TS5"), "{options}\n{found}");
+        watched.write(shared, base(""));
+        expect_codes(&watched.follow("without it", &[shared]), &["TS2322"], &["TS5"]);
+    }
+
+    // The files on the way, each by itself and by a directory that it is in.
+    for name in ["conf/base.json", "conf", shared, "node_modules/shared", "node_modules"] {
+        std::fs::rename(watched.path(name), watched.path("away")).unwrap();
+        expect_codes(&watched.follow(name, &[name]), &["TS"], &["TS2322"]);
+        std::fs::rename(watched.path("away"), watched.path(name)).unwrap();
+        expect_codes(&watched.follow("it comes back", &[name]), &["TS2322"], &["TS5"]);
+    }
+    // A name without an extension comes first, and so does a directory that is nearer.
+    watched
+        .write("conf/base", r#"{ "extends": "./base.json", "compilerOptions": { "out": "x" } }"#);
+    expect_codes(&watched.follow("another file", &["conf/base"]), &["TS5102"], &[]);
+    watched.write("conf/base", r#"{ "extends": "./base.json" }"#);
+    expect_codes(&watched.follow("its text", &["conf/base"]), &["TS2322"], &["TS5"]);
+    watched.remove("conf/base");
+    expect_codes(&watched.follow("it is gone", &["conf/base"]), &["TS2322"], &["TS5"]);
+    watched.write("conf/node_modules/shared/base.json", base(r#", "baseUrl": ".""#));
+    let found = watched.follow("a nearer package", &["conf/node_modules"]);
+    expect_codes(&found, &["TS5101"], &[]);
+}
+
 /// Errors in the options end the compilation, so that nothing else is known when a file goes.
 #[test]
 fn follows_errors_of_options() {

@@ -29,6 +29,7 @@ use tsrs_vfs::FS;
 
 use crate::compile::{Compilation, Stages};
 use crate::config::{Config, NgCompilerOptions};
+use crate::config_files::ConfigFiles;
 use crate::diagnostic::Diagnostic;
 use crate::entry_point::ReferenceGraph;
 use crate::extended::ExtendedTemplateChecker;
@@ -128,8 +129,8 @@ impl Host for ProjectHost {
 pub struct NgProgram {
     /// The path of the tsconfig, and the directory that `ngc` runs in.
     configuration: (String, String),
-    /// The tsconfig and those that it extends.
-    config_files: Vec<String>,
+    /// What the tsconfig was read from.
+    config_files: ConfigFiles,
     /// What is wrong with the tsconfig, if anything. The rest is then that of the last one that was
     /// right.
     config_errors: Vec<Diagnostic>,
@@ -182,7 +183,7 @@ fn has_extension(path: &str, extensions: &[&str]) -> bool {
 /// What the steps after [`Session::open`] need of a [`Config`], which the session takes.
 struct Parts {
     configuration: (String, String),
-    config_files: Vec<String>,
+    config_files: ConfigFiles,
     config_errors: Vec<Diagnostic>,
     format_host: FormatHost,
     angular: NgCompilerOptions,
@@ -197,11 +198,9 @@ impl Parts {
         let compilation = Compilation::new(config);
         let angular = config.angular.clone();
         let extended = ExtendedTemplateChecker::new(&angular, config.compiler_options().into());
-        let mut config_files = config.command_line.extended_source_files();
-        config_files.push(config.project.clone());
         Self {
             configuration: (config.project.clone(), config.current_directory.clone()),
-            config_files,
+            config_files: config.config_files.clone(),
             config_errors: config.errors.clone(),
             format_host: FormatHost::new(config),
             project: config.project_options(),
@@ -245,13 +244,12 @@ impl NgProgram {
         }
         self.pending.is_incomplete |= is_incomplete;
         let effects = self.effects(&self.pending);
-        let is_config_file =
-            |path: &String| self.config_files.iter().any(|it| self.is_same_path(it, path));
-        let is_config_changed =
-            self.pending.is_incomplete || self.pending.paths.iter().any(is_config_file);
+        let has_other_config = effects.has_other_config
+            || !self.config_errors.is_empty()
+            || self.pending.paths.iter().any(|path| self.config_files.depend_on(path));
 
         let mut config = None;
-        if effects.has_other_config || is_config_changed || !self.config_errors.is_empty() {
+        if has_other_config {
             let (project, current_directory) = &self.configuration;
             let options =
                 CompilerOptions { no_emit: Tristate::True, ..self.options.command_line.clone() };
@@ -270,7 +268,9 @@ impl NgProgram {
                 self.pending = Pending::default();
                 return self.reconfigure(new);
             }
-            if is_config_changed || new.file_names() != self.session.root_files() {
+            if new.config_files != self.config_files
+                || new.file_names() != self.session.root_files()
+            {
                 config = Some((new, parts));
             }
         }
