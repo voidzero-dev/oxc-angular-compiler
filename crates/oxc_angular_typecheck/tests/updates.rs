@@ -1479,6 +1479,32 @@ fn follows_tsconfigs_that_are_extended() {
     expect_codes(&found, &["TS5101"], &[]);
 }
 
+/// The error for an import without an extension names a file that the import does not lead to.
+#[test]
+fn follows_hints_for_extensions() {
+    let tsconfig = r#"{ "compilerOptions": { "module": "nodenext", "types": [], "strict": true },
+        "include": ["*.ts"] }"#;
+    let mut watched = Watched::new(
+        "hints",
+        &[
+            ("package.json", r#"{ "type": "module" }"#),
+            ("tsconfig.json", tsconfig),
+            ("a.ts", "import { b } from './b';\nimport { d } from './c/d';\nexport {};\n"),
+        ],
+    );
+    let hints = [("b.mts", "./b.mjs"), ("b.cts", "./b.cjs"), ("c/d.json", "./c/d.json")];
+    for (index, (name, hint)) in hints.into_iter().enumerate() {
+        // After it, the file system is asked for everything again.
+        let other = format!("other{index}.ts");
+        watched.write(&other, "");
+        watched.follow("a file that is nothing to it", &[&other]);
+        watched.write(name, "{}");
+        expect_codes(&watched.follow(name, &[name]), &["TS2835", hint], &[]);
+        watched.remove(name);
+        expect_codes(&watched.follow("it is gone", &[name]), &["TS2834"], &["TS2835", hint]);
+    }
+}
+
 /// Errors in the options end the compilation, so that nothing else is known when a file goes.
 #[test]
 fn follows_errors_of_options() {

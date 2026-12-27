@@ -44,6 +44,11 @@ use crate::own_errors::are_apart;
 use crate::shape::{Shown, is_same_shape};
 use crate::source_text::SourceText;
 
+/// "Consider adding an extension", and "Did you mean" with the name of a file that is there. The
+/// import does not lead to that file, so its [`Resolutions`] do not tell when it comes or goes.
+const MISSING_EXTENSION: i32 = 2834;
+const MISSING_EXTENSION_OF: i32 = 2835;
+
 /// What was found in a file.
 #[derive(Debug)]
 pub struct Found<T> {
@@ -630,6 +635,11 @@ impl Kept {
             self.options.iter_mut().for_each(|found| found.renew_texts(new_text));
             self.misplaced.iter_mut().for_each(|found| found.renew_texts(new_text));
             self.inclusion.iter_mut().for_each(|found| found.renew_texts(new_text));
+        }
+        if before.resolutions.is_some() {
+            let hint =
+                |it: &Diagnostic| matches!(it.code, MISSING_EXTENSION | MISSING_EXTENSION_OF);
+            self.semantic.retain(|_, found| !found.result.iter().any(hint));
         }
         if let Some(graph) = graph.get_mut() {
             graph.forget(changed.iter().copied());
