@@ -37,8 +37,13 @@ use crate::record::{
     Property, Referenced, Returned, Root, SymbolRef, Text, Value,
 };
 
-/// How deep expressions, and the constants that they name, are followed.
-const MAX_DEPTH: u32 = 500;
+/// How deep expressions, and the constants that they name, are followed. ngtsc has the stack for
+/// 700 constants like `(X as any)!`, which are four deep, and not for 1,000.
+pub(super) const MAX_DEPTH: u32 = 4000;
+
+/// How much deeper than its call the body of a function is followed, with what it calls. That is
+/// where something can need itself again and again.
+pub(super) const MAX_DEPTH_OF_CALLS: u32 = 500;
 
 /// How many expressions one evaluation looks at. `const B = [...A, ...A]` can grow exponentially.
 const MAX_STEPS: u32 = 1 << 18;
@@ -61,9 +66,13 @@ pub struct Interpreter<'n, 'f, 'a> {
     steps: Cell<u32>,
     /// The variables and aliases that are being evaluated.
     path: RefCell<Vec<Followed>>,
+    /// Where each of the path is in it, by where it starts.
+    places_in_path: RefCell<FxHashMap<u32, usize>>,
     /// How many functions, static members, enums and aliases are being evaluated, each in the one
     /// before.
     entered: Cell<u32>,
+    /// How deep expressions are followed now.
+    max_depth: Cell<u32>,
     /// Whether what is being evaluated needs itself, see [`Value::Circular`].
     is_circular: Cell<bool>,
     forward_refs: Cell<ForwardRefs>,
@@ -79,14 +88,9 @@ pub struct Interpreter<'n, 'f, 'a> {
     texts: RefCell<FxHashSet<Arc<str>>>,
 }
 
-/// A variable or alias that is being evaluated.
-#[derive(Clone, Copy)]
-struct Followed {
-    /// Where it starts.
-    start: u32,
-    /// What [`Interpreter::entered`] was at an alias. `None` for a variable.
-    alias: Option<u32>,
-}
+/// A variable or alias that is being evaluated: what [`Interpreter::entered`] was at an alias, and
+/// `None` for a variable.
+type Followed = Option<u32>;
 
 /// Where an expression is evaluated (`Context`).
 #[derive(Clone, Copy)]
@@ -124,7 +128,9 @@ impl<'n, 'f, 'a> Interpreter<'n, 'f, 'a> {
             angular_version,
             steps: Cell::new(0),
             path: RefCell::default(),
+            places_in_path: RefCell::default(),
             entered: Cell::new(0),
+            max_depth: Cell::new(MAX_DEPTH),
             is_circular: Cell::new(false),
             forward_refs: Cell::new(ForwardRefs::Kept),
             expression: Cell::new(Place::new(0, 0)),
@@ -305,18 +311,26 @@ impl<'n, 'f, 'a> Interpreter<'n, 'f, 'a> {
     fn can_go_on(&self, depth: u32) -> bool {
         let steps = self.steps.get().saturating_add(1);
         self.steps.set(steps);
-        if depth > MAX_DEPTH && self.entered.get() > 1 {
+        let is_too_deep = depth > self.max_depth.get();
+        if is_too_deep && self.entered.get() > 1 {
             self.never_ends();
         }
-        steps <= MAX_STEPS && depth <= MAX_DEPTH && !self.is_circular.get()
+        steps <= MAX_STEPS && !is_too_deep && !self.is_circular.get()
     }
 
-    /// Evaluates something that is written elsewhere, and has no other bound than the depth if it
-    /// needs itself.
-    fn enter<T>(&self, evaluate: impl FnOnce() -> T) -> T {
-        self.entered.update(|entered| entered + 1);
+    /// Evaluates something for the expression at `depth` that is written elsewhere, and has no other
+    /// bound than the depth if it needs itself.
+    fn enter<T>(&self, depth: u32, evaluate: impl FnOnce() -> T) -> T {
+        let entered = self.entered.get();
+        if entered == 0 {
+            self.max_depth.set(depth + MAX_DEPTH_OF_CALLS);
+        }
+        self.entered.set(entered + 1);
         let value = evaluate();
-        self.entered.update(|entered| entered - 1);
+        self.entered.set(entered);
+        if entered == 0 {
+            self.max_depth.set(MAX_DEPTH);
+        }
         value
     }
 
@@ -715,7 +729,7 @@ impl<'n, 'f, 'a> Interpreter<'n, 'f, 'a> {
             }
             Bound::Class(class) => Value::reference(Root::Class(class), context.container),
             Bound::Enum(declaration) => {
-                Value::Object(self.enter(|| self.enumeration(declaration, context)))
+                Value::Object(self.enter(context.depth, || self.enumeration(declaration, context)))
             }
             Bound::Function { .. } | Bound::Namespace(_) => {
                 if context.scope == ScopeId::FILE {
@@ -725,15 +739,14 @@ impl<'n, 'f, 'a> Interpreter<'n, 'f, 'a> {
             }
             Bound::Alias(import) => {
                 let (start, alias) = (import.span.start, Some(self.entered.get()));
-                let known = self.path.borrow().iter().position(|it| it.start == start);
+                let known = self.places_in_path.borrow().get(&start).copied();
                 if let Some(known) = known {
                     // An alias that only leads to itself names nothing. If there is a value on the
                     // way, that needs itself.
-                    let is_empty = self.path.borrow()[known..].iter().all(|it| it.alias == alias);
+                    let is_empty = self.path.borrow()[known..].iter().all(|it| *it == alias);
                     return if is_empty { UNKNOWN } else { self.never_ends() };
                 }
-                self.path.borrow_mut().push(Followed { start, alias });
-                let value = match self.names.alias(import, context.scope) {
+                self.follow(start, alias, || match self.names.alias(import, context.scope) {
                     Some(AliasTarget::Name(scope, name)) => {
                         self.declared(name, Context { scope, ..context })
                     }
@@ -741,9 +754,7 @@ impl<'n, 'f, 'a> Interpreter<'n, 'f, 'a> {
                         Value::reference(Root::Alias(Box::new(symbol)), context.container)
                     }
                     None => UNKNOWN,
-                };
-                self.path.borrow_mut().pop();
-                value
+                })
             }
             // The file has no name for them.
             Bound::Expression(_) | Bound::UnnamedClass(_) => UNKNOWN,
@@ -772,12 +783,11 @@ impl<'n, 'f, 'a> Interpreter<'n, 'f, 'a> {
         context: Context<'_, 'a>,
     ) -> Value {
         let start = declarator.span.start;
-        if self.path.borrow().iter().any(|it| it.start == start) {
+        if self.places_in_path.borrow().contains_key(&start) {
             return self.never_ends();
         }
         let context = Context { parameters: None, is_in_list: false, ..context };
-        self.path.borrow_mut().push(Followed { start, alias: None });
-        let value = match (&declarator.id, &declarator.init) {
+        self.follow(start, None, || match (&declarator.id, &declarator.init) {
             (BindingPattern::BindingIdentifier(_), Some(value)) => {
                 self.visit_direct(value, context)
             }
@@ -795,8 +805,17 @@ impl<'n, 'f, 'a> Interpreter<'n, 'f, 'a> {
                 self.destructured(pattern, name, value, context)
             }
             (_, None) => UNKNOWN,
-        };
+        })
+    }
+
+    /// Evaluates a variable or an alias, which is in the path meanwhile.
+    fn follow(&self, start: u32, followed: Followed, evaluate: impl FnOnce() -> Value) -> Value {
+        let place = self.path.borrow().len();
+        self.path.borrow_mut().push(followed);
+        self.places_in_path.borrow_mut().insert(start, place);
+        let value = evaluate();
         self.path.borrow_mut().pop();
+        self.places_in_path.borrow_mut().remove(&start);
         value
     }
 
@@ -886,7 +905,8 @@ impl<'n, 'f, 'a> Interpreter<'n, 'f, 'a> {
                 let members = static_members(node.class);
                 match members.into_iter().find(|(known, _)| *known == name) {
                     Some((_, StaticNode::Value(value))) => {
-                        self.enter(|| self.visit(value, Context { scope: node.scope, ..context }))
+                        let context = Context { scope: node.scope, ..context };
+                        self.enter(context.depth, || self.visit(value, context))
                     }
                     Some(_) => member(symbol.root, [Name::from(name)].into()),
                     None => Value::Undefined,
@@ -995,7 +1015,7 @@ impl<'n, 'f, 'a> Interpreter<'n, 'f, 'a> {
             };
         }
         let context = Context { scope, ..context };
-        self.enter(|| self.apply(function, returned, &arguments, place, context))
+        self.enter(context.depth, || self.apply(function, returned, &arguments, place, context))
     }
 
     fn open_call(&self, function: Value, arguments: Vec<Value>, span: Span) -> Value {

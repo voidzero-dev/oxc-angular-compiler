@@ -38,7 +38,9 @@ use super::names::{
     AliasTarget, Bound, CORE, ElementKey, Meaning, Names, ScopeId, StaticNode, add_names,
     entity_name, path_to_binding, static_members, unknown_qualifier,
 };
-use super::values::{enum_member_name, expand_forward_ref, returned};
+use super::values::{
+    MAX_DEPTH, MAX_DEPTH_OF_CALLS, enum_member_name, expand_forward_ref, returned,
+};
 use crate::diagnostics::{Diagnostic, RelatedInformation, UNKNOWN_ERROR_CODE};
 use crate::ids::{ClassId, FileId};
 use crate::operators::{self, Evaluated, Operand, Outcome};
@@ -47,9 +49,6 @@ use crate::record::{
     Declaration, DeclarationKind, Local, Name, Place, Root, StaticMember, SymbolRef,
 };
 use crate::reference::Owner;
-
-/// How deep expressions are followed through constants, functions and files.
-const MAX_DEPTH: u32 = 500;
 
 /// How many expressions are looked at.
 const MAX_STEPS: u32 = 1 << 16;
@@ -337,7 +336,10 @@ struct Explainer<'p> {
     /// The variables that are being evaluated.
     path: RefCell<Vec<Node>>,
     steps: Cell<u32>,
+    /// How deep expressions are followed through constants, functions and files, and how deep they
+    /// can be.
     depth: Cell<u32>,
+    max_depth: Cell<u32>,
     /// How many functions, static members and enums are being evaluated, each in the one before.
     entered: Cell<u32>,
 }
@@ -351,16 +353,28 @@ impl<'p> Explainer<'p> {
             path: RefCell::default(),
             steps: Cell::new(0),
             depth: Cell::new(0),
+            max_depth: Cell::new(MAX_DEPTH),
             entered: Cell::new(0),
         }
     }
 
     /// Evaluates something that is written elsewhere. If it needs itself, only the depth tells.
     fn enter<T>(&self, evaluate: impl FnOnce() -> T) -> T {
-        self.entered.update(|entered| entered + 1);
+        let entered = self.entered.get();
+        if entered == 0 {
+            self.max_depth.set(self.depth.get() + MAX_DEPTH_OF_CALLS);
+        }
+        self.entered.set(entered + 1);
         let value = evaluate();
-        self.entered.update(|entered| entered - 1);
+        self.entered.set(entered);
+        if entered == 0 {
+            self.max_depth.set(MAX_DEPTH);
+        }
         value
+    }
+
+    fn is_too_deep(&self) -> bool {
+        self.depth.get() > self.max_depth.get()
     }
 
     fn in_file<T>(
@@ -444,18 +458,24 @@ impl Frame<'_, '_, '_, '_> {
     /// `visitExpression`
     fn visit(&self, expression: &Expression<'_>, context: &Context<'_>) -> Explained {
         let span = expression.span();
+        let value = self.deeper(span, || self.visit_expression(expression, context));
+        self.input(span, value)
+    }
+
+    fn deeper(&self, span: Span, evaluate: impl FnOnce() -> Explained) -> Explained {
         let Explainer { steps, depth, entered, .. } = self.explainer;
-        if depth.get() > MAX_DEPTH && entered.get() > 1 {
+        let is_too_deep = self.explainer.is_too_deep();
+        if is_too_deep && entered.get() > 1 {
             return self.never_ends(span);
         }
-        if steps.get() > MAX_STEPS || depth.get() > MAX_DEPTH {
+        if steps.get() > MAX_STEPS || is_too_deep {
             return self.unknown(span);
         }
         steps.set(steps.get() + 1);
         depth.set(depth.get() + 1);
-        let value = self.visit_expression(expression, context);
+        let value = evaluate();
         depth.set(depth.get() - 1);
-        self.input(span, value)
+        value
     }
 
     /// `DynamicValue.fromDynamicInput`, unless the value is of the node itself.
@@ -792,10 +812,10 @@ impl Frame<'_, '_, '_, '_> {
         span: Span,
         context: &Context<'_>,
     ) -> Option<Explained> {
-        let depth = &self.explainer.depth;
-        if depth.get() > MAX_DEPTH {
+        if self.explainer.is_too_deep() {
             return None;
         }
+        let depth = &self.explainer.depth;
         depth.set(depth.get() + 1);
         let target = self.names.alias(import, context.scope);
         let value = target.and_then(|target| self.alias_target(target, span, context));
@@ -988,10 +1008,10 @@ impl Frame<'_, '_, '_, '_> {
     /// The same for what a name of the file is.
     fn property_of(&self, object: &str, path: &[&str], scope: ScopeId) -> Option<(Node, Node)> {
         let (name, rest) = path.split_first()?;
-        let depth = &self.explainer.depth;
-        if depth.get() > MAX_DEPTH {
+        if self.explainer.is_too_deep() {
             return None;
         }
+        let depth = &self.explainer.depth;
         depth.set(depth.get() + 1);
         let found = match self.names.value(scope, object) {
             Meaning::Bound(scope, Bound::Variable { declarator, .. }) => {
@@ -1242,8 +1262,8 @@ impl Frame<'_, '_, '_, '_> {
         let value = match (&declarator.id, &declarator.init) {
             (BindingPattern::BindingIdentifier(_), Some(value)) => self.visit(value, context),
             (BindingPattern::BindingIdentifier(id), None) if is_declared => {
-                let annotation = declarator.type_annotation.as_ref();
-                let value = annotation.map(|ty| self.visit_type(&ty.type_annotation, context));
+                let ty = declarator.type_annotation.as_ref().map(|ty| &ty.type_annotation);
+                let value = ty.map(|ty| self.deeper(ty.span(), || self.visit_type(ty, context)));
                 match value {
                     None | Some(Explained::Dynamic(_)) => {
                         self.reference(name, declarator.span, id.span, context)

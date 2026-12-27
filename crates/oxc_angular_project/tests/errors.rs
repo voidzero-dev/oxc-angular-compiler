@@ -33,7 +33,7 @@ pub fn errors_with(options: &Options, files: &[(&str, &str)]) -> Vec<String> {
     })
 }
 
-fn diagnostics(options: &Options, files: &[(&str, &str)]) -> Vec<String> {
+pub fn diagnostics(options: &Options, files: &[(&str, &str)]) -> Vec<String> {
     let core = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/packages/@angular/core");
     let mut texts = BTreeMap::new();
     for name in ["types/core.d.ts", "types/_signals-chunk.d.ts"] {

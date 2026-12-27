@@ -7,6 +7,7 @@ mod golden;
 mod injection;
 mod random;
 mod resources;
+mod stack;
 mod support;
 mod updates;
 mod values;
