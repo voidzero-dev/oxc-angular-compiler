@@ -270,6 +270,10 @@ changes! {
     /// (4f9c824dd). Without that ngtsc does not find the comment with the identifier of the block if
     /// something follows the class in its line, and does not report what is in the block.
     LinesOfInlineBlocks: next(22, 1, 0);
+    /// And it is right after the class. Before, it is one character further, where a class in a block
+    /// can be out of reach. If the file ends with the class, it is at the start of the file: then its
+    /// errors come first, and `@ts-nocheck` is not the first comment any more (f6486074e).
+    InlineBlocksRightAfterClasses: release(22, 2, 4), next(22, 3, 3);
     /// The errors of `@HostBinding('name') member` are at the name, not at the member (7fa274510).
     NamesOfHostBindingDecorators: next(22, 0, 8);
     /// `@Component.animations` cannot be used with `animate.enter` and `animate.leave`

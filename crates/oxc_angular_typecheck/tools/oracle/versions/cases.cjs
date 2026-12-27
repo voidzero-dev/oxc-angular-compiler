@@ -1705,6 +1705,29 @@ function make() {
     },
   },
   {
+    name: 'nothing or a brace right after classes',
+    changes: ['InlineBlocksRightAfterClasses'],
+    files: {
+      'main.ts': `import { Component } from '@angular/core';
+@Component({ template: '{{ missing }}' }) class One {}
+@Component({ template: '{{ missing }}' }) class Two {}`,
+      'bounds.ts': `import { Component } from '@angular/core';
+import { Needs } from './needs';
+interface Bound { a: number }
+@Component({ imports: [Needs], template: '<b [needs]="missing"></b>' })
+export class Three<T extends Bound> {}`,
+      'needs.ts': `import { Directive, input } from '@angular/core';
+@Directive({ selector: '[needs]' })
+export class Needs { needs = input(''); }
+`,
+      'unchecked.ts': `// @ts-nocheck
+import { Component } from '@angular/core';
+@Component({ template: '{{ missing }}' }) class Four {}`,
+      'nested.ts': `import { Component } from '@angular/core';
+namespace N { @Component({ template: '{{ missing }}' }) export class Five {}}`,
+    },
+  },
+  {
     name: 'the member of a host binding is private',
     changes: ['NamesOfHostBindingDecorators'],
     options: { angularCompilerOptions: { typeCheckHostBindings: true } },

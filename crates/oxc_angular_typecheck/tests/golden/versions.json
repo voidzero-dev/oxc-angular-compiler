@@ -4745,6 +4745,40 @@
    ]
  },
  {
+  "name": "nothing or a brace right after classes",
+  "changes": ["InlineBlocksRightAfterClasses"],
+  "tsconfig": "{\"compilerOptions\":{\"target\":\"es2022\",\"module\":\"es2022\",\"moduleResolution\":\"bundler\",\"strict\":true,\"noLib\":true,\"experimentalDecorators\":true,\"types\":[]},\"angularCompilerOptions\":{\"strictTemplates\":true},\"files\":[\"lib.d.ts\",\"main.ts\",\"bounds.ts\",\"needs.ts\",\"unchecked.ts\",\"nested.ts\"]}",
+  "files": [
+   ["main.ts","import { Component } from '@angular/core';\n@Component({ template: '{{ missing }}' }) class One {}\n@Component({ template: '{{ missing }}' }) class Two {}"],
+   ["bounds.ts","import { Component } from '@angular/core';\nimport { Needs } from './needs';\ninterface Bound { a: number }\n@Component({ imports: [Needs], template: '<b [needs]=\"missing\"></b>' })\nexport class Three<T extends Bound> {}"],
+   ["needs.ts","import { Directive, input } from '@angular/core';\n@Directive({ selector: '[needs]' })\nexport class Needs { needs = input(''); }\n"],
+   ["unchecked.ts","// @ts-nocheck\nimport { Component } from '@angular/core';\n@Component({ template: '{{ missing }}' }) class Four {}"],
+   ["nested.ts","import { Component } from '@angular/core';\nnamespace N { @Component({ template: '{{ missing }}' }) export class Five {}}"]
+  ],
+  "reports": [
+    {
+     "from": "19.0.5",
+     "to": "22.2.2",
+     "diagnostics": [
+      {"code":2339,"category":"Error","file":"/main.ts","span":[125,7],"message":"Property 'missing' does not exist on type 'Two'."},
+      {"code":2339,"category":"Error","file":"/main.ts","span":[70,7],"message":"Property 'missing' does not exist on type 'One'."},
+      {"code":2339,"category":"Error","file":"/bounds.ts","span":[160,7],"message":"Property 'missing' does not exist on type 'Three<T>'."},
+      {"code":2339,"category":"Error","file":"/unchecked.ts","span":[85,7],"message":"Property 'missing' does not exist on type 'Four'."}
+     ]
+    },
+    {
+     "from": "22.2.7",
+     "to": "22.3.4",
+     "diagnostics": [
+      {"code":2339,"category":"Error","file":"/main.ts","span":[70,7],"message":"Property 'missing' does not exist on type 'One'."},
+      {"code":2339,"category":"Error","file":"/main.ts","span":[125,7],"message":"Property 'missing' does not exist on type 'Two'."},
+      {"code":2339,"category":"Error","file":"/bounds.ts","span":[160,7],"message":"Property 'missing' does not exist on type 'Three<T>'."},
+      {"code":2339,"category":"Error","file":"/nested.ts","span":[84,7],"message":"Property 'missing' does not exist on type 'Five'."}
+     ]
+    }
+   ]
+ },
+ {
   "name": "the member of a host binding is private",
   "changes": ["NamesOfHostBindingDecorators"],
   "tsconfig": "{\"compilerOptions\":{\"target\":\"es2022\",\"module\":\"es2022\",\"moduleResolution\":\"bundler\",\"strict\":true,\"noLib\":true,\"experimentalDecorators\":true,\"types\":[]},\"angularCompilerOptions\":{\"strictTemplates\":true,\"typeCheckHostBindings\":true},\"files\":[\"lib.d.ts\",\"main.ts\"]}",
