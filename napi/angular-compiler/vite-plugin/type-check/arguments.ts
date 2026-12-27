@@ -21,8 +21,11 @@ export function parseNgcArguments(args: string[]): NgcArguments {
   if (flag(options, 'version', 'v')) return { action: 'version' }
   for (const [index, option] of options.entries()) {
     const given = /^--missingTranslation(?:=(.*))?$/s.exec(option)
-    const value = given && (given[1] ?? options[index + 1])
-    if (value && !MISSING_TRANSLATION.includes(value)) {
+    if (!given) continue
+    // Another option is not its value.
+    const next = options[index + 1] ?? ''
+    const value = given[1] ?? (next.startsWith('-') ? '' : next)
+    if (!MISSING_TRANSLATION.includes(value)) {
       const choices = MISSING_TRANSLATION.map((choice) => `"${choice}"`).join(', ')
       return {
         action: 'error',

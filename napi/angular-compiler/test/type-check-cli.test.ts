@@ -1341,6 +1341,10 @@ describe('parseNgcArguments', () => {
     [['--version'], 'version'],
     [['--missingTranslation', 'ignore'], 'check'],
     [['--missingTranslation=no'], 'error'],
+    [['--missingTranslation='], 'error'],
+    [['--missingTranslation'], 'error'],
+    [['--missingTranslation', '--noEmit'], 'error'],
+    [['--missingTranslation', '--', 'error'], 'error'],
   ])('%j', (args, action) => {
     expect(parseNgcArguments(args).action).toBe(action)
   })
