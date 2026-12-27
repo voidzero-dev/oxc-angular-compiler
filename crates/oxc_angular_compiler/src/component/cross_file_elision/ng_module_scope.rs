@@ -2406,7 +2406,7 @@ fn evaluated_refs<'a>(
                 value = &value.prop(key)?.value;
             }
             let mut refs = Vec::new();
-            value_refs(value, file, pos, &mut refs, false, false)?;
+            value_refs(value, file, pos, &mut refs)?;
             // `X.a`, a member of an import that may be an object, is no reference to a class.
             let is_known = |raw: &RawRef| {
                 raw.namespace.as_ref().is_none_or(|object| {
@@ -2420,47 +2420,47 @@ fn evaluated_refs<'a>(
 
 /// Collect the references `value`, of an expression at `pos`, holds into `out`, like
 /// [`collect_refs`].
-fn value_refs(
-    value: &Value<'_>,
-    file: &str,
-    pos: u32,
-    out: &mut Vec<RawRef>,
-    is_mwp: bool,
-    forward: bool,
-) -> Option<()> {
-    let (namespace, name, target) = match value {
-        Value::Array(items) => {
-            return items
-                .iter()
-                .try_for_each(|item| value_refs(item, file, pos, out, is_mwp, forward));
-        }
-        Value::Object(_) => {
-            return value_refs(&value.prop("ngModule")?.value, file, pos, out, true, forward);
-        }
-        Value::Forward(target) => return value_refs(target, file, pos, out, is_mwp, true),
-        Value::Reference { name, kind: RefKind::Class(_) } => (None, name.as_str(), None),
-        Value::Reference { name, kind: RefKind::Import { local, namespace, target, .. } } => {
-            match (namespace, local, target) {
-                (Some(namespace), ..) => (Some(*namespace), name.as_str(), None),
-                (None, Some(local), _) => (None, *local, None),
-                (None, None, target) => {
-                    // Not the shared one: another thread may read the declaration.
-                    (None, name.as_str(), Some(Box::new((**target.as_ref()?).clone())))
+fn value_refs(value: &Value<'_>, file: &str, pos: u32, out: &mut Vec<RawRef>) -> Option<()> {
+    // Whether each is in a `ModuleWithProviders`, and in a `forwardRef`.
+    let mut rest = vec![(value, false, false)];
+    while let Some((value, is_mwp, forward)) = rest.pop() {
+        let (namespace, name, target) = match value {
+            Value::Array(items) => {
+                rest.extend(items.iter().rev().map(|item| (item, is_mwp, forward)));
+                continue;
+            }
+            Value::Object(_) => {
+                rest.push((&value.prop("ngModule")?.value, true, forward));
+                continue;
+            }
+            Value::Forward(target) => {
+                rest.push((target, is_mwp, true));
+                continue;
+            }
+            Value::Reference { name, kind: RefKind::Class(_) } => (None, name.as_str(), None),
+            Value::Reference { name, kind: RefKind::Import { local, namespace, target, .. } } => {
+                match (namespace, local, target) {
+                    (Some(namespace), ..) => (Some(*namespace), name.as_str(), None),
+                    (None, Some(local), _) => (None, *local, None),
+                    (None, None, target) => {
+                        // Not the shared one: another thread may read the declaration.
+                        (None, name.as_str(), Some(Box::new((**target.as_ref()?).clone())))
+                    }
                 }
             }
-        }
-        _ => return None,
-    };
-    out.push(RawRef {
-        file: file.into(),
-        namespace: namespace.map(Into::into),
-        name: name.into(),
-        is_mwp,
-        forward,
-        target,
-        pos,
-        ..RawRef::default()
-    });
+            _ => return None,
+        };
+        out.push(RawRef {
+            file: file.into(),
+            namespace: namespace.map(Into::into),
+            name: name.into(),
+            is_mwp,
+            forward,
+            target,
+            pos,
+            ..RawRef::default()
+        });
+    }
     Some(())
 }
 

@@ -484,26 +484,31 @@ struct ReadList<'c, 'a> {
     list: ModuleList<'a>,
 }
 
+/// An array that is read, up to its value at `next`.
+struct Entries<'v, 'a> {
+    values: &'v [Value<'a>],
+    next: usize,
+    written: Option<std::vec::Vec<Option<&'a Expression<'a>>>>,
+    /// The expression that gives the array, and those that give its values.
+    source: Option<&'a Expression<'a>>,
+    sources: Option<std::vec::Vec<Option<&'a Expression<'a>>>>,
+}
+
 impl<'a> ReadList<'_, 'a> {
-    fn read(
-        &mut self,
-        values: &[Value<'a>],
-        written: Option<&'a Expression<'a>>,
-        source: Option<&'a Expression<'a>>,
-    ) -> Result<(), FatalError> {
-        let written = written
-            .map(|written| written_elements(written, self.evaluator))
-            .filter(|written| written.len() == values.len());
-        let sources = source
-            .filter(|_| values.iter().any(|value| value.is_array() || is_no_reference(value)))
-            .map(|source| source_elements(source, self.evaluator, self.consts))
-            .filter(|sources| sources.len() == values.len());
-        let array = source;
-        let depth = self.trail.indices.len();
-        for (index, value) in values.iter().enumerate() {
-            let mut written = written.as_ref().and_then(|written| written[index]);
-            let source = sources.as_ref().and_then(|sources| sources[index]);
-            let mut value = value;
+    fn read(&mut self, values: &[Value<'a>]) -> Result<(), FatalError> {
+        // Without recursion: constants can nest arrays deeper than any stack.
+        let mut entries = self.entries(values, Some(self.expr), Some(self.expr));
+        let mut around = std::vec::Vec::new();
+        loop {
+            let index = entries.next;
+            let Some(mut value) = entries.values.get(index) else {
+                let Some(outer) = around.pop() else { return Ok(()) };
+                entries = outer;
+                self.trail.indices.pop();
+                continue;
+            };
+            entries.next += 1;
+            let mut written = entries.written.as_ref().and_then(|written| written[index]);
             // A `ModuleWithProviders` of this file.
             if let Some(module) = value.prop("ngModule") {
                 value = &module.value;
@@ -515,62 +520,89 @@ impl<'a> ReadList<'_, 'a> {
             if let Value::Forward(class) = value {
                 value = class;
             }
-            self.trail.indices.truncate(depth);
             self.trail.indices.push(index);
-            match value {
-                Value::Array(values) => {
-                    self.read(values, written, source)?;
-                    continue;
+            if let Value::Array(values) = value {
+                let source = entries.sources.as_ref().and_then(|sources| sources[index]);
+                let inner = self.entries(values, written, source);
+                around.push(std::mem::replace(&mut entries, inner));
+                continue;
+            }
+            self.read_entry(value, written, &entries, index)?;
+            self.trail.indices.pop();
+        }
+    }
+
+    /// The array with the `values`, which is `written` in the list and comes from `source`.
+    fn entries<'v>(
+        &self,
+        values: &'v [Value<'a>],
+        written: Option<&'a Expression<'a>>,
+        source: Option<&'a Expression<'a>>,
+    ) -> Entries<'v, 'a> {
+        let written = written
+            .map(|written| written_elements(written, self.evaluator))
+            .filter(|written| written.len() == values.len());
+        let sources = source
+            .filter(|_| values.iter().any(|value| value.is_array() || is_no_reference(value)))
+            .map(|source| source_elements(source, self.evaluator, self.consts))
+            .filter(|sources| sources.len() == values.len());
+        Entries { values, next: 0, written, source, sources }
+    }
+
+    /// Reads `value`, or the module or class in it, which is the one at `index` of `entries`.
+    fn read_entry(
+        &mut self,
+        value: &Value<'a>,
+        written: Option<&'a Expression<'a>>,
+        entries: &Entries<'_, 'a>,
+        index: usize,
+    ) -> Result<(), FatalError> {
+        let source = entries.sources.as_ref().and_then(|sources| sources[index]);
+        match value {
+            Value::Reference { kind: RefKind::Class(class), .. } => {
+                let origin = written.and_then(|e| reference_origin(e, self.consts));
+                let origin = origin.unwrap_or_else(|| self.expr.span());
+                self.list.entries.push(ModuleEntry::Class(LocalImport { class, origin }));
+            }
+            value
+                if let Some(source) = source
+                    && let Some((call, result)) = self.outside_call(value, source) =>
+            {
+                let message = self.message("a reference");
+                if let Some(error) = result.error(call, &message, self.expr.span()) {
+                    return Err(if result.is_dynamic() { self.traced(error) } else { error });
                 }
-                Value::Reference { kind: RefKind::Class(class), .. } => {
-                    let origin = written.and_then(|e| reference_origin(e, self.consts));
-                    let origin = origin.unwrap_or_else(|| self.expr.span());
-                    self.list.entries.push(ModuleEntry::Class(LocalImport { class, origin }));
-                }
-                value
-                    if let Some(source) = source
-                        && let Some((call, result)) = self.outside_call(value, source) =>
+                self.list.has_others = true;
+                if let Some(read) = self.foreign
+                    && let Some(entry) = read(ListEntry::Call(source), self.name)
                 {
-                    let message = self.message("a reference");
-                    if let Some(error) = result.error(call, &message, self.expr.span()) {
-                        return Err(if result.is_dynamic() { self.traced(error) } else { error });
-                    }
-                    self.list.has_others = true;
-                    if let Some(read) = self.foreign
-                        && let Some(entry) = read(ListEntry::Call(source), self.name)
-                    {
-                        self.read_foreign(entry, None)?;
-                        continue;
-                    }
-                }
-                value if value.is_import() || !value.is_known() || is_typed_module(value) => {
-                    self.list.has_others |= !is_from_angular(value, self.consts);
-                    let entry = self
-                        .foreign_entry(value)
-                        .or_else(|| self.foreign_list(value, array, (index, values.len())));
-                    if let Some(entry) = entry {
-                        self.read_foreign(entry, written)?;
-                        continue;
-                    }
-                    if value.is_import()
-                        && let Some(value) =
-                            written.and_then(|written| self.no_reference(value, written))
-                    {
-                        return Err(self.error(&value, "a reference", self.expr.span()));
-                    }
-                }
-                Value::Reference { .. } => {
-                    let node = value_node_span(value, self.expr.span(), self.consts.scope());
-                    return Err(self.error(value, "a class", node));
-                }
-                value => {
-                    let error = self.error(value, "a reference", self.expr.span());
-                    return Err(if value.is_dynamic() { self.traced(error) } else { error });
+                    return self.read_foreign(entry, None);
                 }
             }
-            self.index += 1;
+            value if value.is_import() || !value.is_known() || is_typed_module(value) => {
+                self.list.has_others |= !is_from_angular(value, self.consts);
+                let entry =
+                    self.foreign_entry(value).or_else(|| self.foreign_list(value, entries, index));
+                if let Some(entry) = entry {
+                    return self.read_foreign(entry, written);
+                }
+                if value.is_import()
+                    && let Some(value) =
+                        written.and_then(|written| self.no_reference(value, written))
+                {
+                    return Err(self.error(&value, "a reference", self.expr.span()));
+                }
+            }
+            Value::Reference { .. } => {
+                let node = value_node_span(value, self.expr.span(), self.consts.scope());
+                return Err(self.error(value, "a class", node));
+            }
+            value => {
+                let error = self.error(value, "a reference", self.expr.span());
+                return Err(if value.is_dynamic() { self.traced(error) } else { error });
+            }
         }
-        self.trail.indices.truncate(depth);
+        self.index += 1;
         Ok(())
     }
 
@@ -604,19 +636,19 @@ impl<'a> ReadList<'_, 'a> {
         if value.is_import() { self.foreign?(ListEntry::Value(value), self.name) } else { None }
     }
 
-    /// The entries that `...LIST` adds as the value `index` of `count` of the array that `array`
-    /// gives.
+    /// The entries that `...LIST` adds as the `value` at `index` of `entries`.
     fn foreign_list(
         &self,
         value: &Value<'a>,
-        array: Option<&'a Expression<'a>>,
-        (index, count): (usize, usize),
+        entries: &Entries<'_, 'a>,
+        index: usize,
     ) -> Option<ForeignEntry> {
         if !value.is_computed_unread() || self.foreign.is_none() {
             return None;
         }
-        let sources = spread_sources(array?, self.evaluator, self.consts);
-        let spread = sources.get(index).filter(|_| sources.len() == count).copied().flatten()?;
+        let sources = spread_sources(entries.source?, self.evaluator, self.consts);
+        let is_known = sources.len() == entries.values.len();
+        let spread = sources.get(index).filter(|_| is_known).copied().flatten()?;
         self.foreign_entry(&self.evaluator.evaluate(spread)).filter(|entry| entry.is_list)
     }
 
@@ -759,7 +791,7 @@ pub(super) fn ng_module_errors<'a>(
             value.is_known() && !value.is_array() && !value.is_import() && !is_typed_module(value)
         };
         match value {
-            Value::Array(values) => read.read(&values, Some(expr), Some(expr))?,
+            Value::Array(values) => read.read(&values)?,
             value if is_no_array(&value) => {
                 let error = value.wrong_type_error(&no_array(), expr.span(), consts.scope());
                 return Err(error.traced(&value, expr, &evaluator));

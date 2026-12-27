@@ -674,19 +674,16 @@ struct DeferredReader<'r, 'a> {
 impl<'a> DeferredReader<'_, 'a> {
     /// Adds the classes of `value` to `classes`, each by its key.
     fn read(&mut self, value: &Value<'a>, classes: &mut Vec<'a, Ident<'a>>) {
+        for value in value.listed() {
+            self.add(value, classes);
+        }
+    }
+
+    /// Adds the class `value` to `classes`.
+    fn add(&mut self, value: &Value<'a>, classes: &mut Vec<'a, Ident<'a>>) {
         let allocator = self.allocator;
         let ident = |name: &str| Ident::from(allocator.alloc_str(name));
-        let (value_name, kind) = match value {
-            Value::Array(values) => {
-                for value in values {
-                    self.read(value, classes);
-                }
-                return;
-            }
-            Value::Forward(value) => return self.read(value, classes),
-            Value::Reference { name, kind } => (name, kind),
-            _ => return,
-        };
+        let Value::Reference { name: value_name, kind } = value else { return };
         let Some(key) = deferred_key(value) else { return };
         let key = ident(&key);
         let (namespace, name) = match kind {

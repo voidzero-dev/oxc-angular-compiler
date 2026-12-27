@@ -465,16 +465,14 @@ pub(super) fn depends_on_imports<'a>(
         return is_computed(value) && outside_call(value, list, true, consts).is_none();
     };
     fn has_part<'a>(value: &Value<'a>, is_computed: &dyn Fn(&Value<'a>) -> bool) -> bool {
-        match value {
-            Value::Array(values) => values.iter().any(|value| has_part(value, is_computed)),
-            Value::Forward(value) => has_part(value, is_computed),
+        value.listed().any(|value| match value {
             Value::Object(_) => {
                 value.prop("ngModule").is_some_and(|module| has_part(&module.value, is_computed))
             }
             value => is_computed(value),
-        }
+        })
     }
-    if !values.iter().any(|value| has_part(value, &is_computed)) {
+    if !has_part(value, &is_computed) {
         return false;
     }
     let spreads = spread_sources(list, evaluator, consts);
@@ -1100,14 +1098,14 @@ fn declaring_module<'a>(
     classes: &[DeclaredClass<'a, 'a>],
     consts_of: ConstsOf<'_, 'a>,
 ) -> Option<(&'a Class<'a>, bool)> {
-    fn names<'a>(value: &Value<'a>, class: &'a Class<'a>) -> bool {
-        match value {
-            Value::Array(values) => values.iter().any(|value| names(value, class)),
-            Value::Forward(value) => names(value, class),
-            Value::Reference { kind: RefKind::Class(named), .. } => named.span == class.span,
-            _ => false,
-        }
-    }
+    let names = |value: &Value<'a>, class: &'a Class<'a>| {
+        value.listed().any(|value| {
+            matches!(
+                value,
+                Value::Reference { kind: RefKind::Class(named), .. } if named.span == class.span
+            )
+        })
+    };
     let mut modules = classes.iter().filter_map(|site| {
         let consts = consts_of(site.class);
         let module = find_angular_class_decorator(&site.class.decorators, "NgModule", consts)?;

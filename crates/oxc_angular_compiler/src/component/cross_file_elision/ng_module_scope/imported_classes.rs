@@ -51,7 +51,7 @@ impl CrossFileAnalyzer {
         let file = self.inner.set_compiled_source(file, source);
         let mut refs = Vec::new();
         let mut classes = Vec::new();
-        if value_refs(entry, &file, 0, &mut refs, false, false).is_some() {
+        if value_refs(entry, &file, 0, &mut refs).is_some() {
             let read = &mut FxHashSet::default();
             self.inner.collect_imported(&refs, None, implicit_standalone, &mut classes, read, 0);
         }
@@ -72,7 +72,7 @@ impl CrossFileAnalyzer {
         let file = self.inner.set_compiled_source(file, source);
         let mut refs = Vec::new();
         match entry {
-            ListEntry::Value(value) => value_refs(value, &file, 0, &mut refs, false, false)?,
+            ListEntry::Value(value) => value_refs(value, &file, 0, &mut refs)?,
             ListEntry::Call(call) => refs.push(call_ref(call, &file)?),
         }
         let mut entry = ForeignEntry { count: 0, is_list: false, faults: Vec::new() };

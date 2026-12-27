@@ -356,40 +356,40 @@ impl<'s> LocalGraph<'s, '_> {
         }
         out.clear();
         let value = Evaluator::this_file(self.consts).evaluate(expr);
-        self.collect_value(&value, false, false, &mut out)?;
+        self.collect_value(&value, &mut out)?;
         Some(out)
     }
 
-    fn collect_value(
-        &self,
-        value: &Value<'s>,
-        is_mwp: bool,
-        forward: bool,
-        out: &mut Vec<LocalRef<'s>>,
-    ) -> Option<()> {
-        match value {
-            Value::Array(items) => {
-                items.iter().try_for_each(|item| self.collect_value(item, is_mwp, forward, out))
-            }
-            Value::Object(_) => {
-                self.collect_value(&value.prop("ngModule")?.value, true, forward, out)
-            }
-            Value::Forward(target) => self.collect_value(target, is_mwp, true, out),
-            Value::Reference { name, kind: RefKind::Class(found) } => {
-                let class = if self.nested {
-                    let name =
-                        found.id.as_ref().filter(|id| id.name.as_str() == name)?.name.as_str();
-                    match Evaluator::this_file(self.consts).evaluate_name(name) {
-                        Value::Reference { kind: RefKind::Class(class), .. } => class,
-                        _ => return None,
+    fn collect_value(&self, value: &Value<'s>, out: &mut Vec<LocalRef<'s>>) -> Option<()> {
+        // Whether each is in a `ModuleWithProviders`, and in a `forwardRef`.
+        let mut rest = vec![(value, false, false)];
+        while let Some((value, is_mwp, forward)) = rest.pop() {
+            match value {
+                Value::Array(items) => {
+                    rest.extend(items.iter().rev().map(|item| (item, is_mwp, forward)));
+                }
+                Value::Object(_) => rest.push((&value.prop("ngModule")?.value, true, forward)),
+                Value::Forward(target) => rest.push((target, is_mwp, true)),
+                Value::Reference { name, kind: RefKind::Class(found) } => {
+                    let class = if self.nested {
+                        let name =
+                            found.id.as_ref().filter(|id| id.name.as_str() == name)?.name.as_str();
+                        match Evaluator::this_file(self.consts).evaluate_name(name) {
+                            Value::Reference { kind: RefKind::Class(class), .. } => class,
+                            _ => return None,
+                        }
+                    } else {
+                        top_level_class(self.program, name)?
+                    };
+                    if !std::ptr::eq(class, *found) {
+                        return None;
                     }
-                } else {
-                    top_level_class(self.program, name)?
-                };
-                std::ptr::eq(class, *found).then(|| out.push(LocalRef { class, is_mwp, forward }))
+                    out.push(LocalRef { class, is_mwp, forward });
+                }
+                _ => return None,
             }
-            _ => None,
         }
+        Some(())
     }
 
     fn collect(

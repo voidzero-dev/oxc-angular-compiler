@@ -121,13 +121,19 @@ fn kinds() -> Vec<(String, String, String)> {
     }
     // Each variable is evaluated on its own, but the value of the last one has those of the others:
     // 3,800 arrays and objects, and more than are read.
-    for links in [190, 1_450] {
-        let (open, close) = ("[{a: ".repeat(10), "}]".repeat(10));
+    for links in [76, 580] {
+        let (open, close) = ("[{a: ".repeat(25), "}]".repeat(25));
         let chain = chain(links, |i, j| format!("const X{j}: any = {open}X{i}{close};"));
         add("values in values", &format!("const X0: any = ['a'];{chain}"), &format!("X{links}"));
     }
-    let arrays = chain(1_000, |i, j| format!("const X{j}: any = [X{i}];"));
-    add("arrays in arrays", &format!("const X0: any = ['a'];{arrays}"), "X1000");
+    // What reads the lists goes through the arrays in them.
+    let (open, close) = ("[".repeat(50), "]".repeat(50));
+    let arrays = chain(76, |i, j| format!("const X{j}: any = {open}X{i}{close};"));
+    let lists = "\
+        @Component({selector: 'c-c', template: '', providers: X76, deferredImports: X76}) \
+        export class C {}\n\
+        @NgModule({declarations: X76, imports: X76, providers: X76}) export class M {}";
+    add("lists in lists", &format!("class E {{}} const X0: any = [E];{arrays}{lists}"), "X76");
     kinds
 }
 
@@ -135,7 +141,7 @@ fn kinds() -> Vec<(String, String, String)> {
 /// and names the thread.
 fn compile(kind: &str, declarations: &str, value: &str) {
     let source = format!(
-        "import {{Component, Directive}} from '@angular/core';\n{declarations}\n\
+        "import {{Component, Directive, NgModule}} from '@angular/core';\n{declarations}\n\
          @Directive({{selector: '[a]', inputs: {value}}}) export class A {{}}\n\
          @Component({{selector: 'b-b', template: '', imports: [{value}]}}) export class B {{}}\n"
     );

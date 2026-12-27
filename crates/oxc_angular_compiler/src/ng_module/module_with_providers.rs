@@ -1090,32 +1090,39 @@ impl<'a, B: Fn(&str) -> Binding> Walker<'a, '_, '_, B> {
     }
 
     fn value_refs(&mut self, value: &Value<'a>, refs: &mut std::vec::Vec<Ref>) -> Option<()> {
-        match value {
-            Value::Array(items) => items.iter().try_for_each(|item| self.value_refs(item, refs)),
-            Value::Object(_) => self.value_refs(&value.prop("ngModule")?.value, refs),
-            Value::Reference { name, kind: RefKind::Class(_) } => {
-                refs.extend(self.class_name(name)?);
-                Some(())
+        let mut rest = vec![value];
+        while let Some(value) = rest.pop() {
+            match value {
+                Value::Array(items) => rest.extend(items.iter().rev()),
+                Value::Object(_) => rest.push(&value.prop("ngModule")?.value),
+                Value::Reference { name, kind: RefKind::Class(_) } => {
+                    refs.extend(self.class_name(name)?);
+                }
+                Value::Reference {
+                    name,
+                    kind: RefKind::Import { local, namespace, target, .. },
+                } => {
+                    refs.extend(match (namespace, local, target) {
+                        (Some(namespace), ..) => self.ask_namespace(namespace, name, Use::Name)?,
+                        (None, Some(local), _) => self.ask_import(local, Use::Name)?,
+                        (None, None, Some(target)) => {
+                            let answer = self.ask(&Question {
+                                namespace: None,
+                                name,
+                                r#use: Use::Class(target),
+                            })?;
+                            self.classes(answer)?
+                        }
+                        (None, None, None) => return None,
+                    });
+                }
+                Value::Forward(target) => {
+                    self.in_forward_ref(|this| this.value_refs(target, refs))?
+                }
+                _ => return None,
             }
-            Value::Reference { name, kind: RefKind::Import { local, namespace, target, .. } } => {
-                refs.extend(match (namespace, local, target) {
-                    (Some(namespace), ..) => self.ask_namespace(namespace, name, Use::Name)?,
-                    (None, Some(local), _) => self.ask_import(local, Use::Name)?,
-                    (None, None, Some(target)) => {
-                        let answer = self.ask(&Question {
-                            namespace: None,
-                            name,
-                            r#use: Use::Class(target),
-                        })?;
-                        self.classes(answer)?
-                    }
-                    (None, None, None) => return None,
-                });
-                Some(())
-            }
-            Value::Forward(target) => self.in_forward_ref(|this| this.value_refs(target, refs)),
-            _ => None,
         }
+        Some(())
     }
 
     fn element(

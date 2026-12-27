@@ -2444,13 +2444,34 @@ impl<'a> Value<'a> {
         matches!(self, Value::Reference { kind: RefKind::Unknown { is_spread: true, .. }, .. })
     }
 
+    /// This value, or for an array those in it and in the arrays there. A `forwardRef` stands for
+    /// its value.
+    pub(crate) fn listed(&self) -> impl Iterator<Item = &Self> {
+        let mut rest = vec![self];
+        std::iter::from_fn(move || {
+            loop {
+                match rest.pop()? {
+                    Value::Array(values) => rest.extend(values.iter().rev()),
+                    Value::Forward(value) => rest.push(value),
+                    value => return Some(value),
+                }
+            }
+        })
+    }
+
     /// The first value in this one, which can be an array or object, that isn't known.
     pub(crate) fn unread_part(&self) -> Option<&Self> {
-        match self {
-            Value::Array(items) => items.iter().find_map(Self::unread_part),
-            Value::Object(props) => props.iter().find_map(|prop| prop.value.unread_part()),
-            Value::Enum { value, .. } => value.unread_part(),
-            value => (!value.is_known()).then_some(value),
+        let mut rest = std::vec::Vec::new();
+        let mut value = self;
+        loop {
+            match value {
+                Value::Array(items) => rest.extend(items.iter().rev()),
+                Value::Object(props) => rest.extend(props.iter().rev().map(|prop| &prop.value)),
+                Value::Enum { value, .. } => rest.push(value),
+                value if !value.is_known() => return Some(value),
+                _ => {}
+            }
+            value = rest.pop()?;
         }
     }
 
@@ -2950,8 +2971,8 @@ const MAX_ALIASES: u16 = 64;
 pub const MAX_DEPTH: u16 = 500;
 
 /// Bounds how deep values nest, which [`MAX_DEPTH`] doesn't when each is in the next one
-/// (`const B = [A]; const C = [B]`): whatever reads a value recurses into it. ngtsc overflows its
-/// stack before that.
+/// (`const B = [A]; const C = [B]`). What reads all of a value has to do so without recursion, or
+/// with little stack for a level. ngtsc overflows its stack before that.
 const MAX_NESTING: u16 = 4_000;
 
 /// Bounds the total work of one evaluator: values that grow exponentially
@@ -6140,14 +6161,19 @@ fn to_js_string(value: &Value<'_>) -> String {
         Value::Bool(b) => b.to_string(),
         Value::Number(n) => format_number_like_js(*n),
         Value::String(s) => s.clone(),
-        Value::Array(items) => items
-            .iter()
-            .map(|item| match item {
-                Value::Null | Value::Undefined => String::new(),
-                item => to_js_string(item),
-            })
-            .collect::<std::vec::Vec<_>>()
-            .join(","),
+        // The strings of the arrays in it are joined with a comma too.
+        Value::Array(items) => {
+            let mut texts = std::vec::Vec::new();
+            let mut rest: std::vec::Vec<_> = items.iter().rev().collect();
+            while let Some(item) = rest.pop() {
+                match item {
+                    Value::Array(items) if !items.is_empty() => rest.extend(items.iter().rev()),
+                    Value::Array(_) | Value::Null | Value::Undefined => texts.push(String::new()),
+                    item => texts.push(to_js_string(item)),
+                }
+            }
+            texts.join(",")
+        }
         _ => "[object Object]".into(),
     }
 }
