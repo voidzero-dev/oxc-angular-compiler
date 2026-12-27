@@ -618,6 +618,44 @@ export class Plain {
     assert!(!code.contains("\"c\",void0"), "{code}");
 }
 
+/// `transformConstructor` gives every parameter of a constructor the
+/// decorators that the reflection host reads, so any other one is dropped, in a
+/// class without Angular's decorators too.
+#[test]
+fn decorators_ngtsc_cannot_read_are_dropped_from_the_parameters_of_a_constructor() {
+    let code = jit(r"
+const ns: any = { Foo, inner: { Foo } };
+@Injectable()
+export class A {
+  constructor(
+    @(Inject(T)) a: Dep,
+    @(Foo()) @ns.Foo() b: Dep,
+    @ns.inner.Foo() @Foo() c: Dep,
+    @Inject(T) @(Foo as any) d: Dep,
+    @(ns['Foo']()) e: Dep,
+  ) {}
+  @Input() @ns.inner.Foo() @ns.Foo() f: string;
+}
+export class Plain { constructor(@(Inject(T)) a: Dep, @(Foo()) private b: Dep) {} }
+export class Method { m(@(Foo()) a: Dep) {} }
+");
+    assert!(
+        code.contains(
+            "staticctorParameters=()=>[{type:Dep},{type:Dep},{type:Dep},\
+             {type:Dep,decorators:[{type:Inject,args:[T]}]},{type:Dep}];\
+             staticpropDecorators={f:[{type:Input}]};};\
+             __decorate([ns.Foo()],A.prototype,\"f\",void0);\
+             A=__decorate([Injectable(),__param(1,ns.Foo()),__param(2,Foo())],A);"
+        ),
+        "{code}"
+    );
+    assert!(code.contains("exportclassPlain{b;constructor(a,b){this.b=b;}}"), "{code}");
+    assert!(code.contains("__decorate([__param(0,Foo())],Method.prototype,\"m\",null);"), "{code}");
+
+    let code = jit("export class Alone { constructor(@(Foo()) a: Dep) {} }");
+    assert!(code.contains("exportclassAlone{constructor(a){}}"), "{code}");
+}
+
 /// TypeScript strips a `declare` or `abstract` property and an `abstract
 /// accessor` from the class body, so a temporary assigned in its computed key
 /// would never be set: its `__decorate` names the key as written. TypeScript

@@ -1641,6 +1641,8 @@ struct JitClassInfo {
     /// the class's __decorate call, after the class decorators (TypeScript's
     /// order).
     param_decorator_texts: std::vec::Vec<(usize, String)>,
+    /// The decorators of constructor parameters that ngtsc drops.
+    dropped_param_decorators: std::vec::Vec<Span>,
     /// What `emitDecoratorMetadata` adds to the class decorators.
     metadata: std::vec::Vec<MetadataCall>,
     /// Non-Angular member decorators that need __decorate() calls.
@@ -1680,10 +1682,13 @@ impl JitClassInfo {
                 .any(|m| !m.param_decorator_texts.is_empty())
     }
 
-    /// Where the decorators are that `ctorParameters` and `propDecorators` replace.
+    /// Where the decorators are that `ctorParameters` and `propDecorators` replace,
+    /// or that are dropped.
     fn replaced_decorators(&self) -> impl Iterator<Item = &Span> {
         let params = self.ctor_params.iter().flatten().flat_map(|param| &param.spans);
-        params.chain(self.member_decorators.iter().flat_map(|member| &member.spans))
+        params
+            .chain(&self.dropped_param_decorators)
+            .chain(self.member_decorators.iter().flat_map(|member| &member.spans))
     }
 
     /// Whether it needs `__metadata`.
@@ -2099,7 +2104,9 @@ fn find_jit_forced_decorator<'a>(
 /// a parameter counts, listed as written (`{ type: Inj }`,
 /// `{ type: ng.Optional }`). Any other one stays a decorator of the class,
 /// lowered as `__param(index, decorator)`; those are returned second, as
-/// `(index, decorator text)` pairs in source order.
+/// `(index, decorator text)` pairs in source order. One that is neither a name
+/// nor `ns.name`, or a call of these (`@(Optional())`), is dropped; the spans
+/// of those are returned third.
 ///
 /// The params are `None` when the class has no constructor implementation; an
 /// explicit constructor without parameters gives `Some(vec![])`, which ngtsc
@@ -2110,15 +2117,14 @@ fn extract_jit_ctor_params(
     class: &oxc_ast::ast::Class<'_>,
     consts: &crate::directive::StringConsts<'_>,
     scope: JitDecoratorScope<'_>,
-) -> (Option<std::vec::Vec<JitCtorParam>>, std::vec::Vec<(usize, String)>) {
-    let constructor = crate::util::find_constructor(class);
-
-    let Some(ctor) = constructor else {
-        return (None, std::vec::Vec::new());
+) -> (Option<std::vec::Vec<JitCtorParam>>, std::vec::Vec<(usize, String)>, std::vec::Vec<Span>) {
+    let mut other_decorators = std::vec::Vec::new();
+    let mut dropped = std::vec::Vec::new();
+    let Some(ctor) = crate::util::find_constructor(class) else {
+        return (None, other_decorators, dropped);
     };
 
     let mut params = std::vec::Vec::new();
-    let mut other_decorators = std::vec::Vec::new();
     for (index, param) in crate::util::ctor_params(&ctor.value.params).enumerate() {
         let type_name = param
             .type_annotation
@@ -2134,7 +2140,13 @@ fn extract_jit_ctor_params(
             if !crate::directive::is_angular_core_decorator(decorator, Some(consts))
                 || scope.binds_locally(&decorator.expression)
             {
-                other_decorators.push((index, scope.text(source, decorator.expression.span())));
+                // ngtsc builds the parameter anew, without the decorators that
+                // its reflection host doesn't read.
+                if crate::class_metadata::is_reflectable_decorator(decorator) {
+                    other_decorators.push((index, scope.text(source, decorator.expression.span())));
+                } else {
+                    dropped.push(decorator.span);
+                }
                 continue;
             }
             let (callee, args) = match &decorator.expression {
@@ -2157,7 +2169,7 @@ fn extract_jit_ctor_params(
         params.push(JitCtorParam { type_name, decorators, spans });
     }
 
-    (Some(params), other_decorators)
+    (Some(params), other_decorators, dropped)
 }
 
 /// Extract all member decorators for JIT transformation in a single pass.
@@ -2345,8 +2357,7 @@ fn extract_all_jit_member_decorators(
                 }
                 expr => (expr, None),
             };
-            if !matches!(callee, Expression::Identifier(_) | Expression::StaticMemberExpression(_))
-            {
+            if !crate::class_metadata::is_reflectable_decorator(decorator) {
                 non_angular_texts.push((scope.text(source, decorator.expression.span()), false));
                 unread_spans.push(decorator.span);
                 continue;
@@ -5007,6 +5018,7 @@ fn collect_jit_class_info<'a>(
         member_decorators: std::vec::Vec::new(),
         all_class_decorator_texts,
         param_decorator_texts: std::vec::Vec::new(),
+        dropped_param_decorators: std::vec::Vec::new(),
         metadata: std::vec::Vec::new(),
         non_angular_member_decorators: std::vec::Vec::new(),
         restructure: false,
@@ -5039,12 +5051,13 @@ fn read_jit_class_members(
 ) {
     // Extract constructor parameters for ctorParameters, and the other
     // parameter decorators for the class's `__decorate`.
-    let (ctor_params, param_decorator_texts) =
+    let (ctor_params, param_decorator_texts, dropped_param_decorators) =
         extract_jit_ctor_params(source, class, string_consts, scope);
     info.ctor_params = ctor_params.filter(|params| {
         info.has_angular_decorator || params.iter().any(|p| !p.decorators.is_empty())
     });
     info.param_decorator_texts = param_decorator_texts;
+    info.dropped_param_decorators = dropped_param_decorators;
     if !info.all_class_decorator_texts.is_empty() || !info.param_decorator_texts.is_empty() {
         info.metadata = scope.metadata.map(|types| types.of_class(class)).unwrap_or_default();
     }
@@ -5698,7 +5711,7 @@ fn transform_angular_file_jit(
     // The name a namespace's export goes through when the namespace's own
     // name is shadowed in its body (see `namespace` below).
     let mut namespace_param_placeholder: Option<String> = None;
-    let mut has_angular_class = false;
+    let mut has_changed_class = false;
 
     for site in collector.classes {
         let class = site.class;
@@ -5772,13 +5785,16 @@ fn transform_angular_file_jit(
         );
 
         // Without an Angular class decorator, ngtsc leaves a class that gets
-        // neither `ctorParameters` nor `propDecorators` unchanged, and
-        // TypeScript lowers its decorators. In a file with no other class, the
-        // transform that strips the types does that.
-        let is_angular =
-            angular.is_some() || info.ctor_params.is_some() || !info.member_decorators.is_empty();
-        has_angular_class |= is_angular;
-        if !is_angular
+        // neither `ctorParameters` nor `propDecorators`, and loses no
+        // decorator, unchanged, and TypeScript lowers its decorators. In a
+        // file with no other class, the transform that strips the types does
+        // that.
+        let is_changed = angular.is_some()
+            || info.ctor_params.is_some()
+            || !info.member_decorators.is_empty()
+            || !info.dropped_param_decorators.is_empty();
+        has_changed_class |= is_changed;
+        if !is_changed
             && info.all_class_decorator_texts.is_empty()
             && info.non_angular_member_decorators.is_empty()
             && info.param_decorator_texts.is_empty()
@@ -5818,7 +5834,7 @@ fn transform_angular_file_jit(
         result.dependencies.sort();
     }
 
-    if !has_angular_class {
+    if !has_changed_class {
         // Another transform strips the types. A class here can be the base of
         // an Angular class of another file.
         let edits = inherited_constructor_edits(
