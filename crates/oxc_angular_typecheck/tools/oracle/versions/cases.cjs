@@ -465,6 +465,13 @@ await using used = all;
     files: { 'main.cts': `export const a = 1;\nexport default a;\n` },
   },
   {
+    name: 'an import for the side effects of a file that is not there',
+    changes: [],
+    hasTypeScript: true,
+    options: { compilerOptions: { noUncheckedSideEffectImports: true } },
+    files: { 'main.ts': `import './nowhere';\nimport 'nowhere';\nexport {};\n` },
+  },
+  {
     name: 'wrong options with other words in TypeScript 7',
     changes: [],
     hasTypeScript: true,

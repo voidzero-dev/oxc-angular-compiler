@@ -56,6 +56,14 @@ pub fn use_message_of(version: TypeScriptVersion, error: &mut Diagnostic) {
         return;
     }
     let text = &mut error.message.text;
+    if error.code == 2882 && version < (6, 0) {
+        error.code = 2307;
+        let words = "Cannot find module or type declarations for side-effect import of ";
+        if let Some(name) = text.strip_prefix(words).and_then(|name| name.strip_suffix('.')) {
+            *text = format!("Cannot find module {name} or its corresponding type declarations.");
+        }
+        return;
+    }
     if ERRORS_WITH_MODULE_KINDS.contains(&error.code) {
         for (since, kind) in MODULE_KINDS {
             if version < since {
