@@ -166,6 +166,8 @@ impl<'a> Visit<'a> for Lists<'_, 'a> {
 /// Whether `name` is written like that of a constant (`IMPORTS`, `sharedImports`), and not of a
 /// class. Most components import nothing but classes of other files, which are not read for this.
 fn is_constant(name: &str) -> bool {
+    // `_MatInternalFormField`, `ɵNgNoValidate`
+    let name = name.trim_start_matches(['_', 'ɵ']);
     !name.starts_with(|c: char| c.is_ascii_uppercase())
         || !name.contains(|c: char| c.is_ascii_lowercase())
 }

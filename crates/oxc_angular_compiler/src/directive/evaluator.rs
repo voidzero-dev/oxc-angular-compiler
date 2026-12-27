@@ -4774,6 +4774,11 @@ impl<'s, 'a> Evaluator<'s, 'a> {
             Value::Reference { name, kind: RefKind::Import { target: Some(target), .. } }
                 if let Some(resolver) = self.resolver() =>
             {
+                // A function of a declaration file has no body that needs its arguments, and these
+                // can name many other files (`RouterModule.forRoot(routes)`).
+                if crate::component::is_declaration_file(target.file.as_ref()) {
+                    return self.call_foreign(resolver, &name, &target, &[], &[]);
+                }
                 let args = self.arguments(call, depth, frame);
                 let origins: std::vec::Vec<_> = call
                     .arguments

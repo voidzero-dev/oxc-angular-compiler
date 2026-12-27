@@ -751,7 +751,7 @@ enum DeclaredLookup {
 }
 
 /// Whether `path` is a TypeScript declaration file: `a.d.ts`, `a.d.css.ts`.
-fn is_declaration_file(path: &Path) -> bool {
+pub(crate) fn is_declaration_file(path: &Path) -> bool {
     SourceType::from_path(path).is_ok_and(SourceType::is_typescript_definition)
 }
 

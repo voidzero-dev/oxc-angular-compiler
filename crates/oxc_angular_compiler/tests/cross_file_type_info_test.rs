@@ -1010,6 +1010,40 @@ export class B {}",
     }
 }
 
+/// The module of a call is known from the return type in the declaration file,
+/// which has no body for the routes and their components. A class of `imports`
+/// in the full mode is written as it is named, whatever it is.
+#[test]
+fn imports_of_a_routing_module_are_not_read() {
+    let router = "import * as i0 from '@angular/core';
+export declare class RouterModule {
+  static forChild(routes: object[]): i0.ModuleWithProviders<RouterModule>;
+  static ɵmod: i0.ɵɵNgModuleDeclaration<RouterModule, never, never, never>;
+}\n";
+    let page = "import { Component } from '@angular/core';
+@Component({ selector: 'p', template: '' }) export class Page {}
+@Component({ selector: 'f', template: '' }) export class _Field {}\n";
+    let module = "import { NgModule } from '@angular/core';
+import { RouterModule } from './router';
+import { Page } from './page';
+const routes = [{ path: '', component: Page }];
+@NgModule({ imports: [RouterModule.forChild(routes)] }) export class M {}";
+    let component = "import { Component } from '@angular/core';
+import { Page, _Field } from './page';
+@Component({ selector: 'c', template: '', imports: [Page, _Field] }) export class C {}";
+    for (source, read) in [(module, &["router.d.ts"][..]), (component, &[])] {
+        let files = [("router.d.ts", router), ("page.ts", page), ("a.ts", source)];
+        let result = transform(&files, &aot(CompilationMode::Full, true));
+        assert!(!result.has_errors(), "{:?}", result.diagnostics);
+        let names: Vec<_> = result
+            .dependencies
+            .iter()
+            .map(|file| std::path::Path::new(file).file_name().unwrap().to_str().unwrap())
+            .collect();
+        assert_eq!(names, read);
+    }
+}
+
 /// A `const enum` read is inlined from the file as it is now: an edit to
 /// `e.ts` between two transforms in one process is seen (also one that
 /// keeps its size), and `e.ts` is reported each time.
