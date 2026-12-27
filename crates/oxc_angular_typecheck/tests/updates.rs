@@ -1148,6 +1148,41 @@ import { NAME } from 'names';
     expect_codes(&watched.follow("only the file has it", &["src/added.ts"]), &[], &errors);
 }
 
+/// Whether code uses a deferred import can depend on what the other file declares by its name.
+#[test]
+fn follows_the_namespace_of_a_deferred_class() {
+    let main = "import { Component } from '@angular/core';
+import { A } from './a';
+// @ts-ignore
+@Component({ selector: 'app-main', template: '@defer (name a) { <app-a /> }', deferredImports: { a: [A] } })
+export class Main {}
+// @ts-ignore
+import Key = A.key;
+declare module './names' { interface I { [A.name]: 1 } }
+";
+    let a = "import { Component } from '@angular/core';
+@Component({ selector: 'app-a', template: '' }) export class A {}
+";
+    let names = "export const A = { name: 'a' } as const;\n";
+    let files = [
+        ("tsconfig.json", tsconfig_with_packages()),
+        ("src/main.ts", main.to_owned()),
+        ("src/a.ts", a.to_owned()),
+        ("src/names.ts", names.to_owned()),
+    ];
+    let files = files.each_ref().map(|(path, text)| (*path, text.as_str()));
+    let mut watched = Watched::new("deferred", &files);
+    let used = ["NG8014"];
+    watched.write("src/a.ts", format!("{a}export namespace A {{ export const key = 1; }}\n"));
+    expect_codes(&watched.follow("a namespace", &["src/a.ts"]), &used, &[]);
+    watched.write("src/a.ts", a);
+    expect_codes(&watched.follow("without it", &["src/a.ts"]), &[], &used);
+    watched.write("src/names.ts", "const A = { name: 'a' } as const;\nexport { A };\n");
+    expect_codes(&watched.follow("an alias", &["src/names.ts"]), &used, &[]);
+    watched.write("src/names.ts", names);
+    expect_codes(&watched.follow("the name itself", &["src/names.ts"]), &[], &used);
+}
+
 /// A line that is saved before it is finished. TypeScript takes any expression for the name of a
 /// module.
 #[test]

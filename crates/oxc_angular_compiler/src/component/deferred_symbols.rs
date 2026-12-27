@@ -16,7 +16,6 @@ use oxc_ast::ast::{
 use oxc_ast_visit::{Visit, walk};
 use oxc_semantic::{Scoping, SymbolFlags, SymbolId};
 use oxc_span::{GetSpan, Span};
-use oxc_str::JSStr;
 
 #[cfg(feature = "cross_file_elision")]
 use super::class_errors::is_standalone_component;
@@ -34,14 +33,26 @@ pub const KEPT_DEFERRED_IMPORT: &str = "This import contains symbols that are us
      symbols from the import are *only* used within `@Component.deferredImports` arrays and there \
      are no other references to those symbols present in this file.";
 
+/// What other files say of the names of a file, which decides whether some of its code uses an
+/// import.
+pub(super) trait OtherNames {
+    /// Whether `name`, an import, is a namespace or has one.
+    fn is_namespace(&self, name: &str) -> bool;
+
+    /// Whether the code in the file's `declare module` for `module` finds an export of that by
+    /// `name`, before an import of the file: a value, or for `for_namespace` a namespace.
+    fn is_exported(&self, module: &str, name: &str, for_namespace: bool) -> bool;
+}
+
 /// A file with components that have `deferredImports`.
 #[derive(Clone, Copy)]
-pub(super) struct DeferredSymbols<'s, 'a> {
+pub(super) struct DeferredSymbols<'s, 'o, 'a> {
     pub program: &'a Program<'a>,
     pub scoping: &'s Scoping,
     pub consts_of: ConstsOf<'s, 'a>,
     pub version: Option<AngularVersion>,
     pub implicit_standalone: bool,
+    pub others: &'o dyn OtherNames,
 }
 
 /// An import declaration with a name in `deferredImports` that has uses which no `deferredImports`
@@ -62,7 +73,7 @@ pub(super) struct UsedName<'a> {
     pub count: usize,
 }
 
-impl<'a> DeferredSymbols<'_, 'a> {
+impl<'a> DeferredSymbols<'_, '_, 'a> {
     /// The declarations that import what the `deferredImports` of the component `class` name, once
     /// for each name, and that have to stay unless the `imports` of components mark the rest.
     ///
@@ -215,17 +226,13 @@ impl<'a> DeferredSymbols<'_, 'a> {
             if (self.scoping.symbol_flags(symbol) - SymbolFlags::Import).is_value() {
                 continue;
             }
-            let name = match specifier {
-                ImportDeclarationSpecifier::ImportSpecifier(specifier) => {
-                    Some(specifier.imported.name().as_str())
-                }
-                _ => None,
-            };
             let mut uses = ImportUses {
                 scoping: self.scoping,
                 symbol,
-                module: (name == Some(local.name.as_str())).then_some(import.source.value),
-                is_class: marked.contains(&symbol),
+                others: self.others,
+                name: local.name.as_str(),
+                augmented: None,
+                is_qualifier: false,
                 counts_extends,
                 count: 0,
             };
@@ -268,11 +275,12 @@ fn identifiers<'a>(
 struct ImportUses<'s, 'a> {
     scoping: &'s Scoping,
     symbol: SymbolId,
-    /// The module of the import, if that knows it by the same name: a `declare module` for it finds
-    /// the export then.
-    module: Option<JSStr<'a>>,
-    /// Whether a component defers it. It is no namespace then, which `import B = A.b` looks for.
-    is_class: bool,
+    others: &'s dyn OtherNames,
+    name: &'a str,
+    /// The specifier of the `declare module` around the code.
+    augmented: Option<&'a str>,
+    /// Whether the code is the `A.b` of `import B = A.b`, where TypeScript looks for a namespace.
+    is_qualifier: bool,
     /// Whether `extends A` counts (since 22.1.2).
     counts_extends: bool,
     count: usize,
@@ -284,7 +292,14 @@ impl<'a> Visit<'a> for ImportUses<'_, 'a> {
             .reference_id
             .get()
             .and_then(|reference| self.scoping.get_reference(reference).symbol_id());
-        self.count += usize::from(symbol == Some(self.symbol));
+        if symbol != Some(self.symbol) {
+            return;
+        }
+        let is_other = self.is_qualifier && !self.others.is_namespace(self.name)
+            || self.augmented.is_some_and(|module| {
+                self.others.is_exported(module, self.name, self.is_qualifier)
+            });
+        self.count += usize::from(!is_other);
     }
 
     fn visit_object_property(&mut self, property: &ObjectProperty<'a>) {
@@ -320,14 +335,14 @@ impl<'a> Visit<'a> for ImportUses<'_, 'a> {
     }
 
     fn visit_ts_external_module_declaration(&mut self, module: &TSExternalModuleDeclaration<'a>) {
-        if self.module != Some(module.id.value) {
-            walk::walk_ts_external_module_declaration(self, module);
-        }
+        self.augmented = module.id.value.as_str();
+        walk::walk_ts_external_module_declaration(self, module);
+        self.augmented = None;
     }
 
     fn visit_ts_import_equals_declaration(&mut self, import: &TSImportEqualsDeclaration<'a>) {
-        if !self.is_class {
-            walk::walk_ts_import_equals_declaration(self, import);
-        }
+        self.is_qualifier = true;
+        walk::walk_ts_import_equals_declaration(self, import);
+        self.is_qualifier = false;
     }
 }

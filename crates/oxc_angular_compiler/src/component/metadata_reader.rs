@@ -24,8 +24,8 @@ use super::decorator_errors::{
     ng_module_field_errors, pipe_error, primary_decorator, service_argument_error,
     service_collision_error, strict_standalone_error, undecorated_class_error,
 };
-use super::deferred_symbols::DeferredSymbols;
 pub use super::deferred_symbols::KEPT_DEFERRED_IMPORT;
+use super::deferred_symbols::{DeferredSymbols, OtherNames};
 use super::{AngularVersion, ImportInfo, ImportMap, build_import_map};
 use crate::class_metadata::entity_path;
 use crate::diagnostics::Subject;
@@ -88,6 +88,14 @@ pub trait OtherFiles {
 
     /// What a reference is to the `transform` of an input.
     fn transform(&self, target: &ForeignRef) -> TransformFunction;
+
+    /// Whether what the file imports by a name is a namespace or has one. TypeScript also takes an
+    /// import for one that leads nowhere.
+    fn is_namespace(&self, name: &str) -> bool;
+
+    /// Whether a name in the file's `declare module` for `module` is that of a declaration that the
+    /// module exports, with a value or, for `for_namespace`, with a namespace.
+    fn is_exported(&self, module: &str, name: &str, for_namespace: bool) -> bool;
 }
 
 /// Asks [`OtherFiles`], and remembers if something is not known.
@@ -180,6 +188,16 @@ impl ImportValueResolver for Resolver<'_> {
 
     fn exports(&self, module: &ForeignRef) -> Option<Vec<(String, Option<StaticValue>)>> {
         self.ask(|files| files.exports(module))
+    }
+}
+
+impl OtherNames for Resolver<'_> {
+    fn is_namespace(&self, name: &str) -> bool {
+        self.ask(|files| Some(files.is_namespace(name))).unwrap_or(false)
+    }
+
+    fn is_exported(&self, module: &str, name: &str, for_namespace: bool) -> bool {
+        self.ask(|files| Some(files.is_exported(module, name, for_namespace))).unwrap_or(false)
     }
 }
 
@@ -380,6 +398,7 @@ pub struct FileReader<'a> {
     names: OnceCell<FileNames<'a>>,
     deferred_symbols: OnceCell<Vec<SymbolId>>,
     has_unknown: Rc<Cell<bool>>,
+    resolver: Rc<Resolver<'a>>,
 }
 
 /// The names of a whole file, which few files need.
@@ -399,11 +418,11 @@ impl<'a> FileReader<'a> {
         files: Option<Rc<dyn OtherFiles + 'a>>,
     ) -> Self {
         let has_unknown = Rc::new(Cell::new(false));
-        let resolver = Resolver { files, has_unknown: Rc::clone(&has_unknown) };
+        let resolver = Rc::new(Resolver { files, has_unknown: Rc::clone(&has_unknown) });
         let consts = collect_string_consts(allocator, program)
             .with_angular_version(options.angular_version)
             .with_local_compilation(options.is_local)
-            .with_resolver(Rc::new(resolver));
+            .with_resolver(Rc::clone(&resolver) as _);
         Self {
             allocator,
             program,
@@ -414,6 +433,7 @@ impl<'a> FileReader<'a> {
             names: OnceCell::new(),
             deferred_symbols: OnceCell::new(),
             has_unknown,
+            resolver,
         }
     }
 
@@ -626,8 +646,9 @@ impl<'a> FileReader<'a> {
         }
         analysis.fields = self.directive_fields(class, config, consts);
         if name == "Component" {
-            analysis.kept_deferred_imports = self.kept_deferred_imports(class, config, consts);
             self.has_unknown.set(false);
+            analysis.kept_deferred_imports = self.kept_deferred_imports(class, config, consts);
+            analysis.is_pending |= self.has_unknown.replace(false);
             let found = component_errors(class, consts, self.options.angular_version);
             analysis.stops_at_component = found.is_fatal;
             let errors = found.errors.iter().filter(|error| error.severity == Severity::Error);
@@ -663,6 +684,7 @@ impl<'a> FileReader<'a> {
             consts_of: &consts_of,
             version,
             implicit_standalone: version.is_none_or(|it| it.supports_implicit_standalone()),
+            others: &*self.resolver,
         };
         let classes = || declared_classes(self.program).into_iter().map(|site| site.class);
         let all = std::iter::once_with(classes).flatten();

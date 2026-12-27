@@ -22,9 +22,11 @@
 //! it, or when a class can't be read, no error depends on that class.
 
 use std::cell::OnceCell;
+#[cfg(feature = "cross_file_elision")]
+use std::path::Path;
 
 use oxc_allocator::Allocator;
-use oxc_ast::ast::{Class, ObjectExpression, Program};
+use oxc_ast::ast::{Class, ImportDeclarationSpecifier, ObjectExpression, Program, Statement};
 use oxc_diagnostics::OxcDiagnostic;
 use oxc_semantic::Scoping;
 use oxc_span::{GetSpan, Span};
@@ -38,7 +40,7 @@ use super::defer_resolver::{
     Candidate, CandidateUse, ClassUse, element_selector, order_candidates, template_selector,
     visit_pipes,
 };
-use super::deferred_symbols::{DeferredSymbols, KEPT_DEFERRED_IMPORT};
+use super::deferred_symbols::{DeferredSymbols, KEPT_DEFERRED_IMPORT, OtherNames};
 use super::metadata::AngularVersion;
 #[cfg(feature = "cross_file_elision")]
 use super::metadata::DirectiveSelector;
@@ -71,6 +73,33 @@ pub(super) struct DeferredFile<'s, 'a> {
     pub analyzer: Option<&'s CrossFileAnalyzer>,
 }
 
+/// A program that TypeScript accepts is all there is to go by.
+impl OtherNames for DeferredFile<'_, '_> {
+    /// Without a namespace, `import A = B.c` is an error.
+    fn is_namespace(&self, _: &str) -> bool {
+        true
+    }
+
+    /// The module that `name` is imported from is taken to declare it.
+    fn is_exported(&self, module: &str, name: &str, _: bool) -> bool {
+        self.program.body.iter().any(|statement| {
+            let Statement::ImportDeclaration(import) = statement else { return false };
+            let has_name = import.specifiers.iter().flatten().any(|specifier| {
+                matches!(specifier, ImportDeclarationSpecifier::ImportSpecifier(specifier)
+                    if specifier.local.name == name && specifier.imported.name() == name)
+            });
+            has_name
+                && import.source.value.as_str().is_some_and(|known| {
+                    #[cfg(feature = "cross_file_elision")]
+                    if let Some(analyzer) = self.analyzer {
+                        return analyzer.is_same_module(known, module, Path::new(self.path));
+                    }
+                    known == module
+                })
+        })
+    }
+}
+
 /// Tells how often the components of the file before this one use an import in the entries of their
 /// `imports` that only `@defer` blocks need, or may need: ngtsc doesn't count those either.
 pub(super) type EarlierMarks<'s> = &'s dyn Fn(&str) -> usize;
@@ -89,6 +118,7 @@ fn non_removable_imports<'a>(
         consts_of: file.consts_of,
         version: file.version,
         implicit_standalone: file.implicit_standalone,
+        others: file,
     };
     let classes = file.classes.iter().map(|declared| declared.class);
     let kept = symbols.kept_imports(class, classes, &OnceCell::new());

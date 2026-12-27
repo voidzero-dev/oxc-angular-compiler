@@ -39,7 +39,7 @@
 use rustc_hash::{FxHashMap, FxHashSet};
 
 use super::Project;
-use super::ambient::{Found, gives_way, is_value};
+use super::ambient::{Found, gives_way, is_namespace, is_value};
 use crate::ids::{ClassId, FileId};
 use crate::record::{
     Declaration, DeclarationKind, ExportTarget, FileRecord, Name, OwningModule, Root, StaticMember,
@@ -576,6 +576,22 @@ impl Project {
             Some(name) => self.exported(module, name, visit),
             None => Some(module),
         }
+    }
+
+    /// Whether what a file imports by a name is a namespace or has one. TypeScript also takes an import
+    /// for one that leads nowhere.
+    pub(crate) fn imports_namespace(&self, file: FileId, name: &str) -> bool {
+        let mut imports = (0..).zip(self.record(file).into_iter().flat_map(|it| &it.imports));
+        let Some((index, _)) = imports.find(|(_, import)| import.local == name) else {
+            return false;
+        };
+        let Some(symbol) = self.imported(file, index, &mut |_| {}) else { return true };
+        let mut all = std::iter::once(symbol).chain(self.merged_with(symbol, &mut |_| {}));
+        all.any(|symbol| match symbol.kind {
+            SymbolKind::Module | SymbolKind::Global(_) => true,
+            SymbolKind::Declaration(declaration) => is_namespace(declaration),
+            SymbolKind::Class(_) | SymbolKind::Member(..) => false,
+        })
     }
 
     /// Whether all of a file is what an import or `export from` with this name gets.

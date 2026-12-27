@@ -181,6 +181,10 @@ pub struct Export {
     pub name: Name,
     /// What it is.
     pub target: ExportTarget,
+    /// Whether the declaration itself has the `export`, as in `export class A`, and there is no
+    /// `export { A }` or `export default A`. In a `declare module`, TypeScript finds only these by the
+    /// name that they have in the file.
+    pub is_declaration: bool,
 }
 
 /// What an export is.

@@ -929,6 +929,15 @@ impl CrossFileAnalyzer {
         self.inner.resolve_import_source_path(import_source, import_name, from_file)
     }
 
+    /// Whether two specifiers in `from_file` lead to the same module.
+    pub(crate) fn is_same_module(&self, one: &str, other: &str, from_file: &Path) -> bool {
+        one == other
+            || from_file.parent().is_some_and(|dir| {
+                let path = |specifier| self.inner.resolve_module_spec(dir, specifier);
+                path(one).is_some_and(|one| path(other) == Some(one))
+            })
+    }
+
     /// The static value `import_name` is exported with from `import_source`,
     /// as `import_source` is written in `from_file`, following re-export
     /// chains. `None` when unresolvable — the caller keeps the opaque import

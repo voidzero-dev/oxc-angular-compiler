@@ -341,14 +341,15 @@ impl<'a> Exports<'a> {
     }
 
     fn add(&mut self, name: Name, target: ExportTarget) {
-        self.named.push(Export { name, target });
+        self.named.push(Export { name, target, is_declaration: false });
     }
 
     fn add_declaration(&mut self, declaration: &'a DeclarationNode<'a>) {
         let is_function = matches!(declaration, DeclarationNode::FunctionDeclaration(_));
         add_declared(declaration, &mut |name| {
             if self.locals.insert(name) {
-                self.add(Name::from(name), ExportTarget::Local(Name::from(name)));
+                let target = ExportTarget::Local(Name::from(name));
+                self.named.push(Export { name: Name::from(name), target, is_declaration: true });
                 if is_function {
                     self.move_last_to_functions();
                 }
@@ -375,10 +376,11 @@ impl<'a> Exports<'a> {
         };
         let exports = self.named.len();
         self.add_default("default", name.map_or("default", |id| id.name.as_str()));
-        let is_function =
-            matches!(declaration, ExportDefaultDeclarationKind::FunctionDeclaration(_));
-        if is_function && self.named.len() > exports {
-            self.move_last_to_functions();
+        if let Some(export) = self.named.get_mut(exports) {
+            export.is_declaration = true;
+            if matches!(declaration, ExportDefaultDeclarationKind::FunctionDeclaration(_)) {
+                self.move_last_to_functions();
+            }
         }
     }
 

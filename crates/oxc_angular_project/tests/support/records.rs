@@ -170,7 +170,8 @@ impl<'g> Loader<'g> {
             let Some(target) = target.as_str() else {
                 // It leads nowhere: to a name that the file does not declare.
                 let name = Name::from(exported.as_str());
-                exports.push(Export { target: ExportTarget::Local(name.clone()), name });
+                let target = ExportTarget::Local(name.clone());
+                exports.push(Export { name, target, is_declaration: true });
                 continue;
             };
             let target = match target.split_once('#') {
@@ -198,13 +199,14 @@ impl<'g> Loader<'g> {
                     module: module_of(self.golden.path(target), &mut modules),
                 },
             };
-            exports.push(Export { name: exported.as_str().into(), target });
+            exports.push(Export { name: exported.as_str().into(), target, is_declaration: true });
         }
         // Nobody imports the file by a specifier of a source file, so its exports were not recorded.
         if entry.is_none() {
             exports.extend(declarations.iter().map(|declaration| Export {
                 name: declaration.name.clone(),
                 target: ExportTarget::Local(declaration.name.clone()),
+                is_declaration: true,
             }));
         }
         // The names that a selectorless template uses are not in the lists of the recording.

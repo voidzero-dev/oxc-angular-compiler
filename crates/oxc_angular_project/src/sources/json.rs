@@ -46,8 +46,9 @@ pub fn read(text: &str, allocator: &Allocator) -> FileRecord {
     declarations.dedup_by(|a, b| a.name == b.name);
     let names = declarations.iter().map(|declaration| declaration.name.clone());
     let names = names.filter(|name| name != "default");
-    let exports = names.map(|name| Export { target: ExportTarget::Local(name.clone()), name });
-    let whole = Export { name: Name::from("default"), target: ExportTarget::File };
+    let export = |name, target| Export { name, target, is_declaration: false };
+    let exports = names.map(|name| export(name.clone(), ExportTarget::Local(name)));
+    let whole = export(Name::from("default"), ExportTarget::File);
     let start = value.as_ref().map_or(0, |value| value.span().start);
     let end = u32::try_from(text.len()).unwrap_or(start);
     FileRecord {

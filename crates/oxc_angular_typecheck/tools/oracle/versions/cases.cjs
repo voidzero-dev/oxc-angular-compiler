@@ -3347,4 +3347,68 @@ class Other { static ɵcmp = 1; constructor(name: string) {} }
       }),
     ]),
   },
+  {
+    name: 'deferredImports whose import has the name of a namespace or of another export',
+    changes: [],
+    options: { compilerOptions: { paths: { 'app/*': ['./*'] } } },
+    files: Object.fromEntries([
+      ['later.ts', LATER.replace('Later {}', 'Later { static readonly key = "a"; }')],
+      [
+        'spaces.ts',
+        LATER + 'export namespace Later { export const key = "a"; export namespace In { export const z = 1; } }\n',
+      ],
+      ['augmented.ts', LATER],
+      ['augments.ts', "import './augmented';\ndeclare module './augmented' { namespace Later { const key: 'a'; } }\n"],
+      ['barrel.ts', "export * from './spaces';\nexport { LaterPipe as Renamed } from './spaces';\n"],
+      ['only-types.ts', LATER + 'export namespace Later { export type key = 1; }\n'],
+      ['own.ts', LATER.replace('export class Later {}', 'class Later { static readonly key = "a"; }\nexport { Later };')],
+      ['main-export.ts', LATER.replace('export class Later {}', 'export default class Later { static readonly key = "a"; }')],
+      ['value.ts', 'export const Later = { key: "b" } as const;\n'],
+      ['value-in-block.ts', 'export const other = 1;\n'],
+      ['adds-value.ts', "import './value-in-block';\ndeclare module './value-in-block' { const Later: { key: 'b' }; }\n"],
+      ['type.ts', 'export interface Later { key: 1 }\n'],
+      ['named.ts', "const Value = { key: 'b' } as const;\nexport { Value as Later };\n"],
+      ['alias.ts', "namespace A { export const B = { key: 'b' } as const; }\nexport import Later = A.B;\n"],
+      ['ambient.d.ts', "declare module 'ambient' { export const Later: { key: 'b' }; }\ndeclare module 'empty' { export const other: 1; }\n"],
+      ...[
+        // `import =` looks for a namespace.
+        ["{ Later } from './spaces'", 'import Key = Later.key; export const a = Key;'],
+        ["{ Later } from './spaces'", 'export import Same = Later;'],
+        ["{ Later } from './spaces'", 'import Deep = Later.In.z; export const a = Deep;'],
+        ["{ Later } from './augmented'", 'import Key = Later.key; export const a = Key;'],
+        ["{ Later } from './barrel'", 'import Key = Later.key; export const a = Key;'],
+        ["{ Later } from './only-types'", 'import Key = Later.key; export type A = Key;'],
+        ["{ Later } from 'app/spaces'", 'import Key = Later.key; export const a = Key;'],
+        ["{ Later } from './later'", 'import Key = Later.key; export const a = Key;'],
+        ["{ Later } from './own'", 'export import Same = Later;'],
+        // A `declare module` has the exports of the module that it adds to.
+        ["{ Later } from './later'", './later.js'],
+        ["{ Later } from './later'", 'app/later'],
+        ["{ Later } from './later'", './sub/../later'],
+        ["{ Later } from 'app/later'", './later'],
+        ["{ Later } from './own'", './own'],
+        ["{ Later } from './own'", './later'],
+        ["Later from './main-export'", './main-export'],
+        ["{ Later } from './spaces'", './barrel'],
+        ["{ Later } from './later'", './value'],
+        ["{ Later } from './later'", './value-in-block'],
+        ["{ Later } from './later'", './type'],
+        ["{ Later } from './later'", './named'],
+        ["{ Later } from './later'", './alias'],
+        ["{ Later } from './later'", 'ambient'],
+        ["{ Later } from './later'", 'empty'],
+      ].flatMap(([names, code], index) => {
+        const use = code.includes(' ') ? code : `declare module '${code}' { interface I { [Later.key]: 1 } }`
+        const file = (template, field) =>
+          component(template, {
+            before: `import ${names};`,
+            metadata: ` // @ts-ignore\n  deferredImports: ${field},`,
+          }) + `// @ts-ignore\n${use}\n`
+        return [
+          [`list${index}.ts`, file('@defer { <app-later /> }', '[Later]')],
+          [`block${index}.ts`, file('@defer (name a) { <app-later /> }', '{ a: [Later] }')],
+        ]
+      }),
+    ]),
+  },
 ]

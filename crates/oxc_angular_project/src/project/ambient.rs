@@ -20,7 +20,10 @@ use rustc_hash::FxHashMap;
 use super::{ExportedSymbol, Project, Symbol, SymbolKind};
 use crate::host::{AmbientModule, DeclaringFile, GlobalDeclaration};
 use crate::ids::FileId;
-use crate::record::{Declaration, DeclarationKind, ExportTarget, ImportBinding, Name};
+use crate::record::{
+    Declaration, DeclarationKind, Export, ExportTarget, FileRecord, ImportBinding, Name,
+    merged_namespace,
+};
 use crate::reference::Owner;
 
 /// A global name.
@@ -61,6 +64,8 @@ pub(crate) enum Found<T> {
 pub(super) struct Ambient {
     /// All of them.
     declared: Vec<AmbientModule>,
+    /// Those of each file, with their names.
+    blocks: FxHashMap<FileId, Vec<(String, FileId)>>,
     /// Those with a name, each by its first block.
     modules: FxHashMap<String, FileId>,
     /// Those whose name has a `*`, with what is before and after it.
@@ -116,6 +121,10 @@ impl Project {
     fn read_ambient_modules(&self, declared: Vec<AmbientModule>) -> Ambient {
         let mut ambient = Ambient::default();
         let block = |module: &AmbientModule| self.files.block(&module.path, module.block);
+        for module in &declared {
+            let blocks = ambient.blocks.entry(self.file(&module.path)).or_default();
+            blocks.push((module.name.clone(), block(module)));
+        }
         for module in declared.iter().filter(|module| !module.is_augmentation) {
             let block = block(module);
             if let Some(&first) = ambient.modules.get(&module.name) {
@@ -270,18 +279,52 @@ impl Project {
     fn find_in_module(&self, block: FileId, name: &str) -> Option<FileId> {
         let module = self.ambient_modules().extended.get(&block).copied().unwrap_or(block);
         let mut found: Option<(FileId, &Declaration)> = None;
-        for &file in [module].iter().chain(self.extensions(module)).filter(|file| **file != block) {
-            let Some(record) = self.record(file) else { continue };
-            let is_name =
-                |target: &ExportTarget| matches!(target, ExportTarget::Local(it) if it == name);
-            if record.exports.iter().any(|it| it.name == name && is_name(&it.target))
-                && let Some(declaration) = record.declaration(name).filter(|it| is_value(it))
+        for (file, record) in self.declaring(module, name).filter(|(file, _)| *file != block) {
+            if let Some(declaration) = record.declaration(name).filter(|it| is_value(it))
                 && found.is_none_or(|(_, known)| gives_way(known, declaration))
             {
                 found = Some((file, declaration));
             }
         }
         found.map(|(file, _)| file)
+    }
+
+    /// The files and blocks of a module that declare a name and export the declaration. The text of
+    /// each block knows it by the name, also that of a default export.
+    fn declaring<'p>(
+        &'p self,
+        module: FileId,
+        name: &str,
+    ) -> impl Iterator<Item = (FileId, &'p FileRecord)> {
+        let files = std::iter::once(module).chain(self.extensions(module).iter().copied());
+        let records = files.filter_map(|file| Some((file, self.record(file)?)));
+        records.filter(move |(_, record)| {
+            let is_name = |export: &&Export| {
+                let ExportTarget::Local(declared) = &export.target else { return false };
+                export.name == name || export.name == "default" && declared == name
+            };
+            record.exports.iter().filter(is_name).any(|export| export.is_declaration)
+        })
+    }
+
+    /// Whether the text of a `declare module` in a file knows a declaration of the module by a name:
+    /// one with a value or, for `for_namespace`, with a namespace.
+    pub(crate) fn is_known_in_module(
+        &self,
+        file: FileId,
+        specifier: &str,
+        name: &str,
+        for_namespace: bool,
+    ) -> bool {
+        let ambient = self.ambient_modules();
+        let mut blocks = ambient.blocks.get(&file).into_iter().flatten();
+        let Some((_, block)) = blocks.find(|(name, _)| name == specifier) else { return false };
+        let module = ambient.extended.get(block).copied().unwrap_or(*block);
+        self.declaring(module, name).any(|(_, record)| {
+            let names = [Name::from(name), merged_namespace(name)];
+            let mut declarations = names.iter().filter_map(|name| record.declaration(name));
+            declarations.any(if for_namespace { is_namespace } else { is_value })
+        })
     }
 
     fn remember_global(&self, file: FileId, global: FileId) {
@@ -364,6 +407,8 @@ impl Project {
         if let Some(ambient) = self.ambient.get() {
             edges.extend(ambient.extensions.get(&file).into_iter().flatten());
             edges.extend(ambient.extended.get(&file));
+            // See `is_known_in_module`.
+            edges.extend(ambient.blocks.get(&file).into_iter().flatten().map(|(_, block)| block));
         }
         if self.is_block(file) {
             edges.push(self.file(self.path(file)));
@@ -406,6 +451,12 @@ pub(super) fn is_value(declaration: &Declaration) -> bool {
         DeclarationKind::Namespace(members) => members.iter().any(is_value),
         _ => true,
     }
+}
+
+/// Whether a declaration is one that `import A = B.C` can look into for `B`
+/// (`SymbolFlags.Namespace`).
+pub(super) fn is_namespace(declaration: &Declaration) -> bool {
+    matches!(declaration.kind, DeclarationKind::Namespace(_) | DeclarationKind::Enum(_))
 }
 
 /// Whether a symbol that is merged into another has the declaration of its value

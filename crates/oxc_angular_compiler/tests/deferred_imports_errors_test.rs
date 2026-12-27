@@ -130,6 +130,32 @@ fn an_import_the_file_also_uses_eagerly_is_an_error() {
     }
 }
 
+/// The class has a namespace too: without one, TypeScript has an error for `import C = A.b`.
+#[test]
+fn an_alias_of_a_member_uses_the_import() {
+    let import = "import {A} from './a';";
+    for used in ["import C = A.b;", "export import C = A.b.c;", "import C = A;"] {
+        let source =
+            format!("{}{used}\n", app(import, "deferredImports: [A]", "@defer {<a-cmp/>}"));
+        assert_eq!(errors_with(&source, &version("21.2.0")), [stays(import)], "{used}");
+    }
+}
+
+/// The names of the module come before those of the file.
+#[test]
+fn a_declare_module_has_the_class_of_its_module() {
+    let import = "import {A} from './a';";
+    let source = app(import, "deferredImports: {b: [A]}", "@defer (name b) {<a-cmp/>}");
+    let augments = |module: &str| {
+        let used = format!("declare module '{module}' {{ interface I {{ [A.key]: 1 }} }}\n");
+        errors(&format!("{source}{used}"))
+    };
+    for module in ["./a", "./a.js", "././a"] {
+        assert_eq!(augments(module), Vec::<String>::new(), "{module}");
+    }
+    assert_eq!(augments("./other"), [stays(import)]);
+}
+
 #[test]
 fn every_name_of_the_import_has_to_be_deferred() {
     let import = "import {A, B} from './a';";

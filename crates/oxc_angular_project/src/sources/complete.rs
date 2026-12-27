@@ -402,6 +402,14 @@ impl OtherFiles for ProjectFiles<'_> {
         }
     }
 
+    fn is_namespace(&self, name: &str) -> bool {
+        self.project.imports_namespace(self.file, name)
+    }
+
+    fn is_exported(&self, module: &str, name: &str, for_namespace: bool) -> bool {
+        self.project.is_known_in_module(self.file, module, name, for_namespace)
+    }
+
     fn kind(&self, target: &ForeignRef) -> Option<ForeignKind> {
         Some(match self.resolve(target)? {
             Resolved::Class(_) => ForeignKind::Class,
