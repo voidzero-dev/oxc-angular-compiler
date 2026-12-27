@@ -36,7 +36,7 @@ use super::declarations::assigned_exports;
 use super::host_bindings::computed_name;
 use super::names::{
     AliasTarget, Bound, CORE, ElementKey, Meaning, Names, ScopeId, StaticNode, add_names,
-    entity_name, path_to_binding, static_members, unknown_qualifier,
+    entity_name, is_type_parameter, path_to_binding, static_members, unknown_qualifier,
 };
 use super::values::{
     MAX_DEPTH, MAX_DEPTH_OF_CALLS, enum_member_name, expand_forward_ref, returned,
@@ -1649,6 +1649,9 @@ impl Frame<'_, '_, '_, '_> {
         context: &Context<'_>,
     ) -> Option<Explained> {
         let ty = &function.return_type.as_ref()?.type_annotation;
+        let named = |name: &TSTypeName<'_>| {
+            if is_type_parameter(function, name) { None } else { self.entity(name, context) }
+        };
         let ng_module = match ty {
             TSType::TSTypeReference(typed) => {
                 let name = &typed.type_name;
@@ -1661,7 +1664,7 @@ impl Frame<'_, '_, '_, '_> {
                     return None;
                 };
                 let TSType::TSTypeReference(ng_module) = ng_module else { return None };
-                self.entity(&ng_module.type_name, context)?
+                named(&ng_module.type_name)?
             }
             TSType::TSIntersectionType(intersection) => {
                 let literals = intersection.types.iter().filter_map(|ty| match ty {
@@ -1678,9 +1681,7 @@ impl Frame<'_, '_, '_, '_> {
                         TSType::TSTypeQuery(query) => {
                             self.entity(query.expr_name.as_ts_type_name()?, context)
                         }
-                        TSType::TSTypeReference(reference) => {
-                            self.entity(&reference.type_name, context)
-                        }
+                        TSType::TSTypeReference(reference) => named(&reference.type_name),
                         _ => None,
                     }
                 })?

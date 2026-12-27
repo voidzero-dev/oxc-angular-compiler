@@ -757,6 +757,14 @@ impl<'f, 'a> Names<'f, 'a> {
     }
 }
 
+/// Whether a name in the type of a function is that of one of its type parameters, which hide what
+/// the file declares and imports.
+pub(super) fn is_type_parameter(function: &Function<'_>, name: &TSTypeName<'_>) -> bool {
+    let TSTypeName::IdentifierReference(id) = name else { return false };
+    let parameters = function.type_parameters.iter().flat_map(|parameters| &parameters.params);
+    parameters.into_iter().any(|parameter| parameter.name.name == id.name)
+}
+
 /// The parts of `a.b`, if that is a name for TypeScript (`isEntityNameExpression`).
 pub(super) fn entity_name<'e, 'a>(
     expression: &'e Expression<'a>,

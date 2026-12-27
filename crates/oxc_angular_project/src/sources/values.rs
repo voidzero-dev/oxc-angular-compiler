@@ -29,7 +29,7 @@ use rustc_hash::{FxHashMap, FxHashSet};
 use super::declarations::parameter_type;
 use super::names::{
     AliasTarget, Bound, CORE, ElementKey, Meaning, Names, ScopeId, StaticNode, add_names,
-    path_to_binding, static_members, unknown_qualifier, unknown_root,
+    is_type_parameter, path_to_binding, static_members, unknown_qualifier, unknown_root,
 };
 use crate::operators::{self, Entries, Evaluated as _, Operand, Outcome};
 use crate::record::{
@@ -1179,6 +1179,11 @@ impl<'n, 'f, 'a> Interpreter<'n, 'f, 'a> {
         let context = Context::new(scope, place);
         let value = match self.module_type(returned, scope)? {
             ModuleType::Type(ty) => match ty {
+                TSType::TSTypeReference(reference)
+                    if is_type_parameter(function, &reference.type_name) =>
+                {
+                    None
+                }
                 TSType::TSTypeReference(reference) => self.entity(&reference.type_name, context),
                 TSType::TSImportType(import) => self.import_type(import, context),
                 _ => None,

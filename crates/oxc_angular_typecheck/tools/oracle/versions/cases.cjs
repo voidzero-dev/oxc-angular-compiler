@@ -3169,4 +3169,34 @@ declare module './own' { const ADDED = ALIAS; }
 `,
     },
   },
+  {
+    name: 'NgModules of generic functions',
+    changes: [],
+    files: {
+      'main.ts': `// @ts-nocheck
+import { ModuleWithProviders, NgModule } from '@angular/core';
+import { hiding, naming, Ui } from './ui';
+declare function own<Ui>(module: Ui): ModuleWithProviders<Ui>;
+declare function other<T>(module: T): ModuleWithProviders<Ui>;
+declare function literal<Ui>(module: Ui): ModuleWithProviders<any> & { ngModule: Ui };
+declare function query<Ui>(module: Ui): ModuleWithProviders<any> & { ngModule: typeof Ui };
+function withBody<Ui>(module: Ui): ModuleWithProviders<Ui> { return { ngModule: module }; }
+class Statics { static of<Ui>(module: Ui): ModuleWithProviders<Ui> { return null; } }
+@NgModule({ imports: [own(Ui)] }) export class A {}
+@NgModule({ imports: [other(Ui)] }) export class B {}
+@NgModule({ imports: [literal(Ui)] }) export class C {}
+@NgModule({ imports: [query(Ui)] }) export class D {}
+@NgModule({ imports: [withBody(Ui)] }) export class E {}
+@NgModule({ imports: [Statics.of(Ui)] }) export class F {}
+@NgModule({ imports: [hiding(Ui)] }) export class G {}
+@NgModule({ imports: [naming(Ui)] }) export class H {}
+`,
+      'ui.ts': `// @ts-nocheck
+import { ModuleWithProviders, NgModule } from '@angular/core';
+@NgModule({}) export class Ui {}
+export declare function hiding<Ui>(module: Ui): ModuleWithProviders<Ui>;
+export declare function naming<T>(module: T): ModuleWithProviders<Ui>;
+`,
+    },
+  },
 ]

@@ -7515,6 +7515,27 @@
      ]
     }
    ]
+ },
+ {
+  "name": "NgModules of generic functions",
+  "changes": [],
+  "tsconfig": "{\"compilerOptions\":{\"target\":\"es2022\",\"module\":\"es2022\",\"moduleResolution\":\"bundler\",\"strict\":true,\"noLib\":true,\"experimentalDecorators\":true,\"types\":[]},\"angularCompilerOptions\":{\"strictTemplates\":true},\"files\":[\"lib.d.ts\",\"main.ts\",\"ui.ts\"]}",
+  "files": [
+   ["main.ts","// @ts-nocheck\nimport { ModuleWithProviders, NgModule } from '@angular/core';\nimport { hiding, naming, Ui } from './ui';\ndeclare function own<Ui>(module: Ui): ModuleWithProviders<Ui>;\ndeclare function other<T>(module: T): ModuleWithProviders<Ui>;\ndeclare function literal<Ui>(module: Ui): ModuleWithProviders<any> & { ngModule: Ui };\ndeclare function query<Ui>(module: Ui): ModuleWithProviders<any> & { ngModule: typeof Ui };\nfunction withBody<Ui>(module: Ui): ModuleWithProviders<Ui> { return { ngModule: module }; }\nclass Statics { static of<Ui>(module: Ui): ModuleWithProviders<Ui> { return null; } }\n@NgModule({ imports: [own(Ui)] }) export class A {}\n@NgModule({ imports: [other(Ui)] }) export class B {}\n@NgModule({ imports: [literal(Ui)] }) export class C {}\n@NgModule({ imports: [query(Ui)] }) export class D {}\n@NgModule({ imports: [withBody(Ui)] }) export class E {}\n@NgModule({ imports: [Statics.of(Ui)] }) export class F {}\n@NgModule({ imports: [hiding(Ui)] }) export class G {}\n@NgModule({ imports: [naming(Ui)] }) export class H {}\n"],
+   ["ui.ts","// @ts-nocheck\nimport { ModuleWithProviders, NgModule } from '@angular/core';\n@NgModule({}) export class Ui {}\nexport declare function hiding<Ui>(module: Ui): ModuleWithProviders<Ui>;\nexport declare function naming<T>(module: T): ModuleWithProviders<Ui>;\n"]
+  ],
+  "reports": [
+    {
+     "from": "19.0.5",
+     "to": "22.3.4",
+     "diagnostics": [
+      {"code":"NG1010","category":"Error","file":"/main.ts","span":[625,9],"message":"Value at position 0 in the NgModule.imports of A is not a reference\n  Value could not be determined statically.","related":[{"code":0,"category":"Message","file":"/main.ts","span":[626,7],"message":"Unable to evaluate this expression statically."},{"code":0,"category":"Message","file":"/main.ts","span":[626,3],"message":"A value for 'own' cannot be determined statically, as it is an external declaration."}]},
+      {"code":"NG1010","category":"Error","file":"/main.ts","span":[731,13],"message":"Value at position 0 in the NgModule.imports of C is not a reference\n  Value could not be determined statically.","related":[{"code":0,"category":"Message","file":"/main.ts","span":[732,11],"message":"Unable to evaluate this expression statically."},{"code":0,"category":"Message","file":"/main.ts","span":[732,7],"message":"A value for 'literal' cannot be determined statically, as it is an external declaration."}]},
+      {"code":"NG1010","category":"Error","file":"/main.ts","span":[898,16],"message":"Value at position 0 in the NgModule.imports of F is not a reference\n  Value is of type 'null'."},
+      {"code":"NG1010","category":"Error","file":"/main.ts","span":[957,12],"message":"Value at position 0 in the NgModule.imports of G is not a reference\n  Value could not be determined statically.","related":[{"code":0,"category":"Message","file":"/main.ts","span":[958,10],"message":"Unable to evaluate this expression statically."},{"code":0,"category":"Message","file":"/main.ts","span":[958,6],"message":"A value for 'hiding' cannot be determined statically, as it is an external declaration."}]}
+     ]
+    }
+   ]
  }
 ]
 }
