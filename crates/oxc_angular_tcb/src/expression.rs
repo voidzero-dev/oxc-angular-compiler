@@ -103,10 +103,50 @@ impl Operand {
     }
 }
 
-/// Whether an expression is in parentheses as an operand of `&&` or `===`: only TypeScript puts
-/// them there, see [`Change::OperandsAsText`].
-pub(crate) fn is_wrapped_operand(ast: &AngularExpression<'_>, changes: Changes) -> bool {
-    !changes.has(Change::OperandsAsText) && Operand::of(ast, changes) == Operand::Binary
+/// How strongly the operator of an expression binds, from weak to strong. Before
+/// [`Change::OperandsAsText`], parentheses depend on it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) enum Precedence {
+    /// `??`, an assignment, and also an arrow function.
+    Lowest,
+    /// `||`.
+    Or,
+    /// `&&`.
+    And,
+    /// `===` and its kind.
+    Equality,
+    /// Everything else. This includes what is written in parentheses.
+    Other,
+}
+
+impl Precedence {
+    pub(crate) fn of(ast: &AngularExpression<'_>, changes: Changes) -> Self {
+        match without_dropped_parentheses(ast, changes) {
+            AngularExpression::Binary(ast) => match ast.operation {
+                BinaryOperator::Or => Self::Or,
+                BinaryOperator::And => Self::And,
+                BinaryOperator::Equal
+                | BinaryOperator::NotEqual
+                | BinaryOperator::StrictEqual
+                | BinaryOperator::StrictNotEqual => Self::Equality,
+                BinaryOperator::NullishCoalescing => Self::Lowest,
+                operation if operation.is_assignment() => Self::Lowest,
+                _ => Self::Other,
+            },
+            AngularExpression::ArrowFunction(_) => Self::Lowest,
+            _ => Self::Other,
+        }
+    }
+
+    /// Whether TypeScript puts an expression in parentheses to be the left operand of `operator`.
+    pub(crate) fn is_wrapped_before(self, operator: Self) -> bool {
+        self < operator
+    }
+
+    /// Whether TypeScript puts an expression in parentheses to be the right operand of `operator`.
+    pub(crate) fn is_wrapped_behind(self, operator: Self) -> bool {
+        self <= operator
+    }
 }
 
 struct TcbExprTranslator<'r, 't, 'a> {
@@ -203,10 +243,11 @@ impl<'t, 'a> TcbExprTranslator<'_, 't, 'a> {
                 self.visit_write(ast, out)
             }
             AngularExpression::Binary(ast) => {
-                let is_wrapped = matches!(
-                    ast.operation,
-                    BinaryOperator::NullishCoalescing | BinaryOperator::Power
-                );
+                let is_wrapped = self.config.changes.has(Change::OperandsAsText)
+                    && matches!(
+                        ast.operation,
+                        BinaryOperator::NullishCoalescing | BinaryOperator::Power
+                    );
                 if is_wrapped {
                     out.push('(');
                 }

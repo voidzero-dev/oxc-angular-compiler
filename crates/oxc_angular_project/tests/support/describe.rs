@@ -723,6 +723,7 @@ impl<'r> Describer<'r> {
                     }
                 }
                 ExportedSymbol::Namespace(file) => self.relative(*file).to_owned(),
+                ExportedSymbol::Global { name, .. } => format!("global {name}"),
             };
             (name.to_string(), value.into())
         });

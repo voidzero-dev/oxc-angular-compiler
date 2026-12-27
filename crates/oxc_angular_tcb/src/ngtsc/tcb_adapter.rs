@@ -33,7 +33,7 @@ use crate::oob::OutOfBandDiagnosticRecorder;
 use crate::ops::codegen::TcbExpr;
 use crate::ops::context::TcbGenericContextBehavior;
 use crate::schema::DomSchemaChecker;
-use crate::type_check_block::generate_type_check_block;
+use crate::type_check_block::{DeclaredDirectives, generate_type_check_block};
 
 /// A class whose template or host bindings are checked (`TypeCheckBlockMetadata`).
 #[derive(Clone, Copy)]
@@ -64,13 +64,20 @@ pub struct CheckedClass<'t, 'a, 'r> {
 pub struct Conversions<'t> {
     directives: Vec<OnceCell<TcbDirectiveMetadata<'t>>>,
     pipes: OnceCell<FxHashMap<&'t str, TcbPipeMetadata<'t>>>,
+    /// What [`generate_type_check_block`] returned.
+    declared: OnceCell<DeclaredDirectives>,
 }
 
 impl Conversions<'_> {
     /// For the directives of a bound target.
     pub fn of(bound_target: &R3BoundTarget<'_, '_>) -> Self {
         let directives = bound_target.directive_ids().map(|_| OnceCell::new()).collect();
-        Self { directives, pipes: OnceCell::new() }
+        Self { directives, pipes: OnceCell::new(), declared: OnceCell::new() }
+    }
+
+    /// What the block has a variable for. There is none before the block is made.
+    pub fn declared(&self) -> Option<&DeclaredDirectives> {
+        self.declared.get()
     }
 }
 
@@ -124,7 +131,7 @@ pub fn generate_adapted_type_check_block<'t, 'r: 't>(
         template_offsets: class.template_offsets,
         host_offsets: class.host_offsets,
     };
-    generate_type_check_block(
+    let declared = generate_type_check_block(
         &mut env,
         &component,
         fn_name,
@@ -133,6 +140,7 @@ pub fn generate_adapted_type_check_block<'t, 'r: 't>(
         oob_recorder,
         out,
     );
+    class.conversions.declared.get_or_init(|| declared);
     env.env.base.error.map_or(Ok(()), Err)
 }
 

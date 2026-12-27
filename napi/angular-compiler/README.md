@@ -928,9 +928,13 @@ Some code is an error in TypeScript 7 and not before, or the other way around, a
 says. Besides that:
 
 - **Texts.** Some messages of TypeScript have other words, and the members of a union or
-  the properties of an object are listed in another order. With Angular 19.0 to 20.0,
-  which repeat an error in the syntax of an expression at later ones, it is reported
-  once.
+  the properties of an object are listed in another order.
+- **Repeated and false reports.** With Angular 19.0 to 20.0, `ngc` repeats an error in the
+  syntax of an expression at later ones, and reports the extended diagnostics of a
+  `@defer` block twice. `oxc-ngc` has each once. With Angular 20.0 to 22.2, `ngc` can
+  warn that a directive with a `*` is not imported (NG8116), though it is: if the
+  component is not exported, and is in a `.mts` or `.cts` file or has something behind it
+  in its line. `oxc-ngc` does not.
 - **Options.** `target: ES5` is checked as `ES2015`, and `alwaysStrict` and
   `allowSyntheticDefaultImports` as if they were `true`. If neither of
   `esModuleInterop` and `allowSyntheticDefaultImports` is on, a call of what

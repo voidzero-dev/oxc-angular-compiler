@@ -389,12 +389,23 @@ impl<'t, 'a, 'r: 't> TypeCheckContext<'t, 'a, 'r> {
                     Op::Tcb { class, block } => {
                         let mut text =
                             self.execute_tcb(class, *block, context_file, import_manager);
-                        let is_found = services.config.changes.has(Change::LinesOfInlineBlocks)
-                            || source.text()[source.byte(end)..].starts_with(['\n', '\r']);
+                        let changes = services.config.changes;
+                        let rest = &source.text()[source.byte(end)..];
+                        let is_found = changes.has(Change::LinesOfInlineBlocks)
+                            || rest.is_empty()
+                            || rest.starts_with(['\n', '\r']);
                         if !is_found {
                             text.clear();
                         }
-                        (end, text)
+                        let pos = if changes.has(Change::InlineBlocksRightAfterClasses) {
+                            end
+                        } else if rest.is_empty() {
+                            // `MagicString` puts what comes behind the text in front of it.
+                            0
+                        } else {
+                            end + 1
+                        };
+                        (pos, text)
                     }
                     Op::TypeCtor { inputs, coerced_input_fields, .. } => {
                         let mut env = ReferenceEmitEnvironment {

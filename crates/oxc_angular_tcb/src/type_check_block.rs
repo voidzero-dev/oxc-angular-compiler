@@ -1,5 +1,10 @@
 //! Ported from `@angular/compiler`, `src/typecheck/type_check_block.ts`.
 
+use oxc_angular_binder::changes::Change;
+use oxc_angular_binder::nodes::NodeKey;
+use oxc_angular_binder::t2_api::DirectiveId;
+use rustc_hash::FxHashSet;
+
 use crate::api::{TcbComponentMetadata, TcbEnvironment, TcbTypeCheckBlockMetadata};
 use crate::host_bindings::create_host_bindings_block_guard;
 use crate::oob::OutOfBandDiagnosticRecorder;
@@ -7,6 +12,9 @@ use crate::ops::codegen::push_statements_block;
 use crate::ops::context::Context;
 use crate::ops::scope::Scope;
 use crate::schema::DomSchemaChecker;
+
+/// Directives of nodes that a type-check block has a variable for.
+pub type DeclaredDirectives = FxHashSet<(NodeKey, DirectiveId)>;
 
 /// Given a component and metadata, compose a "type check block" function, and append it to `out`.
 ///
@@ -22,6 +30,9 @@ use crate::schema::DomSchemaChecker;
 /// ngtsc converts the directives of a host element (`target.host.directives`) before it calls
 /// this, in `adaptTypeCheckBlockMetadata`. The caller has to do that with
 /// [`TcbEnvironment::directive`], since it can add imports.
+///
+/// Returns the directives that the block has a variable for, if the version of Angular looks for
+/// these in it.
 pub fn generate_type_check_block<'t>(
     env: &mut dyn TcbEnvironment<'t>,
     component: &TcbComponentMetadata<'t>,
@@ -30,7 +41,7 @@ pub fn generate_type_check_block<'t>(
     dom_schema_checker: &mut dyn DomSchemaChecker,
     oob_recorder: &mut dyn OutOfBandDiagnosticRecorder,
     out: &mut String,
-) {
+) -> DeclaredDirectives {
     let tcb = &mut Context::new(env, dom_schema_checker, oob_recorder, meta);
     let ctx_raw_type = tcb.env.reference_tcb_value(&component.reference);
 
@@ -68,6 +79,10 @@ pub fn generate_type_check_block<'t>(
         out.push('\n');
     }
     out.push('}');
+    if tcb.config.changes.has(Change::DirectivesOfTemplates) {
+        return DeclaredDirectives::default();
+    }
+    Scope::declared_directives(tcb)
 }
 
 /// Appends type parameters or arguments in angle brackets, if there are any.

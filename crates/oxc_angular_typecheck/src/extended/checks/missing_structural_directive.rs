@@ -5,7 +5,7 @@
 use oxc_angular_binder::changes::Change;
 use oxc_angular_binder::t2_api::DirectiveOwner;
 
-use super::missing_control_flow_directive::name_and_span;
+use super::missing_control_flow_directive::{directives_of_symbol, name_and_span};
 use crate::extended::api::{TemplateContext, VisitedNode};
 
 /// The set of known control flow directives, that `missing_control_flow_directive` covers.
@@ -37,13 +37,16 @@ pub fn visit_node(ctx: &mut TemplateContext<'_, '_, '_>, node: VisitedNode<'_, '
     // directive's selector would match the attribute [foo].
     let bound = ctx.template.bound;
     let attribute = format!("[{name}]");
-    let has_structural_directive =
-        bound.get_directives_of_node(DirectiveOwner::Template(node)).into_iter().flatten().any(
-            |&id| {
-                !is_fixed || bound.directive(id).selector.is_some_and(|it| it.contains(&attribute))
-            },
-        );
-    if has_structural_directive {
+    let of_symbol;
+    let directives = if ctx.changes.has(Change::DirectivesOfTemplates) {
+        bound.get_directives_of_node(DirectiveOwner::Template(node)).unwrap_or_default()
+    } else {
+        of_symbol = directives_of_symbol(ctx.template, node);
+        &of_symbol
+    };
+    let is_match =
+        |&id| !is_fixed || bound.directive(id).selector.is_some_and(|it| it.contains(&attribute));
+    if directives.iter().any(is_match) {
         return;
     }
     ctx.report(ctx.template.offsets.moved_span(span), &format!(

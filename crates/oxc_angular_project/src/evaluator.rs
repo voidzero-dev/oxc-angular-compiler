@@ -825,7 +825,8 @@ impl<'p> Evaluator<'p> {
                 };
             }
             SymbolKind::Declaration(declaration) => declaration,
-            SymbolKind::Member(..) | SymbolKind::Global(_) => return Resolved::Dynamic(None),
+            SymbolKind::Global(name) => return global(file, name),
+            SymbolKind::Member(..) => return Resolved::Dynamic(None),
         };
         let reference = |function| {
             Resolved::Declaration(Box::new(DeclarationReference {
@@ -1146,11 +1147,11 @@ impl<'p> Evaluator<'p> {
 }
 
 /// Something that a library of TypeScript declares, or that nobody knows.
-fn global<'p>(file: FileId, name: &Name) -> Resolved<'p> {
+fn global<'p>(file: FileId, name: &str) -> Resolved<'p> {
     Resolved::Declaration(Box::new(DeclarationReference {
         is_global: true,
         is_variable: true,
-        ..DeclarationReference::to(file, name.clone(), Owner::Ambient)
+        ..DeclarationReference::to(file, Name::from(name), Owner::Ambient)
     }))
 }
 

@@ -89,6 +89,28 @@ fn a_field_can_be_an_export_of_a_spread_namespace() {
     assert!(wrong.is_empty(), "{wrong}");
 }
 
+/// `export default NAME` has the value of a global name, like `export const other = NAME`.
+#[test]
+fn a_global_name_can_be_a_default_export() {
+    let error = "a.ts: 1010 `value` selector must be a string";
+    let component = "@Component({selector: value, template: ''}) export class A {}\n";
+    for (import, value, expected) in [
+        ("import value from './b';", "", Some(error)),
+        ("import def from './b';", "const value = def ? 'a-a' : 1;", None),
+        ("import {def} from './c';", "const value = def ? 'a-a' : 1;", None),
+        ("import * as ns from './b';", "const value = ns.default ? 'a-a' : 1;", None),
+        ("import {other as def} from './b';", "const value = def ? 'a-a' : 1;", None),
+    ] {
+        let text = format!("{import}\n{value}\n{component}");
+        let files = [
+            ("a.ts", &*text),
+            ("b.ts", "export default Infinity;\nexport const other = Infinity;\n"),
+            ("c.ts", "export {default as def} from './b';\n"),
+        ];
+        assert_eq!(errors(&files), Vec::from_iter(expected), "{text}");
+    }
+}
+
 /// A list that has another one twice, and so on, is not known if it gets too large: the memory is
 /// not enough for it. ngc takes all that it can get.
 #[test]

@@ -667,6 +667,12 @@ impl AngularVersion {
         self.is_at_least_22_2_next(5)
     }
 
+    /// Check if a syntax error in a `host` property is reported at its string,
+    /// not at all of `host` (v19.0.1+, `angular/angular@4e9244990a`).
+    pub fn reports_host_errors_at_strings(&self) -> bool {
+        self.cmp_release(&Self::new(19, 0, 1)).is_ge()
+    }
+
     /// Check if the error for a pipe in a `host` property has the position of
     /// the text where the one in the expression belongs, and `undefined` where
     /// the position belongs (before v20.1.0-next.3).

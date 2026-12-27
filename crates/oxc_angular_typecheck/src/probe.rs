@@ -10,6 +10,7 @@
 //! of a file are decided together, by the checker that has just checked the blocks: one walk over
 //! a block finds the nodes for all its questions.
 
+use oxc_angular_binder::changes::{Change, Changes};
 use oxc_angular_binder::offsets::SourceRange;
 use rustc_hash::FxHashMap;
 use tsrs_ast::{Kind, Node, SourceFile, Symbol, SymbolFlags, is_function_declaration};
@@ -40,6 +41,8 @@ pub enum SymbolQuery {
     Variable(SourceRange),
     /// A `@let`, by its span.
     LetDeclaration(SourceRange),
+    /// An element with a `*directive`. It has a symbol if there is a block. Its place is not known.
+    Template,
 }
 
 /// How the node of an expression is found.
@@ -230,6 +233,7 @@ impl Block {
                 let node = self.first(span, |node| node.kind() == Kind::VariableDeclaration)?;
                 node.initializer().is_some().then(|| self.local_variable(node))?
             }
+            SymbolQuery::Template => Some(SymbolLocation { position: 0, type_range: None }),
         }
     }
 
@@ -422,6 +426,7 @@ fn is_signal_symbol(symbol: P<Symbol>) -> bool {
 fn find_type_check_blocks<'i>(
     file: P<SourceFile>,
     ids: impl Iterator<Item = &'i str>,
+    changes: Changes,
 ) -> FxHashMap<&'i str, P<Node>> {
     fn visit(
         node: P<Node>,
@@ -447,7 +452,7 @@ fn find_type_check_blocks<'i>(
         visit(statement, file, &mut blocks, false);
     }
     // In case the TCB we're looking for is nested (which is not common).
-    if blocks.values().any(Option::is_none) {
+    if changes.has(Change::NestedBlocks) && blocks.values().any(Option::is_none) {
         visit(file.as_node(), file, &mut blocks, true);
     }
     blocks.into_iter().filter_map(|(id, block)| Some((id, block?))).collect()
@@ -471,6 +476,7 @@ impl Candidate {
                 SymbolQuery::Expression { span, .. }
                 | SymbolQuery::Variable(span)
                 | SymbolQuery::LetDeclaration(span) => (span, None),
+                SymbolQuery::Template => continue,
             };
             spans.extend(
                 [Some(span), name_span].iter().flatten().map(|span| (span.start, span.end)),
@@ -488,6 +494,7 @@ pub(crate) fn decide(
     checker: &mut Checker,
     files: &[P<SourceFile>],
     candidates: &[Candidate],
+    changes: Changes,
 ) -> Vec<TemplateFinding> {
     // The candidates of a class are next to each other, so its questions are collected at once.
     let mut spans: FxHashMap<&str, Vec<(u32, u32)>> = FxHashMap::default();
@@ -497,7 +504,7 @@ pub(crate) fn decide(
     let mut blocks: FxHashMap<&str, Block> = FxHashMap::default();
     for &file in files {
         let missing = spans.keys().copied().filter(|id| !blocks.contains_key(id));
-        let found = find_type_check_blocks(file, missing);
+        let found = find_type_check_blocks(file, missing, changes);
         blocks
             .extend(found.into_iter().map(|(id, block)| (id, Block::new(block, file, &spans[id]))));
         if blocks.len() == spans.len() {

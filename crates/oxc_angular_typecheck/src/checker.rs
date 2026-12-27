@@ -248,8 +248,9 @@ impl Session {
             if is_check_file {
                 let source = file.inline_source.as_ref().and_then(|_| self.file(&file.source.name));
                 let nodes: Vec<P<SourceFile>> = std::iter::once(node).chain(source).collect();
-                found.semantics = decide(checker, &nodes, &file.semantics);
-                found.extended = decide(checker, &nodes, &file.extended);
+                let changes = self.changes();
+                found.semantics = decide(checker, &nodes, &file.semantics, changes);
+                found.extended = decide(checker, &nodes, &file.extended, changes);
             }
             found
         });

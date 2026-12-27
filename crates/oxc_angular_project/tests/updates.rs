@@ -7,7 +7,7 @@ use std::fs;
 use std::path::Path;
 use std::sync::{Arc, PoisonError, RwLock};
 
-use oxc_angular_project::host::Host;
+use oxc_angular_project::host::{GlobalDeclaration, GlobalName, Host};
 use oxc_angular_project::ids::FileId;
 use oxc_angular_project::options::Options;
 use oxc_angular_project::project::{Dependencies, Project};
@@ -52,6 +52,14 @@ impl Host for Memory {
         };
         let name = names.into_iter().find(|name| texts.contains_key(name))?;
         Some(format!("{ROOT}{name}"))
+    }
+
+    fn global_name(&self, name: &str) -> GlobalName {
+        let declaration = match name {
+            "Infinity" => GlobalDeclaration::Library,
+            _ => GlobalDeclaration::Unknown,
+        };
+        GlobalName { declaration, namespaces: Vec::new() }
     }
 }
 

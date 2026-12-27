@@ -773,18 +773,24 @@ impl Frame<'_, '_, '_, '_> {
                     Found::Nowhere => return nowhere(),
                     Found::Library | Found::Unknown => {}
                 }
-                let Some(global) = project.host().global(name) else { return nowhere() };
-                let file = project.file(&global.path);
-                Explained::Reference(Reference {
-                    name: Some(name.to_owned()),
-                    node: Node { file, range: global.declaration },
-                    identifier: Node { file, range: global.name },
-                    target: if global.is_namespace { Target::Node } else { Target::Other },
-                    named_by: Vec::new(),
-                    owner: None,
-                })
+                self.global(name).unwrap_or_else(nowhere)
             }
         }
+    }
+
+    /// Something that a library of TypeScript declares.
+    fn global(&self, name: &str) -> Option<Explained> {
+        let project = self.explainer.project;
+        let global = project.host().global(name)?;
+        let file = project.file(&global.path);
+        Some(Explained::Reference(Reference {
+            name: Some(name.to_owned()),
+            node: Node { file, range: global.declaration },
+            identifier: Node { file, range: global.name },
+            target: if global.is_namespace { Target::Node } else { Target::Other },
+            named_by: Vec::new(),
+            owner: None,
+        }))
     }
 
     /// A declaration of this file without a value.
@@ -895,7 +901,8 @@ impl Frame<'_, '_, '_, '_> {
             }
             SymbolKind::Class(class) => Some(self.class(class, owner)),
             SymbolKind::Declaration(declaration) => self.declaration(file, declaration, owner),
-            SymbolKind::Member(..) | SymbolKind::Global(_) => None,
+            SymbolKind::Global(name) => self.global(name),
+            SymbolKind::Member(..) => None,
         }
     }
 
