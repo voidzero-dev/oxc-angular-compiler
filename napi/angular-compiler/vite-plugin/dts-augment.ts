@@ -26,6 +26,7 @@ import {
 } from '#binding'
 import type * as TS from 'typescript'
 
+import { deepReexportsWarning } from './utils/angular-options.js'
 import { installedAngularVersion, parseAngularVersion } from './utils/angular-version.js'
 import { isFileSystemCaseSensitive } from './utils/case-sensitive.js'
 import {
@@ -36,6 +37,7 @@ import {
   matchDtsSources,
   type DtsClassDeclaration,
 } from './utils/dts.js'
+import { readAngularCompilerOptions } from './utils/tsconfig.js'
 
 export type { AngularVersion } from '#binding'
 
@@ -107,7 +109,7 @@ export interface AugmentDeclarationsResult {
   /**
    * Imported names in the lists of an NgModule that could not be read. The declaration file lists
    * each as one class: when it is a list, an application does not get the classes in it, and has
-   * no error for that.
+   * no error for that. And, for the `tsconfig`, `generateDeepReexports`, which is not supported.
    */
   warnings: { file: string; message: string }[]
 }
@@ -205,6 +207,8 @@ export async function augmentDeclarations(
     throw new Error('augmentDeclarations: pass `tsconfig`, or `declarationDir` and `sources`.')
   }
 
+  const deepReexports = tsconfig && deepReexportsWarning(readAngularCompilerOptions(tsconfig) ?? {})
+  if (tsconfig && deepReexports) result.warnings.push({ file: tsconfig, message: deepReexports })
   for (const target of targets) {
     await augmentTarget(target, context, result)
   }

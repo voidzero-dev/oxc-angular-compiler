@@ -721,7 +721,7 @@ impl<'a> ReadList<'_, 'a> {
 
 /// Whether `value` is what a function whose type is `ModuleWithProviders` gives.
 fn is_typed_module(value: &Value<'_>) -> bool {
-    matches!(value, Value::Reference { kind: RefKind::TypedModule, .. })
+    matches!(value, Value::Reference { kind: RefKind::TypedModule(_), .. })
 }
 
 /// Whether `value` is imported from one of Angular's own packages.

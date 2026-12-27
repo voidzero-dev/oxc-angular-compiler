@@ -490,8 +490,23 @@ pub(super) fn capitalized(kind: &str) -> &'static str {
     }
 }
 
-/// NG2005 for each class of this file in the providers `expr` that has a
-/// constructor with parameters but no Angular decorator, so no `ɵfac`
+/// The name of `class` when it can't be a provider: it has a constructor with
+/// parameters but no Angular decorator, so no `ɵfac`.
+pub(super) fn uninjectable_name<'a>(
+    class: &'a Class<'a>,
+    consts: &StringConsts<'a>,
+) -> Option<&'a str> {
+    let name = class.id.as_ref()?.name.as_str();
+    (takes_arguments(class) && !registers_injectable(class, consts)).then_some(name)
+}
+
+/// Whether `class` has a constructor of its own with parameters.
+pub(super) fn takes_arguments(class: &Class<'_>) -> bool {
+    find_constructor(class)
+        .is_some_and(|ctor| !ctor.value.params.items.is_empty() || ctor.value.params.rest.is_some())
+}
+
+/// NG2005 for each class in the providers `expr` that can't be one
 /// (`resolveProvidersRequiringFactory` and `getProviderDiagnostics`).
 pub(super) fn provider_errors<'a>(
     expr: &'a Expression<'a>,
@@ -521,29 +536,36 @@ pub(super) fn provider_errors<'a>(
 
         fn check_provider(&mut self, value: &Value<'a>, written: Option<&'a Expression<'a>>) {
             let (class, written) = match value {
-                Value::Reference { kind: RefKind::Class(class), .. } => (*class, written),
+                Value::Reference { kind, .. } => (kind, written),
                 value => match value.prop("useClass") {
                     Some(use_class) if value.prop("deps").is_none() => match &use_class.value {
-                        Value::Reference { kind: RefKind::Class(class), .. } => {
+                        Value::Reference { kind, .. } => {
                             // Written here, or in a constant this names.
                             let is_literal = written.is_some_and(|expr| {
                                 matches!(expr, Expression::ObjectExpression(_))
                             });
-                            (*class, use_class.expr.filter(|_| is_literal))
+                            (kind, use_class.expr.filter(|_| is_literal))
                         }
                         _ => return,
                     },
                     _ => return,
                 },
             };
-            let has_params = find_constructor(class).is_some_and(|ctor| {
-                !ctor.value.params.items.is_empty() || ctor.value.params.rest.is_some()
-            });
-            let Some(id) = &class.id else { return };
-            if !has_params || registers_injectable(class, self.consts) {
-                return;
-            }
-            let name = id.name;
+            let (name, declaration) = match class {
+                RefKind::Class(class) => match uninjectable_name(class, self.consts) {
+                    Some(name) => (name.to_string(), Some(class_node_span(class, self.consts))),
+                    None => return,
+                },
+                #[cfg(feature = "cross_file_elision")]
+                RefKind::Import { target: Some(target), .. } => {
+                    let resolver = self.consts.resolver();
+                    match resolver.and_then(|resolver| resolver.uninjectable_class(target)) {
+                        Some(name) => (name, None),
+                        None => return,
+                    }
+                }
+                _ => return,
+            };
             let message = format!(
                 "The class '{name}' cannot be created via dependency injection, as it does not \
                  have an Angular decorator. This will result in an error at runtime.\n\nEither add \
@@ -551,17 +573,15 @@ pub(super) fn provider_errors<'a>(
                  as a provider with 'useFactory')."
             );
             let origin = written.and_then(|written| reference_origin(written, self.consts));
-            self.errors.push(
-                ng_error(ErrorCode::UndecoratedProvider, message)
-                    .with_label(origin.unwrap_or(self.providers))
-                    .and_label(
-                        class_node_span(class, self.consts)
-                            .label(format!("'{name}' is declared here.")),
-                    ),
-            );
+            let error = ng_error(ErrorCode::UndecoratedProvider, message)
+                .with_label(origin.unwrap_or(self.providers));
+            self.errors.push(match declaration {
+                Some(span) => error.and_label(span.label(format!("'{name}' is declared here."))),
+                None => error,
+            });
         }
     }
-    let evaluator = Evaluator::this_file(consts).without_forward_refs();
+    let evaluator = Evaluator::new(consts);
     let value = evaluator.evaluate(expr);
     if !matches!(value, Value::Array(_)) {
         return std::vec::Vec::new();

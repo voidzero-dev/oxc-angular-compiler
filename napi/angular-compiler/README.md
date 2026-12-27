@@ -148,9 +148,8 @@ whole program ([Type Checking](#type-checking)):
 - NG6002 and NG6003 for an NgModule that imports or exports itself through other files;
 - NG6004 (an NgModule exports a component, directive or pipe that it neither declares nor
   imports);
-- the `RangeError` above for a list in `schemas`, `providers`, `viewProviders` or
-  `animations`, and for one inside of the list that a component `imports`
-  (`imports: [LIST]`, but not `imports: LIST`).
+- the `RangeError` above for a list in `schemas` or `animations`, and for one inside of
+  the list that a component `imports` (`imports: [LIST]`, but not `imports: LIST`).
 
 #### Component Metadata Extraction
 
@@ -332,7 +331,11 @@ interface TransformOptions {
   importHelpers?: boolean
   // TypeScript's option, for JIT mode, whose output is JavaScript: false runs the
   // field initializers after the parameter properties are assigned (default: the
-  // tsconfig's value where other files are read, else true)
+  // tsconfig's value where other files are read, else true). For AOT output, false
+  // adds the constructor that tsc gives a derived class with fields. With
+  // `emitDecoratorMetadata`, a component, directive, pipe or NgModule that another
+  // package's decorator is on, too, then gets an empty `design:paramtypes`, which
+  // tsc does not write
   useDefineForClassFields?: boolean
   // TypeScript's `experimentalDecorators`. When `false`, JIT mode and classes with `jit: true` keep
   // the decorators of other packages, for TypeScript to lower (default: the tsconfig's, else true)
@@ -351,7 +354,8 @@ interface TransformOptions {
   resolveImportedValues?: boolean
   baseDir?: string
   // Used where other files are read: `paths`, `baseUrl`, `customConditions`,
-  // `lib`, and for the classes of JIT mode `emitDecoratorMetadata`
+  // `lib`, and `emitDecoratorMetadata` for the classes of JIT mode and the
+  // constructors that `useDefineForClassFields: false` adds
   tsconfigPath?: string
   // The absolute path of a file that is read -> of the one to read instead
   fileReplacements?: Record<string, string>
@@ -731,6 +735,14 @@ What `imports` names has to be readable from its source or declaration file.
 Oxc warns about an entry that it can't read, and lists it as one directive. The
 types of an NgModule list an imported name that can't be read as one class, and
 leave out any other entry that can't be, with a warning, too.
+The same goes for what an imported NgModule exports: without it, a component
+does not find the directives and pipes of its template.
+
+`generateDeepReexports` of the `angularCompilerOptions` is not supported, with a warning.
+Apps that import from the entry of the library don't need it. ngtsc writes the
+components, directives and pipes that an NgModule exports as private exports into the
+NgModule's file, for apps that import the NgModule from that file. Without it, their build
+says that the class is not exported from there: export the classes in that file.
 
 The plugin does **not** generate the base `.d.ts` itself — a declaration
 generator must write them. Like ngtsc, the plugin then adds to each

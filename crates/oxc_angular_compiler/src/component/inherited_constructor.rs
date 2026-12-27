@@ -27,6 +27,7 @@ use oxc_ast::builder::AstBuilder;
 use oxc_ast_visit::{Visit, VisitMut, walk, walk_mut};
 use oxc_span::SPAN;
 
+use crate::directive::{StringConsts, find_angular_class_decorator, is_angular_core_decorator};
 use crate::optimizer::Edit;
 
 /// Whether `class` needs a constructor for its fields, which it inherits.
@@ -106,14 +107,22 @@ fn delegating_constructor<'a>(ast: &AstBuilder<'a>) -> ClassElement<'a> {
 }
 
 /// The edits that write the constructors into the source of `program`, whose
-/// classes another transform lowers.
-pub(super) fn inherited_constructor_edits(program: &Program<'_>) -> Vec<Edit> {
-    struct Constructors {
+/// classes another transform lowers. It lists a constructor that is there as
+/// `design:paramtypes` of a class that keeps a decorator, with
+/// `emitDecoratorMetadata`: then `metadata_consts` are the program's.
+pub(super) fn inherited_constructor_edits(
+    program: &Program<'_>,
+    metadata_consts: Option<&StringConsts<'_>>,
+) -> Vec<Edit> {
+    struct Constructors<'c, 's> {
         edits: Vec<Edit>,
+        metadata_consts: Option<&'c StringConsts<'s>>,
     }
-    impl<'a> Visit<'a> for Constructors {
+    impl<'a> Visit<'a> for Constructors<'_, '_> {
         fn visit_class(&mut self, class: &Class<'a>) {
-            if inherits_constructor_with_fields(class) {
+            if inherits_constructor_with_fields(class)
+                && !self.metadata_consts.is_some_and(|consts| is_for_another_package(class, consts))
+            {
                 let text = " constructor() { super(...arguments); }".to_string();
                 // Before a decorator that is removed there.
                 self.edits.push(Edit::insert(class.body.span.start + 1, text).with_priority(1));
@@ -124,7 +133,23 @@ pub(super) fn inherited_constructor_edits(program: &Program<'_>) -> Vec<Edit> {
         // Its text is removed, or moved as it is.
         fn visit_decorator(&mut self, _: &Decorator<'a>) {}
     }
-    let mut constructors = Constructors { edits: Vec::new() };
+    let mut constructors = Constructors { edits: Vec::new(), metadata_consts };
     constructors.visit_program(program);
     constructors.edits
+}
+
+/// Whether the constructor of `class` is for another package: its decorator's
+/// metadata lists it, and an empty list hides the one of the base class from
+/// that package's dependency injection. TypeScript writes no list for a
+/// constructor that it adds. An Angular class that `TestBed` can compile again,
+/// or that has `jit: true`, needs the text all the same: Angular looks at it
+/// before any metadata.
+///
+/// Without the text, a class derived from this one that Angular compiles in the
+/// browser gets no dependencies through it.
+fn is_for_another_package(class: &Class<'_>, consts: &StringConsts<'_>) -> bool {
+    let is_angular =
+        |name: &&str| find_angular_class_decorator(&class.decorators, name, consts).is_some();
+    class.decorators.iter().any(|decorator| !is_angular_core_decorator(decorator, Some(consts)))
+        && !["Component", "Directive", "Pipe", "NgModule"].iter().any(is_angular)
 }

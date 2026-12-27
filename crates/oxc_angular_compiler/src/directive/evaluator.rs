@@ -51,6 +51,7 @@ use crate::class_metadata::LocalDecls;
 use crate::diagnostics::{ErrorCode, FatalError};
 #[cfg(feature = "cross_file_elision")]
 use crate::ng_module::module_with_providers::OutsideCall;
+use crate::ng_module::module_with_providers::{has_module_type, typed_module};
 use crate::output::emitter::format_number_like_js;
 use crate::r3::CORE;
 use crate::util::lone_surrogate::{encode_utf16, js_str_to_str};
@@ -1847,8 +1848,9 @@ pub(crate) enum RefKind<'a> {
         is_spread: bool,
     },
     /// What a function gives whose type says that it's a `ModuleWithProviders`,
-    /// in a list where ngtsc reads that (see [`Evaluator::reads_modules`]).
-    TypedModule,
+    /// in a list where ngtsc reads that (see [`Evaluator::reads_modules`]),
+    /// with the reference to its NgModule when that's a class.
+    TypedModule(Option<Box<Value<'a>>>),
     /// A static getter or setter, or a static property without an
     /// initializer: the span of its declaration and of its name.
     StaticMember(Span, Span),
@@ -2107,7 +2109,7 @@ pub enum StaticValue {
         is_spread: bool,
     },
     /// See [`RefKind::TypedModule`].
-    TypedModule,
+    TypedModule(Option<std::sync::Arc<ForeignRef>>),
     /// A value that needs itself (see [`Evaluator::is_circular`]): never a part of another one.
     Circular,
 }
@@ -2229,7 +2231,12 @@ impl StaticValue {
             Value::Reference { kind: RefKind::Unknown { is_spread, .. }, .. } => {
                 Self::Unknown { is_spread: *is_spread }
             }
-            Value::Reference { kind: RefKind::TypedModule, .. } => Self::TypedModule,
+            Value::Reference { kind: RefKind::TypedModule(module), .. } => {
+                Self::TypedModule(module.as_deref().and_then(|module| match part(module) {
+                    Self::Reference(target) => Some(target),
+                    _ => None,
+                }))
+            }
             Value::Reference { name, kind: RefKind::Global }
                 if es_global_function_param(name).is_none() =>
             {
@@ -2321,7 +2328,9 @@ impl StaticValue {
         match self {
             Self::Array(items) => items.iter_mut().for_each(|item| item.set_owner(owner)),
             Self::Object(props) => props.iter_mut().for_each(|(_, value)| value.set_owner(owner)),
-            Self::Reference(target) | Self::Forward(target) if target.owner.is_none() => {
+            Self::Reference(target) | Self::Forward(target) | Self::TypedModule(Some(target))
+                if target.owner.is_none() =>
+            {
                 std::sync::Arc::make_mut(target).owner = Some(owner.to_string());
             }
             _ => {}
@@ -2370,10 +2379,14 @@ impl StaticValue {
             Self::Forward(target) if calls.forward_refs => Value::Forward(Box::new(
                 Self::Reference(std::sync::Arc::clone(target)).to_value(name, calls),
             )),
-            Self::TypedModule if calls.modules => {
-                Value::Reference { name: name.into(), kind: RefKind::TypedModule }
+            Self::TypedModule(module) if calls.modules => {
+                let module = module.as_ref().map(|target| {
+                    let class = Self::Reference(std::sync::Arc::clone(target));
+                    Box::new(class.to_value(name, calls))
+                });
+                Value::Reference { name: name.into(), kind: RefKind::TypedModule(module) }
             }
-            Self::Dynamic | Self::Forward(_) | Self::TypedModule => Value::Dynamic,
+            Self::Dynamic | Self::Forward(_) | Self::TypedModule(_) => Value::Dynamic,
             Self::Global(name) => Value::Reference { name: name.clone(), kind: RefKind::Global },
             Self::Unknown { is_spread } => Value::unknown(name, Unread::Import, *is_spread),
             Self::Function(Some(function)) => Value::ForeignFunction(function.clone()),
@@ -2535,6 +2548,14 @@ pub(crate) trait ImportValueResolver {
     ) -> bool {
         let _ = (target, walk);
         false
+    }
+
+    /// The name of the class `target` when it can't be a provider: it has a
+    /// constructor with parameters, and no Angular decorator. `None` for a
+    /// compiled one, which ngtsc doesn't check.
+    fn uninjectable_class(&self, target: &ForeignRef) -> Option<String> {
+        let _ = target;
+        None
     }
 
     /// What the class or function `target` is to an input `transform`. `None`
@@ -2870,7 +2891,7 @@ impl<'a> Value<'a> {
             _ if self.is_dynamic() || self.is_computed_unread() => {
                 "(not statically analyzable)".into()
             }
-            Value::Reference { kind: RefKind::TypedModule, .. } => "unknown".into(),
+            Value::Reference { kind: RefKind::TypedModule(_), .. } => "unknown".into(),
             Value::Reference { name, .. } => {
                 self.foreign_name(name).unwrap_or("(anonymous)").to_string()
             }
@@ -2892,7 +2913,7 @@ impl<'a> Value<'a> {
             _ if self.is_dynamic() || self.is_computed_unread() => {
                 " Value could not be determined statically.".into()
             }
-            Value::Reference { kind: RefKind::TypedModule, .. } => {
+            Value::Reference { kind: RefKind::TypedModule(_), .. } => {
                 " Value is of type 'unknown'.".into()
             }
             Value::Reference { name, .. } if !self.is_foreign_module() => {
@@ -2991,7 +3012,7 @@ impl<'a> Value<'a> {
             | RefKind::Global
             | RefKind::Ambient
             | RefKind::Unknown { .. }
-            | RefKind::TypedModule => None,
+            | RefKind::TypedModule(_) => None,
         }
     }
 
@@ -5254,11 +5275,38 @@ impl<'s, 'a> Evaluator<'s, 'a> {
         if self.calls.modules
             && !self.is_circular()
             && let function = self.consts.scope().first_declaration(name, function)
-            && crate::ng_module::module_with_providers::has_module_type(function, self.consts)
+            && has_module_type(function, self.consts)
         {
-            return Value::Reference { name: name.into(), kind: RefKind::TypedModule };
+            let is_own = |module: &TSTypeName<'_>| {
+                let parameters = function.type_parameters.iter().flat_map(|types| &types.params);
+                matches!(module, TSTypeName::IdentifierReference(id)
+                    if parameters.clone().any(|parameter| parameter.name.name == id.name))
+            };
+            let module = typed_module(function).filter(|module| !is_own(module));
+            let module = module.and_then(|module| {
+                let frame = Frame::at(self.consts.scope().block_of(function));
+                let module = self.type_name(module, &frame);
+                matches!(
+                    module,
+                    Value::Reference { kind: RefKind::Class(_) | RefKind::Import { .. }, .. }
+                )
+                .then(|| Box::new(module))
+            });
+            return Value::Reference { name: name.into(), kind: RefKind::TypedModule(module) };
         }
         Value::Dynamic
+    }
+
+    /// The value of the name `name` of a type, read as an expression (`typeNodeToValueExpr`).
+    fn type_name(&self, name: &TSTypeName<'a>, frame: &Frame<'a>) -> Value<'a> {
+        match name {
+            TSTypeName::IdentifierReference(id) => self.identifier(id.name.as_str(), 0, frame),
+            TSTypeName::QualifiedName(name) => {
+                let object = self.type_name(&name.left, frame);
+                self.member(object, Key::Str(&name.right.name), 0)
+            }
+            TSTypeName::ThisExpression(_) => Value::Dynamic,
+        }
     }
 
     /// What `function`, whose body returns `result`, returns for `args` (see

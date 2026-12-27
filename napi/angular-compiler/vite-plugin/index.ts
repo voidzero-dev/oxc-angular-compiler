@@ -63,7 +63,7 @@ import {
 } from './angular-native-decorators-plugin.js'
 import { hasVitestPlugin, serverEnvironmentPlugin } from './angular-server-plugin.js'
 import { createStampFile, ssrManifestPlugin } from './angular-ssr-manifest-plugin.js'
-import { angularOptionErrors } from './utils/angular-options.js'
+import { angularOptionErrors, deepReexportsWarning } from './utils/angular-options.js'
 import { installedAngularVersion } from './utils/angular-version.js'
 import { isFileSystemCaseSensitive } from './utils/case-sensitive.js'
 import { styleTargets } from './utils/css-target.js'
@@ -2352,6 +2352,14 @@ function pluginsOfBuild(options: PluginOptions, shared: SharedState): Plugin[] {
         .join('\n\n')
       if (config.command !== 'serve') throw new Error(message)
       logger.error(`[@oxc-angular/vite] ${message}`)
+    }
+
+    const deepReexports = deepReexportsWarning(fromTsconfig)
+    if (deepReexports && compilationMode === 'partial' && config.command !== 'serve') {
+      logger.warn(
+        `[@oxc-angular/vite] ${name} sets angularCompilerOptions.generateDeepReexports to true. ` +
+          deepReexports,
+      )
     }
 
     const used: Record<(typeof TSCONFIG_OPTIONS)[number], boolean | string> = {

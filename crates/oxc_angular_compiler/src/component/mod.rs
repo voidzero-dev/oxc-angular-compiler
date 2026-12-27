@@ -39,6 +39,7 @@ pub use source_locations::cook_literal;
 mod transform;
 #[cfg(feature = "cross_file_elision")]
 pub(crate) mod tsconfig_lib;
+mod type_keys;
 #[cfg(feature = "cross_file_elision")]
 mod value_types;
 

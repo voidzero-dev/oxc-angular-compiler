@@ -1,8 +1,8 @@
 //! Which expressions the optimizer may take as free of side effects.
 
 use oxc_ast::ast::{
-    ArrayExpressionElement, Class, ClassElement, Expression, ObjectMethodKind, ObjectPropertyKind,
-    PropertyKey,
+    ArrayExpressionElement, Class, ClassElement, Comment, Expression, ObjectMethodKind,
+    ObjectPropertyKind, PropertyKey,
 };
 
 /// The Angular CLI's `isPure`: literals, identifiers, and operators, member reads, arrays and
@@ -114,25 +114,41 @@ pub(super) fn is_pure_member_key(expr: &Expression<'_>) -> bool {
     }
 }
 
-/// The comment that ends right before the byte offset `position`, whitespace aside.
-fn comment_before(source: &str, position: u32) -> Option<&str> {
-    let before = source[..position as usize].trim_end();
-    let body = before.strip_suffix("*/")?;
-    Some(&body[body.rfind("/*")? + 2..])
+/// The text of a file, and its comments. The CLI looks for a comment in the text, where a string or
+/// code between two comments can look like one.
+#[derive(Clone, Copy)]
+pub(super) struct SourceText<'s> {
+    pub(super) text: &'s str,
+    /// In source order.
+    pub(super) comments: &'s [Comment],
 }
 
-/// Whether a `/* @__PURE__ */` or `/* #__PURE__ */` comment is right before `position`.
-pub(super) fn has_pure_comment(source: &str, position: u32) -> bool {
-    comment_before(source, position)
-        .is_some_and(|comment| comment.contains("@__PURE__") || comment.contains("#__PURE__"))
+impl<'s> SourceText<'s> {
+    /// The block comments right before the byte offset `position`, the last one first.
+    fn comments_before(self, position: u32) -> impl Iterator<Item = &'s str> {
+        let before = self.comments.partition_point(|comment| comment.span.end <= position);
+        let mut end = position;
+        self.comments[..before].iter().rev().map_while(move |comment| {
+            let gap = &self.text[comment.span.end as usize..end as usize];
+            end = comment.span.start;
+            (comment.is_block() && gap.trim().is_empty())
+                .then(|| comment.span.source_text(self.text))
+        })
+    }
+
+    /// Whether a `/* @__PURE__ */` or `/* #__PURE__ */` comment is right before `position`.
+    pub(super) fn has_pure_comment(self, position: u32) -> bool {
+        self.comments_before(position).next().is_some_and(is_pure_comment)
+    }
+
+    /// Whether the value at `position` is marked as pure for a static member, by one of the
+    /// comments before it: as for a call, or with `/* @pureOrBreakMyCode */`.
+    pub(super) fn has_static_pure_comment(self, position: u32) -> bool {
+        self.comments_before(position)
+            .any(|comment| is_pure_comment(comment) || comment.contains("@pureOrBreakMyCode"))
+    }
 }
 
-/// Whether the value at `position` is marked as pure for a static member: [`has_pure_comment`],
-/// or `/* @pureOrBreakMyCode */`.
-pub(super) fn has_static_pure_comment(source: &str, position: u32) -> bool {
-    comment_before(source, position).is_some_and(|comment| {
-        comment.contains("@__PURE__")
-            || comment.contains("#__PURE__")
-            || comment.contains("@pureOrBreakMyCode")
-    })
+fn is_pure_comment(comment: &str) -> bool {
+    comment.contains("@__PURE__") || comment.contains("#__PURE__")
 }

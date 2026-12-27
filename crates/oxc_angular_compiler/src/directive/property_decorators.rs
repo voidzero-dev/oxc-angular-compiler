@@ -58,7 +58,8 @@ const MEMBER_DECORATORS: &[&str] = &[
 
 /// Angular's class decorators, which make a class compiled. (`@Service` is
 /// matched on its own, see `find_service_decorator`.)
-const CLASS_DECORATORS: &[&str] = &["Component", "Directive", "Pipe", "Injectable", "NgModule"];
+pub(crate) const CLASS_DECORATORS: &[&str] =
+    &["Component", "Directive", "Pipe", "Injectable", "NgModule"];
 
 /// Which of Angular's decorators `names` `decorator` is: `@X`, `@X()`, ...
 /// With the file `consts` was collected from, only one imported from

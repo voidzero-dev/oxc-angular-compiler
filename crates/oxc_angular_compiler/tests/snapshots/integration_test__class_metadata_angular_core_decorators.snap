@@ -11,10 +11,8 @@ const TOKEN = 'token';
 class Dep {}
 
 export class TestComponent {
-    @Component()
     componentMember: any;
 
-    @Inject(TOKEN)
     knownMember: any;
 
     @ForeignInject(TOKEN)

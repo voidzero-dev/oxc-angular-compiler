@@ -1370,7 +1370,8 @@ export class Parent {
 }
 
 #[test]
-fn computed_type_key_keeps_import_eager() {
+fn computed_key_in_a_type_keeps_import_lazy() {
+    // ngtsc's `DeferredSymbolTracker` looks into no type.
     let dir = TempDir::new().unwrap();
     lazy_cmp(&dir);
     let result = transform(
@@ -1390,8 +1391,8 @@ export class Parent {
 "#,
     );
     let code = &result.code;
-    assert!(code.contains("import { LazyCmp }"), "{code}");
-    assert_eager(code, "./lazy");
+    assert!(!code.contains("import { LazyCmp }"), "{code}");
+    assert_lazy(code, "./lazy", "LazyCmp");
 }
 
 // ---------------------------------------------------------------------------
@@ -1486,38 +1487,136 @@ export class Parent {}
     assert_lazy(&result.code, "./lazy", "LazyCmp");
 }
 
+/// The file of a class with `decorator`, and the consts that it reads.
+fn decorated(decorator: &str) -> String {
+    format!(
+        r"
+import {{ Component, Directive, Pipe }} from '@angular/core';
+import {{ IMPORTED }} from './shared';
+
+const PREFIX = 'c-', SELECTOR = 'c-c', NAME = 'c', selector = SELECTOR, STANDALONE = true;
+const SHARED = {{ preserveWhitespaces: true, selector: 'c-d' }};
+enum Selectors {{ C = 'c-c' }}
+
+{decorator}
+export class C {{ transform() {{}} }}
+"
+    )
+}
+
+/// The dependency function of `@defer { <content> }` in a component that
+/// imports the class with `decorator`: from another file, then from its own.
+#[track_caller]
+fn deps_fns_for(decorator: &str, content: &str) -> [Option<String>; 2] {
+    let dir = TempDir::new().unwrap();
+    create_test_file(dir.path(), "app/shared.ts", "export const IMPORTED = 'c-c';");
+    create_test_file(dir.path(), "app/dep.ts", &decorated(decorator));
+    let component = format!(
+        "@Component({{ selector: 'a-a', imports: [C], template: '@defer {{ {content} }}' }})\nexport class A {{}}\n"
+    );
+    let import = "import { Component } from '@angular/core';\nimport { C } from './dep';\n";
+    [format!("{import}{component}"), format!("{}{component}", decorated(decorator))].map(|source| {
+        let code = compact(&transform(&dir, &source).code);
+        let (_, rest) = code.split_once("constA_Defer_1_DepsFn=()=>")?;
+        let (deps, _) = rest.split_once(';')?;
+        Some(deps.replace("/*@ts-ignore*/", ""))
+    })
+}
+
+/// ngtsc evaluates `selector`, `name` and `standalone`, and reads the object
+/// of the decorator as `reflectObjectLiteral` does.
 #[test]
-fn computed_selector_key_stays_eager() {
-    // The computed `[S]` key overrides `selector` with `app-b`, which is
-    // used eagerly.
+fn class_with_an_evaluated_selector_is_lazy_loaded() {
+    for (decorator, content) in [
+        ("@Component({ selector: SELECTOR, template: '' })", "<c-c />"),
+        ("@Component({ selector: IMPORTED, template: '' })", "<c-c />"),
+        ("@Component({ selector: PREFIX + 'c', template: '' })", "<c-c />"),
+        ("@Component({ selector: `c-c`, template: '' })", "<c-c />"),
+        ("@Component({ selector: `${PREFIX}c`, template: '' })", "<c-c />"),
+        ("@Component({ selector: 'c-c' as const, template: '' })", "<c-c />"),
+        ("@Component({ selector: ('c-c'), template: '' })", "<c-c />"),
+        ("@Component({ 'selector': 'c-c', template: '' })", "<c-c />"),
+        ("@Component({ selector, template: '' })", "<c-c />"),
+        ("@Component({ selector: 'c-c', template: '' } as any)", "<c-c />"),
+        ("@Component(({ selector: 'c-c', template: '' }))", "<c-c />"),
+        ("@Component({ ...SHARED, selector: 'c-c', template: '' })", "<c-c />"),
+        ("@Component({ selector: 'c-c', template: '', ...SHARED })", "<c-c />"),
+        ("@Component({ selector: 'c-c', ['selector']: 'c-d', template: '' })", "<c-c />"),
+        ("@Component({ selector: 'c-c', template: '', standalone: !false })", "<c-c />"),
+        ("@Component({ selector: 'c-c', template: '', standalone: STANDALONE })", "<c-c />"),
+        ("@Component({ template: '' })", "<ng-component />"),
+        ("@Component({ selector: '', template: '' })", "<ng-component />"),
+        ("@Directive({ selector: SELECTOR })", "<c-c></c-c>"),
+        ("@Directive({ selector: `[${PREFIX}c]` } as any)", "<p c-c></p>"),
+        ("@Pipe({ name: NAME })", "{{ 1 | c }}"),
+        ("@Pipe({ name: 'c', standalone: STANDALONE } as any)", "{{ 1 | c }}"),
+    ] {
+        assert_eq!(
+            deps_fns_for(decorator, content),
+            [Some("[import(\"./dep\").then((m)=>m.C)]".to_string()), Some("[C]".to_string())],
+            "{decorator}"
+        );
+    }
+}
+
+/// An empty `selector` is none, and the partial declaration lists the class by
+/// the default one.
+#[test]
+fn partial_declaration_lists_a_component_with_an_empty_selector() {
     let dir = TempDir::new().unwrap();
     create_test_file(
         dir.path(),
-        "app/lazy.ts",
-        r#"
-import { Component } from '@angular/core';
-
-const S = 'selector';
-
-@Component({ selector: 'app-a', [S]: 'app-b', template: 'lazy' })
-export class LazyCmp {}
-"#,
+        "app/dep.ts",
+        "import { Component } from '@angular/core';\n@Component({ selector: '', template: '' })\nexport class C {}",
     );
+    let result = transform_with(
+        &dir,
+        r"
+import { Component } from '@angular/core';
+import { C } from './dep';
+@Component({ selector: 'a-a', imports: [C], template: '<ng-component /> @defer { <ng-component /> }' })
+export class A {}
+",
+        &partial_options(),
+    );
+    let code = compact(&result.code);
+    let listed = r#"dependencies:[{kind:"component",type:C,selector:"ng-component"}],deferBlockDependencies:[()=>[C]]"#;
+    assert!(code.contains(listed), "{code}");
+}
+
+/// Neither do these for ngtsc, which mostly has an error for them.
+#[test]
+fn class_with_another_selector_is_not_lazy_loaded() {
+    for (decorator, content) in [
+        ("@Component({ ['selector']: 'c-c', template: '' })", "<c-c />"),
+        ("@Component({ ...{ selector: 'c-c' }, template: '' })", "<c-c />"),
+        ("@Component({ selector: 'c-d', template: '' })", "<c-c />"),
+        ("@Component({ selector: PREFIX + 'd', template: '' })", "<c-c />"),
+        ("@Directive({})", "<ng-component />"),
+    ] {
+        assert_eq!(deps_fns_for(decorator, content), [None, None], "{decorator}");
+    }
+}
+
+/// The file that a selector is read from is watched.
+#[test]
+fn file_of_an_imported_selector_is_a_dependency() {
+    let dir = TempDir::new().unwrap();
+    create_test_file(dir.path(), "app/shared.ts", "export const IMPORTED = 'c-c';");
+    let decorator = "@Component({ selector: IMPORTED, template: '' })";
+    create_test_file(dir.path(), "app/dep.ts", &decorated(decorator));
     let result = transform(
         &dir,
-        r#"
+        r"
 import { Component } from '@angular/core';
-import { LazyCmp } from './lazy';
-
-@Component({
-    selector: 'app-parent',
-    imports: [LazyCmp],
-    template: '<app-b/> @defer { <app-a/> }',
-})
-export class Parent {}
-"#,
+import { C } from './dep';
+@Component({ selector: 'a-a', imports: [C], template: '@defer { <c-c /> }' })
+export class A {}
+",
     );
-    assert_eager(&result.code, "./lazy");
+    for file in ["app/dep.ts", "app/shared.ts"] {
+        assert!(lists(&result.dependencies, &dir, file), "{file}: {:?}", result.dependencies);
+    }
 }
 
 // --- Per-block dependency functions: ngc's full compilation gives each

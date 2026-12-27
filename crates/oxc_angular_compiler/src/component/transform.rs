@@ -243,7 +243,8 @@ pub struct TransformOptions {
     /// parsed is ignored. With `cross_file_elision` or
     /// `resolve_imported_values`, its `lib` and `target` also tell whether
     /// `Iterator` has a value (es2025, esnext), and its
-    /// `emitDecoratorMetadata` applies to the classes lowered for JIT.
+    /// `emitDecoratorMetadata` applies to the classes lowered for JIT and to
+    /// the constructors of [`Self::use_define_for_class_fields`].
     #[cfg(feature = "cross_file_elision")]
     pub tsconfig_path: Option<std::path::PathBuf>,
 
@@ -487,6 +488,8 @@ pub struct TransformOptions {
     /// is TypeScript: the transform that strips the types lowers its fields. For
     /// it, a derived class with fields gets the constructor `tsc` writes, by
     /// which Angular knows that the dependencies are those of the base class.
+    /// With `emitDecoratorMetadata`, a class that is only for another package's
+    /// decorator gets none: it would have a `design:paramtypes` of its own.
     ///
     /// Default: `None`, the value in the tsconfig (`tsconfig_path`) where
     /// `cross_file_elision` or `resolve_imported_values` reads other files
@@ -1403,6 +1406,67 @@ fn find_last_import_end(program_body: &[Statement<'_>]) -> Option<usize> {
     last_import_end.map(|pos| pos as usize)
 }
 
+/// Where the code goes that is added below the imports of a file.
+struct AfterImports {
+    position: u32,
+    /// Whether the code would be on the line of the last import, which has no
+    /// `;`, or in the comment behind it.
+    needs_line_break: bool,
+}
+
+impl AfterImports {
+    /// Below the line of the last import, which ends at `import_end`: the
+    /// comments behind an import stay with it, as TypeScript prints them.
+    /// The position is in none of the `import_edits`, which can remove the
+    /// line breaks after an import too.
+    #[expect(clippy::cast_possible_truncation, reason = "a source is under 4 GiB")]
+    fn new(source: &str, import_end: Option<usize>, import_edits: &[Edit]) -> Self {
+        let Some(import_end) = import_end else {
+            return Self { position: 0, needs_line_break: false };
+        };
+        let past_blank = |at: usize| {
+            let rest = &source[at..];
+            at + rest.len() - rest.trim_start_matches([' ', '\t']).len()
+        };
+        let first = past_blank(import_end);
+        let mut position = first;
+        let needs_line_break = loop {
+            let rest = &source[position..];
+            let mut chars = rest.chars();
+            if rest.is_empty() {
+                break position > first || !source[..import_end].ends_with(';');
+            } else if let Some(ch @ ('\n' | '\r' | '\u{2028}' | '\u{2029}')) = chars.next() {
+                let is_pair = ch == '\r' && chars.next() == Some('\n');
+                position += ch.len_utf8() + usize::from(is_pair);
+                break false;
+            } else if rest.starts_with("//") {
+                position += rest.find(['\n', '\r', '\u{2028}', '\u{2029}']).unwrap_or(rest.len());
+            } else if let Some(comment) = rest.strip_prefix("/*") {
+                position += comment.find("*/").map_or(rest.len(), |end| end + 4);
+                position = past_blank(position);
+            } else {
+                // Another statement on the line: a comment ahead of it is its own.
+                position = first;
+                break !source[..import_end].ends_with(';');
+            }
+        };
+        let mut position = position as u32;
+        // The edits are in ascending order, and none is in another.
+        for edit in import_edits {
+            if edit.start < position && edit.end > position {
+                position = edit.end;
+            }
+        }
+        Self { position, needs_line_break }
+    }
+
+    /// The edit that writes `code` there.
+    fn insert(&self, code: String) -> Edit {
+        let needs_line_break = self.needs_line_break && !code.is_empty();
+        Edit::insert(self.position, if needs_line_break { format!("\n{code}") } else { code })
+    }
+}
+
 /// Emits code of a class that has nothing from a template.
 struct ClassEmitter(JsEmitter);
 
@@ -1565,8 +1629,6 @@ struct JitClassInfo {
     is_exported: bool,
     /// Whether the class is export default.
     is_default_export: bool,
-    /// Whether the class is abstract.
-    is_abstract: bool,
     /// Constructor parameter info for ctorParameters; `None` when the class
     /// has no constructor implementation.
     ctor_params: Option<std::vec::Vec<JitCtorParam>>,
@@ -3610,7 +3672,8 @@ fn build_ctor_parameters_text(params: Option<&[JitCtorParam]>) -> Option<String>
 /// - `templateUrl: './path'` → `template: __NG_CLI_RESOURCE__N`
 /// - `styles`, `styleUrl` and `styleUrls` → one `styles: [__NG_CLI_RESOURCE__N, ...]` at the end,
 ///   the inline styles first. Each string is an import, so that a build tool can preprocess it;
-///   other elements stay as written.
+///   other elements stay as written. Without any style there is no `styles`, which would win over
+///   the one of a spread.
 ///
 /// `consts` and `allocator` enable folding the same identifier and template-
 /// literal interpolation shapes as the AOT metadata extraction path (e.g.
@@ -3662,6 +3725,9 @@ fn build_jit_decorator_text<'a>(
         resource_imports.push((import_name.clone(), specifier));
         import_name
     };
+    let as_written = |element: &oxc_ast::ast::ArrayExpressionElement<'a>| {
+        signal_debug_name::source_text(source, element.span()).into_owned()
+    };
     let mut inline_styles = std::vec::Vec::new();
     let mut external_styles = std::vec::Vec::new();
     // Indices of the properties that go into the one `styles`
@@ -3681,7 +3747,7 @@ fn build_jit_decorator_text<'a>(
                     // Resolve the URL the way AOT extraction reads it (the
                     // const folder, then the partial evaluator) so JIT and AOT
                     // accept the same metadata shapes.
-                    if let Some(url) = resolve(&prop.value) {
+                    if let Some(url) = resolve(&prop.value).filter(|url| !url.is_empty()) {
                         let import_name =
                             import_resource(format!("angular:jit:template:file;{}", url.as_str()));
 
@@ -3703,10 +3769,7 @@ fn build_jit_decorator_text<'a>(
                                 Some(css) => {
                                     inline_styles.push(import_resource(jit_inline_style(css)));
                                 }
-                                None => inline_styles.push(
-                                    signal_debug_name::source_text(source, elem.span())
-                                        .into_owned(),
-                                ),
+                                None => inline_styles.push(as_written(elem)),
                             }
                         }
                         style_properties.push(index);
@@ -3727,16 +3790,13 @@ fn build_jit_decorator_text<'a>(
                     // resolver so `${DIR}/a.css`-style entries are accepted.
                     if let Expression::ArrayExpression(arr) = &prop.value {
                         for elem in &arr.elements {
-                            // ArrayExpressionElement variants that can hold a
-                            // value expression all carry one — funnel them
-                            // through `as_expression()` and let the resolver
-                            // decide which shapes fold.
-                            let Some(elem_expr) = elem.as_expression() else { continue };
-                            if let Some(url) = resolve(elem_expr) {
-                                external_styles.push(import_resource(format!(
+                            match elem.as_expression().and_then(resolve) {
+                                Some(url) if url.is_empty() => {}
+                                Some(url) => external_styles.push(import_resource(format!(
                                     "angular:jit:style:file;{}",
                                     url.as_str()
-                                )));
+                                ))),
+                                None => external_styles.push(as_written(elem)),
                             }
                         }
                         style_properties.push(index);
@@ -3750,6 +3810,7 @@ fn build_jit_decorator_text<'a>(
     // Leave out the style properties, and end the object with the one `styles`. At the end it
     // also wins over the `styles` of a spread, as in the CLI's output.
     if !style_properties.is_empty() {
+        inline_styles.append(&mut external_styles);
         let last = config_obj.properties.len() - 1;
         let start_of = |index: usize| config_obj.properties[index].span().start as usize;
         // A signal `debugName` edit inside a property that goes would edit what is not there.
@@ -3761,13 +3822,29 @@ fn build_jit_decorator_text<'a>(
                 edits.push((range.start, start_of(index + 1) - expr_start, String::new()));
             }
         }
-        inline_styles.append(&mut external_styles);
         let styles = format!("styles: [{}]", inline_styles.join(", "));
         let last_end = config_obj.properties[last].span().end as usize - expr_start;
-        if style_properties.last() == Some(&last) {
+        let has_styles = !inline_styles.is_empty();
+        if style_properties.last() != Some(&last) {
+            if has_styles {
+                edits.push((last_end, last_end, format!(", {styles}")));
+            }
+        } else if has_styles {
             edits.push((start_of(last) - expr_start, last_end, styles));
         } else {
-            edits.push((last_end, last_end, format!(", {styles}")));
+            // With the comma before it, as there can be one after it.
+            let kept = (0..last).rfind(|index| !style_properties.contains(index));
+            let (start, end) = match kept {
+                Some(kept) => {
+                    (config_obj.properties[kept].span().end as usize - expr_start, last_end)
+                }
+                None => {
+                    let object = config_obj.span.shrink(1);
+                    (object.start as usize - expr_start, object.end as usize - expr_start)
+                }
+            };
+            edits.retain(|(edit_start, ..)| !(start..end).contains(edit_start));
+            edits.push((start, end, String::new()));
         }
     }
 
@@ -3855,6 +3932,9 @@ struct JitCompilerOptions {
 /// Without `use_define`, class fields become assignments (see
 /// [`TransformOptions::use_define_for_class_fields`]).
 ///
+/// `is_valueless` tells whether the other file of an import without a use as a value shows none for
+/// it.
+///
 /// `diagnostics` takes what the transformer can't compile (`export let` in a
 /// `namespace`), at its place in `code`. Its output is wrong then.
 #[allow(clippy::too_many_arguments)]
@@ -3865,6 +3945,7 @@ fn strip_typescript<'a>(
     sourcemap: bool,
     namespace_param_placeholder: Option<&str>,
     imported_enum_reads: Option<&super::ambient_enum_reads::ImportedEnumReads>,
+    is_valueless: impl Fn(&str) -> bool,
     compiler_options: &JitCompilerOptions,
     diagnostics: &mut std::vec::Vec<OxcDiagnostic>,
 ) -> (String, Option<SourceMap<'a>>) {
@@ -3998,6 +4079,15 @@ fn strip_typescript<'a>(
     let ast = oxc_ast::builder::AstBuilder::new(allocator);
     if super::merged_namespaces::read_through_namespaces(&mut program, &scoping, ast) {
         scoping = build_scoping(&program);
+    }
+
+    // The transformer drops an import that only the computed key of a type names. TypeScript, for
+    // which that is a use as a value, keeps it.
+    for (local, key) in super::type_keys::imports_in_type_keys(&program, &scoping) {
+        if key.is_value && !is_valueless(local.as_str()) {
+            *scoping.get_reference_mut(key.reference).flags_mut() =
+                oxc_syntax::reference::ReferenceFlags::Read;
+        }
     }
 
     let ts_options = oxc_transformer::TypeScriptOptions {
@@ -4892,7 +4982,6 @@ fn collect_jit_class_info<'a>(
         class_body_end: class.body.span.end,
         is_exported,
         is_default_export,
-        is_abstract: class.r#abstract,
         ctor_params: None,
         member_decorators: std::vec::Vec::new(),
         all_class_decorator_texts,
@@ -4955,6 +5044,10 @@ fn read_jit_class_members(
     );
 }
 
+/// What goes behind a class comes ahead of all that goes to the next statement,
+/// which can start right there.
+const AFTER_CLASS_PRIORITY: i32 = 30;
+
 /// Generate the text edits that downlevel one class to JIT output:
 /// decorator removal, `export class X` → `let X = class X` restructuring,
 /// `ctorParameters`/`propDecorators` statics, member/class `__decorate` calls,
@@ -4976,38 +5069,14 @@ fn jit_class_edits(
     edits: &mut std::vec::Vec<Edit>,
 ) {
     // Remove ALL class-level decorators (including @ and trailing whitespace)
-    for decorator_span in &jit_info.all_class_decorator_spans {
-        let mut end = decorator_span.end as usize;
-        let bytes = source.as_bytes();
-        while end < bytes.len() {
-            let c = bytes[end];
-            if c == b' ' || c == b'\t' || c == b'\n' || c == b'\r' {
-                end += 1;
-            } else {
-                break;
-            }
-        }
-        edits.push(Edit::delete(decorator_span.start, end as u32));
-    }
+    remove_decorators(source, jit_info.all_class_decorator_spans.iter().copied(), edits);
 
     // Remove ALL member decorators and constructor param decorators
     {
         let mut decorator_spans: std::vec::Vec<Span> = std::vec::Vec::new();
         super::decorator::collect_all_constructor_decorator_spans(class, &mut decorator_spans);
         super::decorator::collect_all_member_decorator_spans(class, &mut decorator_spans);
-        for span in &decorator_spans {
-            let mut end = span.end as usize;
-            let bytes = source.as_bytes();
-            while end < bytes.len() {
-                let c = bytes[end];
-                if c == b' ' || c == b'\t' || c == b'\n' || c == b'\r' {
-                    end += 1;
-                } else {
-                    break;
-                }
-            }
-            edits.push(Edit::delete(span.start, end as u32));
-        }
+        remove_decorators(source, decorator_spans, edits);
     }
 
     // Extra (Ivy) statics, then ctorParameters and propDecorators, which go
@@ -5022,6 +5091,7 @@ fn jit_class_edits(
     if let Some(prop_text) = build_prop_decorators_text(&jit_info.member_decorators) {
         class_statics.push_str(&format!("\n{};", prop_text));
     }
+    separate_members(source, class, |_| true, !class_statics.is_empty(), edits);
 
     // Class restructuring: `export class X` → `let X = class X`. `class_start`
     // includes the decorators (their deletes begin there), so the replace ends
@@ -5062,26 +5132,12 @@ fn jit_class_edits(
         edits.extend(reads.map(|read| Edit::replace(read.start, read.end, alias.name.clone())));
     }
 
-    // For abstract classes, strip the `abstract` keyword — class expressions
-    // can't be abstract. Searching past the decorators matters: `class_start`
-    // is the first decorator's `@`, so a raw `find("class")` could land inside
-    // a decorator's own text (e.g. `@my.class(...)`).
-    if jit_info.restructure && jit_info.is_abstract {
-        let search_from = jit_info
-            .all_class_decorator_spans
-            .iter()
-            .map(|span| span.end as usize)
-            .max()
-            .unwrap_or(jit_info.class_start as usize);
-        if let Some(offset) = source[search_from..].find("abstract")
-            && let Some(class_offset) = source[search_from..].find("class")
-            && offset < class_offset
-        {
-            edits.push(Edit::delete(
-                (search_from + offset) as u32,
-                (search_from + offset + "abstract".len()) as u32,
-            ));
-        }
+    // For abstract classes, strip the `abstract` keyword: class expressions
+    // can't be abstract.
+    if jit_info.restructure
+        && let Some(keyword) = abstract_keyword(source, class)
+    {
+        edits.push(Edit::delete(keyword.start, keyword.end));
     }
 
     if !class_statics.is_empty() {
@@ -5178,7 +5234,114 @@ fn jit_class_edits(
     }
 
     if after_class != "\n" {
-        edits.push(Edit::insert(jit_info.class_body_end, after_class));
+        let insert = Edit::insert(jit_info.class_body_end, after_class);
+        edits.push(insert.with_priority(AFTER_CLASS_PRIORITY));
+    }
+}
+
+/// Removes the decorators at `spans`, with the blanks behind them. The `@` and
+/// the `)` of a decorator end the words next to it, so none of them has to be
+/// there: a blank takes the place of `@Component()` in `export@Component()class`.
+fn remove_decorators(
+    source: &str,
+    spans: impl IntoIterator<Item = Span>,
+    edits: &mut std::vec::Vec<Edit>,
+) {
+    let is_word = |c: char| c == '\\' || oxc_syntax::identifier::is_identifier_part(c);
+    let mut spans: std::vec::Vec<Span> = spans.into_iter().collect();
+    spans.sort_unstable();
+    let mut removed_until = 0;
+    let mut follows_word = false;
+    for span in spans {
+        // What precedes the first of several decorators in a row, precedes all of them.
+        if span.start != removed_until {
+            follows_word = source[..span.start as usize].ends_with(is_word);
+        }
+        let rest = source[span.end as usize..].trim_start_matches([' ', '\t', '\n', '\r']);
+        removed_until = (source.len() - rest.len()) as u32;
+        let between = if follows_word && rest.starts_with(is_word) { " " } else { "" };
+        edits.push(Edit::replace(span.start, removed_until, between.to_string()));
+    }
+}
+
+/// Adds the `;` that a property without one needs when the decorators of the
+/// next member are removed: `a = 1` and `['b'] = 2` on the line below are one
+/// expression without the `@Input()` between them. The same for the last one,
+/// if `gets_statics` puts a `static` member behind it. TypeScript prints them
+/// all.
+fn separate_members(
+    source: &str,
+    class: &oxc_ast::ast::Class<'_>,
+    is_removed: impl Fn(Span) -> bool,
+    gets_statics: bool,
+    edits: &mut std::vec::Vec<Edit>,
+) {
+    use oxc_ast::ast::{ClassElement, PropertyKey};
+
+    let mut members = class.body.body.iter().peekable();
+    while let Some(previous) = members.next() {
+        let (key, has_type, has_value) = match previous {
+            ClassElement::PropertyDefinition(it) => {
+                (&it.key, it.type_annotation.is_some(), it.value.is_some())
+            }
+            ClassElement::AccessorProperty(it) => {
+                (&it.key, it.type_annotation.is_some(), it.value.is_some())
+            }
+            _ => continue,
+        };
+        let end = previous.span().end;
+        if source[..end as usize].ends_with(';') {
+            continue;
+        }
+        // A name that is a modifier of the next one, on any line.
+        let is_modifier = !has_value
+            && !has_type
+            && matches!(key, PropertyKey::StaticIdentifier(id)
+                if matches!(id.name.as_str(), "get" | "set" | "static"));
+        let continues = match members.peek() {
+            Some(member) => {
+                let decorators = match member {
+                    ClassElement::PropertyDefinition(it) => &it.decorators,
+                    ClassElement::MethodDefinition(it) => &it.decorators,
+                    ClassElement::AccessorProperty(it) => &it.decorators,
+                    _ => continue,
+                };
+                let Some(last) = decorators.last() else { continue };
+                if !(is_modifier || has_value)
+                    || !decorators.iter().all(|decorator| is_removed(decorator.span))
+                {
+                    continue;
+                }
+                let rest = crate::directive::skip_trivia(source, last.span.end as usize);
+                let rest = &source[rest..];
+                let word = &rest[..rest.bytes().take_while(u8::is_ascii_alphanumeric).count()];
+                is_modifier || rest.starts_with(['[', '*']) || matches!(word, "in" | "instanceof")
+            }
+            None => is_modifier && gets_statics,
+        };
+        if continues {
+            // Ahead of the statics.
+            edits.push(Edit::insert(end, ";".to_string()).with_priority(1));
+        }
+    }
+}
+
+/// The `abstract` of `class`. The tree has no node for it: it is one of the
+/// modifiers between the last decorator and `class`, where only comments can
+/// stand too, which can hold any of these words.
+fn abstract_keyword(source: &str, class: &oxc_ast::ast::Class<'_>) -> Option<Span> {
+    if !class.r#abstract {
+        return None;
+    }
+    let mut start = class.decorators.last().map_or(class.span.start, |last| last.span.end) as usize;
+    loop {
+        start = crate::directive::skip_trivia(source, start);
+        let word = source[start..].bytes().take_while(u8::is_ascii_alphabetic).count();
+        match &source[start..start + word] {
+            "abstract" => return Some(Span::new(start as u32, (start + word) as u32)),
+            "class" | "" => return None,
+            _ => start += word,
+        }
     }
 }
 
@@ -5204,12 +5367,8 @@ fn jit_native_class_edits(
         }
     }
 
-    for span in jit_info.replaced_decorators() {
-        let end = span.end as usize;
-        let rest = &source[end..];
-        let blank = rest.len() - rest.trim_start_matches([' ', '\t', '\n', '\r']).len();
-        edits.push(Edit::delete(span.start, (end + blank) as u32));
-    }
+    let replaced: std::vec::Vec<Span> = jit_info.replaced_decorators().copied().collect();
+    remove_decorators(source, replaced.iter().copied(), edits);
 
     let statics: String = [
         Some(extra_statics.to_string()).filter(|statics| !statics.is_empty()),
@@ -5220,12 +5379,14 @@ fn jit_native_class_edits(
     .flatten()
     .map(|text| format!("\n{text};"))
     .collect();
+    separate_members(source, class, |span| replaced.contains(&span), !statics.is_empty(), edits);
     if !statics.is_empty() {
         edits.push(Edit::insert(jit_info.class_body_end - 1, format!("{statics}\n")));
     }
 
     if !after_class_extra.is_empty() {
-        edits.push(Edit::insert(jit_info.class_body_end, format!("\n{after_class_extra}")));
+        let insert = Edit::insert(jit_info.class_body_end, format!("\n{after_class_extra}"));
+        edits.push(insert.with_priority(AFTER_CLASS_PRIORITY));
     }
 }
 
@@ -5634,11 +5795,14 @@ fn transform_angular_file_jit(
     if !has_angular_class {
         // Another transform strips the types. A class here can be the base of
         // an Angular class of another file.
-        let edits = if source.contains("extends") && !uses_define_for_class_fields(options, path) {
-            super::inherited_constructor::inherited_constructor_edits(&parser_ret.program)
-        } else {
-            std::vec::Vec::new()
-        };
+        let edits = inherited_constructor_edits(
+            &parser_ret.program,
+            &string_consts,
+            options,
+            path,
+            #[cfg(feature = "cross_file_elision")]
+            cross_file_analyzer.as_ref(),
+        );
         if options.sourcemap {
             let (code, map) = apply_edits_with_sourcemap(source, edits, path);
             result.code = code;
@@ -5689,30 +5853,8 @@ fn transform_angular_file_jit(
 
     // Insert additional imports after the last existing import
     let ns_insert_pos = find_last_import_end(&parser_ret.program.body);
-    if let Some(insert_pos) = ns_insert_pos {
-        let bytes = source.as_bytes();
-        let mut actual_pos = insert_pos;
-        while actual_pos < bytes.len() {
-            let c = bytes[actual_pos];
-            if c == b'\n' {
-                actual_pos += 1;
-                break;
-            } else if c == b' ' || c == b'\t' || c == b'\r' {
-                actual_pos += 1;
-            } else {
-                break;
-            }
-        }
-        // Ensure insert position doesn't fall inside an import elision edit
-        for edit in &edits {
-            if (edit.start as usize) < actual_pos && (edit.end as usize) > actual_pos {
-                actual_pos = edit.end as usize;
-            }
-        }
-        edits.push(Edit::insert(actual_pos as u32, additional_imports).with_priority(10));
-    } else {
-        edits.push(Edit::insert(0, additional_imports).with_priority(10));
-    }
+    let after_imports = AfterImports::new(source, ns_insert_pos, &edits);
+    edits.push(after_imports.insert(additional_imports).with_priority(10));
 
     // Generate the edits for each class, innermost first. A class lowered
     // inside another class's decorator moves with that decorator's text, so
@@ -5784,6 +5926,15 @@ fn transform_angular_file_jit(
         options.sourcemap,
         namespace_param_placeholder.as_deref(),
         imported_enum_reads.as_ref(),
+        |local| {
+            #[cfg(feature = "cross_file_elision")]
+            if let (Some(reads), Some(analyzer)) = (&imported_enum_reads, &cross_file_analyzer) {
+                return reads.is_valueless(analyzer, path, local)
+                    || reads.names_const_enum(analyzer, path, local);
+            }
+            let _ = local;
+            false
+        },
         &JitCompilerOptions {
             use_define: uses_define_for_class_fields(options, path),
             #[cfg(feature = "cross_file_elision")]
@@ -7281,6 +7432,7 @@ fn transform_angular_file_aot(
                                 return false;
                             };
                             if import_elision.is_kept_by_output(specifier)
+                                || import_elision.is_key_outside_types(specifier)
                                 || (!keeps_ctor_types && import_elision.is_ctor_type(specifier))
                             {
                                 return false;
@@ -8269,19 +8421,24 @@ fn transform_angular_file_aot(
                         if matches!(options.compilation_mode, crate::CompilationMode::Partial)
                             && options.resolve_imported_values
                             && let Some(analyzer) = &cross_file_analyzer
-                            && let Some(scopes) = analyzer.ng_module_component_scopes(
-                                std::path::Path::new(path),
-                                source,
-                                &class_name,
-                            )
                         {
-                            for scope in &scopes {
+                            let file = std::path::Path::new(path);
+                            let scopes =
+                                analyzer.ng_module_component_scopes(file, source, &class_name);
+                            for scope in scopes.iter().flatten() {
                                 decls_at_end.push('\n');
                                 decls_at_end.push_str(&set_component_scope_statement(
                                     allocator,
                                     scope,
                                     &mut file_namespace_registry,
                                 ));
+                            }
+                            if scopes.is_none() {
+                                let unread =
+                                    analyzer.unread_module_exports(file, source, &class_name);
+                                result.diagnostics.extend(unread.iter().map(|name| {
+                                    unread_exports_warning(name, &class_name, class.span)
+                                }));
                             }
                         }
 
@@ -8474,12 +8631,20 @@ fn transform_angular_file_aot(
     // property, as removed on every class with an Angular class decorator. One the walk above left in place (a
     // component whose template is missing, a constructor other than the implementation, a nested class it skipped)
     // keeps what it references.
+    let mut separators = std::vec::Vec::new();
     {
         let stripped: rustc_hash::FxHashSet<Span> =
             decorator_spans_to_remove.iter().copied().collect();
         let mut kept = DecoratorIdentifiers::default();
         for declared in &declared_classes {
             let class = declared.class;
+            separate_members(
+                source,
+                class,
+                |span| stripped.contains(&span),
+                class_definitions.contains_key(&class.span),
+                &mut separators,
+            );
             for element in &class.body.body {
                 let decorators: std::vec::Vec<_> = match element {
                     oxc_ast::ast::ClassElement::MethodDefinition(method)
@@ -8545,6 +8710,11 @@ fn transform_angular_file_aot(
     // looked up: dropping it changes nothing, so its file isn't read.
     #[cfg(feature = "cross_file_elision")]
     if let (Some(reads), Some(analyzer)) = (&mut imported_enum_reads, &cross_file_analyzer) {
+        for name in import_elision_mut.kept_for_type_keys() {
+            if !verbatim_module_syntax && reads.names_const_enum(analyzer, path, &name) {
+                import_elision_mut.force_elide(name);
+            }
+        }
         reads.drop_valueless(analyzer, path, |name| {
             !verbatim_module_syntax && !import_elision_mut.should_elide(name)
         });
@@ -8604,38 +8774,11 @@ fn transform_angular_file_aot(
     }
     // Past the imports: where the added imports go, and the file-level
     // declarations of every class.
-    let after_imports = find_last_import_end(&parser_ret.program.body).map_or(0, |insert_pos| {
-        let bytes = source.as_bytes();
-        let mut actual_pos = insert_pos;
-        // Skip past trailing whitespace/newline after the last import semicolon
-        while actual_pos < bytes.len() {
-            let c = bytes[actual_pos];
-            if c == b'\n' {
-                actual_pos += 1;
-                break;
-            } else if c == b' ' || c == b'\t' || c == b'\r' {
-                actual_pos += 1;
-            } else {
-                break;
-            }
-        }
-        // Ensure the insert position doesn't fall inside any import elision
-        // edit span. Import elision edits extend past trailing newlines, which
-        // may cover the position we computed above.
-        // Note: elision edits are in ascending source order and non-overlapping
-        // (one per import declaration), so a single forward pass is sufficient —
-        // adjusting actual_pos forward can never land inside an earlier edit.
-        for edit in &elision_edits {
-            if (edit.start as usize) < actual_pos && (edit.end as usize) > actual_pos {
-                actual_pos = edit.end as usize;
-            }
-        }
-        // A source is shorter than `u32::MAX` bytes, like its spans.
-        u32::try_from(actual_pos).unwrap_or(u32::MAX)
-    });
+    let after_imports =
+        AfterImports::new(source, find_last_import_end(&parser_ret.program.body), &elision_edits);
     let ns_edit = (!additional_imports.is_empty()
         && (!class_definitions.is_empty() || !jit_classes.is_empty()))
-    .then(|| Edit::insert(after_imports, additional_imports).with_priority(10));
+    .then(|| after_imports.insert(additional_imports).with_priority(10));
 
     // 5c. Merge all edits
     let mut edits: Vec<Edit> = elision_edits;
@@ -8645,23 +8788,11 @@ fn transform_angular_file_aot(
     edits.append(&mut jit_edits);
 
     // Decorator removal edits
-    for span in &decorator_spans_to_remove {
-        let mut end = span.end as usize;
-        let bytes = source.as_bytes();
-        while end < bytes.len() {
-            let c = bytes[end];
-            if c == b' ' || c == b'\t' || c == b'\n' || c == b'\r' {
-                end += 1;
-            } else {
-                break;
-            }
-        }
-        edits.push(Edit::delete(span.start, end as u32));
-    }
+    edits.append(&mut separators);
+    remove_decorators(source, decorator_spans_to_remove, &mut edits);
 
-    if let Some(edit) = ns_edit {
-        edits.push(edit);
-    }
+    let has_ns_edit = ns_edit.is_some();
+    edits.extend(ns_edit);
 
     // 5d. Class definition insertion edits. Every class's constants and child
     // view functions go after the imports, joined into one edit in the order
@@ -8685,7 +8816,9 @@ fn transform_angular_file_aot(
 
             // Debug info/class metadata/HMR after the class
             if !decls_after_class.is_empty() && !without_statements.contains(class_span) {
-                edits.push(Edit::insert_code(*class_body_end, decls_after_class.between("\n", "")));
+                let insert =
+                    Edit::insert_code(*class_body_end, decls_after_class.between("\n", ""));
+                edits.push(insert.with_priority(AFTER_CLASS_PRIORITY));
             }
         }
     }
@@ -8720,7 +8853,12 @@ fn transform_angular_file_aot(
                     .and_then(|class| class.decorators.first())
                     .map_or(stmt.span().start, |first| first.span.start.min(stmt.span().start))
             });
-        let start = first_statement.map_or(after_imports, |start| start.min(after_imports));
+        let start = first_statement
+            .map_or(after_imports.position, |start| start.min(after_imports.position));
+        let is_first = start == after_imports.position && !has_ns_edit;
+        if is_first && after_imports.needs_line_break {
+            decls_after_imports = decls_after_imports.between("\n", "");
+        }
         edits.push(Edit::insert_code(start, decls_after_imports));
     }
 
@@ -8750,10 +8888,14 @@ fn transform_angular_file_aot(
 
     // 5f. The constructors that Angular's runtime compiler reads as inherited
     // ones, where the transform that strips the types lowers class fields.
-    if source.contains("extends") && !uses_define_for_class_fields(options, path) {
-        edits
-            .extend(super::inherited_constructor::inherited_constructor_edits(&parser_ret.program));
-    }
+    edits.extend(inherited_constructor_edits(
+        &parser_ret.program,
+        &string_consts,
+        options,
+        path,
+        #[cfg(feature = "cross_file_elision")]
+        cross_file_analyzer.as_ref(),
+    ));
 
     // 5g. The signal `debugName` edits of the text the file keeps.
     let debug_name_edits = debug_names_scope.finish().into_file_edits(source, &edits);
@@ -9076,6 +9218,20 @@ fn unread_entry_warnings<'s>(
     })
 }
 
+/// A warning for the NgModule `import` that the NgModule `class_name` imports: what it exports could
+/// not be read, so that no component of `class_name` has a scope.
+#[cfg(feature = "cross_file_elision")]
+fn unread_exports_warning(import: &str, class_name: &str, span: Span) -> OxcDiagnostic {
+    OxcDiagnostic::warn(format!(
+        "Could not read what '{import}' in '@NgModule.imports' of '{class_name}' exports."
+    ))
+    .with_help(format!(
+        "The components that '{class_name}' declares will not find the directives and pipes that \
+         their templates use."
+    ))
+    .with_label(span)
+}
+
 /// `code` for a message: its first line, if that is not too long.
 fn shortened(code: &str) -> String {
     const LONGEST: usize = 60;
@@ -9323,6 +9479,29 @@ fn uses_define_for_class_fields(options: &TransformOptions, path: &str) -> bool 
         None
     };
     options.use_define_for_class_fields.or_else(in_tsconfig).unwrap_or(true)
+}
+
+/// The edits for the constructors that `tsc` writes, where the transform that
+/// strips the types of `program` lowers its class fields.
+fn inherited_constructor_edits(
+    program: &Program<'_>,
+    consts: &crate::directive::StringConsts<'_>,
+    options: &TransformOptions,
+    path: &str,
+    #[cfg(feature = "cross_file_elision")] analyzer: Option<&CrossFileAnalyzer>,
+) -> std::vec::Vec<Edit> {
+    if !program.source_text.contains("extends") || uses_define_for_class_fields(options, path) {
+        return std::vec::Vec::new();
+    }
+    #[cfg(feature = "cross_file_elision")]
+    let has_metadata = analyzer
+        .is_some_and(|it| it.emits_decorator_metadata(strict_by_default(options)).is_some());
+    #[cfg(not(feature = "cross_file_elision"))]
+    let has_metadata = false;
+    super::inherited_constructor::inherited_constructor_edits(
+        program,
+        has_metadata.then_some(consts),
+    )
 }
 
 /// Whether the decorators of other packages are those of TypeScript, not of

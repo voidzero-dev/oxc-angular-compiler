@@ -66,7 +66,9 @@ pub(crate) use decorator::{
     value_error,
 };
 pub use definition::{DirectiveDefinitions, generate_directive_definitions};
-pub(crate) use dts_type::{quote as ts_string_literal, quote_literal as quote_string_literal};
+pub(crate) use dts_type::{
+    quote as ts_string_literal, quote_literal as quote_string_literal, skip_trivia,
+};
 #[cfg(not(feature = "cross_file_elision"))]
 pub(crate) use evaluator::ForeignRef;
 pub(crate) use evaluator::run_time;
@@ -93,7 +95,7 @@ pub(crate) use metadata::{
     template_uses_animate_leave, template_uses_animations,
 };
 #[cfg(feature = "cross_file_elision")]
-pub(crate) use property_decorators::extract_content_queries_in;
+pub(crate) use property_decorators::{CLASS_DECORATORS, extract_content_queries_in};
 pub(crate) use property_decorators::{
     IO_ACCESS, QUERY_ACCESS, initializer_api_access_error, literal_alias, member_access_level,
     member_name, signal_query_call_error,

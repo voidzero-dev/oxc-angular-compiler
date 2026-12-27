@@ -24,6 +24,7 @@ use super::{
     returned, value_node_span,
 };
 use crate::diagnostics::FatalError;
+use crate::directive::skip_trivia;
 use crate::ng_module::module_with_providers::{OutsideCall, evaluated, has_module_type};
 
 const NOT_EVALUATED: &str = "Unable to evaluate this expression statically.";
@@ -338,9 +339,8 @@ impl<'a> Tracer<'_, '_, 'a> {
                         Err(_) => {}
                     }
                     let source = self.consts.program()?.source_text;
-                    let end = p.key.span().end;
-                    let end = end + source.get(end as usize..)?.find(']')? as u32 + 1;
-                    let key = Span::new(p.span.start, end);
+                    let bracket = skip_trivia(source, p.key.span().end as usize);
+                    let key = Span::new(p.span.start, bracket as u32 + 1);
                     return Some(Why::no_string(key).within(object.span));
                 }
                 ObjectPropertyKind::SpreadProperty(spread) => {
@@ -473,7 +473,7 @@ impl<'a> Tracer<'_, '_, 'a> {
                 Some(Why::default().within(span))
             }
             Value::Reference {
-                kind: RefKind::Import { .. } | RefKind::Unknown { .. } | RefKind::TypedModule,
+                kind: RefKind::Import { .. } | RefKind::Unknown { .. } | RefKind::TypedModule(_),
                 ..
             } => match self.outside_module(object) {
                 Some(true) => Some(Why::new(span, "Unable to evaluate this expression further.")),

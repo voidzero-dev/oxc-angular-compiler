@@ -23,7 +23,7 @@ use std::path::{Component, Path, PathBuf};
 use std::sync::{Arc, LazyLock, Mutex, OnceLock, PoisonError, RwLock};
 
 use oxc_allocator::Allocator;
-use oxc_ast::ast::{Class, Expression, Program, PropertyKey, StringLiteral};
+use oxc_ast::ast::{Class, Decorator, Expression, Program, PropertyKey, StringLiteral};
 use oxc_ast_visit::Visit;
 use oxc_parser::Parser;
 use oxc_resolver::{
@@ -43,8 +43,11 @@ use super::{
     path_text, real_path,
 };
 use crate::component::AngularVersion;
+use crate::component::scope_errors::takes_arguments;
 use crate::component::tsconfig_lib::property;
-use crate::directive::{StaticValue, TransformFunction, class_decorator_config, config_property};
+use crate::directive::{
+    CLASS_DECORATORS, StaticValue, TransformFunction, class_decorator_config, config_property,
+};
 use crate::util::file_stamp::FileStamp;
 use crate::util::read_text::{Resolver, read_text};
 
@@ -74,6 +77,9 @@ pub(super) struct FileFacts {
     pub(super) shape: Option<EnumShape>,
     /// Whether it declares a directive that has host directives or a base class.
     pub(super) leads_to_directives: bool,
+    /// The names of its classes that take arguments and may have no Angular
+    /// decorator: see [`may_be_undecorated`].
+    pub(super) undecorated: Box<[Box<str>]>,
 }
 
 impl FileFacts {
@@ -126,11 +132,17 @@ impl FileFacts {
 
     /// The facts of `program`. `is_broken`: whether its text can't be parsed.
     pub(super) fn of(program: &Program<'_>, is_broken: bool) -> Self {
+        let bindings = collect_file_exports(program);
+        let undecorated = top_level_classes(program)
+            .filter(|class| may_be_undecorated(class, &bindings))
+            .filter_map(|class| Some(class.id.as_ref()?.name.as_str().into()))
+            .collect();
         Self {
             exports: exports_of(program),
-            bindings: collect_file_exports(program),
+            bindings,
             shape: (!is_broken).then(|| collect_enum_shape(program)),
             leads_to_directives: top_level_classes(program).any(leads_to_directives),
+            undecorated,
         }
     }
 }
@@ -142,6 +154,32 @@ fn leads_to_directives(class: &Class<'_>) -> bool {
             || class_decorator_config(decorator)
                 .is_some_and(|config| config_property(config, "hostDirectives").is_some())
     })
+}
+
+/// Whether `class` of a file with these `bindings` has a constructor with
+/// parameters, and no decorator that surely tells Angular what they are.
+fn may_be_undecorated(class: &Class<'_>, bindings: &FileExports) -> bool {
+    let is_angular = |decorator: &Decorator<'_>| {
+        let callee = match &decorator.expression {
+            Expression::CallExpression(call) => &call.callee,
+            expr => expr,
+        };
+        let (local, member) = match callee {
+            Expression::Identifier(id) => (id.name.as_str(), None),
+            Expression::StaticMemberExpression(member) => match &member.object {
+                Expression::Identifier(ns) => (ns.name.as_str(), Some(member.property.name)),
+                _ => return false,
+            },
+            _ => return false,
+        };
+        let Some((module, imported)) = bindings.imported(local) else { return false };
+        let name = imported.as_deref().or(member.as_ref().map(|name| name.as_str()));
+        module == "@angular/core"
+            && name.is_some_and(|name| CLASS_DECORATORS.contains(&name))
+            && class_decorator_config(decorator)
+                .is_none_or(|config| config_property(config, "jit").is_none())
+    };
+    takes_arguments(class) && !class.decorators.iter().any(is_angular)
 }
 
 /// A file of a [`Modules`], by its index there.
@@ -159,6 +197,8 @@ struct File {
     real: OnceLock<FileId>,
     /// The files that loading it loads (see `FileExports::loads`).
     loads: OnceLock<Option<Arc<[FileId]>>>,
+    /// See [`Modules::star_of`].
+    stars: OnceLock<Box<[OnceLock<Option<FileId>>]>>,
     export_names: OnceLock<Arc<ExportNames>>,
     /// Its classes and `const` lists that were looked at.
     declarations: Found<Arc<ReadDeclaration>>,
@@ -177,14 +217,15 @@ struct File {
 }
 
 impl File {
-    /// Forgets what was found out with the content of the files `changed`,
-    /// which have one of these `names`. This is the file `id`.
-    fn evict(&mut self, id: FileId, changed: &FileSet, names: &[&str]) {
+    /// Forgets what was found out with the content of the files `changed`.
+    /// This is the file `id`.
+    fn evict(&mut self, id: FileId, changed: &FileSet) {
         let declarations = self.declarations.get_mut().unwrap_or_else(PoisonError::into_inner);
         let bindings = self.bindings_of.get_mut().unwrap_or_else(PoisonError::into_inner);
         if changed.contains(id) {
             self.facts.take();
             self.loads.take();
+            self.stars.take();
             self.export_names.take();
             declarations.clear();
             bindings.clear();
@@ -193,14 +234,9 @@ impl File {
         if self.export_names.get().is_some_and(|names| names.reads(changed)) {
             self.export_names.take();
         }
-        declarations.retain(|_, declaration| !declaration.reads(changed, names));
-        bindings.retain(|_, bindings| !bindings.reads(changed, names));
+        declarations.retain(|_, declaration| !declaration.reads(changed));
+        bindings.retain(|_, bindings| !bindings.reads(changed));
     }
-}
-
-/// The last part of `path`.
-fn file_name(path: &str) -> &str {
-    path.rsplit(std::path::is_separator).next().unwrap_or(path)
 }
 
 /// A hash of the last part of `path`, the same in any case.
@@ -208,15 +244,6 @@ fn name_hash(path: &str) -> u32 {
     let name = path.as_bytes().rsplit(|byte| matches!(byte, b'/' | b'\\')).next();
     name.unwrap_or_default().iter().fold(0, |hash: u32, byte| {
         (hash.rotate_left(5) ^ u32::from(byte.to_ascii_lowercase())).wrapping_mul(0x9e37_79b9)
-    })
-}
-
-/// Whether the last part of `path` is `name`, in any case.
-pub(super) fn is_named(path: &str, name: &str) -> bool {
-    let path = path.as_bytes();
-    path.len().checked_sub(name.len()).is_some_and(|start| {
-        path[start..].eq_ignore_ascii_case(name.as_bytes())
-            && (start == 0 || std::path::is_separator(path[start - 1].into()))
     })
 }
 
@@ -601,6 +628,7 @@ impl Modules {
             facts: OnceLock::new(),
             real: OnceLock::new(),
             loads: OnceLock::new(),
+            stars: OnceLock::new(),
             export_names: OnceLock::new(),
             declarations: Found::default(),
             bindings_of: Found::default(),
@@ -626,6 +654,10 @@ impl Modules {
         self.file(id).path.to_string()
     }
 
+    pub(super) fn is_in_package(&self, id: FileId) -> bool {
+        self.file(id).in_node_modules
+    }
+
     /// Whether it is a `.d.ts` file.
     pub(super) fn is_declaration(&self, id: FileId) -> bool {
         is_declaration_file(Path::new(&*self.file(id).path))
@@ -646,6 +678,23 @@ impl Modules {
         let file = self.file(file);
         let read = || FileFacts::read(&file.path, |source| parse(&file.path, source));
         file.facts.get_or_init(read).clone()
+    }
+
+    /// The file that the `index`th `export *` of `file`, which has these `facts`, names: the one
+    /// that `find` gives for the path of the file and the module, once for all that read it.
+    /// `None` without another `export *`.
+    pub(super) fn star_of(
+        &self,
+        file: FileId,
+        facts: &FileFacts,
+        index: usize,
+        find: impl FnOnce(&str, &str) -> Option<String>,
+    ) -> Option<Option<FileId>> {
+        let stars = &facts.bindings.stars;
+        let spec = stars.get(index)?;
+        let file = self.file(file);
+        let found = file.stars.get_or_init(|| stars.iter().map(|_| OnceLock::new()).collect());
+        Some(*found[index].get_or_init(|| find(&file.path, spec).map(|path| self.id(&path))))
     }
 
     /// Whether loading the workspace file `from` loads `target`: whether it
@@ -829,13 +878,13 @@ impl Modules {
 
     /// Forgets what is known of the content of the files `changed`. Where
     /// modules lead does not depend on it.
-    fn evict(&mut self, changed: &FileSet, names: &[&str]) {
+    fn evict(&mut self, changed: &FileSet) {
         let files = self.files.get_mut().unwrap_or_else(PoisonError::into_inner);
         let mut stale = self.derived.lock().unwrap_or_else(PoisonError::into_inner).clone();
         stale.extend(changed);
         for id in stale.iter() {
             match Arc::get_mut(&mut files[id.0 as usize]) {
-                Some(file) => file.evict(id, changed, names),
+                Some(file) => file.evict(id, changed),
                 // Only a user of the modules has one, and there is none.
                 None => debug_assert!(false, "a file is in use"),
             }
@@ -907,10 +956,9 @@ impl ModuleCache {
             let changed = cached.modules.files_at(&real);
             let others = changed.iter().map(|id| cached.modules.path(id));
             paths.extend(others.filter(|path| *path != real));
-            let names: Vec<_> = paths.iter().map(|path| file_name(path)).collect();
             // A file being compiled keeps what it uses.
             let modules = Arc::get_mut(&mut cached.modules);
-            modules.map(|modules| modules.evict(&changed, &names)).is_some()
+            modules.map(|modules| modules.evict(&changed)).is_some()
         });
         let mut known = FILE_FACTS.lock().unwrap_or_else(PoisonError::into_inner);
         for path in &paths {
@@ -977,6 +1025,10 @@ impl FileSet {
 
     pub(super) fn contains(&self, file: FileId) -> bool {
         self.0.get((file.0 / 64) as usize).is_some_and(|word| word & (1 << (file.0 % 64)) != 0)
+    }
+
+    pub(super) fn is_empty(&self) -> bool {
+        self.0.iter().all(|word| *word == 0)
     }
 
     pub(super) fn intersects(&self, other: &Self) -> bool {

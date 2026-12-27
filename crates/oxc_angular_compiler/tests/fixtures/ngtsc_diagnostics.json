@@ -4066,6 +4066,89 @@
           "related": ["9:20+23 Unable to evaluate statically"]
         }
       ]
+    },
+    {
+      "name": "comments_beside_the_labels",
+      "files": {
+        "a.ts": "import { Component } from '@angular/core';\nimport /* a type */ type { Foo } from /* x */ './foo';\nimport /* type */ type // from\n  { Foo2, /* } from */ Foo3 /* } */, /* } */ } /* from */ from './foo';\nimport type /* type */ Def /* from */ from './foo';\nimport type * as /* type */ ns /* from */ from './foo';\nimport { /* type */ type Foo4 /* } */ } from './foo';\ndeclare const x: any;\n@Component({ selector: 'a-a', template: '' }) export class A { constructor(a: Foo) {} }\n@Component({ selector: 'a-b', template: '' }) export class B { constructor(a: Foo2) {} }\n@Component({ selector: 'a-c', template: '' }) export class C { constructor(a: Foo3) {} }\n@Component({ selector: 'a-d', template: '' }) export class D { constructor(a: Def) {} }\n@Component({ selector: 'a-e', template: '' }) export class E { constructor(a: ns.Foo) {} }\n@Component({ selector: 'a-f', template: '' }) export class F { constructor(a: Foo4) {} }\n@Component({ selector: 'a-g', template: '', host: { [x /* ] */]: 'a' } }) export class G {}\n@Component({ selector: 'a-h', template: '', host: { /* [ */ [ /* ] */ x // ]\n  ]: 'a' } }) export class H {}\n",
+        "foo.ts": "export class Foo {}\nexport class Foo2 {}\nexport class Foo3 {}\nexport class Foo4 {}\nexport default class Def {}\n"
+      },
+      "errors": [
+        {
+          "file": "a.ts",
+          "code": "NG2003",
+          "at": "9:76+1",
+          "message": "No suitable injection token for parameter 'a' of class 'A'. Consider changing the type-only import to a regular import, or use the @Inject decorator to specify an injection token",
+          "related": [
+            "9:79+3 This type is imported using a type-only import, which prevents it from being usable as an injection token",
+            "2:21+12 The type-only import occurs here"
+          ]
+        },
+        {
+          "file": "a.ts",
+          "code": "NG2003",
+          "at": "10:76+1",
+          "message": "No suitable injection token for parameter 'a' of class 'B'. Consider changing the type-only import to a regular import, or use the @Inject decorator to specify an injection token",
+          "related": [
+            "10:79+4 This type is imported using a type-only import, which prevents it from being usable as an injection token",
+            "3:19+59 The type-only import occurs here"
+          ]
+        },
+        {
+          "file": "a.ts",
+          "code": "NG2003",
+          "at": "11:76+1",
+          "message": "No suitable injection token for parameter 'a' of class 'C'. Consider changing the type-only import to a regular import, or use the @Inject decorator to specify an injection token",
+          "related": [
+            "11:79+4 This type is imported using a type-only import, which prevents it from being usable as an injection token",
+            "3:19+59 The type-only import occurs here"
+          ]
+        },
+        {
+          "file": "a.ts",
+          "code": "NG2003",
+          "at": "12:76+1",
+          "message": "No suitable injection token for parameter 'a' of class 'D'. Consider changing the type-only import to a regular import, or use the @Inject decorator to specify an injection token",
+          "related": [
+            "12:79+3 This type is imported using a type-only import, which prevents it from being usable as an injection token",
+            "5:8+19 The type-only import occurs here"
+          ]
+        },
+        {
+          "file": "a.ts",
+          "code": "NG2003",
+          "at": "13:76+1",
+          "message": "No suitable injection token for parameter 'a' of class 'E'. Consider changing the type-only import to a regular import, or use the @Inject decorator to specify an injection token",
+          "related": [
+            "13:79+6 This type is imported using a type-only import, which prevents it from being usable as an injection token",
+            "6:8+23 The type-only import occurs here"
+          ]
+        },
+        {
+          "file": "a.ts",
+          "code": "NG2003",
+          "at": "14:76+1",
+          "message": "No suitable injection token for parameter 'a' of class 'F'. Consider changing the type-only import to a regular import, or use the @Inject decorator to specify an injection token",
+          "related": [
+            "14:79+4 This type is imported using a type-only import, which prevents it from being usable as an injection token",
+            "7:21+9 The type-only import occurs here"
+          ]
+        },
+        {
+          "file": "a.ts",
+          "code": "NG1010",
+          "at": "15:51+20",
+          "message": "Decorator host metadata must be an object Value could not be determined statically",
+          "related": ["15:53+11 A string value could not be determined statically"]
+        },
+        {
+          "file": "a.ts",
+          "code": "NG1010",
+          "at": "16:51+37",
+          "message": "Decorator host metadata must be an object Value could not be determined statically",
+          "related": ["16:61+20 A string value could not be determined statically"]
+        }
+      ]
     }
   ]
 }

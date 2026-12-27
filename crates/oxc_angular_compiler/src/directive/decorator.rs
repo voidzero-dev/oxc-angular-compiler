@@ -15,6 +15,7 @@ use oxc_span::{GetSpan, Span};
 use oxc_str::Ident;
 use rustc_hash::FxHashMap as HashMap;
 
+use super::dts_type::skip_trivia;
 use super::evaluator::{
     Evaluator, FileScope, NamedBy, Prop, RefKind, Unread, Value, evaluate_boolean, transform_error,
 };
@@ -3230,13 +3231,19 @@ fn type_only_import_span(program: &Program<'_>, local: &str) -> Option<Span> {
         if !import.import_kind.is_type() {
             return None;
         }
-        // The clause runs from `type` to the end of the bindings, before `from`.
+        // The clause runs from `type` to the last binding, or to the brace after it.
         let text = program.source_text;
-        let after_import = import.span.start as usize + "import".len();
-        let start = after_import + text[after_import..].find("type")?;
-        let before_from = text[..import.source.span.start as usize].trim_end();
-        let end = before_from.strip_suffix("from")?.trim_end().len();
-        (start < end).then(|| Span::new(start as u32, end as u32))
+        let start = skip_trivia(text, import.span.start as usize + "import".len());
+        let last = import.specifiers.as_ref()?.last()?;
+        let mut end = last.span().end as usize;
+        if matches!(last, Spec::ImportSpecifier(_)) {
+            end = skip_trivia(text, end);
+            if text[end..].starts_with(',') {
+                end = skip_trivia(text, end + 1);
+            }
+            end += "}".len();
+        }
+        Some(Span::new(start as u32, end as u32))
     })
 }
 

@@ -1466,9 +1466,9 @@ fn extract_param_token<'a>(
 /// Parameter decorators like `@Optional()`, `@Inject()`, `@Host()`, `@Self()`,
 /// `@SkipSelf()`, and `@Attribute()` need to be removed from the output since
 /// their metadata is extracted into the factory function's inject flags.
-/// Like ngtsc, only Angular's own count (imported from `@angular/core`, under
-/// any alias or through a namespace import, see
-/// [`crate::directive::angular_param_decorator`]); another module's is left
+/// Like ngtsc, all that are imported from `@angular/core` count, and only
+/// those (under any alias or through a namespace import, see
+/// [`crate::directive::is_angular_core_decorator`]); another module's is left
 /// in place.
 ///
 /// These spans are used by `transform.rs` to remove the decorators from the
@@ -1479,7 +1479,7 @@ fn collect_constructor_decorator_spans(
     spans: &mut std::vec::Vec<Span>,
 ) {
     for_each_constructor_param_decorator(class, |decorator| {
-        if crate::directive::angular_param_decorator(decorator, Some(consts)).is_some() {
+        if crate::directive::is_angular_core_decorator(decorator, Some(consts)) {
             spans.push(decorator.span);
         }
     });
@@ -1523,9 +1523,10 @@ pub fn collect_angular_decorator_spans(
 /// Member decorators like `@Input()`, `@Output()`, `@HostBinding()`, `@HostListener()`,
 /// `@ViewChild()`, `@ViewChildren()`, `@ContentChild()`, and `@ContentChildren()` need
 /// to be removed from the output since their metadata is compiled into the definition.
-/// Like ngtsc, only Angular's own count (imported from `@angular/core`, under any
-/// alias or through a namespace import, see
-/// [`crate::directive::angular_member_decorator`]); a same-named decorator from
+/// Like ngtsc, all that are imported from `@angular/core` count (under any alias or
+/// through a namespace import, see [`crate::directive::is_angular_core_decorator`]),
+/// `@Optional()` on a property too, which means nothing: it would be lowered to a
+/// property of the prototype that the class can't write. A same-named decorator from
 /// another module is left in place.
 ///
 /// These spans are used by `transform.rs` to remove the decorators from the
@@ -1550,7 +1551,7 @@ fn collect_member_decorator_spans(
         };
 
         for decorator in decorators {
-            if crate::directive::angular_member_decorator(decorator, Some(consts)).is_some() {
+            if crate::directive::is_angular_core_decorator(decorator, Some(consts)) {
                 spans.push(decorator.span);
             }
         }

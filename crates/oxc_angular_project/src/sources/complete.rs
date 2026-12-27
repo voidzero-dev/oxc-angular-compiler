@@ -641,7 +641,7 @@ impl<'p> ProjectFiles<'p> {
             // The compiler gives none that needs itself.
             StaticValue::Dynamic
             | StaticValue::Unknown { .. }
-            | StaticValue::TypedModule
+            | StaticValue::TypedModule(_)
             | StaticValue::Circular => Resolved::Dynamic(None),
         }
     }

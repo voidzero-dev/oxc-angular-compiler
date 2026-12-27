@@ -1845,7 +1845,7 @@ fn is_space(c: char) -> bool {
 
 /// `skipTrivia`: the position of the first token character at or after
 /// `pos`, past whitespace and comments.
-fn skip_trivia(source: &str, mut pos: usize) -> usize {
+pub(crate) fn skip_trivia(source: &str, mut pos: usize) -> usize {
     loop {
         let Some(c) = char_at(source, pos) else { return pos };
         if is_whitespace_like(c) {

@@ -825,7 +825,8 @@ export function list(CSS: string) {
     );
     assert!(
         code.contains(
-            "L=__decorate([Component({selector:\"l\",template:\"\",styles:[__NG_CLI_RESOURCE__0]})],L);"
+            "L=__decorate([Component({selector:\"l\",template:\"\",\
+             styles:[CSS,`${CSS}`,\"./x\"+CSS,__NG_CLI_RESOURCE__0]})],L);"
         ),
         "{code}"
     );

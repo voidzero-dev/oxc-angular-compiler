@@ -51,6 +51,7 @@ use oxc_semantic::{ReferenceId, Semantic, SemanticBuilder, SymbolFlags};
 use oxc_str::Ident;
 use rustc_hash::{FxHashMap, FxHashSet};
 
+use super::type_keys::KeyUse;
 use crate::optimizer::Edit;
 
 /// Analyzer for determining which imports are type-only and can be elided.
@@ -65,6 +66,10 @@ pub struct ImportElisionAnalyzer<'a> {
     /// doesn't (see [`Self::preserve`] and the post-passes in
     /// [`Self::analyze`]), so `@defer` can't remove them.
     kept_by_output: FxHashSet<Ident<'a>>,
+    /// The imports that the computed keys of types name (`type T = { [K]: string }`).
+    type_keys: FxHashMap<Ident<'a>, KeyUse>,
+    /// Those of them with no other use as a value.
+    kept_for_type_keys: FxHashSet<Ident<'a>>,
     /// Imports the compiled output writes the type of a constructor parameter
     /// with (`ɵɵinject(Foo)`, `type: Foo`).
     ctor_types: FxHashSet<Ident<'a>>,
@@ -362,13 +367,17 @@ impl<'a> ImportElisionAnalyzer<'a> {
             }
         }
 
-        // Post-pass: remove identifiers used as computed property keys in type annotations.
-        // These are value references (they compute runtime property names) even though they
-        // appear inside type contexts. TypeScript preserves these imports.
-        // Example: `[fromEmail]: Emailer[]` in a type literal uses `fromEmail` as a value.
-        let computed_key_idents = Self::collect_computed_property_key_idents(program);
-        for name in &computed_key_idents {
-            type_only_specifiers.remove(name);
+        // Post-pass: the imports that a computed key of a type names (`[fromEmail]: Emailer[]`)
+        // have a use as a value for TypeScript.
+        let type_keys = super::type_keys::imports_in_type_keys(program, semantic.scoping());
+        let mut kept_for_type_keys = FxHashSet::default();
+        for (name, key) in &type_keys {
+            if key.is_value
+                && declaration_of.contains_key(name)
+                && type_only_specifiers.remove(name)
+            {
+                kept_for_type_keys.insert(*name);
+            }
         }
 
         // Post-pass: a default import used as a bare ctor-param type reference
@@ -391,7 +400,9 @@ impl<'a> ImportElisionAnalyzer<'a> {
         Self {
             type_only_specifiers,
             value_reference_counts,
-            kept_by_output: computed_key_idents,
+            kept_by_output: FxHashSet::default(),
+            type_keys,
+            kept_for_type_keys,
             ctor_types: ctor_type_names,
             #[cfg(feature = "cross_file_elision")]
             kept_for_ctor_types,
@@ -661,183 +672,6 @@ impl<'a> ImportElisionAnalyzer<'a> {
         }
     }
 
-    /// Collect identifiers used as computed property keys in type annotations.
-    ///
-    /// Computed property keys like `[fromEmail]` in type literals reference runtime values,
-    /// even when they appear in type contexts. TypeScript considers these as value references
-    /// and preserves their imports.
-    fn collect_computed_property_key_idents(program: &'a Program<'a>) -> FxHashSet<Ident<'a>> {
-        let mut result = FxHashSet::default();
-
-        for stmt in &program.body {
-            Self::collect_computed_keys_from_statement(stmt, &mut result);
-        }
-
-        result
-    }
-
-    /// Walk a statement collecting computed property key identifiers from type annotations.
-    fn collect_computed_keys_from_statement(
-        stmt: &'a Statement<'a>,
-        result: &mut FxHashSet<Ident<'a>>,
-    ) {
-        match stmt {
-            Statement::ClassDeclaration(class) => {
-                Self::collect_computed_keys_from_class(class, result);
-            }
-            Statement::ExportDefaultDeclaration(export) => {
-                if let oxc_ast::ast::ExportDefaultDeclarationKind::ClassDeclaration(class) =
-                    &export.declaration
-                {
-                    Self::collect_computed_keys_from_class(class, result);
-                }
-            }
-            Statement::ExportDeclaration(export) => {
-                if let oxc_ast::ast::Declaration::ClassDeclaration(class) = &export.declaration {
-                    Self::collect_computed_keys_from_class(class, result);
-                }
-            }
-            _ => {}
-        }
-    }
-
-    /// Walk class members collecting computed property key identifiers from type annotations.
-    fn collect_computed_keys_from_class(
-        class: &'a oxc_ast::ast::Class<'a>,
-        result: &mut FxHashSet<Ident<'a>>,
-    ) {
-        for element in &class.body.body {
-            if let ClassElement::PropertyDefinition(prop) = element {
-                // Check the type annotation for computed property keys in type literals
-                if let Some(ts_type) = &prop.type_annotation {
-                    Self::collect_computed_keys_from_ts_type(&ts_type.type_annotation, result);
-                }
-            }
-        }
-    }
-
-    /// Recursively walk a TypeScript type collecting computed property key identifiers.
-    fn collect_computed_keys_from_ts_type(
-        ts_type: &'a TSType<'a>,
-        result: &mut FxHashSet<Ident<'a>>,
-    ) {
-        match ts_type {
-            TSType::TSTypeLiteral(type_lit) => {
-                for member in &type_lit.members {
-                    if let oxc_ast::ast::TSSignature::TSPropertySignature(prop_sig) = member {
-                        // Check if the property key is computed
-                        if prop_sig.key.is_computed() {
-                            Self::collect_idents_from_expr(&prop_sig.key, result);
-                        }
-                        // Recurse into the property's type annotation to find
-                        // computed keys in nested type literals
-                        if let Some(type_ann) = &prop_sig.type_annotation {
-                            Self::collect_computed_keys_from_ts_type(
-                                &type_ann.type_annotation,
-                                result,
-                            );
-                        }
-                    }
-                }
-            }
-            TSType::TSUnionType(union_type) => {
-                for ty in &union_type.types {
-                    Self::collect_computed_keys_from_ts_type(ty, result);
-                }
-            }
-            TSType::TSIntersectionType(intersection_type) => {
-                for ty in &intersection_type.types {
-                    Self::collect_computed_keys_from_ts_type(ty, result);
-                }
-            }
-            TSType::TSArrayType(array_type) => {
-                Self::collect_computed_keys_from_ts_type(&array_type.element_type, result);
-            }
-            TSType::TSTupleType(tuple_type) => {
-                // `TSTupleElement` inherits the full set of `TSType`
-                // variants AND adds three of its own: `TSOptionalType`
-                // (`[number?]`), `TSRestType` (`[...string[]]`), and
-                // `TSNamedTupleMember` (`[name: string]`). The previous
-                // `element.to_ts_type()` call panicked with
-                // `Option::unwrap() on a None value` whenever a tuple
-                // contained any of those three variants — common in
-                // real code, e.g. function signatures expressed as
-                // tuple types in component decorator metadata.
-                //
-                // `TSTupleElement` adds `TSOptionalType` and `TSRestType` on top of the
-                // inherited `TSType` variants. Use `as_ts_type()` for the common inherited
-                // path and unpack the two named variants explicitly.
-                // `TSNamedTupleMember` is an inherited `TSType` variant and is handled in
-                // the `TSType::TSNamedTupleMember` arm of `collect_computed_keys_from_ts_type`.
-                for element in &tuple_type.element_types {
-                    if let Some(ty) = element.as_ts_type() {
-                        Self::collect_computed_keys_from_ts_type(ty, result);
-                        continue;
-                    }
-                    match element {
-                        oxc_ast::ast::TSTupleElement::TSOptionalType(opt) => {
-                            Self::collect_computed_keys_from_ts_type(&opt.type_annotation, result);
-                        }
-                        oxc_ast::ast::TSTupleElement::TSRestType(rest) => {
-                            Self::collect_computed_keys_from_ts_type(&rest.type_annotation, result);
-                        }
-                        _ => {}
-                    }
-                }
-            }
-            TSType::TSTypeReference(type_ref) => {
-                if let Some(type_args) = &type_ref.type_arguments {
-                    for ty in &type_args.params {
-                        Self::collect_computed_keys_from_ts_type(ty, result);
-                    }
-                }
-            }
-            TSType::TSNamedTupleMember(named) => {
-                if let Some(inner) = named.element_type.as_ts_type() {
-                    Self::collect_computed_keys_from_ts_type(inner, result);
-                }
-            }
-            TSType::TSParenthesizedType(paren_type) => {
-                Self::collect_computed_keys_from_ts_type(&paren_type.type_annotation, result);
-            }
-            _ => {}
-        }
-    }
-
-    /// Collect identifier names from an expression (for computed property keys).
-    fn collect_idents_from_expr(
-        expr: &'a oxc_ast::ast::PropertyKey<'a>,
-        result: &mut FxHashSet<Ident<'a>>,
-    ) {
-        match expr {
-            oxc_ast::ast::PropertyKey::StaticIdentifier(_) => {
-                // Static identifiers are NOT computed property keys
-            }
-            oxc_ast::ast::PropertyKey::PrivateIdentifier(_) => {}
-            _ => {
-                if let Some(expr) = expr.as_expression() {
-                    Self::collect_idents_from_expression(expr, result);
-                }
-            }
-        }
-    }
-
-    /// Collect identifier names from an expression.
-    fn collect_idents_from_expression(expr: &'a Expression<'a>, result: &mut FxHashSet<Ident<'a>>) {
-        match expr {
-            Expression::Identifier(id) => {
-                result.insert(id.name.clone().into());
-            }
-            Expression::StaticMemberExpression(member) => {
-                // For `RecipientType.To`, collect `RecipientType`
-                if let Expression::Identifier(id) = &member.object {
-                    result.insert(id.name.clone().into());
-                }
-            }
-            _ => {}
-        }
-    }
-
     /// Check if an import binding is only used in type positions.
     fn is_type_only_import(id: &BindingIdentifier<'a>, semantic: &Semantic<'a>) -> bool {
         let symbol_id = id.symbol_id();
@@ -974,6 +808,22 @@ impl<'a> ImportElisionAnalyzer<'a> {
         self.kept_by_output.contains(&Ident::from(name))
     }
 
+    /// Whether the computed key of an interface or of an abstract or `declare`d
+    /// member names the import `name`. ngtsc's `DeferredSymbolTracker` counts
+    /// that as a use, but not one inside a type (`{ [K]: string }`).
+    pub(crate) fn is_key_outside_types(&self, name: &str) -> bool {
+        self.type_keys.get(&Ident::from(name)).is_some_and(|key| key.outside_types)
+    }
+
+    /// The imports that stay only because the computed key of a type names them.
+    #[cfg(feature = "cross_file_elision")]
+    pub(crate) fn kept_for_type_keys(&self) -> Vec<Ident<'a>> {
+        let names = self.kept_for_type_keys.iter().copied();
+        names
+            .filter(|name| !self.kept_by_output.contains(name) && !self.ctor_types.contains(name))
+            .collect()
+    }
+
     /// Whether the compiled output writes the type of a constructor parameter
     /// with the import `name`.
     pub(crate) fn is_ctor_type(&self, name: &str) -> bool {
@@ -991,9 +841,13 @@ impl<'a> ImportElisionAnalyzer<'a> {
     /// Remove `name`'s import: the compiled output no longer references it,
     /// such as a component that `@defer` now loads with a dynamic `import()`.
     /// A name the output still needs (see [`Self::is_kept_by_output`] and
-    /// [`Self::is_ctor_type`]) stays.
+    /// [`Self::is_ctor_type`]) stays, and so does one that ngtsc sees a use of
+    /// (see [`Self::is_key_outside_types`]).
     pub(crate) fn elide(&mut self, name: Ident<'a>) {
-        if !self.kept_by_output.contains(&name) && !self.ctor_types.contains(&name) {
+        if !self.kept_by_output.contains(&name)
+            && !self.ctor_types.contains(&name)
+            && !self.is_key_outside_types(&name)
+        {
             self.type_only_specifiers.insert(name);
         }
     }

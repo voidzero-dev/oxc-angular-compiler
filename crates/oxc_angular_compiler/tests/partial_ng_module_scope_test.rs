@@ -828,14 +828,14 @@ import { DepModule } from './dep.js';
 
 #[test]
 fn a_module_from_a_parameter_member_is_not_read_as_the_namespace() {
-    // `modules.DepModule` is the argument's `EmptyModule`, not the import.
+    // `modules.DepModule` is the argument's `EmptyModule`, which exports nothing, not the import.
     let holder = format!(
         "{HOLDER_HEAD}export class Holder {{
   static forRoot(modules: {{ DepModule: Type<any> }}) {{ return {{ ngModule: modules.DepModule }}; }}
 }}"
     );
     let scope = scope_through_holder(&holder, "Holder.forRoot({ DepModule: EmptyModule })");
-    assert_eq!(scope, None);
+    assert_eq!(scope.as_deref(), Some("i0.ɵɵsetComponentScope(i1.App,()=>[i1.App],()=>[])"));
 }
 
 #[test]

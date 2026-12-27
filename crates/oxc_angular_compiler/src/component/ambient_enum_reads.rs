@@ -71,7 +71,8 @@ pub(crate) struct ImportedEnumReads {
     ///
     /// The imports with no value use whose drop needs another file read are
     /// added by [`Self::drop_valueless`]. JIT mode needs neither: its output
-    /// has the imports with a value use left.
+    /// has the imports with a value use left, and those that the key of a type
+    /// names (see [`Self::is_valueless`]).
     #[cfg_attr(not(feature = "cross_file_elision"), expect(dead_code))]
     pub(crate) dropped_imports: FxHashSet<String>,
     /// The exports that name no runtime value, which TypeScript leaves out:
@@ -112,25 +113,62 @@ impl ImportedEnumReads {
         path: &str,
         may_be_kept: impl Fn(&str) -> bool,
     ) {
-        let from = std::path::Path::new(path);
         for import in std::mem::take(&mut self.valueless) {
-            if !may_be_kept(&import.local) {
-                continue;
-            }
-            let imported = Imported { module: &import.module, name: import.name.as_deref() };
-            let param_types = param_types_of(&import.param_paths, &imported, analyzer, from);
-            if param_types == ParamTypes::Value {
-                continue;
-            }
-            let no_value = match imported.name {
-                Some(name) => has_no_value(analyzer, imported.module, name, from),
-                // `import * as t` used only in types: dropped when constructor
-                // parameter types name it, all with no value (`a: t.I1`).
-                None => param_types == ParamTypes::NoValue,
-            };
-            if no_value {
+            if may_be_kept(&import.local) && import.shows_no_value(analyzer, path) {
                 self.dropped_imports.insert(import.local);
             }
+        }
+    }
+
+    /// Whether the import `local`, which has no value use, is a `const enum`
+    /// whose members are inlined. TypeScript then keeps it for none of them, not
+    /// for a computed key of a type (`{ [E.A]: string }`) either.
+    pub(crate) fn names_const_enum(
+        &self,
+        analyzer: &super::CrossFileAnalyzer,
+        path: &str,
+        local: &str,
+    ) -> bool {
+        self.valueless.iter().filter(|import| import.local == local).any(|import| {
+            import.name.as_deref().is_some_and(|name| {
+                let from = std::path::Path::new(path);
+                let members = |ambient_only| {
+                    analyzer.const_enum_members(&import.module, &[name], from, ambient_only)
+                };
+                members(false).is_some()
+                    && (!analyzer.isolated_modules() || members(true).is_some())
+            })
+        })
+    }
+
+    /// Whether the other file of the import `local`, which has no value use,
+    /// shows no runtime value for it, as in [`Self::drop_valueless`].
+    pub(crate) fn is_valueless(
+        &self,
+        analyzer: &super::CrossFileAnalyzer,
+        path: &str,
+        local: &str,
+    ) -> bool {
+        self.valueless
+            .iter()
+            .any(|import| import.local == local && import.shows_no_value(analyzer, path))
+    }
+}
+
+#[cfg(feature = "cross_file_elision")]
+impl ValuelessImport {
+    fn shows_no_value(&self, analyzer: &super::CrossFileAnalyzer, path: &str) -> bool {
+        let from = std::path::Path::new(path);
+        let imported = Imported { module: &self.module, name: self.name.as_deref() };
+        let param_types = param_types_of(&self.param_paths, &imported, analyzer, from);
+        if param_types == ParamTypes::Value {
+            return false;
+        }
+        match imported.name {
+            Some(name) => has_no_value(analyzer, imported.module, name, from),
+            // `import * as t` used only in types: dropped when constructor
+            // parameter types name it, all with no value (`a: t.I1`).
+            None => param_types == ParamTypes::NoValue,
         }
     }
 }

@@ -24,8 +24,8 @@ use std::sync::Arc;
 
 use oxc_allocator::Allocator;
 use oxc_ast::ast::{
-    Class, Declaration, ExportDefaultDeclarationKind, Expression, ImportDeclarationSpecifier,
-    Program, Statement, TSNamespaceDeclarationBody,
+    BindingPattern, Class, Declaration, ExportDefaultDeclarationKind, Expression,
+    ImportDeclarationSpecifier, Program, Statement, TSNamespaceDeclarationBody,
 };
 use oxc_parser::Parser;
 use oxc_semantic::{Scoping, SemanticBuilder};
@@ -106,9 +106,20 @@ pub struct ExportInfo {
     /// when the file is read: what they are can depend on the files it
     /// imports.
     pub(crate) value_local: Option<String>,
-    /// A top-level class or function: a reference to it, which
-    /// [`Inner::export_value_at`] answers without evaluating it.
-    pub(crate) never_static: bool,
+    /// The value, when [`Inner::export_value_at`] can answer it without
+    /// evaluating it.
+    pub(crate) known: Known,
+}
+
+/// What the value of an export is, as its declaration alone tells.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Known {
+    /// It has to be evaluated.
+    Nothing,
+    /// A reference to a top-level class or function.
+    Reference,
+    /// None that ngtsc has: `new InjectionToken('x')`.
+    Dynamic,
 }
 
 /// `file` as the resolver writes a real path: `/tmp` is a link on macOS,
@@ -169,7 +180,7 @@ fn exports_of(program: &Program<'_>) -> FxIndexMap<String, ExportInfo> {
             }
         }
     }
-    Inner::mark_references(program, &mut exports);
+    Inner::mark_known(program, &mut exports);
     exports
 }
 
@@ -234,7 +245,7 @@ struct Inner {
     /// How many calls of functions of other files are being evaluated, each in the one before.
     calls: Cell<u16>,
     /// Files read to resolve exported values, so build tools can watch them.
-    value_dependencies: RefCell<FxHashSet<String>>,
+    value_dependencies: RefCell<FileSet>,
     /// The files whose functions were called from another file.
     called_files: RefCell<FxHashSet<String>>,
     /// The same, for the files [`Self::resolve_types`] gave (those of packages
@@ -373,6 +384,10 @@ impl ImportValueResolver for ParsedFileResolver {
         self.inner.upgrade().is_some_and(|inner| inner.is_circular_host(target, walk))
     }
 
+    fn uninjectable_class(&self, target: &ForeignRef) -> Option<String> {
+        self.inner.upgrade()?.uninjectable_class(target)
+    }
+
     fn transform_function(&self, target: &ForeignRef) -> Option<TransformFunction> {
         self.inner.upgrade()?.transform_function(target)
     }
@@ -468,6 +483,10 @@ impl ImportValueResolver for CrossFileResolver {
         self.inner.is_circular_host(target, walk)
     }
 
+    fn uninjectable_class(&self, target: &ForeignRef) -> Option<String> {
+        self.inner.uninjectable_class(target)
+    }
+
     fn transform_function(&self, target: &ForeignRef) -> Option<TransformFunction> {
         self.inner.transform_function(target)
     }
@@ -540,9 +559,8 @@ fn class_or_default<'a>(program: &'a Program<'a>, name: &str) -> Option<&'a Clas
 }
 
 /// The [`ClassUse`] of the class `local` declares in `program` (`"default"`
-/// for `export default class {}`) and exports as `exported`, when it is a
-/// standalone `@Component`, `@Directive` or `@Pipe` whose `selector` (or
-/// `name`) and `standalone` are literals. `consts` are the program's.
+/// for `export default class {}`) and exports as `exported` (see
+/// [`decorated_class_selector`]). `consts` are the program's.
 fn standalone_class_selector<'a>(
     program: &'a Program<'a>,
     consts: &StringConsts<'a>,
@@ -845,7 +863,7 @@ impl CrossFileAnalyzer {
                 evaluating_values: RefCell::new(FxHashSet::default()),
                 stack_start: Cell::new(None),
                 calls: Cell::new(0),
-                value_dependencies: RefCell::new(FxHashSet::default()),
+                value_dependencies: RefCell::new(FileSet::default()),
                 called_files: RefCell::new(FxHashSet::default()),
                 resolved_files: RefCell::new(FileSet::default()),
                 this: this.clone(),
@@ -1134,15 +1152,24 @@ impl Inner {
         file: &str,
         is_read_next: impl FnOnce(&FileFacts) -> bool,
     ) -> Option<Arc<FileFacts>> {
-        if !in_node_modules(file) {
-            self.value_dependencies.borrow_mut().insert(file.to_string());
+        self.value_facts_of(self.modules.id(file), is_read_next)
+    }
+
+    /// [`Self::value_facts_for`] the `file`.
+    fn value_facts_of(
+        &self,
+        file: FileId,
+        is_read_next: impl FnOnce(&FileFacts) -> bool,
+    ) -> Option<Arc<FileFacts>> {
+        self.value_depends_on(file);
+        self.facts(file, is_read_next)
+    }
+
+    /// Records that a value is read from `file`, unless a package has it.
+    fn value_depends_on(&self, file: FileId) {
+        if !self.modules.is_in_package(file) {
+            self.value_dependencies.borrow_mut().insert(file);
         }
-        if let Some(facts) = self.cache.borrow().get(file) {
-            return Some(Arc::clone(facts));
-        }
-        let facts = self.facts(self.modules.id(file), is_read_next)?;
-        self.cache.borrow_mut().insert(file.to_string(), Arc::clone(&facts));
-        Some(facts)
     }
 
     fn standalone_directive_selector(
@@ -1170,7 +1197,7 @@ impl Inner {
             if in_node_modules(&file) {
                 return None;
             }
-            self.value_dependencies.borrow_mut().insert(file.clone());
+            self.value_depends_on(self.modules.id(&file));
             self.analyze_file(&file);
             let info = self.cache.borrow().get(&file)?.exports.get(&name).cloned();
             let Some(info) = info.filter(|info| info.value_local.as_deref() != Some("default"))
@@ -1249,9 +1276,7 @@ impl Inner {
         }
         // A library outside `node_modules` (linked into it, or a tsconfig
         // `paths` entry) is rebuilt while the app is watched.
-        if !in_node_modules(&file) {
-            self.value_dependencies.borrow_mut().insert(file.clone());
-        }
+        self.value_depends_on(self.modules.id(&file));
         let Some(parsed) = self.parsed_file(&file) else { return DeclaredLookup::Missing };
         let step = parsed.with(|_, program, _| declared_export_step(program, name));
         let from = Path::new(&file);
@@ -1346,25 +1371,26 @@ impl Inner {
         &'f self,
         file: &str,
         is_read_next: impl Fn(&FileFacts) -> bool + 'f,
-    ) -> impl Iterator<Item = (Rc<str>, Arc<FileFacts>)> + 'f {
-        let mut next = Some(file.to_string());
-        let mut seen = FxHashSet::default();
+    ) -> impl Iterator<Item = (FileId, Arc<FileFacts>)> + 'f {
+        let mut next = Some(self.modules.id(file));
+        let mut seen = FileSet::default();
         // The files whose `export *`s are being read, and how many of them are.
-        let mut open: Vec<(Rc<str>, Arc<FileFacts>, usize)> = Vec::new();
+        let mut open: Vec<(FileId, Arc<FileFacts>, usize)> = Vec::new();
         std::iter::from_fn(move || {
             loop {
-                if let Some(file) = next.take().map(Rc::<str>::from)
-                    && seen.insert(Rc::clone(&file))
-                    && let Some(facts) = self.value_facts_for(&file, &is_read_next)
+                if let Some(id) = next.take()
+                    && seen.insert(id)
+                    && let Some(facts) = self.value_facts_of(id, &is_read_next)
                 {
-                    open.push((Rc::clone(&file), Arc::clone(&facts), 0));
-                    return Some((file, facts));
+                    open.push((id, Arc::clone(&facts), 0));
+                    return Some((id, facts));
                 }
-                let (file, facts, read) = open.last_mut()?;
-                match facts.bindings.stars.get(*read) {
-                    Some(source) => {
+                let (id, facts, read) = open.last_mut()?;
+                let find = |file: &str, source: &str| self.value_module(file, source);
+                match self.modules.star_of(*id, facts, *read, find) {
+                    Some(star) => {
                         *read += 1;
-                        next = self.value_module(file, source);
+                        next = star;
                     }
                     None => {
                         open.pop();
@@ -1397,8 +1423,10 @@ impl Inner {
                     // A local export: evaluate its binding lazily. `local` is
                     // `"default"` for `export default <expr>`.
                     let local = export.value_local?;
-                    if export.never_static {
-                        return Some(reference(exporting, vec![local]));
+                    match export.known {
+                        Known::Reference => return Some(reference(exporting, vec![local])),
+                        Known::Dynamic => return Some(StaticValue::Dynamic),
+                        Known::Nothing => {}
                     }
                     // `import { X } from './chunk'; export { X }`, as bundled
                     // typings have it: no need to parse the file for that.
@@ -1435,11 +1463,16 @@ impl Inner {
     fn value_export(&self, file: &str, name: &str) -> Option<(String, ExportInfo)> {
         let is_evaluated = |facts: &FileFacts| {
             let export = facts.exports.get(name);
-            export.is_some_and(|export| export.value_local.is_some() && !export.never_static)
+            export.is_some_and(|export| {
+                export.value_local.is_some() && export.known == Known::Nothing
+            })
         };
         self.export_files(file, is_evaluated)
             .take(if name == "default" { 1 } else { usize::MAX })
-            .find_map(|(file, facts)| Some((file.to_string(), facts.exports.get(name)?.clone())))
+            .find_map(|(file, facts)| {
+                let export = facts.exports.get(name)?.clone();
+                Some((self.modules.path(file), export))
+            })
     }
 
     /// The static value `local` is defined with in `file_path`, evaluating
@@ -1534,7 +1567,7 @@ impl Inner {
         let is_fixed = values.is_empty()
             && self.modules.workspace_paths(&files).is_empty()
             && !crate::parser::is_depth_limit_reached();
-        self.value_dependencies.borrow_mut().extend(values);
+        self.value_dependencies.borrow_mut().extend(&values);
         self.resolved_files.borrow_mut().extend(&files);
         (found, is_fixed)
     }
@@ -1547,7 +1580,7 @@ impl Inner {
     /// See [`ImportValueResolver::reads_own_file`].
     fn reads_own_file(&self, from_file: &Path) -> bool {
         let file = self.own_file(from_file);
-        self.value_dependencies.borrow().contains(&file)
+        self.value_dependencies.borrow().contains(self.modules.id(&file))
             || self.called_files.borrow().contains(&file)
     }
 
@@ -1571,12 +1604,13 @@ impl Inner {
     fn has_every_export(&self, file: &str) -> bool {
         self.value_facts(file).is_some()
             && self.export_files(file, |_| false).all(|(file, facts)| {
+                let file = self.modules.path(file);
                 !file.ends_with(".json")
                     && facts.shape.is_some()
                     && !facts.is_assigned()
                     && facts.bindings.stars.iter().all(|source| {
                         self.value_module(&file, source).map_or_else(
-                            || self.no_module(Path::new(&*file), source).is_some(),
+                            || self.no_module(Path::new(&file), source).is_some(),
                             |file| self.value_facts(&file).is_some(),
                         )
                     })
@@ -1738,7 +1772,7 @@ impl Inner {
             return None;
         }
         let [name] = target.path.as_slice() else { return None };
-        self.value_dependencies.borrow_mut().insert(target.file.clone());
+        self.value_depends_on(self.modules.id(&target.file));
         self.parsed_file(&target.file)?.with(|allocator, program, consts| {
             let class = class_or_default(program, name)?;
             let source = program.source_text;
@@ -1765,6 +1799,26 @@ impl Inner {
             parsed.with(|_, program, consts| {
                 class_or_default(program, name).is_some_and(|class| walk.is_circular(class, consts))
             })
+        })
+    }
+
+    /// See [`ImportValueResolver::uninjectable_class`].
+    fn uninjectable_class(&self, target: &ForeignRef) -> Option<String> {
+        let ForeignRef { file, path, .. } = target;
+        let [name] = path.as_slice() else { return None };
+        if is_declaration_file(Path::new(file)) || in_node_modules(file) {
+            return None;
+        }
+        let may_be = |facts: &FileFacts| facts.undecorated.iter().any(|class| **class == **name);
+        // The facts are those of the file on disk.
+        if !self.value_facts_for(file, may_be).is_some_and(|facts| may_be(&facts))
+            && self.compiled_source(file).is_none()
+        {
+            return None;
+        }
+        self.parsed_file(file)?.with(|_, program, consts| {
+            let class = class_or_default(program, name)?;
+            super::scope_errors::uninjectable_name(class, consts).map(ToString::to_string)
         })
     }
 
@@ -1867,10 +1921,10 @@ impl Inner {
     /// each once, sorted.
     pub(crate) fn take_value_dependencies(&self) -> Vec<String> {
         self.called_files.take();
-        let mut files = self.modules.workspace_paths(&self.resolved_files.take());
-        files.extend(self.value_dependencies.take());
+        let mut read = self.resolved_files.take();
+        read.extend(&self.value_dependencies.take());
+        let mut files = self.modules.workspace_paths(&read);
         files.sort_unstable();
-        files.dedup();
         files
     }
 
@@ -1919,7 +1973,7 @@ impl Inner {
             if !visited.insert(resolved.clone()) {
                 continue;
             }
-            self.value_dependencies.borrow_mut().insert(resolved.clone());
+            self.value_depends_on(self.modules.id(&resolved));
             self.analyze_file(&resolved);
             if let Some(info) =
                 self.cache.borrow().get(&resolved).and_then(|facts| facts.exports.get(export_name))
@@ -1929,7 +1983,7 @@ impl Inner {
                     is_type_only: info.is_type_only,
                     re_export_source: Some((unreplaced, export_name.to_string())),
                     value_local: None,
-                    never_static: false,
+                    known: Known::Nothing,
                 });
             }
             stars.extend(self.star_sources(&resolved));
@@ -2040,11 +2094,12 @@ impl Inner {
         }
     }
 
-    /// Sets [`ExportInfo::never_static`] of `exports`, those of `program`: for its classes and
-    /// functions at the top level, unless a variable or enum of the same name (a duplicate
-    /// declaration TypeScript rejects) shadows them for the evaluator.
-    fn mark_references(program: &Program, exports: &mut FxIndexMap<String, ExportInfo>) {
+    /// Sets [`ExportInfo::known`] of `exports`, those of `program`: for its classes, functions and
+    /// instances of classes at the top level, unless a variable or enum of the same name (a
+    /// duplicate declaration TypeScript rejects) shadows them for the evaluator.
+    fn mark_known(program: &Program, exports: &mut FxIndexMap<String, ExportInfo>) {
         let mut references = FxHashSet::default();
+        let mut instances = FxHashSet::default();
         let mut shadowed = Vec::new();
         for stmt in &program.body {
             let declaration = match stmt {
@@ -2071,9 +2126,20 @@ impl Inner {
                     references.extend(function.id.as_ref().map(|id| id.name.as_str()));
                 }
                 Some(Declaration::VariableDeclaration(vars)) => {
-                    let names =
-                        vars.declarations.iter().flat_map(|var| var.id.get_binding_identifiers());
-                    shadowed.extend(names.map(|id| id.name.as_str()));
+                    for var in &vars.declarations {
+                        match (&var.id, &var.init) {
+                            (
+                                BindingPattern::BindingIdentifier(id),
+                                Some(Expression::NewExpression(_)),
+                            ) => {
+                                instances.insert(id.name.as_str());
+                            }
+                            (id, _) => {
+                                let names = id.get_binding_identifiers();
+                                shadowed.extend(names.iter().map(|id| id.name.as_str()));
+                            }
+                        }
+                    }
                 }
                 Some(Declaration::TSEnumDeclaration(e)) => shadowed.push(e.id.name.as_str()),
                 _ => {}
@@ -2081,10 +2147,17 @@ impl Inner {
         }
         for name in shadowed {
             references.remove(name);
+            instances.remove(name);
         }
         for export in exports.values_mut() {
             if let Some(local) = export.value_local.as_deref().filter(|local| *local != "default") {
-                export.never_static = references.contains(local);
+                export.known = if instances.contains(local) {
+                    Known::Dynamic
+                } else if references.contains(local) {
+                    Known::Reference
+                } else {
+                    Known::Nothing
+                };
             }
         }
     }
@@ -2112,7 +2185,7 @@ impl Inner {
                                 is_type_only: true,
                                 re_export_source: None,
                                 value_local: None,
-                                never_static: false,
+                                known: Known::Nothing,
                             },
                         );
                     }
@@ -2133,7 +2206,7 @@ impl Inner {
                             is_type_only,
                             re_export_source: None,
                             value_local,
-                            never_static: false,
+                            known: Known::Nothing,
                         },
                     );
                 }
@@ -2152,7 +2225,7 @@ impl Inner {
                                 is_type_only: true,
                                 re_export_source: None,
                                 value_local: None,
-                                never_static: false,
+                                known: Known::Nothing,
                             },
                         );
                     }
@@ -2171,7 +2244,7 @@ impl Inner {
                             is_type_only: spec.export_kind.is_type(),
                             re_export_source: source.map(|source| (source.to_string(), local_name)),
                             value_local: None,
-                            never_static: false,
+                            known: Known::Nothing,
                         },
                     );
                 }
@@ -2186,7 +2259,6 @@ impl Inner {
                     ExportDefaultDeclarationKind::FunctionDeclaration(f) => (true, &f.id),
                     _ => (false, &None),
                 };
-                let never_static = top_level && declares;
                 // `export default <expr>` is evaluated lazily; the `"default"`
                 // local tells `eval_export` to look for the declaration.
                 let local = id.as_ref().map_or("default", |id| id.name.as_str());
@@ -2194,7 +2266,7 @@ impl Inner {
                     is_type_only,
                     re_export_source: None,
                     value_local: (!is_type_only).then(|| local.to_string()),
-                    never_static,
+                    known: if top_level && declares { Known::Reference } else { Known::Nothing },
                 };
                 // Like a type, a default interface doesn't replace a class.
                 if is_type_only {
@@ -2215,7 +2287,7 @@ impl Inner {
                             is_type_only: false, // Namespace re-export - assume value
                             re_export_source: Some((source_module, "*".to_string())),
                             value_local: None,
-                            never_static: false,
+                            known: Known::Nothing,
                         },
                     );
                 } else {
@@ -2228,7 +2300,7 @@ impl Inner {
                             is_type_only: false,
                             re_export_source: Some((source_module, "*".to_string())),
                             value_local: None,
-                            never_static: false,
+                            known: Known::Nothing,
                         },
                     );
                 }
@@ -2274,7 +2346,7 @@ impl Inner {
 
     /// Analyze a declaration and add export information. `top_level` is
     /// whether it's declared in the program body (see
-    /// [`ExportInfo::never_static`]).
+    /// [`ExportInfo::known`]).
     fn analyze_declaration(
         decl: &Declaration,
         exports: &mut FxIndexMap<String, ExportInfo>,
@@ -2286,11 +2358,13 @@ impl Inner {
             is_type_only,
             re_export_source: None,
             value_local: (!is_type_only).then(|| name.to_string()),
-            never_static: false,
+            known: Known::Nothing,
         };
         // A class or function evaluates to a reference to itself.
-        let reference_info =
-            |name: &str| ExportInfo { never_static: top_level, ..value_info(name, false) };
+        let reference_info = |name: &str| ExportInfo {
+            known: if top_level { Known::Reference } else { Known::Nothing },
+            ..value_info(name, false)
+        };
         // A value of the same name is the export's value, whichever comes
         // first (`export const X` and `export type X`).
         let declare_type = |exports: &mut FxIndexMap<String, ExportInfo>, name: &str| {
@@ -3221,6 +3295,37 @@ export { doSomething } from './utils';
             resolve(&analyzer, &main_file, "./decls", "V"),
             Some(StaticValue::String(s)) if s == "v"
         ));
+    }
+
+    /// What is made with `new` has no value, which the declaration alone tells: a token is named
+    /// by most providers, and its file isn't parsed for that.
+    #[test]
+    fn test_value_instance_export_is_dynamic() {
+        let dir = TempDir::new().unwrap();
+        let tokens = "export const TOKEN = new InjectionToken<string>('t');\n\
+                      let map = new Map();\n\
+                      export { map as MAP };";
+        create_test_file(dir.path(), "tokens.ts", tokens);
+        let duplicates = "export const A = new Map();\nexport enum A { X }\n\
+                          export var B = new Map();\nexport var B = 'b';\n\
+                          export const [C] = [new Map()];\n\
+                          export const D = (new Map());";
+        create_test_file(dir.path(), "duplicates.ts", duplicates);
+        let main_file = dir.path().join("main.ts");
+        let analyzer = CrossFileAnalyzer::new(dir.path(), None, true);
+
+        for name in ["TOKEN", "MAP"] {
+            let value = resolve(&analyzer, &main_file, "./tokens", name);
+            assert!(matches!(value, Some(StaticValue::Dynamic)), "{name}: {value:?}");
+        }
+        assert!(analyzer.inner.value_memo.borrow().is_empty());
+        assert!(analyzer.inner.parsed.borrow().is_empty());
+
+        // Any other declaration is evaluated.
+        for name in ["A", "B", "C", "D"] {
+            resolve(&analyzer, &main_file, "./duplicates", name);
+        }
+        assert_eq!(analyzer.inner.value_memo.borrow().len(), 4);
     }
 
     #[test]

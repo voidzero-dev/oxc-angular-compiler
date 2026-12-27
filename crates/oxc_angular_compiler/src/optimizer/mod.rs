@@ -53,7 +53,7 @@ use adjust_static_members::adjust_static_members;
 use adjust_typescript_enums::adjust_typescript_enums;
 use elide_metadata::is_metadata_call;
 use mark_top_level_pure::{is_markable_call, is_side_effect_free_constructor};
-use purity::has_pure_comment;
+use purity::SourceText;
 
 use crate::output::source_map::{EmittedCode, MapFiles, Mark, MarkTokens, SourcePositions};
 use crate::util::{is_line_break, plain_run};
@@ -165,7 +165,7 @@ pub fn optimize(
 
     let sourcemap = options.sourcemap;
     let mut optimizer = Optimizer {
-        source: code,
+        source: SourceText { text: code, comments: &parser_result.program.comments },
         options,
         edits: Vec::new(),
         function_depth: 0,
@@ -187,7 +187,7 @@ pub fn optimize(
 
 /// Collects the edits of all enabled transformations in one walk over the program.
 struct Optimizer<'s> {
-    source: &'s str,
+    source: SourceText<'s>,
     options: OptimizeOptions,
     edits: Vec<Edit>,
     /// Number of functions around the current node.
@@ -203,7 +203,7 @@ impl Optimizer<'_> {
     /// The body of the program, a function or a block.
     fn adjust_statements(&mut self, statements: &[Statement<'_>]) {
         if self.options.adjust_enums {
-            adjust_typescript_enums(statements, self.source, &mut self.edits);
+            adjust_typescript_enums(statements, self.source.text, &mut self.edits);
         }
         if self.options.wrap_static_members {
             adjust_static_members(
@@ -226,7 +226,7 @@ impl Optimizer<'_> {
         let marked = self.edits.last().is_some_and(|edit| {
             edit.start == position && edit.end == position && edit.priority == 0
         });
-        if !marked && !has_pure_comment(self.source, position) {
+        if !marked && !self.source.has_pure_comment(position) {
             self.edits.push(Edit::insert(position, annotation.to_string()));
         }
     }
@@ -349,10 +349,12 @@ impl Edit {
 /// Order edits as their texts appear in the output, and drop the ones that cannot apply: out of
 /// bounds, or inside a range that another edit replaces.
 ///
-/// At one position, the edit with the highest priority comes first, and of equal ones the last.
+/// At one position, what is inserted there comes before what replaces the text behind it. Then the
+/// edit with the highest priority comes first, and of equal ones the last.
 fn resolve_edits(code: &str, mut edits: Vec<Edit>) -> Vec<Edit> {
     edits.reverse();
-    edits.sort_by_key(|edit| (edit.start, std::cmp::Reverse(edit.priority)));
+    edits
+        .sort_by_key(|edit| (edit.start, edit.start != edit.end, std::cmp::Reverse(edit.priority)));
     let mut replaced_until = 0;
     edits.retain(|edit| {
         let applies = edit.start >= replaced_until
@@ -783,6 +785,21 @@ mod tests {
         ];
         assert_eq!(apply_edits("hello world", edits.clone()), "hellocba x!");
         assert_eq!(apply_edits_with_sourcemap("hello world", edits, "x.js").0, "hellocba x!");
+    }
+
+    /// What is inserted where another edit starts to replace text is no part of that text.
+    #[test]
+    fn test_apply_edits_keeps_an_insertion_ahead_of_a_replacement() {
+        for priority in [-1, 0, 1] {
+            let edits = [
+                Edit::insert(5, ";".to_string()),
+                Edit::replace(5, 6, "\n".to_string()).with_priority(priority),
+                Edit::delete(6, 11),
+            ];
+            let reversed = edits.iter().rev().cloned().collect();
+            assert_eq!(apply_edits("hello world!", edits.to_vec()), "hello;\n!");
+            assert_eq!(apply_edits("hello world!", reversed), "hello;\n!");
+        }
     }
 
     #[test]
