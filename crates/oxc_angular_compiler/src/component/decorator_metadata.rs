@@ -453,9 +453,12 @@ impl<'s, 'a> DecoratorMetadata<'s, 'a> {
     /// is declared after the decorated class and runs with it. TypeScript
     /// writes its name, which throws "Cannot access 'X' before initialization"
     /// when the file is loaded, also for a parameter with `forwardRef(() =>
-    /// X)`: `ctorParameters` is a function to allow that.
+    /// X)`: `ctorParameters` is a function to allow that. An import runs before
+    /// everything else, wherever it stands.
     fn runs_later(&self, symbol: SymbolId, reference: Span, at: Place) -> bool {
-        if self.scoping.symbol_span(symbol).start < reference.start {
+        if self.scoping.symbol_span(symbol).start < reference.start
+            || self.scoping.symbol_flags(symbol).is_import()
+        {
             return false;
         }
         let declared_in = self.scoping.symbol_scope_id(symbol);

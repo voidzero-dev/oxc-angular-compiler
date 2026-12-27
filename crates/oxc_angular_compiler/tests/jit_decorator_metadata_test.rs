@@ -478,6 +478,31 @@ class Last {}
     );
 }
 
+/// An import runs before all statements of the file, wherever it stands.
+#[test]
+fn an_import_below_the_class_is_read() {
+    let class = "import { Injectable } from '@angular/core';
+@Injectable() export class A { constructor(a: TYPE) {} }
+";
+    for (import, ty) in [
+        ("import { Svc } from './dep';", "Svc"),
+        ("import { Svc as Service } from './dep';", "Service"),
+        ("import Svc from './dep';", "Svc"),
+        ("import * as dep from './dep';", "dep.Svc"),
+        ("import { Later } from './not-there';", "Later"),
+    ] {
+        let class = class.replace("TYPE", ty);
+        let types = |source: &str| {
+            let code = jit(source, STRICT);
+            let (_, types) = code.split_once("__metadata(\"design:paramtypes\", ").unwrap();
+            types.split_once(")]").unwrap().0.to_string()
+        };
+        let below = types(&format!("{class}{import}\n"));
+        assert_eq!(below, types(&format!("{import}\n{class}")), "{import}");
+        assert!(below.contains(ty), "{import}: {below}");
+    }
+}
+
 /// The caller compiles the file again when a type it describes changes.
 #[test]
 fn the_files_of_the_types_are_dependencies() {
