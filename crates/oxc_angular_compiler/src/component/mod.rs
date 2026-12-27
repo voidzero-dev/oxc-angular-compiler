@@ -46,6 +46,7 @@ pub(crate) use cross_file_elision::is_declaration_file;
 pub use cross_file_elision::{CrossFileAnalyzer, ModuleCache};
 pub use decorator::extract_component_metadata;
 pub(crate) use decorator::find_component_decorator;
+pub(crate) use decorator_errors::{has_wrong_arguments, primary_decorator};
 pub(crate) use definition::create_directive_reference;
 pub use definition::{
     ComponentDefinitions, const_value_to_expression, generate_component_definitions,

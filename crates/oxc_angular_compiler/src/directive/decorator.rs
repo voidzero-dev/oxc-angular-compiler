@@ -2647,11 +2647,17 @@ fn circular_base<'a>(
 /// `InjectableClassRegistry`: a class with an Angular decorator, except
 /// `@Service` and one that `jit: true` keeps from being analyzed, or a class
 /// with a static `ɵprov` or `ɵfac`. A decorator with an error registers nothing
-/// (see [`FailedClasses`]).
+/// (see [`FailedClasses`], which has none of another file: there, only an
+/// error of its arguments counts).
 pub fn registers_injectable<'a>(class: &'a Class<'a>, consts: &StringConsts<'a>) -> bool {
+    use crate::component::{has_wrong_arguments, primary_decorator};
     let failed = consts.failed_classes();
-    class.decorators.iter().any(|decorator| {
-        match super::angular_class_decorator(decorator, consts) {
+    let is_registered = |decorator: &'a Decorator<'a>| {
+        let name = super::angular_class_decorator(decorator, consts);
+        if name.is_some_and(|name| has_wrong_arguments(name, decorator)) {
+            return false;
+        }
+        match name {
             Some("Component" | "Directive" | "NgModule") => {
                 !failed.primary.contains(&class.span)
                     && class_decorator_config(decorator)
@@ -2661,7 +2667,9 @@ pub fn registers_injectable<'a>(class: &'a Class<'a>, consts: &StringConsts<'a>)
             Some("Injectable") => !failed.injectable.contains(&class.span),
             name => name.is_some(),
         }
-    }) || has_injectable_fields(class)
+    };
+    class.decorators.iter().any(is_registered) && primary_decorator(class, consts).is_ok()
+        || has_injectable_fields(class)
 }
 
 /// ngtsc's `hasInjectableFields`.

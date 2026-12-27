@@ -139,6 +139,9 @@ Each file is compiled on its own. These errors of Angular's compiler are missing
 what a decorator lists comes from another file:
 
 - NG1010 for `schemas`, and in most cases for what is no class in a list of classes;
+- NG2005 (a class in `providers` has parameters, but no decorator of Angular) when the class
+  has one with an error in a field, like `@Directive({ selector: unknown })`. Its own file has
+  that error;
 - NG2011 (a class in the `imports` of a component is not standalone) and NG2012 (it is
   none that can be imported). The first one tells which NgModule declares the class, and
   any file of the program can be that one;

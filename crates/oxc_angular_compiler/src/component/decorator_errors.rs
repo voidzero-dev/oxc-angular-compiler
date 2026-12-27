@@ -30,7 +30,7 @@ use crate::pipe::pipe_has_no_metadata;
 /// The decorator that decides what ngtsc compiles `class` to, with its name:
 /// `@Component`, `@Directive`, `@Pipe` or `@NgModule`. `Err` when the class has
 /// two of these, which ngtsc compiles to nothing.
-pub(super) fn primary_decorator<'a>(
+pub(crate) fn primary_decorator<'a>(
     class: &'a Class<'a>,
     consts: &StringConsts<'a>,
 ) -> Result<Option<(&'static str, &'a Decorator<'a>)>, OxcDiagnostic> {
@@ -221,13 +221,35 @@ pub(super) fn pipe_error<'a>(
         })
 }
 
-/// The first error of an `@Injectable` and its fields
-/// (`extractInjectableMetadata`), or else of a static `ɵprov`, which ngtsc
-/// throws for when it compiles the class.
+/// Whether the arguments of Angular's `decorator`, which is `name`, are an error in every version,
+/// so that ngtsc has no metadata from it.
+pub(crate) fn has_wrong_arguments<'a>(name: &str, decorator: &'a Decorator<'a>) -> bool {
+    match name {
+        "Component" | "Directive" => directive_argument_error(decorator).is_some(),
+        "Injectable" => injectable_argument_error(decorator).is_some(),
+        "NgModule" | "Pipe" => match arguments(decorator) {
+            Some([]) => false,
+            Some([_]) => {
+                class_decorator_config(decorator).is_none()
+                    && !(name == "Pipe" && pipe_has_no_metadata(decorator))
+            }
+            _ => true,
+        },
+        _ => false,
+    }
+}
+
+/// The first error of an `@Injectable` and its fields, or else of a static
+/// `ɵprov`, which ngtsc throws for when it compiles the class.
 pub(super) fn injectable_error<'a>(
     class: &'a Class<'a>,
     decorator: &'a Decorator<'a>,
 ) -> Option<FatalError> {
+    injectable_argument_error(decorator).or_else(|| duplicate_prov(class, "Injectables"))
+}
+
+/// The error of the arguments of an `@Injectable` (`extractInjectableMetadata`).
+fn injectable_argument_error<'a>(decorator: &'a Decorator<'a>) -> Option<FatalError> {
     let Some(arguments) = arguments(decorator) else {
         return Some(not_called("Injectable", decorator));
     };
@@ -255,7 +277,7 @@ pub(super) fn injectable_error<'a>(
         }
         _ => return Some(too_many_arguments("Injectable", arguments)),
     }
-    duplicate_prov(class, "Injectables")
+    None
 }
 
 /// The first error of a `@Service` class (`ServiceDecoratorHandler`).

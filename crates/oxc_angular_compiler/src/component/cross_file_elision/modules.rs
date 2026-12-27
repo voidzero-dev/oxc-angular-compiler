@@ -42,9 +42,9 @@ use super::{
     CrossFileAnalyzer, ExportInfo, FxIndexMap, dts_lookup, exports_of, is_declaration_file,
     path_text, real_path,
 };
-use crate::component::AngularVersion;
 use crate::component::scope_errors::takes_arguments;
 use crate::component::tsconfig_lib::property;
+use crate::component::{AngularVersion, has_wrong_arguments};
 use crate::directive::{
     CLASS_DECORATORS, StaticValue, TransformFunction, class_decorator_config, config_property,
 };
@@ -159,27 +159,43 @@ fn leads_to_directives(class: &Class<'_>) -> bool {
 /// Whether `class` of a file with these `bindings` has a constructor with
 /// parameters, and no decorator that surely tells Angular what they are.
 fn may_be_undecorated(class: &Class<'_>, bindings: &FileExports) -> bool {
-    let is_angular = |decorator: &Decorator<'_>| {
-        let callee = match &decorator.expression {
-            Expression::CallExpression(call) => &call.callee,
-            expr => expr,
-        };
-        let (local, member) = match callee {
-            Expression::Identifier(id) => (id.name.as_str(), None),
-            Expression::StaticMemberExpression(member) => match &member.object {
-                Expression::Identifier(ns) => (ns.name.as_str(), Some(member.property.name)),
-                _ => return false,
-            },
-            _ => return false,
-        };
-        let Some((module, imported)) = bindings.imported(local) else { return false };
-        let name = imported.as_deref().or(member.as_ref().map(|name| name.as_str()));
-        module == "@angular/core"
-            && name.is_some_and(|name| CLASS_DECORATORS.contains(&name))
+    if !takes_arguments(class) {
+        return false;
+    }
+    let mut is_decorated = false;
+    let mut primary = None;
+    for decorator in &class.decorators {
+        let Some(name) = core_decorator(decorator, bindings) else { continue };
+        is_decorated |= !has_wrong_arguments(name, decorator)
             && class_decorator_config(decorator)
-                .is_none_or(|config| config_property(config, "jit").is_none())
+                .is_none_or(|config| config_property(config, "jit").is_none());
+        // Two of these are an error.
+        if name != "Injectable" && primary.replace(name).is_some_and(|other| other != name) {
+            return true;
+        }
+    }
+    !is_decorated
+}
+
+/// The name of the class decorator of Angular that `decorator` is in a file
+/// with these `bindings`.
+fn core_decorator(decorator: &Decorator<'_>, bindings: &FileExports) -> Option<&'static str> {
+    let callee = match &decorator.expression {
+        Expression::CallExpression(call) => &call.callee,
+        expr => expr,
     };
-    takes_arguments(class) && !class.decorators.iter().any(is_angular)
+    let (local, member) = match callee {
+        Expression::Identifier(id) => (id.name.as_str(), None),
+        Expression::StaticMemberExpression(member) => match &member.object {
+            Expression::Identifier(ns) => (ns.name.as_str(), Some(member.property.name)),
+            _ => return None,
+        },
+        _ => return None,
+    };
+    let (module, imported) = bindings.imported(local)?;
+    let name = imported.as_deref().or(member.as_ref().map(|name| name.as_str()))?;
+    let mut names = CLASS_DECORATORS.iter().copied();
+    names.find(|known| module == "@angular/core" && *known == name)
 }
 
 /// A file of a [`Modules`], by its index there.
