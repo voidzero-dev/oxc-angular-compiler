@@ -83,6 +83,8 @@ impl<'t, 'a> TcbOp<'t, 'a> for TcbTemplateVariableOp<'t, 'a> {
 /// Executing this operation returns the identifier which can be used to refer to the variable.
 pub(crate) struct TcbBlockVariableOp<'t, 'a> {
     pub(crate) initializer: TcbExpr,
+    /// Whether the initializer is in parentheses. Only an empty array is not.
+    pub(crate) is_wrapped: bool,
     pub(crate) variable: &'t R3Variable<'a>,
 }
 
@@ -94,10 +96,14 @@ impl<'t, 'a> TcbOp<'t, 'a> for TcbBlockVariableOp<'t, 'a> {
         let mut source = statement_buffer();
         let key_span = tcb.offsets.moved_span(self.variable.key_span);
         push_var(&mut source, id, Comments::of_span(key_span));
-        source.push('(');
+        if self.is_wrapped {
+            source.push('(');
+        }
         self.initializer.print_to(&mut source);
-        source.push(')');
-        tcb.wrapped(self.initializer.comments());
+        if self.is_wrapped {
+            source.push(')');
+            tcb.wrapped(self.initializer.comments());
+        }
         let comments = Comments::of_span(tcb.offsets.moved_span(self.variable.source_span));
         scope.add_statement(tcb, TcbExpr::with_comments(source, comments));
         Some(id)

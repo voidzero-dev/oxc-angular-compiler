@@ -326,6 +326,7 @@ macro_rules! config {
                     control_flow_preventing_content_projection:
                         config.control_flow_preventing_content_projection.into(),
                     unused_standalone_imports: config.unused_standalone_imports.into(),
+                    bare_empty_arrays: false,
                     changes: Changes::of(AngularVersion::parse("22.3.0-next.4")),
                 }
             }

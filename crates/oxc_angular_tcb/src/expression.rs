@@ -72,6 +72,23 @@ fn without_dropped_parentheses<'t, 'a>(
     ast
 }
 
+/// The `[]` that a variable gets as [`TypeCheckingConfig::bare_empty_arrays`] says, if `ast` is that
+/// with or without parentheses.
+pub(crate) fn bare_empty_array<'t, 'a>(
+    mut ast: &'t AngularExpression<'a>,
+    config: &TypeCheckingConfig,
+) -> Option<&'t AngularExpression<'a>> {
+    // It is `([] as any)` otherwise.
+    if !config.bare_empty_arrays || !config.strict_literal_types {
+        return None;
+    }
+    while let AngularExpression::ParenthesizedExpression(parenthesized) = ast {
+        ast = &parenthesized.expression;
+    }
+    matches!(ast, AngularExpression::LiteralArray(array) if array.expressions.is_empty())
+        .then_some(ast)
+}
+
 /// How the text of an expression binds as an operand.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Operand {

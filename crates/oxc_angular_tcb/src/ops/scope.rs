@@ -44,7 +44,7 @@ use super::switch_block::TcbSwitchOp;
 use super::template::{TcbTemplateBodyOp, TcbTemplateContextOp};
 use super::variables::{TcbBlockImplicitVariableOp, TcbBlockVariableOp, TcbTemplateVariableOp};
 use crate::api::{AddedTypeCtor, DiagnosticSeverity, TcbDirectiveMetadata};
-use crate::expression::Precedence;
+use crate::expression::{Precedence, bare_empty_array};
 use crate::oob::NamedDependencyNode;
 use crate::type_check_block::DeclaredDirectives;
 
@@ -154,8 +154,10 @@ impl Scope {
                 if let (Some(expression), Some(variable)) =
                     (&branch.expression, &branch.expression_alias)
                 {
-                    let initializer = tcb_expression(expression, tcb, scope);
-                    let op = TcbBlockVariableOp { initializer, variable };
+                    let empty_array = bare_empty_array(expression, &tcb.config);
+                    let initializer = tcb_expression(empty_array.unwrap_or(expression), tcb, scope);
+                    let is_wrapped = empty_array.is_none();
+                    let op = TcbBlockVariableOp { initializer, is_wrapped, variable };
                     let op = scope.push_op(tcb, op);
                     scope.register_variable(tcb, variable.into(), op);
                 }
@@ -168,8 +170,8 @@ impl Scope {
                         // The parser makes no others.
                         _ => continue,
                     };
-                    let op =
-                        TcbBlockVariableOp { initializer: TcbExpr::new(initializer), variable };
+                    let initializer = TcbExpr::new(initializer);
+                    let op = TcbBlockVariableOp { initializer, is_wrapped: true, variable };
                     let op = scope.push_op(tcb, op);
                     scope.register_variable(tcb, variable.into(), op);
                 }

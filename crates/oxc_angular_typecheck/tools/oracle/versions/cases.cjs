@@ -2135,6 +2135,21 @@ export declare class LibModule {
     }),
   },
   {
+    name: 'variables with an empty array',
+    changes: [],
+    files: main(
+      `@let empty = []; {{ take(empty) }}
+@let wrapped = (([])); {{ take(wrapped) }}
+@let nested = [[]]; {{ take(nested) }}
+@let either = count ? [] : []; {{ take(either) }}
+<b (click)="take(empty); take(wrapped); take(nested); take(either)"></b>
+@if ([]; as alias) { {{ take(alias) }} <b (click)="take(alias)"></b> }
+@if (([]); as other) { <b (click)="other = [count]; take(other); other = ([]); take(other)"></b> }
+@let written = []; <b (click)="written = ([]); take(written)"></b>`,
+      { body: "count = 1; take(value: string) { return ''; }" },
+    ),
+  },
+  {
     name: 'spans of void',
     changes: ['SpansOfTypeofAndVoid'],
     files: main('{{ go(void a) }}', { body: 'a = 1; go() {}' }),

@@ -1131,6 +1131,7 @@ impl NgCompilerOptions {
                 && self.changes.has(Change::UnknownElementTypes),
             check_type_of_ng_template_bindings: self.strict_ng_template_types == Some(true)
                 && self.changes.has(Change::NgTemplateTypes),
+            bare_empty_arrays: true,
             check_type_of_dom_references: or_strict(self.strict_dom_local_ref_types),
             // Non-DOM references have the correct type in View Engine so there is no strictness
             // flag.

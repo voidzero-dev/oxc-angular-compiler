@@ -11,7 +11,7 @@ use super::base::TcbOp;
 use super::codegen::{Comments, TcbExpr, TcbIdentifier, push_span};
 use super::context::Context;
 use super::scope::Scope;
-use crate::expression::{ExpressionResolver, push_tcb_expr};
+use crate::expression::{ExpressionResolver, bare_empty_array, push_tcb_expr};
 
 /// The module of the types that a block uses.
 pub(crate) const ANGULAR_CORE: &str = "@angular/core";
@@ -397,7 +397,8 @@ impl<'t, 'a> ExpressionResolver<'t, 'a> for TcbExpressionTranslator<'_, '_, 't, 
             AngularExpression::Binary(binary) if binary.operation.is_assignment() => self
                 .resolve_write(&binary.left, binary.source_span, out, "", |this, out| {
                     out.push_str(" = ");
-                    this.print(&binary.right, out);
+                    let value = bare_empty_array(&binary.right, &this.tcb.config);
+                    this.print(value.unwrap_or(&binary.right), out);
                 }),
             AngularExpression::Unary(unary) if unary.operator.is_update() => {
                 let operator = unary.operator.as_str();

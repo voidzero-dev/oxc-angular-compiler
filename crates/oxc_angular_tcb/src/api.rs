@@ -351,6 +351,10 @@ pub struct TypeCheckingConfig {
     pub check_unknown_elements: bool,
     /// Whether to check if unknown properties are bound to `<ng-template>`.
     pub check_type_of_ng_template_bindings: bool,
+    /// Whether a variable gets an empty array without the parentheses that upstream writes:
+    /// `var _t1 = []`. The type of such a variable depends on what is done with it. TypeScript 5
+    /// and 6 look through parentheses to see that, and TypeScript 7 does not.
+    pub bare_empty_arrays: bool,
     /// What the version of Angular does like the newest one.
     pub changes: Changes,
 }
