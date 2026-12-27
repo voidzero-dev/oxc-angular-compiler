@@ -1048,7 +1048,8 @@ fn strip_expression_types(expr_source: &str) -> String {
         oxc_transformer::Transformer::new(&allocator, Path::new("_.mts"), &transform_options);
     transformer.build_with_scoping(semantic_ret.semantic.into_scoping(), &mut program);
 
-    let codegen_ret = oxc_codegen::Codegen::new().with_source_text(&wrapped).build(&program);
+    let codegen_ret =
+        crate::util::print_program::print_program(&allocator, &mut program, &wrapped, None);
 
     // Strip the wrapper: codegen produces "0, (expr);\n" → extract "expr"
     let code = codegen_ret.code.trim_end();
@@ -1451,6 +1452,12 @@ mod tests {
         let result = strip_expression_types("(x: number) => x + 1");
         assert!(!result.contains(": number"), "Should strip type annotation. Got: {result}");
         assert!(result.contains("=> x + 1"), "Should preserve expression. Got: {result}");
+    }
+
+    #[test]
+    fn test_strip_expression_types_keeps_tagged_templates() {
+        let result = strip_expression_types("String.raw`</script>` as string");
+        assert_eq!(result, "String.raw`</script>`");
     }
 
     #[test]

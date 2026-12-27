@@ -656,6 +656,29 @@ export class Method { m(@(Foo()) a: Dep) {} }
     assert!(code.contains("exportclassAlone{constructor(a){}}"), "{code}");
 }
 
+/// Oxc's code generator writes `<\/script` for `</script` so that the code can
+/// stand in an HTML page. The tag of a template can see that, and TypeScript
+/// doesn't do it.
+#[test]
+fn the_text_of_a_tagged_template_stays_as_written() {
+    let code = transform_jit(
+        r"
+import { Injectable } from '@angular/core';
+export const a = String.raw`<script></script>\u{61}<\/script>`;
+export const b = String.raw`</SCRIPT>${String.raw`</script>`}<\/script></script>`;
+export const c = `</script>`;
+@Injectable()
+export class A {}
+",
+    );
+    assert!(code.contains(r"String.raw`<script></script>\u{61}<\/script>`;"), "{code}");
+    assert!(
+        code.contains(r"String.raw`</SCRIPT>${String.raw`</script>`}<\/script></script>`;"),
+        "{code}"
+    );
+    assert!(code.contains(r"const c = `<\/script>`;"), "{code}");
+}
+
 /// TypeScript strips a `declare` or `abstract` property and an `abstract
 /// accessor` from the class body, so a temporary assigned in its computed key
 /// would never be set: its `__decorate` names the key as written. TypeScript

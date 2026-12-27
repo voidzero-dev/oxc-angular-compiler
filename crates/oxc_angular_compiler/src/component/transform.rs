@@ -23,6 +23,7 @@ use oxc_str::Ident;
 use crate::r3::CORE;
 use crate::util::LineIndex;
 use crate::util::lone_surrogate::{Piece, js_str_to_str, pieces};
+use crate::util::print_program::TaggedTemplates;
 use indexmap::IndexMap;
 use rustc_hash::{FxHashMap, FxHashSet};
 
@@ -4001,12 +4002,13 @@ fn strip_typescript<'a>(
     // ambient ones.
     // A `const enum` in a `declare namespace`, `declare global` or
     // `declare module` block is ambient too.
-    struct KeepConstEnumObjects {
+    struct KeepConstEnumObjects<'a> {
         ambient: u32,
         /// Whether a member of a type, or of a class, has a computed key.
         has_type_keys: bool,
+        templates: TaggedTemplates<'a>,
     }
-    impl<'a> oxc_ast_visit::VisitMut<'a> for KeepConstEnumObjects {
+    impl<'a> oxc_ast_visit::VisitMut<'a> for KeepConstEnumObjects<'a> {
         fn visit_ts_enum_declaration(&mut self, it: &mut oxc_ast::ast::TSEnumDeclaration<'a>) {
             if !it.declare && self.ambient == 0 {
                 it.r#const = false;
@@ -4051,10 +4053,22 @@ fn strip_typescript<'a>(
             self.has_type_keys |= it.computed();
             oxc_ast_visit::walk_mut::walk_class_element(self, it);
         }
+
+        fn visit_tagged_template_expression(
+            &mut self,
+            it: &mut oxc_ast::ast::TaggedTemplateExpression<'a>,
+        ) {
+            self.templates.keep(it);
+            oxc_ast_visit::walk_mut::walk_tagged_template_expression(self, it);
+        }
     }
-    let mut enums = KeepConstEnumObjects { ambient: 0, has_type_keys: false };
+    let mut enums = KeepConstEnumObjects {
+        ambient: 0,
+        has_type_keys: false,
+        templates: TaggedTemplates::new(allocator, code),
+    };
     oxc_ast_visit::VisitMut::visit_program(&mut enums, &mut program);
-    let has_type_keys = enums.has_type_keys;
+    let KeepConstEnumObjects { has_type_keys, templates, .. } = enums;
 
     if !use_define {
         super::inherited_constructor::add_inherited_constructors(
@@ -4156,14 +4170,7 @@ fn strip_typescript<'a>(
         oxc_ast_visit::VisitMut::visit_program(&mut renamer, &mut program);
     }
 
-    let codegen_options = oxc_codegen::CodegenOptions {
-        source_map_path: sourcemap.then(|| std::path::PathBuf::from(path)),
-        ..Default::default()
-    };
-    let codegen_ret = oxc_codegen::Codegen::new()
-        .with_options(codegen_options)
-        .with_source_text(code)
-        .build(&program);
+    let codegen_ret = templates.print(&program, sourcemap.then(|| std::path::PathBuf::from(path)));
 
     (codegen_ret.code, codegen_ret.map)
 }
