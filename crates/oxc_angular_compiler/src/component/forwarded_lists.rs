@@ -19,7 +19,7 @@ const LIMIT: u8 = 16;
 /// How many `forwardRef`s around each other have a list in them, or what may be one since it can't
 /// be read, in `imports` and in what it names.
 pub(super) fn forwarded_lists<'a>(imports: &Expression<'a>, consts: &StringConsts<'a>) -> u8 {
-    if consts.resolver().is_none() && !consts.scope().imports_from_core("forwardRef") {
+    if !consts.reads_imports() && !consts.scope().imports_from_core("forwardRef") {
         return 0;
     }
     let mut lists = Lists::new(consts);
@@ -87,20 +87,23 @@ impl<'c, 'a> Lists<'c, 'a> {
         let [name, ref members @ ..] = *path else { return };
         let member = members.first().copied();
         let consts = self.consts;
-        if let Some(import) = consts.scope().import(name) {
-            let is_class = !path.last().is_some_and(|name| is_constant(name)) && !is_constant(name);
-            if let Some(resolver) = consts.resolver().filter(|_| !is_class) {
-                let path: std::vec::Vec<&str> =
-                    import.imported.into_iter().chain(members.iter().copied()).collect();
-                let lists = resolver.forwarded_lists(import.module, &path);
-                if lists > 0 {
-                    self.found = self.found.max(LIMIT.min(self.around + lists));
-                }
-            }
-        } else {
+        let import = consts.scope().import(name);
+        if import.is_none() {
             let named = Named { name, member, around: self.around };
             if self.seen.insert(named) {
                 self.rest.push(named);
+            }
+        }
+        #[cfg(feature = "cross_file_elision")]
+        if let Some(import) = import
+            && let Some(resolver) = consts.resolver()
+            && (is_constant(name) || path.last().is_some_and(|name| is_constant(name)))
+        {
+            let path: std::vec::Vec<&str> =
+                import.imported.into_iter().chain(members.iter().copied()).collect();
+            let lists = resolver.forwarded_lists(import.module, &path);
+            if lists > 0 {
+                self.found = self.found.max(LIMIT.min(self.around + lists));
             }
         }
     }
@@ -165,6 +168,7 @@ impl<'a> Visit<'a> for Lists<'_, 'a> {
 
 /// Whether `name` is written like that of a constant (`IMPORTS`, `sharedImports`), and not of a
 /// class. Most components import nothing but classes of other files, which are not read for this.
+#[cfg(feature = "cross_file_elision")]
 fn is_constant(name: &str) -> bool {
     // `_MatInternalFormField`, `ɵNgNoValidate`
     let name = name.trim_start_matches(['_', 'ɵ']);

@@ -4944,7 +4944,6 @@ impl<'s, 'a> Evaluator<'s, 'a> {
     }
 
     /// The member `keys[0]` of `value`, then `keys[1]` of that, and so on.
-    #[cfg(feature = "cross_file_elision")]
     pub(crate) fn follow<'k>(
         &self,
         value: Value<'a>,

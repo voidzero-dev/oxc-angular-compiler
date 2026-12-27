@@ -8192,7 +8192,7 @@ fn transform_angular_file_aot(
                                             lists,
                                             &class_name,
                                             source,
-                                            options.resolve_imported_values,
+                                            string_consts.reads_imports(),
                                         ));
                                     }
                                     use crate::ng_module::module_with_providers::ListKey;
