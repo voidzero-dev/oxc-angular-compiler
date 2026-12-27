@@ -36,7 +36,7 @@ use super::declarations::assigned_exports;
 use super::host_bindings::computed_name;
 use super::names::{
     AliasTarget, Bound, CORE, ElementKey, Meaning, Names, ScopeId, StaticNode, add_names,
-    entity_name, is_type_parameter, path_to_binding, static_members, unknown_qualifier,
+    entity_name, hole, is_type_parameter, path_to_binding, static_members, unknown_qualifier,
 };
 use super::values::{
     MAX_DEPTH, MAX_DEPTH_OF_CALLS, enum_member_name, expand_forward_ref, returned,
@@ -510,7 +510,7 @@ impl Frame<'_, '_, '_, '_> {
             }
             Expression::ArrayExpression(array) => {
                 let mut values = Vec::with_capacity(array.elements.len());
-                for element in &array.elements {
+                for (index, element) in array.elements.iter().enumerate() {
                     match element {
                         ArrayExpressionElement::SpreadElement(spread) => {
                             let value = self.visit(&spread.argument, context);
@@ -518,7 +518,10 @@ impl Frame<'_, '_, '_, '_> {
                         }
                         element => values.push(match element.as_expression() {
                             Some(element) => self.visit(element, context),
-                            None => self.dynamic(element.span(), Reason::Unsupported),
+                            None => {
+                                let place = hole(self.names.file.text, array, index);
+                                self.dynamic(place, Reason::Unsupported)
+                            }
                         }),
                     }
                 }

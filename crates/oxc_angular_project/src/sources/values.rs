@@ -28,7 +28,7 @@ use rustc_hash::{FxHashMap, FxHashSet};
 
 use super::declarations::parameter_type;
 use super::names::{
-    AliasTarget, Bound, CORE, ElementKey, Meaning, Names, ScopeId, StaticNode, add_names,
+    AliasTarget, Bound, CORE, ElementKey, Meaning, Names, ScopeId, StaticNode, add_names, hole,
     is_type_parameter, path_to_binding, static_members, unknown_qualifier, unknown_root,
 };
 use crate::operators::{self, Entries, Evaluated as _, Operand, Outcome};
@@ -533,14 +533,15 @@ impl<'n, 'f, 'a> Interpreter<'n, 'f, 'a> {
 
     fn array(&self, array: &'a ArrayExpression<'a>, context: Context<'_, 'a>) -> Value {
         let mut values = Vec::with_capacity(array.elements.len());
-        for element in &array.elements {
+        for (index, element) in array.elements.iter().enumerate() {
             match element {
                 ArrayExpressionElement::SpreadElement(spread) => {
                     let value = self.visit(&spread.argument, context);
                     self.add_spread(value, spread.span, &mut values);
                 }
-                ArrayExpressionElement::Elision(elision) => {
-                    values.push(Value::Dynamic(self.place(elision.span)));
+                ArrayExpressionElement::Elision(_) => {
+                    let place = hole(self.names.file.text, array, index);
+                    values.push(Value::Dynamic(self.place(place)));
                 }
                 element => {
                     if let Some(element) = element.as_expression() {

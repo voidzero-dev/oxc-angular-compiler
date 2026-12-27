@@ -7557,6 +7557,49 @@
      ]
     }
    ]
+ },
+ {
+  "name": "holes in lists",
+  "changes": ["ElementsOfWrongImports"],
+  "tsconfig": "{\"compilerOptions\":{\"target\":\"es2022\",\"module\":\"es2022\",\"moduleResolution\":\"bundler\",\"strict\":true,\"noLib\":true,\"experimentalDecorators\":true,\"types\":[]},\"angularCompilerOptions\":{\"strictTemplates\":true},\"files\":[\"lib.d.ts\",\"main.ts\",\"ui.ts\"]}",
+  "files": [
+   ["main.ts","// @ts-nocheck\nimport { Component, NgModule } from '@angular/core';\nimport { LIST, Ui } from './ui';\nconst HOLES = [(Ui) /* , ) */ , /* , */ , // ,\n  , ];\n@NgModule({ imports: [, Ui] }) export class A {}\n@NgModule({ imports: [ /* , */ , Ui] }) export class B {}\n@NgModule({ imports: [Ui, , Ui] }) export class C {}\n@NgModule({ imports: [...[Ui], /* , */ ,] }) export class D {}\n@NgModule({ imports: HOLES }) export class E {}\n@NgModule({ exports: [Ui, LIST] }) export class F {}\n@NgModule({ declarations: [,] }) export class G {}\n@NgModule({ bootstrap: [,] }) export class H {}\n@Component({ selector: 'app-i', template: '', imports: [, Ui] }) export class I {}\n@Component({ selector: 'app-j', template: '', imports: [[Ui, , Ui]] }) export class J {}\n"],
+   ["ui.ts","// @ts-nocheck\nimport { NgModule } from '@angular/core';\n@NgModule({}) export class Ui {}\nexport const LIST = [Ui, , Ui];\n"]
+  ],
+  "reports": [
+    {
+     "from": "19.0.5",
+     "to": "19.0.7",
+     "diagnostics": [
+      {"code":"NG1010","category":"Error","file":"/main.ts","span":[176,6],"message":"Value at position 0 in the NgModule.imports of A is not a reference\n  Value could not be determined statically.","related":[{"code":0,"category":"Message","file":"/main.ts","span":[177,0],"message":"This syntax is not supported."}]},
+      {"code":"NG1010","category":"Error","file":"/main.ts","span":[225,15],"message":"Value at position 0 in the NgModule.imports of B is not a reference\n  Value could not be determined statically.","related":[{"code":0,"category":"Message","file":"/main.ts","span":[226,0],"message":"This syntax is not supported."}]},
+      {"code":"NG1010","category":"Error","file":"/main.ts","span":[283,10],"message":"Value at position 1 in the NgModule.imports of C is not a reference\n  Value could not be determined statically.","related":[{"code":0,"category":"Message","file":"/main.ts","span":[287,0],"message":"This syntax is not supported."}]},
+      {"code":"NG1010","category":"Error","file":"/main.ts","span":[336,20],"message":"Value at position 1 in the NgModule.imports of D is not a reference\n  Value could not be determined statically.","related":[{"code":0,"category":"Message","file":"/main.ts","span":[345,0],"message":"This syntax is not supported."}]},
+      {"code":"NG1010","category":"Error","file":"/main.ts","span":[399,5],"message":"Value at position 1 in the NgModule.imports of E is not a reference\n  Value could not be determined statically.","related":[{"code":0,"category":"Message","file":"/main.ts","span":[132,0],"message":"This syntax is not supported."}]},
+      {"code":"NG1010","category":"Error","file":"/main.ts","span":[447,10],"message":"Value at position 2 in the NgModule.exports of F is not a reference\n  Value could not be determined statically.","related":[{"code":0,"category":"Message","file":"/ui.ts","span":[114,0],"message":"This syntax is not supported."}]},
+      {"code":"NG1010","category":"Error","file":"/main.ts","span":[505,3],"message":"Value at position 0 in the NgModule.declarations of G is not a reference\n  Value could not be determined statically.","related":[{"code":0,"category":"Message","file":"/main.ts","span":[506,0],"message":"This syntax is not supported."}]},
+      {"code":"NG1010","category":"Error","file":"/main.ts","span":[553,3],"message":"Value at position 0 in the NgModule.bootstrap of H is not a reference\n  Value could not be determined statically.","related":[{"code":0,"category":"Message","file":"/main.ts","span":[554,0],"message":"This syntax is not supported."}]},
+      {"code":"NG1010","category":"Error","file":"/main.ts","span":[633,6],"message":"'imports' must be an array of components, directives, pipes, or NgModules.\n  Value is of type '[(not statically analyzable), Ui]'."},
+      {"code":"NG1010","category":"Error","file":"/main.ts","span":[716,12],"message":"'imports' must be an array of components, directives, pipes, or NgModules.\n  Value is of type '[Ui, (not statically analyzable), Ui]'."}
+     ]
+    },
+    {
+     "from": "19.2.25",
+     "to": "22.3.4",
+     "diagnostics": [
+      {"code":"NG1010","category":"Error","file":"/main.ts","span":[176,6],"message":"Value at position 0 in the NgModule.imports of A is not a reference\n  Value could not be determined statically.","related":[{"code":0,"category":"Message","file":"/main.ts","span":[177,0],"message":"This syntax is not supported."}]},
+      {"code":"NG1010","category":"Error","file":"/main.ts","span":[225,15],"message":"Value at position 0 in the NgModule.imports of B is not a reference\n  Value could not be determined statically.","related":[{"code":0,"category":"Message","file":"/main.ts","span":[226,0],"message":"This syntax is not supported."}]},
+      {"code":"NG1010","category":"Error","file":"/main.ts","span":[283,10],"message":"Value at position 1 in the NgModule.imports of C is not a reference\n  Value could not be determined statically.","related":[{"code":0,"category":"Message","file":"/main.ts","span":[287,0],"message":"This syntax is not supported."}]},
+      {"code":"NG1010","category":"Error","file":"/main.ts","span":[336,20],"message":"Value at position 1 in the NgModule.imports of D is not a reference\n  Value could not be determined statically.","related":[{"code":0,"category":"Message","file":"/main.ts","span":[345,0],"message":"This syntax is not supported."}]},
+      {"code":"NG1010","category":"Error","file":"/main.ts","span":[399,5],"message":"Value at position 1 in the NgModule.imports of E is not a reference\n  Value could not be determined statically.","related":[{"code":0,"category":"Message","file":"/main.ts","span":[132,0],"message":"This syntax is not supported."}]},
+      {"code":"NG1010","category":"Error","file":"/main.ts","span":[447,10],"message":"Value at position 2 in the NgModule.exports of F is not a reference\n  Value could not be determined statically.","related":[{"code":0,"category":"Message","file":"/ui.ts","span":[114,0],"message":"This syntax is not supported."}]},
+      {"code":"NG1010","category":"Error","file":"/main.ts","span":[505,3],"message":"Value at position 0 in the NgModule.declarations of G is not a reference\n  Value could not be determined statically.","related":[{"code":0,"category":"Message","file":"/main.ts","span":[506,0],"message":"This syntax is not supported."}]},
+      {"code":"NG1010","category":"Error","file":"/main.ts","span":[553,3],"message":"Value at position 0 in the NgModule.bootstrap of H is not a reference\n  Value could not be determined statically.","related":[{"code":0,"category":"Message","file":"/main.ts","span":[554,0],"message":"This syntax is not supported."}]},
+      {"code":"NG1010","category":"Error","file":"/main.ts","span":[634,0],"message":"'imports' must be an array of components, directives, pipes, or NgModules.\n  Value could not be determined statically.","related":[{"code":0,"category":"Message","file":"/main.ts","span":[634,0],"message":"This syntax is not supported."}]},
+      {"code":"NG1010","category":"Error","file":"/main.ts","span":[721,0],"message":"'imports' must be an array of components, directives, pipes, or NgModules.\n  Value could not be determined statically.","related":[{"code":0,"category":"Message","file":"/main.ts","span":[721,0],"message":"This syntax is not supported."}]}
+     ]
+    }
+   ]
  }
 ]
 }

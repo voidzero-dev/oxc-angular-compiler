@@ -13,12 +13,13 @@ use std::cell::OnceCell;
 use oxc_angular_compiler::component::metadata_reader::{is_library_global, skip_trivia};
 use oxc_ast::AstKind;
 use oxc_ast::ast::{
-    BindingPattern, Class, ClassElement, Declaration as DeclarationNode,
-    ExportDefaultDeclarationKind, Expression, FormalParameters, Function, ImportDeclaration,
-    ImportDeclarationSpecifier, MethodDefinitionKind, ModuleExportName, PropertyKey, Statement,
-    TSEnumDeclaration, TSImportEqualsDeclaration, TSImportType, TSModuleReference,
-    TSNamespaceDeclaration, TSNamespaceDeclarationBody, TSQualifiedName, TSType, TSTypeAnnotation,
-    TSTypeName, TSTypeParameterDeclaration, TSTypeParameterInstantiation, VariableDeclarator,
+    ArrayExpression, ArrayExpressionElement, BindingPattern, Class, ClassElement,
+    Declaration as DeclarationNode, ExportDefaultDeclarationKind, Expression, FormalParameters,
+    Function, ImportDeclaration, ImportDeclarationSpecifier, MethodDefinitionKind,
+    ModuleExportName, PropertyKey, Statement, TSEnumDeclaration, TSImportEqualsDeclaration,
+    TSImportType, TSModuleReference, TSNamespaceDeclaration, TSNamespaceDeclarationBody,
+    TSQualifiedName, TSType, TSTypeAnnotation, TSTypeName, TSTypeParameterDeclaration,
+    TSTypeParameterInstantiation, VariableDeclarator,
 };
 use oxc_ast_visit::Visit;
 use oxc_span::{GetSpan, Span};
@@ -777,6 +778,21 @@ pub(super) fn end_of_next(text: &str, node: Span, punctuation: char) -> Option<u
             _ => return None,
         }
     }
+}
+
+/// The place of the hole that a list has at an index. For TypeScript it has no width and is right
+/// behind the token before it.
+pub(super) fn hole(text: &str, list: &ArrayExpression<'_>, index: usize) -> Span {
+    let before = index.checked_sub(1).and_then(|index| list.elements.get(index));
+    Span::empty(match before {
+        None => list.span.start + 1,
+        // That of a hole is the comma behind it here.
+        Some(ArrayExpressionElement::Elision(hole)) => hole.span.end,
+        Some(element) => {
+            let element = element.span();
+            end_of_next(text, element, ',').unwrap_or(element.end)
+        }
+    })
 }
 
 /// The parts of `a.b`, if that is a name for TypeScript (`isEntityNameExpression`).

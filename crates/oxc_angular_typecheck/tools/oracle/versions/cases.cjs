@@ -3216,4 +3216,31 @@ const HOST = { [name /* ] */ ]: 'e' };
 `,
     },
   },
+  {
+    name: 'holes in lists',
+    changes: ['ElementsOfWrongImports'],
+    files: {
+      'main.ts': `// @ts-nocheck
+import { Component, NgModule } from '@angular/core';
+import { LIST, Ui } from './ui';
+const HOLES = [(Ui) /* , ) */ , /* , */ , // ,
+  , ];
+@NgModule({ imports: [, Ui] }) export class A {}
+@NgModule({ imports: [ /* , */ , Ui] }) export class B {}
+@NgModule({ imports: [Ui, , Ui] }) export class C {}
+@NgModule({ imports: [...[Ui], /* , */ ,] }) export class D {}
+@NgModule({ imports: HOLES }) export class E {}
+@NgModule({ exports: [Ui, LIST] }) export class F {}
+@NgModule({ declarations: [,] }) export class G {}
+@NgModule({ bootstrap: [,] }) export class H {}
+@Component({ selector: 'app-i', template: '', imports: [, Ui] }) export class I {}
+@Component({ selector: 'app-j', template: '', imports: [[Ui, , Ui]] }) export class J {}
+`,
+      'ui.ts': `// @ts-nocheck
+import { NgModule } from '@angular/core';
+@NgModule({}) export class Ui {}
+export const LIST = [Ui, , Ui];
+`,
+    },
+  },
 ]
