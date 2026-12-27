@@ -2382,6 +2382,14 @@ pub(crate) trait ImportValueResolver {
         false
     }
 
+    /// The name of the class `target` when it can't be a provider: it has a
+    /// constructor with parameters, and no Angular decorator. `None` for a
+    /// compiled one, which ngtsc doesn't check.
+    fn uninjectable_class(&self, target: &ForeignRef) -> Option<String> {
+        let _ = target;
+        None
+    }
+
     /// What the class or function `target` is to an input `transform`. `None`
     /// when it can't be read.
     fn transform_function(&self, target: &ForeignRef) -> Option<TransformFunction> {

@@ -371,6 +371,10 @@ impl ImportValueResolver for ParsedFileResolver {
         self.inner.upgrade().is_some_and(|inner| inner.is_circular_host(target, walk))
     }
 
+    fn uninjectable_class(&self, target: &ForeignRef) -> Option<String> {
+        self.inner.upgrade()?.uninjectable_class(target)
+    }
+
     fn transform_function(&self, target: &ForeignRef) -> Option<TransformFunction> {
         self.inner.upgrade()?.transform_function(target)
     }
@@ -464,6 +468,10 @@ impl ImportValueResolver for CrossFileResolver {
 
     fn is_circular_host(&self, target: &ForeignRef, walk: &mut super::HostDirectiveWalk) -> bool {
         self.inner.is_circular_host(target, walk)
+    }
+
+    fn uninjectable_class(&self, target: &ForeignRef) -> Option<String> {
+        self.inner.uninjectable_class(target)
     }
 
     fn transform_function(&self, target: &ForeignRef) -> Option<TransformFunction> {
@@ -1756,6 +1764,26 @@ impl Inner {
             parsed.with(|_, program, consts| {
                 class_or_default(program, name).is_some_and(|class| walk.is_circular(class, consts))
             })
+        })
+    }
+
+    /// See [`ImportValueResolver::uninjectable_class`].
+    fn uninjectable_class(&self, target: &ForeignRef) -> Option<String> {
+        let ForeignRef { file, path, .. } = target;
+        let [name] = path.as_slice() else { return None };
+        if is_declaration_file(Path::new(file)) || in_node_modules(file) {
+            return None;
+        }
+        let may_be = |facts: &FileFacts| facts.undecorated.iter().any(|class| **class == **name);
+        // The facts are those of the file on disk.
+        if !self.value_facts_for(file, may_be).is_some_and(|facts| may_be(&facts))
+            && self.compiled_source(file).is_none()
+        {
+            return None;
+        }
+        self.parsed_file(file)?.with(|_, program, consts| {
+            let class = class_or_default(program, name)?;
+            super::scope_errors::uninjectable_name(class, consts).map(ToString::to_string)
         })
     }
 

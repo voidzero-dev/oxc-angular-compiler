@@ -577,6 +577,11 @@ mod files {
 
     const FIELDS: &[(&str, &str)] = &[
         ("@Component({selector: 'a-a', template: '<p></p>', imports: $}) export class A {}", "T"),
+        ("@Component({selector: 'a-a', template: '', providers: $}) export class A {}", "T"),
+        (
+            "@Component({selector: 'a-a', template: '', viewProviders: [...$]}) export class A {}",
+            "T",
+        ),
         ("@Component({selector: 'a-a', template: '', styles: $}) export class A {}", "'a{}'"),
         ("@Component({selector: $, template: ''}) export class A {}", "'a'"),
         ("@Directive({selector: '[a]', inputs: $}) export class A {}", "'a'"),
@@ -702,7 +707,7 @@ mod files {
                     let name = format!("{steps} steps of {}\n{source}", module(1, item));
                     // Names that lead to each other have no value, which `providers` can have.
                     let is_fine =
-                        module(1, item).starts_with("export {") && field.contains("roviders: $");
+                        module(1, item).starts_with("export {") && field.contains("roviders: ");
                     assert_eq!(found.is_empty(), is_fine, "{name}");
                 }
             }

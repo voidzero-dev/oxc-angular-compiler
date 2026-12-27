@@ -84,6 +84,8 @@ pub(crate) use metadata::{
     MemberHostBindings, has_animate_leave_host_binding, merge_host_bindings, strip_host_key,
     template_uses_animate_leave, template_uses_animations,
 };
+#[cfg(feature = "cross_file_elision")]
+pub(crate) use property_decorators::CLASS_DECORATORS;
 pub(crate) use property_decorators::{
     IO_ACCESS, QUERY_ACCESS, initializer_api_access_error, literal_alias, member_access_level,
     member_name, signal_query_call_error,
