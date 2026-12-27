@@ -299,7 +299,7 @@ fn package_json_for(version: &str, mut text: String) -> String {
             let (range, rest) = part.split_once('"').unwrap_or((part, ""));
             let range = if is_for(range) { "*" } else { "<0" };
             // Each keeps a name of its own: of two that are for the version, the first one counts.
-            written.push_str(&format!("\"types@{range}{:index$}\"{rest}", ""));
+            written.extend(["\"types@", range, &" ".repeat(index), "\"", rest]);
         }
         text = written;
     }
@@ -333,7 +333,7 @@ fn json_string(text: &str) -> String {
     for c in text.chars() {
         match c {
             '"' | '\\' => json.extend(['\\', c]),
-            c if c < ' ' => json.push_str(&format!("\\u{:04x}", u32::from(c))),
+            c if c < ' ' => json.extend(format!("\\u{:04x}", u32::from(c)).chars()),
             c => json.push(c),
         }
     }
