@@ -21,8 +21,7 @@ use oxc_angular_project::registry::Registry;
 use oxc_angular_project::scope::TypeCheckScopes;
 use oxc_angular_tcb::ngtsc::context::InliningMode;
 use oxc_angular_tcb::ngtsc::project::CheckOptions;
-use rayon::prelude::*;
-use rustc_hash::{FxHashMap, FxHashSet};
+use rustc_hash::FxHashSet;
 use tsrs_core::collections::SyncMap;
 use tsrs_core::{CompilerOptions, Tristate, tspath};
 use tsrs_vfs::FS;
@@ -36,6 +35,7 @@ use crate::extended::ExtendedTemplateChecker;
 use crate::format::{FormatHost, exit_code};
 use crate::host::ProgramHost;
 use crate::library::LibraryFs;
+use crate::links::Links;
 use crate::overlay::Overlay;
 use crate::project::{Affected, CheckFileChanges, Checks};
 use crate::session::{ProgramChanges, Session, on_workers};
@@ -136,6 +136,8 @@ pub struct NgProgram {
     config_errors: Vec<Diagnostic>,
     /// The files that have changed since then.
     pending: Pending,
+    /// The files that are known by another name than their own.
+    links: Links,
     format_host: FormatHost,
     session: Session,
     project: Project,
@@ -243,7 +245,7 @@ impl NgProgram {
             }
         }
         self.pending.is_incomplete |= is_incomplete;
-        let effects = self.effects(&self.pending);
+        let effects = self.effects();
         let has_other_config = effects.has_other_config
             || !self.config_errors.is_empty()
             || self.pending.paths.iter().any(|path| self.config_files.depend_on(path));
@@ -289,37 +291,59 @@ impl NgProgram {
     }
 
     /// Finds out what the changed files are to the program.
-    fn effects(&self, pending: &Pending) -> Effects {
+    fn effects(&mut self) -> Effects {
         let mut effects = Effects::default();
-        let overlay = self.session.overlay();
-        let fs = self.session.file_system();
-        if pending.is_incomplete {
-            effects.files.extend(self.known_files());
+        if self.pending.is_incomplete {
+            self.links = Links::default();
+            effects.files.extend(self.known_files().map(str::to_string));
             effects.has_other_files = true;
             effects.has_other_config = true;
             effects.has_other_resources = true;
             return effects;
         }
-        let mut real_paths = None;
-        for path in &pending.paths {
+        let overlay = self.session.overlay();
+        let fs = self.session.file_system();
+        let mut links = std::mem::take(&mut self.links);
+        links.learn(self.known_files(), &fs);
+        for path in &self.pending.paths {
             let is_file = overlay.exists(path);
             let mut names = self.names_of(path);
-            if names.is_empty() {
-                let below = format!("{path}/");
-                let mut known = self.known_files();
-                if fs.directory_exists(path) || known.any(|name| name.starts_with(&below)) {
-                    // Whatever is or was in the directory.
-                    let known = self.known_files().filter(|name| name.starts_with(&below));
-                    effects.files.extend(known);
-                    effects.has_other_files = true;
-                    effects.has_other_config = true;
-                    effects.has_other_resources = true;
-                    continue;
+            let is_directory = !is_file && fs.directory_exists(path);
+            let below = format!("{path}/");
+            let was_directory = || self.known_files().any(|name| name.starts_with(&below));
+            if names.is_empty() && (is_directory || !is_file && was_directory()) {
+                // Whatever is or was in the directory.
+                let known = self.known_files().filter(|name| name.starts_with(&below));
+                effects.files.extend(known.map(str::to_string));
+                effects.files.extend(links.names_in(path).cloned());
+                if is_directory {
+                    effects.files.extend(links.names_in(&fs.realpath(path)).cloned());
+                } else if !links.is_empty() {
+                    effects.files.extend(self.vanished_files(&fs));
                 }
-                let can_be_linked =
-                    has_extension(path, &SOURCES) || has_extension(path, &TEMPLATES);
-                if can_be_linked && overlay.text(path).is_none() {
-                    names = self.names_by_link(path, is_file, &fs, &mut real_paths);
+                effects.has_other_files = true;
+                effects.has_other_config = true;
+                effects.has_other_resources = true;
+                continue;
+            }
+            // Someone else can call it by the path of a link too. A text in memory is that of one
+            // name.
+            let can_be_linked = !links.is_empty()
+                || names.is_empty()
+                    && (has_extension(path, &SOURCES) || has_extension(path, &TEMPLATES));
+            if can_be_linked && overlay.text(path).is_none() {
+                let others = if is_file {
+                    let real_path = fs.realpath(path);
+                    let own = self.names_of(&real_path);
+                    links.names_of(&real_path).iter().cloned().chain(own).collect()
+                } else {
+                    // One that is not there any more has no real path.
+                    self.vanished_files(&fs)
+                };
+                for name in others {
+                    if !names.contains(&name) {
+                        names.push(name);
+                    }
                 }
             }
             for name in names.iter().filter(|name| has_extension(name, &SOURCES)) {
@@ -334,9 +358,9 @@ impl NgProgram {
                     effects.has_other_config = true;
                 }
             }
-            if self.asked.load(path).is_some_and(|known| known != overlay.is_readable(path)) {
-                effects.has_other_resources = true;
-            }
+            effects.has_other_resources |= names.iter().chain([path]).any(|name| {
+                self.asked.load(name).is_some_and(|known| known != overlay.is_readable(name))
+            });
             let is_package = path.ends_with("/package.json");
             let seen = self.session.seen();
             effects.has_other_files |= seen.is_outdated(path, overlay)
@@ -350,15 +374,32 @@ impl NgProgram {
                 || names.is_empty() && has_extension(path, &SOURCES);
             effects.files.extend(names);
         }
+        if effects.has_other_files && !links.is_empty() {
+            links = Links::default();
+        }
+        self.pending.paths.iter().chain(&effects.files).for_each(|path| links.forget(path));
+        self.links = links;
         effects
     }
 
     /// The files that the program or the project has read, or found missing.
-    fn known_files(&self) -> impl Iterator<Item = String> {
+    fn known_files(&self) -> impl Iterator<Item = &str> {
         let files = self.session.program().get_source_files().iter();
         let sources = files.map(|file| file.get().file_name());
         let sources = sources.filter(|name| !self.session.has_check_file(name));
-        sources.chain(self.project.asked_files()).map(str::to_string)
+        sources.chain(self.project.asked_files())
+    }
+
+    /// Those that were there, and are not any more.
+    fn vanished_files(&self, fs: &LibraryFs) -> Vec<String> {
+        let known: Vec<&str> = self.known_files().collect();
+        let is_gone = |name: &&str| {
+            !name.starts_with("bundled:")
+                && (self.session.file(name).is_some() || self.project.has_file(name) == Some(true))
+                && !fs.file_exists(name)
+        };
+        let gone = known.into_iter().filter(is_gone);
+        gone.map(str::to_string).collect()
     }
 
     /// What the program or the project calls a file that it knows.
@@ -373,39 +414,7 @@ impl NgProgram {
             return Vec::new();
         }
         let mut names = self.known_files();
-        names.find(|name| self.is_same_path(name, path)).into_iter().collect()
-    }
-
-    /// The names of a file that is known by the path of a symbolic link to it, or one of its
-    /// directories.
-    fn names_by_link(
-        &self,
-        path: &str,
-        is_file: bool,
-        fs: &LibraryFs,
-        real_paths: &mut Option<FxHashMap<String, Vec<String>>>,
-    ) -> Vec<String> {
-        // One that is not there any more has no real path.
-        if !is_file {
-            return self
-                .known_files()
-                .filter(|name| {
-                    self.session.file(name).is_some() || self.project.has_file(name) == Some(true)
-                })
-                .filter(|name| !name.starts_with("bundled:") && !fs.file_exists(name))
-                .collect();
-        }
-        let real_paths = real_paths.get_or_insert_with(|| {
-            let names: Vec<String> = self.known_files().collect();
-            let real = |name: String| (fs.realpath(&name), name);
-            let real: Vec<_> = on_workers(|| names.into_par_iter().map(real).collect());
-            let mut by_path: FxHashMap<String, Vec<String>> = FxHashMap::default();
-            for (path, name) in real {
-                by_path.entry(path).or_default().push(name);
-            }
-            by_path
-        });
-        real_paths.get(&fs.realpath(path)).cloned().unwrap_or_default()
+        names.find(|name| self.is_same_path(name, path)).map(str::to_string).into_iter().collect()
     }
 
     /// Does what [`Self::analyze`] does, as far as a change can make a difference.
@@ -521,6 +530,7 @@ impl NgProgram {
             config_files,
             config_errors,
             pending: Pending::default(),
+            links: Links::default(),
             format_host,
             session,
             project,

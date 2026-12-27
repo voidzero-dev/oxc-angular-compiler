@@ -33,6 +33,7 @@ mod inclusion;
 mod kept;
 mod library;
 pub mod limits;
+mod links;
 mod missing_heads;
 mod namespace_imports;
 mod older_messages;

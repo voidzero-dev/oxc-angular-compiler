@@ -4,7 +4,7 @@
 //! edit of one of them can matter in more ways than anybody lists: an option that has no effect any
 //! more is still an error. So all that the reader was told is kept, and compared.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::SystemTime;
 
@@ -21,6 +21,8 @@ pub(crate) struct ConfigFiles {
     /// The text of each file, which is empty if only its presence was asked for; `None` if it is not
     /// there.
     texts: BTreeMap<String, Option<String>>,
+    /// Where those are that were read by the path of a symbolic link.
+    real_paths: BTreeSet<String>,
 }
 
 impl ConfigFiles {
@@ -31,11 +33,13 @@ impl ConfigFiles {
     /// Whether the reader asked for this file, or for one in this directory.
     pub fn depend_on(&self, path: &str) -> bool {
         let mut key = self.key(path);
-        if self.texts.contains_key(&key) {
+        if self.texts.contains_key(&key) || self.real_paths.contains(&key) {
             return true;
         }
         key.push('/');
-        self.texts.range(key.clone()..).next().is_some_and(|(file, _)| file.starts_with(&key))
+        let next = self.texts.range(key.clone()..).map(|(file, _)| file).next();
+        let next = next.into_iter().chain(self.real_paths.range(key.clone()..).next());
+        next.into_iter().any(|file| file.starts_with(&key))
     }
 }
 
@@ -70,8 +74,12 @@ impl FS for ConfigFs {
     }
     fn read_file(&self, path: &str) -> Option<String> {
         let text = self.inner.read_file(path);
+        let real_path = self.inner.realpath(path);
         let mut files = self.files.lock().unwrap_or_else(PoisonError::into_inner);
-        let key = files.key(path);
+        let (key, real_key) = (files.key(path), files.key(&real_path));
+        if real_key != key {
+            files.real_paths.insert(real_key);
+        }
         files.texts.insert(key, text.clone());
         text
     }

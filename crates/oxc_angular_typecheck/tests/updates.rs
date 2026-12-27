@@ -1587,6 +1587,83 @@ fn follows_links() {
     assert_eq!(found.matches("TS2322").count(), 1, "{found}");
 }
 
+/// A file is in the program twice if a link leads to its directory, or to itself. Whoever tells of a
+/// change only names one of them.
+#[test]
+#[cfg(unix)]
+fn follows_files_with_two_names() {
+    let link = |watched: &Watched, to: &str, name: &str| {
+        std::os::unix::fs::symlink(watched.path(to), watched.path(name)).unwrap();
+    };
+    let class = |body: &str| {
+        format!(
+            "import {{ Component }} from '@angular/core';
+@Component({{ selector: 'app-main', templateUrl: './main.html' }})
+export class Main {{ {body} }}
+"
+        )
+    };
+    let options = r#"{ "compilerOptions": { "ignoreDeprecations": "6.0" } }"#;
+    let tsconfig = tsconfig_with_packages().replacen('{', r#"{ "extends": "./conf/base","#, 1);
+    let mut watched = Watched::new(
+        "names",
+        &[
+            ("tsconfig.json", &tsconfig),
+            ("shared/conf/base.json", options),
+            ("src/a/main.ts", &class("name = '';")),
+            ("src/a/main.html", "{{ name }}"),
+            ("src/a/value.ts", "export const value = 1;\n"),
+            // `include` leads to each directory once.
+            ("src/main.ts", "import './b/main';\nimport './b/value';\n"),
+        ],
+    );
+    link(&watched, "shared/conf", "conf");
+    link(&watched, "src/a", "src/b");
+    link(&watched, "src/a/value.ts", "src/other.ts");
+    watched.follow("the links", &["conf", "src/b", "src/other.ts"]);
+    // The first change that a program is told of is that the file is gone.
+    for name in ["src/a/value.ts", "src/a/main.html", "src/other.ts"] {
+        let program = open(&watched.overlay, &watched.directory, &cases::one_checker());
+        watched.program = Some(program);
+        std::fs::rename(watched.path(name), watched.path("away")).unwrap();
+        watched.follow("one less at first", &[name]);
+        std::fs::rename(watched.path("away"), watched.path(name)).unwrap();
+        watched.follow("the first one again", &[name]);
+    }
+    let mut expect = |step: &str, name: &str, text: Option<&str>, code: &str, count: usize| {
+        match text {
+            Some(text) => watched.write(name, text),
+            None => watched.remove(name),
+        }
+        let found = watched.follow(step, &[name]);
+        assert_eq!(found.matches(code).count(), count, "{step}\n{found}");
+    };
+    let wrong = "export const value: string = 1;\n";
+    expect("a source", "src/a/value.ts", Some(wrong), "TS2322", 3);
+    expect("its text again", "src/b/value.ts", Some("export const value = 1;\n"), "TS2322", 0);
+    expect("by another name", "src/other.ts", Some(wrong), "TS2322", 3);
+    expect("a class", "src/a/main.ts", Some(&class("other = '';")), "TS2339", 2);
+    expect("a template", "src/a/main.html", Some("{{ other }}"), "TS2339", 0);
+    expect("a template by the link", "src/b/main.html", Some("{{ name }}"), "TS2339", 2);
+    expect("no template", "src/a/main.html", None, "NG2008", 2);
+    expect("the template again", "src/a/main.html", Some("{{ other }}"), "NG2008", 0);
+    expect("one less", "src/a/value.ts", None, "TS2322", 0);
+    expect("one more", "src/a/value.ts", Some(wrong), "TS2322", 3);
+
+    // Whole directories.
+    std::fs::rename(watched.path("src/a"), watched.path("away")).unwrap();
+    expect_codes(&watched.follow("no directory", &["src/a"]), &["TS2882"], &[]);
+    watched.write("away/value.ts", "export const value = null! as Missing;\n");
+    std::fs::rename(watched.path("away"), watched.path("src/a")).unwrap();
+    let found = watched.follow("the directory again", &["src/a"]);
+    assert_eq!(found.matches("TS2304").count(), 3, "{found}");
+    // The tsconfig that it extends is behind a link, too.
+    std::fs::rename(watched.path("shared/conf"), watched.path("shared/away")).unwrap();
+    expect_codes(&watched.follow("no tsconfig", &["shared/conf"]), &["TS6053"], &[]);
+    std::fs::rename(watched.path("shared/away"), watched.path("shared/conf")).unwrap();
+    expect_codes(&watched.follow("a tsconfig", &["shared/conf"]), &["TS2304"], &[]);
+}
+
 /// A file that is there, but cannot be read, and then is gone.
 #[test]
 #[cfg(target_os = "linux")]
