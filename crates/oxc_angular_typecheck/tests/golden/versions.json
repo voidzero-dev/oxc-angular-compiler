@@ -1564,6 +1564,43 @@
    ]
  },
  {
+  "name": "packages with escaped names",
+  "changes": [],
+  "hasTypeScript": true,
+  "tsconfig": "{\"compilerOptions\":{\"target\":\"es2022\",\"module\":\"es2022\",\"moduleResolution\":\"bundler\",\"strict\":true,\"noLib\":true,\"experimentalDecorators\":true,\"types\":[]},\"angularCompilerOptions\":{\"strictTemplates\":true},\"files\":[\"lib.d.ts\",\"node_modules/a/new.d.ts\",\"node_modules/a/old.d.ts\",\"node_modules/b/new.d.ts\",\"node_modules/b/old.d.ts\",\"main.ts\"]}",
+  "files": [
+   ["node_modules/a/package.json","{ \"name\": \"a\", \"exports\": {\n  \".\": { \"types@\\u003e=5.0\": \"./new.d.ts\", \"types\": \"./old.d.ts\" },\n  \"./closed\": { \"types@\\u003e=5.0\": null, \"types\": \"./old.d.ts\" },\n  \"./older\": { \"types@\\u003c5.0\": \"./new.d.ts\", \"types\": \"./old.d.ts\" } } }"],
+   ["node_modules/b/package.json","{ \"name\": \"b\", \"types\": \"./old.d.ts\",\n  \"\\u0074ypesVersions\": { \"\\u003e=5.0\": { \"*\": [\"new.d.ts\"] } } }"],
+   ["node_modules/a/new.d.ts","export declare const from: 'a/new';\n"],
+   ["node_modules/a/old.d.ts","export declare const from: 'a/old';\n"],
+   ["node_modules/b/new.d.ts","export declare const from: 'b/new';\n"],
+   ["node_modules/b/old.d.ts","export declare const from: 'b/old';\n"],
+   ["main.ts","import { from as from0 } from 'a';\nexport const value0: 0 = from0;\nimport { from as from1 } from 'a/closed';\nexport const value1: 0 = from1;\nimport { from as from2 } from 'a/older';\nexport const value2: 0 = from2;\nimport { from as from3 } from 'b';\nexport const value3: 0 = from3;\n"]
+  ],
+  "reports": [
+    {
+     "from": "19.0.5",
+     "to": "21.2.28",
+     "diagnostics": [
+      {"code":2322,"category":"Error","file":"/main.ts","span":[48,6],"message":"Type '\"a/new\"' is not assignable to type '0'."},
+      {"code":2322,"category":"Error","file":"/main.ts","span":[122,6],"message":"Type '\"a/old\"' is not assignable to type '0'."},
+      {"code":2322,"category":"Error","file":"/main.ts","span":[195,6],"message":"Type '\"a/old\"' is not assignable to type '0'."},
+      {"code":2322,"category":"Error","file":"/main.ts","span":[262,6],"message":"Type '\"b/new\"' is not assignable to type '0'."}
+     ]
+    },
+    {
+     "from": "22.0.8",
+     "to": "22.3.4",
+     "diagnostics": [
+      {"code":2322,"category":"Error","file":"/main.ts","span":[48,6],"message":"Type '\"a/new\"' is not assignable to type '0'."},
+      {"code":2307,"category":"Error","file":"/main.ts","span":[97,10],"message":"Cannot find module 'a/closed' or its corresponding type declarations."},
+      {"code":2322,"category":"Error","file":"/main.ts","span":[195,6],"message":"Type '\"a/old\"' is not assignable to type '0'."},
+      {"code":2322,"category":"Error","file":"/main.ts","span":[262,6],"message":"Type '\"b/new\"' is not assignable to type '0'."}
+     ]
+    }
+   ]
+ },
+ {
   "name": "packages that are imported themselves",
   "changes": [],
   "hasTypeScript": true,

@@ -524,6 +524,33 @@ await using used = all;
     ...importsOfNull({ module: 'nodenext', moduleResolution: 'nodenext' }),
   },
   {
+    name: 'packages with escaped names',
+    changes: [],
+    hasTypeScript: true,
+    files: {
+      // JSON of Go or .NET.
+      'node_modules/a/package.json': String.raw`{ "name": "a", "exports": {
+  ".": { "types@\u003e=5.0": "./new.d.ts", "types": "./old.d.ts" },
+  "./closed": { "types@\u003e=5.0": null, "types": "./old.d.ts" },
+  "./older": { "types@\u003c5.0": "./new.d.ts", "types": "./old.d.ts" } } }`,
+      'node_modules/b/package.json': String.raw`{ "name": "b", "types": "./old.d.ts",
+  "\u0074ypesVersions": { "\u003e=5.0": { "*": ["new.d.ts"] } } }`,
+      ...Object.fromEntries(
+        ['a/new', 'a/old', 'b/new', 'b/old'].map((name) => [
+          `node_modules/${name}.d.ts`,
+          `export declare const from: '${name}';\n`,
+        ]),
+      ),
+      'main.ts': ['a', 'a/closed', 'a/older', 'b']
+        .map(
+          (name, index) => `import { from as from${index} } from '${name}';
+export const value${index}: 0 = from${index};
+`,
+        )
+        .join(''),
+    },
+  },
+  {
     name: 'packages that are imported themselves',
     changes: [],
     hasTypeScript: true,

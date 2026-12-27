@@ -73,47 +73,83 @@ impl InstalledTypeScript {
     }
 
     /// A `package.json` as this version reads it.
-    fn package_json(&self, text: String) -> String {
-        let text = package_json_for(&self.full_version, text);
-        if self.knows_exports { self.without_null_targets(text) } else { without_exports(text) }
+    fn package_json(&self, mut text: String) -> String {
+        // A name can be written with escapes.
+        let has_escapes = text.contains("\\u");
+        let has = |name: &str| has_escapes || text.contains(name);
+        let has_versions = has("\"typesVersions\"");
+        let has_targets = self.knows_exports && (has("\"types@") || has("null"));
+        let mut written = String::new();
+        if !self.knows_exports && has("\"exports\"") {
+            written.push_str(", \"exports\": null");
+        }
+        if (has_versions || has_targets)
+            && let Ok(fields) = packagejson::parse(&text)
+        {
+            if has_versions {
+                self.write_types_versions(&fields.types_versions, &mut written);
+            }
+            if has_targets {
+                self.write_targets(&fields, &mut written);
+            }
+        }
+        // Of two members with one name, the last one counts.
+        if !written.is_empty()
+            && let Some(end) = text.rfind('}')
+        {
+            text.insert_str(end, &written);
+        }
+        text
     }
 
-    /// Writes into a `package.json` what `null` means for this version.
-    ///
-    /// For TypeScript 5, a `null` in `exports` or `imports` is a target that is not there: the next
-    /// condition or the next one of a list counts. For TypeScript 6 there is no target then, but like
-    /// 5 it goes on to `@types` and the directories above. TypeScript 7 ends at a `null`. What it has
-    /// for a target that is not there is an empty list.
-    fn without_null_targets(&self, mut text: String) -> String {
-        if !text.contains("null") {
-            return text;
+    /// Whether something that a package has for a range of versions is for this one.
+    fn is_in(&self, range: &str) -> bool {
+        let range = semver::try_parse_version_range(range);
+        let version = semver::try_parse_version(&self.full_version);
+        range.zip(version.ok()).is_some_and(|(range, version)| range.test(&version))
+    }
+
+    /// Writes the paths that a package has for this version.
+    fn write_types_versions(&self, versions: &JSONValue, written: &mut String) {
+        if versions.type_() != JSONValueType::Object {
+            return;
         }
-        let (Ok(fields), Some(end)) = (packagejson::parse(&text), text.rfind('}')) else {
-            return text;
-        };
-        let ends = self.version >= (6, 0);
-        let mut written = String::new();
-        for (name, targets) in [("exports", &fields.exports), ("imports", &fields.imports)] {
+        let own = versions.as_object().iter().find(|(range, _)| self.is_in(range));
+        let own = own.map(|(_, paths)| format!("\"*\": {}", json_of(paths)));
+        let own = own.unwrap_or_default();
+        written.extend([", \"typesVersions\": { ", &own, " }"]);
+    }
+
+    /// Writes the `exports` and `imports` with what `null` and conditions for some versions of
+    /// TypeScript mean for this one.
+    ///
+    /// For TypeScript 5, a `null` is a target that is not there: the next condition or the next one of
+    /// a list counts. For TypeScript 6 there is no target then, but like 5 it goes on to `@types` and
+    /// the directories above. TypeScript 7 ends at a `null`. What it has for a target that is not
+    /// there is an empty list.
+    fn write_targets(&self, fields: &packagejson::Fields, written: &mut String) {
+        let is_6 = self.version >= (6, 0);
+        for (name, targets, null) in [
+            ("exports", &fields.exports, if is_6 { Null::Ends } else { Null::IsSkipped }),
             // An import of the package itself ends at a `null` with TypeScript 6 too.
-            let is_read = name == "exports" || !ends;
-            let targets = match targets.type_() {
-                JSONValueType::Object if is_read && !targets.is_conditions() => {
+            ("imports", &fields.imports, if is_6 { Null::IsSame } else { Null::IsSkipped }),
+        ] {
+            let mut is_other = false;
+            let mut json = |target| Targets::json(target, self, null, &mut is_other);
+            let json = match targets.type_() {
+                JSONValueType::Object if !targets.is_conditions() => {
                     let targets = targets.as_object().iter();
-                    let targets = targets.map(|(name, target)| {
-                        format!("{}: {}", json_string(name), Targets::json(target, self, ends))
-                    });
+                    let targets = targets
+                        .map(|(name, target)| format!("{}: {}", json_string(name), json(target)));
                     format!("{{ {} }}", targets.collect::<Vec<_>>().join(", "))
                 }
-                JSONValueType::Object | JSONValueType::Array if is_read => {
-                    Targets::json(targets, self, ends)
-                }
+                JSONValueType::Object | JSONValueType::Array => json(targets),
                 _ => continue,
             };
-            // Of two members with one name, the last one counts.
-            written.extend([", \"", name, "\": ", &targets]);
+            if is_other {
+                written.extend([", \"", name, "\": ", &json]);
+            }
         }
-        text.insert_str(end, &written);
-        text
     }
 }
 
@@ -122,23 +158,42 @@ type Modes = u8;
 const IMPORT: Modes = 1;
 const REQUIRE: Modes = 2;
 
-/// The targets of an import in a `package.json`, for a TypeScript that has another idea of `null`.
+/// What a `null` is among the targets of an import.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Null {
+    /// What it is for TypeScript 7.
+    IsSame,
+    IsSkipped,
+    /// Nothing counts after it.
+    Ends,
+}
+
+/// The targets of an import in a `package.json`, for a TypeScript that has another idea of them.
 struct Targets<'a> {
-    conditions: &'a [String],
-    /// Whether nothing counts after a `null`.
-    ends: bool,
-    /// The modes that did not get to a `null` yet.
+    typescript: &'a InstalledTypeScript,
+    null: Null,
+    /// The modes that did not get to the end yet.
     open: Modes,
+    /// How many conditions for some versions of TypeScript there are.
+    ranges: usize,
+    /// Whether something is not as it was.
+    is_other: &'a mut bool,
 }
 
 impl Targets<'_> {
-    fn json(target: &ExportsOrImports, typescript: &InstalledTypeScript, ends: bool) -> String {
-        let conditions = &typescript.conditions;
-        Targets { conditions, ends, open: IMPORT | REQUIRE }.visit(target, IMPORT | REQUIRE)
+    fn json(
+        target: &ExportsOrImports,
+        typescript: &InstalledTypeScript,
+        null: Null,
+        is_other: &mut bool,
+    ) -> String {
+        let modes = IMPORT | REQUIRE;
+        Targets { typescript, null, open: modes, ranges: 0, is_other }.visit(target, modes)
     }
 
     /// The JSON of a target that `modes` get to.
     fn visit(&mut self, target: &ExportsOrImports, modes: Modes) -> String {
+        let is_object = target.type_() == JSONValueType::Object;
         let targets: Vec<_> = match target.type_() {
             JSONValueType::String => {
                 let target = json_string(target.as_string());
@@ -152,34 +207,59 @@ impl Targets<'_> {
             JSONValueType::Array => {
                 target.as_array().iter().map(|target| self.visit(target, modes)).collect()
             }
-            // The targets in a list are tried one after another, like the conditions of an object.
             JSONValueType::Object => {
                 let targets = target.as_object().iter();
                 let targets = targets.map(|(condition, target)| {
                     let modes = modes & self.modes_of(condition);
-                    format!("{{ {}: {} }}", json_string(condition), self.visit(target, modes))
+                    format!("{}: {}", self.condition(condition), self.visit(target, modes))
                 });
                 targets.collect()
             }
-            JSONValueType::Null if self.ends => {
-                self.open &= !modes;
+            JSONValueType::Null => {
+                *self.is_other |= self.null != Null::IsSame;
+                match self.null {
+                    Null::IsSame => return "null".to_string(),
+                    Null::IsSkipped => {}
+                    Null::Ends => self.open &= !modes,
+                }
                 Vec::new()
             }
             // Other values are wrong, so they are skipped.
+            _ if self.null == Null::IsSame => return "false".to_string(),
             _ => Vec::new(),
         };
+        if !is_object {
+            return format!("[{}]", targets.join(", "));
+        }
+        if self.null == Null::IsSame {
+            return format!("{{ {} }}", targets.join(", "));
+        }
+        // The targets in a list are tried one after another, like the conditions of an object.
+        let targets: Vec<_> = targets.iter().map(|target| format!("{{ {target} }}")).collect();
         format!("[{}]", targets.join(", "))
+    }
+
+    /// The JSON of a condition.
+    fn condition(&mut self, condition: &str) -> String {
+        let Some(range) = condition.strip_prefix("types@") else { return json_string(condition) };
+        *self.is_other = true;
+        self.ranges += 1;
+        let range = if self.typescript.is_in(range) { "*" } else { "<0" };
+        // Each keeps a name of its own: of two that are for the version, the first one counts.
+        format!("\"types@{range}{}\"", " ".repeat(self.ranges))
     }
 
     /// The modes for which a condition holds.
     fn modes_of(&self, condition: &str) -> Modes {
+        let holds = match condition.strip_prefix("types@") {
+            Some(range) => self.typescript.is_in(range),
+            None => self.typescript.conditions.iter().any(|it| it == condition),
+        };
         match condition {
             "import" => IMPORT,
             "require" => REQUIRE,
             "default" => IMPORT | REQUIRE,
-            // See `package_json_for`.
-            _ if condition.starts_with("types@*") => IMPORT | REQUIRE,
-            _ if self.conditions.iter().any(|it| it == condition) => IMPORT | REQUIRE,
+            _ if holds => IMPORT | REQUIRE,
             _ => 0,
         }
     }
@@ -309,55 +389,6 @@ fn feature_of(name: &str) -> Option<(&str, &str)> {
     name.split_once('.').filter(|(year, _)| year.starts_with("es"))
 }
 
-/// Writes into a `package.json` what of it is for a version of TypeScript.
-fn package_json_for(version: &str, mut text: String) -> String {
-    let has_versions = text.contains("\"typesVersions\"");
-    let has_conditions = text.contains("\"types@");
-    if !has_versions && !has_conditions {
-        return text;
-    }
-    let Ok(version) = semver::try_parse_version(version) else {
-        return text;
-    };
-    let is_for = |range: &str| {
-        semver::try_parse_version_range(range).is_some_and(|range| range.test(&version))
-    };
-    if has_conditions {
-        let mut parts = text.split("\"types@");
-        let mut written = parts.next().unwrap_or_default().to_string();
-        for (index, part) in parts.enumerate() {
-            let (range, rest) = part.split_once('"').unwrap_or((part, ""));
-            let range = if is_for(range) { "*" } else { "<0" };
-            // Each keeps a name of its own: of two that are for the version, the first one counts.
-            written.extend(["\"types@", range, &" ".repeat(index), "\"", rest]);
-        }
-        text = written;
-    }
-    if has_versions
-        && let Ok(fields) = packagejson::parse(&text)
-        && fields.types_versions.type_() == JSONValueType::Object
-        && let Some(end) = text.rfind('}')
-    {
-        let mut versions = fields.types_versions.as_object().iter();
-        let own = versions.find(|(range, _)| is_for(range));
-        let own = own.map(|(_, paths)| format!("\"*\": {}", json_of(paths)));
-        // Of two members with one name, the last one counts.
-        text.insert_str(end, &format!(", \"typesVersions\": {{ {} }}", own.unwrap_or_default()));
-    }
-    text
-}
-
-/// Takes the `exports` out of a `package.json`.
-fn without_exports(mut text: String) -> String {
-    if text.contains("\"exports\"")
-        && let Some(end) = text.rfind('}')
-    {
-        // Of two members with one name, the last one counts.
-        text.insert_str(end, ", \"exports\": null");
-    }
-    text
-}
-
 fn json_string(text: &str) -> String {
     let mut json = String::from("\"");
     for c in text.chars() {
@@ -483,9 +514,10 @@ impl FS for PackageFs {
 mod tests {
     use std::sync::Arc;
 
+    use tsrs_module::packagejson::{self, JSONValueType};
     use tsrs_vfs::FS;
 
-    use super::{InstalledTypeScript, LibraryFs, package_json_for};
+    use super::{InstalledTypeScript, LibraryFs};
     use crate::overlay::{Overlay, OverlayFs};
 
     #[test]
@@ -565,29 +597,58 @@ interface Array<T> {
         assert_eq!(text, new);
     }
 
+    /// The text of a `package.json` as a version of TypeScript reads it.
+    fn package_json(version: &str, text: &str) -> String {
+        let mut numbers = version.split('.').map(|number| number.parse().unwrap());
+        let typescript = InstalledTypeScript {
+            version: (numbers.next().unwrap(), numbers.next().unwrap()),
+            full_version: version.to_string(),
+            library: None,
+            knows_exports: true,
+            conditions: Vec::new(),
+        };
+        typescript.package_json(text.to_string())
+    }
+
     #[test]
     fn takes_what_packages_have_for_another_version() {
         let text = r#"{ "typesVersions": { "<=5.6": { "*": ["ts5.6/*"] }, "<5.8": { "\"\\": ["b", 1] } } }"#;
-        let versions = |version| {
-            let text = package_json_for(version, text.to_string());
-            let fields = tsrs_module::packagejson::parse(&text).unwrap();
-            super::json_of(&fields.types_versions)
-        };
+        let parse = |version, text: &str| packagejson::parse(&package_json(version, text)).unwrap();
+        let versions = |version| super::json_of(&parse(version, text).types_versions);
         assert_eq!(versions("5.6.3"), r#"{ "*": { "*": ["ts5.6/*"] } }"#);
         assert_eq!(versions("5.7.0"), r#"{ "*": { "\"\\": ["b", null] } }"#);
         assert_eq!(versions("5.8.0"), "{  }");
-        let text = r#"{ "exports": { "types@<5.7": "a", "types@>=5.7": "b", "types": "c" } }"#;
-        assert_eq!(
-            package_json_for("5.6.3", text.to_string()),
-            r#"{ "exports": { "types@*": "a", "types@<0 ": "b", "types": "c" } }"#
-        );
+        // The names of the conditions and their targets, for the version and in the order of the text.
+        let exports = |version, text: &str| -> Vec<(String, String)> {
+            let exports = parse(version, text).exports;
+            let targets = match exports.type_() {
+                JSONValueType::Array => exports.as_array().to_vec(),
+                _ => vec![exports],
+            };
+            let targets = targets.iter().flat_map(super::ExportsOrImports::as_object);
+            targets.map(|(name, target)| (name.clone(), target.as_string().to_string())).collect()
+        };
+        let pairs = |expected: &[(&str, &str)]| -> Vec<(String, String)> {
+            expected.iter().map(|(name, target)| (name.to_string(), target.to_string())).collect()
+        };
+        for text in [
+            r#"{ "exports": { "types@<5.7": "a", "types@>=5.7": "b", "types": "c" } }"#,
+            r#"{ "exports": { "types@\u003c5.7": "a", "\u0074ypes@\u003e=5.7": "b", "types": "c" } }"#,
+        ] {
+            let expected = pairs(&[("types@* ", "a"), ("types@<0  ", "b"), ("types", "c")]);
+            assert_eq!(exports("5.6.3", text), expected);
+        }
         // The first one that is for the version counts.
         let text = r#"{ "exports": { "types@>=5.0": "a", "types@>=5.6": "b" } }"#;
-        let text = package_json_for("5.7.3", text.to_string());
-        let exports = tsrs_module::packagejson::parse(&text).unwrap().exports;
-        assert_eq!(exports.as_object().values().next().unwrap().as_string(), "a");
-        for text in [r#"{ "types": "a" }"#, r#"{ "typesVersions": 1 }"#, r#""typesVersions""#] {
-            assert_eq!(package_json_for("5.6.3", text.to_string()), text);
+        assert_eq!(exports("5.7.3", text)[0], pairs(&[("types@* ", "a")])[0]);
+        // Nothing is written if there is nothing to say.
+        for text in [
+            r#"{ "types": "a" }"#,
+            r#"{ "typesVersions": 1, "exports": null, "imports": [1] }"#,
+            r#""typesVersions""#,
+            r#"{ "exports": { "types": "a" }, "dependencies": { "nullthrows": "1" } }"#,
+        ] {
+            assert_eq!(package_json("5.6.3", text), text);
         }
     }
 }
