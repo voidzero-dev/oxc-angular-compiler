@@ -916,6 +916,16 @@ component, not with the `@defer` block that uses it.
 - View encapsulation modes
 - Change detection strategies
 
+In full mode the runtime reads `imports`, and it does not see the classes of a list
+that has a `forwardRef` around it (`[forwardRef(() => [A, B])]`). The compiler writes
+code that resolves such a list first, also when another file exports it. It does not
+read the files of all names for this: it misses the list when `imports` names it like
+a class (`imports: [Shared]`). The template then has none of its classes, and there is
+no warning. Write the `forwardRef` around each class (`[forwardRef(() => A),
+forwardRef(() => B)]`), or give the list another name: `shared`, `SHARED`, or one that
+ends in `Imports`, `Components`, `Directives`, `Pipes`, `Modules` or `Declarations`.
+Partial mode reads all names.
+
 Not supported: `foreignImports` (components of other frameworks in a template). It is internal to
 Angular, and the types of `@angular/core` do not have it. A component that uses it is an error.
 

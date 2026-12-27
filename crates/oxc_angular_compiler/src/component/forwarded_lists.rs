@@ -5,13 +5,11 @@
 //! only then resolves each entry (`computeStandaloneComponentScope` of `@angular/core`), so it takes
 //! the list for a class, and the component has no dependencies.
 
-use oxc_ast::ast::{
-    CallExpression, Expression, IdentifierReference, StaticMemberExpression, TSType,
-};
+use oxc_ast::ast::{CallExpression, Expression, MemberExpression, SpreadElement, TSType};
 use oxc_ast_visit::{Visit, walk};
 use rustc_hash::FxHashSet;
 
-use crate::directive::{Evaluator, RefKind, StringConsts, Value, forward_ref_target};
+use crate::directive::{Evaluator, RefKind, StringConsts, Value, forward_ref_target, member_path};
 
 /// More of them around each other are a circle: `const LIST = [forwardRef(() => LIST)]`.
 const LIMIT: u8 = 16;
@@ -46,6 +44,8 @@ struct Named<'a> {
     member: Option<&'a str>,
     /// See [`Lists::around`].
     around: u8,
+    /// See [`Lists::is_list`].
+    is_list: bool,
 }
 
 struct Lists<'c, 'a> {
@@ -59,6 +59,8 @@ struct Lists<'c, 'a> {
     /// How many `forwardRef`s with a list are around what is read.
     around: u8,
     found: u8,
+    /// Whether the expression that is read next can't be one class, by its place.
+    is_list: bool,
 }
 
 impl<'c, 'a> Lists<'c, 'a> {
@@ -70,34 +72,40 @@ impl<'c, 'a> Lists<'c, 'a> {
             seen: FxHashSet::default(),
             around: 0,
             found: 0,
+            is_list: true,
         }
     }
 
     /// Reads what the names that were found stand for. The result is what [`forwarded_lists`] has.
     fn read_named(mut self) -> u8 {
-        while let Some(Named { name, member, around }) = self.rest.pop() {
-            self.around = around;
+        while let Some(Named { name, member, around, is_list }) = self.rest.pop() {
+            (self.around, self.is_list) = (around, is_list);
             self.consts.scope().visit_declaration(name, member, &mut self);
         }
         self.found
     }
 
-    /// Adds what `path`, a name and its members, stands for.
-    fn name(&mut self, path: &[&'a str]) {
-        let [name, ref members @ ..] = *path else { return };
-        let member = members.first().copied();
+    /// Adds what `name`, or the member `members` of it, stands for.
+    fn name(&mut self, name: &'a str, members: &[&'a str], is_list: bool) {
         let consts = self.consts;
         let import = consts.scope().import(name);
+        // `ns.A` is an export of the module, any other member is one of a value.
+        let exported = usize::from(import.is_some_and(|import| import.imported.is_none()));
+        let is_list = is_list
+            || members.len() > exported
+            || is_list_name(name)
+            || members.last().is_some_and(|member| is_list_name(member));
         if import.is_none() {
-            let named = Named { name, member, around: self.around };
+            let member = members.first().copied();
+            let named = Named { name, member, around: self.around, is_list };
             if self.seen.insert(named) {
                 self.rest.push(named);
             }
         }
         #[cfg(feature = "cross_file_elision")]
-        if let Some(import) = import
+        if is_list
+            && let Some(import) = import
             && let Some(resolver) = consts.resolver()
-            && (is_constant(name) || path.last().is_some_and(|name| is_constant(name)))
         {
             let path: std::vec::Vec<&str> =
                 import.imported.into_iter().chain(members.iter().copied()).collect();
@@ -132,46 +140,55 @@ impl<'c, 'a> Lists<'c, 'a> {
 }
 
 impl<'a> Visit<'a> for Lists<'_, 'a> {
+    fn visit_expression(&mut self, expr: &Expression<'a>) {
+        let is_list = std::mem::take(&mut self.is_list);
+        if let Expression::Identifier(id) = expr.get_inner_expression() {
+            self.name(id.name.into(), &[], is_list);
+        } else if let Some((name, members)) = member_path(expr) {
+            self.name(name, &members, is_list);
+        } else {
+            walk::walk_expression(self, expr);
+        }
+    }
+
     fn visit_call_expression(&mut self, call: &CallExpression<'a>) {
         let Some(target) = forward_ref_target(call, self.consts) else {
+            // The callee
+            self.is_list = true;
             return walk::walk_call_expression(self, call);
         };
         if self.around < LIMIT && !self.is_class(target) {
             self.around += 1;
             self.found = self.found.max(self.around);
+            self.is_list = true;
             self.visit_expression(target);
             self.around -= 1;
         }
     }
 
-    fn visit_identifier_reference(&mut self, id: &IdentifierReference<'a>) {
-        self.name(&[id.name.into()]);
+    fn visit_member_expression(&mut self, member: &MemberExpression<'a>) {
+        // The object
+        self.is_list = true;
+        walk::walk_member_expression(self, member);
     }
 
-    fn visit_static_member_expression(&mut self, member: &StaticMemberExpression<'a>) {
-        let mut path = vec![member.property.name.into()];
-        let mut object = &member.object;
-        while let Expression::StaticMemberExpression(member) = object {
-            path.push(member.property.name.into());
-            object = &member.object;
-        }
-        let Expression::Identifier(id) = object else {
-            return walk::walk_static_member_expression(self, member);
-        };
-        path.push(id.name.into());
-        path.reverse();
-        self.name(&path);
+    fn visit_spread_element(&mut self, spread: &SpreadElement<'a>) {
+        self.is_list = true;
+        walk::walk_spread_element(self, spread);
     }
 
     fn visit_ts_type(&mut self, _: &TSType<'a>) {}
 }
 
-/// Whether `name` is written like that of a constant (`IMPORTS`, `sharedImports`), and not of a
-/// class. Most components import nothing but classes of other files, which are not read for this.
-#[cfg(feature = "cross_file_elision")]
-fn is_constant(name: &str) -> bool {
+/// Whether `name` is written like that of a constant (`IMPORTS`, `sharedImports`), or says itself
+/// that it is more than one class (`SharedImports`). Most components import nothing but classes of
+/// other files, which are not read for this.
+fn is_list_name(name: &str) -> bool {
     // `_MatInternalFormField`, `ɵNgNoValidate`
     let name = name.trim_start_matches(['_', 'ɵ']);
     !name.starts_with(|c: char| c.is_ascii_uppercase())
         || !name.contains(|c: char| c.is_ascii_lowercase())
+        || ["Imports", "Components", "Directives", "Pipes", "Modules", "Declarations"]
+            .iter()
+            .any(|suffix| name.ends_with(suffix))
 }

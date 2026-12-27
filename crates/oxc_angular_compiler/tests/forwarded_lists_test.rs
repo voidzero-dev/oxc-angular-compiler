@@ -5,7 +5,9 @@
 #![cfg(feature = "cross_file_elision")]
 
 use oxc_allocator::Allocator;
-use oxc_angular_compiler::{CompilationMode, TransformOptions, transform_angular_file};
+use oxc_angular_compiler::{
+    CompilationMode, TransformOptions, TransformResult, transform_angular_file,
+};
 use tempfile::TempDir;
 
 const LISTS: &str = "import {Directive, forwardRef} from '@angular/core';
@@ -20,17 +22,32 @@ export const twice = {both: [forwardRef(() => FORWARDED)]};
 export * as ns from './lists';
 export function anyList() { return [forwardRef(() => PLAIN)]; }
 export class Static { static of = [forwardRef(() => [Y, X])]; }
+export const Shared = [forwardRef(() => [X, Y])];
+export const Fwd = forwardRef(() => [Y, X]);
+export class Lists { static Of = Shared; static Get() { return Shared; } }
+export const Holder = {List: [forwardRef(() => [Y])]};
+export function GetList() { return [forwardRef(() => PLAIN)]; }
+export {Shared as SharedImports, Shared as SharedComponents, Shared as SharedDirectives};
+export {Shared as SharedPipes, Shared as SharedModules, Shared as SharedDeclarations};
+export {X as Class, X as NoImports};
+export * as Inner from './lists';
 ";
 
-/// The `dependencies` of `Test` in full mode, and in partial mode the classes, without spaces.
-fn dependencies(imports: &str) -> [String; 2] {
+/// The component `Test` with `imports`, compiled in full and in partial mode.
+fn compile(imports: &str) -> [TransformResult; 2] {
     let dir = TempDir::new().unwrap();
     std::fs::write(dir.path().join("lists.ts"), LISTS).unwrap();
+    std::fs::write(dir.path().join("barrel.ts"), "export * from './lists';\n").unwrap();
     let source = format!(
         "import {{Component, Directive, forwardRef}} from '@angular/core';
 import * as ng from '@angular/core';
 import {{X, Y, PLAIN, FORWARDED, AGAIN, lazyClass, twice, ns, anyList, Static, Late}} from './lists';
+import {{Shared, Fwd, Lists, Holder, GetList, Inner, Class, NoImports}} from './lists';
+import {{SharedImports, SharedComponents, SharedDirectives, SharedPipes, SharedModules, SharedDeclarations,
+  Class as OfBarrel}} from './barrel';
 import * as lists from './lists';
+const Own = SharedImports;
+const OWN = Shared;
 const EARLY = forwardRef(() => [A, B]);
 const NESTED = {{all: [EARLY, [forwardRef(() => [X, EARLY])]]}};
 function f(value: any) {{ return value; }}
@@ -58,8 +75,16 @@ const LIST = [A, B];
             None,
         );
         assert!(result.diagnostics.is_empty(), "{imports}: {:?}", result.diagnostics);
+        result
+    })
+}
+
+/// The `dependencies` of `Test` in full mode, and in partial mode the classes, without spaces.
+fn dependencies(imports: &str) -> [String; 2] {
+    let [full, partial] = compile(imports);
+    [(full, true), (partial, false)].map(|(result, is_full)| {
         let code: String = result.code.chars().filter(|c| !c.is_whitespace()).collect();
-        if compilation_mode == CompilationMode::Full {
+        if is_full {
             return code
                 .split_once("dependencies:")
                 .and_then(|(_, rest)| rest.split_once(",encapsulation:"))
@@ -112,6 +137,30 @@ fn a_list_in_a_forward_ref_is_resolved_before_the_runtime_reads_it() {
         ("[Others.list, Statics.list]", "", 1, "Y,X"),
         ("[anyList(), Static.of]", "", 1, "X,Y"),
         ("[forwardRef(() => Late)]", "", 1, "X"),
+        // Names that a class could have, where there is none.
+        ("[...Shared]", "", 1, "X,Y"),
+        ("Fwd", "[Fwd]", 1, "Y,X"),
+        ("(Shared as any)", "[(Shared)]", 1, "X,Y"),
+        ("[forwardRef(() => Shared)]", "", 2, "X,Y"),
+        ("[GetList()]", "", 1, "X,Y"),
+        ("[Lists.Get()]", "", 1, "X,Y"),
+        ("[lists.GetList()]", "", 1, "X,Y"),
+        ("[Lists.Of]", "", 1, "X,Y"),
+        ("[(Lists as any).Of]", "[(Lists).Of]", 1, "X,Y"),
+        ("[Lists['Of']]", "[Lists[\"Of\"]]", 1, "X,Y"),
+        ("[lists.Lists.Of]", "", 1, "X,Y"),
+        ("[Holder.List]", "", 1, "Y"),
+        ("[Inner.Shared]", "", 1, "X,Y"),
+        ("[...OWN]", "", 1, "X,Y"),
+        ("[OWN]", "", 1, "X,Y"),
+        // Names that say it themselves.
+        ("[SharedImports]", "", 1, "X,Y"),
+        ("[SharedComponents]", "", 1, "X,Y"),
+        ("[SharedDirectives]", "", 1, "X,Y"),
+        ("[SharedPipes]", "", 1, "X,Y"),
+        ("[SharedModules]", "", 1, "X,Y"),
+        ("[SharedDeclarations]", "", 1, "X,Y"),
+        ("[Own]", "", 1, "X,Y"),
     ] {
         let written: String = imports.chars().filter(|c| !c.is_whitespace()).collect();
         let full = if full.is_empty() { &written } else { full };
@@ -135,9 +184,34 @@ fn a_class_in_a_forward_ref_stays_as_written() {
         ("[X, ...PLAIN]", "X,Y"),
         ("[lists.PLAIN]", "X,Y"),
         ("[Late, lists.Late]", "X"),
+        ("[Class, NoImports, lists.Class, OfBarrel]", "Class"),
+        // A difference that the README names: the file of a name like that of a class is not read.
+        ("[Shared]", "X,Y"),
     ] {
         let written: String = imports.chars().filter(|c| !c.is_whitespace()).collect();
         let full = format!("i0.ɵɵgetComponentDepsFactory(Test,{written})");
         assert_eq!(dependencies(imports), [full, classes.to_string()], "{imports}");
+    }
+}
+
+/// Another file matters to a component only when it can have a list: without one the component is
+/// not compiled again when the file of a class changes.
+#[test]
+fn the_file_of_a_class_is_no_dependency() {
+    for (imports, files) in [
+        ("[A, Class, NoImports, OfBarrel, lists.X]", &[][..]),
+        ("[X, forwardRef(() => A), ...[lists.Class]]", &[]),
+        ("[lists.PLAIN]", &["lists.ts"]),
+        ("[...Shared]", &["lists.ts"]),
+        ("[SharedImports]", &["barrel.ts", "lists.ts"]),
+    ] {
+        let [full, _] = compile(imports);
+        let mut found: Vec<_> = full
+            .dependencies
+            .iter()
+            .filter_map(|file| std::path::Path::new(file).file_name()?.to_str())
+            .collect();
+        found.sort_unstable();
+        assert_eq!(found, files, "{imports}");
     }
 }

@@ -56,7 +56,7 @@ pub use decorator::{
     param_decorator_errors, param_token_error,
 };
 pub(crate) use decorator::{
-    class_decorator_config, config_options, config_property, extract_control_create,
+    class_decorator_config, config_options, config_property, extract_control_create, member_path,
     merge_by_class_property, merged_namespace_scopes, parse_decorator_io, reflected_method,
     value_error,
 };

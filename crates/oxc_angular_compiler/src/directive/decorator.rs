@@ -4285,7 +4285,7 @@ fn host_directive_class<'a>(
 
 /// `a` and `["b", "c"]` for `a.b['c']`; `None` for any other expression, and
 /// for `a` alone.
-fn member_path<'a>(expr: &'a Expression<'a>) -> Option<(&'a str, std::vec::Vec<&'a str>)> {
+pub(crate) fn member_path<'a>(expr: &Expression<'a>) -> Option<(&'a str, std::vec::Vec<&'a str>)> {
     let mut members = std::vec::Vec::new();
     let mut expr = expr.get_inner_expression();
     loop {
