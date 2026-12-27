@@ -123,6 +123,8 @@ pub struct Config {
     /// Whether the `rootDir` of the options is only for finding the source of an output, see
     /// [`use_defaults_of_typescript_5`]. Then no file is outside of it.
     pub(crate) guesses_root_dir: bool,
+    /// The `rootDir` as the tsconfig or the command line has it.
+    pub(crate) given_root_dir: String,
     /// The directory of the `package.json` that the tsconfig belongs to.
     package_directory: Option<String>,
     /// See [`Self::toggle_change`].
@@ -220,6 +222,10 @@ impl Config {
         if let Some(existing_options) = existing_options {
             assign_options(&mut options, existing_options);
         }
+        let given_root_dir = options.root_dir.clone();
+        if !given_root_dir.is_empty() {
+            options.root_dir = host.absolute_path(&given_root_dir);
+        }
         let (installed_typescript, package_directory) = {
             let _scope = region.enter();
             let has_manifest = |directory: &str| {
@@ -246,6 +252,7 @@ impl Config {
             installed_typescript,
             interop: Interop::new(&CompilerOptions::default()),
             guesses_root_dir: false,
+            given_root_dir,
             package_directory,
             toggled: Vec::new(),
             current_directory: host.current_directory,

@@ -7,6 +7,7 @@ use std::sync::Arc;
 
 use tsrs_core::arena::Region;
 use tsrs_core::{CompilerOptions, Tristate};
+use tsrs_tsoptions::CompilerOptionsValue;
 use tsrs_vfs::{FS, bundled};
 
 use crate::config::{ConfigHost, without_place};
@@ -42,6 +43,12 @@ impl CommandLine {
         let mut options =
             command_line.compiler_options().map_or_default(|options| (*options).clone());
         options.no_emit = Tristate::True;
+        // Its path is made absolute when it is used: an error names it as it was given.
+        if let CompilerOptionsValue::Object(given) = &command_line.raw
+            && let Some(CompilerOptionsValue::String(root_dir)) = given.get("rootDir")
+        {
+            options.root_dir.clone_from(root_dir);
+        }
         let project = match options.project.as_str() {
             "" => ".",
             project => project,

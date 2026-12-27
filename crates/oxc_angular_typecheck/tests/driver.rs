@@ -5,7 +5,9 @@ use std::path::Path;
 
 use oxc_angular_compiler::AngularVersion;
 use oxc_angular_typecheck::Overlay;
+use oxc_angular_typecheck::command_line::CommandLine;
 use oxc_angular_typecheck::compile::{Stage, gather_diagnostics};
+use oxc_angular_typecheck::config::Config;
 use oxc_angular_typecheck::driver::{
     DriverOptions, NgProgram, perform_compilation, read_configuration,
 };
@@ -231,5 +233,39 @@ fn modules_of_json_with_the_installed_typescript() {
         let compiled = perform_compilation("/", "/", &overlay, cases::one_checker());
         let found: Vec<_> = compiled.diagnostics.iter().map(|it| it.code.to_string()).collect();
         assert_eq!(found, codes, "{version}");
+    }
+}
+
+/// An error names it as the arguments have it.
+#[test]
+fn root_directory_of_the_arguments() {
+    let overlay = Overlay::in_memory();
+    overlay.set(
+        "/work/tsconfig.json",
+        r#"{ "files": ["src/a.ts", "lib/b.ts"], "compilerOptions": { "lib": ["es2022"], "types": [] } }"#,
+    );
+    overlay.set("/work/src/a.ts", "export const a = 1;\n");
+    overlay.set("/work/lib/b.ts", "export const b = 1;\n");
+    let errors = |root: &str| {
+        let arguments = ["--rootDir", root].map(String::from);
+        let command_line = CommandLine::parse(&arguments, "/work", &overlay).options;
+        let config = Config::read("/work", "/work", Some(&command_line), &overlay);
+        let options = DriverOptions { command_line, ..cases::one_checker() };
+        let program = NgProgram::open(config, &overlay, options);
+        let found = Stage::ALL.into_iter().flat_map(|stage| program.stages().run(stage));
+        found.map(|it| it.message.text).collect::<Vec<_>>()
+    };
+    for root in ["lib", "./lib/", "../work//lib", "lib/../lib", "/work/lib", ".\\lib"] {
+        // The type-check file of the source is there too.
+        let errors_of = |name: &str| {
+            format!(
+                "File '/work/src/{name}.ts' is not under 'rootDir' '{root}'. 'rootDir' is expected \
+                 to contain all source files."
+            )
+        };
+        assert_eq!(errors(root), ["a", "a.ngtypecheck"].map(errors_of));
+    }
+    for root in [".", "./src/..", "/work"] {
+        assert_eq!(errors(root), [""; 0], "{root}");
     }
 }

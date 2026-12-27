@@ -237,13 +237,15 @@ impl Session {
     /// Says of `name` what a diagnostic says of another file. tsrs does not have the name of the
     /// tsconfig, since the options are read as `ngc` does it.
     fn misplaced_message(&self, diagnostic: &TsDiagnostic, name: &str) -> MessageChain {
-        let project = match diagnostic.message_args().get(1) {
-            Some(directory) if !directory.is_empty() => directory,
-            _ => &self.options().config_file_path,
+        let options = self.options();
+        let project = match diagnostic.message_args().get(1).map_or("", String::as_str) {
+            "" => &options.config_file_path,
+            directory if directory == options.root_dir => self.given_root_dir(),
+            directory => directory,
         };
         diagnostic.message().map_or_else(
             || message_of(diagnostic),
-            |message| explanation(message, &[&name, project]),
+            |message| explanation(message, &[&name, &project]),
         )
     }
 
