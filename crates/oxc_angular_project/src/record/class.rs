@@ -58,9 +58,12 @@ pub struct ClassRecord {
     /// The types of other files that its constructor injects by, if somebody needs to know whether
     /// they have a value, see [`InjectedType`].
     pub injected: Box<[InjectedType]>,
-    /// Whether it can be injected (`InjectableClassRegistry.getInjectableMeta`): it has a decorator
-    /// that makes it so and no error that upstream stops at, or it was compiled.
+    /// Whether it has a decorator that lets it be injected, and no error that upstream stops at
+    /// (`InjectableClassRegistry.registerInjectable`).
     pub is_injectable: bool,
+    /// Whether it has a static field that the compiler gives to such a class
+    /// (`hasInjectableFields`). Then it can be injected, whatever is wrong with its decorator.
+    pub is_compiled: bool,
     /// Whether it can be injected, but for a parameter of its constructor that says nothing to
     /// inject (`ctorDeps` is `invalid`). Only with `strictInjectionParameters`.
     pub has_invalid_constructor: bool,
@@ -83,6 +86,7 @@ impl ClassRecord {
         self.ng_module = None;
         self.injectable = None;
         self.is_injectable = false;
+        self.is_compiled = false;
         self.is_pending = false;
         self.errors = Local(Box::new([ClassError {
             code: UNKNOWN_ERROR_CODE,

@@ -716,6 +716,7 @@ impl<'a> Reader<'_, '_, '_, 'a> {
             injectable: None,
             is_abstract: class.r#abstract,
             is_injectable: false,
+            is_compiled: false,
             has_invalid_constructor: false,
             is_undecorated: false,
             errors: Local::default(),

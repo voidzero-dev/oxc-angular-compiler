@@ -92,7 +92,7 @@ pub fn complete_class(project: &Project, class: ClassId) -> Option<ClassRecord> 
     } else if stops {
         record.is_injectable = record.injectable.as_ref().is_some_and(|it| it.is_registered);
     }
-    record.has_invalid_constructor = is_strict && record.is_injectable;
+    record.has_invalid_constructor = is_strict && (record.is_injectable || record.is_compiled);
     if stops {
         record.directive = None;
         record.pipe = None;

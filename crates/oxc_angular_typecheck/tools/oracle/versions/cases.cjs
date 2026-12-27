@@ -3411,4 +3411,61 @@ class Other { static ɵcmp = 1; constructor(name: string) {} }
       }),
     ]),
   },
+  {
+    name: 'classes with fields of a compiled class whose decorator has an error',
+    changes: [],
+    options: { angularCompilerOptions: { strictInjectionParameters: true } },
+    files: (() => {
+      const decorators = [
+        '',
+        "@Directive({ selector: '[x]' })",
+        '@Directive()',
+        "@Component({ selector: 'x', template: '' })",
+        "@Pipe({ name: 'x' })",
+        '@Injectable()',
+        "@Injectable({ providedIn: 'root', useValue: 1 })",
+        '@NgModule({})',
+        "@Injectable() @Directive({ selector: '[x]' })",
+        '@Directive({ selector: 1 })',
+        '@Injectable(1)',
+        "@Component({ selector: 'x', template: '', imports: [Plain] })",
+        "@Component({ selector: 'x', template: '', imports: 1 })",
+        '@NgModule({ imports: [Plain] })',
+        '@NgModule({ exports: [Late] })',
+        "@Directive({ selector: '[x]', standalone: false })",
+      ]
+      const constructors = [
+        ['', 'constructor(a: Shape) {}'],
+        ['static ɵprov = 1;', 'constructor(a: Shape) {}'],
+        ['static ɵfac = 1;', 'constructor(a: Gone) {}'],
+        ['static ɵprov = 1;', 'constructor(a: Token) {}'],
+        ['static ɵprov = 1;', 'constructor(a: string) {}'],
+      ]
+      const names = []
+      const classes = decorators.flatMap((decorator, index) =>
+        constructors.map(([field, constructor], place) => {
+          const name = `X${index}_${place}`
+          names.push(name)
+          return `${decorator} export class ${name} { ${field} ${constructor} }
+@Directive({ selector: '[y]' }) export class Y${index}_${place} extends ${name} {}
+`
+        }),
+      )
+      return {
+        'main.ts': `// @ts-nocheck
+import { Component, Directive, Injectable, NgModule, Pipe } from '@angular/core';
+import { Gone, Shape, Token } from './other';
+class Plain {}
+@Directive({ selector: '[late]', standalone: false }) export class Late {}
+@NgModule({ declarations: [Late, ${names.filter((name) => name.startsWith('X15_')).join(', ')}] })
+export class Declares {}
+@NgModule({ declarations: [${names.filter((name) => name.startsWith('X15_')).join(', ')}] })
+export class DeclaresToo {}
+${classes.join('')}@Component({ selector: 'app-z', template: '', providers: [${names.join(', ')}] })
+export class Z {}
+`,
+        'other.ts': 'export interface Shape { a: 1 }\nexport class Token {}\n',
+      }
+    })(),
+  },
 ]

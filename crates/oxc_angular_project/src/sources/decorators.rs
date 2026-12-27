@@ -197,8 +197,10 @@ where
         record: &mut ClassRecord,
     ) {
         let is_registered = analysis.injectable.is_some() || analysis.has_metadata;
-        record.is_injectable = is_registered || has_injectable_fields(node.class);
-        record.has_invalid_constructor = record.is_injectable && analysis.has_invalid_constructor;
+        record.is_injectable = is_registered;
+        record.is_compiled = has_injectable_fields(node.class);
+        let can_be_injected = is_registered || record.is_compiled;
+        record.has_invalid_constructor = can_be_injected && analysis.has_invalid_constructor;
         if analysis.is_service
             || analysis.injectable.is_some()
             || !analysis.shared_errors.is_empty()
@@ -210,7 +212,7 @@ where
                 errors: Local(self.errors(analysis.shared_errors.clone()).into_boxed_slice()),
             }));
         }
-        if is_registered && self.options.strict_injection_parameters {
+        if can_be_injected && self.options.strict_injection_parameters {
             record.injected = injected_types(self.names, node);
         }
     }

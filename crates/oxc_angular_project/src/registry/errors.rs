@@ -905,10 +905,13 @@ impl<'p> Registry<'p> {
         Some(self.at_name(class, DIRECTIVE_INHERITS_UNDECORATED_CTOR, message))
     }
 
-    /// Whether a class can be injected. An error in a list takes that away with the metadata, but
-    /// not from an `@Injectable`.
+    /// Whether a class can be injected (`InjectableClassRegistry.getInjectableMeta`). An error in a
+    /// list takes that away with the metadata, but not from an `@Injectable` or a compiled class.
     fn is_injectable(&self, class: ClassId) -> bool {
         let record = self.class(class);
+        if record.is_compiled {
+            return true;
+        }
         let is_read = || {
             (record.directive.is_none() || self.own_directive(class).is_some())
                 && (record.ng_module.is_none() || self.ng_module(class).is_some())

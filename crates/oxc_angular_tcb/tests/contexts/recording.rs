@@ -444,6 +444,7 @@ impl Case {
                 injectable: None,
                 is_abstract: false,
                 is_injectable: false,
+                is_compiled: false,
                 has_invalid_constructor: false,
                 is_undecorated: false,
             }

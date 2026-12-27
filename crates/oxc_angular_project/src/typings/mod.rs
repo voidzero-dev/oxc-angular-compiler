@@ -85,7 +85,7 @@ impl<'a> Definitions<'_, '_, 'a> {
         let members = static_members(class);
         let find = |names: &[&str]| members.iter().find(|(name, _)| names.contains(name));
         // `hasInjectableFields`
-        record.is_injectable = find(&["ɵprov", "ɵfac"]).is_some();
+        record.is_compiled = find(&["ɵprov", "ɵfac"]).is_some();
         if let Some((name, member)) = find(&["ɵcmp", "ɵdir"])
             && let Some(arguments) = type_arguments(member)
             && arguments.len() >= 2
