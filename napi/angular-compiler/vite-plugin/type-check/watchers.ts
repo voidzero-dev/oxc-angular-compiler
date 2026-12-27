@@ -1,4 +1,5 @@
 import type { Stats } from 'node:fs'
+import { basename, isAbsolute } from 'node:path'
 
 import { idOf, isMissing, statsOf } from './file-system.ts'
 import { followSharedStream, type Watch, type Watcher } from './shared-stream.ts'
@@ -19,7 +20,10 @@ export interface Watched {
   error: NodeJS.ErrnoException | undefined
 }
 
-/** Is called with the name of what has changed in a directory, if the system says it. */
+/**
+ * Is called with the name of what has changed in a directory, if the system says it. The directory
+ * itself has its own name, like something in it.
+ */
 export type OnEvent = (event: string, name: string | null) => void
 
 export interface Watchers {
@@ -70,11 +74,12 @@ export function createWatchers(
     if (previous?.id === id && (previous.watcher || !isRetrying)) return previous
     const watched: Watched = { id: '', watcher: undefined, error: undefined }
     // A watcher ends with its directory. Another one at the path can have the same id, if the file
-    // system does not know when it was made. The end is told like that of something in the directory,
-    // maybe by the name that it had before it was moved.
+    // system does not know when it was made. On Linux, the end is told like that of something in the
+    // directory, maybe by the name that it had before it was moved. On Windows, by its whole path.
     const listener: OnEvent = (event, name) => {
-      if (platform === 'linux' && event === 'rename') watched.id = ''
-      onEvent(event, name)
+      const isWhole = name !== null && isAbsolute(name)
+      if (isWhole || (platform === 'linux' && event === 'rename')) watched.id = ''
+      onEvent(event, isWhole ? basename(directory) : name)
     }
     try {
       const watcher = watch(directory, { recursive }, listener)
@@ -83,10 +88,14 @@ export function createWatchers(
       open.add(watcher)
       stream?.restarted()
       watcher.on('error', (error) => {
-        watched.error = error
         stop(watched)
-        // That a directory was removed is told by the one that it was in.
-        if (statsOf(directory) === undefined) return
+        if (statsOf(directory) === undefined) {
+          // On Windows, some versions of libuv tell the end of the directory like this.
+          watched.id = ''
+          onEvent('rename', basename(directory))
+          return
+        }
+        watched.error = error
         onEvent('rename', null)
         fail(error)
       })

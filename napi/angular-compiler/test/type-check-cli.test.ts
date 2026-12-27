@@ -19,7 +19,7 @@ import {
   watch,
 } from 'node:fs'
 import { tmpdir } from 'node:os'
-import { basename, dirname, join } from 'node:path'
+import { basename, dirname, join, relative } from 'node:path'
 import { pathToFileURL } from 'node:url'
 import { stripVTControlCharacters } from 'node:util'
 
@@ -659,6 +659,60 @@ describe('watchFiles', () => {
     project.write('src/deep/a.ts', 'edited')
     await catchUp()
   })
+
+  it.each(['its path', 'an error'])(
+    'goes on if Windows tells the end of a directory above the root by %s',
+    async (kind) => {
+      const work = createProject({ 'above/project/a.ts': '' })
+      const project = { ...work, root: work.path('above/project') }
+      interface Handle {
+        directory: string
+        tell: Parameters<Watch>[2]
+        fail: (error: Error) => void
+      }
+      const handles = new Set<Handle>()
+      const watch: Watch = (directory, _, tell) => {
+        const handle: Handle = { directory, tell, fail: () => {} }
+        handles.add(handle)
+        return {
+          on: (_, onError) => (handle.fail = onError),
+          close: () => void handles.delete(handle),
+        }
+      }
+      const errors: Error[] = []
+      const onError = (error: Error) => void errors.push(error)
+      const options = { onError, platform: 'win32', watch } as const
+      const { waitFor } = watchFilesOf(project, undefined, options)
+      const open = () => [...handles].map(({ directory }) => relative(work.root, directory)).sort()
+      /** Tells of something in a directory, or of its end. */
+      const tell = async (directory: string, name?: string) => {
+        for (const handle of handles) {
+          if (relative(work.root, handle.directory) !== directory) continue
+          if (name !== undefined) handle.tell('rename', name)
+          else if (kind === 'its path') handle.tell('rename', handle.directory)
+          else handle.fail(Object.assign(new Error('EPERM'), { code: 'EPERM' }))
+        }
+        await new Promise((resolve) => setImmediate(resolve))
+      }
+      const all = ['above', join('above', 'project')]
+      expect(open()).toEqual(all)
+      removeAll(project.root)
+      await tell(all[1])
+      await tell(all[0], 'project')
+      await waitFor(['a.ts'])
+      expect(open()).toEqual(['above'])
+
+      removeAll(work.path('above'))
+      await tell('above')
+      // The closest one that is still there.
+      expect(open()).toEqual([''])
+      work.write('above/project/a.ts', 'made again')
+      await tell('', 'above')
+      await waitFor(['a.ts'])
+      expect(open()).toEqual(all)
+      expect(errors).toEqual([])
+    },
+  )
 
   it('looks for changes as long as a directory cannot be watched', () => {
     vi.useFakeTimers()
