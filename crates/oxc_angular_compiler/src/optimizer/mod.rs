@@ -349,10 +349,12 @@ impl Edit {
 /// Order edits as their texts appear in the output, and drop the ones that cannot apply: out of
 /// bounds, or inside a range that another edit replaces.
 ///
-/// At one position, the edit with the highest priority comes first, and of equal ones the last.
+/// At one position, what is inserted there comes before what replaces the text behind it. Then the
+/// edit with the highest priority comes first, and of equal ones the last.
 fn resolve_edits(code: &str, mut edits: Vec<Edit>) -> Vec<Edit> {
     edits.reverse();
-    edits.sort_by_key(|edit| (edit.start, std::cmp::Reverse(edit.priority)));
+    edits
+        .sort_by_key(|edit| (edit.start, edit.start != edit.end, std::cmp::Reverse(edit.priority)));
     let mut replaced_until = 0;
     edits.retain(|edit| {
         let applies = edit.start >= replaced_until
@@ -783,6 +785,21 @@ mod tests {
         ];
         assert_eq!(apply_edits("hello world", edits.clone()), "hellocba x!");
         assert_eq!(apply_edits_with_sourcemap("hello world", edits, "x.js").0, "hellocba x!");
+    }
+
+    /// What is inserted where another edit starts to replace text is no part of that text.
+    #[test]
+    fn test_apply_edits_keeps_an_insertion_ahead_of_a_replacement() {
+        for priority in [-1, 0, 1] {
+            let edits = [
+                Edit::insert(5, ";".to_string()),
+                Edit::replace(5, 6, "\n".to_string()).with_priority(priority),
+                Edit::delete(6, 11),
+            ];
+            let reversed = edits.iter().rev().cloned().collect();
+            assert_eq!(apply_edits("hello world!", edits.to_vec()), "hello;\n!");
+            assert_eq!(apply_edits("hello world!", reversed), "hello;\n!");
+        }
     }
 
     #[test]

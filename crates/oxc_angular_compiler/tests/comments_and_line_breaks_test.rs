@@ -146,6 +146,8 @@ fn a_member_doesn_t_run_into_the_next_one_without_its_decorator() {
         ("a = 1\n  @Input() b = 2", "a = 1;\n  @Input() b = 2;"),
         ("@Input() get\n  @Input() b = 2", "@Input() get;\n  @Input() b = 2;"),
         ("@Input() static\n  @Input() b = 2", "@Input() static;\n  @Input() b = 2;"),
+        ("@Input() get", "@Input() get;"),
+        ("@Input() static // c\n", "@Input() static;"),
         ("accessor a = 1\n  @Input() ['b'] = 2", "accessor a = 1;\n  @Input() ['b'] = 2;"),
         ("a = 1\n  @Other() ['b'] = 2", "a = 1;\n  @Other() ['b'] = 2;"),
     ] {
@@ -161,5 +163,58 @@ fn a_member_doesn_t_run_into_the_next_one_without_its_decorator() {
                 "{mode}: {members}"
             );
         }
+    }
+}
+
+/// A decorator needs no blank around it, but the words on its two sides do as
+/// soon as it is gone: `export@Component()class A {}` is no `exportclass A {}`.
+#[test]
+fn a_removed_decorator_leaves_its_words_apart() {
+    const COMPONENT: &str = "@Component({ selector: 'a-a', template: '' })";
+    let mut classes = vec![
+        format!("export~{COMPONENT}~class A {{}}"),
+        format!("export~{COMPONENT}~abstract class A {{ abstract a: string }}"),
+        format!("export default~{COMPONENT}~class A {{}}"),
+        format!("export~{COMPONENT}~class A {{}}~export~@Injectable()~class B {{}}"),
+        format!("{COMPONENT}~export class A {{}}~@Injectable()~export class B {{}}"),
+        format!("{COMPONENT}~class A {{}}~@Injectable()~class B {{}}~export {{ A, B }}"),
+        format!("{COMPONENT}~class A {{}}~class B extends A {{}}~let a = 1;~export {{ A, B }}"),
+        "@Directive({ jit: true })~export class A {}~@Injectable()~export class B {}~@Directive({ jit: true })~export class C {}".to_string(),
+        // `T` moves ahead of the class that reads it.
+        "@Injectable()~export class A {}~@Component({ selector: 'a-a', template: '', providers: [T] })~export class B {}~const T = new InjectionToken('T')~;@Injectable()~export class C {}".to_string(),
+        "@Directive({ jit: true })~export class A {}~@Component({ selector: 'a-a', template: '', providers: [T] })~export class B {}~const T = new InjectionToken('T');~@Injectable()~export class C {}".to_string(),
+        "export~@Directive()~class A {}~export~@Pipe({ name: 'p' })~class B {}".to_string(),
+        "export~@NgModule()~class A {}~export~@Injectable()~@Optional()~class B {}".to_string(),
+        "namespace N {~export~@Injectable()~class B {}~}~export~@Injectable()~class A {}"
+            .to_string(),
+    ];
+    for members in [
+        "@X~@Input()~b = 1",
+        "@X~@Input()~@HostBinding()~b = 1",
+        "@X~@Input()~static = 1;~@Y~@Input()~set c(value) {}",
+        "@Input()~@X b = 1;~@Input()~@X~@Input()~c = 2",
+        "@X~@HostListener('x')~*b() {}~@Y~@HostListener('y')~c() {}",
+        "constructor(@X~@Inject('a')~a: string,~@Inject('b')~@Y~@Optional()~private b: string) {}",
+        "constructor(@X~@Inject('a')~{ a }: any, @X~@Optional()~private readonly b: B) {}",
+    ] {
+        classes.push(format!("{COMPONENT}~export class A {{~{members}~}}"));
+    }
+    for class in classes {
+        let source = format!(
+            "import {{ Component, Directive, HostBinding, HostListener, Inject, Injectable, InjectionToken, Input, NgModule, Optional, Pipe }} from '@angular/core';\nimport {{ B, X, Y }} from './other';\n{class}\n"
+        );
+        blanks_change_nothing(&source);
+    }
+}
+
+/// `source` without any of its `~` gives the output of `source` with a blank
+/// for each.
+#[track_caller]
+fn blanks_change_nothing(source: &str) {
+    for (mode, options) in modes() {
+        let tight = source.replace('~', "");
+        let expected = printed(&source.replace('~', "\n"), &options);
+        assert_eq!(printed(&tight, &options), expected, "{mode}\n{tight}");
+        assert_eq!(printed(&source.replace('~', " "), &options), expected, "{mode}\n{source}");
     }
 }

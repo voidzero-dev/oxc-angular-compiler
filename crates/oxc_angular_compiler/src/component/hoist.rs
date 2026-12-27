@@ -637,15 +637,7 @@ pub fn collect_hoist_edits<'a>(
     // `HOIST_INSERT_PRIORITY` (positive) keeps hoisted text *above* the
     // `decls_before_class` insertion at the same offset (which uses default
     // priority 0).
-    //
-    // `HOIST_DELETE_PRIORITY` (negative) lets a hoist delete that starts at
-    // exactly `class.body.span.end` — the byte right after `}`, where a
-    // const declared with no whitespace lives — apply *before* the
-    // `decls_after_class` insert at the same offset. Without the priority
-    // skew, the insert ran first and the delete would then chew into the
-    // newly inserted IIFE/metadata text instead of the original const.
     const HOIST_INSERT_PRIORITY: i32 = 5;
-    const HOIST_DELETE_PRIORITY: i32 = -1;
     let mut per_target: HashMap<u32, String> = HashMap::default();
     let mut edits: Vec<Edit> = Vec::new();
 
@@ -656,7 +648,7 @@ pub fn collect_hoist_edits<'a>(
         let bucket = per_target.entry(p.insert_at).or_default();
         bucket.push_str(&text);
         bucket.push('\n');
-        edits.push(Edit::delete(*stmt_start, p.delete_end).with_priority(HOIST_DELETE_PRIORITY));
+        edits.push(Edit::delete(*stmt_start, p.delete_end));
     }
 
     for (insert_at, text) in per_target {

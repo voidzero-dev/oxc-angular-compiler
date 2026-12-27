@@ -5041,6 +5041,10 @@ fn read_jit_class_members(
     );
 }
 
+/// What goes behind a class comes ahead of all that goes to the next statement,
+/// which can start right there.
+const AFTER_CLASS_PRIORITY: i32 = 30;
+
 /// Generate the text edits that downlevel one class to JIT output:
 /// decorator removal, `export class X` → `let X = class X` restructuring,
 /// `ctorParameters`/`propDecorators` statics, member/class `__decorate` calls,
@@ -5062,39 +5066,14 @@ fn jit_class_edits(
     edits: &mut std::vec::Vec<Edit>,
 ) {
     // Remove ALL class-level decorators (including @ and trailing whitespace)
-    for decorator_span in &jit_info.all_class_decorator_spans {
-        let mut end = decorator_span.end as usize;
-        let bytes = source.as_bytes();
-        while end < bytes.len() {
-            let c = bytes[end];
-            if c == b' ' || c == b'\t' || c == b'\n' || c == b'\r' {
-                end += 1;
-            } else {
-                break;
-            }
-        }
-        edits.push(Edit::delete(decorator_span.start, end as u32));
-    }
+    remove_decorators(source, jit_info.all_class_decorator_spans.iter().copied(), edits);
 
     // Remove ALL member decorators and constructor param decorators
     {
         let mut decorator_spans: std::vec::Vec<Span> = std::vec::Vec::new();
         super::decorator::collect_all_constructor_decorator_spans(class, &mut decorator_spans);
         super::decorator::collect_all_member_decorator_spans(class, &mut decorator_spans);
-        for span in &decorator_spans {
-            let mut end = span.end as usize;
-            let bytes = source.as_bytes();
-            while end < bytes.len() {
-                let c = bytes[end];
-                if c == b' ' || c == b'\t' || c == b'\n' || c == b'\r' {
-                    end += 1;
-                } else {
-                    break;
-                }
-            }
-            edits.push(Edit::delete(span.start, end as u32));
-        }
-        separate_members(source, class, |_| true, edits);
+        remove_decorators(source, decorator_spans, edits);
     }
 
     // Extra (Ivy) statics, then ctorParameters and propDecorators, which go
@@ -5109,6 +5088,7 @@ fn jit_class_edits(
     if let Some(prop_text) = build_prop_decorators_text(&jit_info.member_decorators) {
         class_statics.push_str(&format!("\n{};", prop_text));
     }
+    separate_members(source, class, |_| true, !class_statics.is_empty(), edits);
 
     // Class restructuring: `export class X` → `let X = class X`. `class_start`
     // includes the decorators (their deletes begin there), so the replace ends
@@ -5251,23 +5231,52 @@ fn jit_class_edits(
     }
 
     if after_class != "\n" {
-        edits.push(Edit::insert(jit_info.class_body_end, after_class));
+        let insert = Edit::insert(jit_info.class_body_end, after_class);
+        edits.push(insert.with_priority(AFTER_CLASS_PRIORITY));
+    }
+}
+
+/// Removes the decorators at `spans`, with the blanks behind them. The `@` and
+/// the `)` of a decorator end the words next to it, so none of them has to be
+/// there: a blank takes the place of `@Component()` in `export@Component()class`.
+fn remove_decorators(
+    source: &str,
+    spans: impl IntoIterator<Item = Span>,
+    edits: &mut std::vec::Vec<Edit>,
+) {
+    let is_word = |c: char| c == '\\' || oxc_syntax::identifier::is_identifier_part(c);
+    let mut spans: std::vec::Vec<Span> = spans.into_iter().collect();
+    spans.sort_unstable();
+    let mut removed_until = 0;
+    let mut follows_word = false;
+    for span in spans {
+        // What precedes the first of several decorators in a row, precedes all of them.
+        if span.start != removed_until {
+            follows_word = source[..span.start as usize].ends_with(is_word);
+        }
+        let rest = source[span.end as usize..].trim_start_matches([' ', '\t', '\n', '\r']);
+        removed_until = (source.len() - rest.len()) as u32;
+        let between = if follows_word && rest.starts_with(is_word) { " " } else { "" };
+        edits.push(Edit::replace(span.start, removed_until, between.to_string()));
     }
 }
 
 /// Adds the `;` that a property without one needs when the decorators of the
 /// next member are removed: `a = 1` and `['b'] = 2` on the line below are one
-/// expression without the `@Input()` between them. TypeScript prints them all.
+/// expression without the `@Input()` between them. The same for the last one,
+/// if `gets_statics` puts a `static` member behind it. TypeScript prints them
+/// all.
 fn separate_members(
     source: &str,
     class: &oxc_ast::ast::Class<'_>,
     is_removed: impl Fn(Span) -> bool,
+    gets_statics: bool,
     edits: &mut std::vec::Vec<Edit>,
 ) {
     use oxc_ast::ast::{ClassElement, PropertyKey};
 
-    for pair in class.body.body.windows(2) {
-        let [previous, member] = pair else { continue };
+    let mut members = class.body.body.iter().peekable();
+    while let Some(previous) = members.next() {
         let (key, has_type, has_value) = match previous {
             ClassElement::PropertyDefinition(it) => {
                 (&it.key, it.type_annotation.is_some(), it.value.is_some())
@@ -5277,31 +5286,39 @@ fn separate_members(
             }
             _ => continue,
         };
-        let decorators = match member {
-            ClassElement::PropertyDefinition(it) => &it.decorators,
-            ClassElement::MethodDefinition(it) => &it.decorators,
-            ClassElement::AccessorProperty(it) => &it.decorators,
-            _ => continue,
-        };
-        let Some(last) = decorators.last() else { continue };
         let end = previous.span().end;
-        if source[..end as usize].ends_with(';')
-            || !decorators.iter().all(|decorator| is_removed(decorator.span))
-        {
+        if source[..end as usize].ends_with(';') {
             continue;
         }
-        let rest = &source[crate::directive::skip_trivia(source, last.span.end as usize)..];
-        let word = &rest[..rest.bytes().take_while(u8::is_ascii_alphanumeric).count()];
-        let continues = if has_value {
-            rest.starts_with(['[', '*']) || matches!(word, "in" | "instanceof")
-        } else {
-            // A name that is a modifier of the next one, on any line.
-            !has_type
-                && matches!(key, PropertyKey::StaticIdentifier(id)
-                    if matches!(id.name.as_str(), "get" | "set" | "static"))
+        // A name that is a modifier of the next one, on any line.
+        let is_modifier = !has_value
+            && !has_type
+            && matches!(key, PropertyKey::StaticIdentifier(id)
+                if matches!(id.name.as_str(), "get" | "set" | "static"));
+        let continues = match members.peek() {
+            Some(member) => {
+                let decorators = match member {
+                    ClassElement::PropertyDefinition(it) => &it.decorators,
+                    ClassElement::MethodDefinition(it) => &it.decorators,
+                    ClassElement::AccessorProperty(it) => &it.decorators,
+                    _ => continue,
+                };
+                let Some(last) = decorators.last() else { continue };
+                if !(is_modifier || has_value)
+                    || !decorators.iter().all(|decorator| is_removed(decorator.span))
+                {
+                    continue;
+                }
+                let rest = crate::directive::skip_trivia(source, last.span.end as usize);
+                let rest = &source[rest..];
+                let word = &rest[..rest.bytes().take_while(u8::is_ascii_alphanumeric).count()];
+                is_modifier || rest.starts_with(['[', '*']) || matches!(word, "in" | "instanceof")
+            }
+            None => is_modifier && gets_statics,
         };
         if continues {
-            edits.push(Edit::insert(end, ";".to_string()));
+            // Ahead of the statics.
+            edits.push(Edit::insert(end, ";".to_string()).with_priority(1));
         }
     }
 }
@@ -5348,13 +5365,7 @@ fn jit_native_class_edits(
     }
 
     let replaced: std::vec::Vec<Span> = jit_info.replaced_decorators().copied().collect();
-    separate_members(source, class, |span| replaced.contains(&span), edits);
-    for span in replaced {
-        let end = span.end as usize;
-        let rest = &source[end..];
-        let blank = rest.len() - rest.trim_start_matches([' ', '\t', '\n', '\r']).len();
-        edits.push(Edit::delete(span.start, (end + blank) as u32));
-    }
+    remove_decorators(source, replaced.iter().copied(), edits);
 
     let statics: String = [
         Some(extra_statics.to_string()).filter(|statics| !statics.is_empty()),
@@ -5365,12 +5376,14 @@ fn jit_native_class_edits(
     .flatten()
     .map(|text| format!("\n{text};"))
     .collect();
+    separate_members(source, class, |span| replaced.contains(&span), !statics.is_empty(), edits);
     if !statics.is_empty() {
         edits.push(Edit::insert(jit_info.class_body_end - 1, format!("{statics}\n")));
     }
 
     if !after_class_extra.is_empty() {
-        edits.push(Edit::insert(jit_info.class_body_end, format!("\n{after_class_extra}")));
+        let insert = Edit::insert(jit_info.class_body_end, format!("\n{after_class_extra}"));
+        edits.push(insert.with_priority(AFTER_CLASS_PRIORITY));
     }
 }
 
@@ -8608,7 +8621,13 @@ fn transform_angular_file_aot(
         let mut kept = DecoratorIdentifiers::default();
         for declared in &declared_classes {
             let class = declared.class;
-            separate_members(source, class, |span| stripped.contains(&span), &mut separators);
+            separate_members(
+                source,
+                class,
+                |span| stripped.contains(&span),
+                class_definitions.contains_key(&class.span),
+                &mut separators,
+            );
             for element in &class.body.body {
                 let decorators: std::vec::Vec<_> = match element {
                     oxc_ast::ast::ClassElement::MethodDefinition(method)
@@ -8753,19 +8772,7 @@ fn transform_angular_file_aot(
 
     // Decorator removal edits
     edits.append(&mut separators);
-    for span in &decorator_spans_to_remove {
-        let mut end = span.end as usize;
-        let bytes = source.as_bytes();
-        while end < bytes.len() {
-            let c = bytes[end];
-            if c == b' ' || c == b'\t' || c == b'\n' || c == b'\r' {
-                end += 1;
-            } else {
-                break;
-            }
-        }
-        edits.push(Edit::delete(span.start, end as u32));
-    }
+    remove_decorators(source, decorator_spans_to_remove, &mut edits);
 
     let has_ns_edit = ns_edit.is_some();
     edits.extend(ns_edit);
@@ -8792,7 +8799,9 @@ fn transform_angular_file_aot(
 
             // Debug info/class metadata/HMR after the class
             if !decls_after_class.is_empty() && !without_statements.contains(class_span) {
-                edits.push(Edit::insert_code(*class_body_end, decls_after_class.between("\n", "")));
+                let insert =
+                    Edit::insert_code(*class_body_end, decls_after_class.between("\n", ""));
+                edits.push(insert.with_priority(AFTER_CLASS_PRIORITY));
             }
         }
     }
