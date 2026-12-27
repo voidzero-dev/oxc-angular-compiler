@@ -1307,6 +1307,32 @@
    ]
  },
  {
+  "name": "all types and one that is not there",
+  "changes": [],
+  "hasTypeScript": true,
+  "tsconfig": "{\"compilerOptions\":{\"target\":\"es2022\",\"module\":\"es2022\",\"moduleResolution\":\"bundler\",\"strict\":true,\"noLib\":true,\"experimentalDecorators\":true,\"types\":[\"*\",\"missing\"]},\"angularCompilerOptions\":{\"strictTemplates\":true},\"files\":[\"lib.d.ts\",\"main.ts\"]}",
+  "files": [
+   ["main.ts","export const a: string = 1;\n"]
+  ],
+  "reports": [
+    {
+     "from": "19.0.5",
+     "to": "21.2.28",
+     "diagnostics": [
+      {"code":2688,"category":"Error","message":"Cannot find type definition file for '*'.\n  The file is in the program because:\n    Entry point of type library '*' specified in compilerOptions"},
+      {"code":2688,"category":"Error","message":"Cannot find type definition file for 'missing'.\n  The file is in the program because:\n    Entry point of type library 'missing' specified in compilerOptions"}
+     ]
+    },
+    {
+     "from": "22.0.8",
+     "to": "22.3.4",
+     "diagnostics": [
+      {"code":2688,"category":"Error","message":"Cannot find type definition file for 'missing'.\n  The file is in the program because:\n    Entry point for implicit type library 'missing'"}
+     ]
+    }
+   ]
+ },
+ {
   "name": "an import for the side effects of a file that is not there",
   "changes": [],
   "hasTypeScript": true,

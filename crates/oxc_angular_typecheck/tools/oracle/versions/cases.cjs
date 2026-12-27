@@ -476,6 +476,13 @@ await using used = all;
     },
   },
   {
+    name: 'all types and one that is not there',
+    changes: [],
+    options: { compilerOptions: { types: ['*', 'missing'] } },
+    hasTypeScript: true,
+    files: { 'main.ts': 'export const a: string = 1;\n' },
+  },
+  {
     name: 'an import for the side effects of a file that is not there',
     changes: [],
     hasTypeScript: true,

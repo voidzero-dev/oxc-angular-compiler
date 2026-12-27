@@ -330,6 +330,13 @@ impl Config {
             options.module = ModuleKind::UMD;
         }
         if !is_6 {
+            if let Some(types) = &mut options.types
+                && types.iter().any(|name| name == "*")
+            {
+                // The name of a package to TypeScript 5.
+                types.retain(|name| name != "*");
+                deprecations.other.push(no_package_of_all_types());
+            }
             use_defaults_of_typescript_5(options);
             if options.root_dir.is_empty() && !options.composite.is_true() {
                 self.guesses_root_dir = true;
@@ -577,6 +584,15 @@ fn use_defaults_of_typescript_5(options: &mut CompilerOptions) {
     set_default(&mut options.no_unchecked_side_effect_imports, false);
     set_default(&mut options.lib_replacement, true);
     options.types.get_or_insert_with(|| vec!["*".to_string()]);
+}
+
+/// The error of TypeScript 5 about `"types": ["*"]`.
+fn no_package_of_all_types() -> Diagnostic {
+    let reason = "Entry point of type library '*' specified in compilerOptions".into();
+    let text = "The file is in the program because:".to_string();
+    let reasons = MessageChain { text, next: vec![reason] };
+    let text = "Cannot find type definition file for '*'.".to_string();
+    Diagnostic::global(2688, Category::Error, MessageChain { text, next: vec![reasons] })
 }
 
 /// Whether the module resolution is `classic`. The options have the other defaults of TypeScript 5
