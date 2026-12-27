@@ -26,10 +26,22 @@ import { stripVTControlCharacters } from 'node:util'
 import { describe, expect, it, onTestFinished, vi } from 'vitest'
 
 import { parseNgcArguments } from '../vite-plugin/type-check/arguments.js'
+import { idOf } from '../vite-plugin/type-check/file-system.js'
 import type { Watch } from '../vite-plugin/type-check/shared-stream.js'
 import { watchFiles } from '../vite-plugin/type-check/watch-files.js'
 import { SharedStream } from './shared-stream.js'
 import { createProject, type TypeCheckProject } from './type-check-project.js'
+
+/** What `idOf` says of a directory instead of its own id. */
+const otherIds = new Map<string, string>()
+vi.mock(import('../vite-plugin/type-check/file-system.js'), async (importOriginal) => {
+  const original = await importOriginal()
+  const idOf: typeof original.idOf = (stats) => {
+    const id = original.idOf(stats)
+    return otherIds.get(id) ?? id
+  }
+  return { ...original, idOf }
+})
 
 // `ngc` takes a few seconds on a busy machine.
 vi.setConfig({ testTimeout: 60_000 })
@@ -376,6 +388,20 @@ function writeLink(target: string, path: string) {
 }
 
 describe('watchFiles', () => {
+  /**
+   * Removes a directory and makes it again. Its id and those of the ones below it are the same then,
+   * as on a file system that gives a number to another directory and does not say when it was made.
+   */
+  function makeAgain({ path, write }: TypeCheckProject, directory: string, files: string[]) {
+    const directories = [...new Set([directory, ...files.map((file) => dirname(file))])]
+    const ids = () => directories.map((name) => idOf(statSync(path(name))))
+    const old = ids()
+    removeAll(path(directory))
+    for (const file of files) write(file, 'made again')
+    for (const [index, id] of ids().entries()) otherIds.set(id, old[index])
+    onTestFinished(() => otherIds.clear())
+  }
+
   it('follows links', async () => {
     const outside = createProject({ 'shared/a.ts': '', 'shared/deep/b.ts': '', 'c.html': '' })
     const project = createProject({ 'node_modules/d.ts': '' })
@@ -543,6 +569,82 @@ describe('watchFiles', () => {
     outside.write('two/a.ts', 'edited again')
     await catchUp()
   })
+
+  it('notices a directory that is made again if nothing tells it from the old one', async () => {
+    const outside = createProject({ 'work/made/a.ts': 'old' })
+    const project = createProject({
+      'src/gen/a.ts': 'old',
+      'src/gen/gen/b.ts': 'old',
+      'src/lib/c.ts': 'old',
+      'src/next/c.ts': 'next',
+    })
+    if (process.platform !== 'win32') {
+      symlinkSync(outside.path('work/made'), project.path('src/linked'))
+    }
+    const started: string[] = []
+    const { catchUp } = followContents(project, {
+      watch(directory, ...rest) {
+        started.push(directory)
+        return watch(directory, ...rest)
+      },
+    })
+    const inGen = ['src/gen/a.ts', 'src/gen/gen/b.ts']
+    const edit = async ({ write }: TypeCheckProject, files: string[], text: string) => {
+      for (const file of files) write(file, text)
+      await catchUp()
+    }
+    // One of two directories with the same name.
+    makeAgain(project, 'src/gen/gen', ['src/gen/gen/b.ts'])
+    await catchUp()
+    await edit(project, inGen, 'edited')
+    makeAgain(project, 'src/gen', inGen)
+    await catchUp()
+    await edit(project, inGen, 'edited again')
+
+    // Linux tells the end of this one by the name that it had before.
+    renameSync(project.path('src/lib'), project.path('src/old'))
+    renameSync(project.path('src/next'), project.path('src/lib'))
+    await catchUp()
+    makeAgain(project, 'src/lib', ['src/lib/c.ts'])
+    await catchUp()
+    await edit(project, ['src/lib/c.ts'], 'edited')
+
+    // No watcher is started again and again.
+    const { length } = started
+    await edit(project, [...inGen, 'src/lib/c.ts'], 'and once more')
+    expect(started).toHaveLength(length)
+
+    // Windows does not remove a directory around one that is watched.
+    if (process.platform === 'win32') return
+    makeAgain(outside, 'work', ['work/made/a.ts'])
+    await catchUp()
+    renameSync(outside.path('work/made'), outside.path('work/old'))
+    outside.write('work/made/a.ts', 'another')
+    await catchUp()
+    await edit(outside, ['work/made/a.ts'], 'edited')
+  })
+
+  it.runIf(process.platform === 'linux')(
+    'tells what changed in a directory that was made again before it is watched',
+    async () => {
+      const outside = createProject({ 'closed/made/a.ts': 'old' })
+      const project = createProject()
+      symlinkSync(outside.path('closed/made'), project.path('src/made'))
+      let starts = 0
+      const { catchUp } = followContents(project, {
+        watch(directory, options, listener) {
+          const name = basename(directory)
+          // So only the watcher of the directory itself tells that it has ended.
+          if (name === 'closed') throw Object.assign(new Error('EACCES'), { code: 'EACCES' })
+          if (name === 'made' && ++starts === 2) outside.write('closed/made/a.ts', 'edited')
+          return watch(directory, options, listener)
+        },
+      })
+      makeAgain(outside, 'closed/made', ['closed/made/a.ts'])
+      await vi.waitFor(() => expect(starts).toBe(2), { timeout: 20_000, interval: 20 })
+      await catchUp()
+    },
+  )
 
   it('goes on if the root is removed and made again', async () => {
     const project = createProject({ 'src/deep/a.ts': '' })

@@ -238,7 +238,7 @@ export function watchFiles(
         return
       }
       // This is the directory itself, or something in it.
-      if (name === basename(real)) expect(path, { isNamed: false, isDeep: false })
+      if (name === basename(real)) expect(path, { ...extentOf(event), isNamed: false })
       if (!name.split(sep).some(isIgnored)) expect(join(path, name), extentOf(event))
     }
 

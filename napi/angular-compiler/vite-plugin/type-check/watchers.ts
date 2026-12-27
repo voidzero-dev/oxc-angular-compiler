@@ -11,7 +11,7 @@ const LONGEST_DELAY = 10_000
 export interface Watched {
   /**
    * Its path and which directory it is, as there can be another one at the path later. Empty if it
-   * could not be watched, so that this is tried again.
+   * could not be watched or its watcher may have ended, so that this is tried again.
    */
   id: string
   watcher: Watcher | undefined
@@ -69,8 +69,15 @@ export function createWatchers(
     // One that fails after it was started could do so at once, again and again.
     if (previous?.id === id && (previous.watcher || !isRetrying)) return previous
     const watched: Watched = { id: '', watcher: undefined, error: undefined }
+    // A watcher ends with its directory. Another one at the path can have the same id, if the file
+    // system does not know when it was made. The end is told like that of something in the directory,
+    // maybe by the name that it had before it was moved.
+    const listener: OnEvent = (event, name) => {
+      if (platform === 'linux' && event === 'rename') watched.id = ''
+      onEvent(event, name)
+    }
     try {
-      const watcher = watch(directory, { recursive }, onEvent)
+      const watcher = watch(directory, { recursive }, listener)
       watched.id = id
       watched.watcher = watcher
       open.add(watcher)
