@@ -198,7 +198,7 @@ export function watchFiles(
   ) => {
     const { real, watched, entries } = directory
     if (!isRecursive || isLink) {
-      const onEvent = eventsOf(path, real)
+      const onEvent = eventsOf(path, real, entries)
       directory.watched = watchers.start(real, stats, isRecursive, onEvent, watched)
     } else {
       // What a link here led to before.
@@ -226,19 +226,24 @@ export function watchFiles(
       if (!isMissing(error as Error) && !isForbidden(error as Error)) watchers.fail(error as Error)
     }
     for (const name of names) compare(join(path, name), directory, ALL_BELOW)
+    // If it may not be listed any more, the files that are known can still be read.
+    if (directory.watched?.error && entries.size > 0) watchers.fail(directory.watched.error)
   }
 
   /** What the watcher of a directory calls. */
   const eventsOf =
-    (path: string, real: string): OnEvent =>
+    (path: string, real: string, entries: Directory['entries']): OnEvent =>
     (event, name) => {
       if (name === null) {
         expect(path, ALL_BELOW)
         if (!hasStamps) onLost()
         return
       }
-      // This is the directory itself, or something in it.
-      if (name === basename(real)) expect(path, { ...extentOf(event), isNamed: false })
+      if (name === basename(real)) {
+        // This is the directory itself, or something in it that is or was there.
+        const isInner = entries.has(name) || lstatOf(join(path, name)) !== undefined
+        expect(path, { isNamed: false, isDeep: extentOf(event).isDeep && !isInner })
+      }
       if (!name.split(sep).some(isIgnored)) expect(join(path, name), extentOf(event))
     }
 

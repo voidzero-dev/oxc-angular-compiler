@@ -646,6 +646,45 @@ describe('watchFiles', () => {
     },
   )
 
+  it('tells of no other file if something with the name of its directory is new or gone', async () => {
+    const project = createProject({ 'src/deep/a.ts': '' })
+    const told = new Set<string>()
+    const { waitFor } = watchFilesOf(project, (name) => told.add(name))
+    /** Waits until the system has told all that was before. It can tell of a file twice. */
+    const catchUp = async (name: string) => {
+      project.write(name, '')
+      await waitFor([name])
+    }
+    await catchUp('src/1.ts')
+    told.clear()
+    const directories = [project.path('src/src'), join(project.root, basename(project.root))]
+    for (const path of directories) mkdirSync(path)
+    await catchUp('src/2.ts')
+    for (const path of directories) removeAll(path)
+    await catchUp('src/3.ts')
+    expect([...told].filter((name) => !/^src\/\d\.ts$/.test(name))).toEqual([])
+  })
+
+  it.runIf(process.platform === 'linux')(
+    'looks for changes in a directory that may not be listed any more',
+    async ({ skip }) => {
+      const project = createProject({ 'src/closed/a.ts': '' })
+      const path = project.path('src/closed')
+      const errors: (string | undefined)[] = []
+      const { waitFor } = watchFilesOf(project, undefined, {
+        onError: ({ code }: NodeJS.ErrnoException) => void errors.push(code),
+      })
+      chmodSync(path, 0o311)
+      onTestFinished(() => chmodSync(path, 0o755))
+      // An administrator may list everything.
+      if (isReadable(path)) skip()
+      // The watcher that could go on is closed, as the system tells the same when one has ended.
+      await vi.waitFor(() => expect(errors).toEqual(['EACCES']), { timeout: 20_000, interval: 20 })
+      project.write('src/closed/a.ts', 'edited')
+      await waitFor(['src/closed/a.ts'])
+    },
+  )
+
   it('goes on if the root is removed and made again', async () => {
     const project = createProject({ 'src/deep/a.ts': '' })
     const { known, catchUp } = followContents(project)
