@@ -111,8 +111,9 @@ impl Seen {
         }
     }
 
-    /// Whether a file can have been asked about by the path of a link to it. `is_outdated` does not
-    /// know that, as a link to nowhere is no file, and nobody says that a link has changed.
+    /// Whether a file can have been asked about by the path of a link to it or to a directory that it
+    /// is in. `is_outdated` does not know that, as a link to nowhere is no file, and nobody says that
+    /// a link has changed.
     ///
     /// This looks at everything that was not there, so it is only for files that nothing else is
     /// known of.
@@ -120,18 +121,35 @@ impl Seen {
         let fs = OverlayFs(Arc::clone(overlay));
         let is_package = path.ends_with(PACKAGE);
         let real_path = fs.realpath(path);
-        let mut asked = Vec::new();
+        let mut files = Vec::new();
         self.files.range(|name, &is_file| {
             if !is_file || is_package && name.ends_with(PACKAGE) {
-                asked.push((name.clone(), is_file));
+                files.push((name.clone(), is_file));
             }
             true
         });
-        on_workers(|| {
-            asked.into_par_iter().any(|(name, was_file)| {
-                fs.file_exists(&name) != was_file || was_file && fs.realpath(&name) == real_path
+        // Nobody looks for files in a directory that is not there.
+        let mut directories = Vec::new();
+        self.directories.range(|name, &is_directory| {
+            if !is_directory {
+                directories.push(name.clone());
+            }
+            true
+        });
+        // Those of a few directories, such as `node_modules/@types`.
+        let mut has_other_entries = false;
+        self.entries.range(|name, known| {
+            has_other_entries = fs.get_accessible_entries(name) != **known;
+            !has_other_entries
+        });
+        has_other_entries
+            || on_workers(|| {
+                directories.into_par_iter().any(|name| fs.directory_exists(&name))
+                    || files.into_par_iter().any(|(name, was_file)| {
+                        fs.file_exists(&name) != was_file
+                            || was_file && fs.realpath(&name) == real_path
+                    })
             })
-        })
     }
 
     /// Whether there was a file at a path when that was asked.

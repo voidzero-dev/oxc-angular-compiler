@@ -1704,6 +1704,79 @@ export class Main {{ {body} }}
     expect_codes(&watched.follow("a tsconfig", &["shared/conf"]), &["TS2304"], &[]);
 }
 
+/// Links that are there before what they lead to, as those to the output of a library that is not
+/// built yet. Whoever tells of a file only knows its own path.
+#[test]
+#[cfg(unix)]
+fn follows_links_to_missing_directories() {
+    let main = "/// <reference types=\"referenced\" />
+import { Component } from '@angular/core';
+import { a } from 'whole';
+import { b } from '@scope/one';
+import { c } from '@linked/one';
+import { d } from 'part/sub';
+import { e } from 'twice';
+import { f } from '@types-only/one';
+@Component({ selector: 'app-main', template: '' })
+export class Main { all = [a, b, c, d, e, f, listed]; }
+";
+    let tsconfig = tsconfig_with_packages()
+        .replace("\"types\": []", "\"types\": [\"*\", \"rooted\"], \"typeRoots\": [\"roots\"]");
+    let files = [
+        ("tsconfig.json", tsconfig.as_str()),
+        ("src/main.ts", main),
+        ("libs/part/package.json", "{ \"name\": \"part\" }"),
+        ("node_modules/@types/readme", ""),
+        ("node_modules/@scope/readme", ""),
+    ];
+    let mut watched = Watched::new("missing", &files);
+    let links = [
+        ("dist/whole", "node_modules/whole"),
+        ("dist/scoped", "node_modules/@scope/one"),
+        ("dist/linked", "node_modules/@linked"),
+        ("libs/part", "node_modules/part"),
+        ("twice", "node_modules/twice"),
+        ("dist/twice", "twice"),
+        ("dist/types", "node_modules/@types/types-only__one"),
+        ("dist/roots", "roots"),
+    ];
+    for (to, name) in links {
+        std::os::unix::fs::symlink(watched.path(to), watched.path(name)).unwrap();
+    }
+    let names = links.map(|(_, name)| name);
+    expect_codes(&watched.follow("the links", &names), &["TS2307", "TS2688"], &[]);
+    for (library, files, error) in [
+        ("whole", &["dist/whole/package.json", "dist/whole/a.d.ts"][..], "'whole'"),
+        ("a scoped package", &["dist/scoped/index.d.ts"], "'@scope/one'"),
+        ("a scope", &["dist/linked/one/index.d.ts"], "'@linked/one'"),
+        ("a part of a package", &["libs/part/sub/index.d.ts"], "'part/sub'"),
+        ("a link to a link", &["dist/twice/index.d.ts"], "'twice'"),
+        ("types of a package", &["dist/types/index.d.ts"], "'@types-only/one'"),
+        ("a root of types", &["dist/roots/rooted/index.d.ts"], "for 'rooted'"),
+        ("types of a reference", &["dist/roots/referenced/index.d.ts"], "for 'referenced'"),
+        ("types that are listed", &["dist/roots/listed/index.d.ts"], "'listed'"),
+    ] {
+        for step in ["comes", "is there again"] {
+            for name in files {
+                let text = match name.rsplit_once('.') {
+                    Some((_, "json")) => "{ \"name\": \"whole\", \"types\": \"./a.d.ts\" }",
+                    _ if name.contains("listed") => "declare const listed: number;",
+                    _ => "export const a = 1, b = 1, c = 1, d = 1, e = 1, f = 1;",
+                };
+                watched.write(name, text);
+            }
+            let found = watched.follow(&format!("{library} {step}"), files);
+            expect_codes(&found, &[], &[error]);
+            if step == "comes" {
+                std::fs::remove_dir_all(Path::new(&watched.path(files[0])).parent().unwrap())
+                    .unwrap();
+                let found = watched.follow(&format!("{library} is gone"), files);
+                expect_codes(&found, &[error], &[]);
+            }
+        }
+    }
+}
+
 /// A file that is there, but cannot be read, and then is gone.
 #[test]
 #[cfg(target_os = "linux")]
