@@ -3669,7 +3669,8 @@ fn build_ctor_parameters_text(params: Option<&[JitCtorParam]>) -> Option<String>
 /// - `templateUrl: './path'` → `template: __NG_CLI_RESOURCE__N`
 /// - `styles`, `styleUrl` and `styleUrls` → one `styles: [__NG_CLI_RESOURCE__N, ...]` at the end,
 ///   the inline styles first. Each string is an import, so that a build tool can preprocess it;
-///   other elements stay as written.
+///   other elements stay as written. Without any style there is no `styles`, which would win over
+///   the one of a spread.
 ///
 /// `consts` and `allocator` enable folding the same identifier and template-
 /// literal interpolation shapes as the AOT metadata extraction path (e.g.
@@ -3721,6 +3722,9 @@ fn build_jit_decorator_text<'a>(
         resource_imports.push((import_name.clone(), specifier));
         import_name
     };
+    let as_written = |element: &oxc_ast::ast::ArrayExpressionElement<'a>| {
+        signal_debug_name::source_text(source, element.span()).into_owned()
+    };
     let mut inline_styles = std::vec::Vec::new();
     let mut external_styles = std::vec::Vec::new();
     // Indices of the properties that go into the one `styles`
@@ -3740,7 +3744,7 @@ fn build_jit_decorator_text<'a>(
                     // Resolve the URL the way AOT extraction reads it (the
                     // const folder, then the partial evaluator) so JIT and AOT
                     // accept the same metadata shapes.
-                    if let Some(url) = resolve(&prop.value) {
+                    if let Some(url) = resolve(&prop.value).filter(|url| !url.is_empty()) {
                         let import_name =
                             import_resource(format!("angular:jit:template:file;{}", url.as_str()));
 
@@ -3762,10 +3766,7 @@ fn build_jit_decorator_text<'a>(
                                 Some(css) => {
                                     inline_styles.push(import_resource(jit_inline_style(css)));
                                 }
-                                None => inline_styles.push(
-                                    signal_debug_name::source_text(source, elem.span())
-                                        .into_owned(),
-                                ),
+                                None => inline_styles.push(as_written(elem)),
                             }
                         }
                         style_properties.push(index);
@@ -3786,16 +3787,13 @@ fn build_jit_decorator_text<'a>(
                     // resolver so `${DIR}/a.css`-style entries are accepted.
                     if let Expression::ArrayExpression(arr) = &prop.value {
                         for elem in &arr.elements {
-                            // ArrayExpressionElement variants that can hold a
-                            // value expression all carry one — funnel them
-                            // through `as_expression()` and let the resolver
-                            // decide which shapes fold.
-                            let Some(elem_expr) = elem.as_expression() else { continue };
-                            if let Some(url) = resolve(elem_expr) {
-                                external_styles.push(import_resource(format!(
+                            match elem.as_expression().and_then(resolve) {
+                                Some(url) if url.is_empty() => {}
+                                Some(url) => external_styles.push(import_resource(format!(
                                     "angular:jit:style:file;{}",
                                     url.as_str()
-                                )));
+                                ))),
+                                None => external_styles.push(as_written(elem)),
                             }
                         }
                         style_properties.push(index);
@@ -3809,6 +3807,7 @@ fn build_jit_decorator_text<'a>(
     // Leave out the style properties, and end the object with the one `styles`. At the end it
     // also wins over the `styles` of a spread, as in the CLI's output.
     if !style_properties.is_empty() {
+        inline_styles.append(&mut external_styles);
         let last = config_obj.properties.len() - 1;
         let start_of = |index: usize| config_obj.properties[index].span().start as usize;
         // A signal `debugName` edit inside a property that goes would edit what is not there.
@@ -3820,13 +3819,29 @@ fn build_jit_decorator_text<'a>(
                 edits.push((range.start, start_of(index + 1) - expr_start, String::new()));
             }
         }
-        inline_styles.append(&mut external_styles);
         let styles = format!("styles: [{}]", inline_styles.join(", "));
         let last_end = config_obj.properties[last].span().end as usize - expr_start;
-        if style_properties.last() == Some(&last) {
+        let has_styles = !inline_styles.is_empty();
+        if style_properties.last() != Some(&last) {
+            if has_styles {
+                edits.push((last_end, last_end, format!(", {styles}")));
+            }
+        } else if has_styles {
             edits.push((start_of(last) - expr_start, last_end, styles));
         } else {
-            edits.push((last_end, last_end, format!(", {styles}")));
+            // With the comma before it, as there can be one after it.
+            let kept = (0..last).rfind(|index| !style_properties.contains(index));
+            let (start, end) = match kept {
+                Some(kept) => {
+                    (config_obj.properties[kept].span().end as usize - expr_start, last_end)
+                }
+                None => {
+                    let object = config_obj.span.shrink(1);
+                    (object.start as usize - expr_start, object.end as usize - expr_start)
+                }
+            };
+            edits.retain(|(edit_start, ..)| !(start..end).contains(edit_start));
+            edits.push((start, end, String::new()));
         }
     }
 

@@ -98,8 +98,33 @@ fn keeps_styles_that_are_no_literal() {
         jit("{selector:'a',template:'',styles:CSS}"),
         (r#"{selector:"a",template:"",styles:CSS}"#.into(), vec![])
     );
+    // Also those of `styleUrls`
     assert_eq!(
-        jit("{selector:'a',styles:[],template:''}"),
-        (r#"{selector:"a",template:"",styles:[]}"#.into(), vec![])
+        jit("{styles:[S.a],template:'',styleUrls:[S.b,'./x.css',...S.c]}"),
+        (r#"{template:"",styles:[S.a,S.b,$0,...S.c]}"#.into(), vec!["style:file;./x.css".into()])
+    );
+}
+
+/// An empty `styles` would win over the one of a spread.
+#[test]
+fn writes_no_empty_list() {
+    let without_styles = [
+        ("{selector:'a',styles:[],template:''}", r#"{selector:"a",template:""}"#),
+        ("{selector:'a',template:'',styleUrls:[]}", r#"{selector:"a",template:""}"#),
+        ("{selector:'a',template:'',styleUrls:[],}", r#"{selector:"a",template:""}"#),
+        ("{styles:[],template:'',styleUrls:[],styleUrl:S.a}", r#"{template:"",styleUrl:S.a}"#),
+        ("{...S,styles:[''],styleUrls:['',``]}", "{...S}"),
+        ("{...S, // , a\n styles:[] /* , b */, // c\n styleUrls:[], /* d */}", "{...S}"),
+        ("{styleUrls:[]}", "{}"),
+        ("{ /* a */ styles:[], styleUrls:[], }", "{}"),
+        ("{templateUrl:''}", r#"{templateUrl:""}"#),
+    ];
+    for (metadata, expected) in without_styles {
+        assert_eq!(jit(metadata), (expected.into(), vec![]), "{metadata}");
+    }
+    // A string is a style, also when it is empty.
+    assert_eq!(
+        jit("{template:'',styles:''}"),
+        (r#"{template:"",styles:[$0]}"#.into(), vec!["style:inline;".into()])
     );
 }
