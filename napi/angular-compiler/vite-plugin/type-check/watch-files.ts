@@ -200,6 +200,10 @@ export function watchFiles(
     if (!isRecursive || isLink) {
       const onEvent = eventsOf(path, real)
       directory.watched = watchers.start(real, stats, isRecursive, onEvent, watched)
+    } else {
+      // What a link here led to before.
+      watchers.stop(watched)
+      directory.watched = undefined
     }
     // Those that are not found may be gone.
     const names = new Set(entries.keys())

@@ -19,7 +19,7 @@ import {
   watch,
 } from 'node:fs'
 import { tmpdir } from 'node:os'
-import { basename, join } from 'node:path'
+import { basename, dirname, join } from 'node:path'
 import { pathToFileURL } from 'node:url'
 import { stripVTControlCharacters } from 'node:util'
 
@@ -699,12 +699,12 @@ describe('watchFiles, if all watchers share one stream', () => {
     /** Links a directory of `outside`, or a file if there can be links to files. */
     const link = (target: string, path: string) =>
       writeLink(join(outside.root, target), project.path(path))
-    const watch = (onEach?: (name: string) => void) => {
+    const watch = (onEach?: (name: string) => void, platform: 'darwin' | 'win32' = 'darwin') => {
       const onChange = (name: string) => {
         changed.add(name)
         onEach?.(name)
       }
-      return watchFilesOf(project, onChange, { platform: 'darwin', watch: stream.watch }).watcher
+      return watchFilesOf(project, onChange, { platform, watch: stream.watch }).watcher
     }
     /** Waits until all that has changed was found. */
     const settle = async () => {
@@ -820,6 +820,33 @@ describe('watchFiles, if all watchers share one stream', () => {
     outside.write('three/d.ts', 'again')
     await expectChanges(['src/a.ts'])
   })
+
+  // On Windows too, a directory is watched with all that is below it.
+  it.each(['darwin', 'win32'] as const)(
+    'does not watch what a link led to if a directory takes its place, on %s',
+    async (platform) => {
+      const { outside, project, temporary, stream, link, watch, settle, expectChanges } =
+        createWatched()
+      const directories = () => {
+        const all = [...stream.watchers].map(({ real }) => real)
+        return all.filter((directory) => dirname(directory) !== temporary).sort()
+      }
+      watch(undefined, platform)
+      await settle()
+      const before = directories()
+      link('one', 'src/link')
+      await expectChanges(['src/link/a.ts', 'src/link/deep/b.ts'])
+      expect(directories()).toHaveLength(before.length + 2)
+
+      unlinkSync(project.path('src/link'))
+      project.write('src/link/a.ts', 'own')
+      await expectChanges(['src/link/a.ts', 'src/link/deep/b.ts'])
+      expect(directories()).toEqual(before)
+      outside.write('one/a.ts', 'changed')
+      project.write('src/edited.ts', 'changed')
+      await expectChanges(['src/edited.ts'])
+    },
+  )
 
   it('tells what the stream had not told when it stopped', async () => {
     const { project, stream, link, watch, settle, waitForStop, expectChanges } = createWatched()
