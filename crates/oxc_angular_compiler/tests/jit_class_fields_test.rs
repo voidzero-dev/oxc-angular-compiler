@@ -8,6 +8,7 @@
 //! TypeScript's emit (compiler-cli 22.3.4, `target: ES2022`). Only the names of
 //! temporaries differ.
 
+#[cfg(feature = "cross_file_elision")]
 use std::path::Path;
 
 use oxc_allocator::Allocator;
@@ -170,6 +171,7 @@ class D { c: number; }";
 }
 
 /// Without the option, the tsconfig decides where other files are read.
+#[cfg(feature = "cross_file_elision")]
 #[test]
 fn reads_the_tsconfig() {
     let source = "import { Directive } from '@angular/core';
@@ -198,6 +200,7 @@ fn reads_the_tsconfig() {
 /// a decorator a `design:paramtypes` of its own. TypeScript writes none for a
 /// constructor that it adds, so another package's dependency injection finds
 /// the one of the base class.
+#[cfg(feature = "cross_file_elision")]
 #[test]
 fn writes_no_constructor_that_decorator_metadata_would_list() {
     const CONSTRUCTOR: &str = "{ constructor() { super(...arguments); }";

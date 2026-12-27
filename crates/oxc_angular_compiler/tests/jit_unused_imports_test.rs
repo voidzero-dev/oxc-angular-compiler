@@ -21,15 +21,11 @@ export class A {
 }
 ";
 
-/// The import lines of the output.
-fn imports(options: TransformOptions) -> Vec<String> {
+/// The import lines of the output for the file `path`.
+fn imports(path: &str, options: TransformOptions) -> Vec<String> {
     let allocator = Allocator::default();
     let options = TransformOptions { jit: true, import_helpers: Some(true), ..options };
-    let path = options
-        .base_dir
-        .as_ref()
-        .map_or_else(|| "a.ts".into(), |dir| dir.join("a.ts").to_string_lossy().into_owned());
-    let result = transform_angular_file(&allocator, &path, SOURCE, Some(&options), None);
+    let result = transform_angular_file(&allocator, path, SOURCE, Some(&options), None);
     assert!(result.diagnostics.is_empty(), "{:?}", result.diagnostics);
     result.code.lines().filter(|line| line.starts_with("import ")).map(str::to_string).collect()
 }
@@ -37,7 +33,7 @@ fn imports(options: TransformOptions) -> Vec<String> {
 #[test]
 fn an_import_without_a_value_use_is_removed() {
     assert_eq!(
-        imports(TransformOptions::default()),
+        imports("a.ts", TransformOptions::default()),
         [
             "import { Component, Input } from \"@angular/core\";",
             "import { Param, used } from \"./dep\";",
@@ -54,13 +50,15 @@ fn verbatim_module_syntax_keeps_it() {
     let tsconfig = dir.path().join("tsconfig.json");
     std::fs::write(&tsconfig, r#"{ "compilerOptions": { "verbatimModuleSyntax": true } }"#)
         .unwrap();
-    std::fs::write(dir.path().join("a.ts"), SOURCE).unwrap();
-    let imports = imports(TransformOptions {
+    let file = dir.path().join("a.ts");
+    std::fs::write(&file, SOURCE).unwrap();
+    let options = TransformOptions {
         resolve_imported_values: true,
         base_dir: Some(dir.path().to_path_buf()),
         tsconfig_path: Some(tsconfig),
         ..TransformOptions::default()
-    });
+    };
+    let imports = imports(&file.to_string_lossy(), options);
     assert_eq!(
         imports,
         [

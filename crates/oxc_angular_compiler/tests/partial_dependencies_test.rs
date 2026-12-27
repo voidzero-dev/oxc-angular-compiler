@@ -67,6 +67,8 @@ fn check(code: &str, expected: &[(&str, &str, &str)]) {
     assert_eq!(actual, wanted);
 }
 
+// `ALIAS` is known to be `C1` with this feature only.
+#[cfg(feature = "cross_file_elision")]
 #[test]
 fn lists_the_classes_of_the_file_a_template_uses() {
     let code = compile(
