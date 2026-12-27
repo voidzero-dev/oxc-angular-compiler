@@ -15,7 +15,7 @@ const RESERVED: u64 = 32 << 30;
 
 /// What the allocator has besides for a small project: the address space, and how much of it counts
 /// as data. A larger project needs more, and ends the process if it does not get it.
-const ALLOCATED: [u64; 2] = [3 << 30, 1 << 30];
+const ALLOCATED: [u64; 2] = [3 << 30, 2 << 30];
 
 /// The most threads that tsrs parses with, and the stack of each.
 const WORKERS: usize = 32;
@@ -130,7 +130,7 @@ mod tests {
         };
         let gib = |count: u64| (count << 30).to_string();
         assert_eq!(lacks("unlimited", "unlimited"), None);
-        assert_eq!(lacks(&gib(6), &gib(40)), None);
+        assert_eq!(lacks(&gib(7), &gib(40)), None);
         assert_eq!(
             lacks("unlimited", &gib(20)).as_deref(),
             Some(
@@ -141,7 +141,7 @@ mod tests {
         assert_eq!(
             lacks(&gib(3), &gib(50)).as_deref(),
             Some(
-                "Error: the type check needs 5.5 GiB of data, and this process can only have 3.0 \
+                "Error: the type check needs 6.5 GiB of data, and this process can only have 3.0 \
                  GiB"
             )
         );
