@@ -675,6 +675,27 @@ function clientOutDir(config: EnvironmentConfig): string | undefined {
 }
 
 /**
+ * Fills in the `%NAME%` of index.html in the dev server, as Vite does for each page (its
+ * `htmlEnvHook`): @angular/ssr reads the routes of the app before that, with the
+ * `<base href="%BASE_URL%">` of the page.
+ */
+function fillInEnv(page: string, { env, define }: ResolvedConfig): string {
+  const values: Record<string, unknown> = { ...env }
+  for (const [key, value] of Object.entries(define ?? {})) {
+    if (!key.startsWith('import.meta.env.')) continue
+    let text = typeof value === 'string' ? value : JSON.stringify(value)
+    try {
+      const parsed: unknown = JSON.parse(text)
+      if (typeof parsed === 'string') text = parsed
+    } catch {
+      // An expression.
+    }
+    values[key.slice('import.meta.env.'.length)] = text
+  }
+  return page.replace(/%(\S+?)%/g, (match, name) => (name in values ? String(values[name]) : match))
+}
+
+/**
  * The page to embed when the client built none in this run: the client
  * outDir's index.html from an earlier run, the source index.html, or a
  * minimal page. `warning` says why the page may be wrong. `css` (with `base`,
@@ -1184,7 +1205,7 @@ export function ssrManifestPlugin(options: SsrManifestPluginOptions): Plugin {
           this.addWatchFile(normalizePath(file))
           let page = MINIMAL_PAGE
           try {
-            page = await readFile(file, 'utf-8')
+            page = fillInEnv(await readFile(file, 'utf-8'), resolvedConfig)
           } catch {
             warn(
               `no index.html found at ${file}; rendering into a minimal page with no app scripts.`,
