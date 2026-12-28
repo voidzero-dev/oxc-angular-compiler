@@ -957,12 +957,16 @@ export default defineConfig({
 The plugin then reports what `oxc-ngc` reports for its `tsconfig`, so CI needs only one
 of the two. The tsconfig has to name the files of the app. The `tsconfig.json` that
 `ng new` makes names none, and the plugin has an error that says so. As with `ngc`, an
-error in the TypeScript hides those of the templates.
+error in the TypeScript hides those of the templates, and paths start at the directory of
+the tsconfig, which the first line of a report names.
 
 In dev:
 
 - The errors are in the terminal and in an overlay over the page, which has the code of
   the first one and the places of up to ten more. Both follow each edit.
+- Vite clears the terminal with a hot update, also for a file that the check does not read,
+  such as a global stylesheet. The errors are printed again with the next edit of a file of
+  the project. The overlay has them all the time.
 - Neither the page nor a hot update waits for the check. The page runs the new code in
   spite of errors, where `ng serve` keeps the last code without one.
 - The overlay lies behind the one that Vite has for compile errors. If you close it, it
@@ -971,7 +975,7 @@ In dev:
 - Files of the project outside of Vite's root are watched too, and an edit of one reloads
   the page, also if the file has only types.
 - The type checker is a process of its own, which ends with the server. For the client of
-  PeerTube (660 TypeScript files, 300 templates) it takes about 350 MB.
+  PeerTube (760 TypeScript files, 300 templates) it takes about 350 MB.
 
 In a build:
 
@@ -1003,9 +1007,9 @@ What to know if other plugins or tools write files:
 - The check of a build starts after the `buildStart` of all plugins. It misses what a
   plugin generates later, for example in `transform` or in the build of another
   environment, and an import of it is an error. The dev server checks again when the file
-  is there.
-- `vite build --watch` does not notice a file that was missing. Save the file that
-  imports it, too.
+  is there, or with the next edit if the file is outside of Vite's root.
+- `vite build --watch` does not notice a file that was missing, or a new one that only the
+  `include` of the tsconfig names. Save a file of the project, too.
 - A plugin that writes types into the sources in each round of `vite build --watch`
   starts the next round with that, without end, even if the text is the same. Let it
   write only what changed. Files in the output directory start no round.
