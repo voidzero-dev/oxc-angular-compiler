@@ -456,6 +456,9 @@ impl NgProgram {
         links.learn(all.names().iter().copied(), fs);
         let mut has_lost_links = false;
         for path in &self.pending.paths {
+            // What kind of file it is does not depend on the case either: a directory can have a
+            // `Package.json`.
+            let canonical = overlay.canonical(path);
             let is_file = overlay.exists(path);
             let mut names = all.names_of(path);
             let is_directory = !is_file && fs.directory_exists(path);
@@ -464,7 +467,7 @@ impl NgProgram {
             if names.is_empty() && (is_directory || !is_file && was_directory()) {
                 // Whatever is or was in the directory.
                 effects.files.extend(known().map(ToString::to_string));
-                effects.files.extend(links.names_in(&overlay.canonical(path)).cloned());
+                effects.files.extend(links.names_in(&canonical).cloned());
                 if is_directory {
                     let real_path = overlay.make_canonical(fs.realpath(path));
                     effects.files.extend(links.names_in(&real_path).cloned());
@@ -476,11 +479,11 @@ impl NgProgram {
                 effects.has_other_resources = true;
                 continue;
             }
-            let is_source = has_extension(path, &SOURCES);
+            let is_source = has_extension(&canonical, &SOURCES);
             // Someone else can call it by the path of a link too. A text in memory is that of one
             // name.
             let can_be_linked = !links.is_empty()
-                || names.is_empty() && (is_source || has_extension(path, &TEMPLATES));
+                || names.is_empty() && (is_source || has_extension(&canonical, &TEMPLATES));
             if can_be_linked && overlay.text(path).is_none() {
                 if is_file {
                     let real_path = fs.realpath(path);
@@ -516,9 +519,9 @@ impl NgProgram {
             effects.has_other_resources = effects.has_other_resources
                 || asked.contains(&true)
                 || asked.is_empty()
-                    && (!is_file || has_extension(path, &STYLES))
+                    && (!is_file || has_extension(&canonical, &STYLES))
                     && all.has_other_styles(is_file);
-            let is_package = path.ends_with("/package.json");
+            let is_package = canonical.ends_with("/package.json");
             effects.has_other_files = effects.has_other_files
                 || seen.is_outdated(path, overlay)
                 || is_package && seen.has_seen_file(path)
@@ -531,11 +534,11 @@ impl NgProgram {
                     && !is_file
                     && ![&[".ts", CONFIGURATION][..], &TEMPLATES, &STYLES]
                         .iter()
-                        .any(|extensions| has_extension(path, extensions))
+                        .any(|extensions| has_extension(&canonical, extensions))
                     && all.has_lost();
             // `include` can lead to it, or `extends`.
             effects.has_other_config |=
-                has_extension(path, &[CONFIGURATION]) || names.is_empty() && is_source;
+                has_extension(&canonical, &[CONFIGURATION]) || names.is_empty() && is_source;
             effects.files.extend(names);
         }
         if has_lost_links {

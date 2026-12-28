@@ -410,6 +410,10 @@ fn follows_the_manifest_of_a_linked_package() {
             project.write("libs/lib/package.json", &manifest("user.ts"));
             let found = project.follow("its types", &["libs/lib/package.json"]);
             expect_codes(&found, &["TS2322"], &["TS2307"]);
+            // As a listing can have it.
+            project.write("libs/lib/package.json", &manifest("missing.ts"));
+            let found = project.follow("a file that is missing", &["libs/lib/Package.json"]);
+            expect_codes(&found, &["TS2307"], &["TS2322"]);
         }
     }
 }
