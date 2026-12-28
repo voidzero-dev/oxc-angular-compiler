@@ -21,6 +21,9 @@
 //! | `ɵɵngDeclareComponent` | `ɵɵdefineComponent(...)` |
 //! | `ɵɵngDeclareClassMetadata` | `ɵɵsetClassMetadata(...)` |
 //!
+//! In a library that is compiled in full mode, there is only the `exports` of its NgModules to
+//! keep: see [`DeclarationCollector::keep_ng_module_exports`].
+//!
 //! ## Usage
 //!
 //! ```ignore
@@ -38,13 +41,15 @@ use std::borrow::Cow;
 use oxc_allocator::Allocator;
 use oxc_ast::ast::{
     CallExpression, Decorator, ExportDefaultDeclaration, Expression, ExpressionStatement, Function,
-    IdentifierReference, MethodDefinition, ObjectMethodProperty, Program, Statement,
+    IdentifierReference, LogicalExpression, MethodDefinition, ObjectMethodProperty, Program,
+    Statement,
 };
 use oxc_ast_visit::{Visit, walk};
 use oxc_diagnostics::OxcDiagnostic;
 use oxc_parser::Parser;
 use oxc_semantic::{Scoping, SemanticBuilder};
 use oxc_span::{GetSpan, SourceType, Span};
+use oxc_syntax::operator::LogicalOperator;
 use oxc_syntax::reference::ReferenceId;
 use oxc_syntax::scope::{ScopeFlags, ScopeId};
 use rustc_hash::FxHashMap;
@@ -101,6 +106,10 @@ const DECLARE_COMPONENT: &str = "\u{0275}\u{0275}ngDeclareComponent";
 const DECLARE_CLASS_METADATA: &str = "\u{0275}\u{0275}ngDeclareClassMetadata";
 const DECLARE_CLASS_METADATA_ASYNC: &str = "\u{0275}\u{0275}ngDeclareClassMetadataAsync";
 
+/// What ngtsc writes for an NgModule in full mode.
+const DEFINE_NG_MODULE: &str = "\u{0275}\u{0275}defineNgModule";
+const SET_NG_MODULE_SCOPE: &str = "\u{0275}\u{0275}setNgModuleScope";
+
 /// Result of linking an Angular package file.
 #[derive(Debug, Clone, Default)]
 pub struct LinkResult {
@@ -108,7 +117,7 @@ pub struct LinkResult {
     pub code: String,
     /// Source map (if enabled).
     pub map: Option<String>,
-    /// Whether any declarations were linked.
+    /// Whether any declarations were linked, or the `exports` of an NgModule kept.
     pub linked: bool,
     /// The error of each declaration that can't be linked: its metadata doesn't have the
     /// expected shape, its `host` or template has errors, or it needs a newer Angular. That
@@ -160,7 +169,7 @@ pub struct LinkOptions {
 /// Link Angular partial declarations in a JavaScript file.
 ///
 /// Scans the code for `ɵɵngDeclare*` calls and replaces them with their
-/// fully compiled equivalents.
+/// fully compiled equivalents. Keeps what the NgModules of a library in full mode export, too.
 pub fn link(allocator: &Allocator, code: &str, filename: &str) -> LinkResult {
     link_with_options(allocator, code, filename, &LinkOptions::default())
 }
@@ -174,7 +183,7 @@ pub fn link_with_options(
 ) -> LinkResult {
     // Quick check: if no declarations, return early. Match without the `ɵɵ` prefix because
     // minifiers may write it as `\u0275` escapes; the AST below has them decoded.
-    if !code.contains("ngDeclare") {
+    if !code.contains("ngDeclare") && !code.contains("setNgModuleScope") {
         return LinkResult { code: code.to_string(), ..LinkResult::default() };
     }
     if !source_fits(code) {
@@ -257,6 +266,7 @@ fn collect_declaration_edits<'a>(
         method: None,
         linked_around: None,
         emit_scopes: FxHashMap::default(),
+        ng_module: None,
     };
     collector.visit_program(program);
     // Like Angular's linker plugin when it leaves the file: each scope's
@@ -336,6 +346,8 @@ struct DeclarationCollector<'s, 'a> {
     /// The linked code of the declaration whose arguments are being visited (see [`Self::link_nested`])
     linked_around: Option<EmittedCode>,
     emit_scopes: FxHashMap<ScopeId, EmitScope<'a>>,
+    /// The last `ɵɵdefineNgModule` call: where its first property can go, and its scope
+    ng_module: Option<(u32, ScopeId)>,
 }
 
 impl<'a> DeclarationCollector<'_, 'a> {
@@ -508,6 +520,56 @@ impl<'a> DeclarationCollector<'_, 'a> {
         }
     }
 
+    /// The place for more properties in the definition of an NgModule.
+    fn ng_module_definition(&self, call: &CallExpression<'a>) -> Option<(u32, ScopeId)> {
+        let definition = AstValue::new(call.arguments.first()?.as_expression()?);
+        let ty = definition.object().ok()?.get("type")?;
+        let Expression::Identifier(ty) = ty.expression() else { return None };
+        let scope = self.scoping.get_reference(ty.reference_id.get()?).scope_id();
+        Some((definition.span().start + 1, scope))
+    }
+
+    /// Keeps what an NgModule of a library in full mode exports, for `guard && call`, where `call`
+    /// sets its scope.
+    ///
+    /// ngtsc calls `ɵɵsetNgModuleScope` only if `ngJitMode` isn't `false`, as what it compiles
+    /// lists the directives and pipes that it uses itself. A component compiled by Oxc gets them at
+    /// run time, from the `exports` of the modules it imports. They go into the module's
+    /// definition, which bundlers drop with an unused module, unlike the call.
+    fn keep_ng_module_exports(&mut self, guard: &Expression<'a>, call: &CallExpression<'a>) {
+        // The call follows the class. Minifiers can give the class another name inside it.
+        let definition = self.ng_module.take();
+        let Some(exports) = call
+            .arguments
+            .get(1)
+            .and_then(|scope| AstValue::new(scope.as_expression()?).object().ok()?.get("exports"))
+        else {
+            return;
+        };
+        let mut references = ReferenceCollector(Vec::new());
+        references.visit_expression(exports.expression());
+        let definition = definition.filter(|&(_, scope)| {
+            references.0.iter().all(|&reference| {
+                let symbol = self.scoping.get_reference(reference).symbol_id();
+                symbol.is_some_and(|symbol| {
+                    self.scoping.find_binding(scope, self.scoping.symbol_ident(symbol))
+                        == Some(symbol)
+                })
+            })
+        });
+        let edit = match definition {
+            Some((insert_at, _)) => {
+                // Read lazily, as in `link_ng_module`
+                let arrow = if exports.is_function() { "" } else { "() => " };
+                let exports = exports.source(self.source);
+                Edit::insert(insert_at, format!(" exports: {arrow}{exports},"))
+            }
+            // The names in `exports` mean something else in the definition
+            None => Edit::replace(guard.span().start, guard.span().end, "true".to_string()),
+        };
+        self.edits.push(edit);
+    }
+
     /// Checks that the application's Angular can link the declaration, like
     /// `PartialLinkerSelector.getLinker`: a `minVersion` newer than it is reported as
     /// [`LinkOptions::unknown_declaration_version_handling`] says. Prerelease tags don't count.
@@ -647,7 +709,22 @@ impl<'a> Visit<'a> for DeclarationCollector<'_, 'a> {
         }
     }
 
+    fn visit_logical_expression(&mut self, expr: &LogicalExpression<'a>) {
+        if expr.operator == LogicalOperator::And
+            && !self.options.linker_jit_mode
+            && let Expression::CallExpression(call) = expr.right.without_parentheses()
+            && callee_name(call) == Some(SET_NG_MODULE_SCOPE)
+            && expr.left.span().source_text(self.source).contains("ngJitMode")
+        {
+            self.keep_ng_module_exports(&expr.left, call);
+        }
+        walk::walk_logical_expression(self, expr);
+    }
+
     fn visit_call_expression(&mut self, call: &CallExpression<'a>) {
+        if callee_name(call) == Some(DEFINE_NG_MODULE) {
+            self.ng_module = self.ng_module_definition(call);
+        }
         if let Some(name) = get_declare_name(call)
             && self.linked_around.as_ref().is_none_or(|linked| {
                 linked.code.contains(&self.source[call.span.start as usize..call.span.end as usize])
@@ -680,31 +757,34 @@ impl<'a> Visit<'a> for DeclarationCollector<'_, 'a> {
     }
 }
 
-/// Check if a call expression is a ɵɵngDeclare* call and return the declaration name.
+/// The name of the function that a call calls.
 ///
 /// The callee is read like Angular's linker plugin reads it (`getCalleeName`): a name, or a
 /// member read by name or by a string. An optional call or member (`i0?.ɵɵngDeclareFactory()`)
 /// is another node for Babel, and stays as it is.
-fn get_declare_name<'a>(call: &'a CallExpression<'a>) -> Option<&'a str> {
+fn callee_name<'a>(call: &'a CallExpression<'a>) -> Option<&'a str> {
     if call.optional {
         return None;
     }
-    let name = match call.callee.without_parentheses() {
-        Expression::Identifier(ident) => ident.name.as_str(),
+    match call.callee.without_parentheses() {
+        Expression::Identifier(ident) => Some(ident.name.as_str()),
         Expression::StaticMemberExpression(member) if !member.optional => {
-            member.property.name.as_str()
+            Some(member.property.name.as_str())
         }
         Expression::ComputedMemberExpression(member) if !member.optional => {
             match member.expression.without_parentheses() {
-                Expression::StringLiteral(name) => name.value.as_str()?,
-                _ => return None,
+                Expression::StringLiteral(name) => name.value.as_str(),
+                _ => None,
             }
         }
-        _ => return None,
-    };
+        _ => None,
+    }
+}
 
-    match name {
-        DECLARE_FACTORY
+/// Check if a call expression is a ɵɵngDeclare* call and return the declaration name.
+fn get_declare_name<'a>(call: &'a CallExpression<'a>) -> Option<&'a str> {
+    match callee_name(call)? {
+        name @ (DECLARE_FACTORY
         | DECLARE_INJECTABLE
         | DECLARE_SERVICE
         | DECLARE_INJECTOR
@@ -713,7 +793,7 @@ fn get_declare_name<'a>(call: &'a CallExpression<'a>) -> Option<&'a str> {
         | DECLARE_DIRECTIVE
         | DECLARE_COMPONENT
         | DECLARE_CLASS_METADATA
-        | DECLARE_CLASS_METADATA_ASYNC => Some(name),
+        | DECLARE_CLASS_METADATA_ASYNC) => Some(name),
         _ => None,
     }
 }

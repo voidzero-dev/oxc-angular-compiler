@@ -1035,6 +1035,10 @@ export declare function linkAngularPackage(
  * (Angular 12+). Without linking, Angular falls back to JIT compilation
  * which requires `@angular/compiler` at runtime.
  *
+ * In a library that is compiled in full mode, it keeps what the NgModules
+ * export. ngtsc sets that only if `ngJitMode` isn't `false`, and components
+ * compiled by Oxc read it at runtime.
+ *
  * # Arguments
  *
  * * `code` - The JavaScript source code to link
@@ -1043,8 +1047,8 @@ export declare function linkAngularPackage(
  *
  * # Returns
  *
- * A `LinkResult` containing the linked code. If no partial declarations
- * were found, the original code is returned with `linked: false`. A
+ * A `LinkResult` containing the linked code. If there is nothing to link,
+ * the original code is returned with `linked: false`. A
  * declaration that can't be linked is left as it is and reported in
  * `errors`.
  */
@@ -1091,7 +1095,7 @@ export interface LinkResult {
   code: string
   /** Source map (if enabled). */
   map?: string
-  /** Whether any declarations were linked. */
+  /** Whether any declarations were linked, or the exports of an NgModule kept. */
   linked: boolean
   /**
    * The error of each declaration that can't be linked, such as a component

@@ -1145,7 +1145,7 @@ The Vite plugin consists of these sub-plugins (all named `@oxc-angular/...`):
 - **`vite-glob`** - Reloads the page in dev for a new or deleted file that the `import.meta.glob` of a component finds
 - **`vite-dts`** - Augments library `.d.ts` with Ivy type declarations (partial mode)
 - **`vite-file-replacements`** - Applies `fileReplacements`
-- **`vite-linker`** - Links partially compiled libraries
+- **`vite-linker`** - Links partially compiled libraries, and keeps what the NgModules of fully compiled ones export
 - **`vite-jit`** - Serves the templates and styles of classes for JIT, `jit: true` ones too
 - **`vite-jit-compiler`** - Serves the runtime compiler in JIT mode
 - **`vite-server`** - Sets up server environments (SSR)
