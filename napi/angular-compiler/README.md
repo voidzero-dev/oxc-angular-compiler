@@ -1304,6 +1304,7 @@ The Vite plugin consists of these sub-plugins (all named `@oxc-angular/...`):
 
 - **`vite`** - Transforms Angular TypeScript files with their templates and styles, and handles HMR
 - **`vite-native-decorators`** - Lowers the decorators of a project without `experimentalDecorators`
+- **`vite-bootstrap`** - Makes `platformBrowserDynamic()` a call of `platformBrowser()`, unless the app needs the JIT compiler
 - **`vite-file-events`** - Handles files that are created or deleted in dev
 - **`vite-glob`** - Reloads the page in dev for a new or deleted file that the `import.meta.glob` of a component finds
 - **`vite-dts`** - Augments library `.d.ts` with Ivy type declarations (partial mode)
