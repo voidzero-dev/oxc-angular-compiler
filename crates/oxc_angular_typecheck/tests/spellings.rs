@@ -590,3 +590,18 @@ fn follows_a_file_with_another_name_by_its_text_alone() {
         assert!(read.contains(&format!("{own}/tsconfig.json")), "{read:?}");
     }
 }
+
+/// The program has the name of the import for a file, and the list of the project that of the disk.
+#[test]
+fn finds_a_file_with_another_name_in_the_list_of_a_project() {
+    let composite = "\"compilerOptions\": { \"composite\": true, ";
+    let files = [
+        ("tsconfig.json", &*TSCONFIG.replace("\"compilerOptions\": { ", composite)),
+        ("src/main.ts", &main_with("./User")),
+        ("src/user.ts", USER),
+    ];
+    for system in SYSTEMS {
+        let found = Project::new(system, &files, &[]).follow("nothing", &[]);
+        expect_codes(&found, &["TS1261", "TS2322"], &["TS6307"]);
+    }
+}

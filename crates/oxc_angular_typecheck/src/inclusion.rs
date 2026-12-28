@@ -152,7 +152,7 @@ impl Session {
         // Those of sources that only declaration files import are not reported if these are not checked.
         diagnostics.extend(self.unreported_misplaced_files());
         let packages = self.files_of_packages();
-        let mut roots: Option<FxHashSet<&String>> = None;
+        let mut roots: Option<FxHashSet<Path>> = None;
         for diagnostic in diagnostics {
             let Some(name) = misplaced_file(&diagnostic) else { continue };
             if self.is_about_a_guess(&diagnostic) || packages.contains(&self.path(name)) {
@@ -169,8 +169,7 @@ impl Session {
                 continue;
             }
             let mut message = self.misplaced_message(&diagnostic, &check_file);
-            let roots = roots.get_or_insert_with(|| self.root_files().iter().collect());
-            if roots.contains(&name.to_string()) {
+            if roots.get_or_insert_with(|| self.root_paths()).contains(&self.path(name)) {
                 // Two reasons.
                 message.next.push(MessageChain {
                     next: vec![
@@ -209,13 +208,12 @@ impl Session {
             use_case_sensitive_file_names: program.use_case_sensitive_file_names(),
             current_directory: program.get_current_directory().to_string(),
         };
-        let listed: Option<FxHashSet<&String>> =
-            options.composite.is_true().then(|| self.root_files().iter().collect());
+        let listed = options.composite.is_true().then(|| self.root_paths());
         let mut found = Vec::new();
         for file in program.get_source_files() {
             let name = file.file_name().to_string();
             let outside = root.filter(|root| !tspath::contains_path(root, &name, &compare));
-            let is_unlisted = listed.as_ref().is_some_and(|listed| !listed.contains(&name));
+            let is_unlisted = listed.as_ref().is_some_and(|listed| !listed.contains(file.path()));
             if outside.is_none() && !is_unlisted
                 || self.is_check_file(*file)
                 || !program.source_file_may_be_emitted(*file, false)

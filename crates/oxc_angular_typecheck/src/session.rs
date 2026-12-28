@@ -616,6 +616,11 @@ impl Session {
         &self.config.command_line.parsed_config.file_names
     }
 
+    /// What they are known by. A program can have another name for one of them.
+    pub(crate) fn root_paths(&self) -> FxHashSet<Path> {
+        self.root_files().iter().map(|name| self.path(name)).collect()
+    }
+
     /// The files of the project in the order of the program, without declaration files and
     /// type-check files.
     pub fn source_files(&self) -> impl Iterator<Item = &str> {
@@ -633,9 +638,8 @@ impl Session {
             return self.source_files().map(str::to_string).collect();
         }
         let graph = self.graph.get_or_init(|| FileGraph::new(self.program));
-        let roots = self.root_files().iter().map(|name| self.path(name)).collect();
         let files = self.program.get_source_files();
-        let kept = graph.without(|&file| self.is_check_file(file), &roots, files);
+        let kept = graph.without(|&file| self.is_check_file(file), &self.root_paths(), files);
         let sources = self.source_files().filter(|name| kept.contains(&self.path(name)));
         sources.map(str::to_string).collect()
     }
