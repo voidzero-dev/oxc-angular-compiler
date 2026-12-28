@@ -275,6 +275,23 @@ describe('async downleveling for zone.js', () => {
     }
   })
 
+  it('leaves the client of Vite alone', async () => {
+    const server = await createServer({
+      root: tempRoot(false),
+      configFile: false,
+      logLevel: 'silent',
+      server: { middlewareMode: true, ws: false },
+      plugins: [angular({ zoneless: false, liveReload: false })],
+    })
+    try {
+      const { code } = (await server.transformRequest('/@vite/client'))!
+      expect(code).toMatch(/\basync\b/)
+      expect(code).not.toContain('_asyncToGenerator')
+    } finally {
+      await server.close()
+    }
+  })
+
   it('downlevels dependencies too, as the Angular CLI does', async () => {
     const code = await transform(
       { zoneless: false },

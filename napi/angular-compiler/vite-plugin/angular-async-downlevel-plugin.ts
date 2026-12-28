@@ -18,6 +18,8 @@ const POSTFIX_REGEX = /[?#].*$/
 const ASYNC_REGEX = /\basync\b/
 /** Vite's query for a classic worker's entry (`workerFileRE` in Vite). */
 const CLASSIC_WORKER_REGEX = /[?&]worker_file&type=classic(?:&|$)/
+/** The client of Vite in the page, also as Vite+ has it. */
+const VITE_CLIENT_REGEX = /[\\/]vite[\\/](?:dist[\\/])?client[\\/]\w+\.mjs$/
 /**
  * Native async syntax: `async` before a function, an arrow's parameters or a
  * method name, or `await` (also `for await` and top-level `await`). A cheap
@@ -191,6 +193,9 @@ export function asyncDownlevelPlugin({
         // Another environment's prebundled files are package files too, wherever
         // `cacheDir` is.
         if (NODE_MODULES_REGEX.test(path) || optimized) {
+          // No part of the app: with the promises of zone.js, each console message
+          // that it forwards to the terminal would start a change detection.
+          if (VITE_CLIENT_REGEX.test(path)) return
           const bundled = env?.config.isBundled ?? true
           // JavaScript only: TypeScript there is already stripped, and must not be
           // read as TypeScript again. `.cjs` only when bundled.
