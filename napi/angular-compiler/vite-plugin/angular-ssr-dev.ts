@@ -58,6 +58,9 @@ __oxc_hooks.__oxc_transform = async ({ html, url }) =>
  * So outside of zones, where Rolldown calls the hooks of plugins, the promises that `then`, `catch`
  * and `finally` of zone.js return are also native ones. It makes them with the `Symbol.species`,
  * and settles them by two fields.
+ *
+ * And native promises, as those of `async` functions, are an `instanceof Promise` there: Sass asks
+ * that about what the importers of Vite return, and would take a promise for the URL.
  */
 function makeZonePromisesNative(): void {
   const { Promise: ZonePromise, Zone } = globalThis as unknown as {
@@ -97,6 +100,16 @@ function makeZonePromisesNative(): void {
     configurable: true,
     get(this: unknown) {
       return this === ZonePromise && !Zone.current.parent ? ChainedPromise : undefined
+    },
+  })
+  const isInstance = Function.prototype[Symbol.hasInstance]
+  Object.defineProperty(ZonePromise, Symbol.hasInstance, {
+    configurable: true,
+    value(this: unknown, value: unknown) {
+      return (
+        isInstance.call(this, value) ||
+        (this === ZonePromise && !Zone.current.parent && value instanceof NativePromise)
+      )
     },
   })
 }

@@ -8,10 +8,11 @@ import { dirname, join } from 'node:path'
 import { setImmediate as nextTask } from 'node:timers/promises'
 import { types } from 'node:util'
 
-import { createServer, isRunnableDevEnvironment } from 'vite'
+import { createServer, isRunnableDevEnvironment, type PluginOption } from 'vite'
 import { expect, it, onTestFinished } from 'vitest'
 
 import { ssrManifestPlugin } from '../vite-plugin/angular-ssr-manifest-plugin.js'
+import { angular } from '../vite-plugin/index.js'
 import { app, project } from './fixtures/angular-ssr.js'
 
 // The one that @angular/core uses.
@@ -27,26 +28,36 @@ interface Zone {
 }
 const globals = globalThis as unknown as { Zone?: Zone; initHasZone?: boolean }
 
-it('makes native promises outside of zones, for the native code of Rolldown', async () => {
+/** The environment of a server for a project that has zone.js, which its first import loads. */
+async function serverWithZone(
+  files: Record<string, string>,
+  plugin: PluginOption = ssrManifestPlugin({}),
+) {
   const root = project({
     'src/main.server.ts': app(''),
     'node_modules/@angular/platform-server/package.json':
       '{ "name": "@angular/platform-server", "type": "module", "exports": { "./init": "./init.mjs" } }',
     'node_modules/@angular/platform-server/init.mjs':
       'globalThis.initHasZone = "Zone" in globalThis',
+    ...files,
   })
   symlinkSync(zoneJs, join(root, 'node_modules/zone.js'), 'junction')
   const server = await createServer({
     configFile: false,
     root,
     logLevel: 'silent',
-    plugins: [ssrManifestPlugin({})],
+    plugins: [plugin],
     optimizeDeps: { noDiscovery: true, include: [] },
     server: { middlewareMode: true, watch: null, ws: false },
   })
   onTestFinished(() => server.close())
   const { ssr } = server.environments
   if (!isRunnableDevEnvironment(ssr)) throw new Error('not runnable')
+  return ssr
+}
+
+it('makes native promises outside of zones, for the native code of Rolldown', async () => {
+  const ssr = await serverWithZone({})
 
   // Rolldown calls plugins at any time, also while the server still loads what comes after zone.js.
   let loaded = false
@@ -115,4 +126,30 @@ it('makes native promises outside of zones, for the native code of Rolldown', as
   })
   expect(inZone.isNative).toBe(false)
   expect(await inZone.promise).toBe('app')
+})
+
+it('leaves the promises of the importers of Vite to Sass', async () => {
+  const ssr = await serverWithZone(
+    {
+      'tsconfig.json': '{}',
+      'src/app.ts': `import { Component } from '@angular/core'
+        @Component({ selector: 'app-root', template: '', styleUrl: './app.scss' })
+        export class App {}`,
+      'src/app.scss': "@use './theme'; :host { color: theme.$accent }",
+      'src/_theme.scss': '$accent: #010203;',
+    },
+    angular({ outputMode: 'server' }),
+  )
+  await ssr.runner.import('/src/server.ts')
+  expect(globals.Zone).toBeDefined()
+  expect((await ssr.transformRequest('/src/app.ts'))!.code).toContain('#010203')
+
+  const native = (async () => {})()
+  expect(native).toBeInstanceOf(Promise)
+  expect(native).not.toBeInstanceOf(class extends Promise<void> {})
+  expect({}).not.toBeInstanceOf(Promise)
+  // For the app, it is as zone.js has it.
+  const inZone = globals.Zone!.current.fork({ name: 'app' })
+  expect(inZone.run(() => native instanceof Promise)).toBe(false)
+  expect(inZone.run(() => Promise.resolve() instanceof Promise)).toBe(true)
 })
