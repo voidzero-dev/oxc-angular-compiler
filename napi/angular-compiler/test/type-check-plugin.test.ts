@@ -1,6 +1,6 @@
 /** The option `typeCheck`: what a build, a build that watches and the dev server do with errors. */
 import type { ChildProcess } from 'node:child_process'
-import { existsSync, readFileSync, symlinkSync } from 'node:fs'
+import { existsSync, readFileSync, rmSync, symlinkSync } from 'node:fs'
 import { createServer as createHttpServer } from 'node:http'
 import type { AddressInfo } from 'node:net'
 import { join } from 'node:path'
@@ -811,6 +811,40 @@ describe('dev server', () => {
     expect(add.mock.calls.slice(1)).toEqual([[project.path('lib/a.ts')]])
     await change('lib/a.ts', 'create')
     await logs(log, [])
+  })
+
+  // As with `rm -rf dist && tsc`: the watcher does not see the file again.
+  it('notices a library that is deleted and built again', async () => {
+    const project = createProject()
+    const build = (type: string) =>
+      project.write('lib/dist/index.d.ts', `export declare const user: ${type}`)
+    build('string')
+    project.edit('src/app.ts', 'import', "import { user } from '../lib/dist'\nimport")
+    project.edit('src/app.ts', "signal('Ada')", 'signal(user)')
+    const { server, log, change, open } = await start(project, {}, { root: project.path('src') })
+    const add = vi.spyOn(server.watcher, 'add')
+    const page = await open()
+    await page.shows(null)
+    const file = 'lib/dist/index.d.ts'
+    expect(add.mock.calls).toEqual([[[project.tsconfig, project.path(file)]]])
+
+    rmSync(project.path('lib/dist'), { recursive: true, maxRetries: 10, retryDelay: 100 })
+    await change(file, 'delete')
+    // Enough if the directory were still there.
+    expect(add.mock.calls.slice(1)).toEqual([[project.path(file)]])
+    await logs(log, [expect.stringContaining("error TS2307: Cannot find module '../lib/dist'")])
+    add.mockClear()
+    build('string')
+    await logs(log, [expect.anything(), expect.stringContaining('no errors')])
+    expect(add.mock.calls).toEqual([[[project.path(file)]]])
+
+    build('number')
+    await change(file)
+    await logs(log, [
+      expect.anything(),
+      expect.anything(),
+      expect.stringContaining('src/app.html:2:12 - error TS2322: '),
+    ])
   })
 
   it('checks again for a file that replaces another one', async () => {

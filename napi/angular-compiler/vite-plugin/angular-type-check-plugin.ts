@@ -42,6 +42,9 @@ const PLUGIN = '@oxc-angular/vite'
 /** More than the 50 ms in which Vite's watcher tells of one change of a file only. */
 const DELAY = 100
 
+/** How often to look for files that the watcher does not see. */
+const SEARCH_INTERVAL = 300
+
 /** How many errors the overlay lists below the first one. */
 const MAX_LISTED = 10
 
@@ -294,8 +297,11 @@ function checkInDev(server: ViteDevServer, options: TypeCheckOptions) {
   const changed = new Set<string>()
   /** The files of the last result, by key. Not set before the first one and after a crash. */
   let files: Set<string> | undefined
-  /** The files that Vite's watcher only has from here, by key. */
+  /** The files that Vite's watcher only has from here, by {@link pathKey}. */
   const outside = new Set<string>()
+  /** Those of them that were deleted, and what looks for them while there are errors. */
+  const deleted = new Set<string>()
+  let search: NodeJS.Timeout | undefined
   let checker: TypeCheckProcess | undefined
   let last: Promise<TypeCheckResult> | undefined
   let timer: NodeJS.Timeout | undefined
@@ -349,6 +355,22 @@ function checkInDev(server: ViteDevServer, options: TypeCheckOptions) {
     if (timer) return
     shown = report(outcome) ?? null
     if (showsErrors) hot.send(EVENT, shown)
+    if (hadErrors && deleted.size > 0) {
+      search ??= setInterval(findDeleted, SEARCH_INTERVAL).unref()
+    } else {
+      clearInterval(search)
+      search = undefined
+    }
+  }
+
+  /** Checks again if a file is back that can be missing: a library may delete its output first. */
+  function findDeleted() {
+    for (const file of deleted) {
+      if (!existsSync(file)) continue
+      deleted.delete(file)
+      changed.add(file)
+      checkSoon()
+    }
   }
 
   /** The keys of the files of a result, all of which are watched from now on. */
@@ -358,8 +380,8 @@ function checkInDev(server: ViteDevServer, options: TypeCheckOptions) {
     const keys = result.files.map((file) => {
       const key = keyOf(file)
       // Vite watches its root. Of other files it only knows those that a page has loaded.
-      if (!key.startsWith(root) && !outside.has(key)) {
-        outside.add(key)
+      if (!key.startsWith(root) && !outside.has(pathKey(file))) {
+        outside.add(pathKey(file))
         added.push(file)
       }
       return key
@@ -398,8 +420,11 @@ function checkInDev(server: ViteDevServer, options: TypeCheckOptions) {
       if (isClosed) return
       changed.add(file)
       const key = fileKeys()(file)
-      // The watcher forgets a deleted file, unless it is in the root.
-      if (event === 'delete' && outside.has(key)) watcher.add(file)
+      if (event === 'delete' && outside.delete(pathKey(file))) {
+        // The watcher forgets it, and this helps only if its directory is still there.
+        watcher.add(file)
+        deleted.add(file)
+      }
       // Vite tells of all files in its root, such as a log.
       const isNews = event !== 'update' || !files
       if (!files?.has(key) && !(isNews && CHECKED.test(file))) return
@@ -408,6 +433,7 @@ function checkInDev(server: ViteDevServer, options: TypeCheckOptions) {
     close() {
       isClosed = true
       clearTimeout(timer)
+      clearInterval(search)
       checker?.close()
     },
   }
