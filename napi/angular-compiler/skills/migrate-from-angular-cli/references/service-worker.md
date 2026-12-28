@@ -1,20 +1,27 @@
 # Service worker
 
-`provideServiceWorker()`, the manifest and `public/` stay as they are. Vite does not write `ngsw.json` and the
-worker, so a script does it after the build. The app then starts offline as that of the CLI.
+`provideServiceWorker()`, the manifest and `public/` stay as they are. Vite does not write `ngsw.json` and the worker,
+so a script does it after the build. The app then starts offline as that of the CLI.
 
-1. **Change `ngsw-config.json`.** `ng add @angular/pwa` lists `"/*.css"` and `"/*.js"`. Vite writes these files to
-   `assets/`, so write `"/assets/*.css"` and `"/assets/*.js"`. If you forget it, there is no error: the worker is
-   registered, and offline the page is empty.
+1. **Add the names of Vite to `ngsw-config.json`**, next to the old ones, which `ng build` still needs. A name without
+   a file gives no error, neither now nor later: the worker is registered, and offline the page is empty.
+
+   - `ng add @angular/pwa` lists `"/*.css"` and `"/*.js"`. Add `"/assets/*.css"` and `"/assets/*.js"`.
+   - If only the first files are in the `prefetch` group, such as `"/main*.js"` and `"/styles*.css"`, add
+     `"/assets/index-*.js"`, `"/assets/index-*.css"` and `"/assets/rolldown-runtime-*.js"` to it, and `"/assets/*.js"`
+     to the `lazy` group. Vite must not split the first files then: set [`codeSplitting`](angular-json.md#output).
+
 2. **Write `ngsw.mjs`** with the output folder and the base path of the app:
 
    ```javascript
    // What `"serviceWorker": "ngsw-config.json"` in angular.json does, after `vite build`
    import { execFileSync } from 'node:child_process'
-   import { copyFileSync } from 'node:fs'
+   import { copyFileSync, readFileSync, writeFileSync } from 'node:fs'
 
    const outDir = 'dist/pwa/browser'
    const baseHref = '/'
+   // With SSR: 'index.csr.html'
+   const index = 'index.html'
    const from = 'node_modules/@angular/service-worker'
 
    execFileSync(
@@ -22,6 +29,9 @@ worker, so a script does it after the build. The app then starts offline as that
      [`${from}/ngsw-config.js`, outDir, 'ngsw-config.json', baseHref],
      { stdio: 'inherit' },
    )
+   // As the CLI does: the page of the build, whatever `index` in ngsw-config.json says
+   const manifest = JSON.parse(readFileSync(`${outDir}/ngsw.json`, 'utf8'))
+   writeFileSync(`${outDir}/ngsw.json`, JSON.stringify({ ...manifest, index: baseHref + index }))
    copyFileSync(`${from}/ngsw-worker.js`, `${outDir}/ngsw-worker.js`)
    // To remove the worker of an old version from the browsers of the users
    copyFileSync(`${from}/safety-worker.js`, `${outDir}/safety-worker.js`)
@@ -32,16 +42,15 @@ worker, so a script does it after the build. The app then starts offline as that
    worker compares their hashes.
 
 - With a base path, `baseHref` is `/shop/`. Without it the worker does not work offline.
-- With SSR, set `"index": "/index.csr.html"` in `ngsw-config.json`. The CLI does that by itself. Without it, the
-  worker answers every URL with the prerendered home page first.
-- With several locales, run the script for each folder, with `/<path>/` as `baseHref`.
-- In dev the worker is off (`enabled: !isDevMode()`), as with the CLI.
+- With several locales, do this for each folder, with `/<path>/` as `baseHref`, after `build-locales.mjs`.
+- In dev there is no worker, as with the CLI. An app that registers it there too, without `enabled: !isDevMode()`,
+  gets an error in the console.
 
 ## Check
 
-Serve the output folder with a static server or `npx vite preview`, open the page in a browser, and wait some
-seconds. `/ngsw/state` has to say `Driver state: NORMAL`. **Stop the server**, and load the start page and a lazy route
-again: both have to work.
+Serve the output folder with a static server or `npx vite preview`, open the page in a browser, and wait some seconds.
+`/ngsw/state` has to say `Driver state: NORMAL`. **Stop the server**, and load the start page and a lazy route again:
+both have to work.
 
 The users of the old version get the new one as with any deployment, on their second visit, if `ngsw.json` and
 `ngsw-worker.js` have the same URLs as before. Never deploy without step 3 while they have the old worker. To get rid

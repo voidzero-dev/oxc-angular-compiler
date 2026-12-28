@@ -76,8 +76,8 @@ next to Vite, and you can compare. [A coding agent](#with-a-coding-agent) can do
    npm install -D @oxc-angular/vite vite@^8 sass@^1
    ```
 
-2. Copy `src/index.html` to the root of the project. Vite starts there, and needs the `styles` and the
-   entry point of `angular.json` in it:
+2. Copy `src/index.html` to the root of the project. Vite starts there, and needs in it the `styles` of
+   `angular.json` at the end of the `<head>`, and the entry point at the end of the `<body>`:
 
    ```html
    <!doctype html>
@@ -86,6 +86,8 @@ next to Vite, and you can compare. [A coding agent](#with-a-coding-agent) can do
        <meta charset="utf-8" />
        <title>Shop</title>
        <base href="/" />
+       <meta name="viewport" content="width=device-width, initial-scale=1" />
+       <link rel="icon" type="image/x-icon" href="favicon.ico" />
        <link rel="stylesheet" href="/src/styles.scss" />
      </head>
      <body>
@@ -153,12 +155,17 @@ next to Vite, and you can compare. [A coding agent](#with-a-coding-agent) can do
 Scripts and styles are now in `assets/` and have other names. If the server has cache rules for
 `main-*.js`, change them.
 
+An older app with NgModules calls `platformBrowserDynamic()` in `src/main.ts`. Change that to
+`platformBrowser()` from `@angular/platform-browser`, as the CLI does by itself in a build: if not, the
+whole compiler of Angular is in the bundle. Also then, such an app can get a third bigger, since all that
+an NgModule imports stays in it.
+
 ### The options of `angular.json`
 
 | `angular.json`                          | Vite                                                                                                                                                                |
 | --------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | `styles`                                | `<link rel="stylesheet" href="/src/styles.scss" />` in `index.html`                                                                                                 |
-| `polyfills`                             | The first imports of `src/main.ts`, such as `import 'zone.js'`                                                                                                      |
+| `polyfills`                             | The first imports of `src/main.ts`, such as `import 'zone.js'`. `@angular/localize/init` also in `src/main.server.ts`                                               |
 | `assets`                                | Nothing for `public`. Other folders: `vite-plugin-static-copy`                                                                                                      |
 | `outputPath`                            | `build.outDir`. The CLI adds `browser` to it, Vite does not                                                                                                         |
 | `fileReplacements`                      | `angular({ fileReplacements })`. In `defineConfig(({ mode }) => ({ … }))`, `mode` is `production` in a build, `development` in the dev server, and `test` in Vitest |
@@ -198,6 +205,8 @@ Or put the skill where agents look for skills, from the installed package or fro
 npx skills sync
 npx skills add voidzero-dev/oxc-angular-compiler
 ```
+
+pnpm 12 finds the skill when it installs the package, and `pnpm approve` puts it there.
 
 ## API Reference
 
