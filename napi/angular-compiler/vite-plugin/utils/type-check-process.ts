@@ -1,11 +1,10 @@
 import { fork, type ChildProcess } from 'node:child_process'
-import { existsSync } from 'node:fs'
 import { posix, win32 } from 'node:path'
 
 import type { TypeCheckChanges, TypeCheckOptions, TypeCheckOutput, TypeCheckResult } from '#binding'
 
 import type { TypeCheckRequest, TypeCheckResponse } from '../type-check/protocol.js'
-import { swapCase } from './case-sensitive.ts'
+import { pathKey } from './case-sensitive.ts'
 
 /** The type checker ended its process, or something else did. */
 export class TypeCheckCrash extends Error {
@@ -58,7 +57,7 @@ export class TypeCheckProcess {
   readonly #options: TypeCheckOptions
   readonly #output: TypeCheckOutput | undefined
   readonly #script: URL
-  /** The texts that are used instead of those on the disk, for a new process, by {@link keyOf}. */
+  /** The texts to use instead of those on the disk, for a new process, by {@link pathKey}. */
   readonly #files = new Map<string, { path: string; text: string }>()
   #worker: Worker | undefined
   /** What the process was not told yet. */
@@ -101,7 +100,7 @@ export class TypeCheckProcess {
    */
   update(changes: TypeCheckChanges): void {
     checkPaths([...(changes.changed ?? []), ...Object.keys(changes.files ?? {})])
-    for (const path of changes.changed ?? []) this.#files.delete(keyOf(path))
+    for (const path of changes.changed ?? []) this.#files.delete(pathKey(path))
     this.#setFiles(changes.files)
     // A process that is not there yet finds everything as it is then.
     if (this.#worker) this.#changes.push(changes)
@@ -131,7 +130,7 @@ export class TypeCheckProcess {
 
   #setFiles(files: Record<string, string> | undefined) {
     for (const [path, text] of Object.entries(files ?? {})) {
-      const key = keyOf(path)
+      const key = pathKey(path)
       // A process goes on to call a file as it did when its text came.
       this.#files.set(key, { path: this.#files.get(key)?.path ?? path, text })
     }
@@ -248,22 +247,6 @@ function checkPaths(paths: string[]) {
   const system = process.platform === 'win32' ? win32 : posix
   const wrong = paths.find((path) => !system.isAbsolute(path))
   if (wrong !== undefined) throw new Error(`The path ${JSON.stringify(wrong)} is not absolute.`)
-}
-
-let isCaseSensitive: boolean | undefined
-
-/**
- * The same for each way to write the path of a file, as the type checker compares paths: Windows
- * has two separators, and there and mostly on macOS the case does not count.
- */
-function keyOf(path: string): string {
-  const isWindows = process.platform === 'win32'
-  // The type checker looks for its executable too.
-  isCaseSensitive ??= !existsSync(swapCase(process.execPath))
-  if (isCaseSensitive && !isWindows) return path
-  // Each character for itself, or the last `Σ` of a word becomes another letter than the others.
-  const key = path.replace(/[A-Z]|[^\0-\x7f\u0130]/gu, (character) => character.toLowerCase())
-  return isWindows ? key.replaceAll('\\', '/') : key
 }
 
 /** Whether this process waits for the other one before it ends. */
