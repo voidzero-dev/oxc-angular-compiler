@@ -7,6 +7,7 @@
 use std::borrow::Cow;
 
 use super::Registry;
+use crate::host::path_in;
 use crate::ids::{ClassId, FileId};
 use crate::project::SymbolKind;
 use crate::record::{ClassRecord, Root, SymbolRef};
@@ -327,30 +328,12 @@ fn logical_path<'a>(
     path: &'a str,
     is_case_sensitive: bool,
 ) -> Option<&'a str> {
-    let inside = root_dirs.iter().filter_map(|root| {
-        let root = root.trim_end_matches('/');
-        let logical = path.strip_prefix(root);
-        let logical = logical.or_else(|| {
-            if is_case_sensitive { None } else { strip_prefix_in_any_case(path, root) }
-        })?;
-        logical.starts_with('/').then_some(logical)
-    });
+    let inside = root_dirs.iter().filter_map(|root| path_in(root, path, is_case_sensitive));
     // There are no special `node_modules` directories in it.
     inside
         .filter(|logical| !logical.contains("/node_modules/"))
         .min_by_key(|logical| logical.len())
         .map(strip_extension)
-}
-
-/// What follows on `prefix` in a path of a file system that ignores the case of names, which compares
-/// letter by letter.
-fn strip_prefix_in_any_case<'a>(path: &'a str, prefix: &str) -> Option<&'a str> {
-    let mut rest = path.chars();
-    let is_prefix = prefix.chars().all(|expected| {
-        let next = rest.next();
-        next.is_some_and(|next| next == expected || next.to_lowercase().eq(expected.to_lowercase()))
-    });
-    is_prefix.then(|| rest.as_str())
 }
 
 /// `stripExtension`. Like upstream it does not know `.mts` and `.cts`.

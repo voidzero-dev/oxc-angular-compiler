@@ -429,3 +429,24 @@ fn follows_files_behind_a_link_in_another_case() {
         expect_codes(&project.follow("its directory", &["libs/shared"]), &["TS2322"], &["TS2339"]);
     }
 }
+
+/// A directory stands for all files in it, whatever case it is written in.
+#[test]
+fn follows_directories_by_their_names_in_another_case() {
+    let files = [
+        ("tsconfig.json", TSCONFIG),
+        ("src/main.ts", &main_with("./shared/user")),
+        ("src/shared/user.ts", USER),
+        ("src/shared/more.ts", "export {};\n"),
+    ];
+    for system in SYSTEMS {
+        let mut project = Project::new(system, &files, &[]);
+        expect_codes(&project.follow("nothing", &[]), &["TS2322"], &["TS2339"]);
+        project.write("src/shared/user.ts", &USER.replace("name()", "missing"));
+        let found = project.follow("a file in it", &["src/Shared"]);
+        expect_codes(&found, &["TS2339"], &[]);
+        project.remove("src/shared");
+        let found = project.follow("no directory", &["SRC/Shared"]);
+        expect_codes(&found, &["TS2307"], &["TS6053", "TS2339"]);
+    }
+}

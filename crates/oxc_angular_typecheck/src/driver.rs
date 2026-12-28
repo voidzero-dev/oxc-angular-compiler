@@ -423,9 +423,7 @@ impl NgProgram {
             let is_file = overlay.exists(path);
             let mut names = all.names_of(path);
             let is_directory = !is_file && fs.directory_exists(path);
-            // The root has a slash of its own.
-            let below = format!("{}/", path.trim_end_matches('/'));
-            let known = || all.names().iter().filter(|name| name.starts_with(&below));
+            let known = || all.names().iter().filter(|name| overlay.is_in(name, path));
             let was_directory = || known().next().is_some();
             if names.is_empty() && (is_directory || !is_file && was_directory()) {
                 // Whatever is or was in the directory.

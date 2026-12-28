@@ -150,6 +150,24 @@ impl FileSystemHost {
     }
 }
 
+/// The path from a directory to something in it, with a slash at its beginning. If the case of names
+/// does not count, it is compared letter by letter, and most paths differ early.
+pub fn path_in<'a>(directory: &str, path: &'a str, is_case_sensitive: bool) -> Option<&'a str> {
+    let directory = directory.trim_end_matches('/');
+    let rest = path.strip_prefix(directory).or_else(|| {
+        let mut rest = path.chars();
+        let is_next = |expected: char| {
+            let next = rest.next();
+            next.is_some_and(|next| {
+                next == expected || next.to_lowercase().eq(expected.to_lowercase())
+            })
+        };
+        let is_same = !is_case_sensitive && directory.chars().all(is_next);
+        is_same.then_some(rest.as_str())
+    });
+    rest.filter(|rest| rest.starts_with('/'))
+}
+
 /// A path of the file system as TypeScript writes it. On Windows: with `/` as separator, and without
 /// the `\\?\` that `canonicalize` begins it with.
 pub fn typescript_path(path: &str) -> Cow<'_, str> {

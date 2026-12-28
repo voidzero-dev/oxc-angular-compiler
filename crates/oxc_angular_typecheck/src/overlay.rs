@@ -11,6 +11,7 @@ use std::io::ErrorKind;
 use std::sync::{Arc, Mutex, PoisonError, RwLock};
 use std::time::{Duration, SystemTime};
 
+use oxc_angular_project::host::path_in;
 use rustc_hash::FxHashMap;
 use tsrs_core::tspath;
 use tsrs_vfs::{Entries, FS, FileInfo, FileMode, osvfs};
@@ -117,6 +118,11 @@ impl Overlay {
     /// The same for a path that is not needed any more.
     pub(crate) fn make_canonical(&self, path: String) -> String {
         if self.case_sensitive { path } else { tspath::get_canonical_file_name(&path, false) }
+    }
+
+    /// Whether a path leads to something in a directory.
+    pub(crate) fn is_in(&self, path: &str, directory: &str) -> bool {
+        path_in(directory, path, self.case_sensitive).is_some()
     }
 
     fn key(&self, path: &str) -> String {
