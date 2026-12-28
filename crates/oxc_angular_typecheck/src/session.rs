@@ -650,8 +650,8 @@ impl Session {
             return self.source_files().map(str::to_string).collect();
         }
         let graph = self.graph.get_or_init(|| FileGraph::new(self.program));
-        let files = self.program.get_source_files();
-        let kept = graph.without(|&file| self.is_check_file(file), &self.root_paths(), files);
+        let is_check_file = |file: &P<SourceFile>| self.is_check_file(*file);
+        let kept = graph.without(is_check_file, &self.root_paths(), self.program);
         let sources = self.source_files().filter(|name| kept.contains(&self.path(name)));
         sources.map(str::to_string).collect()
     }

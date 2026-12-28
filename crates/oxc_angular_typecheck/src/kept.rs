@@ -261,6 +261,23 @@ fn for_each_target(
     }
 }
 
+/// Whether a file only adds declarations to another one, which is no reason for that one to be in the
+/// program.
+fn only_augments(program: &Program, file: P<SourceFile>, other: P<SourceFile>) -> bool {
+    let augmented = file.module_augmentations();
+    if augmented.is_empty() {
+        return false;
+    }
+    let has =
+        |names: &[P<Node>], specifier: &str| names.iter().any(|name| name.text() == specifier);
+    let mut is_only = true;
+    for_each_target(program, file, |way, to| {
+        let is_augmented = |name: &str| has(augmented, name) && !has(file.imports(), name);
+        is_only &= to.path() != other.path() || way.specifier.is_some_and(is_augmented);
+    });
+    is_only
+}
+
 /// The files that others lead to without a way through `node_modules`, with these. TypeScript takes
 /// the rest for those of packages (`isSourceFileFromExternalLibrary`).
 pub fn files_without_packages(program: &Program, mut queue: Vec<P<SourceFile>>) -> FxHashSet<Path> {
@@ -361,16 +378,21 @@ impl FileGraph {
         &self,
         is_skipped: impl Fn(&P<SourceFile>) -> bool,
         roots: &FxHashSet<Path>,
-        files: &[P<SourceFile>],
+        program: &Program,
     ) -> FxHashSet<Path> {
+        let files = program.get_source_files();
         let is_skipped: Vec<bool> = files.iter().map(is_skipped).collect();
         let mut leads_to = vec![Vec::new(); files.len()];
         let mut queue = Vec::new();
         for (to, referrers) in self.referrers.iter().enumerate() {
-            for &from in referrers {
-                leads_to[from as usize].push(to);
+            let mut has_reason = false;
+            for from in referrers.iter().map(|&from| from as usize) {
+                if !only_augments(program, files[from], files[to]) {
+                    leads_to[from].push(to);
+                    has_reason = true;
+                }
             }
-            if referrers.is_empty() || roots.contains(files[to].path()) {
+            if !has_reason || roots.contains(files[to].path()) {
                 queue.push(to);
             }
         }

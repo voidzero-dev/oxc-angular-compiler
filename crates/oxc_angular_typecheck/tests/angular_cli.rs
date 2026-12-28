@@ -130,6 +130,27 @@ fn replaces_an_import_once() {
     expect_codes(&found, &["TS7022"], &["TS2322"]);
 }
 
+/// The type-check file of a replaced component can be the only one with an import of the other file.
+/// Then nobody compiles that one, also not if the replaced file adds something to it.
+#[test]
+fn compiles_no_file_that_only_type_check_files_import() {
+    let main = "declare module './main' { interface Added { more: string } }\n";
+    let main = format!("{main}{}", card("string", "original", "original"));
+    let mut watched = Watched::with(
+        "replacements-of-roots",
+        &[
+            ("tsconfig.json", &tsconfig_with_packages().replace("[\"src\"]", "[\"src/main.ts\"]")),
+            ("src/main.ts", &main),
+            ("src/other.ts", &card("string", "original", "missing")),
+        ],
+        |directory| replacing(directory, &[("src/main.ts", "src/other.ts")]),
+    );
+    watched.write("src/more.ts", "export const more = 1;\n");
+    watched.write("src/main.ts", format!("import './more';\n{main}"));
+    let found = watched.follow("an import", &["src/main.ts", "src/more.ts"]);
+    expect_codes(&found, &[], &["TS2339"]);
+}
+
 /// Whoever reads `angular.json` can have the real paths of the files, and the program those of a link.
 #[test]
 #[cfg(unix)]
