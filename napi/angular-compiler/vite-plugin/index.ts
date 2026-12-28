@@ -4248,18 +4248,13 @@ function pluginsOfBuild(options: PluginOptions, shared: SharedState): Plugin[] {
         }
       },
       async handleHotUpdate(ctx) {
-        invalidateCachedFile(ctx.file, true)
         // Before any branch, and with `liveReload` off too: whatever reload
         // follows must compile the files that read this one again.
+        const { readers, servers } = dropCompiled(ctx.file, ctx.server)
         const file = normalizePath(ctx.file)
-        const readers = [...readersOf(file)]
-        invalidateModules(readers, ctx.server)
-        renewComponents(serversWith([file, ...readers], ctx.server))
-        const servers = serversWith(readers, ctx.server)
-        for (const server of servers) reloadServer(server, [file, ...readers])
-
         const isCompiled = readers.length > 0 || pluginOptions.jit || ANGULAR_TS_REGEX.test(file)
-        const setTold = await fileChanges.add(file, isCompiled, ctx.server)
+        const { isRewritten, setTold } = await fileChanges.add(file, isCompiled, ctx.server)
+        if (isRewritten) dropAgain(file, ctx.server)
         const modules = pluginOptions.liveReload
           ? await updatePage(ctx)
           : modulesWithoutReload(ctx.file, ctx.modules)
@@ -4274,6 +4269,29 @@ function pluginsOfBuild(options: PluginOptions, shared: SharedState): Plugin[] {
         return modules
       },
     }
+  }
+
+  /**
+   * Drops what was compiled from the edited file `id`. Returns the modules that read it, and the
+   * servers that have one of them, which are told.
+   */
+  function dropCompiled(id: string, server: ViteDevServer) {
+    invalidateCachedFile(id, true)
+    const file = normalizePath(id)
+    const readers = [...readersOf(file)]
+    invalidateModules(readers, server)
+    renewComponents(serversWith([file, ...readers], server))
+    const servers = serversWith(readers, server)
+    for (const ssr of servers) reloadServer(ssr, [file, ...readers])
+    return { readers, servers }
+  }
+
+  /** Drops what was compiled from `file` since its event, as Vite and the plugin did then. */
+  function dropAgain(file: string, server: ViteDevServer): void {
+    for (const { moduleGraph } of Object.values(server.environments ?? {})) {
+      moduleGraph.onFileChange(file)
+    }
+    dropCompiled(file, server)
   }
 
   /**
@@ -4315,7 +4333,8 @@ function pluginsOfBuild(options: PluginOptions, shared: SharedState): Plugin[] {
         const readers = [...readersOf(file)]
         for (const ssr of serversWith(readers, server)) reloadServer(ssr, readers)
         const isRead = type === 'create' && readers.length > 0
-        const setTold = await fileChanges.add(file, isRead, server)
+        const { isRewritten, setTold } = await fileChanges.add(file, isRead, server)
+        if (isRewritten) dropAgain(file, server)
         if (!pluginOptions.liveReload) {
           modules = modulesWithoutReload(file, modules)
         } else if (
