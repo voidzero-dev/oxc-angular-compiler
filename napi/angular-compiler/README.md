@@ -488,8 +488,9 @@ interface PluginOptions {
 
   // Packages the linker leaves partial (`ɵɵngDeclare*`), in dev and builds,
   // matched by node_modules path or nearest package.json name: they need the
-  // JIT compiler (@angular/compiler at runtime). For a third-party package in
-  // dev, prefer optimizeDeps.exclude (default: none)
+  // JIT compiler (@angular/compiler at runtime). A fully compiled one loses what
+  // its NgModules export, see "Components". For a third-party package in dev,
+  // prefer optimizeDeps.exclude (default: none)
   linkerExclude?: string[]
 }
 ```
@@ -1196,6 +1197,12 @@ no warning. Write the `forwardRef` around each class (`[forwardRef(() => A),
 forwardRef(() => B)]`), or give the list another name: `shared`, `SHARED`, or one that
 ends in `Imports`, `Components`, `Directives`, `Pipes`, `Modules` or `Declarations`.
 Partial mode reads all names.
+
+The runtime also reads what the NgModules in `imports` export. The linker keeps that in
+the files of a library that is compiled in full mode. It cannot if the library is
+compiled with `supportJitMode: false`, as its files don't have it, or if `linkerExclude`
+lists the library. The template then has none of the library's directives and pipes.
+Compile the library in partial mode, or don't use these options.
 
 Not supported: `foreignImports` (components of other frameworks in a template). It is internal to
 Angular, and the types of `@angular/core` do not have it. A component that uses it is an error.

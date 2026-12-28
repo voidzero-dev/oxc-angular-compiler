@@ -470,7 +470,9 @@ export interface PluginOptions {
    * workspace library (its secondary entry points match the library's name).
    *
    * Files of these packages keep their partial declarations, so the app needs
-   * the JIT compiler (`@angular/compiler` loaded at runtime) to use them.
+   * the JIT compiler (`@angular/compiler` loaded at runtime) to use them. A package
+   * that is compiled in full mode doesn't need it, but its NgModules then export
+   * nothing to the components of the app, as only the linker keeps that.
    *
    * For a third-party package, prefer `optimizeDeps.exclude`: in dev, the
    * linker also skips packages listed there, matched by their node_modules or
