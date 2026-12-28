@@ -114,6 +114,11 @@ impl Overlay {
         }
     }
 
+    /// The same for a path that is not needed any more.
+    pub(crate) fn make_canonical(&self, path: String) -> String {
+        if self.case_sensitive { path } else { tspath::get_canonical_file_name(&path, false) }
+    }
+
     fn key(&self, path: &str) -> String {
         tspath::get_canonical_file_name(path, self.case_sensitive)
     }

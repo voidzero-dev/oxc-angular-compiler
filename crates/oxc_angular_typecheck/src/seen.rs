@@ -144,10 +144,13 @@ impl Seen {
         is_other
     }
 
-    /// Where each `package.json` is that was found; nothing if one of them is gone.
+    /// Where each `package.json` is that was found, as [`Overlay::canonical`] has it; nothing if one of
+    /// them is gone. The case that they were asked for in is not known any more.
     pub fn packages(&self, fs: &LibraryFs) -> Option<FxHashSet<String>> {
         let packages = names_with(&self.files, true, |name| name.ends_with(PACKAGE));
-        let real_path = |name: String| fs.file_exists(&name).then(|| fs.realpath(&name));
+        let real_path = |name: String| {
+            fs.file_exists(&name).then(|| fs.inner.0.make_canonical(fs.realpath(&name)))
+        };
         on_workers(|| packages.into_par_iter().map(real_path).collect())
     }
 

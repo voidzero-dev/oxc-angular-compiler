@@ -284,7 +284,8 @@ impl<'p> AllFiles<'p> {
     /// Whether a `package.json` can be one that was found by the path of a link.
     fn has_package(&self, path: &str) -> bool {
         let packages = self.packages.get_or_init(|| self.program.session.seen().packages(&self.fs));
-        packages.as_ref().is_none_or(|packages| packages.contains(&self.fs.realpath(path)))
+        let real_path = || self.fs.inner.0.make_canonical(self.fs.realpath(path));
+        packages.as_ref().is_none_or(|packages| packages.contains(&real_path()))
     }
 }
 

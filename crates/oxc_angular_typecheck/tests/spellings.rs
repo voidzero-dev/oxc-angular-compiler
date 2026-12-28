@@ -387,3 +387,26 @@ export class Main {{ readonly name = ''; }}
         assert_eq!(found.matches("TS2339").count(), 3, "{found}");
     }
 }
+
+/// The `package.json` of a linked package is asked for by the path of the link, and told of by its own.
+#[test]
+fn follows_the_manifest_of_a_linked_package() {
+    let main = main_with("lib");
+    let manifest = |types: &str| format!(r#"{{ "name": "lib", "types": "{types}" }}"#);
+    let files = [
+        ("tsconfig.json", TSCONFIG),
+        ("src/main.ts", &main),
+        ("libs/lib/package.json", &manifest("missing.ts")),
+        ("libs/lib/user.ts", USER),
+    ];
+    for system in SYSTEMS {
+        // On macOS the text of a link can be in another case, too.
+        for to in ["libs/lib", "Libs/LIB"] {
+            let mut project = Project::new(system, &files, &[("node_modules/lib", to)]);
+            expect_codes(&project.follow("nothing", &[]), &["TS2307"], &["TS2322"]);
+            project.write("libs/lib/package.json", &manifest("user.ts"));
+            let found = project.follow("its types", &["libs/lib/package.json"]);
+            expect_codes(&found, &["TS2322"], &["TS2307"]);
+        }
+    }
+}
