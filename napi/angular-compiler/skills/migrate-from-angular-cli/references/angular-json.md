@@ -39,7 +39,7 @@ add a plugin that the project does not need.
 | `externalDependencies` | [plugins.md](plugins.md#externaldependencies) |
 | `allowedCommonJsDependencies` | Nothing. Vite does not warn |
 | `webWorkerTsConfig` | Nothing. The CLI does not check workers in a build either. To check them: `npx oxc-ngc -p tsconfig.worker.json` |
-| `new Worker(new URL('./x.worker', import.meta.url))` | Nothing, but see [web workers](#web-workers) |
+| `new Worker(new URL('./x.worker', import.meta.url))` | Add `{ type: 'module' }` as the second argument, which the CLI does not need: without it, a worker with imports does not start in dev. See also [web workers](#web-workers) |
 | `preserveSymlinks` | `resolve: { preserveSymlinks: true }` |
 | `aot: false` | `angular({ jit: true })` (not compared) |
 | `.browserslistrc` | Not read. Without the file there is nothing to do. With one: `npm i -D browserslist-to-esbuild`, `build: { target: browserslistToEsbuild() }` |
@@ -309,8 +309,8 @@ Check with a request for each entry: an answer that is `index.html` comes from V
 
 ## Budgets
 
-The budget `initial`, for what `index.html` loads before the first lazy route. The numbers are bytes, and the CLI also
-counts `scripts`:
+The budget `initial`, for what `index.html` loads before the first lazy route, with the file of the
+[scripts](#scripts). The numbers are bytes:
 
 ```typescript
 import type { Plugin } from 'vite'
@@ -334,6 +334,7 @@ const initialBudget = ({ warning, error }: { warning: number; error: number }): 
       }
       for (const file of Object.values(bundle)) {
         if (file.type === 'chunk' && file.isEntry) add(file.fileName)
+        if (file.type === 'asset' && file.names.includes('scripts.js')) files.add(file.fileName)
       }
       let size = 0
       for (const name of files) {
@@ -361,6 +362,7 @@ fails, the output folder has only the public files.
 | --- | --- |
 | `vite build --mode development` is minified, without `window.ng` | The mode does not change `NODE_ENV`: [configurations](#configurations) |
 | `needs to be compiled using the JIT compiler` in dev | A package with Angular classes is in `optimizeDeps.exclude`: take it out |
+| `Cannot use import statement outside a module` in dev | A web worker without `{ type: 'module' }`, see [build](#build) |
 | `JIT compiler unavailable`, in a web worker of a build | [Web workers](#web-workers) need plugins of their own |
 | The proxy answers with `index.html`, or the backend gets the old path | Globs and `pathRewrite` do nothing in Vite, without a word: [proxy](#proxy) |
 | Many warnings about `"use client"` | `build: { rolldownOptions: { checks: { moduleLevelDirective: false } } }` |

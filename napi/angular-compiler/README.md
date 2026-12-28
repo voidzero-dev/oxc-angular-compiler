@@ -76,6 +76,8 @@ next to Vite, and you can compare. [A coding agent](#with-a-coding-agent) can do
    npm install -D @oxc-angular/vite vite@^8 sass@^1
    ```
 
+   If npm stops with `ERESOLVE`, put `legacy-peer-deps=true` into `.npmrc` until you remove the CLI's builder.
+
 2. Copy `src/index.html` to the root of the project. Vite starts there, and needs in it the `styles` of
    `angular.json` at the end of the `<head>`, and the entry point at the end of the `<body>`:
 

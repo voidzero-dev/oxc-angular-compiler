@@ -26,6 +26,8 @@ export default defineConfig(({ command }) => ({
     }),
   ],
   server: { port: 4200 },
+  // Not the pages in an old output of the CLI, whose scripts Vite does not find
+  optimizeDeps: { entries: ['index.html'] },
   // `vite build` builds the client and then the server
   builder: {},
   build: { outDir: 'dist/blog/browser' },
@@ -110,9 +112,7 @@ export const reqHandler = createRequestHandler((request) => angularApp.handle(re
    full paths of the assets, `crossorigin`, the module scripts in the `<head>`, no `modulepreload` for lazy routes, no
    inlined CSS on pages that only the client renders, and other numbers in the IDs of `ng-state`. `vite preview` is no
    check: it shows the home page for a prerendered `/about`.
-3. The same in the dev server, `npx vite`, with a cold cache (delete `node_modules/.vite` first). If it says
-   `Failed to run dependency scan`, there is an old output of the CLI in the project, and Vite reads its pages: move
-   it out.
+3. The same in the dev server, `npx vite`, with a cold cache (delete `node_modules/.vite` first).
 4. In a browser: the page hydrates (a click works), and the console is empty.
 
 If the pages have `i18n` blocks, they hydrate only with `provideClientHydration(withI18nSupport())`, as with the CLI.

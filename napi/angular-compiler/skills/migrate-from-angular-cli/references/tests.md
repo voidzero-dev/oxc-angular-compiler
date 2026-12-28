@@ -33,7 +33,7 @@ of step 8 do that:
 | `setupFiles` | `setupFiles: ['src/test-setup.ts', …yours]` and `sequence: { setupFiles: 'list' }`: the CLI runs them in order, Vitest at the same time |
 | `polyfills` | Import them first in `src/test-setup.ts` |
 | `providersFile` | [Below](#providersfile) |
-| `coverage`, `coverageReporters`, `coverageInclude`, `coverageExclude` | `npm i -D @vitest/coverage-v8`, `vitest run --coverage`, `coverage: { reporter: […], include: […], exclude: […], reportsDirectory: 'coverage/<project>' }`. The numbers differ a little, so a threshold may have to change |
+| `coverage`, `coverageReporters`, `coverageInclude`, `coverageExclude` | `npm i -D @vitest/coverage-v8`, `vitest run --coverage`, `coverage: { reporter: […], include: […], exclude: ['src/zone-vitest-patch.js', …], reportsDirectory: 'coverage/<project>' }`. The numbers differ, as v8 also counts templates: in one project 81 % of the functions and not 93 %. So a threshold may have to change |
 | `browsers` | [Tests in a browser](#tests-in-a-browser) |
 | `runnerConfig` with a `vitest-base.config.ts` | Move its content to `test`. Not tried |
 
@@ -69,8 +69,8 @@ import 'zone.js/testing'
 import 'zone.js/plugins/vitest-patch'
 ```
 
-- The patch came with zone.js 0.16.2. Angular 20 has 0.15, so take that one file from a newer version, and import it
-  as `'./zone-vitest-patch.js'`:
+- The patch came with zone.js 0.16.2. Angular 19 and 20 have 0.15, so take that one file from a newer version, and
+  import it as `'./zone-vitest-patch.js'`:
 
   ```bash
   npm pack zone.js@0.16
@@ -124,9 +124,9 @@ Karma has no equivalent. There are two ways, and the user decides:
 - **Later.** `dev` and `build` go to Vite, and `ng test` stays with Karma, `angular.json` and `@angular/build` or
   `@angular-devkit/build-angular`. Do not install Vitest then. This was tried with Angular 20, and it is the right
   first step for a big project.
-- **Now.** Move the specs to Vitest, as follows. From point 4 on `ng test` does not work any more, and with Angular 20
-  and 21 `ng build` neither, since their `@angular/build` does not allow Vitest 5 beside it. So first prove `vite` and
-  `vite build` (step 10), and ask.
+- **Now.** Move the specs to Vitest, as follows. From point 4 on `ng test` does not work any more, and without
+  `@angular/build` no `ng build`. So first prove `vite` and `vite build` (step 10), and ask. In a workspace, Karma can
+  go after the last project.
 
 1. Look for tests with a callback, `it('…', (done) => { … })`. **Rewrite them before point 2**, with `async`/`await`
    or as `it('…', () => new Promise<void>((done) => { … }))`. The schematic makes them `async`, and drops the
@@ -137,7 +137,7 @@ Karma has no equivalent. There are two ways, and the user decides:
    npx ng generate @schematics/angular:refactor-jasmine-vitest --project=<name> --verbose
    ```
 
-   Angular 20 does not have it, but can use that of 22:
+   Angular 19 and 20 do not have it, but can use that of 22:
 
    ```bash
    npm i -D schematics-22@npm:@schematics/angular@22
@@ -146,15 +146,19 @@ Karma has no equivalent. There are two ways, and the user decides:
    ```
 
 3. Delete its report `jasmine-vitest-<date>.md`. Format the changed specs, as it indents them with 4 spaces: with the
-   formatter of the project, or `npx prettier@3 --write <the specs>`. Search them for `TODO`, `withArgs` and
-   `jasmine.`: these are for you.
+   formatter of the project, or `npx prettier@3 --print-width <that of the code> --write <the specs>`. Search them for
+   `TODO`, `withArgs` and `jasmine.`: these are for you.
 4. Install Vitest, and remove the old packages that are there. In older projects it is
-   `@angular-devkit/build-angular`. The `@angular/build` of Angular 22 can stay until the end:
+   `@angular-devkit/build-angular`.
 
    ```bash
    npm uninstall @angular/build karma karma-chrome-launcher karma-coverage karma-jasmine karma-jasmine-html-reporter jasmine-core @types/jasmine
    npm i -D vitest@^5 vite@^8 jsdom sass@^1
    ```
+
+   If `@angular/build` has to stay, because a library is built with it, take `vitest@^4.1`: with 5, `ng update` to
+   Angular 21 stops (`incompatible peer dependency to "vitest"`). npm needs the `.npmrc` of step 4 of the skill then. Or
+   build the library [without the CLI](workspaces.md#how-to-build-a-library).
 
 5. Follow step 8 of the skill, and besides:
    - `restoreMocks: true` in `test`. Jasmine restores spies after each test, Vitest does not.
@@ -175,8 +179,13 @@ Karma has no equivalent. There are two ways, and the user decides:
 
 6. `npx oxc-ngc -p tsconfig.spec.json` finds what the schematic left wrong. Often this is an object of `vi.fn()` from
    `createSpyObj`, which is no `MockedObject<OrderService>` (TS2322): write
-   `} as unknown as MockedObject<OrderService>`. Others are `mockReturnValue(undefined)` and
-   `toThrowError(TypeError, 'text')`.
+   `} as unknown as MockedObject<OrderService>`. Others are `mock.lastCall[0]` (TS2532 or TS18048, `mock.lastCall![0]`),
+   `mockReturnValue(undefined)` and `toThrowError(TypeError, 'text')`.
+
+   NG8001, NG8002 or NG8004 for a component that only `TestBed` declares: Karma did not check the templates of specs.
+   Make it standalone with the `imports` that it needs, and put it into the `imports` of `TestBed`. If there are many,
+   `tsc -p tsconfig.spec.json --noEmit` in the script `test` checks what Karma did.
+
 7. Compare the number of tests with the last run of `ng test`, name by name if it is not the same. Then ask whether
    `karma.conf.js` and the target `test` can go.
 
@@ -207,11 +216,11 @@ There is no `ng e2e` any more. Playwright starts Vite itself:
 ```typescript
 use: { baseURL: 'http://localhost:4200' },
 webServer: {
-  command: process.env.CI
+  command: process.env['CI']
     ? 'npx vite build && npx vite preview --port 4200 --strictPort'
     : 'npx vite --port 4200 --strictPort',
   url: 'http://localhost:4200',
-  reuseExistingServer: !process.env.CI,
+  reuseExistingServer: !process.env['CI'],
 },
 ```
 
@@ -223,7 +232,7 @@ of the CLI for them, or write them for Vitest in a browser.
 <!-- prettier-ignore -->
 | Symptom | Cause and fix |
 | --- | --- |
-| NG8001 or NG8004 from `oxc-ngc -p tsconfig.spec.json`, though the app has no error | The NgModule that declares the component is not in the program: `src/main.ts` in `include` |
+| NG8001 or NG8004 from `oxc-ngc -p tsconfig.spec.json`, though the app has no error | The NgModule that declares the component is not in the program: `src/main.ts` in `include`. For a component of a spec, see point 6 [above](#karma-and-jasmine) |
 | `zone-testing.js is needed for the fakeAsync() test helper`, or `Expected to be running in 'ProxyZone', but it was not found` | One of the three imports of [zone.js](#zonejs) is missing |
 | `Failed to resolve import "@oxc-project/runtime/helpers/asyncToGenerator"` | There is an old Vitest with its own Vite. `npm ls vite` |
 | `Cannot read properties of null (reading 'edgesOut')` in `npm i` | npm 10 with Vitest 4.1: `npx npm@11 install`, or Vitest 5 |

@@ -26,8 +26,8 @@ stays.
 - Start from a clean `git status`, apart from the installation of this package. Ask about other changes.
 - Leave the CLI setup until step 11, to compare: `angular.json`, `src/index.html`, its packages, the old test setup.
   Ask before you remove any of it. Only Karma has to go before Vitest can come (step 8).
-- Do not change the code of the app, except where a step here says so. If the build seems to need that, look at the
-  [symptoms](#symptoms) first.
+- Do not change the code of the app, except where a step or a reference here says so. If the build seems to need that,
+  look at the [symptoms](#symptoms) first.
 - Use the package manager whose lockfile is there. The commands here are for npm.
 - Report only what you ran and saw.
 
@@ -93,7 +93,11 @@ npm i -D @oxc-angular/vite vite@^8
 ```
 
 With SCSS or Sass files add `sass@^1`, with Less files `less`: they came with `@angular/build`. Vite 8 wants Sass 1,
-and `npm i -D sass` alone gives 2.
+and `npm i -D sass` alone gives 2. With a theme of Angular Material take `sass-embedded@^1`: an edit of the global
+styles takes less than a second with it, and three with `sass`.
+
+If npm stops with `ERESOLVE`, the packages of the CLI do not allow Vite 8 or, later, Vitest 5. Put
+`legacy-peer-deps=true` into `.npmrc` until they are gone (step 11).
 
 ## 5. `index.html`
 
@@ -123,7 +127,8 @@ import '@angular/localize/init'
 With SSR, `@angular/localize/init` is also the first line of `src/main.server.ts`. If the project has translations,
 leave it out of both files: the plugin of [i18n.md](references/i18n.md) adds it.
 
-The CLI works with these imports, too. If `polyfills` stays in `angular.json`, its build has zone.js twice.
+The CLI works with these imports, too. Leave `polyfills` in `angular.json`: `ng build` has zone.js twice then, and is
+only bigger.
 
 ## 7. `vite.config.mts`
 
@@ -170,7 +175,8 @@ Go on when `npx vite build` ends without an error or a warning about options, an
   build.
 - With **Karma** too, `ng test` goes on working beside Vite. If the user wants Vitest now, do step 10 for `vite` and
   `vite build` before, then [tests.md](references/tests.md#karma-and-jasmine).
-- With the builder **`@angular/build:unit-test`**, `vitest` and `jsdom` are there already:
+- With the builder **`@angular/build:unit-test`**, `vitest` and `jsdom` are there already. But Angular 20 has Vitest 3:
+  install `vitest@^5`, or `vitest@^4.1` if `@angular/build` stays for a library.
 
 1. In the config, import `defineConfig` from `vitest/config`, and add:
 
@@ -183,8 +189,9 @@ Go on when `npx vite build` ends without an error or a warning about options, an
    },
    ```
 
-2. Write `src/test-setup.ts`. If the project has `@angular/localize`, its first line is
-   `import '@angular/localize/init'`. With zone.js, read [tests.md](references/tests.md#zonejs).
+2. Write `src/test-setup.ts`, under another name if `ng test` has a file of this name. If the project has
+   `@angular/localize`, its first line is `import '@angular/localize/init'`. With zone.js, read
+   [tests.md](references/tests.md#zonejs).
 
    ```typescript
    import { getTestBed } from '@angular/core/testing'
@@ -196,18 +203,22 @@ Go on when `npx vite build` ends without an error or a warning about options, an
    })
    ```
 
-3. Add that file to `exclude` in `tsconfig.app.json` and to `include` in `tsconfig.spec.json`.
+3. Add that file to `include` in `tsconfig.spec.json`, and to `exclude` in `tsconfig.app.json` if that includes all of
+   `src`.
 4. Run `npx oxc-ngc -p tsconfig.spec.json`, since Vitest checks no types, and `npx vitest run`.
 
 ## 9. Scripts, CI, Docker
 
-In `package.json`: `"start": "vite"`, `"build": "vite build"`, `"watch": "vite build --watch"`,
-`"preview": "vite preview"` (not with SSR), `"test": "oxc-ngc -p tsconfig.spec.json && vitest run"`. Then go through
-the places of step 2:
+In `package.json`: `"start": "vite"`, `"build": "vite build"`, `"preview": "vite preview"` (not with SSR),
+`"test": "oxc-ngc -p tsconfig.spec.json && vitest run"`. `ng build --watch --configuration development` is
+`vite build --watch --mode development`, with the [lines for this mode](references/angular-json.md#configurations):
+without the mode, it has the values of production. Then go through the places of step 2:
 
 - Scripts and styles have other names, and are in `assets/` and not next to `index.html`: a cache rule for `main-*.js`
   has to be one for `assets/`.
-- The task `start` in `.vscode/tasks.json` waits for a text of the CLI. Its `endsPattern` has to be `ready in`.
+- The task `start` in `.vscode/tasks.json` waits for a text of the CLI. Its `endsPattern` has to be `ready in`. The
+  task `test` waits for one, too, and the entry `ng test` in `launch.json` opens the page of Karma: with Vitest, remove
+  both.
 
 ## 10. Prove it
 
@@ -232,10 +243,11 @@ Show the result first. Then ask about each of these, and run step 10 again:
 - Delete `src/index.html`, and set `index` of the target `build` in `angular.json` to `index.html`. Schematics such as
   `ng add @angular/material` look there. Search for its path first: a test can read it.
 - `npm uninstall @angular/build` (or `@angular-devkit/build-angular`), and Karma with its plugins. Not if something
-  still needs them: `ng test`, `ng extract-i18n`, a library, Storybook, Analog.
-- What only the CLI used, such as `proxy.conf.json` and `karma.conf.js`.
-- `@angular/cli`, `@angular/compiler-cli` and `angular.json` **with its targets** stay: without them, `ng update`
-  fails or skips migrations.
+  still needs them: `ng test`, `ng extract-i18n`, a library, Storybook, Analog. When they are gone, take
+  `legacy-peer-deps` out of `.npmrc`, and run `npm install`.
+- What only the CLI used, such as `proxy.conf.json` with its `proxyConfig`, and `karma.conf.js` with the target `test`.
+- `@angular/cli`, `@angular/compiler-cli` and `angular.json` **with the targets `build` and `serve`** stay: without
+  them, `ng update` fails or skips migrations.
 
 ## Symptoms
 

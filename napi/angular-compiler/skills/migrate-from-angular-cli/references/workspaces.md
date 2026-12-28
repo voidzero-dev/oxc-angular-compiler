@@ -1,7 +1,7 @@
 # Workspaces and libraries
 
-For an `angular.json` with several projects. This was tried with a workspace of Angular 22 that has two apps and two
-libraries, and both apps were the same in a browser.
+For an `angular.json` with several projects. This was tried with a workspace of Angular 22 and one of Angular 20, each
+with two apps and two libraries, and the apps were the same in a browser.
 
 - [Applications](#applications), [tests](#tests), [libraries used by an app](#libraries-used-by-an-app)
 - [How to build a library](#how-to-build-a-library), [tsdown](#tsdown)
@@ -12,8 +12,8 @@ Move one app at a time, and leave the libraries for last, or as they are.
 
 ## Applications
 
-Each app gets a config next to its `index.html`, which moves from `projects/store/src/` to `projects/store/`. What
-they share is in a function, `vite.app.mts` in the root of the workspace:
+Each app gets a config next to its new `index.html`, the copy in `projects/store/` of that in `projects/store/src/`.
+What they share is in a function, `vite.app.mts` in the root of the workspace:
 
 ```typescript
 import { join } from 'node:path'
@@ -24,7 +24,12 @@ import { defineConfig } from 'vitest/config'
 const workspaceRoot = import.meta.dirname
 
 /** The Vite config of the application in projects/<name>. */
-export function app(name: string, port: number, options: PluginOptions = {}) {
+export function app(
+  name: string,
+  port: number,
+  options: PluginOptions = {},
+  setupFile = 'test-setup.ts',
+) {
   const project = join(workspaceRoot, 'projects', name)
   return defineConfig({
     root: project,
@@ -32,7 +37,7 @@ export function app(name: string, port: number, options: PluginOptions = {}) {
     resolve: {
       tsconfigPaths: true,
       // Vitest reads no `module` field, which is all that the secondary entry points of ng-packagr have
-      mainFields: process.env.VITEST ? ['module'] : undefined,
+      mainFields: process.env['VITEST'] ? ['module'] : undefined,
     },
     plugins: [
       angular({
@@ -50,7 +55,7 @@ export function app(name: string, port: number, options: PluginOptions = {}) {
       globals: true,
       environment: 'jsdom',
       include: ['src/**/*.{spec,test}.ts'],
-      setupFiles: [join(workspaceRoot, 'test-setup.ts')],
+      setupFiles: [join(workspaceRoot, setupFile)],
     },
   })
 }
@@ -62,6 +67,21 @@ export function app(name: string, port: number, options: PluginOptions = {}) {
 import { app } from '../../vite.app.mjs'
 
 export default app('admin', 4201)
+```
+
+`projects/store/vite.config.mts`, for an app with options of its own:
+
+```typescript
+import { defineConfig, mergeConfig } from 'vitest/config'
+
+import { app } from '../../vite.app.mjs'
+
+export default defineConfig(({ mode }) =>
+  mergeConfig(app('store', 4200, { inlineStylesExtension: 'scss' }, 'test-setup.zone.ts'), {
+    define: { APP_VERSION: "'1.4.0'" },
+    build: { sourcemap: mode === 'development' },
+  }),
+)
 ```
 
 The import ends in `.mjs`, the name that TypeScript wants for a `.mts` file. The paths are absolute because `tsconfig`
@@ -77,7 +97,9 @@ workspace:
 
 ## Tests
 
-`test-setup.ts` in the root is the setup file of step 8, and `vitest.config.mts` in the root finds the projects:
+`test-setup.ts` in the root is the setup file of step 8. Projects with zone.js, or with a `providersFile`, need one of
+their own. Put it into `include` of their `tsconfig.spec.json`: `"../../test-setup.ts"`. `vitest.config.mts` in the root
+finds the projects:
 
 ```typescript
 import { defineConfig } from 'vitest/config'
@@ -100,7 +122,8 @@ const workspaceRoot = join(project, '../..')
 
 export default defineConfig({
   root: project,
-  resolve: { tsconfigPaths: true },
+  // `mainFields` as above, for a library that uses another one
+  resolve: { tsconfigPaths: true, mainFields: ['module'] },
   plugins: [
     angular({
       workspaceRoot,
@@ -117,13 +140,17 @@ export default defineConfig({
 })
 ```
 
+The script `test` checks the types of each project, and then runs all tests:
+`oxc-ngc -p projects/ui/tsconfig.spec.json && oxc-ngc -p projects/store/tsconfig.spec.json && vitest run`.
+
 ## Libraries used by an app
 
 - **From `dist/`**, as `paths` in the root `tsconfig.json` say after `ng generate library`: leave them, with
   `resolve.tsconfigPaths: true`. Build the library first, as for `ng serve`. With
   `ng build kit --watch --configuration development` next to Vite, the page reloads after each build.
-- **From the sources**, for hot updates of a library: put `paths` to them into `tsconfig.app.json` of the app, and not
-  into the root `tsconfig.json`, which would break the build of libraries that import others.
+- **From the sources**, for hot updates of a library: put `paths` to them into `tsconfig.app.json` and
+  `tsconfig.spec.json` of the app, and not into the root `tsconfig.json`, which would break the build of libraries that
+  import others.
 
   ```json
   "paths": {
@@ -216,7 +243,8 @@ ng-packagr writes `exports` and finds the entry points by itself. Here you do th
    ```
 
 Build it with `tsdown --config projects/kit/tsdown.config.mts`, and next to a dev server with `--watch --no-clean`.
-Compare the `.d.ts` files with those of the old build: they have to be the same. Compare `exports` with the
+Compare the `.d.ts` files with those of the old build. Their text differs, but the exported names and the selectors,
+inputs and outputs in `ɵɵComponentDeclaration` have to be the same. Compare `exports` with the
 `package.json` that ng-packagr wrote, and try the new `dist/kit` in an app before the user publishes it.
 
 A component that is declared by an NgModule in another file gets its scope at run time, and keeps all that the module
@@ -224,9 +252,9 @@ imports. Apps get bigger by it. The README has more in "Library builds".
 
 ## angular.json stays
 
-Keep the file **with its targets**, even if `@angular/build` is gone at the end. `ng generate`, `ng add` and `ng lint`
-work with `@angular/cli` alone. `ng update` reads the targets: without them it fails, or skips changes of the tsconfig
-without a word.
+Keep the file **with the targets `build` and `serve`**, even if `@angular/build` is gone at the end. `ng generate`,
+`ng add` and `ng lint` work with `@angular/cli` alone. `ng update` reads the targets: without them it fails, or skips
+changes of the tsconfig without a word.
 
 If a schematic such as `ng add @angular/material` has to edit `index.html`, set `architect.build.options.index` to
 `projects/store/index.html`. `ng build` of that app does not work with this file.
