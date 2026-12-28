@@ -25,7 +25,7 @@ use oxc_angular_tcb::ngtsc::project::CheckOptions;
 use rayon::prelude::*;
 use rustc_hash::{FxHashMap, FxHashSet};
 use tsrs_core::collections::SyncMap;
-use tsrs_core::{CompilerOptions, Tristate, tspath};
+use tsrs_core::{CompilerOptions, Tristate};
 use tsrs_vfs::FS;
 
 use crate::compile::{Compilation, Stages};
@@ -183,8 +183,8 @@ struct AllFiles<'p> {
     program: &'p NgProgram,
     fs: LibraryFs,
     names: OnceCell<Vec<&'p str>>,
-    /// The names of all files by their canonical ones.
-    canonical_names: OnceCell<FxHashMap<String, &'p str>>,
+    /// The names that the project has for files, by what all spellings of one have in common.
+    spellings: OnceCell<FxHashMap<Cow<'p, str>, Vec<&'p str>>>,
     vanished: OnceCell<Vec<String>>,
     has_new_styles: OnceCell<bool>,
     has_lost_styles: OnceCell<bool>,
@@ -199,7 +199,7 @@ impl<'p> AllFiles<'p> {
             program,
             fs: program.session.file_system(),
             names: OnceCell::new(),
-            canonical_names: OnceCell::new(),
+            spellings: OnceCell::new(),
             vanished: OnceCell::new(),
             has_new_styles: OnceCell::new(),
             has_lost_styles: OnceCell::new(),
@@ -213,23 +213,32 @@ impl<'p> AllFiles<'p> {
         self.names.get_or_init(|| self.program.known_files().collect())
     }
 
-    /// What the program or the project calls a file that it knows.
+    /// What the program and the project call a file that they know. The program has one name for it, but
+    /// two `templateUrl` can write it in another case.
     fn names_of(&self, path: &str) -> Vec<String> {
         let NgProgram { session, project, .. } = self.program;
-        if let Some(file) = session.file(path) {
-            return vec![file.file_name().to_string()];
+        let file = session.file(path).map(|file| file.file_name().to_string());
+        let mut names: Vec<String> = file.into_iter().collect();
+        let overlay = session.overlay();
+        if overlay.is_case_sensitive() {
+            if names.is_empty() && project.has_file(path).is_some() {
+                names.push(path.to_string());
+            }
+            return names;
         }
-        if project.has_file(path).is_some() {
-            return vec![path.to_string()];
+        let spellings = self.spellings.get_or_init(|| {
+            let mut spellings: FxHashMap<_, Vec<_>> = FxHashMap::default();
+            for name in project.asked_files() {
+                spellings.entry(overlay.canonical(name)).or_default().push(name);
+            }
+            spellings
+        });
+        for &name in spellings.get(&overlay.canonical(path)).into_iter().flatten() {
+            if !names.iter().any(|known| known == name) {
+                names.push(name.to_string());
+            }
         }
-        if session.overlay().is_case_sensitive() {
-            return Vec::new();
-        }
-        let canonical = |name: &str| tspath::get_canonical_file_name(name, false);
-        let names = self
-            .canonical_names
-            .get_or_init(|| self.names().iter().map(|&name| (canonical(name), name)).collect());
-        names.get(&canonical(path)).copied().map(str::to_string).into_iter().collect()
+        names
     }
 
     /// Those that were there, and are not any more.

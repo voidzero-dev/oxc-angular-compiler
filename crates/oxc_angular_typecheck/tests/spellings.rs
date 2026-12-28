@@ -171,6 +171,10 @@ impl Project {
         self.disk.files.write_file(&self.place(&self.path(name)), text).unwrap();
     }
 
+    fn remove(&self, name: &str) {
+        self.disk.files.remove(&self.path(name)).unwrap();
+    }
+
     /// Gives a file or a directory another name.
     fn rename(&self, from: &str, to: &str) {
         let from = self.place(&self.path(from));
@@ -344,5 +348,42 @@ export class UserModule {{}}
             let found = project.follow("another input", &[&file]);
             expect_codes(&found, &["NG8002"], &["TS2322", "NG8001"]);
         }
+    }
+}
+
+/// Each component that has the template is checked with it, whatever case it writes the name in.
+#[test]
+fn follows_a_template_with_two_names() {
+    let class = |name: &str, url: &str| {
+        format!(
+            "import {{ Component }} from '@angular/core';
+@Component({{ selector: 'app-{name}', templateUrl: '{url}' }})
+export class Main {{ readonly name = ''; }}
+"
+        )
+    };
+    let files = [
+        ("tsconfig.json", TSCONFIG),
+        ("src/a.ts", &class("a", "./main.html")),
+        ("src/b.ts", &class("b", "./Main.html")),
+        ("src/c.ts", &class("c", "../SRC/main.HTML")),
+        ("src/main.html", "{{ name }}"),
+    ];
+    for system in SYSTEMS {
+        let mut project = Project::new(system, &files, &[]);
+        expect_codes(&project.follow("nothing", &[]), &[], &["TS2339", "NG2008"]);
+        for changed in ["src/main.html", "src/Main.html", "SRC/MAIN.html"] {
+            for (text, count) in [("{{ missing }}", 3), ("{{ name }}", 0)] {
+                project.write("src/main.html", text);
+                let found = project.follow(changed, &[changed]);
+                assert_eq!(found.matches("TS2339").count(), count, "{found}");
+            }
+        }
+        project.remove("src/main.html");
+        let found = project.follow("no template", &["src/main.html"]);
+        assert_eq!(found.matches("NG2008").count(), 3, "{found}");
+        project.write("src/main.html", "{{ missing }}");
+        let found = project.follow("a template", &["src/main.html"]);
+        assert_eq!(found.matches("TS2339").count(), 3, "{found}");
     }
 }
