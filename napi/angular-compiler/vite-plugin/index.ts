@@ -1157,8 +1157,13 @@ function pluginsOfBuild(options: PluginOptions, shared: SharedState): Plugin[] {
     for (const { moduleGraph } of servers) {
       const seen = new Set<EnvironmentModuleNode>()
       for (const id of serverComponents) {
-        const mod = moduleGraph.getModuleById(id)
-        if (mod) moduleGraph.invalidateModule(mod, seen, undefined, false, true)
+        const mod: (EnvironmentModuleNode & { invalidationState?: unknown }) | undefined =
+          moduleGraph.idToModuleMap.get(id)
+        // Else nobody has asked for it since the last time. A change of branch can edit very many
+        // files at once.
+        if (mod && !mod.invalidationState) {
+          moduleGraph.invalidateModule(mod, seen, undefined, false, true)
+        }
       }
     }
   }

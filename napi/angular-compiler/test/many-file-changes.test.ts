@@ -81,7 +81,7 @@ async function start(files: Record<string, string>, options: PluginOptions = {})
   })
   cleanups.push(() => server.close())
 
-  const { client } = server.environments
+  const { client, ssr } = server.environments
   return {
     server,
     /** Writes `files`, reports them like the watcher, all at once, and waits until Vite is done. */
@@ -96,9 +96,10 @@ async function start(files: Record<string, string>, options: PluginOptions = {})
       }
       await done
     },
-    load: async (files: Record<string, string>) => {
-      for (const file of Object.keys(files)) await client.transformRequest(`/${file}`)
+    load: async (files: Record<string, string>, environment = client) => {
+      for (const file of Object.keys(files)) await environment.transformRequest(`/${file}`)
     },
+    ssr,
   }
 }
 
@@ -168,6 +169,20 @@ describe('many files that change at once', () => {
       changes.end(compilation, [modules[n]!], () => files, false, server)
     }
     expect(readersOf).toHaveBeenCalledTimes(100)
+  })
+
+  it('have the components of a server evaluated once more, not for each file', async () => {
+    const components = many(40, (n) => ({ [`a${n}.ts`]: component(`templateUrl: './a${n}.html'`) }))
+    const templates = many(40, (n) => ({ [`a${n}.html`]: 'text-1' }))
+    const { edit, load, ssr } = await start({ ...components, ...templates })
+    await load(components, ssr)
+    const invalidate = vi.spyOn(ssr.moduleGraph, 'invalidateModule')
+    await edit(many(40, (n) => ({ [`a${n}.html`]: 'text-2' })))
+    expect(invalidate.mock.calls.length).toBeLessThan(40 * 10)
+    for (const file of Object.keys(components)) {
+      const [mod] = ssr.moduleGraph.getModulesByFile(normalizePath(join(ssr.config.root, file)))!
+      expect(mod!.transformResult).toBeNull()
+    }
   })
 
   it.each([
