@@ -50,7 +50,8 @@ const MAX_LISTED = 10
 
 const SOURCE = /\.[cm]?[jt]sx?$/i
 /** What a new or deleted file is like that a check can depend on: a source, template, style, JSON. */
-const CHECKED = /\.(?:[cm]?[jt]sx?|html?|svg|css|s[ac]ss|less|json)$/i
+const CHECKED = /\.(?:[cm]?[jt]sx?|html?|svg|css|s[ac]ss|less|styl(?:us)?|p(?:ost)?css|sss|json)$/i
+
 /** What a build writes that a check can depend on. */
 const OUTPUT = /\.(?:d\.[cm]?ts|[cm]?js)$/i
 
@@ -307,8 +308,10 @@ function checkInDev(server: ViteDevServer, options: TypeCheckOptions) {
   let timer: NodeJS.Timeout | undefined
   let isClosed = false
   let hadErrors = false
-  /** Why nothing was checked. */
-  let problem: string | undefined
+  /** Whether a file of the last result was edited since then. */
+  let isEdited = false
+  /** What was printed last. The first check says nothing if there is nothing to say. */
+  let lastMessage = summarize({ errorCount: 0, warningCount: 0 })
   /** What the overlay shows, or `null`. Not set while the next result is not there yet. */
   let shown: ErrorPayload['err'] | null | undefined
 
@@ -392,43 +395,44 @@ function checkInDev(server: ViteDevServer, options: TypeCheckOptions) {
 
   /** Prints what a check found and returns what the overlay shows. */
   function report(outcome: TypeCheckResult | Error): ErrorPayload['err'] | undefined {
-    const lastProblem = problem
-    problem = undefined
-    if (outcome instanceof Error) {
-      problem = outcome.message
-    } else if (!hasSources(outcome)) {
-      problem = noSources(options)
+    let message: string
+    let text = ''
+    let shown: ErrorPayload['err'] | undefined
+    if (outcome instanceof Error || !hasSources(outcome)) {
+      message = outcome instanceof Error ? outcome.message : noSources(options)
+      shown = { plugin: PLUGIN, message, stack: '' }
+      hadErrors = true
     } else {
-      const { errorCount, text } = outcome
-      const message = `[${PLUGIN}] ${summarize(outcome)}`
-      if (text) {
-        logger[errorCount > 0 ? 'error' : 'warn'](`${message}\n\n${text}`, { timestamp: true })
-      } else if (hadErrors) {
-        logger.info(message, { timestamp: true })
-      }
-      hadErrors = errorCount > 0
-      return overlayOf(outcome)
+      text = outcome.text && `\n\n${outcome.text}`
+      message = summarize(outcome) + text
+      shown = overlayOf(outcome)
+      hadErrors = outcome.errorCount > 0
     }
-    hadErrors = true
-    // Most edits do not change it.
-    if (problem !== lastProblem) logger.error(`[${PLUGIN}] ${problem}`, { timestamp: true })
-    return { plugin: PLUGIN, message: problem, stack: '' }
+    // With most edits Vite clears the terminal, so the errors are printed again, but not for each
+    // file of a report that some tool writes. Why nothing was checked is mostly the same.
+    if (message !== lastMessage || (text && isEdited)) {
+      const type = hadErrors ? 'error' : text ? 'warn' : 'info'
+      logger[type](`[${PLUGIN}] ${message}`, { timestamp: true })
+    }
+    lastMessage = message
+    isEdited = false
+    return shown
   }
 
   return {
     change(file: string, event: string) {
       if (isClosed) return
       changed.add(file)
-      const key = fileKeys()(file)
       if (event === 'delete' && outside.delete(pathKey(file))) {
         // The watcher forgets it, and this helps only if its directory is still there.
         watcher.add(file)
         deleted.add(file)
       }
+      const isKnown = files?.has(fileKeys()(file)) ?? false
+      isEdited ||= isKnown
       // Vite tells of all files in its root, such as a log.
       const isNews = event !== 'update' || !files
-      if (!files?.has(key) && !(isNews && CHECKED.test(file))) return
-      checkSoon()
+      if (isKnown || (isNews && CHECKED.test(file))) checkSoon()
     },
     close() {
       isClosed = true
@@ -441,7 +445,9 @@ function checkInDev(server: ViteDevServer, options: TypeCheckOptions) {
 
 const plural = (count: number, name: string) => `${count} ${name}${count === 1 ? '' : 's'}`
 
-function summarize({ errorCount, warningCount }: TypeCheckResult): string {
+type Counts = Pick<TypeCheckResult, 'errorCount' | 'warningCount'>
+
+function summarize({ errorCount, warningCount }: Counts): string {
   const errors = errorCount > 0 && plural(errorCount, 'error')
   const warnings = warningCount > 0 && plural(warningCount, 'warning')
   return `Type checking: ${[errors, warnings].filter(Boolean).join(' and ') || 'no errors'}.`

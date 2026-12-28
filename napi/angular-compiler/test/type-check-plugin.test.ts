@@ -746,12 +746,11 @@ describe('dev server', () => {
     const page = await open()
     await logs(log, [expect.anything()])
     const isChecked = async (...args: Parameters<typeof change>) => {
-      const count = log.length
       project.setResult({ wait: true })
       await change(...args)
       const isChecked = !(await page.isAnswered())
       project.setResult(result)
-      if (isChecked) await vi.waitFor(() => expect(log).toHaveLength(count + 1), WAIT)
+      await vi.waitFor(async () => expect(await page.isAnswered()).toBe(true), WAIT)
       return isChecked
     }
     expect(await isChecked('server.log')).toBe(false)
@@ -761,15 +760,17 @@ describe('dev server', () => {
     expect(await isChecked('src/other.ts')).toBe(false)
     expect(await isChecked('src/app.tpl')).toBe(true)
     // It is told of the others, too.
-    const [change1] = project.checks().at(-1)!.changes
-    expect(change1!.changed).toEqual(
-      ['server.log', 'data.json', 'src/other.ts', 'src/app.tpl'].map(project.path),
-    )
+    const changed = ['server.log', 'data.json', 'src/other.ts', 'src/app.tpl'].map(project.path)
+    expect(project.checks().at(-1)!.changes).toEqual([{ changed, isIncomplete: true }])
     expect(await isChecked('src/app.tpl', 'delete')).toBe(true)
-    for (const file of ['new.ts', 'new.html', 'new.scss', 'new.json']) {
+    // Each edit prints the errors again, as Vite may have cleared the terminal.
+    expect(log).toHaveLength(3)
+    for (const file of ['new.ts', 'new.html', 'new.scss', 'new.pcss', 'new.styl', 'new.json']) {
       expect(await isChecked(file, 'create')).toBe(true)
       expect(await isChecked(file, 'delete')).toBe(true)
     }
+    // But a tool that writes many files does not.
+    expect(log).toHaveLength(3)
   })
 
   // The file was not known when it was edited, and the check may have read it before.
