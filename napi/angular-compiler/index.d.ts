@@ -1566,7 +1566,9 @@ export interface TransformOptions {
    * AOT output is TypeScript: the transform that strips the types lowers its
    * fields. For it, a derived class with fields gets the constructor `tsc`
    * writes, by which Angular knows that the dependencies are those of the
-   * base class. Defaults to the value in the tsconfig (`tsconfigPath`, with
+   * base class. With `emitDecoratorMetadata`, a class that is only for
+   * another package's decorator gets none: it would have a
+   * `design:paramtypes` of its own. Defaults to the value in the tsconfig (`tsconfigPath`, with
    * `crossFileElision` or `resolveImportedValues`; without it there, whether
    * its `target` is ES2022 or newer), else `true`.
    */
