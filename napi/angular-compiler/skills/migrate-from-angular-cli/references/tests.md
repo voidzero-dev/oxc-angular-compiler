@@ -86,7 +86,8 @@ import 'zone.js/plugins/vitest-patch'
 
 ## Tests in a browser
 
-jsdom has no layout: `getBoundingClientRect()` is 0 and `innerText` is undefined. For the tests that need it:
+jsdom has no layout: `getBoundingClientRect()` is 0 and `innerText` is undefined. For the tests that need it, with the
+major version of your `vitest`:
 
 ```bash
 npm i -D @vitest/browser-playwright@^5 playwright
