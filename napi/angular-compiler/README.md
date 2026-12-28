@@ -1031,8 +1031,9 @@ checker.close()
 The type checker runs in a process of its own, which starts with the first
 `check()` and ends with this one. If it crashes or runs out of memory, `check()`
 rejects with a `TypeCheckCrash`, and the first check after the next change starts
-another one. A diagnostic has a code, category, message and location, with offsets
-in UTF-16 units; the location of an error in a template file is in that file.
+another one. `update()` throws if a path is not absolute. A diagnostic has a code,
+category, message and location, with offsets in UTF-16 units; the location of an
+error in a template file is in that file.
 
 `TypeChecker` of `@oxc-angular/vite/api` is the same without the process. Use it in
 a process that does nothing else: a crash of the type checker cannot be caught.

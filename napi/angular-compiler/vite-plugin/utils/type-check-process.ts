@@ -1,5 +1,6 @@
 import { fork, type ChildProcess } from 'node:child_process'
 import { existsSync } from 'node:fs'
+import { posix, win32 } from 'node:path'
 
 import type { TypeCheckChanges, TypeCheckOptions, TypeCheckOutput, TypeCheckResult } from '#binding'
 
@@ -71,11 +72,14 @@ export class TypeCheckProcess {
   #nextId = 0
 
   /**
+   * Throws if a path of `files` is not absolute.
+   *
    * @param options what to check
    * @param output what the results have in them
    * @param script another script than that of this package, for tests
    */
   constructor(options: TypeCheckOptions = {}, output?: TypeCheckOutput, script?: URL) {
+    checkPaths(Object.keys(options.files ?? {}))
     this.#options = options
     this.#output = output
     this.#setFiles(options.files)
@@ -91,9 +95,11 @@ export class TypeCheckProcess {
 
   /**
    * Says what changed. A check that runs begins again when it is done, so that it never returns
-   * the result for the files before the change.
+   * the result for the files before the change. Throws if a path is not absolute, and then none of
+   * the changes counts.
    */
   update(changes: TypeCheckChanges): void {
+    checkPaths([...(changes.changed ?? []), ...Object.keys(changes.files ?? {})])
     for (const path of changes.changed ?? []) this.#files.delete(keyOf(path))
     this.#setFiles(changes.files)
     // A process that is not there yet finds everything as it is then.
@@ -232,6 +238,16 @@ export class TypeCheckProcess {
 }
 
 type DistributiveOmit<T, K extends PropertyKey> = T extends unknown ? Omit<T, K> : never
+
+/**
+ * Throws what the type checker would. If it did, each process would do that at its start, as it gets
+ * all texts then.
+ */
+function checkPaths(paths: string[]) {
+  const system = process.platform === 'win32' ? win32 : posix
+  const wrong = paths.find((path) => !system.isAbsolute(path))
+  if (wrong !== undefined) throw new Error(`The path ${JSON.stringify(wrong)} is not absolute.`)
+}
 
 let isCaseSensitive: boolean | undefined
 

@@ -24,10 +24,10 @@ function closed(process: TypeCheckProcess): TypeCheckProcess {
 
 /** A process with a script that does what the last text says. */
 function fake(text: string) {
-  const checker = closed(new TypeCheckProcess({ files: { 0: text } }, undefined, FAKE))
+  const checker = closed(new TypeCheckProcess({ files: { '/0': text } }, undefined, FAKE))
   return {
     checker,
-    change: (id: number, text: string) => checker.update({ files: { [id]: text } }),
+    change: (id: number, text: string) => checker.update({ files: { [`/${id}`]: text } }),
     /** The id of the process that checked, and the texts. */
     check: async () => {
       const [pid, ...texts] = (await checker.check()).text.split(' ')
@@ -205,6 +205,35 @@ describe('TypeCheckProcess', () => {
     const main = { 'C:/app/main.ts': 'main' }
     expect(await texts(main, names)).toBe('C:/app/main.ts')
     expect(await texts(main, { ...names, changed: ['C:/APP/main.ts'] })).toBe('c:/app/Main.ts')
+  })
+
+  it('throws for a path that is not absolute, and goes on as before', async () => {
+    const { path, tsconfig } = createProject()
+    const options = { tsconfig, angularVersion }
+    const html = path('src/app.html')
+    const wrong = '<app-user [name]="count" />'
+    const checker = closed(new TypeCheckProcess(options))
+    const refuse = () => {
+      for (const [name, run] of [
+        ['src/app.ts', () => checker.update({ changed: [html, 'src/app.ts'] })],
+        ['', () => checker.update({ changed: [''] })],
+        ['a.html', () => checker.update({ files: { [html]: '', 'a.html': wrong } })],
+        ['app.ts', () => new TypeCheckProcess({ ...options, files: { 'app.ts': '' } })],
+      ] as const) {
+        expect(run).toThrow(`The path ${JSON.stringify(name)} is not absolute.`)
+      }
+    }
+    // Before there is a process, in one that has a text, and in the next one.
+    refuse()
+    expect((await checker.check()).errorCount).toBe(0)
+    checker.update({ files: { [html]: wrong } })
+    refuse()
+    expect((await checker.check()).errorCount).toBe(1)
+    const pid = checker.pid!
+    checker.update({ changed: [] })
+    process.kill(pid, 'SIGKILL')
+    expect((await checker.check()).errorCount).toBe(1)
+    expect(checker.pid).not.toBe(pid)
   })
 
   it('calls a file that is only in memory as before after a restart', async () => {
