@@ -540,6 +540,16 @@ describe('build', () => {
     )
   })
 
+  it('checks a library with the tsconfig that `ng generate library` writes', async () => {
+    const project = createProject()
+    const options = '"declaration": true, "declarationMap": true, "inlineSources": true,'
+    project.edit('tsconfig.json', '"target"', `${options} "target"`)
+    const { config } = buildConfig(project, { compilationMode: 'partial' })
+    await build(config)
+    project.edit('src/app.html', 'user()', 'missing')
+    await expect(build(config)).rejects.toThrow(/Type checking .*: 1 error[^]*TS2339/)
+  })
+
   it('fails if the tsconfig has no files', async () => {
     const project = createProject({
       'tsconfig.app.json': '{ "extends": "./tsconfig.json" }',

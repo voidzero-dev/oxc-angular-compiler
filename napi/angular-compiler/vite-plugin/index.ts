@@ -4577,6 +4577,9 @@ function pluginsOfBuild(options: PluginOptions, shared: SharedState): Plugin[] {
         tsconfig:
           appTsconfigPath(resolvedConfig) ??
           join(resolvedConfig?.root ?? workspaceRoot, 'tsconfig.json'),
+        // The Angular CLI and ng-packagr set the options of source maps themselves. A tsconfig of
+        // `ng generate library` has this one without `sourceMap`, which is an error (TS5051).
+        args: ['--inlineSources', 'false'],
         angularVersion: pluginOptions.angularVersion,
         fileReplacements: replacementsPlugin?.compilerReplacements(),
         jit: pluginOptions.jit,
