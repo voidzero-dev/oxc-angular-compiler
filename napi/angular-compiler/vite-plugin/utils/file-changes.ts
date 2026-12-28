@@ -267,6 +267,8 @@ export class FileChanges {
     for (const [file, change] of changes) {
       // Another one was reported meanwhile.
       if (this.#changes.get(file) !== change) continue
+      // Its first module has ended meanwhile, so this is called again to compare it, too.
+      if (change.hasNewReader && !change.isCompared) continue
       if (change.missedBy.size > 0 && hasEnded(change.at)) {
         // The watcher reports when it is deleted after that.
         if (change.state === undefined || existsSync(file)) {

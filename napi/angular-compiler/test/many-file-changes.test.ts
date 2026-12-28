@@ -11,6 +11,7 @@ import { syncBuiltinESMExports } from 'node:module'
 import type { AddressInfo } from 'node:net'
 import { tmpdir } from 'node:os'
 import { basename, join } from 'node:path'
+import { setTimeout as sleep } from 'node:timers/promises'
 
 import {
   createServer,
@@ -397,5 +398,40 @@ describe('a file that is saved twice in a moment while many others change', () =
     release()
     await edited
     await vi.waitFor(async () => expect(await code()).toContain(`"${last}"`), 10_000)
+  })
+
+  it('is told to a new component that ends while others are read again', async () => {
+    const root = realpathSync.native(mkdtempSync(join(tmpdir(), 'many-file-changes-')))
+    cleanups.push(() => rmSync(root, { recursive: true, force: true, maxRetries: 5 }))
+    const [template, script] = ['a.html', 's.ts'].map((file) => normalizePath(join(root, file)))
+    const readers: string[] = []
+    const changes = new FileChanges(
+      (file) => new Set(file === template ? readers : []),
+      async () => {},
+    )
+    const server = { watcher: new EventEmitter() } as unknown as ViteDevServer
+    const reported = vi.fn()
+    server.watcher.on('change', reported)
+    const { reads, hold } = spyOnReads()
+    useFakeTimers()
+
+    writeFileSync(template!, 'first')
+    writeFileSync(script!, 'text')
+    const told = [
+      await changes.add(template!, false, server),
+      await changes.add(script!, true, server),
+    ]
+    for (const tell of told) tell()
+    const compilation = changes.start()
+    writeFileSync(template!, 'second')
+    const release = hold('s.ts')
+    await vi.advanceTimersByTimeAsync(60)
+    expect(reads.get('s.ts')).toBe(2)
+    readers.push('/a.ts')
+    changes.end(compilation, ['/a.ts'], () => [template!], false, server)
+    release()
+    // Until that is done. It is what decides here, before any other timer.
+    await sleep(50)
+    await vi.waitFor(() => expect(reported).toHaveBeenCalledWith(template), 10_000)
   })
 })
