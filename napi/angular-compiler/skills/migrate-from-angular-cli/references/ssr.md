@@ -48,9 +48,10 @@ export default defineConfig(({ command }) => ({
 ```
 
 `index.html` is as in step 5, and `src/main.server.ts` needs the import of `@angular/localize/init` if the project
-uses `$localize` or `i18n` attributes (step 6). Without it the server fails with `$localize is not defined`.
-`app.routes.server.ts`, `provideClientHydration` with its features, `ngCspNonce` and the app shell need no change. The
-scripts are `"build": "vite build"` and, as before, `"serve:ssr:blog": "node dist/blog/server/server.mjs"`.
+uses `$localize` or `i18n` attributes (step 6). Without it the server fails with `$localize is not defined`. An app
+with zone.js imports it only in `src/main.ts`: the server gets `zone.js/node` by itself. `app.routes.server.ts`,
+`provideClientHydration` with its features, `ngCspNonce` and the app shell need no change. The scripts are
+`"build": "vite build"` and, as before, `"serve:ssr:blog": "node dist/blog/server/server.mjs"`.
 
 <!-- prettier-ignore -->
 | `angular.json` | Vite |
@@ -78,23 +79,6 @@ Take the hosts from `angular.json`. If its list is empty, as `ng new` writes it,
 `CommonEngine` works, but without event replay and `@defer (hydrate on interaction)`, and it has to read
 `browser/index.html`, since there is no `server/index.server.html`. Move it to `AngularNodeAppEngine` first, while the
 CLI is still there.
-
-## Base path
-
-Set `base: '/shop/'` in the config, and write `<base href="/shop/" />` into `index.html`. `<base href="%BASE_URL%" />`
-works in builds of an app with SSR, but not in its dev server: each page is a 500, `URI malformed`.
-
-## zone.js
-
-`import 'zone.js'` is the first line of `src/main.ts`. The server gets `zone.js/node` by itself.
-
-The dev server of such an app needs Vite 8.3: `npm i -D vite@~8.3.8`. With 8.4 it can end with
-`Error during dependency optimization` and `` Missing field `id` ``, or a page says `504 (Outdated Optimize Dep)` and
-does not hydrate. Builds work with both versions.
-
-A zoneless app has the same problem if `node_modules/zone.js` is there. npm keeps that folder after
-`npm uninstall zone.js`, because the package is an optional peer dependency of `@angular/core`. Set `zoneless: true`
-in `angular()`, and take the newest Vite 8.
 
 ## A static site without `src/server.ts`
 
@@ -130,7 +114,5 @@ export const reqHandler = createRequestHandler((request) => angularApp.handle(re
    `Failed to run dependency scan`, there is an old output of the CLI in the project, and Vite reads its pages: move
    it out.
 4. In a browser: the page hydrates (a click works), and the console is empty.
-5. If `/` is not prerendered, `dist/blog/browser/index.html` is a page without content, which the CLI does not write.
-   A CDN in front of the server would show it: delete it after the build. `index.csr.html` is the same page.
 
 If the pages have `i18n` blocks, they hydrate only with `provideClientHydration(withI18nSupport())`, as with the CLI.

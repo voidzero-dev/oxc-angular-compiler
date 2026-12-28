@@ -35,8 +35,7 @@ stays.
 
 Before any change, stop and tell the user if you find one of these:
 
-- **`@angular/core` older than 19.** Standalone components of 17 and 18 do not work with this compiler, and a build
-  does not say so. First `ng update` to 19 or later.
+- **`@angular/core` older than 19.** The plugin does not support it. First `ng update` to 19 or later.
 - **A webpack config** (`@angular-builders/custom-webpack`, or the `browser` builder with one), or another builder of
   a third party, such as `@angular-builders/custom-esbuild`. Its loaders and plugins do not run in Vite. For `define`,
   `external` and file loaders there are options ([angular-json.md](references/angular-json.md)), and an
@@ -93,9 +92,8 @@ fails already, tell the user.
 npm i -D @oxc-angular/vite vite@^8
 ```
 
-- With SCSS or Sass files add `sass@^1`, with Less files `less`: they came with `@angular/build`. Vite 8 wants Sass 1,
-  and `npm i -D sass` alone gives 2.
-- For SSR **with** zone.js take `vite@~8.3.8` ([why](references/ssr.md#zonejs)).
+With SCSS or Sass files add `sass@^1`, with Less files `less`: they came with `@angular/build`. Vite 8 wants Sass 1,
+and `npm i -D sass` alone gives 2.
 
 ## 5. `index.html`
 
@@ -122,13 +120,10 @@ import 'zone.js'
 import '@angular/localize/init'
 ```
 
-- With SSR, `@angular/localize/init` is also the first line of `src/main.server.ts`. If the project has translations,
-  leave it out of both files: the plugin of [i18n.md](references/i18n.md) adds it.
-- If the file calls `platformBrowserDynamic()`, as in older projects with NgModules, make that `platformBrowser()`
-  from `@angular/platform-browser`. The CLI does so by itself in a build. Without it, the whole compiler of Angular
-  (450 kB) is in the bundle.
+With SSR, `@angular/localize/init` is also the first line of `src/main.server.ts`. If the project has translations,
+leave it out of both files: the plugin of [i18n.md](references/i18n.md) adds it.
 
-The CLI works with these changes, too. If `polyfills` stays in `angular.json`, its build has zone.js twice.
+The CLI works with these imports, too. If `polyfills` stays in `angular.json`, its build has zone.js twice.
 
 ## 7. `vite.config.mts`
 
@@ -185,8 +180,6 @@ Go on when `npx vite build` ends without an error or a warning about options, an
      environment: 'jsdom',
      include: ['src/**/*.{spec,test}.ts'],
      setupFiles: ['src/test-setup.ts'],
-     // Only for Vitest 5: its cache does not notice an edit of a template or stylesheet
-     fsModuleCache: false,
    },
    ```
 
@@ -256,7 +249,7 @@ For the options of `angular.json`, tests and workspaces there are more in the re
 | `Preprocessor dependency "sass-embedded" not found` | `npm i -D sass@^1` |
 | Sass warns about files in `node_modules` | It is newer than that of the CLI: `css: { preprocessorOptions: { scss: { quietDeps: true } } }` |
 | An edit in a lazy component does nothing in dev, without an error | The app calls `enableProdMode()` in dev, too. `ng serve` does the same then |
-| The scripts are a quarter bigger or more | The compiler is in them (step 6). Or modules: all that an NgModule imports or exports stays, used or not, and so does `CommonModule` in a component. If the user agrees to that edit, name the classes that are used, `NgIf` and `MatList` and not `CommonModule` and `MatListModule`. Since Angular 21, `ng generate @angular/core:common-to-standalone` does it for components |
+| The scripts are a quarter bigger or more | All that an NgModule imports or exports stays, used or not, and so does `CommonModule` in a component. If the user agrees to that edit, name the classes that are used, `NgIf` and `MatList` and not `CommonModule` and `MatListModule`. Since Angular 21, `ng generate @angular/core:common-to-standalone` does it for components |
 
 If nothing fits, make the smallest project that still has the problem, and tell the user. It can be a bug of the
 plugin: <https://github.com/voidzero-dev/oxc-angular-compiler/issues>.

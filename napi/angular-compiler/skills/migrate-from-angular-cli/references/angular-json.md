@@ -56,7 +56,7 @@ add a plugin that the project does not need.
 | `outputPath.browser: ""` | `build: { outDir: 'dist/shop' }` |
 | Files next to `index.html`, not in `assets` | `build: { assetsDir: '' }`, only in the config: on the command line it fails |
 | `deleteOutputPath: false` | `build: { emptyOutDir: false }`. An `outDir` outside of Vite's root is only emptied with `emptyOutDir: true` |
-| `baseHref`, `--base-href /shop/` | `<base href="%BASE_URL%" />` in `index.html`, and `vite build --base=/shop/` or `base`. With SSR write the path out, see [ssr.md](ssr.md#base-path) |
+| `baseHref`, `--base-href /shop/` | `<base href="%BASE_URL%" />` in `index.html`, and `vite build --base=/shop/` or `base` |
 | `deployUrl` | `base: command === 'build' ? 'https://cdn.example.com/x/' : '/'`, and `<base href="/shop/" />` written out |
 | `outputHashing: "none"` | `build: { rolldownOptions: { output: { entryFileNames: 'assets/[name].js', chunkFileNames: 'assets/[name].js', assetFileNames: 'assets/[name][extname]' } } }`. For `"all"` there is nothing to do |
 | `namedChunks` | Nothing, chunks have names |
@@ -107,7 +107,7 @@ extension. So look at the content, not at the status, when you check an asset.
 <!-- prettier-ignore -->
 | tsconfig | Vite |
 | --- | --- |
-| `paths`, `baseUrl` | `resolve: { tsconfigPaths: true }`. A build finds them without it, the dev server and Vitest do not |
+| `paths`, `baseUrl` | `resolve: { tsconfigPaths: true }` |
 | `strictTemplates`, `extendedDiagnostics`, `typeCheckHostBindings` | Nothing, `typeCheck` reads them |
 | Other `angularCompilerOptions` | `angular()` has options of the same name: `strictInjectionParameters`, `strictStandalone`, `forbidOrphanComponents`, `onlyExplicitDeferDependencyImports`, `preserveWhitespaces`, `compileNonExportedClasses`, `legacyOptionalChaining`, `enableTemplateSourceLocations`, `enableI18nLegacyMessageIdFormat`, `i18nPreserveWhitespaceForLegacyExtraction`, `i18nNormalizeLineEndingsInICUs`, `compilationMode`. The plugin warns if the tsconfig has another value |
 

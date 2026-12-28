@@ -122,8 +122,6 @@ next to Vite, and you can compare. [A coding agent](#with-a-coding-agent) can do
        environment: 'jsdom',
        include: ['src/**/*.{spec,test}.ts'],
        setupFiles: ['src/test-setup.ts'],
-       // Only for Vitest 5: its cache does not notice an edit of a template or stylesheet
-       fsModuleCache: false,
      },
    })
    ```
@@ -155,10 +153,7 @@ next to Vite, and you can compare. [A coding agent](#with-a-coding-agent) can do
 Scripts and styles are now in `assets/` and have other names. If the server has cache rules for
 `main-*.js`, change them.
 
-An older app with NgModules calls `platformBrowserDynamic()` in `src/main.ts`. Change that to
-`platformBrowser()` from `@angular/platform-browser`, as the CLI does by itself in a build: if not, the
-whole compiler of Angular is in the bundle. Also then, such an app can get a third bigger, since all that
-an NgModule imports stays in it.
+An app with NgModules can get a third bigger, since all that an NgModule imports stays in it.
 
 ### The options of `angular.json`
 

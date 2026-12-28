@@ -51,7 +51,6 @@ export function app(name: string, port: number, options: PluginOptions = {}) {
       environment: 'jsdom',
       include: ['src/**/*.{spec,test}.ts'],
       setupFiles: [join(workspaceRoot, 'test-setup.ts')],
-      fsModuleCache: false,
     },
   })
 }
@@ -114,20 +113,15 @@ export default defineConfig({
     globals: true,
     environment: 'jsdom',
     setupFiles: [join(workspaceRoot, 'test-setup.ts')],
-    fsModuleCache: false,
   },
 })
 ```
-
-`fsModuleCache` has to be in each project. In the root config it does nothing for them.
 
 ## Libraries used by an app
 
 - **From `dist/`**, as `paths` in the root `tsconfig.json` say after `ng generate library`: leave them, with
   `resolve.tsconfigPaths: true`. Build the library first, as for `ng serve`. With
-  `ng build kit --watch --configuration development` next to Vite, the page reloads after each build. That
-  configuration does not build in partial mode: **build the library again for production before `vite build`**. If
-  not, components that the app gets through an NgModule of the library are missing, without an error.
+  `ng build kit --watch --configuration development` next to Vite, the page reloads after each build.
 - **From the sources**, for hot updates of a library: put `paths` to them into `tsconfig.app.json` of the app, and not
   into the root `tsconfig.json`, which would break the build of libraries that import others.
 

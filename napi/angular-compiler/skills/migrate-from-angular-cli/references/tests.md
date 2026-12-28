@@ -223,7 +223,6 @@ of the CLI for them, or write them for Vitest in a browser.
 | Symptom | Cause and fix |
 | --- | --- |
 | NG8001 or NG8004 from `oxc-ngc -p tsconfig.spec.json`, though the app has no error | The NgModule that declares the component is not in the program: `src/main.ts` in `include` |
-| A test passes or fails as before an edit of a template | The cache of Vitest 5: `fsModuleCache: false`. `npx vitest --clearCache` empties it. Vitest 4 has it off, leave the option out there |
 | `zone-testing.js is needed for the fakeAsync() test helper`, or `Expected to be running in 'ProxyZone', but it was not found` | One of the three imports of [zone.js](#zonejs) is missing |
 | `Failed to resolve import "@oxc-project/runtime/helpers/asyncToGenerator"` | There is an old Vitest with its own Vite. `npm ls vite` |
 | `Cannot read properties of null (reading 'edgesOut')` in `npm i` | npm 10 with Vitest 4.1: `npx npm@11 install`, or Vitest 5 |
