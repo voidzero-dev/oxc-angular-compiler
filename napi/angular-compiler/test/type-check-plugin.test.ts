@@ -938,9 +938,9 @@ describe('dev server', () => {
 
     rmSync(project.path('lib/dist'), { recursive: true, maxRetries: 10, retryDelay: 100 })
     await change(file, 'delete')
-    // Enough if the directory were still there.
-    expect(add.mock.calls.slice(1)).toEqual([[project.path(file)]])
     await logs(log, [expect.stringContaining("error TS2307: Cannot find module '../lib/dist'")])
+    // For one that is not there it would go on to look, which costs much for a whole library.
+    expect(add.mock.calls).toHaveLength(1)
     add.mockClear()
     build('string')
     await logs(log, [expect.anything(), expect.stringContaining('no errors')])
@@ -953,6 +953,35 @@ describe('dev server', () => {
       expect.anything(),
       expect.stringContaining('src/app.html:2:12 - error TS2322: '),
     ])
+  })
+
+  // `skipLibCheck` hides that the declarations of a library lack one, whose types are `any` then.
+  it('notices a library that only another library uses', async () => {
+    const project = createProject({
+      'ui/index.d.ts': "export type { Name } from '../core/dist'",
+      'core/dist/index.d.ts': "export type { Name } from './name'",
+      'core/dist/name.d.ts': 'export type Name = string',
+    })
+    project.edit('src/app.ts', 'import', "import type { Name } from '../ui'\nimport")
+    project.edit('src/app.ts', "signal('Ada')", "signal<Name>('Ada')")
+    const { log, change, open } = await start(project, {}, { root: project.path('src') })
+    const page = await open()
+    await page.shows(null)
+    const isChecked = async () => {
+      const { length } = page.received
+      await vi.waitFor(() => expect(page.received.length).toBeGreaterThan(length), WAIT)
+    }
+
+    rmSync(project.path('core/dist'), { recursive: true, maxRetries: 10, retryDelay: 100 })
+    await change('core/dist/index.d.ts', 'delete')
+    await change('core/dist/name.d.ts', 'delete')
+    await isChecked()
+    // One after the other, with a check in between.
+    project.write('core/dist/index.d.ts', "export type { Name } from './name'")
+    await isChecked()
+    expect(log).toEqual([])
+    project.write('core/dist/name.d.ts', 'export type Name = number')
+    await logs(log, [expect.stringContaining('error TS2345: ')])
   })
 
   it('checks again for a file that replaces another one', async () => {

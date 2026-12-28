@@ -42,7 +42,7 @@ const PLUGIN = '@oxc-angular/vite'
 /** More than the 50 ms in which Vite's watcher tells of one change of a file only. */
 const DELAY = 100
 
-/** How often to look for files that the watcher does not see. */
+/** How long to wait at least before looking again for files that the watcher does not see. */
 const SEARCH_INTERVAL = 300
 
 /** How many errors the overlay lists below the first one. */
@@ -301,7 +301,7 @@ function checkInDev(server: ViteDevServer, options: TypeCheckOptions) {
   let files: Set<string> | undefined
   /** The files that Vite's watcher only has from here, by {@link pathKey}. */
   const outside = new Set<string>()
-  /** Those of them that were deleted, and what looks for them while there are errors. */
+  /** Those of them that were deleted, and what looks for them. */
   const deleted = new Set<string>()
   let search: NodeJS.Timeout | undefined
   let checker: TypeCheckProcess | undefined
@@ -359,22 +359,27 @@ function checkInDev(server: ViteDevServer, options: TypeCheckOptions) {
     if (timer) return
     shown = report(outcome) ?? null
     if (showsErrors) hot.send(EVENT, shown)
-    if (hadErrors && deleted.size > 0) {
-      search ??= setInterval(findDeleted, SEARCH_INTERVAL).unref()
-    } else {
-      clearInterval(search)
-      search = undefined
-    }
   }
 
-  /** Checks again if a file is back that can be missing: a library may delete its output first. */
+  /**
+   * Checks again if a file is back: a library may delete its output first. Without it there can be
+   * no error, as `skipLibCheck` hides those in the declarations of a library.
+   */
   function findDeleted() {
-    for (const file of deleted) {
-      if (!existsSync(file)) continue
+    const start = performance.now()
+    const found = [...deleted].filter((file) => existsSync(file))
+    // There can be thousands that never come back: this takes at most a hundredth of the time.
+    const wait = Math.max(SEARCH_INTERVAL, 100 * (performance.now() - start))
+    for (const file of found) {
       deleted.delete(file)
+      outside.add(pathKey(file))
       changed.add(file)
+    }
+    if (found.length > 0) {
+      watcher.add(found)
       checkSoon()
     }
+    search = deleted.size > 0 ? setTimeout(findDeleted, wait).unref() : undefined
   }
 
   /** The keys of the files of a result, all of which are watched from now on. */
@@ -426,9 +431,9 @@ function checkInDev(server: ViteDevServer, options: TypeCheckOptions) {
       if (isClosed) return
       changed.add(file)
       if (event === 'delete' && outside.delete(pathKey(file))) {
-        // The watcher forgets it, and this helps only if its directory is still there.
-        watcher.add(file)
+        // The watcher forgets it, and could only see it again in a directory that is still there.
         deleted.add(file)
+        search ??= setTimeout(findDeleted, SEARCH_INTERVAL).unref()
       }
       const isKnown = files?.has(fileKeys()(file)) ?? false
       isEdited ||= isKnown
@@ -439,7 +444,7 @@ function checkInDev(server: ViteDevServer, options: TypeCheckOptions) {
     close() {
       isClosed = true
       clearTimeout(timer)
-      clearInterval(search)
+      clearTimeout(search)
       checker?.close()
     },
   }
