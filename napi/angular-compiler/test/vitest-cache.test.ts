@@ -17,15 +17,30 @@ import { basename, dirname, join } from 'node:path'
 
 import { normalizePath } from 'vite'
 import { expect, it, onTestFinished, vi } from 'vitest'
-import { startVitest } from 'vitest/node'
+import { startVitest, type Vitest } from 'vitest/node'
 
 import { angular, type PluginOptions } from '../vite-plugin/index.js'
 
 vi.setConfig({ testTimeout: 60_000 })
 
+/** The versions that the plugin reads instead of the real ones, by the names of the packages. */
+const versions = vi.hoisted((): Record<string, string> => ({}))
+vi.mock(import('../vite-plugin/utils/package-json.js'), async (importOriginal) => {
+  const original = await importOriginal()
+  return {
+    ...original,
+    readPackageJson(file) {
+      const json = original.readPackageJson(file)
+      const version = versions[json?.name as string]
+      return version === undefined ? json : { ...json, version }
+    },
+  }
+})
+
 const FILES = {
   'package.json': '{ "type": "module" }',
-  'tsconfig.json': '{ "compilerOptions": { "useDefineForClassFields": false } }',
+  'tsconfig.json':
+    '{ "compilerOptions": { "useDefineForClassFields": false, "paths": { "plain": ["./plain.ts"] } } }',
   'a.html': 'html-1',
   'a.scss': "@use './part'; a { left: part.$left; top: 1px }",
   '_part.scss': '$left: 1px;',
@@ -43,9 +58,10 @@ const FILES = {
     export const level = signal(Level.First)
   `,
   'plain.ts': 'export class Plain { field?: number }\nexport const load = async () => 1',
+  'other.ts': 'export class Plain {}\nexport const load = 2',
   'app.check.ts': `
     import { A } from './a'
-    import { Plain, load } from './plain'
+    import { Plain, load } from 'plain'
     import { level } from './store'
     it('tells', ({ task }) => {
       const { template, styles, hostAttrs } = A.ɵcmp
@@ -100,6 +116,7 @@ async function start(root: string, options: PluginOptions, watch = false) {
       fsModuleCachePath: join(root, 'cache'),
     },
     {
+      resolve: { tsconfigPaths: true },
       server: { watch: null },
       plugins: [
         { name: 'compiled', transform: (_, id) => void compiled.push(basename(id)) },
@@ -120,6 +137,14 @@ async function run(root: string, options: PluginOptions = { zoneless: true }) {
   const { vitest, compiled, text } = await start(root, options)
   await vitest.close()
   return { compiled: compiled.sort(), text: text() }
+}
+
+/** Writes `files` and tells the watcher of Vitest. */
+function edit({ vite }: Vitest, root: string, files: Record<string, string>): void {
+  write(root, files)
+  for (const file of Object.keys(files)) {
+    vite.watcher.emit('change', normalizePath(join(root, file)))
+  }
 }
 
 const expectAll = (text: string, parts: string[]) => {
@@ -144,10 +169,7 @@ it.each([
   const { vitest, text } = await start(root, options, true)
   try {
     expectAll(text(), FIRST)
-    write(root, EDITS)
-    for (const file of Object.keys(EDITS)) {
-      vitest.vite.watcher.emit('change', normalizePath(join(root, file)))
-    }
+    edit(vitest, root, EDITS)
     await vi.waitFor(() => expectAll(text(), SECOND), 20_000)
   } finally {
     await vitest.close()
@@ -166,9 +188,27 @@ it('takes other files from the cache, until what they are compiled with changes'
   expect(second.text).toBe(first.text)
 
   // An option of the plugin.
+  const withOption = await run(root, { zoneless: true, preserveWhitespaces: true })
+  expect(withOption.compiled).toEqual(expect.arrayContaining(all))
   const withZone = await run(root, { zoneless: false })
   expect(withZone.compiled).toEqual(expect.arrayContaining(all))
   expect(withZone.text).not.toContain('load: async')
+
+  // Whether zone.js is installed.
+  expectAll((await run(root, {})).text, ['load: async'])
+  mkdirSync(join(root, 'node_modules/zone.js'))
+  write(root, { 'node_modules/zone.js/package.json': '{ "name": "zone.js" }' })
+  expect((await run(root, {})).text).not.toContain('load: async')
+
+  // Another version of the plugin or of Angular.
+  onTestFinished(() => {
+    for (const name of Object.keys(versions)) delete versions[name]
+  })
+  for (const name of ['@oxc-angular/vite', '@angular/core']) {
+    versions[name] = '22.99.0'
+    expect((await run(root)).compiled).toEqual(expect.arrayContaining(all))
+    expect((await run(root)).compiled).toEqual(['a.ts', 'store.ts'])
+  }
 
   // The tsconfig, also one that it extends.
   const tsconfig = readFileSync(join(root, 'tsconfig.json'), 'utf-8')
@@ -176,4 +216,22 @@ it('takes other files from the cache, until what they are compiled with changes'
   expectAll((await run(root)).text, ['false', 'load: async'])
   write(root, { 'base.json': tsconfig.replace('false', 'true') })
   expectAll((await run(root)).text, ['true', 'load: async'])
+  write(root, { 'base.json': tsconfig.replace('plain.ts', 'other.ts') })
+  expectAll((await run(root)).text, ['false', 'load: 2'])
+})
+
+it('keeps a file with the tsconfig that it was compiled with in watch mode', async () => {
+  const root = project()
+  const tsconfig = FILES['tsconfig.json']
+  const { vitest, text } = await start(root, { zoneless: true }, true)
+  try {
+    expectAll(text(), ['false'])
+    edit(vitest, root, { 'tsconfig.json': tsconfig.replace('false', 'true') })
+    edit(vitest, root, { 'plain.ts': `${FILES['plain.ts']}\n// edited` })
+    await vi.waitFor(() => expectAll(text(), ['true']), 20_000)
+  } finally {
+    await vitest.close()
+  }
+  write(root, { 'tsconfig.json': tsconfig })
+  expectAll((await run(root)).text, ['false'])
 })
