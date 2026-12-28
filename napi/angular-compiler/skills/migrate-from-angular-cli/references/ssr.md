@@ -126,7 +126,9 @@ export const reqHandler = createRequestHandler((request) => angularApp.handle(re
    full paths of the assets, `crossorigin`, the module scripts in the `<head>`, no `modulepreload` for lazy routes, no
    inlined CSS on pages that only the client renders, and other numbers in the IDs of `ng-state`. `vite preview` is no
    check: it shows the home page for a prerendered `/about`.
-3. The same in the dev server, `npx vite`, with a cold cache (delete `node_modules/.vite` first).
+3. The same in the dev server, `npx vite`, with a cold cache (delete `node_modules/.vite` first). If it says
+   `Failed to run dependency scan`, there is an old output of the CLI in the project, and Vite reads its pages: move
+   it out.
 4. In a browser: the page hydrates (a click works), and the console is empty.
 5. If `/` is not prerendered, `dist/blog/browser/index.html` is a page without content, which the CLI does not write.
    A CDN in front of the server would show it: delete it after the build. `index.csr.html` is the same page.
