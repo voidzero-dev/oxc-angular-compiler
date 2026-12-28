@@ -1010,8 +1010,8 @@ What to know if other plugins or tools write files:
   an import of it is an error.
 - The dev server checks again when a missing file is there. A new file outside of Vite's
   root, or a new template with an extension like `.txt`, needs another edit of the
-  project. If only the declarations of a library import the file, which is no error with
-  `skipLibCheck`, it has to be an edit of the library.
+  project. If there is no error without the file, as when only the `include` of the
+  tsconfig names it, this has to be an edit of a file outside of the root.
 - If a library of the workspace deletes its output before each build
   (`rm -rf dist && tsc`), the dev server reports that it is missing, until shortly after
   it is there again.
