@@ -13,7 +13,7 @@ import { readFile, writeFile } from 'node:fs/promises'
 import { ServerResponse } from 'node:http'
 import { createRequire } from 'node:module'
 import { dirname, isAbsolute, join, posix, relative, resolve, sep } from 'node:path'
-import { pathToFileURL } from 'node:url'
+import { fileURLToPath, pathToFileURL } from 'node:url'
 
 import { createDebug } from 'obug'
 import type {
@@ -50,11 +50,12 @@ import {
   type OxcError,
 } from '#binding'
 
-import { asyncDownlevelPlugin } from './angular-async-downlevel-plugin.js'
+import { asyncDownlevelPlugin, usesZoneJs } from './angular-async-downlevel-plugin.js'
+import { bootstrapPlugin } from './angular-bootstrap-plugin.js'
 import { buildOptimizerPlugin } from './angular-build-optimizer-plugin.js'
 import { cspNoncePlugin } from './angular-csp-nonce-plugin.js'
 import { fileReplacementsPlugin } from './angular-file-replacements-plugin.js'
-import { jitCompilerPlugin, jitPlugin } from './angular-jit-plugin.js'
+import { JIT_STYLE_REGEX, jitCompilerPlugin, jitPlugin } from './angular-jit-plugin.js'
 import { angularLinkerPlugin } from './angular-linker-plugin.js'
 import {
   mayHaveDecorator,
@@ -89,6 +90,7 @@ import {
 } from './utils/dts.js'
 import { FileChanges, type MissedEvents } from './utils/file-changes.js'
 import { identitySourceMap, prependJitCompilerImport } from './utils/jit-compiler-import.js'
+import { readPackageJson } from './utils/package-json.js'
 import { pluginsPerBuild } from './utils/plugins-per-build.js'
 import { readModifiedFile } from './utils/read-file.js'
 import { RolldownStyles } from './utils/rolldown-styles.js'
@@ -471,6 +473,9 @@ export interface PluginOptions {
    *
    * Files of these packages keep their partial declarations, so the app needs
    * the JIT compiler (`@angular/compiler` loaded at runtime) to use them.
+   * `platformBrowserDynamic()`, which loads it, is not replaced by
+   * `platformBrowser()` then, nor in dev with an entry in
+   * `optimizeDeps.exclude`.
    *
    * For a third-party package, prefer `optimizeDeps.exclude`: in dev, the
    * linker also skips packages listed there, matched by their node_modules or
@@ -483,6 +488,8 @@ export interface PluginOptions {
   linkerExclude?: string[]
 }
 
+// What the plugin adds to `optimizeDeps.exclude`.
+const OPTIMIZER_EXCLUDE = ['@angular/platform-server']
 // Match all TypeScript files - we'll filter by @Component/@Directive decorator in the handler
 const ANGULAR_TS_REGEX = /\.[cm]?tsx?$/
 const NODE_MODULES_REGEX = /(?:^|[\\/])node_modules[\\/]/
@@ -787,7 +794,14 @@ interface VitestPluginContextLike {
       watcher?: VitestWatcherLike
     }
   }
+  defineCacheKeyGenerator?: DefineCacheKeyGenerator
+  /** Its name in Vitest 4.1. */
+  experimental_defineCacheKeyGenerator?: DefineCacheKeyGenerator
 }
+
+type DefineCacheKeyGenerator = (
+  generator: (file: { id: string; sourceCode: string }) => string | false,
+) => void
 
 interface VitestPluginHooks {
   configureVitest?: (context: VitestPluginContextLike) => void
@@ -820,6 +834,10 @@ export function angular(options: PluginOptions = {}): Plugin[] {
   }
   return pluginsPerBuild(() => pluginsOfBuild(options, shared))
 }
+
+// The configs with a warning of an old Angular, by what Vite resolves them from: `vite build --app`
+// does that again for each environment, and a dev server when it restarts.
+const warnedOfVersion = new WeakSet<object>()
 
 /** The plugins of `angular(options)` for one build or server, with all it knows of the project. */
 function pluginsOfBuild(options: PluginOptions, shared: SharedState): Plugin[] {
@@ -1269,7 +1287,10 @@ function pluginsOfBuild(options: PluginOptions, shared: SharedState): Plugin[] {
 
   // A `package.json` or tsconfig can change where all imports lead.
   function evictFromModuleCache(file: string): void {
-    if (JSON_REGEX.test(file)) return clearModuleCache()
+    if (JSON_REGEX.test(file)) {
+      outputKey = undefined
+      return clearModuleCache()
+    }
     moduleCacheChanges++
     moduleCache.evict(file)
   }
@@ -2306,6 +2327,7 @@ function pluginsOfBuild(options: PluginOptions, shared: SharedState): Plugin[] {
 
   /** Where `checkAngularVersion` and `checkTsconfigOptions` report to: Vite's config, or like it. */
   type CheckedConfig = Pick<ResolvedConfig, 'command'> & {
+    inlineConfig?: object
     logger?: { warn: (message: string) => void; error: (message: string) => void }
   }
 
@@ -2323,11 +2345,24 @@ function pluginsOfBuild(options: PluginOptions, shared: SharedState): Plugin[] {
   }
 
   /**
-   * Warn when the declarations of a library have a version of Angular that was
-   * not found: the linker of an app reads its defaults from it, such as OnPush.
+   * Warn when Angular is too old, and when the declarations of a library have a
+   * version of Angular that was not found: the linker of an app reads its
+   * defaults from it, such as OnPush.
    */
-  function checkAngularVersion({ command, logger = console }: CheckedConfig, root: string): void {
+  function checkAngularVersion(
+    { command, logger = console, inlineConfig = {} }: CheckedConfig,
+    root: string,
+  ): void {
     const { compilationMode, angularVersion } = pluginOptions
+    if (angularVersion && angularVersion.major < 19) {
+      if (previewOnly || warnedOfVersion.has(inlineConfig)) return
+      warnedOfVersion.add(inlineConfig)
+      const { major, minor, patch } = angularVersion
+      logger.warn(
+        `[@oxc-angular/vite] Angular ${major}.${minor}.${patch} is not supported: the plugin is for ` +
+          'Angular 19 and later. With an older version, the app may show nothing.',
+      )
+    }
     if (compilationMode !== 'partial' || command === 'serve' || angularVersion) return
     logger.warn(
       `[@oxc-angular/vite] No version of @angular/core was found in ${root}, so the library says ` +
@@ -3031,6 +3066,88 @@ function pluginsOfBuild(options: PluginOptions, shared: SharedState): Plugin[] {
   }
 
   /**
+   * What the compiler has to do in a file with the text `code`: nothing, unless `isCompiled`. It
+   * compiles a file with what it finds in others.
+   */
+  function reasonsToCompile(code: string) {
+    // Quick check for Angular decorators - avoids parsing files without them
+    // OXC handles @Component, @Directive, @NgModule, @Injectable, @Pipe, @Service.
+    // The compiler also takes one imported from `@angular/core` under another
+    // name (`@Cmp(...)`, `@ng.Component(...)`); such a file still names
+    // `@angular/core` and the decorator.
+    const hasAngularDecorator =
+      code.includes('@Component') ||
+      code.includes('@Directive') ||
+      code.includes('@NgModule') ||
+      code.includes('@Injectable') ||
+      code.includes('@Pipe') ||
+      code.includes('@Service') ||
+      (code.includes('@angular/core') &&
+        /\b(?:Component|Directive|NgModule|Injectable|Pipe|Service)\b/.test(code))
+    // ngtsc names the signals of every file it emits (its implicit signal
+    // debugName transform), so a file without a decorator is still
+    // compiled when it calls a signal API from `@angular/core` (or
+    // `httpResource` from `@angular/common`). The JIT build has no such
+    // transform.
+    const mayNameSignals =
+      !hasAngularDecorator &&
+      !pluginOptions.jit &&
+      (code.includes('@angular/core') || code.includes('@angular/common')) &&
+      SIGNAL_API_NAME_REGEX.test(code)
+    // It also reports a class that uses Angular features without a
+    // decorator (NG2007).
+    const mayMissDecorator =
+      !hasAngularDecorator &&
+      !pluginOptions.jit &&
+      (LIFECYCLE_HOOK_REGEX.test(code) ||
+        (code.includes('@angular/core') && MEMBER_DECORATOR_REGEX.test(code)))
+    // It leaves out the export of an interface or type of another file
+    // that is not written with `type`. Vite transforms each file on its
+    // own and keeps it: "MISSING_EXPORT", or an error in the browser. In
+    // JIT, only for a file that nothing else above is done to.
+    const mayExportTypes =
+      !hasAngularDecorator &&
+      EXPORT_NAME_REGEX.test(code) &&
+      IMPORT_REGEX.test(code) &&
+      (!pluginOptions.jit ||
+        ![SIGNAL_API_NAME_REGEX, LIFECYCLE_HOOK_REGEX, MEMBER_DECORATOR_REGEX].some((regex) =>
+          regex.test(code),
+        ))
+    // With `useDefineForClassFields: false`, a derived class with fields
+    // needs the constructor `tsc` writes, or an Angular class that
+    // extends it here loses its dependencies.
+    const mayInheritConstructor =
+      !hasAngularDecorator &&
+      !mayExportTypes &&
+      !!pluginOptions.jit &&
+      DERIVED_CLASS_REGEX.test(code)
+    const isCompiled =
+      hasAngularDecorator ||
+      mayNameSignals ||
+      mayMissDecorator ||
+      mayExportTypes ||
+      mayInheritConstructor
+    return { hasAngularDecorator, mayInheritConstructor, isCompiled }
+  }
+
+  // What the output of a file that `reasonsToCompile` finds nothing in depends on, besides its text.
+  let outputKey: string | undefined
+  function outputKeyForVitest(): string {
+    if (outputKey === undefined) {
+      const { resolution, transform } = appTsconfigState()
+      outputKey = JSON.stringify([
+        readPackageJson(fileURLToPath(new URL('../package.json', import.meta.url)))?.version,
+        pluginOptions.angularVersion,
+        options,
+        usesZoneJs(options.zoneless, resolvedConfig.root),
+        resolution,
+        transform,
+      ])
+    }
+    return outputKey
+  }
+
+  /**
    * Main Angular plugin for file transformation.
    */
   function angularPlugin(): Plugin & VitestPluginHooks {
@@ -3063,7 +3180,8 @@ function pluginsOfBuild(options: PluginOptions, shared: SharedState): Plugin[] {
               'rxjs',
               ...(loadsJitCompiler && !excludesCompiler ? ['@angular/compiler'] : []),
             ],
-            exclude: ['@angular/platform-server'],
+            // A copy: the hooks of other plugins may add to it.
+            exclude: [...OPTIMIZER_EXCLUDE],
           },
           ...(options.tsconfig && {
             // Vite's own option (Vite 8.3+) is what its TypeScript transform
@@ -3525,74 +3643,18 @@ function pluginsOfBuild(options: PluginOptions, shared: SharedState): Plugin[] {
 
           if (pluginOptions.compilationMode === 'partial') transformedTsIds.add(id)
 
-          // Quick check for Angular decorators - avoids parsing files without them
-          // OXC handles @Component, @Directive, @NgModule, @Injectable, @Pipe, @Service.
-          // The compiler also takes one imported from `@angular/core` under another
-          // name (`@Cmp(...)`, `@ng.Component(...)`); such a file still names
-          // `@angular/core` and the decorator.
-          const hasAngularDecorator =
-            code.includes('@Component') ||
-            code.includes('@Directive') ||
-            code.includes('@NgModule') ||
-            code.includes('@Injectable') ||
-            code.includes('@Pipe') ||
-            code.includes('@Service') ||
-            (code.includes('@angular/core') &&
-              /\b(?:Component|Directive|NgModule|Injectable|Pipe|Service)\b/.test(code))
+          const { hasAngularDecorator, mayInheritConstructor, isCompiled } = reasonsToCompile(code)
           // A class that just lost its decorator (in watch mode) keeps no Ivy metadata.
           if (!hasAngularDecorator) collectedDtsDeclarations.delete(id)
           if (viteServer && options?.ssr) {
             if (hasAngularDecorator && /\bComponent\b/.test(code)) serverComponents.add(id)
             else serverComponents.delete(id)
           }
-          // ngtsc names the signals of every file it emits (its implicit signal
-          // debugName transform), so a file without a decorator is still
-          // compiled when it calls a signal API from `@angular/core` (or
-          // `httpResource` from `@angular/common`). The JIT build has no such
-          // transform.
-          const mayNameSignals =
-            !hasAngularDecorator &&
-            !pluginOptions.jit &&
-            (code.includes('@angular/core') || code.includes('@angular/common')) &&
-            SIGNAL_API_NAME_REGEX.test(code)
-          // It also reports a class that uses Angular features without a
-          // decorator (NG2007).
-          const mayMissDecorator =
-            !hasAngularDecorator &&
-            !pluginOptions.jit &&
-            (LIFECYCLE_HOOK_REGEX.test(code) ||
-              (code.includes('@angular/core') && MEMBER_DECORATOR_REGEX.test(code)))
-          // It leaves out the export of an interface or type of another file
-          // that is not written with `type`. Vite transforms each file on its
-          // own and keeps it: "MISSING_EXPORT", or an error in the browser. In
-          // JIT, only for a file that nothing else above is done to.
-          const mayExportTypes =
-            !hasAngularDecorator &&
-            EXPORT_NAME_REGEX.test(code) &&
-            IMPORT_REGEX.test(code) &&
-            (!pluginOptions.jit ||
-              ![SIGNAL_API_NAME_REGEX, LIFECYCLE_HOOK_REGEX, MEMBER_DECORATOR_REGEX].some((regex) =>
-                regex.test(code),
-              ))
           // JIT: every app module imports the runtime compiler first (see
           // `jit`), compiled or not: `main.ts` or `app.config.ts` may import a
           // partial library before any component.
           const importsJitCompiler = loadsJitCompiler && !id.startsWith('\0')
-          // With `useDefineForClassFields: false`, a derived class with fields
-          // needs the constructor `tsc` writes, or an Angular class that
-          // extends it here loses its dependencies.
-          const mayInheritConstructor =
-            !hasAngularDecorator &&
-            !mayExportTypes &&
-            !!pluginOptions.jit &&
-            DERIVED_CLASS_REGEX.test(code)
-          if (
-            !hasAngularDecorator &&
-            !mayNameSignals &&
-            !mayMissDecorator &&
-            !mayExportTypes &&
-            !mayInheritConstructor
-          ) {
+          if (!isCompiled) {
             // Not compiled any more: it reads no other file through us.
             if (readerScriptDeps.has(id)) recordScriptDeps(id, [])
             if (importsJitCompiler)
@@ -4057,12 +4119,29 @@ function pluginsOfBuild(options: PluginOptions, shared: SharedState): Plugin[] {
           renewComponents(serversWith([normalizePath(id), ...readers], viteServer))
         }
       },
+      // Vitest can keep what it has transformed on disk (its `fsModuleCache`,
+      // by default since 5.1), by the text of each file and the config. What a
+      // file is compiled from besides, such as its template or a constant of
+      // another file, is only known afterwards: such files are not kept. The
+      // module of a style in JIT is one, too.
+      //
       // In a Vitest `test.projects` entry, the project's server does not
       // watch: only Vitest's root server does, and it does not hold this
       // plugin, so `watchChange` above never runs. Listen to that watcher,
       // and watch resources with it (see `watchFile`): it only watches its
       // own root, and a resource may lie outside it.
-      configureVitest({ vitest }: VitestPluginContextLike) {
+      configureVitest({ vitest, ...context }: VitestPluginContextLike) {
+        const defineCacheKeyGenerator =
+          context.defineCacheKeyGenerator ?? context.experimental_defineCacheKeyGenerator
+        defineCacheKeyGenerator?.(({ id, sourceCode }) => {
+          const isCompiled =
+            ANGULAR_TS_REGEX.test(id) &&
+            !NODE_MODULES_REGEX.test(id) &&
+            !isDtsFile(id) &&
+            reasonsToCompile(sourceCode).isCompiled
+          return !isCompiled && !JIT_STYLE_REGEX.test(id) && outputKeyForVitest()
+        })
+
         const watcher = vitest.vite?.watcher
         // Without projects, this plugin is on the root server already.
         if (!watcher || vitest.vite === viteServer) return
@@ -4427,16 +4506,21 @@ function pluginsOfBuild(options: PluginOptions, shared: SharedState): Plugin[] {
     return plugin
   }
 
+  const scripts = {
+    // In dev, the entry of a worker has a query.
+    include: /\.[cm]?tsx?(?:\?|$)/,
+    exclude: [NODE_MODULES_REGEX, DTS_REGEX],
+  }
   return [
     replacementsPlugin,
     angularPlugin(),
     // tsdown only wants the declarations of that pass.
-    !tsdownCjsDtsPass &&
-      nativeDecoratorsPlugin(nativeDecorators, {
-        // In dev, the entry of a worker has a query.
-        include: /\.[cm]?tsx?(?:\?|$)/,
-        exclude: [NODE_MODULES_REGEX, DTS_REGEX],
-      }),
+    !tsdownCjsDtsPass && nativeDecoratorsPlugin(nativeDecorators, scripts),
+    !pluginOptions.jit &&
+      pluginOptions.compilationMode !== 'partial' &&
+      // These libraries need the compiler that `platformBrowserDynamic` brings.
+      !options.linkerExclude?.length &&
+      bootstrapPlugin(scripts, OPTIMIZER_EXCLUDE),
     fileEventsPlugin(),
     globPlugin(),
     dtsPlugin(),

@@ -50,6 +50,69 @@ __oxc_hooks.__oxc_transform = async ({ html, url }) =>
 }
 
 /**
+ * Runs in the dev server right after zone.js, whose `Promise` takes the place of the native one in
+ * the whole process. Rolldown 1.3 (Vite 8.4) and later hands what `then` of the global `Promise`
+ * returns to its native code, which takes no object there that the native `Promise` did not make:
+ * its builds, such as the one of a new dependency, would fail with "Missing field `id`".
+ *
+ * So outside of zones, where Rolldown calls the hooks of plugins, the promises that `then`, `catch`
+ * and `finally` of zone.js return are also native ones. It makes them with the `Symbol.species`,
+ * and settles them by two fields.
+ */
+function makeZonePromisesNative(): void {
+  const { Promise: ZonePromise, Zone } = globalThis as unknown as {
+    Promise: PromiseConstructor
+    Zone: { current: { parent: unknown }; __symbol__: (name: string) => string }
+  }
+  if (Object.hasOwn(ZonePromise, Symbol.species)) return
+  const symbol = Zone.__symbol__
+  const NativePromise = (globalThis as any)[symbol('Promise')] as PromiseConstructor
+  const nativeThen = (NativePromise.prototype as any)[symbol('then')] as Promise<unknown>['then']
+  const settled = NativePromise.resolve()
+  const state = symbol('state')
+
+  function ChainedPromise(executor: (resolve: unknown, reject: unknown) => void) {
+    // The native `then` asks for it, too, and settles the promise with the executor.
+    if (executor.length) return new ZonePromise(executor)
+    let settle!: [resolve: (value: unknown) => void, reject: (reason: unknown) => void]
+    const promise = new NativePromise((...functions) => {
+      settle = functions
+    })
+    // zone.js itself reports a rejection that nothing handles.
+    void nativeThen.call(promise, undefined, () => {})
+    let value: unknown = []
+    return Object.defineProperties(Object.setPrototypeOf(promise, ZonePromise.prototype), {
+      [state]: { value: null, writable: true },
+      [symbol('value')]: {
+        get: () => value,
+        set(result) {
+          value = result
+          // `finally` sets both fields again.
+          void nativeThen.call(settled, () => settle[(promise as any)[state] ? 0 : 1](value))
+        },
+      },
+    })
+  }
+  Object.defineProperty(ZonePromise, Symbol.species, {
+    configurable: true,
+    get(this: unknown) {
+      return this === ZonePromise && !Zone.current.parent ? ChainedPromise : undefined
+    },
+  })
+}
+
+/** The JavaScript that loads what the server needs before the app, in this order, in the dev server. */
+export function devPolyfillsCode(files: string[]): string {
+  // Nothing else may run between zone.js and the function, so it is no module of its own.
+  return files
+    .map((file) => {
+      const load = `await import(${JSON.stringify(file)});\n`
+      return /^zone\.js\b/.test(file) ? `${load}(${makeZonePromisesNative.toString()})();\n` : load
+    })
+    .join('')
+}
+
+/**
  * The hosts that the engine answers: those of Vite's `server.allowedHosts`, and
  * the ones of the dev server, as in `ng serve`. Vite checks the host before that.
  */

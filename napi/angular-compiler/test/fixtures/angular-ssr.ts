@@ -43,6 +43,9 @@ const SSR = `
     }
     async handle(request) {
       const app = (this.app ??= await manifest.bootstrap())
+      // It reads the routes of the app with the base of the page.
+      const [, base] = /<base href="([^"]*)"/.exec(await manifest.assets['index.server.html'].text()) ?? []
+      if (base) decodeURIComponent(base)
       const url = new URL(request.url)
       const path = decodeURIComponent(url.pathname)
       const page = async (name) => {

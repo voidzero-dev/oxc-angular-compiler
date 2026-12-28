@@ -283,6 +283,25 @@ describe('src/server.ts in the dev server', () => {
     expect((await get(`${url}/app/api/a`)).text).toBe('api /api/a')
   })
 
+  it('fills in the variables of index.html', async () => {
+    const root = project({
+      ...FILES,
+      '.env': 'VITE_TITLE=a title',
+      'index.html': PAGE.replace(
+        '<base href="/">',
+        '<base href="%BASE_URL%"><meta content="%MODE%, %VITE_TITLE%, %DEFINED%, %OTHER%, 10%">',
+      ),
+    })
+    const { url } = await start(root, {
+      base: '/app/',
+      define: { 'import.meta.env.DEFINED': '"defined"' },
+    })
+    const page = await get(`${url}/app/sub`)
+    expect(page.status).toBe(200)
+    expect(page.text).toContain('<base href="/app/">')
+    expect(page.text).toContain('content="development, a title, defined, %OTHER%, 10%"')
+  })
+
   it('answers requests outside the base with the server', async () => {
     const files = { 'index.html': PAGE.replace('href="/"', 'href="/app/"') }
     const { url } = await start(project({ ...FILES, ...files }), { base: '/app/' })

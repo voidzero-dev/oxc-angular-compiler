@@ -140,10 +140,17 @@ describe('prerendering', () => {
     expect(html(root)).toEqual(['index.html'])
     expect(ask(root, ['/a'])).toEqual({ '/a': rendered('/a') })
 
-    // As with the option of the CLI.
+    // As with the option of the CLI. A static host would serve an index.html for `/`.
     expect(await build(root, { outputMode: 'server' })).toEqual(['Prerendered 0 static routes.'])
-    expect(html(root)).toEqual(['index.csr.html', 'index.html'])
-    expect(read(root, 'browser/index.csr.html')).toContain('ngcm=""')
+    expect(html(root)).toEqual(['index.csr.html'])
+    const client = read(root, 'browser/index.csr.html')
+    expect(client).toContain('ngcm=""')
+    // A build of the server alone finds the client's page there.
+    expect(await build(root, { build: ['ssr'], outputMode: 'server' })).toEqual([
+      'Prerendered 0 static routes.',
+    ])
+    expect(html(root)).toEqual(['index.csr.html'])
+    expect(read(root, 'browser/index.csr.html')).toBe(client)
   })
 
   it('renders on request with `prerender: false`', async () => {

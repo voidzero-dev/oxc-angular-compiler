@@ -410,6 +410,8 @@ interface PluginOptions {
   // JIT: components compiled at run time. Each app module first imports
   // @angular/compiler (resolved from Vite's root; install it in the app),
   // like the Angular CLI's polyfills for aot: false. Not in partial mode.
+  // Without it, `platformBrowserDynamic()` becomes `platformBrowser()`, as in
+  // the CLI, so that the app does not load the compiler.
   jit?: boolean
   liveReload?: boolean
   // Default: zoneless unless zone.js is installed (see below)
@@ -489,7 +491,8 @@ interface PluginOptions {
   // Packages the linker leaves partial (`ɵɵngDeclare*`), in dev and builds,
   // matched by node_modules path or nearest package.json name: they need the
   // JIT compiler (@angular/compiler at runtime). For a third-party package in
-  // dev, prefer optimizeDeps.exclude (default: none)
+  // dev, prefer optimizeDeps.exclude (default: none). With an entry in either,
+  // `platformBrowserDynamic()`, which loads that compiler, stays as it is.
   linkerExclude?: string[]
 }
 ```
@@ -581,7 +584,9 @@ it does not look for them on its first request.
   and a route with `RenderMode.Server` fails the build. The server is still
   built, since it renders the pages; do not deploy it.
 - The client's own page is also written as `index.csr.html`, the CLI's name for
-  it, since the page of `/` takes the place of `index.html`. A static site needs
+  it, since the page of `/` takes the place of `index.html`. With
+  `outputMode: 'server'` there is no `index.html` if `/` is not prerendered, as a
+  static host in front of the server would serve it. A static site needs
   it for its client-rendered routes, as the fallback page of the host. With
   `withAppShell()` a server gives the app shell for those routes, and it is the
   `index.html` of a static site that does not prerender `/`.
@@ -681,8 +686,9 @@ an `await`; packages that Node.js loads itself (external ones) stay as they are.
 
 Without `zoneless`, an app is taken to be zoneless when no `node_modules` above
 the Vite root contains `zone.js`. Set `zoneless: true` to keep `async` native in a
-zoneless app that still has zone.js installed, or `zoneless: false` to force the
-downleveling.
+zoneless app that still has zone.js installed (`npm uninstall zone.js` leaves it in
+`node_modules`, as an optional peer dependency of Angular), or `zoneless: false` to
+force the downleveling.
 
 ### Library builds (`.d.ts`)
 
@@ -1239,6 +1245,7 @@ Pre-built binaries for:
 
 - Node.js 20.19.0+ or 22.12.0+
 - Vite 8.0.0+ (for Vite plugin)
+- Angular 19 or later; the plugin warns of an older one
 
 ## Development
 

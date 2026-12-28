@@ -20,7 +20,7 @@
 
 import { randomBytes } from 'node:crypto'
 import { mkdtempSync, realpathSync, rmSync, writeFileSync } from 'node:fs'
-import { readFile, writeFile } from 'node:fs/promises'
+import { readFile, rm, writeFile } from 'node:fs/promises'
 import { createRequire } from 'node:module'
 import { tmpdir } from 'node:os'
 import { basename, dirname, join, relative, resolve } from 'node:path'
@@ -31,7 +31,12 @@ import { isRunnableDevEnvironment, normalizePath } from 'vite'
 import { usesZoneJs } from './angular-async-downlevel-plugin.js'
 import { escapeAttribute } from './angular-csp-nonce-plugin.js'
 import { hasVitestPlugin } from './angular-server-plugin.js'
-import { devAllowedHosts, devManifestCode, ssrMiddleware } from './angular-ssr-dev.js'
+import {
+  devAllowedHosts,
+  devManifestCode,
+  devPolyfillsCode,
+  ssrMiddleware,
+} from './angular-ssr-dev.js'
 import {
   addPrerendered,
   isPrerenderedPage,
@@ -670,6 +675,27 @@ function clientOutDir(config: EnvironmentConfig): string | undefined {
 }
 
 /**
+ * Fills in the `%NAME%` of index.html in the dev server, as Vite does for each page (its
+ * `htmlEnvHook`): @angular/ssr reads the routes of the app before that, with the
+ * `<base href="%BASE_URL%">` of the page.
+ */
+function fillInEnv(page: string, { env, define }: ResolvedConfig): string {
+  const values: Record<string, unknown> = { ...env }
+  for (const [key, value] of Object.entries(define ?? {})) {
+    if (!key.startsWith('import.meta.env.')) continue
+    let text = typeof value === 'string' ? value : JSON.stringify(value)
+    try {
+      const parsed: unknown = JSON.parse(text)
+      if (typeof parsed === 'string') text = parsed
+    } catch {
+      // An expression.
+    }
+    values[key.slice('import.meta.env.'.length)] = text
+  }
+  return page.replace(/%(\S+?)%/g, (match, name) => (name in values ? String(values[name]) : match))
+}
+
+/**
  * The page to embed when the client built none in this run: the client
  * outDir's index.html from an earlier run, the source index.html, or a
  * minimal page. `warning` says why the page may be wrong. `css` (with `base`,
@@ -686,17 +712,14 @@ async function fallbackPage(
   const clientDir = clientOutDir(config)
   const builtPath = clientDir && join(clientDir, 'index.html')
   if (builtPath) {
-    let page: string | undefined
-    try {
-      page = await readFile(builtPath, 'utf-8')
-      // An earlier server build prerendered `/` into it, and moved the client's page.
-      if (isPrerenderedPage(page)) {
-        page = withoutNgcm(await readFile(join(clientDir, 'index.csr.html'), 'utf-8'))
-        // That is an app shell, so the client's page is gone.
-        if (isPrerenderedPage(page)) page = undefined
-      }
-    } catch {
-      // Not built yet.
+    // Undefined: not built yet.
+    let page = await readFile(builtPath, 'utf-8').catch(() => undefined)
+    // An earlier server build prerendered `/` into it or removed it, and moved the client's page.
+    if (page === undefined || isPrerenderedPage(page)) {
+      const csrPath = join(clientDir, 'index.csr.html')
+      page = await readFile(csrPath, 'utf-8').then(withoutNgcm, () => undefined)
+      // That is an app shell, so the client's page is gone.
+      if (page !== undefined && isPrerenderedPage(page)) page = undefined
     }
     if (page !== undefined) {
       return {
@@ -1151,14 +1174,16 @@ export function ssrManifestPlugin(options: SsrManifestPluginOptions): Plugin {
           const platform =
             config.build.rolldownOptions.platform ??
             (name === 'ssr' && ssr?.target === 'webworker' ? 'browser' : 'node')
-          let code = ''
+          const files: string[] = []
           for (const file of serverPolyfills(usesZoneJs(options.zoneless, root), platform)) {
             const resolved = await this.resolve(file, entry)
             // An `external` option may name a package that is not installed.
             if (!resolved || (resolved.external && !isInstalled(file, entry))) continue
-            code += `import '${file}';\n`
+            files.push(file)
           }
-          return code
+          return devServer && isRunnableDevEnvironment(devServer.environments[name])
+            ? devPolyfillsCode(files)
+            : files.map((file) => `import '${file}';\n`).join('')
         }
         if (!id.endsWith(MANIFEST_QUERY)) return
         const baseHref = resolvedConfig.base || '/'
@@ -1177,7 +1202,7 @@ export function ssrManifestPlugin(options: SsrManifestPluginOptions): Plugin {
           this.addWatchFile(normalizePath(file))
           let page = MINIMAL_PAGE
           try {
-            page = await readFile(file, 'utf-8')
+            page = fillInEnv(await readFile(file, 'utf-8'), resolvedConfig)
           } catch {
             warn(
               `no index.html found at ${file}; rendering into a minimal page with no app scripts.`,
@@ -1317,6 +1342,10 @@ export function ssrManifestPlugin(options: SsrManifestPluginOptions): Plugin {
           await writePages(clientDir, [{ file: 'index.csr.html', content: csrPage(page) }])
         }
         await writePages(clientDir, pages)
+        // A static host in front of the server would serve the page that is not rendered.
+        if (outputMode === 'server' && !pages.some(({ file }) => file === 'index.html')) {
+          await rm(join(clientDir, 'index.html'), { force: true })
+        }
       },
     },
 
