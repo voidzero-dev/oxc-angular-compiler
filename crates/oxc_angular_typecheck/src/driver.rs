@@ -54,6 +54,10 @@ pub struct DriverOptions {
     pub angular_version: Option<AngularVersion>,
     /// Takes a stylesheet that is not there as an empty one, for a project whose build makes them.
     pub allow_missing_styles: bool,
+    /// Pairs of a file and one that takes its place wherever something imports it, as with the
+    /// `fileReplacements` of the Angular CLI. Both have absolute paths. The first one is still checked
+    /// if the tsconfig has it.
+    pub file_replacements: Vec<(String, String)>,
     /// Whether the templates are compiled in the browser. Then only the errors of TypeScript are
     /// reported, as the Angular CLI does with `aot: false`.
     pub is_jit: bool,
@@ -66,6 +70,7 @@ impl DriverOptions {
     /// Adds to a configuration what its tsconfig does not say.
     fn complete(&self, config: &mut Config) {
         config.set_angular_version(self.angular_version);
+        config.file_replacements.clone_from(&self.file_replacements);
         config.is_jit = self.is_jit;
         if self.is_jit {
             // Nobody reads the others.

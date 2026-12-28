@@ -10,8 +10,10 @@
 
 use std::sync::Arc;
 
+use rustc_hash::FxHashMap;
 use tsrs_compiler::CreateModuleResolver;
-use tsrs_core::{CompilerOptions, P, ResolutionMode};
+use tsrs_core::tspath::{self, ComparePathsOptions};
+use tsrs_core::{CompilerOptions, P, ResolutionMode, alloc_str};
 use tsrs_module::{
     DefaultResolver, DiagAndArgs, ResolutionData, ResolutionHost, ResolvedModule,
     ResolvedModuleBuilder, ResolvedProjectReference, ResolvedTypeReferenceDirective, Resolver,
@@ -37,9 +39,69 @@ impl ResolutionHost for References {
     }
 }
 
+/// The `fileReplacements` of the Angular CLI (`augmentHostWithReplacements`): an import that leads to
+/// the one file leads to the other one.
+///
+/// The one who names them can call a file by another path than the program does: that of a link, or
+/// one in another case.
+struct Replacements {
+    fs: Arc<dyn FS>,
+    /// Both files, by the real path of the one that is replaced.
+    files: FxHashMap<String, (String, String)>,
+}
+
+impl Replacements {
+    fn new(files: &[(String, String)], fs: &Arc<dyn FS>) -> Self {
+        let files = files.iter().map(|(from, to)| {
+            (real_path(from, &**fs), (tspath::normalize_path(from), tspath::normalize_path(to)))
+        });
+        Self { files: files.collect(), fs: Arc::clone(fs) }
+    }
+
+    /// The path of the file that takes the place of another one.
+    fn find(&self, path: &str) -> Option<String> {
+        let (from, to) = self.files.get(&real_path(path, &*self.fs))?;
+        if path == from {
+            return Some(to.clone());
+        }
+        // The program can have that one too, by a path that begins like this one.
+        let directory = tspath::get_directory_path(from);
+        let options = ComparePathsOptions {
+            use_case_sensitive_file_names: self.fs.use_case_sensitive_file_names(),
+            current_directory: String::new(),
+        };
+        let way = tspath::get_relative_path_from_directory(&directory, to, &options);
+        let other = tspath::resolve_path(&tspath::get_directory_path(path), &[&way]);
+        let is_same = real_path(&other, &*self.fs) == real_path(to, &*self.fs);
+        Some(if is_same { other } else { to.clone() })
+    }
+
+    fn apply(&self, module: P<ResolvedModule>) -> P<ResolvedModule> {
+        let Some(path) = self.find(module.resolved_file_name) else { return module };
+        // An import has to lead elsewhere as soon as the file is there, or no longer.
+        let module = if self.fs.file_exists(&path) {
+            ResolvedModuleBuilder {
+                resolved_file_name: alloc_str(&path),
+                extension: tspath::try_get_extension_from_path(&path),
+                is_external_library_import: path.contains("/node_modules/"),
+                ..ResolvedModuleBuilder::default()
+            }
+        } else {
+            ResolvedModuleBuilder::default()
+        };
+        P::new(module.finish())
+    }
+}
+
+/// What all paths of a file have in common.
+fn real_path(path: &str, fs: &dyn FS) -> String {
+    tspath::get_canonical_file_name(&fs.realpath(path), fs.use_case_sensitive_file_names())
+}
+
 /// A resolver that is not told the modes of the imports.
 struct WithoutModes {
     imports: DefaultResolver<'static>,
+    replacements: Option<Replacements>,
     /// See [`References`].
     references: Option<DefaultResolver<'static>>,
 }
@@ -79,7 +141,9 @@ impl Resolver for WithoutModes {
         let mode = ResolutionMode::NONE;
         let (module, trace) =
             self.imports.resolve_module_name(name, containing_file, mode, redirect)?;
-        Ok((without_reasons(module), trace))
+        let module = without_reasons(module);
+        let replacements = self.replacements.as_ref().filter(|_| module.is_resolved());
+        Ok((replacements.map_or(module, |replacements| replacements.apply(module)), trace))
     }
 
     fn resolve_module_name_from_directory(
@@ -108,8 +172,13 @@ impl Resolver for WithoutModes {
     }
 }
 
-/// The resolver for the option of the same name of a program.
-pub(crate) fn create_module_resolver(references: Option<References>) -> CreateModuleResolver {
+/// The resolver for the option of the same name of a program. `replacements` are pairs of a file and
+/// the one that takes its place.
+pub(crate) fn create_module_resolver(
+    references: Option<References>,
+    replacements: Vec<(String, String)>,
+    files: Arc<dyn FS>,
+) -> CreateModuleResolver {
     Arc::new(move |options| {
         // The memory is that of the program, which is made here.
         let references = references.clone().map(|references| {
@@ -117,6 +186,8 @@ pub(crate) fn create_module_resolver(references: Option<References>) -> CreateMo
             new_resolver(ResolverOptions::new(P::new(references).get(), options))
         });
         let imports = new_resolver(options).with_shared_paths();
-        Box::new(WithoutModes { imports, references })
+        let replacements =
+            (!replacements.is_empty()).then(|| Replacements::new(&replacements, &files));
+        Box::new(WithoutModes { imports, replacements, references })
     })
 }

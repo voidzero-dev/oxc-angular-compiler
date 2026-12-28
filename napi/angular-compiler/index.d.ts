@@ -45,7 +45,7 @@ export declare class ModuleCache {
 export declare class TypeChecker {
   /**
    * Remembers what to check. Nothing is read before the first check. Throws if a path of `files`
-   * is not absolute.
+   * or `fileReplacements` is not absolute.
    */
   constructor(options?: TypeCheckOptions | undefined | null)
   /**
@@ -1879,6 +1879,12 @@ export interface TypeCheckOptions {
   checkers?: number
   /** Texts to use instead of those on the disk, by the absolute path of the file. */
   files?: Record<string, string>
+  /**
+   * The `fileReplacements` of the Angular CLI: absolute paths of files by those of the ones that
+   * they replace. An import that leads to the one leads to the other. A file that is replaced is
+   * still checked if the tsconfig has it.
+   */
+  fileReplacements?: Record<string, string>
   /**
    * Whether templates are compiled in the browser. Then there are only the errors of TypeScript, as
    * in the Angular CLI with `aot: false`. Default: `false`.

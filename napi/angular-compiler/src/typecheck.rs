@@ -42,6 +42,10 @@ pub struct TypeCheckOptions {
     pub checkers: Option<u32>,
     /// Texts to use instead of those on the disk, by the absolute path of the file.
     pub files: Option<IndexMap<String, String>>,
+    /// The `fileReplacements` of the Angular CLI: absolute paths of files by those of the ones that
+    /// they replace. An import that leads to the one leads to the other. A file that is replaced is
+    /// still checked if the tsconfig has it.
+    pub file_replacements: Option<IndexMap<String, String>>,
     /// Whether templates are compiled in the browser. Then there are only the errors of TypeScript, as
     /// in the Angular CLI with `aot: false`. Default: `false`.
     pub jit: Option<bool>,
@@ -243,6 +247,7 @@ struct Settings {
     current_directory: String,
     checkers: Option<usize>,
     angular_version: Option<oxc_angular_compiler::AngularVersion>,
+    file_replacements: Vec<(String, String)>,
     is_jit: bool,
 }
 
@@ -330,6 +335,7 @@ impl Settings {
         let options = DriverOptions {
             checkers: self.checkers.or(checkers),
             angular_version: self.angular_version,
+            file_replacements: self.file_replacements.clone(),
             is_jit: self.is_jit,
             command_line,
             ..DriverOptions::default()
@@ -386,10 +392,12 @@ impl Task for CheckTask {
 #[napi]
 impl TypeChecker {
     /// Remembers what to check. Nothing is read before the first check. Throws if a path of `files`
-    /// is not absolute.
+    /// or `fileReplacements` is not absolute.
     #[napi(constructor)]
     pub fn new(options: Option<TypeCheckOptions>) -> napi::Result<Self> {
         let options = options.unwrap_or_default();
+        let replacements = options.file_replacements.into_iter().flatten();
+        let replacements = replacements.map(|(from, to)| Ok((absolute(from)?, absolute(to)?)));
         let settings = Settings {
             tsconfig: options.tsconfig,
             arguments: options.args.unwrap_or_default(),
@@ -398,6 +406,7 @@ impl TypeChecker {
                 .map_or_else(current_directory, with_slashes),
             checkers: options.checkers.map(|count| count as usize),
             angular_version: options.angular_version.map(Into::into),
+            file_replacements: replacements.collect::<napi::Result<_>>()?,
             is_jit: options.jit == Some(true),
         };
         let changes = Changes { texts: texts(options.files)?, ..Changes::default() };

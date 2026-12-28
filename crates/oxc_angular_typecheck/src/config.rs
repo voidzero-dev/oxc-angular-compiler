@@ -132,7 +132,8 @@ pub struct Config {
     package_directory: Option<String>,
     /// See [`Self::toggle_change`].
     toggled: Vec<Change>,
-    /// See [`DriverOptions`](crate::driver::DriverOptions).
+    /// See [`DriverOptions`](crate::driver::DriverOptions), as the next one.
+    pub(crate) file_replacements: Vec<(String, String)>,
     pub(crate) is_jit: bool,
     /// The directory that relative paths start at.
     pub(crate) current_directory: String,
@@ -261,6 +262,7 @@ impl Config {
             given_root_dir,
             package_directory,
             toggled: Vec::new(),
+            file_replacements: Vec::new(),
             is_jit: false,
             current_directory: host.current_directory,
             region,

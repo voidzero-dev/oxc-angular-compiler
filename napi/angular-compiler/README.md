@@ -1039,6 +1039,11 @@ error in a template file is in that file.
 packages in `node_modules`, but with those of the workspace. A new file can change the
 result too.
 
+Two options are for projects of the Angular CLI. `fileReplacements` maps the absolute
+paths of files to those of the ones that take their place, whose types count wherever
+the files are imported. `jit: true` is `aot: false`: only the errors of TypeScript are
+reported.
+
 `TypeChecker` of `@oxc-angular/vite/api` is the same without the process. Use it in
 a process that does nothing else: a crash of the type checker cannot be caught.
 

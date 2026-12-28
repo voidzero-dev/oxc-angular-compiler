@@ -72,7 +72,7 @@ export class TypeCheckProcess {
   #nextId = 0
 
   /**
-   * Throws if a path of `files` is not absolute.
+   * Throws if a path of `files` or `fileReplacements` is not absolute.
    *
    * @param options what to check
    * @param output what the results have in them
@@ -80,6 +80,7 @@ export class TypeCheckProcess {
    */
   constructor(options: TypeCheckOptions = {}, output?: TypeCheckOutput, script?: URL) {
     checkPaths(Object.keys(options.files ?? {}))
+    checkPaths(Object.entries(options.fileReplacements ?? {}).flat())
     this.#options = options
     this.#output = output
     this.#setFiles(options.files)

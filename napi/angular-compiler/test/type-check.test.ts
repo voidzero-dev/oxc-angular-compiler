@@ -164,6 +164,25 @@ describe('TypeChecker', () => {
     expect(known.sort()).toEqual([path('base.json'), path('package.json'), tsconfig])
   })
 
+  it('puts files in the place of others, as the Angular CLI does', async () => {
+    const project = createProject({
+      'src/env.ts': "export const env = { name: 'dev' }\n",
+      'src/env.prod.ts': 'export const env = { level: 1 }\n',
+      'src/a.ts': "import { env } from './env'\nexport const a: number = env.level\n",
+    })
+    const { path, tsconfig } = project
+    const options = { tsconfig, angularVersion }
+    const codes = async (checker: TypeChecker) =>
+      (await checker.check()).diagnostics.map(({ code }) => code)
+    expect(await codes(new TypeChecker(options))).toEqual(['TS2339'])
+    const fileReplacements = { [path('src/env.ts')]: path('src/env.prod.ts') }
+    const checker = new TypeChecker({ ...options, fileReplacements })
+    expect(await codes(checker)).toEqual([])
+    project.edit('src/env.prod.ts', '1', "'1'")
+    checker.update({ changed: [path('src/env.prod.ts')] })
+    expect(await codes(checker)).toEqual(['TS2322'])
+  })
+
   it('has only the errors of TypeScript with `jit`', async () => {
     const { write, tsconfig } = createProject({
       'src/app.html': '<app-user [name]="count" />',
@@ -281,6 +300,7 @@ describe('TypeChecker', () => {
       ['', () => checker.update({ changed: [''] })],
       ['./app.html', () => checker.update({ files: { './app.html': '{{ missing }}' } })],
       ['app.ts', () => new TypeChecker({ ...options, files: { 'app.ts': '' } })],
+      ['a.ts', () => new TypeChecker({ ...options, fileReplacements: { 'a.ts': '/b.ts' } })],
     ] as const
     for (const [path, run] of wrong) {
       expect(run).toThrow(`The path ${JSON.stringify(path)} is not absolute.`)

@@ -356,7 +356,8 @@ struct ProgramConfig {
     reference_options: Option<CompilerOptions>,
     /// See [`Config::typescript_version`].
     typescript_version: TypeScriptVersion,
-    /// See [`DriverOptions`](crate::driver::DriverOptions).
+    /// See [`DriverOptions`](crate::driver::DriverOptions), as the next one.
+    file_replacements: Vec<(String, String)>,
     is_jit: bool,
     /// What `command_line` points to.
     _region: Region,
@@ -376,6 +377,7 @@ impl ProgramConfig {
             given_root_dir,
             installed_typescript: typescript,
             reference_options,
+            file_replacements,
             is_jit,
             ..
         } = config;
@@ -401,6 +403,7 @@ impl ProgramConfig {
             typescript,
             reference_options,
             typescript_version,
+            file_replacements,
             is_jit,
             _region: region,
         }
@@ -1028,7 +1031,7 @@ impl Build {
             options: options.clone(),
             current_directory: config.current_directory.clone(),
         });
-        let ProgramConfig { command_line, options, interop, .. } = config;
+        let ProgramConfig { command_line, options, interop, file_replacements, .. } = config;
         // Not a scratch region: the command line fills parts of itself when they are asked for.
         let command_line_region = Region::new(64 << 10);
         let config = {
@@ -1046,7 +1049,8 @@ impl Build {
         options.checker_regions = true;
         // All that is kept of a diagnostic is copied.
         options.checker_diagnostic_regions = true;
-        options.create_module_resolver = Some(create_module_resolver(references));
+        options.create_module_resolver =
+            Some(create_module_resolver(references, file_replacements.clone(), Arc::clone(files)));
         let regions = Arc::new(ProgramRegions::default());
         options.regions = Some(Arc::clone(&regions));
         let program = tsrs_compiler::new_program(&Context::default(), options)
