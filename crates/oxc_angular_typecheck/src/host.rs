@@ -83,9 +83,10 @@ impl Host for ProgramHost {
             .into_iter()
             .find_map(|mode| program.get_resolved_module(file, specifier, mode))
             .filter(|resolved| resolved.is_resolved())
-            .map(|resolved| resolved.resolved_file_name.to_string())
-            // JavaScript without types can be found, but be no file of the program.
-            .filter(|name| program.get_source_file(name).is_some())
+            // JavaScript without types can be found, but be no file of the program. That can have the
+            // file by another name than the import or the link of a package leads to.
+            .and_then(|resolved| program.get_source_file(resolved.resolved_file_name))
+            .map(|file| file.file_name().to_string())
     }
 
     fn global(&self, name: &str) -> Option<GlobalValue> {

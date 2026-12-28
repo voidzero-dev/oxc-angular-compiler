@@ -157,16 +157,27 @@ impl Project {
         format!("{}/{name}", self.directory)
     }
 
+    /// The path of a file or a directory as the disk has it, or would have if it was there.
+    fn place(&self, path: &str) -> String {
+        let files = &self.disk.files;
+        if files.stat(path).is_some() {
+            return files.realpath(path);
+        }
+        let (directory, name) = path.rsplit_once('/').unwrap();
+        format!("{}/{name}", self.place(directory))
+    }
+
     fn write(&self, name: &str, text: &str) {
-        self.disk.files.write_file(&self.path(name), text).unwrap();
+        self.disk.files.write_file(&self.place(&self.path(name)), text).unwrap();
     }
 
     /// Gives a file or a directory another name.
     fn rename(&self, from: &str, to: &str) {
-        let (from, to) = (self.path(from), self.path(to));
+        let from = self.place(&self.path(from));
         let files = &self.disk.files;
         let known = files.fsys().entries();
         files.remove(&from).unwrap();
+        let to = self.place(&self.path(to));
         for (path, file) in known {
             let rest = path.strip_prefix(&from).filter(|it| it.is_empty() || it.starts_with('/'));
             if let Some(rest) = rest.filter(|_| file.mode.is_regular()) {
@@ -271,5 +282,67 @@ fn keeps_the_type_check_file_of_a_renamed_file() {
         let changed = ["src/user.ts", "src/User.ts", "src/main.ts", "src/more.ts"];
         let found = project.follow("another name", &changed);
         expect_codes(&found, &["TS2339", "User.ngtypecheck.ts"], &["TS6053", "TS1261"]);
+    }
+}
+
+/// A file is one for the project too if `include` and the link of its package lead to it by two names.
+#[test]
+fn knows_a_file_with_two_names_once() {
+    let tsconfig = TSCONFIG.replace(r#"["src"]"#, r#"["libs", "src"]"#);
+    let main = main_with("lib");
+    let files = [
+        ("tsconfig.json", &*tsconfig),
+        ("src/main.ts", &main),
+        ("libs/lib/package.json", r#"{ "name": "lib", "types": "index.ts" }"#),
+        ("libs/lib/index.ts", "export * from './user';\n"),
+        ("libs/lib/user.ts", USER),
+        ("libs/lib/other.ts", &USER.replace("User", "Other").replace("app-user", "app-other")),
+    ];
+    let mut project = Project::new(System::Windows, &files, &[("node_modules/lib", "libs/lib")]);
+    project.directory = "c:/Work/App".to_string();
+    expect_codes(&project.follow("nothing", &[]), &["TS2322"], &["TS1149"]);
+    project.write("libs/lib/index.ts", "export * from './user';\nexport * from './other';\n");
+    project.write("src/main.ts", &main.replace("User", "Other").replace("app-user", "app-other"));
+    let found = project.follow("another export", &["libs/lib/index.ts", "src/main.ts"]);
+    expect_codes(&found, &["TS2322"], &["NG1010", "TS2305"]);
+}
+
+/// TypeScript can be told that it does no harm to write the name of a file in another case.
+#[test]
+fn follows_an_import_in_another_case() {
+    let options = r#""forceConsistentCasingInFileNames": false, "strict": true"#;
+    let tsconfig = TSCONFIG.replace(r#""strict": true"#, options);
+    let user = |input: &str| {
+        format!(
+            "import {{ Component, input }} from '@angular/core';
+@Component({{ selector: 'app-user', standalone: false, template: '<app-user />' }})
+export class User {{ readonly {input} = input<string>(); }}
+"
+        )
+    };
+    let main = main_with("./module").replace("User", "UserModule");
+    // `include` or the import can be the first one that names the file.
+    for (name, import) in [("a-user", "A-user"), ("z-user", "Z-user")] {
+        let file = format!("src/{name}.ts");
+        let module = format!(
+            "import {{ NgModule }} from '@angular/core';
+import {{ User }} from './{import}';
+@NgModule({{ declarations: [User], exports: [User] }})
+export class UserModule {{}}
+"
+        );
+        let files = [
+            ("tsconfig.json", &*tsconfig),
+            ("src/main.ts", &main),
+            ("src/module.ts", &module),
+            (&file, &user("name")),
+        ];
+        for system in SYSTEMS {
+            let mut project = Project::new(system, &files, &[]);
+            expect_codes(&project.follow("nothing", &[]), &["TS2322"], &["TS1261", "NG8001"]);
+            project.write(&file, &user("title"));
+            let found = project.follow("another input", &[&file]);
+            expect_codes(&found, &["NG8002"], &["TS2322", "NG8001"]);
+        }
     }
 }

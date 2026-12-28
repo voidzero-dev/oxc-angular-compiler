@@ -2097,6 +2097,59 @@ export class Part {}
     expect_codes(&found, &["TS2339"], &["TS6059", "TS6307"]);
 }
 
+/// TypeScript takes the files of two packages with the same name and version for one, so that a class
+/// of theirs is one, too.
+#[test]
+fn knows_a_package_in_two_places_once() {
+    let package = |name: &str| {
+        format!(r#"{{ "name": "{name}", "version": "1.0.0", "types": "index.d.ts" }}"#)
+    };
+    let part = |input: &str| {
+        format!(
+            "import * as i0 from '@angular/core';
+export declare class Part {{
+  {input}: string;
+  static ɵcmp: i0.ɵɵComponentDeclaration<Part, 'lib-part', never, {{ {input}: '{input}' }}, {{}}, never, never, true>;
+}}
+"
+        )
+    };
+    let main = "import { Component } from '@angular/core';
+import { Part } from 'part';
+import { PartModule } from 'other';
+@Component({ selector: 'app-main', imports: [PartModule, Part], template: '<lib-part [name]=\"1\" />' })
+export class Main {}
+";
+    let other = "import * as i0 from '@angular/core';
+import { Part } from 'part';
+export declare class PartModule {
+  static ɵmod: i0.ɵɵNgModuleDeclaration<PartModule, never, [typeof Part], [typeof Part]>;
+}
+";
+    let copies =
+        ["node_modules/part/index.d.ts", "node_modules/other/node_modules/part/index.d.ts"];
+    let mut watched = Watched::new(
+        "copies",
+        &[
+            ("tsconfig.json", &tsconfig_with_packages()),
+            ("src/main.ts", main),
+            ("node_modules/part/package.json", &package("part")),
+            (copies[0], &part("name")),
+            ("node_modules/other/package.json", &package("other")),
+            ("node_modules/other/index.d.ts", other),
+            ("node_modules/other/node_modules/part/package.json", &package("part")),
+            (copies[1], &part("name")),
+        ],
+    );
+    let found = watched.follow("one component", &[]);
+    assert_eq!(found.matches("TS2322").count(), 1, "{found}");
+    expect_codes(&found, &[], &["NG8023"]);
+    for copy in copies {
+        watched.write(copy, part("title"));
+    }
+    expect_codes(&watched.follow("another input", &copies), &["NG8002"], &["TS2322", "NG8023"]);
+}
+
 /// The type-check file has the same name for both.
 #[test]
 fn follows_a_source_with_another_extension() {
