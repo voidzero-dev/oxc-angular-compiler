@@ -190,11 +190,7 @@ impl Overlay {
         while let Some((directory, name)) = split(path) {
             let key = self.key(directory);
             let Some(entry) = files.directories.get_mut(&key) else { break };
-            if is_file {
-                entry.files.remove(name)
-            } else {
-                entry.directories.remove(name)
-            };
+            self.remove_name(if is_file { &mut entry.files } else { &mut entry.directories }, name);
             if !entry.files.is_empty() || !entry.directories.is_empty() {
                 break;
             }
@@ -203,6 +199,14 @@ impl Overlay {
             is_file = false;
         }
         true
+    }
+
+    /// Removes a name of a directory, which can have it in another case.
+    fn remove_name(&self, names: &mut BTreeSet<String>, name: &str) {
+        if !names.remove(name) && !self.case_sensitive {
+            let key = self.key(name);
+            names.retain(|known| self.key(known) != key);
+        }
     }
 
     /// The text of an in-memory file.
@@ -369,6 +373,30 @@ mod tests {
         assert_eq!(after.directories.len(), before.directories.len() + 1);
         assert!(after.directories.is_sorted());
         assert_eq!(fs.get_accessible_entries(&format!("{directory}/drafts/a")).files, ["b.ts"]);
+    }
+
+    #[test]
+    fn removes_files_by_their_names_in_another_case() {
+        let disk = tsrs_vfs::vfstest::from_map([("/Users/me/a.ts", "")], false);
+        let overlay = Overlay::on(Box::leak(Box::new(disk)));
+        let fs = OverlayFs(std::sync::Arc::clone(&overlay));
+        let list = |path| {
+            let entries = fs.get_accessible_entries(path);
+            [entries.files, entries.directories].concat()
+        };
+        overlay.set("/Users/me/New/B.ts", "");
+        overlay.set("/users/me/new/b.ts", "1");
+        assert_eq!(
+            (list("/Users/me"), list("/Users/me/new")),
+            (vec!["a.ts".into(), "New".into()], vec!["B.ts".into()])
+        );
+        assert!(overlay.remove("/users/ME/new/b.TS"));
+        assert_eq!((list("/Users/me"), list("/Users/me/new")), (vec!["a.ts".into()], vec![]));
+        // A text of a file of the disk has no name of its own.
+        overlay.set("/Users/me/A.ts", "");
+        assert_eq!(list("/Users/me"), ["a.ts"]);
+        assert!(overlay.remove("/Users/me/a.ts"));
+        assert_eq!(list("/Users/me"), ["a.ts"]);
     }
 
     #[test]
