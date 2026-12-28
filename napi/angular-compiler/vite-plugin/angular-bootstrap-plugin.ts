@@ -1,5 +1,6 @@
 import type { Environment, Plugin, ResolvedConfig } from 'vite'
 
+import { hasVitestPlugin } from './angular-server-plugin.js'
 import { identitySourceMap } from './utils/jit-compiler-import.js'
 
 const DYNAMIC = 'platformBrowserDynamic'
@@ -21,13 +22,15 @@ interface Node {
  *
  * The CLI links every library. The dev server leaves those in `optimizeDeps.exclude` partial, and
  * they need the compiler, so the calls stay with an entry there that is not of the plugin itself
- * (`ownExclude`).
+ * (`ownExclude`). In Vitest, Node.js loads all libraries as they are. A test may have its platform
+ * already, so the calls are replaced there, but the package is still loaded for its compiler.
  */
 export function bootstrapPlugin(
   id: { include: RegExp; exclude: RegExp[] },
   ownExclude: readonly string[],
 ): Plugin {
   let resolvedConfig: ResolvedConfig | undefined
+  let isTest = false
   const mayServePartialLibraries = (environment: Environment | undefined): boolean => {
     if (environment?.mode === 'build') return false
     // Only the scan has no environment. It gets this plugin from the options of the client.
@@ -65,15 +68,23 @@ export function bootstrapPlugin(
         visit(this.parse(code, { lang: /\.tsx(?:\?|$)/.test(file) ? 'tsx' : 'ts', astType: 'ts' }))
         if (result === code) return
 
-        // With `verbatimModuleSyntax`, an import that nothing uses would stay.
+        const blank = (start: number, end: number) => code.slice(start, end).replace(/\S/g, ' ')
+        // With `verbatimModuleSyntax`, an import that nothing uses would stay. Without it, none
+        // would, but Vitest needs the package.
         for (const node of imports) {
           const specifiers = node.specifiers as { local: Node; importKind?: string }[]
           if (
             specifiers.some(({ local }) => local.name === DYNAMIC) &&
             specifiers.every((it) => it.importKind === 'type' || !names.has(it.local.name))
           ) {
-            // The `;` ends the statement before it, which may have none.
-            replace(node, `;${code.slice(node.start + 1, node.end).replace(/\S/g, ' ')}`)
+            const { start } = node.source as Node
+            replace(
+              node,
+              isTest
+                ? `import${blank(node.start + 'import'.length, start)}${code.slice(start, node.end)}`
+                : // The `;` ends the statement before it, which may have none.
+                  `;${blank(node.start + 1, node.end)}`,
+            )
           }
         }
         return {
@@ -89,6 +100,7 @@ export function bootstrapPlugin(
     config: () => ({ optimizeDeps: { rolldownOptions: { plugins: [plugin] } } }),
     configResolved(config) {
       resolvedConfig = config
+      isTest = hasVitestPlugin(config.plugins)
     },
   }
 }

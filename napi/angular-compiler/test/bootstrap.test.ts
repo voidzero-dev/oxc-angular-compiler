@@ -19,6 +19,7 @@ import { pathToFileURL } from 'node:url'
 
 import { build, createServer, type DevEnvironment, type InlineConfig, type Rolldown } from 'vite'
 import { afterAll, describe, expect, it } from 'vitest'
+import { startVitest } from 'vitest/node'
 
 import { angular, type PluginOptions } from '../vite-plugin/index.js'
 
@@ -187,6 +188,43 @@ export var app: unknown`,
     },
     60_000,
   )
+
+  it('is replaced in Vitest, but its package loaded, for libraries that need the compiler', async () => {
+    const root = project(
+      `import {
+  platformBrowserDynamic,
+} from '${DYNAMIC}';
+import { library } from 'library';
+export const app = [library, platformBrowserDynamic().bootstrapModule(class A {})[0]];`,
+      {
+        'src/main.check.ts': `import { app } from './main';
+it('starts', ({ task }) => void (task.meta.app = app));`,
+        [`node_modules/${DYNAMIC}/index.js`]:
+          'globalThis.hasCompiler = true;\nexport const platformBrowserDynamic = undefined;\n',
+        'node_modules/library/package.json': JSON.stringify({ type: 'module', main: 'index.js' }),
+        'node_modules/library/index.js':
+          "export const library = globalThis.hasCompiler ? 'compiled' : 'partial';\n",
+      },
+    )
+    const vitest = await startVitest(
+      'test',
+      [],
+      {
+        root,
+        config: false,
+        include: ['src/*.check.ts'],
+        globals: true,
+        watch: false,
+        reporters: [],
+      },
+      { plugins: [angular({ workspaceRoot: root })] },
+    )
+    const [file] = vitest.state.getFiles()
+    await vitest.close()
+    const errors = [file, ...file.tasks].flatMap((task) => task.result?.errors ?? [])
+    expect(errors.map(({ message }) => message)).toEqual([])
+    expect(file.tasks[0].meta).toMatchObject({ app: ['compiled', 'browser'] })
+  }, 60_000)
 
   it.each([
     [
