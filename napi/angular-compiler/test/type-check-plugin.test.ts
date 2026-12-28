@@ -672,6 +672,7 @@ describe('build that watches', () => {
     ['Vite', { outDir: 'dist' }],
     ['Vite', { outDir: 'other' }],
     ['Vite', { outDir: '.', emptyOutDir: false }],
+    ['Vite', { outDir: 'src', emptyOutDir: false }],
     ['Rolldown', { dir: 'dist' }],
     ['Rolldown', { file: 'dist/app.js' }],
     ['Rolldown', { file: 'app.js' }],
@@ -703,6 +704,24 @@ describe('build that watches', () => {
     await follow(watcher as Rolldown.RolldownWatcher).ends()
     const sources = files.filter((file) => /\/(?:src|dist)\//.test(file)).sort()
     expect(sources).toEqual(['src/app.html', 'src/app.ts', 'src/types.ts'].map(project.path))
+  })
+
+  it.each([
+    // The output directory has the tsconfig, but not the sources.
+    [
+      'config/tsconfig.json',
+      ['config/tsconfig.json', 'src/app.html', 'src/app.ts', 'tsconfig.json'],
+    ],
+  ])('watches the files of the project of %s', async (tsconfig, expected) => {
+    const project = createProject({
+      'config/tsconfig.json': '{ "extends": "../tsconfig.json", "include": ["../src"] }',
+    })
+    const { config } = buildConfig(project)
+    const { files, plugins } = createSpy(project, { tsconfig: project.path(tsconfig) })
+    const output = { outDir: 'config', emptyOutDir: false, watch: FIRST_ROUND }
+    const watcher = await build({ ...config, plugins, build: { ...config.build, ...output } })
+    await follow(watcher as Rolldown.RolldownWatcher).ends()
+    expect(files.sort()).toEqual(expected.map(project.path))
   })
 
   // tsdown empties its output before each build.

@@ -79,6 +79,8 @@ interface WatchedProject {
   checker: Promise<TypeCheckProcess>
   /** The output directories of each of the builds. */
   builds: Map<object, string[]>
+  /** The tsconfig and the entries of the builds, which can be in an output directory too. */
+  sources: Set<string>
 }
 const watched = new Map<string, WatchedProject>()
 
@@ -121,7 +123,7 @@ export function typeCheckPlugin(getOptions: () => TypeCheckOptions): Plugin {
       // After the plugins that generate sources here.
       order: 'post',
       sequential: true,
-      handler({ cwd }) {
+      handler({ cwd, input }) {
         // The build of the app checks the code of its workers.
         if (config?.isWorker) return
         if (config?.command === 'serve') {
@@ -137,6 +139,7 @@ export function typeCheckPlugin(getOptions: () => TypeCheckOptions): Plugin {
             build,
             [...outputs].map((directory) => resolve(cwd, directory)),
           )
+          for (const entry of Object.values(input)) project.sources.add(resolve(cwd, entry))
           // If nothing changed since the last check, it is that one.
           result = project.checker.then((checker) => checker.check())
         } else {
@@ -162,7 +165,7 @@ export function typeCheckPlugin(getOptions: () => TypeCheckOptions): Plugin {
       }
       if (outcome instanceof Error) return fail(outcome.message)
       // Rolldown does not know the files that only have types.
-      for (const file of project ? filesToWatch(outcome, project, options) : []) {
+      for (const file of project ? filesToWatch(outcome, project) : []) {
         this.addWatchFile(file)
       }
       const problem = problemOf(outcome, options)
@@ -273,25 +276,23 @@ function watchProject(options: TypeCheckOptions): WatchedProject {
   const key = JSON.stringify(options)
   let project = watched.get(key)
   if (!project) {
-    project = { key, checker: open(options, BUILD_OUTPUT), builds: new Map() }
+    const checker = open(options, BUILD_OUTPUT)
+    project = { key, checker, builds: new Map(), sources: new Set([options.tsconfig!]) }
     watched.set(key, project)
   }
   return project
 }
 
 /** The files of a result, without what the builds write: that would start them again and again. */
-function filesToWatch(
-  { files }: TypeCheckResult,
-  { builds }: WatchedProject,
-  { tsconfig }: TypeCheckOptions,
-): string[] {
-  const directory = directoryKey(dirname(tsconfig!))
-  const outputs = [...builds.values()].flat().map(directoryKey)
+function filesToWatch({ files }: TypeCheckResult, { builds, sources }: WatchedProject): string[] {
   const keyOf = fileKeys()
+  const own = Array.from(sources, keyOf)
+  const outputs = [...builds.values()].flat().map(directoryKey)
+  // Those that have sources in them too, as if the output directory is that of the project.
+  const mixed = new Set(outputs.filter((output) => own.some((key) => key.startsWith(output))))
   return files.filter((file) => {
     const key = keyOf(file)
-    // The output directory can be that of the project, with the sources in it.
-    const isWritten = (output: string) => !directory.startsWith(output) || OUTPUT.test(key)
+    const isWritten = (output: string) => !mixed.has(output) || OUTPUT.test(key)
     return !outputs.some((output) => key.startsWith(output) && isWritten(output))
   })
 }
