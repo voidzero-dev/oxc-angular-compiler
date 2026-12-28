@@ -1,7 +1,7 @@
 //! Files on a disk that ignores the case of names, as most of those of Windows and macOS do. One file
 //! can have several names there, in a program and for those who tell of changes.
 
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::SystemTime;
 
 use oxc_angular_typecheck::driver::read_configuration;
@@ -18,6 +18,8 @@ use crate::updates::{describe, diff, expect_codes};
 struct Disk {
     files: IoVFS<MapFS>,
     system: System,
+    /// The paths of all files that were read.
+    read: Mutex<Vec<String>>,
 }
 
 /// What the real path of a file is like.
@@ -39,6 +41,7 @@ impl FS for Disk {
         self.files.file_exists(path)
     }
     fn read_file(&self, path: &str) -> Option<String> {
+        self.read.lock().unwrap().push(path.to_string());
         self.files.read_file(path)
     }
     fn write_file(&self, path: &str, text: &str) -> Result<(), String> {
@@ -146,7 +149,7 @@ impl Project {
             all.push((place(name), (*text).into()));
         }
         all.extend(links.iter().map(|(name, to)| (place(name), symlink(&place(to)))));
-        let disk = Disk { files: from_map(all, false), system };
+        let disk = Disk { files: from_map(all, false), system, read: Mutex::default() };
         // The checkers keep the file system of an overlay for as long as there are any.
         let disk: &Disk = Box::leak(Box::new(disk));
         let overlay = Overlay::on(disk);
@@ -448,5 +451,142 @@ fn follows_directories_by_their_names_in_another_case() {
         project.remove("src/shared");
         let found = project.follow("no directory", &["SRC/Shared"]);
         expect_codes(&found, &["TS2307"], &["TS6053", "TS2339"]);
+    }
+}
+
+/// The first rename does what TypeScript says about the import, and the second one breaks it again.
+#[test]
+fn follows_a_file_that_is_renamed_in_another_case() {
+    let main = main_with("./User");
+    let files = [("tsconfig.json", TSCONFIG), ("src/user.ts", USER), ("src/main.ts", &main)];
+    for system in SYSTEMS {
+        let mut project = Project::new(system, &files, &[]);
+        expect_codes(&project.follow("nothing", &[]), &["TS1261", "TS2322"], &[]);
+        let names = ["src/user.ts", "src/User.ts"];
+        project.rename(names[0], names[1]);
+        expect_codes(&project.follow("the right name", &names), &["TS2322"], &["TS1261"]);
+        project.write("src/more.ts", "export const more: string = 1;\n");
+        let found = project.follow("another file", &["src/more.ts"]);
+        assert_eq!(found.matches("TS2322").count(), 2, "{found}");
+        expect_codes(&found, &[], &["TS6053"]);
+        project.rename(names[1], names[0]);
+        expect_codes(&project.follow("the wrong name", &names), &["TS1261", "TS2322"], &[]);
+        // The name and the import at the same time.
+        project.rename(names[0], names[1]);
+        project.write("src/main.ts", &main_with("./user"));
+        let changed = [names[0], names[1], "src/main.ts"];
+        expect_codes(&project.follow("both names", &changed), &["TS1149", "TS2322"], &["TS6053"]);
+        project.rename(names[1], names[0]);
+        // Whoever tells of it does not know how it is written.
+        let found = project.follow("by one name", &["SRC/USER.ts"]);
+        expect_codes(&found, &["TS2322"], &["TS1149", "TS6053"]);
+        // A name that it had before, with another text.
+        project.rename(names[0], names[1]);
+        project.write(names[1], &USER.replace("name()", "missing"));
+        let found = project.follow("a name and a text", &names);
+        expect_codes(&found, &["TS1149", "TS2322", "TS2339"], &[]);
+        project.write(names[1], USER);
+        expect_codes(&project.follow("a text", &[names[1]]), &["TS2322"], &["TS2339"]);
+        project.rename(names[1], names[0]);
+        expect_codes(&project.follow("a name", &names), &["TS2322"], &["TS2339", "TS1149"]);
+    }
+}
+
+/// The same for a directory, of which all files have other names.
+#[test]
+fn follows_a_directory_that_is_renamed_in_another_case() {
+    let main = main_with("./shared/user");
+    let files = [("tsconfig.json", TSCONFIG), ("src/shared/user.ts", USER), ("src/main.ts", &main)];
+    for system in SYSTEMS {
+        let mut project = Project::new(system, &files, &[]);
+        expect_codes(&project.follow("nothing", &[]), &["TS2322"], &["TS1149", "TS1261"]);
+        for (step, names) in [
+            ("the directory", ["src/shared", "src/Shared"]),
+            ("its file", ["src/shared/user.ts", "src/Shared/user.ts"]),
+        ] {
+            project.rename("src/shared", "src/Shared");
+            expect_codes(&project.follow(step, &names), &["TS1261", "TS2322"], &["TS6053"]);
+            project.rename("src/Shared", "src/shared");
+            expect_codes(&project.follow(step, &names), &["TS2322"], &["TS1261", "TS6053"]);
+        }
+    }
+}
+
+/// The real path of a file of a linked package has the case of the disk on Windows, and no `include`
+/// leads to it.
+#[test]
+fn follows_a_file_of_a_package_that_is_renamed_in_another_case() {
+    let files = [
+        ("tsconfig.json", TSCONFIG),
+        ("src/main.ts", &main_with("lib")),
+        ("libs/lib/package.json", r#"{ "name": "lib", "types": "user.ts" }"#),
+        ("libs/lib/user.ts", &USER.replace("name()", "missing")),
+    ];
+    for system in SYSTEMS {
+        let mut project = Project::new(system, &files, &[("node_modules/lib", "libs/lib")]);
+        expect_codes(&project.follow("nothing", &[]), &["TS2339", "lib/user.ts"], &["User.ts"]);
+        let names = ["libs/lib/user.ts", "libs/lib/User.ts"];
+        project.rename(names[0], names[1]);
+        let expected = if system == System::Windows { "lib/User.ts" } else { "lib/user.ts" };
+        expect_codes(&project.follow("another name", &names), &["TS2339", expected], &[]);
+        project.write("libs/lib/user.ts", USER);
+        expect_codes(&project.follow("another text", &names), &["TS2322"], &["TS2339"]);
+    }
+}
+
+/// A text in memory can take the place of another one with a name in another case.
+#[test]
+fn follows_a_text_that_is_renamed_in_another_case() {
+    let files = [("tsconfig.json", TSCONFIG), ("src/main.ts", &main_with("./user"))];
+    for system in SYSTEMS {
+        let mut project = Project::new(system, &files, &[]);
+        let text = |name: &str| (project.path(name), Some(Arc::from(USER)));
+        let old = text("src/user.ts");
+        let gone = (old.0.clone(), None);
+        let new = text("src/User.ts");
+        let mut follow = |step: &str, texts: &[(String, Option<Arc<str>>)]| {
+            project.compare(step, &Changes { texts: texts.to_vec(), ..Changes::default() })
+        };
+        expect_codes(&follow("a text", &[old]), &["TS2322"], &["TS1149"]);
+        // It is the same file with the same text, until it is another file.
+        expect_codes(&follow("the text", std::slice::from_ref(&new)), &["TS2322"], &["TS1149"]);
+        expect_codes(&follow("another file", &[gone, new]), &["TS2322", "TS1149"], &[]);
+    }
+}
+
+/// Someone can start in `c:\` and tell of the files in `C:/`, or always write a directory as it is not.
+/// That is no other name of the file, so there is nothing more to do than for the text.
+#[test]
+fn follows_a_file_with_another_name_by_its_text_alone() {
+    let files = [
+        ("tsconfig.json", TSCONFIG),
+        ("src/shared/user.ts", USER),
+        ("src/main.ts", &main_with("./shared/user")),
+    ];
+    for (system, own, other) in [
+        (System::Windows, "c:/Work/App", "C:/Work/App/src/shared/user.ts"),
+        (System::Windows, "C:/Work/App", "c:/work/app/SRC/Shared/user.ts"),
+        (System::MacOs, "/users/me/app", "/Users/me/App/src/shared/user.ts"),
+    ] {
+        let mut project = Project::new(system, &files, &[]);
+        project.directory = own.to_string();
+        project.follow("nothing", &[]);
+        let mut read_after = |name: &str, text: &str, path: &str| {
+            project.write(name, text);
+            project.disk.read.lock().unwrap().clear();
+            let changes = Changes { files: vec![path.to_string()], ..Changes::default() };
+            project.program = project.program.take().map(|program| program.update(&changes));
+            let mut read = std::mem::take(&mut *project.disk.read.lock().unwrap());
+            read.sort_unstable();
+            read.dedup();
+            read
+        };
+        let name = "src/shared/user.ts";
+        let expected = [format!("{own}/{name}")];
+        assert_eq!(read_after(name, &USER.replace("name()", "missing"), other), expected);
+        assert_eq!(read_after(name, USER, &expected[0]), expected);
+        // A new file does need more.
+        let read = read_after("src/more.ts", "export {};\n", &format!("{own}/src/more.ts"));
+        assert!(read.contains(&format!("{own}/tsconfig.json")), "{read:?}");
     }
 }

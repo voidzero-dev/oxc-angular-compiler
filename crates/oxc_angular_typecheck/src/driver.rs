@@ -8,7 +8,7 @@
 //! a type checker, so only the second program is ever checked.
 
 use std::borrow::Cow;
-use std::cell::OnceCell;
+use std::cell::{OnceCell, RefCell};
 use std::collections::BTreeSet;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -26,7 +26,7 @@ use rayon::prelude::*;
 use rustc_hash::{FxHashMap, FxHashSet};
 use tsrs_core::collections::SyncMap;
 use tsrs_core::{CompilerOptions, Tristate};
-use tsrs_vfs::FS;
+use tsrs_vfs::{Entries, FS};
 
 use crate::compile::{Compilation, Stages};
 use crate::config::{Config, NgCompilerOptions};
@@ -38,7 +38,7 @@ use crate::format::{FormatHost, exit_code};
 use crate::host::ProgramHost;
 use crate::library::LibraryFs;
 use crate::links::Links;
-use crate::overlay::{Overlay, trimmed};
+use crate::overlay::{Overlay, split, trimmed};
 use crate::project::{Affected, CheckFileChanges, Checks};
 use crate::session::{ProgramChanges, Session, on_workers};
 
@@ -185,6 +185,10 @@ struct AllFiles<'p> {
     names: OnceCell<Vec<&'p str>>,
     /// The names that the project has for files, by what all spellings of one have in common.
     spellings: OnceCell<FxHashMap<Cow<'p, str>, Vec<&'p str>>>,
+    /// The names of the root files in the same way.
+    roots: OnceCell<FxHashMap<Cow<'p, str>, &'p str>>,
+    /// What is in the directories of root files.
+    listings: RefCell<FxHashMap<&'p str, Entries>>,
     vanished: OnceCell<Vec<String>>,
     has_new_styles: OnceCell<bool>,
     has_lost_styles: OnceCell<bool>,
@@ -200,6 +204,8 @@ impl<'p> AllFiles<'p> {
             fs: program.session.file_system(),
             names: OnceCell::new(),
             spellings: OnceCell::new(),
+            roots: OnceCell::new(),
+            listings: RefCell::default(),
             vanished: OnceCell::new(),
             has_new_styles: OnceCell::new(),
             has_lost_styles: OnceCell::new(),
@@ -239,6 +245,36 @@ impl<'p> AllFiles<'p> {
             }
         }
         names
+    }
+
+    /// Whether `include` can find a file by a name in another case than it did. It takes that from the
+    /// directories, and nobody can say whether one who tells of the file does.
+    fn has_other_root_name(&self, name: &str) -> bool {
+        let NgProgram { session, configuration: (project, _), .. } = self.program;
+        let overlay = session.overlay();
+        if overlay.is_case_sensitive() {
+            return false;
+        }
+        let roots = self.roots.get_or_init(|| {
+            let names = session.root_files().iter();
+            names.map(|name| (overlay.canonical(name), name.as_str())).collect()
+        });
+        let mut listings = self.listings.borrow_mut();
+        let mut place = roots.get(&overlay.canonical(name)).and_then(|name| split(name));
+        while let Some((directory, name)) = place {
+            let entries = listings
+                .entry(directory)
+                .or_insert_with(|| self.fs.get_accessible_entries(directory));
+            let mut names = entries.files.iter().chain(&entries.directories);
+            if !names.clone().any(|known| known == name)
+                && names.any(|known| overlay.canonical(known) == overlay.canonical(name))
+            {
+                return true;
+            }
+            // The directories above the tsconfig have the case that its path was given in.
+            place = split(directory).filter(|_| !overlay.is_in(project, directory));
+        }
+        false
     }
 
     /// Those that were there, and are not any more.
@@ -460,7 +496,10 @@ impl NgProgram {
                     has_lost_links = true;
                 }
             }
+            let seen = self.session.seen();
             for name in names.iter().filter(|name| has_extension(name, &SOURCES)) {
+                effects.has_other_config |= is_file && all.has_other_root_name(name);
+                effects.has_other_files |= is_file && seen.has_other_real_path(name, fs);
                 let was_file = self.has_file(name);
                 // The tsconfig can lead to one that nobody could read. It may be gone now, or have a
                 // text.
@@ -480,7 +519,6 @@ impl NgProgram {
                     && (!is_file || has_extension(path, &STYLES))
                     && all.has_other_styles(is_file);
             let is_package = path.ends_with("/package.json");
-            let seen = self.session.seen();
             effects.has_other_files = effects.has_other_files
                 || seen.is_outdated(path, overlay)
                 || is_package && seen.has_seen_file(path)

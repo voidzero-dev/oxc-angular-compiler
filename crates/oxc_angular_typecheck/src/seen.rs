@@ -112,6 +112,20 @@ impl Seen {
         }
     }
 
+    /// Whether a name is the real path of something, and is written in another case now. Windows corrects
+    /// the case, so an import by a link leads to a file by the name that the disk has for it.
+    pub fn has_other_real_path(&self, name: &str, fs: &LibraryFs) -> bool {
+        if self.is_case_sensitive || fs.realpath(name) == name {
+            return false;
+        }
+        let mut is_known = false;
+        self.real_paths.range(|_, real_path| {
+            is_known = real_path == name;
+            !is_known
+        });
+        is_known
+    }
+
     /// Whether something is there that was not there. A new file can have been asked about by the path
     /// of a link to it or to a directory that it is in. `is_outdated` does not know that, as a link to
     /// nowhere is no file, and nobody says that a link has changed.
