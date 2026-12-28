@@ -739,9 +739,9 @@ it does not look for them on its first request.
   it, since the page of `/` takes the place of `index.html`. With
   `outputMode: 'server'` there is no `index.html` if `/` is not prerendered, as a
   static host in front of the server would serve it. A static site needs
-  it for its client-rendered routes, as the fallback page of the host. With
-  `withAppShell()` a server gives the app shell for those routes, and it is the
-  `index.html` of a static site that does not prerender `/`.
+  `index.csr.html` for its client-rendered routes, as the fallback page of the
+  host. With `withAppShell()` a server gives the app shell for those routes, and
+  it is the `index.html` of a static site that does not prerender `/`.
 - As with the CLI, an error in a route fails the build (one of the router only
   since Angular 22.2; before, the page is left out, with a warning),
   `PrerenderFallback` says what the server does with other parameters of a
@@ -1403,9 +1403,8 @@ Pre-built binaries for:
 ## Requirements
 
 - Node.js 20.19.0+ or 22.12.0+
-- Vite 8.0.0+ (for Vite plugin), but 8.2.0+ with the option `tsconfig`; 8.0.1+ for an app with
-  zone.js that the dev server renders, as 8.0.0 cannot load the helpers of `async` functions there
-  ("module is not defined")
+- Vite 8.0.0+ (for Vite plugin), but 8.0.1+ for an app with zone.js that the dev server renders, as
+  8.0.0 cannot load the helpers of `async` functions there ("module is not defined")
 - Angular 19.0+; the plugin warns of an older one
 
 ## Development

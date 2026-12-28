@@ -198,7 +198,7 @@ Pre-built binaries are available for:
 ### Requirements
 
 - Node.js 20.19.0+ or 22.12.0+
-- Vite 8.0.0+ (for Vite plugin), 8.2.0+ with its option `tsconfig`
+- Vite 8.0.0+ (for Vite plugin)
 - Angular 19.0+
 
 ## Development

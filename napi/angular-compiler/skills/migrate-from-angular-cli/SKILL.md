@@ -10,7 +10,7 @@ description: >-
   work.
 license: MIT
 compatibility: >-
-  Angular 19 to 22, Vite 8.2 or later (Node.js 20.19+ or 22.12+), npm or pnpm. For tests Vitest 4.1 or 5 (5 needs
+  Angular 19 to 22, Vite 8 (Node.js 20.19+ or 22.12+), npm or pnpm. For tests Vitest 4.1 or 5 (5 needs
   Node.js 22.12+, 24 or 26+). To check the result, a browser that the agent can drive.
 ---
 
