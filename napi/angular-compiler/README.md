@@ -1242,6 +1242,7 @@ Pre-built binaries for:
 
 - Node.js 20.19.0+ or 22.12.0+
 - Vite 8.0.0+ (for Vite plugin)
+- Angular 19 or later; the plugin warns of an older one
 
 ## Development
 

@@ -829,6 +829,10 @@ export function angular(options: PluginOptions = {}): Plugin[] {
   return pluginsPerBuild(() => pluginsOfBuild(options, shared))
 }
 
+// The configs with a warning of an old Angular, by what Vite resolves them from: `vite build --app`
+// does that again for each environment, and a dev server when it restarts.
+const warnedOfVersion = new WeakSet<object>()
+
 /** The plugins of `angular(options)` for one build or server, with all it knows of the project. */
 function pluginsOfBuild(options: PluginOptions, shared: SharedState): Plugin[] {
   let workspaceRoot = options.workspaceRoot ?? process.cwd()
@@ -2317,6 +2321,7 @@ function pluginsOfBuild(options: PluginOptions, shared: SharedState): Plugin[] {
 
   /** Where `checkAngularVersion` and `checkTsconfigOptions` report to: Vite's config, or like it. */
   type CheckedConfig = Pick<ResolvedConfig, 'command'> & {
+    inlineConfig?: object
     logger?: { warn: (message: string) => void; error: (message: string) => void }
   }
 
@@ -2334,11 +2339,24 @@ function pluginsOfBuild(options: PluginOptions, shared: SharedState): Plugin[] {
   }
 
   /**
-   * Warn when the declarations of a library have a version of Angular that was
-   * not found: the linker of an app reads its defaults from it, such as OnPush.
+   * Warn when Angular is too old, and when the declarations of a library have a
+   * version of Angular that was not found: the linker of an app reads its
+   * defaults from it, such as OnPush.
    */
-  function checkAngularVersion({ command, logger = console }: CheckedConfig, root: string): void {
+  function checkAngularVersion(
+    { command, logger = console, inlineConfig = {} }: CheckedConfig,
+    root: string,
+  ): void {
     const { compilationMode, angularVersion } = pluginOptions
+    if (angularVersion && angularVersion.major < 19) {
+      if (previewOnly || warnedOfVersion.has(inlineConfig)) return
+      warnedOfVersion.add(inlineConfig)
+      const { major, minor, patch } = angularVersion
+      logger.warn(
+        `[@oxc-angular/vite] Angular ${major}.${minor}.${patch} is not supported: the plugin is for ` +
+          'Angular 19 and later. With an older version, the app may show nothing.',
+      )
+    }
     if (compilationMode !== 'partial' || command === 'serve' || angularVersion) return
     logger.warn(
       `[@oxc-angular/vite] No version of @angular/core was found in ${root}, so the library says ` +
