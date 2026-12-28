@@ -16,6 +16,7 @@ import {
   type InlineConfig,
   normalizePath,
   type Plugin,
+  type RunnableDevEnvironment,
 } from 'vite'
 import { describe, expect, it, onTestFinished, vi } from 'vitest'
 
@@ -37,6 +38,12 @@ const SERVER = `
       .then((response) => (response ? writeResponseToNodeResponse(response, res) : next()))
       .catch(next)
   })
+`
+
+const WEB_SERVER = `
+  import { AngularAppEngine, createRequestHandler } from '@angular/ssr'
+  const engine = new AngularAppEngine()
+  export const reqHandler = createRequestHandler((request) => engine.handle(request))
 `
 
 /** main.server.ts whose pages are the page of the server with their path in the root. */
@@ -257,20 +264,22 @@ describe('src/server.ts in the dev server', () => {
   })
 
   it('renders with a web request handler', async () => {
-    const root = project({
-      'src/main.server.ts': MAIN,
-      'src/server.ts': `
-        import { AngularAppEngine, createRequestHandler } from '@angular/ssr'
-        const engine = new AngularAppEngine()
-        export const reqHandler = createRequestHandler((request) => engine.handle(request))
-      `,
-    })
-    const { url } = await start(root)
+    const { url, vite } = await start(project({ ...FILES, 'src/server.ts': WEB_SERVER }))
     const created = await get(`${url}/created`)
     expect(created.status).toBe(201)
     expect(created.text).toContain('<app-root>server /created</app-root>')
     expect(created.text).toContain('/@vite/client')
     expect((await get(`${url}/unknown`)).status).toBe(404)
+
+    // Vite loads the server anew, with all that was loaded for it.
+    const ssr = vite.environments.ssr as RunnableDevEnvironment
+    const loaded = vi.spyOn(ssr.runner, 'import')
+    const logged = vi.spyOn(vite.config.logger, 'error')
+    ssr.hot.send({ type: 'full-reload' })
+    await vi.waitFor(() => expect(loaded).toHaveBeenCalledTimes(2), 10_000)
+    await Promise.allSettled(loaded.mock.results.map(({ value }) => value))
+    expect((await get(`${url}/created`)).status).toBe(201)
+    expect(logged).not.toHaveBeenCalled()
   })
 
   it('serves the app at the base', async () => {

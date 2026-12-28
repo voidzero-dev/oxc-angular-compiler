@@ -207,14 +207,16 @@ export async function ssrMiddleware(
   async function loadHandler() {
     const entry = await findEntry(entries)
     if (!entry) return undefined
-    const { runner } = entry.environment
+    const { pluginContainer, runner } = entry.environment
     const { reqHandler } = await runner.import<{ reqHandler?: unknown }>(entry.file)
     const has = (mark: string) => typeof reqHandler === 'function' && mark in reqHandler
     if (has('__ng_node_request_handler__')) return reqHandler as NodeHandler
     if (has('__ng_request_handler__')) {
       return async (req: Connect.IncomingMessage, res: ServerResponse, next: Next) => {
+        // By its file: Vite loads it again by the URL that it had, which is no name of an export.
+        const node = await pluginContainer.resolveId('@angular/ssr/node', entry.file)
         const { createWebRequestFromNodeRequest, writeResponseToNodeResponse } =
-          await runner.import<AngularSsrNode>('@angular/ssr/node')
+          await runner.import<AngularSsrNode>(node!.id)
         const response = await (reqHandler as WebHandler)(createWebRequestFromNodeRequest(req))
         if (!response) return next()
         await writeResponseToNodeResponse(response, res)
