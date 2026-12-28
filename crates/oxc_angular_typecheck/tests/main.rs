@@ -9,6 +9,7 @@ mod projects;
 mod reports;
 mod robustness;
 mod sessions;
+mod spellings;
 #[expect(dead_code, reason = "the tests of `oxc_angular_binder` use the rest")]
 #[path = "../../oxc_angular_binder/tests/support/mod.rs"]
 mod support;

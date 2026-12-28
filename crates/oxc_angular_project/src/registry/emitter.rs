@@ -355,10 +355,7 @@ fn output_import(from: &str, to: &str) -> String {
         .iter()
         .find_map(|(extension, output)| Some((to.strip_suffix(extension)?, *output)));
     let (stem, output) = known.unwrap_or((to, ""));
-    // There is no relative path from one drive of Windows to another.
-    let drive = |path: &str| path.split_once('/').map(|(root, _)| root.to_owned());
-    let mut specifier =
-        if drive(from) == drive(to) { relative_path(from, stem) } else { stem.to_owned() };
+    let mut specifier = relative_path(from, stem);
     specifier.push_str(output);
     specifier
 }
@@ -368,16 +365,31 @@ fn relative_import(from: &str, to: &str) -> String {
     relative_path(from, strip_extension(to))
 }
 
+/// The way from one file to another, or all of the other path if they have no root in common.
+///
+/// On Windows the `relative` of upstream ignores the case. Here only the root does not have to be
+/// written alike: `c:/` or `C:/`, `//server/`. Below that the way leads to a file by the name that the
+/// program has for it, as TypeScript reports an import that writes a name in another case.
 fn relative_path(from: &str, to: &str) -> String {
+    let root = |path: &str| if path.starts_with("//") { 3 } else { 1 };
+    let root = root(from).max(root(to));
     let directory = from.rsplit_once('/').map_or("", |(directory, _)| directory);
-    let from: Vec<_> = directory.split('/').collect();
-    let to: Vec<_> = to.split('/').collect();
-    let same = from.iter().zip(&to[..to.len() - 1]).take_while(|(from, to)| from == to).count();
-    let mut specifier = match from.len() - same {
+    let directory: Vec<_> = directory.split('/').collect();
+    let parts: Vec<_> = to.split('/').collect();
+    let is_same = |&place: &usize| {
+        let (from, to) = (directory[place], parts[place]);
+        from == to || place < root && from.eq_ignore_ascii_case(to)
+    };
+    let shorter = directory.len().min(parts.len() - 1);
+    let same = (0..shorter).take_while(is_same).count();
+    if same < root {
+        return to.to_owned();
+    }
+    let mut specifier = match directory.len() - same {
         0 => "./".to_owned(),
         up => "../".repeat(up),
     };
-    specifier.push_str(&to[same..].join("/"));
+    specifier.push_str(&parts[same..].join("/"));
     specifier
 }
 
@@ -393,6 +405,17 @@ mod tests {
             ("/src/x/y/a.ts", "/src/b.component.ts", "../../b.component"),
             ("/src/x/a.ts", "/lib/b.d.ts", "../../lib/b"),
             ("/a.ts", "/b.tsx", "./b"),
+            ("C:/src/x/a.ts", "C:/b.ts", "../../b"),
+            // Windows writes the drive in one way for a link, and a shell in another.
+            ("c:/app/src/a.ts", "C:/app/store/b.d.ts", "../store/b"),
+            ("c:/a.ts", "C:/b.ts", "./b"),
+            ("C:/app/a.ts", "D:/lib/b.d.ts", "D:/lib/b"),
+            // The file is `b` in `app`, whatever the case of the directory of the other one.
+            ("C:/App/src/a.ts", "C:/app/lib/b.ts", "../../app/lib/b"),
+            ("//Server/share/src/a.ts", "//server/share/b.ts", "../b"),
+            ("//server/a/a.ts", "//server/b/b.ts", "../b/b"),
+            ("//server/a/a.ts", "//other/a/b.ts", "//other/a/b"),
+            ("/server/a.ts", "//server/b.ts", "//server/b"),
         ] {
             assert_eq!(relative_import(from, to), expected);
         }
@@ -406,7 +429,7 @@ mod tests {
             ("/src/a.ts", "/src/c.d.ts", "./c.js"),
             ("/src/x/a.ts", "/src/b.tsx", "../b.jsx"),
             ("C:/src/a.ts", "C:/b.component.ts", "../b.component.js"),
-            ("C:/src/a.ts", "c:/b.component.ts", "c:/b.component.js"),
+            ("C:/src/a.ts", "c:/b.component.ts", "../b.component.js"),
             ("C:/src/a.ts", "D:/lib/b.d.cts", "D:/lib/b.cjs"),
         ] {
             assert_eq!(output_import(from, to), expected);

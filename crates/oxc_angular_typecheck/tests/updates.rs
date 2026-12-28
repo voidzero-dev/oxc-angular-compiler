@@ -887,7 +887,7 @@ impl Watched {
 
 /// Has the errors with these codes, and no others of these.
 #[track_caller]
-fn expect_codes(found: &str, there: &[&str], gone: &[&str]) {
+pub fn expect_codes(found: &str, there: &[&str], gone: &[&str]) {
     for code in there {
         assert!(found.contains(code), "no {code} in\n{found}");
     }

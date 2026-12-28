@@ -43,6 +43,8 @@ struct Files {
 pub struct Overlay {
     /// The file system behind the files.
     base: Option<&'static dyn FS>,
+    /// Whether that is the disk, which can say more than an [`FS`].
+    is_on_disk: bool,
     case_sensitive: bool,
     files: RwLock<Files>,
     /// See [`Overlay::take_forbidden_directory`].
@@ -79,23 +81,27 @@ pub(crate) fn split(path: &str) -> Option<(&str, &str)> {
 impl Overlay {
     /// Files in front of the disk.
     pub fn on_disk() -> Arc<Self> {
-        let base = osvfs::fs();
-        Arc::new(Self {
-            case_sensitive: base.use_case_sensitive_file_names(),
-            base: Some(base),
-            files: RwLock::default(),
-            forbidden: Mutex::default(),
-        })
+        Arc::new(Self { is_on_disk: true, ..Self::over(Some(osvfs::fs())) })
+    }
+
+    /// Files in front of another file system, which decides whether the case of a name counts.
+    pub fn on(base: &'static dyn FS) -> Arc<Self> {
+        Arc::new(Self::over(Some(base)))
     }
 
     /// Files without a disk behind them. Their names are case-sensitive.
     pub fn in_memory() -> Arc<Self> {
-        Arc::new(Self {
-            case_sensitive: true,
-            base: None,
+        Arc::new(Self::over(None))
+    }
+
+    fn over(base: Option<&'static dyn FS>) -> Self {
+        Self {
+            case_sensitive: base.is_none_or(FS::use_case_sensitive_file_names),
+            is_on_disk: false,
+            base,
             files: RwLock::default(),
             forbidden: Mutex::default(),
-        })
+        }
     }
 
     fn key(&self, path: &str) -> String {
@@ -224,7 +230,7 @@ impl Overlay {
     pub fn is_readable(&self, path: &str) -> bool {
         self.find(&read(&self.files), path).is_some()
             || self.base.is_some_and(|base| base.file_exists(path))
-                && std::fs::File::open(path).is_ok()
+                && (!self.is_on_disk || std::fs::File::open(path).is_ok())
     }
 
     /// Whether names that only differ in their case are different files.
