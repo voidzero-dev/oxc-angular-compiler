@@ -430,9 +430,10 @@ impl NgProgram {
             if names.is_empty() && (is_directory || !is_file && was_directory()) {
                 // Whatever is or was in the directory.
                 effects.files.extend(known().map(ToString::to_string));
-                effects.files.extend(links.names_in(path).cloned());
+                effects.files.extend(links.names_in(&overlay.canonical(path)).cloned());
                 if is_directory {
-                    effects.files.extend(links.names_in(&fs.realpath(path)).cloned());
+                    let real_path = overlay.make_canonical(fs.realpath(path));
+                    effects.files.extend(links.names_in(&real_path).cloned());
                 } else if !links.is_empty() {
                     has_lost_links = true;
                 }
@@ -450,7 +451,8 @@ impl NgProgram {
                 if is_file {
                     let real_path = fs.realpath(path);
                     let own = all.names_of(&real_path);
-                    for name in links.names_of(&real_path).iter().cloned().chain(own) {
+                    let others = links.names_of(&overlay.canonical(&real_path)).iter().cloned();
+                    for name in others.chain(own) {
                         if !names.contains(&name) {
                             names.push(name);
                         }

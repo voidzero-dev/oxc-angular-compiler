@@ -19,7 +19,8 @@ use crate::session::on_workers;
 pub(crate) struct Links {
     /// All names that were looked at.
     known: FxHashSet<String>,
-    /// The other names of a file by its real path.
+    /// The other names of a file by its real path, as `Overlay::canonical` has it: macOS writes that
+    /// as the link does.
     names: BTreeMap<String, Vec<String>>,
     /// Whether a link or a directory was not there any more, or led nowhere. Nobody knows then what it
     /// led to.
@@ -30,6 +31,9 @@ pub(crate) struct Links {
 struct Directory {
     real_path: String,
     exists: bool,
+    /// Whether its files are known by another name than their real paths. The case is none: a drive can
+    /// be `c:/` for a program, and `C:/` in all real paths.
+    is_link: bool,
 }
 
 impl Links {
@@ -42,10 +46,13 @@ impl Links {
         }
         let directories: FxHashSet<&str> =
             names.iter().filter_map(|name| Some(split(name)?.0)).collect();
+        let overlay = &fs.inner.0;
         let directory = |path: &'n str| {
             let real_path = fs.realpath(path);
-            let exists = real_path != path || fs.directory_exists(path);
-            (path, Directory { real_path, exists })
+            let is_other = real_path != path;
+            let exists = is_other || fs.directory_exists(path);
+            let is_link = is_other && overlay.canonical(&real_path) != overlay.canonical(path);
+            (path, Directory { real_path, exists, is_link })
         };
         let (directories, own) = on_workers(|| {
             let directories: Vec<_> = directories.into_par_iter().map(directory).collect();
@@ -68,14 +75,15 @@ impl Links {
                 }
                 real_path
             } else {
-                let real_directory = directories[directory].real_path.trim_end_matches('/');
-                if real_directory == directory.trim_end_matches('/') {
+                let Directory { real_path, is_link, .. } = &directories[directory];
+                if !is_link {
                     self.known.insert(name.to_string());
                     continue;
                 }
-                format!("{real_directory}/{base}")
+                format!("{}/{base}", real_path.trim_end_matches('/'))
             };
             self.known.insert(name.to_string());
+            let real_path = overlay.make_canonical(real_path);
             self.names.entry(real_path).or_default().push(name.to_string());
         }
     }
@@ -90,12 +98,12 @@ impl Links {
         }
     }
 
-    /// The other names of a file, by its real path.
+    /// The other names of a file, by its canonical real path.
     pub fn names_of(&self, real_path: &str) -> &[String] {
         self.names.get(real_path).map_or(&[], Vec::as_slice)
     }
 
-    /// The other names of the files in a directory, by its real path.
+    /// The other names of the files in a directory, by its canonical real path.
     pub fn names_in(&self, real_path: &str) -> impl Iterator<Item = &String> {
         let below = format!("{}/", real_path.trim_end_matches('/'));
         let files = self.names.range(below.clone()..);
@@ -105,5 +113,27 @@ impl Links {
     /// Whether a file can be known by another name than its real path.
     pub fn is_empty(&self) -> bool {
         self.names.is_empty() && !self.has_lost
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use tsrs_vfs::vfstest::{MapFile, from_map, symlink};
+
+    use super::Links;
+    use crate::library::LibraryFs;
+    use crate::overlay::Overlay;
+
+    #[test]
+    fn takes_a_name_in_another_case_for_no_link() {
+        let files: [(&str, MapFile); 2] =
+            [("C:/App/src/a.ts", "".into()), ("C:/App/link", symlink("C:/App/src"))];
+        let disk = Box::leak(Box::new(from_map(files, false)));
+        let fs = LibraryFs::new(&Overlay::on(disk), None);
+        let mut links = Links::default();
+        links.learn(["c:/App/src/a.ts", "C:/app/SRC/a.ts"].into_iter(), &fs);
+        assert!(links.is_empty());
+        links.learn(std::iter::once("c:/App/link/a.ts"), &fs);
+        assert_eq!(links.names_of("c:/app/src/a.ts"), ["c:/App/link/a.ts"]);
     }
 }

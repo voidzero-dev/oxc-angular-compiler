@@ -410,3 +410,22 @@ fn follows_the_manifest_of_a_linked_package() {
         }
     }
 }
+
+/// The text of a link can write a directory in another case, and macOS takes it for the real path.
+#[test]
+fn follows_files_behind_a_link_in_another_case() {
+    let files = [
+        ("tsconfig.json", TSCONFIG),
+        ("src/main.ts", &main_with("./shared/user")),
+        ("libs/shared/user.ts", USER),
+    ];
+    for system in SYSTEMS {
+        let mut project = Project::new(system, &files, &[("src/shared", "Libs/Shared")]);
+        expect_codes(&project.follow("nothing", &[]), &["TS2322"], &["TS2339"]);
+        project.write("libs/shared/user.ts", &USER.replace("name()", "missing"));
+        let found = project.follow("a file", &["libs/shared/user.ts"]);
+        expect_codes(&found, &["TS2339"], &[]);
+        project.write("libs/shared/user.ts", USER);
+        expect_codes(&project.follow("its directory", &["libs/shared"]), &["TS2322"], &["TS2339"]);
+    }
+}
