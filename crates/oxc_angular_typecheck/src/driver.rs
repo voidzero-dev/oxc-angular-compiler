@@ -20,6 +20,7 @@ use oxc_angular_project::options::Options as ProjectOptions;
 use oxc_angular_project::project::{FileChanges, Project};
 use oxc_angular_project::registry::Registry;
 use oxc_angular_project::scope::TypeCheckScopes;
+use oxc_angular_project::sources::resources::resources;
 use oxc_angular_tcb::ngtsc::context::InliningMode;
 use oxc_angular_tcb::ngtsc::project::CheckOptions;
 use rayon::prelude::*;
@@ -41,6 +42,7 @@ use crate::links::Links;
 use crate::overlay::{Overlay, split, trimmed};
 use crate::project::{Affected, CheckFileChanges, Checks};
 use crate::session::{ProgramChanges, Session, on_workers};
+use crate::used_files::UsedFiles;
 
 /// What decides how a project is checked, besides its tsconfig.
 #[derive(Clone, Debug, Default)]
@@ -412,6 +414,7 @@ impl NgProgram {
             let mut new = Config::read(project, current_directory, Some(&options), &overlay);
             self.config_errors = std::mem::take(&mut new.errors);
             if !self.config_errors.is_empty() {
+                self.config_files = new.config_files;
                 return self;
             }
             new.set_angular_version(self.options.angular_version);
@@ -733,6 +736,48 @@ impl NgProgram {
             additions: Some(&additions),
             ..ProgramChanges::default()
         });
+    }
+
+    /// The files that the reports depend on: tsconfigs, sources, templates and styles, and each
+    /// `package.json` that says what kind of module a source is. All of them are there, and have
+    /// the names that diagnostics have for them.
+    ///
+    /// Those in `node_modules` are not among them, unless a link leads to their package, as in a
+    /// workspace. These have their real path. The libraries of TypeScript are left out too.
+    ///
+    /// If there is something wrong with the tsconfig, the others are those of the last one that was
+    /// right: what happens to them counts as soon as it is right again.
+    pub fn used_files(&self) -> Vec<String> {
+        let Self { session, project, .. } = self;
+        let mut files = UsedFiles::new(session.overlay());
+        self.config_files.names().for_each(|name| {
+            files.add(name);
+        });
+        let program = session.program();
+        let mut packages = FxHashSet::default();
+        for &file in program.get_source_files() {
+            let is_left_out =
+                session.is_check_file(file) || program.is_source_file_default_library(file.path());
+            if is_left_out || !files.add(file.file_name()) {
+                continue;
+            }
+            let package = &program.get_source_file_meta_data(file.path()).package_json_directory;
+            if !package.is_empty() && packages.insert(package) {
+                files.add_package(package);
+            }
+        }
+        // The project has read more: what a class has named before.
+        let resources = on_workers(|| {
+            let sources = project.sources().par_iter();
+            let classes = sources.flat_map_iter(|&source| project.classes(source));
+            classes.flat_map_iter(|class| resources(project, class)).collect::<Vec<_>>()
+        });
+        for name in &resources {
+            if project.has_file(name) == Some(true) || self.asked.load(name) == Some(true) {
+                files.add(name);
+            }
+        }
+        files.into_names()
     }
 
     /// What is wrong with the tsconfig. `ngc` stops here if there is anything.

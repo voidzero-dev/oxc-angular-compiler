@@ -50,6 +50,7 @@ pub mod source_text;
 pub mod tcb_util;
 pub mod template_diagnostic;
 pub mod template_semantics;
+mod used_files;
 pub mod validation;
 
 pub use check_file::CheckFile;

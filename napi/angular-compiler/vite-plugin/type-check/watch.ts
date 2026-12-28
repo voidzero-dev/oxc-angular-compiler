@@ -61,7 +61,7 @@ export async function watchProject(checker: TypeChecker, directory: string): Pro
   return first.exitCode
 
   async function check(): Promise<TypeCheckResult> {
-    const result = await checker.check({ diagnostics: false, text: 'color' })
+    const result = await checker.check({ diagnostics: false, text: 'color', files: false })
     if (result.text) console.error(result.text)
     if (result.isConfigured) {
       const outcome = result.exitCode === 0 ? 'complete' : 'failed'

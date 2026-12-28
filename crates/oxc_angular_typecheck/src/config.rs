@@ -37,6 +37,7 @@ use crate::namespace_imports::Interop;
 use crate::overlay::{Overlay, OverlayFs};
 use crate::own_parsing::{ExtendedFile, OwnParsing};
 use crate::source_text::SourceText;
+use crate::used_files::UsedFiles;
 
 /// Reads the tsconfig and the files that it extends.
 pub(crate) struct ConfigHost {
@@ -298,6 +299,16 @@ impl Config {
     /// The root files.
     pub fn file_names(&self) -> &[String] {
         self.command_line.file_names()
+    }
+
+    /// The files that all this was read from, as [`NgProgram::used_files`](crate::NgProgram::used_files)
+    /// has them. That is also known if there is something wrong with the tsconfig.
+    pub fn used_files(&self) -> Vec<String> {
+        let mut files = UsedFiles::new(&self.files);
+        self.config_files.names().for_each(|name| {
+            files.add(name);
+        });
+        files.into_names()
     }
 
     /// The directory of the tsconfig (`basePath`): what file names are printed relative to.

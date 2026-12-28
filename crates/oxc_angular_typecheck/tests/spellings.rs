@@ -11,7 +11,7 @@ use tsrs_vfs::vfstest::{MapFS, MapFile, from_map, symlink};
 use tsrs_vfs::{Entries, FS, FileInfo};
 
 use crate::cases;
-use crate::updates::{describe, diff, expect_codes};
+use crate::updates::{describe, diff, expect_codes, without_files};
 
 /// A disk in memory. Its files have the names that they were written with, and are found by all others
 /// that only differ in their case.
@@ -210,7 +210,7 @@ impl Project {
             self.disk.system,
             diff(&expected, &actual)
         );
-        actual
+        without_files(actual)
     }
 
     /// Tells the program of files that have changed.

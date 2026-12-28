@@ -23,6 +23,7 @@ describe('TypeChecker', () => {
       errorCount: 0,
       warningCount: 0,
       exitCode: 0,
+      files: expect.arrayContaining([tsconfig]),
     })
   })
 
@@ -135,6 +136,32 @@ describe('TypeChecker', () => {
     project.edit('src/app.html', 'count', 'user()')
     checker.update({ changed: [tsconfig, path('src/app.html')] })
     expect(await codes()).toEqual([])
+  })
+
+  it('names the files that a result depends on', async () => {
+    const project = createProject({ 'package.json': '{}' })
+    const { path, tsconfig } = project
+    const checker = new TypeChecker({ tsconfig, angularVersion })
+    const files = async () => (await checker.check()).files.sort()
+    const all = ['package.json', 'src/app.html', 'src/app.ts', 'tsconfig.json'].map(path)
+    expect(await files()).toEqual(all)
+    expect((await checker.check({ files: false })).files).toEqual([])
+    project.write('src/a.ts', "import type { B } from '../b'\nexport type A = B\n")
+    project.write('b.ts', 'export type B = 1\n')
+    checker.update({ changed: [path('src/a.ts'), path('b.ts')] })
+    expect(await files()).toEqual([...all, path('b.ts'), path('src/a.ts')].sort())
+    project.remove('src/a.ts')
+    checker.update({ changed: [path('src/a.ts')] })
+    expect(await files()).toEqual(all)
+
+    // Whoever watches them has to see that the tsconfig is right again.
+    project.write('tsconfig.json', '{ "extends": "./base.json", "include": ["src"] }')
+    project.write('base.json', '{')
+    checker.update({ changed: [tsconfig] })
+    expect(await files()).toEqual([...all, path('base.json')].sort())
+    const { isConfigured, files: known } = await new TypeChecker({ tsconfig }).check()
+    expect(isConfigured).toBe(false)
+    expect(known.sort()).toEqual([path('base.json'), path('package.json'), tsconfig])
   })
 
   it('looks at all files after changes that nobody knows of', async () => {

@@ -48,7 +48,11 @@ async function main(args: string[]): Promise<number> {
   }
   const checker = new TypeChecker(withInstalledAngularVersion({ args }))
   if (action === 'watch') return watchProject(checker, dirname(typeCheckProject({ args })))
-  const { text, exitCode } = await checker.check({ diagnostics: false, text: 'color' })
+  const { text, exitCode } = await checker.check({
+    diagnostics: false,
+    text: 'color',
+    files: false,
+  })
   if (text) console.error(text)
   return exitCode
 }

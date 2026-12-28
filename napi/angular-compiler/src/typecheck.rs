@@ -68,6 +68,8 @@ pub struct TypeCheckOutput {
     /// the colors. Default: no text.
     #[napi(ts_type = "'color' | 'plain'")]
     pub text: Option<String>,
+    /// Whether to return the files that the result depends on. Default: `true`.
+    pub files: Option<bool>,
 }
 
 /// What is wrong with a project.
@@ -85,6 +87,16 @@ pub struct TypeCheckResult {
     pub warning_count: u32,
     /// The exit code of `ngc`: 0 without errors, 1 with errors, 2 if the compiler itself failed.
     pub exit_code: i32,
+    /// The files that the result depends on: tsconfigs, sources, templates, styles, and each
+    /// `package.json` that says what kind of module a source is. Empty if they were not asked for.
+    ///
+    /// All of them are there, and their absolute paths are those that diagnostics have. The libraries
+    /// of TypeScript are left out, and so is `node_modules`, but for packages of the workspace, which
+    /// have their real paths.
+    ///
+    /// If the tsconfig could not be read, these are the tsconfigs, and the files of the last check that
+    /// could read it.
+    pub files: Vec<String>,
 }
 
 /// An error or a warning.
@@ -174,7 +186,12 @@ impl From<&Diagnostic> for TypeCheckDiagnostic {
 }
 
 impl TypeCheckResult {
-    fn new(diagnostics: &[Diagnostic], host: &FormatHost, output: &TypeCheckOutput) -> Self {
+    fn new(
+        diagnostics: &[Diagnostic],
+        host: &FormatHost,
+        files: impl FnOnce() -> Vec<String>,
+        output: &TypeCheckOutput,
+    ) -> Self {
         let count = |category| {
             let diagnostics = diagnostics.iter().filter(|it| it.category == category);
             u32::try_from(diagnostics.count()).unwrap_or(u32::MAX)
@@ -195,6 +212,7 @@ impl TypeCheckResult {
             } else {
                 diagnostics.iter().map(TypeCheckDiagnostic::from).collect()
             },
+            files: if output.files == Some(false) { Vec::new() } else { files() },
         }
     }
 }
@@ -259,9 +277,9 @@ impl Project {
                 }
                 match settings.open(files) {
                     Ok(program) => program,
-                    Err(errors) => {
+                    Err(Unreadable { errors, files }) => {
                         let host = FormatHost::without_options(settings.current_directory.as_str());
-                        let result = TypeCheckResult::new(&errors, &host, output);
+                        let result = TypeCheckResult::new(&errors, &host, || files, output);
                         return TypeCheckResult { is_configured: false, ..result };
                     }
                 }
@@ -271,26 +289,38 @@ impl Project {
         let Compiled { diagnostics, format_host } = program.compile();
         TypeCheckResult {
             is_configured: program.config_errors().is_empty(),
-            ..TypeCheckResult::new(&diagnostics, &format_host, output)
+            ..TypeCheckResult::new(&diagnostics, &format_host, || program.used_files(), output)
         }
     }
 }
 
+/// What is wrong with the arguments or the tsconfig.
+struct Unreadable {
+    errors: Vec<Diagnostic>,
+    /// The files that this was read from.
+    files: Vec<String>,
+}
+
+impl From<Vec<Diagnostic>> for Unreadable {
+    fn from(errors: Vec<Diagnostic>) -> Self {
+        Self { errors, files: Vec::new() }
+    }
+}
+
 impl Settings {
-    /// `readCommandLineAndConfiguration` and the first program, or what is wrong with the
-    /// arguments or the tsconfig.
-    fn open(&self, files: &Arc<Overlay>) -> Result<NgProgram, Vec<Diagnostic>> {
+    /// `readCommandLineAndConfiguration` and the first program.
+    fn open(&self, files: &Arc<Overlay>) -> Result<NgProgram, Unreadable> {
         check_limits(self.checkers, &self.arguments).map_err(|error| vec![error])?;
         let current_directory = self.current_directory.as_str();
         let CommandLine { project, options: command_line, errors } =
             CommandLine::parse(&self.arguments, current_directory, files);
         if !errors.is_empty() {
-            return Err(errors);
+            return Err(errors.into());
         }
         let project = self.tsconfig.as_ref().unwrap_or(&project);
         let config = Config::read(project, current_directory, Some(&command_line), files);
         if !config.errors.is_empty() {
-            return Err(config.errors);
+            return Err(Unreadable { files: config.used_files(), errors: config.errors });
         }
         let checkers = command_line.checkers.and_then(|count| usize::try_from(count).ok());
         let options = DriverOptions {

@@ -1,0 +1,70 @@
+//! The files that a result depends on, for one who watches them.
+
+use std::sync::Arc;
+
+use rustc_hash::{FxHashMap, FxHashSet};
+use tsrs_core::tspath;
+use tsrs_vfs::FS;
+
+use crate::overlay::{Overlay, OverlayFs};
+
+const PACKAGES: &str = "/node_modules/";
+
+/// Files by the names that diagnostics have for them, each once.
+///
+/// Those in `node_modules` are left out, but for those of a package that a link leads to, as in a
+/// workspace. These have their real path, which is where someone edits them.
+pub struct UsedFiles {
+    fs: OverlayFs,
+    names: Vec<String>,
+    /// The names as [`Overlay::canonical`] has them.
+    known: FxHashSet<String>,
+    /// The real path of each package in `node_modules`, if it is not in one too.
+    packages: FxHashMap<String, Option<String>>,
+}
+
+impl UsedFiles {
+    pub fn new(overlay: &Arc<Overlay>) -> Self {
+        Self {
+            fs: OverlayFs(Arc::clone(overlay)),
+            names: Vec::new(),
+            known: FxHashSet::default(),
+            packages: FxHashMap::default(),
+        }
+    }
+
+    /// Adds a file that is there. Returns whether it is one that is not left out.
+    pub fn add(&mut self, name: &str) -> bool {
+        let real_path = match name.rfind(PACKAGES) {
+            Some(start) => {
+                let start = start + PACKAGES.len();
+                // `@scope/name` or `name`.
+                let slashes = usize::from(name[start..].starts_with('@'));
+                let end = name[start..].match_indices('/').nth(slashes);
+                let end = end.map_or(name.len(), |(end, _)| start + end);
+                let (package, rest) = name.split_at(end);
+                if !self.packages.contains_key(package) {
+                    let real_path = self.fs.realpath(package);
+                    let real_path = Some(real_path).filter(|path| !path.contains(PACKAGES));
+                    self.packages.insert(package.to_string(), real_path);
+                }
+                let Some(package) = &self.packages[package] else { return false };
+                format!("{package}{rest}")
+            }
+            None => name.to_string(),
+        };
+        if self.known.insert(self.fs.0.canonical(&real_path).into_owned()) {
+            self.names.push(real_path);
+        }
+        true
+    }
+
+    /// Adds the `package.json` of a directory.
+    pub fn add_package(&mut self, directory: &str) {
+        self.add(&tspath::combine_paths(directory, &["package.json"]));
+    }
+
+    pub fn into_names(self) -> Vec<String> {
+        self.names
+    }
+}

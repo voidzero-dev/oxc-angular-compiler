@@ -25,14 +25,26 @@ use crate::overlay::trimmed;
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(crate) struct ConfigFiles {
     ignores_case: bool,
-    /// The text of each file, which is empty if only its presence was asked for; `None` if it is not
-    /// there.
-    texts: BTreeMap<String, Option<String>>,
+    files: BTreeMap<String, ConfigFile>,
     /// Where those are that were read by the path of a symbolic link.
     real_paths: BTreeSet<String>,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct ConfigFile {
+    /// What the reader calls it.
+    name: String,
+    /// It is empty if only the presence of the file was asked for, and `None` if it is not there.
+    text: Option<String>,
+}
+
 impl ConfigFiles {
+    /// The files that are there, by the names that the reader has for them.
+    pub fn names(&self) -> impl Iterator<Item = &str> {
+        let files = self.files.values().filter(|file| file.text.is_some());
+        files.map(|file| file.name.as_str())
+    }
+
     fn key(&self, path: &str) -> String {
         tspath::get_canonical_file_name(trimmed(path), !self.ignores_case)
     }
@@ -40,11 +52,11 @@ impl ConfigFiles {
     /// Whether the reader asked for this file, or for one in this directory.
     pub fn depend_on(&self, path: &str) -> bool {
         let mut key = self.key(path);
-        if self.texts.contains_key(&key) || self.real_paths.contains(&key) {
+        if self.files.contains_key(&key) || self.real_paths.contains(&key) {
             return true;
         }
         key.push('/');
-        let next = self.texts.range(key.clone()..).map(|(file, _)| file).next();
+        let next = self.files.range(key.clone()..).map(|(file, _)| file).next();
         let next = next.into_iter().chain(self.real_paths.range(key.clone()..).next());
         next.into_iter().any(|file| file.starts_with(&key))
     }
@@ -123,7 +135,7 @@ impl ConfigFs {
     /// names in it.
     pub fn text(&self, path: &str) -> Option<String> {
         let files = self.files.lock().unwrap_or_else(PoisonError::into_inner);
-        files.texts.get(&files.key(path))?.clone()
+        files.files.get(&files.key(path))?.text.clone()
     }
 
     pub fn into_files(self) -> ConfigFiles {
@@ -139,7 +151,10 @@ impl FS for ConfigFs {
         let exists = self.inner.file_exists(path);
         let mut files = self.files.lock().unwrap_or_else(PoisonError::into_inner);
         let key = files.key(path);
-        files.texts.entry(key).or_insert_with(|| exists.then(String::new));
+        files.files.entry(key).or_insert_with(|| ConfigFile {
+            name: path.to_string(),
+            text: exists.then(String::new),
+        });
         exists
     }
     fn read_file(&self, path: &str) -> Option<String> {
@@ -150,7 +165,7 @@ impl FS for ConfigFs {
         if real_key != key {
             files.real_paths.insert(real_key);
         }
-        files.texts.insert(key, text.clone());
+        files.files.insert(key, ConfigFile { name: path.to_string(), text: text.clone() });
         let text = text?;
         Some(match &self.typescript {
             Some(typescript) if path.ends_with("/package.json") => typescript.package_json(text),

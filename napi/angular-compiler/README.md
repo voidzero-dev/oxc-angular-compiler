@@ -1035,6 +1035,10 @@ another one. `update()` throws if a path is not absolute. A diagnostic has a cod
 category, message and location, with offsets in UTF-16 units; the location of an
 error in a template file is in that file.
 
+`files` has the absolute paths of the files that the result depends on, without the
+packages in `node_modules`, but with those of the workspace. A new file can change the
+result too.
+
 `TypeChecker` of `@oxc-angular/vite/api` is the same without the process. Use it in
 a process that does nothing else: a crash of the type checker cannot be caught.
 

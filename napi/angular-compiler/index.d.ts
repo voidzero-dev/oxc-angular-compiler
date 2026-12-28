@@ -1890,6 +1890,8 @@ export interface TypeCheckOutput {
    * the colors. Default: no text.
    */
   text?: 'color' | 'plain'
+  /** Whether to return the files that the result depends on. Default: `true`. */
+  files?: boolean
 }
 
 /** The path of the tsconfig that is checked with these options. There may be no such file. */
@@ -1915,6 +1917,18 @@ export interface TypeCheckResult {
   warningCount: number
   /** The exit code of `ngc`: 0 without errors, 1 with errors, 2 if the compiler itself failed. */
   exitCode: number
+  /**
+   * The files that the result depends on: tsconfigs, sources, templates, styles, and each
+   * `package.json` that says what kind of module a source is. Empty if they were not asked for.
+   *
+   * All of them are there, and their absolute paths are those that diagnostics have. The libraries
+   * of TypeScript are left out, and so is `node_modules`, but for packages of the workspace, which
+   * have their real paths.
+   *
+   * If the tsconfig could not be read, these are the tsconfigs, and the files of the last check that
+   * could read it.
+   */
+  files: Array<string>
 }
 
 export interface Comment {

@@ -15,4 +15,5 @@ mod spellings;
 mod support;
 mod template_diagnostics;
 mod updates;
+mod used_files;
 mod versions;
