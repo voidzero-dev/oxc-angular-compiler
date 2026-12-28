@@ -316,6 +316,23 @@ b { margin: ${names.map((n) => `p${n}.$v${n}`).join(' + ')} }`
     expect(await Promise.all(results)).toEqual([1, 2, ...Array(18).fill(3)])
   })
 
+  it('are not all compared for each update that fails', async () => {
+    const components = many(30, (n) => ({ [`a${n}.ts`]: component(`templateUrl: './a${n}.html'`) }))
+    const templates = many(30, (n) => ({ [`a${n}.html`]: 'text-1' }))
+    const { edit, load, update, toPage } = await start({ ...components, ...templates })
+    await load(components)
+    await edit(many(30, (n) => ({ [`a${n}.html`]: '<b' })))
+    toPage.mockClear()
+    const stringify = vi.spyOn(JSON, 'stringify')
+    cleanups.push(() => stringify.mockRestore())
+    for (const file of Object.keys(components)) expect(await update(`${file}@A`)).toBe('')
+    const places = stringify.mock.calls.filter(
+      ([value]) => typeof value === 'object' && value && 'line' in value && 'column' in value,
+    )
+    expect(namesOf(toPage)).toEqual(Array(30).fill('error'))
+    expect(places.length).toBeLessThan(30 * 3)
+  })
+
   it.each([
     ['', 'b { top: 0 }'],
     [' that has an error', 'b { top: $no }'],

@@ -1858,16 +1858,29 @@ function pluginsOfBuild(options: PluginOptions, shared: SharedState): Plugin[] {
   // The error of each component whose last update failed. The page keeps the
   // component as it was and shows the error, like that of the Angular CLI.
   const updateErrors = new Map<string, ErrorPayload>()
+  // The components that have an error at each place.
+  const updateErrorPlaces = new Map<string, Set<string>>()
   let showsUpdateError = false
+
+  const placeOf = ({ err }: ErrorPayload) => (err.loc ? JSON.stringify(err.loc) : err.message)
+
+  function dropUpdateError(componentId: string): void {
+    const payload = updateErrors.get(componentId)
+    if (!payload) return
+    updateErrors.delete(componentId)
+    removeOwner(updateErrorPlaces, placeOf(payload), componentId)
+  }
 
   // Show the errors of the update of a component, unless another one with an
   // error at the same place (of a shared stylesheet) did.
   function failUpdate(server: ViteDevServer, componentId: string, errors: ReportedError[]): void {
     const payload = overlayError(errors, '@oxc-angular/vite')
     const { message, frame } = payload.err
-    const place = ({ err }: ErrorPayload) => (err.loc ? JSON.stringify(err.loc) : err.message)
-    const isShown = [...updateErrors.values()].some((shown) => place(shown) === place(payload))
+    const place = placeOf(payload)
+    const isShown = updateErrorPlaces.has(place)
+    dropUpdateError(componentId)
     updateErrors.set(componentId, payload)
+    addOwner(updateErrorPlaces, place, componentId)
     if (isShown) return
     showsUpdateError = true
     const text = [`[Angular HMR] Failed to update ${componentId}: ${message}`, frame]
@@ -1879,7 +1892,7 @@ function pluginsOfBuild(options: PluginOptions, shared: SharedState): Plugin[] {
   // Remove the error of an update that failed before from the page. An update
   // of Vite may have removed that of another component, which it still has.
   function clearUpdateError(server: ViteDevServer, componentId: string): void {
-    updateErrors.delete(componentId)
+    dropUpdateError(componentId)
     if (!showsUpdateError) return
     const [remaining] = updateErrors.values()
     showsUpdateError = remaining !== undefined
@@ -2647,7 +2660,7 @@ function pluginsOfBuild(options: PluginOptions, shared: SharedState): Plugin[] {
     lastTimestamp = timestamp
     pendingHmrUpdates.set(componentId, timestamp)
     delete liveComponents.get(componentId)?.loaded
-    updateErrors.delete(componentId)
+    dropUpdateError(componentId)
 
     // Invalidate the component's module so the next request reads fresh
     // template/style content. Module is per-file; safe to invalidate
@@ -3990,7 +4003,7 @@ function pluginsOfBuild(options: PluginOptions, shared: SharedState): Plugin[] {
               const className = hmrId.slice(atIdx + 1)
               classNamesInFile.add(className)
               hmrIds.set(`${id}@${className}`, hmrId)
-              updateErrors.delete(`${id}@${className}`)
+              dropUpdateError(`${id}@${className}`)
               componentOfHmrId.set(hmrId, `${id}@${className}`)
             }
             // Prune pending updates for components that USED to be in this
