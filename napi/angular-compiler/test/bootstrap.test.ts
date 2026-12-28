@@ -17,7 +17,7 @@ import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
 import { pathToFileURL } from 'node:url'
 
-import { build, createServer, type Rolldown } from 'vite'
+import { build, createServer, type DevEnvironment, type InlineConfig, type Rolldown } from 'vite'
 import { afterAll, describe, expect, it } from 'vitest'
 
 import { angular, type PluginOptions } from '../vite-plugin/index.js'
@@ -63,8 +63,9 @@ function createProject(files: Record<string, string>, compilerOptions = {}): str
   return root
 }
 
-async function buildApp(root: string, options: PluginOptions = {}) {
+async function buildApp(root: string, options: PluginOptions = {}, config: InlineConfig = {}) {
   const [{ output }] = (await build({
+    ...config,
     root,
     configFile: false,
     logLevel: 'silent',
@@ -85,6 +86,38 @@ async function buildApp(root: string, options: PluginOptions = {}) {
       .filter((id) => id.startsWith('@angular/'))
       .sort(),
     run: () => import(/* @vite-ignore */ pathToFileURL(join(root, 'dist/out.js')).href),
+  }
+}
+
+/**
+ * The packages that the dev server prebundles before the first request, and what its environments
+ * call in `main.ts`.
+ */
+async function serveApp(root: string, options: PluginOptions = {}, config: InlineConfig = {}) {
+  const server = await createServer({
+    ...config,
+    root,
+    configFile: false,
+    logLevel: 'silent',
+    cacheDir: join(root, '.vite'),
+    server: { middlewareMode: true, ws: false, watch: null },
+    plugins: [angular({ workspaceRoot: root, ...options }), config.plugins],
+  })
+  try {
+    const { client, ssr } = server.environments
+    await client.depsOptimizer!.scanProcessing
+    const { discovered, optimized } = client.depsOptimizer!.metadata
+    const functionOf = async (environment: DevEnvironment) => {
+      const { code } = (await environment.transformRequest('/src/main.ts'))!
+      return /\bplatformBrowser(?:Dynamic)?\b/.exec(code)?.[0]
+    }
+    return {
+      prebundled: Object.keys({ ...discovered, ...optimized }),
+      client: await functionOf(client),
+      ssr: await functionOf(ssr),
+    }
+  } finally {
+    await server.close()
   }
 }
 
@@ -133,6 +166,15 @@ export const app = platformBrowserDynamic().bootstrapModule(class A {})[0];`,
       `const platformBrowserDynamic = (_: string[]): any => 'own';
 export const app = platformBrowserDynamic(['b']).bootstrapModule(class A {});`,
       ['browser', ['b'], 'A'],
+      [BROWSER],
+    ],
+    [
+      'after a statement without a semicolon',
+      `'use strict'
+import { platformBrowserDynamic } from '${DYNAMIC}'
+(() => { app = platformBrowserDynamic().bootstrapModule(class A {})[0] })()
+export var app: unknown`,
+      'browser',
       [BROWSER],
     ],
   ])(
@@ -198,11 +240,13 @@ export const app = () => platformBrowserDynamic().bootstrapModule(App);
   }, 60_000)
 
   it('keeps the source map', async () => {
-    const root = createProject({ 'src/main.ts': MAIN })
+    // On one line, all of it moves if the import does not keep its length.
+    const main = MAIN.replaceAll('\n', ' ')
+    const root = createProject({ 'src/main.ts': main })
     const { code } = await buildApp(root)
     const map = JSON.parse(readFileSync(join(root, 'dist/out.js.map'), 'utf-8'))
     const index = map.sources.findIndex((source: string) => source.endsWith('main.ts'))
-    expect(map.sourcesContent[index]).toBe(MAIN)
+    expect(map.sourcesContent[index]).toBe(main)
     const positionOf = (text: string, part: string) => {
       const lines = text.split('\n')
       const line = lines.findIndex((it) => it.includes(part))
@@ -213,11 +257,15 @@ export const app = () => platformBrowserDynamic().bootstrapModule(App);
         ...positionOf(code, part),
       ) as Record<string, unknown>
       expect(originalSource).toMatch(/main\.ts$/)
-      expect([originalLine, originalColumn]).toEqual(positionOf(MAIN, part))
+      expect([originalLine, originalColumn]).toEqual(positionOf(main, part))
     }
   }, 60_000)
 
-  it.each<PluginOptions>([{ jit: true }, { compilationMode: 'partial' }])(
+  it.each<PluginOptions>([
+    { jit: true },
+    { compilationMode: 'partial' },
+    { linkerExclude: ['lib'] },
+  ])(
     'stays with %o',
     async (options) => {
       const root = createProject({ 'src/main.ts': MAIN })
@@ -230,29 +278,92 @@ export const app = () => platformBrowserDynamic().bootstrapModule(App);
     60_000,
   )
 
-  it('is replaced in dev, with the other package prebundled from the start', async () => {
-    const root = createProject({ 'src/main.ts': MAIN })
-    const server = await createServer({
-      root,
-      configFile: false,
-      logLevel: 'silent',
-      cacheDir: join(root, '.vite'),
-      server: { middlewareMode: true, ws: false, watch: null },
-      plugins: [angular({ workspaceRoot: root })],
-    })
-    try {
-      const { client } = server.environments
-      await client.depsOptimizer!.scanProcessing
-      const { discovered, optimized } = client.depsOptimizer!.metadata
-      const packages = Object.keys({ ...discovered, ...optimized })
-      expect(packages).toContain(BROWSER)
-      expect(packages).not.toContain(DYNAMIC)
+  const exclude = ['lib']
+  it.each<[string, PluginOptions, InlineConfig]>([
+    ['', {}, {}],
+    [' with an empty `linkerExclude`', { linkerExclude: [] }, {}],
+    [
+      ' with an `optimizeDeps.exclude` that says what the plugin does',
+      {},
+      { optimizeDeps: { exclude: ['@angular/platform-server'] } },
+    ],
+  ])(
+    'is replaced in dev%s, and the other package prebundled from the start',
+    async (_, options, config) => {
+      const root = createProject({ 'src/main.ts': MAIN })
+      const { prebundled, client } = await serveApp(root, options, config)
+      expect(prebundled).toContain(BROWSER)
+      expect(prebundled).not.toContain(DYNAMIC)
+      expect(client).toBe('platformBrowser')
+    },
+    60_000,
+  )
 
-      const { code } = (await client.transformRequest('/src/main.ts'))!
-      expect(code).toContain('/@angular_platform-browser.js')
-      expect(code).not.toContain('/@angular_platform-browser-dynamic.js')
-    } finally {
-      await server.close()
-    }
+  // Such a library may need the compiler.
+  it.each<[string, PluginOptions, InlineConfig]>([
+    ['`linkerExclude`', { linkerExclude: exclude }, {}],
+    ['`optimizeDeps.exclude`', {}, { optimizeDeps: { exclude } }],
+    [
+      'the `optimizeDeps.exclude` that a later plugin sets for the environment',
+      {},
+      {
+        plugins: [
+          {
+            name: 'later',
+            enforce: 'post',
+            configEnvironment: (name) =>
+              name === 'client' ? { optimizeDeps: { exclude } } : undefined,
+          },
+        ],
+      },
+    ],
+    [
+      'the `optimizeDeps.exclude` that a later plugin adds to',
+      {},
+      {
+        plugins: [
+          {
+            name: 'later',
+            enforce: 'post',
+            config: ({ optimizeDeps }) => void optimizeDeps!.exclude!.push(...exclude),
+          },
+        ],
+      },
+    ],
+  ])(
+    'stays in dev with a library in %s',
+    async (_, options, config) => {
+      const root = createProject({ 'src/main.ts': MAIN })
+      const { prebundled, client } = await serveApp(root, options, config)
+      expect(prebundled).toContain(DYNAMIC)
+      expect(prebundled).not.toContain(BROWSER)
+      expect(client).toBe('platformBrowserDynamic')
+    },
+    60_000,
+  )
+
+  it('goes by the `optimizeDeps.exclude` of the environment that loads the file', async () => {
+    const serve = (name: string) =>
+      serveApp(
+        createProject({ 'src/main.ts': MAIN }),
+        {},
+        { environments: { [name]: { optimizeDeps: { exclude } } } },
+      )
+    expect(await serve('client')).toEqual({
+      prebundled: expect.arrayContaining([DYNAMIC]),
+      client: 'platformBrowserDynamic',
+      ssr: 'platformBrowser',
+    })
+    expect(await serve('ssr')).toEqual({
+      prebundled: expect.arrayContaining([BROWSER]),
+      client: 'platformBrowser',
+      ssr: 'platformBrowserDynamic',
+    })
+  }, 60_000)
+
+  it('is replaced in a build with `optimizeDeps.exclude`, which links all libraries', async () => {
+    const root = createProject({ 'src/main.ts': MAIN })
+    const { packages } = await buildApp(root, {}, { optimizeDeps: { exclude } })
+    expect(packages).toEqual([BROWSER])
   }, 60_000)
 })

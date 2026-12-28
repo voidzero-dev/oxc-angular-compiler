@@ -1,4 +1,4 @@
-import type { Plugin } from 'vite'
+import type { Environment, Plugin, ResolvedConfig } from 'vite'
 
 import { identitySourceMap } from './utils/jit-compiler-import.js'
 
@@ -18,14 +18,30 @@ interface Node {
  * `@angular/compiler` that comes with the former. As `replaceBootstrap` of the Angular CLI
  * (@angular/build src/tools/angular/transformers/jit-bootstrap-transformer.ts), it replaces each
  * call of an identifier with that name, whatever that is, and nothing but calls.
+ *
+ * The CLI links every library. The dev server leaves those in `optimizeDeps.exclude` partial, and
+ * they need the compiler, so the calls stay with an entry there that is not of the plugin itself
+ * (`ownExclude`).
  */
-export function bootstrapPlugin(id: { include: RegExp; exclude: RegExp[] }): Plugin {
+export function bootstrapPlugin(
+  id: { include: RegExp; exclude: RegExp[] },
+  ownExclude: readonly string[],
+): Plugin {
+  let resolvedConfig: ResolvedConfig | undefined
+  const mayServePartialLibraries = (environment: Environment | undefined): boolean => {
+    if (environment?.mode === 'build') return false
+    // Only the scan has no environment. It gets this plugin from the options of the client.
+    const config = environment?.config ?? resolvedConfig?.environments.client
+    return !!config?.optimizeDeps.exclude?.some((name) => !ownExclude.includes(name))
+  }
+
   const plugin = {
     name: '@oxc-angular/vite-bootstrap',
     transform: {
       order: 'pre',
       filter: { id, code: /\bplatformBrowserDynamic\b/ },
       handler(code, file) {
+        if (mayServePartialLibraries(this.environment)) return
         let result = code
         const replace = ({ start, end }: Node, text: string) => {
           result = result.slice(0, start) + text + result.slice(end)
@@ -56,7 +72,8 @@ export function bootstrapPlugin(id: { include: RegExp; exclude: RegExp[] }): Plu
             specifiers.some(({ local }) => local.name === DYNAMIC) &&
             specifiers.every((it) => it.importKind === 'type' || !names.has(it.local.name))
           ) {
-            replace(node, code.slice(node.start, node.end).replace(/\S/g, ' '))
+            // The `;` ends the statement before it, which may have none.
+            replace(node, `;${code.slice(node.start + 1, node.end).replace(/\S/g, ' ')}`)
           }
         }
         return {
@@ -70,5 +87,8 @@ export function bootstrapPlugin(id: { include: RegExp; exclude: RegExp[] }): Plu
     ...plugin,
     // Vite looks for the packages to prebundle before this plugin has seen the files.
     config: () => ({ optimizeDeps: { rolldownOptions: { plugins: [plugin] } } }),
+    configResolved(config) {
+      resolvedConfig = config
+    },
   }
 }

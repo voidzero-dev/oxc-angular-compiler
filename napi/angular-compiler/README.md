@@ -491,7 +491,8 @@ interface PluginOptions {
   // Packages the linker leaves partial (`ɵɵngDeclare*`), in dev and builds,
   // matched by node_modules path or nearest package.json name: they need the
   // JIT compiler (@angular/compiler at runtime). For a third-party package in
-  // dev, prefer optimizeDeps.exclude (default: none)
+  // dev, prefer optimizeDeps.exclude (default: none). With an entry in either,
+  // `platformBrowserDynamic()`, which loads that compiler, stays as it is.
   linkerExclude?: string[]
 }
 ```

@@ -473,6 +473,9 @@ export interface PluginOptions {
    *
    * Files of these packages keep their partial declarations, so the app needs
    * the JIT compiler (`@angular/compiler` loaded at runtime) to use them.
+   * `platformBrowserDynamic()`, which loads it, is not replaced by
+   * `platformBrowser()` then, nor in dev with an entry in
+   * `optimizeDeps.exclude`.
    *
    * For a third-party package, prefer `optimizeDeps.exclude`: in dev, the
    * linker also skips packages listed there, matched by their node_modules or
@@ -485,6 +488,8 @@ export interface PluginOptions {
   linkerExclude?: string[]
 }
 
+// What the plugin adds to `optimizeDeps.exclude`.
+const OPTIMIZER_EXCLUDE = ['@angular/platform-server']
 // Match all TypeScript files - we'll filter by @Component/@Directive decorator in the handler
 const ANGULAR_TS_REGEX = /\.[cm]?tsx?$/
 const NODE_MODULES_REGEX = /(?:^|[\\/])node_modules[\\/]/
@@ -3175,7 +3180,8 @@ function pluginsOfBuild(options: PluginOptions, shared: SharedState): Plugin[] {
               'rxjs',
               ...(loadsJitCompiler && !excludesCompiler ? ['@angular/compiler'] : []),
             ],
-            exclude: ['@angular/platform-server'],
+            // A copy: the hooks of other plugins may add to it.
+            exclude: [...OPTIMIZER_EXCLUDE],
           },
           ...(options.tsconfig && {
             // Vite's own option (Vite 8.3+) is what its TypeScript transform
@@ -4510,7 +4516,11 @@ function pluginsOfBuild(options: PluginOptions, shared: SharedState): Plugin[] {
     angularPlugin(),
     // tsdown only wants the declarations of that pass.
     !tsdownCjsDtsPass && nativeDecoratorsPlugin(nativeDecorators, scripts),
-    !pluginOptions.jit && pluginOptions.compilationMode !== 'partial' && bootstrapPlugin(scripts),
+    !pluginOptions.jit &&
+      pluginOptions.compilationMode !== 'partial' &&
+      // These libraries need the compiler that `platformBrowserDynamic` brings.
+      !options.linkerExclude?.length &&
+      bootstrapPlugin(scripts, OPTIMIZER_EXCLUDE),
     fileEventsPlugin(),
     globPlugin(),
     dtsPlugin(),
