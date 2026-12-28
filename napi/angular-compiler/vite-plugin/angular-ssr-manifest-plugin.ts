@@ -31,7 +31,12 @@ import { isRunnableDevEnvironment, normalizePath } from 'vite'
 import { usesZoneJs } from './angular-async-downlevel-plugin.js'
 import { escapeAttribute } from './angular-csp-nonce-plugin.js'
 import { hasVitestPlugin } from './angular-server-plugin.js'
-import { devAllowedHosts, devManifestCode, ssrMiddleware } from './angular-ssr-dev.js'
+import {
+  devAllowedHosts,
+  devManifestCode,
+  devPolyfillsCode,
+  ssrMiddleware,
+} from './angular-ssr-dev.js'
 import {
   addPrerendered,
   isPrerenderedPage,
@@ -1151,14 +1156,16 @@ export function ssrManifestPlugin(options: SsrManifestPluginOptions): Plugin {
           const platform =
             config.build.rolldownOptions.platform ??
             (name === 'ssr' && ssr?.target === 'webworker' ? 'browser' : 'node')
-          let code = ''
+          const files: string[] = []
           for (const file of serverPolyfills(usesZoneJs(options.zoneless, root), platform)) {
             const resolved = await this.resolve(file, entry)
             // An `external` option may name a package that is not installed.
             if (!resolved || (resolved.external && !isInstalled(file, entry))) continue
-            code += `import '${file}';\n`
+            files.push(file)
           }
-          return code
+          return devServer && isRunnableDevEnvironment(devServer.environments[name])
+            ? devPolyfillsCode(files)
+            : files.map((file) => `import '${file}';\n`).join('')
         }
         if (!id.endsWith(MANIFEST_QUERY)) return
         const baseHref = resolvedConfig.base || '/'

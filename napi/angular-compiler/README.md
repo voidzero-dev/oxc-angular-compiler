@@ -681,8 +681,9 @@ an `await`; packages that Node.js loads itself (external ones) stay as they are.
 
 Without `zoneless`, an app is taken to be zoneless when no `node_modules` above
 the Vite root contains `zone.js`. Set `zoneless: true` to keep `async` native in a
-zoneless app that still has zone.js installed, or `zoneless: false` to force the
-downleveling.
+zoneless app that still has zone.js installed (`npm uninstall zone.js` leaves it in
+`node_modules`, as an optional peer dependency of Angular), or `zoneless: false` to
+force the downleveling.
 
 ### Library builds (`.d.ts`)
 
