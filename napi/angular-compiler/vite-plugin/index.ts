@@ -3607,6 +3607,8 @@ function pluginsOfBuild(options: PluginOptions, shared: SharedState): Plugin[] {
               /\b(?:Component|Directive|NgModule|Injectable|Pipe|Service)\b/.test(code))
           // A class that just lost its decorator (in watch mode) keeps no Ivy metadata.
           if (!hasAngularDecorator) collectedDtsDeclarations.delete(id)
+          // The page has no component of it now, also if the next edit brings the last one back.
+          if (!hasAngularDecorator && !options?.ssr) componentFingerprintCache.delete(id)
           if (viteServer && options?.ssr) {
             if (hasAngularDecorator && /\bComponent\b/.test(code)) serverComponents.add(id)
             else serverComponents.delete(id)

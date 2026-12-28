@@ -915,6 +915,17 @@ describe('a file that is emptied before it is written', () => {
     expect(await update('a.ts@A')).toContain(text)
     expect(await code('/a.ts')).toContain(text)
   })
+
+  it('is loaded again by a page that got it empty, when it is as before', async () => {
+    const { code, edit, path, server } = await start(files)
+    const { moduleGraph } = server.environments.client
+    await code('/a.ts')
+    writeFileSync(path('a.ts'), '')
+    moduleGraph.invalidateModule(moduleGraph.getModuleById(normalizePath(path('a.ts')))!)
+    expect(await code('/a.ts')).not.toContain('class A')
+    expect(await edit('a.ts', files['a.ts'])).toEqual(['full-reload'])
+    expect(await code('/a.ts')).toContain('class A')
+  })
 })
 
 describe('a file that is emptied for good', () => {
