@@ -48,6 +48,8 @@ const MAX_LISTED = 10
 const SOURCE = /\.[cm]?[jt]sx?$/i
 /** What a new or deleted file is like that a check can depend on: a source, template, style, JSON. */
 const CHECKED = /\.(?:[cm]?[jt]sx?|html?|svg|css|s[ac]ss|less|json)$/i
+/** What a build writes that a check can depend on. */
+const OUTPUT = /\.(?:d\.[cm]?ts|[cm]?js)$/i
 
 /** The checks of builds that run now or wait for their turn, by their options. */
 const running = new Map<string, Promise<TypeCheckResult>>()
@@ -142,6 +144,7 @@ export function typeCheckPlugin(getOptions: () => TypeCheckOptions): Plugin {
     async buildEnd(error) {
       // An error from here would replace that one.
       if (error || !result) return
+      const options = getOptions()
       const outcome = await result.catch((crash: Error) => crash)
       const fail = (message: string) => {
         // tsdown empties its output before each build, so that a failed one leaves nothing there.
@@ -150,8 +153,10 @@ export function typeCheckPlugin(getOptions: () => TypeCheckOptions): Plugin {
       }
       if (outcome instanceof Error) return fail(outcome.message)
       // Rolldown does not know the files that only have types.
-      for (const file of project ? filesToWatch(outcome, project) : []) this.addWatchFile(file)
-      if (!hasSources(outcome)) return fail(noSources(getOptions()))
+      for (const file of project ? filesToWatch(outcome, project, options) : []) {
+        this.addWatchFile(file)
+      }
+      if (!hasSources(outcome)) return fail(noSources(options))
       const isKnown = printed.has(outcome)
       printed.add(outcome)
       // Of builds that run at once, tsdown shows the error of any one, unless they watch.
@@ -263,12 +268,19 @@ function watchProject(options: TypeCheckOptions): WatchedProject {
 }
 
 /** The files of a result, without what the builds write: that would start them again and again. */
-function filesToWatch({ files }: TypeCheckResult, { builds }: WatchedProject): string[] {
+function filesToWatch(
+  { files }: TypeCheckResult,
+  { builds }: WatchedProject,
+  { tsconfig }: TypeCheckOptions,
+): string[] {
+  const directory = directoryKey(dirname(tsconfig!))
   const outputs = [...builds.values()].flat().map(directoryKey)
   const keyOf = fileKeys()
   return files.filter((file) => {
     const key = keyOf(file)
-    return !outputs.some((output) => key.startsWith(output))
+    // The output directory can be that of the project, with the sources in it.
+    const isWritten = (output: string) => !directory.startsWith(output) || OUTPUT.test(key)
+    return !outputs.some((output) => key.startsWith(output) && isWritten(output))
   })
 }
 

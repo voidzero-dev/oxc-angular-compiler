@@ -5,7 +5,7 @@ import { createServer as createHttpServer } from 'node:http'
 import type { AddressInfo } from 'node:net'
 import { join } from 'node:path'
 
-import { rolldown, watch } from 'rolldown'
+import { rolldown, watch, type OutputOptions } from 'rolldown'
 import {
   build,
   createBuilder,
@@ -508,8 +508,16 @@ describe('build that watches', () => {
     expect(checkers.started).toHaveLength(3)
   })
 
-  // With the types that a build writes, one would start the next one.
-  it.each(['Vite', 'Rolldown'])('does not watch the output of %s', async (bundler) => {
+  // With the types that a build writes, one would start the next one. The sources can be in the
+  // output directory too.
+  it.each([
+    ['Vite', { outDir: 'dist' }],
+    ['Vite', { outDir: 'other' }],
+    ['Vite', { outDir: '.', emptyOutDir: false }],
+    ['Rolldown', { dir: 'dist' }],
+    ['Rolldown', { file: 'dist/app.js' }],
+    ['Rolldown', { file: 'app.js' }],
+  ])('watches the sources, not the output of %s: %o', async (bundler, output) => {
     const project = createProject({
       'dist/app.d.ts': 'export {}',
       'src/types.ts': 'export type Name = string',
@@ -531,8 +539,20 @@ describe('build that watches', () => {
     })
     const watcher =
       bundler === 'Vite'
-        ? await build({ ...config, plugins: own, build: { ...config.build, watch: {} } })
-        : watch({ input, cwd: project.root, external, plugins: own, output: { dir: 'dist' } })
+        ? await build({
+            ...config,
+            plugins: own,
+            build: { ...config.build, ...output, watch: {} },
+            // Another build of the app can write there at the same time.
+            environments: { ssr: { build: { outDir: 'dist' } } },
+          })
+        : watch({
+            input,
+            cwd: project.root,
+            external,
+            plugins: own,
+            output: output as OutputOptions,
+          })
     await follow(watcher as Rolldown.RolldownWatcher).ends()
     const sources = files.filter((file) => /\/(?:src|dist)\//.test(file)).sort()
     expect(sources).toEqual(['src/app.html', 'src/app.ts', 'src/types.ts'].map(project.path))
