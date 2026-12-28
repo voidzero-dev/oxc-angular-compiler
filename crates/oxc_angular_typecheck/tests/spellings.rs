@@ -605,3 +605,23 @@ fn finds_a_file_with_another_name_in_the_list_of_a_project() {
         expect_codes(&found, &["TS1261", "TS2322"], &["TS6307"]);
     }
 }
+
+/// TypeScript names a package of `@types` as its directory is called.
+#[test]
+fn follows_a_package_of_types_that_is_renamed_in_another_case() {
+    let files = [
+        ("tsconfig.json", &*TSCONFIG.replace("\"types\": []", "\"types\": [\"*\"]")),
+        ("src/main.ts", "export {};\n"),
+        ("node_modules/@types/thing/readme.md", "export {};\n"),
+    ];
+    for system in SYSTEMS {
+        let mut project = Project::new(system, &files, &[]);
+        let found = project.follow("nothing", &[]);
+        assert!(found.contains("definition file for 'thing'"), "{found}");
+        let names = ["node_modules/@types/thing", "node_modules/@types/Thing"];
+        project.rename(names[0], names[1]);
+        let names = names.map(|name| format!("{name}/readme.md"));
+        let found = project.follow("another name", &[&names[0], &names[1]]);
+        assert!(found.contains("definition file for 'Thing'"), "{found}");
+    }
+}

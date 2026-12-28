@@ -102,7 +102,10 @@ impl Seen {
             if let Some(entries) = self.known(&self.entries, directory) {
                 let has =
                     |names: &[String]| names.iter().any(|known| self.key(known) == self.key(name));
-                if has(&entries.files) != is_child_file || has(&entries.directories) != is_directory
+                if has(&entries.files) != is_child_file
+                    || has(&entries.directories) != is_directory
+                    // It can have a name in another case now, which only the directory knows.
+                    || !self.is_case_sensitive && *entries != fs.get_accessible_entries(directory)
                 {
                     return true;
                 }
