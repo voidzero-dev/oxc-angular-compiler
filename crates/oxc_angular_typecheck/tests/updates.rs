@@ -647,7 +647,7 @@ fn shrink(
     (start, steps)
 }
 
-fn diff(before: &str, after: &str) -> String {
+pub fn diff(before: &str, after: &str) -> String {
     let diff = similar::TextDiff::from_lines(before, after);
     diff.unified_diff().context_radius(3).to_string()
 }
@@ -2095,6 +2095,23 @@ export class Part {}
     watched.write("tsconfig.json", project("\"composite\": true"));
     let found = watched.follow("a composite project", &["tsconfig.json"]);
     expect_codes(&found, &["TS2339"], &["TS6059", "TS6307"]);
+}
+
+/// The type-check file has the same name for both.
+#[test]
+fn follows_a_source_with_another_extension() {
+    let main = "import { Component } from '@angular/core';
+@Component({ selector: 'app-main', template: '{{ missing }}' })
+export class Main {}
+";
+    let tsconfig = tsconfig_with_packages();
+    let files = [("tsconfig.json", tsconfig.as_str()), ("src/main.ts", main)];
+    let mut watched = Watched::new("extension", &files);
+    for (from, to) in [("src/main.ts", "src/main.tsx"), ("src/main.tsx", "src/main.ts")] {
+        std::fs::rename(watched.path(from), watched.path(to)).unwrap();
+        let found = watched.follow(to, &[from, to]);
+        expect_codes(&found, &["TS2339"], &["TS6053"]);
+    }
 }
 
 /// Files that import something whose type is decided by what others usually cannot see.

@@ -5,19 +5,31 @@ use std::sync::Arc;
 use std::time::SystemTime;
 
 use oxc_angular_typecheck::driver::read_configuration;
-use oxc_angular_typecheck::{NgProgram, Overlay};
+use oxc_angular_typecheck::{Changes, NgProgram, Overlay};
 use tsrs_vfs::iovfs::IoVFS;
 use tsrs_vfs::vfstest::{MapFS, MapFile, from_map, symlink};
 use tsrs_vfs::{Entries, FS, FileInfo};
 
 use crate::cases;
-use crate::updates::{describe, expect_codes};
+use crate::updates::{describe, diff, expect_codes};
 
 /// A disk in memory. Its files have the names that they were written with, and are found by all others
 /// that only differ in their case.
 struct Disk {
     files: IoVFS<MapFS>,
+    system: System,
 }
+
+/// What the real path of a file is like.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum System {
+    /// It has the names that the directories have for it.
+    Windows,
+    /// It only differs from a path that has a link in it.
+    MacOs,
+}
+
+const SYSTEMS: [System; 2] = [System::Windows, System::MacOs];
 
 impl FS for Disk {
     fn use_case_sensitive_file_names(&self) -> bool {
@@ -56,7 +68,17 @@ impl FS for Disk {
         self.files.stat(path)
     }
     fn realpath(&self, path: &str) -> String {
-        self.files.realpath(path)
+        if self.system == System::Windows || self.files.stat(path).is_none() {
+            return self.files.realpath(path);
+        }
+        let mut real_path = String::new();
+        for name in path.split('/').skip(1) {
+            real_path = format!("{real_path}/{name}");
+            if let Some(target) = self.files.fsys().get_target_of_symlink(&real_path) {
+                real_path = self.realpath(&target);
+            }
+        }
+        real_path
     }
 }
 
@@ -102,36 +124,81 @@ export class Main {{}}
     )
 }
 
-/// A project on such a disk.
+/// A project on such a disk, whose program is compared with a new one after each change.
 struct Project {
     disk: &'static Disk,
     overlay: Arc<Overlay>,
     /// The name of its directory, which can be another one than that of the disk.
     directory: String,
+    program: Option<NgProgram>,
 }
 
 impl Project {
-    /// Files by their paths, and links by those with the directories that they lead to. Without a
-    /// root, they are in the directory.
-    fn new(directory: &str, files: &[(&str, &str)], links: &[(&str, &str)]) -> Self {
-        let place = |name: &str| match name.contains(":/") || name.starts_with('/') {
-            true => name.to_string(),
-            false => format!("{directory}/{name}"),
+    /// Files, and links with the directories that they lead to.
+    fn new(system: System, files: &[(&str, &str)], links: &[(&str, &str)]) -> Self {
+        let directory = match system {
+            System::Windows => "C:/Work/App",
+            System::MacOs => "/Users/me/App",
         };
+        let place = |name: &str| format!("{directory}/{name}");
         let mut all: Vec<(String, MapFile)> = Vec::new();
         for (name, text) in CORE.iter().chain(files) {
             all.push((place(name), (*text).into()));
         }
         all.extend(links.iter().map(|(name, to)| (place(name), symlink(&place(to)))));
-        let disk = Disk { files: from_map(all, false) };
+        let disk = Disk { files: from_map(all, false), system };
         // The checkers keep the file system of an overlay for as long as there are any.
         let disk: &Disk = Box::leak(Box::new(disk));
         let overlay = Overlay::on(disk);
-        Self { disk, overlay, directory: directory.to_string() }
+        Self { disk, overlay, directory: directory.to_string(), program: None }
+    }
+
+    fn path(&self, name: &str) -> String {
+        format!("{}/{name}", self.directory)
+    }
+
+    fn write(&self, name: &str, text: &str) {
+        self.disk.files.write_file(&self.path(name), text).unwrap();
+    }
+
+    /// Gives a file or a directory another name.
+    fn rename(&self, from: &str, to: &str) {
+        let (from, to) = (self.path(from), self.path(to));
+        let files = &self.disk.files;
+        let known = files.fsys().entries();
+        files.remove(&from).unwrap();
+        for (path, file) in known {
+            let rest = path.strip_prefix(&from).filter(|it| it.is_empty() || it.starts_with('/'));
+            if let Some(rest) = rest.filter(|_| file.mode.is_regular()) {
+                let text = String::from_utf8(file.data).unwrap();
+                files.write_file(&format!("{to}{rest}"), &text).unwrap();
+            }
+        }
     }
 
     fn open(&self) -> NgProgram {
         open(&self.directory, &self.overlay)
+    }
+
+    /// All that is reported after the changes, which has to be what a new program reports.
+    fn compare(&mut self, step: &str, changes: &Changes) -> String {
+        let program = self.program.take().unwrap_or_else(|| self.open()).update(changes);
+        let actual = describe(&program);
+        self.program = Some(program);
+        let expected = describe(&self.open());
+        assert!(
+            actual == expected,
+            "{step}, {:?} (- new, + updated)\n{}",
+            self.disk.system,
+            diff(&expected, &actual)
+        );
+        actual
+    }
+
+    /// Tells the program of files that have changed.
+    fn follow(&mut self, step: &str, files: &[&str]) -> String {
+        let files = files.iter().map(|name| self.path(name)).collect();
+        self.compare(step, &Changes { files, ..Changes::default() })
     }
 
     /// The program of the project by another name of its directory.
@@ -165,7 +232,7 @@ export class UserModule {}
         ),
     ];
     let links = [("node_modules/lib", "libs/lib")];
-    let project = Project::new("C:/Work/App", &files, &links);
+    let project = Project::new(System::Windows, &files, &links);
     let expected = describe(&project.open());
     expect_codes(&expected, &["TS2322"], &["TS1149"]);
     let found = describe(&project.open_by("c:/Work/App"));
@@ -184,6 +251,25 @@ fn finds_files_in_root_directories_in_another_case() {
     let tsconfig = TSCONFIG.replace(r#""strict": true"#, options);
     let main = main_with("./user");
     let files = [("tsconfig.json", &*tsconfig), ("src/user.ts", USER), ("src/main.ts", &main)];
-    let found = describe(&Project::new("/Users/me/App", &files, &[]).open());
+    let found = describe(&Project::new(System::MacOs, &files, &[]).open());
     expect_codes(&found, &["TS2322"], &["NG3004", "TS1149"]);
+}
+
+/// The type-check file of a source has another name than before if that has.
+#[test]
+fn keeps_the_type_check_file_of_a_renamed_file() {
+    let wrong = USER.replace("name()", "missing");
+    let main = main_with("./user");
+    let files = [("tsconfig.json", TSCONFIG), ("src/user.ts", &*wrong), ("src/main.ts", &main)];
+    for system in SYSTEMS {
+        let mut project = Project::new(system, &files, &[]);
+        expect_codes(&project.follow("nothing", &[]), &["TS2339"], &[]);
+        project.rename("src/user.ts", "src/User.ts");
+        project.write("src/main.ts", &main_with("./User"));
+        // With a new file, the program looks at the names of all files again.
+        project.write("src/more.ts", "export {};\n");
+        let changed = ["src/user.ts", "src/User.ts", "src/main.ts", "src/more.ts"];
+        let found = project.follow("another name", &changed);
+        expect_codes(&found, &["TS2339", "User.ngtypecheck.ts"], &["TS6053", "TS1261"]);
+    }
 }

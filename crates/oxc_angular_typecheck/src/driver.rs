@@ -510,9 +510,8 @@ impl NgProgram {
     /// The files that the program or the project has read, or found missing.
     fn known_files(&self) -> impl Iterator<Item = &str> {
         let files = self.session.program().get_source_files().iter();
-        let sources = files.map(|file| file.get().file_name());
-        let sources = sources.filter(|name| !self.session.has_check_file(name));
-        sources.chain(self.project.asked_files())
+        let sources = files.filter(|&&file| !self.session.is_check_file(file));
+        sources.map(|file| file.get().file_name()).chain(self.project.asked_files())
     }
 
     /// Whether the program or the project has read a file.

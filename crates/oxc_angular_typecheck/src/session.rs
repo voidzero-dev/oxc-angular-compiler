@@ -7,6 +7,7 @@
 //! parsed version of a file, the loader's data and every checker live in regions that are dropped
 //! once a newer program has replaced them.
 
+use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
 use std::time::SystemTime;
@@ -263,8 +264,8 @@ const MAX_LONE_FILES: usize = 8;
 pub struct Session {
     config: ProgramConfig,
     checkers: Option<i64>,
-    /// The paths of the type-check files, which are root files too.
-    check_files: std::collections::BTreeSet<String>,
+    /// The names of the type-check files, which are root files too.
+    check_files: BTreeMap<Path, String>,
     overlay: Arc<Overlay>,
     /// What only the type checker sees.
     additions: Arc<Additions>,
@@ -413,11 +414,12 @@ impl Session {
         let checkers = checkers.and_then(|count| i64::try_from(count.max(1)).ok());
         let config = ProgramConfig::new(config, checkers, settings);
         let cache = Arc::new(FileCache::default());
-        let check_files = std::collections::BTreeSet::new();
+        let check_files = BTreeMap::new();
         let seen = Arc::new(Seen::new(overlay.is_case_sensitive()));
         let additions = Arc::new(Additions::new(overlay.is_case_sensitive()));
         let files = Build::files(&config, &overlay, &additions, &seen);
-        let build = with_large_stack(|| Build::new(&config, &check_files, &files, &cache));
+        let build =
+            with_large_stack(|| Build::new(&config, &check_files, &overlay, &files, &cache));
         let current = Arc::new(CurrentProgram::default());
         current.set(Some(build.program));
         Self {
@@ -448,8 +450,8 @@ impl Session {
     ///
     /// The configuration has to be read from the [`overlay`](Self::overlay) of this session.
     pub fn reconfigure(&mut self, config: Config) {
-        for path in std::mem::take(&mut self.check_files) {
-            self.overlay.remove(&path);
+        for name in std::mem::take(&mut self.check_files).values() {
+            self.overlay.remove(name);
         }
         self.set_additions(&[]);
         *lock(&self.kept) = Kept::default();
@@ -601,12 +603,12 @@ impl Session {
 
     /// Whether a file is a type-check file.
     pub(crate) fn is_check_file(&self, file: P<SourceFile>) -> bool {
-        self.has_check_file(file.file_name())
+        self.check_files.contains_key(file.path())
     }
 
     /// Whether this is the path of a type-check file.
     pub(crate) fn has_check_file(&self, name: &str) -> bool {
-        self.check_files.contains(name)
+        self.check_files.contains_key(&*self.overlay.canonical(name))
     }
 
     /// The files of the tsconfig.
@@ -660,15 +662,17 @@ impl Session {
         let mut rebuild = false;
         self.forget_files(changes.changed.iter().copied());
         let mut changed: Vec<&str> = changes.changed.to_vec();
-        for &(path, text) in changes.check_files {
-            if self.overlay.set_generated(path, text) {
-                changed.push(path);
-            }
-            rebuild |= self.check_files.insert(path.to_string());
+        // One that has another case now is there under its new name.
+        for &name in changes.removed_check_files {
+            rebuild |= self.check_files.remove(&self.path(name)).is_some();
+            self.overlay.remove(name);
         }
-        for &path in changes.removed_check_files {
-            rebuild |= self.check_files.remove(path);
-            self.overlay.remove(path);
+        for &(name, text) in changes.check_files {
+            if self.overlay.set_generated(name, text) {
+                changed.push(name);
+            }
+            let known = self.check_files.insert(self.path(name), name.to_string());
+            rebuild |= known.is_none_or(|known| known != name);
         }
         let added = changes.additions.map(|additions| self.set_additions(additions));
         let added = added.unwrap_or_default();
@@ -750,7 +754,8 @@ impl Session {
         {
             before.keep_resolutions(self.program);
         }
-        let build = Build::new(&self.config, &self.check_files, &self.files(), &self.cache);
+        let files = self.files();
+        let build = Build::new(&self.config, &self.check_files, &self.overlay, &files, &self.cache);
         self.free_checker();
         self.graph = OnceLock::new();
         let old = std::mem::replace(&mut self.program, build.program);
@@ -992,7 +997,8 @@ struct Build {
 impl Build {
     fn new(
         config: &ProgramConfig,
-        check_files: &std::collections::BTreeSet<String>,
+        check_files: &BTreeMap<Path, String>,
+        overlay: &Overlay,
         files: &Arc<dyn FS>,
         cache: &Arc<FileCache>,
     ) -> Self {
@@ -1014,8 +1020,10 @@ impl Build {
         let config = {
             let _scope = command_line_region.enter();
             let mut names = command_line.parsed_config.file_names.clone();
-            let known: FxHashSet<&String> = command_line.parsed_config.file_names.iter().collect();
-            names.extend(check_files.iter().filter(|name| !known.contains(name)).cloned());
+            let known = command_line.parsed_config.file_names.iter();
+            let known: FxHashSet<_> = known.map(|name| overlay.canonical(name)).collect();
+            let check_files = check_files.iter().filter(|(path, _)| !known.contains(path.as_str()));
+            names.extend(check_files.map(|(_, name)| name.clone()));
             let mut command_line = command_line.with_file_names(names);
             command_line.parsed_config.compiler_options = Some(P::new(options.clone()));
             P::new(command_line)

@@ -5,6 +5,7 @@
 //! [`FS`], so a file system that answers for them first is all it needs. A dev server can put the
 //! texts that it has not written yet here as well.
 
+use std::borrow::Cow;
 use std::collections::BTreeSet;
 use std::io::ErrorKind;
 use std::sync::{Arc, Mutex, PoisonError, RwLock};
@@ -101,6 +102,15 @@ impl Overlay {
             base,
             files: RwLock::default(),
             forbidden: Mutex::default(),
+        }
+    }
+
+    /// What all spellings of a path have in common, which is itself if the case counts.
+    pub(crate) fn canonical<'p>(&self, path: &'p str) -> Cow<'p, str> {
+        if self.case_sensitive {
+            Cow::Borrowed(path)
+        } else {
+            Cow::Owned(tspath::get_canonical_file_name(path, false))
         }
     }
 
