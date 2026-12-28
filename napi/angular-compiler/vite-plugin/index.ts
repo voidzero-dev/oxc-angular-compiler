@@ -1593,6 +1593,7 @@ function pluginsOfBuild(options: PluginOptions, shared: SharedState): Plugin[] {
         for (const file of finished.files) deps.add(file)
         css = finished.css
       } catch (e) {
+        mayMissFile = true
         const error = styleError(e, stylePath, file)
         if (error.loc) deps.add(error.loc.file)
         context.errors.push(error)
@@ -1724,6 +1725,7 @@ function pluginsOfBuild(options: PluginOptions, shared: SharedState): Plugin[] {
       if (watchMode && viteServer) for (const dep of deps) watchFile(dep)
       return { css }
     } catch (e) {
+      mayMissFile = true
       const error = styleError(e, stylePath)
       registerFailedStyle(stylePath, error)
       return { error }

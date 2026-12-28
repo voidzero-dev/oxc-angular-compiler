@@ -1739,6 +1739,36 @@ describe('while a component is compiled', () => {
     expect(await code('/a.ts')).toContain('left: 2px')
   })
 
+  it.each([
+    [
+      'a stylesheet',
+      'a.scss',
+      (top: number) => `@use "./partial"; .a { top: ${top}px; left: partial.$left }`,
+    ],
+    ['an inline style', '_other.scss', (top: number) => `$top: ${top}px;`],
+  ])(
+    'a partial that is missing while %s is updated and reported as edited is found',
+    async (_, file, content) => {
+      const { code, create, edit, path, update } = await start(
+        {
+          'a.ts': component(
+            "template: '', styleUrl: './a.scss', styles: '@use \"./partial\"; @use \"./other\"; .b { top: other.$top; left: partial.$left }'",
+          ),
+          'a.scss': content(1),
+          '_other.scss': '$top: 1px;',
+          '_partial.scss': '$left: 1px;',
+        },
+        { inlineStylesExtension: 'scss' },
+      )
+      await code('/a.ts')
+      unlinkSync(path('_partial.scss'))
+      await create('other.txt', '')
+      expect(await edit(file, content(2))).toEqual([UPDATE])
+      expect(await edit('_partial.scss', '$left: 2px;')).toEqual([UPDATE])
+      expect(await update('a.ts@A')).toContain('left: 2px')
+    },
+  )
+
   // There, a style is a module of its own. Vite does not know yet what that is made of.
   it('a file that is saved reloads a page that has a new style in JIT mode', async () => {
     let started = () => {}
