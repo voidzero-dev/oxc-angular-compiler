@@ -22,7 +22,14 @@ const CLIENT = '/@ng/type-errors'
  */
 const clientCode = (base: string) => `import { ErrorOverlay } from '${base}@vite/client'
 const hot = import.meta.hot
-class TypeErrors extends ErrorOverlay {}
+class TypeErrors extends ErrorOverlay {
+  constructor(error) {
+    super(error)
+    // Nothing shows that a long line goes on.
+    this.shadowRoot.querySelector('.stack').style.cssText =
+      'white-space: pre-wrap; overflow-wrap: anywhere'
+  }
+}
 customElements.define('angular-type-errors', TypeErrors)
 let known, overlay
 hot.on('${EVENT}', (error) => {

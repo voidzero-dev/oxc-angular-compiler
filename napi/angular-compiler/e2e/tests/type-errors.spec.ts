@@ -54,6 +54,10 @@ test.describe('The option typeCheck', () => {
     await expect(overlay.locator('.stack')).toContainText(
       /1 other error:\s.*app\.html:\d+:\d+\s+TS2339: /,
     )
+    // A long line does not go on where nobody sees it.
+    await page.setViewportSize({ width: 400, height: 600 })
+    const hidden = await overlay.locator('.stack').evaluate((it) => it.scrollWidth - it.clientWidth)
+    expect(hidden).toBe(0)
     // The page has the new template.
     await expect(page.locator('.at-text')).toHaveCount(0)
 
