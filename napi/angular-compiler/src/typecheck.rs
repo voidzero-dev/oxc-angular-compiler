@@ -42,6 +42,9 @@ pub struct TypeCheckOptions {
     pub checkers: Option<u32>,
     /// Texts to use instead of those on the disk, by the absolute path of the file.
     pub files: Option<IndexMap<String, String>>,
+    /// Whether templates are compiled in the browser. Then there are only the errors of TypeScript, as
+    /// in the Angular CLI with `aot: false`. Default: `false`.
+    pub jit: Option<bool>,
 }
 
 /// What changed since the last check. All paths are absolute.
@@ -240,6 +243,7 @@ struct Settings {
     current_directory: String,
     checkers: Option<usize>,
     angular_version: Option<oxc_angular_compiler::AngularVersion>,
+    is_jit: bool,
 }
 
 /// The project as it was at the last check.
@@ -326,6 +330,7 @@ impl Settings {
         let options = DriverOptions {
             checkers: self.checkers.or(checkers),
             angular_version: self.angular_version,
+            is_jit: self.is_jit,
             command_line,
             ..DriverOptions::default()
         };
@@ -393,6 +398,7 @@ impl TypeChecker {
                 .map_or_else(current_directory, with_slashes),
             checkers: options.checkers.map(|count| count as usize),
             angular_version: options.angular_version.map(Into::into),
+            is_jit: options.jit == Some(true),
         };
         let changes = Changes { texts: texts(options.files)?, ..Changes::default() };
         let changes = Mutex::new(changes);

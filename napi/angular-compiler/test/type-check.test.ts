@@ -164,6 +164,20 @@ describe('TypeChecker', () => {
     expect(known.sort()).toEqual([path('base.json'), path('package.json'), tsconfig])
   })
 
+  it('has only the errors of TypeScript with `jit`', async () => {
+    const { write, tsconfig } = createProject({
+      'src/app.html': '<app-user [name]="count" />',
+    })
+    const check = async (jit?: boolean) => {
+      const checker = new TypeChecker({ tsconfig, angularVersion, jit })
+      return (await checker.check()).diagnostics.map(({ code }) => code)
+    }
+    expect(await check()).toEqual(['TS2322'])
+    expect(await check(true)).toEqual([])
+    write('src/a.ts', 'export const a: string = 1\n')
+    expect(await check(true)).toEqual(['TS2322'])
+  })
+
   it('looks at all files after changes that nobody knows of', async () => {
     const project = createProject()
     const checker = new TypeChecker({ tsconfig: project.tsconfig, angularVersion })

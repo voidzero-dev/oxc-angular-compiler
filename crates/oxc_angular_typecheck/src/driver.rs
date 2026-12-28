@@ -54,9 +54,30 @@ pub struct DriverOptions {
     pub angular_version: Option<AngularVersion>,
     /// Takes a stylesheet that is not there as an empty one, for a project whose build makes them.
     pub allow_missing_styles: bool,
+    /// Whether the templates are compiled in the browser. Then only the errors of TypeScript are
+    /// reported, as the Angular CLI does with `aot: false`.
+    pub is_jit: bool,
     /// Options of TypeScript that win over those of the tsconfig when [`NgProgram::update`] reads it
     /// again. The [`Config`] that is given to [`NgProgram::open`] has to be read with them too.
     pub command_line: CompilerOptions,
+}
+
+impl DriverOptions {
+    /// Adds to a configuration what its tsconfig does not say.
+    fn complete(&self, config: &mut Config) {
+        config.set_angular_version(self.angular_version);
+        config.is_jit = self.is_jit;
+        if self.is_jit {
+            // Nobody reads the others.
+            let NgCompilerOptions { version, changes, .. } = config.angular;
+            config.angular = NgCompilerOptions { version, changes, ..NgCompilerOptions::default() };
+        }
+    }
+
+    /// The files whose classes are compiled.
+    fn sources(&self, all: impl FnOnce() -> Vec<String>) -> Vec<String> {
+        if self.is_jit { Vec::new() } else { all() }
+    }
 }
 
 /// What happened to files since a program was made.
@@ -374,7 +395,7 @@ impl NgProgram {
     /// Makes the programs and the type-check files of a tsconfig. The files are read from
     /// `overlay`, from which the configuration has to be read too.
     pub fn open(mut config: Config, overlay: &Arc<Overlay>, options: DriverOptions) -> Self {
-        config.set_angular_version(options.angular_version);
+        options.complete(&mut config);
         let parts = Parts::new(&config);
         let started = Instant::now();
         let session = Session::open(config, Arc::clone(overlay), options.checkers);
@@ -417,7 +438,7 @@ impl NgProgram {
                 self.config_files = new.config_files;
                 return self;
             }
-            new.set_angular_version(self.options.angular_version);
+            self.options.complete(&mut new);
             let parts = Parts::new(&new);
             let is_same = *new.compiler_options() == *self.session.options_of_config()
                 && new.installed_typescript == self.session.file_system().typescript
@@ -613,7 +634,8 @@ impl NgProgram {
         self.times.program = lap();
 
         // Each import leads where it leads in the new program.
-        let sources = is_rebuilt.then(|| self.session.sources_without_check_files());
+        let sources =
+            is_rebuilt.then(|| self.options.sources(|| self.session.sources_without_check_files()));
         let known = |name: &&str| self.project.has_file(name).is_some();
         let paths: Vec<&str> = names.into_iter().filter(known).collect();
         let changes = FileChanges {
@@ -644,7 +666,7 @@ impl NgProgram {
     #[must_use]
     pub fn reconfigure(self, mut config: Config) -> Self {
         let Self { mut session, options, .. } = self;
-        config.set_angular_version(options.angular_version);
+        options.complete(&mut config);
         let parts = Parts::new(&config);
         let started = Instant::now();
         session.forget_all_files();
@@ -671,7 +693,7 @@ impl NgProgram {
             compilation,
         } = parts;
         let started = Instant::now();
-        let sources: Vec<String> = session.source_files().map(str::to_string).collect();
+        let sources = options.sources(|| session.source_files().map(str::to_string).collect());
         let asked = Arc::<AskedFiles>::default();
         let host = ProjectHost {
             program: session.host(),

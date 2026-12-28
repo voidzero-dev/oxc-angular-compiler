@@ -356,6 +356,8 @@ struct ProgramConfig {
     reference_options: Option<CompilerOptions>,
     /// See [`Config::typescript_version`].
     typescript_version: TypeScriptVersion,
+    /// See [`DriverOptions`](crate::driver::DriverOptions).
+    is_jit: bool,
     /// What `command_line` points to.
     _region: Region,
 }
@@ -374,6 +376,7 @@ impl ProgramConfig {
             given_root_dir,
             installed_typescript: typescript,
             reference_options,
+            is_jit,
             ..
         } = config;
         let original_options = options.clone();
@@ -398,6 +401,7 @@ impl ProgramConfig {
             typescript,
             reference_options,
             typescript_version,
+            is_jit,
             _region: region,
         }
     }
@@ -585,6 +589,11 @@ impl Session {
     /// See [`Config::given_root_dir`].
     pub(crate) fn given_root_dir(&self) -> &str {
         &self.config.given_root_dir
+    }
+
+    /// Whether there are no type-check files, as nothing is compiled ahead of time.
+    pub(crate) fn is_jit(&self) -> bool {
+        self.config.is_jit
     }
 
     /// The options of the program.
@@ -883,7 +892,8 @@ impl Session {
             files.iter().filter(is_unknown).copied().filter(is_asked).collect()
         };
         if self.kept().misplaced.is_none() {
-            let found = self.explain(|| self.misplaced_check_files());
+            let find = || self.misplaced_check_files();
+            let found = if self.is_jit() { FxHashMap::default() } else { self.explain(find) };
             self.kept().misplaced = Some(Found::new(None, found, |name| self.path(name)));
         }
         if self.kept().inclusion.is_none() {

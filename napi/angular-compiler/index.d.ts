@@ -1879,6 +1879,11 @@ export interface TypeCheckOptions {
   checkers?: number
   /** Texts to use instead of those on the disk, by the absolute path of the file. */
   files?: Record<string, string>
+  /**
+   * Whether templates are compiled in the browser. Then there are only the errors of TypeScript, as
+   * in the Angular CLI with `aot: false`. Default: `false`.
+   */
+  jit?: boolean
 }
 
 /** What a check returns. */
