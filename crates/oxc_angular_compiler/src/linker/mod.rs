@@ -1057,7 +1057,7 @@ fn link_declaration<'a>(
         DECLARE_SERVICE => link_service(meta, source, ns),
         DECLARE_INJECTOR => link_injector(meta, source, ns),
         DECLARE_NG_MODULE => link_ng_module(meta, source, ns, options.linker_jit_mode),
-        DECLARE_PIPE => link_pipe(meta, source, ns, &version),
+        DECLARE_PIPE => link_pipe(meta, source, ns, &version, options.angular_version),
         DECLARE_CLASS_METADATA => link_class_metadata(meta, source, ns),
         DECLARE_CLASS_METADATA_ASYNC => link_class_metadata_async(meta, source, ns),
         DECLARE_DIRECTIVE => {
@@ -1346,17 +1346,26 @@ fn link_pipe(
     source: &str,
     ns: &str,
     version: &DeclarationVersion,
+    angular_version: Option<AngularVersion>,
 ) -> Result<String, LinkError> {
     let DeclaredType { source: type_source, .. } = DeclaredType::read(meta, source)?;
     let pure = meta.boolean("pure")?.unwrap_or(true);
     let standalone =
         meta.boolean("isStandalone")?.unwrap_or_else(|| version.is_standalone_by_default());
     let pipe_name = escape_string_for_linker(&meta.value("name")?.string()?);
-    let standalone_part = if standalone { "" } else { ", standalone: false" };
+    let standalone_part = standalone_flag(standalone, angular_version)
+        .map_or_else(String::new, |flag| format!(", {flag}"));
 
     Ok(format!(
         "/*@__PURE__*/ {ns}.\u{0275}\u{0275}definePipe({{ name: {pipe_name}, type: {type_source}, pure: {pure}{standalone_part} }})"
     ))
+}
+
+/// The `standalone` of a definition, if it isn't what the application's Angular takes one without
+/// it for: standalone from v19, and not before.
+fn standalone_flag(is_standalone: bool, angular_version: Option<AngularVersion>) -> Option<String> {
+    let default = angular_version.is_none_or(|v| v.supports_implicit_standalone());
+    (is_standalone != default).then(|| format!("standalone: {is_standalone}"))
 }
 
 /// The arguments of `ɵsetClassMetadata` after the class: `decorators`, `ctorParameters` and
@@ -1639,9 +1648,7 @@ fn link_directive_fields<'a, 'm>(
     }
     let is_standalone =
         meta.boolean("isStandalone")?.unwrap_or_else(|| version.is_standalone_by_default());
-    if !is_standalone {
-        parts.push("standalone: false".to_string());
-    }
+    parts.extend(standalone_flag(is_standalone, angular_version));
     if angular_version.is_some_and(|v| v.reads_signals_flag())
         && meta.boolean("isSignal")? == Some(true)
     {

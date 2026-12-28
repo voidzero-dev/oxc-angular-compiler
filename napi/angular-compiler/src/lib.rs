@@ -2813,7 +2813,7 @@ pub fn compile_pipe_sync(
                 }
 
                 let r3_metadata = builder.build();
-                let result = compile_pipe(&allocator, "i0", &r3_metadata);
+                let result = compile_pipe(&allocator, "i0", &r3_metadata, implicit_standalone);
                 let emitter = JsEmitter::new();
                 let code = emitter.emit_expression(&result.expression);
 
