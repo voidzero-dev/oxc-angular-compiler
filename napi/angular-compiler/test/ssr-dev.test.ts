@@ -4,7 +4,7 @@
  * (@angular/build src/tools/vite/middlewares/ssr-middleware.ts).
  */
 import { readFileSync, writeFileSync } from 'node:fs'
-import { createServer as createHttpServer } from 'node:http'
+import { createServer as createHttpServer, type ServerResponse } from 'node:http'
 import type { AddressInfo } from 'node:net'
 import { join } from 'node:path'
 import { fileURLToPath, pathToFileURL } from 'node:url'
@@ -280,6 +280,29 @@ describe('src/server.ts in the dev server', () => {
     await Promise.allSettled(loaded.mock.results.map(({ value }) => value))
     expect((await get(`${url}/created`)).status).toBe(201)
     expect(logged).not.toHaveBeenCalled()
+  })
+
+  it('shows no error of a request that the browser aborted', async () => {
+    const handle = vi.fn((res: ServerResponse, next: (error: Error) => void) => {
+      res.once('close', () => next(new Error('This operation was aborted')))
+    })
+    vi.stubGlobal('__handle', handle)
+    onTestFinished(() => void vi.unstubAllGlobals())
+    const server = SERVER.replace(
+      'engine.handle',
+      "if (req.url === '/slow') return __handle(res, next)\n    engine.handle",
+    )
+    const { url, vite } = await start(project({ ...FILES, 'src/server.ts': server }))
+    const shown = vi.spyOn(vite.environments.client.hot, 'send')
+    const abort = new AbortController()
+    const slow = get(`${url}/slow`, { signal: abort.signal })
+    await vi.waitFor(() => expect(handle).toHaveBeenCalled(), 10_000)
+    const closed = new Promise((resolve) => handle.mock.calls[0]![0].once('close', resolve))
+    abort.abort()
+    await expect(slow).rejects.toThrow()
+    await closed
+    expect((await get(url)).status).toBe(200)
+    expect(shown).not.toHaveBeenCalledWith(expect.objectContaining({ type: 'error' }))
   })
 
   it('serves the app at the base', async () => {

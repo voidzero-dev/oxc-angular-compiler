@@ -275,7 +275,12 @@ export async function ssrMiddleware(
   return () => {
     leaveBaseToServer()
     middlewares.use(function angularSsrMiddleware(req, res, next) {
-      handle(req, res, next).catch(next)
+      const done: Next = (error) => {
+        // Of a request that the browser aborted, Vite would show the error over all open pages.
+        if (error && res.destroyed && !res.writableFinished) return
+        next(error)
+      }
+      handle(req, res, done).catch(done)
     })
   }
 }
