@@ -3,7 +3,7 @@ import type { ChildProcess } from 'node:child_process'
 import { existsSync, readFileSync, rmSync, symlinkSync } from 'node:fs'
 import { createServer as createHttpServer } from 'node:http'
 import type { AddressInfo } from 'node:net'
-import { join } from 'node:path'
+import { join, normalize, relative } from 'node:path'
 
 import { rolldown, watch, type OutputOptions } from 'rolldown'
 import {
@@ -92,6 +92,10 @@ function createProject(files?: Record<string, string>): TypeCheckProject {
   onTestFinished(() => hasProcesses(0), TIMEOUT)
   return project
 }
+
+/** What is said of the errors of a project. */
+const summary = ({ tsconfig }: TypeCheckProject, counts: string) =>
+  `Type checking ${relative(process.cwd(), tsconfig)}: ${counts}.`
 
 /** A project that the fake type checker checks. */
 interface FakeProject extends TypeCheckProject {
@@ -197,7 +201,7 @@ describe('build', () => {
     project.edit('src/app.html', 'user()', 'count')
     const { config, log } = buildConfig(project)
     await expect(build(config)).rejects.toThrow(
-      /Type checking: 1 error\.\n\nsrc\/app\.html:2:12 - error TS2322: /,
+      `${summary(project, '1 error')}\n\nsrc/app.html:2:12 - error TS2322: `,
     )
     expect(existsSync(project.path('dist/old.txt'))).toBe(true)
 
@@ -253,7 +257,7 @@ describe('build', () => {
     const builder = await createBuilder(withServer(project, config, isParallel))
     await builder.buildApp()
     expect(existsSync(project.path('dist/server'))).toBe(true)
-    expect(log).toEqual([expect.stringContaining(`Type checking: 1 warning.\n\n${warning}`)])
+    expect(log).toEqual([expect.stringContaining(`${summary(project, '1 warning')}\n\n${warning}`)])
     expect(project.checks()).toHaveLength(1)
   })
 
@@ -384,6 +388,15 @@ describe('build', () => {
     )
   })
 
+  it('fails if there is no tsconfig', async () => {
+    const project = createProject()
+    project.remove('tsconfig.json')
+    const { config } = buildConfig(project, { tsconfig: undefined })
+    await expect(build(config)).rejects.toThrow(
+      'tsconfig.json does not exist. Set the `tsconfig` option to ',
+    )
+  })
+
   it('checks only some of many projects at the same time', async () => {
     const projects = Array.from({ length: 5 }, () => createFakeProject({ wait: true }))
     const builds = projects.map((project) => build(buildConfig(project).config))
@@ -482,7 +495,7 @@ describe('build that watches', () => {
       watchers.push((await builder.build(environment)) as Rolldown.RolldownWatcher)
     }
     const all = watchers.map((watcher) => follow(watcher))
-    await Promise.all(all.map(({ ends }) => ends('Type checking: 1 error.')))
+    await Promise.all(all.map(({ ends }) => ends(summary(project, '1 error'))))
     expect(project.checks()).toHaveLength(1)
     expect(log.filter((message) => message.includes(ERROR.text))).toHaveLength(1)
     expect(log.filter((message) => message.includes('See the other build.'))).toHaveLength(1)
@@ -674,14 +687,14 @@ describe('dev server', () => {
     }
     edit('src/app.html', 'user()', 'count')
     const text = expect.stringMatching(
-      /^error: \[@oxc-angular\/vite\] Type checking: 1 error\.\n\nsrc\/app\.html:2:12 - error TS2322: /,
+      /^error: \[@oxc-angular\/vite\] .*: 1 error\.\n\nsrc\/app\.html:2:12 - error TS2322: /,
     )
     await logs(log, [text])
     const file = project.path('src/app.html')
     await page.shows({
       plugin: '@oxc-angular/vite',
       message: expect.stringMatching(/^TS2322: /),
-      loc: { file, line: 2, column: 12 },
+      loc: { file: normalize(file), line: 2, column: 12 },
       frame: expect.stringMatching(/2 {2}\| {2}<app-user \[name\]="count" \/>\r?\n {3}\| {13}\^/),
       stack: '',
     })
@@ -689,14 +702,14 @@ describe('dev server', () => {
     await (await open()).shows(page.received.at(-1))
 
     edit('src/app.html', 'Hello', '{{ nobody }}')
-    await vi.waitFor(() => expect(log.at(-1)).toContain('Type checking: 2 errors.'), WAIT)
-    const others = `1 other error:\n${file}:2:12 - TS2322: `
+    await vi.waitFor(() => expect(log.at(-1)).toContain(summary(project, '2 errors')), WAIT)
+    const others = `1 other error:\n${normalize(file)}:2:12\n    TS2322: `
     await page.shows(expect.objectContaining({ stack: expect.stringContaining(others) }))
 
     log.length = 0
     edit('src/app.html', '{{ nobody }}', 'Hello')
     edit('src/app.html', 'count', 'user()')
-    await logs(log, ['info: [@oxc-angular/vite] Type checking: no errors.'])
+    await logs(log, [`info: [@oxc-angular/vite] ${summary(project, 'no errors')}`])
     await page.shows(null)
     expect(checkers.started).toHaveLength(1)
   })
@@ -717,7 +730,7 @@ describe('dev server', () => {
     // A page that asks now is told when the check is done.
     const page = await open()
     project.setResult(ERROR)
-    await logs(log, [`error: [@oxc-angular/vite] Type checking: 1 error.\n\n${ERROR.text}`])
+    await logs(log, [`error: [@oxc-angular/vite] ${summary(project, '1 error')}\n\n${ERROR.text}`])
     await vi.waitFor(() => expect(page.received).toHaveLength(1), WAIT)
   })
 
@@ -735,7 +748,7 @@ describe('dev server', () => {
     const update = vi.spyOn(checkers.started[0]!, 'update')
     await vi.waitFor(() => expect(update).toHaveBeenCalled(), WAIT)
     project.setResult({ ...ERROR, warningCount: 2 })
-    await logs(log, [expect.stringContaining('Type checking: 1 error and 2 warnings.')])
+    await logs(log, [expect.stringContaining('1 error and 2 warnings.')])
     expect(project.checks()).toHaveLength(3)
   })
 
@@ -877,7 +890,7 @@ describe('dev server', () => {
     project.setResult({})
     await change('src/app.ts')
     await page.shows(null)
-    expect(log.slice(1)).toEqual(['info: [@oxc-angular/vite] Type checking: no errors.'])
+    expect(log.slice(1)).toEqual([`info: [@oxc-angular/vite] ${summary(project, 'no errors')}`])
   })
 
   it('says once that the tsconfig has no files', async () => {

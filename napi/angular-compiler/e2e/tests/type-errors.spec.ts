@@ -52,7 +52,7 @@ test.describe('The option typeCheck', () => {
     await expect(overlay.locator('.file')).toContainText(/app\.html:\d+:\d+/)
     await expect(overlay.locator('.frame')).toContainText('cardValue="42"')
     await expect(overlay.locator('.stack')).toContainText(
-      /1 other error:\s.*app\.html:\d+:\d+ - TS2339: /,
+      /1 other error:\s.*app\.html:\d+:\d+\s+TS2339: /,
     )
     // The page has the new template.
     await expect(page.locator('.at-text')).toHaveCount(0)

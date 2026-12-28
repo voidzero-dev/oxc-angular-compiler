@@ -1,6 +1,6 @@
 import { existsSync } from 'node:fs'
 import { availableParallelism } from 'node:os'
-import { basename, dirname, join, resolve } from 'node:path'
+import { basename, dirname, join, normalize, relative, resolve } from 'node:path'
 
 import type { TypeCheckOptions, TypeCheckOutput, TypeCheckResult } from '#binding'
 import type { ErrorPayload, Plugin, ResolvedConfig, ViteDevServer } from 'vite'
@@ -160,13 +160,14 @@ export function typeCheckPlugin(getOptions: () => TypeCheckOptions): Plugin {
       for (const file of project ? filesToWatch(outcome, project, options) : []) {
         this.addWatchFile(file)
       }
-      if (!hasSources(outcome)) return fail(noSources(options))
+      const problem = problemOf(outcome, options)
+      if (problem) return fail(problem)
       const isKnown = printed.has(outcome)
       printed.add(outcome)
       // Of builds that run at once, tsdown shows the error of any one, unless they watch.
       const isElsewhere = isKnown && this.meta.watchMode
       const text = isElsewhere ? ' See the other build.' : `\n\n${outcome.text}`
-      const message = summarize(outcome) + text
+      const message = summarize(outcome, options) + text
       if (outcome.errorCount > 0) fail(message)
       else if (outcome.warningCount > 0 && !isKnown) this.warn(message)
     },
@@ -311,7 +312,7 @@ function checkInDev(server: ViteDevServer, options: TypeCheckOptions) {
   /** Whether a file of the last result was edited since then. */
   let isEdited = false
   /** What was printed last. The first check says nothing if there is nothing to say. */
-  let lastMessage = summarize({ errorCount: 0, warningCount: 0 })
+  let lastMessage = summarize({ errorCount: 0, warningCount: 0 }, options)
   /** What the overlay shows, or `null`. Not set while the next result is not there yet. */
   let shown: ErrorPayload['err'] | null | undefined
 
@@ -395,16 +396,17 @@ function checkInDev(server: ViteDevServer, options: TypeCheckOptions) {
 
   /** Prints what a check found and returns what the overlay shows. */
   function report(outcome: TypeCheckResult | Error): ErrorPayload['err'] | undefined {
+    const problem = outcome instanceof Error ? outcome.message : problemOf(outcome, options)
     let message: string
     let text = ''
     let shown: ErrorPayload['err'] | undefined
-    if (outcome instanceof Error || !hasSources(outcome)) {
-      message = outcome instanceof Error ? outcome.message : noSources(options)
+    if (outcome instanceof Error || problem) {
+      message = problem!
       shown = { plugin: PLUGIN, message, stack: '' }
       hadErrors = true
     } else {
       text = outcome.text && `\n\n${outcome.text}`
-      message = summarize(outcome) + text
+      message = summarize(outcome, options) + text
       shown = overlayOf(outcome)
       hadErrors = outcome.errorCount > 0
     }
@@ -447,21 +449,31 @@ const plural = (count: number, name: string) => `${count} ${name}${count === 1 ?
 
 type Counts = Pick<TypeCheckResult, 'errorCount' | 'warningCount'>
 
-function summarize({ errorCount, warningCount }: Counts): string {
+/** Names the tsconfig: the paths in the text start at its directory. */
+function summarize({ errorCount, warningCount }: Counts, { tsconfig }: TypeCheckOptions): string {
   const errors = errorCount > 0 && plural(errorCount, 'error')
   const warnings = warningCount > 0 && plural(warningCount, 'warning')
-  return `Type checking: ${[errors, warnings].filter(Boolean).join(' and ') || 'no errors'}.`
+  const counts = [errors, warnings].filter(Boolean).join(' and ') || 'no errors'
+  return `Type checking ${relative(process.cwd(), tsconfig!)}: ${counts}.`
 }
 
-/** A tsconfig with `"files": []` and `references` has no errors, as nothing is checked. */
-const hasSources = ({ errorCount, files }: TypeCheckResult) =>
-  errorCount > 0 || files.some((file) => SOURCE.test(file))
+/** Why nothing was checked. There is no error if a tsconfig has `"files": []` and `references`. */
+function problemOf(
+  { errorCount, files }: TypeCheckResult,
+  { tsconfig }: TypeCheckOptions,
+): string | undefined {
+  const exists = existsSync(tsconfig!)
+  if (exists && (errorCount > 0 || files.some((file) => SOURCE.test(file)))) return undefined
+  return (
+    `Type checking: ${tsconfig} ${exists ? 'has no files' : 'does not exist'}. Set the ` +
+    '`tsconfig` option to the tsconfig of the app, such as tsconfig.app.json.'
+  )
+}
 
-const noSources = ({ tsconfig }: TypeCheckOptions) =>
-  `Type checking: ${tsconfig} has no files. Set the \`tsconfig\` option to the tsconfig of the ` +
-  'app, such as tsconfig.app.json.'
-
-/** The first error, and the places of the others. */
+/**
+ * The first error, and the places of the others. On Windows, Vite makes links of `D:\a.ts:1:1`, and
+ * loses the drive of `D:/a.ts:1:1`.
+ */
 function overlayOf({ diagnostics }: TypeCheckResult): ErrorPayload['err'] | undefined {
   const [first, ...others] = diagnostics.filter((it) => it.category === 'error')
   if (!first) return undefined
@@ -473,7 +485,8 @@ function overlayOf({ diagnostics }: TypeCheckResult): ErrorPayload['err'] | unde
     ) ?? location
   const list = others.slice(0, MAX_LISTED).map((error) => {
     const place = placeOf(error)
-    const where = place ? `${place.file}:${place.line}:${place.column} - ` : ''
+    // In a line of its own, as it can be long.
+    const where = place ? `${normalize(place.file)}:${place.line}:${place.column}\n    ` : ''
     return `${where}${error.code}: ${error.message.split('\n', 1)[0]}`
   })
   const unlisted = others.length - list.length
@@ -482,7 +495,7 @@ function overlayOf({ diagnostics }: TypeCheckResult): ErrorPayload['err'] | unde
   return {
     plugin: PLUGIN,
     message: `${first.code}: ${first.message}`,
-    loc: place && { file: place.file, line: place.line, column: place.column },
+    loc: place && { file: normalize(place.file), line: place.line, column: place.column },
     frame: codeFrame(place && { ...place, column: place.column - 1 }),
     stack: list.length > 0 ? `${plural(others.length, 'other error')}:\n${list.join('\n')}` : '',
   }
