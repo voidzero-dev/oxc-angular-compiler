@@ -63,7 +63,9 @@ function start(
   args: string[],
   { command = process.execPath, ...options }: SpawnOptions & { command?: string } = {},
 ) {
-  const child = spawn(command, args, { stdio: 'pipe', ...options })
+  // In a debug build, mimalloc prints a warning if it gets no aligned memory, as on macOS sometimes.
+  const env = { ...(options.env ?? process.env), MIMALLOC_SHOW_ERRORS: '0' }
+  const child = spawn(command, args, { stdio: 'pipe', ...options, env })
   const output: Output = { code: null, stdout: '', stderr: '' }
   child.stdout!.setEncoding('utf8').on('data', (text: string) => (output.stdout += text))
   child.stderr!.setEncoding('utf8').on('data', (text: string) => (output.stderr += text))
