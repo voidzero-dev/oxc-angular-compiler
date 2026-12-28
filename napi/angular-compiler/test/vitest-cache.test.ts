@@ -17,7 +17,7 @@ import { basename, dirname, join } from 'node:path'
 
 import { normalizePath } from 'vite'
 import { expect, it, onTestFinished, vi } from 'vitest'
-import { startVitest, type Vitest } from 'vitest/node'
+import { startVitest, type TestUserConfig, type Vitest } from 'vitest/node'
 
 import { angular, type PluginOptions } from '../vite-plugin/index.js'
 
@@ -100,7 +100,12 @@ function project(): string {
 }
 
 /** Starts Vitest in `root`. `compiled` has the files that it did not take from the cache. */
-async function start(root: string, options: PluginOptions, watch = false) {
+async function start(
+  root: string,
+  options: PluginOptions,
+  watch = false,
+  test: TestUserConfig = {},
+) {
   const compiled: string[] = []
   const vitest = await startVitest(
     'test',
@@ -114,6 +119,7 @@ async function start(root: string, options: PluginOptions, watch = false) {
       reporters: [],
       fsModuleCache: true,
       fsModuleCachePath: join(root, 'cache'),
+      ...test,
     },
     {
       resolve: { tsconfigPaths: true },
@@ -133,8 +139,12 @@ async function start(root: string, options: PluginOptions, watch = false) {
   return { vitest, compiled, text }
 }
 
-async function run(root: string, options: PluginOptions = { zoneless: true }) {
-  const { vitest, compiled, text } = await start(root, options)
+async function run(
+  root: string,
+  options: PluginOptions = { zoneless: true },
+  test: TestUserConfig = {},
+) {
+  const { vitest, compiled, text } = await start(root, options, false, test)
   await vitest.close()
   return { compiled: compiled.sort(), text: text() }
 }
@@ -218,6 +228,31 @@ it('takes other files from the cache, until what they are compiled with changes'
   expectAll((await run(root)).text, ['true', 'load: async'])
   write(root, { 'base.json': tsconfig.replace('plain.ts', 'other.ts') })
   expectAll((await run(root)).text, ['false', 'load: 2'])
+})
+
+it('takes no `platformBrowser()` from the cache for a library that is now partial', async () => {
+  const root = project()
+  mkdirSync(join(root, 'node_modules/@angular/platform-browser'))
+  write(root, {
+    'node_modules/@angular/platform-browser/package.json':
+      '{ "type": "module", "main": "index.js" }',
+    'node_modules/@angular/platform-browser/index.js':
+      "export const platformBrowser = () => 'browser'",
+    'platform.ts': `
+      const platformBrowserDynamic = () => 'dynamic'
+      export const platform = platformBrowserDynamic()
+    `,
+    'app.check.ts': `
+      import { platform } from './platform'
+      it('tells', ({ task }) => void (task.meta.text = platform))
+    `,
+  })
+  const exclude = ['lib']
+  const optimizer = { deps: { optimizer: { ssr: { enabled: true, exclude } } } }
+  expect((await run(root)).text).toBe('browser')
+  expect((await run(root, { zoneless: true, linkerExclude: exclude })).text).toBe('dynamic')
+  expect((await run(root, undefined, optimizer)).text).toBe('dynamic')
+  expect((await run(root)).text).toBe('browser')
 })
 
 it('keeps a file with the tsconfig that it was compiled with in watch mode', async () => {

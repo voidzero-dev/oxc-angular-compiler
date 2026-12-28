@@ -802,7 +802,11 @@ interface VitestPluginContextLike {
 }
 
 type DefineCacheKeyGenerator = (
-  generator: (file: { id: string; sourceCode: string }) => string | false,
+  generator: (file: {
+    environment: DevEnvironment
+    id: string
+    sourceCode: string
+  }) => string | false,
 ) => void
 
 interface VitestPluginHooks {
@@ -3134,7 +3138,7 @@ function pluginsOfBuild(options: PluginOptions, shared: SharedState): Plugin[] {
 
   // What the output of a file that `reasonsToCompile` finds nothing in depends on, besides its text.
   let outputKey: string | undefined
-  function outputKeyForVitest(): string {
+  function outputKeyForVitest(environment: DevEnvironment): string {
     if (outputKey === undefined) {
       const { resolution, transform } = appTsconfigState()
       outputKey = JSON.stringify([
@@ -3146,7 +3150,8 @@ function pluginsOfBuild(options: PluginOptions, shared: SharedState): Plugin[] {
         transform,
       ])
     }
-    return outputKey
+    // The libraries that stay partial, and with one of them each `platformBrowserDynamic()`.
+    return outputKey + JSON.stringify(environment.config.optimizeDeps.exclude)
   }
 
   /**
@@ -4135,13 +4140,13 @@ function pluginsOfBuild(options: PluginOptions, shared: SharedState): Plugin[] {
       configureVitest({ vitest, ...context }: VitestPluginContextLike) {
         const defineCacheKeyGenerator =
           context.defineCacheKeyGenerator ?? context.experimental_defineCacheKeyGenerator
-        defineCacheKeyGenerator?.(({ id, sourceCode }) => {
+        defineCacheKeyGenerator?.(({ environment, id, sourceCode }) => {
           const isCompiled =
             ANGULAR_TS_REGEX.test(id) &&
             !NODE_MODULES_REGEX.test(id) &&
             !isDtsFile(id) &&
             reasonsToCompile(sourceCode).isCompiled
-          return !isCompiled && !JIT_STYLE_REGEX.test(id) && outputKeyForVitest()
+          return !isCompiled && !JIT_STYLE_REGEX.test(id) && outputKeyForVitest(environment)
         })
 
         const watcher = vitest.vite?.watcher
