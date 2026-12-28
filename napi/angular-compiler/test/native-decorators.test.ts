@@ -20,7 +20,7 @@ import { pathToFileURL } from 'node:url'
 import '@angular/compiler'
 import { Injector, runInInjectionContext } from '@angular/core'
 import { rolldown } from 'rolldown'
-import { build, createServer, type InlineConfig } from 'vite'
+import { build, createServer, type InlineConfig, transformWithOxc } from 'vite'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 
 import { mayHaveDecorator } from '../vite-plugin/angular-native-decorators-plugin.js'
@@ -32,6 +32,10 @@ vi.mock(import('../vite-plugin/utils/tsconfig.js'), async (original) => {
   return { ...module, projectTypescript: vi.fn(module.projectTypescript) }
 })
 const projectTypescript = vi.mocked(tsconfigUtils.projectTypescript)
+vi.mock(import('vite'), async (original) => {
+  const module = await original()
+  return { ...module, transformWithOxc: vi.fn(module.transformWithOxc) }
+})
 
 const roots: string[] = []
 
@@ -251,6 +255,26 @@ export { calls };
     expect(code).toMatch(/import \{ __esDecorate, __runInitializers \} from "tslib"/)
     expect(code).toMatch(/^\s*b = /m)
     expect(code).not.toContain('dep')
+  }, 60_000)
+
+  it('goes by the tsconfig that Vite takes, also before it has an option for that', async () => {
+    const { transformWithOxc: transform } = await vi.importActual<typeof import('vite')>('vite')
+    vi.mocked(transformWithOxc).mockImplementation(async (code, id, options, map, config) => {
+      // As before Vite 8.2.
+      if (typeof options?.tsconfig === 'string') throw new TypeError('Value is none of these types')
+      return transform(code, id, options, map, config)
+    })
+    try {
+      const root = createProject()
+      const compilerOptions = { target: 'ES2022', experimentalDecorators: true }
+      writeFileSync(join(root, 'tsconfig.app.json'), JSON.stringify({ compilerOptions }))
+      const tsconfig = join(root, 'tsconfig.app.json')
+      expect((await buildApp(root)).code).toContain('__esDecorate(')
+      expect((await buildApp(root, { tsconfig })).code).not.toContain('__esDecorate(')
+      expect(transformWithOxc).toHaveBeenCalled()
+    } finally {
+      vi.mocked(transformWithOxc).mockReset()
+    }
   }, 60_000)
 
   it('serves them', async () => {
