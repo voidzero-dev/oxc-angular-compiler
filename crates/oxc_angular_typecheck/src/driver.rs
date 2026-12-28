@@ -776,7 +776,7 @@ impl NgProgram {
     /// right: what happens to them counts as soon as it is right again.
     pub fn used_files(&self) -> Vec<String> {
         let Self { session, project, .. } = self;
-        let mut files = UsedFiles::new(session.overlay());
+        let mut files = UsedFiles::new(session.overlay(), &self.configuration.0);
         self.config_files.names().for_each(|name| {
             files.add(name);
         });

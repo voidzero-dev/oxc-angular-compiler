@@ -16,6 +16,8 @@ const PACKAGES: &str = "/node_modules/";
 /// workspace. These have their real path, which is where someone edits them.
 pub struct UsedFiles {
     fs: OverlayFs,
+    /// The directory of the tsconfig, which can be in a package itself.
+    directory: String,
     names: Vec<String>,
     /// The names as [`Overlay::canonical`] has them.
     known: FxHashSet<String>,
@@ -24,9 +26,11 @@ pub struct UsedFiles {
 }
 
 impl UsedFiles {
-    pub fn new(overlay: &Arc<Overlay>) -> Self {
+    /// `project` is the path of the tsconfig.
+    pub fn new(overlay: &Arc<Overlay>, project: &str) -> Self {
         Self {
             fs: OverlayFs(Arc::clone(overlay)),
+            directory: tspath::get_directory_path(project),
             names: Vec::new(),
             known: FxHashSet::default(),
             packages: FxHashMap::default(),
@@ -35,9 +39,8 @@ impl UsedFiles {
 
     /// Adds a file that is there. Returns whether it is one that is not left out.
     pub fn add(&mut self, name: &str) -> bool {
-        let real_path = match name.rfind(PACKAGES) {
+        let real_path = match self.package_start(name) {
             Some(start) => {
-                let start = start + PACKAGES.len();
                 // `@scope/name` or `name`.
                 let slashes = usize::from(name[start..].starts_with('@'));
                 let end = name[start..].match_indices('/').nth(slashes);
@@ -45,7 +48,8 @@ impl UsedFiles {
                 let (package, rest) = name.split_at(end);
                 if !self.packages.contains_key(package) {
                     let real_path = self.fs.realpath(package);
-                    let real_path = Some(real_path).filter(|path| !path.contains(PACKAGES));
+                    let real_path =
+                        Some(real_path).filter(|path| self.package_start(path).is_none());
                     self.packages.insert(package.to_string(), real_path);
                 }
                 let Some(package) = &self.packages[package] else { return false };
@@ -62,6 +66,15 @@ impl UsedFiles {
     /// Adds the `package.json` of a directory.
     pub fn add_package(&mut self, directory: &str) {
         self.add(&tspath::combine_paths(directory, &["package.json"]));
+    }
+
+    /// Where the name of the package starts that a file is in, if it is in one of those that the
+    /// project uses.
+    fn package_start(&self, path: &str) -> Option<usize> {
+        let start = path.rfind(PACKAGES)?;
+        let is_of_project =
+            start + 1 < self.directory.len() && self.fs.0.is_in(path, &self.directory);
+        (!is_of_project).then_some(start + PACKAGES.len())
     }
 
     pub fn into_names(self) -> Vec<String> {

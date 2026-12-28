@@ -309,7 +309,7 @@ impl Config {
     /// The files that all this was read from, as [`NgProgram::used_files`](crate::NgProgram::used_files)
     /// has them. That is also known if there is something wrong with the tsconfig.
     pub fn used_files(&self) -> Vec<String> {
-        let mut files = UsedFiles::new(&self.files);
+        let mut files = UsedFiles::new(&self.files, &self.project);
         self.config_files.names().for_each(|name| {
             files.add(name);
         });

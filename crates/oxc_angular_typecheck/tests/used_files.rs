@@ -152,6 +152,33 @@ export class Lib {}
     assert_eq!(watched.used_files(), all);
 }
 
+/// A package can have a project, as that of a tool that builds an app of its own.
+#[test]
+fn lists_the_files_of_a_project_in_a_package() {
+    let some = "node_modules/some";
+    let watched = Watched::new(
+        "used-files-of-a-package/node_modules/app",
+        &[
+            ("tsconfig.json", &tsconfig_with_packages()),
+            ("src/main.ts", "export * from 'some';\n"),
+            (&format!("{some}/package.json"), r#"{ "name": "some", "types": "index.d.ts" }"#),
+            (&format!("{some}/index.d.ts"), "export declare const some: string;\n"),
+        ],
+    );
+    assert_eq!(watched.used_files(), ["src/main.ts", "tsconfig.json"]);
+
+    let overlay = Overlay::in_memory();
+    let base = "node_modules/base/tsconfig.json";
+    let extended = format!(r#"{{ "extends": "./{base}", "files": [] }}"#);
+    for directory in ["/", "/node_modules/", "/node_modules/app/"] {
+        let project = format!("{directory}tsconfig.json");
+        overlay.set(&project, extended.as_str());
+        overlay.set(&format!("{directory}{base}"), "{}");
+        let config = read_configuration(&project, "/", &overlay);
+        assert_eq!(config.used_files(), [project]);
+    }
+}
+
 /// Someone edits the files of a package of the workspace where they are, not where the link is that
 /// an import leads to.
 #[test]
