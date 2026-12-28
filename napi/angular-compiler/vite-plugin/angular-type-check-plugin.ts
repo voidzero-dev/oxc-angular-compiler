@@ -64,8 +64,16 @@ const CHECKED = /\.(?:[cm]?[jt]sx?|html?|svg|css|s[ac]ss|less|styl(?:us)?|p(?:os
 /** What a build writes that a check can depend on. */
 const OUTPUT = /\.(?:d\.[cm]?ts|[cm]?js)$/i
 
-/** The checks of builds that run now or wait for their turn, by their options. */
-const running = new Map<string, Promise<TypeCheckResult>>()
+/** A check of builds that runs now or waits for its turn. */
+interface RunningCheck {
+  /** Its options. */
+  key: string
+  /** The builds that need its result. Without one, it ends or does not start. */
+  builds: Set<object>
+  /** Not set while it waits. */
+  checker?: TypeCheckProcess
+}
+const running = new Map<Promise<TypeCheckResult>, RunningCheck>()
 
 /** What a builder does, which builds its environments one after the other, or one build. */
 interface Run {
@@ -163,7 +171,7 @@ export function typeCheckPlugin(getOptions: () => TypeCheckOptions): Plugin {
       const check = result
       if (!check) return
       // An error from here would replace that one.
-      if (error) return void outdated.add(check)
+      if (error) return giveUp(check, this.environment ?? self)
       const options = getOptions()
       const outcome = await check.catch((crash: Error) => crash)
       const fail = (message: string) => {
@@ -207,7 +215,7 @@ export function typeCheckPlugin(getOptions: () => TypeCheckOptions): Plugin {
       const build = this.environment ?? self
       runs.get(builderOf.get(build) ?? build)?.ended.add(build)
       // If its check still runs, it failed before the `buildEnd` of this plugin.
-      if (result && [...running.values()].includes(result)) outdated.add(result)
+      if (result && running.has(result)) giveUp(result, build)
       // A server closes its environments, and a restarted one starts another plugin.
       if (this.environment?.name === 'client') dev?.close()
     },
@@ -252,18 +260,31 @@ function checkOnce(options: TypeCheckOptions, build: object): Promise<TypeCheckR
     run = { checks: new Map(), ended: new Set() }
     runs.set(builder, run)
   }
-  let check = [run.checks.get(key), running.get(key)].find((it) => it && !outdated.has(it))
+  const others = [...running.keys()].filter((it) => running.get(it)!.key === key)
+  let check = [run.checks.get(key), ...others].find((it) => it && !outdated.has(it))
   if (!check) {
-    check = inTurn(async () => {
-      const checker = await open(options, BUILD_OUTPUT)
+    const state: RunningCheck = { key, builds: new Set() }
+    const started = inTurn(async () => {
+      const checker = (state.checker = await open(options, BUILD_OUTPUT))
+      if (state.builds.size === 0) checker.close()
       return checker.check().finally(() => checker.close())
     })
-    running.set(key, check)
-    const end = () => running.delete(key)
-    check.then(end, end)
+    running.set(started, state)
+    const end = () => running.delete(started)
+    started.then(end, end)
+    check = started
   }
+  running.get(check)?.builds.add(build)
   run.checks.set(key, check)
   return check
+}
+
+/** `build` failed before it had the result of its check. */
+function giveUp(check: Promise<TypeCheckResult>, build: object) {
+  outdated.add(check)
+  const state = running.get(check)
+  state?.builds.delete(build)
+  if (state?.builds.size === 0) state.checker?.close()
 }
 
 /** How many more checks may run: a workspace builds many packages at once, and each is a process. */

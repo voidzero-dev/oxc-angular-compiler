@@ -16,7 +16,7 @@ import {
   type Rolldown,
   type ViteDevServer,
 } from 'vite'
-import { beforeEach, describe, expect, it, onTestFinished, vi } from 'vitest'
+import { beforeAll, beforeEach, describe, expect, it, onTestFinished, vi } from 'vitest'
 
 import { angular, type PluginOptions } from '../vite-plugin/index.js'
 import type { TypeCheckProcess } from '../vite-plugin/utils/type-check-process.js'
@@ -196,6 +196,9 @@ describe('without a check', () => {
 })
 
 describe('build', () => {
+  // Of builds that import it first at the same time, some would get the original.
+  beforeAll(() => import('../vite-plugin/utils/type-check-process.js'))
+
   it('fails for an error in a template and writes nothing', async () => {
     const project = createProject({ 'dist/old.txt': '' })
     project.edit('src/app.html', 'user()', 'count')
@@ -322,9 +325,9 @@ describe('build', () => {
         sequential: true,
         async handler() {
           if (!isWrong) return
-          // The check is done then.
-          await vi.dynamicImportSettled()
-          await Promise.all(checkers.started.map((checker) => checker.check()))
+          // When the check is done.
+          await vi.waitFor(() => expect(project.checks()).toHaveLength(1), WAIT)
+          await hasProcesses(0)
           throw new Error('Not now')
         },
       },
@@ -354,11 +357,74 @@ describe('build', () => {
       const failed = build({ ...config, plugins: [failing, config.plugins] })
       await expect(failed).rejects.toThrow('Not now')
       const built = build(buildConfig(project).config)
-      await vi.waitFor(() => expect(project.checks()).toHaveLength(2), WAIT)
+      // Another check, and nobody needs the first one any more.
+      const areRunning = () => checkers.started.map(({ pid }) => pid !== undefined)
+      await vi.waitFor(() => expect(areRunning()).toEqual([false, true]), WAIT)
       project.setResult({})
       await built
     },
   )
+
+  it('does not start the checks of builds that have failed', async () => {
+    const others = [createFakeProject({ wait: true }), createFakeProject({ wait: true })]
+    const builds = others.map((project) => build(buildConfig(project).config))
+    // No other check can run now.
+    await vi.waitFor(() => {
+      for (const project of others) expect(project.checks()).toHaveLength(1)
+    }, WAIT)
+    const project = createFakeProject()
+    const failing: Plugin = {
+      name: 'failing',
+      transform() {
+        throw new Error('Not now')
+      },
+    }
+    for (let i = 0; i < 3; i++) {
+      const { config } = buildConfig(project)
+      const failed = build({ ...config, plugins: [failing, config.plugins] })
+      await expect(failed).rejects.toThrow('Not now')
+    }
+    const built = build(buildConfig(project).config)
+    for (const project of others) project.setResult({})
+    await Promise.all([...builds, built])
+    await hasProcesses(0)
+    expect(project.checks()).toHaveLength(1)
+  })
+
+  it('goes on with the check of a build that failed if another build needs it', async () => {
+    const project = createFakeProject({ wait: true })
+    /** Starts a build, and returns when it has a check. */
+    const start = async (transform?: () => Promise<undefined>) => {
+      const onStart = vi.fn()
+      const own: Plugin = {
+        name: 'own',
+        buildStart: { order: 'post', sequential: true, handler: () => void onStart() },
+        transform,
+      }
+      const { config } = buildConfig(project)
+      const built = build({ ...config, plugins: [config.plugins, own] })
+      built.catch(() => {})
+      await vi.waitFor(() => expect(onStart).toHaveBeenCalled(), WAIT)
+      return { built }
+    }
+    let fail: (error: Error) => void
+    const failure = new Promise<undefined>((_, reject) => (fail = reject))
+    failure.catch(() => {})
+    const failing = await start(() => failure)
+    const other = await start()
+    fail!(new Error('Not now'))
+    await expect(failing.built).rejects.toThrow('Not now')
+
+    const next = await start()
+    await hasProcesses(2)
+    process.kill(processes()[0]!.pid!, 'SIGKILL')
+    await expect(other.built).rejects.toThrow('The type checker ')
+    // This one has the check of the last build, though another one has ended since.
+    const last = await start()
+    project.setResult({})
+    await Promise.all([next.built, last.built])
+    expect(checkers.started).toHaveLength(2)
+  })
 
   it('checks once for all formats of a library', async () => {
     const project = createFakeProject()
