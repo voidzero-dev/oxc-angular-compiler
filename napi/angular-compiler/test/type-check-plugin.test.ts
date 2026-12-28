@@ -712,10 +712,13 @@ describe('build that watches', () => {
       'config/tsconfig.json',
       ['config/tsconfig.json', 'src/app.html', 'src/app.ts', 'tsconfig.json'],
     ],
+    // macOS tells of edits by the real paths, and there /tmp and /var are links.
+    ['link/tsconfig.json', ['src/app.html', 'src/app.ts', 'tsconfig.json']],
   ])('watches the files of the project of %s', async (tsconfig, expected) => {
     const project = createProject({
       'config/tsconfig.json': '{ "extends": "../tsconfig.json", "include": ["../src"] }',
     })
+    symlinkSync(project.root, project.path('link'), 'junction')
     const { config } = buildConfig(project)
     const { files, plugins } = createSpy(project, { tsconfig: project.path(tsconfig) })
     const output = { outDir: 'config', emptyOutDir: false, watch: FIRST_ROUND }

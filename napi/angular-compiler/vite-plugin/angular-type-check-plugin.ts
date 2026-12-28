@@ -166,7 +166,8 @@ export function typeCheckPlugin(getOptions: () => TypeCheckOptions): Plugin {
       if (outcome instanceof Error) return fail(outcome.message)
       // Rolldown does not know the files that only have types.
       for (const file of project ? filesToWatch(outcome, project) : []) {
-        this.addWatchFile(file)
+        // macOS tells of files by this path only.
+        this.addWatchFile(realPathOrSelf(file))
       }
       const problem = problemOf(outcome, options)
       if (problem) return fail(problem)
