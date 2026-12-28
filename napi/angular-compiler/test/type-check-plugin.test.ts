@@ -288,7 +288,7 @@ describe('build', () => {
   })
 
   it('checks again if a builder builds again', async () => {
-    const project = createFakeProject()
+    const project = createFakeProject(ERROR)
     const { config } = buildConfig(project)
     const builder = await createBuilder({
       ...withServer(project, config, false),
@@ -298,13 +298,67 @@ describe('build', () => {
         },
       },
     })
+    await expect(builder.buildApp()).rejects.toThrow(ERROR.text)
+    project.setResult({})
+    // Its first build, as the one of the client has failed.
+    await builder.build(builder.environments['ssr']!)
+    expect(project.checks()).toHaveLength(2)
     await builder.buildApp()
     project.setResult(ERROR)
     await expect(builder.buildApp()).rejects.toThrow(ERROR.text)
     project.setResult({})
     await builder.buildApp()
-    expect(project.checks()).toHaveLength(3)
+    expect(project.checks()).toHaveLength(5)
   })
+
+  it('checks again for another environment after a build that failed', async () => {
+    const project = createFakeProject()
+    const { config } = buildConfig(project)
+    let isWrong = true
+    const failing: Plugin = {
+      name: 'failing',
+      buildStart: {
+        order: 'post',
+        sequential: true,
+        async handler() {
+          if (!isWrong) return
+          // The check is done then.
+          await vi.dynamicImportSettled()
+          await Promise.all(checkers.started.map((checker) => checker.check()))
+          throw new Error('Not now')
+        },
+      },
+    }
+    const builder = await createBuilder({
+      ...withServer(project, config, false),
+      plugins: [config.plugins, failing],
+    })
+    await expect(builder.buildApp()).rejects.toThrow('Not now')
+    isWrong = false
+    await builder.build(builder.environments['ssr']!)
+    expect(project.checks()).toHaveLength(2)
+  })
+
+  // The files can be right by then, and the check of that build still runs with the wrong ones.
+  it.each(['transform', 'buildEnd'])(
+    'checks again after a build that failed in `%s`',
+    async (hook) => {
+      const project = createFakeProject({ wait: true })
+      const { config } = buildConfig(project)
+      const failing: Plugin = {
+        name: 'failing',
+        [hook]() {
+          throw new Error('Not now')
+        },
+      }
+      const failed = build({ ...config, plugins: [failing, config.plugins] })
+      await expect(failed).rejects.toThrow('Not now')
+      const built = build(buildConfig(project).config)
+      await vi.waitFor(() => expect(project.checks()).toHaveLength(2), WAIT)
+      project.setResult({})
+      await built
+    },
+  )
 
   it('checks once for all formats of a library', async () => {
     const project = createFakeProject()

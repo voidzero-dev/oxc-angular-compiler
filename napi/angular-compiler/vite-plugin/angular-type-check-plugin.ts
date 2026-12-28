@@ -67,6 +67,8 @@ interface Run {
 }
 const runs = new WeakMap<object, Run>()
 const builderOf = new WeakMap<object, object>()
+/** Those of builds that failed. The files can be others when the next one starts. */
+const outdated = new WeakSet<Promise<TypeCheckResult>>()
 /** The results that a build has printed. */
 const printed = new WeakSet<TypeCheckResult>()
 
@@ -146,11 +148,14 @@ export function typeCheckPlugin(getOptions: () => TypeCheckOptions): Plugin {
     },
     // The last hook before Vite empties the output directory.
     async buildEnd(error) {
+      const check = result
+      if (!check) return
       // An error from here would replace that one.
-      if (error || !result) return
+      if (error) return void outdated.add(check)
       const options = getOptions()
-      const outcome = await result.catch((crash: Error) => crash)
+      const outcome = await check.catch((crash: Error) => crash)
       const fail = (message: string) => {
+        outdated.add(check)
         // tsdown empties its output before each build, so that a failed one leaves nothing there.
         if (this.meta.watchMode && !this.environment) this.warn(message)
         else this.error({ message, stack: '' })
@@ -188,6 +193,8 @@ export function typeCheckPlugin(getOptions: () => TypeCheckOptions): Plugin {
     closeBundle() {
       const build = this.environment ?? self
       runs.get(builderOf.get(build) ?? build)?.ended.add(build)
+      // If its check still runs, it failed before the `buildEnd` of this plugin.
+      if (result && [...running.values()].includes(result)) outdated.add(result)
       // A server closes its environments, and a restarted one starts another plugin.
       if (this.environment?.name === 'client') dev?.close()
     },
@@ -232,7 +239,7 @@ function checkOnce(options: TypeCheckOptions, build: object): Promise<TypeCheckR
     run = { checks: new Map(), ended: new Set() }
     runs.set(builder, run)
   }
-  let check = run.checks.get(key) ?? running.get(key)
+  let check = [run.checks.get(key), running.get(key)].find((it) => it && !outdated.has(it))
   if (!check) {
     check = inTurn(async () => {
       const checker = await open(options, BUILD_OUTPUT)
