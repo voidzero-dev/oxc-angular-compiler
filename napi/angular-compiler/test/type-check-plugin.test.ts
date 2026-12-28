@@ -997,6 +997,111 @@ describe('dev server', () => {
     expect(log).toEqual([])
   })
 
+  it('checks again for a file outside of the root that was missing in the last check', async () => {
+    const files = ['src/app.ts', 'lib/a.ts']
+    const project = createFakeProject({ files })
+    const { log, change, open } = await start(project, {}, { root: project.path('src') })
+    await (await open()).shows(null)
+    project.setResult({ ...ERROR, files: ['src/app.ts'] })
+    await change('src/app.ts')
+    await logs(log, [expect.stringContaining(ERROR.text)])
+    // For the watcher this can be an edit, if the file was not there for a moment only.
+    project.setResult({ files })
+    await change('lib/a.ts')
+    await logs(log, [expect.anything(), expect.stringContaining('no errors')])
+  })
+
+  // A watcher follows a file there, and not whatever is at its path.
+  describe.runIf(process.platform === 'linux')('on Linux', () => {
+    /** A server for `src` that watches files, and a type of another directory that `src` uses. */
+    async function startWithType(watch: NonNullable<InlineConfig['server']>['watch'] = {}) {
+      const type = (name: string) => `export type Name = ${name}`
+      const project = createProject({ 'lib/name.ts': type('string'), 'lib/other.ts': 'export {}' })
+      project.edit('src/app.ts', 'import', "import '../lib/other'\nimport")
+      project.edit('src/app.ts', 'import', "import type { Name } from '../lib/name'\nimport")
+      project.edit('src/app.ts', "signal('Ada')", "signal<Name>('Ada')")
+      const config = { root: project.path('src'), server: { watch } }
+      const { server, log, change, open } = await start(project, {}, config)
+      await (await open()).shows(null)
+      const { watcher } = server
+      await vi.waitFor(() => {
+        expect(watcher.getWatched()[project.path('lib')]).toEqual(['name.ts', 'other.ts'])
+      }, WAIT)
+      return {
+        project,
+        watcher,
+        change,
+        write: (name: string) => project.write('lib/name.ts', type(name)),
+        says: (text: string) => vi.waitFor(() => expect(log.at(-1)).toContain(text), WAIT),
+      }
+    }
+
+    // As `git checkout` does it. The new file mostly has the inode number of the old one.
+    it('notices a file that is deleted and written again at once', async () => {
+      const { project, write, says } = await startWithType()
+      for (let i = 0; i < 3; i++) {
+        project.remove('lib/name.ts')
+        write('number')
+        await says('error TS2345: ')
+        project.remove('lib/name.ts')
+        write('string')
+        await says('no errors')
+      }
+    })
+
+    it.each([
+      ['edited', 'no errors'],
+      ['deleted', "error TS2307: Cannot find module '../lib/name'"],
+    ])('notices a file that is %s before it is watched again', async (event, text) => {
+      const { project, watcher, change, write, says } = await startWithType()
+      const unwatch = vi.spyOn(watcher, 'unwatch')
+      const add = watcher.add.bind(watcher)
+      let isSlow = true
+      vi.spyOn(watcher, 'add').mockImplementation((files) => (isSlow ? watcher : add(files)))
+      write('number')
+      await Promise.all([change('lib/name.ts'), change('lib/other.ts')])
+      await says('error TS2345: ')
+      // In one call: each of them can take long.
+      expect(unwatch.mock.calls[0]).toEqual([['lib/name.ts', 'lib/other.ts'].map(project.path)])
+      if (event === 'edited') write('string')
+      else project.remove('lib/name.ts')
+      isSlow = false
+      await says(text)
+      write('number')
+      await says('error TS2345: ')
+    })
+
+    it('notices a file that is deleted again while the watcher adds it', async () => {
+      const { project, watcher, write, says } = await startWithType()
+      project.remove('lib/name.ts')
+      await says("error TS2307: Cannot find module '../lib/name'")
+      const add = watcher.add.bind(watcher)
+      vi.spyOn(watcher, 'add')
+        .mockImplementationOnce((files) => {
+          project.remove('lib/name.ts')
+          return add(files)
+        })
+        // Without the file it calls this for the directory, but finds only one such file in each.
+        .mockImplementationOnce(() => {
+          write('string')
+          return watcher
+        })
+      write('string')
+      await says('no errors')
+      write('number')
+      await says('error TS2345: ')
+    })
+
+    it('does not watch a file again if the watcher only looks at it', async () => {
+      const { watcher, change, write, says } = await startWithType({ usePolling: true })
+      const unwatch = vi.spyOn(watcher, 'unwatch')
+      write('number')
+      await change('lib/name.ts')
+      await says('error TS2345: ')
+      expect(unwatch).not.toHaveBeenCalled()
+    })
+  })
+
   // As with `rm -rf dist && tsc`: the watcher does not see the file again.
   it('notices a library that is deleted and built again', async () => {
     const project = createProject()
@@ -1018,8 +1123,11 @@ describe('dev server', () => {
     // For one that is not there it would go on to look, which costs much for a whole library.
     expect(add.mock.calls).toHaveLength(1)
     add.mockClear()
+    const unwatch = vi.spyOn(server.watcher, 'unwatch')
     build('string')
     await logs(log, [expect.anything(), expect.stringContaining('no errors')])
+    // The watcher can still have the file that was there before.
+    expect(unwatch.mock.calls).toEqual([[[project.path(file)]]])
     expect(add.mock.calls).toEqual([[[project.path(file)]]])
 
     build('number')

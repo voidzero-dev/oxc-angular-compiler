@@ -1,11 +1,13 @@
 import { existsSync } from 'node:fs'
 import { availableParallelism } from 'node:os'
 import { basename, dirname, join, normalize, relative, resolve } from 'node:path'
+import { setTimeout as sleep } from 'node:timers/promises'
 
 import type { TypeCheckOptions, TypeCheckOutput, TypeCheckResult } from '#binding'
 import type { ErrorPayload, Plugin, ResolvedConfig, ViteDevServer } from 'vite'
 
 import { hasVitestPlugin } from './angular-server-plugin.js'
+import { stampOf, statsOf } from './type-check/file-system.js'
 import { pathKey } from './utils/case-sensitive.js'
 import { codeFrame } from './utils/diagnostic.js'
 import { realPathOrSelf } from './utils/dts.js'
@@ -311,14 +313,19 @@ function checkInDev(server: ViteDevServer, options: TypeCheckOptions) {
   const { hot } = environments.client
   const showsErrors = hasOverlay(server)
   const root = directoryKey(config.root)
+  /** Whether the watcher follows a file, and not whatever is at its path. */
+  const losesFiles = process.platform === 'linux' && !watcher.options.usePolling
   /** What changed since the last check started. */
   const changed = new Set<string>()
   /** The files of the last result, by key. Not set before the first one and after a crash. */
   let files: Set<string> | undefined
   /** The files that Vite's watcher only has from here, by {@link pathKey}. */
   const outside = new Set<string>()
-  /** Those of them that were deleted, and what looks for them. */
-  const deleted = new Set<string>()
+  /** Those of them that were edited, with what they were like then, and what watches them again. */
+  const edited = new Map<string, string | undefined>()
+  let rewatch: NodeJS.Timeout | undefined
+  /** Those of them that were deleted, with what they were like at the last look for them. */
+  const deleted = new Map<string, string | undefined>()
   let search: NodeJS.Timeout | undefined
   let checker: TypeCheckProcess | undefined
   let last: Promise<TypeCheckResult> | undefined
@@ -383,19 +390,67 @@ function checkInDev(server: ViteDevServer, options: TypeCheckOptions) {
    */
   function findDeleted() {
     const start = performance.now()
-    const found = [...deleted].filter((file) => existsSync(file))
+    const found: string[] = []
+    for (const [file, known] of deleted) {
+      const stamp = fileStamp(file)
+      if (stamp !== known) {
+        deleted.set(file, stamp)
+        changed.add(file)
+        checkSoon()
+        if (stamp === undefined) continue
+        outside.add(pathKey(file))
+        found.push(file)
+      } else if (stamp !== undefined) {
+        // The watcher has it: it would not if the file was away again when it was added.
+        deleted.delete(file)
+      }
+    }
     // There can be thousands that never come back: this takes at most a hundredth of the time.
     const wait = Math.max(SEARCH_INTERVAL, 100 * (performance.now() - start))
-    for (const file of found) {
-      deleted.delete(file)
-      outside.add(pathKey(file))
-      changed.add(file)
-    }
     if (found.length > 0) {
+      // It still has a file that was deleted twice in 100 ms, and would do nothing.
+      watcher.unwatch(found)
       watcher.add(found)
-      checkSoon()
     }
     search = deleted.size > 0 ? setTimeout(findDeleted, wait).unref() : undefined
+  }
+
+  /**
+   * Watches the edited files again. `git checkout` deletes a file and writes it again at once: the
+   * watcher tells of that, but goes on with the old file if the new one has the same inode number.
+   */
+  async function watchAgain() {
+    const told = new Map(edited)
+    edited.clear()
+    // One that it ignores would never be there.
+    const files = [...told.keys()].filter(isWatched())
+    // In one call: each of them makes the watcher prepare what it ignores again.
+    watcher.unwatch(files)
+    let missing = files
+    while (missing.length > 0) {
+      watcher.add(missing)
+      await sleep(DELAY, undefined, { ref: false })
+      if (isClosed) return
+      const isThere = isWatched()
+      // One that did not exist for a moment is not watched.
+      missing = missing.filter((file) => !isThere(file) && existsSync(file))
+    }
+    rewatch = edited.size > 0 ? setTimeout(watchAgain, DELAY).unref() : undefined
+    // What nobody was told of, as the files were not watched.
+    for (const file of files) {
+      const stamp = fileStamp(file)
+      if (stamp === (edited.get(file) ?? told.get(file))) continue
+      watcher.emit(stamp === undefined ? 'unlink' : 'change', file)
+    }
+  }
+
+  /** A function that says whether the watcher has a file now. */
+  function isWatched(): (file: string) => boolean {
+    const watched = Object.entries(watcher.getWatched()).flatMap(([directory, names]) =>
+      names.map((name) => join(directory, name)),
+    )
+    const files = new Set(watched)
+    return (file) => files.has(file)
   }
 
   /** The keys of the files of a result, all of which are watched from now on. */
@@ -448,19 +503,26 @@ function checkInDev(server: ViteDevServer, options: TypeCheckOptions) {
       changed.add(file)
       if (event === 'delete' && outside.delete(pathKey(file))) {
         // The watcher forgets it, and could only see it again in a directory that is still there.
-        deleted.add(file)
+        deleted.set(file, undefined)
         search ??= setTimeout(findDeleted, SEARCH_INTERVAL).unref()
+      }
+      const isOutside = outside.has(pathKey(file))
+      if (losesFiles && isOutside && event === 'update') {
+        edited.set(file, fileStamp(file))
+        rewatch ??= setTimeout(watchAgain, DELAY).unref()
       }
       const isKnown = files?.has(fileKeys()(file)) ?? false
       isEdited ||= isKnown
       // Vite tells of all files in its root, such as a log.
       const isNews = event !== 'update' || !files
-      if (isKnown || (isNews && CHECKED.test(file))) checkSoon()
+      // One outside can have been missing in the last check, and nothing says that it is back.
+      if (isKnown || isOutside || (isNews && CHECKED.test(file))) checkSoon()
     },
     close() {
       isClosed = true
       clearTimeout(timer)
       clearTimeout(search)
+      clearTimeout(rewatch)
       checker?.close()
     },
   }
@@ -523,6 +585,12 @@ function overlayOf({ diagnostics }: TypeCheckResult): ErrorPayload['err'] | unde
     frame: codeFrame(place && { ...place, column: place.column - 1 }),
     stack: list.length > 0 ? `${plural(others.length, 'other error')}:\n${list.join('\n')}` : '',
   }
+}
+
+/** What is different after each change of a file, if there is one. */
+function fileStamp(file: string): string | undefined {
+  const stats = statsOf(file)
+  return stats && stampOf(stats)
 }
 
 /** The same for each directory that is `directory`, and what the keys of its files start with. */
