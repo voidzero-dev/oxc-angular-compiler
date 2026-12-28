@@ -1126,14 +1126,16 @@ describe('dev server', () => {
       message: `Wrong ${i}\nbecause of this`,
       location: place('src/app.html', i + 1),
     }))
+    // Vite has no links for a network share with the separator of Windows.
+    const share = '//localhost/share/app.html'
+    others[1]!.location.file = share
     const warning = { ...error, category: 'warning', message: 'Strange' }
     project.setResult({ ...ERROR, diagnostics: [warning, first, ...others] })
     const page = await (await start(project)).open()
-    const list = others
-      .slice(0, 10)
-      .map(({ message, location: { file, line } }) =>
-        [`${normalize(file)}:${line}:1`, `    TS1: ${message.split('\n')[0]}`].join('\n'),
-      )
+    const list = others.slice(0, 10).map(({ message, location: { file, line } }) => {
+      const link = file === share ? file : normalize(file)
+      return [`${link}:${line}:1`, `    TS1: ${message.split('\n')[0]}`].join('\n')
+    })
     await page.shows({
       plugin: '@oxc-angular/vite',
       message: 'TS1: Wrong\nbecause of this',

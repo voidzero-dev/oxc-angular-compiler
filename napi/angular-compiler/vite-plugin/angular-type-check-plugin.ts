@@ -492,9 +492,12 @@ function problemOf(
 }
 
 /**
- * The first error, and the places of the others. On Windows, Vite makes links of `D:\a.ts:1:1`, and
- * loses the drive of `D:/a.ts:1:1`.
+ * What Vite makes a link of. It loses the drive of `D:/a.ts:1:1`, and finds nothing in
+ * `\\server\a.ts:1:1`.
  */
+const linkOf = (file: string) => (/^[a-z]:/i.test(file) ? normalize(file) : file)
+
+/** The first error, and the places of the others. */
 function overlayOf({ diagnostics }: TypeCheckResult): ErrorPayload['err'] | undefined {
   const [first, ...others] = diagnostics.filter((it) => it.category === 'error')
   if (!first) return undefined
@@ -507,7 +510,7 @@ function overlayOf({ diagnostics }: TypeCheckResult): ErrorPayload['err'] | unde
   const list = others.slice(0, MAX_LISTED).map((error) => {
     const place = placeOf(error)
     // In a line of its own, as it can be long.
-    const where = place ? `${normalize(place.file)}:${place.line}:${place.column}\n    ` : ''
+    const where = place ? `${linkOf(place.file)}:${place.line}:${place.column}\n    ` : ''
     return `${where}${error.code}: ${error.message.split('\n', 1)[0]}`
   })
   const unlisted = others.length - list.length
@@ -516,7 +519,7 @@ function overlayOf({ diagnostics }: TypeCheckResult): ErrorPayload['err'] | unde
   return {
     plugin: PLUGIN,
     message: `${first.code}: ${first.message}`,
-    loc: place && { file: normalize(place.file), line: place.line, column: place.column },
+    loc: place && { file: linkOf(place.file), line: place.line, column: place.column },
     frame: codeFrame(place && { ...place, column: place.column - 1 }),
     stack: list.length > 0 ? `${plural(others.length, 'other error')}:\n${list.join('\n')}` : '',
   }
