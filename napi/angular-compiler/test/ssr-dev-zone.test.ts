@@ -144,9 +144,12 @@ it('leaves the promises of the importers of Vite to Sass', async () => {
   expect(globals.Zone).toBeDefined()
   expect((await ssr.transformRequest('/src/app.ts'))!.code).toContain('#010203')
 
-  const native = (async () => {})()
+  const native = (async () => 1)()
+  class Task extends Promise<number> {}
   expect(native).toBeInstanceOf(Promise)
-  expect(native).not.toBeInstanceOf(class extends Promise<void> {})
+  expect(native).not.toBeInstanceOf(Task)
+  expect(Task.resolve(native)).toBeInstanceOf(Task)
+  expect(await Task.resolve(native)).toBe(1)
   expect({}).not.toBeInstanceOf(Promise)
   // For the app, it is as zone.js has it.
   const inZone = globals.Zone!.current.fork({ name: 'app' })

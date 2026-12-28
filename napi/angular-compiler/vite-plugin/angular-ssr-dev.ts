@@ -112,6 +112,13 @@ function makeZonePromisesNative(): void {
       )
     },
   })
+  // `resolve` of zone.js asks for that alone, and would return them for a class that extends it.
+  const resolve = (ZonePromise as any).resolve as (this: unknown, value: unknown) => unknown
+  ZonePromise.resolve = function (this: PromiseConstructor, value: unknown) {
+    return this !== ZonePromise && value instanceof NativePromise && !(value instanceof this)
+      ? new this((settle) => settle(value))
+      : resolve.call(this, value)
+  } as PromiseConstructor['resolve']
 }
 
 /** The JavaScript that loads what the server needs before the app, in this order, in the dev server. */
